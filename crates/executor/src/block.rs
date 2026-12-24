@@ -27,11 +27,9 @@ use crate::deployer::CREATE2_DEPLOYER_CODE_HASH;
 use crate::receipt::ExecutedReceipt;
 use crate::simulate::TRANSFER_GAS;
 use crate::transaction::evm_spec_for;
-use crate::ending::close_commit;
 use crate::ending::pay_later;
-use crate::posting::apply_credits_commit;
-use crate::speculative::apply_deltas_commit;
-use crate::speculative::apply_writes_commit;
+use crate::posting::commit_run;
+use crate::posting::Left;
 use crate::holding::guards_hold;
 use crate::speculative::capture_writes;
 use crate::holding::reads_hold_checked;
@@ -488,10 +486,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             Err(_) => return false,
         };
         self.settle();
-        apply_writes_commit(&mut self.journal, writes.as_slice(), &reads, codes.as_slice(), same_base);
-        apply_deltas_commit(&mut self.journal, deltas.as_slice());
-        apply_credits_commit(&mut self.journal, credits.as_slice(), reads.accounts.as_slice(), same_base);
-        close_commit(&mut self.journal, &self.context.block.coinbase, fees.as_ref());
+        let left = Left { writes: writes.as_slice(), deltas: deltas.as_slice(), credits: credits.as_slice(), fees: fees.as_ref() };
+        commit_run(&mut self.journal, left, &self.context.block.coinbase, reads.accounts.as_slice(), codes.as_slice(), same_base);
         self.record(Unsealed { type_byte, outcome, bloom, encoded_logs });
         true
     }

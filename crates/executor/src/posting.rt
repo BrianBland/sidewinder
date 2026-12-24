@@ -1,15 +1,168 @@
 #![dialect(Rust)]
 
+use std::rc::Rc;
+
 use evm::AccountRead;
 use evm::Address;
+use evm::Bytecode;
 use evm::Database;
 use evm::Journal;
+use evm::B256;
+use evm::KECCAK_EMPTY;
+use u256::slot::whole;
 use u256::U256;
 
+use crate::applying::code_at;
 use crate::applying::known_account;
+use crate::applying::known_slot;
+use crate::applying::opens;
+use crate::holding::same_bytes;
+use crate::ending::close_commit;
+use crate::fees::FeeCredits;
 use crate::paying::credit_commit;
+use crate::speculative::AccountWrite;
+use crate::speculative::SlotDelta;
+use crate::speculative::SlotWrite;
 
+ghost { from native.List use get_elem? };
 ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
+
+#[derive(Clone, Copy)]
+pub(crate) struct Left<'a> {
+    pub writes: &'a [AccountWrite],
+    pub deltas: &'a [SlotDelta],
+    pub credits: &'a [(Address, U256)],
+    pub fees: Option<&'a FeeCredits>,
+}
+
+#[inline]
+fn slots_commit<D: Database>(journal: &mut Journal<D>, account: usize, slots: &[SlotWrite], same_base: bool)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures posted {
+        (it : specs.Behind) (store : _) (address : _) → D-Database.state journal.old.db ≡ Some it
+          → specs.account_place address journal.old.world ≡ Some account
+          → (same_base ≡ true → specs.SlotsTrue (it.beneath.word address) slots.now)
+          → specs.Posted it.now store (λ _ s. s) (specs.one_slots address slots.now) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut at = 0usize;
+    while at < slots.len() {
+        let slot = &slots[at];
+        journal.commit_slot(account, slot.key, slot.value, known_slot(slot, same_base));
+        at += 1;
+    }
+}
+
+#[inline]
+fn write_commit<D: Database>(
+    journal: &mut Journal<D>,
+    write: &AccountWrite,
+    reads: &[AccountRead],
+    codes: &[(B256, Vec<u8>)],
+    same_base: bool,
+)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures posted {
+        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+          → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now × specs.SlotsTrue (it.beneath.word write.now.address) write.now.storage)
+          → specs.Right store codes.now → store specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Known codes.now write.now
+          → (specs.born write.now ≡ true → (key : _) → (specs.books it.now journal.old.world).word write.now.address key ≡ 0)
+          → specs.Posted it.now store (specs.one_sheet write.now) (specs.one_words write.now) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let known_base = if same_base && journal.held_account(&write.address).is_none() {
+        known_account(reads, &write.address)
+    } else {
+        None
+    };
+    let account = journal.load_account_commit(&write.address, known_base);
+    journal.commit_touch(account);
+    if opens(write) {
+        journal.commit_created(account);
+    }
+    if let Some(balance) = write.balance {
+        journal.commit_balance(account, whole(balance));
+    }
+    if let Some(nonce) = write.nonce {
+        journal.commit_nonce(account, nonce);
+    }
+    if let Some(code_hash) = write.code {
+        if same_bytes(&code_hash, &KECCAK_EMPTY) {
+            journal.commit_clear_code(account);
+        } else {
+            if let Some(at) = code_at(codes, &code_hash) {
+                journal.commit_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
+            }
+        }
+    }
+    slots_commit(journal, account, write.storage.as_slice(), same_base);
+}
+
+pub(crate) fn apply_writes_commit<D: Database>(
+    journal: &mut Journal<D>,
+    writes: &[AccountWrite],
+    reads: &[AccountRead],
+    codes: &[(B256, Vec<u8>)],
+    same_base: bool,
+)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures posted {
+        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+          → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now × specs.StartsTrue it.beneath.word writes.now)
+          → specs.Right store codes.now → store specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Supplied codes.now writes.now → specs.Once writes.now → specs.Opens writes.now (specs.books it.now journal.old.world)
+          → specs.Posted it.now store (specs.write_sheets writes.now) (specs.write_words writes.now) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut index = 0usize;
+    while index < writes.len() {
+        write_commit(journal, &writes[index], reads, codes, same_base);
+        index += 1;
+    }
+}
+
+pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta])
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures posted {
+        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+          → specs.Posted it.now store (λ _ s. s) (specs.add_deltas deltas.now) journal.old.world journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    let mut cached: Option<(Address, usize)> = None;
+    let mut index = 0usize;
+    while index < deltas.len() {
+        let delta = &deltas[index];
+        let held = match cached {
+            Some((address, found)) => {
+                if address[19] == delta.address[19] && same_bytes(&address, &delta.address) {
+                    Some(found)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let account = match held {
+            Some(found) => found,
+            None => {
+                let found = journal.load_account_commit(&delta.address, None);
+                cached = Some((delta.address, found));
+                found
+            }
+        };
+        journal.commit_delta(account, delta.key, delta.delta);
+        index += 1;
+    }
+}
 
 pub(crate) fn apply_credits_commit<D: Database>(
     journal: &mut Journal<D>,
@@ -36,4 +189,33 @@ pub(crate) fn apply_credits_commit<D: Database>(
         credit_commit(journal, &credit.0, credit.1, known_base);
         index += 1;
     }
+}
+
+pub(crate) fn commit_run<D: Database>(
+    journal: &mut Journal<D>,
+    left: Left,
+    coinbase: &Address,
+    reads: &[AccountRead],
+    codes: &[(B256, Vec<u8>)],
+    same_base: bool,
+)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures none_left { journal.new.commit_touched ≡ [] }
+    ensures left {
+        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+          → Underway journal.old.commit_touched journal.old.world
+          → specs.Settled it.now store journal.old.empty_code journal.old.world
+          → specs.Fitting it store same_base reads.now codes.now left.writes.now journal.old.world
+          → (specs.books it.now journal.new.world
+              ≡ specs.leave (specs.all_left left.writes.now left.deltas.now left.credits.now coinbase.now (specs.given_fees left.fees))
+                  (specs.books it.now journal.old.world))
+            × specs.Settled it.now store journal.new.empty_code journal.new.world
+            × Underway journal.new.commit_touched journal.new.world
+            × (D-Database.state journal.new.db ≡ Some it)
+    }
+{
+    apply_writes_commit(journal, left.writes, reads, codes, same_base);
+    apply_deltas_commit(journal, left.deltas);
+    apply_credits_commit(journal, left.credits, reads, same_base);
+    close_commit(journal, coinbase, left.fees);
 }

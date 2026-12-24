@@ -1,0 +1,203 @@
+from Rattle.evm.specs use
+    Base, Behind, Bytecode, Face, World, account_place, cell, coded, empty_code_hash, face, now_info, now_word, or_else, plus, same, used_at
+from Rattle.executor.specs.Applying use BaseTrue, born
+from Rattle.executor.specs.Fees use vault_delta
+from Rattle.executor.specs.Paying use credited, named_in, vaults
+from Rattle.executor.types use
+    fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta, speculative-SlotWrite as SlotWrite
+from Rattle.evm.types use journal-AccountRead as AccountRead, types-AccountInfo as AccountInfo
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ◌&&◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+
+-- A state in plain numbers: what each address has, and each word of its storage.
+pub record Sheet : Type 0 where
+  pub balance : ℕ
+  pub nonce : ℕ
+  pub code_hash : List ℕ
+  pub there : Bool
+
+pub record Books : Type 0 where
+  pub sheet : List ℕ → Sheet
+  pub word : List ℕ → List ℕ → ℕ
+
+-- No account.
+abbrev pub no_sheet : Sheet
+no_sheet = record { balance = 0; nonce = 0; code_hash = empty_code_hash; there = false }
+
+abbrev pub sheet_in : Option AccountInfo → Sheet
+sheet_in None = no_sheet
+sheet_in (Some info) = record { balance = value info.balance; nonce = info.nonce; code_hash = info.code_hash; there = true }
+
+-- An account as the journal shows it.
+abbrev pub sheet_of : Face → Sheet
+sheet_of f = record { balance = value f.balance; nonce = f.nonce; code_hash = f.code_hash; there = f.alive }
+
+-- An account that is used is there, until the end of the run.
+abbrev pub stirred : Bool → Sheet → Sheet
+stirred b s = record s { there = s.there || b }
+
+-- What a transaction finds that starts now.
+abbrev pub books : Base → World → Books
+books base w = record { sheet = λ a. sheet_in (now_info base w a); word = λ a key. value (now_word base w a key) }
+
+-- EIP-161: no balance, no nonce, no code.
+abbrev pub vacant : Sheet → Bool
+vacant s = eqb s.nonce 0 && eqb s.balance 0 && same s.code_hash empty_code_hash
+
+-- The writes of a run set an account's fields. A contract that opens finds its storage empty.
+abbrev pub or_number : ℕ → Option U256 → ℕ
+or_number held None = held
+or_number _ (Some it) = value it
+
+abbrev pub sheet_written : AccountWrite → Sheet → Sheet
+sheet_written w s = record {
+    balance = or_number s.balance w.balance;
+    nonce = or_else s.nonce w.nonce;
+    code_hash = or_else s.code_hash w.code;
+    there = true
+}
+
+abbrev pub words_written : List SlotWrite → List ℕ → ℕ → ℕ
+words_written [] _ held = held
+words_written (s ∷ rest) key held = words_written rest key (cond (same s.key.field-0 key) (value s.value) held)
+
+abbrev pub word_written : AccountWrite → List ℕ → ℕ → ℕ
+word_written w key held = words_written w.storage key (cond (born w) 0 held)
+
+abbrev pub write_sheets : List AccountWrite → List ℕ → Sheet → Sheet
+write_sheets [] _ s = s
+write_sheets (w ∷ rest) a s = write_sheets rest a (cond (same w.address a) (sheet_written w s) s)
+
+abbrev pub write_words : List AccountWrite → List ℕ → List ℕ → ℕ → ℕ
+write_words [] _ _ held = held
+write_words (w ∷ rest) a key held = write_words rest a key (cond (same w.address a) (word_written w key held) held)
+
+-- A sum that the run left open is added to what the slot holds now.
+abbrev pub add_deltas : List SlotDelta → List ℕ → List ℕ → ℕ → ℕ
+add_deltas [] _ _ held = held
+add_deltas (d ∷ rest) a key held =
+    add_deltas rest a key (cond (same d.address a && same d.key.field-0 key) (plus held (value d.delta)) held)
+
+-- A credit is added to the balance, modulo 2^256: that way it can also take something away.
+abbrev pub paid_in_all : Bool → ℕ → Sheet → Sheet
+paid_in_all false _ s = s
+paid_in_all true amount s = record s { balance = plus s.balance amount; there = true }
+
+abbrev pub fees_paid : List ℕ → Option FeeCredits → List ℕ → Sheet → Sheet
+fees_paid _ None _ s = s
+fees_paid coinbase (Some it) a s = paid_in_all (vaults coinbase a) (vault_delta a coinbase it) s
+
+-- What a kept run leaves to be written.
+pub record Left : Type 0 where
+  pub writes : List AccountWrite
+  pub deltas : List SlotDelta
+  pub credits : List (List ℕ × U256)
+  pub coinbase : List ℕ
+  pub fees : Option FeeCredits
+
+abbrev pub changed_sheet : Left → List ℕ → Sheet → Sheet
+changed_sheet o a s =
+    fees_paid o.coinbase o.fees a (paid_in_all (named_in o.credits a) (credited o.credits a) (write_sheets o.writes a s))
+
+abbrev pub changed_word : Left → List ℕ → List ℕ → ℕ → ℕ
+changed_word o a key held = add_deltas o.deltas a key (write_words o.writes a key held)
+
+-- The state after it: all is written and paid, then an account that is empty is gone with all its storage.
+abbrev pub leave : Left → Books → Books
+leave o b = record {
+    sheet = λ a. let s = changed_sheet o a (b.sheet a) in cond (vacant s) no_sheet s;
+    word = λ a key. cond (vacant (changed_sheet o a (b.sheet a))) 0 (changed_word o a key (b.word a key))
+}
+
+-- EIP-161: no account is there and empty, and what is not there has no storage.
+abbrev pub Neat : Books → Type 0
+Neat b = (a : List ℕ) → vacant (b.sheet a) ≡ true → (b.sheet a ≡ no_sheet) × ((key : List ℕ) → b.word a key ≡ 0)
+
+-- EIP-684 and EIP-7610: a contract opens only where no storage is.
+abbrev pub Opens : List AccountWrite → Books → Type 0
+Opens writes b = (i : ℕ) (w : AccountWrite) → get_elem? writes i ≡ Some w → born w ≡ true → (key : List ℕ) → b.word w.address key ≡ 0
+
+-- Each account stands once among the writes.
+abbrev pub Once : List AccountWrite → Type 0
+Once writes = (i j : ℕ) (w v : AccountWrite) → get_elem? writes i ≡ Some w → get_elem? writes j ≡ Some v → w.address ≡ v.address → i ≡ j
+
+-- The code of every hash that is written came with the run.
+abbrev pub Known : List (List ℕ × List ℕ) → AccountWrite → Type 0
+Known codes w =
+    (hash : List ℕ) → w.code ≡ Some hash → (hash ≡ empty_code_hash) ⊎ ((at : ℕ) × (it : List ℕ × List ℕ) × (get_elem? codes at ≡ Some it) × (it.0 ≡ hash))
+
+abbrev pub Supplied : List (List ℕ × List ℕ) → List AccountWrite → Type 0
+Supplied codes writes = (i : ℕ) (w : AccountWrite) → get_elem? writes i ≡ Some w → Known codes w
+
+-- `store` says which code each hash is the hash of. An account shows the code of its hash, and a balance of four limbs.
+abbrev pub Sane : (List ℕ → Bytecode) → Face → Type 0
+Sane store f = (f.code ≡ store f.code_hash) × (length f.balance.field-0 ≡ 4)
+
+abbrev pub Sound : Base → (List ℕ → Bytecode) → World → Type 0
+Sound base store w = (a : List ℕ) → Sane store (face base w a)
+
+-- Between two transactions no account is marked as used or as destroyed, and one that is not there has nothing.
+pub record Quiet (base : Base) (w : World) : Type 0 where
+  pub unused : (a : List ℕ) → used_at base w a ≡ false
+  pub standing : (a : List ℕ) → (face base w a).destroyed ≡ false
+  pub absent : (a : List ℕ) → (face base w a).alive ≡ false → sheet_of (face base w a) ≡ no_sheet
+
+-- The slots of one account that are marked as read from the base say what the base holds.
+abbrev pub SlotsTrue : (List ℕ → U256) → List SlotWrite → Type 0
+SlotsTrue word slots =
+    (j : ℕ) (s : SlotWrite) (v : U256) → get_elem? slots j ≡ Some s → s.from_base ≡ true → s.start ≡ Some v → v ≡ word s.key.field-0
+
+abbrev pub StartsTrue : (List ℕ → List ℕ → U256) → List AccountWrite → Type 0
+StartsTrue word writes = (i : ℕ) (w : AccountWrite) → get_elem? writes i ≡ Some w → SlotsTrue (word w.address) w.storage
+
+-- The bytes that came with a run are the code of their hash.
+abbrev pub Right : (List ℕ → Bytecode) → List (List ℕ × List ℕ) → Type 0
+Right store codes = (i : ℕ) (c : List ℕ × List ℕ) → get_elem? codes i ≡ Some c → store c.0 ≡ coded c.1
+
+-- What a step of a commit does to each sheet and to each word. An account that is not marked keeps all it had, and one
+-- that is marked is there until the commit ends.
+pub record Posted (base : Base) (store : List ℕ → Bytecode) (turn : List ℕ → Sheet → Sheet) (fill : List ℕ → List ℕ → ℕ → ℕ) (w v : World)
+    : Type 0 where
+  pub marked : List ℕ → Bool
+  pub sheets : (a : List ℕ) → sheet_of (face base v a) ≡ stirred (marked a) (turn a (sheet_of (face base w a)))
+  pub words : (a key : List ℕ) → value (cell base v a key).present ≡ fill a key (value (cell base w a key).present)
+  pub idle : (a : List ℕ) → marked a ≡ false → sheet_of (face base v a) ≡ sheet_of (face base w a)
+  pub idle_words : (a key : List ℕ) → marked a ≡ false → value (cell base v a key).present ≡ value (cell base w a key).present
+  pub used : (a : List ℕ) → used_at base v a ≡ used_at base w a || marked a
+  pub destroyed : (a : List ℕ) → (face base v a).destroyed ≡ (face base w a).destroyed
+  pub stays : (a : List ℕ) (place : ℕ) → account_place a w ≡ Some place → account_place a v ≡ Some place
+  pub sound : Sound base store w → Sound base store v
+
+abbrev pub one_sheet : AccountWrite → List ℕ → Sheet → Sheet
+one_sheet w a s = cond (same w.address a) (sheet_written w s) s
+
+abbrev pub one_words : AccountWrite → List ℕ → List ℕ → ℕ → ℕ
+one_words w a key held = cond (same w.address a) (word_written w key held) held
+
+abbrev pub one_slots : List ℕ → List SlotWrite → List ℕ → List ℕ → ℕ → ℕ
+one_slots address slots a key held = cond (same address a) (words_written slots key held) held
+
+-- What the state must be before a commit, and is again after it.
+pub record Settled (base : Base) (store : List ℕ → Bytecode) (empty : Bytecode) (w : World) : Type 0 where
+  pub quiet : Quiet base w
+  pub sound : Sound base store w
+  pub neat : Neat (books base w)
+  pub held : store empty_code_hash ≡ empty
+  pub below : store empty_code_hash ≡ base.code empty_code_hash
+
+-- What a run must be for its commit: what it calls known from the base is so, its codes are the codes of their hashes and
+-- none is missing, no account is written twice, and a contract opens only where no storage is.
+pub record Fitting (it : Behind) (store : List ℕ → Bytecode) (same_base : Bool) (reads : List AccountRead) (codes : List (List ℕ × List ℕ))
+    (writes : List AccountWrite) (w : World) : Type 0 where
+  pub known : same_base ≡ true → BaseTrue it.beneath.info reads × StartsTrue it.beneath.word writes
+  pub right : Right store codes
+  pub supplied : Supplied codes writes
+  pub once : Once writes
+  pub opens : Opens writes (books it.now w)
+
+abbrev pub all_left : List AccountWrite → List SlotDelta → List (List ℕ × U256) → List ℕ → Option FeeCredits → Left
+all_left writes deltas credits coinbase fees =
+    record { writes = writes; deltas = deltas; credits = credits; coinbase = coinbase; fees = fees }

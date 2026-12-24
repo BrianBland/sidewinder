@@ -35,7 +35,7 @@ pub use roll::{Prepared, Roll, Senders};
 pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use holding::{account_read_holds, blank, guard_holds, guards_hold, reads_hold};
 pub use speculative::{
-    apply_deltas, apply_writes, capture_writes, fold_symbols, scout, speculate, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
+    capture_writes, fold_symbols, scout, speculate, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
 };
 pub use transaction::{
     credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, BlockContext, FeeCredits,

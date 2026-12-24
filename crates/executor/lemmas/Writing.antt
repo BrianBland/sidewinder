@@ -1,0 +1,346 @@
+from Rattle.evm.specs use
+    Added, Base, Bytecode, Loaded, World, account_at, account_place, cell, coded, empty_code_hash, face, face_of, marking, or_else, plus, put, renewed, same,
+    seen_slot, used_at, with_balance, with_code, with_nonce
+from Rattle.evm.specs.Lemmas.Filing use same_lists
+from Rattle.executor.specs.Applying use born
+from Rattle.executor.specs.Posting use
+    Books, Once, Opens, Posted, Sheet, Sound, add_deltas, books, one_sheet, one_slots, one_words, or_number, sheet_of, sheet_written, stirred,
+    word_written, words_written, write_sheets, write_words
+from Rattle.executor.specs.Lemmas.Carrying use
+    Changed, Moved, On, changed_loaded, on_balance, on_both, on_by, on_code, on_marking, on_nonce, on_put, on_renewed, or_deep, or_no, seen_word
+from Rattle.executor.types use
+    speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta, speculative-SlotWrite as SlotWrite
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, refl, not, take, true, ℕ, ◌&&◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+or_yes : (b : Bool) → b || true ≡ true
+or_yes true = refl
+or_yes false = refl
+
+neither : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+neither true _ bad = absurd (grind only bad)
+neither false _ rest = (refl, rest)
+
+-- Whether an account was marked before does not matter to what is done to it.
+abbrev pub Blind : (Sheet → Sheet) → Type 0
+Blind f = (b : Bool) (s : Sheet) → f (stirred b s) ≡ stirred b (f s)
+
+pub blind_not : Blind (λ s. s)
+blind_not _ _ = refl
+
+pub blind_writes : (writes : List AccountWrite) (a : List ℕ) → Blind (write_sheets writes a)
+blind_writes [] _ _ _ = refl
+blind_writes (w ∷ rest) a b s = ap (write_sheets rest a) (go (same w.address a)) ∙ blind_writes rest a b (one_sheet w a s)
+  where
+    go : (hit : Bool) → cond hit (sheet_written w (stirred b s)) (stirred b s) ≡ stirred b (cond hit (sheet_written w s) s)
+    go true = refl
+    go false = refl
+
+pub blind_one : (w : AccountWrite) (a : List ℕ) → Blind (one_sheet w a)
+blind_one w a = blind_writes [ w ] a
+
+pub posted_none : (base : Base) (store : List ℕ → Bytecode) (w : World) → Posted base store (λ _ s. s) (λ _ _ n. n) w w
+posted_none base store w = record {
+    marked = λ _. false; sheets = λ a. ap (λ b. record (sheet_of (face base w a)) { there = b }) (or_no (sheet_of (face base w a)).there); words = λ _ _. refl;
+    idle = λ _ _. refl; idle_words = λ _ _ _. refl; used = λ a. or_no (used_at base w a); destroyed = λ _. refl; stays = λ _ _ at. at; sound = λ all. all
+  }
+
+pub posted_both : (base : Base) (store : List ℕ → Bytecode) (one two : List ℕ → Sheet → Sheet) (first second : List ℕ → List ℕ → ℕ → ℕ) (u v w : World)
+    → ((a : List ℕ) → Blind (two a))
+    → Posted base store one first u v
+    → Posted base store two second v w
+    → Posted base store (λ a s. two a (one a s)) (λ a key n. second a key (first a key n)) u w
+posted_both base store one two first second u v w blind p q = record {
+    marked = λ a. p.marked a || q.marked a;
+    sheets = λ a.
+      q.sheets a ∙ ap (λ s. stirred (q.marked a) (two a s)) (p.sheets a)
+        ∙ ap (stirred (q.marked a)) (blind a (p.marked a) (one a (sheet_of (face base u a))))
+        ∙ (let s = two a (one a (sheet_of (face base u a))) in ap (λ b. record s { there = b }) (or_deep s.there (p.marked a) (q.marked a)));
+    words = λ a key. q.words a key ∙ ap (second a key) (p.words a key);
+    idle = λ a isnt. let both = neither (p.marked a) (q.marked a) isnt in q.idle a both.1 ∙ p.idle a both.0;
+    idle_words = λ a key isnt. let both = neither (p.marked a) (q.marked a) isnt in q.idle_words a key both.1 ∙ p.idle_words a key both.0;
+    used = λ a. q.used a ∙ ap (λ on. on || q.marked a) (p.used a) ∙ or_deep (used_at base u a) (p.marked a) (q.marked a);
+    destroyed = λ a. q.destroyed a ∙ p.destroyed a;
+    stays = λ a place at. q.stays a place (p.stays a place at);
+    sound = λ all. q.sound (p.sound all)
+  }
+
+pub posted_by : (base : Base) (store : List ℕ → Bytecode) (one two : List ℕ → Sheet → Sheet) (first second : List ℕ → List ℕ → ℕ → ℕ) (w v : World)
+    → ((a : List ℕ) (s : Sheet) → one a s ≡ two a s)
+    → ((a key : List ℕ) (n : ℕ) → first a key n ≡ second a key n)
+    → Posted base store one first w v
+    → Posted base store two second w v
+posted_by base store one two first second w v turns fills p = record {
+    marked = p.marked;
+    sheets = λ a. p.sheets a ∙ ap (stirred (p.marked a)) (turns a (sheet_of (face base w a)));
+    words = λ a key. p.words a key ∙ fills a key (value (cell base w a key).present);
+    idle = p.idle; idle_words = p.idle_words; used = p.used; destroyed = p.destroyed; stays = p.stays; sound = p.sound
+  }
+
+pub posted_loaded : (base : Base) (store : List ℕ → Bytecode) (address : List ℕ) (w v : World) (place : ℕ)
+    → Loaded base address w v place
+    → Posted base store (λ _ s. s) (λ _ _ n. n) w v
+posted_loaded base store address w v place loaded =
+    let p = changed_loaded base store address w v place loaded in
+    record {
+      marked = λ _. false; sheets = λ a. p.sheets a ∙ ap (λ b. record (sheet_of (face base w a)) { there = b }) (or_no (sheet_of (face base w a)).there); words = p.words;
+      idle = λ a _. p.sheets a; idle_words = λ a key _. p.words a key; used = p.used; destroyed = p.destroyed; stays = p.stays; sound = p.sound
+    }
+
+-- An account that is marked, whatever else is done to it.
+pub posted_on : (base : Base) (store : List ℕ → Bytecode) (address : List ℕ) (turn : Sheet → Sheet) (fill : List ℕ → ℕ → ℕ) (w v : World)
+    → ((s : Sheet) → (turn s).there ≡ true)
+    → On base store address turn fill true w v
+    → Posted base store (λ a s. cond (same address a) (turn s) s) (λ a key n. cond (same address a) (fill key n) n) w v
+posted_on base store address turn fill w v there p = record {
+    marked = λ a. same address a && true;
+    sheets = λ a. p.sheets a ∙ mark (sheet_of (face base w a)) (same address a);
+    words = p.words;
+    idle = λ a isnt. p.sheets a ∙ ap (λ b. cond b (turn (sheet_of (face base w a))) (sheet_of (face base w a))) (off (same address a) isnt);
+    idle_words = λ a key isnt.
+      p.words a key ∙ ap (λ b. cond b (fill key (value (cell base w a key).present)) (value (cell base w a key).present)) (off (same address a) isnt);
+    used = p.used; destroyed = p.destroyed; stays = p.stays; sound = p.sound
+  }
+  where
+    off : (b : Bool) → b && true ≡ false → b ≡ false
+    off true bad = absurd (grind only bad)
+    off false _ = refl
+    mark : (s : Sheet) (hit : Bool) → cond hit (turn s) s ≡ stirred (hit && true) (cond hit (turn s) s)
+    mark s true = ap (λ b. record (turn s) { there = b }) (there s ∙ sym (or_yes (turn s).there))
+    mark s false = ap (λ b. record s { there = b }) (or_no s.there)
+
+pub posted_moved : (base : Base) (store : List ℕ → Bytecode) (address key : List ℕ) (n : ℕ) (w v : World)
+    → Moved base store address key n w v
+    → Posted base store (λ _ s. s) (λ a name held. cond (same address a) (cond (same key name) n held) held) w v
+posted_moved base store address key n w v m = record {
+    marked = λ a. same address a && m.moved;
+    sheets = λ a. m.set.sheets a ∙ mark (sheet_of (face base w a)) (same address a) m.moved;
+    words = m.set.words;
+    idle = λ a isnt. m.set.sheets a ∙ mark (sheet_of (face base w a)) (same address a) m.moved ∙ ap (λ b. stirred b (sheet_of (face base w a))) isnt
+      ∙ ap (λ b. record (sheet_of (face base w a)) { there = b }) (sym (or_no (sheet_of (face base w a)).there));
+    idle_words = λ a name isnt. still a name (same address a) refl isnt;
+    used = m.set.used; destroyed = m.set.destroyed; stays = m.set.stays; sound = m.set.sound
+  }
+  where
+    mark : (s : Sheet) (hit moved : Bool) → cond hit (stirred moved s) s ≡ stirred (hit && moved) s
+    mark _ true _ = refl
+    mark s false _ = ap (λ b. record s { there = b }) (or_no s.there)
+    still : (a name : List ℕ) (hit : Bool) → same address a ≡ hit → hit && m.moved ≡ false
+        → value (cell base v a name).present ≡ value (cell base w a name).present
+    still a name true e isnt =
+        subst (λ o. value (cell base v o name).present ≡ value (cell base w o name).present) (same_lists address a e) (m.idle isnt name)
+    still a name false e _ =
+        m.set.words a name ∙ ap (λ b. cond b (cond (same key name) n (value (cell base w a name).present)) (value (cell base w a name).present)) e
+
+-- One more slot of an account that is written.
+pub slots_next : (address : List ℕ) (n : ℕ) (all : List SlotWrite) (s : SlotWrite) → get_elem? all n ≡ Some s → (a name : List ℕ) (held : ℕ)
+    → cond (same address a) (cond (same s.key.field-0 name) (value s.value) (one_slots address (take n all) a name held)) (one_slots address (take n all) a name held)
+      ≡ one_slots address (take (suc n) all) a name held
+slots_next address n all s found a name held = go (same address a)
+  where
+    deep : (n : ℕ) (all : List SlotWrite) → get_elem? all n ≡ Some s → (held : ℕ)
+        → cond (same s.key.field-0 name) (value s.value) (words_written (take n all) name held) ≡ words_written (take (suc n) all) name held
+    deep _ [] bad _ = absurd (grind only bad)
+    deep zero (x ∷ _) is held = ap (λ (s : SlotWrite). cond (same s.key.field-0 name) (value s.value) held) (sym (some-injective _ _ is))
+    deep (suc n) (x ∷ rest) is held = deep n rest is (cond (same x.key.field-0 name) (value x.value) held)
+    go : (hit : Bool)
+        → cond hit (cond (same s.key.field-0 name) (value s.value) (cond hit (words_written (take n all) name held) held)) (cond hit (words_written (take n all) name held) held)
+          ≡ cond hit (words_written (take (suc n) all) name held) held
+    go true = deep n all found held
+    go false = refl
+
+pub slots_none : (address a name : List ℕ) (held : ℕ) → held ≡ one_slots address [] a name held
+slots_none address a name held = go (same address a)
+  where
+    go : (hit : Bool) → held ≡ cond hit held held
+    go true = refl
+    go false = refl
+
+pub slot_put : (base : Base) (store : List ℕ → Bytecode) (address : List ℕ) (i n : ℕ) (all : List SlotWrite) (s : SlotWrite) (u w : World)
+    → get_elem? all n ≡ Some s
+    → account_place address w ≡ Some i
+    → Posted base store (λ _ s. s) (one_slots address (take n all)) u w
+    → Posted base store (λ _ s. s) (one_slots address (take (suc n) all)) u (put base i s.key s.value w)
+slot_put base store address i n all s u w found at p =
+    let v = put base i s.key s.value w in
+    posted_by base store (λ _ s. s) (λ _ s. s) _ (one_slots address (take (suc n) all)) u v (λ _ _. refl) (slots_next address n all s found)
+      (posted_both base store (λ _ s. s) (λ _ s. s) (one_slots address (take n all))
+        (λ a name held. cond (same address a) (cond (same s.key.field-0 name) (value s.value) held) held) u w v (λ _. blind_not) p
+        (posted_moved base store address s.key.field-0 (value s.value) w v (on_put base store w address i at s.key s.value)))
+
+-- One more write of a run.
+pub writes_next : (n : ℕ) (all : List AccountWrite) (w : AccountWrite) → get_elem? all n ≡ Some w → (a : List ℕ) (s : Sheet)
+    → one_sheet w a (write_sheets (take n all) a s) ≡ write_sheets (take (suc n) all) a s
+writes_next _ [] _ bad _ _ = absurd (grind only bad)
+writes_next zero (x ∷ _) w is a s = ap (λ w. one_sheet w a s) (sym (some-injective _ _ is))
+writes_next (suc n) (x ∷ rest) w is a s = writes_next n rest w is a (one_sheet x a s)
+
+pub words_next : (n : ℕ) (all : List AccountWrite) (w : AccountWrite) → get_elem? all n ≡ Some w → (a key : List ℕ) (held : ℕ)
+    → one_words w a key (write_words (take n all) a key held) ≡ write_words (take (suc n) all) a key held
+words_next _ [] _ bad _ _ _ = absurd (grind only bad)
+words_next zero (x ∷ _) w is a key held = ap (λ w. one_words w a key held) (sym (some-injective _ _ is))
+words_next (suc n) (x ∷ rest) w is a key held = words_next n rest w is a key (one_words x a key held)
+
+-- What was written so far is at other addresses, so storage that was empty is empty still.
+pub still_bare : (n : ℕ) (all : List AccountWrite) (w : AccountWrite) → get_elem? all n ≡ Some w → Once all → (key : List ℕ) (held : ℕ)
+    → write_words (take n all) w.address key held ≡ held
+still_bare n all w is once key held = go n all is (λ i x under there e. apart i x under (once i n x w there is e)) held
+  where
+    apart : (i : ℕ) (_ : AccountWrite) → i < n → i ≡ n → ⊥
+    apart i _ under e = absurd (omega only (under, e))
+    go : (m : ℕ) (all : List AccountWrite) → get_elem? all m ≡ Some w
+        → ((i : ℕ) (x : AccountWrite) → i < m → get_elem? all i ≡ Some x → x.address ≡ w.address → ⊥) → (held : ℕ)
+        → write_words (take m all) w.address key held ≡ held
+    go _ [] bad _ _ = absurd (grind only bad)
+    go zero (_ ∷ _) _ _ _ = refl
+    go (suc m) (x ∷ rest) is far held =
+        ap (write_words (take m rest) w.address key) (miss (same x.address w.address) refl)
+          ∙ go m rest is (λ i y under. far (suc i) y (omega only under)) held
+      where
+        miss : (hit : Bool) → same x.address w.address ≡ hit → cond hit (word_written x key held) held ≡ held
+        miss true e = absurd (far 0 x (omega only refl) refl (same_lists x.address w.address e))
+        miss false _ = refl
+
+-- One write, stage by stage: the account is there, a contract opens, then its fields are set.
+abbrev pub so_far : Bool → Option U256 → Option ℕ → Option (List ℕ) → Sheet → Sheet
+so_far opened balance nonce code s = record {
+    balance = or_number s.balance balance;
+    nonce = or_else (cond opened 1 s.nonce) nonce;
+    code_hash = or_else s.code_hash code;
+    there = true
+}
+
+abbrev pub Stage : Base → (List ℕ → Bytecode) → List ℕ → Bool → Option U256 → Option ℕ → Option (List ℕ) → World → World → Type 0
+Stage base store address opened balance nonce code w v = On base store address (so_far opened balance nonce code) (λ _ held. cond opened 0 held) true w v
+
+mod _ (base : Base) (store : List ℕ → Bytecode) (address : List ℕ) (i : ℕ) (w v : World) (at : account_place address v ≡ Some i) where
+  marked_at : account_place address (marking i v) ≡ Some i
+  marked_at = (on_marking base store v address i at).stays address i at
+
+  pub stage_open : (tx : ℕ) → ((key : List ℕ) → value (cell base v address key).present ≡ 0)
+      → Stage base store address false None None None w v
+      → Stage base store address true None None None w (account_at i (renewed tx) (marking i v))
+  stage_open tx bare p =
+      let m = on_marking base store v address i at in
+      let end = account_at i (renewed tx) (marking i v) in
+      on_both base store address (so_far false None None None) (λ s. record (stirred true s) { nonce = 1 }) (λ _ held. held) (λ _ _. 0) true true w v end p
+        (on_both base store address (stirred true) (λ s. record s { nonce = 1 }) (λ _ n. n) (λ _ _. 0) true false v (marking i v) end m
+          (on_renewed base store (marking i v) address i marked_at tx (λ key. m.words address key ∙ same_either (same address address) (value (cell base v address key).present) ∙ bare key)))
+    where
+      same_either : (b : Bool) (n : ℕ) → cond b n n ≡ n
+      same_either true _ = refl
+      same_either false _ = refl
+
+  pub stage_balance : (opened : Bool) (b : U256) → length b.field-0 ≡ 4
+      → Stage base store address opened None None None w v
+      → Stage base store address opened (Some b) None None w (account_at i (with_balance b) (marking i v))
+  stage_balance opened b four p =
+      let end = account_at i (with_balance b) (marking i v) in
+      on_both base store address (so_far opened None None None) (λ s. record (stirred true s) { balance = value b }) (λ _ held. cond opened 0 held) (λ _ n. n) true true w v end p
+        (on_both base store address (stirred true) (λ s. record s { balance = value b }) (λ _ n. n) (λ _ n. n) true false v (marking i v) end
+          (on_marking base store v address i at) (on_balance base store (marking i v) address i marked_at b four))
+
+  pub stage_nonce : (opened : Bool) (b : Option U256) (n : ℕ)
+      → Stage base store address opened b None None w v
+      → Stage base store address opened b (Some n) None w (account_at i (with_nonce n) (marking i v))
+  stage_nonce opened b n p =
+      let end = account_at i (with_nonce n) (marking i v) in
+      on_both base store address (so_far opened b None None) (λ s. record (stirred true s) { nonce = n }) (λ _ held. cond opened 0 held) (λ _ n. n) true true w v end p
+        (on_both base store address (stirred true) (λ s. record s { nonce = n }) (λ _ n. n) (λ _ n. n) true false v (marking i v) end
+          (on_marking base store v address i at) (on_nonce base store (marking i v) address i marked_at n))
+
+  pub stage_code : (opened : Bool) (b : Option U256) (n : Option ℕ) (hash : List ℕ) (code : Bytecode) → store hash ≡ code
+      → Stage base store address opened b n None w v
+      → Stage base store address opened b n (Some hash) w (account_at i (with_code hash (Some code)) (marking i v))
+  stage_code opened b n hash code right p =
+      let end = account_at i (with_code hash (Some code)) (marking i v) in
+      on_both base store address (so_far opened b n None) (λ s. record (stirred true s) { code_hash = hash }) (λ _ held. cond opened 0 held) (λ _ n. n) true true w v end p
+        (on_both base store address (stirred true) (λ s. record s { code_hash = hash }) (λ _ n. n) (λ _ n. n) true false v (marking i v) end
+          (on_marking base store v address i at) (on_code base store (marking i v) address i marked_at hash code right))
+
+pub stage_touch : (base : Base) (store : List ℕ → Bytecode) (address : List ℕ) (i : ℕ) (w : World) → account_place address w ≡ Some i
+    → Stage base store address false None None None w (marking i w)
+stage_touch base store address i w at =
+    on_by base store address (stirred true) (so_far false None None None) (λ _ n. n) (λ _ n. n) true true w (marking i w)
+      (λ s. ap (λ b. record s { there = b }) (or_yes s.there)) (λ _ _. refl) refl (on_marking base store w address i at)
+
+-- All stages and then the slots are the whole write.
+pub one_written : (base : Base) (store : List ℕ → Bytecode) (it : AccountWrite) (u w v : World)
+    → Stage base store it.address (born it) it.balance it.nonce it.code u w
+    → Posted base store (λ _ s. s) (one_slots it.address it.storage) w v
+    → Posted base store (one_sheet it) (one_words it) u v
+one_written base store it u w v head tail =
+    let turn = so_far (born it) it.balance it.nonce it.code in
+    posted_by base store _ (one_sheet it) _ (one_words it) u v
+      (λ a s. ap (λ x. cond (same it.address a) x s) (ap (λ n. record { balance = or_number s.balance it.balance; nonce = n; code_hash = or_else s.code_hash it.code; there = true }) (nonce_is it.cleared it.nonce s.nonce)))
+      (λ a key held. words_is (same it.address a) key held)
+      (posted_both base store (λ a s. cond (same it.address a) (turn s) s) (λ _ s. s) (λ a key n. cond (same it.address a) (cond (born it) 0 n) n) (one_slots it.address it.storage)
+        u w v (λ _. blind_not) (posted_on base store it.address turn (λ _ n. cond (born it) 0 n) u w (λ _. refl) head) tail)
+  where
+    nonce_is : (cleared : Bool) (nonce : Option ℕ) (held : ℕ)
+        → or_else (cond (cleared && elim nonce [ None ↦ false | Some n ↦ not (eqb n 0) ]) 1 held) nonce ≡ or_else held nonce
+    nonce_is _ (Some _) _ = refl
+    nonce_is true None _ = refl
+    nonce_is false None _ = refl
+    words_is : (hit : Bool) (key : List ℕ) (held : ℕ)
+        → cond hit (words_written it.storage key (cond hit (cond (born it) 0 held) held)) (cond hit (cond (born it) 0 held) held) ≡ cond hit (word_written it key held) held
+    words_is true _ _ = refl
+    words_is false _ _ = refl
+
+pub writes_post : (base : Base) (store : List ℕ → Bytecode) (n : ℕ) (all : List AccountWrite) (it : AccountWrite) (u w v : World)
+    → get_elem? all n ≡ Some it
+    → Posted base store (write_sheets (take n all)) (write_words (take n all)) u w
+    → Posted base store (one_sheet it) (one_words it) w v
+    → Posted base store (write_sheets (take (suc n) all)) (write_words (take (suc n) all)) u v
+writes_post base store n all it u w v is p q =
+    posted_by base store _ (write_sheets (take (suc n) all)) _ (write_words (take (suc n) all)) u v (writes_next n all it is) (words_next n all it is)
+      (posted_both base store (write_sheets (take n all)) (one_sheet it) (write_words (take n all)) (one_words it) u w v (blind_one it) p q)
+
+-- An open sum is added.
+abbrev pub one_delta : SlotDelta → List ℕ → List ℕ → ℕ → ℕ
+one_delta d a key held = cond (same d.address a && same d.key.field-0 key) (plus held (value d.delta)) held
+
+pub delta_added : (base : Base) (store : List ℕ → Bytecode) (d : SlotDelta) (i : ℕ) (w v : World)
+    → account_place d.address w ≡ Some i
+    → Added base i d.key d.delta w v
+    → Posted base store (λ _ s. s) (one_delta d) w v
+delta_added base store d i w v at p = record {
+    marked = m.marked; sheets = m.sheets; words = λ a key. m.words a key ∙ go a key (same d.address a) (same d.key.field-0 key) refl refl;
+    idle = m.idle; idle_words = m.idle_words; used = m.used; destroyed = m.destroyed; stays = m.stays; sound = m.sound
+  }
+  where
+    m : Posted base store (λ _ s. s) (λ a name held. cond (same d.address a) (cond (same d.key.field-0 name) (value p.sum) held) held) w v
+    m = subst (Posted base store (λ _ s. s) (λ a name held. cond (same d.address a) (cond (same d.key.field-0 name) (value p.sum) held) held) w) (sym p.step)
+        (posted_moved base store d.address d.key.field-0 (value p.sum) w (put base i d.key p.sum w) (on_put base store w d.address i at d.key p.sum))
+    go : (a key : List ℕ) (hit slot : Bool) → same d.address a ≡ hit → same d.key.field-0 key ≡ slot
+        → cond hit (cond slot (value p.sum) (value (cell base w a key).present)) (value (cell base w a key).present)
+          ≡ cond (hit && slot) (plus (value (cell base w a key).present) (value d.delta)) (value (cell base w a key).present)
+    go a key true true one two =
+        p.right ∙ ap (λ x. plus (value x) (value d.delta)) (seen_word base w d.address i at d.key.field-0)
+          ∙ ap (λ a. plus (value (cell base w a d.key.field-0).present) (value d.delta)) (same_lists d.address a one)
+          ∙ ap (λ k. plus (value (cell base w a k).present) (value d.delta)) (same_lists d.key.field-0 key two)
+    go _ _ true false _ _ = refl
+    go _ _ false _ _ _ = refl
+
+deltas_next : (n : ℕ) (all : List SlotDelta) (d : SlotDelta) → get_elem? all n ≡ Some d → (a key : List ℕ) (held : ℕ)
+    → one_delta d a key (add_deltas (take n all) a key held) ≡ add_deltas (take (suc n) all) a key held
+deltas_next _ [] _ bad _ _ _ = absurd (grind only bad)
+deltas_next zero (x ∷ _) d is a key held = ap (λ d. one_delta d a key held) (sym (some-injective _ _ is))
+deltas_next (suc n) (x ∷ rest) d is a key held = deltas_next n rest d is a key (one_delta x a key held)
+
+pub deltas_post : (base : Base) (store : List ℕ → Bytecode) (n : ℕ) (all : List SlotDelta) (d : SlotDelta) (i : ℕ) (u w v : World)
+    → get_elem? all n ≡ Some d
+    → account_place d.address w ≡ Some i
+    → Posted base store (λ _ s. s) (add_deltas (take n all)) u w
+    → Added base i d.key d.delta w v
+    → Posted base store (λ _ s. s) (add_deltas (take (suc n) all)) u v
+deltas_post base store n all d i u w v is at p q =
+    posted_by base store _ (λ _ s. s) _ (add_deltas (take (suc n) all)) u v (λ _ _. refl) (deltas_next n all d is)
+      (posted_both base store (λ _ s. s) (λ _ s. s) (add_deltas (take n all)) (one_delta d) u w v (λ _. blind_not) p
+        (delta_added base store d i w v at q))

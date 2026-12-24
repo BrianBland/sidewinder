@@ -1,0 +1,227 @@
+from Rattle.evm.specs use
+    Base, Bytecode, Face, Finished, World, account_of, blank, cell, empty_code_hash, face, goes, no_face, now_info, plus, rested, resting, same, used_at, zero_word
+from Rattle.evm.types use types-AccountInfo as AccountInfo
+from Rattle.executor.specs.Fees use vault_delta
+from Rattle.executor.specs.Paying use Shared, credited, named_in, vaults
+from Rattle.executor.specs.Posting use
+    Books, Left, Neat, Posted, Quiet, Sane, Settled, Sheet, Sound, add_deltas, books, changed_sheet, changed_word, fees_paid, leave, no_sheet, one_sheet, paid_in_all,
+    sheet_in, sheet_of, sheet_written, stirred, vacant, write_sheets, write_words
+from Rattle.executor.specs.Lemmas.Carrying use or_no
+from Rattle.executor.specs.Lemmas.Writing use Blind, blind_not, blind_writes, posted_both, posted_by, posted_none
+from Rattle.executor.specs.Lemmas.Later use blank_is
+from Rattle.executor.types use fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], ◌∷◌, ◌&&◌, cond, eqb, false, length, refl, true, ℕ, ◌%◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌
+from std.Path use fun_ext, ap, subst, sym, ◌∙◌
+
+pub blind_paid : (is_paid : Bool) (amount : ℕ) → Blind (paid_in_all is_paid amount)
+blind_paid true _ _ _ = refl
+blind_paid false _ _ _ = refl
+
+pub posted_shared : (base : Base) (store : List ℕ → Bytecode) (is_paid : List ℕ → Bool) (owed : List ℕ → ℕ) (w v : World)
+    → Shared base is_paid owed w v
+    → Posted base store (λ a. paid_in_all (is_paid a) (owed a)) (λ _ _ n. n) w v
+posted_shared base store is_paid owed w v p = record {
+    marked = is_paid;
+    sheets = λ a. turn a (is_paid a) refl;
+    words = λ a key. ap (λ c. value c.present) (p.cells a key);
+    idle = λ a isnt. ap sheet_of (p.still a isnt);
+    idle_words = λ a key _. ap (λ c. value c.present) (p.cells a key);
+    used = p.used;
+    destroyed = λ a. ap (λ f. f.destroyed) (p.others a);
+    stays = p.stays;
+    sound = λ all a. (ap (λ f. f.code) (p.others a) ∙ (all a).0 ∙ ap (λ f. store f.code_hash) (sym (p.others a)), four a (is_paid a) refl (all a).1)
+  }
+  where
+    or_yes : (b : Bool) → b || true ≡ true
+    or_yes true = refl
+    or_yes false = refl
+    settle : (n m : ℕ) → n % 2 ^ 256 ≡ m → n < 2 ^ 256 → n ≡ m
+    settle _ _ is under = omega only (is, under)
+    four : (a : List ℕ) (hit : Bool) → is_paid a ≡ hit → length (face base w a).balance.field-0 ≡ 4 → length (face base v a).balance.field-0 ≡ 4
+    four a true e _ = p.limbs a e
+    four a false e was = ap (λ f. length f.balance.field-0) (p.still a e) ∙ was
+    turn : (a : List ℕ) (hit : Bool) → is_paid a ≡ hit
+        → sheet_of (face base v a) ≡ stirred (is_paid a) (paid_in_all (is_paid a) (owed a) (sheet_of (face base w a)))
+    turn a true e =
+        let s = sheet_of (face base w a) in
+        ap sheet_of (p.others a)
+          ∙ ap (λ n. record s { balance = n; there = (face base v a).alive })
+              (settle (value (face base v a).balance) (plus s.balance (owed a)) (p.sums a) (p.small a e))
+          ∙ ap (λ b. record s { balance = plus s.balance (owed a); there = b }) (p.alive a ∙ ap (λ b. (face base w a).alive || b) e ∙ or_yes (face base w a).alive)
+          ∙ ap (λ b. stirred b (paid_in_all b (owed a) s)) (sym e)
+    turn a false e =
+        let s = sheet_of (face base w a) in
+        ap sheet_of (p.still a e) ∙ ap (λ b. record s { there = b }) (or_no s.there) ∙ ap (λ b. stirred b (paid_in_all b (owed a) s)) (sym e)
+
+-- An account that is not there has nothing: no step breaks this.
+abbrev Stood : Sheet → Type 0
+Stood s = s.there ≡ false → s ≡ no_sheet
+
+stood_writes : (writes : List AccountWrite) (a : List ℕ) (s : Sheet) → Stood s → Stood (write_sheets writes a s)
+stood_writes [] _ _ was = was
+stood_writes (w ∷ rest) a s was = stood_writes rest a (one_sheet w a s) (go (same w.address a))
+  where
+    go : (hit : Bool) → Stood (cond hit (sheet_written w s) s)
+    go true bad = absurd (grind only bad)
+    go false x = was x
+
+stood_paid : (is_paid : Bool) (amount : ℕ) (s : Sheet) → Stood s → Stood (paid_in_all is_paid amount s)
+stood_paid true _ _ _ bad = absurd (grind only bad)
+stood_paid false _ _ was x = was x
+
+stood_fees : (coinbase : List ℕ) (fees : Option FeeCredits) (a : List ℕ) (s : Sheet) → Stood s → Stood (fees_paid coinbase fees a s)
+stood_fees _ None _ _ was = was
+stood_fees coinbase (Some it) a s was = stood_paid (vaults coinbase a) (vault_delta a coinbase it) s was
+
+stood : (o : Left) (a : List ℕ) (s : Sheet) → Stood s → Stood (changed_sheet o a s)
+stood o a s was =
+    stood_fees o.coinbase o.fees a (paid_in_all (named_in o.credits a) (credited o.credits a) (write_sheets o.writes a s))
+      (stood_paid (named_in o.credits a) (credited o.credits a) (write_sheets o.writes a s) (stood_writes o.writes a s was))
+
+there_then : (s : Sheet) → Stood s → vacant s ≡ false → s.there ≡ true
+there_then s was full = go s.there refl
+  where
+    go : (b : Bool) → s.there ≡ b → b ≡ true
+    go true _ = refl
+    go false e = absurd (grind only (sym (ap vacant (was e)) ∙ full))
+
+pub blind_fees : (coinbase : List ℕ) (fees : Option FeeCredits) (a : List ℕ) → Blind (fees_paid coinbase fees a)
+blind_fees _ None _ = blind_not
+blind_fees coinbase (Some it) a = blind_paid (vaults coinbase a) (vault_delta a coinbase it)
+
+-- The steps of a commit, one after the other.
+pub all_posted : (base : Base) (store : List ℕ → Bytecode) (o : Left) (w one two three four : World)
+    → Posted base store (write_sheets o.writes) (write_words o.writes) w one
+    → Posted base store (λ _ s. s) (add_deltas o.deltas) one two
+    → Posted base store (λ a. paid_in_all (named_in o.credits a) (credited o.credits a)) (λ _ _ n. n) two three
+    → Posted base store (fees_paid o.coinbase o.fees) (λ _ _ n. n) three four
+    → Posted base store (changed_sheet o) (changed_word o) w four
+all_posted base store o w one two three four p q r t =
+    posted_both base store (λ a s. paid_in_all (named_in o.credits a) (credited o.credits a) (write_sheets o.writes a s)) (fees_paid o.coinbase o.fees)
+      (changed_word o) (λ _ _ n. n) w three four (blind_fees o.coinbase o.fees)
+      (posted_both base store (write_sheets o.writes) (λ a. paid_in_all (named_in o.credits a) (credited o.credits a)) (changed_word o) (λ _ _ n. n) w two three
+        (λ a. blind_paid (named_in o.credits a) (credited o.credits a))
+        (posted_both base store (write_sheets o.writes) (λ _ s. s) (write_words o.writes) (add_deltas o.deltas) w one two (λ _. blind_not) p q) r)
+      t
+
+pub neat_left : (o : Left) (b : Books) → Neat (leave o b)
+neat_left o b a = go (changed_sheet o a (b.sheet a)) (vacant (changed_sheet o a (b.sheet a))) refl (λ key. changed_word o a key (b.word a key))
+  where
+    go : (s : Sheet) (v : Bool) → vacant s ≡ v → (word : List ℕ → ℕ) → vacant (cond v no_sheet s) ≡ true
+        → (cond v no_sheet s ≡ no_sheet) × ((key : List ℕ) → cond v 0 (word key) ≡ 0)
+    go _ true _ _ _ = (refl, λ _. refl)
+    go _ false e _ bad = absurd (grind only (sym e ∙ bad))
+
+mod _ (base : Base) (store : List ℕ → Bytecode) (o : Left) (w mid v : World) (empty : Bytecode) (start : Settled base store empty w)
+    (p : Posted base store (changed_sheet o) (changed_word o) w mid) (f : Finished base mid v) where
+  book_sheet : (u : World) → Quiet base u → (a : List ℕ) → sheet_in (now_info base u a) ≡ sheet_of (face base u a)
+  book_sheet u quiet a = go (account_of base u a).exists refl
+    where
+      or_as : (b used : Bool) → used ≡ false → b ≡ b || used
+      or_as b _ e = or_no b ∙ ap (λ on. b || on) (sym e)
+      go : (b : Bool) → (account_of base u a).exists ≡ b
+          → sheet_in (cond (account_of base u a).exists (Some (account_of base u a).info) None) ≡ sheet_of (face base u a)
+      go true e =
+          ap (λ b. sheet_in (cond b (Some (account_of base u a).info) None)) e
+            ∙ ap (λ b. record (sheet_of (face base u a)) { there = b }) (sym e ∙ or_as (account_of base u a).exists (used_at base u a) (quiet.unused a))
+      go false e =
+          ap (λ b. sheet_in (cond b (Some (account_of base u a).info) None)) e
+            ∙ sym (quiet.absent a (sym (or_as (account_of base u a).exists (used_at base u a) (quiet.unused a)) ∙ e))
+
+  abbrev old : List ℕ → Sheet
+  old a = sheet_of (face base w a)
+
+  abbrev new : List ℕ → Sheet
+  new a = changed_sheet o a (old a)
+
+  abbrev gone : List ℕ → Bool
+  gone a = goes (used_at base mid a) (face base mid a)
+
+  gone_is : (a : List ℕ) → gone a ≡ p.marked a && vacant (new a)
+  gone_is a =
+      ap (λ d. d || (used_at base mid a && blank (face base mid a))) (p.destroyed a ∙ start.quiet.standing a)
+        ∙ ap (λ on. on && blank (face base mid a)) (p.used a ∙ ap (λ on. on || p.marked a) (start.quiet.unused a))
+        ∙ ap (λ b. p.marked a && b) (blank_is (face base mid a) (p.sound start.sound a).1 ∙ ap vacant (p.sheets a))
+
+  face_after : (a : List ℕ) → face base v a ≡ cond (p.marked a && vacant (new a)) (no_face base) (rested (face base mid a))
+  face_after a = f.faces a ∙ ap (λ b. cond b (no_face base) (rested (face base mid a))) (gone_is a)
+
+  sheet_after : (a : List ℕ) → sheet_of (face base v a) ≡ cond (p.marked a && vacant (new a)) no_sheet (stirred (p.marked a) (new a))
+  sheet_after a = ap sheet_of (face_after a) ∙ go (p.marked a && vacant (new a))
+    where
+      go : (b : Bool) → sheet_of (cond b (no_face base) (rested (face base mid a))) ≡ cond b no_sheet (stirred (p.marked a) (new a))
+      go true = refl
+      go false = p.sheets a
+
+  new_stood : (a : List ℕ) → Stood (new a)
+  new_stood a = stood o a (old a) (start.quiet.absent a)
+
+  was_none : (a : List ℕ) → p.marked a ≡ false → vacant (new a) ≡ true → (old a ≡ no_sheet) × ((key : List ℕ) → value (cell base w a key).present ≡ 0)
+  was_none a off bare =
+      let is = book_sheet w start.quiet a in
+      let same_one : stirred (p.marked a) (new a) ≡ old a = sym (p.sheets a) ∙ p.idle a off in
+      let got = start.neat a (ap vacant (is ∙ sym same_one) ∙ bare) in
+      (sym is ∙ got.0, got.1)
+
+  sheet_right : (a : List ℕ) → sheet_of (face base v a) ≡ cond (vacant (new a)) no_sheet (new a)
+  sheet_right a = sheet_after a ∙ go (p.marked a) (vacant (new a)) refl refl
+    where
+      go : (m e : Bool) → p.marked a ≡ m → vacant (new a) ≡ e → cond (m && e) no_sheet (stirred m (new a)) ≡ cond e no_sheet (new a)
+      go true true _ _ = refl
+      go true false _ full = ap (λ b. record (new a) { there = b }) (or_yes (new a).there ∙ sym (there_then (new a) (new_stood a) full))
+        where
+          or_yes : (b : Bool) → b || true ≡ true
+          or_yes true = refl
+          or_yes false = refl
+      go false true off bare = ap (λ m. stirred m (new a)) (sym off) ∙ sym (p.sheets a) ∙ p.idle a off ∙ (was_none a off bare).0
+      go false false _ _ = ap (λ b. record (new a) { there = b }) (sym (or_no (new a).there))
+
+  word_right : (a key : List ℕ) → value (cell base v a key).present ≡ cond (vacant (new a)) 0 (changed_word o a key (value (cell base w a key).present))
+  word_right a key =
+      ap (λ c. value c.present) (f.cells a key) ∙ ap (λ b. value (cond b zero_word (cell base mid a key).present)) (gone_is a)
+        ∙ go (p.marked a) (vacant (new a)) refl refl
+    where
+      go : (m e : Bool) → p.marked a ≡ m → vacant (new a) ≡ e
+          → value (cond (m && e) zero_word (cell base mid a key).present) ≡ cond e 0 (changed_word o a key (value (cell base w a key).present))
+      go true true _ _ = refl
+      go true false _ _ = p.words a key
+      go false true off bare = p.idle_words a key off ∙ (was_none a off bare).1 key
+      go false false _ _ = p.words a key
+
+  quiet_after : Quiet base v
+  quiet_after = record {
+      unused = f.used;
+      standing = λ a. ap (λ f. f.destroyed) (face_after a) ∙ standing (p.marked a && vacant (new a)) (face base mid a);
+      absent = λ a off. sheet_right a ∙ none a (vacant (new a)) refl (sym (ap (λ s. s.there) (sheet_right a)) ∙ off)
+    }
+    where
+      standing : (b : Bool) (g : Face) → (cond b (no_face base) (rested g)).destroyed ≡ false
+      standing true _ = refl
+      standing false _ = refl
+      none : (a : List ℕ) (e : Bool) → vacant (new a) ≡ e → (cond e no_sheet (new a)).there ≡ false → cond e no_sheet (new a) ≡ no_sheet
+      none _ true _ _ = refl
+      none a false _ off = new_stood a off
+
+  sound_after : Sound base store v
+  sound_after a = subst (Sane store) (sym (face_after a)) (go (p.marked a && vacant (new a)))
+    where
+      go : (b : Bool) → Sane store (cond b (no_face base) (rested (face base mid a)))
+      go true = (sym start.below, refl)
+      go false = p.sound start.sound a
+
+  pub books_after : books base v ≡ leave o (books base w)
+  books_after = λ i. record {
+      sheet = fun_ext (λ a.
+        book_sheet v quiet_after a ∙ sheet_right a
+          ∙ ap (λ s. cond (vacant (changed_sheet o a s)) no_sheet (changed_sheet o a s)) (sym (book_sheet w start.quiet a))) i;
+      word = fun_ext (λ a. fun_ext (λ key.
+        word_right a key
+          ∙ ap (λ s. cond (vacant (changed_sheet o a s)) 0 (changed_word o a key (value (cell base w a key).present))) (sym (book_sheet w start.quiet a)))) i
+    }
+
+  pub settled_after : (late : Bytecode) → late ≡ empty → Settled base store late v
+  settled_after late is = record {
+      quiet = quiet_after; sound = sound_after; neat = subst Neat (sym books_after) (neat_left o (books base w)); held = start.held ∙ sym is; below = start.below
+    }

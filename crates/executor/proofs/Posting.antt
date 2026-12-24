@@ -1,0 +1,382 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Posting ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.evm.types use types-AccountInfo as AccountInfo, journal-Journal as Journal
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from Rattle.evm.specs use Base, Behind, Bytecode, Loaded, World, account_place, address_at, address_in, cell, coded, empty_code_hash
+from Rattle.evm.specs.Lemmas.Effects use held_there, loaded_place
+from Rattle.evm.specs.Lemmas.Filing use same_self, took_all
+from Rattle.evm.specs.Lemmas.Finishing use Underway
+from Rattle.evm.specs.Lemmas.Steps use same_numbers
+from Rattle.executor.types use fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta
+from Rattle.executor.crate.needs use
+    posting-apply_deltas_commit-loop-index-init-goal, posting-apply_deltas_commit-loop-index-preserved-goal, posting-apply_deltas_commit-returns-clause-posted-goal,
+    posting-apply_writes_commit-loop-index-init-goal, posting-apply_writes_commit-loop-index-preserved-goal, posting-apply_writes_commit-returns-clause-posted-goal,
+    posting-slots_commit-loop-at-init-goal, posting-slots_commit-loop-at-preserved-goal, posting-slots_commit-returns-clause-posted-goal,
+    posting-write_commit-returns-clause-posted-goal, posting-commit_run-returns-clause-left-goal
+from Rattle.executor.specs use
+    Posted, Shared, SlotsTrue, add_deltas, all_left, changed_sheet, changed_word, credited, fees_paid, given_fees, named_in, vault_delta, vaults, born, eq_list, one_sheet, one_slots, one_words, write_sheets, write_words
+from Rattle.executor.specs.Lemmas.Leaving use all_posted, books_after, posted_shared, settled_after
+from Rattle.executor.specs.Lemmas.Writing use
+    Stage, blind_not, blind_one, delta_added, deltas_post, one_written, posted_both, posted_by, posted_loaded, posted_none, slot_put, slots_none, stage_balance, stage_code, stage_nonce,
+    stage_open, stage_touch, still_bare, writes_post
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+only_same : (a b : List ℕ) → eq_list a b ≡ true → a ≡ b
+only_same [] [] _ = refl
+only_same [] (_ ∷ _) bad = absurd (grind only bad)
+only_same (_ ∷ _) [] bad = absurd (grind only bad)
+only_same (x ∷ a) (y ∷ b) is = go (eqb x y) refl is (only_same a b)
+  where
+    go : (hit : Bool) → eqb x y ≡ hit → eqb x y && eq_list a b ≡ true → (eq_list a b ≡ true → a ≡ b) → x ∷ a ≡ y ∷ b
+    go true e is rest = ap (λ n. n ∷ a) (same_numbers x y e) ∙ ap (λ l. y ∷ l) (rest (sym (ap (λ h. h && eq_list a b) e) ∙ is))
+    go false e is _ = absurd (grind only (sym (ap (λ h. h && eq_list a b) e) ∙ is))
+
+named : (address : List ℕ) (i : ℕ) (w : World) → account_place address w ≡ Some i → address ≡ address_at i w
+named address i w at = let a = held_there w address i at in sym (ap address_in a.1 ∙ a.2)
+
+either : {b : Bool} {n m : ℕ} → b ≡ true → n ≡ m → cond b n n ≡ m
+either {b} {n} _ is = go b ∙ is
+  where
+    go : (b : Bool) → cond b n n ≡ n
+    go true = refl
+    go false = refl
+
+pub posting-slots_commit-loop-at-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-loop-at-init-goal {𝓁}
+posting-slots_commit-loop-at-init generics known =
+    let w = known.args.journal.old.world in
+    (omega, refl, (λ under. under), λ it store address state _ _.
+      (posted_by it.now store (λ _ s. s) (λ _ s. s) (λ _ _ n. n) (one_slots address []) w w (λ _ _. refl) (slots_none address) (posted_none it.now store w), state))
+
+pub posting-slots_commit-loop-at-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-loop-at-preserved-goal {𝓁}
+posting-slots_commit-loop-at-preserved generics known =
+    let n = known.loop-at.at in
+    let s = known.element-slots.value in
+    let inv = known.loop-at.invariant in
+    let all = known.args.slots.now in
+    let i = known.args.account in
+    let u = known.args.journal.old.world in
+    let w = known.loop-at.journal.world in
+    let next : suc n ≡ known.at.result = omega only known.at.is in
+    (omega only (known.at.is, known.check_bound.ensures.value),
+      known.commit_slot.ensures.empty ∙ inv.1,
+      (λ under. known.commit_slot.ensures.kept (inv.2 under)),
+      λ it store address state at right.
+        let past = inv.3 it store address state at right in
+        let here = past.0.stays address i at in
+        let step = known.commit_slot.ensures.value it past.1 (λ k is.
+          let from = known.known_slot.ensures.shared k is in
+          right from.0 n s k known.element-slots.is from.1 from.2 ∙ ap (λ a. it.beneath.word a s.key.field-0) (named address i w here)) in
+        (subst (λ m. Posted it.now store (λ _ s. s) (one_slots address (take m all)) u known.borrow-commit_slot.new.world) next
+            (subst (Posted it.now store (λ _ s. s) (one_slots address (take (suc n) all)) u) (sym step.0)
+              (slot_put it.now store address i n all s u w known.element-slots.is here past.0)),
+          step.1))
+
+pub posting-slots_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-returns-clause-posted-goal {𝓁}
+posting-slots_commit-returns-clause-posted generics known it store address state at right =
+    let n = known.loop-at.at in
+    let past = known.loop-at.invariant.3 it store address state at right in
+    let u = known.args.journal.old.world in
+    let all : take n known.args.slots.now ≡ known.args.slots.now = took_all n known.args.slots.now (omega only (known.loop-at-test.is, known.len.ensures.value)) in
+    (subst (λ l. Posted it.now store (λ _ s. s) (one_slots address l) u known.args.journal.new.world) all
+        (subst (λ j. Posted it.now store (λ _ s. s) (one_slots address (take n known.args.slots.now)) u j.world) (sym known.end-journal) past.0),
+      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
+
+pub posting-write_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-write_commit-returns-clause-posted-goal {𝓁}
+posting-write_commit-returns-clause-posted generics known it store state right codes_right empty_right supplied bare =
+    (posted_by it.now store _ (one_sheet write) _ (one_words write) known.args.journal.old.world known.args.journal.new.world (λ _ _. refl) (λ _ _ _. refl)
+        (posted_both it.now store (λ _ s. s) (one_sheet write) (λ _ _ n. n) (one_words write) known.args.journal.old.world here known.args.journal.new.world
+          (blind_one write)
+          before
+          (one_written it.now store write here known.after-match-code.journal.world known.args.journal.new.world coding_is.0
+            slots.0)),
+      slots.1)
+  where
+    write : AccountWrite
+    write = known.args.write.now
+    address : List ℕ
+    address = write.address
+    i : ℕ
+    i = known.load_account_commit-account.result
+    here : World
+    here = known.borrow-load_account_commit.new.world
+    fair : (k : Option AccountInfo) → known.after-if-same_base.known_base ≡ Some k → k ≡ it.beneath.info address
+    fair k is = elim known.after-if-same_base.branch [
+        inl way ↦ sym (way.known_account-known_base.ensures.value it.beneath.info (right way.if-same_base.is).0 k (sym way.known_base-is ∙ is))
+        | inr way ↦ absurd (grind only (way.known_base-is, is))
+      ]
+    loaded : Loaded it.now address known.args.journal.old.world here i × (generics.D-Database.state known.borrow-load_account_commit.new.db ≡ Some it)
+    loaded = known.load_account_commit-account.ensures.value it state fair
+    before : Posted it.now store (λ _ s. s) (λ _ _ n. n) known.args.journal.old.world here
+    before = posted_loaded it.now store address known.args.journal.old.world here i loaded.0
+    at : account_place address here ≡ Some i
+    at = loaded_place it.now address known.args.journal.old.world here i loaded.0
+    Now : Bool → Option U256 → Option ℕ → Option (List ℕ) → Journal generics.D.Value World Bytecode → Type 0
+    Now opened balance nonce code j =
+        Stage it.now store address opened balance nonce code here j.world × (generics.D-Database.state j.db ≡ Some it) × (j.empty_code ≡ known.args.journal.old.empty_code)
+    first : Now false None None None known.borrow-commit_touch.new
+    first =
+        (subst (Stage it.now store address false None None None here) (sym known.commit_touch.ensures.step) (stage_touch it.now store address i here at),
+          ap generics.D-Database.state known.commit_touch.ensures.db ∙ loaded.1,
+          known.commit_touch.ensures.empty ∙ known.load_account_commit-account.ensures.empty)
+    opening_is : Now (born write) None None None known.if-opens.journal
+    opening_is = elim known.if-opens.branch [
+        inl way ↦
+          let v = known.borrow-commit_touch.new.world in
+          let yes = sym known.opens.ensures.value ∙ way.if-opens.is in
+          let empty : (key : List ℕ) → value (cell it.now v address key).present ≡ 0 = λ key. first.0.words address key ∙ either (same_self address) (before.words address key ∙ bare yes key) in
+          subst (λ j. Now (born write) None None None j) (sym way.journal-is)
+            (subst (λ b. Now b None None None way.borrow-commit_created.new) (sym yes)
+              (subst (Stage it.now store address true None None None here) (sym way.commit_created.ensures.step)
+                  (stage_open it.now store address i here v (first.0.stays address i at) v.tx empty first.0),
+                ap generics.D-Database.state way.commit_created.ensures.db ∙ first.1, way.commit_created.ensures.empty ∙ first.2))
+        | inr way ↦
+          subst (λ j. Now (born write) None None None j) (sym way.journal-is)
+            (subst (λ b. Now b None None None known.borrow-commit_touch.new) (sym (sym known.opens.ensures.value ∙ way.if-opens.is)) first)
+      ]
+    balance_is : Now (born write) write.balance None None known.after-match-balance.journal
+    balance_is = elim known.after-match-balance.branch [
+        inl way ↦
+          let v = known.if-opens.journal.world in
+          let b = way.whole.result in
+          subst (λ j. Now (born write) write.balance None None j) (sym way.journal-is)
+            (subst (λ o. Now (born write) o None None way.borrow-commit_balance.new) (sym (way.in-Some.is ∙ ap Some (sym way.whole.ensures.value)))
+              (subst (Stage it.now store address (born write) (Some b) None None here) (sym way.commit_balance.ensures.step)
+                  (stage_balance it.now store address i here v (opening_is.0.stays address i at) (born write) b way.whole.range-field-0-length opening_is.0),
+                ap generics.D-Database.state way.commit_balance.ensures.db ∙ opening_is.1, way.commit_balance.ensures.empty ∙ opening_is.2))
+        | inr way ↦
+          subst (λ j. Now (born write) write.balance None None j) (sym way.journal-is)
+            (subst (λ o. Now (born write) o None None known.if-opens.journal) (sym way.in-None.is) opening_is)
+      ]
+    nonce_is : Now (born write) write.balance write.nonce None known.after-match-nonce.journal
+    nonce_is = elim known.after-match-nonce.branch [
+        inl way ↦
+          let v = known.after-match-balance.journal.world in
+          let n = way.in-Some-nonce.field-0 in
+          subst (λ j. Now (born write) write.balance write.nonce None j) (sym way.journal-is)
+            (subst (λ o. Now (born write) write.balance o None way.borrow-commit_nonce.new) (sym way.in-Some-nonce.is)
+              (subst (Stage it.now store address (born write) write.balance (Some n) None here) (sym way.commit_nonce.ensures.step)
+                  (stage_nonce it.now store address i here v (balance_is.0.stays address i at) (born write) write.balance n balance_is.0),
+                ap generics.D-Database.state way.commit_nonce.ensures.db ∙ balance_is.1, way.commit_nonce.ensures.empty ∙ balance_is.2))
+        | inr way ↦
+          subst (λ j. Now (born write) write.balance write.nonce None j) (sym way.journal-is)
+            (subst (λ o. Now (born write) write.balance o None known.after-match-balance.journal) (sym way.in-None-nonce.is) balance_is)
+      ]
+    v_code : World
+    v_code = known.after-match-nonce.journal.world
+    at_code : account_place address v_code ≡ Some i
+    at_code = nonce_is.0.stays address i at
+    coding_is : Now (born write) write.balance write.nonce write.code known.after-match-code.journal
+    coding_is = elim known.after-match-code.branch [
+        inl way ↦
+          let hash = way.in-Some-code.field-0 in
+          subst (λ j. Now (born write) write.balance write.nonce write.code j) (sym way.journal-is)
+            (subst (λ o. Now (born write) write.balance write.nonce o way.if-same_bytes.journal) (sym way.in-Some-code.is)
+              (elim way.if-same_bytes.branch [
+                inl deep ↦
+                  let is : hash ≡ empty_code_hash = only_same hash empty_code_hash (sym way.same_bytes.ensures.value ∙ deep.if-same_bytes.is) in
+                  subst (λ j. Now (born write) write.balance write.nonce (Some hash) j) (sym deep.journal-is)
+                    (subst (λ h. Now (born write) write.balance write.nonce (Some h) deep.borrow-commit_clear_code.new) (sym is)
+                      (subst (Stage it.now store address (born write) write.balance write.nonce (Some empty_code_hash) here) (sym deep.commit_clear_code.ensures.step)
+                          (stage_code it.now store address i here v_code at_code (born write) write.balance write.nonce empty_code_hash
+                            known.after-match-nonce.journal.empty_code (empty_right ∙ sym nonce_is.2) nonce_is.0),
+                        ap generics.D-Database.state deep.commit_clear_code.ensures.db ∙ nonce_is.1, deep.commit_clear_code.ensures.empty ∙ nonce_is.2))
+                | inr deep ↦
+                  subst (λ j. Now (born write) write.balance write.nonce (Some hash) j) (sym deep.journal-is)
+                    (elim deep.after-match-code_at.branch [
+                      inl found ↦
+                        let c = found.element-codes.value in
+                        let named : c.0 ≡ hash = deep.code_at.ensures.found found.in-Some-code_at.field-0 found.in-Some-code_at.is c found.element-codes.is in
+                        let code = found.new-in-Some.result in
+                        let is_code : store hash ≡ code =
+                          ap store (sym named) ∙ codes_right found.in-Some-code_at.field-0 c found.element-codes.is
+                            ∙ sym (found.new-in-Some.ensures.value ∙ found.new.ensures.value ∙ ap coded found.as_slice.ensures.value) in
+                        subst (λ j. Now (born write) write.balance write.nonce (Some hash) j) (sym found.journal-is)
+                          (subst (Stage it.now store address (born write) write.balance write.nonce (Some hash) here) (sym found.commit_code.ensures.step)
+                              (stage_code it.now store address i here v_code at_code (born write) write.balance write.nonce hash code is_code nonce_is.0),
+                            ap generics.D-Database.state found.commit_code.ensures.db ∙ nonce_is.1, found.commit_code.ensures.empty ∙ nonce_is.2)
+                      | inr lost ↦
+                        absurd (elim (supplied hash way.in-Some-code.is) [
+                          inl is ↦ differs hash (sym way.same_bytes.ensures.value ∙ deep.if-same_bytes.is) is
+                          | inr there ↦ deep.code_at.ensures.missing lost.in-None-code_at.is there.0 there.1 there.2 there.3
+                        ])
+                    ])
+              ]))
+        | inr way ↦
+          subst (λ j. Now (born write) write.balance write.nonce write.code j) (sym way.journal-is)
+            (subst (λ o. Now (born write) write.balance write.nonce o known.after-match-nonce.journal) (sym way.in-None-code.is) nonce_is)
+      ]
+      where
+        differs : (hash : List ℕ) → eq_list hash empty_code_hash ≡ false → hash ≡ empty_code_hash → ⊥
+        differs hash not is = absurd (grind only (sym (ap (λ h. eq_list h empty_code_hash) is) ∙ not))
+    slots : Posted it.now store (λ _ s. s) (one_slots address write.storage) known.after-match-code.journal.world known.args.journal.new.world
+        × (generics.D-Database.state known.args.journal.new.db ≡ Some it)
+    slots =
+        let is = known.as_slice-2.ensures.value in
+        let done = known.slots_commit.ensures.posted it store address coding_is.1 (coding_is.0.stays address i at)
+              (λ on. subst (SlotsTrue (it.beneath.word address)) (sym is) (right on).1) in
+        (subst (λ l. Posted it.now store (λ _ s. s) (one_slots address l) known.after-match-code.journal.world known.args.journal.new.world) is done.0, done.1)
+
+pub posting-apply_writes_commit-loop-index-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-loop-index-init-goal {𝓁}
+posting-apply_writes_commit-loop-index-init generics known =
+    (omega, refl, (λ under. under), λ it store state _ _ _ _ _ _. (posted_none it.now store known.args.journal.old.world, state))
+
+pub posting-apply_writes_commit-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-loop-index-preserved-goal {𝓁}
+posting-apply_writes_commit-loop-index-preserved generics known =
+    let n = known.loop-index.index in
+    let w = known.element-writes.value in
+    let inv = known.loop-index.invariant in
+    let all = known.args.writes.now in
+    let u = known.args.journal.old.world in
+    let mid = known.loop-index.journal.world in
+    let next : suc n ≡ known.index.result = omega only known.index.is in
+    (omega only (known.index.is, known.check_bound.ensures.value),
+      known.write_commit.ensures.empty ∙ inv.1,
+      (λ under. known.write_commit.ensures.kept (inv.2 under)),
+      λ it store state right codes_right empty_right supplied once opens.
+        let past = inv.3 it store state right codes_right empty_right supplied once opens in
+        let step = known.write_commit.ensures.posted it store past.1 (λ on. ((right on).0, (right on).1 n w known.element-writes.is)) codes_right
+            (empty_right ∙ sym inv.1) (supplied n w known.element-writes.is)
+            (λ born_ key. past.0.words w.address key ∙ still_bare n all w known.element-writes.is once key _ ∙ opens n w known.element-writes.is born_ key) in
+        (subst (λ m. Posted it.now store (write_sheets (take m all)) (write_words (take m all)) u known.borrow-write_commit.new.world) next
+            (writes_post it.now store n all w u mid known.borrow-write_commit.new.world known.element-writes.is past.0 step.0),
+          step.1))
+
+pub posting-apply_writes_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-returns-clause-posted-goal {𝓁}
+posting-apply_writes_commit-returns-clause-posted generics known it store state right codes_right empty_right supplied once opens =
+    let n = known.loop-index.index in
+    let writes = known.args.writes.now in
+    let past = known.loop-index.invariant.3 it store state right codes_right empty_right supplied once opens in
+    let u = known.args.journal.old.world in
+    let all : take n writes ≡ writes = took_all n writes (omega only (known.loop-index-test.is, known.len.ensures.value)) in
+    (subst (λ l. Posted it.now store (write_sheets l) (write_words l) u known.args.journal.new.world) all
+        (subst (λ j. Posted it.now store (write_sheets (take n writes)) (write_words (take n writes)) u j.world) (sym known.end-journal) past.0),
+      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
+
+pub posting-apply_deltas_commit-loop-index-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-init-goal {𝓁}
+posting-apply_deltas_commit-loop-index-init generics known =
+    (omega, refl, (λ under. under), λ it store state. (posted_none it.now store known.args.journal.old.world, state, λ c bad. absurd (grind only bad)))
+
+pub posting-apply_deltas_commit-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-preserved-goal {𝓁}
+posting-apply_deltas_commit-loop-index-preserved generics known =
+    (omega only (known.index.is, known.check_bound.ensures.value),
+      known.commit_delta.ensures.empty ∙ held.0,
+      (λ under. known.commit_delta.ensures.kept (held.1 under)),
+      λ it store state.
+        let past = found it store state in
+        let step = known.commit_delta.ensures.value it past.1 in
+        let more = deltas_post it.now store n all d known.match-held.account u known.match-held.journal.world known.borrow-commit_delta.new.world known.element-deltas.is
+              past.2 past.0 step.0 in
+        let one = delta_added it.now store d known.match-held.account known.match-held.journal.world known.borrow-commit_delta.new.world past.2 step.0 in
+        (subst (λ m. Posted it.now store (λ _ s. s) (add_deltas (take m all)) u known.borrow-commit_delta.new.world) next more,
+          step.1,
+          λ c is. one.stays c.0 c.1 (past.3 c is)))
+  where
+    n : ℕ
+    n = known.loop-index.index
+    d : SlotDelta
+    d = known.element-deltas.value
+    all : List SlotDelta
+    all = known.args.deltas.now
+    u : World
+    u = known.args.journal.old.world
+    next : suc n ≡ known.index.result
+    next = omega only known.index.is
+    held : (known.match-held.journal.empty_code ≡ known.args.journal.old.empty_code)
+        × (Underway known.args.journal.old.commit_touched u → Underway known.match-held.journal.commit_touched known.match-held.journal.world)
+    held = elim known.match-held.branch [
+        inl way ↦ (ap (λ j. j.empty_code) way.journal-is ∙ known.loop-index.invariant.1, λ under. subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) (known.loop-index.invariant.2 under))
+        | inr way ↦
+          (ap (λ j. j.empty_code) way.journal-is ∙ way.load_account_commit-found.ensures.empty ∙ known.loop-index.invariant.1,
+            λ under. subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) (way.load_account_commit-found.ensures.kept (known.loop-index.invariant.2 under)))
+      ]
+    found : (it : Behind) (store : List ℕ → Bytecode) → generics.D-Database.state known.args.journal.old.db ≡ Some it
+        → Posted it.now store (λ _ s. s) (add_deltas (take n all)) u known.match-held.journal.world
+          × (generics.D-Database.state known.match-held.journal.db ≡ Some it)
+          × (account_place d.address known.match-held.journal.world ≡ Some known.match-held.account)
+          × ((c : _) → known.match-held.cached ≡ Some c → account_place c.0 known.match-held.journal.world ≡ Some c.1)
+    found it store state =
+        let past = known.loop-index.invariant.3 it store state in
+        elim known.match-held.branch [
+          inl way ↦
+            let mine : account_place d.address known.loop-index.journal.world ≡ Some way.in-Some-held.field-0 =
+              elim known.match-cached.branch [
+                inl one ↦ elim one.after-if-address-address.branch [
+                    inl two ↦
+                      let c = one.in-Some.field-0 in
+                      let same_one : c.0 ≡ d.address = only_same c.0 d.address (sym two.same_bytes.ensures.value ∙ two.if-same_bytes.is) in
+                      ap (λ a. account_place a known.loop-index.journal.world) (sym same_one) ∙ past.2 c one.in-Some.is
+                        ∙ sym two.held-is ∙ sym one.held-is ∙ way.in-Some-held.is
+                    | inr two ↦ absurd (grind only (two.held-is, one.held-is, way.in-Some-held.is))
+                  ]
+                | inr one ↦ absurd (grind only (one.held-is, way.in-Some-held.is))
+              ] in
+            (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n all)) u j.world) (sym way.journal-is) past.0,
+              ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ past.1,
+              ap (λ j. account_place d.address j.world) way.journal-is ∙ mine ∙ ap Some (sym way.account-is),
+              λ c is. ap (λ j. account_place c.0 j.world) way.journal-is ∙ past.2 c (sym way.cached-is ∙ is))
+          | inr way ↦
+            let w = known.loop-index.journal.world in
+            let v = way.borrow-load_account_commit.new.world in
+            let i = way.load_account_commit-found.result in
+            let got = way.load_account_commit-found.ensures.value it past.1 (λ k bad. absurd (grind only bad)) in
+            let there : account_place d.address v ≡ Some i = loaded_place it.now d.address w v i got.0 in
+            let more : Posted it.now store (λ _ s. s) (add_deltas (take n all)) u v =
+              posted_both it.now store (λ _ s. s) (λ _ s. s) (add_deltas (take n all)) (λ _ _ n. n) u w v (λ _. blind_not) past.0
+                (posted_loaded it.now store d.address w v i got.0) in
+            (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n all)) u j.world) (sym way.journal-is) more,
+              ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ got.1,
+              ap (λ j. account_place d.address j.world) way.journal-is ∙ there ∙ ap Some (sym way.account-is),
+              λ c is.
+                let new_one : (d.address, i) ≡ c = some-injective _ _ (sym way.cached-is ∙ is) in
+                ap (λ j. account_place c.0 j.world) way.journal-is ∙ ap (λ a. account_place a v) (sym (ap (λ x. x.0) new_one)) ∙ there ∙ ap (λ x. Some x.1) new_one)
+        ]
+
+pub posting-apply_deltas_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-returns-clause-posted-goal {𝓁}
+posting-apply_deltas_commit-returns-clause-posted generics known it store state =
+    let n = known.loop-index.index in
+    let deltas = known.args.deltas.now in
+    let past = known.loop-index.invariant.3 it store state in
+    let u = known.args.journal.old.world in
+    let all : take n deltas ≡ deltas = took_all n deltas (omega only (known.loop-index-test.is, known.len.ensures.value)) in
+    (subst (λ l. Posted it.now store (λ _ s. s) (add_deltas l) u known.args.journal.new.world) all
+        (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n deltas)) u j.world) (sym known.end-journal) past.0),
+      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
+
+pub posting-commit_run-returns-clause-left {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-commit_run-returns-clause-left-goal {𝓁}
+posting-commit_run-returns-clause-left generics known it store state under start fits =
+    let w = known.args.journal.old.world in
+    let left = known.args.left in
+    let coinbase = known.args.coinbase.now in
+    let fees = given_fees left.fees in
+    let one = known.apply_writes_commit.ensures.posted it store state fits.known fits.right start.held fits.supplied fits.once fits.opens in
+    let two = known.apply_deltas_commit.ensures.posted it store one.1 in
+    let three = known.apply_credits_commit.ensures.shared it two.1 (λ on. (fits.known on).0) in
+    let four = known.close_commit.ensures.closed it three.1
+          (known.apply_credits_commit.ensures.kept (known.apply_deltas_commit.ensures.kept (known.apply_writes_commit.ensures.kept under))) in
+    let credits_mid = known.borrow-apply_credits_commit.new.world in
+    let all = all_left left.writes.now left.deltas.now left.credits.now coinbase fees in
+    let posted : Posted it.now store (changed_sheet all) (changed_word all) w four.0.paid =
+      all_posted it.now store all w known.borrow-apply_writes_commit.new.world known.borrow-apply_deltas_commit.new.world credits_mid four.0.paid
+        one.0 two.0 (posted_shared it.now store (named_in left.credits.now) (credited left.credits.now) known.borrow-apply_deltas_commit.new.world credits_mid three.0)
+        (last it.now store coinbase fees credits_mid four.0.paid four.0.with_fees four.0.without) in
+    let empty = known.args.journal.old.empty_code in
+    (books_after it.now store all w four.0.paid known.args.journal.new.world empty start posted four.0.finished,
+      settled_after it.now store all w four.0.paid known.args.journal.new.world empty start posted four.0.finished known.args.journal.new.empty_code
+        (known.close_commit.ensures.empty ∙ known.apply_credits_commit.ensures.empty ∙ known.apply_deltas_commit.ensures.empty ∙ known.apply_writes_commit.ensures.empty),
+      known.close_commit.ensures.rests (known.apply_credits_commit.ensures.kept (known.apply_deltas_commit.ensures.kept (known.apply_writes_commit.ensures.kept under))),
+      four.1)
+  where
+    last : (base : Base) (store : List ℕ → Bytecode) (coinbase : List ℕ) (fees : Option FeeCredits) (w v : World)
+        → ((x : FeeCredits) → fees ≡ Some x → Shared base (vaults coinbase) (λ a. vault_delta a coinbase x) w v)
+        → (fees ≡ None → v ≡ w)
+        → Posted base store (fees_paid coinbase fees) (λ _ _ n. n) w v
+    last base store coinbase None w v _ is = subst (Posted base store (λ _ s. s) (λ _ _ n. n) w) (sym (is refl)) (posted_none base store w)
+    last base store coinbase (Some x) w v paid _ = posted_shared base store (vaults coinbase) (λ a. vault_delta a coinbase x) w v (paid x refl)

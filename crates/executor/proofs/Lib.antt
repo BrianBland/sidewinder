@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Posting
 pub mod Reads
 
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
@@ -15,7 +16,7 @@ from Rattle.executor.crate.needs use
     paying-credit-returns-clause-led-goal, paying-credit_fees-returns-clause-led-goal, paying-find_sender-returns-clause-led-goal,
     ending-conclude-returns-clause-logs-goal, ending-conclude-returns-clause-settled-goal, ending-doomed-returns-goal,
     ending-fail_deposit-returns-clause-minted-goal, ending-open_deposit-returns-clause-minted-goal, paying-credit-returns-clause-gained-goal,
-    ending-pay_later-returns-clause-fit-goal, ending-pay_later-returns-clause-level-goal, ending-close_commit-returns-clause-closed-goal, ending-close_commit-returns-clause-level-goal, posting-apply_credits_commit-loop-index-preserved-goal, posting-apply_credits_commit-returns-clause-shared-goal,
+    ending-pay_later-returns-clause-fit-goal, ending-pay_later-returns-clause-level-goal, ending-close_commit-returns-clause-closed-goal, ending-close_commit-returns-clause-rests-goal, ending-close_commit-returns-clause-level-goal, posting-apply_credits_commit-loop-index-preserved-goal, posting-apply_credits_commit-returns-clause-shared-goal,
     paying-credit_fees-returns-clause-shared-goal, paying-credit_fees_commit-returns-clause-shared-goal, paying-credit_commit-returns-clause-gained-goal, paying-find_sender-returns-clause-complete-goal,
     paying-admit-returns-in-None-4-clause-complete-goal, paying-admit-returns-then-not-charge-clause-complete-goal,
     applying-known_account-returns-then-same_bytes-goal, fees-settle_fees-returns-clause-components-goal,
@@ -86,7 +87,7 @@ from Prim.Native.Nat use suc
 from Rattle.evm.types use types-AccountInfo as AccountInfo
 from Rattle.evm.specs.Lemmas.Closing use run_marked
 from Rattle.evm.specs.Lemmas.Filing use took_all
-from Rattle.evm.specs.Lemmas.Finishing use Underway, committed_all, ended
+from Rattle.evm.specs.Lemmas.Finishing use Underway, committed_all, ended, under_closed
 from Rattle.executor.specs use Resting, given_fees, credited, named_in
 from Rattle.executor.specs.Lemmas.Sharing use credited_next, named_next, gained, gained_outside, shared_by, shared_next, shared_none, with
 from Rattle.executor.types use fees-VaultCredit as VaultCredit
@@ -1646,6 +1647,16 @@ ending-close_commit-returns-clause-closed generics known it state under =
         subst (Finished it.now j.world)
           (sym (known.finish_commit.ensures.step ∙ ap (λ x. closed x.commit_touched x.world) is))
           (committed_all it.now j.commit_touched j.world kept.0 kept.1)
+
+pub ending-close_commit-returns-clause-rests {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-rests-goal {𝓁}
+ending-close_commit-returns-clause-rests generics known under =
+    subst (λ which. Underway which known.args.journal.new.world) (sym known.finish_commit.ensures.none_left)
+      (subst (Underway []) (sym known.finish_commit.ensures.step)
+        (under_closed known.after-match-fees.journal.commit_touched known.after-match-fees.journal.world
+          (elim known.after-match-fees.branch [
+            inl way ↦ subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) (way.credit_fees_commit.ensures.kept under)
+            | inr way ↦ subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) under
+          ])))
 
 pub ending-close_commit-returns-clause-level {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-level-goal {𝓁}
 ending-close_commit-returns-clause-level generics known it all left w paid state under given rest_w rest_paid burned shared bare fits is =

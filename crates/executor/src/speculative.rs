@@ -23,10 +23,6 @@ use evm::KECCAK_EMPTY;
 use l1fee::L1BlockInfo;
 use u256::U256;
 
-use crate::applying::code_at;
-use crate::applying::known_account;
-use crate::applying::known_slot;
-use crate::applying::opens;
 use crate::receipt::bloom_of;
 use crate::receipt::encode_logs;
 use crate::transaction::execute_with_fees;
@@ -281,122 +277,6 @@ pub fn fold_symbols<D: Database>(
         });
     }
     (guards, deltas)
-}
-
-pub fn apply_deltas<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) {
-    for delta in deltas.iter() {
-        let account = journal.load_account(&delta.address);
-        let (value, _) = journal.sload(account, delta.key);
-        let _ = journal.sstore(account, delta.key, value.add(delta.delta));
-    }
-}
-
-pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) {
-    let mut cached: Option<(Address, usize)> = None;
-    for delta in deltas.iter() {
-        let account = match cached {
-            Some((address, found)) if address == delta.address => found,
-            _ => {
-                let found = journal.load_account_commit(&delta.address, None);
-                cached = Some((delta.address, found));
-                found
-            }
-        };
-        journal.commit_delta(account, delta.key, delta.delta);
-    }
-}
-
-pub(crate) fn apply_writes_commit<D: Database>(
-    journal: &mut Journal<D>,
-    writes: &[AccountWrite],
-    reads: &ReadSet,
-    codes: &[(B256, Vec<u8>)],
-    same_base: bool,
-) {
-    let mut index: usize = 0;
-    while index < writes.len() {
-        let write = &writes[index];
-        let known_base = if same_base && journal.held_account(&write.address).is_none() {
-            known_account(reads.accounts.as_slice(), &write.address)
-        } else {
-            None
-        };
-        let account = journal.load_account_commit(&write.address, known_base);
-        journal.commit_touch(account);
-        if opens(write) {
-            journal.commit_created(account);
-        }
-        if let Some(balance) = write.balance {
-            journal.commit_balance(account, balance);
-        }
-        if let Some(nonce) = write.nonce {
-            journal.commit_nonce(account, nonce);
-        }
-        if let Some(code_hash) = write.code {
-            if code_hash == KECCAK_EMPTY {
-                journal.commit_clear_code(account);
-            } else {
-                if let Some(at) = code_at(codes, &code_hash) {
-                    journal.commit_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
-                }
-            }
-        }
-        let mut at: usize = 0;
-        while at < write.storage.len() {
-            let slot = &write.storage[at];
-            journal.commit_slot(account, slot.key, slot.value, known_slot(slot, same_base));
-            at += 1;
-        }
-        index += 1;
-    }
-}
-
-pub fn apply_writes<D: Database>(journal: &mut Journal<D>, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) {
-    let mut index: usize = 0;
-    while index < writes.len() {
-        let write = &writes[index];
-        let account = journal.load_account(&write.address);
-        journal.touch(account);
-        let created = write.cleared
-            && match write.nonce {
-                Some(nonce) => nonce != 0,
-                None => false,
-            };
-        if created {
-            journal.mark_created(account);
-        }
-        match write.balance {
-            Some(balance) => journal.set_balance(account, balance),
-            None => {}
-        }
-        match write.nonce {
-            Some(nonce) => journal.set_nonce(account, nonce),
-            None => {}
-        }
-        match write.code {
-            Some(code_hash) => {
-                if code_hash == KECCAK_EMPTY {
-                    journal.clear_code(account);
-                } else {
-                    let mut at: usize = 0;
-                    while at < codes.len() {
-                        if codes[at].0 == code_hash {
-                            journal.set_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
-                            break;
-                        }
-                        at += 1;
-                    }
-                }
-            }
-            None => {}
-        }
-        let mut at: usize = 0;
-        while at < write.storage.len() {
-            let _ = journal.sstore(account, write.storage[at].key, write.storage[at].value);
-            at += 1;
-        }
-        index += 1;
-    }
 }
 
 pub fn scout<D: Database, N: NativeSet>(

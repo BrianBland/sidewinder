@@ -4,9 +4,10 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
     applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
-    posting-apply_credits_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
+    posting-apply_credits_commit-given, posting-apply_deltas_commit-given, posting-apply_writes_commit-given, posting-slots_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
 from Rattle.evm.specs.Lemmas.Finishing use Underway
-from Rattle.executor.specs use BaseTrue, Shared, credited, named_in
+from Rattle.executor.specs use
+    BaseTrue, Once, Opens, Posted, Right, account_place, Shared, SlotsTrue, StartsTrue, Supplied, add_deltas, books, credited, named_in, one_slots, write_sheets, write_words
 from Rattle.executor.specs use Every_one, Guarded, Places, Same_account, Same_slot, Beneath, Up_to
 from Rattle.executor.specs use InOrder, Receipts, Unsealed, gas_of
 from Rattle.executor.specs use
@@ -140,4 +141,48 @@ posting-apply_credits_commit generics = record {
         → Shared it.now (named_in (take now.index now.args.credits.now)) (credited (take now.index now.args.credits.now))
             now.args.journal.old.world now.journal.old.world
           × (generics.D-Database.state now.journal.old.db ≡ Some it));
+}
+
+abbrev pub posting-slots_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-slots_commit-given {𝓁, _} generics
+posting-slots_commit generics = record {
+  loop-at = λ now.
+    (now.at ≤ length now.args.slots.now)
+    × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
+    × (Underway now.args.journal.old.commit_touched now.args.journal.old.world → Underway now.journal.old.commit_touched now.journal.old.world)
+    × ((it : Behind) (store : _) (address : _)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → account_place address now.args.journal.old.world ≡ Some now.args.account
+        → (now.args.same_base ≡ true → SlotsTrue (it.beneath.word address) now.args.slots.now)
+        → Posted it.now store (λ _ s. s) (one_slots address (take now.at now.args.slots.now)) now.args.journal.old.world now.journal.old.world
+          × (generics.D-Database.state now.journal.old.db ≡ Some it));
+}
+
+abbrev pub posting-apply_writes_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_writes_commit-given {𝓁, _} generics
+posting-apply_writes_commit generics = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.writes.now)
+    × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
+    × (Underway now.args.journal.old.commit_touched now.args.journal.old.world → Underway now.journal.old.commit_touched now.journal.old.world)
+    × ((it : Behind) (store : _)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → (now.args.same_base ≡ true → BaseTrue it.beneath.info now.args.reads.now × StartsTrue it.beneath.word now.args.writes.now)
+        → Right store now.args.codes.now → store empty_code_hash ≡ now.args.journal.old.empty_code
+        → Supplied now.args.codes.now now.args.writes.now → Once now.args.writes.now
+        → Opens now.args.writes.now (books it.now now.args.journal.old.world)
+        → Posted it.now store (write_sheets (take now.index now.args.writes.now)) (write_words (take now.index now.args.writes.now))
+            now.args.journal.old.world now.journal.old.world
+          × (generics.D-Database.state now.journal.old.db ≡ Some it));
+}
+
+abbrev pub posting-apply_deltas_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_deltas_commit-given {𝓁, _} generics
+posting-apply_deltas_commit generics = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.deltas.now)
+    × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
+    × (Underway now.args.journal.old.commit_touched now.args.journal.old.world → Underway now.journal.old.commit_touched now.journal.old.world)
+    × ((it : Behind) (store : _)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → Posted it.now store (λ _ s. s) (add_deltas (take now.index now.args.deltas.now)) now.args.journal.old.world now.journal.old.world
+          × (generics.D-Database.state now.journal.old.db ≡ Some it)
+          × ((c : _) → now.cached ≡ Some c → account_place c.0 now.journal.old.world ≡ Some c.1));
 }

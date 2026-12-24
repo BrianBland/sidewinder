@@ -48,7 +48,7 @@ neither false _ rest = (refl, rest)
 abbrev nothing : ℕ → ℕ → List ℕ → Bool
 nothing nonce amount hash = eqb nonce 0 && eqb amount 0 && same hash empty_code_hash
 
-blank_is : (f : Face) → length f.balance.field-0 ≡ 4 → blank f ≡ nothing f.nonce (value f.balance) f.code_hash
+pub blank_is : (f : Face) → length f.balance.field-0 ≡ 4 → blank f ≡ nothing f.nonce (value f.balance) f.code_hash
 blank_is f four = ap (λ b. eqb f.nonce 0 && b && same f.code_hash empty_code_hash) (zero_limbs f.balance four)
 
 and_none : (base : Base) (n : ℕ) → value (no_face base).balance + n ≡ n

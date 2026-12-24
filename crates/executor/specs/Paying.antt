@@ -20,7 +20,7 @@ from Rattle.chainspec.types use OperatorFee
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, [], ◌∷◌, ◌-◌, Option, Some, cond, false, length, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌
+    Bool, List, None, [], ◌%◌, ◌∷◌, ◌-◌, Option, Some, cond, false, length, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌
 
 -- EIP-3529 gives back only what is above zero.
 abbrev pub above_zero : ℤ → ℕ
@@ -76,11 +76,13 @@ pub record Gained (base : Base) (address : List ℕ) (amount : ℕ) (w v : World
   pub used : (other : List ℕ) → used_at base v other ≡ used_at base w other || same address other
 
 -- Each account has what it is owed on top of what it had, and nothing else changes. Those that are paid, be it nothing,
--- count as used.
+-- count as used. The sum is taken modulo 2^256, so that a credit can also take away.
 pub record Shared (base : Base) (is_paid : List ℕ → Bool) (owed : List ℕ → ℕ) (w v : World) : Type 0 where
   pub balances : (address : List ℕ)
       → value (face base w address).balance + owed address < 2 ^ 256
       → value (face base v address).balance ≡ value (face base w address).balance + owed address
+  pub sums : (address : List ℕ) → value (face base v address).balance % 2 ^ 256 ≡ plus (value (face base w address).balance) (owed address)
+  pub small : (address : List ℕ) → is_paid address ≡ true → value (face base v address).balance < 2 ^ 256
   pub others : (address : List ℕ)
       → face base v address
         ≡ record (face base w address) { balance = (face base v address).balance; alive = (face base v address).alive }

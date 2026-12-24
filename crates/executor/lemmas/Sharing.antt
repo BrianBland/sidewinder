@@ -51,9 +51,14 @@ or_no : (it : Bool) → it ≡ it || false
 or_no true = refl
 or_no false = refl
 
+none_mod : (n : ℕ) → n % 2 ^ 256 ≡ plus n 0
+none_mod _ = omega
+
 pub shared_none : (base : Base) (w : World) → Shared base (λ _. false) (λ _. 0) w w
 shared_none base w = record {
     balances = λ _ _. omega;
+    sums = λ address. none_mod (value (face base w address).balance);
+    small = λ _ isnt. absurd (grind only isnt);
     others = λ _. refl;
     alive = λ address. or_no (face base w address).alive;
     still = λ _ _. refl;
@@ -90,6 +95,9 @@ shared_next base is_paid owed address amount u v w p q = record {
       go other (same address other) refl
         (subst (λ b. value (face base u other).balance + (owed other + cond b amount 0) < 2 ^ 256) (sym (same_turn address other)) small)
         ∙ ap (λ b. value (face base u other).balance + (owed other + cond b amount 0)) (same_turn address other);
+    sums = λ other.
+      sum_now other (same address other) refl ∙ ap (λ b. plus (value (face base u other).balance) (owed other + cond b amount 0)) (same_turn address other);
+    small = λ other paid_one. small_now other (same address other) refl (subst (λ b. is_paid other || b ≡ true) (sym (same_turn address other)) paid_one);
     others = λ other. rest other (same address other) (q.turned.faces other);
     alive = λ other. alive_now other (same address other) refl ∙ ap (λ b. (face base u other).alive || (is_paid other || b)) (same_turn address other);
     still = λ other isnt.
@@ -138,6 +146,39 @@ shared_next base is_paid owed address amount u v w p q = record {
         ap (λ f. length f.balance.field-0) (q.turned.faces other)
           ∙ ap (λ b. length (cond b (paid_out q.balance (face base v other)) (face base v other)).balance.field-0) e
           ∙ p.limbs other (or_no (is_paid other) ∙ ap (λ b. is_paid other || b) (sym e) ∙ paid_one)
+    summed : (m n o a : ℕ) → m % 2 ^ 256 ≡ plus n o → plus m a ≡ plus n (o + a)
+    summed m n o a is = omega only is
+    once_more : (m a : ℕ) → plus m a % 2 ^ 256 ≡ plus m a
+    once_more _ _ = omega
+    below : (m n a : ℕ) → m ≡ plus n a → m < 2 ^ 256
+    below _ _ _ is = omega only is
+    balance_now : (other : List ℕ) (hit : Bool) → same address other ≡ hit
+        → value (face base w other).balance ≡ cond hit (plus (value (face base v other).balance) amount) (value (face base v other).balance)
+    balance_now other true e =
+        ap (λ f. value f.balance) (q.turned.faces other)
+          ∙ ap (λ b. value (cond b (paid_out q.balance (face base v other)) (face base v other)).balance) e
+          ∙ q.right ∙ ap (λ a. plus (value (face base v a).balance) amount) (same_lists address other e)
+    balance_now other false e =
+        ap (λ f. value f.balance) (q.turned.faces other)
+          ∙ ap (λ b. value (cond b (paid_out q.balance (face base v other)) (face base v other)).balance) e
+    sum_now : (other : List ℕ) (hit : Bool) → same address other ≡ hit
+        → value (face base w other).balance % 2 ^ 256 ≡ plus (value (face base u other).balance) (owed other + cond (same address other) amount 0)
+    sum_now other true e =
+        ap (λ n. n % 2 ^ 256) (balance_now other true e) ∙ once_more (value (face base v other).balance) amount
+          ∙ summed (value (face base v other).balance) (value (face base u other).balance) (owed other) amount (p.sums other)
+          ∙ ap (λ b. plus (value (face base u other).balance) (owed other + cond b amount 0)) (sym e)
+    sum_now other false e =
+        ap (λ n. n % 2 ^ 256) (balance_now other false e) ∙ p.sums other
+          ∙ ap (plus (value (face base u other).balance)) (more (owed other))
+          ∙ ap (λ b. plus (value (face base u other).balance) (owed other + cond b amount 0)) (sym e)
+      where
+        more : (n : ℕ) → n ≡ n + 0
+        more _ = omega
+    small_now : (other : List ℕ) (hit : Bool) → same address other ≡ hit → is_paid other || same address other ≡ true
+        → value (face base w other).balance < 2 ^ 256
+    small_now other true e _ = below (value (face base w other).balance) (value (face base v other).balance) amount (balance_now other true e)
+    small_now other false e paid_one =
+        subst (λ n. n < 2 ^ 256) (sym (balance_now other false e)) (p.small other (or_no (is_paid other) ∙ ap (λ b. is_paid other || b) (sym e) ∙ paid_one))
     whole : (n o a : ℕ) → n + (o + a) < 2 ^ 256 → plus (n + o) a ≡ n + (o + a)
     whole n o a fits = omega only fits
     none : (n o : ℕ) → n + o ≡ n + (o + 0)
@@ -184,6 +225,8 @@ shared_by base a b one two w v alike is p = record {
     balances = λ address small.
       p.balances address (subst (λ n. value (face base w address).balance + n < 2 ^ 256) (sym (is address)) small)
         ∙ ap (λ n. value (face base w address).balance + n) (is address);
+    sums = λ address. p.sums address ∙ ap (plus (value (face base w address).balance)) (is address);
+    small = λ address paid_one. p.small address (alike address ∙ paid_one);
     others = p.others;
     alive = λ address. p.alive address ∙ ap (λ on. (face base w address).alive || on) (alike address);
     still = λ address isnt. p.still address (alike address ∙ isnt);

@@ -120,6 +120,7 @@ pub(crate) fn pay_later<D: Database>(journal: &mut Journal<D>, coinbase: &Addres
 pub(crate) fn close_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: Option<&FeeCredits>)
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures none_left { journal.new.commit_touched ≡ [] }
+    ensures rests { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
     ensures closed {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → Underway journal.old.commit_touched journal.old.world
           → specs.Closed it.now coinbase.now (specs.given_fees fees) journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)

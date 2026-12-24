@@ -22,3 +22,5 @@ pub from Rattle.executor.specs.Sealing use *
 pub mod Running
 pub from Rattle.executor.specs.Running use *
 pub mod Joining
+pub mod Posting
+pub from Rattle.executor.specs.Posting use *

@@ -4,10 +4,10 @@ from Rattle.evm.specs use
     emptied, emptied_slot, face, face_of, find_by, fresh_account, fresh_slot, goes, held_word, is_account, is_empty, is_slot, marks, no_face,
     or_else, place_by, rested, resting, same, settle_all, settled, settled_if_flagged, slot_at_place, slot_in, slot_of, transient, u32, unstamped,
     used_at, zero_word
-from Rattle.evm.specs.Lemmas.Closing use settled_at_the_end
+from Rattle.evm.specs.Lemmas.Closing use flags_at, none_settled, settled_at_the_end
 from Rattle.evm.specs.Lemmas.Committing use committed, owed_kept, owed_load, owed_mark
 from Rattle.evm.specs.Lemmas.Effects use account_turned, turned_touch, held_there, place_adjusted, seen_at
-from Rattle.evm.specs.Lemmas.Leading use fit_all, fit_led, led_loaded
+from Rattle.evm.specs.Lemmas.Leading use fit_all, fit_closed, fit_led, led_loaded
 from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust, every_adjust, every_append
 from Rattle.evm.specs.Lemmas.Stamps use AccountStamped, slot_stamped
@@ -345,6 +345,46 @@ under_loaded which base address w v place p q =
 pub under_none : (w : World) → Fit w → ((k : ℕ) → flag_in (get_elem? (flags w.accounts) k) ≡ false) → Underway [] w
 unfolding Owed
 under_none w fit clean = (fit, λ k. sym (clean k))
+
+-- A commit that is closed leaves no account marked, so that the next one can begin.
+pub under_closed : (which : List ℕ) (w : World) → Underway which w → Underway [] (closed which w)
+under_closed which w p =
+    under_none (closed which w) (fit_closed which w p.0)
+      (λ k. next (ltb w.tx (2 ^ 32 - 1)) k (get_elem? w.accounts k) refl)
+  where
+    none_flags : (k : ℕ) (xs : List Account) → get_elem? xs k ≡ None → get_elem? (flags xs) k ≡ None
+    none_flags _ [] _ = refl
+    none_flags zero (_ ∷ _) bad = absurd (grind only bad)
+    none_flags (suc k) (_ ∷ xs) none = none_flags k xs none
+    calm_one : (a : Account) → (settled_if_flagged a).touched || (settled_if_flagged a).destroyed ≡ false
+    calm_one a = go a.touched a.destroyed (is_empty a.info)
+      where
+        go : (used dead empty : Bool)
+            → (λ (x : Account). x.touched || x.destroyed)
+                (cond (used || dead)
+                  (cond (dead || empty) (emptied (record a { touched = used; destroyed = dead }))
+                    (record a { touched = false; destroyed = dead; exists = true }))
+                  (record a { touched = used; destroyed = dead }))
+              ≡ false
+        go true true _ = refl
+        go true false true = refl
+        go true false false = refl
+        go false true _ = refl
+        go false false _ = refl
+    settled_at : (k : ℕ) (o : Option Account) → get_elem? w.accounts k ≡ o
+        → flag_in (get_elem? (flags (settle_all which w.accounts)) k) ≡ false
+    settled_at k (Some a) there =
+        ap flag_in (flags_at k (settle_all which w.accounts) (settled_if_flagged a) (committed which k w.accounts a p.1 there)) ∙ calm_one a
+    settled_at k None there = ap flag_in (none_flags k (settle_all which w.accounts) (none_settled which k w.accounts there))
+    next : (more : Bool) (k : ℕ) (o : Option Account) → get_elem? w.accounts k ≡ o
+        → flag_in (get_elem? (flags (cond more (record w { accounts = settle_all which w.accounts; undo = []; fleeting = []; tx = w.tx + 1 })
+              (record w { accounts = map unstamped (settle_all which w.accounts); undo = []; fleeting = []; tx = 1 })).accounts) k) ≡ false
+    next true k o there = settled_at k o there
+    next false k o there = ap (λ xs. flag_in (get_elem? xs k)) (same_flags (settle_all which w.accounts)) ∙ settled_at k o there
+      where
+        same_flags : (xs : List Account) → flags (map unstamped xs) ≡ flags xs
+        same_flags [] = refl
+        same_flags (x ∷ xs) = ap (λ l. (x.touched, x.destroyed) ∷ l) (same_flags xs)
 
 pub under_same : (a b : List ℕ) (w v : World) → b ≡ a → v ≡ w → Underway a w → Underway b v
 under_same a b w v same_list same_world p = subst (λ l. Underway l v) (sym same_list) (subst (Underway a) (sym same_world) p)

@@ -1055,8 +1055,8 @@ fn a_settled_transaction_leaves_what_its_writes_say_in_a_plain_ledger() {
                 sheet.balance = sheet.balance.add(amount);
                 expected.insert(*address, sheet);
             }
-            crate::speculative::apply_writes_commit(&mut journal, &writes, &reads, &codes, same_base);
-            crate::speculative::apply_deltas_commit(&mut journal, &deltas);
+            crate::posting::apply_writes_commit(&mut journal, &writes, &reads.accounts, &codes, same_base);
+            crate::posting::apply_deltas_commit(&mut journal, &deltas);
             crate::posting::apply_credits_commit(&mut journal, &credits, &reads.accounts, same_base);
             journal.finish_commit();
             expected.retain(|_, sheet| !(sheet.balance.is_zero() && sheet.nonce == 0 && sheet.code == KECCAK_EMPTY));

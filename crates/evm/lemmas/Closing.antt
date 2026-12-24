@@ -477,7 +477,7 @@ listed_settled (k ∷ rest) i xs a found =
           ∙ ap Some (cond_settled (listed i rest) a)
     go false e then = then a (adjust_miss k i settled xs e ∙ found)
 
-none_settled : (which : List ℕ) (i : ℕ) (xs : List Account) → get_elem? xs i ≡ None → get_elem? (settle_all which xs) i ≡ None
+pub none_settled : (which : List ℕ) (i : ℕ) (xs : List Account) → get_elem? xs i ≡ None → get_elem? (settle_all which xs) i ≡ None
 none_settled [] _ _ none = none
 none_settled (k ∷ rest) i xs none = none_settled rest i (adjust k settled xs) (adjust_none k i settled xs none)
   where
