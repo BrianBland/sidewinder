@@ -411,8 +411,8 @@ impl Pool {
         self.index.table[at].store(frame, Ordering::Release);
     }
 
-    pub(crate) fn lend(&mut self, spares: usize) -> Option<Arc<Index>> {
-        if self.lent || self.stock(spares) * 2 < spares {
+    pub(crate) fn lend(&mut self, spares: usize, least: usize) -> Option<Arc<Index>> {
+        if self.lent || self.stock(spares) < least {
             return None;
         }
         self.lent = true;

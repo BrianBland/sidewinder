@@ -98,6 +98,7 @@ const INDEPENDENT: usize = 3;
 const PUBLIC_PATIENCE_MS: u64 = 30_000;
 const CODE_CACHE: usize = 512 << 20;
 const WARM_FIRST: usize = 1 << 18;
+const STRIDE_SPARES: usize = 1 << 16;
 const MERGE_BREATH: std::time::Duration = std::time::Duration::from_millis(1);
 
 type Book = keyed::HashMap<([u8; 4], u16), (multiaddr::PeerId, u64)>;
@@ -466,6 +467,11 @@ struct CoilRun {
     par_executions: u64,
     par_phases: [u64; 4],
     stride_phases: [u64; 4],
+    window_slots: usize,
+    overlap: bool,
+    beside: Option<std::sync::Arc<follow::Beside>>,
+    beside_nanos: u64,
+    idle_roots: Option<rootd::RootState>,
     par_fallbacks: u64,
     par_rounds: u64,
     block_rounds: u64,
@@ -861,6 +867,11 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         par_executions: 0,
         par_phases: [0u64; 4],
         stride_phases: [0u64; 4],
+        window_slots: 1 << 16,
+        overlap: true,
+        beside: None,
+        beside_nanos: 0,
+        idle_roots: None,
         par_fallbacks: 0,
         par_rounds: 0,
         block_rounds: 0,
@@ -2048,7 +2059,9 @@ fn block_line(run: &mut CoilRun, number: u64, transactions: u64) -> String {
 
 fn with_source<'a, R>(run: &'a mut CoilRun, execute: impl FnOnce(&sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>, follow::CoilSource<'a>) -> (R, follow::CoilSource<'a>)) -> Result<R, Stop> {
     let mut source = follow::CoilSource::new(&mut run.store, &run.hashes);
-    if run.root_hints {
+    if let Some(beside) = &run.beside {
+        source = source.with_beside(beside.clone());
+    } else if run.root_hints {
         source = source.with_hints(&mut run.roots);
     }
     let (result, mut source) = execute(&run.crew, source);
@@ -2271,6 +2284,11 @@ fn remember(run: &mut CoilRun, header: &ExecHeader, hash: B256) {
     }
 }
 
+enum Rooted {
+    Places { prior: B256, root: B256, places: keyed::HashMap<B256, B256> },
+    Changes { prior: B256, root: B256, changes: coil::ChangeSet },
+}
+
 struct Matched {
     info: coil::BlockInfo,
     changes: coil::ChangeSet,
@@ -2278,17 +2296,29 @@ struct Matched {
     prebuilt: bool,
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<Rooted>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
     let matched = coil_match(run, chain, natives, header, hash, body, senders, diff, parallel_used, entered, sealed, earlier)?;
     coil_store(run, header, hash, matched, earlier)
 }
 
-fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<(B256, B256, keyed::HashMap<B256, B256>)>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
+fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<Rooted>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
     let prebuilt = sealed.is_some();
     if !prebuilt {
         run.roots.ready();
     }
-    follow::changes_from_diff(diff, &mut run.changes);
+    let sealed = match sealed {
+        Some(Rooted::Changes { prior, root, changes }) => {
+            run.changes = changes;
+            Some((prior, root, None))
+        }
+        other => {
+            follow::changes_from_diff(diff, &mut run.changes);
+            match other {
+                Some(Rooted::Places { prior, root, places }) => Some((prior, root, Some(places))),
+                _ => None,
+            }
+        }
+    };
     if let Some(file) = run.capture.as_mut() {
         let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(&header.number.to_le_bytes());
@@ -2309,14 +2339,14 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     let first = earlier.first().map_or(header, |block| &block.header);
     let info = coil::BlockInfo { number: header.number, hash: *hash, parent_hash: first.parent_hash };
     let sealed = match sealed {
-        Some((prior, root, places)) if follow::adopt_storage_roots(&mut run.changes, &places) => Some((prior, root)),
+        Some((prior, root, places)) if places.as_ref().is_none_or(|places| follow::adopt_storage_roots(&mut run.changes, places)) => Some((prior, root)),
         Some((prior, _, _)) => {
             roots_revert(run, diff, first.number - 1, &prior)?;
             None
         }
         None => None,
     };
-    if !earlier.is_empty() {
+    if !earlier.is_empty() && !prebuilt {
         prefetch_commit(run)?;
     }
     let (prior, mut applied) = match sealed {
@@ -3028,6 +3058,8 @@ fn main() {
     let mut count: u64 = 2000;
     let mut until: u64 = 0;
     let mut stride = 32u64;
+    let mut stride_slots = 1usize << 16;
+    let mut stride_beside = true;
     let mut bootnodes: Vec<String> = Vec::new();
     let mut peers: Vec<String> = Vec::new();
     let mut duration_ms: u64 = 600_000;
@@ -3147,6 +3179,8 @@ fn main() {
             "--anchor-timestamp" => config.head_timestamp = value().parse().expect("anchor timestamp"),
             "--count" => count = value().parse().expect("count"),
             "--stride" => stride = value().parse().expect("stride"),
+            "--stride-slots" => stride_slots = value().parse().expect("stride slots"),
+            "--stride-beside" => stride_beside = value() != "0",
             "--until" => until = value().parse().expect("until"),
             "--bootnode" => bootnodes.push(value()),
             "--peer" => peers.push(value()),
@@ -3461,6 +3495,7 @@ fn main() {
             }
         }
         run.root_hints = root_hints;
+        run.window_slots = stride_slots.max(1);
         run.prewarm = prewarm;
         run.prewarm_rounds = prewarm_rounds;
         if prewarm > 0 {
@@ -3468,6 +3503,7 @@ fn main() {
         }
         run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
+        run.overlap = stride_beside && parallel > 0;
         run.parallel_set = parallel;
         run.parallel_alternate = parallel_alternate;
         run.parallel_toggle_s = parallel_toggle_s;
@@ -3748,6 +3784,9 @@ fn main() {
     let milestone_tip = milestones.last().map_or(0, |(number, _)| *number);
     if genesis_path.is_empty() || rpc_svc.is_some() || shadow_pool >= 0 || stray_every != 0 || !capture.is_empty() || block_lines || !miss_trace.is_empty() || miss_profile {
         stride = 1;
+    }
+    if let Some(run) = coil_run.as_mut().filter(|_| stride > 1) {
+        run.store.keep_spares(STRIDE_SPARES);
     }
     let mut retry_through = 0;
     let mut warm_strides = false;
@@ -4048,7 +4087,7 @@ fn main() {
                         let last = next_number + inputs.len() as u64 - 1;
                         let began = now_ns();
                         let evictions = run.store.stats().page_evictions;
-                        let result = stride::execute(run, chain, inputs, |run, _, number, hash| {
+                        let mut prepare = |run: &mut CoilRun, _: usize, number: u64, hash: &B256| {
                             if warm_strides {
                                 warm_ahead(run, &pending, &mut recovery, number);
                             }
@@ -4057,46 +4096,46 @@ fn main() {
                             let senders = if run.parallel > 0 { recovery.take_ready(key) } else { recovery.take(key) };
                             recover_wait_nanos += now_ns() - began;
                             senders
-                        });
-                        exec_nanos += now_ns() - began;
-                        match result {
-                            Ok(checked) => {
-                                warm_strides = run.store.stats().page_evictions > evictions;
-                                strides += 1;
-                                if let Some(svc) = rpc_svc.as_ref().filter(|svc| svc.keeps_state()) {
-                                    let run = coil_run.as_mut().unwrap();
-                                    let olds = run.roots.take_olds();
-                                    svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record(), olds);
-                                }
-                                strided += checked.len() as u64;
-                                for result in checked {
-                                    let header = result.header;
-                                    let number = header.number;
-                                    if !quiet {
-                                        writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\tok", number, result.transactions, header.gas_used, result.elapsed as f64 / 1e6).unwrap();
-                                    }
-                                    executed += 1;
-                                    verified += 1;
-                                    transactions += result.transactions as u64;
-                                    gas += header.gas_used;
-                                    guide.executed(number, true);
-                                    if follow {
-                                        keeper.executed(&pending.at(number)[0]);
-                                    }
-                                    pending.clear(number, &mut recovery);
-                                    head_stamp = (number, header.timestamp);
-                                    first_stamp.get_or_insert(head_stamp);
-                                    parent = result.hash;
-                                    previous = Some(header);
-                                    next_number += 1;
-                                }
-                                continue;
+                        };
+                        let mut committed = |run: &mut CoilRun| {
+                            strides += 1;
+                            if let Some(svc) = rpc_svc.as_ref().filter(|svc| svc.keeps_state()) {
+                                let olds = run.roots.take_olds();
+                                svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record(), olds);
                             }
-                            Err(Stop::Block(reason)) => {
+                        };
+                        let (checked, stop) = stride::execute(run, chain, &inputs, &mut prepare, &mut committed);
+                        exec_nanos += now_ns() - began;
+                        warm_strides = run.store.stats().page_evictions > evictions;
+                        strided += checked.len() as u64;
+                        for result in checked {
+                            let header = result.header;
+                            let number = header.number;
+                            if !quiet {
+                                writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\tok", number, result.transactions, header.gas_used, result.elapsed as f64 / 1e6).unwrap();
+                            }
+                            executed += 1;
+                            verified += 1;
+                            transactions += result.transactions as u64;
+                            gas += header.gas_used;
+                            guide.executed(number, true);
+                            if follow {
+                                keeper.executed(&pending.at(number)[0]);
+                            }
+                            pending.clear(number, &mut recovery);
+                            head_stamp = (number, header.timestamp);
+                            first_stamp.get_or_insert(head_stamp);
+                            parent = result.hash;
+                            previous = Some(header);
+                            next_number += 1;
+                        }
+                        match stop {
+                            None => continue,
+                            Some(Stop::Block(reason)) => {
                                 writeln!(lock, "I\tstride_retry\t{}..{}\t{}", next_number, last, reason).unwrap();
                                 retry_through = last;
                             }
-                            Err(Stop::Node(reason)) => halt::stop(&format!("stride {}..{} {}", next_number, last, reason)),
+                            Some(Stop::Node(reason)) => halt::stop(&format!("stride {}..{} {}", next_number, last, reason)),
                         }
                     }
                 }
@@ -4370,7 +4409,7 @@ fn main() {
     }
     let finished = now_ns();
     if strides != 0 {
-        println!("F\tstrides\tcount={} blocks={}", strides, strided);
+        println!("F\tstrides\tcount={} blocks={} beside_wait_ms={}", strides, strided, coil_run.as_ref().map_or(0, |run| run.beside_nanos / 1_000_000));
     }
     let mut overlay = state.take();
     println!("F\tanchor\t{}\t0x{}", anchor_number, hex(&anchor_hash));

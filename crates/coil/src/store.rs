@@ -261,6 +261,8 @@ pub struct Store {
     sieve: Sieve,
     sieve_job: Option<std::thread::JoinHandle<Result<(Build, usize), Error>>>,
     lent: Option<std::sync::Arc<Lens>>,
+    spares_kept: usize,
+    stocked: usize,
     lends: bool,
     stripes: Vec<Stripe>,
     finds: Vec<Find>,
@@ -1205,6 +1207,8 @@ impl Store {
             sieve_job: None,
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
             lent: None,
+            spares_kept: SPARE_FRAMES,
+            stocked: 0,
             lends: false,
             stripes: stripes(),
             finds: Vec::new(),
@@ -1370,7 +1374,7 @@ impl Store {
     }
 
     fn spares(&self) -> usize {
-        SPARE_FRAMES.min(self.pool.frames() / 8)
+        self.spares_kept.min(self.pool.frames() / 8)
     }
 
     pub fn lend(&mut self) -> Option<std::sync::Arc<Lens>> {
@@ -1382,7 +1386,8 @@ impl Store {
         if spares < LEAST_SPARES {
             return None;
         }
-        let index = self.pool.lend(spares)?;
+        let index = self.pool.lend(spares, spares.min(SPARE_FRAMES) / 2)?;
+        self.stocked = self.pool.spares();
         self.lends = true;
         let lens = std::sync::Arc::new(Lens {
             index,
@@ -1398,8 +1403,16 @@ impl Store {
         Some(lens)
     }
 
+    pub fn keep_spares(&mut self, frames: usize) {
+        self.spares_kept = frames.max(SPARE_FRAMES);
+    }
+
+    pub fn lent(&self) -> Option<std::sync::Arc<Lens>> {
+        self.lent.clone()
+    }
+
     pub fn starving(&self) -> bool {
-        self.lent.is_some() && self.pool.spares() * 8 <= self.spares()
+        self.lent.is_some() && self.pool.spares() * 8 <= self.stocked
     }
 
     pub fn recall(&mut self) -> Result<(), Error> {
@@ -2077,6 +2090,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn start_page(&mut self, page: u64) -> Result<bool, Error> {
+        match self.pool.prefetch(page) {
+            Ok(()) => Ok(true),
+            Err(Error::PoolFull) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn range_pages(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(u64, u64), Error> {
         let target = match account_key {
             None => self.accounts,
@@ -2209,34 +2230,6 @@ impl Store {
             out[index] = self.storage_hashed(&keys[index].0, &keys[index].1)?;
             index += 1;
         }
-        Ok(())
-    }
-
-    pub fn spell_out_renewed(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
-        if changes.renewed.is_empty() {
-            return Ok(());
-        }
-        changes.seal();
-        let mut gone: Vec<([u8; 32], [u8; 32])> = Vec::new();
-        for address in changes.renewed.iter() {
-            let key = keccak::keccak256_20(address);
-            let Some((_, locator)) = self.read_account(&key)? else { continue };
-            let from = changes.slots.partition_point(|change| compare(change.account_key.as_slice(), key.as_slice()) < 0);
-            let to = changes.slots.partition_point(|change| compare(change.account_key.as_slice(), key.as_slice()) <= 0);
-            let written = &changes.slots[from..to];
-            self.for_each_slot(&locator, &key, &ZERO_KEY, None, |slot_key, _| {
-                let at = written.partition_point(|change| compare(change.slot_key.as_slice(), slot_key.as_slice()) < 0);
-                if at == written.len() || written[at].slot_key != *slot_key {
-                    gone.push((key, *slot_key));
-                }
-                true
-            })?;
-        }
-        for (account_key, slot_key) in gone.iter() {
-            changes.set_slot_hashed(account_key, slot_key, U256::ZERO);
-        }
-        changes.renewed.clear();
-        changes.seal();
         Ok(())
     }
 

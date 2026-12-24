@@ -14,7 +14,7 @@ use crate::table::{Table, TrieState};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
 use coil::io::{path, read_full, write_all};
-use coil::{AccountValue, ChangeSet, Frontier, Lull, Store, EMPTY_STORAGE_ROOT};
+use coil::{AccountValue, ChangeSet, Frontier, Leaves, Lull, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -318,7 +318,7 @@ impl<'a> Source<'a> {
 }
 
 fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
-    store: &mut Store,
+    store: &mut dyn Leaves,
     source: &mut Source,
     start: &[u8; 32],
     end: Option<&[u8; 32]>,
@@ -334,7 +334,7 @@ fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
     let mut live = true;
     match source {
         Source::Accounts(overlay) => {
-            stored(store.scan_accounts(start, end, |key, value| {
+            stored(store.scan_accounts(start, end, &mut |key, value| {
                 before += 1;
                 while at < stop && compare(overlay[at].key.as_slice(), key.as_slice()) < 0 {
                     if let Some(fresh) = resolve(&mut overlay[at], None) {
@@ -371,7 +371,7 @@ fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
             }
         }
         Source::Storage(account_key, slots) => {
-            stored(store.scan_storage(account_key, start, end, |key, value| {
+            stored(store.scan_storage(account_key, start, end, &mut |key, value| {
                 before += 1;
                 while at < stop && compare(slots[at].slot_key.as_slice(), key.as_slice()) < 0 {
                     if !slots[at].value.is_zero() {
@@ -689,7 +689,7 @@ impl Core {
         self.keeps && self.seen.again(id)
     }
 
-    fn refresh_slot(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize, prefix: usize) -> Result<(u64, u64), Error> {
+    fn refresh_slot(&mut self, store: &mut dyn Leaves, source: &mut Source, id: u32, depth: usize, prefix: usize) -> Result<(u64, u64), Error> {
         let start = prefix_start(prefix, depth);
         let end = prefix_end(prefix, depth);
         let low = source.lower_bound(&start);
@@ -712,7 +712,7 @@ impl Core {
                 None => {
                     self.lane.accounts.clear();
                     let mut merge = AccountMerge::new(&mut self.lane.accounts, &mut overlay[low..high]);
-                    stored(store.scan_accounts(&start, end.as_ref(), |key, value| {
+                    stored(store.scan_accounts(&start, end.as_ref(), &mut |key, value| {
                         merge.leaf(key, value);
                         true
                     }))?;
@@ -735,7 +735,7 @@ impl Core {
                 None => {
                     self.lane.slots.clear();
                     let mut merge = SlotMerge::new(&mut self.lane.slots, &slots[low..high]);
-                    stored(store.scan_storage(account_key, &start, end.as_ref(), |key, value| {
+                    stored(store.scan_storage(account_key, &start, end.as_ref(), &mut |key, value| {
                         merge.leaf(key, value);
                         true
                     }))?;
@@ -761,7 +761,7 @@ impl Core {
         Ok((before, after))
     }
 
-    fn recompute(&mut self, store: &mut Store, source: &mut Source, depth: usize, slot: usize, base: usize) -> Result<NodeRef, Error> {
+    fn recompute(&mut self, store: &mut dyn Leaves, source: &mut Source, depth: usize, slot: usize, base: usize) -> Result<NodeRef, Error> {
         let start = prefix_start(slot, depth);
         let end = prefix_end(slot, depth);
         let fold = &mut self.fold;
@@ -781,7 +781,7 @@ impl Core {
         }
     }
 
-    fn whole(&mut self, store: &mut Store, source: &mut Source, limit: u64) -> Result<([u8; 32], u64, bool), Error> {
+    fn whole(&mut self, store: &mut dyn Leaves, source: &mut Source, limit: u64) -> Result<([u8; 32], u64, bool), Error> {
         let fold = &mut self.fold;
         fold.begin(0);
         let mut aborted = false;
@@ -805,7 +805,7 @@ impl Core {
         Ok((root, self.fold.total(), aborted))
     }
 
-    fn count_only(&mut self, store: &mut Store, source: &mut Source) -> Result<u64, Error> {
+    fn count_only(&mut self, store: &mut dyn Leaves, source: &mut Source) -> Result<u64, Error> {
         let mut count = 0u64;
         merged_scan(store, source, &ZERO_KEY, None, &mut self.leaf, |_, _| {
             count += 1;
@@ -814,7 +814,7 @@ impl Core {
         Ok(count)
     }
 
-    fn fill(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize) -> Result<u64, Error> {
+    fn fill(&mut self, store: &mut dyn Leaves, source: &mut Source, id: u32, depth: usize) -> Result<u64, Error> {
         let fold = &mut self.fold;
         let frontier = &mut self.frontier;
         fold.begin(depth);
@@ -850,7 +850,7 @@ impl Core {
 
     fn chain(
         &mut self,
-        store: &mut Store,
+        store: &mut dyn Leaves,
         source: &mut Source,
         id: u32,
         depth: usize,
@@ -938,7 +938,7 @@ impl Core {
         self.stats.nodes_hashed += jobs.len() as u64;
     }
 
-    fn propagate(&mut self, store: &mut Store, source: &mut Source, id: u32, depth: usize, fresh: bool) -> Result<(), Error> {
+    fn propagate(&mut self, store: &mut dyn Leaves, source: &mut Source, id: u32, depth: usize, fresh: bool) -> Result<(), Error> {
         let mut level = depth;
         while level > 0 {
             level -= 1;
@@ -1007,7 +1007,7 @@ impl Core {
         }
     }
 
-    fn resize(&mut self, store: &mut Store, source: &mut Source, state: TrieState, wanted: usize) -> Result<TrieState, Error> {
+    fn resize(&mut self, store: &mut dyn Leaves, source: &mut Source, state: TrieState, wanted: usize) -> Result<TrieState, Error> {
         if wanted > state.depth && self.growing(state.id).is_some() {
             return Ok(state);
         }
@@ -1048,7 +1048,7 @@ impl Core {
         Ok(TrieState { depth: target, id, count: state.count })
     }
 
-    fn build_trie(&mut self, store: &mut Store, source: &mut Source, leaves: u64, hint: u64) -> Result<([u8; 32], TrieState), Error> {
+    fn build_trie(&mut self, store: &mut dyn Leaves, source: &mut Source, leaves: u64, hint: u64) -> Result<([u8; 32], TrieState), Error> {
         let floor = slot_floor(1, leaves);
         let limit = if floor > UNLIMITED as u128 || !self.fits(1) { UNLIMITED } else { floor as u64 };
         let mut count = hint;
@@ -1148,7 +1148,7 @@ impl Core {
     }
 
 
-    fn update_trie(&mut self, store: &mut Store, source: &mut Source, state: TrieState, leaves: u64) -> Result<([u8; 32], TrieState), Error> {
+    fn update_trie(&mut self, store: &mut dyn Leaves, source: &mut Source, state: TrieState, leaves: u64) -> Result<([u8; 32], TrieState), Error> {
         if state.depth == 0 {
             return self.build_trie(store, source, leaves, 0);
         }
@@ -1239,15 +1239,17 @@ fn pack_storage(parts: &[TrieWork], lanes: usize) -> Vec<(usize, usize)> {
     packs
 }
 
-fn run_batch(pool: &mut Option<Pool>, lane: &mut Lane, store: &Store, batch: &Batch, tasks: usize, count: usize) -> Result<Vec<(usize, Done)>, Error> {
-    let reader = store.reader();
-    let outcome = match pool {
-        Some(pool) if tasks > 1 => pool.run(lane, &reader, batch),
-        _ => {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            Some(crate::lanes::drain(lane, &reader, batch, &next))
-        }
-    };
+fn run_batch(pool: &mut Option<Pool>, lane: &mut Lane, store: &dyn Leaves, batch: &Batch, tasks: usize, count: usize) -> Result<Vec<(usize, Done)>, Error> {
+    let mut outcome = None;
+    stored(store.read(&mut |reader| {
+        outcome = match pool {
+            Some(pool) if tasks > 1 => pool.run(lane, reader, batch),
+            _ => {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                Some(crate::lanes::drain(lane, reader, batch, &next))
+            }
+        };
+    }))?;
     let mut results = match outcome {
         Some(results) => results,
         None => return Err(Error::Corrupt),
@@ -1630,7 +1632,7 @@ impl RootState {
         }
     }
 
-    pub fn build(store: &mut Store, config: Config, block: u64) -> Result<RootState, Error> {
+    pub fn build(store: &mut dyn Leaves, config: Config, block: u64) -> Result<RootState, Error> {
         let mut state = RootState::empty(config)?;
         if config.eager_storage {
             state.build_storage_range(store, &ZERO_KEY, None)?;
@@ -1639,7 +1641,7 @@ impl RootState {
         Ok(state)
     }
 
-    pub fn build_accounts(&mut self, store: &mut Store, block: u64) -> Result<[u8; 32], Error> {
+    pub fn build_accounts(&mut self, store: &mut dyn Leaves, block: u64) -> Result<[u8; 32], Error> {
         self.poisoned = true;
         self.core.release(self.accounts);
         self.track_accounts(TrieState::untracked());
@@ -1653,7 +1655,7 @@ impl RootState {
         Ok(root)
     }
 
-    pub fn build_storage_range(&mut self, store: &mut Store, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<StorageBuild, Error> {
+    pub fn build_storage_range(&mut self, store: &mut dyn Leaves, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<StorageBuild, Error> {
         self.poisoned = true;
         let mut out = StorageBuild { tries: 0, tracked: 0, slots: 0 };
         let mut batch: Vec<([u8; 32], [u8; 32])> = Vec::new();
@@ -1663,7 +1665,7 @@ impl RootState {
             batch.clear();
             let mut seen = 0usize;
             let mut last = cursor;
-            stored(store.scan_accounts(&cursor, end, |key, value| {
+            stored(store.scan_accounts(&cursor, end, &mut |key, value| {
                 if value.storage_root != EMPTY_STORAGE_ROOT {
                     batch.push((*key, value.storage_root));
                 }
@@ -1838,7 +1840,7 @@ impl RootState {
         out
     }
 
-    fn split_chunk(&mut self, store: &mut Store, at: usize, low: usize, high: usize) -> Result<Split, Error> {
+    fn split_chunk(&mut self, store: &mut dyn Leaves, at: usize, low: usize, high: usize) -> Result<Split, Error> {
         let core = &mut self.core;
         let growth = &core.growths[at];
         let depth = growth.depth;
@@ -1851,7 +1853,7 @@ impl RootState {
             Some(account) => {
                 let strip = &mut core.lane.slots;
                 strip.clear();
-                stored(store.scan_storage(account, &start, end.as_ref(), |key, value| {
+                stored(store.scan_storage(account, &start, end.as_ref(), &mut |key, value| {
                     scanned += 1;
                     split_leaf(strip, depth, &mut open, key, value);
                     true
@@ -1861,7 +1863,7 @@ impl RootState {
             None => {
                 let strip = &mut core.lane.accounts;
                 strip.clear();
-                stored(store.scan_accounts(&start, end.as_ref(), |key, value| {
+                stored(store.scan_accounts(&start, end.as_ref(), &mut |key, value| {
                     scanned += 1;
                     split_leaf(strip, depth, &mut open, key, *value);
                     true
@@ -1871,7 +1873,7 @@ impl RootState {
         }
     }
 
-    fn chunk_resident(&mut self, store: &mut Store, at: usize, chunk: (usize, usize), ask: bool) -> Result<bool, Error> {
+    fn chunk_resident(&mut self, store: &mut dyn Leaves, at: usize, chunk: (usize, usize), ask: bool) -> Result<bool, Error> {
         let growth = &self.core.growths[at];
         let start = prefix_start(chunk.0, growth.depth);
         let end = prefix_end(chunk.1 - 1, growth.depth);
@@ -1885,7 +1887,7 @@ impl RootState {
         Ok(false)
     }
 
-    fn read_ahead(&mut self, store: &mut Store, at: usize, per: usize, chunks: usize) -> Result<(), Error> {
+    fn read_ahead(&mut self, store: &mut dyn Leaves, at: usize, per: usize, chunks: usize) -> Result<(), Error> {
         let mut from = self.core.growths[at].cursor;
         let mut asked = 0usize;
         while asked < chunks {
@@ -1897,7 +1899,7 @@ impl RootState {
         Ok(())
     }
 
-    fn settle_chunks(&mut self, store: &mut Store, at: usize, chunks: &[(usize, usize)]) -> Result<(), Error> {
+    fn settle_chunks(&mut self, store: &mut dyn Leaves, at: usize, chunks: &[(usize, usize)]) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         let mut idle = 0usize;
         loop {
@@ -1921,7 +1923,7 @@ impl RootState {
         Ok(())
     }
 
-    fn grow_one(&mut self, store: &mut Store, at: usize, began: u64, budget: u64) -> Result<bool, Error> {
+    fn grow_one(&mut self, store: &mut dyn Leaves, at: usize, began: u64, budget: u64) -> Result<bool, Error> {
         let patient = budget == UNLIMITED;
         let lanes = if self.config.root_lanes > 1 { self.config.root_lanes } else { 1 };
         let width = if patient { lanes * 4 } else { lanes };
@@ -2039,7 +2041,7 @@ impl RootState {
         }
     }
 
-    fn advance_all(&mut self, store: &mut Store, began: u64, budget: u64) -> Result<(), Error> {
+    fn advance_all(&mut self, store: &mut dyn Leaves, began: u64, budget: u64) -> Result<(), Error> {
         if budget != UNLIMITED {
             stored(store.prefetch_poll(false))?;
         }
@@ -2086,7 +2088,7 @@ impl RootState {
         self.core.stats = Stats::new();
     }
 
-    pub fn warm_storage(&mut self, store: &mut Store, account_key: &[u8; 32]) -> Result<[u8; 32], Error> {
+    pub fn warm_storage(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32]) -> Result<[u8; 32], Error> {
         let nothing: Vec<SlotChange> = Vec::new();
         let mut source = Source::Storage(account_key, nothing.as_slice());
         let state = match self.storage.get(account_key) {
@@ -2104,7 +2106,7 @@ impl RootState {
         Ok(root)
     }
 
-    pub fn apply(&mut self, store: &mut Store, changes: &mut ChangeSet, block: u64) -> Result<[u8; 32], Error> {
+    pub fn apply(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet, block: u64) -> Result<[u8; 32], Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -2139,7 +2141,7 @@ impl RootState {
         self.poisoned = false;
     }
 
-    fn apply_inner(&mut self, store: &mut Store, changes: &mut ChangeSet, overlay: &mut Vec<AccountOverlay>) -> Result<[u8; 32], Error> {
+    fn apply_inner(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet, overlay: &mut Vec<AccountOverlay>) -> Result<[u8; 32], Error> {
         overlay.clear();
         let account_count = changes.accounts.len();
         let slot_count = changes.slots.len();
@@ -2207,7 +2209,7 @@ impl RootState {
         }
     }
 
-    pub(crate) fn fold_core(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &mut [AccountOverlay], dirty: Option<(&[(usize, usize)], &[[u8; 32]])>, prefetch: bool) -> Result<[u8; 32], Error> {
+    pub(crate) fn fold_core(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], overlay: &mut [AccountOverlay], dirty: Option<(&[(usize, usize)], &[[u8; 32]])>, prefetch: bool) -> Result<[u8; 32], Error> {
         let began = sys::time::monotonic_nanos();
         self.rest();
         self.ready();
@@ -2299,7 +2301,7 @@ impl RootState {
         self.config.root_lanes > 1 && self.accounts.depth > ACCOUNT_TOP && overlay.len() >= ACCOUNT_LANE_MIN
     }
 
-    fn update_accounts(&mut self, store: &mut Store, overlay: &mut [AccountOverlay], plan: Option<AccountPlan>) -> Result<([u8; 32], TrieState), Error> {
+    fn update_accounts(&mut self, store: &mut dyn Leaves, overlay: &mut [AccountOverlay], plan: Option<AccountPlan>) -> Result<([u8; 32], TrieState), Error> {
         let state = self.accounts;
         let plan = match plan {
             None if self.lanes_fit(overlay) => Some(self.plan_accounts(overlay)),
@@ -2379,7 +2381,7 @@ impl RootState {
         Ok(true)
     }
 
-    fn account_lanes(&mut self, store: &mut Store, overlay: &mut [AccountOverlay], plan: AccountPlan) -> Result<Option<([u8; 32], TrieState)>, Error> {
+    fn account_lanes(&mut self, store: &mut dyn Leaves, overlay: &mut [AccountOverlay], plan: AccountPlan) -> Result<Option<([u8; 32], TrieState)>, Error> {
         let AccountPlan { state, mut work, parts, met } = plan;
         let depth = state.depth;
         for (task, done) in work.iter_mut().zip(parts.iter()) {
@@ -2426,7 +2428,7 @@ impl RootState {
                         }
                         let end = prefix_end(item.prefix, depth);
                         let mut old: Vec<Leaf<AccountValue>> = Vec::new();
-                        stored(store.scan_accounts(&prefix_start(item.prefix, depth), end.as_ref(), |key, value| {
+                        stored(store.scan_accounts(&prefix_start(item.prefix, depth), end.as_ref(), &mut |key, value| {
                             old.push(Leaf::fresh(*key, *value));
                             true
                         }))?;
@@ -2538,7 +2540,7 @@ impl RootState {
         joined
     }
 
-    fn settle_ranges(&mut self, store: &mut Store, mut needs: Vec<Need>) -> Result<(), Error> {
+    fn settle_ranges(&mut self, store: &mut dyn Leaves, mut needs: Vec<Need>) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         loop {
             let mut index = 0usize;
@@ -2564,7 +2566,7 @@ impl RootState {
         Ok(())
     }
 
-    fn run_lanes(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &mut [AccountOverlay], mut work: Vec<TrieWork>, mut plan: Option<&mut AccountPlan>) -> Result<(), Error> {
+    fn run_lanes(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], overlay: &mut [AccountOverlay], mut work: Vec<TrieWork>, mut plan: Option<&mut AccountPlan>) -> Result<(), Error> {
         work.sort_by(|left, right| right.weight.cmp(&left.weight));
         let lanes = self.config.root_lanes;
         let (parts, origin, split) = split_storage(&mut work, lanes);
@@ -2658,7 +2660,7 @@ impl RootState {
                         let prefix = task.items[item].prefix;
                         let end = prefix_end(prefix, task.depth);
                         let mut old: Vec<Leaf<U256>> = Vec::new();
-                        stored(store.scan_storage(&task.account, &prefix_start(prefix, task.depth), end.as_ref(), |key, value| {
+                        stored(store.scan_storage(&task.account, &prefix_start(prefix, task.depth), end.as_ref(), &mut |key, value| {
                             old.push(Leaf::fresh(*key, value));
                             true
                         }))?;
@@ -2668,9 +2670,10 @@ impl RootState {
                     }
                     item += 1;
                 }
-                let reader = store.reader();
                 let view = if task.depth > 0 { Some(self.core.frontier.reader(task.id)) } else { None };
-                let mut single = run_storage(&mut self.core.lane, &[view], &reader, &self.core.storage_shelf, slots, std::slice::from_ref(&*task), 0, 1);
+                let (lane, shelf) = (&mut self.core.lane, &self.core.storage_shelf);
+                let mut single = Vec::new();
+                stored(store.read(&mut |reader| single = run_storage(lane, &[view], reader, shelf, slots, std::slice::from_ref(&*task), 0, 1)))?;
                 *done = match single.pop() {
                     Some((_, Done::Storage(fresh))) if fresh.miss.is_none() => fresh,
                     _ => return Err(Error::Corrupt),
@@ -2763,7 +2766,7 @@ impl RootState {
         self.unreached.len()
     }
 
-    fn hint_slot(&mut self, store: &mut Store, account_key: &[u8; 32], slot_key: &[u8; 32]) {
+    fn hint_slot(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32], slot_key: &[u8; 32]) {
         let depth = match self.storage.get(account_key) {
             Some(state) => state.depth,
             None => 0,
@@ -2781,7 +2784,7 @@ impl RootState {
         self.core.stats.hinted_ranges += 1;
     }
 
-    pub fn hint(&mut self, store: &mut Store, touches: &[([u8; 32], Option<[u8; 32]>)]) {
+    pub fn hint(&mut self, store: &mut dyn Leaves, touches: &[([u8; 32], Option<[u8; 32]>)]) {
         let began = sys::time::monotonic_nanos();
         let landings = store.landings();
         if self.unreached.len() > 0 && self.unreached_at != landings {
@@ -2800,7 +2803,7 @@ impl RootState {
                 let prefix = prefix_of(account_key, account_depth);
                 if self.hinted_accounts.insert(prefix) {
                     let end = prefix_end(prefix, account_depth);
-                    let _ = store.prefetch_range(None, &prefix_start(prefix, account_depth), end.as_ref(), PREFETCH_PAGES);
+                    let _ = store.try_prefetch_range(None, &prefix_start(prefix, account_depth), end.as_ref(), PREFETCH_PAGES);
                     self.core.stats.hinted_ranges += 1;
                 }
             }
@@ -2808,7 +2811,7 @@ impl RootState {
         self.core.stats.hint_nanos += sys::time::monotonic_nanos() - began;
     }
 
-    fn prefetch_entry(&mut self, store: &mut Store, slots: &[SlotChange], entry: &AccountOverlay) -> bool {
+    fn prefetch_entry(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], entry: &AccountOverlay) -> bool {
         let (depth, id) = match self.storage.get(&entry.key) {
             Some(state) => (state.depth, state.id),
             None => (0, 0),
@@ -2834,7 +2837,7 @@ impl RootState {
         true
     }
 
-    fn prefetch_refreshes(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &[AccountOverlay]) {
+    fn prefetch_refreshes(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], overlay: &[AccountOverlay]) {
         let mut behind: Vec<usize> = Vec::new();
         let mut index = 0usize;
         while index < overlay.len() {
@@ -2860,12 +2863,12 @@ impl RootState {
                 continue;
             }
             let end = prefix_end(prefix, depth);
-            let _ = store.prefetch_range(None, &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
+            let _ = store.try_prefetch_range(None, &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
         }
         self.prefetch_behind(store, slots, overlay, behind);
     }
 
-    fn prefetch_behind(&mut self, store: &mut Store, slots: &[SlotChange], overlay: &[AccountOverlay], mut behind: Vec<usize>) {
+    fn prefetch_behind(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], overlay: &[AccountOverlay], mut behind: Vec<usize>) {
         while behind.len() > 0 {
             match store.prefetch_poll(true) {
                 Ok(left) => {

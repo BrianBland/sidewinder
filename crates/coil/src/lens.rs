@@ -62,7 +62,7 @@ pub(crate) fn stripes() -> Vec<Stripe> {
 }
 
 impl Lens {
-    fn reader(&self) -> StoreRead<'_> {
+    pub fn reader(&self) -> StoreRead<'_> {
         StoreRead::new(&self.index, self.accounts, self.small)
     }
 

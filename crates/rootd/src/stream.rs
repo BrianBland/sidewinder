@@ -3,7 +3,7 @@ use crate::state::{Error, RootState};
 use crate::subtrie::prefix_of;
 use crate::table::TrieState;
 use coil::changes::{AccountChange, SlotChange};
-use coil::{AccountValue, ChangeSet, Store, EMPTY_STORAGE_ROOT};
+use coil::{AccountValue, ChangeSet, Leaves, EMPTY_STORAGE_ROOT};
 use keyed::{HashMap, Keyed};
 use std::hash::{BuildHasher, Hasher};
 use u256::U256;
@@ -240,7 +240,7 @@ impl Stream {
         self.account_delta = 0;
     }
 
-    fn entry(&mut self, store: &mut Store, key: &[u8; 32], address: [u8; 20], plain: bool) -> Result<&mut Pending, Error> {
+    fn entry(&mut self, store: &mut dyn Leaves, key: &[u8; 32], address: [u8; 20], plain: bool) -> Result<&mut Pending, Error> {
         if !self.accounts.contains_key(key) {
             let existed = match store.account_hashed(key) {
                 Ok(value) => value.is_some(),
@@ -264,7 +264,7 @@ impl Stream {
         Ok(pending)
     }
 
-    fn take(&mut self, store: &mut Store, changes: &ChangeSet) -> Result<(), Error> {
+    fn take(&mut self, store: &mut dyn Leaves, changes: &ChangeSet) -> Result<(), Error> {
         for change in changes.accounts.iter() {
             let mut digest = self.digest;
             let mut wiped = false;
@@ -353,7 +353,7 @@ impl Stream {
 }
 
 impl RootState {
-    pub fn feed(&mut self, store: &mut Store, changes: &mut ChangeSet) -> Result<(), Error> {
+    pub fn feed(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -382,7 +382,7 @@ impl RootState {
         self.stream.stats
     }
 
-    pub fn fold(&mut self, store: &mut Store) -> Result<[u8; 32], Error> {
+    pub fn fold(&mut self, store: &mut dyn Leaves) -> Result<[u8; 32], Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -403,7 +403,7 @@ impl RootState {
         Ok(root)
     }
 
-    fn fold_stream(&mut self, store: &mut Store) -> Result<[u8; 32], Error> {
+    fn fold_stream(&mut self, store: &mut dyn Leaves) -> Result<[u8; 32], Error> {
         self.stream.stats.folds += 1;
         if self.stream.account_anchor.is_none() {
             self.stream.account_anchor = Some(self.accounts.count);
@@ -427,7 +427,7 @@ impl RootState {
         Ok(root)
     }
 
-    fn fold_pass(&mut self, store: &mut Store, everyone: bool) -> Result<[u8; 32], Error> {
+    fn fold_pass(&mut self, store: &mut dyn Leaves, everyone: bool) -> Result<[u8; 32], Error> {
         let depth = self.accounts.depth;
         let mut queue = std::mem::take(&mut self.stream.queue);
         let mut members: Vec<[u8; 32]> = Vec::with_capacity(queue.len());
@@ -548,7 +548,7 @@ impl RootState {
         Ok(root)
     }
 
-    pub(crate) fn finish_stream(&mut self, store: &mut Store, changes: &mut ChangeSet) -> Result<[u8; 32], Error> {
+    pub(crate) fn finish_stream(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet) -> Result<[u8; 32], Error> {
         let began = sys::time::monotonic_nanos();
         if self.stream.queue.len() > 0 {
             self.fold_stream_unguarded(store)?;
@@ -570,13 +570,13 @@ impl RootState {
         Ok(root)
     }
 
-    fn fold_stream_unguarded(&mut self, store: &mut Store) -> Result<(), Error> {
+    fn fold_stream_unguarded(&mut self, store: &mut dyn Leaves) -> Result<(), Error> {
         let root = self.fold_stream(store)?;
         self.root = root;
         Ok(())
     }
 
-    fn wiped_with_storage(&mut self, store: &mut Store) -> Result<bool, Error> {
+    fn wiped_with_storage(&mut self, store: &mut dyn Leaves) -> Result<bool, Error> {
         let wiped = std::mem::take(&mut self.stream.wiped);
         for key in wiped.iter() {
             let before = match store.account_hashed(key) {
@@ -592,7 +592,7 @@ impl RootState {
         Ok(false)
     }
 
-    fn reconcile(&mut self, store: &mut Store, changes: &ChangeSet) -> Result<(), Error> {
+    fn reconcile(&mut self, store: &mut dyn Leaves, changes: &ChangeSet) -> Result<(), Error> {
         let mut fix = ChangeSet::new();
         let mut account = 0usize;
         let mut slot = 0usize;
@@ -714,7 +714,7 @@ impl RootState {
         Ok(())
     }
 
-    fn write_back(&mut self, store: &mut Store, changes: &mut ChangeSet) -> Result<(), Error> {
+    fn write_back(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet) -> Result<(), Error> {
         let mut added = false;
         for change in changes.accounts.iter_mut() {
             if change.value.is_some() {
@@ -745,7 +745,7 @@ impl RootState {
         Ok(())
     }
 
-    pub fn abandon(&mut self, store: &mut Store) -> Result<[u8; 32], Error> {
+    pub fn abandon(&mut self, store: &mut dyn Leaves) -> Result<[u8; 32], Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }

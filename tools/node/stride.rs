@@ -16,16 +16,33 @@ struct Account {
 struct Writes {
     accounts: HashMap<Address, Account>,
     hashes: HashMap<u64, B256>,
+    below: Option<Arc<Writes>>,
 }
 
 impl Writes {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
-        self.accounts.get(address).map(|account| account.info)
+        match self.accounts.get(address) {
+            Some(account) => Some(account.info),
+            None => self.below.as_ref()?.account(address),
+        }
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
-        let account = self.accounts.get(address)?;
-        account.slots.get(&slot.0).copied().or_else(|| account.wiped.then_some(U256::ZERO))
+        if let Some(account) = self.accounts.get(address) {
+            match account.slots.get(&slot.0) {
+                Some(value) => return Some(*value),
+                None if account.wiped => return Some(U256::ZERO),
+                None => {}
+            }
+        }
+        self.below.as_ref()?.storage(address, slot)
+    }
+
+    fn hash(&self, number: u64) -> Option<B256> {
+        match self.hashes.get(&number) {
+            Some(hash) => Some(*hash),
+            None => self.below.as_ref()?.hash(number),
+        }
     }
 }
 
@@ -33,10 +50,24 @@ impl Writes {
 pub struct Layer {
     writes: Arc<Writes>,
     code: HashMap<B256, Rc<evm::Bytecode>>,
+    below: HashMap<B256, Rc<evm::Bytecode>>,
     weight: usize,
 }
 
 impl Layer {
+    fn over(below: &Layer) -> Layer {
+        Layer { writes: Arc::new(Writes { below: Some(below.writes.clone()), ..Writes::default() }), below: below.code.clone(), ..Layer::default() }
+    }
+
+    fn land(&mut self) {
+        Arc::get_mut(&mut self.writes).expect("stride lens still in use").below = None;
+        self.below = HashMap::default();
+    }
+
+    fn code(&self, hash: &B256) -> Option<Vec<u8>> {
+        self.code.get(hash).or_else(|| self.below.get(hash)).map(|code| code.bytes().to_vec())
+    }
+
     fn push(&mut self, number: u64, hash: B256, diff: StateDiff) {
         let writes = Arc::get_mut(&mut self.writes).expect("stride lens still in use");
         writes.hashes.insert(number, hash);
@@ -58,17 +89,16 @@ impl Layer {
         }
     }
 
-    fn finish(self) -> StateDiff {
-        let writes = Arc::into_inner(self.writes).expect("stride lens still in use");
-        let mut diff = StateDiff { accounts: Vec::with_capacity(writes.accounts.len()), destroyed: Vec::new(), code: self.code.into_iter().collect() };
-        for (address, account) in writes.accounts {
+    fn diff(&self) -> StateDiff {
+        let mut diff = StateDiff { accounts: Vec::with_capacity(self.writes.accounts.len()), destroyed: Vec::new(), code: self.code.iter().map(|(hash, code)| (*hash, code.clone())).collect() };
+        for (address, account) in &self.writes.accounts {
             match account.info {
-                None => diff.destroyed.push(address),
+                None => diff.destroyed.push(*address),
                 Some(info) => diff.accounts.push(AccountDiff {
-                    address,
+                    address: *address,
                     info,
                     storage_wiped: account.wiped,
-                    storage: account.slots.into_iter().map(|(key, value)| (U256(key), value)).collect(),
+                    storage: account.slots.iter().map(|(key, value)| (U256(*key), *value)).collect(),
                 }),
             }
         }
@@ -91,11 +121,11 @@ impl<T: Backing> Backing for Reads<'_, T> {
     }
 
     fn code(&mut self, hash: &B256) -> Vec<u8> {
-        self.layer.code.get(hash).map_or_else(|| self.base.code(hash), |code| code.bytes().to_vec())
+        self.layer.code(hash).unwrap_or_else(|| self.base.code(hash))
     }
 
     fn block_hash(&mut self, number: u64) -> B256 {
-        self.layer.writes.hashes.get(&number).copied().unwrap_or_else(|| self.base.block_hash(number))
+        self.layer.writes.hash(number).unwrap_or_else(|| self.base.block_hash(number))
     }
 }
 
@@ -128,11 +158,11 @@ impl<T: Source> Source for Reads<'_, T> {
     }
 
     fn code(&mut self, hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        self.layer.code.get(hash).map_or_else(|| self.base.code(hash), |code| Fetch::Ready(Some(code.bytes().to_vec())))
+        self.layer.code(hash).map_or_else(|| self.base.code(hash), |code| Fetch::Ready(Some(code)))
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
-        self.layer.writes.hashes.get(&number).copied().or_else(|| self.base.block_hash(number))
+        self.layer.writes.hash(number).or_else(|| self.base.block_hash(number))
     }
 
     fn lend(&mut self) -> Option<Arc<dyn Lens>> {
@@ -161,6 +191,9 @@ impl<T: Source> Source for Reads<'_, T> {
 }
 
 pub fn serial(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, body: node::Body, senders: Senders, layer: &Layer) -> Result<(BlockReport, StateDiff), Stop> {
+    if let Some(beside) = run.beside.take() {
+        beside.attend(&mut run.store).map_err(|error| Stop::Node(format!("state root beside execution {:?}", error)))?;
+    }
     let unread = std::cell::Cell::new(None);
     let base = follow::CoilBacking::watched(&mut run.store, &run.hashes, &unread);
     let cache = std::mem::replace(&mut run.codes, node::CodeCache::new(CODE_CACHE));
@@ -207,11 +240,6 @@ pub fn candidates<'a>(pending: &'a Shelf, chain: &chainspec::ChainConfig, mut pa
         inputs.push(Input { header, hash: block.hash, body: &block.body });
     }
     inputs
-}
-
-fn layer_weight() -> usize {
-    static WEIGHT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *WEIGHT.get_or_init(|| std::env::var("SW_LAYER_WEIGHT").ok().and_then(|text| text.parse().ok()).unwrap_or(1 << 16))
 }
 
 fn batch<'a>(run: &CoilRun, inputs: &[Input<'a>]) -> Option<Vec<Vec<&'a [u8]>>> {
@@ -312,14 +340,30 @@ fn many(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], tra
     Ok(results)
 }
 
-pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<Input>, mut prepare: impl FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>>) -> Result<Vec<Checked>, Stop> {
-    let mut layer = Layer::default();
-    let mut checked: Vec<Checked> = Vec::with_capacity(inputs.len());
-    let mut passer = None;
-    let mut withdrawn = false;
+struct Window {
+    checked: Vec<Checked>,
+    layer: Layer,
+    passer: Option<B256>,
+    withdrawn: bool,
+    entered: u64,
+}
+
+struct Worked {
+    prior: B256,
+    root: Result<B256, rootd::Error>,
+    changes: coil::ChangeSet,
+}
+
+type Prepare<'a> = dyn FnMut(&mut CoilRun, usize, u64, &B256) -> Option<Vec<Address>> + 'a;
+
+fn window(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], below: Option<&Window>, prepare: &mut Prepare) -> Result<Window, Stop> {
+    let mut layer = below.map_or_else(Layer::default, |below| Layer::over(&below.layer));
+    let mut passer = below.and_then(|below| below.passer);
+    let mut withdrawn = below.is_some_and(|below| below.withdrawn && below.passer.is_none());
+    let mut checked: Vec<Checked> = Vec::new();
     let mut entered = now_ns();
-    let reading = run.store.read_undisturbed();
-    while checked.len() < inputs.len() && layer.weight < layer_weight() {
+    let _reading = run.store.read_undisturbed();
+    while checked.len() < inputs.len() && layer.weight < run.window_slots {
         let at = checked.len();
         if at > 0 {
             run.exec_settle_nanos += run.store.stats().settle_nanos - run.exec_settle_mark;
@@ -356,14 +400,106 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: Vec<In
             checked.push(Checked { header: header.clone(), hash: *hash, transactions: report.transactions, elapsed });
         }
     }
-    drop(reading);
-    let diff = layer.finish();
+    if withdrawn {
+        let last = &checked.last().expect("stride has blocks").header;
+        passer = last.withdrawals_root.filter(|_| chain.is_active(chainspec::Fork::Isthmus, last.timestamp));
+    }
+    Ok(Window { checked, layer, passer, withdrawn, entered })
+}
+
+fn beside<T>(run: &mut CoilRun, below: &Window, during: impl FnOnce(&mut CoilRun) -> T) -> Result<(T, Worked), Stop> {
+    let number = below.checked.last().expect("stride has blocks").header.number;
+    let mut changes = coil::ChangeSet::new();
+    follow::changes_from_diff(&below.layer.diff(), &mut changes);
+    run.store.prefetch_changes(&mut changes).map_err(|error| Stop::Node(format!("commit prefetch {:?}", error)))?;
+    let idle = match run.idle_roots.take() {
+        Some(idle) => idle,
+        None => rootd::RootState::empty(rootd::Config { arena_bytes: 1 << 20, memo_leaves: 0, root_lanes: 0, ..rootd::Config::new() }).map_err(|error| Stop::Node(format!("idle roots {:?}", error)))?,
+    };
+    let mut roots = std::mem::replace(&mut run.roots, idle);
+    let prior = roots.root();
+    let parked = Arc::clone(&run.parked);
+    let helper = Arc::new(follow::Beside::new());
+    run.beside = Some(Arc::clone(&helper));
+    let (out, served, root) = std::thread::scope(|scope| {
+        let (roots, changes, theirs) = (&mut roots, &mut changes, &*helper);
+        let job = scope.spawn(move || theirs.work_out(roots, changes, number, &|| parked.nudge()));
+        let _ = helper.lend(&mut run.store);
+        let out = during(run);
+        run.beside = None;
+        let began = now_ns();
+        let served = helper.attend(&mut run.store);
+        run.beside_nanos += now_ns() - began;
+        (out, served, job.join().expect("state root beside execution"))
+    });
+    run.idle_roots = Some(std::mem::replace(&mut run.roots, roots));
+    if let Err(error) = served {
+        run.roots_dirty = true;
+        return Err(Stop::Node(format!("state root beside execution {:?}", error)));
+    }
+    Ok((out, Worked { prior, root, changes }))
+}
+
+fn settle(run: &mut CoilRun, chain: &chainspec::ChainConfig, window: Window, worked: Option<Worked>) -> Result<Vec<Checked>, Stop> {
+    let Window { mut checked, layer, entered, .. } = window;
+    let diff = layer.diff();
     let (last, earlier) = checked.split_last_mut().expect("stride has blocks");
     let natives = natives_for(chain, last.header.timestamp);
     let executed = now_ns();
-    coil_commit(run, chain, &natives, &last.header, &last.hash, node::Body::Listed(&[]), Senders::Unknown, &diff, false, entered, None, earlier)?;
+    let sealed = match worked {
+        None => None,
+        Some(Worked { prior, root: Ok(root), changes }) => Some(Rooted::Changes { prior, root, changes }),
+        Some(Worked { root: Err(error), .. }) => {
+            run.roots_dirty = true;
+            return Err(Stop::Node(format!("state root beside execution {:?}", error)));
+        }
+    };
+    coil_commit(run, chain, &natives, &last.header, &last.hash, node::Body::Listed(&[]), Senders::Unknown, &diff, false, entered, sealed, earlier)?;
     last.elapsed += now_ns() - executed;
     Ok(checked)
+}
+
+pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun)) -> (Vec<Checked>, Option<Stop>) {
+    let mut done: Vec<Checked> = Vec::with_capacity(inputs.len());
+    let mut held: Option<Window> = None;
+    let stop = loop {
+        let at = done.len() + held.as_ref().map_or(0, |window| window.checked.len());
+        let left = &inputs[at..];
+        let mut prepare = |run: &mut CoilRun, index: usize, number: u64, hash: &B256| prepare(run, at + index, number, hash);
+        let (settled, next) = match held.take() {
+            None => (None, window(run, chain, left, None, &mut prepare)),
+            Some(below) if left.is_empty() || !run.overlap => match settle(run, chain, below, None) {
+                Ok(checked) => {
+                    done.extend(checked);
+                    committed(run);
+                    if left.is_empty() {
+                        break None;
+                    }
+                    continue;
+                }
+                Err(stop) => break Some(stop),
+            },
+            Some(below) => match beside(run, &below, |run| window(run, chain, left, Some(&below), &mut prepare)) {
+                Ok((next, worked)) => (Some((below, worked)), next),
+                Err(stop) => break Some(stop),
+            },
+        };
+        if let Some((below, worked)) = settled {
+            match settle(run, chain, below, Some(worked)) {
+                Ok(checked) => done.extend(checked),
+                Err(stop) => break Some(stop),
+            }
+            committed(run);
+        }
+        match next {
+            Ok(mut window) => {
+                window.layer.land();
+                held = Some(window);
+            }
+            Err(stop) => break Some(stop),
+        }
+    };
+    (done, stop)
 }
 
 pub struct Replay {
@@ -371,6 +507,8 @@ pub struct Replay {
     codes: keyed::HashSet<B256>,
     batches: usize,
     blocks: usize,
+    turns: usize,
+    windows: usize,
 }
 
 impl Replay {
@@ -387,7 +525,7 @@ impl Replay {
         run.parallel = parallel;
         run.runahead = parallel > 0;
         let codes = changes.codes.iter().map(|code| code.hash).collect();
-        Replay { run, codes, batches: 0, blocks: 0 }
+        Replay { run, codes, batches: 0, blocks: 0, turns: 0, windows: 0 }
     }
 
     pub fn record(&mut self, diff: &StateDiff) {
@@ -407,13 +545,37 @@ impl Replay {
                 1 => header.receipts_root[14] ^= 1,
                 _ => header.logs_bloom[75] ^= 1,
             }
-            match execute(&mut self.run, chain, inputs, |_, index, _, _| Some(blocks[index].3.clone())) {
-                Err(Stop::Block(reason)) => assert_eq!(reason, format!("verification mismatch at {}", blocks[bad].1.number)),
+            match execute(&mut self.run, chain, &inputs, &mut |_, index, _, _| Some(blocks[index].3.clone()), &mut |_| {}) {
+                (done, Some(Stop::Block(reason))) if done.is_empty() => assert_eq!(reason, format!("verification mismatch at {}", blocks[bad].1.number)),
                 _ => panic!("bad header at position {}", bad),
             }
             assert_eq!(self.run.store.head().hash, head);
             assert_eq!(self.run.roots.root(), root);
         }
+    }
+
+    fn stride(&mut self, chain: &chainspec::ChainConfig, batch: &[(B256, ExecHeader, Vec<u8>, Vec<Address>)]) -> usize {
+        let mut inputs: Vec<_> = batch.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, body }).collect();
+        self.turns += 1;
+        self.run.window_slots = if self.turns % 3 == 1 { 1 << 16 } else { 1 };
+        let bad = (self.turns % 3 == 0).then_some(batch.len() * 2 / 3);
+        if let Some(bad) = bad {
+            inputs[bad].header.gas_used ^= 1;
+        }
+        let mut heads = Vec::new();
+        let (done, stop) = execute(&mut self.run, chain, &inputs, &mut |_, index, _, _| Some(batch[index].3.clone()), &mut |run| heads.push(run.store.head()));
+        match (bad, stop) {
+            (None, None) => assert_eq!(done.len(), batch.len()),
+            (Some(bad), Some(Stop::Block(reason))) => {
+                assert_eq!(reason, format!("verification mismatch at {}", batch[bad].1.number));
+                assert!(done.len() <= bad);
+            }
+            (_, stop) => panic!("stride at {}: {}", batch[0].1.number, stop.map_or(String::from("a bad header passed"), |stop| stop.reason())),
+        }
+        self.windows += heads.len();
+        assert!(heads.iter().all(|head| batch.iter().any(|(hash, header, _, _)| *hash == head.hash && header.number == head.number)));
+        assert_eq!(heads.last().map(|head| head.number), done.last().map(|block| block.header.number));
+        done.len()
     }
 
     pub fn check(&mut self, chain: &chainspec::ChainConfig, blocks: &[(B256, ExecHeader, Vec<u8>, Vec<Address>)], width: usize) {
@@ -422,12 +584,7 @@ impl Replay {
         let mut at = 0;
         while at < blocks.len() {
             let batch = &blocks[at..blocks.len().min(at + width)];
-            let inputs = batch.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, body }).collect();
-            let count = if batch.len() > 1 {
-                execute(&mut self.run, chain, inputs, |_, index, _, _| Some(batch[index].3.clone())).unwrap_or_else(|error| panic!("stride at {}: {}", batch[0].1.number, error.reason())).len()
-            } else {
-                0
-            };
+            let count = if batch.len() > 1 { self.stride(chain, batch) } else { 0 };
             if count == 0 {
                 let (hash, header, body, senders) = &batch[0];
                 let natives = natives_for(chain, header.timestamp);
@@ -482,7 +639,7 @@ impl Replay {
             assert!(store.code(hash, &mut b).unwrap());
             assert!(a == b, "code {:?}", hash);
         }
-        println!("F\tstride_check\treceipts={} strides={} strided={} accounts={} slots={} codes={} equal", total, self.batches, self.blocks, actual.len(), count, self.codes.len());
+        println!("F\tstride_check\twindows={} receipts={} strides={} strided={} accounts={} slots={} codes={} equal", self.windows, total, self.batches, self.blocks, actual.len(), count, self.codes.len());
     }
 }
 
@@ -505,7 +662,7 @@ fn recreation_hides_both_stored_and_uncommitted_slots() {
     assert_eq!(layer.writes.storage(&address, &U256::ZERO), Some(U256::ZERO));
     assert_eq!(layer.writes.storage(&address, &U256::from_u64(2)), Some(U256::ZERO));
     assert_eq!(layer.writes.storage(&address, &U256::ONE), Some(U256::ONE));
-    let diff = layer.finish();
+    let diff = layer.diff();
     assert!(diff.destroyed.is_empty());
     assert!(diff.accounts[0].storage_wiped);
     assert_eq!(diff.accounts[0].storage, vec![(U256::ONE, U256::ONE)]);

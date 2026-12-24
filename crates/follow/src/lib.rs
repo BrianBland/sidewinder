@@ -1,4 +1,5 @@
 pub mod backing;
+pub mod beside;
 pub mod build;
 pub mod commit;
 pub mod gossip;
@@ -18,6 +19,7 @@ mod tests;
 mod warmth;
 
 pub use backing::{Beneath, CoilBacking};
+pub use beside::Beside;
 pub use build::CrewSpeculator;
 pub use commit::adopt_storage_roots;
 pub use commit::changes_from_diff;

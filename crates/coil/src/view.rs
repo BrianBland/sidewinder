@@ -56,6 +56,29 @@ impl<'a> StoreRead<'a> {
         }
     }
 
+    pub fn holds(&self, page: u64) -> bool {
+        self.pool.page(page).is_some()
+    }
+
+    pub fn range(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(u64, u64), Miss> {
+        let target = match account_key {
+            None => self.accounts,
+            Some(account_key) => match self.account(account_key)? {
+                Some((_, Locator { kind: LOCATOR_SMALL, .. })) => {
+                    let page = self.small.page_of(account_key);
+                    return Ok((page, page + 1));
+                }
+                Some((_, Locator { kind: LOCATOR_EXTENT, base, bits, .. })) => Segment { base, bits, kind: page::KIND_SLOT },
+                _ => return Ok((0, 0)),
+            },
+        };
+        let (first, last) = (target.bucket(start), target.last_bucket(end));
+        if last < first {
+            return Ok((0, 0));
+        }
+        Ok((target.base + first, target.base + first + (last - first + 1).min(limit)))
+    }
+
     pub fn account(&self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Miss> {
         let accounts = self.accounts;
         match self.find(&accounts, key)? {
