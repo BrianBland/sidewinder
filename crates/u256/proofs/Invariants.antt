@@ -4,11 +4,12 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero
 from Rattle.u256.crate.given use
     arith-impl-U256-exp-given, bits-impl-U256-leading_zeros-given, bits-impl-U256-lt-given,
-    div-add_back-given, div-by_limb-given, div-overflowing_step-given, div-step-given, shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
+    div-add_back-given, div-by_limb-given, div-long-given, div-overflowing_step-given, div-step-given, shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
+from Rattle.u256.crate.proofs.Longs use norm
 from Rattle.u256.crate.proofs.Short use Short
 from Rattle.u256.crate.proofs.Words use Blank, Extended, Filled
 from Rattle.u256.specs use Prepared, clz, number, value, wide
-from native.List use get_elem?
+from native.List use get_elem?, get_or
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -96,4 +97,29 @@ div-step generics = record {
           ≡ number (take now.index (now.args.next ∷ now.rest-initial.old))
             + 2 ^ (64 * now.index) * (now.carry + cond now.borrow 1 0));
   loop-index-measure = λ now. generics.M - now.index;
+}
+
+abbrev pub div-long {𝓁} : (generics : _) → div-long-given {𝓁, _} generics
+div-long generics = record {
+  loop-index = λ now. (1 ≤ now.index) × (now.index ≤ generics.M)
+      × (number (take now.index now.scaled) ≡ number (take now.index now.divisor.now.scaled.field-0))
+      × (number (drop (generics.M - now.index) now.rest)
+          ≡ number (drop (generics.N + 1 - now.index) now.numerator.now) * 2 ^ now.shift
+            + get_or now.numerator.now (generics.N - now.index) 0 / 2 ^ (64 - now.shift));
+  loop-index-measure = λ now. generics.M - now.index;
+  loop-position = λ now. (now.position + generics.M ≤ generics.N + 1)
+      × (2 ≤ generics.M → generics.M ≤ 4 → generics.M ≤ generics.N
+          → Prepared (value now.divisor.now.value) (value now.divisor.now.scaled) now.divisor.now.inverse
+              now.divisor.now.shift
+          → 2 ^ (64 * (generics.M - 1)) ≤ value now.divisor.now.value
+          → value now.divisor.now.value < 2 ^ (64 * generics.M)
+          → (number now.rest < number now.scaled)
+            × (number (drop now.position now.quotient) * number now.scaled + number now.rest
+                ≡ norm now.numerator.now now.shift now.position));
+  loop-position-measure = λ now. now.position;
+  loop-index-2 = λ now. (now.index ≤ generics.M) × (number (drop now.index now.remainder) ≡ 0)
+      × (2 ^ now.shift * number (take now.index now.remainder) + get_or now.rest 0 0 % 2 ^ now.shift
+          ≡ number (take now.index now.rest)
+            + 2 ^ (64 * now.index) * (get_or now.rest now.index 0 % 2 ^ now.shift));
+  loop-index-2-measure = λ now. generics.M - now.index;
 }

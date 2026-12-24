@@ -1,0 +1,340 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, has_some
+from Rattle.u256.crate.proofs.Limbs use at_get, step, stop
+from Rattle.u256.crate.proofs.Newton use floor_unique
+from Rattle.u256.crate.proofs.Scale use halves, joined, shifted
+from Rattle.u256.crate.proofs.Short use upper_small
+from Rattle.u256.crate.proofs.Sums use number_small, split, take_all, take_next, weight_next
+from Rattle.u256.specs use Prepared, number, reciprocal_wide
+from RattleGenerated.Prelude use
+    List, Some, [], bit_and, bit_or, drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_or-zero, bit_or_comm, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-pos
+from native.List use
+    drop-set_of_lt, get_elem?, get_or, get_or-eq_default, get_or-replicate, length-replicate, replicate, set,
+    take-set_of_le
+from native.Nat use mod-add-div, mod-eq_of_lt, mod-lt, mod-mul-mod, mul-le-mul_left, mul-le-mul_right, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub norm : List ℕ → ℕ → ℕ → ℕ
+norm n s zero = number n * 2 ^ s
+norm n s (suc k) = number (drop (suc k) n) * 2 ^ s + get_or n k 0 / 2 ^ (64 - s)
+
+all_zero : (xs : List ℕ) → ((i x : ℕ) → get_elem? xs i ≡ Some x → x ≡ 0) → number xs ≡ 0
+all_zero [] none = refl
+all_zero (y ∷ ys) none =
+    let first = none 0 y refl in
+    let rest = all_zero ys (λ i x here. none (suc i) x here) in
+    omega (first, rest)
+
+pub blank : (count : ℕ) → number (replicate count 0) ≡ 0
+blank count =
+    let zeros : List ℕ = replicate count 0 in
+    let size : length zeros ≡ count = length-replicate count 0 in
+    all_zero zeros (λ i x here.
+        let bound = at_bound zeros i here in
+        sym (at_get zeros i x here) ∙ get_or-replicate {A = ℕ} 0 0 count (omega (bound, size)))
+
+pub tail_zero : (xs : List ℕ) (k : ℕ) → number xs ≡ 0 → number (drop k xs) ≡ 0
+tail_zero xs k none =
+    let parts = split xs k in
+    let sides : (number (drop k xs) ≡ 0) ⊎ (1 ≤ number (drop k xs)) = omega in
+    elim sides [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_left (2 ^ (64 * k)) more, parts, none, two-pow-pos (64 * k)))
+    ]
+
+pub drop_small : (xs : List ℕ) (count k : ℕ) → k ≤ count → length xs ≡ count
+    → ((index item : ℕ) → get_elem? xs index ≡ Some item → item < 2 ^ 64)
+    → number (drop k xs) < 2 ^ (64 * (count - k))
+drop_small xs count k fits size small =
+    let parts = split xs k in
+    let whole = number_small xs count size small in
+    let same : 64 * count ≡ 64 * k + 64 * (count - k) = omega fits in
+    let power = ap (λ e. 2 ^ e) same ∙ pow-add 2 (64 * k) (64 * (count - k)) in
+    let sides : (number (drop k xs) < 2 ^ (64 * (count - k))) ⊎ (2 ^ (64 * (count - k)) ≤ number (drop k xs)) =
+        omega in
+    elim sides [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_left (2 ^ (64 * k)) more, parts, whole, power))
+    ]
+
+pub copy_next : (local source : List ℕ) (i j v : ℕ) → j ≡ suc i → i < length local
+    → get_elem? source i ≡ Some v → number (take i local) ≡ number (take i source)
+    → number (take j (set local i v)) ≡ number (take j source)
+copy_next local source i j v jis bound here old =
+    let written = take_next (set local i v) i v (at_set_same local i v bound) in
+    let before = ap number (take-set_of_le i local i v omega) in
+    let other = take_next source i v here in
+    let whole : number (take (suc i) (set local i v)) ≡ number (take (suc i) source) =
+        omega (written, before, other, old) in
+    subst (λ k. number (take k (set local i v)) ≡ number (take k source)) (sym jis) whole
+
+pub fill_init : (n : List ℕ) (m count s x v dn : ℕ) → 1 ≤ m → 1 ≤ count → length n ≡ count → dn ≡ count
+    → get_elem? n (count - 1) ≡ Some x → v ≡ x / 2 ^ (64 - s)
+    → number (drop (m - 1) (set (replicate m 0) (m - 1) v))
+        ≡ number (drop dn n) * 2 ^ s + get_or n (count - 1) 0 / 2 ^ (64 - s)
+fill_init n m count s x v dn wide some size dnis xis vis =
+    let zeros : List ℕ = replicate m 0 in
+    let lz : length zeros ≡ m = length-replicate m 0 in
+    let rd = ap number (step (set zeros (m - 1) v) (m - 1) v (drop (suc (m - 1)) zeros)
+        (at_set_same zeros (m - 1) v (omega (lz, wide))) (drop-set_of_lt (suc (m - 1)) zeros (m - 1) v omega)) in
+    let tz = tail_zero zeros (suc (m - 1)) (blank m) in
+    let dz = ap number (stop n count size) in
+    let gx = at_get n (count - 1) x xis in
+    let canon : number (drop (m - 1) (set zeros (m - 1) v)) ≡ number (drop count n) * 2 ^ s + x / 2 ^ (64 - s) =
+        omega (rd, tz, ap (λ c. c * 2 ^ s) dz, vis) in
+    cc (canon, dnis, gx)
+
+pub fill_next : (n rest : List ℕ) (s x y up word a j oj on og nj nn ng ng2 : ℕ)
+    → oj ≡ suc j → on ≡ suc a → og ≡ a → nj ≡ j → nn ≡ a → suc ng ≡ a → ng2 ≡ ng
+    → j < length rest → get_elem? n a ≡ Some x → get_elem? n ng ≡ Some y → y < 2 ^ 64 → s < 64
+    → up ≡ y / 2 ^ (64 - s) → word ≡ bit_or (x * 2 ^ s % 2 ^ 64) up
+    → number (drop oj rest) ≡ number (drop on n) * 2 ^ s + get_or n og 0 / 2 ^ (64 - s)
+    → number (drop nj (set rest j word)) ≡ number (drop nn n) * 2 ^ s + get_or n ng2 0 / 2 ^ (64 - s)
+fill_next n rest s x y up word a j oj on og nj nn ng ng2 e1 e2 e3 e4 e5 e6 e7 bound xis yis ys small upis wordis
+    old =
+    let gx = at_get n a x xis in
+    let gy = at_get n ng y yis in
+    let old2 : number (drop (suc j) rest) ≡ number (drop (suc a) n) * 2 ^ s + x / 2 ^ (64 - s) =
+        cc (old, e1, e2, e3, gx) in
+    let rd = ap number (step (set rest j word) j word (drop (suc j) rest) (at_set_same rest j word bound)
+        (drop-set_of_lt (suc j) rest j word omega)) in
+    let nd = ap number (step n a x (drop (suc a) n) xis refl) in
+    let both = joined x y s ys small in
+    let word2 = wordis ∙ ap (λ u. bit_or (x * 2 ^ s % 2 ^ 64) u) upis in
+    let new2 : number (drop j (set rest j word)) ≡ number (drop a n) * 2 ^ s + y / 2 ^ (64 - s) =
+        omega (rd, ap (λ c. c * 2 ^ s) nd, old2, both, word2) in
+    cc (new2, e4, e5, e7, gy)
+
+pub scaled_is : (local source : List ℕ) (i m : ℕ) → i ≡ m → length local ≡ m
+    → number (take i local) ≡ number (take i source) → number source < 2 ^ (64 * m)
+    → number local ≡ number source
+scaled_is local source i m iis size same small =
+    let whole : number (take m local) ≡ number (take m source) = cc (same, iis) in
+    let all = take_all local m size in
+    let parts = split source m in
+    let sides : (number (drop m source) ≡ 0) ⊎ (1 ≤ number (drop m source)) = omega in
+    elim sides [
+      | inl none ↦ omega (whole, all, parts, ap (λ t. 2 ^ (64 * m) * t) none)
+      | inr more ↦ absurd (omega (mul-le-mul_left (2 ^ (64 * m)) more, parts, small))
+    ]
+
+pub long_ready : (m size scaled inverse raw s : ℕ) → 2 ≤ m → m ≤ 4 → s ≡ bit_and raw 63
+    → Prepared size scaled inverse raw → scaled < 2 ^ 256 → 2 ^ (64 * (m - 1)) ≤ size → size < 2 ^ (64 * m)
+    → (s < 64) × (scaled ≡ size * 2 ^ s) × (2 ^ (64 * m - 1) ≤ scaled) × (scaled < 2 ^ (64 * m))
+        × (inverse ≡ reciprocal_wide (scaled / 2 ^ (64 * (m - 2))))
+long_ready m size scaled inverse raw s wide most sis ready fits low high =
+    let same : s ≡ raw = omega (sis ∙ bit_and-two-pow-sub-one 6 raw, ready.0) in
+    let ss : s < 64 = omega (same, ready.0) in
+    let value = ready.1 ∙ ap (λ k. size * 2 ^ k) (sym same) in
+    let sides : (m ≡ 2) ⊎ ((m ≡ 3) ⊎ (m ≡ 4)) = omega in
+    elim sides [
+      | inl two ↦
+          let p = ready.3 (subst (λ k. 2 ^ (64 * (k - 1)) ≤ size) two low)
+              (subst (λ k. size < 2 ^ (64 * k)) two high) in
+          let whole : scaled ≡ scaled / 2 ^ (64 * (2 - 2)) = omega in
+          subst (λ k. (s < 64) × (scaled ≡ size * 2 ^ s) × (2 ^ (64 * k - 1) ≤ scaled) × (scaled < 2 ^ (64 * k))
+              × (inverse ≡ reciprocal_wide (scaled / 2 ^ (64 * (k - 2))))) (sym two)
+              (ss, value, p.0, p.1, p.2 ∙ ap (λ t. reciprocal_wide t) whole)
+      | inr rest ↦ elim rest [
+          | inl three ↦
+              let p = ready.4 (subst (λ k. 2 ^ (64 * (k - 1)) ≤ size) three low)
+                  (subst (λ k. size < 2 ^ (64 * k)) three high) in
+              subst (λ k. (s < 64) × (scaled ≡ size * 2 ^ s) × (2 ^ (64 * k - 1) ≤ scaled)
+                  × (scaled < 2 ^ (64 * k)) × (inverse ≡ reciprocal_wide (scaled / 2 ^ (64 * (k - 2)))))
+                  (sym three) (ss, value, p.0, p.1, p.2)
+          | inr four ↦
+              let p = ready.5 (subst (λ k. 2 ^ (64 * (k - 1)) ≤ size) four low) in
+              subst (λ k. (s < 64) × (scaled ≡ size * 2 ^ s) × (2 ^ (64 * k - 1) ≤ scaled)
+                  × (scaled < 2 ^ (64 * k)) × (inverse ≡ reciprocal_wide (scaled / 2 ^ (64 * (k - 2)))))
+                  (sym four) (ss, value, p.0, fits, p.1)
+        ]
+    ]
+
+pub long_start : (n rest quotient : List ℕ) (m count s local p dn gn : ℕ) → 2 ≤ m → m ≤ count
+    → length n ≡ count → ((index item : ℕ) → get_elem? n index ≡ Some item → item < 2 ^ 64) → s < 64
+    → p ≡ suc (count - m) → dn ≡ suc (count - m) → gn ≡ count - m
+    → number rest ≡ number (drop dn n) * 2 ^ s + get_or n gn 0 / 2 ^ (64 - s)
+    → number (drop p quotient) ≡ 0 → 2 ^ (64 * m - 1) ≤ local
+    → (number rest < local) × (number (drop p quotient) * local + number rest ≡ norm n s p)
+long_start n rest quotient m count s local p dn gn wide fits size small ss pis dnis gnis old blank_tail normal =
+    let k = count - m in
+    let canon : number rest ≡ number (drop (suc k) n) * 2 ^ s + get_or n k 0 / 2 ^ (64 - s) =
+        cc (old, dnis, gnis) in
+    let ds = drop_small n count (suc k) (omega (wide, fits)) size small in
+    let exponent : 64 * (count - suc k) ≡ 64 * (m - 1) = omega (wide, fits) in
+    let weight = ap (λ t. 2 ^ t * 2 ^ s) exponent in
+    let found = has_some n k (omega (size, wide, fits)) in
+    let gx = at_get n k found.0 found.1 in
+    let above = subst (λ t. t / 2 ^ (64 - s) < 2 ^ s) (sym gx)
+        (upper_small found.0 s (small k found.0 found.1) ss) in
+    let lift = mul-le-mul_right (2 ^ s) ds in
+    let most : s ≤ 63 = omega ss in
+    let cap = mul-le-mul_left (2 ^ (64 * (m - 1))) (two-pow-le-two-pow s 63 most) in
+    let same : 64 * m - 1 ≡ 64 * (m - 1) + 63 = omega wide in
+    let big = ap (λ e. 2 ^ e) same ∙ pow-add 2 (64 * (m - 1)) 63 in
+    let bound : number rest < local = omega (canon, above, lift, weight, cap, big, normal) in
+    let none : number (drop (suc k) quotient) ≡ 0 = cc (blank_tail, pis) in
+    let sum : number (drop (suc k) quotient) * local + number rest ≡ norm n s (suc k) =
+        omega (ap (λ t. t * local) none, canon) in
+    (bound, subst (λ t. number (drop t quotient) * local + number rest ≡ norm n s t) (sym pis) sum)
+
+pub long_next : (p2 : ℕ) (n quotient : List ℕ) (s p local rest rest2 q x next lowerv : ℕ)
+    → p ≡ suc p2 → p2 < length quotient → s < 64 → get_elem? n p2 ≡ Some x
+    → ((0 < p2) × ((y : ℕ) × (get_elem? n (p2 - 1) ≡ Some y) × (y < 2 ^ 64) × (lowerv ≡ y / 2 ^ (64 - s))))
+        ⊎ ((p2 ≤ 0) × (lowerv ≡ 0))
+    → next ≡ bit_or (x * 2 ^ s % 2 ^ 64) lowerv
+    → number (drop p quotient) * local + rest ≡ norm n s p
+    → q * local + rest2 ≡ rest * 2 ^ 64 + next
+    → number (drop p2 (set quotient p2 q)) * local + rest2 ≡ norm n s p2
+long_next zero n quotient s p local rest rest2 q x next lowerv pis bound small xis lower nextis old division =
+    let old2 : number (drop 1 quotient) * local + rest
+        ≡ number (drop 1 n) * 2 ^ s + get_or n 0 0 / 2 ^ (64 - s) =
+        subst (λ k. number (drop k quotient) * local + rest ≡ norm n s k) pis old in
+    let gx = at_get n 0 x xis in
+    let old3 : number (drop 1 quotient) * local + rest ≡ number (drop 1 n) * 2 ^ s + x / 2 ^ (64 - s) =
+        cc (old2, gx) in
+    let qd : number (set quotient 0 q) ≡ q + 2 ^ 64 * number (drop 1 quotient) =
+        ap number (step (set quotient 0 q) 0 q (drop 1 quotient) (at_set_same quotient 0 q bound)
+            (drop-set_of_lt 1 quotient 0 q omega)) in
+    let nd : number n ≡ x + 2 ^ 64 * number (drop 1 n) = ap number (step n 0 x (drop 1 n) xis refl) in
+    let none : lowerv ≡ 0 = elim lower [
+      | inl some ↦ absurd (omega some.0)
+      | inr gone ↦ gone.1
+    ] in
+    let next2 = nextis ∙ ap (λ u. bit_or (x * 2 ^ s % 2 ^ 64) u) none ∙ bit_or-zero (x * 2 ^ s % 2 ^ 64) in
+    let moved = shifted x s small in
+    let done : number (set quotient 0 q) * local + rest2 ≡ number n * 2 ^ s =
+        omega (ap (λ c. c * local) qd, ap (λ c. c * 2 ^ s) nd, old3, next2, moved, division) in
+    done
+long_next (suc k) n quotient s p local rest rest2 q x next lowerv pis bound small xis lower nextis old division =
+    let old2 : number (drop (suc (suc k)) quotient) * local + rest
+        ≡ number (drop (suc (suc k)) n) * 2 ^ s + get_or n (suc k) 0 / 2 ^ (64 - s) =
+        subst (λ t. number (drop t quotient) * local + rest ≡ norm n s t) pis old in
+    let gx = at_get n (suc k) x xis in
+    let old3 : number (drop (suc (suc k)) quotient) * local + rest
+        ≡ number (drop (suc (suc k)) n) * 2 ^ s + x / 2 ^ (64 - s) = cc (old2, gx) in
+    let qd = ap number (step (set quotient (suc k) q) (suc k) q (drop (suc (suc k)) quotient)
+        (at_set_same quotient (suc k) q bound) (drop-set_of_lt (suc (suc k)) quotient (suc k) q omega)) in
+    let nd = ap number (step n (suc k) x (drop (suc (suc k)) n) xis refl) in
+    elim lower [
+      | inl some ↦
+          let y = some.1.0 in
+          let before : suc k - 1 ≡ k = omega in
+          let gy : get_or n k 0 ≡ y = cc (at_get n (suc k - 1) y some.1.1, before) in
+          let both = joined x y s some.1.2 small in
+          let next2 = nextis ∙ ap (λ u. bit_or (x * 2 ^ s % 2 ^ 64) u) some.1.3 in
+          let canon : number (drop (suc k) (set quotient (suc k) q)) * local + rest2
+              ≡ number (drop (suc k) n) * 2 ^ s + y / 2 ^ (64 - s) =
+              omega (ap (λ c. c * local) qd, ap (λ c. c * 2 ^ s) nd, old3, next2, both, division) in
+          let done : number (drop (suc k) (set quotient (suc k) q)) * local + rest2
+              ≡ number (drop (suc k) n) * 2 ^ s + get_or n k 0 / 2 ^ (64 - s) = cc (canon, gy) in
+          done
+      | inr gone ↦ absurd (omega gone.0)
+    ]
+
+pub unshift_word : (x u s word : ℕ) → x < 2 ^ 64 → s < 64
+    → word ≡ bit_or (x / 2 ^ s) ((u * 2 ^ 1 % 2 ^ 64 * 2 ^ (63 - s)) % 2 ^ 64)
+    → 2 ^ s * word + x % 2 ^ s ≡ x + 2 ^ 64 * (u % 2 ^ s)
+unshift_word x u s word xs small wordis =
+    let whole = halves s small in
+    let same : 64 - s ≡ 1 + (63 - s) = omega small in
+    let twice = ap (λ e. 2 ^ e) same ∙ pow-add 2 1 (63 - s) in
+    let merged = mod-mul-mod (u * 2 ^ 1) (2 ^ (63 - s)) (2 ^ 64) in
+    let us = mod-add-div u (2 ^ s) in
+    let ulow : u % 2 ^ s < 2 ^ s = mod-lt u (two-pow-pos s) in
+    let spread = ap (λ t. t * 2 ^ (64 - s)) us in
+    let lifted = ap (λ t. t * (u / 2 ^ s)) whole in
+    let cap = mul-le-mul_right (2 ^ (64 - s)) ulow in
+    let doubled = ap (λ t. u * t) twice in
+    let cut : u * 2 ^ 1 * 2 ^ (63 - s) % 2 ^ 64 ≡ u % 2 ^ s * 2 ^ (64 - s) =
+        omega (doubled, spread, lifted, cap, whole) in
+    let high = merged ∙ cut in
+    let xsplit = mod-add-div x (2 ^ s) in
+    let sides : (x / 2 ^ s < 2 ^ (64 - s)) ⊎ (2 ^ (64 - s) ≤ x / 2 ^ s) = omega in
+    let fits : x / 2 ^ s < 2 ^ (64 - s) = elim sides [
+      | inl fine ↦ fine
+      | inr big ↦ absurd (omega (mul-le-mul_left (2 ^ s) big, xsplit, whole, xs))
+    ] in
+    let sum = wordis ∙ ap (λ t. bit_or (x / 2 ^ s) t) high
+        ∙ bit_or_comm (x / 2 ^ s) (u % 2 ^ s * 2 ^ (64 - s))
+        ∙ mul-two-pow-bit_or (64 - s) (u % 2 ^ s) (x / 2 ^ s) fits in
+    let scaled = ap (λ t. 2 ^ s * t) sum in
+    let moved = ap (λ t. t * (u % 2 ^ s)) whole in
+    omega (scaled, moved, xsplit)
+
+pub tail_next : (rem rest : List ℕ) (s i j x u v word g0 : ℕ) → j ≡ suc i → i < length rem
+    → get_elem? rem i ≡ Some v → get_elem? rest i ≡ Some x → x < 2 ^ 64 → s < 64 → u ≡ get_or rest j 0
+    → word ≡ bit_or (x / 2 ^ s) ((u * 2 ^ 1 % 2 ^ 64 * 2 ^ (63 - s)) % 2 ^ 64)
+    → number (drop i rem) ≡ 0
+    → 2 ^ s * number (take i rem) + g0 ≡ number (take i rest) + 2 ^ (64 * i) * (get_or rest i 0 % 2 ^ s)
+    → (number (drop j (set rem i word)) ≡ 0)
+      × (2 ^ s * number (take j (set rem i word)) + g0
+          ≡ number (take j rest) + 2 ^ (64 * j) * (get_or rest j 0 % 2 ^ s))
+tail_next rem rest s i j x u v word g0 jis bound vis xis xs small uis wordis none old =
+    let rd = ap number (step rem i v (drop (suc i) rem) vis refl) in
+    let kept_tail = ap number (drop-set_of_lt (suc i) rem i word omega) in
+    let z : number (drop (suc i) (set rem i word)) ≡ 0 = omega (rd, kept_tail, none) in
+    let written = take_next (set rem i word) i word (at_set_same rem i word bound) in
+    let before = ap number (take-set_of_le i rem i word omega) in
+    let source = take_next rest i x xis in
+    let gx = at_get rest i x xis in
+    let un = unshift_word x u s word xs small wordis in
+    let old2 : 2 ^ s * number (take i rem) + g0 ≡ number (take i rest) + 2 ^ (64 * i) * (x % 2 ^ s) =
+        cc (old, gx) in
+    let f1 = ap (λ t. 2 ^ s * t) written in
+    let f2 = ap (λ t. 2 ^ s * t) before in
+    let f3 = ap (λ t. 2 ^ (64 * i) * t) un in
+    let f4 = ap (λ t. t * (u % 2 ^ s)) (weight_next i) in
+    let canon : 2 ^ s * number (take (suc i) (set rem i word)) + g0
+        ≡ number (take (suc i) rest) + 2 ^ (64 * suc i) * (u % 2 ^ s) =
+        omega (f1, f2, f3, f4, source, old2) in
+    (cc (z, jis), cc (canon, jis, uis))
+
+pub unscale : (total taken size left shift : ℕ) → taken * (size * 2 ^ shift) + left ≡ total * 2 ^ shift
+    → left < size * 2 ^ shift → (taken * size + left / 2 ^ shift ≡ total) × (left / 2 ^ shift < size)
+unscale total taken size left shift full under =
+    let power = two-pow-pos shift in
+    let used = taken * size in
+    let sides : (used ≤ total) ⊎ (total + 1 ≤ used) = omega in
+    let fits : used ≤ total = elim sides [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_right (2 ^ shift) more, full, power))
+    ] in
+    let w = total - used in
+    let sum : w + used ≡ total = omega fits in
+    let scaled_sum = ap (λ c. c * 2 ^ shift) sum in
+    let floor = floor_unique left (2 ^ shift) w power (omega (scaled_sum, full))
+        (omega (scaled_sum, full, power)) in
+    let parts : (w < size) ⊎ (size ≤ w) = omega in
+    let bound : w < size = elim parts [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_right (2 ^ shift) more, scaled_sum, full, under))
+    ] in
+    (omega (floor, sum), omega (floor, bound))
+
+pub long_done : (n quotient rem rest : List ℕ) (i m s size local g0 : ℕ) → i ≡ m → length rest ≡ m
+    → number (drop i rem) ≡ 0
+    → 2 ^ s * number (take i rem) + g0 ≡ number (take i rest) + 2 ^ (64 * i) * (get_or rest i 0 % 2 ^ s)
+    → g0 < 2 ^ s → local ≡ size * 2 ^ s → number rest < local
+    → number quotient * local + number rest ≡ number n * 2 ^ s
+    → (number quotient * size + number rem ≡ number n) × (number rem < size)
+long_done n quotient rem rest i m s size local g0 iis size_rest none sum small localis under total =
+    let z : number (drop m rem) ≡ 0 = cc (none, iis) in
+    let sum2 : 2 ^ s * number (take m rem) + g0
+        ≡ number (take m rest) + 2 ^ (64 * m) * (get_or rest m 0 % 2 ^ s) = cc (sum, iis) in
+    let beyond : length rest ≤ m = omega size_rest in
+    let gz = get_or-eq_default rest 0 beyond in
+    let mz = ap (λ t. t % 2 ^ s) gz ∙ mod-eq_of_lt (two-pow-pos s) in
+    let parts = split rem m in
+    let all = take_all rest m size_rest in
+    let same : number rem ≡ number (take m rem) = omega (parts, ap (λ t. 2 ^ (64 * m) * t) z) in
+    let whole : 2 ^ s * number rem + g0 ≡ number rest =
+        omega (sum2, ap (λ t. 2 ^ (64 * m) * t) mz, ap (λ t. 2 ^ s * t) same, all) in
+    let floor = floor_unique (number rest) (2 ^ s) (number rem) (two-pow-pos s) (omega whole)
+        (omega (whole, small)) in
+    let un = unscale (number n) (number quotient) size (number rest) s
+        (omega (total, ap (λ t. number quotient * t) localis)) (omega (under, localis)) in
+    (omega (un.0, floor), omega (un.1, floor))

@@ -185,7 +185,18 @@ fn overflowing_step<const M: usize>(rest: &mut [u64; M], next: u64, divisor: &[u
 }
 
 #[inline(always)]
-fn long<const N: usize, const M: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], [u64; 4]) {
+#[total]
+fn long<const N: usize, const M: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], [u64; 4])
+    ensures {
+        2 ≤ M → M ≤ 4 → M ≤ N
+        → specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+            divisor.now.shift
+        → 2 ^ (64 * (M - 1)) ≤ specs.value divisor.now.value → specs.value divisor.now.value < 2 ^ (64 * M)
+        → (specs.number result.0 * specs.value divisor.now.value + specs.number result.1
+            ≡ specs.number numerator.now)
+          × (specs.number result.1 < specs.value divisor.now.value)
+    }
+{
     let mut quotient = [0u64; N];
     let mut remainder = [0u64; 4];
     if M < 2 || M > 4 || N < M {

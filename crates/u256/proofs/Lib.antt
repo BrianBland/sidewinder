@@ -8,6 +8,7 @@ pub mod Digits
 pub mod Extends
 pub mod Limbs
 pub mod Logs
+pub mod Longs
 pub mod Newton
 pub mod Pairs
 pub mod Powers
@@ -47,7 +48,9 @@ from Rattle.u256.crate.needs use
     div-add_back-loop-index-init-goal, div-add_back-loop-index-preserved-goal, div-add_back-returns-goal,
     div-overflowing_step-loop-index-init-goal, div-overflowing_step-loop-index-preserved-goal,
     div-overflowing_step-returns-goal, div-by_limb-loop-index-init-goal, div-step-loop-index-init-goal,
-    div-step-loop-index-preserved-goal, div-step-returns-goal, div-step-returns-then-middle-lower-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
+    div-long-loop-index-init-goal, div-long-loop-index-preserved-goal, div-long-loop-position-init-goal,
+    div-long-loop-position-preserved-goal, div-long-loop-index-2-init-goal,
+    div-long-loop-index-2-preserved-goal, div-long-returns-goal, div-step-loop-index-preserved-goal, div-step-returns-goal, div-step-returns-then-middle-lower-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
 from Rattle.u256.crate.proofs.Newton use newton_one, newton_three, newton_two
 from Rattle.u256.crate.proofs.Pairs use carried, pair_first, pair_second, uncarried
 from Rattle.u256.crate.proofs.Scale use limb_at, pair_at, positive, prepare
@@ -55,6 +58,9 @@ from Rattle.u256.crate.proofs.Short use short_init, short_last, short_next, shor
 from Rattle.u256.crate.proofs.Steps use
     add_done, add_next, flag_small, kept, lowered, over_done, raised, step_done, step_ready, sub_next, top_two
 from Rattle.u256.crate.proofs.Sums use number_small
+from Rattle.u256.crate.proofs.Longs use
+    blank, copy_next, fill_init, fill_next, long_done, long_next, long_ready, long_start, norm, scaled_is,
+    tail_next, tail_zero
 from Rattle.u256.crate.proofs.Recip use three_adjust, three_estimate, two_adjust, two_estimate
 from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
 from Rattle.u256.crate.proofs.Shifts use
@@ -76,11 +82,13 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use
-    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default, lengths, replicate,
+    set
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from native.Bits use
-    bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow
-from native.Nat use div-eq_of_lt, div-le_self, mod-eq_of_lt
+    bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow,
+    two-pow-pos
+from native.Nat use div-eq_of_lt, div-le_self, mod-eq_of_lt, mod-lt
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub number_below : (limbs : List ℕ) → length limbs ≡ 4
@@ -1103,3 +1111,164 @@ div-step-returns generics known = λ wide normal inverse_is under.
                   × (number limbs < number known.args.divisor.now)) (sym way.end-rest)
               (omega (stay.0, ap (λ g. g * number known.args.divisor.now) way.digit-is), stay.1)
     ]
+
+pub div-long-loop-index-init {𝓁} : div-long-loop-index-init-goal {𝓁}
+div-long-loop-index-init generics known =
+    let zeros : List ℕ = replicate generics.M 0 in
+    let size : length zeros ≡ generics.M = omega (lengths) in
+    (omega, omega known.if-lt2.is,
+     copy_next zeros known.args.divisor.now.scaled.field-0 0 1
+        known.element-divisor-scaled-field-0.value refl (omega (size, known.if-lt2.is))
+        known.element-divisor-scaled-field-0.is refl,
+     fill_init known.args.numerator.now generics.M generics.N known.shift.result
+        known.element-numerator.value known.above-rest.result (generics.N + 1 - 1) (omega known.if-lt2.is)
+        (omega (known.if-lt2.is, known.if.is)) known.ranges.numerator-length omega known.element-numerator.is
+        known.above-rest.ensures.value)
+
+pub div-long-loop-index-preserved {𝓁} : div-long-loop-index-preserved-goal {𝓁}
+div-long-loop-index-preserved generics known =
+    let inv = known.loop-index.invariant in
+    let i = known.loop-index.index in
+    let sm : known.shift.result < 64 =
+        omega (known.shift.is ∙ bit_and-two-pow-sub-one 6 known.args.divisor.now.shift) in
+    (omega known.index.is, omega (known.index.is, known.loop-index-test.is),
+     copy_next known.loop-index.scaled known.args.divisor.now.scaled.field-0 i known.index.result
+        known.element-divisor-scaled-field-0-2.value (omega known.index.is)
+        (omega (known.loop-index-test.is, known.ranges-loop-index.scaled-length))
+        known.element-divisor-scaled-field-0-2.is inv.2,
+     fill_next known.args.numerator.now known.loop-index.rest known.shift.result
+        known.element-numerator-2.value known.element-numerator-3.value known.above.result _
+        (generics.N - i) (generics.M - 1 - i) (generics.M - i) (generics.N + 1 - i) (generics.N - i)
+        (generics.M - known.index.result) (generics.N + 1 - known.index.result) (generics.N - 1 - i)
+        (generics.N - known.index.result)
+        (omega known.loop-index-test.is) (omega (known.loop-index-test.is, known.if.is)) refl
+        (omega (known.index.is, known.loop-index-test.is))
+        (omega (known.index.is, known.loop-index-test.is, known.if.is))
+        (omega (known.loop-index-test.is, known.if.is))
+        (omega (known.index.is, known.loop-index-test.is, known.if.is))
+        (omega (known.loop-index-test.is, known.ranges-loop-index.rest-length)) known.element-numerator-2.is
+        known.element-numerator-3.is
+        (known.ranges.numerator-items (generics.N - 1 - i) known.element-numerator-3.value
+            known.element-numerator-3.is)
+        sm known.above.ensures.value refl inv.3)
+
+pub div-long-loop-position-init {𝓁} : div-long-loop-position-init-goal {𝓁}
+div-long-loop-position-init generics known =
+    let inv = known.loop-index.invariant in
+    let limbs = known.args.divisor.now.scaled.field-0 in
+    let done : known.loop-index.index ≡ generics.M = omega (inv.1, known.loop-index-test.is) in
+    (omega (known.position.is, known.if.is), λ wide most fits ready low high.
+        let rd = long_ready generics.M _ _ _ known.args.divisor.now.shift known.shift.result wide most
+            known.shift.is ready
+            (number_small limbs 4 known.ranges.divisor-scaled-field-0-length
+                known.ranges.divisor-scaled-field-0-items) low high in
+        let local = scaled_is known.loop-index.scaled limbs known.loop-index.index generics.M done
+            known.ranges-loop-index.scaled-length inv.2 rd.3 in
+        let none : generics.M - known.loop-index.index ≡ 0 = omega done in
+        let filled : number known.loop-index.rest
+            ≡ number (drop (generics.N + 1 - known.loop-index.index) known.args.numerator.now)
+                * 2 ^ known.shift.result
+              + get_or known.args.numerator.now (generics.N - known.loop-index.index) 0
+                / 2 ^ (64 - known.shift.result) =
+            subst (λ k. number (drop k known.loop-index.rest)
+                ≡ number (drop (generics.N + 1 - known.loop-index.index) known.args.numerator.now)
+                    * 2 ^ known.shift.result
+                  + get_or known.args.numerator.now (generics.N - known.loop-index.index) 0
+                    / 2 ^ (64 - known.shift.result)) none inv.3 in
+        long_start known.args.numerator.now known.loop-index.rest (replicate generics.N 0) generics.M
+            generics.N known.shift.result (number known.loop-index.scaled) known.position.result
+            (generics.N + 1 - known.loop-index.index) (generics.N - known.loop-index.index) wide fits
+            known.ranges.numerator-length known.ranges.numerator-items rd.0
+            (omega (known.position.is, fits)) (omega (done, fits)) (omega done) filled
+            (tail_zero (replicate generics.N 0) known.position.result (blank generics.N))
+            (subst (λ t. 2 ^ (64 * generics.M - 1) ≤ t) (sym local) rd.2))
+
+pub div-long-loop-position-preserved {𝓁} : div-long-loop-position-preserved-goal {𝓁}
+div-long-loop-position-preserved generics known =
+    let first = known.loop-index.invariant in
+    let inv = known.loop-position.invariant in
+    let limbs = known.args.divisor.now.scaled.field-0 in
+    let done : known.loop-index.index ≡ generics.M = omega (first.1, known.loop-index-test.is) in
+    (omega (known.position-2.is, inv.0), λ wide most fits ready low high.
+        let rd = long_ready generics.M _ _ _ known.args.divisor.now.shift known.shift.result wide most
+            known.shift.is ready
+            (number_small limbs 4 known.ranges.divisor-scaled-field-0-length
+                known.ranges.divisor-scaled-field-0-items) low high in
+        let local = scaled_is known.loop-index.scaled limbs known.loop-index.index generics.M done
+            known.ranges-loop-index.scaled-length first.2 rd.3 in
+        let old = inv.1 wide most fits ready low high in
+        let stepped = known.step-quotient.ensures.value wide
+            (subst (λ t. 2 ^ (64 * generics.M - 1) ≤ t) (sym local) rd.2)
+            (rd.4 ∙ ap (λ t. reciprocal_wide (t / 2 ^ (64 * (generics.M - 2)))) (sym local)) old.0 in
+        (stepped.1,
+         long_next known.position-2.result known.args.numerator.now known.loop-position.quotient
+            known.shift.result known.loop-position.position (number known.loop-index.scaled)
+            (number known.loop-position.rest) (number known.borrow-step.new) known.step-quotient.result
+            known.element-numerator-2.value _ known.if-position-gt0.lower
+            (omega (known.position-2.is, known.loop-position-test.is))
+            (omega (known.position-2.is, inv.0, known.ranges-loop-position.quotient-length, wide,
+                known.loop-position-test.is))
+            rd.0 known.element-numerator-2.is
+            (elim known.if-position-gt0.branch [
+              | inl way ↦ inl (way.if-position-gt0.is, (way.element-numerator-2.value,
+                  way.element-numerator-2.is,
+                  known.ranges.numerator-items (known.position-2.result - 1) way.element-numerator-2.value
+                      way.element-numerator-2.is,
+                  way.lower-is ∙ way.above-lower.ensures.value))
+              | inr way ↦ inr (way.if-position-gt0.is, way.lower-is)
+            ])
+            refl old.1 stepped.0))
+
+pub div-long-loop-index-2-init {𝓁} : div-long-loop-index-2-init-goal {𝓁}
+div-long-loop-index-2-init generics known = (omega, tail_zero (replicate 4 0) 0 (blank 4), omega)
+
+pub div-long-loop-index-2-preserved {𝓁} : div-long-loop-index-2-preserved-goal {𝓁}
+div-long-loop-index-2-preserved generics known =
+    let inv = known.loop-index-2.invariant in
+    let i = known.loop-index-2.index in
+    let rest = known.loop-position.rest in
+    let sm : known.shift.result < 64 =
+        omega (known.shift.is ∙ bit_and-two-pow-sub-one 6 known.args.divisor.now.shift) in
+    let upper : known.if-add.upper ≡ get_or rest known.index.result 0 = elim known.if-add.branch [
+      | inl way ↦ way.upper-is ∙ sym (at_get rest (i + 1) way.element-rest-2.value way.element-rest-2.is)
+          ∙ ap (λ k. get_or rest k 0) (sym known.index.is)
+      | inr way ↦
+          let beyond : length rest ≤ known.index.result =
+              omega (way.if-add.is, known.ranges-loop-position.rest-length, known.index.is) in
+          way.upper-is ∙ sym (get_or-eq_default rest 0 beyond)
+    ] in
+    let t = tail_next known.loop-index-2.remainder rest known.shift.result i known.index.result
+        known.element-rest-2.value known.if-add.upper known.element-remainder.value _
+        (get_or rest 0 0 % 2 ^ known.shift.result) (omega known.index.is)
+        (omega (known.loop-index-2-test.is, known.ranges-loop-index-2.remainder-length, known.if-gt4.is))
+        known.element-remainder.is known.element-rest-2.is
+        (known.ranges-loop-position.rest-items i known.element-rest-2.value known.element-rest-2.is) sm upper
+        refl inv.1 inv.2 in
+    (omega (known.index.is, known.loop-index-2-test.is), t.0, t.1)
+
+pub div-long-returns {𝓁} : div-long-returns-goal {𝓁}
+div-long-returns generics known = λ wide most fits ready low high.
+    let first = known.loop-index.invariant in
+    let second = known.loop-position.invariant in
+    let third = known.loop-index-2.invariant in
+    let limbs = known.args.divisor.now.scaled.field-0 in
+    let done : known.loop-index.index ≡ generics.M = omega (first.1, known.loop-index-test.is) in
+    let rd = long_ready generics.M _ _ _ known.args.divisor.now.shift known.shift.result wide most
+        known.shift.is ready
+        (number_small limbs 4 known.ranges.divisor-scaled-field-0-length
+            known.ranges.divisor-scaled-field-0-items) low high in
+    let local = scaled_is known.loop-index.scaled limbs known.loop-index.index generics.M done
+        known.ranges-loop-index.scaled-length first.2 rd.3 in
+    let old = second.1 wide most fits ready low high in
+    let none : known.loop-position.position ≡ 0 = omega known.loop-position-test.is in
+    let total : number known.loop-position.quotient * number known.loop-index.scaled
+        + number known.loop-position.rest ≡ number known.args.numerator.now * 2 ^ known.shift.result =
+        subst (λ k. number (drop k known.loop-position.quotient) * number known.loop-index.scaled
+            + number known.loop-position.rest ≡ norm known.args.numerator.now known.shift.result k) none
+            old.1 in
+    long_done known.args.numerator.now known.loop-position.quotient known.loop-index-2.remainder
+        known.loop-position.rest known.loop-index-2.index generics.M known.shift.result _
+        (number known.loop-index.scaled) (get_or known.loop-position.rest 0 0 % 2 ^ known.shift.result)
+        (omega (third.0, known.loop-index-2-test.is)) known.ranges-loop-position.rest-length third.1 third.2
+        (mod-lt (get_or known.loop-position.rest 0 0) (two-pow-pos known.shift.result)) (local ∙ rd.1) old.0
+        total
