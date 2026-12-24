@@ -5,7 +5,8 @@ use std::marker::Model;
 use std::rc::Rc;
 use u256::{slot::whole, U256};
 
-use super::{Account, Checkpoint, Fleeting, Slot, SstoreState, Undo};
+use super::diff::diff_of;
+use super::{Account, Checkpoint, Fleeting, Slot, SstoreState, StateDiff, Undo};
 use crate::types::{AccountInfo, Address, Bytecode, Log, B256};
 
 ghost { from native.List use get_elem? };
@@ -607,7 +608,63 @@ impl World {
     }
 
     #[inline(always)]
-    pub(super) fn ferry(&mut self, from: usize, to: usize, spent: U256, value: U256) {
+    pub(super) fn commit_mark(&mut self, account: usize, marked: &mut Vec<u32>)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.marking account self.old }
+        ensures listed { marked.new ≡ marked.old ++ specs.newly_marked account self.old }
+    {
+        if self.mark(account) {
+            marked.push(account as u32);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn amend(&mut self, account: usize, slot: usize, value: U256, marked: &mut Vec<u32>)
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
+        ensures step {
+            self.new
+              ≡ cond (specs.unchanged account slot value self.old) self.old
+                  (specs.written account slot value (specs.marking account self.old))
+        }
+        ensures listed {
+            marked.new ≡ marked.old ++ cond (specs.unchanged account slot value self.old) [] (specs.newly_marked account self.old)
+        }
+    {
+        if gas::same_word(self.accounts[account].slots[slot].present, value) {
+            return;
+        }
+        self.commit_mark(account, marked);
+        self.put_slot(account, slot, value);
+    }
+
+    #[inline(always)]
+    pub(super) fn bring(&mut self, account: usize, key: U256, read: U256, value: U256, marked: &mut Vec<u32>)
+        ensures step {
+            self.new
+              ≡ specs.brought account key read value
+                  (cond (specs.same read.field-0 value.field-0) self.old (specs.marking account self.old))
+        }
+        ensures listed {
+            marked.new ≡ marked.old ++ cond (specs.same read.field-0 value.field-0) [] (specs.newly_marked account self.old)
+        }
+    {
+        if !gas::same_word(read, value) {
+            self.commit_mark(account, marked);
+        }
+        let position = self.load_slot(account, key, read, false);
+        self.put_slot(account, position, value);
+    }
+
+    #[inline(always)]
+    pub(super) fn ferry(&mut self, from: usize, to: usize, spent: U256, value: U256)
+        total_if { ⊤ }
+        panics_only_if {
+            length self.old.accounts ≤ from ⊎ length self.old.accounts ≤ to ⊎ specs.nonce_at from self.old + 1 ≥ 2 ^ 64
+        }
+        ensures { specs.Ferried (specs.value spent) (specs.value value) from to self.old self.new }
+    {
         let sender = &mut self.accounts[from];
         sender.info.balance = whole(sender.info.balance.sub(spent));
         sender.info.nonce += 1;
@@ -615,6 +672,79 @@ impl World {
         let receiver = &mut self.accounts[to];
         receiver.info.balance = whole(receiver.info.balance.add(value));
         receiver.exists = true;
+    }
+
+    #[inline(always)]
+    pub(super) fn debit(&mut self, account: usize, amount: U256)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures { specs.Rebalanced (λ before. specs.minus before (specs.value amount)) account self.old self.new }
+    {
+        self.touch(account);
+        let left = self.accounts[account].info.balance.sub(amount);
+        self.set_balance(account, left);
+    }
+
+    #[inline(always)]
+    pub(super) fn credit(&mut self, account: usize, amount: U256)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures { specs.Rebalanced (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+    {
+        self.touch(account);
+        let gained = whole(self.accounts[account].info.balance.add(amount));
+        self.set_balance(account, gained);
+    }
+
+    #[inline(always)]
+    pub(super) fn put_credit(&mut self, account: usize, amount: U256)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures { specs.Placed (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+    {
+        let gained = whole(self.accounts[account].info.balance.add(amount));
+        self.put_balance(account, gained);
+    }
+
+    #[inline(always)]
+    pub(super) fn carry(&mut self, from: usize, to: usize, amount: U256)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ from ⊎ length self.old.accounts ≤ to }
+        ensures { specs.Moved (specs.value amount) from to self.old self.new }
+    {
+        let left = self.accounts[from].info.balance.sub(amount);
+        let gained = whole(self.accounts[to].info.balance.add(amount));
+        self.transfer(from, to, left, gained);
+    }
+
+    #[inline(always)]
+    pub(super) fn floor(&self, account: usize, amount: U256) -> Option<U256>
+        total_if { ⊤ }
+        panics_only_if { length self.now.accounts ≤ account }
+        ensures lacks { result ≡ None → specs.balance_at account self.now < specs.value amount }
+        ensures holds {
+            (floor : _) → result ≡ Some floor
+              → (specs.value amount ≤ specs.balance_at account self.now)
+                × (specs.value floor ≡ specs.floor_in (specs.value amount) (get_elem? self.now.accounts account))
+        }
+    {
+        let item = &self.accounts[account];
+        let current = item.info.balance;
+        if current.lt(amount) {
+            return None;
+        }
+        let base = match item.db_info {
+            Some(info) => info.balance,
+            None => U256([0, 0, 0, 0]),
+        };
+        if current.lt(base) {
+            return Some(amount.add(base.sub(current)));
+        }
+        let gained = current.sub(base);
+        if gained.lt(amount) {
+            return Some(amount.sub(gained));
+        }
+        Some(U256([0, 0, 0, 0]))
     }
 
     pub(super) fn settle(&mut self, account: usize)
@@ -626,7 +756,52 @@ impl World {
         self.accounts[account].settle();
     }
 
+    #[total]
+    pub(super) fn close(&mut self)
+        ensures { self.new ≡ specs.closed (specs.marks self.old.undo) self.old }
+    {
+        let mut index = 0usize;
+        while index < self.undo.len() {
+            if let Some(account) = mark_of(&self.undo[index]) {
+                self.settle(account as usize);
+            }
+            index += 1;
+        }
+        self.next_tx();
+    }
+
+    pub(super) fn close_marked(&mut self, marked: &[u32])
+        total_if { ⊤ }
+        panics_only_if {
+            ((k i : _) → get_elem? marked.now k ≡ Some i → i < length self.old.accounts) → ⊥
+        }
+        ensures { self.new ≡ specs.closed marked.now self.old }
+    {
+        let mut index = 0usize;
+        while index < marked.len() {
+            self.settle(marked[index] as usize);
+            index += 1;
+        }
+        self.next_tx();
+    }
+
+    #[total]
+    pub(super) fn leave(&mut self) -> StateDiff
+        ensures diff { result ≡ specs.diff_of (specs.closed (specs.marks self.old.undo) self.old).accounts }
+        ensures accounts_apart { specs.AccountsApart (specs.closed (specs.marks self.old.undo) self.old).accounts }
+        ensures slots_apart { specs.SlotsApart (specs.closed (specs.marks self.old.undo) self.old).accounts }
+        ensures left {
+            self.new ≡ record (specs.closed (specs.marks self.old.undo) self.old) { accounts = []; undo = [] }
+        }
+    {
+        self.close();
+        let diff = diff_of(self.accounts.as_slice());
+        self.forget_accounts();
+        diff
+    }
+
     #[inline]
+    #[total]
     pub(super) fn next_tx(&mut self)
         ensures { self.new ≡ specs.next_tx self.old }
     {
@@ -644,6 +819,18 @@ impl World {
     #[cfg(test)]
     pub(super) fn renumber(&mut self, tx: u64) {
         self.tx = tx;
+    }
+}
+
+#[inline(always)]
+#[total]
+fn mark_of(entry: &Undo) -> Option<u32>
+    ensures { result ≡ specs.mark_of entry.now }
+{
+    match entry {
+        Undo::Touched { account } => Some(*account),
+        Undo::Destroyed { account } => Some(*account),
+        _ => None,
     }
 }
 

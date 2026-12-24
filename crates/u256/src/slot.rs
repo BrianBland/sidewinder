@@ -220,6 +220,10 @@ mod kernels {
 
 pub use kernels::{get_be, is_zero, put, put_address, put_be, put_be_prefix, put_low, sar, shl, shr};
 
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")))]
+pub use crate::whole::whole;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2"))]
 #[inline(always)]
 pub fn whole(value: U256) -> U256 {
     let mut held = U256::ZERO;

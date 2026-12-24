@@ -1,0 +1,104 @@
+#![dialect(Rust)]
+
+use keyed::same_hash;
+use std::rc::Rc;
+use u256::U256;
+
+use super::{Account, AccountDiff, Slot, StateDiff};
+use crate::types::{AccountInfo, Address, Bytecode, B256, KECCAK_EMPTY};
+
+ghost { from std.List use map };
+
+#[total]
+fn same_info(left: &AccountInfo, right: &AccountInfo) -> bool
+    ensures { result ≡ specs.same_info left.now right.now }
+{
+    left.nonce == right.nonce && gas::same_word(left.balance, right.balance) && same_hash(&left.code_hash, &right.code_hash)
+}
+
+#[total]
+fn written(slots: &[Slot]) -> Vec<(U256, U256)>
+    ensures { result ≡ specs.gather specs.slot_diff slots.now }
+{
+    let mut words = Vec::new();
+    let mut at = 0usize;
+    while at < slots.len() {
+        let slot = &slots[at];
+        if !gas::same_word(slot.present, slot.db_value) {
+            words.push((slot.key, slot.present));
+        }
+        at += 1;
+    }
+    words
+}
+
+#[total]
+fn account_diff(account: &Account) -> Option<AccountDiff>
+    ensures diff { specs.from_option result ≡ specs.account_diff account.now }
+    ensures apart { specs.Apart (map specs.slot_name account.now.slots) }
+{
+    if !account.exists {
+        return None;
+    }
+    let kept = match &account.db_info {
+        Some(before) => same_info(before, &account.info),
+        None => false,
+    };
+    let storage = written(account.slots.as_slice());
+    if kept && storage.len() == 0 && !account.storage_wiped {
+        return None;
+    }
+    Some(AccountDiff { address: account.address, info: account.info, storage, storage_wiped: account.storage_wiped })
+}
+
+#[total]
+fn gone(account: &Account) -> Option<Address>
+    ensures { specs.from_option result ≡ specs.gone account.now }
+{
+    if account.exists || account.db_info.is_none() {
+        return None;
+    }
+    Some(account.address)
+}
+
+#[total]
+fn code_diff(account: &Account) -> Option<(B256, Rc<Bytecode>)>
+    ensures { specs.from_option result ≡ specs.code_diff account.now }
+{
+    let kept = match &account.db_info {
+        Some(before) => same_hash(&before.code_hash, &account.info.code_hash),
+        None => false,
+    };
+    if !account.exists || kept || same_hash(&account.info.code_hash, &KECCAK_EMPTY) {
+        return None;
+    }
+    match &account.code {
+        Some(code) => Some((account.info.code_hash, Rc::clone(code))),
+        None => None,
+    }
+}
+
+#[total]
+pub(super) fn diff_of(accounts: &[Account]) -> StateDiff
+    ensures diff { result ≡ specs.diff_of accounts.now }
+    ensures apart { specs.SlotsApart accounts.now }
+{
+    let mut changed: Vec<AccountDiff> = Vec::new();
+    let mut destroyed: Vec<Address> = Vec::new();
+    let mut codes: Vec<(B256, Rc<Bytecode>)> = Vec::new();
+    let mut at = 0usize;
+    while at < accounts.len() {
+        let account = &accounts[at];
+        if let Some(address) = gone(account) {
+            destroyed.push(address);
+        }
+        if let Some(code) = code_diff(account) {
+            codes.push(code);
+        }
+        if let Some(diff) = account_diff(account) {
+            changed.push(diff);
+        }
+        at += 1;
+    }
+    StateDiff { accounts: changed, destroyed, code: codes }
+}

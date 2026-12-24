@@ -1,0 +1,308 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Apart, account_diff, account_in, diff_of, find_by, gather, gone, has_address, info_after, info_in,
+    info_kept, is_kept, is_nil, is_none, is_some, is_word, looked_up, or_else, slot_diff, slot_name, storage_diff,
+    value_of, word_after, word_in, zero_word
+from Rattle.evm.specs.Lemmas.Filing use same_lists, same_self
+from Rattle.evm.specs.Lemmas.Steps use same_numbers, same_words
+from Rattle.evm.types use journal-AccountDiff as AccountDiff, journal-Slot as Slot, types-AccountInfo as AccountInfo
+from Rattle.gas.specs use same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, false, length, not, refl, take, true, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌,
+    ◌≤◌
+from native.List use get_elem?, take_of_length-le
+from std.List use append-nil, map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {A B : Type 0} where
+  pub gather_next : (f : A → List B) (n : ℕ) (xs : List A) (x : A)
+      → get_elem? xs n ≡ Some x
+      → gather f (take (n + 1) xs) ≡ gather f (take n xs) ++ f x
+  gather_next _ _ [] _ found = absurd (grind only found)
+  gather_next f zero (y ∷ xs) x found = append-nil (f y) ∙ ap f (some-injective _ _ found)
+  gather_next f (suc n) (y ∷ xs) x found =
+      subst (λ m. gather f (take m (y ∷ xs)) ≡ gather f (take (suc n) (y ∷ xs)) ++ f x)
+        (let same : suc (n + 1) ≡ suc n + 1 = omega in same)
+        (ap (λ rest. f y ++ rest) (gather_next f n xs x found) ∙ sym (joined (f y) (gather f (take n xs)) (f x)))
+    where
+      joined : (a b c : List B) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+      joined [] _ _ = refl
+      joined (x ∷ a) b c = ap (λ rest. x ∷ rest) (joined a b c)
+
+  pub gather_step : (f : A → List B) (n next : ℕ) (xs : List A) (x : A) (so_far then : List B)
+      → get_elem? xs n ≡ Some x
+      → so_far ≡ gather f (take n xs)
+      → then ≡ so_far ++ f x
+      → next ≡ n + 1
+      → then ≡ gather f (take next xs)
+  gather_step f n next xs x so_far then found is grown more =
+      grown ∙ ap (λ it. it ++ f x) is ∙ sym (gather_next f n xs x found) ∙ ap (λ m. gather f (take m xs)) (sym more)
+
+  pub gather_done : (f : A → List B) (n : ℕ) (xs : List A) (all : List B)
+      → length xs ≤ n
+      → all ≡ gather f (take n xs)
+      → all ≡ gather f xs
+  gather_done f n xs all over is = is ∙ ap (gather f) (take_of_length-le xs over)
+
+mod _ {B : Type 0} where
+  none_left : (test : B → Bool) (xs ys : List B) → find_by test xs ≡ None → find_by test (xs ++ ys) ≡ find_by test ys
+  none_left _ [] _ _ = refl
+  none_left test (x ∷ xs) ys none = go (test x) none (none_left test xs ys)
+    where
+      go : (hit : Bool)
+          → cond hit (Some x) (find_by test xs) ≡ None
+          → (find_by test xs ≡ None → find_by test (xs ++ ys) ≡ find_by test ys)
+          → cond hit (Some x) (find_by test (xs ++ ys)) ≡ find_by test ys
+      go true e _ = absurd (grind only e)
+      go false e rest = rest e
+
+  none_right : (test : B → Bool) (xs ys : List B) → find_by test ys ≡ None → find_by test (xs ++ ys) ≡ find_by test xs
+  none_right _ [] _ none = none
+  none_right test (x ∷ xs) ys none = ap (cond (test x) (Some x)) (none_right test xs ys none)
+
+pub apart_rest : {A : Type 0} (x : A) (xs : List A) → Apart (x ∷ xs) → Apart xs
+apart_rest x xs apart i j k here there = omega only (apart (suc i) (suc j) k here there)
+
+mod _ {A B : Type 0} (f : A → List B) (name : A → List ℕ) (test : B → Bool) (key : List ℕ)
+    (other : (x : A) → (name x ≡ key → ⊥) → find_by test (f x) ≡ None) where
+  pub none_gathered : (xs : List A)
+      → ((i : ℕ) → get_elem? (map name xs) i ≡ Some key → ⊥)
+      → find_by test (gather f xs) ≡ None
+  none_gathered [] _ = refl
+  none_gathered (x ∷ xs) none =
+      none_left test (f x) (gather f xs) (other x (λ is. none 0 (ap Some is)))
+        ∙ none_gathered xs (λ i. none (suc i))
+
+  pub one_gathered : (xs : List A) (i : ℕ) (a : A)
+      → get_elem? xs i ≡ Some a
+      → name a ≡ key
+      → Apart (map name xs)
+      → find_by test (gather f xs) ≡ find_by test (f a)
+  one_gathered [] _ _ found _ _ = absurd (grind only found)
+  one_gathered (x ∷ xs) zero a found named apart =
+      none_right test (f x) (gather f xs)
+          (none_gathered xs (λ i there.
+            absurd (omega only (apart 0 (suc i) key (ap Some (ap name (some-injective _ _ found) ∙ named)) there))))
+        ∙ ap (λ it. find_by test (f it)) (some-injective _ _ found)
+  one_gathered (x ∷ xs) (suc i) a found named apart =
+      none_left test (f x) (gather f xs)
+          (other x (λ is. omega only (apart 0 (suc i) key (ap Some is) (at_name xs i a found ∙ ap Some named))))
+        ∙ one_gathered xs i a found named (apart_rest (name x) (map name xs) apart)
+    where
+      at_name : (xs : List A) (i : ℕ) (a : A) → get_elem? xs i ≡ Some a → get_elem? (map name xs) i ≡ Some (name a)
+      at_name [] _ _ found = absurd (grind only found)
+      at_name (x ∷ _) zero _ found = ap Some (ap name (some-injective _ _ found))
+      at_name (_ ∷ xs) (suc i) a found = at_name xs i a found
+
+pub not_same : (a b : List ℕ) → (a ≡ b → ⊥) → same a b ≡ false
+not_same a b differ = go (same a b) refl
+  where
+    go : (it : Bool) → same a b ≡ it → it ≡ false
+    go true e = absurd (differ (same_lists a b e))
+    go false _ = refl
+
+other_slot : (key : List ℕ) (s : Slot) → (slot_name s ≡ key → ⊥) → find_by (is_word key) (slot_diff s) ≡ None
+other_slot key s differ = go (same s.present.field-0 s.db_value.field-0)
+  where
+    go : (idle : Bool) → find_by (is_word key) (cond idle [] [ (s.key, s.present) ]) ≡ None
+    go true = refl
+    go false = ap (λ hit. cond hit (Some (s.key, s.present)) None) (not_same s.key.field-0 key differ)
+
+pub slot_in_diff : (slots : List Slot) (j : ℕ) (s : Slot)
+    → Apart (map slot_name slots)
+    → get_elem? slots j ≡ Some s
+    → looked_up (slot_name s) (gather slot_diff slots)
+        ≡ cond (same s.present.field-0 s.db_value.field-0) None (Some s.present)
+slot_in_diff slots j s apart found =
+    ap value_of
+        (one_gathered slot_diff slot_name (is_word (slot_name s)) (slot_name s) (other_slot (slot_name s)) slots j s
+          found refl apart)
+      ∙ go (same s.present.field-0 s.db_value.field-0)
+  where
+    go : (idle : Bool)
+        → value_of (find_by (is_word (slot_name s)) (cond idle [] [ (s.key, s.present) ]))
+            ≡ cond idle None (Some s.present)
+    go true = refl
+    go false = ap (λ hit. value_of (cond hit (Some (s.key, s.present)) None)) (same_self s.key.field-0)
+
+pub slot_not_in_diff : (slots : List Slot) (key : List ℕ)
+    → ((j : ℕ) → get_elem? (map slot_name slots) j ≡ Some key → ⊥)
+    → looked_up key (gather slot_diff slots) ≡ None
+slot_not_in_diff slots key none =
+    ap value_of (none_gathered slot_diff slot_name (is_word key) key (other_slot key) slots none)
+
+abbrev recorded : Account → AccountDiff
+recorded a = record { address = a.address; info = a.info; storage = storage_diff a; storage_wiped = a.storage_wiped }
+
+other_account : (address : List ℕ) (a : Account)
+    → (a.address ≡ address → ⊥)
+    → find_by (λ d. same d.address address) (account_diff a) ≡ None
+other_account address a differ = go (not a.exists || is_kept a)
+  where
+    go : (idle : Bool) → find_by (λ d. same d.address address) (cond idle [] [ recorded a ]) ≡ None
+    go true = refl
+    go false = ap (λ hit. cond hit (Some (recorded a)) None) (not_same a.address address differ)
+
+other_gone : (address : List ℕ) (a : Account)
+    → (a.address ≡ address → ⊥)
+    → find_by (λ x. same x address) (gone a) ≡ None
+other_gone address a differ = go (a.exists || is_none a.db_info)
+  where
+    go : (idle : Bool) → find_by (λ x. same x address) (cond idle [] [ a.address ]) ≡ None
+    go true = refl
+    go false = ap (λ hit. cond hit (Some a.address) None) (not_same a.address address differ)
+
+mod _ (accounts : List Account) (apart : Apart (map (λ a. a.address) accounts)) (i : ℕ) (a : Account)
+    (found : get_elem? accounts i ≡ Some a) where
+  pub account_in_diff : account_in a.address (diff_of accounts).accounts ≡ cond (not a.exists || is_kept a) None (Some (recorded a))
+  account_in_diff =
+      one_gathered account_diff (λ a. a.address) (λ d. same d.address a.address) a.address (other_account a.address) accounts i a
+          found refl apart
+        ∙ go (not a.exists || is_kept a)
+    where
+      go : (idle : Bool)
+          → find_by (λ d. same d.address a.address) (cond idle [] [ recorded a ]) ≡ cond idle None (Some (recorded a))
+      go true = refl
+      go false = ap (λ hit. cond hit (Some (recorded a)) None) (same_self a.address)
+
+  pub account_gone : has_address a.address (diff_of accounts).destroyed ≡ not (a.exists || is_none a.db_info)
+  account_gone =
+      ap is_some
+          (one_gathered gone (λ a. a.address) (λ x. same x a.address) a.address (other_gone a.address) accounts i a found refl apart)
+        ∙ go (a.exists || is_none a.db_info)
+    where
+      go : (idle : Bool) → is_some (find_by (λ x. same x a.address) (cond idle [] [ a.address ])) ≡ not idle
+      go true = refl
+      go false = ap (λ hit. is_some (cond hit (Some a.address) None)) (same_self a.address)
+
+mod _ (accounts : List Account) (address : List ℕ)
+    (none : (i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some address → ⊥) where
+  pub account_not_in_diff : account_in address (diff_of accounts).accounts ≡ None
+  account_not_in_diff =
+      none_gathered account_diff (λ a. a.address) (λ d. same d.address address) address (other_account address) accounts none
+
+  pub account_not_gone : has_address address (diff_of accounts).destroyed ≡ false
+  account_not_gone =
+      ap is_some (none_gathered gone (λ a. a.address) (λ x. same x address) address (other_gone address) accounts none)
+
+kept_info : (before : Option AccountInfo) (info : AccountInfo) → info_kept before info ≡ true → before ≡ Some info
+kept_info None _ e = absurd (grind only e)
+kept_info (Some before) info e =
+    λ i. Some (record {
+      balance = same_words before.balance info.balance (grind only e) i;
+      nonce = same_numbers before.nonce info.nonce (grind only e) i;
+      code_hash = same_lists before.code_hash info.code_hash (grind only e) i
+    })
+
+nil_word : (key : List ℕ) (words : List (U256 × U256)) → is_nil words ≡ true → looked_up key words ≡ None
+nil_word _ [] _ = refl
+nil_word _ (_ ∷ _) e = absurd (grind only e)
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true true _ = (refl, refl)
+both_true true false e = absurd (grind only e)
+both_true false _ e = absurd (grind only e)
+
+cond_same : {A : Type 0} (test : Bool) (x : A) → cond test x x ≡ x
+cond_same true _ = refl
+cond_same false _ = refl
+
+mod _ (a : Account) (kept : is_kept a ≡ true) where
+  kept_parts : (info_kept a.db_info a.info ≡ true) × (is_nil (storage_diff a) ≡ true) × (not a.storage_wiped ≡ true)
+  kept_parts =
+      let one = both_true (info_kept a.db_info a.info && is_nil (storage_diff a)) (not a.storage_wiped) kept in
+      let two = both_true (info_kept a.db_info a.info) (is_nil (storage_diff a)) one.0 in
+      (two.0, two.1, one.1)
+
+word_of_kept : (a : Account) (key : List ℕ) (before : U256)
+    → is_kept a ≡ true
+    → or_else (cond a.storage_wiped zero_word before) (looked_up key (storage_diff a)) ≡ before
+word_of_kept a key before kept =
+    ap (or_else (cond a.storage_wiped zero_word before)) (nil_word key (storage_diff a) (kept_parts a kept).1)
+      ∙ go a.storage_wiped (kept_parts a kept).2
+  where
+    go : (wiped : Bool) → not wiped ≡ true → cond wiped zero_word before ≡ before
+    go true e = absurd (grind only e)
+    go false _ = refl
+
+mod _ (accounts : List Account) (apart : Apart (map (λ a. a.address) accounts)) (i : ℕ) (a : Account)
+    (found : get_elem? accounts i ≡ Some a) where
+  pub info_right : info_after (diff_of accounts) a.address a.db_info ≡ cond a.exists (Some a.info) None
+  info_right =
+      ap (λ hit. cond hit None (info_in (account_in a.address (diff_of accounts).accounts) a.db_info))
+          (account_gone accounts apart i a found)
+        ∙ ap (λ it. cond (not (a.exists || is_none a.db_info)) None (info_in it a.db_info))
+            (account_in_diff accounts apart i a found)
+        ∙ go a.exists (is_kept a) a.db_info (λ e. kept_info a.db_info a.info (kept_parts a e).0)
+    where
+      go : (alive kept : Bool) (before : Option AccountInfo)
+          → (kept ≡ true → before ≡ Some a.info)
+          → cond (not (alive || is_none before)) None (info_in (cond (not alive || kept) None (Some (recorded a))) before)
+              ≡ cond alive (Some a.info) None
+      go true true _ same = same refl
+      go true false _ _ = refl
+      go false _ None _ = refl
+      go false _ (Some _) _ = refl
+
+  word_read : (key : List ℕ) (before : U256)
+      → word_after (diff_of accounts) a.address key before
+          ≡ cond a.exists (or_else (cond a.storage_wiped zero_word before) (looked_up key (storage_diff a)))
+              (cond (is_none a.db_info) before zero_word)
+  word_read key before =
+      ap (λ hit. cond hit zero_word (word_in key (account_in a.address (diff_of accounts).accounts) before))
+          (account_gone accounts apart i a found)
+        ∙ ap (λ it. cond (not (a.exists || is_none a.db_info)) zero_word (word_in key it before))
+            (account_in_diff accounts apart i a found)
+        ∙ go a.exists (is_kept a) (is_none a.db_info) (word_of_kept a key before)
+    where
+      go : (alive kept none : Bool)
+          → (kept ≡ true → or_else (cond a.storage_wiped zero_word before) (looked_up key (storage_diff a)) ≡ before)
+          → cond (not (alive || none)) zero_word (word_in key (cond (not alive || kept) None (Some (recorded a))) before)
+              ≡ cond alive (or_else (cond a.storage_wiped zero_word before) (looked_up key (storage_diff a)))
+                  (cond none before zero_word)
+      go true true _ same = sym (same refl)
+      go true false _ _ = refl
+      go false _ true _ = refl
+      go false _ false _ = refl
+
+  pub word_right : (j : ℕ) (s : Slot) (before : U256)
+      → Apart (map slot_name a.slots)
+      → get_elem? a.slots j ≡ Some s
+      → s.db_value ≡ cond a.storage_wiped zero_word before
+      → word_after (diff_of accounts) a.address (slot_name s) before
+          ≡ cond a.exists s.present (cond (is_none a.db_info) before zero_word)
+  word_right j s before alone there read =
+      word_read (slot_name s) before
+        ∙ ap (λ it. cond a.exists it (cond (is_none a.db_info) before zero_word))
+            (ap (λ it. or_else it (looked_up (slot_name s) (storage_diff a))) (sym read)
+              ∙ ap (or_else s.db_value) (slot_in_diff a.slots j s alone there)
+              ∙ go (same s.present.field-0 s.db_value.field-0) (same_words s.present s.db_value))
+    where
+      go : (idle : Bool) → (idle ≡ true → s.present ≡ s.db_value) → or_else s.db_value (cond idle None (Some s.present)) ≡ s.present
+      go true equal = sym (equal refl)
+      go false _ = refl
+
+  pub word_not_held : (key : List ℕ) (before : U256)
+      → ((j : ℕ) → get_elem? (map slot_name a.slots) j ≡ Some key → ⊥)
+      → word_after (diff_of accounts) a.address key before
+          ≡ cond a.exists (cond a.storage_wiped zero_word before) (cond (is_none a.db_info) before zero_word)
+  word_not_held key before none =
+      word_read key before
+        ∙ ap (λ it. cond a.exists (or_else (cond a.storage_wiped zero_word before) it) (cond (is_none a.db_info) before zero_word))
+            (slot_not_in_diff a.slots key none)
+
+mod _ (accounts : List Account) (address : List ℕ)
+    (none : (i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some address → ⊥) where
+  pub info_elsewhere : (before : Option AccountInfo) → info_after (diff_of accounts) address before ≡ before
+  info_elsewhere before =
+      ap (λ hit. cond hit None (info_in (account_in address (diff_of accounts).accounts) before))
+          (account_not_gone accounts address none)
+        ∙ ap (λ it. info_in it before) (account_not_in_diff accounts address none)
+
+  pub word_elsewhere : (key : List ℕ) (before : U256) → word_after (diff_of accounts) address key before ≡ before
+  word_elsewhere key before =
+      ap (λ hit. cond hit zero_word (word_in key (account_in address (diff_of accounts).accounts) before))
+          (account_not_gone accounts address none)
+        ∙ ap (λ it. word_in key it before) (account_not_in_diff accounts address none)

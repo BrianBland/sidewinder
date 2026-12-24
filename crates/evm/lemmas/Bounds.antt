@@ -1,4 +1,4 @@
-from Rattle.evm.specs use Account, CountedSlot, HasSlot, World, adjust, counts, step, touch, warm_slot
+from Rattle.evm.specs use Account, CountedSlot, HasSlot, World, adjust, counts, marking, step, touch, warm_slot
 from Rattle.evm.specs.Lemmas.Filing use named_at
 from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
 from RattleGenerated.Prelude use List, Some, ℕ, length, refl, ◌<◌, ◌≡◌, ◌≤◌
@@ -19,6 +19,9 @@ slot_after_warming i j w v is = kept_slot i j _ w v (λ x. adjust_length j _ x.s
 
 pub slot_after_touching : (i j : ℕ) (w v : World) → v ≡ step (touch i) w → HasSlot i j w → HasSlot i j v
 slot_after_touching i j w v is = kept_slot i j _ w v (λ _. refl) (ap (λ it. it.accounts) is)
+
+pub slot_after_marking : (i j : ℕ) (w v : World) → v ≡ marking i w → HasSlot i j w → HasSlot i j v
+slot_after_marking i j w v is = kept_slot i j _ w v (λ _. refl) (ap (λ it. it.accounts) is)
 
 pub past_slots : (i j : ℕ) (xs : List Account) (x : Account)
     → get_elem? xs i ≡ Some x

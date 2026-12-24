@@ -10,3 +10,7 @@ pub mod Steps
 pub mod Sight
 pub mod NoTrace
 pub mod Reverting
+pub mod Leaving
+pub mod Closing
+pub mod Balances
+pub mod Committing

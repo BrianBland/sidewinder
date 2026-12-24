@@ -1,0 +1,697 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Acts, Base, Counts, Flagged, Marked, Op, Possible, World, account_at, act, adjust, call, closed, create,
+    destroy, destroys, done, emit, emptied, emptied_slot, flags, fresh_account, is_empty, is_some, leave, listed,
+    load_account, load_code, load_slot, load_transient, mark_of, marks, new_world, noted, on_account, revert, rewind,
+    run, selfdestruct, set_balance, set_code, set_nonce, set_tag, settle_all, settle_one, settled, settled_if_flagged,
+    standing, step, still_marked, store, store_transient, stored, then, touch, touches, transfer, u32, undone, unless,
+    unstamped, warm_account, warm_slot, warmed, with_balance, with_code, with_nonce, with_slot, zero_word
+from Rattle.evm.specs.Lemmas.Grown use at_adjust
+from Rattle.evm.specs.Lemmas.Filing use kept_name, named_at, named_push
+from Rattle.evm.specs.Lemmas.NoTrace use Fit, run_back, step_fits
+from Rattle.evm.specs.Lemmas.Steps use same_numbers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at
+from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, not, refl, take, true, ◌++◌, ◌+◌, ◌-◌,
+    ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, get_elem?, take-append-drop
+from std.List use append-nil, append_assoc, map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+mapped_twice : (slots : List Slot) → map emptied_slot (map emptied_slot slots) ≡ map emptied_slot slots
+mapped_twice [] = refl
+mapped_twice (s ∷ rest) = ap (λ it. emptied_slot s ∷ it) (mapped_twice rest)
+
+or_twice : (a b : Bool) → a || (a || b) ≡ a || b
+or_twice true _ = refl
+or_twice false _ = refl
+
+abbrev stayed : Account → Account
+stayed a = record a { touched = false; exists = true }
+
+pub settled_twice : (a : Account) → settled (settled a) ≡ settled a
+settled_twice a = go (a.destroyed || is_empty a.info) refl
+  where
+    go : (dead : Bool) → a.destroyed || is_empty a.info ≡ dead → settled (cond dead (emptied a) (stayed a)) ≡ cond dead (emptied a) (stayed a)
+    go true _ = λ i. record (emptied a) {
+      storage_wiped = or_twice (is_some a.db_info) a.storage_wiped i;
+      slots = mapped_twice a.slots i
+    }
+    go false alive = ap (λ dead. cond dead (emptied (stayed a)) (stayed a)) alive
+
+pub adjust_miss : {A : Type 0} (i k : ℕ) (f : A → A) (xs : List A) → eqb i k ≡ false → get_elem? (adjust i f xs) k ≡ get_elem? xs k
+adjust_miss _ _ _ [] _ = refl
+adjust_miss zero zero _ (_ ∷ _) e = absurd (grind only e)
+adjust_miss zero (suc _) _ (_ ∷ _) _ = refl
+adjust_miss (suc _) zero _ (_ ∷ _) _ = refl
+adjust_miss (suc i) (suc k) f (_ ∷ xs) e = adjust_miss i k f xs (grind)
+
+touches_append : (i : ℕ) (xs ys : List Undo) → touches i (xs ++ ys) ≡ touches i xs + touches i ys
+touches_append i [] ys = omega
+touches_append i (Touched k ∷ xs) ys = grind only (touches_append i xs ys)
+touches_append i (AccountWarmed _ ∷ xs) ys = touches_append i xs ys
+touches_append i (SlotWarmed _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Balance _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Nonce _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Code _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Storage _ _ _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Transient _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Created _ _ _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Destroyed _ ∷ xs) ys = touches_append i xs ys
+
+destroys_append : (i : ℕ) (xs ys : List Undo) → destroys i (xs ++ ys) ≡ destroys i xs + destroys i ys
+destroys_append i [] ys = omega
+destroys_append i (Destroyed k ∷ xs) ys = grind only (destroys_append i xs ys)
+destroys_append i (AccountWarmed _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (SlotWarmed _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Balance _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Nonce _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Code _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Storage _ _ _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Transient _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Created _ _ _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Touched _ ∷ xs) ys = destroys_append i xs ys
+
+abbrev pub over : (Bool × Bool → Bool × Bool) → Option (Bool × Bool) → Option (Bool × Bool)
+over _ None = None
+over g (Some x) = Some (g x)
+
+abbrev Quiet : List Undo → Type 0
+Quiet entries = (i : ℕ) → (touches i entries ≡ 0) × (destroys i entries ≡ 0)
+
+quiet_none : Quiet []
+quiet_none _ = (refl, refl)
+
+quiet_unless : (same : Bool) (entry : Undo) → Quiet [ entry ] → Quiet (unless same entry)
+quiet_unless true _ _ = quiet_none
+quiet_unless false _ quiet = quiet
+
+quiet_noted : {A : Type 0} (note : A → List Undo) → ((x : A) → Quiet (note x)) → (o : Option A) → Quiet (noted note o)
+quiet_noted _ _ None = quiet_none
+quiet_noted _ quiet (Some x) = quiet x
+
+flagged_quiet : (undo more : List Undo) (marked : List (Bool × Bool)) → Quiet more → Flagged undo marked → Flagged (undo ++ more) marked
+unfolding Flagged
+flagged_quiet undo more marked quiet fine i =
+    subst (λ n. Counts n (destroys i (undo ++ more)) (get_elem? marked i))
+      (sym (touches_append i undo more ∙ let gone : touches i undo + touches i more ≡ touches i undo = omega only ((quiet i).0) in gone))
+      (subst (λ n. Counts (touches i undo) n (get_elem? marked i))
+        (sym (destroys_append i undo more ∙ let gone : destroys i undo + destroys i more ≡ destroys i undo = omega only ((quiet i).1) in gone))
+        (fine i))
+
+dropped_quiet : (undo more : List Undo) (marked : List (Bool × Bool)) → Quiet more → Flagged (undo ++ more) marked → Flagged undo marked
+unfolding Flagged
+dropped_quiet undo more marked quiet fine i =
+    subst (λ n. Counts n (destroys i undo) (get_elem? marked i))
+      (touches_append i undo more ∙ let gone : touches i undo + touches i more ≡ touches i undo = omega only ((quiet i).0) in gone)
+      (subst (λ n. Counts (touches i (undo ++ more)) n (get_elem? marked i))
+        (destroys_append i undo more ∙ let gone : destroys i undo + destroys i more ≡ destroys i undo = omega only ((quiet i).1) in gone)
+        (fine i))
+
+pub kept_flags : (i : ℕ) (f : Account → Account) (xs : List Account)
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → flags (adjust i f xs) ≡ flags xs
+kept_flags i f xs touched destroyed = kept_name (λ a. (a.touched, a.destroyed)) f (λ a k. (touched a k, destroyed a k)) i xs
+
+flagged_same : (undo : List Undo) (marked other : List (Bool × Bool)) → other ≡ marked → Flagged undo marked → Flagged undo other
+flagged_same undo marked other same = subst (Flagged undo) (sym same)
+
+quiet_step : (undo more : List Undo) (i : ℕ) (f : Account → Account) (xs : List Account)
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → Quiet more
+    → Flagged undo (flags xs)
+    → Flagged (undo ++ more) (flags (adjust i f xs))
+quiet_step undo more i f xs touched destroyed quiet fine =
+    flagged_same (undo ++ more) (flags xs) (flags (adjust i f xs)) (kept_flags i f xs touched destroyed)
+      (flagged_quiet undo more (flags xs) quiet fine)
+
+pub flags_at : (i : ℕ) (xs : List Account) (a : Account) → get_elem? xs i ≡ Some a → get_elem? (flags xs) i ≡ Some (a.touched, a.destroyed)
+flags_at = named_at (λ a. (a.touched, a.destroyed))
+
+pub flags_adjust : (i : ℕ) (f : Account → Account) (g : Bool × Bool → Bool × Bool) (xs : List Account)
+    → ((a : Account) → ((f a).touched, (f a).destroyed) ≡ g (a.touched, a.destroyed))
+    → flags (adjust i f xs) ≡ adjust i g (flags xs)
+flags_adjust _ _ _ [] _ = refl
+flags_adjust zero _ _ (x ∷ xs) same = ap (λ it. it ∷ flags xs) (same x)
+flags_adjust (suc i) f g (x ∷ xs) same = ap (λ rest. (x.touched, x.destroyed) ∷ rest) (flags_adjust i f g xs same)
+
+pub at_adjusted : (i k : ℕ) (g : Bool × Bool → Bool × Bool) (marked : List (Bool × Bool))
+    → get_elem? (adjust i g marked) k ≡ cond (eqb i k) (over g (get_elem? marked k)) (get_elem? marked k)
+at_adjusted i k _ [] = go (eqb i k)
+  where
+    go : (hit : Bool) → ◌≡◌ {A = Option (Bool × Bool)} None (cond hit None None)
+    go true = refl
+    go false = refl
+at_adjusted zero zero _ (_ ∷ _) = refl
+at_adjusted zero (suc k) g (_ ∷ marked) =
+    ap (λ hit. cond hit (over g (get_elem? marked k)) (get_elem? marked k)) (let same : false ≡ eqb 0 (suc k) = grind in same)
+at_adjusted (suc i) zero g (x ∷ _) =
+    ap (λ hit. cond hit (Some (g x)) (Some x)) (let same : false ≡ eqb (suc i) 0 = grind in same)
+at_adjusted (suc i) (suc k) g (_ ∷ marked) =
+    at_adjusted i k g marked ∙ ap (λ hit. cond hit (over g (get_elem? marked k)) (get_elem? marked k)) (let same : eqb i k ≡ eqb (suc i) (suc k) = grind in same)
+
+abbrev touch_mark : Bool → Bool × Bool → Bool × Bool
+touch_mark on x = (on, x.1)
+
+abbrev destroy_mark : Bool → Bool × Bool → Bool × Bool
+destroy_mark on x = (x.0, on)
+
+mod _ (undo : List Undo) (i : ℕ) (marked : List (Bool × Bool)) where
+  touches_last : (k : ℕ) → touches k (undo ++ [ Touched i ]) ≡ touches k undo + cond (eqb i k) 1 0
+  touches_last k = touches_append k undo [ Touched i ] ∙ let same : touches k undo + (cond (eqb i k) 1 0 + 0) ≡ touches k undo + cond (eqb i k) 1 0 = omega in same
+
+  destroys_kept : (k : ℕ) → destroys k (undo ++ [ Touched i ]) ≡ destroys k undo
+  destroys_kept k = destroys_append k undo [ Touched i ] ∙ let same : destroys k undo + 0 ≡ destroys k undo = omega in same
+
+  destroys_last : (k : ℕ) → destroys k (undo ++ [ Destroyed i ]) ≡ destroys k undo + cond (eqb i k) 1 0
+  destroys_last k = destroys_append k undo [ Destroyed i ] ∙ let same : destroys k undo + (cond (eqb i k) 1 0 + 0) ≡ destroys k undo + cond (eqb i k) 1 0 = omega in same
+
+  touches_kept : (k : ℕ) → touches k (undo ++ [ Destroyed i ]) ≡ touches k undo
+  touches_kept k = touches_append k undo [ Destroyed i ] ∙ let same : touches k undo + 0 ≡ touches k undo = omega in same
+
+  push_touch : (destroyed : Bool)
+      → get_elem? marked i ≡ Some (false, destroyed)
+      → Flagged undo marked
+      → Flagged (undo ++ [ Touched i ]) (adjust i (touch_mark true) marked)
+  unfolding Flagged
+  push_touch destroyed there fine k =
+      subst (λ n. Counts n (destroys k (undo ++ [ Touched i ])) (get_elem? (adjust i (touch_mark true) marked) k)) (sym (touches_last k))
+        (subst (λ n. Counts (touches k undo + cond (eqb i k) 1 0) n (get_elem? (adjust i (touch_mark true) marked) k)) (sym (destroys_kept k))
+          (subst (Counts (touches k undo + cond (eqb i k) 1 0) (destroys k undo)) (sym (at_adjusted i k (touch_mark true) marked))
+            (go (eqb i k) refl (get_elem? marked k) refl (fine k))))
+    where
+      go : (hit : Bool) → eqb i k ≡ hit → (o : Option (Bool × Bool)) → get_elem? marked k ≡ o
+          → Counts (touches k undo) (destroys k undo) o
+          → Counts (touches k undo + cond hit 1 0) (destroys k undo) (cond hit (over (touch_mark true) o) o)
+      go false _ None _ now = (omega only (now.0), now.1)
+      go false _ (Some x) _ now = (let same : touches k undo + 0 ≡ cond x.0 1 0 = omega only (now.0) in same, now.1)
+      go true e None is now = absurd (grind only (ap (get_elem? marked) (same_numbers i k e), there, is))
+      go true e (Some x) is now =
+          let before : Some (false, destroyed) ≡ Some x = sym there ∙ ap (get_elem? marked) (same_numbers i k e) ∙ is in
+          let off : x.0 ≡ false = ap (λ it. it.0) (sym (some-injective _ _ before)) in
+          (let same : touches k undo + 1 ≡ 1 = omega only (now.0 ∙ ap (λ on. cond on 1 0) off) in same, now.1)
+
+  push_destroy : (touched : Bool)
+      → get_elem? marked i ≡ Some (touched, false)
+      → Flagged undo marked
+      → Flagged (undo ++ [ Destroyed i ]) (adjust i (destroy_mark true) marked)
+  unfolding Flagged
+  push_destroy touched there fine k =
+      subst (λ n. Counts (touches k (undo ++ [ Destroyed i ])) n (get_elem? (adjust i (destroy_mark true) marked) k)) (sym (destroys_last k))
+        (subst (λ n. Counts n (destroys k undo + cond (eqb i k) 1 0) (get_elem? (adjust i (destroy_mark true) marked) k)) (sym (touches_kept k))
+          (subst (Counts (touches k undo) (destroys k undo + cond (eqb i k) 1 0)) (sym (at_adjusted i k (destroy_mark true) marked))
+            (go (eqb i k) refl (get_elem? marked k) refl (fine k))))
+    where
+      go : (hit : Bool) → eqb i k ≡ hit → (o : Option (Bool × Bool)) → get_elem? marked k ≡ o
+          → Counts (touches k undo) (destroys k undo) o
+          → Counts (touches k undo) (destroys k undo + cond hit 1 0) (cond hit (over (destroy_mark true) o) o)
+      go false _ None _ now = (now.0, omega only (now.1))
+      go false _ (Some x) _ now = (now.0, let same : destroys k undo + 0 ≡ cond x.1 1 0 = omega only (now.1) in same)
+      go true e None is now = absurd (grind only (ap (get_elem? marked) (same_numbers i k e), there, is))
+      go true e (Some x) is now =
+          let before : Some (touched, false) ≡ Some x = sym there ∙ ap (get_elem? marked) (same_numbers i k e) ∙ is in
+          let off : x.1 ≡ false = ap (λ it. it.1) (sym (some-injective _ _ before)) in
+          (now.0, let same : destroys k undo + 1 ≡ 1 = omega only (now.1 ∙ ap (λ on. cond on 1 0) off) in same)
+
+  pop_touch : Flagged (undo ++ [ Touched i ]) marked → Flagged undo (adjust i (touch_mark false) marked)
+  unfolding Flagged
+  pop_touch fine k =
+      subst (Counts (touches k undo) (destroys k undo)) (sym (at_adjusted i k (touch_mark false) marked))
+        (go (eqb i k) (get_elem? marked k)
+          (subst (λ n. Counts n (destroys k undo) (get_elem? marked k)) (touches_last k)
+            (subst (λ n. Counts (touches k (undo ++ [ Touched i ])) n (get_elem? marked k)) (destroys_kept k) (fine k))))
+    where
+      go : (hit : Bool) (o : Option (Bool × Bool))
+          → Counts (touches k undo + cond hit 1 0) (destroys k undo) o
+          → Counts (touches k undo) (destroys k undo) (cond hit (over (touch_mark false) o) o)
+      go false None now = (omega only (now.0), now.1)
+      go false (Some x) now = (let same : touches k undo ≡ cond x.0 1 0 = omega only (now.0) in same, now.1)
+      go true None now = absurd (omega only (now.0))
+      go true (Some (true, _)) now = (omega only (now.0), now.1)
+      go true (Some (false, _)) now = absurd (omega only (now.0))
+
+  pop_destroy : Flagged (undo ++ [ Destroyed i ]) marked → Flagged undo (adjust i (destroy_mark false) marked)
+  unfolding Flagged
+  pop_destroy fine k =
+      subst (Counts (touches k undo) (destroys k undo)) (sym (at_adjusted i k (destroy_mark false) marked))
+        (go (eqb i k) (get_elem? marked k)
+          (subst (λ n. Counts (touches k undo) n (get_elem? marked k)) (destroys_last k)
+            (subst (λ n. Counts n (destroys k (undo ++ [ Destroyed i ])) (get_elem? marked k)) (touches_kept k) (fine k))))
+    where
+      go : (hit : Bool) (o : Option (Bool × Bool))
+          → Counts (touches k undo) (destroys k undo + cond hit 1 0) o
+          → Counts (touches k undo) (destroys k undo) (cond hit (over (destroy_mark false) o) o)
+      go false None now = (now.0, omega only (now.1))
+      go false (Some x) now = (now.0, let same : destroys k undo ≡ cond x.1 1 0 = omega only (now.1) in same)
+      go true None now = absurd (omega only (now.1))
+      go true (Some (_, true)) now = (now.0, omega only (now.1))
+      go true (Some (_, false)) now = absurd (omega only (now.1))
+
+adjust_idle : {A : Type 0} (i : ℕ) (f : A → A) (xs : List A)
+    → ((x : A) → get_elem? xs i ≡ Some x → f x ≡ x)
+    → adjust i f xs ≡ xs
+adjust_idle _ _ [] _ = refl
+adjust_idle zero _ (x ∷ xs) same = ap (λ it. it ∷ xs) (same x refl)
+adjust_idle (suc i) f (x ∷ xs) same = ap (λ rest. x ∷ rest) (adjust_idle i f xs same)
+
+abbrev touched_now : Account → Account
+touched_now a = record a { touched = true }
+
+abbrev destroyed_now : Account → Account
+destroyed_now a = record a { destroyed = true }
+
+touch_marked : (i : ℕ) (w : World) → length w.accounts ≤ 2 ^ 32 → Marked w → Marked (step (touch i) w)
+touch_marked i w small fine = go (get_elem? w.accounts i) refl
+  where
+    note : Account → List Undo
+    note a = unless a.touched (Touched (u32 i))
+
+    idle : ((a : Account) → get_elem? w.accounts i ≡ Some a → touched_now a ≡ a)
+        → Flagged (w.undo ++ []) (flags (adjust i touched_now w.accounts))
+    idle same =
+        flagged_same (w.undo ++ []) (flags w.accounts) (flags (adjust i touched_now w.accounts))
+          (ap flags (adjust_idle i touched_now w.accounts same)) (flagged_quiet w.undo [] (flags w.accounts) quiet_none fine)
+
+    held : (a : Account) → get_elem? w.accounts i ≡ Some a → (on : Bool) → a.touched ≡ on
+        → Flagged (w.undo ++ unless on (Touched (u32 i))) (flags (adjust i touched_now w.accounts))
+    held a found true on =
+        idle (λ b there. let same : b ≡ a = some-injective _ _ (sym there ∙ found) in
+          λ k. record b { touched = sym (ap (λ it. it.touched) same ∙ on) k })
+    held a found false off =
+        let low : u32 i ≡ i = let below = at_bound w.accounts i found in grind in
+        subst (λ n. Flagged (w.undo ++ [ Touched n ]) (flags (adjust i touched_now w.accounts))) (sym low)
+          (flagged_same (w.undo ++ [ Touched i ]) (adjust i (touch_mark true) (flags w.accounts)) (flags (adjust i touched_now w.accounts))
+            (flags_adjust i touched_now (touch_mark true) w.accounts (λ _. refl))
+            (push_touch w.undo i (flags w.accounts) a.destroyed
+              (flags_at i w.accounts a found ∙ ap (λ it. Some (it, a.destroyed)) off) fine))
+
+    go : (o : Option Account) → get_elem? w.accounts i ≡ o → Flagged (w.undo ++ noted note o) (flags (adjust i touched_now w.accounts))
+    go None none = idle (λ b there. absurd (grind only (none, there)))
+    go (Some a) found = held a found a.touched refl
+
+destroy_marked : (i : ℕ) (w : World) → length w.accounts ≤ 2 ^ 32 → Marked w → Marked (step (destroy i) w)
+destroy_marked i w small fine = go (get_elem? w.accounts i) refl
+  where
+    note : Account → List Undo
+    note a = unless a.destroyed (Destroyed (u32 i))
+
+    idle : ((a : Account) → get_elem? w.accounts i ≡ Some a → destroyed_now a ≡ a)
+        → Flagged (w.undo ++ []) (flags (adjust i destroyed_now w.accounts))
+    idle same =
+        flagged_same (w.undo ++ []) (flags w.accounts) (flags (adjust i destroyed_now w.accounts))
+          (ap flags (adjust_idle i destroyed_now w.accounts same)) (flagged_quiet w.undo [] (flags w.accounts) quiet_none fine)
+
+    held : (a : Account) → get_elem? w.accounts i ≡ Some a → (on : Bool) → a.destroyed ≡ on
+        → Flagged (w.undo ++ unless on (Destroyed (u32 i))) (flags (adjust i destroyed_now w.accounts))
+    held a found true on =
+        idle (λ b there. let same : b ≡ a = some-injective _ _ (sym there ∙ found) in
+          λ k. record b { destroyed = sym (ap (λ it. it.destroyed) same ∙ on) k })
+    held a found false off =
+        let low : u32 i ≡ i = let below = at_bound w.accounts i found in grind in
+        subst (λ n. Flagged (w.undo ++ [ Destroyed n ]) (flags (adjust i destroyed_now w.accounts))) (sym low)
+          (flagged_same (w.undo ++ [ Destroyed i ]) (adjust i (destroy_mark true) (flags w.accounts)) (flags (adjust i destroyed_now w.accounts))
+            (flags_adjust i destroyed_now (destroy_mark true) w.accounts (λ _. refl))
+            (push_destroy w.undo i (flags w.accounts) a.touched
+              (flags_at i w.accounts a found ∙ ap (λ it. Some (a.touched, it)) off) fine))
+
+    go : (o : Option Account) → get_elem? w.accounts i ≡ o → Flagged (w.undo ++ noted note o) (flags (adjust i destroyed_now w.accounts))
+    go None none = idle (λ b there. absurd (grind only (none, there)))
+    go (Some a) found = held a found a.destroyed refl
+
+other_marked : (i : ℕ) (f : Account → Account) (note : Account → List Undo) (w : World)
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → ((a : Account) → Quiet (note a))
+    → Marked w
+    → Marked (on_account i f note w)
+other_marked i f note w touched destroyed quiet fine =
+    quiet_step w.undo (noted note (get_elem? w.accounts i)) i f w.accounts touched destroyed
+      (quiet_noted note quiet (get_elem? w.accounts i)) fine
+
+plain_marked : (i : ℕ) (f : Account → Account) (w : World)
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → Marked w
+    → Marked (account_at i f w)
+plain_marked i f w touched destroyed fine =
+    flagged_same w.undo (flags w.accounts) (flags (adjust i f w.accounts)) (kept_flags i f w.accounts touched destroyed) fine
+
+pushed : (t d : ℕ) (marked : List (Bool × Bool)) (k : ℕ)
+    → Counts t d (get_elem? marked k)
+    → Counts t d (get_elem? (marked ++ [ (false, false) ]) k)
+pushed _ _ [] zero now = now
+pushed _ _ [] (suc _) now = now
+pushed _ _ (_ ∷ _) zero now = now
+pushed t d (_ ∷ marked) (suc k) now = pushed t d marked k now
+
+flagged_push : (undo : List Undo) (marked : List (Bool × Bool)) → Flagged undo marked → Flagged undo (marked ++ [ (false, false) ])
+unfolding Flagged
+flagged_push undo marked fine k = pushed (touches k undo) (destroys k undo) marked k (fine k)
+
+mod _ (w : World) (small : length w.accounts ≤ 2 ^ 32) (fine : Marked w) where
+  pub step_marked : (op : Op) → Marked (step op w)
+  step_marked (touch i) = touch_marked i w small fine
+  step_marked (destroy i) = destroy_marked i w small fine
+  step_marked (set_balance i v) =
+      other_marked i (with_balance v) _ w (λ _. refl) (λ _. refl) (λ _. quiet_unless _ _ (λ _. (refl, refl))) fine
+  step_marked (set_nonce i n) =
+      other_marked i (with_nonce n) _ w (λ _. refl) (λ _. refl) (λ _. quiet_unless _ _ (λ _. (refl, refl))) fine
+  step_marked (set_code i hash code) =
+      other_marked i (with_code hash (Some code)) _ w (λ _. refl) (λ _. refl) (λ _ _. (refl, refl)) fine
+  step_marked (warm_account i) =
+      other_marked i (λ a. record a { warm_tx = w.tx }) _ w (λ _. refl) (λ _. refl) (λ _. quiet_unless _ _ (λ _. (refl, refl))) fine
+  step_marked (warm_slot i j) =
+      other_marked i (with_slot j (warmed (u32 w.tx))) _ w (λ _. refl) (λ _. refl)
+        (λ a. quiet_noted _ (λ _. quiet_unless _ _ (λ _. (refl, refl))) (get_elem? a.slots j)) fine
+  step_marked (store i j v tag) =
+      other_marked i (with_slot j (stored v tag)) _ w (λ _. refl) (λ _. refl)
+        (λ a. quiet_noted _ (λ _. quiet_unless _ _ (λ _. (refl, refl))) (get_elem? a.slots j)) fine
+  step_marked (store_transient p v) =
+      flagged_quiet w.undo _ (flags w.accounts)
+        (quiet_noted _ (λ _. quiet_unless _ _ (λ _. (refl, refl))) (get_elem? w.fleeting p)) fine
+  step_marked (create i) =
+      other_marked i (λ a. record a { created_tx = w.tx; storage_cleared = true }) _ w (λ _. refl) (λ _. refl)
+        (λ _ _. (refl, refl)) fine
+  step_marked (emit _) = fine
+  step_marked (load_account address loaded read) =
+      flagged_same w.undo (flags w.accounts ++ [ (false, false) ]) _
+        (named_push (λ a. (a.touched, a.destroyed)) w.accounts (fresh_account address loaded read))
+        (flagged_push w.undo (flags w.accounts) fine)
+  step_marked (load_code i code) = plain_marked i _ w (λ _. refl) (λ _. refl) fine
+  step_marked (load_slot i key v from_base) = plain_marked i _ w (λ _. refl) (λ _. refl) fine
+  step_marked (load_transient _ _) = fine
+  step_marked (set_tag i j tag) = plain_marked i _ w (λ _. refl) (λ _. refl) fine
+
+undone_marked : (older : List Undo) (entry : Undo) (w : World)
+    → Flagged (older ++ [ entry ]) (flags w.accounts)
+    → Flagged older (flags (undone entry w).accounts)
+undone_marked older (Touched i) w fine =
+    flagged_same older (adjust i (touch_mark false) (flags w.accounts)) _
+      (flags_adjust i (λ a. record a { touched = false }) (touch_mark false) w.accounts (λ _. refl))
+      (pop_touch older i (flags w.accounts) fine)
+undone_marked older (Destroyed i) w fine =
+    flagged_same older (adjust i (destroy_mark false) (flags w.accounts)) _
+      (flags_adjust i (λ a. record a { destroyed = false }) (destroy_mark false) w.accounts (λ _. refl))
+      (pop_destroy older i (flags w.accounts) fine)
+undone_marked older (AccountWarmed i) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (λ a. record a { warm_tx = 0 }) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (SlotWarmed i j) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (with_slot j (λ s. record s { accessed_tx = 0 })) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (Balance i v) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (with_balance v) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (Nonce i n) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (with_nonce n) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (Code i before) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (with_code before.0 before.1) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (Storage i j tag v) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (with_slot j (stored v tag)) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (Created i tx cleared count) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (λ a. record a { created_tx = tx; storage_cleared = cleared; slots = cond cleared a.slots (take count a.slots) }) w.accounts (λ _. refl) (λ _. refl))
+      (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
+undone_marked older (Transient p v) w fine = dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine
+
+rewind_marked : (older entries : List Undo) (w : World)
+    → Flagged (older ++ entries) (flags w.accounts)
+    → Flagged older (flags (rewind entries w).accounts)
+rewind_marked older [] w fine = subst (λ it. Flagged it (flags w.accounts)) (append-nil older) fine
+rewind_marked older (entry ∷ rest) w fine =
+    undone_marked older entry (rewind rest w)
+      (rewind_marked (older ++ [ entry ]) rest w
+        (subst (λ it. Flagged it (flags w.accounts)) (sym (append_assoc older [ entry ] rest)) fine))
+
+pub revert_marked : (undos logs : ℕ) (w : World) → Marked w → Marked (revert undos logs w)
+revert_marked undos logs w fine =
+    rewind_marked (take undos w.undo) (drop undos w.undo) w
+      (subst (λ it. Flagged it (flags w.accounts)) (sym (take-append-drop undos w.undo)) fine)
+
+leave_marked : (success : Bool) (w v : World) → Marked v → Marked (leave success w v)
+leave_marked true _ _ fine = fine
+leave_marked false w v fine = revert_marked (length w.undo) (length w.logs) v fine
+
+pub run_marked : (base : Base) (acts : Acts) (w : World)
+    → Fit w
+    → Possible base acts w
+    → Marked w
+    → Marked (run acts w)
+run_marked _ done _ _ _ fine = fine
+run_marked base (act op rest) w fit possible fine =
+    run_marked base rest (step op w) (step_fits base op w fit possible.0).1 possible.1 (step_marked w fit.small.accounts fine op)
+run_marked base (call inner success rest) w fit possible fine =
+    let one = run_back base (call inner success done) w fit (possible.0, tt) in
+    run_marked base rest (leave success w (run inner w)) one.1 possible.1
+      (leave_marked success w (run inner w) (run_marked base inner w fit possible.0 fine))
+
+cond_settled : (more : Bool) (a : Account) → cond more (settled (settled a)) (settled a) ≡ settled a
+cond_settled true a = settled_twice a
+cond_settled false _ = refl
+
+pub listed_settled : (which : List ℕ) (i : ℕ) (xs : List Account) (a : Account)
+    → get_elem? xs i ≡ Some a
+    → get_elem? (settle_all which xs) i ≡ Some (cond (listed i which) (settled a) a)
+listed_settled [] _ _ _ found = found
+listed_settled (k ∷ rest) i xs a found =
+    go (eqb k i) refl (listed_settled rest i (adjust k settled xs))
+  where
+    go : (hit : Bool)
+        → eqb k i ≡ hit
+        → ((b : Account) → get_elem? (adjust k settled xs) i ≡ Some b
+            → get_elem? (settle_all rest (adjust k settled xs)) i ≡ Some (cond (listed i rest) (settled b) b))
+        → get_elem? (settle_all rest (adjust k settled xs)) i ≡ Some (cond (hit || listed i rest) (settled a) a)
+    go true e then =
+        then (settled a)
+            (subst (λ m. get_elem? (adjust m settled xs) i ≡ Some (settled a)) (sym (same_numbers k i e)) (at_adjust i settled xs a found))
+          ∙ ap Some (cond_settled (listed i rest) a)
+    go false e then = then a (adjust_miss k i settled xs e ∙ found)
+
+none_settled : (which : List ℕ) (i : ℕ) (xs : List Account) → get_elem? xs i ≡ None → get_elem? (settle_all which xs) i ≡ None
+none_settled [] _ _ none = none
+none_settled (k ∷ rest) i xs none = none_settled rest i (adjust k settled xs) (adjust_none k i settled xs none)
+  where
+    adjust_none : (k i : ℕ) (f : Account → Account) (xs : List Account) → get_elem? xs i ≡ None → get_elem? (adjust k f xs) i ≡ None
+    adjust_none _ _ _ [] none = none
+    adjust_none _ zero _ (_ ∷ _) none = absurd (grind only none)
+    adjust_none zero (suc _) _ (_ ∷ _) none = none
+    adjust_none (suc k) (suc i) f (_ ∷ xs) none = adjust_none k i f xs none
+
+some_mark : (hit : Bool) (n m : ℕ) → not (eqb (cond hit 1 0 + n + m) 0) ≡ hit || not (eqb (n + m) 0)
+some_mark true n m = grind
+some_mark false n m = ap (λ k. not (eqb k 0)) (let same : 0 + n + m ≡ n + m = omega in same)
+
+some_mark_too : (hit : Bool) (n m : ℕ) → not (eqb (n + (cond hit 1 0 + m)) 0) ≡ hit || not (eqb (n + m) 0)
+some_mark_too true n m = grind
+some_mark_too false n m = ap (λ k. not (eqb k 0)) (let same : n + (0 + m) ≡ n + m = omega in same)
+
+listed_counts : (i : ℕ) (undo : List Undo) → listed i (marks undo) ≡ not (eqb (touches i undo + destroys i undo) 0)
+listed_counts _ [] = refl
+listed_counts i (Touched k ∷ rest) =
+    ap (λ it. eqb k i || it) (listed_counts i rest) ∙ sym (some_mark (eqb k i) (touches i rest) (destroys i rest))
+listed_counts i (Destroyed k ∷ rest) =
+    ap (λ it. eqb k i || it) (listed_counts i rest) ∙ sym (some_mark_too (eqb k i) (touches i rest) (destroys i rest))
+listed_counts i (AccountWarmed _ ∷ rest) = listed_counts i rest
+listed_counts i (SlotWarmed _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Balance _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Nonce _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Code _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Storage _ _ _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Transient _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Created _ _ _ _ ∷ rest) = listed_counts i rest
+
+either_flag : (touched destroyed : Bool) → not (eqb (cond touched 1 0 + cond destroyed 1 0) 0) ≡ touched || destroyed
+either_flag true true = refl
+either_flag true false = refl
+either_flag false true = refl
+either_flag false false = refl
+
+flagged_at : (undo : List Undo) (marked : List (Bool × Bool)) (i : ℕ) → Flagged undo marked → Counts (touches i undo) (destroys i undo) (get_elem? marked i)
+unfolding Flagged
+flagged_at _ _ i fine = fine i
+
+pub settled_at_the_end : (w : World) (i : ℕ) (a : Account)
+    → Marked w
+    → get_elem? w.accounts i ≡ Some a
+    → get_elem? (settle_all (marks w.undo) w.accounts) i ≡ Some (settled_if_flagged a)
+settled_at_the_end w i a fine found =
+    let count : Counts (touches i w.undo) (destroys i w.undo) (Some (a.touched, a.destroyed)) =
+      subst (Counts (touches i w.undo) (destroys i w.undo)) (flags_at i w.accounts a found) (flagged_at w.undo (flags w.accounts) i fine) in
+    listed_settled (marks w.undo) i w.accounts a found
+      ∙ ap (λ it. Some (cond it (settled a) a))
+          (listed_counts i w.undo
+            ∙ (λ k. not (eqb (count.0 k + count.1 k) 0))
+            ∙ either_flag a.touched a.destroyed)
+
+settled_clears : (a : Account) → ((settled a).touched ≡ false) × ((settled a).destroyed ≡ false)
+settled_clears a = go (a.destroyed || is_empty a.info) refl
+  where
+    go : (dead : Bool) → a.destroyed || is_empty a.info ≡ dead
+        → ((cond dead (emptied a) (stayed a)).touched ≡ false) × ((cond dead (emptied a) (stayed a)).destroyed ≡ false)
+    go true _ = (refl, refl)
+    go false alive = (refl, neither a.destroyed (is_empty a.info) alive)
+      where
+        neither : (x y : Bool) → x || y ≡ false → x ≡ false
+        neither true _ e = e
+        neither false _ _ = refl
+
+flags_of_settled : (a : Account) → ((settled_if_flagged a).touched ≡ false) × ((settled_if_flagged a).destroyed ≡ false)
+flags_of_settled a = go a.touched a.destroyed refl refl
+  where
+    go : (t d : Bool) → a.touched ≡ t → a.destroyed ≡ d
+        → ((cond (t || d) (settled a) a).touched ≡ false) × ((cond (t || d) (settled a) a).destroyed ≡ false)
+    go true _ _ _ = settled_clears a
+    go false true _ _ = settled_clears a
+    go false false touched destroyed = (touched, destroyed)
+
+at_settled : (w : World) → Marked w → (i : ℕ) → Counts 0 0 (get_elem? (flags (settle_all (marks w.undo) w.accounts)) i)
+at_settled w fine i = go (get_elem? w.accounts i) refl
+  where
+    all : List Account
+    all = settle_all (marks w.undo) w.accounts
+    go : (o : Option Account) → get_elem? w.accounts i ≡ o → Counts 0 0 (get_elem? (flags all) i)
+    go None none = subst (Counts 0 0) (sym (missing all i (none_settled (marks w.undo) i w.accounts none))) (refl, refl)
+      where
+        missing : (xs : List Account) (i : ℕ) → get_elem? xs i ≡ None → get_elem? (flags xs) i ≡ None
+        missing [] _ _ = refl
+        missing (_ ∷ _) zero none = absurd (grind only none)
+        missing (_ ∷ xs) (suc i) none = missing xs i none
+    go (Some a) found =
+        let off = flags_of_settled a in
+        subst (Counts 0 0) (sym (flags_at i all (settled_if_flagged a) (settled_at_the_end w i a fine found)))
+          (ap (λ on. cond on 1 0) (sym off.0), ap (λ on. cond on 1 0) (sym off.1))
+
+flags_unstamped : (xs : List Account) → flags (map unstamped xs) ≡ flags xs
+flags_unstamped [] = refl
+flags_unstamped (x ∷ xs) = ap (λ rest. (x.touched, x.destroyed) ∷ rest) (flags_unstamped xs)
+
+flagged_none : (marked : List (Bool × Bool)) → ((i : ℕ) → Counts 0 0 (get_elem? marked i)) → Flagged [] marked
+unfolding Flagged
+flagged_none _ each = each
+
+pub closed_marked : (w : World) → Marked w → Marked (closed (marks w.undo) w)
+closed_marked w fine = go (ltb w.tx (2 ^ 32 - 1))
+  where
+    all : List Account
+    all = settle_all (marks w.undo) w.accounts
+    go : (more : Bool)
+        → Marked (cond more (record w { accounts = all; undo = []; fleeting = []; tx = w.tx + 1 })
+            (record w { accounts = map unstamped all; undo = []; fleeting = []; tx = 1 }))
+    go true = flagged_none (flags all) (at_settled w fine)
+    go false = subst (Flagged []) (sym (flags_unstamped all)) (flagged_none (flags all) (at_settled w fine))
+
+pub new_world_marked : Marked new_world
+new_world_marked = flagged_none [] (λ _. (refl, refl))
+
+pub empty_goes : (a : Account)
+    → a.touched ≡ true
+    → is_empty a.info ≡ true
+    → settled_if_flagged a ≡ emptied a
+empty_goes a touched empty =
+    ap (λ on. cond (on || a.destroyed) (settled a) a) touched ∙ go a.destroyed
+  where
+    go : (d : Bool) → cond (d || is_empty a.info) (emptied a) (stayed a) ≡ emptied a
+    go true = refl
+    go false = ap (λ on. cond on (emptied a) (stayed a)) empty
+
+pub destroyed_goes : (a : Account) → a.destroyed ≡ true → settled_if_flagged a ≡ emptied a
+destroyed_goes a gone = go a.touched ∙ ap (λ on. cond (on || is_empty a.info) (emptied a) (stayed a)) gone
+  where
+    go : (t : Bool) → cond (t || a.destroyed) (settled a) a ≡ settled a
+    go true = refl
+    go false = ap (λ on. cond on (settled a) a) gone
+
+mod _ (i heir : ℕ) (gained : U256) (w : World) where
+  pub spares : map standing (run (selfdestruct i heir gained false) w).accounts ≡ map standing w.accounts
+  spares = go (eqb i heir)
+    where
+      same : (k : ℕ) (f : Account → Account) (xs : List Account)
+          → ((a : Account) → standing (f a) ≡ standing a)
+          → map standing (adjust k f xs) ≡ map standing xs
+      same k f xs each = kept_name standing f each k xs
+      go : (own : Bool)
+          → map standing (run (act (touch heir) (then (cond own done (transfer i heir zero_word gained)) done)) w).accounts
+              ≡ map standing w.accounts
+      go true = same heir _ w.accounts (λ _. refl)
+      go false =
+          same heir _ _ (λ _. refl) ∙ same heir _ _ (λ _. refl) ∙ same i _ _ (λ _. refl) ∙ same i _ _ (λ _. refl)
+            ∙ same heir _ w.accounts (λ _. refl)
+
+  pub removes : (a : Account) → get_elem? (run (selfdestruct i heir gained true) w).accounts i ≡ Some a → a.destroyed ≡ true
+  removes a found = go (eqb i heir) found
+    where
+      last : (k : ℕ) (xs : List Account) (a : Account) → get_elem? (adjust k destroyed_now xs) k ≡ Some a → a.destroyed ≡ true
+      last _ [] _ found = absurd (grind only found)
+      last zero (x ∷ _) a found = ap (λ it. it.destroyed) (sym (some-injective _ _ found))
+      last (suc k) (_ ∷ xs) a found = last k xs a found
+      go : (own : Bool)
+          → get_elem? (run (act (touch heir) (then (cond own done (transfer i heir zero_word gained))
+              (act (touch i) (act (set_balance i zero_word) (act (destroy i) done))))) w).accounts i ≡ Some a
+          → a.destroyed ≡ true
+      go true found = last i _ a found
+      go false found = last i _ a found
+
+marks_next : (entry : Undo) (rest : List Undo) (w : World)
+    → settle_all (marks (entry ∷ rest)) w.accounts ≡ settle_all (marks rest) (settle_one (mark_of entry) w).accounts
+marks_next (AccountWarmed _) _ _ = refl
+marks_next (SlotWarmed _ _) _ _ = refl
+marks_next (Balance _ _) _ _ = refl
+marks_next (Nonce _ _) _ _ = refl
+marks_next (Code _ _) _ _ = refl
+marks_next (Storage _ _ _ _) _ _ = refl
+marks_next (Transient _ _) _ _ = refl
+marks_next (Touched _) _ _ = refl
+marks_next (Created _ _ _ _) _ _ = refl
+marks_next (Destroyed _) _ _ = refl
+
+one_undo : (o : Option ℕ) (w : World) → (settle_one o w) ≡ record w { accounts = (settle_one o w).accounts }
+one_undo None _ = refl
+one_undo (Some _) _ = refl
+
+pub close_next : (n next : ℕ) (w v : World) (entry : Undo)
+    → get_elem? w.undo n ≡ Some entry
+    → v ≡ settle_one (mark_of entry) w
+    → next ≡ n + 1
+    → still_marked (marks (drop next v.undo)) v ≡ still_marked (marks (drop n w.undo)) w
+close_next n next w v entry found is more =
+    let whole : v ≡ record w { accounts = (settle_one (mark_of entry) w).accounts } = is ∙ one_undo (mark_of entry) w in
+    let later : suc n ≡ next = omega only (more) in
+    ap (λ it. still_marked (marks (drop next it.undo)) it) whole
+      ∙ ap (λ all. record w { accounts = all })
+          (ap (λ m. settle_all (marks (drop m w.undo)) (settle_one (mark_of entry) w).accounts) (sym later)
+            ∙ sym (marks_next entry (drop (suc n) w.undo) w)
+            ∙ ap (λ it. settle_all (marks it) w.accounts) (sym (drop_at w.undo n found)))
+
+pub close_done : (n : ℕ) (w old : World)
+    → length w.undo ≤ n
+    → still_marked (marks (drop n w.undo)) w ≡ still_marked (marks old.undo) old
+    → w ≡ still_marked (marks old.undo) old
+close_done n w old over is =
+    ap (λ it. record w { accounts = settle_all (marks it) w.accounts }) (sym (drop_of_length-le w.undo over)) ∙ is
+
+pub close_marked_next : (n next : ℕ) (which : List ℕ) (w v : World) (i : ℕ)
+    → get_elem? which n ≡ Some i
+    → v ≡ account_at i settled w
+    → next ≡ n + 1
+    → still_marked (drop next which) v ≡ still_marked (drop n which) w
+close_marked_next n next which w v i found is more =
+    let later : suc n ≡ next = omega only (more) in
+    ap (still_marked (drop next which)) is
+      ∙ ap (λ all. record w { accounts = all })
+          (ap (λ m. settle_all (drop m which) (adjust i settled w.accounts)) (sym later)
+            ∙ ap (λ it. settle_all it w.accounts) (sym (drop_at which n found)))
+
+pub close_marked_done : (n : ℕ) (which : List ℕ) (w old : World)
+    → length which ≤ n
+    → still_marked (drop n which) w ≡ still_marked which old
+    → w ≡ still_marked which old
+close_marked_done n which w old over is = ap (λ it. still_marked it w) (sym (drop_of_length-le which over)) ∙ is

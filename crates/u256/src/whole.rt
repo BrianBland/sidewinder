@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+use crate::U256;
+
+#[inline(always)]
+#[total]
+pub fn whole(value: U256) -> U256
+    ensures { result ≡ value }
+{
+    value
+}

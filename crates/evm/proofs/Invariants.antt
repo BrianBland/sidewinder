@@ -3,14 +3,19 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.crate.given use
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
-    journal-world-cool-given, journal-world-impl-World-revert-given, journal-world-seek_account-given,
-    journal-world-seek_fleeting-given, journal-world-unstamp-given
-from Rattle.evm.specs use Undoable, cooled, counts, emptied_slot, fleeting_name, key_tag, revert, slot_name, unstamped
+    journal-diff-diff_of-given, journal-diff-written-given, journal-world-cool-given,
+    journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
+    journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
+    journal-world-unstamp-given
+from Rattle.evm.specs use
+    Account, Apart, Undoable, account_diff, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
+    key_tag, marks, revert, slot_diff, slot_name, still_marked, unstamped
 from Rattle.evm.specs.Lemmas.Filing use Left
 from Rattle.evm.specs.Lemmas.Grown use changed_to
 from Rattle.keyed.specs use left, tags
+from native.List use get_elem?
 from std.List use map
-from RattleGenerated.Prelude use length, take, ◌-◌, ◌≡◌
+from RattleGenerated.Prelude use Some, ℕ, drop, length, take, ◌-◌, ◌<◌, ◌≡◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
@@ -68,4 +73,35 @@ abbrev pub journal-account-impl-Account-settle {𝓁} : journal-account-impl-Acc
 journal-account-impl-Account-settle = record {
     loop-at = λ now. now.fields_of-self.slots ≡ changed_to emptied_slot now.at now.args.self.old.slots;
     loop-at-measure = λ now. length now.fields_of-self.slots - now.at
+}
+
+abbrev pub journal-diff-written {𝓁} : journal-diff-written-given {𝓁, _}
+journal-diff-written = record {
+    loop-at = λ now. now.words ≡ gather slot_diff (take now.at now.slots.now);
+    loop-at-measure = λ now. length now.slots - now.at
+}
+
+abbrev pub journal-diff-diff_of {𝓁} : journal-diff-diff_of-given {𝓁, _}
+journal-diff-diff_of = record {
+    loop-at = λ now.
+      (now.changed ≡ gather account_diff (take now.at now.accounts.now))
+      × (now.destroyed ≡ gather gone (take now.at now.accounts.now))
+      × (now.codes ≡ gather code_diff (take now.at now.accounts.now))
+      × ((i : ℕ) (a : Account) → i < now.at → get_elem? now.accounts.now i ≡ Some a → Apart (map slot_name a.slots));
+    loop-at-measure = λ now. length now.accounts - now.at
+}
+
+abbrev pub journal-world-impl-World-close {𝓁} : journal-world-impl-World-close-given {𝓁, _}
+journal-world-impl-World-close = record {
+    loop-index = λ now.
+      still_marked (marks (drop now.index now.self.old.undo)) now.self.old ≡ still_marked (marks now.args.self.old.undo) now.args.self.old;
+    loop-index-measure = λ now. length now.self.undo - now.index
+}
+
+abbrev pub journal-world-impl-World-close_marked {𝓁} : journal-world-impl-World-close_marked-given {𝓁, _}
+journal-world-impl-World-close_marked = record {
+    loop-index = λ now.
+      (still_marked (drop now.index now.marked.now) now.self.old ≡ still_marked now.marked.now now.args.self.old)
+      × (length now.self.old.accounts ≡ length now.args.self.old.accounts);
+    loop-index-measure = λ now. length now.marked - now.index
 }

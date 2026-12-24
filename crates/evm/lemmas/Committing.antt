@@ -1,0 +1,152 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, HasAccount, Owed, World, adjust, brought, flag_in, flags, fresh_account, fresh_mark, listed, load_slot,
+    marking, newly_marked, or_else, settle_all, settled, settled_if_flagged, slot_place, slots_in, u32, unless_held,
+    written
+from Rattle.evm.specs.Lemmas.Closing use at_adjusted, flags_adjust, flags_at, kept_flags, listed_settled, over
+from Rattle.evm.specs.Lemmas.Filing use named_push
+from Rattle.evm.specs.Lemmas.Steps use same_numbers
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.evm.types use types-AccountInfo as AccountInfo
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, length, not, refl, true, ◌++◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+listed_push : (i k : ℕ) (which : List ℕ) → listed k (which ++ [ i ]) ≡ listed k which || eqb i k
+listed_push i k [] = go (eqb i k)
+  where
+    go : (hit : Bool) → hit || false ≡ hit
+    go true = refl
+    go false = refl
+listed_push i k (m ∷ which) = ap (λ it. eqb m k || it) (listed_push i k which) ∙ go (eqb m k)
+  where
+    go : (hit : Bool) → hit || (listed k which || eqb i k) ≡ (hit || listed k which) || eqb i k
+    go true = refl
+    go false = refl
+
+pub owed_none : Owed [] []
+unfolding Owed
+owed_none _ = refl
+
+pub owed_kept : (which : List ℕ) (i : ℕ) (f : Account → Account) (accounts : List Account)
+    → ((a : Account) → (f a).touched ≡ a.touched)
+    → ((a : Account) → (f a).destroyed ≡ a.destroyed)
+    → Owed which accounts
+    → Owed which (adjust i f accounts)
+unfolding Owed
+owed_kept which i f accounts touched destroyed owed k =
+    owed k ∙ ap (λ all. flag_in (get_elem? all k)) (sym (kept_flags i f accounts touched destroyed))
+
+pub owed_load : (which : List ℕ) (accounts : List Account) (address : List ℕ) (loaded : Option AccountInfo) (read : ℕ)
+    → Owed which accounts
+    → Owed which (accounts ++ [ fresh_account address loaded read ])
+unfolding Owed
+owed_load which accounts address loaded read owed k =
+    owed k ∙ pushed (flags accounts) k
+      ∙ ap (λ all. flag_in (get_elem? all k)) (sym (named_push (λ a. (a.touched, a.destroyed)) accounts (fresh_account address loaded read)))
+  where
+    pushed : (all : List (Bool × Bool)) (k : ℕ) → flag_in (get_elem? all k) ≡ flag_in (get_elem? (all ++ [ (false, false) ]) k)
+    pushed [] zero = refl
+    pushed [] (suc _) = refl
+    pushed (_ ∷ _) zero = refl
+    pushed (_ ∷ all) (suc k) = pushed all k
+
+pub owed_mark : (which : List ℕ) (i : ℕ) (w : World)
+    → length w.accounts ≤ 2 ^ 32
+    → Owed which w.accounts
+    → Owed (which ++ newly_marked i w) (marking i w).accounts
+unfolding Owed
+owed_mark which i w small owed k =
+    after (get_elem? w.accounts i) refl
+      ∙ ap flag_in (sym (at_adjusted i k (λ x. (true, x.1)) (flags w.accounts)))
+      ∙ ap (λ all. flag_in (get_elem? all k)) (sym (flags_adjust i (λ a. record a { touched = true }) (λ x. (true, x.1)) w.accounts (λ _. refl)))
+  where
+    turned : Option (Bool × Bool) → Bool
+    turned o = flag_in (cond (eqb i k) (over (λ x. (true, x.1)) o) o)
+
+    all : List (Bool × Bool)
+    all = flags w.accounts
+
+    none_here : get_elem? w.accounts i ≡ None → (hit : Bool) → eqb i k ≡ hit
+        → listed k which ≡ flag_in (cond hit (over (λ x. (true, x.1)) (get_elem? all k)) (get_elem? all k))
+    none_here _ false _ = owed k
+    none_here none true e =
+        let gone : get_elem? all k ≡ None = subst (λ n. get_elem? all n ≡ None) (same_numbers i k e) (missing w.accounts i none) in
+        owed k ∙ ap flag_in gone ∙ ap (λ o. flag_in (over (λ x. (true, x.1)) o)) (sym gone)
+      where
+        missing : (xs : List Account) (i : ℕ) → get_elem? xs i ≡ None → get_elem? (flags xs) i ≡ None
+        missing [] _ _ = refl
+        missing (_ ∷ _) zero none = absurd (grind only none)
+        missing (_ ∷ xs) (suc i) none = missing xs i none
+
+    held : (a : Account) → get_elem? w.accounts i ≡ Some a → (on : Bool) → a.touched ≡ on → (hit : Bool) → eqb i k ≡ hit
+        → listed k (which ++ cond on [] [ u32 i ])
+            ≡ flag_in (cond hit (over (λ x. (true, x.1)) (get_elem? all k)) (get_elem? all k))
+    held _ _ true _ false _ = ap (listed k) (append-nil which) ∙ owed k
+    held a found false _ false e =
+        listed_push (u32 i) k which
+          ∙ ap (λ n. listed k which || eqb n k) (let same : u32 i ≡ i = let below = at_bound w.accounts i found in grind in same)
+          ∙ ap (λ it. listed k which || it) e ∙ or_false (listed k which) ∙ owed k
+      where
+        or_false : (it : Bool) → it || false ≡ it
+        or_false true = refl
+        or_false false = refl
+    held a found on is_on true e =
+        go on is_on ∙ ap (λ o. flag_in (over (λ x. (true, x.1)) o)) (sym there)
+      where
+        there : get_elem? all k ≡ Some (a.touched, a.destroyed)
+        there = subst (λ n. get_elem? all n ≡ Some (a.touched, a.destroyed)) (same_numbers i k e) (flags_at i w.accounts a found)
+        or_true : (it : Bool) → it || true ≡ true
+        or_true true = refl
+        or_true false = refl
+        go : (on : Bool) → a.touched ≡ on → listed k (which ++ cond on [] [ u32 i ]) ≡ true
+        go true touched =
+            ap (listed k) (append-nil which) ∙ owed k ∙ ap flag_in there ∙ ap (λ it. it || a.destroyed) touched
+        go false _ =
+            listed_push (u32 i) k which
+              ∙ ap (λ n. listed k which || eqb n k) (let same : u32 i ≡ i = let below = at_bound w.accounts i found in grind in same)
+              ∙ ap (λ it. listed k which || it) e ∙ or_true (listed k which)
+
+    here : (o : Option Account) → get_elem? w.accounts i ≡ o → (hit : Bool) → eqb i k ≡ hit
+        → listed k (which ++ fresh_mark i o) ≡ flag_in (cond hit (over (λ x. (true, x.1)) (get_elem? all k)) (get_elem? all k))
+    here None none hit e = ap (listed k) (append-nil which) ∙ none_here none hit e
+    here (Some a) found hit e = held a found a.touched refl hit e
+
+    after : (o : Option Account) → get_elem? w.accounts i ≡ o → listed k (which ++ fresh_mark i o) ≡ turned (get_elem? (flags w.accounts) k)
+    after o is = here o is (eqb i k) refl
+
+pub committed : (which : List ℕ) (i : ℕ) (accounts : List Account) (a : Account)
+    → Owed which accounts
+    → get_elem? accounts i ≡ Some a
+    → get_elem? (settle_all which accounts) i ≡ Some (settled_if_flagged a)
+unfolding Owed
+committed which i accounts a owed found =
+    listed_settled which i accounts a found
+      ∙ ap (λ hit. Some (cond hit (settled a) a)) (owed i ∙ ap flag_in (flags_at i accounts a found))
+
+pub marks_new : (i : ℕ) (w : World) (fresh : Bool)
+    → HasAccount i w
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → fresh ≡ not a.touched)
+    → cond fresh [ u32 i ] [] ≡ newly_marked i w
+marks_new i w fresh below is =
+    let there = has_some w.accounts i below in
+    ap (λ it. cond it [ u32 i ] []) (is there.0 there.1) ∙ turned there.0.touched ∙ ap (fresh_mark i) (sym there.1)
+  where
+    turned : (on : Bool) → cond (not on) [ u32 i ] [] ≡ cond on [] [ u32 i ]
+    turned true = refl
+    turned false = refl
+
+pub brings : (i : ℕ) (key read v : U256) (w loaded after : World) (position : ℕ)
+    → HasAccount i w
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → position ≡ or_else (length a.slots) (slot_place i key.field-0 w))
+    → loaded ≡ unless_held (slot_place i key.field-0 w) (load_slot i key read false) w
+    → after ≡ written i position v loaded
+    → after ≡ brought i key read v w
+brings i key read v w loaded after position below place is_loaded is_after =
+    let there = has_some w.accounts i below in
+    is_after ∙ ap (written i position v) is_loaded
+      ∙ ap (λ p. written i p v (unless_held (slot_place i key.field-0 w) (load_slot i key read false) w))
+          (place there.0 there.1 ∙ ap (λ o. or_else (slots_in o) (slot_place i key.field-0 w)) (sym there.1))

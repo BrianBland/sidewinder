@@ -8,6 +8,8 @@ mod reciprocal;
 mod shift;
 mod signed;
 pub mod slot;
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")))]
+mod whole;
 
 #[cfg(test)]
 mod tests;

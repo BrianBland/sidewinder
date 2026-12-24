@@ -1,4 +1,5 @@
 mod account;
+mod diff;
 mod world;
 
 use keyed::HashMap;
@@ -459,9 +460,7 @@ impl<D: Database> Journal<D> {
 
     #[inline]
     pub fn commit_touch(&mut self, account: usize) {
-        if self.world.mark(account) {
-            self.commit_touched.push(account as u32);
-        }
+        self.world.commit_mark(account, &mut self.commit_touched);
     }
 
     pub fn commit_created(&mut self, account: usize) {
@@ -478,8 +477,7 @@ impl<D: Database> Journal<D> {
     #[inline]
     pub fn commit_credit(&mut self, account: usize, amount: U256) {
         self.commit_touch(account);
-        let balance = whole(self.world.account(account).info.balance.add(amount));
-        self.world.put_balance(account, balance);
+        self.world.put_credit(account, amount);
     }
 
     #[inline]
@@ -503,10 +501,7 @@ impl<D: Database> Journal<D> {
         let key = whole(key);
         let value = whole(value);
         if let Some(position) = self.held_slot(account, key) {
-            if self.world.account(account).slots[position].present != value {
-                self.commit_touch(account);
-                self.world.put_slot(account, position, value);
-            }
+            self.world.amend(account, position, value, &mut self.commit_touched);
             return;
         }
         let db_value = if self.world.account(account).storage_cleared {
@@ -518,11 +513,7 @@ impl<D: Database> Journal<D> {
             let address = self.world.account(account).address;
             self.db.storage(&address, &key)
         };
-        if db_value != value {
-            self.commit_touch(account);
-        }
-        let position = self.world.load_slot(account, key, db_value, false);
-        self.world.put_slot(account, position, value);
+        self.world.bring(account, key, db_value, value, &mut self.commit_touched);
     }
 
     #[inline]
@@ -531,10 +522,7 @@ impl<D: Database> Journal<D> {
         if let Some(position) = self.held_slot(account, key) {
             let present = self.world.account(account).slots[position].present;
             let next = whole(present.add(delta));
-            if present != next {
-                self.commit_touch(account);
-                self.world.put_slot(account, position, next);
-            }
+            self.world.amend(account, position, next, &mut self.commit_touched);
             return;
         }
         let db_value = if self.world.account(account).storage_cleared {
@@ -544,22 +532,12 @@ impl<D: Database> Journal<D> {
             self.db.storage(&address, &key)
         };
         let next = whole(db_value.add(delta));
-        if db_value != next {
-            self.commit_touch(account);
-        }
-        let position = self.world.load_slot(account, key, db_value, false);
-        self.world.put_slot(account, position, next);
+        self.world.bring(account, key, db_value, next, &mut self.commit_touched);
     }
 
     pub fn finish_commit(&mut self) {
-        let mut index: usize = 0;
-        while index < self.commit_touched.len() {
-            let account = self.commit_touched[index] as usize;
-            self.world.settle(account);
-            index += 1;
-        }
+        self.world.close_marked(&self.commit_touched);
         self.commit_touched.clear();
-        self.world.next_tx();
     }
 
     pub fn account(&self, account: usize) -> &Account {
@@ -579,24 +557,9 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn covers(&mut self, account: usize, amount: U256) -> bool {
-        let current = self.world.account(account).info.balance;
-        if current.lt(amount) {
+        let Some(floor) = self.world.floor(account, amount) else {
             self.observe(account, FIELD_BALANCE);
             return false;
-        }
-        let base = match self.world.account(account).db_info {
-            Some(info) => info.balance,
-            None => U256::ZERO,
-        };
-        let floor = if current.lt(base) {
-            amount.add(base.sub(current))
-        } else {
-            let gained = current.sub(base);
-            if gained.lt(amount) {
-                amount.sub(gained)
-            } else {
-                U256::ZERO
-            }
         };
         let read_index = self.world.account(account).read_index;
         if read_index < self.reads.accounts.len() && self.reads.accounts[read_index].address == self.world.account(account).address {
@@ -610,10 +573,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn debit(&mut self, account: usize, amount: U256) {
-        self.touch(account);
-        let previous = self.world.account(account).info.balance;
-        let balance = previous.sub(amount);
-        self.world.set_balance(account, balance);
+        self.world.debit(account, amount);
     }
 
     fn observe(&mut self, account: usize, fields: u8) {
@@ -714,24 +674,19 @@ impl<D: Database> Journal<D> {
 
     pub fn add_balance(&mut self, account: usize, amount: U256) {
         self.observe(account, FIELD_BALANCE);
-        let balance = self.world.account(account).info.balance.add(amount);
-        self.set_balance(account, balance);
+        self.world.credit(account, amount);
     }
 
     pub fn credit(&mut self, account: usize, amount: U256) {
-        self.touch(account);
-        let previous = self.world.account(account).info.balance;
-        let balance = whole(previous.add(amount));
-        self.world.set_balance(account, balance);
+        self.world.credit(account, amount);
     }
 
     pub fn sub_balance(&mut self, account: usize, amount: U256) -> bool {
         self.observe(account, FIELD_BALANCE);
-        let balance = self.world.account(account).info.balance;
-        if balance.lt(amount) {
+        if self.world.account(account).info.balance.lt(amount) {
             return false;
         }
-        self.set_balance(account, balance.sub(amount));
+        self.world.debit(account, amount);
         true
     }
 
@@ -746,9 +701,7 @@ impl<D: Database> Journal<D> {
         if from == to {
             return true;
         }
-        let left = self.world.account(from).info.balance.sub(amount);
-        let gained = whole(self.world.account(to).info.balance.add(amount));
-        self.world.transfer(from, to, left, gained);
+        self.world.carry(from, to, amount);
         true
     }
 
@@ -1117,20 +1070,7 @@ impl<D: Database> Journal<D> {
         if self.trailing {
             self.follow_undo();
         }
-        let mut index: usize = 0;
-        while index < self.world.undo().len() {
-            let settled: Option<usize> = match &self.world.undo()[index] {
-                Undo::Touched { account } => Some(*account as usize),
-                Undo::Destroyed { account } => Some(*account as usize),
-                _ => None,
-            };
-            match settled {
-                Some(account) => self.world.settle(account),
-                None => {}
-            }
-            index += 1;
-        }
-        self.world.next_tx();
+        self.world.close();
     }
 
     pub fn read_set(&self) -> &ReadSet {
@@ -1142,55 +1082,10 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn finalize(&mut self) -> StateDiff {
-        self.end_tx();
-        let mut diff = StateDiff { accounts: Vec::new(), destroyed: Vec::new(), code: Vec::new() };
-        let mut index: usize = 0;
-        while index < self.world.accounts().len() {
-            let account = self.world.account(index);
-            let had_state = match account.db_info {
-                Some(_) => true,
-                None => false,
-            };
-            if !account.exists {
-                if had_state {
-                    diff.destroyed.push(account.address);
-                }
-            } else {
-                let mut storage: Vec<(U256, U256)> = Vec::new();
-                let mut at: usize = 0;
-                while at < account.slots.len() {
-                    if account.slots[at].present != account.slots[at].db_value {
-                        storage.push((account.slots[at].key, account.slots[at].present));
-                    }
-                    at += 1;
-                }
-                let info_changed = match &account.db_info {
-                    Some(previous) => *previous != account.info,
-                    None => true,
-                };
-                let code_changed = match &account.db_info {
-                    Some(previous) => previous.code_hash != account.info.code_hash,
-                    None => true,
-                };
-                if code_changed && account.info.code_hash != KECCAK_EMPTY {
-                    match &account.code {
-                        Some(code) => diff.code.push((account.info.code_hash, Rc::clone(code))),
-                        None => {}
-                    }
-                }
-                if info_changed || storage.len() != 0 || account.storage_wiped {
-                    diff.accounts.push(AccountDiff {
-                        address: account.address,
-                        info: account.info,
-                        storage,
-                        storage_wiped: account.storage_wiped,
-                    });
-                }
-            }
-            index += 1;
+        if self.trailing {
+            self.follow_undo();
         }
-        self.world.forget_accounts();
-        diff
+        self.world.leave()
     }
 }
 

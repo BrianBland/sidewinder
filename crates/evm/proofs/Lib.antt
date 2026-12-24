@@ -14,8 +14,19 @@ from Rattle.evm.crate.needs use
     journal-account-is_empty-returns-goal, journal-account-seek-loop-places-init-goal,
     journal-account-seek-loop-places-preserved-goal, journal-account-seek-loop-places-smaller-goal,
     journal-account-seek-returns-goal, journal-account-seek-returns-then-same_word-goal,
-    journal-world-cool-loop-at-preserved-goal, journal-world-cool-returns-goal,
-    journal-world-impl-World-find-returns-clause-only-goal,
+    journal-diff-diff_of-loop-at-preserved-goal, journal-diff-diff_of-returns-clause-apart-goal,
+    journal-diff-diff_of-returns-clause-diff-goal, journal-diff-written-loop-at-preserved-goal,
+    journal-diff-written-returns-goal, journal-world-cool-loop-at-preserved-goal, journal-world-cool-returns-goal,
+    journal-world-impl-World-amend-put_slot-allowed-goal, journal-world-impl-World-bring-returns-clause-step-goal,
+    journal-world-impl-World-close-loop-index-preserved-goal, journal-world-impl-World-close-settle-allowed-goal,
+    journal-world-impl-World-close_marked-loop-index-preserved-goal,
+    journal-world-impl-World-close_marked-settle-allowed-goal,
+    journal-world-impl-World-commit_mark-returns-clause-listed-goal, journal-world-impl-World-credit-returns-goal,
+    journal-world-impl-World-debit-returns-goal, journal-world-impl-World-find-returns-clause-only-goal,
+    journal-world-impl-World-floor-returns-then-lt-2-clause-holds-goal,
+    journal-world-impl-World-floor-returns-then-lt-3-clause-holds-goal,
+    journal-world-impl-World-leave-returns-clause-accounts_apart-goal,
+    journal-world-impl-World-leave-returns-clause-slots_apart-goal,
     journal-world-impl-World-load_account-invariant_of-self-goal,
     journal-world-impl-World-load_account-returns-clause-held-goal,
     journal-world-impl-World-load_account-returns-in-Some-clause-held-goal,
@@ -45,10 +56,17 @@ from Rattle.evm.crate.needs use
     journal-world-take_back-check_bound-in-Storage-2-allowed-goal, journal-world-unstamp-invariant_of-item-goal,
     journal-world-unstamp-loop-at-preserved-goal, journal-world-unstamp-returns-goal
 from Rattle.evm.specs use
-    Filed, HasSlot, Names, Undoable, Within, World, address_tag, both_tag, cooled, counts, emptied, emptied_slot,
-    find_by, fleeting_name, fresh_transient, is_account, is_empty, is_fleeting, is_slot, is_some, key_tag, or_else,
-    place_by, slot_name, step, touch, u32, undone, unstamped
-from Rattle.evm.specs.Lemmas.Bounds use past_held, past_slots, slot_after_touching, slot_after_warming
+    AccountsApart, Apart, Filed, HasSlot, Names, SlotsApart, Undoable, Within, World, account_diff, address_tag,
+    balance_at, balance_of_info, base_balance, both_tag, brought, code_diff, cooled, counts, emptied, emptied_slot,
+    find_by, fleeting_name, fresh_transient, from_option, gone, is_account, is_empty, is_fleeting, is_slot, is_some,
+    key_tag, mark_of, marking, minus, or_else, place_by, plus, set_balance, settle_one, settled, slot_diff, slot_name,
+    step, touch, u32, undone, unstamped, value
+from Rattle.evm.specs.Lemmas.Bounds use
+    past_held, past_slots, slot_after_marking, slot_after_touching, slot_after_warming
+from Rattle.evm.specs.Lemmas.Leaving use gather_done, gather_step
+from Rattle.evm.specs.Lemmas.Balances use floor_above, floor_held, floor_part, kept_balance, word_small
+from Rattle.evm.specs.Lemmas.Closing use close_marked_next, close_next
+from Rattle.evm.specs.Lemmas.Committing use brings, marks_new
 from Rattle.evm.specs.Lemmas.Composites use
     compared, mapped_done, mapped_next, seen_warmed, stored_run, warmed_original, warmed_present
 from Rattle.evm.specs.Lemmas.Filing use
@@ -57,16 +75,17 @@ from Rattle.evm.specs.Lemmas.Filing use
     named_take, none_by, place_there, refile_next, same_accounts, same_fleeting, same_slots, set_there, shorter,
     slot_filed, sought, sought_none, took_all, undone_kept, unstamped_names
 from Rattle.keyed.specs use Has, left, tags
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
 from Rattle.evm.specs.Lemmas.Grown use adjust_at, adjust_length, changed_none
 from Rattle.evm.specs.Lemmas.Reverting use popped, revert_done
 from Rattle.evm.specs.Lemmas.Steps use same_words
 from RattleGenerated.Prelude use
-    None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ◌++◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
 from Rattle.evm.specs.Lemmas.Undoable use
-    filed_more, popped_within, same_counts, undoable_account_warmed, undoable_balance, undoable_code, undoable_created,
-    undoable_destroyed, undoable_load, undoable_more, undoable_nonce, undoable_none, undoable_set, undoable_slot_warmed,
-    undoable_storage, undoable_touched, undoable_transient, undone_undoable
+    filed_more, marked_inside, popped_within, same_counts, undoable_account_warmed, undoable_balance, undoable_code,
+    undoable_created, undoable_destroyed, undoable_load, undoable_more, undoable_nonce, undoable_none, undoable_set,
+    undoable_slot_warmed, undoable_storage, undoable_touched, undoable_transient, undone_undoable
 from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot
 from std.Option use some-injective
 from native.List use get_elem?, length-append, length-map, length-set, set
@@ -652,3 +671,208 @@ journal-world-take_back-check_bound-in-Storage-2-allowed known far held =
       (grind only (known.element-value.is, known.deref_mut-in-Storage.ensures.before))
       (grind (known.deref_mut-in-Storage-2.ensures.before, known.fields_of-holder.is))
       (subst (λ e. Within e (counts known.args.accounts.old) (length known.args.fleeting.old)) known.in-Storage.is held)
+
+pub journal-diff-written-loop-at-preserved {𝓁} : journal-diff-written-loop-at-preserved-goal {𝓁}
+journal-diff-written-loop-at-preserved known =
+    let grown : known.if-not-same_word.words ≡ known.loop-at.words ++ slot_diff known.element-slots.value =
+      elim known.if-not-same_word.branch [
+        inl way ↦
+          way.words-is ∙ way.push.ensures.value
+            ∙ ap (λ idle. known.loop-at.words ++ cond idle [] [ (known.element-slots.value.key, known.element-slots.value.present) ])
+                (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
+        | inr way ↦
+          way.words-is ∙ sym (append-nil known.loop-at.words)
+            ∙ ap (λ idle. known.loop-at.words ++ cond idle [] [ (known.element-slots.value.key, known.element-slots.value.present) ])
+                (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
+      ] in
+    gather_step slot_diff known.loop-at.at known.at.result known.args.slots.now known.element-slots.value known.loop-at.words
+      known.if-not-same_word.words known.element-slots.is known.loop-at.invariant grown known.at.is
+
+pub journal-diff-written-returns {𝓁} : journal-diff-written-returns-goal {𝓁}
+journal-diff-written-returns known =
+    gather_done slot_diff known.loop-at.at known.args.slots.now known.loop-at.words
+      (grind only (known.loop-at-test.is, known.len.ensures.value)) known.loop-at.invariant
+
+pub journal-diff-diff_of-returns-clause-diff {𝓁} : journal-diff-diff_of-returns-clause-diff-goal {𝓁}
+journal-diff-diff_of-returns-clause-diff known =
+    let over : length known.args.accounts.now ≤ known.loop-at.at = grind only (known.loop-at-test.is, known.len.ensures.value) in
+    λ i. record {
+      accounts = gather_done account_diff known.loop-at.at known.args.accounts.now known.loop-at.changed over known.loop-at.invariant.0 i;
+      destroyed = gather_done gone known.loop-at.at known.args.accounts.now known.loop-at.destroyed over known.loop-at.invariant.1 i;
+      code = gather_done code_diff known.loop-at.at known.args.accounts.now known.loop-at.codes over known.loop-at.invariant.2 i
+    }
+
+pub journal-diff-diff_of-loop-at-preserved {𝓁} : journal-diff-diff_of-loop-at-preserved-goal {𝓁}
+journal-diff-diff_of-loop-at-preserved known =
+    (gather_step account_diff known.loop-at.at known.at.result known.args.accounts.now known.element-accounts.value known.loop-at.changed
+        known.after-match-account_diff.changed known.element-accounts.is known.loop-at.invariant.0
+        (elim known.after-match-account_diff.branch [
+          inl way ↦ way.changed-is ∙ way.push-in-Some-2.ensures.value ∙ ap (λ o. known.loop-at.changed ++ from_option o) (sym way.in-Some-account_diff.is)
+          | inr way ↦ way.changed-is ∙ sym (append-nil known.loop-at.changed) ∙ ap (λ o. known.loop-at.changed ++ from_option o) (sym way.in-None-account_diff.is)
+        ] ∙ ap (λ it. known.loop-at.changed ++ it) known.account_diff.ensures.diff)
+        known.at.is,
+      gather_step gone known.loop-at.at known.at.result known.args.accounts.now known.element-accounts.value known.loop-at.destroyed
+        known.after-match-gone.destroyed known.element-accounts.is known.loop-at.invariant.1
+        (elim known.after-match-gone.branch [
+          inl way ↦ way.destroyed-is ∙ way.push.ensures.value ∙ ap (λ o. known.loop-at.destroyed ++ from_option o) (sym way.in-Some.is)
+          | inr way ↦ way.destroyed-is ∙ sym (append-nil known.loop-at.destroyed) ∙ ap (λ o. known.loop-at.destroyed ++ from_option o) (sym way.in-None.is)
+        ] ∙ ap (λ it. known.loop-at.destroyed ++ it) known.gone.ensures.value)
+        known.at.is,
+      gather_step code_diff known.loop-at.at known.at.result known.args.accounts.now known.element-accounts.value known.loop-at.codes
+        known.after-match-code_diff.codes known.element-accounts.is known.loop-at.invariant.2
+        (elim known.after-match-code_diff.branch [
+          inl way ↦ way.codes-is ∙ way.push-in-Some.ensures.value ∙ ap (λ o. known.loop-at.codes ++ from_option o) (sym way.in-Some-code_diff.is)
+          | inr way ↦ way.codes-is ∙ sym (append-nil known.loop-at.codes) ∙ ap (λ o. known.loop-at.codes ++ from_option o) (sym way.in-None-code_diff.is)
+        ] ∙ ap (λ it. known.loop-at.codes ++ it) known.code_diff.ensures.value)
+        known.at.is,
+      λ i a below found.
+        elim (same_or_not i known.loop-at.at) [
+          inl here ↦
+            subst (λ it. Apart (map slot_name it.slots))
+              (some-injective _ _ (sym known.element-accounts.is ∙ ap (get_elem? known.args.accounts.now) (sym here) ∙ found))
+              known.account_diff.ensures.apart
+          | inr other ↦ known.loop-at.invariant.3 i a (omega only (below, known.at.is, other)) found
+        ])
+
+pub journal-world-impl-World-close-settle-allowed {𝓁} : journal-world-impl-World-close-settle-allowed-goal {𝓁}
+journal-world-impl-World-close-settle-allowed known =
+    λ far. absurd (omega only (far,
+      marked_inside known.fields_of-self.undo known.loop-index.index known.element-value.value known.in-Some.field-0
+        known.fields_of-self.accounts (length known.fields_of-self.fleeting) known.invariant_of-self.undoable
+        (grind only (known.element-value.is, known.deref.ensures.value))
+        (sym known.mark_of.ensures.value ∙ known.in-Some.is),
+      ap (λ w. length w.accounts) known.fields_of-self.is))
+
+pub journal-world-impl-World-close-loop-index-preserved {𝓁} : journal-world-impl-World-close-loop-index-preserved-goal {𝓁}
+journal-world-impl-World-close-loop-index-preserved known =
+    close_next known.loop-index.index known.index.result known.loop-index.self known.after-match-mark_of.self known.element-value.value
+      (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is))
+      (elim known.after-match-mark_of.branch [
+        inl way ↦ way.self-is ∙ way.settle.ensures.step ∙ ap (λ o. settle_one o known.loop-index.self) (sym way.in-Some.is ∙ known.mark_of.ensures.value)
+        | inr way ↦ way.self-is ∙ ap (λ o. settle_one o known.loop-index.self) (sym way.in-None.is ∙ known.mark_of.ensures.value)
+      ]) known.index.is ∙ known.loop-index.invariant
+
+pub journal-world-impl-World-close_marked-settle-allowed {𝓁} : journal-world-impl-World-close_marked-settle-allowed-goal {𝓁}
+journal-world-impl-World-close_marked-settle-allowed known =
+    λ far each. absurd (omega only (far, each known.loop-index.index known.element-marked.value known.element-marked.is, known.loop-index.invariant.1))
+
+pub journal-world-impl-World-close_marked-loop-index-preserved {𝓁} : journal-world-impl-World-close_marked-loop-index-preserved-goal {𝓁}
+journal-world-impl-World-close_marked-loop-index-preserved known =
+    (close_marked_next known.loop-index.index known.index.result known.args.marked.now known.loop-index.self known.borrow-settle.new
+        known.element-marked.value known.element-marked.is known.settle.ensures.step known.index.is ∙ known.loop-index.invariant.0,
+      ap (λ w. length w.accounts) known.settle.ensures.step
+        ∙ adjust_length known.element-marked.value settled known.loop-index.self.accounts ∙ known.loop-index.invariant.1)
+
+pub journal-world-impl-World-debit-returns {𝓁} : journal-world-impl-World-debit-returns-goal {𝓁}
+journal-world-impl-World-debit-returns known =
+    let here : value known.element-value.value.info.balance ≡ balance_at known.args.account known.args.self.old =
+      kept_balance known.args.account known.args.self.old known.borrow-touch.new known.element-value.value known.touch.ensures.step
+        (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) in
+    record {
+      balance = known.sub-left.result;
+      right = known.sub-left.ensures.value ∙ ap (λ n. minus n (value known.args.amount)) (ap (λ a. value a.info.balance) (sym known.fields_of-value.is) ∙ here);
+      step = known.set_balance.ensures.step ∙ ap (step (set_balance known.args.account (known.sub-left.result))) known.touch.ensures.step
+    }
+
+pub journal-world-impl-World-credit-returns {𝓁} : journal-world-impl-World-credit-returns-goal {𝓁}
+journal-world-impl-World-credit-returns known =
+    let here : value known.element-value.value.info.balance ≡ balance_at known.args.account known.args.self.old =
+      kept_balance known.args.account known.args.self.old known.borrow-touch.new known.element-value.value known.touch.ensures.step
+        (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) in
+    record {
+      balance = known.whole-gained.result;
+      right = ap value known.whole-gained.ensures.value ∙ known.add.ensures.value ∙ ap (λ n. plus n (value known.args.amount)) (ap (λ a. value a.info.balance) (sym known.fields_of-value.is) ∙ here);
+      step = known.set_balance.ensures.step ∙ ap (step (set_balance known.args.account (known.whole-gained.result))) known.touch.ensures.step
+    }
+
+pub journal-world-impl-World-floor-returns-then-lt-2-clause-holds {𝓁} : journal-world-impl-World-floor-returns-then-lt-2-clause-holds-goal {𝓁}
+journal-world-impl-World-floor-returns-then-lt-2-clause-holds known floor is =
+    let base : value known.match-db_info.base ≡ balance_of_info known.fields_of-item.db_info =
+      elim known.match-db_info.branch [
+        inl way ↦ ap value way.base-is ∙ ap balance_of_info (sym way.in-Some.is)
+        | inr way ↦ ap value way.base-is ∙ ap balance_of_info (sym way.in-None.is)
+      ] in
+    let there : get_elem? known.args.self.now.accounts known.args.account ≡ Some known.element-value.value =
+      grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is) in
+    let now : value known.fields_of-item.info.balance ≡ value known.element-value.value.info.balance =
+      ap (λ a. value a.info.balance) (sym known.fields_of-item.is) in
+    let from_info : value known.match-db_info.base ≡ base_balance known.element-value.value =
+      base ∙ ap base_balance (sym known.fields_of-item.is) in
+    let enough : value known.args.amount ≤ value known.fields_of-item.info.balance = grind only (known.if-lt.is, known.lt.ensures.value) in
+    let floor_is : value floor ≡ value known.args.amount + value known.match-db_info.base - value known.fields_of-item.info.balance =
+      floor_above (value known.args.amount) (value known.match-db_info.base) (value known.fields_of-item.info.balance) (value known.sub.result) (value floor)
+        enough (grind only (known.if-lt-2.is, known.lt-2.ensures.value)) (word_small known.match-db_info.base known.ranges-match-db_info.base-field-0-length known.ranges-match-db_info.base-field-0-items) known.sub.ensures.value (ap value (sym (some-injective _ _ is)) ∙ known.add.ensures.value) in
+    floor_held (value known.args.amount) known.args.account known.args.self.now known.element-value.value (value known.fields_of-item.info.balance)
+      (value known.match-db_info.base) (value floor) there now from_info enough floor_is
+
+pub journal-world-impl-World-floor-returns-then-lt-3-clause-holds {𝓁} : journal-world-impl-World-floor-returns-then-lt-3-clause-holds-goal {𝓁}
+journal-world-impl-World-floor-returns-then-lt-3-clause-holds known floor is =
+    let base : value known.match-db_info.base ≡ balance_of_info known.fields_of-item.db_info =
+      elim known.match-db_info.branch [
+        inl way ↦ ap value way.base-is ∙ ap balance_of_info (sym way.in-Some.is)
+        | inr way ↦ ap value way.base-is ∙ ap balance_of_info (sym way.in-None.is)
+      ] in
+    let there : get_elem? known.args.self.now.accounts known.args.account ≡ Some known.element-value.value =
+      grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is) in
+    let now : value known.fields_of-item.info.balance ≡ value known.element-value.value.info.balance =
+      ap (λ a. value a.info.balance) (sym known.fields_of-item.is) in
+    let from_info : value known.match-db_info.base ≡ base_balance known.element-value.value =
+      base ∙ ap base_balance (sym known.fields_of-item.is) in
+    let enough : value known.args.amount ≤ value known.fields_of-item.info.balance = grind only (known.if-lt.is, known.lt.ensures.value) in
+    let floor_is : value floor ≡ value known.args.amount + value known.match-db_info.base - value known.fields_of-item.info.balance =
+      floor_part (value known.args.amount) (value known.match-db_info.base) (value known.fields_of-item.info.balance) (value known.sub-gained.result) (value floor)
+        enough (grind only (known.if-lt-2.is, known.lt-2.ensures.value)) (word_small known.fields_of-item.info.balance known.ranges-fields_of-item.item-info-balance-field-0-length known.ranges-fields_of-item.item-info-balance-field-0-items) known.sub-gained.ensures.value
+        (grind only (known.if-lt-3.is, known.lt-3.ensures.value)) (ap value (sym (some-injective _ _ is)) ∙ known.sub-then-lt.ensures.value) in
+    floor_held (value known.args.amount) known.args.account known.args.self.now known.element-value.value (value known.fields_of-item.info.balance)
+      (value known.match-db_info.base) (value floor) there now from_info enough floor_is
+
+pub journal-diff-diff_of-returns-clause-apart {𝓁} : journal-diff-diff_of-returns-clause-apart-goal {𝓁}
+journal-diff-diff_of-returns-clause-apart known i a found =
+    known.loop-at.invariant.3 i a
+      (omega only (at_bound known.args.accounts.now i found, known.loop-at-test.is, known.len.ensures.value)) found
+
+pub journal-world-impl-World-leave-returns-clause-accounts_apart {𝓁} : journal-world-impl-World-leave-returns-clause-accounts_apart-goal {𝓁}
+journal-world-impl-World-leave-returns-clause-accounts_apart known =
+    subst AccountsApart (ap (λ w. w.accounts) (sym known.fields_of-self.is ∙ known.close.ensures.value))
+      known.invariant_of-self.filed.0.apart
+
+pub journal-world-impl-World-leave-returns-clause-slots_apart {𝓁} : journal-world-impl-World-leave-returns-clause-slots_apart-goal {𝓁}
+journal-world-impl-World-leave-returns-clause-slots_apart known =
+    subst SlotsApart
+      (known.as_slice.ensures.value ∙ ap (λ w. w.accounts) (sym known.fields_of-self.is ∙ known.close.ensures.value))
+      known.diff_of-diff.ensures.apart
+
+pub journal-world-impl-World-commit_mark-returns-clause-listed {𝓁} : journal-world-impl-World-commit_mark-returns-clause-listed-goal {𝓁}
+journal-world-impl-World-commit_mark-returns-clause-listed known =
+    let marks = λ (fresh : Bool) (is : known.mark.result ≡ fresh).
+      marks_new known.args.account known.args.self.old fresh known.mark.ensures.allowed
+        (λ a found. sym is ∙ known.mark.ensures.fresh a found) in
+    elim known.if-mark.branch [
+      inl way ↦ way.push.ensures.value ∙ ap (λ more. known.args.marked.old ++ more) (marks true way.if-mark.is)
+      | inr way ↦
+        way.end-marked ∙ sym (append-nil known.args.marked.old)
+          ∙ ap (λ more. known.args.marked.old ++ more) (marks false way.if-mark.is)
+    ]
+
+pub journal-world-impl-World-amend-put_slot-allowed {𝓁} : journal-world-impl-World-amend-put_slot-allowed-goal {𝓁}
+journal-world-impl-World-amend-put_slot-allowed known outside held =
+    outside
+      (slot_after_marking known.args.account known.args.slot known.args.self.old known.borrow-commit_mark-2.new
+        known.commit_mark.ensures.step held)
+
+pub journal-world-impl-World-bring-returns-clause-step {𝓁} : journal-world-impl-World-bring-returns-clause-step-goal {𝓁}
+journal-world-impl-World-bring-returns-clause-step known =
+    brings known.args.account known.args.key known.args.read known.args.value known.if-not-same_word.self known.borrow-load_slot.new
+        known.args.self.new known.load_slot-position.result known.load_slot-position.ensures.allowed
+        known.load_slot-position.ensures.place known.load_slot-position.ensures.step known.put_slot.ensures.step
+      ∙ ap (brought known.args.account known.args.key known.args.read known.args.value)
+          (elim known.if-not-same_word.branch [
+            inl way ↦
+              way.self-is ∙ way.commit_mark.ensures.step
+                ∙ ap (λ hit. cond hit known.args.self.old (marking known.args.account known.args.self.old))
+                    (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
+            | inr way ↦
+              way.self-is
+                ∙ ap (λ hit. cond hit known.args.self.old (marking known.args.account known.args.self.old))
+                    (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
+          ])

@@ -1,0 +1,182 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Ferried, Moved, Rebalanced, World, account_at, adjust, balance_at, balance_in, base_balance, floor_in,
+    gained, minus, paid, plus, set_balance, step, touch, with_balance
+from Rattle.evm.specs.Lemmas.Closing use adjust_miss
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.u256.specs use number, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Some, ℕ, [], eqb, false, length, refl, true, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+apart_places : (i j : ℕ) → (i ≡ j → ⊥) → eqb i j ≡ false
+apart_places i j differ = go (eqb i j) refl
+  where
+    go : (hit : Bool) → eqb i j ≡ hit → hit ≡ false
+    go true e = absurd (differ (grind only e))
+    go false _ = refl
+
+set_here : (i : ℕ) (f : Account → Account) (b : U256) (w : World)
+    → ((a : Account) → (f a).info.balance ≡ b)
+    → i < length w.accounts
+    → balance_at i (account_at i f w) ≡ value b
+set_here i f b w is below =
+    let there = has_some w.accounts i below in
+    ap balance_in (at_adjust i f w.accounts there.0 there.1) ∙ ap value (is there.0)
+
+set_elsewhere : (i k : ℕ) (f : Account → Account) (w : World) → (i ≡ k → ⊥) → balance_at k (account_at i f w) ≡ balance_at k w
+set_elsewhere i k f w differ = ap balance_in (adjust_miss i k f w.accounts (apart_places i k differ))
+
+same_here : (i k : ℕ) (f : Account → Account) (xs : List Account)
+    → ((a : Account) → (f a).info.balance ≡ a.info.balance)
+    → balance_in (get_elem? (adjust i f xs) k) ≡ balance_in (get_elem? xs k)
+same_here _ _ _ [] _ = refl
+same_here zero zero _ (x ∷ _) same = ap value (same x)
+same_here zero (suc _) _ (_ ∷ _) _ = refl
+same_here (suc _) zero _ (_ ∷ _) _ = refl
+same_here (suc i) (suc k) f (_ ∷ xs) same = same_here i k f xs same
+
+more_here : (i k : ℕ) (f : Account → Account) (w : World) → k < length w.accounts → k < length (adjust i f w.accounts)
+more_here i k f w below = subst (λ n. k < n) (sym (adjust_length i f w.accounts)) below
+
+pub plus_fits : (a b : ℕ) → a + b < 2 ^ 256 → plus a b ≡ a + b
+plus_fits a b fits = grind
+
+pub minus_fits : (a b : ℕ) → b ≤ a → a < 2 ^ 256 → minus a b + b ≡ a
+minus_fits a b le small = grind
+
+mod _ (after : ℕ → ℕ) (i : ℕ) (w v : World) (p : Rebalanced after i w v) where
+  pub rebalanced_here : i < length w.accounts → balance_at i v ≡ after (balance_at i w)
+  rebalanced_here below =
+      ap (balance_at i) p.step
+        ∙ set_here i (with_balance p.balance) p.balance (step (touch i) w) (λ _. refl) (more_here i i _ w below)
+        ∙ p.right
+
+  pub rebalanced_elsewhere : (k : ℕ) → (i ≡ k → ⊥) → balance_at k v ≡ balance_at k w
+  rebalanced_elsewhere k differ =
+      ap (balance_at k) p.step ∙ set_elsewhere i k (with_balance p.balance) (step (touch i) w) differ
+        ∙ set_elsewhere i k (λ a. record a { touched = true }) w differ
+
+mod _ (amount i j : ℕ) (w v : World) (p : Moved amount i j w v) (differ : i ≡ j → ⊥)
+    (from_there : i < length w.accounts) (to_there : j < length w.accounts)
+    (enough : amount ≤ balance_at i w) (small : balance_at i w < 2 ^ 256) (fits : balance_at j w + amount < 2 ^ 256) where
+  abbrev sent : World
+  sent = step (set_balance i p.left) (step (touch i) w)
+
+  pub moved_from : balance_at i v + amount ≡ balance_at i w
+  moved_from =
+      ap (λ n. n + amount)
+          (ap (balance_at i) p.step
+            ∙ set_elsewhere j i (with_balance p.gained) (step (touch j) sent) (λ e. differ (sym e))
+            ∙ set_elsewhere j i (λ a. record a { touched = true }) sent (λ e. differ (sym e))
+            ∙ set_here i (with_balance p.left) p.left (step (touch i) w) (λ _. refl) (more_here i i _ w from_there)
+            ∙ p.left_right)
+        ∙ minus_fits (balance_at i w) amount enough small
+
+  pub moved_to : balance_at j v ≡ balance_at j w + amount
+  moved_to =
+      ap (balance_at j) p.step
+        ∙ set_here j (with_balance p.gained) p.gained (step (touch j) sent) (λ _. refl)
+            (more_here j j _ sent (more_here i j _ (step (touch i) w) (more_here i j _ w to_there)))
+        ∙ p.gained_right
+        ∙ plus_fits (balance_at j w) amount fits
+
+  pub moved_elsewhere : (k : ℕ) → (i ≡ k → ⊥) → (j ≡ k → ⊥) → balance_at k v ≡ balance_at k w
+  moved_elsewhere k not_from not_to =
+      ap (balance_at k) p.step
+        ∙ set_elsewhere j k (with_balance p.gained) (step (touch j) sent) not_to
+        ∙ set_elsewhere j k (λ a. record a { touched = true }) sent not_to
+        ∙ set_elsewhere i k (with_balance p.left) (step (touch i) w) not_from
+        ∙ set_elsewhere i k (λ a. record a { touched = true }) w not_from
+
+mod _ (spent amount i j : ℕ) (w v : World) (p : Ferried spent amount i j w v) (differ : i ≡ j → ⊥)
+    (from_there : i < length w.accounts) (to_there : j < length w.accounts)
+    (enough : spent ≤ balance_at i w) (small : balance_at i w < 2 ^ 256) (fits : balance_at j w + amount < 2 ^ 256) where
+  before : balance_at j (account_at i (paid p.left) w) ≡ balance_at j w
+  before = set_elsewhere i j (paid p.left) w differ
+
+  pub ferried_from : balance_at i v + spent ≡ balance_at i w
+  ferried_from =
+      ap (λ n. n + spent)
+          (ap (balance_at i) p.step
+            ∙ set_elsewhere j i (gained p.balance) (account_at i (paid p.left) w) (λ e. differ (sym e))
+            ∙ set_here i (paid p.left) p.left w (λ _. refl) from_there
+            ∙ p.left_right)
+        ∙ minus_fits (balance_at i w) spent enough small
+
+  pub ferried_to : balance_at j v ≡ balance_at j w + amount
+  ferried_to =
+      ap (balance_at j) p.step
+        ∙ set_here j (gained p.balance) p.balance (account_at i (paid p.left) w) (λ _. refl) (more_here i j _ w to_there)
+        ∙ p.gained_right ∙ ap (λ n. plus n amount) before ∙ plus_fits (balance_at j w) amount fits
+
+  pub ferried_elsewhere : (k : ℕ) → (i ≡ k → ⊥) → (j ≡ k → ⊥) → balance_at k v ≡ balance_at k w
+  ferried_elsewhere k not_from not_to =
+      ap (balance_at k) p.step
+        ∙ set_elsewhere j k (gained p.balance) (account_at i (paid p.left) w) not_to
+        ∙ set_elsewhere i k (paid p.left) w not_from
+
+pub floor_means : (amount : ℕ) (a : Account) (base : ℕ)
+    → amount ≤ value a.info.balance
+    → base_balance a ≤ base + value a.info.balance
+    → (floor_in amount (Some a) ≤ base) ↔ (amount ≤ base + value a.info.balance - base_balance a)
+floor_means amount a base _ solvent = (λ e. omega only (e, solvent), λ e. omega only (e, solvent))
+
+pub word_small : (word : U256)
+    → length word.field-0 ≡ 4
+    → ((i limb : ℕ) → get_elem? word.field-0 i ≡ Some limb → limb < 2 ^ 64)
+    → value word < 2 ^ 256
+word_small word four each = go word.field-0 four each
+  where
+    go : (limbs : List ℕ) → length limbs ≡ 4 → ((i limb : ℕ) → get_elem? limbs i ≡ Some limb → limb < 2 ^ 64) → number limbs < 2 ^ 256
+    go (a ∷ b ∷ c ∷ d ∷ []) _ each = omega only (each 0 a refl, each 1 b refl, each 2 c refl, each 3 d refl)
+    go [] four _ = absurd (omega only four)
+    go (_ ∷ []) four _ = absurd (omega only four)
+    go (_ ∷ _ ∷ []) four _ = absurd (omega only four)
+    go (_ ∷ _ ∷ _ ∷ []) four _ = absurd (omega only four)
+    go (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) four _ = absurd (omega only four)
+
+pub kept_balance : (i : ℕ) (w v : World) (a : Account)
+    → v ≡ step (touch i) w
+    → get_elem? v.accounts i ≡ Some a
+    → value a.info.balance ≡ balance_at i w
+kept_balance i w v a is found =
+    ap balance_in (sym found ∙ ap (λ it. get_elem? it.accounts i) is)
+      ∙ same_here i i (λ b. record b { touched = true }) w.accounts (λ _. refl)
+
+pub floor_above : (amount base now less floor : ℕ)
+    → amount ≤ now
+    → now < base
+    → base < 2 ^ 256
+    → less ≡ (base + 2 ^ 256 - now) % 2 ^ 256
+    → floor ≡ (amount + less) % 2 ^ 256
+    → floor ≡ amount + base - now
+floor_above amount base now less floor enough below small is total =
+    let fewer : less ≡ base - now = is ∙ (let same : (base + 2 ^ 256 - now) % 2 ^ 256 ≡ base - now = omega only (below, small) in same) in
+    total ∙ (let same : (amount + less) % 2 ^ 256 ≡ amount + base - now = omega only (fewer, enough, below, small) in same)
+
+pub floor_part : (amount base now more floor : ℕ)
+    → amount ≤ now
+    → base ≤ now
+    → now < 2 ^ 256
+    → more ≡ (now + 2 ^ 256 - base) % 2 ^ 256
+    → more < amount
+    → floor ≡ (amount + 2 ^ 256 - more) % 2 ^ 256
+    → floor ≡ amount + base - now
+floor_part amount base now more floor enough above small is part total =
+    let gone : more ≡ now - base = is ∙ (let same : (now + 2 ^ 256 - base) % 2 ^ 256 ≡ now - base = omega only (above, small) in same) in
+    total ∙ (let same : (amount + 2 ^ 256 - more) % 2 ^ 256 ≡ amount + base - now = omega only (gone, enough, above, small, part) in same)
+
+pub floor_held : (amount i : ℕ) (w : World) (a : Account) (now base floor : ℕ)
+    → get_elem? w.accounts i ≡ Some a
+    → now ≡ value a.info.balance
+    → base ≡ base_balance a
+    → amount ≤ now
+    → floor ≡ amount + base - now
+    → (amount ≤ balance_at i w) × (floor ≡ floor_in amount (get_elem? w.accounts i))
+floor_held amount i w a now base floor found is_now is_base enough is =
+    subst (λ o. (amount ≤ balance_in o) × (floor ≡ floor_in amount o)) (sym found)
+      (subst (λ n. amount ≤ n) is_now enough, is ∙ λ k. amount + is_base k - is_now k)

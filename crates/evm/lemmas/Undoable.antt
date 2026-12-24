@@ -1,17 +1,17 @@
 from Prim.Native.Nat use min, suc, zero
 from Rattle.evm.specs use
-    Account, AllWithin, Counted, CountedSlot, Undoable, Within, World, added, adjust, counts, is_slot, place_by, shrunk,
-    slot_name, u32, undone, with_filed
+    Account, AllWithin, Counted, CountedSlot, Undoable, Within, World, added, adjust, counts, is_slot, mark_of,
+    place_by, shrunk, slot_name, u32, undone, with_filed
 from Rattle.evm.specs.Lemmas.Filing use named_at, named_push, renamed
 from Rattle.evm.specs.Lemmas.Grown use Grown, adjust_length, grown_at, grown_push, grown_refl
-from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, with_last
 from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo, types-Bytecode as Bytecode
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, ℕ, [], false, length, refl, take, true, ⊤, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
-from native.List use get_elem?, length-append, length-take, set
+from native.List use get_elem?, length-append, length-map, length-take, set
 from std.List use reverse, reverse_aux
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
@@ -279,3 +279,74 @@ filed_more slot a = go (place_by (is_slot (slot_name slot)) a.slots)
     go : (place : Option ℕ) → length a.slots ≤ length (added place slot a.slots)
     go None = grind (length-append)
     go (Some _) = omega
+
+adjusted_size : (i : ℕ) (f : ℕ → ℕ) (xs : List ℕ) → length (adjust i f xs) ≡ length xs
+adjusted_size = adjust_length
+
+shrunk_size : (entry : Undo) (sizes : List ℕ) → length (shrunk entry sizes) ≡ length sizes
+shrunk_size (AccountWarmed _) _ = refl
+shrunk_size (SlotWarmed _ _) _ = refl
+shrunk_size (Balance _ _) _ = refl
+shrunk_size (Nonce _ _) _ = refl
+shrunk_size (Code _ _) _ = refl
+shrunk_size (Storage _ _ _ _) _ = refl
+shrunk_size (Transient _ _) _ = refl
+shrunk_size (Touched _) _ = refl
+shrunk_size (Created _ _ true _) _ = refl
+shrunk_size (Created i _ false count) sizes = adjusted_size i _ sizes
+shrunk_size (Destroyed _) _ = refl
+
+marked_within : (entry : Undo) (i : ℕ) (sizes : List ℕ) (fleeting : ℕ)
+    → mark_of entry ≡ Some i
+    → Within entry sizes fleeting
+    → i < length sizes
+marked_within (Touched k) i sizes _ is held =
+    subst (λ it. it < length sizes) (some-injective _ _ is) (at_bound sizes k held.1)
+marked_within (Destroyed k) i sizes _ is held =
+    subst (λ it. it < length sizes) (some-injective _ _ is) (at_bound sizes k held.1)
+marked_within (AccountWarmed _) _ _ _ is _ = absurd (grind only is)
+marked_within (SlotWarmed _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Balance _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Nonce _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Code _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Storage _ _ _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Transient _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Created _ _ _ _) _ _ _ is _ = absurd (grind only is)
+
+each_within : (entries : List Undo) (n : ℕ) (entry : Undo) (i : ℕ) (sizes : List ℕ) (fleeting : ℕ)
+    → AllWithin entries sizes fleeting
+    → get_elem? entries n ≡ Some entry
+    → mark_of entry ≡ Some i
+    → i < length sizes
+each_within [] _ _ _ _ _ _ found _ = absurd (grind only found)
+each_within (x ∷ _) zero entry i sizes fleeting all found is =
+    marked_within x i sizes fleeting (ap mark_of (some-injective _ _ found) ∙ is) all.0
+each_within (x ∷ rest) (suc n) entry i sizes fleeting all found is =
+    omega only (each_within rest n entry i (shrunk x sizes) fleeting all.1 found is, shrunk_size x sizes)
+
+kept_in_reverse : {A : Type 0} (xs done : List A) (n : ℕ) (x : A)
+    → get_elem? done n ≡ Some x
+    → (m : ℕ) × (get_elem? (reverse_aux xs done) m ≡ Some x)
+kept_in_reverse [] _ n _ found = (n, found)
+kept_in_reverse (y ∷ xs) done n x found = kept_in_reverse xs (y ∷ done) (suc n) x found
+
+in_reverse : {A : Type 0} (xs done : List A) (n : ℕ) (x : A)
+    → get_elem? xs n ≡ Some x
+    → (m : ℕ) × (get_elem? (reverse_aux xs done) m ≡ Some x)
+in_reverse [] _ _ _ found = absurd (grind only found)
+in_reverse (y ∷ xs) done zero x found = kept_in_reverse xs (y ∷ done) 0 x found
+in_reverse (y ∷ xs) done (suc n) x found = in_reverse xs (y ∷ done) n x found
+
+size_kept : (accounts : List Account) → length (counts accounts) ≡ length accounts
+size_kept accounts = grind (length-map)
+
+pub marked_inside : (undo : List Undo) (n : ℕ) (entry : Undo) (i : ℕ) (accounts : List Account) (fleeting : ℕ)
+    → Undoable undo (counts accounts) fleeting
+    → get_elem? undo n ≡ Some entry
+    → mark_of entry ≡ Some i
+    → i < length accounts
+unfolding Undoable
+marked_inside undo n entry i accounts fleeting all found is =
+    let there = in_reverse undo [] n entry found in
+    subst (λ size. i < size) (size_kept accounts)
+      (each_within (reverse undo) there.0 entry i (counts accounts) fleeting all there.1 is)

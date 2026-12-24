@@ -1,17 +1,19 @@
 from Prim.Native.Nat use min, suc, zero
 from Rattle.evm.types use
-    journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, types-AccountInfo as AccountInfo,
-    types-Bytecode as Bytecode, types-Log as Log
+    journal-AccountDiff as AccountDiff, journal-Fleeting as Fleeting, journal-Slot as Slot,
+    journal-StateDiff as StateDiff, journal-Undo as Undo, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode,
+    types-Log as Log
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
-from Rattle.gas.specs use same
+pub from Rattle.gas.specs use same
 pub from Rattle.keyed.specs use address_tag, both_tag, key_tag
 from Rattle.keyed.specs use tags
 from Rattle.keyed.types use Keyed, places-Places as Places
+pub from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌,
-    ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, not, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 from std.List use map, reverse
 
@@ -43,6 +45,9 @@ pub record Filed {K : Type 0} (tag : Keyed → K → ℕ) (places : Places) (nam
   pub tagged : tags places ≡ map (tag places.keys) names
   pub apart : (i j : ℕ) (k : K) → get_elem? names i ≡ Some k → get_elem? names j ≡ Some k → i ≡ j
   pub room : length names < 2 ^ 32
+
+abbrev pub Apart : {A : Type 0} → List A → Type 0
+Apart {A} names = (i j : ℕ) (k : A) → get_elem? names i ≡ Some k → get_elem? names j ≡ Some k → i ≡ j
 
 abbrev pub slot_name : Slot → List ℕ
 slot_name s = s.key.field-0
@@ -307,6 +312,88 @@ emptied a = record a {
 abbrev pub settled : Account → Account
 settled a = cond (a.destroyed || is_empty a.info) (emptied a) (record a { touched = false; exists = true })
 
+abbrev pub marks : List Undo → List ℕ
+marks [] = []
+marks (Touched i ∷ rest) = i ∷ marks rest
+marks (Destroyed i ∷ rest) = i ∷ marks rest
+marks (_ ∷ rest) = marks rest
+
+abbrev pub settle_all : List ℕ → List Account → List Account
+settle_all [] accounts = accounts
+settle_all (i ∷ rest) accounts = settle_all rest (adjust i settled accounts)
+
+abbrev pub is_flagged : Account → Bool
+is_flagged a = a.touched || a.destroyed
+
+abbrev pub settled_if_flagged : Account → Account
+settled_if_flagged a = cond (is_flagged a) (settled a) a
+
+abbrev pub gather : {A B : Type 0} → (A → List B) → List A → List B
+gather _ [] = []
+gather f (x ∷ rest) = f x ++ gather f rest
+
+abbrev pub from_option : {A : Type 0} → Option A → List A
+from_option None = []
+from_option (Some x) = [ x ]
+
+abbrev pub is_none : {A : Type 0} → Option A → Bool
+is_none None = true
+is_none (Some _) = false
+
+abbrev pub is_nil : {A : Type 0} → List A → Bool
+is_nil [] = true
+is_nil (_ ∷ _) = false
+
+abbrev pub same_info : AccountInfo → AccountInfo → Bool
+same_info a b = eqb a.nonce b.nonce && same a.balance.field-0 b.balance.field-0 && same a.code_hash b.code_hash
+
+abbrev pub info_kept : Option AccountInfo → AccountInfo → Bool
+info_kept None _ = false
+info_kept (Some before) info = same_info before info
+
+abbrev pub code_kept : Option AccountInfo → AccountInfo → Bool
+code_kept None _ = false
+code_kept (Some before) info = same before.code_hash info.code_hash
+
+abbrev pub slot_diff : Slot → List (U256 × U256)
+slot_diff s = cond (same s.present.field-0 s.db_value.field-0) [] [ (s.key, s.present) ]
+
+abbrev pub storage_diff : Account → List (U256 × U256)
+storage_diff a = gather slot_diff a.slots
+
+abbrev pub is_kept : Account → Bool
+is_kept a = info_kept a.db_info a.info && is_nil (storage_diff a) && not a.storage_wiped
+
+abbrev pub account_diff : Account → List AccountDiff
+account_diff a =
+    cond (not a.exists || is_kept a) []
+      [ record { address = a.address; info = a.info; storage = storage_diff a; storage_wiped = a.storage_wiped } ]
+
+abbrev pub gone : Account → List (List ℕ)
+gone a = cond (a.exists || is_none a.db_info) [] [ a.address ]
+
+abbrev pub code_known : List ℕ → Option Bytecode → List (List ℕ × Bytecode)
+code_known _ None = []
+code_known hash (Some code) = [ (hash, code) ]
+
+abbrev pub code_diff : Account → List (List ℕ × Bytecode)
+code_diff a =
+    cond (not a.exists || code_kept a.db_info a.info || same a.info.code_hash empty_code_hash) []
+      (code_known a.info.code_hash a.code)
+
+abbrev pub SlotsApart : List Account → Type 0
+SlotsApart accounts = (i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → Apart (map slot_name a.slots)
+
+abbrev pub AccountsApart : List Account → Type 0
+AccountsApart accounts = Apart (map (λ a. a.address) accounts)
+
+abbrev pub diff_of : List Account → StateDiff
+diff_of accounts = record {
+    accounts = gather account_diff accounts;
+    destroyed = gather gone accounts;
+    code = gather code_diff accounts
+}
+
 abbrev pub counts : List Account → List ℕ
 counts accounts = map (λ a. length a.slots) accounts
 
@@ -349,6 +436,21 @@ abbrev pub next_tx : World → World
 next_tx w =
     cond (ltb w.tx (2 ^ 32 - 1)) (record w { undo = []; fleeting = []; tx = w.tx + 1 })
       (record w { accounts = map unstamped w.accounts; undo = []; fleeting = []; tx = 1 })
+
+abbrev pub closed : List ℕ → World → World
+closed which w = next_tx (record w { accounts = settle_all which w.accounts })
+
+abbrev pub mark_of : Undo → Option ℕ
+mark_of (Touched i) = Some i
+mark_of (Destroyed i) = Some i
+mark_of _ = None
+
+abbrev pub settle_one : Option ℕ → World → World
+settle_one None w = w
+settle_one (Some i) w = account_at i settled w
+
+abbrev pub still_marked : List ℕ → World → World
+still_marked which w = record w { accounts = settle_all which w.accounts }
 
 abbrev pub new_world : World
 new_world = record { accounts = []; undo = []; logs = []; fleeting = []; tx = 1 }
@@ -542,3 +644,146 @@ pub record Same (base : Base) (w after : World) : Type 0 where
   pub places : (i : ℕ) (a : Account)
       → get_elem? w.accounts i ≡ Some a
       → (b : Account) × (get_elem? after.accounts i ≡ Some b) × (b.address ≡ a.address)
+
+abbrev pub value_of : {A B : Type 0} → Option (A × B) → Option B
+value_of None = None
+value_of (Some x) = Some x.1
+
+abbrev pub is_word : List ℕ → U256 × U256 → Bool
+is_word key x = same x.0.field-0 key
+
+abbrev pub looked_up : List ℕ → List (U256 × U256) → Option U256
+looked_up key words = value_of (find_by (is_word key) words)
+
+abbrev pub has_address : List ℕ → List (List ℕ) → Bool
+has_address address names = is_some (find_by (λ x. same x address) names)
+
+abbrev pub account_in : List ℕ → List AccountDiff → Option AccountDiff
+account_in address diffs = find_by (λ d. same d.address address) diffs
+
+abbrev pub info_in : Option AccountDiff → Option AccountInfo → Option AccountInfo
+info_in None before = before
+info_in (Some d) _ = Some d.info
+
+abbrev pub word_in : List ℕ → Option AccountDiff → U256 → U256
+word_in _ None before = before
+word_in key (Some d) before = or_else (cond d.storage_wiped zero_word before) (looked_up key d.storage)
+
+abbrev pub info_after : StateDiff → List ℕ → Option AccountInfo → Option AccountInfo
+info_after diff address before =
+    cond (has_address address diff.destroyed) None (info_in (account_in address diff.accounts) before)
+
+abbrev pub word_after : StateDiff → List ℕ → List ℕ → U256 → U256
+word_after diff address key before =
+    cond (has_address address diff.destroyed) zero_word (word_in key (account_in address diff.accounts) before)
+
+abbrev pub touches : ℕ → List Undo → ℕ
+touches _ [] = 0
+touches i (Touched k ∷ rest) = cond (eqb k i) 1 0 + touches i rest
+touches i (_ ∷ rest) = touches i rest
+
+abbrev pub destroys : ℕ → List Undo → ℕ
+destroys _ [] = 0
+destroys i (Destroyed k ∷ rest) = cond (eqb k i) 1 0 + destroys i rest
+destroys i (_ ∷ rest) = destroys i rest
+
+abbrev pub flags : List Account → List (Bool × Bool)
+flags accounts = map (λ a. (a.touched, a.destroyed)) accounts
+
+abbrev pub Counts : ℕ → ℕ → Option (Bool × Bool) → Type 0
+Counts t d None = (t ≡ 0) × (d ≡ 0)
+Counts t d (Some x) = (t ≡ cond x.0 1 0) × (d ≡ cond x.1 1 0)
+
+unfoldable pub Flagged : List Undo → List (Bool × Bool) → Type 0
+Flagged undo marked = (i : ℕ) → Counts (touches i undo) (destroys i undo) (get_elem? marked i)
+
+abbrev pub listed : ℕ → List ℕ → Bool
+listed _ [] = false
+listed i (k ∷ rest) = eqb k i || listed i rest
+
+abbrev pub Marked : World → Type 0
+Marked w = Flagged w.undo (flags w.accounts)
+
+abbrev pub standing : Account → List ℕ × ℕ × Option Bytecode × List Slot × Bool × Bool
+standing a = (a.info.code_hash, a.info.nonce, a.code, a.slots, a.destroyed, a.storage_cleared)
+
+abbrev pub balance_in : Option Account → ℕ
+balance_in None = 0
+balance_in (Some a) = value a.info.balance
+
+abbrev pub balance_at : ℕ → World → ℕ
+balance_at i w = balance_in (get_elem? w.accounts i)
+
+abbrev pub nonce_in : Option Account → ℕ
+nonce_in None = 0
+nonce_in (Some a) = a.info.nonce
+
+abbrev pub nonce_at : ℕ → World → ℕ
+nonce_at i w = nonce_in (get_elem? w.accounts i)
+
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 2 ^ 256
+
+abbrev pub minus : ℕ → ℕ → ℕ
+minus a b = (a + 2 ^ 256 - b) % 2 ^ 256
+
+pub record Rebalanced (after : ℕ → ℕ) (i : ℕ) (w v : World) : Type 0 where
+  pub balance : U256
+  pub right : value balance ≡ after (balance_at i w)
+  pub step : v ≡ run (act (touch i) (act (set_balance i balance) done)) w
+
+pub record Placed (after : ℕ → ℕ) (i : ℕ) (w v : World) : Type 0 where
+  pub balance : U256
+  pub right : value balance ≡ after (balance_at i w)
+  pub step : v ≡ account_at i (with_balance balance) w
+
+pub record Moved (amount i j : ℕ) (w v : World) : Type 0 where
+  pub left : U256
+  pub gained : U256
+  pub left_right : value left ≡ minus (balance_at i w) amount
+  pub gained_right : value gained ≡ plus (balance_at j w) amount
+  pub step : v ≡ run (transfer i j left gained) w
+
+pub record Ferried (spent amount i j : ℕ) (w v : World) : Type 0 where
+  pub left : U256
+  pub balance : U256
+  pub left_right : value left ≡ minus (balance_at i w) spent
+  pub gained_right : value balance ≡ plus (balance_at j (account_at i (paid left) w)) amount
+  pub step : v ≡ account_at j (gained balance) (account_at i (paid left) w)
+
+abbrev pub balance_of_info : Option AccountInfo → ℕ
+balance_of_info None = 0
+balance_of_info (Some info) = value info.balance
+
+abbrev pub base_balance : Account → ℕ
+base_balance a = balance_of_info a.db_info
+
+abbrev pub floor_in : ℕ → Option Account → ℕ
+floor_in _ None = 0
+floor_in amount (Some a) = amount + base_balance a - value a.info.balance
+
+abbrev pub marking : ℕ → World → World
+marking i w = account_at i (λ a. record a { touched = true }) w
+
+abbrev pub fresh_mark : ℕ → Option Account → List ℕ
+fresh_mark _ None = []
+fresh_mark i (Some a) = cond a.touched [] [ u32 i ]
+
+abbrev pub newly_marked : ℕ → World → List ℕ
+newly_marked i w = fresh_mark i (get_elem? w.accounts i)
+
+abbrev pub slots_in : Option Account → ℕ
+slots_in None = 0
+slots_in (Some a) = length a.slots
+
+abbrev pub brought : ℕ → U256 → U256 → U256 → World → World
+brought i key read v w =
+    written i (or_else (slots_in (get_elem? w.accounts i)) (slot_place i key.field-0 w)) v
+      (unless_held (slot_place i key.field-0 w) (load_slot i key read false) w)
+
+abbrev pub flag_in : Option (Bool × Bool) → Bool
+flag_in None = false
+flag_in (Some x) = x.0 || x.1
+
+unfoldable pub Owed : List ℕ → List Account → Type 0
+Owed which accounts = (i : ℕ) → listed i which ≡ flag_in (get_elem? (flags accounts) i)
