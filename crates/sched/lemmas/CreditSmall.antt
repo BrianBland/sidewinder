@@ -1,0 +1,134 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.sched.specs use From, before, of, or_entry, placed, plus, since, swept, told, total
+from Rattle.sched.specs.Crediting use sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.Credits use sum_none, sum_one, sum_same
+from Rattle.sched.specs.Lemmas.View use of_low
+from Rattle.sched.types use timeline-Entry as Entry
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, not, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Decide use dec_lt
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+the : (A : Type 0) → A → A
+the _ x = x
+
+-- What the plain list sums over a window is the sum of the amounts of the transactions in it.
+pub total_window : (low : ℕ) (es : List Entry) (a n : ℕ) → From low es
+    → total (since a (before (a + n) es)) ≡ sum_from (λ t. or_entry 0 (of t es)) a n
+total_window low [] a n _ = sym (sum_none (λ _. 0) a n (λ _ _ _. refl))
+total_window low (e ∷ rest) a n (first, more) =
+    elim (dec_lt e.tx (a + n)) [
+        no late ↦
+          ap (λ b. total (since a (cond b (e ∷ before (a + n) rest) (before (a + n) rest)))) (the (ltb e.tx (a + n) ≡ false) grind_qf)
+            ∙ total_window (suc e.tx) rest a n more
+            ∙ sum_same after with_it a n (λ k _ high. sym (skip k (the (k ≢ e.tx) (λ is. absurd (omega (is, high, late))))))
+      | yes early ↦
+          ap (λ b. total (since a (cond b (e ∷ before (a + n) rest) (before (a + n) rest)))) (the (ltb e.tx (a + n) ≡ true) grind_qf)
+            ∙ elim (dec_lt e.tx a) [
+                yes before_ ↦
+                  ap (λ b. total (cond b (e ∷ since a (before (a + n) rest)) (since a (before (a + n) rest)))) (the (leb a e.tx ≡ false) grind_qf)
+                    ∙ total_window (suc e.tx) rest a n more
+                    ∙ sum_same after with_it a n (λ k low_ _. sym (skip k (the (k ≢ e.tx) (λ is. absurd (omega (is, low_, before_))))))
+              | no in_ ↦
+                  ap (λ b. total (cond b (e ∷ since a (before (a + n) rest)) (since a (before (a + n) rest)))) (the (leb a e.tx ≡ true) grind_qf)
+                    ∙ ap (plus (value e.value)) (total_window (suc e.tx) rest a n more)
+                    ∙ swap (value e.value) (sum_from after a n)
+                    ∙ sym (sum_one after with_it a n e.tx (value e.value) (the (a ≤ e.tx) (omega in_)) early
+                        (ap (or_entry 0) (of_low e.tx (suc e.tx) rest more omega))
+                        (ap (λ b. or_entry 0 (cond b (Some e) (of e.tx rest))) (the (eqb e.tx e.tx ≡ true) grind_qf))
+                        (λ k other. skip k other))
+              ]
+    ]
+  where
+    after : ℕ → ℕ
+    after t = or_entry 0 (of t rest)
+    with_it : ℕ → ℕ
+    with_it t = or_entry 0 (cond (eqb e.tx t) (Some e) (of t rest))
+    skip : (k : ℕ) → k ≢ e.tx → with_it k ≡ after k
+    skip k other = ap (λ b. or_entry 0 (cond b (Some e) (of k rest))) (the (eqb e.tx k ≡ false) (grind_qf (other)))
+    swap : (a b : ℕ) → plus a b ≡ sum_mod b a
+    swap a b = omega
+
+pub of_placed : (low : ℕ) (e : Entry) (es : List Entry) (t : ℕ) → From low es → of t (placed e es) ≡ cond (eqb e.tx t) (Some e) (of t es)
+of_placed low e [] t _ = refl
+of_placed low e (x ∷ rest) t (first, more) =
+    elim (dec_lt x.tx e.tx) [
+        yes under ↦
+          ap (λ b. of t (cond b (x ∷ placed e rest) (cond (eqb x.tx e.tx) (e ∷ rest) (e ∷ x ∷ rest)))) (the (ltb x.tx e.tx ≡ true) grind_qf)
+            ∙ ap (cond (eqb x.tx t) (Some x)) (of_placed (suc x.tx) e rest t more)
+            ∙ turn (eqb x.tx t) (eqb e.tx t) (Some x) (Some e) (of t rest) (λ one two. absurd (grind_qf (one, two, under)))
+      | no over ↦
+          ap (λ b. of t (cond b (x ∷ placed e rest) (cond (eqb x.tx e.tx) (e ∷ rest) (e ∷ x ∷ rest)))) (the (ltb x.tx e.tx ≡ false) grind_qf)
+            ∙ same_or (eqb x.tx e.tx) refl
+    ]
+  where
+    turn : (b c : Bool) (p q r : Option Entry) → (b ≡ true → c ≡ true → ⊥) → cond b p (cond c q r) ≡ cond c q (cond b p r)
+    turn true true p q r bad = absurd (bad refl refl)
+    turn true false p q r _ = refl
+    turn false _ p q r _ = refl
+    drop_twin : (c : Bool) (p q r : Option Entry) → cond c p r ≡ cond c p (cond c q r)
+    drop_twin true p q r = refl
+    drop_twin false p q r = refl
+    same_or : (b : Bool) → eqb x.tx e.tx ≡ b → of t (cond b (e ∷ rest) (e ∷ x ∷ rest)) ≡ cond (eqb e.tx t) (Some e) (cond (eqb x.tx t) (Some x) (of t rest))
+    same_or true is =
+        drop_twin (eqb e.tx t) (Some e) (Some x) (of t rest)
+          ∙ ap (λ n. cond (eqb e.tx t) (Some e) (cond (eqb n t) (Some x) (of t rest))) (the (e.tx ≡ x.tx) (grind_qf (is)))
+    same_or false _ = refl
+
+pub amount_placed : (low : ℕ) (e : Entry) (es : List Entry) (t : ℕ) → From low es
+    → or_entry 0 (of t (placed e es)) ≡ cond (eqb t e.tx) (value e.value) (or_entry 0 (of t es))
+amount_placed low e es t held = ap (or_entry 0) (of_placed low e es t held) ∙ out (eqb e.tx t) ∙ ap (λ b. cond b (value e.value) (or_entry 0 (of t es))) (the (eqb e.tx t ≡ eqb t e.tx) grind_qf)
+  where
+    out : (b : Bool) → or_entry 0 (cond b (Some e) (of t es)) ≡ cond b (value e.value) (or_entry 0 (of t es))
+    out true = refl
+    out false = refl
+
+-- Taking a transaction's entry out leaves the others.
+pub amount_swept : (low tx round : ℕ) (es : List Entry) (i : ℕ) (x : Entry) → From low es → get_elem? es i ≡ Some x → x.tx ≡ tx → x.round ≢ round
+    → (t : ℕ) → or_entry 0 (of t (swept tx round es)) ≡ cond (eqb t tx) 0 (or_entry 0 (of t es))
+amount_swept low tx round [] i x _ found _ _ t = absurd (grind only found)
+amount_swept low tx round (y ∷ rest) zero x (first, more) found is other t =
+    let here : y ≡ x = some-injective _ _ found in
+    ap (λ b. or_entry 0 (of t (cond b rest (y ∷ swept tx round rest)))) (the ((eqb y.tx tx && not (eqb y.round round)) ≡ true) (grind_qf (ap (λ z. z.tx) here, ap (λ z. z.round) here, is, other)))
+      ∙ elim (same_or_not t tx) [
+          inl same_ ↦
+            ap (or_entry 0) (of_low t (suc y.tx) rest more (omega (ap (λ z. z.tx) here, is, same_)))
+              ∙ sym (ap (λ b. cond b 0 (or_entry 0 (of t (y ∷ rest)))) (the (eqb t tx ≡ true) grind_qf))
+        | inr differs ↦
+            sym (ap (λ b. cond b 0 (or_entry 0 (of t (y ∷ rest)))) (the (eqb t tx ≡ false) grind_qf)
+              ∙ ap (λ b. or_entry 0 (cond b (Some y) (of t rest))) (the (eqb y.tx t ≡ false) (grind_qf (ap (λ z. z.tx) here, is, differs))))
+        ]
+amount_swept low tx round (y ∷ rest) (suc i) x (first, more) found is other t =
+    let later : y.tx < tx = omega (after_first (suc y.tx) rest i x more found, is) in
+    ap (λ b. or_entry 0 (of t (cond b rest (y ∷ swept tx round rest)))) (the ((eqb y.tx tx && not (eqb y.round round)) ≡ false) grind_qf)
+      ∙ past (eqb y.tx t) refl (amount_swept (suc y.tx) tx round rest i x more found is other t)
+  where
+    after_first : (low : ℕ) (es : List Entry) (i : ℕ) (x : Entry) → From low es → get_elem? es i ≡ Some x → low ≤ x.tx
+    after_first low [] i x _ found = absurd (grind only found)
+    after_first low (z ∷ rest) zero x (first, _) found = subst (λ q. low ≤ q.tx) (some-injective _ _ found) first
+    after_first low (z ∷ rest) (suc i) x (first, more) found = omega (first, after_first (suc z.tx) rest i x more found)
+    past : (b : Bool) → eqb y.tx t ≡ b → or_entry 0 (of t (swept tx round rest)) ≡ cond (eqb t tx) 0 (or_entry 0 (of t rest))
+        → or_entry 0 (cond b (Some y) (of t (swept tx round rest))) ≡ cond (eqb t tx) 0 (or_entry 0 (cond b (Some y) (of t rest)))
+    past true e _ =
+        let under : y.tx < tx = omega (after_first (suc y.tx) rest i x more found, is) in
+        sym (ap (λ b. cond b 0 (value y.value)) (the (eqb t tx ≡ false) (grind_qf (e, under))))
+    past false _ more_ = more_
+
+-- Marks are not amounts.
+pub amount_told : (a b : List Entry) → told a ≡ told b → (t : ℕ) → or_entry 0 (of t a) ≡ or_entry 0 (of t b)
+amount_told [] [] _ t = refl
+amount_told [] (_ ∷ _) bad t = absurd (grind only bad)
+amount_told (_ ∷ _) [] bad t = absurd (grind only bad)
+amount_told (x ∷ xs) (y ∷ ys) is t =
+    let tx_ : x.tx ≡ y.tx = grind only is in
+    let value_ : x.value ≡ y.value = grind only is in
+    let rest_ : told xs ≡ told ys = grind only is in
+    ap (λ n. or_entry 0 (cond (eqb n t) (Some x) (of t xs))) tx_ ∙ by (eqb y.tx t) value_ (amount_told xs ys rest_ t)
+  where
+    by : (b : Bool) → x.value ≡ y.value → or_entry 0 (of t xs) ≡ or_entry 0 (of t ys) → or_entry 0 (cond b (Some x) (of t xs)) ≡ or_entry 0 (cond b (Some y) (of t ys))
+    by true v _ = ap value v
+    by false _ more = more

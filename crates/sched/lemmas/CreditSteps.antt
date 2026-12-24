@@ -1,0 +1,161 @@
+from Prim.Native.Nat use bit_or, suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.sched.specs use From, of, or_entry
+from Rattle.sched.specs.Crediting use Repaid, Rising, Sound_chunk, amount_at, held_in, paid_to, sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.CreditBits use held_after, held_without
+from Rattle.sched.specs.Lemmas.CreditChunks use amount_found, rising_at, set_rising
+from Rattle.sched.specs.Lemmas.CreditMoves use placed_sum, repaid_chunk, swept_sum
+from Rattle.sched.specs.Lemmas.Credits use sum_none
+from Rattle.sched.types use credits-Chunk as Chunk, timeline-Entry as Entry
+from Rattle.u256.specs use number, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, drop, eqb, false, inl, inr, leb, length, ltb, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_and-two-pow, bit_not, bit_not_of_lt, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-two-pow, test_bit-two-pow-sub-one, two-pow-lt-two-pow, two-pow-pos, zero-test_bit
+from native.List use elements, get_elem?, length-set, set
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+the : (A : Type 0) → A → A
+the _ x = x
+
+pub one_bit : (z : ℕ) → z < 64 → 1 * 2 ^ z % 2 ^ 64 ≡ 2 ^ z
+one_bit z h = omega (two-pow-lt-two-pow z 64 h)
+
+pub bit_on : (n z b : ℕ) → b ≡ 2 ^ z → bit_and n b ≢ 0 → test_bit n z ≡ true
+bit_on n z b is some_ = by (test_bit n z) refl
+  where
+    by : (t : Bool) → test_bit n z ≡ t → t ≡ true
+    by true _ = refl
+    by false e = absurd (some_ (ap (bit_and n) is ∙ bit_and-two-pow z n ∙ ap (λ t. cond t (2 ^ z) 0) e))
+
+pub bit_off : (n z b : ℕ) → b ≡ 2 ^ z → bit_and n b ≡ 0 → test_bit n z ≡ false
+bit_off n z b is none = by (test_bit n z) refl
+  where
+    by : (t : Bool) → test_bit n z ≡ t → t ≡ false
+    by false _ = refl
+    by true e = absurd (omega (two-pow-pos z, sym (ap (bit_and n) is ∙ bit_and-two-pow z n ∙ ap (λ t. cond t (2 ^ z) 0) e) ∙ none))
+
+pub bit_gone : (n z b k : ℕ) → z < 64 → b ≡ 2 ^ z → k < 64 → test_bit (bit_and n (2 ^ 64 - 1 - b)) k ≡ (test_bit n k && not (eqb k z))
+bit_gone n z b k inside is low =
+    ap (λ x. test_bit (bit_and n (2 ^ 64 - 1 - x)) k) is
+      ∙ ap (λ x. test_bit (bit_and n x) k) (sym (bit_not_of_lt 64 (2 ^ z) (two-pow-lt-two-pow z 64 inside)))
+      ∙ test_bit-bit_and n (bit_not 64 (2 ^ z)) k
+      ∙ ap (λ x. test_bit n k && x) (test_bit-bit_not 64 (2 ^ z) k ∙ ap (λ b. ltb k 64 && not b) (test_bit-two-pow z k) ∙ ap (λ b. b && not (eqb k z)) (the (ltb k 64 ≡ true) grind_qf))
+
+-- The bits of a window of a span.
+pub low_bits : (to k n : ℕ) → k < 64 → (n ≡ 18446744073709551615 × (64 ≤ to)) ⊎ ((n ≡ 1 * 2 ^ to % 2 ^ 64 - 1) × (to < 64)) → test_bit n k ≡ ltb k to
+low_bits to k n low (inl (is, far)) = ap (λ x. test_bit x k) is ∙ test_bit-two-pow-sub-one 64 k ∙ the (ltb k 64 ≡ ltb k to) (grind_qf (low, far))
+low_bits to k n low (inr (is, near)) =
+    ap (λ x. test_bit x k) (is ∙ ap (λ x. x - 1) (one_bit to near)) ∙ test_bit-two-pow-sub-one to k
+
+pub window_bits : (from to k high low : ℕ) → k < 64 → low < 2 ^ 64 → test_bit high k ≡ ltb k to → test_bit low k ≡ ltb k from
+    → test_bit (bit_and high (2 ^ 64 - 1 - low)) k ≡ (leb from k && ltb k to)
+window_bits from to k high low inside small upper lower =
+    ap (λ x. test_bit (bit_and high x) k) (sym (bit_not_of_lt 64 low small))
+      ∙ test_bit-bit_and high (bit_not 64 low) k
+      ∙ ap (λ x. x && test_bit (bit_not 64 low) k) upper
+      ∙ ap (λ x. ltb k to && x) (test_bit-bit_not 64 low k ∙ ap (λ b. ltb k 64 && not b) lower)
+      ∙ the ((ltb k to && (ltb k 64 && not (ltb k from))) ≡ (leb from k && ltb k to)) (grind_qf (inside))
+
+pub no_amounts : (values : List U256) → sum_from (held_in 0 values) 0 64 ≡ 0
+no_amounts values = sum_none (held_in 0 values) 0 64 (λ k _ _. ap (λ b. cond b (amount_at values k) 0) (zero-test_bit k))
+
+-- A chunk with one amount written.
+pub written_chunk : (l : List Chunk) (p tx b estimate : ℕ) (c : Chunk) (rounds : List ℕ) (v held_ taken after : U256)
+    → Rising 0 l → get_elem? l p ≡ Some c → c.base ≡ tx - tx % 64 → b ≡ 1 * 2 ^ (tx % 64) % 2 ^ 64 → length rounds ≡ 64
+    → ((bit_and c.present b ≢ 0) × (get_elem? c.values (tx % 64) ≡ Some held_) × (value taken ≡ (value c.sum + 2 ^ 256 - value held_) % 2 ^ 256) × (value held_ < 2 ^ 256)) ⊎ ((bit_and c.present b ≡ 0) × (taken ≡ c.sum))
+    → value after ≡ (value taken + value v) % 2 ^ 256
+    → (new : Chunk) → new ≡ record { base = c.base; present = bit_or c.present b; estimate = estimate; rounds = rounds; values = set c.values (tx % 64) v; sum = after }
+    → Rising 0 (set l p new) × Repaid tx (value v) (paid_to l) (paid_to (set l p new))
+written_chunk l p tx b estimate c rounds v held_ taken after up found base bit long before sum new is =
+    let z = tx % 64 in
+    let sound = (rising_at 0 l p c up found).1 in
+    let inside : z < 64 = omega in
+    let below : z < length c.values = omega (sound.values, inside) in
+    let one : b ≡ 2 ^ z = bit ∙ one_bit z inside in
+    let made : Chunk = record { base = c.base; present = bit_or c.present b; estimate = estimate; rounds = rounds; values = set c.values z v; sum = after } in
+    let step : ((test_bit c.present z ≡ true) × (value taken ≡ (value c.sum + 2 ^ 256 - amount_at c.values z) % 2 ^ 256) × (amount_at c.values z < 2 ^ 256)) ⊎ ((test_bit c.present z ≡ false) × (value taken ≡ value c.sum)) = elim before [
+        inl (on, there, less, small) ↦ inl (bit_on c.present z b one on, less ∙ ap (λ x. (value c.sum + 2 ^ 256 - x) % 2 ^ 256) (sym (amount_found c.values z held_ there)),
+          omega (amount_found c.values z held_ there, small))
+      | inr (off, same_) ↦ inr (bit_off c.present z b one off, ap value same_)
+    ] in
+    let total_ : value after ≡ sum_from (held_in (bit_or c.present b) (set c.values z v)) 0 64 =
+      placed_sum c.present z c.values v c.sum taken after inside below sound.sum step sum
+        ∙ ap (λ x. sum_from (held_in (bit_or c.present x) (set c.values z v)) 0 64) (sym one) in
+    subst (λ q. Rising 0 (set l p q) × Repaid tx (value v) (paid_to l) (paid_to (set l p q))) (sym is)
+      (set_rising 0 l p c made up found refl (record { rounds = long; values = length-set c.values z v ∙ sound.values; start = sound.start; sum = total_ }),
+        repaid_chunk l p tx (value v) c made up found refl base (λ k _.
+          ap (λ x. held_in (bit_or c.present x) (set c.values z v) k) one ∙ held_after c.present z c.values v k below))
+
+-- A chunk with one amount taken out.
+pub emptied_chunk : (l : List Chunk) (p tx b estimate : ℕ) (c : Chunk) (held_ nothing after : U256)
+    → Rising 0 l → get_elem? l p ≡ Some c → c.base ≡ tx - tx % 64 → b ≡ 1 * 2 ^ (tx % 64) % 2 ^ 64
+    → bit_and c.present b ≢ 0 → get_elem? c.values (tx % 64) ≡ Some held_ → value nothing ≡ 0 → value held_ < 2 ^ 256
+    → value after ≡ (value c.sum + 2 ^ 256 - value held_) % 2 ^ 256
+    → (new : Chunk) → new ≡ record { base = c.base; present = bit_and c.present (2 ^ 64 - 1 - b); estimate = estimate; rounds = c.rounds; values = set c.values (tx % 64) nothing; sum = after }
+    → Rising 0 (set l p new) × Repaid tx 0 (paid_to l) (paid_to (set l p new))
+emptied_chunk l p tx b estimate c held_ nothing after up found base bit on there zero_ small sum new is =
+    let z = tx % 64 in
+    let sound = (rising_at 0 l p c up found).1 in
+    let inside : z < 64 = omega in
+    let below : z < length c.values = omega (sound.values, inside) in
+    let one : b ≡ 2 ^ z = bit ∙ one_bit z inside in
+    let m = bit_and c.present (2 ^ 64 - 1 - b) in
+    let made : Chunk = record { base = c.base; present = m; estimate = estimate; rounds = c.rounds; values = set c.values z nothing; sum = after } in
+    let amount = amount_found c.values z held_ there in
+    let total_ = swept_sum c.present m z c.values nothing c.sum after inside below sound.sum (bit_on c.present z b one on) (omega (amount, small))
+      (sum ∙ ap (λ x. (value c.sum + 2 ^ 256 - x) % 2 ^ 256) (sym amount)) (λ j low. bit_gone c.present z b j inside one low) in
+    subst (λ q. Rising 0 (set l p q) × Repaid tx 0 (paid_to l) (paid_to (set l p q))) (sym is)
+      (set_rising 0 l p c made up found refl (record { rounds = sound.rounds; values = length-set c.values z nothing ∙ sound.values; start = sound.start; sum = total_ }),
+        repaid_chunk l p tx 0 c made up found refl base (λ k low.
+          held_without c.present m z c.values nothing k below (bit_gone c.present z b k inside one low)))
+
+-- The plain list, one entry further.
+pub taken_more : (low : ℕ) (es : List Entry) (p : ℕ) (e : Entry) → From low es → get_elem? es p ≡ Some e
+    → (t : ℕ) → or_entry 0 (of t (take (suc p) es)) ≡ cond (eqb t e.tx) (value e.value) (or_entry 0 (of t (take p es)))
+taken_more low [] p e _ found t = absurd (grind only found)
+taken_more low (x ∷ rest) zero e _ found t =
+    ap (λ y. or_entry 0 (cond (eqb y.tx t) (Some y) None)) (some-injective _ _ found) ∙ by (eqb e.tx t) ∙ ap (λ b. cond b (value e.value) 0) (the (eqb e.tx t ≡ eqb t e.tx) grind_qf)
+  where
+    by : (b : Bool) → or_entry 0 (cond b (Some e) None) ≡ cond b (value e.value) 0
+    by true = refl
+    by false = refl
+taken_more low (x ∷ rest) (suc p) e (first, more) found t =
+    past (eqb x.tx t) refl (taken_more (suc x.tx) rest p e more found t)
+  where
+    after_first : (low : ℕ) (es : List Entry) (i : ℕ) (x : Entry) → From low es → get_elem? es i ≡ Some x → low ≤ x.tx
+    after_first low [] i x _ found = absurd (grind only found)
+    after_first low (z ∷ rest) zero x (first, _) found = subst (λ q. low ≤ q.tx) (some-injective _ _ found) first
+    after_first low (z ∷ rest) (suc i) x (first, more) found = omega (first, after_first (suc z.tx) rest i x more found)
+    past : (b : Bool) → eqb x.tx t ≡ b
+        → or_entry 0 (of t (take (suc p) rest)) ≡ cond (eqb t e.tx) (value e.value) (or_entry 0 (of t (take p rest)))
+        → or_entry 0 (cond b (Some x) (of t (take (suc p) rest))) ≡ cond (eqb t e.tx) (value e.value) (or_entry 0 (cond b (Some x) (of t (take p rest))))
+    past false _ go = go
+    past true is _ =
+        let under : x.tx < e.tx = omega (after_first (suc x.tx) rest p e more found) in
+        sym (ap (λ b. cond b (value e.value) (value x.value)) (the (eqb t e.tx ≡ false) (grind_qf (is, under))))
+
+-- Four limbs are less than 2^256.
+pub word_small : (l : List ℕ) → length l ≡ 4 → ((i x : ℕ) → get_elem? l i ≡ Some x → x < 2 ^ 64) → number l < 2 ^ 256
+word_small [] bad _ = absurd (omega bad)
+word_small (a ∷ []) bad _ = absurd (omega bad)
+word_small (a ∷ b ∷ []) bad _ = absurd (omega bad)
+word_small (a ∷ b ∷ c ∷ []) bad _ = absurd (omega bad)
+word_small (a ∷ b ∷ c ∷ d ∷ []) _ each = omega (each 0 a refl, each 1 b refl, each 2 c refl, each 3 d refl)
+word_small (a ∷ b ∷ c ∷ d ∷ e ∷ rest) bad _ = absurd (omega bad)
+
+pub at_bound : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → i < length l
+at_bound [] _ _ found = absurd (grind only found)
+at_bound (_ ∷ _) zero _ _ = omega
+at_bound (_ ∷ rest) (suc i) x found = omega only (at_bound rest i x found)
+
+pub put_in : {A : Type 0} (l : List A) (p : ℕ) (x : A) → p ≤ length l → get_elem? (take p l ++ x ∷ drop p l) p ≡ Some x
+put_in l zero x _ = refl
+put_in [] (suc p) x bad = absurd (omega bad)
+put_in (_ ∷ rest) (suc p) x h = put_in rest p x (omega h)
+
+pub split : (i m : ℕ) → (i < m) ⊎ ((i ≡ m) ⊎ (m < i))
+split i m = omega

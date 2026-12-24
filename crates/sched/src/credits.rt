@@ -1,7 +1,12 @@
+#![dialect(Rust)]
+
 use u256::U256;
 
+ghost { from native.Bits use test_bit };
+
 use crate::timeline::Credited;
-use crate::versions::Versions;
+use crate::timeline::Entry;
+use crate::timeline::Timeline;
 
 const SPAN: u32 = 64;
 const PROMOTE_AT: usize = 32;
@@ -16,12 +21,16 @@ struct Chunk {
 }
 
 pub struct Credits {
-    small: Versions,
+    small: Timeline,
     chunks: Vec<Chunk>,
     promoted: bool,
 }
 
-fn new_chunk(base: u32) -> Chunk {
+fn new_chunk(base: u32) -> Chunk
+    ensures base { result.base ≡ base }
+    ensures sound { base % 64 ≡ 0 → specs.Sound_chunk result }
+    ensures empty { result.present ≡ 0 }
+{
     let mut rounds: Vec<u32> = Vec::with_capacity(SPAN as usize);
     let mut values: Vec<U256> = Vec::with_capacity(SPAN as usize);
     let mut index: u32 = 0;
@@ -33,18 +42,26 @@ fn new_chunk(base: u32) -> Chunk {
     Chunk { base, present: 0, estimate: 0, rounds, values, sum: U256::ZERO }
 }
 
-fn span_mask(from: u32, to: u32) -> u64 {
+fn span_mask(from: u32, to: u32) -> u64
+    ensures { (k : ℕ) → k < 64 → test_bit result k ≡ (leb from k && ltb k to) }
+{
     let high = if to >= SPAN { u64::MAX } else { (1u64 << to) - 1 };
     let low = if from >= SPAN { u64::MAX } else { (1u64 << from) - 1 };
     high & !low
 }
 
 impl Credits {
-    pub fn new() -> Credits {
-        Credits { small: Versions::new(), chunks: Vec::new(), promoted: false }
+    pub fn new() -> Credits
+        ensures packed { specs.Packed result }
+        ensures none { (t : ℕ) → specs.paid_by result t ≡ 0 }
+    {
+        Credits { small: Timeline::new(), chunks: Vec::new(), promoted: false }
     }
 
-    fn find(&self, base: u32) -> Result<usize, usize> {
+    fn find(&self, base: u32) -> Result<usize, usize>
+        ensures found { specs.Rising 0 self.now.chunks → (p : ℕ) → result ≡ Ok p → specs.Found_chunk self.now.chunks base p }
+        ensures between { specs.Rising 0 self.now.chunks → (p : ℕ) → result ≡ Err p → specs.Between_chunks self.now.chunks base p }
+    {
         let mut low: usize = 0;
         let mut high: usize = self.chunks.len();
         while low < high {
@@ -62,7 +79,13 @@ impl Credits {
         }
     }
 
-    fn chunk_for(&mut self, tx: u32) -> usize {
+    fn chunk_for(&mut self, tx: u32) -> usize
+        ensures small { self.new.small ≡ self.old.small }
+        ensures promoted { self.new.promoted ≡ self.old.promoted }
+        ensures rising { specs.Rising 0 self.old.chunks → specs.Rising 0 self.new.chunks }
+        ensures found { specs.Rising 0 self.old.chunks → specs.Found_chunk self.new.chunks (tx - tx % 64) result }
+        ensures same { specs.Rising 0 self.old.chunks → (t : ℕ) → specs.paid_to self.new.chunks t ≡ specs.paid_to self.old.chunks t }
+    {
         let base = tx - tx % SPAN;
         match self.find(base) {
             Ok(position) => position,
@@ -73,13 +96,18 @@ impl Credits {
         }
     }
 
-    fn place(&mut self, tx: u32, round: u32, value: U256, estimate: bool) -> bool {
+    fn place(&mut self, tx: u32, round: u32, value: U256, estimate: bool) -> bool
+        ensures small { self.new.small ≡ self.old.small }
+        ensures promoted { self.new.promoted ≡ self.old.promoted }
+        ensures rising { specs.Rising 0 self.old.chunks → specs.Rising 0 self.new.chunks }
+        ensures paid { specs.Rising 0 self.old.chunks → specs.Repaid tx (specs.value value) (specs.paid_to self.old.chunks) (specs.paid_to self.new.chunks) }
+    {
         let position = self.chunk_for(tx);
         let chunk = &mut self.chunks[position];
         let bit = 1u64 << (tx % SPAN);
         let index = (tx % SPAN) as usize;
         let present = (chunk.present & bit) != 0;
-        let changed = !present || chunk.values[index] != value;
+        let changed = !present || !chunk.values[index].eq(value);
         if present {
             chunk.sum = chunk.sum.sub(chunk.values[index]);
         }
@@ -95,29 +123,38 @@ impl Credits {
         changed
     }
 
-    fn promote(&mut self) {
+    fn promote(&mut self)
+        ensures packed { specs.Packed self.old → self.old.promoted ≡ false → specs.Packed self.new }
+        ensures same { specs.Packed self.old → self.old.promoted ≡ false → (t : ℕ) → specs.paid_by self.new t ≡ specs.paid_by self.old t }
+    {
         let mut position: usize = 0;
         while position < self.small.len() {
             let entry = self.small.at(position);
             let _ = self.place(entry.tx, entry.round, entry.value, entry.estimate);
             position += 1;
         }
-        self.small = Versions::new();
+        self.small = Timeline::new();
         self.promoted = true;
     }
 
-    pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool {
+    pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool
+        ensures packed { specs.Packed self.old → specs.Packed self.new }
+        ensures paid { specs.Packed self.old → specs.Repaid tx (specs.value value) (specs.paid_by self.old) (specs.paid_by self.new) }
+    {
         if self.promoted {
             return self.place(tx, round, value, false);
         }
-        let changed = self.small.put(tx, round, value);
+        let changed = self.small.insert(Entry { tx, round, estimate: false, delta: false, value, start: None });
         if self.small.len() > PROMOTE_AT {
             self.promote();
         }
         changed
     }
 
-    pub fn mark(&mut self, tx: u32) -> bool {
+    pub fn mark(&mut self, tx: u32) -> bool
+        ensures packed { specs.Packed self.old → specs.Packed self.new }
+        ensures same { specs.Packed self.old → (t : ℕ) → specs.paid_by self.new t ≡ specs.paid_by self.old t }
+    {
         if !self.promoted {
             return self.small.mark(tx);
         }
@@ -132,7 +169,10 @@ impl Credits {
         false
     }
 
-    pub fn sweep(&mut self, tx: u32, round: u32) -> bool {
+    pub fn sweep(&mut self, tx: u32, round: u32) -> bool
+        ensures packed { specs.Packed self.old → specs.Packed self.new }
+        ensures paid { specs.Packed self.old → (t : ℕ) → specs.paid_by self.new t ≡ cond (result && eqb t tx) 0 (specs.paid_by self.old t) }
+    {
         if !self.promoted {
             return self.small.sweep(tx, round);
         }
@@ -151,7 +191,9 @@ impl Credits {
         false
     }
 
-    pub fn range(&self, from: u32, to: u32) -> Credited {
+    pub fn range(&self, from: u32, to: u32) -> Credited
+        ensures sum { specs.Packed self.now → specs.value result.sum ≡ specs.sum_from (specs.paid_by self.now) from (to - from) }
+    {
         let mut credited = Credited { sum: U256::ZERO, any: false, estimate: None };
         if from >= to {
             return credited;

@@ -1,0 +1,174 @@
+from Prim.Native.Nat use bit_or, suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.sched.specs.Crediting use Rising, Sound_chunk, amount_at, held_in, paid_in, paid_to, sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.Credits use sum_one
+from Rattle.sched.types use credits-Chunk as Chunk
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌,
+    ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit, test_bit-bit_or, test_bit-two-pow, zero-test_bit
+from native.Decide use dec_lt
+from native.List use elements, get_elem?, set
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub outside : (c : Chunk) (t : ℕ) → (t < c.base) ⊎ (c.base + 64 ≤ t) → paid_in c t ≡ 0
+outside c t (inl low) = ap (λ b. cond (b && ltb t (c.base + 64)) (held_in c.present c.values (t - c.base)) 0) (off low)
+  where
+    off : t < c.base → leb c.base t ≡ false
+    off low = grind_qf
+outside c t (inr high) =
+    ap (λ b. cond (leb c.base t && b) (held_in c.present c.values (t - c.base)) 0) (off high) ∙ nothing (leb c.base t)
+  where
+    off : c.base + 64 ≤ t → ltb t (c.base + 64) ≡ false
+    off high = grind_qf
+    nothing : (b : Bool) → cond (b && false) (held_in c.present c.values (t - c.base)) 0 ≡ 0
+    nothing true = refl
+    nothing false = refl
+
+pub rising_none : (low : ℕ) (l : List Chunk) (t : ℕ) → Rising low l → t < low → paid_to l t ≡ 0
+rising_none low [] t _ _ = refl
+rising_none low (c ∷ rest) t (first, _, more) h =
+    omega (outside c t (inl omega), rising_none (c.base + 64) rest t more omega)
+
+pub rising_at : (low : ℕ) (l : List Chunk) (p : ℕ) (c : Chunk) → Rising low l → get_elem? l p ≡ Some c → (low ≤ c.base) × Sound_chunk c
+rising_at low [] p c _ found = absurd (grind only found)
+rising_at low (x ∷ rest) zero c (first, sound, _) found =
+    subst (λ y. (low ≤ y.base) × Sound_chunk y) (some-injective _ _ found) (first, sound)
+rising_at low (x ∷ rest) (suc p) c (first, _, more) found =
+    let it = rising_at (x.base + 64) rest p c more found in
+    (omega only (first, it.0), it.1)
+
+pub rising_between : (low : ℕ) (l : List Chunk) (i j : ℕ) (a b : Chunk) → Rising low l
+    → get_elem? l i ≡ Some a → get_elem? l j ≡ Some b → i < j → a.base + 64 ≤ b.base
+rising_between low [] i j a b _ found _ _ = absurd (grind only found)
+rising_between low (x ∷ rest) i zero a b _ _ _ h = absurd omega
+rising_between low (x ∷ rest) zero (suc j) a b (_, _, more) found there _ =
+    subst (λ y. y.base + 64 ≤ b.base) (some-injective _ _ found) (rising_at (x.base + 64) rest j b more there).0
+rising_between low (x ∷ rest) (suc i) (suc j) a b (_, _, more) found there h =
+    rising_between (x.base + 64) rest i j a b more found there omega
+
+pub low_end : (c : Chunk) (t : ℕ) → (leb c.base t && ltb t (c.base + 64)) ≡ true → c.base ≤ t
+low_end c t is = grind_qf
+
+pub where_is : (c : Chunk) (t : ℕ)
+    → (((leb c.base t && ltb t (c.base + 64)) ≡ true) × (t < c.base + 64))
+      ⊎ (((leb c.base t && ltb t (c.base + 64)) ≡ false) × ((t < c.base) ⊎ (c.base + 64 ≤ t)))
+where_is c t =
+    elim (dec_lt t c.base) [
+        yes low ↦ inr (grind_qf, inl low)
+      | no low ↦ elim (dec_lt t (c.base + 64)) [ yes high ↦ inl (grind_qf, high) | no high ↦ inr (grind_qf, inr omega) ]
+      ]
+
+pub apart : (a b : ℕ) → a % 64 ≡ 0 → b % 64 ≡ 0 → a < b → a + 64 ≤ b
+apart a b one two h = omega
+
+pub set_paid : (low : ℕ) (l : List Chunk) (p : ℕ) (c new : Chunk) (t : ℕ) → Rising low l → get_elem? l p ≡ Some c → new.base ≡ c.base
+    → paid_to (set l p new) t ≡ cond (leb c.base t && ltb t (c.base + 64)) (paid_in new t) (paid_to l t)
+set_paid low [] p c new t _ found _ = absurd (grind only found)
+set_paid low (x ∷ rest) zero c new t (_, _, more) found same_ =
+    let is : x ≡ c = some-injective _ _ found in
+    elim (where_is c t) [
+        inl (inside, high) ↦
+          rw inside (omega (rising_none (x.base + 64) rest t more (omega (ap (λ y. y.base) is, high))))
+      | inr (out, off) ↦
+          rw out
+            (ap (λ v. v + paid_to rest t) (outside new t (moved off) ∙ sym (outside c t off) ∙ ap (λ y. paid_in y t) (sym is)))
+      ]
+  where
+    moved : (t < c.base) ⊎ (c.base + 64 ≤ t) → (t < new.base) ⊎ (new.base + 64 ≤ t)
+    moved (inl h) = inl (omega (same_, h))
+    moved (inr h) = inr (omega (same_, h))
+set_paid low (x ∷ rest) (suc p) c new t (_, _, more) found same_ =
+    let start = (rising_at (x.base + 64) rest p c more found).0 in
+    let deep = set_paid (x.base + 64) rest p c new t more found same_ in
+    elim (where_is c t) [
+        inl (inside, high) ↦ rw inside (omega (outside x t (inr (omega (start, low_end c t inside))), rw inside at deep))
+      | inr (out, _) ↦ rw out (ap (λ v. paid_in x t + v) (rw out at deep))
+      ]
+
+pub set_rising : (low : ℕ) (l : List Chunk) (p : ℕ) (c new : Chunk) → Rising low l → get_elem? l p ≡ Some c → new.base ≡ c.base
+    → Sound_chunk new → Rising low (set l p new)
+set_rising low [] p c new held found _ _ = absurd (grind only found)
+set_rising low (x ∷ rest) zero c new (first, _, more) found same_ sound =
+    let is : new.base ≡ x.base = same_ ∙ ap (λ y. y.base) (sym (some-injective _ _ found)) in
+    (omega (first, is), sound, subst (λ b. Rising (b + 64) rest) (sym is) more)
+set_rising low (x ∷ rest) (suc p) c new (first, held, more) found same_ sound =
+    (first, held, set_rising (x.base + 64) rest p c new more found same_ sound)
+
+pub empty_chunk : (c : Chunk) (t : ℕ) → c.present ≡ 0 → paid_in c t ≡ 0
+empty_chunk c t none = by (leb c.base t && ltb t (c.base + 64))
+  where
+    by : (b : Bool) → cond b (held_in c.present c.values (t - c.base)) 0 ≡ 0
+    by false = refl
+    by true =
+        ap (λ n. cond (test_bit n (t - c.base)) (amount_at c.values (t - c.base)) 0) none
+          ∙ ap (λ b. cond b (amount_at c.values (t - c.base)) 0) (zero-test_bit (t - c.base))
+
+pub insert_paid : (l : List Chunk) (p : ℕ) (c : Chunk) (t : ℕ) → c.present ≡ 0 → paid_to (take p l ++ c ∷ drop p l) t ≡ paid_to l t
+insert_paid l zero c t none = ap (λ v. v + paid_to l t) (empty_chunk c t none) ∙ plain (paid_to l t)
+  where
+    plain : (v : ℕ) → 0 + v ≡ v
+    plain v = omega
+insert_paid [] (suc p) c t none = ap (λ v. v + 0) (empty_chunk c t none)
+insert_paid (x ∷ rest) (suc p) c t none = ap (λ v. paid_in x t + v) (insert_paid rest p c t none)
+
+pub insert_rising : (low : ℕ) (l : List Chunk) (p : ℕ) (c : Chunk) → Rising low l → low ≤ c.base → Sound_chunk c → p ≤ length l
+    → ((i : ℕ) (x : Chunk) → i < p → get_elem? l i ≡ Some x → x.base < c.base)
+    → ((i : ℕ) (x : Chunk) → p ≤ i → get_elem? l i ≡ Some x → c.base < x.base)
+    → Rising low (take p l ++ c ∷ drop p l)
+insert_rising low [] zero c held start sound _ _ _ = (start, sound, tt)
+insert_rising low [] (suc p) c held start sound _ _ _ = (start, sound, tt)
+insert_rising low (x ∷ rest) zero c (_, held, more) start sound _ _ late =
+    (start, sound, (apart c.base x.base sound.start held.start (late 0 x omega refl), held, more))
+insert_rising low (x ∷ rest) (suc p) c (first, held, more) start sound within early late =
+    (first, held,
+      insert_rising (x.base + 64) rest p c more (apart x.base c.base held.start sound.start (early 0 x omega refl)) sound omega
+        (λ i y h found. early (suc i) y omega found) (λ i y h found. late (suc i) y omega found))
+
+pub take_none : (l : List Chunk) (p from t : ℕ) → ((i : ℕ) (c : Chunk) → i < p → get_elem? l i ≡ Some c → c.base + 64 ≤ from) → from ≤ t
+    → paid_to (take p l) t ≡ 0
+take_none l zero from t _ _ = refl
+take_none [] (suc p) from t _ _ = refl
+take_none (x ∷ rest) (suc p) from t early h =
+    omega (outside x t (inr (omega (early 0 x omega refl, h))), take_none rest p from t (λ i c k found. early (suc i) c omega found) h)
+
+pub take_more : (l : List Chunk) (p : ℕ) (c : Chunk) (t : ℕ) → get_elem? l p ≡ Some c → paid_to (take (suc p) l) t ≡ paid_to (take p l) t + paid_in c t
+take_more [] p c t found = absurd (grind only found)
+take_more (x ∷ rest) zero c t found = ap (λ y. paid_in y t + 0) (some-injective _ _ found) ∙ swap (paid_in c t)
+  where
+    swap : (v : ℕ) → v + 0 ≡ 0 + v
+    swap v = omega
+take_more (x ∷ rest) (suc p) c t found = omega (take_more rest p c t found)
+
+pub take_all : (l : List Chunk) (p to t : ℕ) → ((i : ℕ) (c : Chunk) → p ≤ i → get_elem? l i ≡ Some c → to ≤ c.base) → t < to
+    → paid_to l t ≡ paid_to (take p l) t
+take_all [] zero to t _ _ = refl
+take_all [] (suc p) to t _ _ = refl
+take_all (x ∷ rest) zero to t late h =
+    omega (outside x t (inl (omega (late 0 x omega refl, h))), take_all rest zero to t (λ i c k found. late (suc i) c omega found) h)
+take_all (x ∷ rest) (suc p) to t late h =
+    ap (λ v. paid_in x t + v) (take_all rest p to t (λ i c k found. late (suc i) c omega found) h)
+
+pub amount_set : (vs : List U256) (k : ℕ) (v : U256) (j : ℕ) → k < length vs → amount_at (set vs k v) j ≡ cond (eqb j k) (value v) (amount_at vs j)
+amount_set [] k v j h = absurd omega
+amount_set (x ∷ rest) zero v zero _ = refl
+amount_set (x ∷ rest) zero v (suc j) _ = ap (λ b. cond b (value v) (amount_at rest j)) (off j)
+  where
+    off : (j : ℕ) → false ≡ eqb (suc j) 0
+    off j = grind_qf
+amount_set (x ∷ rest) (suc k) v zero _ = ap (λ b. cond b (value v) (value x)) (off k)
+  where
+    off : (k : ℕ) → false ≡ eqb 0 (suc k)
+    off k = grind_qf
+amount_set (x ∷ rest) (suc k) v (suc j) h = amount_set rest k v j omega ∙ ap (λ b. cond b (value v) (amount_at rest j)) (step_eq j k)
+  where
+    step_eq : (j k : ℕ) → eqb j k ≡ eqb (suc j) (suc k)
+    step_eq j k = grind_qf
+
+pub amount_found : (vs : List U256) (k : ℕ) (v : U256) → get_elem? vs k ≡ Some v → amount_at vs k ≡ value v
+amount_found [] k v found = absurd (grind only found)
+amount_found (x ∷ rest) zero v found = ap value (some-injective _ _ found)
+amount_found (x ∷ rest) (suc k) v found = amount_found rest k v found

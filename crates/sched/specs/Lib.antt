@@ -1,17 +1,19 @@
 from Prim.Native.Nat use suc, zero
 pub from Rattle.sched.specs.Scheduling use *
-from Rattle.sched.types use timeline-Entry as Entry, timeline-Resolved as Resolved
+from Rattle.sched.types use credits-Credits as Credits, timeline-Entry as Entry, timeline-Resolved as Resolved
 pub from Rattle.executor.specs use blank, shown
 pub from Rattle.u256.specs use of_big_endian, value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, not, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 
 pub mod Lemmas
 pub mod Scheduling
 pub mod Working
 pub mod Checking
+pub mod Crediting
 pub from Rattle.sched.specs.Checking use *
+pub from Rattle.sched.specs.Crediting use *
 
 abbrev pub plus : ℕ → ℕ → ℕ
 plus a b = (a + b) % 2 ^ 256
@@ -97,3 +99,11 @@ nonce_seen (Some e) seen = seen ≡ Some (value e.value % 2 ^ 64)
 abbrev pub code_seen : Option Entry → Option (List ℕ) → Type 0
 code_seen None seen = seen ≡ None
 code_seen (Some e) seen = elim seen [ None ↦ ⊥ | Some it ↦ of_big_endian it ≡ value e.value ]
+
+-- What a transaction paid by the plain list, or once that has grown long, by the chunks.
+abbrev pub paid_by : Credits → ℕ → ℕ
+paid_by c t = cond c.promoted (paid_to c.chunks t) (or_entry 0 (of t c.small.entries))
+
+-- Before the list is packed there are no chunks.
+abbrev pub Packed : Credits → Type 0
+Packed c = (c.promoted ≡ false → (c.chunks ≡ []) × Ordered c.small.entries) × (c.promoted ≡ true → Rising 0 c.chunks)

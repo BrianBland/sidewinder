@@ -16,3 +16,9 @@ pub mod WorkSound
 pub mod WorkTasks
 pub mod WorkTruth
 pub mod WorkTurns
+pub mod Credits
+pub mod CreditChunks
+pub mod CreditBits
+pub mod CreditSmall
+pub mod CreditMoves
+pub mod CreditSteps

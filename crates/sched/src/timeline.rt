@@ -188,6 +188,10 @@ impl Timeline {
     #[total]
     pub fn sweep(&mut self, tx: u32, round: u32) -> bool
         ensures ordered { specs.Ordered self.old.entries → specs.Ordered self.new.entries }
+        ensures left {
+            specs.Ordered self.old.entries → (t : ℕ)
+              → specs.or_entry 0 (specs.of t self.new.entries) ≡ cond (result && eqb t tx) 0 (specs.or_entry 0 (specs.of t self.old.entries))
+        }
         ensures swept { specs.Ordered self.old.entries → self.new.entries ≡ specs.swept tx round self.old.entries }
     {
         let position = self.lower_bound(tx);

@@ -1,0 +1,142 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.sched.specs.Crediting use amount_at, held_in, sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.Credits use sum_one, sum_same
+from Rattle.sched.specs.Lemmas.CreditChunks use amount_set
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, inl, inr, length, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit-two-pow, test_bit_def, zero-test_bit
+from native.Decide use dec_lt
+from native.List use set
+from native.Nat use add-mul, mod-add-div'
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub two-pow-pos : (z : ℕ) → 0 < 2 ^ z
+two-pow-pos zero = omega
+two-pow-pos (suc z) = omega (two-pow-pos z)
+
+twice : (b : Bool) → (b && b) ≡ (b && true)
+twice true = refl
+twice false = refl
+
+one_less : (j : ℕ) → suc j - 1 ≡ j
+one_less j = omega
+
+the : (A : Type 0) → A → A
+the A x = x
+
+-- A number and the one before it differ from its lowest set bit down.
+pub cleared_at : (q z k : ℕ) → (test_bit ((q * 2 + 1) * 2 ^ z + 0) k && test_bit (q * 2 * 2 ^ z + (2 ^ z - 1)) k)
+    ≡ (test_bit ((q * 2 + 1) * 2 ^ z + 0) k && not (eqb k z))
+cleared_at q z k =
+    elim (dec_lt k z) [
+        yes below ↦
+          let none : test_bit ((q * 2 + 1) * 2 ^ z + 0) k ≡ false = test_bit-mul-two-pow-add_of_lt z (q * 2 + 1) 0 k below ∙ zero-test_bit k in
+          rw none refl
+      | no above ↦
+          let high : z ≤ k = omega in
+          let full = test_bit-mul-two-pow-add_of_le z (q * 2 + 1) 0 k (two-pow-pos z) high in
+          let less = test_bit-mul-two-pow-add_of_le z (q * 2) (2 ^ z - 1) k (omega (two-pow-pos z)) high in
+          rw (full, less) (over (k - z) refl high)
+      ]
+  where
+    over : (j : ℕ) → k - z ≡ j → z ≤ k → (test_bit (q * 2 + 1) (k - z) && test_bit (q * 2) (k - z)) ≡ (test_bit (q * 2 + 1) (k - z) && not (eqb k z))
+    over zero is high =
+        rw is (rw (test_bit-mul-two-pow-add_of_lt 1 q 1 0 omega) (rw (the (test_bit (q * 2) 0 ≡ false) (ap (λ x. test_bit x 0) (the (q * 2 ≡ q * 2 ^ 1 + 0) omega) ∙ test_bit-mul-two-pow-add_of_lt 1 q 0 0 omega ∙ zero-test_bit 0)) (rw (the (eqb k z ≡ true) grind_qf) refl)))
+    over (suc j) is high =
+        let one : test_bit (q * 2 + 1) (suc j) ≡ test_bit q j = test_bit-mul-two-pow-add_of_le 1 q 1 (suc j) omega omega ∙ ap (test_bit q) (one_less j) in
+        let two : test_bit (q * 2) (suc j) ≡ test_bit q j =
+          ap (λ x. test_bit x (suc j)) (the (q * 2 ≡ q * 2 ^ 1 + 0) omega) ∙ test_bit-mul-two-pow-add_of_le 1 q 0 (suc j) omega omega ∙ ap (test_bit q) (one_less j) in
+        let off : eqb k z ≡ false = grind_qf in
+        rw (is, one, two, off) (twice (test_bit q j))
+
+
+pub lowest_cleared : (n z k : ℕ) → n % 2 ^ z ≡ 0 → n / 2 ^ z % 2 ≡ 1
+    → test_bit (bit_and n (n - 1)) k ≡ (test_bit n k && not (eqb k z))
+lowest_cleared n z k even odd =
+    let q = n / 2 ^ z / 2 in
+    let half : n / 2 ^ z ≡ q * 2 + 1 = omega in
+    let whole : n ≡ (q * 2 + 1) * 2 ^ z + 0 = omega (mod-add-div' n (2 ^ z), even, ap (λ x. x * 2 ^ z) half) in
+    let less : n - 1 ≡ q * 2 * 2 ^ z + (2 ^ z - 1) = omega (whole, two-pow-pos z, add-mul (q * 2) 1 (2 ^ z)) in
+    test_bit-bit_and n (n - 1) k
+      ∙ ap (λ m. test_bit n k && test_bit m k) less
+      ∙ ap (λ m. test_bit m k && test_bit (q * 2 * 2 ^ z + (2 ^ z - 1)) k) whole
+      ∙ cleared_at q z k
+      ∙ ap (λ m. test_bit m k && not (eqb k z)) (sym whole)
+
+-- Taking the lowest bit out takes its amount out of the sum.
+pub bit_out : (n z : ℕ) (values : List U256) → n < 2 ^ 64 → n ≢ 0 → z < 64 → n % 2 ^ z ≡ 0 → n / 2 ^ z % 2 ≡ 1
+    → sum_from (held_in n values) 0 64 ≡ sum_mod (sum_from (held_in (bit_and n (n - 1)) values) 0 64) (amount_at values z)
+bit_out n z values _ _ inside even odd =
+    sum_one (held_in (bit_and n (n - 1)) values) (held_in n values) 0 64 z (amount_at values z) omega inside
+      (ap (λ b. cond b (amount_at values z) 0) (lowest_cleared n z z even odd ∙ off (test_bit n z) z))
+      (ap (λ b. cond b (amount_at values z) 0) (test_bit_def n z ∙ is_one odd))
+      (λ k other. ap (λ b. cond b (amount_at values k) 0) (sym (lowest_cleared n z k even odd ∙ on (test_bit n k) k z other)))
+  where
+    off : (b : Bool) (z : ℕ) → (b && not (eqb z z)) ≡ false
+    off true z = grind_qf
+    off false z = refl
+    on : (b : Bool) (k z : ℕ) → k ≢ z → (b && not (eqb k z)) ≡ b
+    on true k z other = grind_qf
+    on false k z _ = refl
+    is_one : {m : ℕ} → m ≡ 1 → eqb m 1 ≡ true
+    is_one e = grind_qf
+
+-- What a chunk holds beside one of its places.
+abbrev pub beside : ℕ → List U256 → ℕ → ℕ → ℕ
+beside n values z k = cond (eqb k z) 0 (held_in n values k)
+
+pub with_place : (n z : ℕ) (values : List U256) → z < 64
+    → sum_from (held_in n values) 0 64 ≡ sum_mod (sum_from (beside n values z) 0 64) (held_in n values z)
+with_place n z values inside =
+    sum_one (beside n values z) (held_in n values) 0 64 z (held_in n values z) omega inside
+      (ap (λ b. cond b 0 (held_in n values z)) (the (eqb z z ≡ true) grind_qf)) refl
+      (λ k other. ap (λ b. cond b 0 (held_in n values k)) (sym (the (eqb k z ≡ false) grind_qf)))
+
+pub held_after : (n z : ℕ) (values : List U256) (v : U256) (k : ℕ) → z < length values
+    → held_in (bit_or n (2 ^ z)) (set values z v) k ≡ cond (eqb k z) (value v) (held_in n values k)
+held_after n z values v k below =
+    ap (λ b. cond b (amount_at (set values z v) k) 0) (test_bit-bit_or n (2 ^ z) k ∙ ap (λ b. test_bit n k || b) (test_bit-two-pow z k))
+      ∙ ap (λ x. cond (test_bit n k || eqb k z) x 0) (amount_set values z v k below)
+      ∙ by (test_bit n k) (eqb k z)
+  where
+    by : (a b : Bool) → cond (a || b) (cond b (value v) (amount_at values k)) 0 ≡ cond b (value v) (cond a (amount_at values k) 0)
+    by true true = refl
+    by true false = refl
+    by false true = refl
+    by false false = refl
+
+pub place_sum : (n z : ℕ) (values : List U256) (v : U256) → z < 64 → z < length values
+    → sum_from (held_in (bit_or n (2 ^ z)) (set values z v)) 0 64 ≡ sum_mod (sum_from (beside n values z) 0 64) (value v)
+place_sum n z values v inside below =
+    sum_one (beside n values z) (held_in (bit_or n (2 ^ z)) (set values z v)) 0 64 z (value v) omega inside
+      (ap (λ b. cond b 0 (held_in n values z)) same_) (held_after n z values v z below ∙ ap (λ b. cond b (value v) (held_in n values z)) same_)
+      (λ k other.
+        let off : eqb k z ≡ false = grind_qf in
+        held_after n z values v k below ∙ ap (λ b. cond b (value v) (held_in n values k)) off
+          ∙ ap (λ b. cond b 0 (held_in n values k)) (sym off))
+  where
+    same_ : eqb z z ≡ true
+    same_ = grind_qf
+
+pub held_without : (n m z : ℕ) (values : List U256) (v : U256) (k : ℕ) → z < length values
+    → test_bit m k ≡ (test_bit n k && not (eqb k z))
+    → held_in m (set values z v) k ≡ beside n values z k
+held_without n m z values v k below cleared =
+    ap (λ b. cond b (amount_at (set values z v) k) 0) cleared
+      ∙ ap (λ x. cond (test_bit n k && not (eqb k z)) x 0) (amount_set values z v k below)
+      ∙ by (test_bit n k) (eqb k z)
+  where
+    by : (a b : Bool) → cond (a && not b) (cond b (value v) (amount_at values k)) 0 ≡ cond b 0 (cond a (amount_at values k) 0)
+    by true true = refl
+    by true false = refl
+    by false true = refl
+    by false false = refl
+
+pub sweep_sum : (n m z : ℕ) (values : List U256) (v : U256) → z < length values
+    → ((j : ℕ) → j < 64 → test_bit m j ≡ (test_bit n j && not (eqb j z)))
+    → sum_from (held_in m (set values z v)) 0 64 ≡ sum_from (beside n values z) 0 64
+sweep_sum n m z values v below cleared =
+    sum_same (held_in m (set values z v)) (beside n values z) 0 64 (λ k _ high. held_without n m z values v k below (cleared k high))

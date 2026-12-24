@@ -2,13 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sched.crate.given use
-    checking-check_reads-given,
+    checking-check_reads-given, credits-impl-Credits-find-given, credits-impl-Credits-promote-given, credits-impl-Credits-range-given, credits-new_chunk-given,
     scheduler-impl-Scheduler-new-given, scheduler-impl-Scheduler-resume_after-given,
     scheduler-impl-Scheduler-settle_kept-given, scheduler-impl-Scheduler-next_task-given,
     scheduler-impl-Scheduler-doubt_all-given, scheduler-impl-Scheduler-resume-given,
     timeline-impl-Timeline-credited-given, timeline-impl-Timeline-lower_bound-given, timeline-impl-Timeline-resolve-given
 from Rattle.executor.specs use Every_one, Up_to
 from Rattle.sched.specs.Checking use AccountStands, Answers, GuardStands, SlotStands
+from Rattle.sched.specs use Packed, of, or_entry
+from Rattle.sched.specs.Crediting use Rising, held_in, paid_in, paid_to, sum_from, sum_mod
+from Rattle.sched.types use credits-Chunk as Chunk
 from Rattle.sched.specs.Scheduling use
     Fit, Resting, Skipped, Tame, all_below, doubt_all, doubt_span, moved_to, rested, resume, settle_span, wake_all
 from Rattle.sched.types.scheduler-Status use Ready
@@ -116,4 +119,37 @@ checking-check_reads g = record {
       × Every_one (λ r. SlotStands now.args.only_blockers r (it.slot r.address r.slot.field-0)) now.args.reads.now.storage
       × Up_to (λ q. GuardStands now.args.only_blockers q (it.slot q.address q.key.field-0)) now.at now.args.guards.now
       × (g.S-Standing.state now.standing.old ≡ Some it);
+}
+
+abbrev pub credits-new_chunk {𝓁} : credits-new_chunk-given {𝓁, _}
+credits-new_chunk = record {
+  loop-index = λ now. (now.index ≤ 64) × (length now.rounds ≡ now.index) × (length now.values ≡ now.index);
+}
+
+abbrev pub credits-impl-Credits-find {𝓁} : credits-impl-Credits-find-given {𝓁, _}
+credits-impl-Credits-find = record {
+  loop-low = λ now.
+    (now.low ≤ now.high) × (now.high ≤ length now.self.now.chunks)
+    × (Rising 0 now.self.now.chunks → (i : ℕ) (c : Chunk) → i < now.low → get_elem? now.self.now.chunks i ≡ Some c → c.base < now.base)
+    × (Rising 0 now.self.now.chunks → (i : ℕ) (c : Chunk) → now.high ≤ i → get_elem? now.self.now.chunks i ≡ Some c → now.base ≤ c.base);
+}
+
+abbrev pub credits-impl-Credits-promote {𝓁} : credits-impl-Credits-promote-given {𝓁, _}
+credits-impl-Credits-promote = record {
+  loop-position = λ now.
+    (now.position ≤ length now.args.self.old.small.entries)
+    × (now.self.old.small ≡ now.args.self.old.small)
+    × (Packed now.args.self.old → now.args.self.old.promoted ≡ false
+        → Rising 0 now.self.old.chunks
+          × ((t : ℕ) → paid_to now.self.old.chunks t ≡ or_entry 0 (of t (take now.position now.args.self.old.small.entries))));
+}
+
+abbrev pub credits-impl-Credits-range {𝓁} : credits-impl-Credits-range-given {𝓁, _}
+credits-impl-Credits-range = record {
+  loop-position = λ now.
+    Rising 0 now.self.now.chunks → value now.credited.sum ≡ sum_from (paid_to (take now.position now.self.now.chunks)) now.from (now.to - now.from);
+  loop-bits = λ now.
+    (now.bits < 2 ^ 64)
+    × (Rising 0 now.self.now.chunks → (sum_mod (value now.credited.sum) (sum_from (held_in now.bits now.chunk.now.values) 0 64)
+        ≡ sum_from (paid_to (take (now.position + 1) now.self.now.chunks)) now.from (now.to - now.from)) × (value now.credited.sum < 2 ^ 256));
 }

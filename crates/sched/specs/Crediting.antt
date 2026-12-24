@@ -1,0 +1,57 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.types use credits-Chunk as Chunk
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bits use test_bit
+from native.List use get_elem?
+
+-- The credits of an account in a packed list: a chunk holds those of 64 transactions in a row, one bit for each that paid.
+
+abbrev pub sum_mod : ℕ → ℕ → ℕ
+sum_mod a b = (a + b) % 2 ^ 256
+
+-- The sum of n amounts, from the first of these transactions on.
+abbrev pub sum_from : (ℕ → ℕ) → ℕ → ℕ → ℕ
+sum_from _ _ zero = 0
+sum_from paid first (suc n) = sum_mod (paid first) (sum_from paid (suc first) n)
+
+abbrev pub amount_at : List U256 → ℕ → ℕ
+amount_at [] _ = 0
+amount_at (v ∷ _) zero = value v
+amount_at (_ ∷ rest) (suc k) = amount_at rest k
+
+abbrev pub held_in : ℕ → List U256 → ℕ → ℕ
+held_in bits values k = cond (test_bit bits k) (amount_at values k) 0
+
+-- What a transaction paid, by the chunk that has its place, and by all of them.
+abbrev pub paid_in : Chunk → ℕ → ℕ
+paid_in c t = cond (leb c.base t && ltb t (c.base + 64)) (held_in c.present c.values (t - c.base)) 0
+
+abbrev pub paid_to : List Chunk → ℕ → ℕ
+paid_to [] _ = 0
+paid_to (c ∷ rest) t = paid_in c t + paid_to rest t
+
+pub record Sound_chunk (c : Chunk) : Type 0 where
+  pub rounds : length c.rounds ≡ 64
+  pub values : length c.values ≡ 64
+  pub start : c.base % 64 ≡ 0
+  pub sum : value c.sum ≡ sum_from (held_in c.present c.values) 0 64
+
+abbrev pub Rising : ℕ → List Chunk → Type 0
+Rising _ [] = ⊤
+Rising low (c ∷ rest) = (low ≤ c.base) × Sound_chunk c × Rising (c.base + 64) rest
+
+-- One transaction's amount is another now, all others are as they were.
+abbrev pub Repaid : (tx amount : ℕ) → (before after : ℕ → ℕ) → Type 0
+Repaid tx amount before after = (t : ℕ) → after t ≡ cond (eqb t tx) amount (before t)
+
+abbrev pub Found_chunk : List Chunk → ℕ → ℕ → Type 0
+Found_chunk l base p = (c : Chunk) × (get_elem? l p ≡ Some c) × (c.base ≡ base)
+
+abbrev pub Between_chunks : List Chunk → ℕ → ℕ → Type 0
+Between_chunks l base p =
+    (p ≤ length l)
+    × ((i : ℕ) (c : Chunk) → i < p → get_elem? l i ≡ Some c → c.base < base)
+    × ((i : ℕ) (c : Chunk) → p ≤ i → get_elem? l i ≡ Some c → base < c.base)

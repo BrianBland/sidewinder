@@ -1,0 +1,598 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Credits ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sched.crate.needs use
+    credits-new_chunk-returns-clause-sound-goal,
+    credits-span_mask-returns-goal,
+    credits-impl-Credits-find-loop-low-init-goal,
+    credits-impl-Credits-find-loop-low-preserved-goal,
+    credits-impl-Credits-find-returns-clause-between-goal,
+    credits-impl-Credits-chunk_for-returns-clause-rising-goal,
+    credits-impl-Credits-chunk_for-returns-clause-found-goal,
+    credits-impl-Credits-chunk_for-returns-clause-same-goal,
+    credits-impl-Credits-place-returns-clause-rising-goal,
+    credits-impl-Credits-place-returns-clause-paid-goal,
+    credits-impl-Credits-promote-loop-position-preserved-goal,
+    credits-impl-Credits-promote-returns-clause-same-goal,
+    credits-impl-Credits-mark-returns-then-not-promoted-clause-same-goal,
+    credits-impl-Credits-mark-returns-then-present-ne0-clause-packed-goal,
+    credits-impl-Credits-mark-returns-then-present-ne0-clause-same-goal,
+    credits-impl-Credits-mark-returns-clause-packed-goal,
+    credits-impl-Credits-put-returns-clause-paid-goal,
+    credits-impl-Credits-mark-returns-clause-same-goal,
+    credits-impl-Credits-sweep-returns-clause-packed-goal,
+    credits-impl-Credits-sweep-returns-clause-paid-goal,
+    credits-impl-Credits-sweep-returns-then-deref-round-clause-packed-goal,
+    credits-impl-Credits-sweep-returns-then-deref-round-clause-paid-goal,
+    credits-impl-Credits-range-returns-then-not-promoted-clause-sum-goal,
+    credits-impl-Credits-range-loop-position-init-goal,
+    credits-impl-Credits-range-loop-bits-init-goal,
+    credits-impl-Credits-range-loop-bits-preserved-goal,
+    credits-impl-Credits-range-loop-position-preserved-goal,
+    credits-impl-Credits-range-returns-clause-sum-goal
+from Prim.Native.Nat use bit_or, suc
+from Rattle.sched.specs use Ordered, Packed, before, of, or_entry, paid_by, since, total
+from Rattle.sched.specs.Crediting use Repaid, Rising, Sound_chunk, amount_at, held_in, paid_in, paid_to, sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.CreditBits use bit_out
+from Rattle.sched.specs.Lemmas.CreditChunks use amount_found, apart, insert_paid, insert_rising, rising_at, rising_between, set_rising
+from Rattle.sched.specs.Lemmas.CreditMoves use same_chunk, set_same, window_first, window_last, window_more
+from Rattle.sched.specs.Lemmas.CreditSmall use amount_placed, amount_told, total_window
+from Rattle.sched.specs.Lemmas.CreditSteps use at_bound, emptied_chunk, low_bits, no_amounts, put_in, split, taken_more, window_bits, word_small, written_chunk
+from Rattle.sched.specs.Lemmas.Credits use chunk_window, sum_small
+from Rattle.sched.types use credits-Chunk as Chunk, timeline-Entry as Entry
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    [], List, Some, bit_and, cond, drop, eqb, false, inl, inr, leb, length, ltb, take, true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit, test_bit-bit_and
+from native.List use get_elem?, length-set, set, take_of_length-le
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+the : (A : Type 0) → A → A
+the _ x = x
+
+abbrev nought : U256
+nought = record { field-0 = 0 ∷ 0 ∷ 0 ∷ 0 ∷ [] }
+
+bounded : (x : U256) {f : ℕ → ℕ} {a n : ℕ} → value x ≡ sum_from f a n → value x < 2 ^ 256
+bounded x {f} {a} {n} is = omega (is, sum_small f a n)
+
+pub credits-new_chunk-returns-clause-sound {𝓁} : credits-new_chunk-returns-clause-sound-goal {𝓁}
+credits-new_chunk-returns-clause-sound known start =
+    let full : known.loop-index.index ≡ 64 = grind_qf (known.loop-index.invariant.0, known.loop-index-test.is) in
+    record {
+      rounds = known.loop-index.invariant.1 ∙ full;
+      values = known.loop-index.invariant.2 ∙ full;
+      start = start;
+      sum = sym (no_amounts known.loop-index.values)
+    }
+
+pub credits-span_mask-returns {𝓁} : credits-span_mask-returns-goal {𝓁}
+credits-span_mask-returns known k low =
+    window_bits known.args.from known.args.to k known.if-to-ge64.high known.if-from-ge64.low low small
+      (low_bits known.args.to k known.if-to-ge64.high low (elim known.if-to-ge64.branch [
+          inl way ↦ inl (way.high-is, way.if-to-ge64.is)
+        | inr way ↦ inr (way.high-is ∙ way.high.is, way.if-to-ge64.is)
+      ]))
+      (low_bits known.args.from k known.if-from-ge64.low low (elim known.if-from-ge64.branch [
+          inl way ↦ inl (way.low-is, way.if-from-ge64.is)
+        | inr way ↦ inr (way.low-is ∙ way.low.is, way.if-from-ge64.is)
+      ]))
+  where
+    small : known.if-from-ge64.low < 2 ^ 64
+    small = elim known.if-from-ge64.branch [ inl way ↦ omega (way.low-is) | inr way ↦ omega (way.low-is, way.low.range) ]
+
+pub credits-impl-Credits-find-loop-low-init {𝓁} : credits-impl-Credits-find-loop-low-init-goal {𝓁}
+credits-impl-Credits-find-loop-low-init known =
+    (omega, omega (known.len-high.ensures.value), λ _ _ _ bad _. absurd (omega bad),
+      λ _ i c past there. absurd (omega (past, known.len-high.ensures.value, at_bound known.args.self.now.chunks i c there)))
+
+pub credits-impl-Credits-find-loop-low-preserved {𝓁} : credits-impl-Credits-find-loop-low-preserved-goal {𝓁}
+credits-impl-Credits-find-loop-low-preserved known =
+    let held = known.loop-low.invariant in
+    let m = known.middle.result in
+    let here = ap (λ l. get_elem? l m) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let inside : (known.loop-low.low ≤ m) × (m < known.loop-low.high) = (omega (known.middle.is, known.loop-low-test.is), omega (known.middle.is, known.loop-low-test.is)) in
+    elim known.if-base-base.branch [
+        inl way ↦
+          (omega (way.low-is, way.high-is, inside), omega (way.high-is, held.1),
+            λ up i c less there. elim (split i m) [
+                inl under ↦ omega (rising_between 0 known.args.self.now.chunks i m c known.element-value.value up there here under, way.if-base-base.is)
+              | inr (inl is) ↦ subst (λ x. x.base < known.args.base) (some-injective _ _ (sym here ∙ ap (get_elem? known.args.self.now.chunks) (sym is) ∙ there)) way.if-base-base.is
+              | inr (inr over) ↦ absurd (omega (less, over, way.low-is))
+            ],
+            λ up i c past there. held.3 up i c (omega (past, way.high-is)) there)
+      | inr way ↦
+          (omega (way.low-is, way.high-is, inside), omega (way.high-is, held.1, inside),
+            λ up i c less there. held.2 up i c (omega (less, way.low-is)) there,
+            λ up i c past there. elim (split i m) [
+                inl under ↦ absurd (omega (under, past, way.high-is))
+              | inr (inl is) ↦ subst (λ x. known.args.base ≤ x.base) (some-injective _ _ (sym here ∙ ap (get_elem? known.args.self.now.chunks) (sym is) ∙ there)) way.if-base-base.is
+              | inr (inr over) ↦ omega (rising_between 0 known.args.self.now.chunks m i known.element-value.value c up here there over, way.if-base-base.is)
+            ])
+    ]
+
+pub credits-impl-Credits-find-returns-clause-between {𝓁} : credits-impl-Credits-find-returns-clause-between-goal {𝓁}
+credits-impl-Credits-find-returns-clause-between known up p is =
+    let held = known.loop-low.invariant in
+    elim known.after-if-low-len.branch [
+        inl way ↦ absurd (grind only (way.value-is, is))
+      | inr way ↦
+          let at : known.loop-low.low ≡ p = grind only (way.value-is, is) in
+          let met : known.loop-low.high ≤ known.loop-low.low = known.loop-low-test.is in
+          (omega (held.0, held.1, at),
+            λ i c less there. held.2 up i c (omega (less, at)) there,
+            λ i c past there.
+              let most = held.3 up i c (omega (past, at, met)) there in
+              elim way.not-then-low-len.branch [
+                  inl out ↦ absurd (omega (out.if-low-len.is, known.len.ensures.value, past, at, at_bound known.args.self.now.chunks i c there))
+                | inr in_ ↦
+                    let here = ap (λ l. get_elem? l known.loop-low.low) (sym in_.deref-then-low-len.ensures.value) ∙ in_.element-value.is in
+                    elim (split i known.loop-low.low) [
+                        inl under ↦ absurd (omega (under, past, at))
+                      | inr (inl same_) ↦
+                          let off : known.args.base ≡ c.base → ⊥ = λ e. in_.if-base-base-then-low-len.is (ap (λ x. x.base) (some-injective _ _ (sym here ∙ ap (get_elem? known.args.self.now.chunks) (sym same_) ∙ there)) ∙ sym e) in
+                          omega (most, off)
+                      | inr (inr over) ↦
+                          omega (rising_between 0 known.args.self.now.chunks known.loop-low.low i in_.element-value.value c up here there over,
+                            held.3 up known.loop-low.low in_.element-value.value met here)
+                    ]
+              ])
+    ]
+
+pub credits-impl-Credits-chunk_for-returns-clause-rising {𝓁} : credits-impl-Credits-chunk_for-returns-clause-rising-goal {𝓁}
+credits-impl-Credits-chunk_for-returns-clause-rising known up =
+    elim known.match-find.branch [
+        inl way ↦ subst (Rising 0) (sym (ap (λ s. s.chunks) known.end-self ∙ way.self-chunks-is)) up
+      | inr way ↦
+          let spot = known.find.ensures.between up way.in-Err.field-0 way.in-Err.is in
+          let base = way.new_chunk.ensures.base in
+          subst (Rising 0) (sym (ap (λ s. s.chunks) known.end-self ∙ way.self-chunks-is ∙ way.insert.ensures.value))
+            (insert_rising 0 known.args.self.old.chunks way.in-Err.field-0 way.new_chunk.result up omega (way.new_chunk.ensures.sound (omega (known.base.is))) spot.0
+              (λ i c less there. omega (spot.1 i c less there, base)) (λ i c past there. omega (spot.2 i c past there, base)))
+    ]
+
+pub credits-impl-Credits-chunk_for-returns-clause-found {𝓁} : credits-impl-Credits-chunk_for-returns-clause-found-goal {𝓁}
+credits-impl-Credits-chunk_for-returns-clause-found known up =
+    elim known.match-find.branch [
+        inl way ↦
+          let it = known.find.ensures.found up way.in-Ok.field-0 way.in-Ok.is in
+          (it.0,
+            ap (λ l. get_elem? l known.match-find.value) (ap (λ s. s.chunks) known.end-self ∙ way.self-chunks-is) ∙ ap (get_elem? known.args.self.old.chunks) way.value-is ∙ it.1,
+            it.2 ∙ known.base.is)
+      | inr way ↦
+          let spot = known.find.ensures.between up way.in-Err.field-0 way.in-Err.is in
+          (way.new_chunk.result,
+            ap (λ l. get_elem? l known.match-find.value) (ap (λ s. s.chunks) known.end-self ∙ way.self-chunks-is ∙ way.insert.ensures.value)
+              ∙ ap (get_elem? (take way.in-Err.field-0 known.args.self.old.chunks ++ way.new_chunk.result ∷ drop way.in-Err.field-0 known.args.self.old.chunks)) way.value-is
+              ∙ put_in known.args.self.old.chunks way.in-Err.field-0 way.new_chunk.result spot.0,
+            way.new_chunk.ensures.base ∙ known.base.is)
+    ]
+
+pub credits-impl-Credits-chunk_for-returns-clause-same {𝓁} : credits-impl-Credits-chunk_for-returns-clause-same-goal {𝓁}
+credits-impl-Credits-chunk_for-returns-clause-same known up t =
+    elim known.match-find.branch [
+        inl way ↦ ap (λ l. paid_to l t) (ap (λ s. s.chunks) known.end-self ∙ way.self-chunks-is)
+      | inr way ↦
+          ap (λ l. paid_to l t) (ap (λ s. s.chunks) known.end-self ∙ way.self-chunks-is ∙ way.insert.ensures.value)
+            ∙ insert_paid known.args.self.old.chunks way.in-Err.field-0 way.new_chunk.result t way.new_chunk.ensures.empty
+    ]
+
+pub credits-impl-Credits-place-returns-clause-rising {𝓁} : credits-impl-Credits-place-returns-clause-rising-goal {𝓁}
+credits-impl-Credits-place-returns-clause-rising known up =
+    subst (Rising 0) (sym (ap (λ s. s.chunks) known.end-self ∙ grind only (known.deref_mut.ensures, known.end-value))) both.0
+  where
+    both : Rising 0 (set known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.borrow-chunk.new)
+      × Repaid known.args.tx (value known.args.value) (paid_to known.borrow-chunk_for.new.chunks) (paid_to (set known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.borrow-chunk.new))
+    both =
+        let mid = known.chunk_for-position.ensures.rising up in
+        let found = known.chunk_for-position.ensures.found up in
+        let there : get_elem? known.borrow-chunk_for.new.chunks known.chunk_for-position.result ≡ Some known.element-value.value =
+          ap (λ l. get_elem? l known.chunk_for-position.result) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+        let base = ap (λ c. c.base) (some-injective _ _ (sym there ∙ found.1)) ∙ found.2 in
+        let sound = (rising_at 0 known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.element-value.value mid there).1 in
+        let rounds_ : known.borrow-deref_mut-2.new ≡ set known.element-value.value.rounds known.index.result known.args.round = grind only (known.deref_mut-2.ensures, known.end-value-2) in
+        let values_ : known.borrow-deref_mut-3.new ≡ set known.element-value.value.values (known.args.tx % 64) known.args.value =
+          the (known.borrow-deref_mut-3.new ≡ set known.element-value.value.values known.index.result known.args.value) (grind only (known.deref_mut-3.ensures, known.end-value-3))
+            ∙ ap (λ k. set known.element-value.value.values k known.args.value) known.index.is in
+        let new_ = known.end-chunk ∙ ap (λ v. record {
+          base = known.element-value.value.base; present = bit_or known.element-value.value.present known.bit.result; estimate = known.if-estimate.chunk-estimate;
+          rounds = known.borrow-deref_mut-2.new; values = v; sum = known.add-sum.result }) values_ in
+        elim known.if-present.branch [
+            inl way ↦
+              let old = ap (λ l. get_elem? l known.index.result) (sym way.deref-then-present.ensures.value) ∙ way.element-value-2.is in
+              written_chunk known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.args.tx known.bit.result known.if-estimate.chunk-estimate known.element-value.value
+                known.borrow-deref_mut-2.new known.args.value way.element-value-2.value known.if-present.chunk-sum known.add-sum.result mid there base known.bit.is
+                (ap length rounds_ ∙ length-set known.element-value.value.rounds known.index.result known.args.round ∙ sound.rounds)
+                (inl (λ none. absurd (grind_qf (none, known.present.is, way.if-present.is)),
+                  ap (get_elem? known.element-value.value.values) (sym known.index.is) ∙ old,
+                  ap value way.chunk-sum-is ∙ way.sub-sum.ensures.value,
+                  word_small way.element-value-2.value.field-0 (way.deref-then-present.range-items-field-0-length known.index.result way.element-value-2.value way.element-value-2.is)
+                    (way.deref-then-present.range-items-field-0-items known.index.result way.element-value-2.value way.element-value-2.is)))
+                known.add-sum.ensures.value known.borrow-chunk.new new_
+          | inr way ↦
+              written_chunk known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.args.tx known.bit.result known.if-estimate.chunk-estimate known.element-value.value
+                known.borrow-deref_mut-2.new known.args.value known.args.value known.if-present.chunk-sum known.add-sum.result mid there base known.bit.is
+                (ap length rounds_ ∙ length-set known.element-value.value.rounds known.index.result known.args.round ∙ sound.rounds)
+                (inr (grind_qf (known.present.is, way.if-present.is), way.chunk-sum-is))
+                known.add-sum.ensures.value known.borrow-chunk.new new_
+        ]
+
+pub credits-impl-Credits-place-returns-clause-paid {𝓁} : credits-impl-Credits-place-returns-clause-paid-goal {𝓁}
+credits-impl-Credits-place-returns-clause-paid known up t =
+    ap (λ l. paid_to l t) (ap (λ s. s.chunks) known.end-self ∙ grind only (known.deref_mut.ensures, known.end-value)) ∙ both.1 t
+      ∙ ap (cond (eqb t known.args.tx) (value known.args.value)) (known.chunk_for-position.ensures.same up t)
+  where
+    both : Rising 0 (set known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.borrow-chunk.new)
+      × Repaid known.args.tx (value known.args.value) (paid_to known.borrow-chunk_for.new.chunks) (paid_to (set known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.borrow-chunk.new))
+    both =
+        let mid = known.chunk_for-position.ensures.rising up in
+        let found = known.chunk_for-position.ensures.found up in
+        let there : get_elem? known.borrow-chunk_for.new.chunks known.chunk_for-position.result ≡ Some known.element-value.value =
+          ap (λ l. get_elem? l known.chunk_for-position.result) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+        let base = ap (λ c. c.base) (some-injective _ _ (sym there ∙ found.1)) ∙ found.2 in
+        let sound = (rising_at 0 known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.element-value.value mid there).1 in
+        let rounds_ : known.borrow-deref_mut-2.new ≡ set known.element-value.value.rounds known.index.result known.args.round = grind only (known.deref_mut-2.ensures, known.end-value-2) in
+        let values_ : known.borrow-deref_mut-3.new ≡ set known.element-value.value.values (known.args.tx % 64) known.args.value =
+          the (known.borrow-deref_mut-3.new ≡ set known.element-value.value.values known.index.result known.args.value) (grind only (known.deref_mut-3.ensures, known.end-value-3))
+            ∙ ap (λ k. set known.element-value.value.values k known.args.value) known.index.is in
+        let new_ = known.end-chunk ∙ ap (λ v. record {
+          base = known.element-value.value.base; present = bit_or known.element-value.value.present known.bit.result; estimate = known.if-estimate.chunk-estimate;
+          rounds = known.borrow-deref_mut-2.new; values = v; sum = known.add-sum.result }) values_ in
+        elim known.if-present.branch [
+            inl way ↦
+              let old = ap (λ l. get_elem? l known.index.result) (sym way.deref-then-present.ensures.value) ∙ way.element-value-2.is in
+              written_chunk known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.args.tx known.bit.result known.if-estimate.chunk-estimate known.element-value.value
+                known.borrow-deref_mut-2.new known.args.value way.element-value-2.value known.if-present.chunk-sum known.add-sum.result mid there base known.bit.is
+                (ap length rounds_ ∙ length-set known.element-value.value.rounds known.index.result known.args.round ∙ sound.rounds)
+                (inl (λ none. absurd (grind_qf (none, known.present.is, way.if-present.is)),
+                  ap (get_elem? known.element-value.value.values) (sym known.index.is) ∙ old,
+                  ap value way.chunk-sum-is ∙ way.sub-sum.ensures.value,
+                  word_small way.element-value-2.value.field-0 (way.deref-then-present.range-items-field-0-length known.index.result way.element-value-2.value way.element-value-2.is)
+                    (way.deref-then-present.range-items-field-0-items known.index.result way.element-value-2.value way.element-value-2.is)))
+                known.add-sum.ensures.value known.borrow-chunk.new new_
+          | inr way ↦
+              written_chunk known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.args.tx known.bit.result known.if-estimate.chunk-estimate known.element-value.value
+                known.borrow-deref_mut-2.new known.args.value known.args.value known.if-present.chunk-sum known.add-sum.result mid there base known.bit.is
+                (ap length rounds_ ∙ length-set known.element-value.value.rounds known.index.result known.args.round ∙ sound.rounds)
+                (inr (grind_qf (known.present.is, way.if-present.is), way.chunk-sum-is))
+                known.add-sum.ensures.value known.borrow-chunk.new new_
+        ]
+
+pub credits-impl-Credits-promote-loop-position-preserved {𝓁} : credits-impl-Credits-promote-loop-position-preserved-goal {𝓁}
+credits-impl-Credits-promote-loop-position-preserved known =
+    let held = known.loop-position.invariant in
+    let entry = known.at-entry.result in
+    let there : get_elem? known.args.self.old.small.entries known.loop-position.position ≡ Some entry =
+      ap (λ s. get_elem? s.entries known.loop-position.position) (sym held.1) ∙ known.at-entry.ensures.value in
+    (omega (known.position.is, at_bound known.args.self.old.small.entries known.loop-position.position entry there),
+      known.place.ensures.small ∙ held.1,
+      λ packed plain.
+        let before_ = held.2 packed plain in
+        (known.place.ensures.rising before_.0,
+          λ t. known.place.ensures.paid before_.0 t ∙ ap (cond (eqb t entry.tx) (value entry.value)) (before_.1 t)
+            ∙ sym (taken_more 0 known.args.self.old.small.entries known.loop-position.position entry (packed.0 plain).1 there t)
+            ∙ ap (λ n. or_entry 0 (of t (take n known.args.self.old.small.entries))) (the (suc known.loop-position.position ≡ known.position.result) (omega (known.position.is)))))
+
+pub credits-impl-Credits-promote-returns-clause-same {𝓁} : credits-impl-Credits-promote-returns-clause-same-goal {𝓁}
+credits-impl-Credits-promote-returns-clause-same known packed plain t =
+    let held = known.loop-position.invariant in
+    ap (λ s. cond s.promoted (paid_to s.chunks t) (or_entry 0 (of t s.small.entries))) known.end-self
+      ∙ (held.2 packed plain).1 t
+      ∙ ap (λ l. or_entry 0 (of t l)) (take_of_length-le known.args.self.old.small.entries (the (length known.args.self.old.small.entries ≤ known.loop-position.position)
+          (omega (known.loop-position-test.is, known.len.ensures.value, ap (λ s. length s.entries) held.1))))
+      ∙ sym (ap (λ b. cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t known.args.self.old.small.entries))) plain)
+
+pub credits-impl-Credits-mark-returns-then-not-promoted-clause-same {𝓁} : credits-impl-Credits-mark-returns-then-not-promoted-clause-same-goal {𝓁}
+credits-impl-Credits-mark-returns-then-not-promoted-clause-same known packed t =
+    ap (λ s. cond s.promoted (paid_to s.chunks t) (or_entry 0 (of t s.small.entries))) known.end-self
+      ∙ ap (cond known.args.self.old.promoted (paid_to known.args.self.old.chunks t)) (amount_told known.borrow-mark.new.entries known.args.self.old.small.entries known.mark.ensures.values t)
+
+pub credits-impl-Credits-mark-returns-then-present-ne0-clause-packed {𝓁} : credits-impl-Credits-mark-returns-then-present-ne0-clause-packed-goal {𝓁}
+credits-impl-Credits-mark-returns-then-present-ne0-clause-packed known packed =
+    let up = packed.1 known.if-not-promoted.is in
+    let sound = (rising_at 0 known.args.self.old.chunks known.in-Ok.field-0 known.element-value.value up there).1 in
+    (λ plain. absurd (grind only (sym plain ∙ ap (λ s. s.promoted) known.end-self ∙ known.if-not-promoted.is)),
+      λ _. subst (Rising 0) (sym chunks_)
+        (set_rising 0 known.args.self.old.chunks known.in-Ok.field-0 known.element-value.value known.borrow-chunk.new up there (ap (λ c. c.base) known.end-chunk)
+          (subst Sound_chunk (sym known.end-chunk) (record { rounds = sound.rounds; values = sound.values; start = sound.start; sum = sound.sum }))))
+  where
+    there : get_elem? known.args.self.old.chunks known.in-Ok.field-0 ≡ Some known.element-value.value
+    there = ap (λ l. get_elem? l known.in-Ok.field-0) (sym known.deref_mut.ensures.before) ∙ known.element-value.is
+    chunks_ : known.args.self.new.chunks ≡ set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new
+    chunks_ = ap (λ s. s.chunks) known.end-self ∙ grind only (known.deref_mut.ensures, known.end-value)
+
+pub credits-impl-Credits-mark-returns-then-present-ne0-clause-same {𝓁} : credits-impl-Credits-mark-returns-then-present-ne0-clause-same-goal {𝓁}
+credits-impl-Credits-mark-returns-then-present-ne0-clause-same known packed t =
+    ap (λ b. cond b (paid_to known.args.self.new.chunks t) (or_entry 0 (of t known.args.self.new.small.entries))) (ap (λ s. s.promoted) known.end-self ∙ known.if-not-promoted.is)
+      ∙ ap (λ l. paid_to l t) chunks_
+      ∙ same_chunk known.args.self.old.chunks known.in-Ok.field-0 known.element-value.value known.borrow-chunk.new (packed.1 known.if-not-promoted.is) there
+          (ap (λ c. c.base) known.end-chunk) (ap (λ c. c.present) known.end-chunk) (ap (λ c. c.values) known.end-chunk) t
+      ∙ sym (ap (λ b. cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t known.args.self.old.small.entries))) known.if-not-promoted.is)
+  where
+    there : get_elem? known.args.self.old.chunks known.in-Ok.field-0 ≡ Some known.element-value.value
+    there = ap (λ l. get_elem? l known.in-Ok.field-0) (sym known.deref_mut.ensures.before) ∙ known.element-value.is
+    chunks_ : known.args.self.new.chunks ≡ set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new
+    chunks_ = ap (λ s. s.chunks) known.end-self ∙ grind only (known.deref_mut.ensures, known.end-value)
+
+pub credits-impl-Credits-mark-returns-clause-packed {𝓁} : credits-impl-Credits-mark-returns-clause-packed-goal {𝓁}
+credits-impl-Credits-mark-returns-clause-packed known packed = subst Packed (sym still) packed
+  where
+    still : known.args.self.new ≡ known.args.self.old
+    still = known.end-self ∙ ap (λ l. record known.args.self.old { chunks = l }) (elim known.after-match-find.branch [
+        inl way ↦
+          let there : get_elem? known.args.self.old.chunks way.in-Ok.field-0 ≡ Some way.element-value.value =
+            ap (λ l. get_elem? l way.in-Ok.field-0) (sym way.deref_mut.ensures.before) ∙ way.element-value.is in
+          way.self-chunks-is ∙ the (way.borrow-deref_mut.new ≡ set known.args.self.old.chunks way.in-Ok.field-0 way.borrow-chunk.new) (grind only (way.deref_mut.ensures, way.end-value))
+            ∙ ap (set known.args.self.old.chunks way.in-Ok.field-0) way.end-chunk
+            ∙ set_same known.args.self.old.chunks way.in-Ok.field-0 way.element-value.value there
+      | inr way ↦ way.self-chunks-is
+    ])
+
+pub credits-impl-Credits-mark-returns-clause-same {𝓁} : credits-impl-Credits-mark-returns-clause-same-goal {𝓁}
+credits-impl-Credits-mark-returns-clause-same known packed t = ap (λ s. paid_by s t) still
+  where
+    still : known.args.self.new ≡ known.args.self.old
+    still = known.end-self ∙ ap (λ l. record known.args.self.old { chunks = l }) (elim known.after-match-find.branch [
+        inl way ↦
+          let there : get_elem? known.args.self.old.chunks way.in-Ok.field-0 ≡ Some way.element-value.value =
+            ap (λ l. get_elem? l way.in-Ok.field-0) (sym way.deref_mut.ensures.before) ∙ way.element-value.is in
+          way.self-chunks-is ∙ the (way.borrow-deref_mut.new ≡ set known.args.self.old.chunks way.in-Ok.field-0 way.borrow-chunk.new) (grind only (way.deref_mut.ensures, way.end-value))
+            ∙ ap (set known.args.self.old.chunks way.in-Ok.field-0) way.end-chunk
+            ∙ set_same known.args.self.old.chunks way.in-Ok.field-0 way.element-value.value there
+      | inr way ↦ way.self-chunks-is
+    ])
+
+pub credits-impl-Credits-sweep-returns-clause-packed {𝓁} : credits-impl-Credits-sweep-returns-clause-packed-goal {𝓁}
+credits-impl-Credits-sweep-returns-clause-packed known packed = subst Packed (sym still) packed
+  where
+    still : known.args.self.new ≡ known.args.self.old
+    still = known.end-self ∙ ap (λ l. record known.args.self.old { chunks = l }) (elim known.after-match-find.branch [
+        inl way ↦
+          let there : get_elem? known.args.self.old.chunks way.in-Ok.field-0 ≡ Some way.element-value.value =
+            ap (λ l. get_elem? l way.in-Ok.field-0) (sym way.deref_mut.ensures.before) ∙ way.element-value.is in
+          way.self-chunks-is ∙ the (way.borrow-deref_mut.new ≡ set known.args.self.old.chunks way.in-Ok.field-0 way.borrow-chunk.new) (grind only (way.deref_mut.ensures, way.end-value))
+            ∙ ap (set known.args.self.old.chunks way.in-Ok.field-0) (elim way.not-then-present-ne0.branch [ inl none ↦ none.end-chunk | inr held ↦ held.end-chunk ])
+            ∙ set_same known.args.self.old.chunks way.in-Ok.field-0 way.element-value.value there
+      | inr way ↦ way.self-chunks-is
+    ])
+
+pub credits-impl-Credits-sweep-returns-clause-paid {𝓁} : credits-impl-Credits-sweep-returns-clause-paid-goal {𝓁}
+credits-impl-Credits-sweep-returns-clause-paid known packed t = ap (λ s. paid_by s t) still
+  where
+    still : known.args.self.new ≡ known.args.self.old
+    still = known.end-self ∙ ap (λ l. record known.args.self.old { chunks = l }) (elim known.after-match-find.branch [
+        inl way ↦
+          let there : get_elem? known.args.self.old.chunks way.in-Ok.field-0 ≡ Some way.element-value.value =
+            ap (λ l. get_elem? l way.in-Ok.field-0) (sym way.deref_mut.ensures.before) ∙ way.element-value.is in
+          way.self-chunks-is ∙ the (way.borrow-deref_mut.new ≡ set known.args.self.old.chunks way.in-Ok.field-0 way.borrow-chunk.new) (grind only (way.deref_mut.ensures, way.end-value))
+            ∙ ap (set known.args.self.old.chunks way.in-Ok.field-0) (elim way.not-then-present-ne0.branch [ inl none ↦ none.end-chunk | inr held ↦ held.end-chunk ])
+            ∙ set_same known.args.self.old.chunks way.in-Ok.field-0 way.element-value.value there
+      | inr way ↦ way.self-chunks-is
+    ])
+
+pub credits-impl-Credits-sweep-returns-then-deref-round-clause-packed {𝓁} : credits-impl-Credits-sweep-returns-then-deref-round-clause-packed-goal {𝓁}
+credits-impl-Credits-sweep-returns-then-deref-round-clause-packed known packed =
+    (λ plain. absurd (grind only (sym plain ∙ ap (λ s. s.promoted) known.end-self ∙ known.if-not-promoted.is)),
+      λ _. subst (Rising 0) (sym chunks_) (both (packed.1 known.if-not-promoted.is)).0)
+  where
+    there : get_elem? known.args.self.old.chunks known.in-Ok.field-0 ≡ Some known.element-value.value
+    there = ap (λ l. get_elem? l known.in-Ok.field-0) (sym known.deref_mut.ensures.before) ∙ known.element-value.is
+    chunks_ : known.args.self.new.chunks ≡ set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new
+    chunks_ = ap (λ s. s.chunks) known.end-self ∙ grind only (known.deref_mut.ensures, known.end-value)
+    both : Rising 0 known.args.self.old.chunks → Rising 0 (set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new)
+      × Repaid known.args.tx 0 (paid_to known.args.self.old.chunks) (paid_to (set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new))
+    both up =
+        let found = known.find.ensures.found up known.in-Ok.field-0 known.in-Ok.is in
+        let values_ : known.borrow-deref_mut-then-deref-round.new ≡ set known.element-value.value.values (known.args.tx % 64) nought =
+          the (known.borrow-deref_mut-then-deref-round.new ≡ set known.element-value.value.values known.index.result nought) (grind only (known.deref_mut-then-deref-round.ensures, known.end-value-2))
+            ∙ ap (λ k. set known.element-value.value.values k nought) known.index.is in
+        emptied_chunk known.args.self.old.chunks known.in-Ok.field-0 known.args.tx known.bit.result _ known.element-value.value known.element-value-3.value nought known.sub-sum.result
+          up there (ap (λ c. c.base) (some-injective _ _ (sym there ∙ found.1)) ∙ found.2) known.bit.is known.if-present-ne0.is
+          (ap (λ l. get_elem? l (known.args.tx % 64)) (sym known.deref-then-deref-round.ensures.value) ∙ ap (get_elem? known.deref-then-deref-round.result.now) (sym known.index.is) ∙ known.element-value-3.is)
+          refl
+          (word_small known.element-value-3.value.field-0 (known.deref-then-deref-round.range-items-field-0-length known.index.result known.element-value-3.value known.element-value-3.is)
+            (known.deref-then-deref-round.range-items-field-0-items known.index.result known.element-value-3.value known.element-value-3.is))
+          known.sub-sum.ensures.value known.borrow-chunk.new
+          (known.end-chunk ∙ ap (λ v. record {
+            base = known.element-value.value.base; present = bit_and known.element-value.value.present (2 ^ 64 - 1 - known.bit.result);
+            estimate = bit_and known.element-value.value.estimate (2 ^ 64 - 1 - known.bit.result); rounds = known.element-value.value.rounds; values = v; sum = known.sub-sum.result }) values_)
+
+pub credits-impl-Credits-sweep-returns-then-deref-round-clause-paid {𝓁} : credits-impl-Credits-sweep-returns-then-deref-round-clause-paid-goal {𝓁}
+credits-impl-Credits-sweep-returns-then-deref-round-clause-paid known packed t =
+    ap (λ b. cond b (paid_to known.args.self.new.chunks t) (or_entry 0 (of t known.args.self.new.small.entries))) (ap (λ s. s.promoted) known.end-self ∙ known.if-not-promoted.is)
+      ∙ ap (λ l. paid_to l t) chunks_ ∙ (both (packed.1 known.if-not-promoted.is)).1 t
+      ∙ sym (ap (λ b. cond (eqb t known.args.tx) 0 (cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t known.args.self.old.small.entries)))) known.if-not-promoted.is)
+  where
+    there : get_elem? known.args.self.old.chunks known.in-Ok.field-0 ≡ Some known.element-value.value
+    there = ap (λ l. get_elem? l known.in-Ok.field-0) (sym known.deref_mut.ensures.before) ∙ known.element-value.is
+    chunks_ : known.args.self.new.chunks ≡ set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new
+    chunks_ = ap (λ s. s.chunks) known.end-self ∙ grind only (known.deref_mut.ensures, known.end-value)
+    both : Rising 0 known.args.self.old.chunks → Rising 0 (set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new)
+      × Repaid known.args.tx 0 (paid_to known.args.self.old.chunks) (paid_to (set known.args.self.old.chunks known.in-Ok.field-0 known.borrow-chunk.new))
+    both up =
+        let found = known.find.ensures.found up known.in-Ok.field-0 known.in-Ok.is in
+        let values_ : known.borrow-deref_mut-then-deref-round.new ≡ set known.element-value.value.values (known.args.tx % 64) nought =
+          the (known.borrow-deref_mut-then-deref-round.new ≡ set known.element-value.value.values known.index.result nought) (grind only (known.deref_mut-then-deref-round.ensures, known.end-value-2))
+            ∙ ap (λ k. set known.element-value.value.values k nought) known.index.is in
+        emptied_chunk known.args.self.old.chunks known.in-Ok.field-0 known.args.tx known.bit.result _ known.element-value.value known.element-value-3.value nought known.sub-sum.result
+          up there (ap (λ c. c.base) (some-injective _ _ (sym there ∙ found.1)) ∙ found.2) known.bit.is known.if-present-ne0.is
+          (ap (λ l. get_elem? l (known.args.tx % 64)) (sym known.deref-then-deref-round.ensures.value) ∙ ap (get_elem? known.deref-then-deref-round.result.now) (sym known.index.is) ∙ known.element-value-3.is)
+          refl
+          (word_small known.element-value-3.value.field-0 (known.deref-then-deref-round.range-items-field-0-length known.index.result known.element-value-3.value known.element-value-3.is)
+            (known.deref-then-deref-round.range-items-field-0-items known.index.result known.element-value-3.value known.element-value-3.is))
+          known.sub-sum.ensures.value known.borrow-chunk.new
+          (known.end-chunk ∙ ap (λ v. record {
+            base = known.element-value.value.base; present = bit_and known.element-value.value.present (2 ^ 64 - 1 - known.bit.result);
+            estimate = bit_and known.element-value.value.estimate (2 ^ 64 - 1 - known.bit.result); rounds = known.element-value.value.rounds; values = v; sum = known.sub-sum.result }) values_)
+
+pub credits-impl-Credits-range-returns-then-not-promoted-clause-sum {𝓁} : credits-impl-Credits-range-returns-then-not-promoted-clause-sum-goal {𝓁}
+credits-impl-Credits-range-returns-then-not-promoted-clause-sum known packed =
+    let sorted = (packed.0 known.if-not-promoted.is).1 in
+    let span : known.args.to ≡ known.args.from + (known.args.to - known.args.from) = omega (known.if-from-to.is) in
+    known.credited.ensures.sum sorted
+      ∙ ap (λ n. total (since known.args.from (before n known.args.self.now.small.entries))) span
+      ∙ total_window 0 known.args.self.now.small.entries known.args.from (known.args.to - known.args.from) sorted
+      ∙ sym (ap (λ b. sum_from (λ t. cond b (paid_to known.args.self.now.chunks t) (or_entry 0 (of t known.args.self.now.small.entries))) known.args.from (known.args.to - known.args.from)) known.if-not-promoted.is)
+
+pub credits-impl-Credits-range-loop-position-init {𝓁} : credits-impl-Credits-range-loop-position-init-goal {𝓁}
+credits-impl-Credits-range-loop-position-init known up =
+    sym (window_first known.args.self.now.chunks known.match-find.position known.args.from (known.args.to - known.args.from) early)
+  where
+    early : (i : ℕ) (c : Chunk) → i < known.match-find.position → get_elem? known.args.self.now.chunks i ≡ Some c → c.base + 64 ≤ known.args.from
+    early i c less there =
+        let sound = (rising_at 0 known.args.self.now.chunks i c up there).1 in
+        elim known.match-find.branch [
+            inl way ↦
+              let it = known.find.ensures.found up way.in-Ok.field-0 way.in-Ok.is in
+              omega (rising_between 0 known.args.self.now.chunks i way.in-Ok.field-0 c it.0 up there it.1 (omega (less, way.position-is)), it.2)
+          | inr way ↦
+              let spot = known.find.ensures.between up way.in-Err.field-0 way.in-Err.is in
+              omega (apart c.base (known.args.from - known.args.from % 64) sound.start omega (spot.1 i c (omega (less, way.position-is)) there))
+        ]
+
+pub credits-impl-Credits-range-loop-bits-init {𝓁} : credits-impl-Credits-range-loop-bits-init-goal {𝓁}
+credits-impl-Credits-range-loop-bits-init known =
+    (known.present.range, λ up. (
+      window_more known.args.self.now.chunks known.loop-position.position known.element-value-2.value known.args.from (known.args.to - known.args.from) (value known.loop-position.credited-sum) _ _ there
+          (known.loop-position.invariant up) here_ refl
+        ∙ ap (λ n. sum_from (paid_to (take n known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)) (the (suc known.loop-position.position ≡ known.loop-position.position + 1) omega),
+      bounded known.loop-position.credited-sum (known.loop-position.invariant up)))
+  where
+    c : Chunk
+    c = known.element-value-2.value
+    there : get_elem? known.args.self.now.chunks known.loop-position.position ≡ Some known.element-value-2.value
+    there = ap (λ l. get_elem? l known.loop-position.position) (sym known.deref-then-base-to.ensures.value) ∙ known.element-value-2.is
+    before_to : known.element-value-2.value.base < known.args.to
+    before_to = subst (λ x. x.base < known.args.to) (some-injective _ _ (sym (ap (λ l. get_elem? l known.loop-position.position) (sym known.deref.ensures.value) ∙ known.element-value.is) ∙ there)) known.if-base-to.is
+    some_ : known.args.from < known.args.to
+    some_ = known.if-from-to.is
+    low_ : known.if-from-base.low ≡ known.args.from - known.element-value-2.value.base
+    low_ = elim known.if-from-base.branch [ inl way ↦ way.low-is ∙ way.low.is | inr way ↦ omega (way.low-is, way.if-from-base.is) ]
+    high_ : (known.if-sub-lt64.high ≤ 64) × (known.if-sub-lt64.high ≤ known.args.to - known.element-value-2.value.base)
+      × ((known.if-sub-lt64.high ≡ 64) ⊎ (known.if-sub-lt64.high ≡ known.args.to - known.element-value-2.value.base))
+    high_ = elim known.if-sub-lt64.branch [
+        inl way ↦ (omega (way.high-is, way.high.is, way.if-sub-lt64.is), omega (way.high-is, way.high.is), inr (way.high-is ∙ way.high.is))
+      | inr way ↦ (omega (way.high-is), omega (way.high-is, way.if-sub-lt64.is), inl way.high-is)
+    ]
+    bits_ : (k : ℕ) → k < 64 → test_bit known.present.result k ≡ (test_bit known.element-value-2.value.present k && (leb known.if-from-base.low k && ltb k known.if-sub-lt64.high))
+    bits_ k h = ap (λ n. test_bit n k) known.present.is ∙ test_bit-bit_and known.element-value-2.value.present known.span_mask-mask.result k
+      ∙ ap (λ b. test_bit known.element-value-2.value.present k && b) (known.span_mask-mask.ensures.value k h)
+    here_ : sum_from (held_in known.present.result known.element-value-2.value.values) 0 64
+      ≡ sum_from (paid_in known.element-value-2.value) known.args.from (known.args.to - known.args.from)
+    here_ = sym (chunk_window known.element-value-2.value known.args.from known.args.to known.if-from-base.low known.if-sub-lt64.high known.present.result some_ before_to low_ high_.0 high_.1 high_.2 bits_)
+
+pub credits-impl-Credits-range-loop-bits-preserved {𝓁} : credits-impl-Credits-range-loop-bits-preserved-goal {𝓁}
+credits-impl-Credits-range-loop-bits-preserved known =
+    let n = known.loop-bits.bits in
+    let z = known.trailing_zeros.result in
+    let low = known.trailing_zeros.ensures.value in
+    let one = low.below_one (omega (known.loop-bits-test.is)) in
+    let held = ap (λ l. get_elem? l known.index.result) (sym known.deref-else-present-present.ensures.value) ∙ known.element-value-3.is in
+    (known.bits.range, λ up.
+      let amount = ap (amount_at known.element-value-2.value.values) (sym known.index.is) ∙ amount_found known.element-value-2.value.values known.index.result known.element-value-3.value held in
+      let out = bit_out n z known.element-value-2.value.values known.loop-bits.invariant.0 known.loop-bits-test.is (the (z < 64) one.0) low.zeros one.1 in
+      (turn (value known.loop-bits.credited-sum) (value known.element-value-3.value) (value known.add-sum-else-present-present.result)
+          (sum_from (held_in known.bits.result known.element-value-2.value.values) 0 64) (sum_from (held_in n known.element-value-2.value.values) 0 64)
+          known.add-sum-else-present-present.ensures.value
+          (out ∙ ap (sum_mod (sum_from (held_in (bit_and n (n - 1)) known.element-value-2.value.values) 0 64)) amount
+            ∙ ap (λ m. sum_mod (sum_from (held_in m known.element-value-2.value.values) 0 64) (value known.element-value-3.value)) (sym known.bits.is))
+        ∙ (known.loop-bits.invariant.1 up).0,
+        omega (known.add-sum-else-present-present.ensures.value)))
+  where
+    turn : (s v after rest whole : ℕ) → after ≡ (s + v) % 2 ^ 256 → whole ≡ sum_mod rest v → sum_mod after rest ≡ sum_mod s whole
+    turn s v after rest whole one two = omega (one, two)
+
+pub credits-impl-Credits-range-loop-position-preserved {𝓁} : credits-impl-Credits-range-loop-position-preserved-goal {𝓁}
+credits-impl-Credits-range-loop-position-preserved known up =
+    let sound = (rising_at 0 known.args.self.now.chunks known.loop-position.position known.element-value-2.value up there).1 in
+    let more : (after here : ℕ) → here ≡ sum_from (paid_in known.element-value-2.value) known.args.from (known.args.to - known.args.from) → after ≡ sum_mod (value known.loop-position.credited-sum) here
+        → after ≡ sum_from (paid_to (take known.position.result known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)
+      = λ after here one is.
+        window_more known.args.self.now.chunks known.loop-position.position known.element-value-2.value known.args.from (known.args.to - known.args.from) (value known.loop-position.credited-sum) here after there
+            (known.loop-position.invariant up) one is
+          ∙ ap (λ n. sum_from (paid_to (take n known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)) (the (suc known.loop-position.position ≡ known.position.result) (omega (known.position.is))) in
+    elim known.if-present-ne0.branch [
+        inl way ↦ ap value way.credited-sum-is ∙ elim way.if-present-present.branch [
+            inl whole ↦ more _ (value known.element-value-2.value.sum)
+              (sound.sum ∙ ap (λ n. sum_from (held_in n known.element-value-2.value.values) 0 64) (sym whole.if-present-present.is) ∙ here_)
+              (ap value whole.credited-sum-is ∙ whole.add-sum.ensures.value)
+          | inr part ↦
+              ap value part.credited-sum-is
+                ∙ the (value part.loop-bits.credited-sum ≡ sum_mod (value part.loop-bits.credited-sum) 0) (plain part.loop-bits.credited-sum (part.loop-bits.invariant.1 up).1)
+                ∙ ap (sum_mod (value part.loop-bits.credited-sum)) (sym (ap (λ n. sum_from (held_in n known.element-value-2.value.values) 0 64) part.loop-bits-test.is ∙ no_amounts known.element-value-2.value.values))
+                ∙ (part.loop-bits.invariant.1 up).0
+                ∙ ap (λ n. sum_from (paid_to (take n known.args.self.now.chunks)) known.args.from (known.args.to - known.args.from)) (sym known.position.is)
+        ]
+      | inr way ↦ more _ 0
+          (sym (ap (λ n. sum_from (held_in n known.element-value-2.value.values) 0 64) way.if-present-ne0.is ∙ no_amounts known.element-value-2.value.values) ∙ here_)
+          (ap value way.credited-sum-is ∙ plain known.loop-position.credited-sum (bounded known.loop-position.credited-sum (known.loop-position.invariant up)))
+    ]
+  where
+    c : Chunk
+    c = known.element-value-2.value
+    there : get_elem? known.args.self.now.chunks known.loop-position.position ≡ Some known.element-value-2.value
+    there = ap (λ l. get_elem? l known.loop-position.position) (sym known.deref-then-base-to.ensures.value) ∙ known.element-value-2.is
+    before_to : known.element-value-2.value.base < known.args.to
+    before_to = subst (λ x. x.base < known.args.to) (some-injective _ _ (sym (ap (λ l. get_elem? l known.loop-position.position) (sym known.deref.ensures.value) ∙ known.element-value.is) ∙ there)) known.if-base-to.is
+    some_ : known.args.from < known.args.to
+    some_ = known.if-from-to.is
+    low_ : known.if-from-base.low ≡ known.args.from - known.element-value-2.value.base
+    low_ = elim known.if-from-base.branch [ inl way ↦ way.low-is ∙ way.low.is | inr way ↦ omega (way.low-is, way.if-from-base.is) ]
+    high_ : (known.if-sub-lt64.high ≤ 64) × (known.if-sub-lt64.high ≤ known.args.to - known.element-value-2.value.base)
+      × ((known.if-sub-lt64.high ≡ 64) ⊎ (known.if-sub-lt64.high ≡ known.args.to - known.element-value-2.value.base))
+    high_ = elim known.if-sub-lt64.branch [
+        inl way ↦ (omega (way.high-is, way.high.is, way.if-sub-lt64.is), omega (way.high-is, way.high.is), inr (way.high-is ∙ way.high.is))
+      | inr way ↦ (omega (way.high-is), omega (way.high-is, way.if-sub-lt64.is), inl way.high-is)
+    ]
+    bits_ : (k : ℕ) → k < 64 → test_bit known.present.result k ≡ (test_bit known.element-value-2.value.present k && (leb known.if-from-base.low k && ltb k known.if-sub-lt64.high))
+    bits_ k h = ap (λ n. test_bit n k) known.present.is ∙ test_bit-bit_and known.element-value-2.value.present known.span_mask-mask.result k
+      ∙ ap (λ b. test_bit known.element-value-2.value.present k && b) (known.span_mask-mask.ensures.value k h)
+    here_ : sum_from (held_in known.present.result known.element-value-2.value.values) 0 64
+      ≡ sum_from (paid_in known.element-value-2.value) known.args.from (known.args.to - known.args.from)
+    here_ = sym (chunk_window known.element-value-2.value known.args.from known.args.to known.if-from-base.low known.if-sub-lt64.high known.present.result some_ before_to low_ high_.0 high_.1 high_.2 bits_)
+    plain : (x : U256) → value x < 2 ^ 256 → value x ≡ sum_mod (value x) 0
+    plain x small = omega (small)
+
+pub credits-impl-Credits-range-returns-clause-sum {𝓁} : credits-impl-Credits-range-returns-clause-sum-goal {𝓁}
+credits-impl-Credits-range-returns-clause-sum known packed =
+    let up = packed.1 known.if-not-promoted.is in
+    known.loop-position.invariant up
+      ∙ window_last known.args.self.now.chunks known.loop-position.position known.args.from (known.args.to - known.args.from) known.args.to (omega (known.if-from-to.is)) (late up)
+      ∙ sym (ap (λ b. sum_from (λ t. cond b (paid_to known.args.self.now.chunks t) (or_entry 0 (of t known.args.self.now.small.entries))) known.args.from (known.args.to - known.args.from)) known.if-not-promoted.is)
+  where
+    late : Rising 0 known.args.self.now.chunks → (i : ℕ) (c : Chunk) → known.loop-position.position ≤ i → get_elem? known.args.self.now.chunks i ≡ Some c → known.args.to ≤ c.base
+    late up i c past there = elim known.not-then-position-len.branch [
+        inl way ↦ absurd (omega (way.if-position-len.is, known.len.ensures.value, past, at_bound known.args.self.now.chunks i c there))
+      | inr way ↦
+          let here = ap (λ l. get_elem? l known.loop-position.position) (sym way.deref.ensures.value) ∙ way.element-value.is in
+          elim (split i known.loop-position.position) [
+              inl under ↦ absurd (omega (under, past))
+            | inr (inl is) ↦ subst (λ x. known.args.to ≤ x.base) (some-injective _ _ (sym here ∙ ap (get_elem? known.args.self.now.chunks) (sym is) ∙ there)) way.if-base-to.is
+            | inr (inr over) ↦ omega (rising_between 0 known.args.self.now.chunks known.loop-position.position i way.element-value.value c up here there over, way.if-base-to.is)
+          ]
+    ]
+
+pub credits-impl-Credits-put-returns-clause-paid {𝓁} : credits-impl-Credits-put-returns-clause-paid-goal {𝓁}
+credits-impl-Credits-put-returns-clause-paid known packed t =
+    elim known.if-len-gt32.branch [
+        inl way ↦ way.promote.ensures.same (λ _. ((packed.0 plain).0, now), λ yes_. absurd (grind only (sym yes_ ∙ plain))) plain t ∙ told
+      | inr way ↦ ap (λ s. paid_by s t) way.end-self ∙ told
+    ]
+  where
+    plain : known.args.self.old.promoted ≡ false
+    plain = known.if-promoted.is
+    held : List Entry
+    held = known.args.self.old.small.entries
+    sorted : Ordered held
+    sorted = (packed.0 plain).1
+    now : Ordered known.borrow-insert.new.entries
+    now = known.insert-changed.ensures.ordered sorted
+    told : cond known.args.self.old.promoted (paid_to known.args.self.old.chunks t) (or_entry 0 (of t known.borrow-insert.new.entries))
+      ≡ cond (eqb t known.args.tx) (value known.args.value) (paid_by known.args.self.old t)
+    told =
+      ap (λ b. cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t known.borrow-insert.new.entries))) plain
+        ∙ ap (λ l. or_entry 0 (of t l)) (known.insert-changed.ensures.placed sorted)
+        ∙ amount_placed 0 _ held t sorted
+        ∙ ap (λ b. cond (eqb t known.args.tx) (value known.args.value) (cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t held)))) (sym plain)

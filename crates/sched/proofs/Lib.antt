@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Checks
+pub mod Credits
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
@@ -17,6 +18,7 @@ from Rattle.sched.crate.needs use
     scheduler-impl-Scheduler-finish_execution-check_bound-else-overtaken-allowed-goal,
     scheduler-impl-Scheduler-finish_execution-validate-allowed-goal,
     scheduler-impl-Scheduler-finish_execution-sub-active-allowed-goal,
+    timeline-impl-Timeline-sweep-returns-then-round-round-clause-left-goal,
     timeline-impl-Timeline-credited-loop-position-init-goal, timeline-impl-Timeline-credited-loop-position-preserved-goal,
     timeline-impl-Timeline-credited-returns-clause-sum-goal,
     timeline-impl-Timeline-below-returns-goal, timeline-impl-Timeline-insert-returns-clause-ordered-goal,
@@ -33,7 +35,8 @@ from Rattle.sched.crate.needs use
     timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered-goal,
     timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept-goal, view-view_of-returns-clause-balance-goal
 from Prim.Native.Nat use suc
-from Rattle.sched.specs use before, plus, settle, since, swept
+from Rattle.sched.specs.Lemmas.CreditSmall use amount_swept
+from Rattle.sched.specs use of, or_entry, before, plus, settle, since, swept
 from Rattle.sched.specs.Lemmas.Timeline use
     before_take, high_side, in_order, latest_take, low_side, placed_from, placed_insert, placed_set, plus_first,
     plus_none, plus_shift, set_from, set_told, settle_small, since_none, swept_at, swept_from, swept_same, window_step
@@ -48,6 +51,7 @@ from Rattle.u256.specs use value
 from RattleGenerated.Prelude use [], Some, inl, inr, refl, take, true, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use elements, lengths
 from std.List use append-nil, append_assoc
+from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
 from native.List use drop, get_elem?, get_or, replicate, set
@@ -177,6 +181,14 @@ timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept known sorted 
     let made = swept_at 0 known.args.tx known.args.round known.args.self.old.entries known.lower_bound-position.result
         known.element-value.value sorted (grind) (grind) (grind) in
     grind (made)
+
+pub timeline-impl-Timeline-sweep-returns-then-round-round-clause-left {𝓁} : timeline-impl-Timeline-sweep-returns-then-round-round-clause-left-goal {𝓁}
+timeline-impl-Timeline-sweep-returns-then-round-round-clause-left known sorted t =
+    ap (λ l. or_entry 0 (of t l)) (timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept known sorted)
+      ∙ amount_swept 0 known.args.tx known.args.round known.args.self.old.entries known.lower_bound-position.result known.element-value-2.value sorted
+          (ap (λ l. get_elem? l known.lower_bound-position.result) (sym known.deref-then-tx-tx.ensures.value) ∙ known.element-value-2.is)
+          (ap (λ e. e.tx) (some-injective _ _ (sym known.element-value-2.is ∙ ap (λ l. get_elem? l known.lower_bound-position.result) (known.deref-then-tx-tx.ensures.value ∙ sym known.deref.ensures.value) ∙ known.element-value.is)) ∙ known.if-tx-tx.is)
+          known.if-round-round.is t
 
 pub timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered {𝓁} :
     timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered-goal {𝓁}

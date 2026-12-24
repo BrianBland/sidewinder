@@ -1,0 +1,137 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.sched.specs.Crediting use Rising, Sound_chunk, amount_at, held_in, paid_in, paid_to, sum_from, sum_mod
+from Rattle.sched.types use credits-Chunk as Chunk
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, length, ltb, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit, test_bit-bit_and, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt
+from native.List use elements, get_elem?, set
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub sum_same : (f g : ℕ → ℕ) (a n : ℕ) → ((k : ℕ) → a ≤ k → k < a + n → f k ≡ g k) → sum_from f a n ≡ sum_from g a n
+sum_same f g a zero _ = refl
+sum_same f g a (suc n) same_ =
+    ap (λ x. sum_mod x (sum_from f (suc a) n)) (same_ a omega omega)
+      ∙ ap (sum_mod (g a)) (sum_same f g (suc a) n (λ k low high. same_ k omega omega))
+
+pub sum_small : (f : ℕ → ℕ) (a n : ℕ) → sum_from f a n < 2 ^ 256
+sum_small f a zero = omega
+sum_small f a (suc n) = omega
+
+pub sum_none : (f : ℕ → ℕ) (a n : ℕ) → ((k : ℕ) → a ≤ k → k < a + n → f k ≡ 0) → sum_from f a n ≡ 0
+sum_none f a zero _ = refl
+sum_none f a (suc n) none =
+    omega (none a omega omega, sum_none f (suc a) n (λ k low high. none k omega omega))
+
+pub sum_split : (f : ℕ → ℕ) (a m n : ℕ) → sum_from f a (m + n) ≡ sum_mod (sum_from f a m) (sum_from f (a + m) n)
+sum_split f a zero n =
+    ap (sum_from f a) (none_first n) ∙ sym (small (sum_from f a n) (sum_small f a n)) ∙ ap (λ b. sum_mod 0 (sum_from f b n)) (none_after a)
+  where
+    none_first : (n : ℕ) → 0 + n ≡ n
+    none_first n = omega
+    none_after : (a : ℕ) → a ≡ a + 0
+    none_after a = omega
+    small : (x : ℕ) → x < 2 ^ 256 → sum_mod 0 x ≡ x
+    small x h = omega
+sum_split f a (suc m) n =
+    ap (sum_from f a) (out m n) ∙ ap (sum_mod (f a)) (sum_split f (suc a) m n)
+      ∙ turn (f a) (sum_from f (suc a) m) (sum_from f (suc a + m) n)
+      ∙ ap (λ b. sum_mod (sum_from f a (suc m)) (sum_from f b n)) (move a m)
+  where
+    out : (m n : ℕ) → suc m + n ≡ suc (m + n)
+    out m n = omega
+    turn : (x y z : ℕ) → sum_mod x (sum_mod y z) ≡ sum_mod (sum_mod x y) z
+    turn x y z = omega
+    move : (a m : ℕ) → suc a + m ≡ a + suc m
+    move a m = omega
+
+-- A window counts only where something was paid.
+pub sum_within : (f : ℕ → ℕ) (a n b m : ℕ) → a ≤ b → b + m ≤ a + n
+    → ((k : ℕ) → a ≤ k → k < b → f k ≡ 0) → ((k : ℕ) → b + m ≤ k → k < a + n → f k ≡ 0)
+    → sum_from f a n ≡ sum_from f b m
+sum_within f a n b m low high before_ after_ =
+    let left : n ≡ (b - a) + (m + (a + n - (b + m))) = omega in
+    let there : a + (b - a) ≡ b = omega in
+    ap (sum_from f a) left
+      ∙ sum_split f a (b - a) (m + (a + n - (b + m)))
+      ∙ ap (λ x. sum_mod x (sum_from f (a + (b - a)) (m + (a + n - (b + m))))) (sum_none f a (b - a) (λ k l h. before_ k l omega))
+      ∙ ap (λ c. sum_mod 0 (sum_from f c (m + (a + n - (b + m))))) there
+      ∙ ap (sum_mod 0) (sum_split f b m (a + n - (b + m)))
+      ∙ ap (λ x. sum_mod 0 (sum_mod (sum_from f b m) x)) (sum_none f (b + m) (a + n - (b + m)) (λ k l h. after_ k l omega))
+      ∙ omega (sum_small f b m)
+
+pub sum_shift : (f : ℕ → ℕ) (b a n : ℕ) → sum_from f (b + a) n ≡ sum_from (λ k. f (b + k)) a n
+sum_shift f b a zero = refl
+sum_shift f b a (suc n) =
+    ap (sum_mod (f (b + a))) (ap (λ c. sum_from f c n) (move b a) ∙ sum_shift f b (suc a) n)
+  where
+    move : (b a : ℕ) → suc (b + a) ≡ b + suc a
+    move b a = omega
+
+pub sum_add : (f g : ℕ → ℕ) (a n : ℕ) → sum_from (λ k. f k + g k) a n ≡ sum_mod (sum_from f a n) (sum_from g a n)
+sum_add f g a zero = refl
+sum_add f g a (suc n) = omega (sum_add f g (suc a) n)
+
+-- One amount more.
+pub sum_one : (f g : ℕ → ℕ) (a n at v : ℕ) → a ≤ at → at < a + n → f at ≡ 0 → g at ≡ v
+    → ((k : ℕ) → k ≢ at → g k ≡ f k) → sum_from g a n ≡ sum_mod (sum_from f a n) v
+sum_one f g a zero at v low high _ _ _ = absurd (the_none omega)
+  where
+    the_none : at < at → ⊥
+    the_none bad = omega
+sum_one f g a (suc n) at v low high none is others =
+    elim (same_or_not a at) [
+        inl e ↦
+          let here : f a ≡ 0 = ap f e ∙ none in
+          let new : g a ≡ v = ap g e ∙ is in
+          let rest : sum_from g (suc a) n ≡ sum_from f (suc a) n = sum_same g f (suc a) n (λ k l h. others k (λ same_. omega (same_, e, l))) in
+          omega (here, new, rest)
+      | inr apart ↦
+          let more = sum_one f g (suc a) n at v (omega (low, apart)) (omega high) none is others in
+          omega (others a apart, more)
+      ]
+
+pub in_window : ℕ → ℕ → (ℕ → ℕ) → ℕ → ℕ
+in_window from to f t = cond (leb from t && ltb t to) (f t) 0
+
+-- The amounts of a chunk in a window are those of its bits under the mask.
+pub chunk_window : (c : Chunk) (from to low high bits : ℕ)
+    → from < to → c.base < to
+    → low ≡ from - c.base → high ≤ 64 → high ≤ to - c.base → (high ≡ 64) ⊎ (high ≡ to - c.base)
+    → ((k : ℕ) → k < 64 → test_bit bits k ≡ (test_bit c.present k && (leb low k && ltb k high)))
+    → sum_from (paid_in c) from (to - from) ≡ sum_from (held_in bits c.values) 0 64
+chunk_window c from to low high bits some reach low_is high_most high_in high_is masked =
+    sum_same (paid_in c) both from (to - from) inside
+      ∙ sym (sum_within both 0 all from (to - from) omega omega (λ k _ h. outside_low k h) (λ k l _. outside_high k omega))
+      ∙ sum_within both 0 all c.base 64 omega omega (λ k _ h. chunk_low k h) (λ k l _. chunk_high k l)
+      ∙ ap (λ b. sum_from both b 64) (the_zero c.base)
+      ∙ sum_shift both c.base 0 64
+      ∙ sum_same (λ k. both (c.base + k)) (held_in bits c.values) 0 64 (λ k _ h. bit_for k h)
+  where
+    both : ℕ → ℕ
+    both t = cond (leb from t && ltb t to) (paid_in c t) 0
+    all : ℕ
+    all = to + c.base + 64
+    the_zero : (b : ℕ) → b ≡ b + 0
+    the_zero b = omega
+    inside : (k : ℕ) → from ≤ k → k < from + (to - from) → paid_in c k ≡ both k
+    inside k l h = rw (the (leb from k ≡ true) grind_qf, the (ltb k to ≡ true) grind_qf) refl
+      where
+        the : (A : Type 0) → A → A
+        the A x = x
+    outside_low : (k : ℕ) → k < from → both k ≡ 0
+    outside_low k h = grind_qf
+    outside_high : (k : ℕ) → to ≤ k → both k ≡ 0
+    outside_high k h = grind_qf
+    chunk_low : (k : ℕ) → k < c.base → both k ≡ 0
+    chunk_low k h = grind_qf
+    chunk_high : (k : ℕ) → c.base + 64 ≤ k → both k ≡ 0
+    chunk_high k h = grind_qf
+    bit_for : (k : ℕ) → k < 64 → both (c.base + k) ≡ held_in bits c.values k
+    bit_for k h =
+        let back : c.base + k - c.base ≡ k = omega in
+        grind_qf (masked k h, back, ap (test_bit c.present) back, ap (amount_at c.values) back)

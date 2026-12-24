@@ -1,0 +1,120 @@
+from Prim.Native.Nat use bit_or, suc, zero
+from Rattle.sched.specs.Crediting use Repaid, Rising, amount_at, held_in, paid_in, paid_to, sum_from, sum_mod
+from Rattle.sched.specs.Lemmas.CreditBits use beside, place_sum, sweep_sum, with_place
+from Rattle.sched.specs.Lemmas.CreditChunks use set_paid, take_all, take_more, take_none, where_is
+from Rattle.sched.specs.Lemmas.Credits use chunk_window, sum_add, sum_none, sum_same, sum_small
+from Rattle.sched.types use credits-Chunk as Chunk
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, inl, inr, leb, length, ltb, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit
+from native.List use elements, get_elem?, set
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+the : (A : Type 0) → A → A
+the _ x = x
+
+pub set_same : {A : Type 0} (l : List A) (p : ℕ) (x : A) → get_elem? l p ≡ Some x → set l p x ≡ l
+set_same [] p x _ = refl
+set_same (y ∷ rest) zero x found = ap (λ z. z ∷ rest) (sym (some-injective _ _ found))
+set_same (y ∷ rest) (suc p) x found = ap (λ z. y ∷ z) (set_same rest p x found)
+
+-- In the span of a chunk no other chunk has a part.
+pub paid_here : (l : List Chunk) (p : ℕ) (c : Chunk) (t : ℕ) → Rising 0 l → get_elem? l p ≡ Some c → (leb c.base t && ltb t (c.base + 64)) ≡ true
+    → paid_to l t ≡ paid_in c t
+paid_here l p c t up found in_ =
+    ap (λ q. paid_to q t) (sym (set_same l p c found)) ∙ set_paid 0 l p c c t up found refl ∙ ap (λ b. cond b (paid_in c t) (paid_to l t)) in_
+
+pub repaid_chunk : (l : List Chunk) (p tx amount : ℕ) (c new : Chunk) → Rising 0 l → get_elem? l p ≡ Some c → new.base ≡ c.base → c.base ≡ tx - tx % 64
+    → ((k : ℕ) → k < 64 → held_in new.present new.values k ≡ cond (eqb k (tx % 64)) amount (held_in c.present c.values k))
+    → Repaid tx amount (paid_to l) (paid_to (set l p new))
+repaid_chunk l p tx amount c new up found base at changed t =
+    set_paid 0 l p c new t up found base ∙ elim (where_is c t) [
+        inl (in_, high) ↦
+          let low : c.base ≤ t = grind_qf (in_) in
+          ap (λ b. cond b (paid_in new t) (paid_to l t)) in_
+            ∙ ap (λ b. cond (leb b t && ltb t (b + 64)) (held_in new.present new.values (t - b)) 0) base
+            ∙ ap (λ b. cond b (held_in new.present new.values (t - c.base)) 0) in_
+            ∙ changed (t - c.base) (omega (low, high))
+            ∙ ap (λ b. cond b amount (held_in c.present c.values (t - c.base))) (same_place low high)
+            ∙ ap (cond (eqb t tx) amount) (sym (paid_here l p c t up found in_ ∙ ap (λ b. cond b (held_in c.present c.values (t - c.base)) 0) in_))
+      | inr (out, far) ↦
+          ap (λ b. cond b (paid_in new t) (paid_to l t)) out
+            ∙ ap (λ b. cond b amount (paid_to l t)) (sym (the (eqb t tx ≡ false) (other far)))
+    ]
+  where
+    same_place : c.base ≤ t → t < c.base + 64 → eqb (t - c.base) (tx % 64) ≡ eqb t tx
+    same_place low high = elim (split t tx) [
+        inl is ↦
+          let one : t - c.base ≡ tx % 64 = omega (is, at) in
+          the (eqb (t - c.base) (tx % 64) ≡ eqb t tx) (grind_qf (one, is))
+      | inr differs ↦
+          let one : t - c.base ≢ tx % 64 = λ is. differs (the (t ≡ tx) (omega (is, at, low))) in
+          the (eqb (t - c.base) (tx % 64) ≡ eqb t tx) (grind_qf (one, differs))
+    ]
+      where
+        split : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+        split a b = grind_qf
+    other : (t < c.base) ⊎ (c.base + 64 ≤ t) → eqb t tx ≡ false
+    other (inl low) = let less : t < tx = omega (low, at) in grind_qf (less)
+    other (inr high) = let more : tx < t = omega (high, at) in grind_qf (more)
+
+pub same_chunk : (l : List Chunk) (p : ℕ) (c new : Chunk) → Rising 0 l → get_elem? l p ≡ Some c → new.base ≡ c.base → new.present ≡ c.present → new.values ≡ c.values
+    → (t : ℕ) → paid_to (set l p new) t ≡ paid_to l t
+same_chunk l p c new up found base bits values t =
+    set_paid 0 l p c new t up found base ∙ elim (where_is c t) [
+        inl (in_, _) ↦
+          ap (λ b. cond b (paid_in new t) (paid_to l t)) in_
+            ∙ ap (λ b. cond (leb b t && ltb t (b + 64)) (held_in new.present new.values (t - b)) 0) base
+            ∙ ap (λ n. cond (leb c.base t && ltb t (c.base + 64)) (held_in n new.values (t - c.base)) 0) bits
+            ∙ ap (λ v. cond (leb c.base t && ltb t (c.base + 64)) (held_in c.present v (t - c.base)) 0) values
+            ∙ sym (paid_here l p c t up found in_)
+      | inr (out, _) ↦ ap (λ b. cond b (paid_in new t) (paid_to l t)) out
+    ]
+
+-- The sum of a chunk with one amount written: the old one is taken off first if there was one.
+pub placed_sum : (n z : ℕ) (values : List U256) (v s taken after : U256) → z < 64 → z < length values
+    → value s ≡ sum_from (held_in n values) 0 64
+    → ((test_bit n z ≡ true) × (value taken ≡ (value s + 2 ^ 256 - amount_at values z) % 2 ^ 256) × (amount_at values z < 2 ^ 256)) ⊎ ((test_bit n z ≡ false) × (value taken ≡ value s))
+    → value after ≡ (value taken + value v) % 2 ^ 256
+    → value after ≡ sum_from (held_in (bit_or n (2 ^ z)) (set values z v)) 0 64
+placed_sum n z values v s taken after inside below sum off is =
+    is ∙ ap (λ x. (x + value v) % 2 ^ 256) (rest off) ∙ sym (place_sum n z values v inside below)
+  where
+    rest : ((test_bit n z ≡ true) × (value taken ≡ (value s + 2 ^ 256 - amount_at values z) % 2 ^ 256) × (amount_at values z < 2 ^ 256)) ⊎ ((test_bit n z ≡ false) × (value taken ≡ value s))
+        → value taken ≡ sum_from (beside n values z) 0 64
+    rest (inl (on, less, small)) =
+        let whole = sum ∙ with_place n z values inside ∙ ap (λ b. sum_mod (sum_from (beside n values z) 0 64) (cond b (amount_at values z) 0)) on in
+        omega (whole, less, small, sum_small (beside n values z) 0 64)
+    rest (inr (off, same_)) =
+        let whole = sum ∙ with_place n z values inside ∙ ap (λ b. sum_mod (sum_from (beside n values z) 0 64) (cond b (amount_at values z) 0)) off in
+        omega (whole, same_, sum_small (beside n values z) 0 64)
+
+pub swept_sum : (n m z : ℕ) (values : List U256) (v s after : U256) → z < 64 → z < length values
+    → value s ≡ sum_from (held_in n values) 0 64
+    → test_bit n z ≡ true → amount_at values z < 2 ^ 256
+    → value after ≡ (value s + 2 ^ 256 - amount_at values z) % 2 ^ 256
+    → ((j : ℕ) → j < 64 → test_bit m j ≡ (test_bit n j && not (eqb j z)))
+    → value after ≡ sum_from (held_in m (set values z v)) 0 64
+swept_sum n m z values v s after inside below sum on small is cleared =
+    let whole = sum ∙ with_place n z values inside ∙ ap (λ b. sum_mod (sum_from (beside n values z) 0 64) (cond b (amount_at values z) 0)) on in
+    the (value after ≡ sum_from (beside n values z) 0 64) (omega (whole, is, small, sum_small (beside n values z) 0 64)) ∙ sym (sweep_sum n m z values v below cleared)
+
+-- The sum over a window, chunk by chunk.
+pub window_more : (l : List Chunk) (p : ℕ) (c : Chunk) (from n sum here after : ℕ) → get_elem? l p ≡ Some c
+    → sum ≡ sum_from (paid_to (take p l)) from n → here ≡ sum_from (paid_in c) from n → after ≡ sum_mod sum here
+    → after ≡ sum_from (paid_to (take (suc p) l)) from n
+window_more l p c from n sum here after found so_far one is =
+    is ∙ ap (λ x. sum_mod x here) so_far ∙ ap (sum_mod (sum_from (paid_to (take p l)) from n)) one
+      ∙ sym (sum_same (paid_to (take (suc p) l)) (λ t. paid_to (take p l) t + paid_in c t) from n (λ t _ _. take_more l p c t found) ∙ sum_add (paid_to (take p l)) (paid_in c) from n)
+
+pub window_first : (l : List Chunk) (p from n : ℕ) → ((i : ℕ) (c : Chunk) → i < p → get_elem? l i ≡ Some c → c.base + 64 ≤ from)
+    → sum_from (paid_to (take p l)) from n ≡ 0
+window_first l p from n early = sum_none (paid_to (take p l)) from n (λ t low _. take_none l p from t early low)
+
+pub window_last : (l : List Chunk) (p from n to : ℕ) → from + n ≡ to → ((i : ℕ) (c : Chunk) → p ≤ i → get_elem? l i ≡ Some c → to ≤ c.base)
+    → sum_from (paid_to (take p l)) from n ≡ sum_from (paid_to l) from n
+window_last l p from n to end late = sum_same (paid_to (take p l)) (paid_to l) from n (λ t _ high. sym (take_all l p to t late (omega (high, end))))
