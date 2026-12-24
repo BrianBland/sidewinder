@@ -28,6 +28,7 @@ front
 gas
 genesis
 gossipsub
+granary
 hex
 hmac
 http

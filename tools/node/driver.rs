@@ -28,6 +28,10 @@ mod metrics;
 mod rpc_service;
 mod stride;
 
+#[cfg(not(feature = "rattle"))]
+#[global_allocator]
+static HEAP: granary::Heap = granary::Heap;
+
 use keyed::HashMap;
 use std::io::Read;
 use std::io::Write;

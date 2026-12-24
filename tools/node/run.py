@@ -18,7 +18,7 @@ default_rpc = os.environ.get("SW_BASE_RPC", "")
 default_chains = os.environ.get("SW_BASE_CHAINS", "")
 default_compose = os.environ.get("SW_BASE_COMPOSE", "")
 NETWORKS = {"base-mainnet": ("const MAINNET: ChainConfig", "const SEPOLIA: ChainConfig"), "base-sepolia": ("const SEPOLIA: ChainConfig", "const DEVNET: ChainConfig")}
-DIRECT = ["chainspec", "genesis", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg", "meter", "ledger", "annals"]
+DIRECT = ["chainspec", "genesis", "granary", "clnet", "multiaddr", "coil", "discv5", "elnet", "ethwire", "evm", "follow", "forge", "keccak", "keyed", "native", "node", "rootd", "sys", "sysraw", "u256", "sched", "executor", "types", "builder", "engine", "rpc", "rpcserver", "front", "payload", "jwt", "json", "jsonrpc", "http", "rlp", "l1fee", "derive", "precompiles", "l1rpc", "safehead", "hex", "kzg", "meter", "ledger", "annals"]
 
 
 def deps_of(name):

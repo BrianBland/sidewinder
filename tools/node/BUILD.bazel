@@ -27,6 +27,7 @@ rattle_binary(
         "//crates/forge",
         "//crates/front",
         "//crates/genesis",
+        "//crates/granary",
         "//crates/hex",
         "//crates/http",
         "//crates/json",
