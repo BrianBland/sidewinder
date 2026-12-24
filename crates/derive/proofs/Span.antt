@@ -1,0 +1,358 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_drop, at_end, at_front, at_take, drop_next, has_some, same_elements,
+    take_next
+from Rattle.core.specs.Numbers.Bits use big_endian, count_ones, of_big_endian
+from Rattle.derive.crate.proofs.Frames use each_byte
+from Rattle.derive.specs use
+    AllLe, AllLen, AuthEntry, UvarintsAt, ValidAccessEntries, ValidAuthEntries, ValidAuthEntry,
+    access_entry_rlp, access_list_rlp, all_bytes, auth_entry_rlp, auth_list_rlp, bits_len,
+    popcount_bytes, rlp_strings, sum_nats, total_span_txs, uvarint
+from Rattle.derive.types use span-SpanBatchElement as SpanBatchElement
+from Rattle.rlp.specs use string as rlp_string
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, drop, eqb, false, inl, inr, leb, length,
+    ltb, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.Bits use
+    eq_of_test_bit-eq, log2_self-le, lt-log2_self, one-test_bit, test_bit, test_bit-bit_and,
+    test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit_def, zero-test_bit
+from native.List use
+    drop-drop, drop-take, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none,
+    get_or, get_or-set-ne, get_or-set_same, length-append, length-drop, length-set, length-take,
+    length-take_of_le, set, take-append-drop, take-append_of_le, take-take, take_of_length-le
+from native.Nat use pow-add, zero-div
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub two_pow_pos : (k : ℕ) → 0 < 2 ^ k
+two_pow_pos zero = omega
+two_pow_pos (suc k) = omega (two_pow_pos k)
+
+pub two_pow_mono : (a b : ℕ) → a ≤ b → 2 ^ a ≤ 2 ^ b
+two_pow_mono a b le =
+  let p : 2 ^ b ≡ 2 ^ a * 2 ^ (b - a) = ap (λ x. 2 ^ x) omega ∙ pow-add 2 a (b - a) in
+  let pos : 0 < 2 ^ (b - a) = two_pow_pos (b - a) in
+  grind only (p, pos)
+
+pub two_pow_strict_mono : (a b : ℕ) → a < b → 2 ^ a < 2 ^ b
+two_pow_strict_mono a b lt =
+  let m : 2 ^ (suc a) ≤ 2 ^ b = two_pow_mono (suc a) b omega in
+  let pos : 0 < 2 ^ a = two_pow_pos a in
+  omega (m, pos)
+
+pub lt_of_two_pow_lt : (a b : ℕ) → 2 ^ a < 2 ^ b → a < b
+lt_of_two_pow_lt a b h =
+  let split : (a < b) ⊎ (b ≤ a) = omega in
+  elim split [
+    inl lt ↦ lt
+  | inr ge ↦ absurd (omega (two_pow_mono b a ge, h))
+  ]
+
+pub pow256_eq_pow2_8 : (k : ℕ) → 256 ^ k ≡ 2 ^ (8 * k)
+pow256_eq_pow2_8 zero = refl
+pow256_eq_pow2_8 (suc k) =
+  let s1 : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+    ap (λ x. 2 ^ x) omega ∙ pow-add 2 8 (8 * k) in
+  grind only (s1, pow256_eq_pow2_8 k)
+
+pub of_big_endian_bound : (bs : List ℕ) → all_bytes bs → of_big_endian bs < 2 ^ (8 * length bs)
+of_big_endian_bound [] _ = omega
+of_big_endian_bound (b ∷ rest) h =
+  let ih : of_big_endian rest < 2 ^ (8 * length rest) = of_big_endian_bound rest h.1 in
+  let p : 256 ^ length rest ≡ 2 ^ (8 * length rest) = pow256_eq_pow2_8 (length rest) in
+  let step : 2 ^ (8 * length (b ∷ rest)) ≡ 256 * 2 ^ (8 * length rest) =
+    ap (λ x. 2 ^ x) omega ∙ pow-add 2 8 (8 * length rest) in
+  let pos : 0 < 2 ^ (8 * length rest) = two_pow_pos (8 * length rest) in
+  grind only (h.0, ih, p, step, pos)
+
+pub of_big_endian_drop_zero : (bs : List ℕ) (i : ℕ)
+    → get_elem? bs i ≡ Some 0 → of_big_endian (drop (i + 1) bs) ≡ of_big_endian (drop i bs)
+of_big_endian_drop_zero bs i h =
+  let d : drop i bs ≡ 0 ∷ drop (i + 1) bs = drop_next bs i h in
+  grind only (d)
+
+pub log2_unique : (m w : ℕ) → 0 < m → 2 ^ w ≤ m → m < 2 ^ (w + 1) → log2 m ≡ w
+log2_unique m w pos lo hi =
+  let lb : 2 ^ log2 m ≤ m = log2_self-le m pos in
+  let ub : m < 2 ^ suc (log2 m) = lt-log2_self m in
+  let h1 : log2 m < w + 1 = lt_of_two_pow_lt (log2 m) (w + 1) (omega (lb, hi)) in
+  let h2 : w < suc (log2 m) = lt_of_two_pow_lt w (suc (log2 m)) (omega (lo, ub)) in
+  omega (h1, h2)
+
+pub bits_len_pos : (x : ℕ) → 0 < x → bits_len x ≡ log2 x + 1
+bits_len_pos zero h = absurd omega
+bits_len_pos (suc _) _ = refl
+
+pub bits_len_nonzero_byte : (b : ℕ) (rest : List ℕ)
+    → 0 < b → b < 256 → all_bytes rest
+    → bits_len (of_big_endian (b ∷ rest)) ≡ (log2 b + 1) + 8 * length rest
+bits_len_nonzero_byte b rest bpos blt hrest =
+  let k = length rest in
+  let r = of_big_endian rest in
+  let m = of_big_endian (b ∷ rest) in
+  let p256 : 256 ^ k ≡ 2 ^ (8 * k) = pow256_eq_pow2_8 k in
+  let pk_pos : 0 < 2 ^ (8 * k) = two_pow_pos (8 * k) in
+  let r_lt : r < 2 ^ (8 * k) = of_big_endian_bound rest hrest in
+  let b_lo : 2 ^ log2 b ≤ b = log2_self-le b bpos in
+  let b_hi : b < 2 ^ suc (log2 b) = lt-log2_self b in
+  let m_eq : m ≡ b * 2 ^ (8 * k) + r = grind only (p256) in
+  let m_pos : 0 < m = grind only (m_eq, bpos, pk_pos) in
+  let w = log2 b + 8 * k in
+  let pow_lo : 2 ^ w ≡ 2 ^ log2 b * 2 ^ (8 * k) = pow-add 2 (log2 b) (8 * k) in
+  let pow_hi : 2 ^ (w + 1) ≡ 2 ^ suc (log2 b) * 2 ^ (8 * k) =
+    ap (λ x. 2 ^ x) omega ∙ pow-add 2 (suc (log2 b)) (8 * k) in
+  let lo : 2 ^ w ≤ m = grind only (m_eq, pow_lo, b_lo, pk_pos) in
+  let hi : m < 2 ^ (w + 1) = grind only (m_eq, pow_hi, b_hi, r_lt, pk_pos) in
+  let lg : log2 m ≡ w = log2_unique m w m_pos lo hi in
+  grind only (bits_len_pos m m_pos, lg)
+
+pub bits_len_bound : (m n : ℕ) → (bits_len m ≤ n → m < 2 ^ n) × (m < 2 ^ n → bits_len m ≤ n)
+bits_len_bound zero n = (λ _. two_pow_pos n, λ _. omega)
+bits_len_bound (suc m) n =
+  ( λ le.
+      let ub : suc m < 2 ^ suc (log2 (suc m)) = lt-log2_self (suc m) in
+      let mo : 2 ^ suc (log2 (suc m)) ≤ 2 ^ n = two_pow_mono (suc (log2 (suc m))) n omega in
+      omega (ub, mo)
+  , λ lt.
+      let lb : 2 ^ log2 (suc m) ≤ suc m = log2_self-le (suc m) omega in
+      let h : log2 (suc m) < n = lt_of_two_pow_lt (log2 (suc m)) n (omega (lb, lt)) in
+      omega (h)
+  )
+
+pub count_ones_le_width : (w b : ℕ) → count_ones w b ≤ w
+count_ones_le_width zero b = omega
+count_ones_le_width (suc w) b = omega (count_ones_le_width w b)
+
+pub count_ones_zero : (w : ℕ) → count_ones w 0 ≡ 0
+count_ones_zero zero = refl
+count_ones_zero (suc w) = grind only (count_ones_zero w, zero-div (2 ^ w))
+
+pub count_ones_le_bits_len : (w b : ℕ) → count_ones w b ≤ bits_len b
+count_ones_le_bits_len zero b = omega
+count_ones_le_bits_len (suc w) b =
+  let split : (suc w ≤ bits_len b) ⊎ (bits_len b ≤ w) = omega in
+  elim split [
+    inl le ↦ omega (count_ones_le_width (suc w) b, le)
+  | inr ge ↦
+      let blt : b < 2 ^ w = (bits_len_bound b w).0 ge in
+      let q0 : b / 2 ^ w ≡ 0 = grind only (blt, two_pow_pos w) in
+      grind only (q0, count_ones_le_bits_len w b)
+  ]
+
+pub popcount_bytes_le_8len : (bs : List ℕ) → popcount_bytes bs ≤ 8 * length bs
+popcount_bytes_le_8len [] = omega
+popcount_bytes_le_8len (b ∷ rest) =
+  omega (count_ones_le_width 8 b, popcount_bytes_le_8len rest)
+
+pub popcount_bytes_le_bits_len : (bs : List ℕ) → all_bytes bs → popcount_bytes bs ≤ bits_len (of_big_endian bs)
+popcount_bytes_le_bits_len [] _ = omega
+popcount_bytes_le_bits_len (b ∷ rest) h =
+  let split : (b ≡ 0) ⊎ (0 < b) = omega in
+  elim split [
+    inl bz ↦
+      let cz : count_ones 8 b ≡ 0 = subst (λ x. count_ones 8 x ≡ 0) (sym bz) (count_ones_zero 8) in
+      let ih : popcount_bytes rest ≤ bits_len (of_big_endian rest) = popcount_bytes_le_bits_len rest h.1 in
+      grind only (bz, cz, ih)
+  | inr bp ↦
+      let bl : bits_len (of_big_endian (b ∷ rest)) ≡ (log2 b + 1) + 8 * length rest =
+        bits_len_nonzero_byte b rest bp h.0 h.1 in
+      let c1 : count_ones 8 b ≤ bits_len b = count_ones_le_bits_len 8 b in
+      let b_bl : bits_len b ≡ log2 b + 1 = bits_len_pos b bp in
+      let c2 : popcount_bytes rest ≤ 8 * length rest = popcount_bytes_le_8len rest in
+      omega (bl, c1, b_bl, c2)
+  ]
+
+pub popcount_bytes_snoc : (bs : List ℕ) (b : ℕ) → popcount_bytes (bs ++ [ b ]) ≡ popcount_bytes bs + count_ones 8 b
+popcount_bytes_snoc [] b = omega
+popcount_bytes_snoc (x ∷ xs) b = omega (popcount_bytes_snoc xs b)
+
+pub test_bit_pow2 : (r j : ℕ) → test_bit (2 ^ r) j ≡ eqb j r
+test_bit_pow2 r j =
+  let d : test_bit (2 ^ r) j ≡ eqb (2 ^ r / 2 ^ j % 2) 1 = test_bit_def (2 ^ r) j in
+  let split : (j ≡ r) ⊎ ((j < r) ⊎ (r < j)) = omega in
+  elim split [
+    inl eq ↦
+      let q : 2 ^ r / 2 ^ j ≡ 1 = grind only (eq, two_pow_pos r) in
+      grind only (d, eq, q)
+  | inr rest ↦ elim rest [
+      inl lt ↦
+        let p : 2 ^ r ≡ 2 ^ (r - j) * 2 ^ j =
+          ap (λ x. 2 ^ x) omega ∙ pow-add 2 (r - j) j in
+        let pos : 0 < 2 ^ j = two_pow_pos j in
+        let q : 2 ^ r / 2 ^ j ≡ 2 ^ (r - j) = grind only (p, pos) in
+        let p2 : 2 ^ (r - j) ≡ 2 * 2 ^ (r - j - 1) =
+          ap (λ x. 2 ^ x) omega ∙ pow-add 2 1 (r - j - 1) in
+        grind only (d, lt, q, p2)
+    | inr gt ↦
+        let lt2 : 2 ^ r < 2 ^ j = two_pow_strict_mono r j gt in
+        let q : 2 ^ r / 2 ^ j ≡ 0 = grind only (lt2, two_pow_pos j) in
+        grind only (d, gt, q)
+    ]
+  ]
+
+pub bit_and_pow2_nz : (b r : ℕ) → not (eqb (bit_and b (2 ^ r)) 0) ≡ test_bit b r
+bit_and_pow2_nz b r =
+  let split : (test_bit b r ≡ true) ⊎ (test_bit b r ≡ false) = grind in
+  elim split [
+    inl t ↦
+      let tr : test_bit (bit_and b (2 ^ r)) r ≡ true =
+        test_bit-bit_and b (2 ^ r) r ∙ grind only (t, test_bit_pow2 r r) in
+      let nz : bit_and b (2 ^ r) ≢ 0 =
+        λ eq. absurd (grind only (tr, eq, zero-test_bit r)) in
+      grind only (t, nz)
+  | inr f ↦
+      let all_zero : (j : ℕ) → test_bit (bit_and b (2 ^ r)) j ≡ test_bit 0 j =
+        λ j.
+          let step : test_bit (bit_and b (2 ^ r)) j ≡ (test_bit b j && eqb j r) =
+            test_bit-bit_and b (2 ^ r) j ∙ ap (λ x. test_bit b j && x) (test_bit_pow2 r j) in
+          let eq_split : (j ≡ r) ⊎ (j ≢ r) = omega in
+          elim eq_split [
+            inl eq ↦ grind only (step, eq, f, zero-test_bit j)
+          | inr ne ↦ grind only (step, ne, zero-test_bit j)
+          ] in
+      let z : bit_and b (2 ^ r) ≡ 0 = eq_of_test_bit-eq (bit_and b (2 ^ r)) 0 all_zero in
+      grind only (f, z)
+  ]
+
+pub test_bit_of_big_endian : (bs : List ℕ) (i : ℕ)
+    → all_bytes bs → i < 8 * length bs
+    → test_bit (of_big_endian bs) i ≡ test_bit (get_or bs (length bs - 1 - i / 8) 0) (i % 8)
+test_bit_of_big_endian [] i _ h = absurd omega
+test_bit_of_big_endian (b ∷ rest) i h ilt =
+  let k = length rest in
+  let p256 : 256 ^ k ≡ 2 ^ (8 * k) = pow256_eq_pow2_8 k in
+  let r_lt : of_big_endian rest < 2 ^ (8 * k) = of_big_endian_bound rest h.1 in
+  let val_eq : of_big_endian (b ∷ rest) ≡ b * 2 ^ (8 * k) + of_big_endian rest = grind only (p256) in
+  let split : (i < 8 * k) ⊎ (8 * k ≤ i) = omega in
+  elim split [
+    inl lo ↦
+      let tb : test_bit (of_big_endian (b ∷ rest)) i ≡ test_bit (of_big_endian rest) i =
+        ap (λ x. test_bit x i) val_eq ∙ test_bit-mul-two-pow-add_of_lt (8 * k) b (of_big_endian rest) i lo in
+      let ih : test_bit (of_big_endian rest) i ≡ test_bit (get_or rest (k - 1 - i / 8) 0) (i % 8) =
+        test_bit_of_big_endian rest i h.1 lo in
+      let idx_eq : length (b ∷ rest) - 1 - i / 8 ≡ suc (k - 1 - i / 8) = omega (lo) in
+      let g_eq : get_or (b ∷ rest) (length (b ∷ rest) - 1 - i / 8) 0 ≡ get_or rest (k - 1 - i / 8) 0 =
+        ap (λ j. get_or (b ∷ rest) j 0) idx_eq in
+      grind only (tb, ih, g_eq)
+  | inr hi ↦
+      let tb : test_bit (of_big_endian (b ∷ rest)) i ≡ test_bit b (i - 8 * k) =
+        ap (λ x. test_bit x i) val_eq ∙ test_bit-mul-two-pow-add_of_le (8 * k) b (of_big_endian rest) i r_lt hi in
+      let div_eq : i / 8 ≡ k = omega (hi, ilt) in
+      let mod_eq : i % 8 ≡ i - 8 * k = omega (hi, ilt) in
+      let idx_eq : length (b ∷ rest) - 1 - i / 8 ≡ 0 = omega (div_eq) in
+      let g_eq : get_or (b ∷ rest) (length (b ∷ rest) - 1 - i / 8) 0 ≡ b =
+        ap (λ j. get_or (b ∷ rest) j 0) idx_eq in
+      grind only (tb, mod_eq, g_eq)
+  ]
+
+pub rlp_strings_snoc : (xs : List (List ℕ)) (x : List ℕ)
+    → rlp_strings (xs ++ [ x ]) ≡ rlp_strings xs ++ rlp_string x
+rlp_strings_snoc [] x = append-nil (rlp_string x)
+rlp_strings_snoc (y ∷ ys) x =
+  ap (λ t. rlp_string y ++ t) (rlp_strings_snoc ys x) ∙ sym (append_assoc (rlp_string y) (rlp_strings ys) (rlp_string x))
+
+pub all_len_snoc : (k : ℕ) (xs : List (List ℕ)) (x : List ℕ)
+    → AllLen k xs → length x ≡ k → AllLen k (xs ++ [ x ])
+all_len_snoc k [] x _ lx = (lx, tt)
+all_len_snoc k (y ∷ ys) x h lx = (h.0, all_len_snoc k ys x h.1 lx)
+
+pub access_list_rlp_snoc : (es : List (List ℕ × List (List ℕ))) (e : List ℕ × List (List ℕ))
+    → access_list_rlp (es ++ [ e ]) ≡ access_list_rlp es ++ access_entry_rlp e
+access_list_rlp_snoc [] e = append-nil (access_entry_rlp e)
+access_list_rlp_snoc (y ∷ ys) e =
+  ap (λ t. access_entry_rlp y ++ t) (access_list_rlp_snoc ys e)
+    ∙ sym (append_assoc (access_entry_rlp y) (access_list_rlp ys) (access_entry_rlp e))
+
+pub valid_access_snoc : (es : List (List ℕ × List (List ℕ))) (e : List ℕ × List (List ℕ))
+    → ValidAccessEntries es → length e.0 ≡ 20 → AllLen 32 e.1 → ValidAccessEntries (es ++ [ e ])
+valid_access_snoc [] e _ l0 l1 = (l0, l1, tt)
+valid_access_snoc (y ∷ ys) e h l0 l1 = (h.0, h.1, valid_access_snoc ys e h.2 l0 l1)
+
+pub auth_list_rlp_snoc : (es : List AuthEntry) (e : AuthEntry)
+    → auth_list_rlp (es ++ [ e ]) ≡ auth_list_rlp es ++ auth_entry_rlp e
+auth_list_rlp_snoc [] e = append-nil (auth_entry_rlp e)
+auth_list_rlp_snoc (y ∷ ys) e =
+  ap (λ t. auth_entry_rlp y ++ t) (auth_list_rlp_snoc ys e)
+    ∙ sym (append_assoc (auth_entry_rlp y) (auth_list_rlp ys) (auth_entry_rlp e))
+
+pub valid_auth_snoc : (es : List AuthEntry) (e : AuthEntry)
+    → ValidAuthEntries es → ValidAuthEntry e → ValidAuthEntries (es ++ [ e ])
+valid_auth_snoc [] e _ ve = (ve, tt)
+valid_auth_snoc (y ∷ ys) e h ve = (h.0, valid_auth_snoc ys e h.1 ve)
+
+pub sum_nats_append : (xs ys : List ℕ) → sum_nats (xs ++ ys) ≡ sum_nats xs + sum_nats ys
+sum_nats_append [] ys = omega
+sum_nats_append (x ∷ xs) ys = omega (sum_nats_append xs ys)
+
+pub sum_nats_snoc : (xs : List ℕ) (x : ℕ) → sum_nats (xs ++ [ x ]) ≡ sum_nats xs + x
+sum_nats_snoc xs x = sum_nats_append xs [ x ] ∙ omega
+
+pub sum_nats_take_le : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → sum_nats (take i xs) + x ≤ sum_nats xs
+sum_nats_take_le xs i x hx =
+  let split : xs ≡ take i xs ++ x ∷ drop (i + 1) xs =
+    sym (take-append-drop i xs) ∙ ap (λ t. take i xs ++ t) (drop_next xs i hx) in
+  let eq : sum_nats xs ≡ sum_nats (take i xs) + (x + sum_nats (drop (i + 1) xs)) =
+    ap sum_nats split ∙ sum_nats_append (take i xs) (x ∷ drop (i + 1) xs) in
+  omega (eq)
+
+pub all_le_snoc : (bound : ℕ) (xs : List ℕ) (x : ℕ) → AllLe bound xs → x ≤ bound → AllLe bound (xs ++ [ x ])
+all_le_snoc bound [] x _ lx = (lx, tt)
+all_le_snoc bound (y ∷ ys) x h lx = (h.0, all_le_snoc bound ys x h.1 lx)
+
+pub total_span_txs_snoc : (bs : List SpanBatchElement) (e : SpanBatchElement)
+    → total_span_txs (bs ++ [ e ]) ≡ total_span_txs bs + length e.transactions
+total_span_txs_snoc [] e = omega
+total_span_txs_snoc (b ∷ bs) e = omega (total_span_txs_snoc bs e)
+
+pub uvarints_at_snoc : (input : List ℕ) (start : ℕ) (vs : List ℕ) (at v m : ℕ)
+    → UvarintsAt input start vs at
+    → m < 2 ^ 70
+    → v ≡ m % 2 ^ 64
+    → drop at input ≡ uvarint m ++ drop (at + length (uvarint m)) input
+    → at + length (uvarint m) ≤ length input
+    → UvarintsAt input start (vs ++ [ v ]) (at + length (uvarint m))
+uvarints_at_snoc input start [] at v m h hm hv hd hle =
+  ( m
+  , hm
+  , hv
+  , subst (λ a. drop a input ≡ uvarint m ++ drop (a + length (uvarint m)) input) (sym h.0) hd
+  , subst (λ a. a + length (uvarint m) ≤ length input) (sym h.0) hle
+  , (ap (λ a. a + length (uvarint m)) h.0, subst (λ a. a + length (uvarint m) ≤ length input) (sym h.0) hle)
+  )
+uvarints_at_snoc input start (u ∷ us) at v m h hm hv hd hle =
+  (h.0, h.1, h.2, h.3, h.4, uvarints_at_snoc input (start + length (uvarint h.0)) us at v m h.5 hm hv hd hle)
+
+pub take_set_prefix : (xs : List ℕ) (i v : ℕ) → i < length xs → take (i + 1) (set xs i v) ≡ take i xs ++ [ v ]
+take_set_prefix [] i v h = absurd omega
+take_set_prefix (x ∷ xs) zero v _ = refl
+take_set_prefix (x ∷ xs) (suc i) v h =
+  let e : suc i + 1 ≡ suc (i + 1) = omega in
+  ap (λ n. take n (x ∷ set xs i v)) e ∙ ap (λ t. x ∷ t) (take_set_prefix xs i v omega)
+
+pub get_elem?_set_same : (xs : List ℕ) (i v : ℕ) → i < length xs → get_elem? (set xs i v) i ≡ Some v
+get_elem?_set_same xs i v h =
+  let ls : length (set xs i v) ≡ length xs = length-set xs i v in
+  get_elem?-eq-get_or (set xs i v) 0 {n = i} (omega (ls, h)) ∙ ap Some (get_or-set_same xs i v 0 h)
+
+pub get_elem?_set_ne : (xs : List ℕ) (i j v : ℕ) → i ≢ j → get_elem? (set xs i v) j ≡ get_elem? xs j
+get_elem?_set_ne xs i j v ne =
+  let ls : length (set xs i v) ≡ length xs = length-set xs i v in
+  let split : (j < length xs) ⊎ (length xs ≤ j) = omega in
+  elim split [
+    inl lt ↦
+      get_elem?-eq-get_or (set xs i v) 0 {n = j} (omega (ls, lt))
+        ∙ ap Some (get_or-set-ne xs i j v 0 ne)
+        ∙ sym (get_elem?-eq-get_or xs 0 {n = j} lt)
+  | inr ge ↦
+      let n1 : get_elem? (set xs i v) j ≡ None = get_elem?-eq-none (set xs i v) (omega (ls, ge)) in
+      let n2 : get_elem? xs j ≡ None = get_elem?-eq-none xs ge in
+      n1 ∙ sym n2
+  ]
+
+pub get_elem?_drop : (xs : List ℕ) (k j : ℕ) → get_elem? (drop k xs) j ≡ get_elem? xs (k + j)
+get_elem?_drop xs zero j = ap (get_elem? xs) omega
+get_elem?_drop [] (suc k) j = refl
+get_elem?_drop (x ∷ xs) (suc k) j =
+  let e : suc (k + j) ≡ suc k + j = omega in
+  get_elem?_drop xs k j ∙ ap (get_elem? (x ∷ xs)) e

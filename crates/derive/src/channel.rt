@@ -1,0 +1,219 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+use crate::frame::same_id;
+use crate::frame::Frame;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChannelError {
+    FrameIdMismatch,
+    ChannelClosed,
+    FrameNumberExists,
+    FrameBeyondEndFrame,
+}
+
+pub struct Channel {
+    pub id: [u8; 16],
+    pub open_block_number: u64,
+    pub estimated_size: usize,
+    pub closed: bool,
+    pub highest_frame_number: u16,
+    pub last_frame_number: u16,
+    pub frames: Vec<Frame>,
+    pub highest_l1_inclusion_block: u64,
+}
+
+impl Channel {
+    #[total]
+    pub fn new(id: [u8; 16], open_block_number: u64) -> Channel
+        ensures well_formed { specs.WellFormedChannel result }
+        ensures init {
+            (result.id ≡ id)
+            × (result.open_block_number ≡ open_block_number)
+            × (result.estimated_size ≡ 0)
+            × (result.closed ≡ false)
+            × (result.highest_frame_number ≡ 0)
+            × (result.last_frame_number ≡ 0)
+            × (result.frames ≡ [])
+            × (result.highest_l1_inclusion_block ≡ 0)
+        }
+    {
+        Channel {
+            id: id,
+            open_block_number: open_block_number,
+            estimated_size: 0,
+            closed: false,
+            highest_frame_number: 0,
+            last_frame_number: 0,
+            frames: Vec::new(),
+            highest_l1_inclusion_block: 0,
+        }
+    }
+
+    #[total]
+    pub fn frame_count(&self) -> usize
+        ensures { result ≡ length self.now.frames }
+    {
+        self.frames.len()
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures raw { result ≡ self.now.estimated_size }
+        ensures sum { specs.WellFormedChannel self.now → result ≡ specs.channel_frames_size self.now.frames }
+    {
+        self.estimated_size
+    }
+
+    #[total]
+    fn position_of(&self, number: u16) -> Option<usize>
+        ensures some {
+            (i : ℕ) → result ≡ Some i
+                → (f : types.frame-Frame)
+                  × (get_elem? self.now.frames i ≡ Some f)
+                  × (f.number ≡ number)
+                  × (specs.frame_by_number self.now.frames number ≡ Some f)
+                  × (specs.has_frame_num self.now.frames number ≡ true)
+        }
+        ensures none {
+            result ≡ None
+                → (specs.frame_by_number self.now.frames number ≡ None)
+                  × (specs.has_frame_num self.now.frames number ≡ false)
+        }
+    {
+        let mut index = 0;
+        while index < self.frames.len() {
+            if self.frames[index].number == number {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn add_frame(&mut self, frame: Frame, l1_inclusion_block: u64) -> Result<(), ChannelError>
+        ensures bad_id {
+            frame.id ≢ self.old.id → (result ≡ Err types.channel-ChannelError.FrameIdMismatch) × (self.new ≡ self.old)
+        }
+        ensures second_last {
+            frame.id ≡ self.old.id → frame.is_last ≡ true → self.old.closed ≡ true
+                → (result ≡ Err types.channel-ChannelError.ChannelClosed) × (self.new ≡ self.old)
+        }
+        ensures duplicate {
+            frame.id ≡ self.old.id → ¬ ((frame.is_last ≡ true) × (self.old.closed ≡ true))
+                → specs.has_frame_num self.old.frames frame.number ≡ true
+                → (result ≡ Err types.channel-ChannelError.FrameNumberExists) × (self.new ≡ self.old)
+        }
+        ensures beyond_end {
+            frame.id ≡ self.old.id → frame.is_last ≡ false → specs.has_frame_num self.old.frames frame.number ≡ false
+                → self.old.closed ≡ true → self.old.last_frame_number ≤ frame.number
+                → (result ≡ Err types.channel-ChannelError.FrameBeyondEndFrame) × (self.new ≡ self.old)
+        }
+        ensures accepts {
+            frame.id ≡ self.old.id
+                → ¬ ((frame.is_last ≡ true) × (self.old.closed ≡ true))
+                → specs.has_frame_num self.old.frames frame.number ≡ false
+                → (self.old.closed ≡ true → frame.number < self.old.last_frame_number)
+                → (result ≡ Ok tt)
+                  × (self.new.id ≡ self.old.id)
+                  × (self.new.open_block_number ≡ self.old.open_block_number)
+                  × (self.new.closed ≡ (self.old.closed || frame.is_last))
+                  × (self.new.last_frame_number ≡ cond frame.is_last frame.number self.old.last_frame_number)
+                  × (self.new.highest_l1_inclusion_block ≡ max self.old.highest_l1_inclusion_block l1_inclusion_block)
+                  × (specs.WellFormedChannel self.old
+                      → specs.WellFormedChannel self.new
+                        × (self.new.frames ≡ (cond frame.is_last (specs.prune_frames_above frame.number self.old.frames) self.old.frames) ++ [ frame ])
+                        × (self.new.estimated_size ≡ specs.channel_frames_size self.new.frames))
+        }
+        total_if { ⊤ }
+        panics_only_if {
+            ¬ specs.WellFormedChannel self.old
+            ⊎ (2 ^ usize_bits ≤ specs.channel_frames_size self.old.frames + specs.frame_size frame)
+        }
+    {
+        if !same_id(&frame.id, &self.id) {
+            return Err(ChannelError::FrameIdMismatch);
+        }
+        if frame.is_last && self.closed {
+            return Err(ChannelError::ChannelClosed);
+        }
+        if self.position_of(frame.number).is_some() {
+            return Err(ChannelError::FrameNumberExists);
+        }
+        if self.closed && frame.number >= self.last_frame_number {
+            return Err(ChannelError::FrameBeyondEndFrame);
+        }
+        if frame.is_last {
+            self.last_frame_number = frame.number;
+            self.closed = true;
+            if self.last_frame_number < self.highest_frame_number {
+                let mut index = 0;
+                while index < self.frames.len() {
+                    if self.frames[index].number < self.last_frame_number {
+                        index += 1;
+                    } else {
+                        self.estimated_size -= self.frames[index].size();
+                        self.frames.remove(index);
+                    }
+                }
+                self.highest_frame_number = self.last_frame_number;
+            }
+        }
+        if frame.number > self.highest_frame_number {
+            self.highest_frame_number = frame.number;
+        }
+        if self.highest_l1_inclusion_block < l1_inclusion_block {
+            self.highest_l1_inclusion_block = l1_inclusion_block;
+        }
+        self.estimated_size += frame.size();
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    #[total]
+    pub fn is_ready(&self) -> bool
+        ensures sound {
+            result ≡ true
+                → (self.now.closed ≡ true)
+                  × (specs.all_present_below self.now.frames (self.now.last_frame_number + 1) ≡ true)
+        }
+        ensures well_formed_exact {
+            specs.WellFormedChannel self.now
+                → result ≡ (self.now.closed && specs.all_present_below self.now.frames (self.now.last_frame_number + 1))
+        }
+    {
+        if !self.closed {
+            return false;
+        }
+        if self.frames.len() != (self.last_frame_number as usize) + 1 {
+            return false;
+        }
+        let mut number = 0u32;
+        while number <= self.last_frame_number as u32 {
+            if self.position_of(number as u16).is_none() {
+                return false;
+            }
+            number += 1;
+        }
+        true
+    }
+
+    pub fn frame_data(&self) -> Option<Vec<u8>>
+        ensures { result ≡ specs.concat_frames self.now.frames (self.now.last_frame_number + 1) }
+    {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let mut data = Vec::with_capacity(self.estimated_size);
+        let mut number = 0u32;
+        while number <= self.last_frame_number as u32 {
+            match self.position_of(number as u16) {
+                Some(position) => data.extend_from_slice(self.frames[position].data.as_slice()),
+                None => return None,
+            }
+            number += 1;
+        }
+        Some(data)
+    }
+}

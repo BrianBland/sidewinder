@@ -1,0 +1,413 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.derive.crate.given use
+    batch-decode_single_batch-given,
+    batch-encode_single_batch-given,
+    channel-impl-Channel-add_frame-given,
+    channel-impl-Channel-frame_data-given,
+    channel-impl-Channel-is_ready-given,
+    channel-impl-Channel-position_of-given,
+    frame-decode_frame-given,
+    frame-drain_range-given,
+    frame-find_first_id-given,
+    frame-parse_frames-given,
+    frame-prune_frame_queue-given,
+    frame-same_id-given,
+    span-assemble_span_batches-given,
+    span-build_span_txs-given,
+    span-compute_origin_nums-given,
+    span-copy_check20-given,
+    span-decode_block_tx_counts-given,
+    span-decode_tx_datas-given,
+    span-decode_uvarints-given,
+    span-impl-Bits-a-bit_len-given,
+    span-impl-Bits-a-count_ones-given,
+    span-prefix_matches-given,
+    span-validate_access_list-given,
+    span-validate_authorization_list-given,
+    span-validate_storage_keys-given,
+    validity-check_span_batch_prefix-given,
+    validity-check_transactions-given,
+    validity-copy_hash32-given,
+    validity-find_l2_block_by_hash-given,
+    validity-find_l2_block_by_number-given,
+    validity-l2_block_ref_from_l1_info-given,
+    validity-read_be_u64-given,
+    validity-same_hash32-given,
+    validity-span_batch_to_singular-given,
+    varint-read_uvarint-given,
+    varint-write_uvarint-given
+from Rattle.derive.specs use
+    AllLe, AllLen, AuthEntry, NoIdBefore, OriginStepSpec, SpanTimestampsSpec, UvarintsAt,
+    ValidAccessEntries, ValidAuthEntries, ValidFrames, ValidQueue, WellFormedChannel,
+    access_list_rlp, all_cont, all_present_below, auth_list_rlp, channel_frames_size,
+    check_txs_spec, concat_frames, encode_frames, find_l1_by_num, find_l1_index_from,
+    find_l2_by_hash, find_l2_by_num, has_frame_num, nat_list_eq, popcount_bytes,
+    prune_frames_above, prune_go, prune_queue, rlp_strings, single_batch_txs_rlp,
+    span_to_singular_go, sum_nats, total_span_txs, uvarint, varint_value
+from Rattle.derive.types use span-SpanBatchElement as SpanBatchElement
+from Rattle.rlp.specs use scalar as rlp_scalar, string as rlp_string
+from RattleGenerated.Prelude use
+    Err, List, None, Ok, Some, [], cond, drop, false, length, take, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit
+from native.List use get_elem?, replicate
+
+abbrev pub varint-read_uvarint {𝓁} : varint-read_uvarint-given {𝓁, _}
+varint-read_uvarint = record {
+  loop-at = λ now.
+    (now.index ≤ 9)
+    × (length (take now.index (drop now.args.at now.input.now)) ≡ now.index)
+    × (all_cont (take now.index (drop now.args.at now.input.now)) ≡ true)
+    × (now.value ≡ varint_value (take now.index (drop now.args.at now.input.now)))
+    × (now.value < 2 ^ (now.index * 7));
+  loop-at-measure = λ now. 10 - now.index;
+}
+
+abbrev pub varint-write_uvarint {𝓁} : varint-write_uvarint-given {𝓁, _}
+varint-write_uvarint = record {
+  loop-rest = λ now.
+    (now.rest < 2 ^ 64)
+    × (now.out.old ++ uvarint now.rest ≡ now.args.out.old ++ uvarint now.args.value);
+  loop-rest-measure = λ now. now.rest;
+}
+
+abbrev pub frame-same_id {𝓁} : frame-same_id-given {𝓁, _}
+frame-same_id = record {
+  loop-index = λ now.
+    (now.index ≤ 16)
+    × (nat_list_eq (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 16 - now.index;
+}
+
+abbrev pub frame-decode_frame {𝓁} : frame-decode_frame-given {𝓁, _}
+frame-decode_frame = record {
+  loop-index = λ now.
+    (now.index ≤ 16)
+    × (take now.index now.id ≡ take now.index (drop now.args.at now.encoded.now));
+  loop-index-measure = λ now. 16 - now.index;
+}
+
+abbrev pub frame-parse_frames {𝓁} : frame-parse_frames-given {𝓁, _}
+frame-parse_frames = record {
+  loop-at = λ now.
+    (1 ≤ now.at)
+    × (now.at ≤ length now.encoded.now)
+    × ValidFrames now.frames
+    × (now.encoded.now ≡ 0 ∷ (encode_frames now.frames ++ drop now.at now.encoded.now));
+  loop-at-measure = λ now. length now.encoded - now.at;
+}
+
+abbrev pub frame-find_first_id {𝓁} : frame-find_first_id-given {𝓁, _}
+frame-find_first_id = record {
+  loop-queue = λ now.
+    (now.first ≤ now.limit)
+    × NoIdBefore now.channel.now now.queue.now now.first;
+  loop-queue-measure = λ now. now.args.limit - now.first;
+}
+
+abbrev pub frame-drain_range {𝓁} : frame-drain_range-given {𝓁, _}
+frame-drain_range = record {
+  loop-removed = λ now.
+    (now.removed ≤ now.count)
+    × (now.queue.old ≡ take now.start now.args.queue.old ++ drop (now.start + now.removed) now.args.queue.old);
+  loop-removed-measure = λ now. now.count - now.removed;
+}
+
+abbrev pub frame-prune_frame_queue {𝓁} : frame-prune_frame_queue-given {𝓁, _}
+frame-prune_frame_queue = record {
+  loop-index = λ now.
+    ((length now.queue.old ≡ 0) × (now.index ≡ 0) × (prune_queue now.args.queue.old ≡ []))
+    ⊎ ((now.index < length now.queue.old)
+       × ValidQueue (take (now.index + 1) now.queue.old)
+       × (prune_go (take (now.index + 1) now.queue.old) (drop (now.index + 1) now.queue.old) ≡ prune_queue now.args.queue.old));
+  loop-index-measure = λ now. 2 * length now.queue - now.index;
+}
+
+abbrev pub channel-impl-Channel-position_of {𝓁} : channel-impl-Channel-position_of-given {𝓁, _}
+channel-impl-Channel-position_of = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.now.frames)
+    × (has_frame_num (take now.index now.self.now.frames) now.number ≡ false);
+  loop-index-measure = λ now. length now.self.frames - now.index;
+}
+
+abbrev pub channel-impl-Channel-add_frame {𝓁} : channel-impl-Channel-add_frame-given {𝓁, _}
+channel-impl-Channel-add_frame = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.old.frames)
+    × (now.self.old.id ≡ now.args.self.old.id)
+    × (now.self.old.open_block_number ≡ now.args.self.old.open_block_number)
+    × (now.self.old.closed ≡ true)
+    × (now.self.old.last_frame_number ≡ now.args.frame.number)
+    × (now.self.old.highest_frame_number ≡ now.args.self.old.highest_frame_number)
+    × (now.self.old.highest_l1_inclusion_block ≡ now.args.self.old.highest_l1_inclusion_block)
+    × (take now.index now.self.old.frames ++ prune_frames_above now.args.frame.number (drop now.index now.self.old.frames)
+        ≡ prune_frames_above now.args.frame.number now.args.self.old.frames)
+    × (WellFormedChannel now.args.self.old
+        → (now.self.old.estimated_size ≡ channel_frames_size now.self.old.frames)
+          × (channel_frames_size now.self.old.frames ≤ channel_frames_size now.args.self.old.frames));
+  loop-index-measure = λ now. 2 * length now.self.frames - now.index;
+}
+
+abbrev pub channel-impl-Channel-is_ready {𝓁} : channel-impl-Channel-is_ready-given {𝓁, _}
+channel-impl-Channel-is_ready = record {
+  loop-number = λ now.
+    (now.number ≤ now.self.now.last_frame_number + 1)
+    × (all_present_below now.self.now.frames now.number ≡ true);
+  loop-number-measure = λ now. now.self.last_frame_number + 1 - now.number;
+}
+
+abbrev pub channel-impl-Channel-frame_data {𝓁} : channel-impl-Channel-frame_data-given {𝓁, _}
+channel-impl-Channel-frame_data = record {
+  loop-number = λ now.
+    (now.number ≤ now.self.now.last_frame_number + 1)
+    × (concat_frames now.self.now.frames now.number ≡ Some now.data);
+}
+
+abbrev pub batch-decode_single_batch {𝓁} : batch-decode_single_batch-given {𝓁, _}
+batch-decode_single_batch = record {
+  txs = λ now.
+    (now.entries.payload ≡ now.list.payload)
+    × (now.entries.at ≤ length now.list.payload)
+    × (now.list.payload ≡ single_batch_txs_rlp now.transactions ++ drop now.entries.at now.list.payload);
+  txs-measure = λ now. length now.entries.payload - now.entries.at;
+}
+
+abbrev pub batch-encode_single_batch {𝓁} : batch-encode_single_batch-given {𝓁, _}
+batch-encode_single_batch = record {
+  loop-index = λ now.
+    (now.index ≤ length now.batch.now.transactions)
+    × (now.out.old ≡ now.args.out.old
+        ++ [ 0 ]
+        ++ rlp_string now.batch.now.parent_hash
+        ++ rlp_string (rlp_scalar now.batch.now.epoch_num)
+        ++ rlp_string now.batch.now.epoch_hash
+        ++ rlp_string (rlp_scalar now.batch.now.timestamp)
+        ++ single_batch_txs_rlp (take now.index now.batch.now.transactions));
+  loop-index-measure = λ now. length now.batch.transactions - now.index;
+}
+
+abbrev pub span-prefix_matches {𝓁} : span-prefix_matches-given {𝓁, _}
+span-prefix_matches = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (nat_list_eq (take now.index now.check.now) (take now.index now.hash.now) ≡ true);
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub span-impl-Bits-a-bit_len {𝓁} : span-impl-Bits-a-bit_len-given {𝓁, _}
+span-impl-Bits-a-bit_len = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.now)
+    × (of_big_endian (drop now.index now.self.now) ≡ of_big_endian now.self.now);
+  loop-index-measure = λ now. length now.self - now.index;
+}
+
+abbrev pub span-impl-Bits-a-count_ones {𝓁} : span-impl-Bits-a-count_ones-given {𝓁, _}
+span-impl-Bits-a-count_ones = record {
+  loop-index = λ now.
+    (now.index ≤ length now.self.now)
+    × (now.total ≡ popcount_bytes (take now.index now.self.now))
+    × (now.total ≤ 8 * now.index);
+  loop-index-measure = λ now. length now.self - now.index;
+}
+
+abbrev pub span-validate_storage_keys {𝓁} : span-validate_storage_keys-given {𝓁, _}
+span-validate_storage_keys = record {
+  keys = λ now.
+    (now.key_cursor.payload ≡ now.keys.now.payload)
+    × (now.key_cursor.at ≤ length now.keys.now.payload)
+    × ((ks : List (List ℕ)) × AllLen 32 ks × (now.keys.now.payload ≡ rlp_strings ks ++ drop now.key_cursor.at now.keys.now.payload));
+  keys-measure = λ now. length now.key_cursor.payload - now.key_cursor.at;
+}
+
+abbrev pub span-validate_access_list {𝓁} : span-validate_access_list-given {𝓁, _}
+span-validate_access_list = record {
+  access = λ now.
+    (now.entries.payload ≡ now.item.now.payload)
+    × (now.entries.at ≤ length now.item.now.payload)
+    × ((es : List (List ℕ × List (List ℕ))) × ValidAccessEntries es × (now.item.now.payload ≡ access_list_rlp es ++ drop now.entries.at now.item.now.payload));
+  access-measure = λ now. length now.entries.payload - now.entries.at;
+}
+
+abbrev pub span-validate_authorization_list {𝓁} : span-validate_authorization_list-given {𝓁, _}
+span-validate_authorization_list = record {
+  auths = λ now.
+    (now.entries.payload ≡ now.item.now.payload)
+    × (now.entries.at ≤ length now.item.now.payload)
+    × ((es : List AuthEntry) × ValidAuthEntries es × (now.item.now.payload ≡ auth_list_rlp es ++ drop now.entries.at now.item.now.payload));
+  auths-measure = λ now. length now.entries.payload - now.entries.at;
+}
+
+abbrev pub span-copy_check20 {𝓁} : span-copy_check20-given {𝓁, _}
+span-copy_check20 = record {
+  loop-index = λ now.
+    (now.index ≤ 20)
+    × (take now.index now.out ≡ take now.index (drop now.args.at now.input.now));
+  loop-index-measure = λ now. 20 - now.index;
+}
+
+abbrev pub span-decode_block_tx_counts {𝓁} : span-decode_block_tx_counts-given {𝓁, _}
+span-decode_block_tx_counts = record {
+  loop-block = λ now.
+    (now.block ≤ now.block_count)
+    × (length now.block_tx_counts ≡ now.block)
+    × (now.total_tx_count ≡ sum_nats now.block_tx_counts)
+    × AllLe 10000000 now.block_tx_counts
+    × UvarintsAt now.input.now now.start now.block_tx_counts now.at
+    × (now.at ≤ length now.input.now);
+  loop-block-measure = λ now. now.block_count - now.block;
+}
+
+abbrev pub span-decode_tx_datas {𝓁} : span-decode_tx_datas-given {𝓁, _}
+span-decode_tx_datas = record {
+  loop-tx = λ now.
+    (now.tx ≤ now.total)
+    × (length now.tx_datas ≡ now.tx)
+    × (now.legacy_count ≤ now.tx)
+    × (now.base_count ≤ now.tx)
+    × (now.at ≤ length now.input.now);
+  loop-tx-measure = λ now. now.total - now.tx;
+}
+
+abbrev pub span-decode_uvarints {𝓁} : span-decode_uvarints-given {𝓁, _}
+span-decode_uvarints = record {
+  loop-tx = λ now.
+    (now.tx ≤ now.count)
+    × (length now.vals ≡ now.tx)
+    × UvarintsAt now.input.now now.start now.vals now.at
+    × (now.at ≤ length now.input.now);
+  loop-tx-measure = λ now. now.count - now.tx;
+}
+
+abbrev pub span-compute_origin_nums {𝓁} : span-compute_origin_nums-given {𝓁, _}
+span-compute_origin_nums = record {
+  loop-block = λ now.
+    (now.block ≤ now.block_count)
+    × (length now.origin_nums ≡ now.block_count)
+    × (now.block ≡ now.block_count → now.origin ≡ now.l1_origin_num)
+    × (now.block < now.block_count → (v : ℕ) → get_elem? now.origin_nums (now.block_count - 1) ≡ Some v → v ≡ now.l1_origin_num)
+    × ((i a b : ℕ) → now.block ≤ i → get_elem? now.origin_nums i ≡ Some a → get_elem? now.origin_nums (i + 1) ≡ Some b
+        → a + cond (test_bit (of_big_endian now.origin_bits.now) (i + 1)) 1 0 ≡ b)
+    × (now.block < now.block_count → (0 < now.block) → (b : ℕ) → get_elem? now.origin_nums now.block ≡ Some b
+        → now.origin + cond (test_bit (of_big_endian now.origin_bits.now) now.block) 1 0 ≡ b);
+  loop-block-measure = λ now. now.block;
+}
+
+abbrev pub span-build_span_txs {𝓁} : span-build_span_txs-given {𝓁, _}
+span-build_span_txs = record {
+  loop-tx = λ now.
+    (now.tx ≤ now.total)
+    × (length now.transactions ≡ now.tx)
+    × (now.to_index ≤ now.to_count)
+    × (now.legacy_index ≤ now.tx);
+  loop-tx-measure = λ now. now.total - now.tx;
+}
+
+abbrev pub span-assemble_span_batches {𝓁} : span-assemble_span_batches-given {𝓁, _}
+span-assemble_span_batches = record {
+  loop-block = λ now.
+    (now.block ≤ now.block_count)
+    × (length now.batches ≡ now.block)
+    × (now.tx_cursor ≡ sum_nats (take now.block now.block_tx_counts.now))
+    × (total_span_txs now.batches ≡ now.tx_cursor)
+    × SpanTimestampsSpec now.genesis_time now.rel_timestamp now.block_time now.batches
+    × ((i : ℕ) (e : SpanBatchElement) (orig : ℕ)
+        → get_elem? now.batches i ≡ Some e → get_elem? now.origin_nums.now i ≡ Some orig → e.epoch_num ≡ orig);
+  loop-block-measure = λ now. now.block_count - now.block;
+  loop-taken = λ now.
+    (now.taken ≤ now.count)
+    × (length now.block_txs ≡ now.taken)
+    × (now.tx_cursor ≡ sum_nats (take now.block now.block_tx_counts.now) + now.taken);
+  loop-taken-measure = λ now. now.count - now.taken;
+}
+
+abbrev pub validity-same_hash32 {𝓁} : validity-same_hash32-given {𝓁, _}
+validity-same_hash32 = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (nat_list_eq (take now.index now.a.now) (take now.index now.b.now) ≡ true);
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub validity-find_l2_block_by_number {𝓁} : validity-find_l2_block_by_number-given {𝓁, _}
+validity-find_l2_block_by_number = record {
+  loop-index = λ now.
+    (now.index ≤ length now.chain.now)
+    × (find_l2_by_num now.chain.now now.number ≡ find_l2_by_num (drop now.index now.chain.now) now.number);
+  loop-index-measure = λ now. length now.chain - now.index;
+}
+
+abbrev pub validity-find_l2_block_by_hash {𝓁} : validity-find_l2_block_by_hash-given {𝓁, _}
+validity-find_l2_block_by_hash = record {
+  loop-index = λ now.
+    (now.index ≤ length now.chain.now)
+    × (find_l2_by_hash now.chain.now now.hash.now ≡ find_l2_by_hash (drop now.index now.chain.now) now.hash.now);
+  loop-index-measure = λ now. length now.chain - now.index;
+}
+
+abbrev pub validity-check_transactions {𝓁} : validity-check_transactions-given {𝓁, _}
+validity-check_transactions = record {
+  loop-index = λ now.
+    (now.index ≤ length now.transactions.now)
+    × (check_txs_spec now.cfg.now now.transactions.now now.batch_timestamp
+       ≡ check_txs_spec now.cfg.now (drop now.index now.transactions.now) now.batch_timestamp);
+  loop-index-measure = λ now. length now.transactions - now.index;
+}
+
+abbrev pub validity-check_span_batch_prefix {𝓁} : validity-check_span_batch_prefix-given {𝓁, _}
+validity-check_span_batch_prefix = record {
+  loop-index = λ now.
+    (now.index ≤ length now.l1_origins.now)
+    × (now.origin_checked ≡ false)
+    × (find_l1_by_num now.l1_origins.now now.end_epoch_num ≡ find_l1_by_num (drop now.index now.l1_origins.now) now.end_epoch_num);
+  loop-index-measure = λ now. length now.l1_origins - now.index;
+}
+
+abbrev pub validity-span_batch_to_singular {𝓁} : validity-span_batch_to_singular-given {𝓁, _}
+validity-span_batch_to_singular = record {
+  loop-index = λ now.
+    (now.index ≤ length now.batch.now.batches)
+    × (now.origin_index ≤ length now.l1_origins.now)
+    × (span_to_singular_go now.batch.now.batches now.l1_origins.now 0 now.safe_head.now
+       ≡ elim (span_to_singular_go (drop now.index now.batch.now.batches) now.l1_origins.now now.origin_index now.safe_head.now) [
+           Ok rest ↦ Ok (now.singles ++ rest)
+         | Err err ↦ Err err
+         ]);
+  loop-index-measure = λ now. length now.batch.batches - now.index;
+  loop-cursor = λ now.
+    (now.origin_index ≤ now.cursor)
+    × (now.cursor ≤ length now.l1_origins.now)
+    × (now.found ≡ false)
+    × (find_l1_index_from (drop now.origin_index now.l1_origins.now) now.origin_index now.element.now.epoch_num
+       ≡ find_l1_index_from (drop now.cursor now.l1_origins.now) now.cursor now.element.now.epoch_num);
+  loop-cursor-measure = λ now. length now.l1_origins - now.cursor;
+}
+
+abbrev pub validity-read_be_u64 {𝓁} : validity-read_be_u64-given {𝓁, _}
+validity-read_be_u64 = record {
+  loop-index = λ now.
+    (now.index ≤ 8)
+    × (now.value ≡ of_big_endian (take now.index (drop now.at now.data.now)));
+  loop-index-measure = λ now. 8 - now.index;
+}
+
+abbrev pub validity-copy_hash32 {𝓁} : validity-copy_hash32-given {𝓁, _}
+validity-copy_hash32 = record {
+  loop-index = λ now.
+    (now.index ≤ 32)
+    × (take now.index now.out ≡ take now.index (drop now.at now.data.now));
+  loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub validity-l2_block_ref_from_l1_info {𝓁} : validity-l2_block_ref_from_l1_info-given {𝓁, _}
+validity-l2_block_ref_from_l1_info = record {
+  loop-index = λ now.
+    (now.index ≤ 24)
+    × (nat_list_eq (take now.index (drop 4 now.l1_info_calldata.now)) (replicate now.index 0) ≡ true)
+    × (nat_list_eq (take now.index (drop 132 now.l1_info_calldata.now)) (replicate now.index 0) ≡ true);
+  loop-index-measure = λ now. 24 - now.index;
+}

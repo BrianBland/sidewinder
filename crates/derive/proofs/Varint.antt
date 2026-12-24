@@ -1,0 +1,221 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.derive.specs use all_cont, uvarint, uvarint_go, varint_value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, drop, eqb, false, inl, inr, leb,
+    length, ltb, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_and-two-pow, eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_or,
+    test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-mul-two-pow-add_of_le,
+    test_bit-mul-two-pow-add_of_lt, test_bit-two-pow, test_bit-two-pow-sub-one, test_bit_def,
+    test_bit_of_lt-two-pow
+from native.List use drop-drop, length-append, length-drop, length-take, take-append-drop
+from native.Nat use div-div-eq-div-mul, pow-add
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub bit_and_127 : (b : ℕ) → bit_and b 127 ≡ b % 128
+bit_and_127 b = eq_of_test_bit-eq (bit_and b 127) (b % 128) (λ i.
+  grind only (test_bit-bit_and b 127 i, test_bit-two-pow-sub-one 7 i, test_bit-mod-two-pow 7 b i))
+
+pub bit_or_128_of_lt : (a : ℕ) → a < 128 → bit_or a 128 ≡ a + 128
+bit_or_128_of_lt a h = eq_of_test_bit-eq (bit_or a 128) (a + 128) (λ i.
+  let s : (i < 7) ⊎ (7 ≤ i) = omega in
+  elim s [
+    inl lt ↦ grind only (lt, h, test_bit-bit_or a 128 i, test_bit-two-pow 7 i, test_bit-mul-two-pow-add_of_lt 7 1 a i lt)
+  | inr ge ↦ grind only (ge, h, test_bit-bit_or a 128 i, test_bit-two-pow 7 i, test_bit_of_lt-two-pow 7 a i h ge, test_bit-mul-two-pow-add_of_le 7 1 a i h ge, test_bit-mul-two-pow 7 1 i)
+  ])
+
+pub bit_and_128_byte : (b : ℕ) → b < 256 → bit_and b 128 ≡ cond (ltb b 128) 0 128
+bit_and_128_byte b h =
+  let step : bit_and b 128 ≡ cond (test_bit b 7) 128 0 = bit_and-two-pow 7 b in
+  let tb : test_bit b 7 ≡ eqb (b / 128 % 2) 1 = test_bit_def b 7 in
+  grind only (h, step, tb)
+
+pub bit_or_add_shift : (k a b : ℕ) → a < 2 ^ k → bit_or a (b * 2 ^ k) ≡ a + b * 2 ^ k
+bit_or_add_shift k a b a_lt = eq_of_test_bit-eq (bit_or a (b * 2 ^ k)) (a + b * 2 ^ k) (λ i.
+  let split : (i < k) ⊎ (k ≤ i) = omega in
+  let comm : a + b * 2 ^ k ≡ b * 2 ^ k + a = omega in
+  let rw_comm : test_bit (a + b * 2 ^ k) i ≡ test_bit (b * 2 ^ k + a) i = ap (λ n. test_bit n i) comm in
+  elim split [
+    inl lt ↦ grind only (lt, a_lt, rw_comm, test_bit-bit_or a (b * 2 ^ k) i, test_bit-mul-two-pow k b i, test_bit-mul-two-pow-add_of_lt k b a i lt)
+  | inr ge ↦ grind only (ge, a_lt, rw_comm, test_bit-bit_or a (b * 2 ^ k) i, test_bit-mul-two-pow k b i, test_bit_of_lt-two-pow k a i a_lt ge, test_bit-mul-two-pow-add_of_le k b a i a_lt ge)
+  ])
+
+pub pow2_mul7 : (k : ℕ) → 2 ^ (k * 7) ≡ 128 ^ k
+pow2_mul7 zero = refl
+pow2_mul7 (suc k) =
+  let ih : 2 ^ (k * 7) ≡ 128 ^ k = pow2_mul7 k in
+  let e1 : suc k * 7 ≡ k * 7 + 7 = omega in
+  let e2 : 2 ^ (suc k * 7) ≡ 2 ^ (k * 7) * 2 ^ 7 = ap (λ n. 2 ^ n) e1 ∙ pow-add 2 (k * 7) 7 in
+  grind only (ih, e2)
+
+pub pow128_pos : (k : ℕ) → 0 < 128 ^ k
+pow128_pos zero = omega
+pow128_pos (suc k) =
+  let ih : 0 < 128 ^ k = pow128_pos k in
+  omega
+
+pub uvarint_go_fuel : (f g n : ℕ) → 0 < f → n < 128 ^ f → f ≤ g → uvarint_go f n ≡ uvarint_go g n
+uvarint_go_fuel zero g n hf _ _ = absurd omega
+uvarint_go_fuel (suc f) zero n _ _ le = absurd omega
+uvarint_go_fuel (suc f) (suc g) n _ h le =
+  let split : (n < 128) ⊎ (128 ≤ n) = omega in
+  elim split [
+    inl lt ↦ grind only (lt)
+  | inr ge ↦
+      let sub_lt : n / 128 < 128 ^ f = omega in
+      let sub_pos : 0 < n / 128 = omega in
+      let f_pos : 0 < f =
+        let c : (f ≡ 0) ⊎ (0 < f) = omega in
+        elim c [
+          inl z ↦
+            let bound : n / 128 < 128 ^ 0 = subst (λ k. n / 128 < 128 ^ k) z sub_lt in
+            absurd omega
+        | inr p ↦ p
+        ] in
+      let ih : uvarint_go f (n / 128) ≡ uvarint_go g (n / 128) = uvarint_go_fuel f g (n / 128) f_pos sub_lt omega in
+      grind only (ge, ih)
+  ]
+
+pub uvarint_go_nonempty : (f n : ℕ) → 0 < f → uvarint_go f n ≡ [] → ⊥
+uvarint_go_nonempty zero _ h _ = absurd omega
+uvarint_go_nonempty (suc f) n _ eq =
+  let split : (n < 128) ⊎ (128 ≤ n) = omega in
+  elim split [
+    inl lt ↦ grind only (lt, eq)
+  | inr ge ↦ grind only (ge, eq)
+  ]
+
+pub varint_value_snoc : (p : List ℕ) (b : ℕ) → varint_value (p ++ [ b ]) ≡ varint_value p + (b % 128) * 128 ^ length p
+varint_value_snoc [] b = omega
+varint_value_snoc (x ∷ xs) b =
+  let ih : varint_value (xs ++ [ b ]) ≡ varint_value xs + (b % 128) * 128 ^ length xs = varint_value_snoc xs b in
+  omega
+
+pub varint_value_lt : (p : List ℕ) → varint_value p < 128 ^ length p
+varint_value_lt [] = omega
+varint_value_lt (x ∷ xs) =
+  let ih : varint_value xs < 128 ^ length xs = varint_value_lt xs in
+  omega
+
+pub all_cont_snoc : (p : List ℕ) (b : ℕ) → all_cont p ≡ true → 128 ≤ b → b < 256 → all_cont (p ++ [ b ]) ≡ true
+all_cont_snoc [] b _ lo hi = grind only (lo, hi)
+all_cont_snoc (x ∷ xs) b h lo hi =
+  let ih : all_cont (xs ++ [ b ]) ≡ true = all_cont_snoc xs b (grind only (h)) lo hi in
+  grind only (h, ih)
+
+pub uvarint_of_prefix : (f : ℕ) (p : List ℕ) (last : ℕ)
+    → length p < f → all_cont p ≡ true → last < 128 → ((length p ≡ 0) ⊎ (0 < last))
+    → uvarint_go f (varint_value p + last * 128 ^ length p) ≡ p ++ [ last ]
+uvarint_of_prefix zero p _ lt _ _ _ = absurd omega
+uvarint_of_prefix (suc f) [] last _ _ h_last _ =
+  let eq : varint_value [] + last * 128 ^ 0 ≡ last = omega in
+  ap (uvarint_go (suc f)) eq ∙ grind only (h_last)
+uvarint_of_prefix (suc f) (x ∷ xs) last lt cont h_last nz =
+  let pos_last : 0 < last = elim nz [ inl z ↦ absurd omega | inr p ↦ p ] in
+  let h_x : (128 ≤ x) × (x < 256) × (all_cont xs ≡ true) = grind only (cont) in
+  let inner : ℕ = varint_value xs + last * 128 ^ length xs in
+  let p_pos : 0 < 128 ^ length xs = pow128_pos (length xs) in
+  let inner_pos : 0 < inner = grind only (p_pos, pos_last) in
+  let n_eq : varint_value (x ∷ xs) + last * 128 ^ length (x ∷ xs) ≡ x % 128 + 128 * inner = omega in
+  let ih : uvarint_go f inner ≡ xs ++ [ last ] =
+    uvarint_of_prefix f xs last omega h_x.2 h_last (inr pos_last) in
+  let mod_eq : (x % 128 + 128 * inner) % 128 + 128 ≡ x = omega in
+  let div_eq : (x % 128 + 128 * inner) / 128 ≡ inner = omega in
+  let ge128 : 128 ≤ x % 128 + 128 * inner = omega in
+  ap (uvarint_go (suc f)) n_eq ∙ grind only (ge128, mod_eq, div_eq, ih)
+
+pub uvarint_split_prefix : (f n : ℕ) (p after tail : List ℕ)
+    → 0 < f → n < 128 ^ f → all_cont p ≡ true → uvarint_go f n ++ tail ≡ p ++ after
+    → (length p < f)
+      × (n ≡ varint_value p + (n / 128 ^ length p) * 128 ^ length p)
+      × (after ≡ uvarint_go (f - length p) (n / 128 ^ length p) ++ tail)
+      × (0 < length p → 0 < n / 128 ^ length p)
+uvarint_split_prefix zero _ _ _ _ hf _ _ _ = absurd omega
+uvarint_split_prefix (suc f) n [] after tail _ _ _ eq =
+  let e1 : n ≡ 0 + n / 1 * 1 = omega in
+  let e2 : f + 1 - 0 ≡ suc f = omega in
+  (omega, e1, grind only (eq, e2), λ h. absurd omega)
+uvarint_split_prefix (suc f) n (x ∷ xs) after tail _ hn cont eq =
+  let h_x : (128 ≤ x) × (x < 256) × (all_cont xs ≡ true) = grind only (cont) in
+  let split : (n < 128) ⊎ (128 ≤ n) = omega in
+  elim split [
+    inl lt ↦
+      let step : uvarint_go (suc f) n ++ tail ≡ n ∷ tail = grind only (lt) in
+      let head_eq : n ≡ x = grind only (step, eq) in
+      absurd omega
+  | inr ge ↦
+      let step : uvarint_go (suc f) n ++ tail ≡ (n % 128 + 128) ∷ (uvarint_go f (n / 128) ++ tail) = grind only (ge) in
+      let parts : (n % 128 + 128 ≡ x) × (uvarint_go f (n / 128) ++ tail ≡ xs ++ after) = grind only (step, eq) in
+      let sub_lt : n / 128 < 128 ^ f = omega in
+      let sub_pos : 0 < n / 128 = omega in
+      let f_pos : 0 < f =
+        let c : (f ≡ 0) ⊎ (0 < f) = omega in
+        elim c [
+          inl z ↦
+            let bound : n / 128 < 128 ^ 0 = subst (λ k. n / 128 < 128 ^ k) z sub_lt in
+            absurd omega
+        | inr p ↦ p
+        ] in
+      let ih = uvarint_split_prefix f (n / 128) xs after tail f_pos sub_lt h_x.2 parts.1 in
+      let pow_step : 128 * 128 ^ length xs ≡ 128 ^ length (x ∷ xs) = omega in
+      let div_eq : (n / 128) / 128 ^ length xs ≡ n / 128 ^ length (x ∷ xs) =
+        div-div-eq-div-mul n 128 (128 ^ length xs) ∙ ap (λ k. n / k) pow_step in
+      let sub_eq : suc f - suc (length xs) ≡ f - length xs = omega in
+      let xmod : x % 128 ≡ n % 128 = omega in
+      let n_val : n ≡ varint_value (x ∷ xs) + (n / 128 ^ length (x ∷ xs)) * 128 ^ length (x ∷ xs) =
+        grind only (xmod, ih.1, div_eq) in
+      let after_eq : after ≡ uvarint_go (suc f - length (x ∷ xs)) (n / 128 ^ length (x ∷ xs)) ++ tail =
+        grind only (ih.2, div_eq, sub_eq) in
+      let nz_q : 0 < length (x ∷ xs) → 0 < n / 128 ^ length (x ∷ xs) = λ _.
+        let cxs : (length xs ≡ 0) ⊎ (0 < length xs) = omega in
+        elim cxs [
+          inl z ↦
+            let d1 : (n / 128) / 128 ^ 0 ≡ n / 128 = omega in
+            let d2 : (n / 128) / 128 ^ length xs ≡ n / 128 = subst (λ k. (n / 128) / 128 ^ k ≡ n / 128) (sym z) d1 in
+            grind only (sub_pos, div_eq, d2)
+        | inr p ↦
+            let qpos : 0 < (n / 128) / 128 ^ length xs = ih.3 p in
+            grind only (qpos, div_eq)
+        ] in
+      (omega, n_val, after_eq, nz_q)
+  ]
+
+pub pow128_le_8 : (idx : ℕ) → idx ≤ 8 → 128 ^ idx ≤ 128 ^ 8
+pow128_le_8 idx h =
+  let c : (idx ≡ 0) ⊎ (idx ≡ 1) ⊎ (idx ≡ 2) ⊎ (idx ≡ 3) ⊎ (idx ≡ 4) ⊎ (idx ≡ 5) ⊎ (idx ≡ 6) ⊎ (idx ≡ 7) ⊎ (idx ≡ 8) = omega in
+  elim c [ inl e ↦ grind only (e) | inr c1 ↦ elim c1 [ inl e ↦ grind only (e) | inr c2 ↦ elim c2 [ inl e ↦ grind only (e) | inr c3 ↦ elim c3 [ inl e ↦ grind only (e) | inr c4 ↦ elim c4 [ inl e ↦ grind only (e) | inr c5 ↦ elim c5 [ inl e ↦ grind only (e) | inr c6 ↦ elim c6 [ inl e ↦ grind only (e) | inr c7 ↦ elim c7 [ inl e ↦ grind only (e) | inr e ↦ grind only (e) ] ] ] ] ] ] ] ]
+
+pub pow128_le_9 : (idx : ℕ) → idx ≤ 9 → 128 ^ idx ≤ 128 ^ 9
+pow128_le_9 idx h =
+  let split : (idx ≤ 8) ⊎ (idx ≡ 9) = omega in
+  elim split [
+    inl le8 ↦ omega (pow128_le_8 idx le8)
+  | inr eq9 ↦ grind only (eq9)
+  ]
+
+pub varint_or_mod64 : (idx v b : ℕ)
+    → idx ≤ 9 → v < 2 ^ (idx * 7) → b < 128
+    → bit_or v ((b * 2 ^ (idx * 7)) % 2 ^ 64) ≡ (v + b * 128 ^ idx) % 2 ^ 64
+varint_or_mod64 idx v b hidx hv hb =
+  let pow_eq : 2 ^ (idx * 7) ≡ 128 ^ idx = pow2_mul7 idx in
+  let split : (idx ≤ 8) ⊎ (idx ≡ 9) = omega in
+  elim split [
+    inl le8 ↦
+      let p_le : 128 ^ idx ≤ 128 ^ 8 = pow128_le_8 idx le8 in
+      let prod_lt : b * 2 ^ (idx * 7) < 2 ^ 64 = grind only (pow_eq, p_le, hb) in
+      let sum_lt : v + b * 128 ^ idx < 2 ^ 64 = grind only (hv, pow_eq, p_le, hb) in
+      let s1 : (b * 2 ^ (idx * 7)) % 2 ^ 64 ≡ b * 2 ^ (idx * 7) = grind only (prod_lt) in
+      let s2 : bit_or v (b * 2 ^ (idx * 7)) ≡ v + b * 2 ^ (idx * 7) = bit_or_add_shift (idx * 7) v b hv in
+      grind only (s1, s2, pow_eq, sum_lt)
+  | inr eq9 ↦
+      let p9 : 2 ^ (idx * 7) ≡ 2 ^ 63 = grind only (eq9) in
+      let p128 : 128 ^ idx ≡ 2 ^ 63 = grind only (eq9) in
+      let hv63 : v < 2 ^ 63 = grind only (hv, p9) in
+      let s1 : (b * 2 ^ (idx * 7)) % 2 ^ 64 ≡ (b % 2) * 2 ^ 63 = grind only (p9) in
+      let s2 : bit_or v ((b % 2) * 2 ^ 63) ≡ v + (b % 2) * 2 ^ 63 = bit_or_add_shift 63 v (b % 2) hv63 in
+      let s3 : (v + b * 128 ^ idx) % 2 ^ 64 ≡ v + (b % 2) * 2 ^ 63 = grind only (p128, hv63) in
+      grind only (s1, s2, s3)
+  ]

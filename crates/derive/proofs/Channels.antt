@@ -1,0 +1,255 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.derive.specs use
+    AllChannelId, AllNumsLe, DistinctNumbers, WellFormedChannel, all_present_below,
+    channel_frames_size, concat_frames, frame_by_number, frame_size, has_frame_num,
+    prune_frames_above
+from Rattle.derive.types use frame-Frame as Frame
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl,
+    take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop-drop, drop_left, get_elem?, length-append, length-take_of_le, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub has_frame_num_append : (xs ys : List Frame) (n : ℕ)
+    → has_frame_num (xs ++ ys) n ≡ (has_frame_num xs n || has_frame_num ys n)
+has_frame_num_append [] ys n = refl
+has_frame_num_append (x ∷ xs) ys n = grind only (has_frame_num_append xs ys n)
+
+pub frame_by_number_append_miss : (xs ys : List Frame) (n : ℕ)
+    → has_frame_num xs n ≡ false → frame_by_number (xs ++ ys) n ≡ frame_by_number ys n
+frame_by_number_append_miss [] _ _ _ = refl
+frame_by_number_append_miss (x ∷ xs) ys n h =
+  let parts : (eqb x.number n ≡ false) × (has_frame_num xs n ≡ false) = grind only (h) in
+  grind only (parts.0, frame_by_number_append_miss xs ys n parts.1)
+
+pub frame_by_number_none_of_has_false : (fs : List Frame) (n : ℕ)
+    → has_frame_num fs n ≡ false → frame_by_number fs n ≡ None
+frame_by_number_none_of_has_false [] _ _ = refl
+frame_by_number_none_of_has_false (x ∷ xs) n h =
+  let parts : (eqb x.number n ≡ false) × (has_frame_num xs n ≡ false) = grind only (h) in
+  grind only (parts.0, frame_by_number_none_of_has_false xs n parts.1)
+
+pub channel_frames_size_append : (xs ys : List Frame)
+    → channel_frames_size (xs ++ ys) ≡ channel_frames_size xs + channel_frames_size ys
+channel_frames_size_append [] ys = omega
+channel_frames_size_append (x ∷ xs) ys =
+  let ih = channel_frames_size_append xs ys in
+  omega
+
+pub channel_frames_size_ge_at : (fs : List Frame) (i : ℕ) (f : Frame)
+    → get_elem? fs i ≡ Some f → frame_size f ≤ channel_frames_size fs
+channel_frames_size_ge_at [] _ _ h = absurd (grind only (h))
+channel_frames_size_ge_at (x ∷ xs) zero f h =
+  let xf : x ≡ f = grind only (h) in
+  grind only (xf)
+channel_frames_size_ge_at (x ∷ xs) (suc i) f h =
+  let ih = channel_frames_size_ge_at xs i f h in
+  omega
+
+pub channel_frames_size_remove_at : (fs : List Frame) (i : ℕ) (f : Frame)
+    → get_elem? fs i ≡ Some f
+    → channel_frames_size (take i fs ++ drop (i + 1) fs) + frame_size f ≡ channel_frames_size fs
+channel_frames_size_remove_at fs i f hf =
+  let d = drop_next fs i hf in
+  let split : fs ≡ take i fs ++ f ∷ drop (i + 1) fs =
+    sym (take-append-drop i fs) ∙ ap (λ t. take i fs ++ t) d in
+  let s1 = channel_frames_size_append (take i fs) (f ∷ drop (i + 1) fs) in
+  let s2 = channel_frames_size_append (take i fs) (drop (i + 1) fs) in
+  grind only (split, s1, s2)
+
+pub prune_frames_above_noop : (limit : ℕ) (fs : List Frame)
+    → AllNumsLe limit fs → has_frame_num fs limit ≡ false → prune_frames_above limit fs ≡ fs
+prune_frames_above_noop _ [] _ _ = refl
+prune_frames_above_noop limit (x ∷ xs) le miss =
+  let parts : (eqb x.number limit ≡ false) × (has_frame_num xs limit ≡ false) = grind only (miss) in
+  let lt : x.number < limit = grind only (le.0, parts.0) in
+  let ih = prune_frames_above_noop limit xs le.1 parts.1 in
+  grind only (lt, ih)
+
+pub prune_has_frame_num_false : (limit : ℕ) (fs : List Frame) (n : ℕ)
+    → has_frame_num fs n ≡ false → has_frame_num (prune_frames_above limit fs) n ≡ false
+prune_has_frame_num_false _ [] _ _ = refl
+prune_has_frame_num_false limit (x ∷ xs) n h =
+  let parts : (eqb x.number n ≡ false) × (has_frame_num xs n ≡ false) = grind only (h) in
+  let ih = prune_has_frame_num_false limit xs n parts.1 in
+  let c : (x.number < limit) ⊎ (limit ≤ x.number) = omega in
+  elim c [
+    inl lt ↦ grind only (lt, parts.0, ih)
+  | inr ge ↦ grind only (ge, ih)
+  ]
+
+pub prune_distinct : (limit : ℕ) (fs : List Frame) → DistinctNumbers fs → DistinctNumbers (prune_frames_above limit fs)
+prune_distinct _ [] _ = tt
+prune_distinct limit (x ∷ xs) d =
+  let ih = prune_distinct limit xs d.1 in
+  let c : (x.number < limit) ⊎ (limit ≤ x.number) = omega in
+  elim c [
+    inl lt ↦ grind only (lt, prune_has_frame_num_false limit xs x.number d.0, ih)
+  | inr ge ↦ grind only (ge, ih)
+  ]
+
+pub prune_all_id : (limit : ℕ) (cid : List ℕ) (fs : List Frame) → AllChannelId cid fs → AllChannelId cid (prune_frames_above limit fs)
+prune_all_id _ _ [] _ = tt
+prune_all_id limit cid (x ∷ xs) h =
+  let ih = prune_all_id limit cid xs h.1 in
+  let c : (x.number < limit) ⊎ (limit ≤ x.number) = omega in
+  elim c [
+    inl lt ↦ grind only (lt, h.0, ih)
+  | inr ge ↦ grind only (ge, ih)
+  ]
+
+pub prune_all_nums_le : (limit : ℕ) (fs : List Frame) → AllNumsLe limit (prune_frames_above limit fs)
+prune_all_nums_le _ [] = tt
+prune_all_nums_le limit (x ∷ xs) =
+  let ih = prune_all_nums_le limit xs in
+  let c : (x.number < limit) ⊎ (limit ≤ x.number) = omega in
+  elim c [
+    inl lt ↦ grind only (lt, ih)
+  | inr ge ↦ grind only (ge, ih)
+  ]
+
+pub distinct_snoc : (fs : List Frame) (f : Frame)
+    → DistinctNumbers fs → has_frame_num fs f.number ≡ false → DistinctNumbers (fs ++ [ f ])
+distinct_snoc [] _ _ _ = (refl, tt)
+distinct_snoc (x ∷ xs) f d miss =
+  let parts : (eqb x.number f.number ≡ false) × (has_frame_num xs f.number ≡ false) = grind only (miss) in
+  let ih = distinct_snoc xs f d.1 parts.1 in
+  let mx : has_frame_num (xs ++ [ f ]) x.number ≡ false =
+    has_frame_num_append xs [ f ] x.number ∙ grind only (d.0, parts.0) in
+  (mx, ih)
+
+pub all_id_snoc : (cid : List ℕ) (fs : List Frame) (f : Frame)
+    → AllChannelId cid fs → f.id ≡ cid → AllChannelId cid (fs ++ [ f ])
+all_id_snoc _ [] _ _ eq = (eq, tt)
+all_id_snoc cid (x ∷ xs) f h eq = (h.0, all_id_snoc cid xs f h.1 eq)
+
+pub all_nums_le_snoc : (limit : ℕ) (fs : List Frame) (f : Frame)
+    → AllNumsLe limit fs → f.number ≤ limit → AllNumsLe limit (fs ++ [ f ])
+all_nums_le_snoc _ [] _ _ le = (le, tt)
+all_nums_le_snoc limit (x ∷ xs) f h le = (h.0, all_nums_le_snoc limit xs f h.1 le)
+
+pub all_nums_le_weaken : (a b : ℕ) (fs : List Frame) → a ≤ b → AllNumsLe a fs → AllNumsLe b fs
+all_nums_le_weaken _ _ [] _ _ = tt
+all_nums_le_weaken a b (x ∷ xs) le h = (omega (le, h.0), all_nums_le_weaken a b xs le h.1)
+
+pub all_present_below_false_of_miss : (fs : List Frame) (k n : ℕ)
+    → k < n → has_frame_num fs k ≡ false → all_present_below fs n ≡ false
+all_present_below_false_of_miss _ _ zero lt _ = absurd omega
+all_present_below_false_of_miss fs k (suc n) lt miss =
+  let c : (k ≡ n) ⊎ (k < n) = omega in
+  elim c [
+    inl eq ↦ grind only (eq, miss)
+  | inr ltn ↦ grind only (all_present_below_false_of_miss fs k n ltn miss)
+  ]
+
+abbrev pub remove_num : ℕ → List Frame → List Frame
+remove_num _ [] = []
+remove_num num (x ∷ xs) = cond (eqb x.number num) (remove_num num xs) (x ∷ remove_num num xs)
+
+pub remove_num_has : (num k : ℕ) (fs : List Frame)
+    → has_frame_num (remove_num num fs) k ≡ cond (eqb k num) false (has_frame_num fs k)
+remove_num_has _ _ [] = grind
+remove_num_has num k (x ∷ xs) =
+  let ih = remove_num_has num k xs in
+  let c1 : (x.number ≡ num) ⊎ (x.number ≢ num) = omega in
+  let c2 : (k ≡ num) ⊎ (k ≢ num) = omega in
+  elim c1 [
+    inl eq ↦ elim c2 [ inl ek ↦ grind only (eq, ek, ih) | inr nek ↦ grind only (eq, nek, ih) ]
+  | inr ne ↦ elim c2 [ inl ek ↦ grind only (ne, ek, ih) | inr nek ↦ grind only (ne, nek, ih) ]
+  ]
+
+pub remove_num_distinct : (num : ℕ) (fs : List Frame) → DistinctNumbers fs → DistinctNumbers (remove_num num fs)
+remove_num_distinct _ [] _ = tt
+remove_num_distinct num (x ∷ xs) d =
+  let ih = remove_num_distinct num xs d.1 in
+  let c : (x.number ≡ num) ⊎ (x.number ≢ num) = omega in
+  elim c [
+    inl eq ↦ grind only (eq, ih)
+  | inr ne ↦
+      let h = remove_num_has num x.number xs in
+      grind only (ne, h, d.0, ih)
+  ]
+
+pub remove_num_length : (num : ℕ) (fs : List Frame)
+    → DistinctNumbers fs → has_frame_num fs num ≡ true → length fs ≡ length (remove_num num fs) + 1
+remove_num_length _ [] _ h = absurd (grind only (h))
+remove_num_length num (x ∷ xs) d h =
+  let c : (x.number ≡ num) ⊎ (x.number ≢ num) = omega in
+  elim c [
+    inl eq ↦
+      let no_xs : has_frame_num xs num ≡ false = subst (λ n. has_frame_num xs n ≡ false) eq d.0 in
+      let noop : remove_num num xs ≡ xs = remove_num_noop num xs no_xs in
+      grind only (eq, noop)
+  | inr ne ↦
+      let hxs : has_frame_num xs num ≡ true = grind only (ne, h) in
+      let ih = remove_num_length num xs d.1 hxs in
+      grind only (ne, ih)
+  ]
+  where
+    remove_num_noop : (m : ℕ) (l : List Frame) → has_frame_num l m ≡ false → remove_num m l ≡ l
+    remove_num_noop _ [] _ = refl
+    remove_num_noop m (y ∷ ys) hm =
+      let parts : (eqb y.number m ≡ false) × (has_frame_num ys m ≡ false) = grind only (hm) in
+      grind only (parts.0, remove_num_noop m ys parts.1)
+
+pub remove_num_all_nums_le : (m : ℕ) (fs : List Frame) → AllNumsLe (suc m) fs → AllNumsLe m (remove_num (suc m) fs)
+remove_num_all_nums_le _ [] _ = tt
+remove_num_all_nums_le m (x ∷ xs) le =
+  let ih = remove_num_all_nums_le m xs le.1 in
+  let c : (x.number ≡ suc m) ⊎ (x.number ≤ m) = omega le.0 in
+  elim c [
+    inl eq ↦ grind only (eq, ih)
+  | inr lem ↦ grind only (lem, ih)
+  ]
+
+pub remove_num_zero_nil : (fs : List Frame) → AllNumsLe 0 fs → remove_num 0 fs ≡ []
+remove_num_zero_nil [] _ = refl
+remove_num_zero_nil (x ∷ xs) le =
+  let z : x.number ≡ 0 = omega le.0 in
+  grind only (z, remove_num_zero_nil xs le.1)
+
+pub remove_num_all_present : (num n : ℕ) (fs : List Frame)
+    → n ≤ num → all_present_below fs n ≡ true → all_present_below (remove_num num fs) n ≡ true
+remove_num_all_present _ zero _ _ _ = refl
+remove_num_all_present num (suc n) fs le pres =
+  let parts : (all_present_below fs n ≡ true) × (has_frame_num fs n ≡ true) = grind only (pres) in
+  let ih = remove_num_all_present num n fs omega parts.0 in
+  let h = remove_num_has num n fs in
+  grind only (le, ih, h, parts.1)
+
+pub distinct_all_present_length : (last : ℕ) (fs : List Frame)
+    → DistinctNumbers fs → AllNumsLe last fs → all_present_below fs (suc last) ≡ true
+    → length fs ≡ suc last
+distinct_all_present_length zero fs d le pres =
+  let h0 : has_frame_num fs 0 ≡ true = grind only (pres) in
+  let rl = remove_num_length 0 fs d h0 in
+  let zn = remove_num_zero_nil fs le in
+  grind only (rl, zn)
+distinct_all_present_length (suc m) fs d le pres =
+  let parts : (all_present_below fs (suc m) ≡ true) × (has_frame_num fs (suc m) ≡ true) = grind only (pres) in
+  let rl = remove_num_length (suc m) fs d parts.1 in
+  let fs' = remove_num (suc m) fs in
+  let d' = remove_num_distinct (suc m) fs d in
+  let le' = remove_num_all_nums_le m fs le in
+  let pres' = remove_num_all_present (suc m) (suc m) fs omega parts.0 in
+  let ih = distinct_all_present_length m fs' d' le' pres' in
+  grind only (rl, ih)
+
+pub concat_frames_none_of_miss : (fs : List Frame) (k n : ℕ)
+    → k < n → frame_by_number fs k ≡ None → concat_frames fs n ≡ None
+concat_frames_none_of_miss _ _ zero lt _ = absurd omega
+concat_frames_none_of_miss fs k (suc n) lt miss =
+  let c : (k ≡ n) ⊎ (k < n) = omega in
+  elim c [
+    inl eq ↦
+      let m : frame_by_number fs n ≡ None = subst (λ j. frame_by_number fs j ≡ None) eq miss in
+      elim (concat_frames fs n) as (λ r. elim r [ None ↦ None | Some prefix ↦ elim (frame_by_number fs n) [ None ↦ None | Some f ↦ Some (prefix ++ f.data) ] ] ≡ None) [
+        None ↦ refl
+      | Some _ ↦ grind only (m)
+      ]
+  | inr ltn ↦
+      let ih = concat_frames_none_of_miss fs k n ltn miss in
+      grind only (ih)
+  ]

@@ -968,3 +968,37 @@ fn a_block_after_denim_says_its_milliseconds_in_its_second_transaction() {
     assert!(crate::base_time_holds(chain, start - 1, &[first]));
     assert!(crate::base_time_holds(chain, chain.genesis_l2_number, &[]));
 }
+
+#[test]
+fn uvarint_tenth_byte_wraps_mod_u64_and_refuses_eleventh() {
+    let tenth_7f = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f];
+    assert_eq!(crate::varint::read_uvarint(&tenth_7f, 0), Some((1u64 << 63, 10)));
+    let tenth_02 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    assert_eq!(crate::varint::read_uvarint(&tenth_02, 0), Some((0, 10)));
+    let tenth_ff_7f = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+    assert_eq!(crate::varint::read_uvarint(&tenth_ff_7f, 0), Some((u64::MAX, 10)));
+    let eleventh = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+    assert_eq!(crate::varint::read_uvarint(&eleventh, 0), None);
+    assert_eq!(crate::varint::read_uvarint(&[0x80, 0x80], 0), None);
+    assert_eq!(crate::varint::read_uvarint(&[0x80, 0x00], 0), None);
+    for value in [0u64, 1, 127, 128, 16383, 16384, u32::MAX as u64, u64::MAX] {
+        let mut encoded = Vec::new();
+        crate::varint::write_uvarint(&mut encoded, value);
+        assert_eq!(crate::varint::read_uvarint(encoded.as_slice(), 0), Some((value, encoded.len())));
+    }
+}
+
+#[test]
+fn decode_frame_rejects_offset_past_end_and_prune_rechecks_prior_channel() {
+    assert_eq!(crate::frame::decode_frame(&[], 1), Err(crate::frame::FrameError::DataTooShort));
+    assert_eq!(crate::frame::decode_frame(&[0; 23], 24), Err(crate::frame::FrameError::DataTooShort));
+    let mut queue = vec![
+        Frame { id: [2u8; 16], number: 0, data: vec![1], is_last: true },
+        Frame { id: [1u8; 16], number: 0, data: vec![2], is_last: false },
+        Frame { id: [2u8; 16], number: 0, data: vec![3], is_last: true },
+    ];
+    crate::frame::prune_frame_queue(&mut queue);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, [2u8; 16]);
+    assert_eq!(queue[0].data, vec![1]);
+}

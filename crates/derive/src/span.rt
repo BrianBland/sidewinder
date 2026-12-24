@@ -1,0 +1,922 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+ghost { from native.Bits use test_bit };
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian };
+ghost { from Rattle.rlp.specs use Framed, IsFrameAt, IsScalar, IsString, NoFrameAt, encoded, scalar as rlp_scalar, sequence as rlp_sequence, string as rlp_string, trimmed as rlp_trimmed };
+
+use std::marker::Model;
+
+use crate::batch::BatchError;
+use crate::config::MAX_SPAN_BATCH_ELEMENTS;
+use crate::varint::read_uvarint;
+
+pub const LEGACY_TX_TYPE: u8 = 0x00;
+pub const EIP2930_TX_TYPE: u8 = 0x01;
+pub const EIP1559_TX_TYPE: u8 = 0x02;
+pub const EIP7702_TX_TYPE: u8 = 0x04;
+pub const BASE_TX_TYPE: u8 = 0x79;
+pub const DEPOSIT_TX_TYPE: u8 = 0x7e;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SpanBatchElement {
+    pub epoch_num: u64,
+    pub timestamp: u64,
+    pub transactions: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SpanBatch {
+    pub parent_check: [u8; 20],
+    pub l1_origin_check: [u8; 20],
+    pub batches: Vec<SpanBatchElement>,
+}
+
+impl SpanBatch {
+    pub fn starting_timestamp(&self) -> u64
+        ensures { (e : types.span-SpanBatchElement) → get_elem? self.now.batches 0 ≡ Some e → result ≡ e.timestamp }
+        total_if { ⊤ }
+        panics_only_if { length self.now.batches ≡ 0 }
+    {
+        self.batches[0].timestamp
+    }
+
+    pub fn final_timestamp(&self) -> u64
+        ensures { (e : types.span-SpanBatchElement) → get_elem? self.now.batches (length self.now.batches - 1) ≡ Some e → result ≡ e.timestamp }
+        total_if { ⊤ }
+        panics_only_if { length self.now.batches ≡ 0 }
+    {
+        self.batches[self.batches.len() - 1].timestamp
+    }
+
+    pub fn starting_epoch_num(&self) -> u64
+        ensures { (e : types.span-SpanBatchElement) → get_elem? self.now.batches 0 ≡ Some e → result ≡ e.epoch_num }
+        total_if { ⊤ }
+        panics_only_if { length self.now.batches ≡ 0 }
+    {
+        self.batches[0].epoch_num
+    }
+
+    pub fn final_epoch_num(&self) -> u64
+        ensures { (e : types.span-SpanBatchElement) → get_elem? self.now.batches (length self.now.batches - 1) ≡ Some e → result ≡ e.epoch_num }
+        total_if { ⊤ }
+        panics_only_if { length self.now.batches ≡ 0 }
+    {
+        self.batches[self.batches.len() - 1].epoch_num
+    }
+
+    #[total]
+    pub fn check_origin_hash(&self, hash: &[u8; 32]) -> bool
+        ensures { result ≡ specs.nat_list_eq self.now.l1_origin_check (take 20 hash.now) }
+    {
+        prefix_matches(&self.l1_origin_check, hash)
+    }
+
+    #[total]
+    pub fn check_parent_hash(&self, hash: &[u8; 32]) -> bool
+        ensures { result ≡ specs.nat_list_eq self.now.parent_check (take 20 hash.now) }
+    {
+        prefix_matches(&self.parent_check, hash)
+    }
+}
+
+#[total]
+fn prefix_matches(check: &[u8; 20], hash: &[u8; 32]) -> bool
+    ensures { result ≡ specs.nat_list_eq check.now (take 20 hash.now) }
+{
+    let mut index = 0;
+    while index < 20 {
+        if check[index] != hash[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+pub struct Bits<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Model for Bits<'a> {
+    ghost Value = { List ℕ };
+    ghost Bits = { λ bytes. bytes.now };
+}
+
+impl<'a> Bits<'a> {
+    pub fn decode(input: &'a [u8], at: usize, bit_length: usize) -> Result<(Bits<'a>, usize), BatchError>
+        ensures short {
+            length input.now < at + specs.ceil_div8 bit_length
+                → result ≡ Err types.batch-BatchError.BitfieldTooShort
+        }
+        ensures long {
+            at + specs.ceil_div8 bit_length ≤ length input.now
+                → 2 ^ bit_length ≤ of_big_endian (take (specs.ceil_div8 bit_length) (drop at input.now))
+                → result ≡ Err types.batch-BatchError.BitfieldTooLong
+        }
+        ensures ok {
+            at + specs.ceil_div8 bit_length ≤ length input.now
+                → of_big_endian (take (specs.ceil_div8 bit_length) (drop at input.now)) < 2 ^ bit_length
+                → result ≡ Ok (take (specs.ceil_div8 bit_length) (drop at input.now), at + specs.ceil_div8 bit_length)
+        }
+        ensures ok_sound {
+            (bs : List ℕ) (end : ℕ) → result ≡ Ok (bs, end)
+                → (end ≡ at + specs.ceil_div8 bit_length)
+                  × (end ≤ length input.now)
+                  × (bs ≡ take (specs.ceil_div8 bit_length) (drop at input.now))
+                  × (length bs ≡ specs.ceil_div8 bit_length)
+                  × (of_big_endian bs < 2 ^ bit_length)
+                  × (specs.popcount_bytes bs ≤ bit_length)
+        }
+        total_if { ⊤ }
+        panics_only_if { (length input.now < at) ⊎ (2 ^ usize_bits ≤ 8 * specs.ceil_div8 bit_length) }
+    {
+        let byte_length = bit_length / 8 + if bit_length % 8 != 0 { 1 } else { 0 };
+        if input.len() - at < byte_length {
+            return Err(BatchError::BitfieldTooShort);
+        }
+        let bits = Bits { bytes: &input[at..at + byte_length] };
+        if bits.bit_len() > bit_length {
+            return Err(BatchError::BitfieldTooLong);
+        }
+        Ok((bits, at + byte_length))
+    }
+
+    #[total]
+    pub fn get(&self, index: usize) -> Option<bool>
+        ensures in_range { index < 8 * length self.now → result ≡ Some (test_bit (of_big_endian self.now) index) }
+        ensures out_of_range { 8 * length self.now ≤ index → result ≡ None }
+    {
+        let byte_index = index / 8;
+        if byte_index >= self.bytes.len() {
+            return None;
+        }
+        let byte = self.bytes[self.bytes.len() - byte_index - 1];
+        Some(byte & (1u8 << (index % 8)) != 0)
+    }
+
+    pub fn bit_len(&self) -> usize
+        ensures exact { result ≡ specs.bits_len (of_big_endian self.now) }
+        ensures bound { (n : ℕ) → (result ≤ n → of_big_endian self.now < 2 ^ n) × (of_big_endian self.now < 2 ^ n → result ≤ n) }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ 8 * length self.now }
+    {
+        let mut index = 0;
+        while index < self.bytes.len() {
+            let byte = self.bytes[index];
+            if byte != 0 {
+                let top = 8 - (byte.leading_zeros() as usize);
+                return top + (self.bytes.len() - index - 1) * 8;
+            }
+            index += 1;
+        }
+        0
+    }
+
+    pub fn count_ones(&self) -> u64
+        ensures exact { result ≡ specs.popcount_bytes self.now }
+        ensures bound { result ≤ specs.bits_len (of_big_endian self.now) }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ 64 ≤ 8 * length self.now }
+    {
+        let mut total = 0u64;
+        let mut index = 0;
+        while index < self.bytes.len() {
+            total += self.bytes[index].count_ones() as u64;
+            index += 1;
+        }
+        total
+    }
+}
+
+struct TxData<'a> {
+    tx_type: u8,
+    list: &'a [u8],
+}
+
+impl<'a> Model for TxData<'a> {
+    ghost Value = { ℕ × List ℕ };
+    ghost TxData = { λ tx_type list. (tx_type, list.now) };
+}
+
+#[total]
+fn read_tx_data<'a>(input: &'a [u8], at: usize) -> Result<(TxData<'a>, usize), BatchError>
+    ensures sound {
+        (td : specs.SpanTxData) (end : ℕ) → result ≡ Ok (td, end)
+            → specs.TxDataValidAt input.now at td end
+    }
+{
+    if at >= input.len() {
+        return Err(BatchError::InvalidTransactionData);
+    }
+    let first = input[at];
+    let mut tx_type = LEGACY_TX_TYPE;
+    let mut start = at;
+    if first <= 0x7f {
+        tx_type = first;
+        start = at + 1;
+    }
+    let header = match rlp::decode_header(input, start) {
+        Ok(header) => header,
+        Err(_) => return Err(BatchError::InvalidTransactionData),
+    };
+    if !header.list {
+        return Err(BatchError::InvalidTransactionData);
+    }
+    let end = header.end();
+    if end - start > MAX_SPAN_BATCH_ELEMENTS as usize {
+        return Err(BatchError::TooBigSpanBatchSize);
+    }
+    match tx_type {
+        LEGACY_TX_TYPE | EIP2930_TX_TYPE | EIP1559_TX_TYPE | EIP7702_TX_TYPE | BASE_TX_TYPE | DEPOSIT_TX_TYPE => {}
+        _ => return Err(BatchError::InvalidTransactionType),
+    }
+    Ok((TxData { tx_type: if first <= 0x7f { first } else { 0xff }, list: &input[start..end] }, end))
+}
+
+#[total]
+fn next_field<'a>(fields: &mut rlp::ListCursor<'a>) -> Result<rlp::Rlp<'a>, BatchError>
+    ensures keeps { fields.new.payload ≡ fields.old.payload }
+    ensures ok {
+        (item : Framed) → result ≡ Ok item
+            → (fields.old.at < length fields.old.payload) × IsFrameAt fields.old.payload fields.old.at item fields.new.at
+    }
+    ensures err { (e : types.batch-BatchError) → result ≡ Err e → e ≡ types.batch-BatchError.InvalidTransactionData }
+{
+    match fields.next() {
+        Some(Ok(field)) => Ok(field),
+        _ => Err(BatchError::InvalidTransactionData),
+    }
+}
+
+#[total]
+fn next_word<'a>(fields: &mut rlp::ListCursor<'a>) -> Result<[u8; 32], BatchError>
+    ensures keeps { fields.new.payload ≡ fields.old.payload }
+    ensures ok {
+        (word : List ℕ) → result ≡ Ok word
+            → (n : ℕ) × (n < 2 ^ 256)
+              × (word ≡ big_endian 32 n)
+              × (item : Framed) × IsScalar item n
+              × (fields.old.at < length fields.old.payload)
+              × IsFrameAt fields.old.payload fields.old.at item fields.new.at
+    }
+    ensures err { (e : types.batch-BatchError) → result ≡ Err e → e ≡ types.batch-BatchError.InvalidTransactionData }
+{
+    let field = next_field(fields)?;
+    match field.as_u256_bytes() {
+        Ok(word) => Ok(word),
+        Err(_) => Err(BatchError::InvalidTransactionData),
+    }
+}
+
+#[total]
+fn next_string<'a>(fields: &mut rlp::ListCursor<'a>) -> Result<&'a [u8], BatchError>
+    ensures keeps { fields.new.payload ≡ fields.old.payload }
+    ensures ok {
+        (bytes : _) → result ≡ Ok bytes
+            → (item : Framed) × IsString item bytes.now
+              × (fields.old.at < length fields.old.payload)
+              × IsFrameAt fields.old.payload fields.old.at item fields.new.at
+    }
+    ensures err { (e : types.batch-BatchError) → result ≡ Err e → e ≡ types.batch-BatchError.InvalidTransactionData }
+{
+    let field = next_field(fields)?;
+    match field.as_bytes() {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(BatchError::InvalidTransactionData),
+    }
+}
+
+#[total]
+fn validate_storage_keys<'a>(keys: &rlp::Rlp<'a>) -> Result<(), BatchError>
+    ensures ok {
+        result ≡ Ok tt
+            → (keys.now.list ≡ true)
+              × (ks : List (List ℕ))
+              × specs.AllLen 32 ks
+              × (keys.now.payload ≡ specs.rlp_strings ks)
+    }
+    ensures err { (e : types.batch-BatchError) → result ≡ Err e → e ≡ types.batch-BatchError.InvalidTransactionData }
+{
+    let mut key_cursor = match keys.items() {
+        Ok(cursor) => cursor,
+        Err(_) => return Err(BatchError::InvalidTransactionData),
+    };
+    'keys: loop {
+        match key_cursor.next() {
+            None => break,
+            Some(Ok(key)) => {
+                if key.as_hash().is_err() {
+                    return Err(BatchError::InvalidTransactionData);
+                }
+            }
+            Some(Err(_)) => return Err(BatchError::InvalidTransactionData),
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn validate_access_list<'a>(item: &rlp::Rlp<'a>) -> Result<(), BatchError>
+    ensures ok { result ≡ Ok tt → specs.ValidAccessList item.now }
+    ensures err { (e : types.batch-BatchError) → result ≡ Err e → e ≡ types.batch-BatchError.InvalidTransactionData }
+{
+    let mut entries = match item.items() {
+        Ok(cursor) => cursor,
+        Err(_) => return Err(BatchError::InvalidTransactionData),
+    };
+    'access: loop {
+        let entry = match entries.next() {
+            None => break,
+            Some(Ok(entry)) => entry,
+            Some(Err(_)) => return Err(BatchError::InvalidTransactionData),
+        };
+        let mut parts = match entry.items() {
+            Ok(cursor) => cursor,
+            Err(_) => return Err(BatchError::InvalidTransactionData),
+        };
+        let address = next_field(&mut parts)?;
+        if address.as_address().is_err() {
+            return Err(BatchError::InvalidTransactionData);
+        }
+        let keys = next_field(&mut parts)?;
+        if !parts.is_done() {
+            return Err(BatchError::InvalidTransactionData);
+        }
+        validate_storage_keys(&keys)?;
+    }
+    Ok(())
+}
+
+#[total]
+fn validate_authorization_list<'a>(item: &rlp::Rlp<'a>) -> Result<(), BatchError>
+    ensures ok { result ≡ Ok tt → specs.ValidAuthList item.now }
+    ensures err { (e : types.batch-BatchError) → result ≡ Err e → e ≡ types.batch-BatchError.InvalidTransactionData }
+{
+    let mut entries = match item.items() {
+        Ok(cursor) => cursor,
+        Err(_) => return Err(BatchError::InvalidTransactionData),
+    };
+    'auths: loop {
+        let entry = match entries.next() {
+            None => break,
+            Some(Ok(entry)) => entry,
+            Some(Err(_)) => return Err(BatchError::InvalidTransactionData),
+        };
+        let mut parts = match entry.items() {
+            Ok(cursor) => cursor,
+            Err(_) => return Err(BatchError::InvalidTransactionData),
+        };
+        next_word(&mut parts)?;
+        let address = next_field(&mut parts)?;
+        if address.as_address().is_err() {
+            return Err(BatchError::InvalidTransactionData);
+        }
+        let nonce = next_field(&mut parts)?;
+        if nonce.as_u64().is_err() {
+            return Err(BatchError::InvalidTransactionData);
+        }
+        let parity = next_field(&mut parts)?;
+        match parity.as_u64() {
+            Ok(value) => {
+                if value > 0xff {
+                    return Err(BatchError::InvalidTransactionData);
+                }
+            }
+            Err(_) => return Err(BatchError::InvalidTransactionData),
+        }
+        next_word(&mut parts)?;
+        next_word(&mut parts)?;
+        if !parts.is_done() {
+            return Err(BatchError::InvalidTransactionData);
+        }
+    }
+    Ok(())
+}
+
+pub struct TxParts<'a> {
+    pub nonce: u64,
+    pub gas: u64,
+    pub to: Option<&'a [u8]>,
+    pub chain_id: u64,
+    pub y_parity: bool,
+    pub r: &'a [u8],
+    pub s: &'a [u8],
+    pub protected: bool,
+}
+
+impl<'a> Model for TxParts<'a> {
+    ghost Value = { ℕ × ℕ × Option (List ℕ) × ℕ × Bool × List ℕ × List ℕ × Bool };
+    ghost TxParts = {
+        λ nonce gas to chain_id y_parity r s protected.
+            (nonce, gas, elim to [ None ↦ None | Some a ↦ Some a.now ], chain_id, y_parity, r.now, s.now, protected)
+    };
+}
+
+#[total]
+fn put_to(out: &mut Vec<u8>, to: Option<&[u8]>)
+    ensures { out.new ≡ out.old ++ specs.to_rlp (elim to [ None ↦ None | Some a ↦ Some a.now ]) }
+{
+    match to {
+        Some(address) => rlp::encode_bytes(out, address),
+        None => rlp::encode_bytes(out, &[]),
+    }
+}
+
+#[total]
+fn put_signature(out: &mut Vec<u8>, parts: &TxParts)
+    ensures { out.new ≡ out.old ++ specs.sig_rlp parts.now }
+{
+    rlp::encode_u64(out, if parts.y_parity { 1 } else { 0 });
+    rlp::encode_be_trimmed(out, parts.r);
+    rlp::encode_be_trimmed(out, parts.s);
+}
+
+#[total]
+fn build_tx(data: &TxData, parts: &TxParts) -> Result<Vec<u8>, BatchError>
+    ensures ok { (out : List ℕ) → result ≡ Ok out → specs.BuiltTxSpec data.now parts.now out }
+    ensures base_tx {
+        data.now.0 ≡ 121
+            → (p : List ℕ) → data.now.1 ≡ rlp_sequence p
+            → result ≡ Err types.batch-BatchError.BaseTransactionUnsupported
+    }
+{
+    let item = match rlp::decode_exact(data.list) {
+        Ok(item) => item,
+        Err(_) => return Err(BatchError::InvalidTransactionData),
+    };
+    let mut fields = match item.items() {
+        Ok(cursor) => cursor,
+        Err(_) => return Err(BatchError::InvalidTransactionData),
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(data.list.len() + 160);
+    match data.tx_type {
+        0xff => {
+            let value = next_word(&mut fields)?;
+            let gas_price = next_word(&mut fields)?;
+            let input = next_string(&mut fields)?;
+            if !fields.is_done() {
+                return Err(BatchError::InvalidTransactionData);
+            }
+            let list = rlp::begin_list(&mut out);
+            rlp::encode_u64(&mut out, parts.nonce);
+            rlp::encode_be_trimmed(&mut out, &gas_price[16..]);
+            rlp::encode_u64(&mut out, parts.gas);
+            put_to(&mut out, parts.to);
+            rlp::encode_be_trimmed(&mut out, value.as_slice());
+            rlp::encode_bytes(&mut out, input);
+            let parity = if parts.y_parity { 1u128 } else { 0u128 };
+            let v = if parts.protected { (parts.chain_id as u128) * 2 + 35 + parity } else { 27 + parity };
+            rlp::encode_be_trimmed(&mut out, v.to_be_bytes().as_slice());
+            rlp::encode_be_trimmed(&mut out, parts.r);
+            rlp::encode_be_trimmed(&mut out, parts.s);
+            rlp::end_list(&mut out, list);
+        }
+        EIP2930_TX_TYPE => {
+            let value = next_word(&mut fields)?;
+            let gas_price = next_word(&mut fields)?;
+            let input = next_string(&mut fields)?;
+            let access_list = next_field(&mut fields)?;
+            validate_access_list(&access_list)?;
+            if !fields.is_done() {
+                return Err(BatchError::InvalidTransactionData);
+            }
+            out.push(EIP2930_TX_TYPE);
+            let list = rlp::begin_list(&mut out);
+            rlp::encode_u64(&mut out, parts.chain_id);
+            rlp::encode_u64(&mut out, parts.nonce);
+            rlp::encode_be_trimmed(&mut out, &gas_price[16..]);
+            rlp::encode_u64(&mut out, parts.gas);
+            put_to(&mut out, parts.to);
+            rlp::encode_be_trimmed(&mut out, value.as_slice());
+            rlp::encode_bytes(&mut out, input);
+            out.extend_from_slice(access_list.raw());
+            put_signature(&mut out, parts);
+            rlp::end_list(&mut out, list);
+        }
+        EIP1559_TX_TYPE => {
+            let value = next_word(&mut fields)?;
+            let max_priority_fee = next_word(&mut fields)?;
+            let max_fee = next_word(&mut fields)?;
+            let input = next_string(&mut fields)?;
+            let access_list = next_field(&mut fields)?;
+            validate_access_list(&access_list)?;
+            if !fields.is_done() {
+                return Err(BatchError::InvalidTransactionData);
+            }
+            out.push(EIP1559_TX_TYPE);
+            let list = rlp::begin_list(&mut out);
+            rlp::encode_u64(&mut out, parts.chain_id);
+            rlp::encode_u64(&mut out, parts.nonce);
+            rlp::encode_be_trimmed(&mut out, &max_priority_fee[16..]);
+            rlp::encode_be_trimmed(&mut out, &max_fee[16..]);
+            rlp::encode_u64(&mut out, parts.gas);
+            put_to(&mut out, parts.to);
+            rlp::encode_be_trimmed(&mut out, value.as_slice());
+            rlp::encode_bytes(&mut out, input);
+            out.extend_from_slice(access_list.raw());
+            put_signature(&mut out, parts);
+            rlp::end_list(&mut out, list);
+        }
+        EIP7702_TX_TYPE => {
+            let value = next_word(&mut fields)?;
+            let max_priority_fee = next_word(&mut fields)?;
+            let max_fee = next_word(&mut fields)?;
+            let input = next_string(&mut fields)?;
+            let access_list = next_field(&mut fields)?;
+            validate_access_list(&access_list)?;
+            let authorization_list = next_field(&mut fields)?;
+            validate_authorization_list(&authorization_list)?;
+            if !fields.is_done() {
+                return Err(BatchError::InvalidTransactionData);
+            }
+            let to = match parts.to {
+                Some(address) => address,
+                None => return Err(BatchError::InvalidTransactionData),
+            };
+            out.push(EIP7702_TX_TYPE);
+            let list = rlp::begin_list(&mut out);
+            rlp::encode_u64(&mut out, parts.chain_id);
+            rlp::encode_u64(&mut out, parts.nonce);
+            rlp::encode_be_trimmed(&mut out, &max_priority_fee[16..]);
+            rlp::encode_be_trimmed(&mut out, &max_fee[16..]);
+            rlp::encode_u64(&mut out, parts.gas);
+            rlp::encode_bytes(&mut out, to);
+            rlp::encode_be_trimmed(&mut out, value.as_slice());
+            rlp::encode_bytes(&mut out, input);
+            out.extend_from_slice(access_list.raw());
+            out.extend_from_slice(authorization_list.raw());
+            put_signature(&mut out, parts);
+            rlp::end_list(&mut out, list);
+        }
+        BASE_TX_TYPE => return Err(BatchError::BaseTransactionUnsupported),
+        _ => return Err(BatchError::InvalidTransactionType),
+    }
+    Ok(out)
+}
+
+#[inline(always)]
+#[total]
+fn copy_check20(input: &[u8], at: usize) -> [u8; 20]
+    requires { at + 20 ≤ length input.now }
+    ensures { result ≡ take 20 (drop at input.now) }
+{
+    let mut out = [0u8; 20];
+    let mut index = 0;
+    while index < 20 {
+        out[index] = input[at + index];
+        index += 1;
+    }
+    out
+}
+
+#[inline(always)]
+#[total]
+fn decode_span_prefix(input: &[u8]) -> Result<(u64, u64, [u8; 20], [u8; 20], usize), BatchError>
+    ensures ok {
+        (rel_ts l1_orig : ℕ) (pchk ochk : List ℕ) (after : ℕ)
+            → result ≡ Ok (rel_ts, l1_orig, pchk, ochk, after)
+            → specs.SpanPrefixAt input.now rel_ts l1_orig pchk ochk after × (after ≤ length input.now)
+    }
+{
+    let (rel_timestamp, at) = match read_uvarint(input, 0) {
+        Some(read) => read,
+        None => return Err(BatchError::RelativeTimestamp),
+    };
+    let (l1_origin_num, at) = match read_uvarint(input, at) {
+        Some(read) => read,
+        None => return Err(BatchError::L1OriginNumber),
+    };
+    if input.len() - at < 20 {
+        return Err(BatchError::ParentCheck);
+    }
+    let parent_check = copy_check20(input, at);
+    let at = at + 20;
+    if input.len() - at < 20 {
+        return Err(BatchError::L1OriginCheck);
+    }
+    let l1_origin_check = copy_check20(input, at);
+    Ok((rel_timestamp, l1_origin_num, parent_check, l1_origin_check, at + 20))
+}
+
+#[inline(always)]
+#[total]
+fn decode_block_tx_counts(input: &[u8], start: usize, block_count: usize) -> Result<(Vec<u64>, u64, usize), BatchError>
+    requires { start ≤ length input.now }
+    ensures ok {
+        (counts : List ℕ) (total end : ℕ) → result ≡ Ok (counts, total, end)
+            → (length counts ≡ block_count)
+              × (total ≡ specs.sum_nats counts)
+              × (total ≤ 10000000)
+              × specs.AllLe 10000000 counts
+              × specs.UvarintsAt input.now start counts end
+              × (end ≤ length input.now)
+    }
+{
+    let mut block_tx_counts: Vec<u64> = Vec::new();
+    let mut total_tx_count = 0u64;
+    let mut at = start;
+    let mut block = 0;
+    while block < block_count {
+        let (count, next) = match read_uvarint(input, at) {
+            Some(read) => read,
+            None => return Err(BatchError::BlockTxCounts),
+        };
+        if count > MAX_SPAN_BATCH_ELEMENTS {
+            return Err(BatchError::TooBigSpanBatchSize);
+        }
+        block_tx_counts.push(count);
+        total_tx_count = match total_tx_count.checked_add(count) {
+            Some(total) => total,
+            None => return Err(BatchError::TooBigSpanBatchSize),
+        };
+        at = next;
+        block += 1;
+    }
+    if total_tx_count > MAX_SPAN_BATCH_ELEMENTS {
+        return Err(BatchError::TooBigSpanBatchSize);
+    }
+    Ok((block_tx_counts, total_tx_count, at))
+}
+
+#[inline(always)]
+#[total]
+fn decode_tx_datas<'a>(input: &'a [u8], start: usize, total: usize) -> Result<(Vec<TxData<'a>>, usize, usize, usize), BatchError>
+    requires { start ≤ length input.now }
+    ensures ok {
+        (tds : List specs.SpanTxData) (legacy base end : ℕ) → result ≡ Ok (tds, legacy, base, end)
+            → (length tds ≡ total) × (legacy ≤ total) × (base ≤ total) × (end ≤ length input.now)
+    }
+{
+    let mut tx_datas: Vec<TxData> = Vec::new();
+    let mut legacy_count = 0usize;
+    let mut base_count = 0usize;
+    let mut at = start;
+    let mut tx = 0;
+    while tx < total {
+        let (data, next) = read_tx_data(input, at)?;
+        if data.tx_type == 0xff || data.tx_type == LEGACY_TX_TYPE {
+            legacy_count += 1;
+        }
+        if data.tx_type == BASE_TX_TYPE {
+            base_count += 1;
+        }
+        tx_datas.push(data);
+        at = next;
+        tx += 1;
+    }
+    Ok((tx_datas, legacy_count, base_count, at))
+}
+
+#[inline(always)]
+#[total]
+fn decode_uvarints(input: &[u8], start: usize, count: usize, err: BatchError) -> Result<(Vec<u64>, usize), BatchError>
+    requires { start ≤ length input.now }
+    ensures ok {
+        (vals : List ℕ) (end : ℕ) → result ≡ Ok (vals, end)
+            → (length vals ≡ count) × specs.UvarintsAt input.now start vals end × (end ≤ length input.now)
+    }
+{
+    let mut vals: Vec<u64> = Vec::new();
+    let mut at = start;
+    let mut tx = 0;
+    while tx < count {
+        let (val, next) = match read_uvarint(input, at) {
+            Some(read) => read,
+            None => return Err(err),
+        };
+        vals.push(val);
+        at = next;
+        tx += 1;
+    }
+    Ok((vals, at))
+}
+
+#[inline(always)]
+#[total]
+fn compute_origin_nums(origin_bits: &Bits, block_count: usize, l1_origin_num: u64) -> Result<Vec<u64>, BatchError>
+    requires pos { 0 < block_count }
+    requires fits { block_count ≤ 8 * length origin_bits.now }
+    ensures ok {
+        (nums : List ℕ) → result ≡ Ok nums
+            → (length nums ≡ block_count)
+              × ((v : ℕ) → get_elem? nums (block_count - 1) ≡ Some v → v ≡ l1_origin_num)
+              × specs.OriginStepSpec origin_bits.now nums
+    }
+{
+    let mut origin_nums: Vec<u64> = Vec::new();
+    origin_nums.resize(block_count, 0u64);
+    let mut origin = l1_origin_num;
+    let mut block = block_count;
+    while block > 0 {
+        block -= 1;
+        origin_nums[block] = origin;
+        let advanced = match origin_bits.get(block) {
+            Some(bit) => bit,
+            None => return Err(BatchError::L1OriginCheck),
+        };
+        if advanced && block > 0 {
+            origin = match origin.checked_sub(1) {
+                Some(previous) => previous,
+                None => return Err(BatchError::L1OriginUnderflow),
+            };
+        }
+    }
+    Ok(origin_nums)
+}
+
+#[inline(always)]
+#[total]
+fn build_span_txs(
+    input: &[u8],
+    tx_datas: &[TxData],
+    nonces: &[u64],
+    gases: &[u64],
+    creation_bits: &Bits,
+    y_parity_bits: &Bits,
+    protected_bits: &Bits,
+    signatures_start: usize,
+    tos_start: usize,
+    to_count: usize,
+    chain_id: u64,
+) -> Result<Vec<Vec<u8>>, BatchError>
+    requires len_nonces { length nonces.now ≡ length tx_datas.now }
+    requires len_gases { length gases.now ≡ length tx_datas.now }
+    requires sigs_fit { signatures_start + length tx_datas.now * 64 ≤ length input.now }
+    requires tos_fit { tos_start + to_count * 20 ≤ length input.now }
+    ensures ok { (txs : List (List ℕ)) → result ≡ Ok txs → length txs ≡ length tx_datas.now }
+{
+    let total = tx_datas.len();
+    let mut transactions: Vec<Vec<u8>> = Vec::new();
+    let mut to_index = 0usize;
+    let mut legacy_index = 0usize;
+    let mut tx = 0;
+    while tx < total {
+        let is_creation = match creation_bits.get(tx) {
+            Some(bit) => bit,
+            None => return Err(BatchError::InvalidTransactionData),
+        };
+        let to = if is_creation {
+            None
+        } else {
+            if to_index >= to_count {
+                return Err(BatchError::InvalidTransactionData);
+            }
+            let start = tos_start + to_index * 20;
+            to_index += 1;
+            Some(&input[start..start + 20])
+        };
+        let data = &tx_datas[tx];
+        let protected = if data.tx_type == 0xff {
+            legacy_index += 1;
+            match protected_bits.get(legacy_index - 1) {
+                Some(bit) => bit,
+                None => false,
+            }
+        } else {
+            true
+        };
+        let signature = signatures_start + tx * 64;
+        let parts = TxParts {
+            nonce: nonces[tx],
+            gas: gases[tx],
+            to: to,
+            chain_id: chain_id,
+            y_parity: match y_parity_bits.get(tx) {
+                Some(bit) => bit,
+                None => return Err(BatchError::InvalidTransactionData),
+            },
+            r: &input[signature..signature + 32],
+            s: &input[signature + 32..signature + 64],
+            protected: protected,
+        };
+        transactions.push(build_tx(data, &parts)?);
+        tx += 1;
+    }
+    Ok(transactions)
+}
+
+#[inline(always)]
+#[total]
+fn assemble_span_batches(
+    block_tx_counts: &[u64],
+    origin_nums: &[u64],
+    transactions: &[Vec<u8>],
+    block_time: u64,
+    genesis_time: u64,
+    rel_timestamp: u64,
+) -> Result<Vec<SpanBatchElement>, BatchError>
+    requires same_len { length origin_nums.now ≡ length block_tx_counts.now }
+    requires sum_txs { specs.sum_nats block_tx_counts.now ≡ length transactions.now }
+    ensures ok {
+        (bs : List types.span-SpanBatchElement) → result ≡ Ok bs
+            → (length bs ≡ length block_tx_counts.now)
+              × (specs.total_span_txs bs ≡ length transactions.now)
+              × specs.SpanTimestampsSpec genesis_time rel_timestamp block_time bs
+              × ((i : ℕ) (e : types.span-SpanBatchElement) (orig : ℕ)
+                  → get_elem? bs i ≡ Some e → get_elem? origin_nums.now i ≡ Some orig → e.epoch_num ≡ orig)
+    }
+{
+    let block_count = block_tx_counts.len();
+    let mut batches: Vec<SpanBatchElement> = Vec::new();
+    let mut tx_cursor = 0usize;
+    let mut block = 0;
+    while block < block_count {
+        let count = block_tx_counts[block] as usize;
+        let mut block_txs: Vec<Vec<u8>> = Vec::with_capacity(count);
+        let mut taken = 0;
+        while taken < count {
+            block_txs.push(transactions[tx_cursor].clone());
+            tx_cursor += 1;
+            taken += 1;
+        }
+        let offset = match block_time.checked_mul(block as u64) {
+            Some(offset) => offset,
+            None => return Err(BatchError::TimestampOverflow),
+        };
+        let timestamp = match genesis_time.checked_add(rel_timestamp) {
+            Some(base) => match base.checked_add(offset) {
+                Some(timestamp) => timestamp,
+                None => return Err(BatchError::TimestampOverflow),
+            },
+            None => return Err(BatchError::TimestampOverflow),
+        };
+        batches.push(SpanBatchElement { epoch_num: origin_nums[block], timestamp: timestamp, transactions: block_txs });
+        block += 1;
+    }
+    Ok(batches)
+}
+
+#[total]
+pub fn decode_span_batch(input: &[u8], block_time: u64, genesis_time: u64, chain_id: u64) -> Result<SpanBatch, BatchError>
+    ensures ok {
+        (sb : types.span-SpanBatch) → result ≡ Ok sb
+            → (0 < length sb.batches)
+              × (length sb.batches ≤ 10000000)
+              × (specs.total_span_txs sb.batches ≤ 10000000)
+              × ((rel_ts l1_orig after : ℕ)
+                  × specs.SpanPrefixAt input.now rel_ts l1_orig sb.parent_check sb.l1_origin_check after
+                  × specs.SpanTimestampsSpec genesis_time rel_ts block_time sb.batches
+                  × ((origin_bits : List ℕ) × specs.SpanOriginsSpec origin_bits l1_orig sb.batches))
+    }
+{
+    let (rel_timestamp, l1_origin_num, parent_check, l1_origin_check, at) = decode_span_prefix(input)?;
+    let (block_count, at) = match read_uvarint(input, at) {
+        Some(read) => read,
+        None => return Err(BatchError::BlockCount),
+    };
+    if block_count > MAX_SPAN_BATCH_ELEMENTS {
+        return Err(BatchError::TooBigSpanBatchSize);
+    }
+    if block_count == 0 {
+        return Err(BatchError::EmptySpanBatch);
+    }
+    let block_count = block_count as usize;
+    let (origin_bits, at) = Bits::decode(input, at, block_count)?;
+    let (block_tx_counts, total_tx_count, at) = decode_block_tx_counts(input, at, block_count)?;
+    let total = total_tx_count as usize;
+    let (creation_bits, at) = Bits::decode(input, at, total)?;
+    let (y_parity_bits, at) = Bits::decode(input, at, total)?;
+    let signatures_start = at;
+    if (input.len() - at) / 64 < total {
+        return Err(BatchError::InvalidTransactionData);
+    }
+    let at = at + total * 64;
+    let creation_count = creation_bits.count_ones();
+    let to_count = (total_tx_count - creation_count) as usize;
+    let tos_start = at;
+    if (input.len() - at) / 20 < to_count {
+        return Err(BatchError::InvalidTransactionData);
+    }
+    let at = at + to_count * 20;
+    let (tx_datas, legacy_count, base_count, at) = decode_tx_datas(input, at, total)?;
+    let (nonces, at) = decode_uvarints(input, at, total, BatchError::TxNonces)?;
+    let (gases, at) = decode_uvarints(input, at, total, BatchError::TxGases)?;
+    let (protected_bits, _) = Bits::decode(input, at, legacy_count)?;
+    if base_count != 0 {
+        return Err(BatchError::BaseTransactionUnsupported);
+    }
+    let origin_nums = compute_origin_nums(&origin_bits, block_count, l1_origin_num)?;
+    let transactions = build_span_txs(
+        input,
+        tx_datas.as_slice(),
+        nonces.as_slice(),
+        gases.as_slice(),
+        &creation_bits,
+        &y_parity_bits,
+        &protected_bits,
+        signatures_start,
+        tos_start,
+        to_count,
+        chain_id,
+    )?;
+    let batches = assemble_span_batches(
+        block_tx_counts.as_slice(),
+        origin_nums.as_slice(),
+        transactions.as_slice(),
+        block_time,
+        genesis_time,
+        rel_timestamp,
+    )?;
+    Ok(SpanBatch { parent_check: parent_check, l1_origin_check: l1_origin_check, batches: batches })
+}

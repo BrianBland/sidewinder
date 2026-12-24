@@ -1,0 +1,707 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.chainspec.specs use denim_millis_for_block_spec, fork_is_active, sat64
+from Rattle.chainspec.types use
+    Delta, Denim, Everest, Fjord, Granite, Holocene, Isthmus, Jovian,
+    config-ChainConfig as ChainConfig,
+    denim-DenimSchedule as DenimSchedule
+from Rattle.core.specs.Numbers.Bits use big_endian, count_ones, of_big_endian
+from Rattle.derive.types use
+    Accept, DepositTransaction, Drop, Eip7702PreIsthmus, EmptyTransaction, EpochHashMismatch,
+    EpochTooFarInFuture, EpochTooOld, Future, FutureTimestampHolocene, IncludedTooLate,
+    L1OriginBeforeSafeHead, MissingL1Origin, NonEmptyTransitionBlock, ParentHashMismatch, Past,
+    PastTimestampPreHolocene, SameSecondOriginChange, SequencerDriftExceeded,
+    SequencerDriftNotAdoptedNextOrigin, SequencerDriftOverflow, SpanBatchMisalignedTimestamp,
+    SpanBatchNoNewBlocksPreHolocene, SpanBatchNotOverlappedExactly, SpanBatchPostDenim,
+    SpanBatchPreDelta, TimestampBeforeL1Origin, TxBasePreEverest, Undecided,
+    batch-SingleBatch as SingleBatch,
+    channel-Channel as Channel,
+    frame-Frame as Frame,
+    span-SpanBatch as SpanBatch,
+    span-SpanBatchElement as SpanBatchElement,
+    validity-BatchDropReason as BatchDropReason,
+    validity-BatchValidity as BatchValidity,
+    validity-L1BlockRef as L1BlockRef,
+    validity-L2BlockRef as L2BlockRef
+from Rattle.rlp.specs use
+    Framed, encoded, scalar as rlp_scalar, sequence as rlp_sequence, string as rlp_string,
+    trimmed as rlp_trimmed
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, cond, drop, eqb, false, leb,
+    length, ltb, min, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit
+from native.List use get_elem?, get_or, replicate
+
+abbrev pub uvarint_go : ℕ → ℕ → List ℕ
+uvarint_go zero _ = []
+uvarint_go (suc fuel) n =
+  cond (ltb n 128) [ n ] ((n % 128 + 128) ∷ uvarint_go fuel (n / 128))
+
+abbrev pub uvarint : ℕ → List ℕ
+uvarint n = uvarint_go 10 n
+
+abbrev pub varint_value : List ℕ → ℕ
+varint_value [] = 0
+varint_value (b ∷ bs) = b % 128 + 128 * varint_value bs
+
+abbrev pub all_cont : List ℕ → Bool
+all_cont [] = true
+all_cont (b ∷ bs) = leb 128 b && ltb b 256 && all_cont bs
+
+abbrev pub is_zlib_byte : ℕ → Bool
+is_zlib_byte b = eqb (bit_and b 15) 8 || eqb (bit_and b 15) 15
+
+abbrev pub is_brotli_allowed : ℕ → Bool → Bool
+is_brotli_allowed b supported = eqb b 1 && supported
+
+abbrev pub all_bytes : List ℕ → Type 0
+all_bytes [] = ⊤
+all_bytes (b ∷ bs) = (b < 256) × all_bytes bs
+
+abbrev pub nat_list_eq : List ℕ → List ℕ → Bool
+nat_list_eq [] [] = true
+nat_list_eq [] (_ ∷ _) = false
+nat_list_eq (_ ∷ _) [] = false
+nat_list_eq (x ∷ xs) (y ∷ ys) = eqb x y && nat_list_eq xs ys
+
+abbrev pub be_bytes_u16 : ℕ → List ℕ
+be_bytes_u16 n = [ n / 256 % 256, n % 256 ]
+
+abbrev pub be_bytes_u32 : ℕ → List ℕ
+be_bytes_u32 n = [ n / 16777216 % 256, n / 65536 % 256, n / 256 % 256, n % 256 ]
+
+abbrev pub frame_size : Frame → ℕ
+frame_size f = length f.data + 200
+
+abbrev pub frame_encode_raw : Frame → List ℕ
+frame_encode_raw f =
+  f.id ++ be_bytes_u16 f.number ++ be_bytes_u32 (length f.data % 4294967296) ++ f.data ++ [ cond f.is_last 1 0 ]
+
+abbrev pub frame_encode : Frame → List ℕ
+frame_encode f =
+  f.id ++ be_bytes_u16 f.number ++ be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ]
+
+abbrev pub ValidFrame : Frame → Type 0
+ValidFrame f = (length f.id ≡ 16) × all_bytes f.id × (f.number < 65536) × (length f.data ≤ 1000000) × all_bytes f.data
+
+abbrev pub encode_frames : List Frame → List ℕ
+encode_frames [] = []
+encode_frames (f ∷ fs) = frame_encode f ++ encode_frames fs
+
+abbrev pub ValidFrames : List Frame → Type 0
+ValidFrames [] = ⊤
+ValidFrames (f ∷ fs) = ValidFrame f × ValidFrames fs
+
+abbrev pub NoIdBefore : List ℕ → List Frame → ℕ → Type 0
+NoIdBefore cid q k = (j : ℕ) → j < k → (f : Frame) → get_elem? q j ≡ Some f → nat_list_eq f.id cid ≡ false
+
+abbrev pub ValidPair : Frame → Frame → Type 0
+ValidPair a b =
+  ((a.id ≡ b.id) × (a.is_last ≡ false) × (a.number + 1 ≡ b.number))
+  ⊎ ((a.id ≢ b.id) × (a.is_last ≡ true) × (b.number ≡ 0))
+
+abbrev pub ValidQueue : List Frame → Type 0
+ValidQueue [] = ⊤
+ValidQueue (_ ∷ []) = ⊤
+ValidQueue (a ∷ b ∷ rest) = ValidPair a b × ValidQueue (b ∷ rest)
+
+abbrev pub last_frame : Frame → List Frame → Frame
+last_frame x [] = x
+last_frame _ (y ∷ ys) = last_frame y ys
+
+abbrev pub take_before_id : List ℕ → List Frame → List Frame
+take_before_id _ [] = []
+take_before_id cid (f ∷ fs) = cond (nat_list_eq f.id cid) [] (f ∷ take_before_id cid fs)
+
+abbrev pub prune_go : List Frame → List Frame → List Frame
+prune_go acc [] = acc
+prune_go [] (next ∷ rest) = prune_go [ next ] rest
+prune_go (f ∷ fs) (next ∷ rest) =
+  let prev = last_frame f fs in
+  cond (nat_list_eq prev.id next.id)
+    (cond (not prev.is_last && eqb (prev.number + 1) next.number)
+      (prune_go ((f ∷ fs) ++ [ next ]) rest)
+      (prune_go (f ∷ fs) rest))
+    (cond (not (eqb next.number 0))
+      (prune_go (f ∷ fs) rest)
+      (cond prev.is_last
+        (prune_go ((f ∷ fs) ++ [ next ]) rest)
+        (elim (take_before_id prev.id (f ∷ fs)) [
+          [] ↦ prune_go [ next ] rest
+        | g ∷ gs ↦
+            let top = last_frame g gs in
+            cond (nat_list_eq top.id next.id)
+              (prune_go (g ∷ gs) rest)
+              (prune_go ((g ∷ gs) ++ [ next ]) rest)
+        ])))
+
+abbrev pub prune_queue : List Frame → List Frame
+prune_queue qs = prune_go [] qs
+
+abbrev pub frame_by_number : List Frame → ℕ → Option Frame
+frame_by_number [] _ = None
+frame_by_number (f ∷ fs) num = cond (eqb f.number num) (Some f) (frame_by_number fs num)
+
+abbrev pub has_frame_num : List Frame → ℕ → Bool
+has_frame_num [] _ = false
+has_frame_num (f ∷ fs) num = eqb f.number num || has_frame_num fs num
+
+abbrev pub DistinctNumbers : List Frame → Type 0
+DistinctNumbers [] = ⊤
+DistinctNumbers (f ∷ fs) = (has_frame_num fs f.number ≡ false) × DistinctNumbers fs
+
+abbrev pub channel_frames_size : List Frame → ℕ
+channel_frames_size [] = 0
+channel_frames_size (f ∷ fs) = frame_size f + channel_frames_size fs
+
+abbrev pub prune_frames_above : ℕ → List Frame → List Frame
+prune_frames_above _ [] = []
+prune_frames_above limit (f ∷ fs) =
+  cond (ltb f.number limit) (f ∷ prune_frames_above limit fs) (prune_frames_above limit fs)
+
+abbrev pub AllNumsLe : ℕ → List Frame → Type 0
+AllNumsLe _ [] = ⊤
+AllNumsLe limit (f ∷ fs) = (f.number ≤ limit) × AllNumsLe limit fs
+
+abbrev pub AllChannelId : List ℕ → List Frame → Type 0
+AllChannelId _ [] = ⊤
+AllChannelId cid (f ∷ fs) = (f.id ≡ cid) × AllChannelId cid fs
+
+abbrev pub WellFormedChannel : Channel → Type 0
+WellFormedChannel ch =
+  DistinctNumbers ch.frames
+  × AllChannelId ch.id ch.frames
+  × (ch.estimated_size ≡ channel_frames_size ch.frames)
+  × AllNumsLe ch.highest_frame_number ch.frames
+  × (ch.closed ≡ true → AllNumsLe ch.last_frame_number ch.frames × (ch.highest_frame_number ≡ ch.last_frame_number))
+
+abbrev pub all_present_below : List Frame → ℕ → Bool
+all_present_below _ zero = true
+all_present_below fs (suc n) = all_present_below fs n && has_frame_num fs n
+
+abbrev pub concat_frames : List Frame → ℕ → Option (List ℕ)
+concat_frames _ zero = Some []
+concat_frames fs (suc n) =
+  elim (concat_frames fs n) [
+    None ↦ None
+  | Some prefix ↦
+      elim (frame_by_number fs n) [
+        None ↦ None
+      | Some f ↦ Some (prefix ++ f.data)
+      ]
+  ]
+
+abbrev pub ValidSingleBatch : SingleBatch → Type 0
+ValidSingleBatch b =
+  (length b.parent_hash ≡ 32)
+  × (b.epoch_num < 2 ^ 64)
+  × (length b.epoch_hash ≡ 32)
+  × (b.timestamp < 2 ^ 64)
+
+abbrev pub single_batch_txs_rlp : List (List ℕ) → List ℕ
+single_batch_txs_rlp [] = []
+single_batch_txs_rlp (tx ∷ txs) = rlp_string tx ++ single_batch_txs_rlp txs
+
+abbrev pub single_batch_body : SingleBatch → List ℕ
+single_batch_body b =
+  rlp_sequence (
+    rlp_string b.parent_hash
+    ++ rlp_string (rlp_scalar b.epoch_num)
+    ++ rlp_string b.epoch_hash
+    ++ rlp_string (rlp_scalar b.timestamp)
+    ++ rlp_sequence (single_batch_txs_rlp b.transactions)
+  )
+
+abbrev pub single_batch_encode : SingleBatch → List ℕ
+single_batch_encode b = 0 ∷ single_batch_body b
+
+abbrev pub UvarintsAt : List ℕ → ℕ → List ℕ → ℕ → Type 0
+UvarintsAt input at [] end = (at ≡ end) × (at ≤ length input)
+UvarintsAt input at (v ∷ vs) end =
+  (m : ℕ)
+  × (m < 2 ^ 70)
+  × (v ≡ m % 2 ^ 64)
+  × (drop at input ≡ uvarint m ++ drop (at + length (uvarint m)) input)
+  × (at + length (uvarint m) ≤ length input)
+  × UvarintsAt input (at + length (uvarint m)) vs end
+
+abbrev pub SpanPrefixAt : List ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
+SpanPrefixAt input rel_ts l1_orig parent_chk orig_chk after =
+  (at1 at2 m1 m2 : ℕ)
+  × (m1 < 2 ^ 70)
+  × (rel_ts ≡ m1 % 2 ^ 64)
+  × (drop 0 input ≡ uvarint m1 ++ drop at1 input)
+  × (at1 ≡ length (uvarint m1))
+  × (m2 < 2 ^ 70)
+  × (l1_orig ≡ m2 % 2 ^ 64)
+  × (drop at1 input ≡ uvarint m2 ++ drop at2 input)
+  × (at2 ≡ at1 + length (uvarint m2))
+  × (at2 + 40 ≤ length input)
+  × (parent_chk ≡ take 20 (drop at2 input))
+  × (orig_chk ≡ take 20 (drop (at2 + 20) input))
+  × (after ≡ at2 + 40)
+
+abbrev pub ceil_div8 : ℕ → ℕ
+ceil_div8 n = n / 8 + cond (eqb (n % 8) 0) 0 1
+
+abbrev pub bits_len : ℕ → ℕ
+bits_len zero = 0
+bits_len (suc n) = log2 (suc n) + 1
+
+abbrev pub popcount_bytes : List ℕ → ℕ
+popcount_bytes [] = 0
+popcount_bytes (b ∷ bs) = count_ones 8 b + popcount_bytes bs
+
+abbrev pub AllLen : ℕ → List (List ℕ) → Type 0
+AllLen _ [] = ⊤
+AllLen k (x ∷ xs) = (length x ≡ k) × AllLen k xs
+
+abbrev pub rlp_strings : List (List ℕ) → List ℕ
+rlp_strings [] = []
+rlp_strings (x ∷ xs) = rlp_string x ++ rlp_strings xs
+
+abbrev pub access_entry_rlp : List ℕ × List (List ℕ) → List ℕ
+access_entry_rlp e = rlp_sequence (rlp_string e.0 ++ rlp_sequence (rlp_strings e.1))
+
+abbrev pub access_list_rlp : List (List ℕ × List (List ℕ)) → List ℕ
+access_list_rlp [] = []
+access_list_rlp (e ∷ es) = access_entry_rlp e ++ access_list_rlp es
+
+abbrev pub ValidAccessEntries : List (List ℕ × List (List ℕ)) → Type 0
+ValidAccessEntries [] = ⊤
+ValidAccessEntries (e ∷ es) = (length e.0 ≡ 20) × AllLen 32 e.1 × ValidAccessEntries es
+
+abbrev pub ValidAccessList : Framed → Type 0
+ValidAccessList item =
+  (item.list ≡ true)
+  × (es : List (List ℕ × List (List ℕ)))
+  × ValidAccessEntries es
+  × (item.payload ≡ access_list_rlp es)
+
+pub record AuthEntry : Type 0 where
+  pub chain_id : ℕ
+  pub address : List ℕ
+  pub nonce : ℕ
+  pub y_parity : ℕ
+  pub r : ℕ
+  pub s : ℕ
+
+abbrev pub auth_entry_rlp : AuthEntry → List ℕ
+auth_entry_rlp e =
+  rlp_sequence (
+    rlp_string (rlp_scalar e.chain_id)
+    ++ rlp_string e.address
+    ++ rlp_string (rlp_scalar e.nonce)
+    ++ rlp_string (rlp_scalar e.y_parity)
+    ++ rlp_string (rlp_scalar e.r)
+    ++ rlp_string (rlp_scalar e.s)
+  )
+
+abbrev pub auth_list_rlp : List AuthEntry → List ℕ
+auth_list_rlp [] = []
+auth_list_rlp (e ∷ es) = auth_entry_rlp e ++ auth_list_rlp es
+
+abbrev pub ValidAuthEntry : AuthEntry → Type 0
+ValidAuthEntry e =
+  (e.chain_id < 2 ^ 256)
+  × (length e.address ≡ 20)
+  × (e.nonce < 2 ^ 64)
+  × (e.y_parity < 256)
+  × (e.r < 2 ^ 256)
+  × (e.s < 2 ^ 256)
+
+abbrev pub ValidAuthEntries : List AuthEntry → Type 0
+ValidAuthEntries [] = ⊤
+ValidAuthEntries (e ∷ es) = ValidAuthEntry e × ValidAuthEntries es
+
+abbrev pub ValidAuthList : Framed → Type 0
+ValidAuthList item =
+  (item.list ≡ true)
+  × (es : List AuthEntry)
+  × ValidAuthEntries es
+  × (item.payload ≡ auth_list_rlp es)
+
+abbrev pub SpanTxData : Type 0
+SpanTxData = ℕ × List ℕ
+
+abbrev pub SpanTxParts : Type 0
+SpanTxParts = ℕ × ℕ × Option (List ℕ) × ℕ × Bool × List ℕ × List ℕ × Bool
+
+abbrev pub to_rlp : Option (List ℕ) → List ℕ
+to_rlp None = rlp_string []
+to_rlp (Some addr) = rlp_string addr
+
+abbrev pub sig_rlp : SpanTxParts → List ℕ
+sig_rlp p =
+  rlp_string (rlp_scalar (cond p.4 1 0))
+  ++ rlp_string (rlp_trimmed p.5)
+  ++ rlp_string (rlp_trimmed p.6)
+
+abbrev pub legacy_v : SpanTxParts → ℕ
+legacy_v p = cond p.7 (p.3 * 2 + 35 + cond p.4 1 0) (27 + cond p.4 1 0)
+
+abbrev pub is_span_tx_type : ℕ → Bool
+is_span_tx_type t =
+  eqb t 0 || eqb t 1 || eqb t 2 || eqb t 4 || eqb t 121 || eqb t 126
+
+abbrev pub TxDataValidAt : List ℕ → ℕ → SpanTxData → ℕ → Type 0
+TxDataValidAt input at td end =
+  (at < end)
+  × (end ≤ length input)
+  × (length td.1 ≤ 10000000)
+  × ((payload : List ℕ) × (td.1 ≡ rlp_sequence payload))
+  × ( ((td.0 ≡ 255) × (drop at input ≡ td.1 ++ drop end input) × (end ≡ at + length td.1))
+      ⊎ ((td.0 ≤ 127) × (is_span_tx_type td.0 ≡ true) × (drop at input ≡ td.0 ∷ (td.1 ++ drop end input)) × (end ≡ at + 1 + length td.1)) )
+
+abbrev pub BuiltTxSpec : SpanTxData → SpanTxParts → List ℕ → Type 0
+BuiltTxSpec td p out =
+  ( (td.0 ≡ 255)
+    × (val gp : ℕ) × (inp : List ℕ)
+    × (val < 2 ^ 256) × (gp < 2 ^ 256)
+    × (td.1 ≡ rlp_sequence (rlp_string (rlp_scalar val) ++ rlp_string (rlp_scalar gp) ++ rlp_string inp))
+    × (out ≡ rlp_sequence (
+        rlp_string (rlp_scalar p.0)
+        ++ rlp_string (rlp_trimmed (drop 16 (big_endian 32 gp)))
+        ++ rlp_string (rlp_scalar p.1)
+        ++ to_rlp p.2
+        ++ rlp_string (rlp_trimmed (big_endian 32 val))
+        ++ rlp_string inp
+        ++ rlp_string (rlp_trimmed (big_endian 16 (legacy_v p)))
+        ++ rlp_string (rlp_trimmed p.5)
+        ++ rlp_string (rlp_trimmed p.6))) )
+  ⊎ ( (td.0 ≡ 1)
+    × (val gp : ℕ) × (inp : List ℕ) × (al : Framed)
+    × (val < 2 ^ 256) × (gp < 2 ^ 256) × ValidAccessList al
+    × (td.1 ≡ rlp_sequence (rlp_string (rlp_scalar val) ++ rlp_string (rlp_scalar gp) ++ rlp_string inp ++ encoded al))
+    × (out ≡ 1 ∷ rlp_sequence (
+        rlp_string (rlp_scalar p.3)
+        ++ rlp_string (rlp_scalar p.0)
+        ++ rlp_string (rlp_trimmed (drop 16 (big_endian 32 gp)))
+        ++ rlp_string (rlp_scalar p.1)
+        ++ to_rlp p.2
+        ++ rlp_string (rlp_trimmed (big_endian 32 val))
+        ++ rlp_string inp
+        ++ encoded al
+        ++ sig_rlp p)) )
+  ⊎ ( (td.0 ≡ 2)
+    × (val mpf mf : ℕ) × (inp : List ℕ) × (al : Framed)
+    × (val < 2 ^ 256) × (mpf < 2 ^ 256) × (mf < 2 ^ 256) × ValidAccessList al
+    × (td.1 ≡ rlp_sequence (rlp_string (rlp_scalar val) ++ rlp_string (rlp_scalar mpf) ++ rlp_string (rlp_scalar mf) ++ rlp_string inp ++ encoded al))
+    × (out ≡ 2 ∷ rlp_sequence (
+        rlp_string (rlp_scalar p.3)
+        ++ rlp_string (rlp_scalar p.0)
+        ++ rlp_string (rlp_trimmed (drop 16 (big_endian 32 mpf)))
+        ++ rlp_string (rlp_trimmed (drop 16 (big_endian 32 mf)))
+        ++ rlp_string (rlp_scalar p.1)
+        ++ to_rlp p.2
+        ++ rlp_string (rlp_trimmed (big_endian 32 val))
+        ++ rlp_string inp
+        ++ encoded al
+        ++ sig_rlp p)) )
+  ⊎ ( (td.0 ≡ 4)
+    × (val mpf mf : ℕ) × (inp : List ℕ) × (al auth : Framed) × (addr : List ℕ)
+    × (val < 2 ^ 256) × (mpf < 2 ^ 256) × (mf < 2 ^ 256) × ValidAccessList al × ValidAuthList auth
+    × (p.2 ≡ Some addr)
+    × (td.1 ≡ rlp_sequence (rlp_string (rlp_scalar val) ++ rlp_string (rlp_scalar mpf) ++ rlp_string (rlp_scalar mf) ++ rlp_string inp ++ encoded al ++ encoded auth))
+    × (out ≡ 4 ∷ rlp_sequence (
+        rlp_string (rlp_scalar p.3)
+        ++ rlp_string (rlp_scalar p.0)
+        ++ rlp_string (rlp_trimmed (drop 16 (big_endian 32 mpf)))
+        ++ rlp_string (rlp_trimmed (drop 16 (big_endian 32 mf)))
+        ++ rlp_string (rlp_scalar p.1)
+        ++ rlp_string addr
+        ++ rlp_string (rlp_trimmed (big_endian 32 val))
+        ++ rlp_string inp
+        ++ encoded al
+        ++ encoded auth
+        ++ sig_rlp p)) )
+
+abbrev pub sum_nats : List ℕ → ℕ
+sum_nats [] = 0
+sum_nats (x ∷ xs) = x + sum_nats xs
+
+abbrev pub AllLe : ℕ → List ℕ → Type 0
+AllLe _ [] = ⊤
+AllLe bound (x ∷ xs) = (x ≤ bound) × AllLe bound xs
+
+abbrev pub total_span_txs : List SpanBatchElement → ℕ
+total_span_txs [] = 0
+total_span_txs (e ∷ es) = length e.transactions + total_span_txs es
+
+abbrev pub OriginStepSpec : List ℕ → List ℕ → Type 0
+OriginStepSpec origin_bits nums =
+  (i : ℕ) (a b : ℕ)
+  → get_elem? nums i ≡ Some a
+  → get_elem? nums (i + 1) ≡ Some b
+  → a + cond (test_bit (of_big_endian origin_bits) (i + 1)) 1 0 ≡ b
+
+abbrev pub SpanTimestampsSpec : ℕ → ℕ → ℕ → List SpanBatchElement → Type 0
+SpanTimestampsSpec genesis_time rel_timestamp block_time batches =
+  (i : ℕ) (e : SpanBatchElement)
+  → get_elem? batches i ≡ Some e
+  → (e.timestamp ≡ genesis_time + rel_timestamp + block_time * i) × (e.timestamp < 2 ^ 64)
+
+abbrev pub SpanOriginsSpec : List ℕ → ℕ → List SpanBatchElement → Type 0
+SpanOriginsSpec origin_bits l1_origin_num batches =
+  ((e : SpanBatchElement) → get_elem? batches (length batches - 1) ≡ Some e → e.epoch_num ≡ l1_origin_num)
+  × ((i : ℕ) (a b : SpanBatchElement)
+      → get_elem? batches i ≡ Some a
+      → get_elem? batches (i + 1) ≡ Some b
+      → a.epoch_num + cond (test_bit (of_big_endian origin_bits) (i + 1)) 1 0 ≡ b.epoch_num)
+
+abbrev pub l2_block_timestamp_millis_spec : ChainConfig → ℕ → ℕ
+l2_block_timestamp_millis_spec cfg block_number =
+  elim cfg.denim_timestamp [
+    Some activation ↦
+      cond (eqb cfg.block_time 0)
+        (sat64 (sat64 (cfg.genesis_l2_time + sat64 ((block_number - cfg.genesis_l2_number) * cfg.block_time)) * 1000))
+        (denim_millis_for_block_spec (record {
+          genesis_block_number = cfg.genesis_l2_number;
+          genesis_timestamp = cfg.genesis_l2_time;
+          legacy_block_interval = cfg.block_time;
+          denim_activation_timestamp = activation;
+        }) block_number)
+  | None ↦
+      sat64 (sat64 (cfg.genesis_l2_time + sat64 ((block_number - cfg.genesis_l2_number) * cfg.block_time)) * 1000)
+  ]
+
+abbrev pub l2_block_timestamp_spec : ChainConfig → ℕ → ℕ
+l2_block_timestamp_spec cfg block_number = l2_block_timestamp_millis_spec cfg block_number / 1000
+
+abbrev pub max_sequencer_drift_spec : ChainConfig → ℕ → ℕ
+max_sequencer_drift_spec cfg ts =
+  cond (fork_is_active cfg Denim ts) 21600
+    (cond (fork_is_active cfg Fjord ts) 1800 cfg.max_sequencer_drift)
+
+abbrev pub channel_timeout_spec : ChainConfig → ℕ → ℕ
+channel_timeout_spec cfg ts =
+  cond (fork_is_active cfg Granite ts) 50 cfg.channel_timeout
+
+abbrev pub max_rlp_bytes_spec : ChainConfig → ℕ → ℕ
+max_rlp_bytes_spec cfg ts =
+  cond (fork_is_active cfg Fjord ts) 100000000 10000000
+
+abbrev pub find_l2_by_num : List L2BlockRef → ℕ → Option L2BlockRef
+find_l2_by_num [] _ = None
+find_l2_by_num (b ∷ bs) n = cond (eqb b.number n) (Some b) (find_l2_by_num bs n)
+
+abbrev pub find_l2_by_hash : List L2BlockRef → List ℕ → Option L2BlockRef
+find_l2_by_hash [] _ = None
+find_l2_by_hash (b ∷ bs) h = cond (nat_list_eq b.hash h) (Some b) (find_l2_by_hash bs h)
+
+abbrev pub check_timestamp_spec : ChainConfig → ℕ → L2BlockRef → L1BlockRef → BatchValidity
+check_timestamp_spec cfg batch_ts safe_head inclusion =
+  let next_ts = l2_block_timestamp_spec cfg (sat64 (safe_head.number + 1)) in
+  let holocene = fork_is_active cfg Holocene inclusion.timestamp in
+  cond (ltb next_ts batch_ts)
+    (cond holocene (Drop FutureTimestampHolocene) Future)
+    (cond (ltb batch_ts next_ts)
+      (cond holocene Past (Drop PastTimestampPreHolocene))
+      Accept)
+
+abbrev pub check_tx_spec : Bool → Bool → List ℕ → Option BatchDropReason
+check_tx_spec _ _ [] = Some EmptyTransaction
+check_tx_spec isthmus everest (b ∷ _) =
+  cond (eqb b 126) (Some DepositTransaction)
+    (cond (not isthmus && eqb b 4) (Some Eip7702PreIsthmus)
+      (cond (not everest && eqb b 121) (Some TxBasePreEverest) None))
+
+abbrev pub check_txs_spec : ChainConfig → List (List ℕ) → ℕ → Option BatchDropReason
+check_txs_spec cfg [] _ = None
+check_txs_spec cfg (tx ∷ txs) batch_ts =
+  elim (check_tx_spec (fork_is_active cfg Isthmus batch_ts) (fork_is_active cfg Everest batch_ts) tx) [
+    Some r ↦ Some r
+  | None ↦ check_txs_spec cfg txs batch_ts
+  ]
+
+abbrev pub check_single_after_origin :
+    ChainConfig → SingleBatch → List L1BlockRef → L2BlockRef → L1BlockRef → L1BlockRef → Bool → BatchValidity
+check_single_after_origin cfg batch l1_blocks safe_head epoch batch_origin same_second =
+  cond (not (nat_list_eq batch.epoch_hash batch_origin.hash)) (Drop EpochHashMismatch)
+    (cond (ltb batch.timestamp batch_origin.timestamp) (Drop TimestampBeforeL1Origin)
+      (let max_drift = max_sequencer_drift_spec cfg batch_origin.timestamp in
+       cond (leb (2 ^ 64) (batch_origin.timestamp + max_drift)) (Drop SequencerDriftOverflow)
+         (let max_ts = batch_origin.timestamp + max_drift in
+          let no_txs = eqb (length batch.transactions) 0 in
+          cond (ltb max_ts batch.timestamp && not no_txs) (Drop SequencerDriftExceeded)
+            (let drift_empty_check : BatchValidity =
+              cond (ltb max_ts batch.timestamp && no_txs && eqb epoch.number batch_origin.number && not same_second)
+                (elim l1_blocks [
+                  [] ↦ Undecided
+                | _ ∷ [] ↦ Undecided
+                | _ ∷ next_origin ∷ _ ↦
+                    cond (leb next_origin.timestamp batch.timestamp)
+                      (Drop SequencerDriftNotAdoptedNextOrigin)
+                      Accept
+                ])
+                Accept in
+             elim drift_empty_check [
+               Accept ↦
+                 let jovian_act = fork_is_active cfg Jovian batch.timestamp && not (fork_is_active cfg Jovian safe_head.timestamp) in
+                 cond (jovian_act && not no_txs) (Drop NonEmptyTransitionBlock)
+                   (elim (check_txs_spec cfg batch.transactions batch.timestamp) [
+                     Some r ↦ Drop r
+                   | None ↦ Accept
+                   ])
+             | other ↦ other
+             ]))))
+
+abbrev pub check_single_batch_spec :
+    ChainConfig → SingleBatch → List L1BlockRef → L2BlockRef → L1BlockRef → BatchValidity
+check_single_batch_spec _ _ [] _ _ = Undecided
+check_single_batch_spec cfg batch (epoch ∷ rest) safe_head inclusion =
+  elim (check_timestamp_spec cfg batch.timestamp safe_head inclusion) [
+    Accept ↦
+      cond (not (nat_list_eq batch.parent_hash safe_head.hash)) (Drop ParentHashMismatch)
+        (let same_second = fork_is_active cfg Denim batch.timestamp && eqb batch.timestamp safe_head.timestamp in
+         cond (same_second && (not (eqb batch.epoch_num safe_head.l1_origin_number) || not (nat_list_eq batch.epoch_hash safe_head.l1_origin_hash)))
+           (Drop SameSecondOriginChange)
+           (cond (ltb (batch.epoch_num + cfg.seq_window_size) (2 ^ 64) && ltb (batch.epoch_num + cfg.seq_window_size) inclusion.number)
+             (Drop IncludedTooLate)
+             (cond (ltb batch.epoch_num epoch.number) (Drop EpochTooOld)
+               (cond (eqb batch.epoch_num epoch.number)
+                 (check_single_after_origin cfg batch (epoch ∷ rest) safe_head epoch epoch same_second)
+                 (cond (eqb batch.epoch_num (epoch.number + 1))
+                   (elim rest [
+                     [] ↦ Undecided
+                   | next_ep ∷ rest2 ↦ check_single_after_origin cfg batch (epoch ∷ next_ep ∷ rest2) safe_head epoch next_ep same_second
+                   ])
+                   (Drop EpochTooFarInFuture))))))
+  | other ↦ other
+  ]
+
+abbrev pub find_l1_by_num : List L1BlockRef → ℕ → Option L1BlockRef
+find_l1_by_num [] _ = None
+find_l1_by_num (b ∷ bs) n = cond (eqb b.number n) (Some b) (find_l1_by_num bs n)
+
+abbrev pub find_l1_index_from : List L1BlockRef → ℕ → ℕ → Option ℕ
+find_l1_index_from [] _ _ = None
+find_l1_index_from (b ∷ bs) idx target =
+  cond (eqb b.number target) (Some idx) (find_l1_index_from bs (idx + 1) target)
+
+abbrev pub check_span_prefix_after_parent :
+    ChainConfig → SpanBatch → List L1BlockRef → L1BlockRef → ℕ → ℕ → L2BlockRef → BatchValidity × Option L2BlockRef
+check_span_prefix_after_parent cfg batch l1_origins inclusion start_ep end_ep parent_block =
+  cond (not (nat_list_eq batch.parent_check (take 20 parent_block.hash)))
+    (Drop ParentHashMismatch, None)
+    (cond (ltb (start_ep + cfg.seq_window_size) (2 ^ 64) && ltb (start_ep + cfg.seq_window_size) inclusion.number)
+      (Drop IncludedTooLate, None)
+      (cond (ltb (parent_block.l1_origin_number + 1) start_ep)
+        (Drop EpochTooFarInFuture, None)
+        (elim (find_l1_by_num l1_origins end_ep) [
+          None ↦ (Undecided, None)
+        | Some origin ↦
+            cond (not (nat_list_eq batch.l1_origin_check (take 20 origin.hash)))
+              (Drop EpochHashMismatch, None)
+              (cond (ltb start_ep parent_block.l1_origin_number)
+                (Drop EpochTooOld, None)
+                (Accept, Some parent_block))
+        ])))
+
+abbrev pub check_span_prefix_spec :
+    ChainConfig → SpanBatch → List L1BlockRef → L2BlockRef → L1BlockRef → List L2BlockRef → BatchValidity × Option L2BlockRef
+check_span_prefix_spec _ _ [] _ _ _ = (Undecided, None)
+check_span_prefix_spec cfg batch (epoch ∷ rest) safe_head inclusion l2_chain =
+  elim batch.batches [
+    [] ↦ (Undecided, None)
+  | first ∷ more ↦
+      let next_ts = l2_block_timestamp_spec cfg (safe_head.number + 1) in
+      cond (fork_is_active cfg Denim next_ts)
+        (Drop SpanBatchPostDenim, None)
+        (let start_ep = first.epoch_num in
+         let end_ep : ℕ = elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.epoch_num | None ↦ 0 ] in
+         let final_ts : ℕ = elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.timestamp | None ↦ 0 ] in
+         let origin_opt : Option L1BlockRef =
+           cond (eqb start_ep (epoch.number + 1))
+             (elim rest [ [] ↦ None | b1 ∷ _ ↦ Some b1 ])
+             (Some epoch) in
+         elim origin_opt [
+           None ↦ (Undecided, None)
+         | Some batch_origin ↦
+             cond (not (fork_is_active cfg Delta batch_origin.timestamp))
+               (Drop SpanBatchPreDelta, None)
+               (let holocene = fork_is_active cfg Holocene inclusion.timestamp in
+                let start_ts = first.timestamp in
+                cond (ltb next_ts start_ts)
+                  (cond holocene (Drop FutureTimestampHolocene) Future, None)
+                  (cond (ltb final_ts next_ts)
+                    (cond holocene Past (Drop SpanBatchNoNewBlocksPreHolocene), None)
+                    (cond (ltb start_ts next_ts)
+                      (cond (ltb safe_head.timestamp start_ts)
+                        (Drop SpanBatchMisalignedTimestamp, None)
+                        (let behind = safe_head.timestamp - start_ts in
+                         cond (eqb cfg.block_time 0 || not (eqb (behind % cfg.block_time) 0))
+                           (Drop SpanBatchNotOverlappedExactly, None)
+                           (let back = behind / cfg.block_time + 1 in
+                            cond (ltb safe_head.number back)
+                              (Undecided, None)
+                              (elim (find_l2_by_num l2_chain (safe_head.number - back)) [
+                                None ↦ (Undecided, None)
+                              | Some pb ↦ check_span_prefix_after_parent cfg batch (epoch ∷ rest) inclusion start_ep end_ep pb
+                              ]))))
+                      (check_span_prefix_after_parent cfg batch (epoch ∷ rest) inclusion start_ep end_ep safe_head))))
+         ])
+  ]
+
+abbrev pub span_to_singular_go :
+    List SpanBatchElement → List L1BlockRef → ℕ → L2BlockRef → Result (List SingleBatch) BatchDropReason
+span_to_singular_go [] _ _ _ = Ok []
+span_to_singular_go (e ∷ es) l1_origins origin_idx safe_head =
+  cond (leb e.timestamp safe_head.timestamp)
+    (span_to_singular_go es l1_origins origin_idx safe_head)
+    (cond (ltb e.epoch_num safe_head.l1_origin_number)
+      (Err L1OriginBeforeSafeHead)
+      (elim (find_l1_index_from (drop origin_idx l1_origins) origin_idx e.epoch_num) [
+        None ↦ Err MissingL1Origin
+      | Some cursor ↦
+          elim (get_elem? l1_origins cursor) [
+            None ↦ Err MissingL1Origin
+          | Some orig ↦
+              elim (span_to_singular_go es l1_origins cursor safe_head) [
+                Err err ↦ Err err
+              | Ok rest ↦
+                  Ok (record {
+                    parent_hash = replicate 32 0;
+                    epoch_num = e.epoch_num;
+                    epoch_hash = orig.hash;
+                    timestamp = e.timestamp;
+                    transactions = e.transactions;
+                  } ∷ rest)
+              ]
+          ]
+      ]))
+
+abbrev pub all_zero_24 : List ℕ → ℕ → Bool
+all_zero_24 xs off = nat_list_eq (take 24 (drop off xs)) (replicate 24 0)
+
+abbrev pub l1_info_spec : ℕ → List ℕ → List ℕ → ℕ → List ℕ → Option L2BlockRef
+l1_info_spec number hash parent_hash timestamp calldata =
+  cond (ltb (length calldata) 4) None
+    (let sel = take 4 calldata in
+     cond (nat_list_eq sel [ 1, 93, 142, 185 ])
+       (cond (eqb (length calldata) 260 && all_zero_24 calldata 4 && all_zero_24 calldata 132)
+         (Some (record {
+           number = number;
+           hash = hash;
+           parent_hash = parent_hash;
+           timestamp = timestamp;
+           l1_origin_number = of_big_endian (take 8 (drop 28 calldata));
+           l1_origin_hash = take 32 (drop 100 calldata);
+           sequence_number = of_big_endian (take 8 (drop 156 calldata));
+         }))
+         None)
+       (let ok_modern =
+         (nat_list_eq sel [ 68, 10, 94, 32 ] && eqb (length calldata) 164)
+         || (nat_list_eq sel [ 9, 137, 153, 190 ] && eqb (length calldata) 176)
+         || (nat_list_eq sel [ 61, 182, 190, 43 ] && eqb (length calldata) 178) in
+        cond ok_modern
+          (Some (record {
+            number = number;
+            hash = hash;
+            parent_hash = parent_hash;
+            timestamp = timestamp;
+            l1_origin_number = of_big_endian (take 8 (drop 28 calldata));
+            l1_origin_hash = take 32 (drop 100 calldata);
+            sequence_number = of_big_endian (take 8 (drop 12 calldata));
+          }))
+          None))

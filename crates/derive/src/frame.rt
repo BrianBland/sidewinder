@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+pub const DERIVATION_VERSION_0: u8 = 0;
+pub const FRAME_ENCODED_OVERHEAD: usize = 16 + 2 + 4 + 1;
+pub const FRAME_OVERHEAD: usize = 200;
+pub const MAX_FRAME_LEN: usize = 1_000_000;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Frame {
+    pub id: [u8; 16],
+    pub number: u16,
+    pub data: Vec<u8>,
+    pub is_last: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameError {
+    NoFrames,
+    UnsupportedVersion,
+    DataTooShort,
+    DataTooLarge,
+    InvalidIsLast,
+}
+
+#[inline(always)]
+#[total]
+pub(crate) fn same_id(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { result ≡ specs.nat_list_eq a.now b.now }
+{
+    let mut index = 0usize;
+    while index < 16 {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+impl Frame {
+    #[total]
+    pub fn size(&self) -> usize
+        ensures { result ≡ specs.frame_size self.now }
+    {
+        self.data.len() + FRAME_OVERHEAD
+    }
+
+    #[total]
+    pub fn encode_into(&self, out: &mut Vec<u8>)
+        ensures raw { out.new ≡ out.old ++ specs.frame_encode_raw self.now }
+        ensures canonical { length self.now.data < 2 ^ 32 → out.new ≡ out.old ++ specs.frame_encode self.now }
+    {
+        out.extend_from_slice(self.id.as_slice());
+        out.push((self.number >> 8) as u8);
+        out.push(self.number as u8);
+        let length = self.data.len() as u32;
+        out.extend_from_slice(length.to_be_bytes().as_slice());
+        out.extend_from_slice(self.data.as_slice());
+        out.push(if self.is_last { 1 } else { 0 });
+    }
+}
+
+#[total]
+pub fn decode_frame(encoded: &[u8], at: usize) -> Result<(Frame, usize), FrameError>
+    ensures sound {
+        (f : types.frame-Frame) (end : ℕ) → result ≡ Ok (f, end)
+            → specs.ValidFrame f
+            × (drop at encoded.now ≡ specs.frame_encode f ++ drop end encoded.now)
+            × (end ≡ at + length (specs.frame_encode f))
+            × (end ≤ length encoded.now)
+    }
+    ensures complete {
+        (f : types.frame-Frame) (rest : List ℕ) → specs.ValidFrame f
+            → drop at encoded.now ≡ specs.frame_encode f ++ rest
+            → result ≡ Ok (f, at + length (specs.frame_encode f))
+    }
+{
+    if at > encoded.len() {
+        return Err(FrameError::DataTooShort);
+    }
+    let available = encoded.len() - at;
+    if available < FRAME_ENCODED_OVERHEAD {
+        return Err(FrameError::DataTooShort);
+    }
+    let mut id = [0u8; 16];
+    let mut index = 0;
+    while index < 16 {
+        id[index] = encoded[at + index];
+        index += 1;
+    }
+    let number = ((encoded[at + 16] as u16) << 8) | (encoded[at + 17] as u16);
+    let data_len = u32::from_be_bytes([encoded[at + 18], encoded[at + 19], encoded[at + 20], encoded[at + 21]]) as usize;
+    if data_len > MAX_FRAME_LEN || data_len >= available - (FRAME_ENCODED_OVERHEAD - 1) {
+        return Err(FrameError::DataTooLarge);
+    }
+    let data_start = at + 22;
+    let data = crate::varint::copy_bytes(&encoded[data_start..data_start + data_len]);
+    let is_last = match encoded[data_start + data_len] {
+        0 => false,
+        1 => true,
+        _ => return Err(FrameError::InvalidIsLast),
+    };
+    Ok((Frame { id: id, number: number, data: data, is_last: is_last }, data_start + data_len + 1))
+}
+
+#[total]
+pub fn parse_frames(encoded: &[u8]) -> Result<Vec<Frame>, FrameError>
+    ensures sound {
+        (fs : List types.frame-Frame) → result ≡ Ok fs
+            → (0 < length fs) × specs.ValidFrames fs × (encoded.now ≡ 0 ∷ specs.encode_frames fs)
+    }
+    ensures complete {
+        (fs : List types.frame-Frame) → 0 < length fs → specs.ValidFrames fs
+            → encoded.now ≡ 0 ∷ specs.encode_frames fs → result ≡ Ok fs
+    }
+    ensures empty { length encoded.now ≡ 0 → result ≡ Err types.frame-FrameError.NoFrames }
+    ensures bad_version {
+        (v : ℕ) → get_elem? encoded.now 0 ≡ Some v → v ≢ 0
+            → result ≡ Err types.frame-FrameError.UnsupportedVersion
+    }
+    ensures version_only { encoded.now ≡ [ 0 ] → result ≡ Err types.frame-FrameError.NoFrames }
+{
+    if encoded.is_empty() {
+        return Err(FrameError::NoFrames);
+    }
+    if encoded[0] != DERIVATION_VERSION_0 {
+        return Err(FrameError::UnsupportedVersion);
+    }
+    let mut frames = Vec::new();
+    let mut at = 1usize;
+    while at < encoded.len() {
+        let (frame, next) = decode_frame(encoded, at)?;
+        frames.push(frame);
+        at = next;
+    }
+    if frames.is_empty() {
+        return Err(FrameError::NoFrames);
+    }
+    Ok(frames)
+}
+
+#[inline(always)]
+#[total]
+fn find_first_id(queue: &[Frame], limit: usize, channel: &[u8; 16]) -> usize
+    requires in_bounds { limit < length queue.now }
+    requires exists {
+        (f : types.frame-Frame) → get_elem? queue.now limit ≡ Some f → specs.nat_list_eq f.id channel.now ≡ true
+    }
+    ensures bound { result ≤ limit }
+    ensures found {
+        (f : types.frame-Frame) → get_elem? queue.now result ≡ Some f → specs.nat_list_eq f.id channel.now ≡ true
+    }
+    ensures first { specs.NoIdBefore channel.now queue.now result }
+{
+    let mut first = 0usize;
+    while !same_id(&queue[first].id, channel) {
+        first += 1;
+    }
+    first
+}
+
+#[inline(always)]
+#[total]
+fn drain_range(queue: &mut Vec<Frame>, start: usize, count: usize)
+    requires { start + count ≤ length queue.old }
+    ensures { queue.new ≡ take start queue.old ++ drop (start + count) queue.old }
+{
+    let mut removed = 0usize;
+    while removed < count {
+        queue.remove(start);
+        removed += 1;
+    }
+}
+
+#[total]
+pub fn prune_frame_queue(queue: &mut Vec<Frame>)
+    ensures exact { queue.new ≡ specs.prune_queue queue.old }
+    ensures valid { specs.ValidQueue queue.new }
+{
+    let mut index = 0usize;
+    while index + 1 < queue.len() {
+        let extends_channel = same_id(&queue[index].id, &queue[index + 1].id);
+        let previous_number = queue[index].number;
+        let previous_is_last = queue[index].is_last;
+        let next_number = queue[index + 1].number;
+        if extends_channel && (previous_number as u32) + 1 != next_number as u32 {
+            queue.remove(index + 1);
+            continue;
+        }
+        if extends_channel && previous_is_last {
+            queue.remove(index + 1);
+            continue;
+        }
+        if !extends_channel && next_number != 0 {
+            queue.remove(index + 1);
+            continue;
+        }
+        if !extends_channel && !previous_is_last && next_number == 0 {
+            let channel = queue[index].id;
+            let first = find_first_id(queue.as_slice(), index, &channel);
+            let drained = index + 1 - first;
+            drain_range(queue, first, drained);
+            if index >= drained {
+                index -= drained;
+            } else {
+                index = 0;
+            }
+            continue;
+        }
+        index += 1;
+    }
+}

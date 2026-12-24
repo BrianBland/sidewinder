@@ -1,3 +1,7 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
 use chainspec::ChainConfig;
 
 use crate::span::decode_span_batch;
@@ -46,7 +50,9 @@ pub enum BatchError {
 }
 
 impl Batch {
-    pub fn timestamp(&self) -> u64 {
+    pub fn timestamp(&self) -> u64
+        ensures single { (s : types.batch-SingleBatch) → self.now ≡ types.batch-Batch.Single s → result ≡ s.timestamp }
+    {
         match self {
             Batch::Single(single) => single.timestamp,
             Batch::Span(span) => span.starting_timestamp(),
@@ -54,7 +60,18 @@ impl Batch {
     }
 }
 
-pub fn decode_single_batch(data: &[u8]) -> Result<SingleBatch, BatchError> {
+#[total]
+pub fn decode_single_batch(data: &[u8]) -> Result<SingleBatch, BatchError>
+    ensures sound {
+        (b : types.batch-SingleBatch) → result ≡ Ok b
+            → specs.ValidSingleBatch b × ((rest : List ℕ) × (data.now ≡ specs.single_batch_body b ++ rest))
+    }
+    ensures complete {
+        (b : types.batch-SingleBatch) (rest : List ℕ) → specs.ValidSingleBatch b
+            → data.now ≡ specs.single_batch_body b ++ rest
+            → result ≡ Ok b
+    }
+{
     let (item, _) = match rlp::decode_prefix(data, 0) {
         Ok(decoded) => decoded,
         Err(_) => return Err(BatchError::Rlp),
@@ -103,7 +120,7 @@ pub fn decode_single_batch(data: &[u8]) -> Result<SingleBatch, BatchError> {
         Err(_) => return Err(BatchError::Rlp),
     };
     let mut transactions: Vec<Vec<u8>> = Vec::new();
-    loop {
+    'txs: loop {
         match entries.next() {
             None => break,
             Some(Ok(entry)) => match entry.as_bytes() {
@@ -122,7 +139,10 @@ pub fn decode_single_batch(data: &[u8]) -> Result<SingleBatch, BatchError> {
     })
 }
 
-pub fn encode_single_batch(batch: &SingleBatch, out: &mut Vec<u8>) {
+#[total]
+pub fn encode_single_batch(batch: &SingleBatch, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.single_batch_encode batch.now }
+{
     out.push(SINGLE_BATCH_TYPE);
     let outer = rlp::begin_list(out);
     rlp::encode_bytes(out, batch.parent_hash.as_slice());
@@ -139,7 +159,25 @@ pub fn encode_single_batch(batch: &SingleBatch, out: &mut Vec<u8>) {
     rlp::end_list(out, outer);
 }
 
-pub fn decode_batch(data: &[u8], cfg: &ChainConfig) -> Result<Batch, BatchError> {
+pub fn decode_batch(data: &[u8], cfg: &ChainConfig) -> Result<Batch, BatchError>
+    ensures empty { length data.now ≡ 0 → result ≡ Err types.batch-BatchError.EmptyBuffer }
+    ensures invalid_type {
+        (t : ℕ) → get_elem? data.now 0 ≡ Some t → t ≢ 0 → t ≢ 1
+            → result ≡ Err (types.batch-BatchError.InvalidBatchType t)
+    }
+    ensures single_sound {
+        (b : types.batch-SingleBatch) → result ≡ Ok (types.batch-Batch.Single b)
+            → specs.ValidSingleBatch b × ((rest : List ℕ) × (data.now ≡ specs.single_batch_encode b ++ rest))
+    }
+    ensures single_complete {
+        (b : types.batch-SingleBatch) (rest : List ℕ) → specs.ValidSingleBatch b
+            → data.now ≡ specs.single_batch_encode b ++ rest
+            → result ≡ Ok (types.batch-Batch.Single b)
+    }
+    ensures span_type {
+        (s : _) → result ≡ Ok (types.batch-Batch.Span s) → get_elem? data.now 0 ≡ Some 1
+    }
+{
     if data.is_empty() {
         return Err(BatchError::EmptyBuffer);
     }

@@ -1,0 +1,409 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_drop, at_end, at_front, at_take, drop_next, has_some, same_elements,
+    take_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs.Lemmas.Digits use value-big_endian
+from native.Bits use bit_or_comm
+from Rattle.derive.crate.proofs.Varint use bit_or_add_shift
+from Rattle.derive.specs use
+    NoIdBefore, ValidFrame, ValidFrames, ValidPair, ValidQueue, all_bytes, be_bytes_u16,
+    be_bytes_u32, encode_frames, frame_encode, last_frame, nat_list_eq, prune_go, prune_queue,
+    take_before_id
+from Rattle.derive.types use frame-Frame as Frame
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
+    not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
+    ◌⊎◌
+from native.List use
+    drop-append, drop-append_of_le, drop-drop, drop-take, drop_left, drop_of_length-le, get_elem?,
+    get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-drop, length-take,
+    length-take_of_le, take-append, take-append-drop, take-append_of_le, take-take, take_left,
+    take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub each_byte : (xs : List ℕ) → ((i x : ℕ) → get_elem? xs i ≡ Some x → x < 2 ^ 8) → all_bytes xs
+each_byte [] _ = tt
+each_byte (x ∷ rest) every = (every 0 x refl, each_byte rest (λ i. every (suc i)))
+
+pub nat_list_eq_refl : (xs : List ℕ) → nat_list_eq xs xs ≡ true
+nat_list_eq_refl [] = refl
+nat_list_eq_refl (x ∷ xs) = grind only (nat_list_eq_refl xs)
+
+pub nat_list_eq_sound : (xs ys : List ℕ) → nat_list_eq xs ys ≡ true → xs ≡ ys
+nat_list_eq_sound [] [] _ = refl
+nat_list_eq_sound [] (_ ∷ _) h = absurd (grind only (h))
+nat_list_eq_sound (_ ∷ _) [] h = absurd (grind only (h))
+nat_list_eq_sound (x ∷ xs) (y ∷ ys) h =
+  let parts : (x ≡ y) × (nat_list_eq xs ys ≡ true) = grind only (h) in
+  grind only (parts.0, nat_list_eq_sound xs ys parts.1)
+
+pub nat_list_eq_complete : (xs ys : List ℕ) → xs ≡ ys → nat_list_eq xs ys ≡ true
+nat_list_eq_complete xs ys eq = subst (λ z. nat_list_eq xs z ≡ true) eq (nat_list_eq_refl xs)
+
+pub nat_list_eq_snoc : (xs ys : List ℕ) (x y : ℕ)
+    → nat_list_eq xs ys ≡ true → x ≡ y → nat_list_eq (xs ++ [ x ]) (ys ++ [ y ]) ≡ true
+nat_list_eq_snoc xs ys x y eq xy =
+  nat_list_eq_complete (xs ++ [ x ]) (ys ++ [ y ]) (grind only (nat_list_eq_sound xs ys eq, xy))
+
+pub nat_list_eq_false_at : (xs ys : List ℕ) (i x y : ℕ)
+    → get_elem? xs i ≡ Some x → get_elem? ys i ≡ Some y → x ≢ y → nat_list_eq xs ys ≡ false
+nat_list_eq_false_at xs ys i x y hx hy ne =
+  let split : (nat_list_eq xs ys ≡ true) ⊎ (nat_list_eq xs ys ≡ false) = grind in
+  elim split [
+    inl t ↦
+      let eq : xs ≡ ys = nat_list_eq_sound xs ys t in
+      absurd (grind only (eq, hx, hy, ne))
+  | inr f ↦ f
+  ]
+
+pub be_u16_of_bytes : (hi lo : ℕ) → hi < 256 → lo < 256 → be_bytes_u16 (bit_or ((hi * 256) % 65536) lo) ≡ [ hi, lo ]
+be_u16_of_bytes hi lo h1 h2 =
+  let m : (hi * 256) % 65536 ≡ hi * 256 = omega in
+  let or_eq : bit_or (hi * 256) lo ≡ hi * 256 + lo =
+    let s : bit_or lo (hi * 2 ^ 8) ≡ lo + hi * 2 ^ 8 = bit_or_add_shift 8 lo hi h2 in
+    grind only (s, bit_or_comm lo (hi * 256)) in
+  let num : bit_or ((hi * 256) % 65536) lo ≡ hi * 256 + lo = grind only (m, or_eq) in
+  grind only (num, h1, h2)
+
+pub be_u16_roundtrip : (hi lo n : ℕ) → n < 65536 → hi ≡ n / 256 % 256 → lo ≡ n % 256
+    → bit_or ((hi * 256) % 65536) lo ≡ n
+be_u16_roundtrip hi lo n hn hhi hlo =
+  let m : (hi * 256) % 65536 ≡ hi * 256 = omega in
+  let or_eq : bit_or (hi * 256) lo ≡ hi * 256 + lo =
+    let s : bit_or lo (hi * 2 ^ 8) ≡ lo + hi * 2 ^ 8 = bit_or_add_shift 8 lo hi omega in
+    grind only (s, bit_or_comm lo (hi * 256)) in
+  grind only (m, or_eq, hn, hhi, hlo)
+
+pub be_u32_eq_big_endian : (n : ℕ) → n < 2 ^ 32 → be_bytes_u32 n ≡ big_endian 4 n
+be_u32_eq_big_endian n hn = grind only (hn)
+
+pub frame_encode_len : (f : Frame) → ValidFrame f → length (frame_encode f) ≡ 23 + length f.data
+frame_encode_len f vf =
+  grind only (vf.0, length-append)
+
+pub take_4_drop_at : (xs : List ℕ) (at b0 b1 b2 b3 : ℕ)
+    → get_elem? xs at ≡ Some b0
+    → get_elem? xs (at + 1) ≡ Some b1
+    → get_elem? xs (at + 2) ≡ Some b2
+    → get_elem? xs (at + 3) ≡ Some b3
+    → take 4 (drop at xs) ≡ [ b0, b1, b2, b3 ]
+take_4_drop_at xs at b0 b1 b2 b3 h0 h1 h2 h3 =
+  let d0 : drop at xs ≡ b0 ∷ drop (at + 1) xs = drop_next xs at h0 in
+  let d1 : drop (at + 1) xs ≡ b1 ∷ drop (at + 2) xs = drop_next xs (at + 1) h1 ∙ ap (λ n. b1 ∷ drop n xs) omega in
+  let d2 : drop (at + 2) xs ≡ b2 ∷ drop (at + 3) xs = drop_next xs (at + 2) h2 ∙ ap (λ n. b2 ∷ drop n xs) omega in
+  let d3 : drop (at + 3) xs ≡ b3 ∷ drop (at + 4) xs = drop_next xs (at + 3) h3 ∙ ap (λ n. b3 ∷ drop n xs) omega in
+  ap (take 4) (d0 ∙ ap (λ t. b0 ∷ t) (d1 ∙ ap (λ t. b1 ∷ t) (d2 ∙ ap (λ t. b2 ∷ t) d3)))
+
+pub drop_parts_frame : (xs : List ℕ) (at data_len b16 b17 b18 b19 b20 b21 b_last : ℕ)
+    → at + 23 + data_len ≤ length xs
+    → get_elem? xs (at + 16) ≡ Some b16
+    → get_elem? xs (at + 17) ≡ Some b17
+    → get_elem? xs (at + 18) ≡ Some b18
+    → get_elem? xs (at + 19) ≡ Some b19
+    → get_elem? xs (at + 20) ≡ Some b20
+    → get_elem? xs (at + 21) ≡ Some b21
+    → get_elem? xs (at + 22 + data_len) ≡ Some b_last
+    → drop at xs
+      ≡ take 16 (drop at xs) ++ [ b16, b17 ] ++ [ b18, b19, b20, b21 ]
+        ++ take data_len (drop (at + 22) xs) ++ [ b_last ] ++ drop (at + 22 + data_len + 1) xs
+drop_parts_frame xs at data_len b16 b17 b18 b19 b20 b21 b_last hlen h16 h17 h18 h19 h20 h21 hlast =
+  let s0 : drop at xs ≡ take 16 (drop at xs) ++ drop (at + 16) xs =
+    sym (take-append-drop 16 (drop at xs)) ∙ ap (λ t. take 16 (drop at xs) ++ t) (drop-drop 16 at xs) in
+  let d16 : drop (at + 16) xs ≡ b16 ∷ drop (at + 17) xs = drop_next xs (at + 16) h16 ∙ ap (λ n. b16 ∷ drop n xs) omega in
+  let d17 : drop (at + 17) xs ≡ b17 ∷ drop (at + 18) xs = drop_next xs (at + 17) h17 ∙ ap (λ n. b17 ∷ drop n xs) omega in
+  let d18 : drop (at + 18) xs ≡ b18 ∷ drop (at + 19) xs = drop_next xs (at + 18) h18 ∙ ap (λ n. b18 ∷ drop n xs) omega in
+  let d19 : drop (at + 19) xs ≡ b19 ∷ drop (at + 20) xs = drop_next xs (at + 19) h19 ∙ ap (λ n. b19 ∷ drop n xs) omega in
+  let d20 : drop (at + 20) xs ≡ b20 ∷ drop (at + 21) xs = drop_next xs (at + 20) h20 ∙ ap (λ n. b20 ∷ drop n xs) omega in
+  let d21 : drop (at + 21) xs ≡ b21 ∷ drop (at + 22) xs = drop_next xs (at + 21) h21 ∙ ap (λ n. b21 ∷ drop n xs) omega in
+  let s_data : drop (at + 22) xs ≡ take data_len (drop (at + 22) xs) ++ drop (at + 22 + data_len) xs =
+    sym (take-append-drop data_len (drop (at + 22) xs)) ∙ ap (λ t. take data_len (drop (at + 22) xs) ++ t) (drop-drop data_len (at + 22) xs) in
+  let d_last : drop (at + 22 + data_len) xs ≡ b_last ∷ drop (at + 22 + data_len + 1) xs =
+    drop_next xs (at + 22 + data_len) hlast in
+  grind only (s0, d16, d17, d18, d19, d20, d21, s_data, d_last, append_assoc)
+
+pub frame_encode_parts : (f : Frame) (encoded rest : List ℕ) (at : ℕ)
+    → ValidFrame f → drop at encoded ≡ frame_encode f ++ rest
+    → (at + 23 + length f.data ≤ length encoded)
+      × (take 16 (drop at encoded) ≡ f.id)
+      × (get_elem? encoded (at + 16) ≡ Some (f.number / 256 % 256))
+      × (get_elem? encoded (at + 17) ≡ Some (f.number % 256))
+      × (take 4 (drop (at + 18) encoded) ≡ be_bytes_u32 (length f.data))
+      × (take (length f.data) (drop (at + 22) encoded) ≡ f.data)
+      × (get_elem? encoded (at + 22 + length f.data) ≡ Some (cond f.is_last 1 0))
+frame_encode_parts f encoded rest at vf eq =
+  let d_len : length (drop at encoded) ≡ 23 + length f.data + length rest =
+    ap length eq ∙ length-append (frame_encode f) rest ∙ grind only (frame_encode_len f vf) in
+  let bound : at + 23 + length f.data ≤ length encoded =
+    grind only (d_len, length-drop at encoded) in
+  let id_eq : take 16 (drop at encoded) ≡ f.id =
+    let s = ap (take 16) eq in
+    let t = take-append_of_le 16 f.id (be_bytes_u16 f.number ++ be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ] ++ rest) omega in
+    grind only (s, t, vf.0, append_assoc, take_of_length-le) in
+  let d16 : drop (at + 16) encoded ≡ be_bytes_u16 f.number ++ be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ] ++ rest =
+    let s1 = sym (drop-drop 16 at encoded) ∙ ap (drop 16) eq in
+    let s2 = drop_left f.id (be_bytes_u16 f.number ++ be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ] ++ rest) in
+    grind only (s1, s2, vf.0, append_assoc) in
+  let g16 : get_elem? encoded (at + 16) ≡ Some (f.number / 256 % 256) =
+    sym (at_drop encoded (at + 16)) ∙ ap (λ l. get_elem? l 0) d16 in
+  let d17 : drop (at + 17) encoded ≡ (f.number % 256) ∷ (be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ] ++ rest) =
+    let s1 : drop (at + 17) encoded ≡ drop 1 (drop (at + 16) encoded) =
+      ap (λ n. drop n encoded) omega ∙ sym (drop-drop 1 (at + 16) encoded) in
+    s1 ∙ ap (drop 1) d16 in
+  let g17 : get_elem? encoded (at + 17) ≡ Some (f.number % 256) =
+    sym (at_drop encoded (at + 17)) ∙ ap (λ l. get_elem? l 0) d17 in
+  let d18 : drop (at + 18) encoded ≡ be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ] ++ rest =
+    let s1 : drop (at + 18) encoded ≡ drop 1 (drop (at + 17) encoded) =
+      ap (λ n. drop n encoded) omega ∙ sym (drop-drop 1 (at + 17) encoded) in
+    s1 ∙ ap (drop 1) d17 in
+  let t4 : take 4 (drop (at + 18) encoded) ≡ be_bytes_u32 (length f.data) =
+    ap (take 4) d18 ∙ take_left (be_bytes_u32 (length f.data)) (f.data ++ [ cond f.is_last 1 0 ] ++ rest) in
+  let d22 : drop (at + 22) encoded ≡ f.data ++ ([ cond f.is_last 1 0 ] ++ rest) =
+    let s1 : drop (at + 22) encoded ≡ drop 4 (drop (at + 18) encoded) =
+      ap (λ n. drop n encoded) omega ∙ sym (drop-drop 4 (at + 18) encoded) in
+    let s2 : drop 4 (be_bytes_u32 (length f.data) ++ f.data ++ [ cond f.is_last 1 0 ] ++ rest) ≡ f.data ++ ([ cond f.is_last 1 0 ] ++ rest) =
+      grind only (drop_left (be_bytes_u32 (length f.data)) (f.data ++ ([ cond f.is_last 1 0 ] ++ rest)), append_assoc) in
+    s1 ∙ ap (drop 4) d18 ∙ s2 in
+  let tdata : take (length f.data) (drop (at + 22) encoded) ≡ f.data =
+    ap (take (length f.data)) d22 ∙ take_left f.data ([ cond f.is_last 1 0 ] ++ rest) in
+  let dlast : drop (at + 22 + length f.data) encoded ≡ (cond f.is_last 1 0) ∷ rest =
+    let s1 : drop (at + 22 + length f.data) encoded ≡ drop (length f.data) (drop (at + 22) encoded) =
+      sym (drop-drop (length f.data) (at + 22) encoded) in
+    s1 ∙ ap (drop (length f.data)) d22 ∙ drop_left f.data ([ cond f.is_last 1 0 ] ++ rest) in
+  let glast : get_elem? encoded (at + 22 + length f.data) ≡ Some (cond f.is_last 1 0) =
+    sym (at_drop encoded (at + 22 + length f.data)) ∙ ap (λ l. get_elem? l 0) dlast in
+  (bound, id_eq, g16, g17, t4, tdata, glast)
+
+pub frame_encode_unique : (f g : Frame) (rf rg : List ℕ)
+    → ValidFrame f → ValidFrame g → frame_encode f ++ rf ≡ frame_encode g ++ rg → (f ≡ g) × (rf ≡ rg)
+frame_encode_unique f g rf rg vf vg eq =
+  let pf = frame_encode_parts f (frame_encode f ++ rf) rf 0 vf refl in
+  let pg = frame_encode_parts g (frame_encode f ++ rf) rg 0 vg eq in
+  let id_eq : f.id ≡ g.id = sym pf.1 ∙ pg.1 in
+  let num_hi : f.number / 256 % 256 ≡ g.number / 256 % 256 = grind only (pf.2, pg.2) in
+  let num_lo : f.number % 256 ≡ g.number % 256 = grind only (pf.3, pg.3) in
+  let num_eq : f.number ≡ g.number = omega (vf.2, vg.2, num_hi, num_lo) in
+  let len_be : be_bytes_u32 (length f.data) ≡ be_bytes_u32 (length g.data) = sym pf.4 ∙ pg.4 in
+  let len_eq : length f.data ≡ length g.data =
+    let b1 = be_u32_eq_big_endian (length f.data) (omega vf.3) in
+    let b2 = be_u32_eq_big_endian (length g.data) (omega vg.3) in
+    let v1 = value-big_endian 4 (length f.data) (omega vf.3) in
+    let v2 = value-big_endian 4 (length g.data) (omega vg.3) in
+    grind only (len_be, b1, b2, v1, v2) in
+  let data_eq : f.data ≡ g.data =
+    let step : take (length f.data) (drop 22 (frame_encode f ++ rf)) ≡ take (length g.data) (drop 22 (frame_encode f ++ rf)) =
+      ap (λ n. take n (drop 22 (frame_encode f ++ rf))) len_eq in
+    sym pf.5 ∙ step ∙ pg.5 in
+  let last_eq : f.is_last ≡ g.is_last =
+    let step : get_elem? (frame_encode f ++ rf) (22 + length f.data) ≡ get_elem? (frame_encode f ++ rf) (22 + length g.data) =
+      ap (λ n. get_elem? (frame_encode f ++ rf) (22 + n)) len_eq in
+    grind only (pf.6, pg.6, step) in
+  let fg : f ≡ g = grind only (id_eq, num_eq, data_eq, last_eq) in
+  let fe_eq : frame_encode f ≡ frame_encode g = ap frame_encode fg in
+  let r_eq : rf ≡ rg =
+    let d1 = drop_left (frame_encode f) rf in
+    let d2 = drop_left (frame_encode g) rg in
+    sym d1 ∙ ap (drop (length (frame_encode f))) eq ∙ ap (λ e. drop (length e) (frame_encode g ++ rg)) fe_eq ∙ d2 in
+  (fg, r_eq)
+
+pub encode_frames_snoc : (fs : List Frame) (f : Frame) → encode_frames (fs ++ [ f ]) ≡ encode_frames fs ++ frame_encode f
+encode_frames_snoc [] f = append-nil (frame_encode f)
+encode_frames_snoc (x ∷ xs) f =
+  ap (λ t. frame_encode x ++ t) (encode_frames_snoc xs f) ∙ sym (append_assoc (frame_encode x) (encode_frames xs) (frame_encode f))
+
+pub valid_frames_snoc : (fs : List Frame) (f : Frame) → ValidFrames fs → ValidFrame f → ValidFrames (fs ++ [ f ])
+valid_frames_snoc [] f _ vf = (vf, tt)
+valid_frames_snoc (x ∷ xs) f vfs vf = (vfs.0, valid_frames_snoc xs f vfs.1 vf)
+
+pub encode_frames_split : (pre fs : List Frame) (rest : List ℕ)
+    → ValidFrames pre → ValidFrames fs → encode_frames pre ++ rest ≡ encode_frames fs
+    → (suf : List Frame) × ValidFrames suf × (fs ≡ pre ++ suf) × (rest ≡ encode_frames suf)
+encode_frames_split [] fs rest _ vfs eq = (fs, vfs, refl, eq)
+encode_frames_split (p ∷ ps) [] rest vp _ eq =
+  let plen : length (frame_encode p) ≡ 23 + length p.data = frame_encode_len p vp.0 in
+  let l0 : length (frame_encode p ++ encode_frames ps ++ rest) ≡ 0 =
+    ap length eq in
+  absurd (grind only (plen, l0, length-append))
+encode_frames_split (p ∷ ps) (f ∷ fs) rest vp vfs eq =
+  let eq1 : frame_encode p ++ (encode_frames ps ++ rest) ≡ frame_encode f ++ encode_frames fs =
+    sym (append_assoc (frame_encode p) (encode_frames ps) rest) ∙ eq in
+  let u = frame_encode_unique p f (encode_frames ps ++ rest) (encode_frames fs) vp.0 vfs.0 eq1 in
+  let ih = encode_frames_split ps fs rest vp.1 vfs.1 u.1 in
+  (ih.0, ih.1, grind only (u.0, ih.2), ih.3)
+
+pub encode_frames_split_nonempty : (pre fs : List Frame) (rest : List ℕ)
+    → ValidFrames pre → ValidFrames fs → 0 < length rest → encode_frames pre ++ rest ≡ encode_frames fs
+    → (f : Frame) × (tail : List Frame) × ValidFrame f × (rest ≡ frame_encode f ++ encode_frames tail)
+encode_frames_split_nonempty pre fs rest vp vfs hpos eq =
+  let sp = encode_frames_split pre fs rest vp vfs eq in
+  go sp.0 sp.1 sp.3
+  where
+    go : (suf : List Frame) → ValidFrames suf → rest ≡ encode_frames suf
+        → (f : Frame) × (tail : List Frame) × ValidFrame f × (rest ≡ frame_encode f ++ encode_frames tail)
+    go [] _ r = absurd (omega (hpos, ap length r))
+    go (f ∷ tail) vs r = (f, tail, vs.0, r)
+
+pub encode_frames_split_empty : (pre fs : List Frame)
+    → ValidFrames pre → ValidFrames fs → encode_frames pre ++ [] ≡ encode_frames fs
+    → fs ≡ pre
+encode_frames_split_empty pre fs vp vfs eq =
+  let sp = encode_frames_split pre fs [] vp vfs eq in
+  go sp.0 sp.1 sp.2 sp.3
+  where
+    go : (suf : List Frame) → ValidFrames suf → fs ≡ pre ++ suf → [] ≡ encode_frames suf → fs ≡ pre
+    go [] _ e _ = e ∙ append-nil pre
+    go (f ∷ tail) vs _ r =
+      let fl = frame_encode_len f vs.0 in
+      let l0 : length (frame_encode f ++ encode_frames tail) ≡ 0 = sym (ap length r) in
+      absurd (grind only (fl, l0, length-append))
+
+pub drain_step : (q : List Frame) (s r : ℕ) → s + r < length q
+    → take s (take s q ++ drop (s + r) q) ++ drop (s + 1) (take s q ++ drop (s + r) q)
+      ≡ take s q ++ drop (s + (r + 1)) q
+drain_step q s r h =
+  let l_take : length (take s q) ≡ s = length-take_of_le s q omega in
+  let t_eq : take s (take s q ++ drop (s + r) q) ≡ take s q =
+    ap (λ n. take n (take s q ++ drop (s + r) q)) (sym l_take) ∙ take_left (take s q) (drop (s + r) q) in
+  let d_eq : drop (s + 1) (take s q ++ drop (s + r) q) ≡ drop (s + (r + 1)) q =
+    let s1 = drop-append (s + 1) (take s q) (drop (s + r) q) in
+    let s2 : drop (s + 1) (take s q) ≡ [] = drop_of_length-le (take s q) omega in
+    let s3 : s + 1 - length (take s q) ≡ 1 = omega l_take in
+    let s4 : drop 1 (drop (s + r) q) ≡ drop (s + (r + 1)) q =
+      drop-drop 1 (s + r) q ∙ ap (λ n. drop n q) omega in
+    grind only (s1, s2, s3, s4) in
+  grind only (t_eq, d_eq)
+
+pub last_frame_snoc : (x : Frame) (xs : List Frame) (y : Frame) → last_frame x (xs ++ [ y ]) ≡ y
+last_frame_snoc x [] y = refl
+last_frame_snoc _ (z ∷ zs) y = last_frame_snoc z zs y
+
+pub take_succ_last : (q : List Frame) (i : ℕ) (x : Frame)
+    → get_elem? q i ≡ Some x
+    → (hd : Frame) × (tl : List Frame) × (take (i + 1) q ≡ hd ∷ tl) × (last_frame hd tl ≡ x)
+take_succ_last [] i _ h = absurd (grind only (h))
+take_succ_last (a ∷ xs) zero x h =
+  let ax : a ≡ x = grind only (h) in
+  (a, [], refl, ax)
+take_succ_last (a ∷ xs) (suc i) x h =
+  let ih = take_succ_last xs i x h in
+  let eq : suc i + 1 ≡ suc (i + 1) = omega in
+  let t1 : take (suc i + 1) (a ∷ xs) ≡ a ∷ take (i + 1) xs =
+    ap (λ n. take n (a ∷ xs)) eq in
+  (a, ih.0 ∷ ih.1, t1 ∙ ap (λ t. a ∷ t) ih.2, ih.3)
+
+pub valid_queue_snoc_go : (x : Frame) (xs : List Frame) (b : Frame)
+    → ValidQueue (x ∷ xs) → ValidPair (last_frame x xs) b → ValidQueue ((x ∷ xs) ++ [ b ])
+valid_queue_snoc_go x [] b _ vp = (vp, tt)
+valid_queue_snoc_go x (y ∷ ys) b vq vp = (vq.0, valid_queue_snoc_go y ys b vq.1 vp)
+
+pub valid_queue_take : (n : ℕ) (q : List Frame) → ValidQueue q → ValidQueue (take n q)
+valid_queue_take zero _ _ = tt
+valid_queue_take (suc _) [] _ = tt
+valid_queue_take (suc zero) (_ ∷ _) _ = tt
+valid_queue_take (suc (suc _)) (_ ∷ []) _ = tt
+valid_queue_take (suc (suc n)) (a ∷ b ∷ rest) vq = (vq.0, valid_queue_take (suc n) (b ∷ rest) vq.1)
+
+pub valid_queue_pair_at : (q : List Frame) (k : ℕ) (a b : Frame)
+    → ValidQueue q → get_elem? q k ≡ Some a → get_elem? q (k + 1) ≡ Some b → ValidPair a b
+valid_queue_pair_at [] _ _ _ _ ha _ = absurd (grind only (ha))
+valid_queue_pair_at (_ ∷ []) zero _ _ _ _ hb = absurd (grind only (hb))
+valid_queue_pair_at (_ ∷ []) (suc _) _ _ _ ha _ = absurd (grind only (ha))
+valid_queue_pair_at (x ∷ y ∷ rest) zero a b vq ha hb =
+  let xa : x ≡ a = grind only (ha) in
+  let yb : y ≡ b = grind only (hb) in
+  grind only (vq.0, xa, yb)
+valid_queue_pair_at (x ∷ y ∷ rest) (suc k) a b vq ha hb =
+  let eq : suc (k + 1) ≡ suc k + 1 = omega in
+  let hb' : get_elem? (y ∷ rest) (k + 1) ≡ Some b =
+    ap (λ n. get_elem? (x ∷ y ∷ rest) n) eq ∙ hb in
+  valid_queue_pair_at (y ∷ rest) k a b vq.1 ha hb'
+
+pub take_before_id_eq : (cid : List ℕ) (q : List Frame) (k : ℕ) (f : Frame)
+    → NoIdBefore cid q k → get_elem? q k ≡ Some f → nat_list_eq f.id cid ≡ true
+    → take_before_id cid q ≡ take k q
+take_before_id_eq cid [] _ _ _ hf _ = absurd (grind only (hf))
+take_before_id_eq cid (x ∷ xs) zero f _ hf hit =
+  let xf : x ≡ f = grind only (hf) in
+  grind only (xf, hit)
+take_before_id_eq cid (x ∷ xs) (suc k) f no_before hf hit =
+  let x_ne : nat_list_eq x.id cid ≡ false = no_before 0 omega x refl in
+  let no_xs : NoIdBefore cid xs k = λ j lt g hg. no_before (suc j) omega g hg in
+  let ih : take_before_id cid xs ≡ take k xs = take_before_id_eq cid xs k f no_xs hf hit in
+  grind only (x_ne, ih)
+
+pub prune_go_drop_next : (q : List Frame) (i : ℕ)
+    → i + 1 < length q
+    → (take (i + 1) (take (i + 1) q ++ drop (i + 2) q) ≡ take (i + 1) q)
+      × (drop (i + 1) (take (i + 1) q ++ drop (i + 2) q) ≡ drop (i + 2) q)
+prune_go_drop_next q i h =
+  let l : length (take (i + 1) q) ≡ i + 1 = length-take_of_le (i + 1) q omega in
+  (ap (λ n. take n (take (i + 1) q ++ drop (i + 2) q)) (sym l) ∙ take_left (take (i + 1) q) (drop (i + 2) q),
+   ap (λ n. drop n (take (i + 1) q ++ drop (i + 2) q)) (sym l) ∙ drop_left (take (i + 1) q) (drop (i + 2) q))
+
+pub length_take_before_id_le : (cid : List ℕ) (l : List Frame) (j : ℕ) (x : Frame)
+    → get_elem? l j ≡ Some x → nat_list_eq x.id cid ≡ true → length (take_before_id cid l) ≤ j
+length_take_before_id_le _ [] _ _ h _ = absurd (grind only (h))
+length_take_before_id_le cid (u ∷ us) zero x hx tx =
+  let ux : u ≡ x = grind only (hx) in
+  grind only (ux, tx)
+length_take_before_id_le cid (u ∷ us) (suc j) x hx tx =
+  let c : (nat_list_eq u.id cid ≡ true) ⊎ (nat_list_eq u.id cid ≡ false) = grind in
+  elim c [
+    inl t ↦ grind only (t)
+  | inr f ↦
+      let ih = length_take_before_id_le cid us j x hx tx in
+      grind only (f, ih)
+  ]
+
+pub prune_go_drain_step : (acc : List Frame) (hd : Frame) (tl : List Frame) (prev next : Frame) (rest : List Frame) (first : ℕ)
+    → acc ≡ hd ∷ tl → last_frame hd tl ≡ prev → ValidQueue acc
+    → nat_list_eq prev.id next.id ≡ false → prev.is_last ≡ false → next.number ≡ 0
+    → first < length acc → take_before_id prev.id acc ≡ take first acc
+    → get_elem? acc first ≡ Some prev ⊎ ((pf : Frame) × (get_elem? acc first ≡ Some pf) × (nat_list_eq pf.id prev.id ≡ true))
+    → ((first ≡ 0) × (prune_go [ next ] rest ≡ prune_go acc (next ∷ rest)))
+      ⊎ ((0 < first)
+         × ValidQueue (take first acc)
+         × (prune_go (take first acc) (next ∷ rest) ≡ prune_go acc (next ∷ rest)))
+prune_go_drain_step acc hd tl prev next rest zero eq_acc eq_last _ ne_id not_last z_num _ eq_tbi _ =
+  let tbi_nil : take_before_id prev.id (hd ∷ tl) ≡ [] =
+    ap (take_before_id prev.id) (sym eq_acc) ∙ eq_tbi in
+  inl (refl, grind only (eq_acc, eq_last, ne_id, not_last, z_num, tbi_nil))
+prune_go_drain_step acc hd tl prev next rest (suc k) eq_acc eq_last vq ne_id not_last z_num flt eq_tbi hit =
+  let top_h = has_some acc k omega in
+  let top = top_h.0 in
+  let ts = take_succ_last acc k top top_h.1 in
+  let sk_eq : suc k ≡ k + 1 = omega in
+  let tk_eq : take (suc k) acc ≡ ts.0 ∷ ts.1 = ap (λ n. take n acc) sk_eq ∙ ts.2 in
+  let tbi_cons : take_before_id prev.id (hd ∷ tl) ≡ ts.0 ∷ ts.1 =
+    ap (take_before_id prev.id) (sym eq_acc) ∙ eq_tbi ∙ tk_eq in
+  let first_f : (pf : Frame) × (get_elem? acc (suc k) ≡ Some pf) × (nat_list_eq pf.id prev.id ≡ true) =
+    elim hit [
+      inl g ↦ (prev, g, nat_list_eq_refl prev.id)
+    | inr p ↦ p
+    ] in
+  let top_ne_prev : top.id ≢ first_f.0.id =
+    λ same.
+      let tbi_same : take_before_id prev.id acc ≡ take (suc k) acc = eq_tbi in
+      let top_eq_prev : nat_list_eq top.id prev.id ≡ true =
+        subst (λ z. nat_list_eq z prev.id ≡ true) (sym same) first_f.2 in
+      let le_k : length (take_before_id prev.id acc) ≤ k = length_take_before_id_le prev.id acc k top top_h.1 top_eq_prev in
+      let eq_sk : length (take_before_id prev.id acc) ≡ suc k = ap length eq_tbi ∙ length-take_of_le (suc k) acc omega in
+      absurd (omega (le_k, eq_sk)) in
+  let vp : ValidPair top first_f.0 =
+    valid_queue_pair_at acc k top first_f.0 vq top_h.1 (ap (λ n. get_elem? acc n) omega ∙ first_f.1) in
+  let top_last : top.is_last ≡ true =
+    elim vp [
+      inl same_ch ↦ absurd (top_ne_prev same_ch.0)
+    | inr diff_ch ↦ diff_ch.1
+    ] in
+  let vq_tk : ValidQueue (take (suc k) acc) = valid_queue_take (suc k) acc vq in
+  let rhs : prune_go acc (next ∷ rest) ≡ cond (nat_list_eq top.id next.id) (prune_go (ts.0 ∷ ts.1) rest) (prune_go ((ts.0 ∷ ts.1) ++ [ next ]) rest) =
+    grind only (eq_acc, eq_last, ne_id, not_last, z_num, tbi_cons, ts.3) in
+  let lhs : prune_go (take (suc k) acc) (next ∷ rest) ≡ cond (nat_list_eq top.id next.id) (prune_go (ts.0 ∷ ts.1) rest) (prune_go ((ts.0 ∷ ts.1) ++ [ next ]) rest) =
+    let split : (nat_list_eq top.id next.id ≡ true) ⊎ (nat_list_eq top.id next.id ≡ false) = grind in
+    elim split [
+      inl t ↦ grind only (tk_eq, ts.3, top_last, t)
+    | inr f ↦ grind only (tk_eq, ts.3, top_last, z_num, f)
+    ] in
+  inr (omega, vq_tk, lhs ∙ sym rhs)

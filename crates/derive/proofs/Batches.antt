@@ -1,0 +1,155 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.derive.specs use
+    ValidSingleBatch, single_batch_body, single_batch_txs_rlp
+from Rattle.derive.types use batch-SingleBatch as SingleBatch
+from Rattle.rlp.specs use
+    Framed, IsFrameAt, IsScalar, IsString, NoFrameAt, encoded, frame, scalar as rlp_scalar,
+    sequence as rlp_sequence, string as rlp_string
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl,
+    take, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop_of_length-le, get_or, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub frame_payload_le : (l : Bool) (p : List ℕ) → length p ≤ length (frame l p)
+frame_payload_le false p =
+  let c : ((length p ≡ 1) × (ltb (get_or p 0 0) 128 ≡ true)) ⊎ ¬ ((length p ≡ 1) × (ltb (get_or p 0 0) 128 ≡ true)) =
+    grind in
+  grind (length-append)
+frame_payload_le true p = grind (length-append)
+
+pub frame_nonempty : (l : Bool) (p : List ℕ) → 0 < length (frame l p)
+frame_nonempty false p =
+  let c : ((length p ≡ 1) × (ltb (get_or p 0 0) 128 ≡ true)) ⊎ ¬ ((length p ≡ 1) × (ltb (get_or p 0 0) 128 ≡ true)) =
+    grind in
+  grind (length-append)
+frame_nonempty true p = grind (length-append)
+
+pub single_batch_txs_rlp_snoc : (txs : List (List ℕ)) (tx : List ℕ)
+    → single_batch_txs_rlp (txs ++ [ tx ]) ≡ single_batch_txs_rlp txs ++ rlp_string tx
+single_batch_txs_rlp_snoc [] tx = append-nil (rlp_string tx)
+single_batch_txs_rlp_snoc (x ∷ xs) tx =
+  ap (λ t. rlp_string x ++ t) (single_batch_txs_rlp_snoc xs tx)
+  ∙ sym (append_assoc (rlp_string x) (single_batch_txs_rlp xs) (rlp_string tx))
+
+pub rlp_step_unique : (payload x tail : List ℕ) (at new_at : ℕ) (is_list : Bool) (item : Framed)
+    → length payload < 2 ^ 64
+    → IsFrameAt payload at item new_at
+    → drop at payload ≡ frame is_list x ++ tail
+    → (item.list ≡ is_list) × (item.payload ≡ x) × (drop new_at payload ≡ tail)
+rlp_step_unique payload x tail at new_at is_list item plen pf eq =
+  let same : frame item.list item.payload ++ drop new_at payload ≡ frame is_list x ++ tail =
+    sym pf.begins ∙ eq in
+  let lt1 : length item.payload < 2 ^ 64 =
+    let le1 = frame_payload_le item.list item.payload in
+    omega (le1, pf.ends, pf.inside, plen) in
+  let lt2 : length x < 2 ^ 64 =
+    let le2 = frame_payload_le is_list x in
+    let ld = length-drop at payload in
+    let la = length-append (frame is_list x) tail in
+    let deq = ap length eq in
+    omega (le2, ld, la, deq, plen) in
+  frame-unique item.list is_list item.payload x (drop new_at payload) tail lt1 lt2 same
+
+pub rlp_end_contradicts : (payload x tail : List ℕ) (at : ℕ) (is_list : Bool)
+    → length payload ≤ at → drop at payload ≡ frame is_list x ++ tail → ⊥
+rlp_end_contradicts payload x tail at is_list ge eq =
+  let dn : drop at payload ≡ [] = drop_of_length-le payload ge in
+  let l0 : length (frame is_list x ++ tail) ≡ 0 = sym (ap length eq) ∙ ap length dn in
+  let pos = frame_nonempty is_list x in
+  omega (l0, pos, length-append (frame is_list x) tail)
+
+pub rlp_no_frame_contradicts : (payload x tail : List ℕ) (at : ℕ) (is_list : Bool)
+    → NoFrameAt payload at → drop at payload ≡ frame is_list x ++ tail → ⊥
+rlp_no_frame_contradicts payload x tail at is_list nf eq = nf is_list x tail eq
+
+pub single_batch_txs_split : (pre txs : List (List ℕ)) (rest : List ℕ)
+    → length (single_batch_txs_rlp txs) < 2 ^ 64
+    → single_batch_txs_rlp pre ++ rest ≡ single_batch_txs_rlp txs
+    → (suf : List (List ℕ)) × (txs ≡ pre ++ suf) × (rest ≡ single_batch_txs_rlp suf)
+single_batch_txs_split [] txs rest _ eq = (txs, refl, eq)
+single_batch_txs_split (p ∷ ps) [] rest _ eq =
+  let l0 : length (rlp_string p ++ single_batch_txs_rlp ps ++ rest) ≡ 0 = ap length eq in
+  let pos = frame_nonempty false p in
+  absurd (grind only (l0, pos, length-append))
+single_batch_txs_split (p ∷ ps) (t ∷ ts) rest tlen eq =
+  let eq1 : frame false p ++ (single_batch_txs_rlp ps ++ rest) ≡ frame false t ++ single_batch_txs_rlp ts =
+    sym (append_assoc (rlp_string p) (single_batch_txs_rlp ps) rest) ∙ eq in
+  let lp : length p < 2 ^ 64 =
+    let le1 = frame_payload_le false p in
+    let l_eq = ap length eq1 in
+    omega (le1, l_eq, tlen, length-append (frame false p) (single_batch_txs_rlp ps ++ rest)) in
+  let lt : length t < 2 ^ 64 =
+    let le2 = frame_payload_le false t in
+    omega (le2, tlen, length-append (frame false t) (single_batch_txs_rlp ts)) in
+  let u = frame-unique false false p t (single_batch_txs_rlp ps ++ rest) (single_batch_txs_rlp ts) lp lt eq1 in
+  let tslen : length (single_batch_txs_rlp ts) < 2 ^ 64 =
+    omega (tlen, length-append (rlp_string t) (single_batch_txs_rlp ts)) in
+  let ih = single_batch_txs_split ps ts rest tslen u.2 in
+  (ih.0, grind only (u.1, ih.1), ih.2)
+
+pub single_batch_txs_split_nonempty : (pre txs : List (List ℕ)) (rest : List ℕ)
+    → length (single_batch_txs_rlp txs) < 2 ^ 64
+    → 0 < length rest
+    → single_batch_txs_rlp pre ++ rest ≡ single_batch_txs_rlp txs
+    → (tx : List ℕ) × (tail : List (List ℕ)) × (rest ≡ frame false tx ++ single_batch_txs_rlp tail)
+single_batch_txs_split_nonempty pre txs rest tlen hpos eq =
+  let sp = single_batch_txs_split pre txs rest tlen eq in
+  go sp.0 sp.2
+  where
+    go : (suf : List (List ℕ)) → rest ≡ single_batch_txs_rlp suf
+        → (tx : List ℕ) × (tail : List (List ℕ)) × (rest ≡ frame false tx ++ single_batch_txs_rlp tail)
+    go [] r = absurd (omega (hpos, ap length r))
+    go (tx ∷ tail) r = (tx, tail, r)
+
+pub single_batch_txs_split_empty : (pre txs : List (List ℕ))
+    → length (single_batch_txs_rlp txs) < 2 ^ 64
+    → single_batch_txs_rlp pre ++ [] ≡ single_batch_txs_rlp txs
+    → txs ≡ pre
+single_batch_txs_split_empty pre txs tlen eq =
+  let sp = single_batch_txs_split pre txs [] tlen eq in
+  go sp.0 sp.1 sp.2
+  where
+    go : (suf : List (List ℕ)) → txs ≡ pre ++ suf → [] ≡ single_batch_txs_rlp suf → txs ≡ pre
+    go [] e _ = e ∙ append-nil pre
+    go (tx ∷ tail) _ r =
+      let pos = frame_nonempty false tx in
+      let l0 : length (frame false tx ++ single_batch_txs_rlp tail) ≡ 0 = sym (ap length r) in
+      absurd (omega (pos, l0, length-append (frame false tx) (single_batch_txs_rlp tail)))
+
+abbrev pub sb_payload : SingleBatch → List ℕ
+sb_payload b =
+  rlp_string b.parent_hash
+  ++ rlp_string (rlp_scalar b.epoch_num)
+  ++ rlp_string b.epoch_hash
+  ++ rlp_string (rlp_scalar b.timestamp)
+  ++ rlp_sequence (single_batch_txs_rlp b.transactions)
+
+abbrev pub sb_rest4 : SingleBatch → List ℕ
+sb_rest4 b = rlp_sequence (single_batch_txs_rlp b.transactions)
+
+abbrev pub sb_rest3 : SingleBatch → List ℕ
+sb_rest3 b = rlp_string (rlp_scalar b.timestamp) ++ sb_rest4 b
+
+abbrev pub sb_rest2 : SingleBatch → List ℕ
+sb_rest2 b = rlp_string b.epoch_hash ++ sb_rest3 b
+
+abbrev pub sb_rest1 : SingleBatch → List ℕ
+sb_rest1 b = rlp_string (rlp_scalar b.epoch_num) ++ sb_rest2 b
+
+pub sb_tail0 : (b : SingleBatch) → sb_payload b ≡ frame false b.parent_hash ++ sb_rest1 b
+sb_tail0 b = grind only (append_assoc)
+
+pub sb_tail1 : (b : SingleBatch) → sb_rest1 b ≡ frame false (rlp_scalar b.epoch_num) ++ sb_rest2 b
+sb_tail1 b = grind only (append_assoc)
+
+pub sb_tail2 : (b : SingleBatch) → sb_rest2 b ≡ frame false b.epoch_hash ++ sb_rest3 b
+sb_tail2 b = grind only (append_assoc)
+
+pub sb_tail3 : (b : SingleBatch) → sb_rest3 b ≡ frame false (rlp_scalar b.timestamp) ++ sb_rest4 b
+sb_tail3 b = refl
+
+pub sb_tail4 : (b : SingleBatch) → sb_rest4 b ≡ frame true (single_batch_txs_rlp b.transactions) ++ []
+sb_tail4 b = sym (append-nil (rlp_sequence (single_batch_txs_rlp b.transactions)))

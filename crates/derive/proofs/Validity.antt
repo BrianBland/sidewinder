@@ -1,0 +1,102 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.chainspec.specs use fork_is_active
+from Rattle.chainspec.types use Delta, Denim, config-ChainConfig as ChainConfig
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.derive.crate.proofs.Varint use bit_or_add_shift
+from Rattle.derive.specs use
+    check_span_prefix_after_parent, check_span_prefix_spec, find_l2_by_num,
+    l2_block_timestamp_spec
+from Rattle.derive.types use
+    Drop, SpanBatchMisalignedTimestamp, SpanBatchNotOverlappedExactly, Undecided,
+    span-SpanBatch as SpanBatch,
+    span-SpanBatchElement as SpanBatchElement,
+    validity-BatchValidity as BatchValidity,
+    validity-L1BlockRef as L1BlockRef,
+    validity-L2BlockRef as L2BlockRef
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, length, ltb, not,
+    refl, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_or_comm
+from native.List use get_elem?, length-append, replicate
+from native.Nat use pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub find_l2_by_num_mem : (cs : List L2BlockRef) (n : ℕ) (b : L2BlockRef) → find_l2_by_num cs n ≡ Some b → (i : ℕ) × (get_elem? cs i ≡ Some b)
+find_l2_by_num_mem [] n b h = absurd (grind only (h))
+find_l2_by_num_mem (c ∷ cs) n b h =
+  let sp : (c.number ≡ n) ⊎ (c.number ≢ n) = omega in
+  elim sp [
+    inl eq ↦ (0, grind only (h, eq))
+  | inr ne ↦
+      let rec = find_l2_by_num_mem cs n b (grind only (h, ne)) in
+      (suc rec.0, rec.1)
+  ]
+
+pub list_cons : {A : Type 0} (xs : List A) → 0 < length xs → (h : A) × (t : List A) × (xs ≡ h ∷ t)
+list_cons [] h = absurd omega
+list_cons (x ∷ xs) _ = (x, xs, refl)
+
+pub list_head_cons : {A : Type 0} (xs : List A) (h : A) → get_elem? xs 0 ≡ Some h → (t : List A) × (xs ≡ h ∷ t)
+list_head_cons [] h eq = absurd (grind only (eq))
+list_head_cons (x ∷ xs) h eq = (xs, grind only (eq))
+
+pub of_big_endian_snoc : (bs : List ℕ) (b : ℕ) → of_big_endian (bs ++ [ b ]) ≡ of_big_endian bs * 256 + b
+of_big_endian_snoc [] b = omega
+of_big_endian_snoc (x ∷ xs) b =
+  let ih = of_big_endian_snoc xs b in
+  let l : length (xs ++ [ b ]) ≡ length xs + 1 = length-append xs [ b ] in
+  let p : 256 ^ (length xs + 1) ≡ 256 ^ length xs * 256 =
+    pow-add 256 (length xs) 1 ∙ omega in
+  grind only (ih, l, p)
+
+pub be_shift_or : (v b : ℕ) → v < 2 ^ 56 → b < 256 → bit_or ((v * 256) % 2 ^ 64) b ≡ v * 256 + b
+be_shift_or v b hv hb =
+  let m : (v * 256) % 2 ^ 64 ≡ v * 256 = omega (hv) in
+  let s : bit_or b (v * 2 ^ 8) ≡ b + v * 2 ^ 8 = bit_or_add_shift 8 b v hb in
+  grind only (m, s, bit_or_comm b (v * 256))
+
+pub replicate_snoc : {A : Type 0} (n : ℕ) (x : A) → replicate (n + 1) x ≡ replicate n x ++ [ x ]
+unfolding replicate
+replicate_snoc zero x = refl
+replicate_snoc (suc n) x =
+  let e : suc n + 1 ≡ suc (n + 1) = omega in
+  ap (λ k. replicate k x) e ∙ ap (λ t. x ∷ t) (replicate_snoc n x)
+
+pub get_elem?_replicate : {A : Type 0} (n i : ℕ) (x : A) → i < n → get_elem? (replicate n x) i ≡ Some x
+unfolding replicate
+get_elem?_replicate zero i x h = absurd omega
+get_elem?_replicate (suc n) zero x _ = refl
+get_elem?_replicate (suc n) (suc i) x h = get_elem?_replicate n i x omega
+
+pub span_prefix_unfold :
+    (cfg : ChainConfig) (batch : SpanBatch) (l1_origins : List L1BlockRef)
+    (safe_head : L2BlockRef) (inclusion : L1BlockRef) (l2_chain : List L2BlockRef)
+    (epoch batch_origin : L1BlockRef) (first : SpanBatchElement) (more : List SpanBatchElement) (rest : List L1BlockRef)
+    → l1_origins ≡ epoch ∷ rest
+    → batch.batches ≡ first ∷ more
+    → fork_is_active cfg Denim (l2_block_timestamp_spec cfg (safe_head.number + 1)) ≡ false
+    → ( ((first.epoch_num ≡ epoch.number + 1) × ((r2 : List L1BlockRef) × (rest ≡ batch_origin ∷ r2)))
+        ⊎ ((first.epoch_num ≢ epoch.number + 1) × (batch_origin ≡ epoch)) )
+    → fork_is_active cfg Delta batch_origin.timestamp ≡ true
+    → first.timestamp ≤ l2_block_timestamp_spec cfg (safe_head.number + 1)
+    → l2_block_timestamp_spec cfg (safe_head.number + 1) ≤ (elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.timestamp | None ↦ 0 ])
+    → check_span_prefix_spec cfg batch l1_origins safe_head inclusion l2_chain
+      ≡ cond (ltb first.timestamp (l2_block_timestamp_spec cfg (safe_head.number + 1)))
+          (cond (ltb safe_head.timestamp first.timestamp)
+            (Drop SpanBatchMisalignedTimestamp, None)
+            (let behind = safe_head.timestamp - first.timestamp in
+             cond (eqb cfg.block_time 0 || not (eqb (behind % cfg.block_time) 0))
+               (Drop SpanBatchNotOverlappedExactly, None)
+               (let back = behind / cfg.block_time + 1 in
+                cond (ltb safe_head.number back)
+                  (Undecided, None)
+                  (elim (find_l2_by_num l2_chain (safe_head.number - back)) [
+                    None ↦ (Undecided, None)
+                  | Some pb ↦ check_span_prefix_after_parent cfg batch (epoch ∷ rest) inclusion first.epoch_num (elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.epoch_num | None ↦ 0 ]) pb
+                  ]))))
+          (check_span_prefix_after_parent cfg batch (epoch ∷ rest) inclusion first.epoch_num (elim (get_elem? (first ∷ more) (length more)) [ Some e ↦ e.epoch_num | None ↦ 0 ]) safe_head)
+span_prefix_unfold cfg batch l1_origins safe_head inclusion l2_chain epoch batch_origin first more rest hl1 hbat hden horig hdel hst hfin =
+  elim horig [
+    inl w ↦ grind only (hl1, hbat, hden, w.0, w.1.1, hdel, hst, hfin)
+  | inr w ↦ grind only (hl1, hbat, hden, w.0, w.1, hdel, hst, hfin)
+  ]
