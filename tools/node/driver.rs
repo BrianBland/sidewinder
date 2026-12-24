@@ -3848,7 +3848,6 @@ fn main() {
         run.store.share_strides(run.parallel, STRIDE_GRAIN);
     }
     let mut retry_through = 0;
-    let mut warm_strides = false;
     let mut strides = 0u64;
     let mut strided = 0u64;
     let mut guide = Guide::new(milestones, reactor.is_some(), undo_blocks as u64, first_word_s, anchor_number, started);
@@ -4143,11 +4142,7 @@ fn main() {
                     if inputs.len() > 1 {
                         let last = next_number + inputs.len() as u64 - 1;
                         let began = now_ns();
-                        let evictions = run.store.stats().page_evictions;
                         let mut prepare = |run: &mut CoilRun, _: usize, number: u64, hash: &B256| {
-                            if warm_strides {
-                                warm_ahead(run, &pending, &mut recovery, number);
-                            }
                             let key = sender_key(hash);
                             let began = now_ns();
                             let senders = if run.parallel > 0 { recovery.take_ready(key) } else { recovery.take(key) };
@@ -4181,7 +4176,6 @@ fn main() {
                             result
                         });
                         exec_nanos += now_ns() - began;
-                        warm_strides = run.store.stats().page_evictions > evictions;
                         strided += checked.len() as u64;
                         for result in checked {
                             let header = result.header;
