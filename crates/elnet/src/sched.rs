@@ -104,7 +104,7 @@ struct PeerState {
     earliest: u64,
     latest: u64,
     claimed: u64,
-    pace_ms: u64,
+    pace_ms: [u64; KINDS],
     inflight: usize,
     failures: [u32; KINDS],
     disabled: [bool; KINDS],
@@ -129,7 +129,7 @@ pub struct Scheduler {
     ceiling: u64,
     next_id: u64,
     rotor: usize,
-    pace_ms: u64,
+    pace_ms: [u64; KINDS],
     blocks: Vec<Block>,
     stats: SchedStats,
 }
@@ -158,6 +158,10 @@ fn empty_slot() -> Slot {
         have: [false; KINDS],
         busy: [0; KINDS],
     }
+}
+
+pub fn patience(pace_ms: u64) -> u64 {
+    LEAST_PATIENCE_MS.max(2 * pace_ms)
 }
 
 pub fn header_step(config: &SchedConfig) -> usize {
@@ -194,7 +198,7 @@ impl Scheduler {
             ceiling: u64::MAX,
             next_id: 1,
             rotor: 0,
-            pace_ms: config.request_timeout_ms / 8,
+            pace_ms: [config.request_timeout_ms / 8; KINDS],
             blocks: Vec::new(),
             stats: SchedStats {
                 requests: [0; KINDS],
@@ -303,11 +307,15 @@ impl Scheduler {
     }
 
     pub fn is_done(&self) -> bool {
-        self.first_number + self.emit_index as u64 > self.goal
+        self.next_number() > self.goal
     }
 
     pub fn total(&self) -> usize {
         self.stats.emitted as usize + (self.goal + 1 - self.first_number) as usize - self.emit_index
+    }
+
+    pub fn next_number(&self) -> u64 {
+        self.first_number + self.emit_index as u64
     }
 
     pub fn emitted(&self) -> usize {
@@ -424,7 +432,7 @@ impl Scheduler {
     fn release(&mut self, request: &Request) {
         if request.kind == KIND_HEADERS {
             let batch = self.batch_of(request.first);
-            if self.batches[batch].state == BATCH_BUSY {
+            if self.batches[batch].state == BATCH_BUSY && !self.asked_twice(request) {
                 self.batches[batch].state = BATCH_IDLE;
             }
             return;
@@ -590,15 +598,27 @@ impl Scheduler {
         self.second(now, out);
     }
 
-    fn fastest(&self, besides: u64, first: usize, last: usize, now: u64) -> Option<usize> {
+    fn asked_twice(&self, request: &Request) -> bool {
+        let mut index: usize = 0;
+        while index < self.requests.len() {
+            let other = &self.requests[index];
+            if other.id != request.id && other.kind == request.kind && other.first <= request.first && request.first < other.first + other.count {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    fn fastest(&self, besides: u64, kind: usize, first: usize, last: usize, now: u64) -> Option<usize> {
         let mut best: Option<usize> = None;
         let mut index: usize = 0;
         while index < self.peers.len() {
             let peer = &self.peers[index];
-            let free = peer.inflight <= self.config.inflight_per_peer && now >= peer.backoff_until && !peer.disabled[KIND_BODIES];
+            let free = peer.inflight <= self.config.inflight_per_peer && now >= peer.backoff_until && !peer.disabled[kind];
             if free && peer.id != besides && self.has_block(index, first) && self.has_block(index, last) {
                 best = match best {
-                    Some(other) if self.peers[other].pace_ms <= peer.pace_ms => Some(other),
+                    Some(other) if self.peers[other].pace_ms[kind] <= peer.pace_ms[kind] => Some(other),
                     _ => Some(index),
                 };
             }
@@ -607,16 +627,22 @@ impl Scheduler {
         best
     }
 
-    fn missing(&self, request: &Request) -> usize {
+    fn missing(&self, request: &Request) -> Option<usize> {
+        if request.kind == KIND_HEADERS {
+            let waits = self.batches[self.batch_of(request.first)].state == BATCH_BUSY && !self.asked_twice(request);
+            return if waits { Some(request.first) } else { None };
+        }
         let mut index = request.first;
-        while index < request.first + request.count && self.slots[index].have[KIND_BODIES] {
+        while index < request.first + request.count {
+            if !self.slots[index].have[KIND_BODIES] {
+                return if self.slots[index].busy[KIND_BODIES] == 1 { Some(index) } else { None };
+            }
             index += 1;
         }
-        index
+        None
     }
 
     fn second(&mut self, now: u64, out: &mut Vec<Command>) {
-        let patience = LEAST_PATIENCE_MS.max(2 * self.pace_ms);
         let mut running: usize = 0;
         let mut slowest: Option<(usize, usize)> = None;
         let mut index: usize = 0;
@@ -625,27 +651,28 @@ impl Scheduler {
             if request.second {
                 running += 1;
             }
-            if request.kind == KIND_BODIES && now.saturating_sub(request.sent_at) > patience {
-                let missing = self.missing(request);
-                if missing < request.first + request.count && self.slots[missing].busy[KIND_BODIES] == 1 {
-                    slowest = match slowest {
-                        Some(other) if other.0 <= missing => Some(other),
-                        _ => Some((missing, index)),
-                    };
-                }
+            if now.saturating_sub(request.sent_at) > patience(self.pace_ms[request.kind]) {
+                slowest = match (slowest, self.missing(request)) {
+                    (Some(other), Some(missing)) if missing < other.0 => Some((missing, index)),
+                    (None, Some(missing)) => Some((missing, index)),
+                    (found, _) => found,
+                };
             }
             index += 1;
         }
         if running >= self.config.max_seconds {
             return;
         }
-        let (peer, first, count) = match slowest {
-            Some((missing, index)) => (self.requests[index].peer, missing, self.requests[index].first + self.requests[index].count - missing),
+        let (peer, kind, first, count) = match slowest {
+            Some((missing, index)) => {
+                let request = &self.requests[index];
+                (request.peer, request.kind, missing, request.first + request.count - missing)
+            }
             None => return,
         };
-        match self.fastest(peer, first, first + count - 1, now) {
+        match self.fastest(peer, kind, first, first + count - 1, now) {
             Some(other) => {
-                self.issue(other, KIND_BODIES, first, count, true, now, out);
+                self.issue(other, kind, first, count, true, now, out);
                 self.stats.seconded += 1;
             }
             None => {}
@@ -914,13 +941,14 @@ impl Scheduler {
             }
         };
         self.peers[peer].inflight -= 1;
-        if kind == KIND_BODIES {
-            let took = now.saturating_sub(request.sent_at);
-            self.peers[peer].pace_ms = (7 * self.peers[peer].pace_ms + took) / 8;
-            self.pace_ms = (31 * self.pace_ms + took) / 32;
-            if request.second && !self.slots[request.first].have[KIND_BODIES] {
-                self.stats.second_won += 1;
-            }
+        let took = now.saturating_sub(request.sent_at);
+        self.peers[peer].pace_ms[kind] = (7 * self.peers[peer].pace_ms[kind] + took) / 8;
+        self.pace_ms[kind] = (31 * self.pace_ms[kind] + took) / 32;
+        if kind == KIND_HEADERS && self.batches[self.batch_of(request.first)].state != BATCH_BUSY {
+            return;
+        }
+        if request.second && !self.slots[request.first].have[kind] {
+            self.stats.second_won += 1;
         }
         let (accepted, fault) = if kind == KIND_HEADERS {
             match self.on_headers(&request, response.items) {

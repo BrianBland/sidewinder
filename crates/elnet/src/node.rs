@@ -128,6 +128,7 @@ pub struct Config {
     pub target_peers: usize,
     pub max_peers: usize,
     pub max_peers_per_range: usize,
+    pub lookouts: usize,
     pub ban_ms: u64,
     pub max_dials: usize,
     pub dial_timeout_ms: u64,
@@ -168,6 +169,7 @@ impl Config {
             target_peers: 16,
             max_peers: 25,
             max_peers_per_range: 4,
+            lookouts: 4,
             ban_ms: 3_600_000,
             max_dials: 16,
             dial_timeout_ms: 4000,
@@ -1051,7 +1053,7 @@ impl Node {
             None => return,
         };
         let mut found: Vec<Enr> = Vec::new();
-        let wanted = self.ready_count() < self.config.target_peers;
+        let wanted = self.seated_count() < self.config.target_peers;
         match &mut self.discovery {
             Some(discovery) => {
                 let mut address = [0u8; SOCKADDR_IN_SIZE];
@@ -1181,6 +1183,47 @@ impl Node {
         total
     }
 
+    fn needed_from(&self) -> Option<u64> {
+        match (&self.scheduler, &self.spine) {
+            (Some(scheduler), _) if !scheduler.is_done() => Some(scheduler.next_number()),
+            (_, Some(spine)) => Some(spine.first()),
+            _ => None,
+        }
+    }
+
+    fn spectators(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let number = match self.needed_from() {
+            Some(number) => number,
+            None => return out,
+        };
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            let (earliest, latest) = remote_range(&self.peers[index].remote);
+            if self.peers[index].ready && self.peers[index].dead.is_none() && (number < earliest || latest < number) {
+                out.push(index);
+            }
+            index += 1;
+        }
+        out
+    }
+
+    fn seated_count(&self) -> usize {
+        self.ready_count() - self.spectators().len()
+    }
+
+    fn make_room(&mut self) {
+        if self.peers.len() < self.config.max_peers || self.seated_count() >= self.config.target_peers {
+            return;
+        }
+        let spectators = self.spectators();
+        if spectators.len() > self.config.lookouts {
+            let index = spectators[spectators.len() - 1];
+            self.peers[index].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
+            self.peers[index].dead = Some(DropReason::Useless);
+        }
+    }
+
     fn pending_count(&self) -> usize {
         self.peers.len() - self.ready_count()
     }
@@ -1219,7 +1262,7 @@ impl Node {
         }
         let mut index: usize = 0;
         while index < self.candidates.len() {
-            if self.ready_count() >= self.config.target_peers
+            if self.seated_count() >= self.config.target_peers
                 || self.peers.len() >= self.config.max_peers
                 || self.pending_count() >= self.config.max_dials
             {
@@ -1656,6 +1699,7 @@ impl Node {
     }
 
     fn timers(&mut self, now: u64) {
+        self.make_room();
         let mut index: usize = 0;
         while index < self.peers.len() {
             if self.peers[index].dead.is_none() {

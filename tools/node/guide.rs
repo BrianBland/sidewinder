@@ -365,14 +365,14 @@ impl Guide {
     }
 
     fn look_ahead(&mut self, net: &mut elnet::Node, view: &View, goal: Goal) {
-        if goal.last >= view.limit || goal.last.saturating_sub(view.next) > (goal.last - goal.first) / 2 {
+        if goal.last >= view.limit {
             return;
         }
         let Some(ahead) = self.milestone(goal.last + 1) else { return };
         if !net.walks(ahead.first, ahead.last, &ahead.anchor) {
             net.walk_ahead(ahead.first, ahead.last, ahead.anchor);
         }
-        if net.is_done() && view.held && net.walked_parent() == Some(goal.anchor) && net.start_walked(goal.anchor, ahead.first, ahead.last) {
+        if net.is_done() && (view.held || view.next > goal.last) && net.walked_parent() == Some(goal.anchor) && net.start_walked(goal.anchor, ahead.first, ahead.last) {
             println!("I\twalked\t{}..{}\tahead", ahead.first, ahead.last);
             self.state = State::Fetch(ahead);
         }

@@ -43,6 +43,7 @@ pub struct Spine {
     walkers: Vec<Walker>,
     next_id: u64,
     rotor: usize,
+    pace_ms: u64,
 }
 
 impl Spine {
@@ -69,11 +70,16 @@ impl Spine {
             walkers: Vec::new(),
             next_id: first_id,
             rotor: 0,
+            pace_ms: config.request_timeout_ms / 8,
         }
     }
 
     pub fn next_id(&self) -> u64 {
         self.next_id
+    }
+
+    pub fn first(&self) -> u64 {
+        self.first
     }
 
     pub fn covers(&self, first: u64, last: u64, anchor: &[u8; 32]) -> bool {
@@ -134,7 +140,7 @@ impl Spine {
         while index < self.requests.len() {
             if self.requests[index].peer == id {
                 let request = self.requests.remove(index);
-                self.segments[request.segment].state = OPEN;
+                self.reopen(request.segment);
             } else {
                 index += 1;
             }
@@ -171,6 +177,61 @@ impl Spine {
         }
     }
 
+    fn requests_for(&self, segment: usize) -> usize {
+        let mut count: usize = 0;
+        let mut index: usize = 0;
+        while index < self.requests.len() {
+            if self.requests[index].segment == segment {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    }
+
+    fn reopen(&mut self, segment: usize) {
+        if self.segments[segment].state == ASKED && self.requests_for(segment) == 0 {
+            self.segments[segment].state = OPEN;
+        }
+    }
+
+    fn ask(&mut self, walker: usize, segment: usize, now: u64, out: &mut Vec<Command>) {
+        let (from, count) = self.bounds(segment);
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = message::GetBlockHeaders { request_id: id, start: message::BlockId::Number(from), limit: count, skip: 0, reverse: false };
+        let mut payload: Vec<u8> = Vec::new();
+        message::encode_get_block_headers(&request, &mut payload);
+        self.segments[segment].state = ASKED;
+        self.walkers[walker].inflight += 1;
+        let peer = self.walkers[walker].id;
+        self.requests.push(Request { id: id, peer: peer, segment: segment, sent_at: now });
+        out.push(Command::Send { peer: peer, message: message::GET_BLOCK_HEADERS, payload: payload });
+    }
+
+    fn second(&mut self, now: u64, out: &mut Vec<Command>) {
+        if self.config.max_seconds == 0 {
+            return;
+        }
+        let patience = sched::patience(self.pace_ms);
+        let mut index: usize = 0;
+        while index < self.requests.len() {
+            let (peer, segment) = (self.requests[index].peer, self.requests[index].segment);
+            if now.saturating_sub(self.requests[index].sent_at) > patience && self.segments[segment].state == ASKED && self.requests_for(segment) == 1 {
+                let mut walker: usize = 0;
+                while walker < self.walkers.len() {
+                    let other = &self.walkers[walker];
+                    if other.id != peer && other.inflight < self.config.inflight_per_peer && now >= other.backoff_until && self.bounds(segment).0 >= other.earliest {
+                        self.ask(walker, segment, now, out);
+                        return;
+                    }
+                    walker += 1;
+                }
+            }
+            index += 1;
+        }
+    }
+
     fn pick(&self, walker: usize) -> Option<usize> {
         let mut segment = self.proven_from;
         while segment > 0 {
@@ -187,7 +248,7 @@ impl Spine {
         while index < self.requests.len() {
             if now.saturating_sub(self.requests[index].sent_at) >= self.config.request_timeout_ms {
                 let request = self.requests.remove(index);
-                self.segments[request.segment].state = OPEN;
+                self.reopen(request.segment);
                 match self.walker(request.peer) {
                     Some(walker) => self.walkers[walker].inflight -= 1,
                     None => {}
@@ -210,19 +271,10 @@ impl Spine {
                     Some(segment) => segment,
                     None => break,
                 };
-                let (from, count) = self.bounds(segment);
-                let id = self.next_id;
-                self.next_id += 1;
-                let request = message::GetBlockHeaders { request_id: id, start: message::BlockId::Number(from), limit: count, skip: 0, reverse: false };
-                let mut payload: Vec<u8> = Vec::new();
-                message::encode_get_block_headers(&request, &mut payload);
-                self.segments[segment].state = ASKED;
-                self.walkers[walker].inflight += 1;
-                let peer = self.walkers[walker].id;
-                self.requests.push(Request { id: id, peer: peer, segment: segment, sent_at: now });
-                out.push(Command::Send { peer: peer, message: message::GET_BLOCK_HEADERS, payload: payload });
+                self.ask(walker, segment, now, out);
             }
         }
+        self.second(now, out);
     }
 
     fn read<'a>(&mut self, segment: usize, mut items: message::ItemCursor<'a>) -> Result<bool, Fault> {
@@ -293,10 +345,15 @@ impl Spine {
             return false;
         }
         let request = self.requests.remove(position);
-        self.segments[request.segment].state = OPEN;
+        let wanted = self.segments[request.segment].state == ASKED;
+        self.reopen(request.segment);
         match self.walker(peer_id) {
             Some(walker) => self.walkers[walker].inflight -= 1,
             None => return true,
+        }
+        self.pace_ms = (15 * self.pace_ms + now.saturating_sub(request.sent_at)) / 16;
+        if !wanted {
+            return true;
         }
         match self.read(request.segment, response.items) {
             Ok(true) => {
