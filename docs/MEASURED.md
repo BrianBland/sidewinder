@@ -85,6 +85,8 @@ Measurements of our own code, with their method, moved out of the status page on
 - 24 December 2026: 20,480 blocks of Base mainnet of April 2024 (from 12,965,106), fetched from public peers, 1.3 million transactions, 210 Ggas, every receipts root checked and a state root every 512 blocks or so: 8 to 10 Ggas/s with the waits for peers, 46,000 to 57,000 transactions per second. Execution alone runs at 13 to 15 Ggas/s. State on one NVMe drive, 7 workers, 15 GB of memory.
 - The same blocks with the code of 23 December, noon: 2.4 Ggas/s. What changed is in SCHED.md and NODE.md (strides): blocks of a window share one commit and one state root, transactions of several blocks run side by side, and the root of one window is hashed beside the next.
 
+- 24 December 2026, blocks 18.34 to 18.69 million (August 2024, more state than memory), nothing else of ours running, runs of 25,000 blocks: 10.0 Ggas/s of execution without outriders (four runs, 9.6 to 10.2), 10.7 with four or eight of them (five runs, 10.1 to 11.2). 92% of the transactions wait for no read; calls of two ERC-4337 entry points make up almost half of the reads that are waited for.
+
 ## Following the tip
 
 - 24 December 2026, an hour live, builds and a sync from genesis beside it: 18,013 blocks, from received to committed p50 4 ms, p90 14 ms, p99 52 ms. On 20 December it had been p50 16 ms, p90 61 ms.
