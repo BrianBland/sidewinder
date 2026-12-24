@@ -367,6 +367,17 @@ pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Addr
     }
 }
 
+fn unburned<D: Database>(journal: &Journal<D>, coinbase: &Address, fees: FeeCredits) -> FeeCredits {
+    let doomed = |address: &Address| journal.held_account(address).is_some_and(|account| journal.account(account).destroyed);
+    crate::fees::burn_fees(
+        fees,
+        doomed(coinbase),
+        doomed(&chainspec::L1_FEE_VAULT),
+        doomed(&chainspec::BASE_FEE_VAULT),
+        doomed(&chainspec::OPERATOR_FEE_VAULT),
+    )
+}
+
 fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) {
     let account = journal.load_account_commit(address, None);
     journal.commit_credit(account, amount);
@@ -510,7 +521,7 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
     journal.credit(sender_account, settled.reimbursement);
     let fees = settled.fees;
     let deferred = if defer_fee_credits {
-        Some(fees)
+        Some(unburned(journal, &context.block.coinbase, fees))
     } else {
         credit_fees(journal, &context.block.coinbase, &fees);
         None

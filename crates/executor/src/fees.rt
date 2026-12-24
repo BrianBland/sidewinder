@@ -95,6 +95,22 @@ pub(crate) fn vault_credits(coinbase: [u8; 20], fees: &FeeCredits) -> [VaultCred
 
 #[total]
 #[inline(always)]
+pub(crate) fn burn_fees(fees: FeeCredits, tip: bool, l1: bool, base: bool, operator: bool) -> FeeCredits
+    ensures tip { specs.value result.tip ≡ cond tip 0 (specs.value fees.tip) }
+    ensures l1 { specs.value result.l1 ≡ cond l1 0 (specs.value fees.l1) }
+    ensures base { specs.value result.base ≡ cond base 0 (specs.value fees.base) }
+    ensures operator { specs.value result.operator ≡ cond operator 0 (specs.value fees.operator) }
+{
+    FeeCredits {
+        tip: if tip { U256::ZERO } else { fees.tip },
+        l1: if l1 { U256::ZERO } else { fees.l1 },
+        base: if base { U256::ZERO } else { fees.base },
+        operator: if operator { U256::ZERO } else { fees.operator },
+    }
+}
+
+#[total]
+#[inline(always)]
 pub(crate) fn checked_add(left: U256, right: U256) -> Option<U256>
     ensures { specs.opt_u256_exact result (specs.value left + specs.value right) }
 {

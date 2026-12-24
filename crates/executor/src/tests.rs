@@ -820,3 +820,45 @@ fn compute_required_and_settle_fees_conserve_wei() {
         .add(settled.fees.operator);
     assert_eq!(sum, upfront);
 }
+
+#[test]
+fn a_fee_for_an_account_that_the_transaction_destroys_is_burned_on_every_path() {
+    let vector = BLOCKS.last().unwrap();
+    let raws = raw_transactions(vector);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let info = crate::l1_info_from_first_transaction(&transactions);
+    let (sender, factory): (Address, Address) = ([0x71; 20], [0x72; 20]);
+    let child = evm::create_address(&factory, 1);
+    for (coinbase, wealth, gone) in [(child, 0u64, true), (child, 7, true), ([0x73; 20], 0, false)] {
+        let state = || {
+            let mut db = prestate(vector);
+            db.set_account(&sender, U256::from_u128(1 << 100), 0);
+            db.set_account(&factory, U256::ZERO, 1);
+            let _ = db.set_code(&factory, &[0x61, 0x33, 0xff, 0x5f, 0x52, 0x60, 2, 0x60, 30, 0x5f, 0xf0, 0]);
+            if wealth != 0 {
+                db.set_account(&coinbase, U256::from_u64(wealth), 0);
+            }
+            db
+        };
+        let mut input = block_input(vector, &transactions);
+        input.coinbase = coinbase;
+        let base_fee = input.base_fee.low_u128();
+        let raw = body_of(&Sent { kind: 2, chain: 8453, nonce: 0, tip: 9, cap: base_fee + 9, gas: 200_000, to: factory, value: 0, data: false });
+        let natives = NoNatives;
+        let open = || BlockExecutor::new(&chainspec::BASE_MAINNET, state(), &natives, &input, info).ok().unwrap();
+        let (mut serial, mut trailed, mut settled) = (open(), open(), open());
+        assert_eq!(serial.execute(&raw, Some(&sender)), Ok(()));
+        assert!(trailed.execute_trailed(&raw, Some(&sender)).is_ok());
+        let mut machine = evm::Machine::new(settled.context().spec);
+        let (speculation, _) = crate::speculate(&mut machine, settled.context(), &natives, state(), &raw, Some(&sender));
+        assert!(settled.commit(speculation));
+        let [serial, trailed, settled] = [serial, trailed, settled].map(|executor| {
+            let (output, mut db) = executor.finish();
+            db.apply(&output.state);
+            (output.receipts_root, db.account_info(&coinbase), db.account_info(&chainspec::L1_FEE_VAULT), db.account_info(&chainspec::BASE_FEE_VAULT))
+        });
+        assert_eq!(serial.1.is_none(), gone);
+        assert_eq!(serial, trailed);
+        assert_eq!(serial, settled);
+    }
+}
