@@ -75,6 +75,7 @@ fn delegate<D: Database>(journal: &mut Journal<D>, account: usize, to: &Address,
         (base : specs.State) (authority : List ℕ) → specs.account_place authority journal.old.world ≡ Some account
           → specs.Points base authority to.now nonce journal.old.empty_code journal.old.world journal.new.world
     }
+    ensures led { (base : specs.State) → specs.Led base journal.old.world journal.new.world }
 {
     if keyed::same_address(to, &[0u8; 20]) {
         journal.clear_code(account);
@@ -112,6 +113,10 @@ pub fn apply_authorization<D: Database, R: RecoverAuthority>(
             × R-RecoverAuthority.answers recoverer.now
                 (specs.keccak (specs.delegation_message (specs.value authorization.now.chain_id) authorization.now.address authorization.now.nonce))
                 authorization.now.y_parity authorization.now.r authorization.now.s (Some authority)
+    }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Led it.now journal.old.world journal.new.world
     }
 {
     if !well_formed(chain_id, authorization) {

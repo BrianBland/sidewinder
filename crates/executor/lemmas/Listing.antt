@@ -161,3 +161,7 @@ all_heard_next base chain [] d back one u v w p q =
       omega only p.0)
 all_heard_next base chain (first ∷ before) d back one u v w p q =
     (p.0, p.1, p.2 + one, p.3, all_heard_next base chain before d p.2 one p.0 v w p.4 q, omega only p.5)
+
+pub none_heard : (base : Base) (chain : ℕ) (all : List Delegation) (w : World) → all ≡ [] → AllHeard base chain all 0 w w
+none_heard base chain [] w _ = (refl, same_of_alike base w w refl refl (alike_refl base w))
+none_heard _ _ (_ ∷ _) _ none = absurd (grind only none)

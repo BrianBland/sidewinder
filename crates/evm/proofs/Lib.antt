@@ -12,7 +12,12 @@ from Rattle.evm.crate.needs use
     auth-apply_authorization-returns-clause-applied-goal, auth-apply_authorization-returns-then-is_none-clause-invalid-goal,
     auth-apply_authorization-returns-then-nonce-nonce-clause-invalid-goal, auth-authorization_digest-returns-goal,
     types-text-impl-Bytecode-new-returns-goal,
+    auth-apply_authorization-returns-clause-led-goal, auth-apply_authorization-returns-then-is_none-clause-led-goal,
+    auth-apply_authorization-returns-then-nonce-nonce-clause-led-goal, auth-delegate-returns-clause-led-goal,
     auth-delegate-returns-clause-turned-goal
+from Rattle.evm.specs.Lemmas.Leading use led_code, led_fetched, led_loaded, led_marked, led_none, led_step, led_trans, still_has
+from Rattle.evm.specs use HasAccount, Led, set_code, touch, warm_account, warm_slot
+from Rattle.evm.crate.needs use journal-impl-Journal-D-warm_address-returns-clause-led-goal, journal-impl-Journal-D-warm_slot-returns-clause-led-goal
 from Rattle.evm.specs.Lemmas.Pointing use asked_code, asked_nonce, code_read, each_byte, message_built, points_to, turned_then
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from Rattle.keyed.specs use same_bytes
@@ -1136,6 +1141,21 @@ journal-impl-Journal-D-warm_address-returns-clause-warmed generics known it from
       hot.stays address place at,
       ap generics.D-Database.state known.warm_account.ensures.db ∙ got.1)
 
+pub journal-impl-Journal-D-warm_address-returns-clause-led {𝓁} : journal-impl-Journal-D-warm_address-returns-clause-led-goal {𝓁}
+journal-impl-Journal-D-warm_address-returns-clause-led generics known it from =
+    let got = known.load_account-account.ensures.loaded it from in
+    led_trans it.now _ _ _ (led_loaded it.now _ _ _ _ got.0)
+      (led_step it.now (warm_account known.load_account-account.result) _ _ known.warm_account.ensures.there known.warm_account.ensures.step)
+
+pub journal-impl-Journal-D-warm_slot-returns-clause-led {𝓁} : journal-impl-Journal-D-warm_slot-returns-clause-led-goal {𝓁}
+journal-impl-Journal-D-warm_slot-returns-clause-led generics known it from =
+    let got = known.load_account-account.ensures.loaded it from in
+    let found = known.slot_position-slot.ensures.fetched it got.1 in
+    led_trans it.now _ _ _
+      (led_trans it.now _ _ _ (led_loaded it.now _ _ _ _ got.0) (led_fetched it.now _ _ _ _ _ found.0))
+      (led_step it.now (warm_slot known.load_account-account.result known.slot_position-slot.result) _ _
+        known.warm_slot_at.ensures.there known.warm_slot_at.ensures.step)
+
 pub journal-impl-Journal-D-warm_slot-returns-clause-warmed {𝓁} :
     journal-impl-Journal-D-warm_slot-returns-clause-warmed-goal {𝓁}
 journal-impl-Journal-D-warm_slot-returns-clause-warmed generics known it from =
@@ -1235,6 +1255,66 @@ auth-delegate-returns-clause-turned generics known base authority at =
                 (subst (λ j. w ≡ run (with_mark place (set_nonce place known.args.nonce)) j.world) way.journal-is known.set_nonce.ensures.step))
         }
     ]
+
+pub auth-delegate-returns-clause-led {𝓁} : auth-delegate-returns-clause-led-goal {𝓁}
+auth-delegate-returns-clause-led generics known base =
+    let place = known.args.account in
+    let w = known.args.journal.new.world in
+    let last : (v : World) → w ≡ run (with_mark place (set_nonce place known.args.nonce)) v → HasAccount place v → Led base v w = λ v is there.
+      led_marked base place (set_nonce place known.args.nonce) v w there (still_has place v there) is in
+    elim known.if-same_address.branch [
+      inl way ↦
+        led_trans base known.args.journal.old.world way.borrow-clear_code.new.world w
+          (led_marked base place (set_code place empty_code_hash known.args.journal.old.empty_code)
+            known.args.journal.old.world way.borrow-clear_code.new.world way.clear_code.ensures.there
+            (still_has place known.args.journal.old.world way.clear_code.ensures.there) way.clear_code.ensures.step)
+          (last way.borrow-clear_code.new.world
+            (subst (λ j. w ≡ run (with_mark place (set_nonce place known.args.nonce)) j.world) way.journal-is known.set_nonce.ensures.step)
+            (subst (λ j. HasAccount place j.world) way.journal-is known.set_nonce.ensures.there))
+      | inr way ↦
+        led_trans base known.args.journal.old.world way.borrow-set_code.new.world w
+          (led_marked base place (set_code place way.keccak256.result way.new-else-same_address.result)
+            known.args.journal.old.world way.borrow-set_code.new.world way.set_code.ensures.there
+            (still_has place known.args.journal.old.world way.set_code.ensures.there) way.set_code.ensures.step)
+          (last way.borrow-set_code.new.world
+            (subst (λ j. w ≡ run (with_mark place (set_nonce place known.args.nonce)) j.world) way.journal-is known.set_nonce.ensures.step)
+            (subst (λ j. HasAccount place j.world) way.journal-is known.set_nonce.ensures.there))
+    ]
+
+pub auth-apply_authorization-returns-then-is_none-clause-led {𝓁} : auth-apply_authorization-returns-then-is_none-clause-led-goal {𝓁}
+auth-apply_authorization-returns-then-is_none-clause-led generics known it from plain =
+    let hot = known.warm_address-account.ensures.warmed it from in
+    let asked : Led it.now known.args.journal.old.world known.borrow-code.new.world =
+      led_trans it.now _ _ _ (known.warm_address-account.ensures.led it from)
+        (led_code it.now known.warm_address-account.result.0 known.borrow-warm_address.new.empty_code known.code-code.result
+          known.borrow-warm_address.new.world known.borrow-code.new.world known.code-code.ensures.there
+          (plain ∙ sym known.warm_address-account.ensures.empty)
+          known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step) in
+    subst (Led it.now known.args.journal.old.world) (ap (λ j. j.world) (sym known.end-journal)) asked
+
+pub auth-apply_authorization-returns-then-nonce-nonce-clause-led {𝓁} : auth-apply_authorization-returns-then-nonce-nonce-clause-led-goal {𝓁}
+auth-apply_authorization-returns-then-nonce-nonce-clause-led generics known it from plain =
+    let hot = known.warm_address-account.ensures.warmed it from in
+    let asked : Led it.now known.args.journal.old.world known.borrow-code.new.world =
+      led_trans it.now _ _ _ (known.warm_address-account.ensures.led it from)
+        (led_code it.now known.warm_address-account.result.0 known.borrow-warm_address.new.empty_code known.code-code.result
+          known.borrow-warm_address.new.world known.borrow-code.new.world known.code-code.ensures.there
+          (plain ∙ sym known.warm_address-account.ensures.empty)
+          known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step) in
+    subst (Led it.now known.args.journal.old.world) (sym known.nonce.ensures.world ∙ ap (λ j. j.world) (sym known.end-journal)) asked
+
+pub auth-apply_authorization-returns-clause-led {𝓁} : auth-apply_authorization-returns-clause-led-goal {𝓁}
+auth-apply_authorization-returns-clause-led generics known it from plain =
+    let hot = known.warm_address-account.ensures.warmed it from in
+    let asked : Led it.now known.args.journal.old.world known.borrow-code.new.world =
+      led_trans it.now _ _ _ (known.warm_address-account.ensures.led it from)
+        (led_code it.now known.warm_address-account.result.0 known.borrow-warm_address.new.empty_code known.code-code.result
+          known.borrow-warm_address.new.world known.borrow-code.new.world known.code-code.ensures.there
+          (plain ∙ sym known.warm_address-account.ensures.empty)
+          known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step) in
+    led_trans it.now _ _ _ asked
+      (subst (λ x. Led it.now x known.args.journal.new.world)
+        (known.exists_in_state.ensures.world ∙ known.nonce.ensures.world) (known.delegate.ensures.led it.now))
 
 pub auth-apply_authorization-returns-then-is_none-clause-invalid {𝓁} :
     auth-apply_authorization-returns-then-is_none-clause-invalid-goal {𝓁}

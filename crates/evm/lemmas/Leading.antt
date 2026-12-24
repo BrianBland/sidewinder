@@ -1,0 +1,168 @@
+from Rattle.evm.specs use
+    Account, Acts, Allowed, Base, Bytecode, CodeOf, Fetched, HasAccount, Led, Loaded, Op, Possible, Rebalanced, World,
+    account_at, account_place, act, call, closed, code_held, done, emptied, emptied_slot, empty_code_hash, filled, fresh_slot, is_empty,
+    is_some, load_account, load_code, load_slot, or_else, read_word, revert, run, set_balance, settle_all, settled,
+    slot_place, step, then, touch, unless_held, with_mark
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust, every_adjust, every_map
+from Rattle.evm.specs.Lemmas.NoTrace use Fit, fits_on, leave_back, leave_small, leave_stamped, next_tx_begins, run_back
+from Rattle.evm.specs.Lemmas.Pointing use code_shown
+from Rattle.evm.specs.Lemmas.Stamps use AccountStamped
+from Rattle.evm.specs.Lemmas.Steps use smaller
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, false, length, refl, true, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?, length-append, length-map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+possible_then : (base : Base) (a b : Acts) (w : World)
+    → Possible base a w
+    → Possible base b (run a w)
+    → Possible base (then a b) w
+possible_then base done b w _ q = q
+possible_then base (act op rest) b w p q = (p.0, possible_then base rest b (step op w) p.1 q)
+possible_then base (call inner success rest) b w p q = (p.0, possible_then base rest b _ p.1 q)
+
+run_then : (a b : Acts) (w : World) → run (then a b) w ≡ run b (run a w)
+run_then done _ _ = refl
+run_then (act op rest) b w = run_then rest b (step op w)
+run_then (call _ _ rest) b w = run_then rest b _
+
+pub led_none : (base : Base) (w : World) → Led base w w
+led_none base w = (done, tt, refl)
+
+pub led_trans : (base : Base) (u v w : World) → Led base u v → Led base v w → Led base u w
+led_trans base u v w p q =
+    (then p.0 q.0,
+      possible_then base p.0 q.0 u p.1 (subst (Possible base q.0) p.2 q.1),
+      q.2 ∙ ap (run q.0) p.2 ∙ sym (run_then p.0 q.0 u))
+
+pub led_step : (base : Base) (op : Op) (w v : World) → Allowed base op w → v ≡ step op w → Led base w v
+led_step base op w v allowed is = (act op done, (allowed, tt), is)
+
+pub still_has : (i : ℕ) (w : World) → HasAccount i w → HasAccount i (step (touch i) w)
+still_has i w there = subst (λ n. i < n) (sym (adjust_length i _ w.accounts)) there
+
+-- Two operations: the mark, and one that is allowed wherever the account is.
+pub led_marked : (base : Base) (i : ℕ) (op : Op) (w v : World)
+    → HasAccount i w
+    → Allowed base op (step (touch i) w)
+    → v ≡ run (with_mark i op) w
+    → Led base w v
+led_marked base i op w v there allowed is = (with_mark i op, (there, (allowed, tt)), is)
+
+pub led_rebalanced : (base : Base) (after : ℕ → ℕ) (i : ℕ) (w v : World)
+    → HasAccount i w
+    → Rebalanced after i w v
+    → Led base w v
+led_rebalanced base after i w v there p =
+    led_marked base i (set_balance i p.balance) w v there (still_has i w there) p.step
+
+pub led_loaded : (base : Base) (address : List ℕ) (w v : World) (place : ℕ) → Loaded base address w v place → Led base w v
+led_loaded base address w v place p = go (account_place address w) p.step
+  where
+    go : (o : Option ℕ) → v ≡ unless_held o (load_account address (base.info address) p.read) w → Led base w v
+    go (Some _) is = subst (Led base w) (sym is) (led_none base w)
+    go None is =
+        led_step base (load_account address (base.info address) p.read) w v
+          (refl, omega only (p.room, ap (λ x. length x.accounts) is, length-append w.accounts _)) is
+
+has_at : (accounts : List Account) (i : ℕ) → i < length accounts → (a : Account) × (get_elem? accounts i ≡ Some a)
+has_at [] _ below = absurd (grind only below)
+has_at (x ∷ _) zero _ = (x, refl)
+has_at (_ ∷ rest) (suc i) below = has_at rest i (omega only below)
+
+pub led_fetched : (base : Base) (i : ℕ) (key : U256) (w v : World) (place : ℕ) → Fetched base i key w v place → Led base w v
+led_fetched base i key w v place p = go (slot_place i key.field-0 w) p.step
+  where
+    word : U256
+    word = read_word base (get_elem? w.accounts i) key.field-0
+    grow : Account → Account
+    grow b = record b { slots = b.slots ++ [ fresh_slot key word p.from_base ] }
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a)
+    a = has_at w.accounts i p.there
+    go : (o : Option ℕ) → v ≡ unless_held o (load_slot i key word p.from_base) w → Led base w v
+    go (Some _) is = subst (Led base w) (sym is) (led_none base w)
+    go None is =
+        let grown : get_elem? v.accounts i ≡ Some (grow a.0) =
+          ap (λ x. get_elem? x.accounts i) is ∙ at_adjust i grow w.accounts a.0 a.1 in
+        led_step base (load_slot i key word p.from_base) w v
+          (a.0, a.1, ap (λ o. read_word base o key.field-0) a.1,
+            omega only (p.room (grow a.0) grown, length-append a.0.slots [ fresh_slot key word p.from_base ])) is
+
+-- Asking for the code of an account that is held.
+pub led_code : (base : Base) (i : ℕ) (empty code : Bytecode) (w v : World)
+    → HasAccount i w
+    → base.code empty_code_hash ≡ empty
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → CodeOf empty a code)
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → a.code ≡ None → a.info.code_hash ≢ empty_code_hash
+        → code ≡ base.code a.info.code_hash)
+    → v ≡ code_held i code w
+    → Led base w v
+led_code base i empty code w v there plain is read stepped = go a.0.code refl
+  where
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a)
+    a = has_at w.accounts i there
+    go : (o : Option Bytecode) → a.0.code ≡ o → Led base w v
+    go (Some c) held =
+        subst (Led base w)
+          (sym (stepped ∙ ap (λ h. cond h w (step (load_code i code) w)) (ap filled a.1 ∙ ap is_some held))) (led_none base w)
+    go None held =
+        led_step base (load_code i code) w v
+          (a.0, a.1, held,
+            code_shown base a.0 empty code plain (is a.0 a.1) (read a.0 a.1) ∙ ap (or_else (base.code a.0.info.code_hash)) held)
+          (stepped ∙ ap (λ h. cond h w (step (load_code i code) w)) (ap filled a.1 ∙ ap is_some held))
+
+pub fit_led : (base : Base) (w v : World) → Fit w → Led base w v → Fit v
+fit_led base w v fit p = subst Fit (sym p.2) (run_back base p.0 w fit p.1).1
+
+pub fit_quiet : (w : World) → Fit w → Fit (record w { logs = [] })
+fit_quiet w fit = record {
+    started = fit.started;
+    bounded = fit.bounded;
+    small = record { accounts = fit.small.accounts; slots = fit.small.slots; fleeting = fit.small.fleeting };
+    stamped = record { accounts = fit.stamped.accounts; undo = fit.stamped.undo }
+}
+
+-- Taking back all that was done since a checkpoint.
+pub fit_reverted : (base : Base) (acts : Acts) (w : World)
+    → Fit w
+    → Possible base acts w
+    → Fit (revert (length w.undo) (length w.logs) (run acts w))
+fit_reverted base acts w fit possible =
+    let inside = run_back base acts w fit possible in
+    fits_on base w _ fit (leave_back base false w (run acts w) inside.0) (leave_small false w (run acts w) inside.1.small)
+      (leave_stamped false w (run acts w) inside.1.stamped)
+
+settled_less : (a : Account) → length (settled a).slots ≤ length a.slots
+settled_less a = go (a.destroyed || is_empty a.info)
+  where
+    go : (b : Bool) → length (cond b (emptied a) (record a { touched = false; exists = true })).slots ≤ length a.slots
+    go true = omega only (length-map a.slots emptied_slot)
+    go false = omega
+
+settled_stamped : (tx : ℕ) (a : Account) → AccountStamped tx a → AccountStamped tx (settled a)
+settled_stamped tx a fine = go (a.destroyed || is_empty a.info)
+  where
+    go : (b : Bool) → AccountStamped tx (cond b (emptied a) (record a { touched = false; exists = true }))
+    go true = (fine.0, fine.1, every_map _ _ emptied_slot (λ _ early. early) a.slots fine.2)
+    go false = fine
+
+fit_settled : (i : ℕ) (w : World) → Fit w → Fit (account_at i settled w)
+fit_settled i w fit = record {
+    started = fit.started;
+    bounded = fit.bounded;
+    small = smaller i settled w settled_less fit.small;
+    stamped = record {
+      accounts = every_adjust _ i settled w.accounts (λ a _ fine. settled_stamped w.tx a fine) fit.stamped.accounts;
+      undo = fit.stamped.undo
+    }
+}
+
+fit_all : (which : List ℕ) (w : World) → Fit w → Fit (record w { accounts = settle_all which w.accounts })
+fit_all [] _ fit = fit
+fit_all (i ∷ rest) w fit = fit_all rest (account_at i settled w) (fit_settled i w fit)
+
+pub fit_closed : (which : List ℕ) (w : World) → Fit w → Fit (closed which w)
+fit_closed which w fit = (next_tx_begins _ (fit_all which w fit)).1

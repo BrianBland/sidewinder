@@ -1,0 +1,196 @@
+from Rattle.chainspec.specs use fork_has
+from Rattle.chainspec.types use DepositReceiptVersion
+from Rattle.evm.specs use Base, World, closed, empty_code_hash, face, marks, text
+from Rattle.evm.specs.Lemmas.NoTrace use Fit
+from Rattle.evm.types use
+    types-Bytecode as Bytecode, machine-FrameResult as FrameResult, machine-Message as Message, types-Env as Env, types-ExitStatus as ExitStatus
+from Rattle.evm.types.types-ExitStatus use Halt, Revert, Success
+from Rattle.executor.specs.Fees use settle_gas_spec
+from Rattle.executor.specs.Listing use AllHeard, listed, listed_slot
+from Rattle.executor.specs.Paying use Charged, Concluded, Minted, OnlyMinted, above_zero, most
+from Rattle.executor.specs.Validity use Fair, Follows, InRange, Priced, Runs, Sends, creates, data_floor, footprint, intrinsic
+from Rattle.executor.types use
+    fees-FeeCredits as FeeCredits, paying-Admitted as Admitted, transaction-BlockContext as BlockContext,
+    transaction-TxOutcome as TxOutcome
+from Rattle.evm.specs use Warmed
+pub from Rattle.gas.types use spec-Spec as Spec
+from Rattle.l1fee.types use info-L1BlockInfo as L1BlockInfo
+from Rattle.types.specs use Formed, Transaction, deposit, keccak, legacy, signed, type_byte, wire
+from Rattle.executor.types use sealing-Used as Used
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleOwnership.References use RefValue
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- What running a message in an environment does to the world, as a relation. The interpreter has no contract yet: what is
+-- said here about a whole transaction holds for every machine that keeps to such a relation by the block's rules, see
+-- `Engine`. For `Machine` nothing claims that it does.
+abbrev pub Run : Type 1
+Run = Base → Env → Message → World → FrameResult → World → Type 0
+
+abbrev pub succeeded : ExitStatus → Bool
+succeeded Success = true
+succeeded Revert = false
+succeeded (Halt _) = false
+
+abbrev pub halted : ExitStatus → Bool
+halted Success = false
+halted Revert = false
+halted (Halt _) = true
+
+-- What the code can ask about its surroundings: the block, who sent the transaction, and what it pays for gas.
+pub record Sees (context : BlockContext) (origin : List ℕ) (price : ℕ) (env : Env) : Type 0 where
+  pub chain : env.chain_id ≡ context.chain_id
+  pub block : env.block ≡ context.block
+  pub origin_is : env.tx.origin ≡ origin
+  pub price_is : value env.tx.gas_price ≡ price
+  pub no_blobs : env.tx.blob_hashes ≡ []
+
+-- The first call or creation of a transaction.
+pub record Calls (t : Transaction) (caller : List ℕ) (gas : ℕ) (it : Message) : Type 0 where
+  pub caller_is : it.caller ≡ caller
+  pub to : it.to ≡ t.to
+  pub amount : value it.value ≡ t.value
+  pub input : it.input.now ≡ t.input
+  pub gas_is : it.gas_limit ≡ gas
+
+pub record Performed (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (caller : List ℕ) (price gas : ℕ)
+    (w : World) (r : FrameResult) (v : World) : Type 0 where
+  pub env : Env
+  pub sees : Sees context caller price env
+  pub message : Message
+  pub calls : Calls t caller gas message
+  pub runs : how base env message w r v
+  pub within : r.gas_left ≤ gas
+
+-- What must hold before a transaction. `Fit` holds for a new journal and after each transaction, see `kept`.
+pub record Ready (base : Base) (context : BlockContext) (w : World) (empty : Bytecode) : Type 0 where
+  pub plain : base.code empty_code_hash ≡ empty
+  pub follows : Follows context.fork context.spec
+  pub fit : Fit w
+
+-- A whole transaction with a signature: it is one that the block may have, the sender pays and the nonce moves, what its
+-- access list names is warm, its authorizations take effect, its code runs with the gas that is left, and then the gas is
+-- settled, the fees are paid out and the transaction is closed. The outcome says what the code did.
+pub record Carried (how : Run) (base : Base) (context : BlockContext) (l1 : L1BlockInfo) (t : Transaction)
+    (raw sender : List ℕ) (gas room : ℕ) (defer : Bool) (w v : World) (out : TxOutcome) (later : Option FeeCredits)
+    : Type 0 where
+  pub fair : Fair context.fork context.chain_id (value context.block.basefee) gas t
+  pub paid : Admitted
+  pub priced : Priced context.fork (value context.block.basefee) t (record { gas_price = paid.gas_price; intrinsic = paid.intrinsic })
+  pub footprint_is : out.da_footprint ≡ footprint context.fork l1.da_footprint_gas_scalar raw
+  pub footprint_fits : out.da_footprint ≤ room
+  pub charged : World
+  pub charge : Charged base context.fork l1 raw sender t w charged paid
+  pub warmed : World
+  pub warming : Warmed base (listed t.entries) (listed_slot t.entries) charged warmed
+  pub back : ℕ
+  pub heard : World
+  pub hearing : AllHeard base context.chain_id t.delegations back warmed heard
+  pub result : FrameResult
+  pub ran : World
+  pub running : Performed how base context t sender (value paid.gas_price) (t.gas - intrinsic context.fork t) heard result ran
+  pub refund : ℤ
+  pub refund_is : refund ≡ cond (succeeded result.status) (pos back +ℤ result.gas_refund) (pos back)
+  pub gas_used : out.gas_used ≡ settle_gas_spec t.gas result.gas_left (above_zero refund) (data_floor context.fork t)
+  pub concluded :
+      Concluded base context.fork l1 raw sender context.block.coinbase (value context.block.basefee) paid t.gas out.gas_used later defer ran v
+  pub success : out.success ≡ succeeded result.status
+  pub logs : out.logs ≡ cond out.success ran.logs []
+  pub output : out.output ≡ result.output
+  pub created : out.created_address ≡ result.created_address
+  pub no_nonce : out.deposit_nonce ≡ None
+  pub no_version : out.deposit_receipt_version ≡ None
+
+-- A deposit up to the end of its code. It pays nothing, and its gas price is zero.
+pub record Began (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (w : World) (r : FrameResult) (v : World)
+    : Type 0 where
+  pub minted : World
+  pub minting : Minted base t.from_address t.mint (cond (creates t.to) None (Some ((face base w t.from_address).nonce + 1))) w minted
+  pub warmed : World
+  pub warming : Warmed base (listed t.entries) (listed_slot t.entries) minted warmed
+  pub running : Performed how base context t t.from_address 0 (t.gas - intrinsic context.fork t) warmed r v
+
+-- It fails if it may not run or if its code halts. Then it has used all its gas, and only the mint and the nonce stay.
+pub record Failed (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (w v : World) (out : TxOutcome) : Type 0 where
+  pub why : (Runs context.fork t → ⊥)
+      ⊎ (r : FrameResult) × (ran : World) × Runs context.fork t × Began how base context t w r ran × (halted r.status ≡ true)
+  pub success : out.success ≡ false
+  pub gas_used : out.gas_used ≡ t.gas
+  pub logs : out.logs ≡ []
+  pub created : out.created_address ≡ None
+  pub output : out.output ≡ []
+  pub only : OnlyMinted base t.from_address t.mint ((face base w t.from_address).nonce + 1) w v
+
+pub record Worked (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (w v : World) (out : TxOutcome) : Type 0 where
+  pub may_run : Runs context.fork t
+  pub result : FrameResult
+  pub ran : World
+  pub began : Began how base context t w result ran
+  pub no_halt : halted result.status ≡ false
+  pub success : out.success ≡ succeeded result.status
+  pub gas_used : out.gas_used
+      ≡ settle_gas_spec t.gas result.gas_left (cond out.success (above_zero result.gas_refund) 0) (data_floor context.fork t)
+  pub logs : out.logs ≡ ran.logs
+  pub output : out.output ≡ result.output
+  pub created : out.created_address ≡ cond out.success result.created_address None
+  pub ended : v ≡ closed (marks ran.undo) (record ran { logs = [] })
+
+-- A whole deposit. The receipt has the nonce that the sender had before.
+pub record Deposited (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (w v : World) (out : TxOutcome) : Type 0 where
+  pub nonce : out.deposit_nonce ≡ Some (face base w t.from_address).nonce
+  pub version : out.deposit_receipt_version ≡ cond (fork_has context.fork DepositReceiptVersion) (Some 1) None
+  pub footprint_is : out.da_footprint ≡ 0
+  pub does : Failed how base context t w v out ⊎ Worked how base context t w v out
+
+-- Either of them, within the gas that the block has left.
+abbrev pub Executed : (how : Run) → Base → BlockContext → Transaction → (raw sender : List ℕ) → (gas room : ℕ) → (defer : Bool)
+    → World → World → TxOutcome → Option FeeCredits → Type 0
+Executed how base context t raw sender gas room defer w v out later =
+    ((t.kind ≡ deposit) × (t.gas ≤ gas) × (later ≡ None) × Deposited how base context t w v out)
+      ⊎ (l1 : L1BlockInfo) × (context.l1_info ≡ Some l1) × Carried how base context l1 t raw sender gas room defer w v out later
+
+-- What makes a transaction with a signature one that the block must take: the rules that need no account, room for its
+-- data, a sender who may send it, and the money.
+pub record Payable (base : Base) (context : BlockContext) (t : Transaction) (raw sender : List ℕ) (gas room : ℕ) (w : World) : Type 0 where
+  pub l1 : L1BlockInfo
+  pub l1_is : context.l1_info ≡ Some l1
+  pub fair : Fair context.fork context.chain_id (value context.block.basefee) gas t
+  pub footprint_is : footprint context.fork l1.da_footprint_gas_scalar raw ≤ room
+  pub sends : Sends t.nonce (face base w sender).nonce (text (face base w sender).code)
+  pub funds : most context.fork l1 raw t ≤ value (face base w sender).balance
+  pub balance : value (face base w sender).balance < 2 ^ 256
+
+abbrev pub Acceptable : Base → BlockContext → Transaction → (raw sender : List ℕ) → (gas room : ℕ) → World → Type 0
+Acceptable base context t raw sender gas room w =
+    ((t.kind ≡ deposit) × (t.gas ≤ gas)) ⊎ Payable base context t raw sender gas room w
+
+-- Who sent it: a deposit names its sender. For the others the signature is in range, and the recovery is asked with the hash
+-- of what the sender signed. What the recovery answers is `answers`: that it is the one of secp256k1 is not proved here.
+abbrev pub SentBy : (answers : List ℕ → ℕ → U256 → U256 → Option (List ℕ) → Type 0) → Transaction → Option (List ℕ) → Type 0
+SentBy answers t who =
+    ((t.kind ≡ deposit) × (who ≡ Some t.from_address))
+      ⊎ ((t.kind ≢ deposit) × (InRange t.r t.s → ⊥) × (who ≡ None))
+      ⊎ ((t.kind ≢ deposit) × InRange t.r t.s
+          × ((r : U256) × (s : U256) × (value r ≡ t.r) × (value s ≡ t.s) × answers (keccak (signed t)) (cond t.odd 1 0) r s who))
+
+abbrev pub given : Option (RefValue (List ℕ)) → Option (List ℕ)
+given None = None
+given (Some it) = Some it.now
+
+-- The bytes of a transaction are read and it is carried out, in a block of which some gas is used.
+pub record Added (how : Run) (answers : List ℕ → ℕ → U256 → U256 → Option (List ℕ) → Type 0) (base : Base) (context : BlockContext)
+    (raw : List ℕ) (known : Option (List ℕ)) (used : Used) (defer : Bool) (w v : World) (byte : ℕ) (out : TxOutcome)
+    (later : Option FeeCredits) : Type 0 where
+  pub t : Transaction
+  pub formed : Formed t
+  pub is_wire : raw ≡ wire t
+  pub byte_is : t.kind ≢ legacy → [ byte ] ≡ type_byte t.kind
+  pub sender : List ℕ
+  pub told : (one : List ℕ) → known ≡ Some one → sender ≡ one
+  pub found : known ≡ None → SentBy answers t (Some sender)
+  pub executed : Executed how base context t raw sender (context.block.gas_limit - used.gas) (context.block.gas_limit - used.footprint) defer w v out later
+  pub gas_fits : used.gas + out.gas_used ≤ context.block.gas_limit
+  pub footprint_fits : out.da_footprint ≤ context.block.gas_limit - used.footprint

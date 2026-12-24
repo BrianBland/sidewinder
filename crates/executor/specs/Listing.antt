@@ -1,6 +1,6 @@
 from Rattle.evm.specs use Base, Delegates, Refused, Same, World
 pub from Rattle.evm.specs use same
-pub from Rattle.evm.specs use Warmed
+pub from Rattle.evm.specs use Led, Warmed
 from Rattle.evm.types use auth-Authorization as Authorization
 pub from Rattle.types.specs use Delegation, Entry
 pub from Rattle.types.specs use Ahead, IsDelegation, IsEntry, delegation_item, entry_item, joined, strings

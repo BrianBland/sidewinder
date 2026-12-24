@@ -597,6 +597,10 @@ Possible base (act op rest) w = Allowed base op w × Possible base rest (step op
 Possible base (call inner success rest) w =
     Possible base inner w × Possible base rest (leave success w (run inner w))
 
+-- From one world to the other by operations of the journal, nested calls with it, each allowed where it stands.
+abbrev pub Led : Base → World → World → Type 0
+Led base w v = (acts : Acts) × Possible base acts w × (v ≡ run acts w)
+
 abbrev pub find_by : {A : Type 0} → (A → Bool) → List A → Option A
 find_by _ [] = None
 find_by test (x ∷ rest) = cond (test x) (Some x) (find_by test rest)

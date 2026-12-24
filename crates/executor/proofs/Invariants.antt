@@ -7,7 +7,7 @@ from Rattle.executor.crate.given use
 from Rattle.executor.specs use InOrder, Receipts, Unsealed, gas_of
 from Rattle.executor.specs use
     Ahead, AllHeard, Behind, Delegation, Entry, Formed, IsDelegation, IsEntry, Shows, Transaction, delegation_item,
-    empty_code_hash, entry_item, eq_list, joined, strings
+    Led, empty_code_hash, entry_item, eq_list, joined, strings
 from Rattle.executor.specs.Lemmas.Listing use Entered, Listed
 from RattleGenerated.Prelude use List, Some, cond, drop, false, length, take, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
@@ -45,7 +45,10 @@ listing-warm_entry generics = record {
         → IsEntry e
         → now.args.entry.now.packed_storage_keys.now ≡ joined (strings e.keys)
         → Entered it.now e.address (take now.index e.keys) now.args.journal.old.world now.journal.old.world
-          × (generics.D-Database.state now.journal.old.db ≡ Some it));
+          × (generics.D-Database.state now.journal.old.db ≡ Some it))
+    × ((it : Behind)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
 abbrev pub listing-warm_access_list {𝓁} : (generics : _) → listing-warm_access_list-given {𝓁, _} generics
@@ -60,13 +63,16 @@ listing-warm_access_list generics = record {
         → (before : List Entry) × (left : List Entry) × (before ++ left ≡ t.entries)
           × Ahead entry_item IsEntry now.args.tx.now.raw.now now.cursor.entries left
           × Listed it.now before now.args.journal.old.world now.journal.old.world
-          × (generics.D-Database.state now.journal.old.db ≡ Some it));
+          × (generics.D-Database.state now.journal.old.db ≡ Some it))
+    × ((it : Behind)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
 abbrev pub listing-apply_authorizations {𝓁} : (generics : _) → listing-apply_authorizations-given {𝓁, _} generics
 listing-apply_authorizations generics = record {
   loop-cursor = λ now.
-    (it : Behind) (t : Transaction)
+    ((it : Behind) (t : Transaction)
       → generics.D-Database.state now.args.journal.old.db ≡ Some it
       → it.now.code empty_code_hash ≡ now.args.journal.old.empty_code
       → Formed t
@@ -75,7 +81,12 @@ listing-apply_authorizations generics = record {
         × Ahead delegation_item IsDelegation now.args.tx.now.raw.now now.cursor.entries left
         × AllHeard it.now now.args.chain_id before now.refund now.args.journal.old.world now.journal.old.world
         × (generics.D-Database.state now.journal.old.db ≡ Some it)
-        × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code);
+        × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code))
+    × ((it : Behind)
+        → generics.D-Database.state now.args.journal.old.db ≡ Some it
+        → it.now.code empty_code_hash ≡ now.args.journal.old.empty_code
+        → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it)
+          × (now.journal.old.empty_code ≡ now.args.journal.old.empty_code));
 }
 
 abbrev pub sealing-seal_all {𝓁} : sealing-seal_all-given {𝓁, _}

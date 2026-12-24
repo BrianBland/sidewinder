@@ -37,19 +37,19 @@ use crate::speculative::trail_changes;
 use crate::speculative::AccountWrite;
 use crate::speculative::Changes;
 use crate::speculative::Speculation;
+use crate::running::run_raw;
 use crate::sealing::seal;
 use crate::sealing::seal_all;
 use crate::sealing::Unsealed;
 use crate::sealing::Used;
 use crate::transaction::credit_fees;
 use crate::transaction::credit_fees_commit;
-use crate::transaction::execute_with_fees;
 use crate::receipt::receipts_root;
 use crate::roll::Prepared;
 use crate::roll::Senders;
-use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
+use crate::transaction::SignatureRecoverer;
 use crate::transaction::TxError;
 
 pub const SYSTEM_ADDRESS: Address = [
@@ -352,33 +352,18 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
 
     pub(crate) fn perform(&mut self, raw: &[u8], known_sender: Option<&Address>, known_size: Option<u32>, changes: Option<&mut Changes>) -> Result<(), TxError> {
         self.settle();
-        let tx = match types::decode(raw) {
-            Ok(tx) => tx,
-            Err(_) => return Err(TxError::Malformed),
-        };
-        let sender = match known_sender {
-            Some(sender) => *sender,
-            None => match recover_sender(&tx) {
-                Some(sender) => sender,
-                None => return Err(TxError::InvalidSignature),
-            },
-        };
-        let (gas_left, da_left) = self.used.left(self.context.block.gas_limit);
-        let (outcome, fees) = match execute_with_fees(
+        let (type_byte, outcome, fees) = run_raw(
             &mut self.machine,
             &mut self.journal,
             &self.context,
             self.natives,
-            &tx,
-            &sender,
-            gas_left,
-            da_left,
-            changes.is_some(),
+            &SignatureRecoverer,
+            raw,
+            known_sender,
             known_size,
-        ) {
-            Ok(done) => done,
-            Err(error) => return Err(error),
-        };
+            self.used,
+            changes.is_some(),
+        )?;
         if let Some(changes) = changes {
             *changes = trail_changes(&self.journal);
             if let Some(fees) = fees {
@@ -386,7 +371,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
                 self.journal.end_tx();
             }
         }
-        self.record(Unsealed { type_byte: tx.tx_type.type_byte(), outcome, bloom: None, encoded_logs: Vec::new() });
+        self.record(Unsealed { type_byte, outcome, bloom: None, encoded_logs: Vec::new() });
         Ok(())
     }
 

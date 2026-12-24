@@ -115,6 +115,11 @@ fn find_sender<D: Database>(journal: &mut Journal<D>, sender: &Address, tx_nonce
           → specs.Sends tx_nonce (specs.face it.now journal.old.world sender.now).nonce (specs.text (specs.face it.now journal.old.world sender.now).code)
           → result ≢ Err e
     }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+            × (journal.new.empty_code ≡ journal.old.empty_code)
+    }
 {
     let account = journal.load_account(sender);
     let nonce = journal.nonce(account);
@@ -135,6 +140,8 @@ fn charge<D: Database>(journal: &mut Journal<D>, account: usize, required: U256,
         (base : specs.State) (sender : List ℕ) → result ≡ true → specs.account_place sender journal.old.world ≡ Some account
           → specs.Taken base sender (specs.value upfront) next_nonce journal.old.world journal.new.world
     }
+    ensures led { (base : specs.State) → specs.Led base journal.old.world journal.new.world }
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
 {
     if !journal.covers(account, required) {
         return false;
@@ -174,6 +181,11 @@ pub(crate) fn admit<D: Database>(
             × (a.da_footprint ≡ specs.footprint fork l1.now.da_footprint_gas_scalar tx.now.raw.now) × (a.da_footprint ≤ limits.footprint)
             × specs.Charged it.now fork l1.now tx.now.raw.now sender.now t journal.old.world journal.new.world a
     }
+    ensures informed { (a : _) → result ≡ Ok a → info ≢ None }
+    ensures whole {
+        (l1 : _) (a : _) → info ≡ Some l1 → result ≡ Ok a
+          → specs.value a.l1_cost + specs.op_charge_nat l1.now tx.now.raw.now tx.now.gas_limit fork + specs.value a.gas_price * tx.now.gas_limit < 2 ^ 256
+    }
     ensures complete {
         (it : specs.Behind) (t : specs.Transaction) (l1 : _) (e : _) → D-Database.state journal.old.db ≡ Some it
           → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
@@ -186,6 +198,11 @@ pub(crate) fn admit<D: Database>(
           → specs.most fork l1.now tx.now.raw.now t ≤ specs.value (specs.face it.now journal.old.world sender.now).balance
           → specs.value (specs.face it.now journal.old.world sender.now).balance < 2 ^ 256
           → result ≢ Err e
+    }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+            × (journal.new.empty_code ≡ journal.old.empty_code)
     }
 {
     let Terms { gas_price, intrinsic } = terms_of(spec, chain_id, base_fee, limits.gas, tx, input)?;
@@ -217,10 +234,15 @@ pub(crate) fn admit<D: Database>(
 }
 
 fn credit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256)
-    ensures {
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures gained {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
           → specs.Gained it.now address.now (specs.value amount) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
     }
 {
     let account = journal.load_account(address);
@@ -228,10 +250,15 @@ fn credit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256
 }
 
 pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fees: &FeeCredits)
-    ensures {
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures shared {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
           → specs.Shared it.now (λ address. specs.vault_delta address coinbase.now fees.now) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
     }
 {
     let owed = crate::fees::vault_credits(*coinbase, fees);

@@ -19,6 +19,10 @@ fn warm_entry<D: Database>(journal: &mut Journal<D>, entry: &AccessListEntry)
           → specs.Warmed it.now (specs.same e.address) (specs.entry_slot e) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+    }
 {
     let _ = journal.warm_address(&entry.address);
     let count = entry.storage_key_count();
@@ -37,6 +41,10 @@ pub(crate) fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Trans
           → specs.Warmed it.now (specs.listed t.entries) (specs.listed_slot t.entries) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+    }
 {
     let mut cursor = tx.access_list();
     loop {
@@ -49,11 +57,16 @@ pub(crate) fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Trans
 }
 
 pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_id: u64, tx: &Transaction) -> u64
-    ensures {
+    ensures heard {
         (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it
           → it.now.code specs.empty_code_hash ≡ journal.old.empty_code → specs.Formed t → specs.Shows tx.now t
           → specs.AllHeard it.now chain_id t.delegations result journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it) × (journal.new.empty_code ≡ journal.old.empty_code)
+    }
+    ensures led {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
+          → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+            × (journal.new.empty_code ≡ journal.old.empty_code)
     }
 {
     let mut refund: u64 = 0;

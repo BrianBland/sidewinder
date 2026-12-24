@@ -61,6 +61,7 @@ pub(crate) fn conclude<D: Database>(
     ran: Ran,
     defer: bool,
 ) -> (u64, Vec<Log>, Option<FeeCredits>)
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures gas {
         ran.gas_left ≤ tx.now.gas_limit
           → result.0 ≡ specs.settle_gas_spec tx.now.gas_limit ran.gas_left (specs.above_zero ran.refund) paid.intrinsic.floor
@@ -73,6 +74,10 @@ pub(crate) fn conclude<D: Database>(
           → specs.Concluded it.now fork info.now tx.now.raw.now sender.now coinbase.now (specs.value base_fee) paid tx.now.gas_limit result.0 result.2 defer
               journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures behind { (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → D-Database.state journal.new.db ≡ Some it }
+    ensures fit {
+        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → specs.Fit journal.old.world → specs.Fit journal.new.world
     }
 {
     let gas_used = settle_gas(tx.gas_limit, ran.gas_left, ran.refund, paid.intrinsic.floor);
@@ -98,6 +103,7 @@ pub(crate) fn open_deposit<D: Database>(journal: &mut Journal<D>, account: usize
         (base : specs.State) (sender : List ℕ) → specs.account_place sender journal.old.world ≡ Some account
           → specs.Minted base sender (specs.value mint) next_nonce journal.old.world journal.new.world
     }
+    ensures led { (base : specs.State) → specs.Led base journal.old.world journal.new.world }
 {
     let (credited, overflowed) = journal.balance(account).overflowing_add(mint);
     let balance = if overflowed { MOST } else { credited };
@@ -109,12 +115,18 @@ pub(crate) fn open_deposit<D: Database>(journal: &mut Journal<D>, account: usize
 
 #[inline]
 pub(crate) fn fail_deposit<D: Database>(journal: &mut Journal<D>, start: Checkpoint, sender: &Address, nonce: u64, mint: U256)
-    ensures {
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures minted {
         (it : specs.Behind) (acts : specs.Acts) (before : specs.World) → D-Database.state journal.old.db ≡ Some it → specs.Fit before
           → specs.Possible it.now acts before → journal.old.world ≡ specs.run acts before
           → start.undo_len ≡ length before.undo → start.logs_len ≡ length before.logs
           → specs.OnlyMinted it.now sender.now (specs.value mint) (nonce + 1) before journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures fit {
+        (it : specs.Behind) (acts : specs.Acts) (before : specs.World) → D-Database.state journal.old.db ≡ Some it → specs.Fit before
+          → specs.Possible it.now acts before → journal.old.world ≡ specs.run acts before
+          → start.undo_len ≡ length before.undo → start.logs_len ≡ length before.logs → specs.Fit journal.new.world
     }
 {
     journal.revert(start);
@@ -128,6 +140,7 @@ pub(crate) fn fail_deposit<D: Database>(journal: &mut Journal<D>, start: Checkpo
 #[total]
 pub(crate) fn failed_deposit(gas_limit: u64, nonce: u64, version: Option<u64>) -> TxOutcome
     ensures failed { (result.success ≡ false) × (result.gas_used ≡ gas_limit) × (result.logs ≡ []) }
+    ensures bare { (result.da_footprint ≡ 0) × (result.created_address ≡ None) × (result.output ≡ []) }
     ensures receipt { (result.deposit_nonce ≡ Some nonce) × (result.deposit_receipt_version ≡ version) }
 {
     TxOutcome {

@@ -9,7 +9,7 @@ from Rattle.u256.specs use value
 from RattleGenerated.Prelude use Bool, List, Some, ℕ, [], length, ◌+◌, ◌≡◌
 from std.Path use ap, subst, sym, ◌∙◌
 
-no_logs : (base : Base) (w v : World) → Same base w v → Same base (record w { logs = [] }) (record v { logs = [] })
+pub no_logs : (base : Base) (w v : World) → Same base w v → Same base (record w { logs = [] }) (record v { logs = [] })
 no_logs base w v p = record {
     accounts = p.accounts;
     storage = p.storage;

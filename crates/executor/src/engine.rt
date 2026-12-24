@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+
+use evm::Database;
+use evm::Env;
+use evm::FrameResult;
+use evm::Journal;
+use evm::Machine;
+use evm::Message;
+use evm::NativeSet;
+use evm::PrecompileSet;
+
+pub(crate) trait Engine {
+    ghost does: { specs.Spec → specs.Run } = { λ _ _ _ _ _ _ _. ⊤ };
+    ghost obeys: { Self → specs.Spec → Type 0 } = { λ _ _. ⊥ };
+
+    fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+    ) -> FrameResult
+        ensures {
+            (rules : specs.Spec) (it : specs.Behind) → obeys self.old rules → D-Database.state journal.old.db ≡ Some it
+              → it.now.code specs.empty_code_hash ≡ journal.old.empty_code → specs.Fit journal.old.world
+              → does rules it.now env.now message.now journal.old.world result journal.new.world × (result.gas_left ≤ message.now.gas_limit)
+                × specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+                × (journal.new.empty_code ≡ journal.old.empty_code) × obeys self.new rules
+        };
+}
+
+impl Engine for Machine {
+    #[inline(always)]
+    fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+    ) -> FrameResult {
+        self.transact(journal, env, precompiles, natives, message)
+    }
+}

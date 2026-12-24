@@ -651,7 +651,9 @@ struct Message<'a> {
 }
 
 impl<'a> Message<'a> {
-    fn hash(&self) -> [u8; 32] {
+    fn hash(&self) -> [u8; 32]
+        ensures { result ≡ specs.keccak (specs.message self.now) }
+    {
         let mut hasher = deps::Hasher::new();
         if let Some(prefix) = self.prefix {
             hasher.update([prefix].as_slice());
@@ -723,6 +725,7 @@ impl<'a> Transaction<'a> {
     fn message(&self) -> Option<Message<'a>>
         ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → specs.message it ≡ specs.signed t }
         ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
+        ensures some { result ≢ None → specs.kind_of self.now.tx_type ≢ specs.deposit }
         total_if { ⊤ }
         panics_only_if { length self.now.raw.now < self.now.signed_fields.offset + self.now.signed_fields.len }
     {
@@ -744,7 +747,11 @@ impl<'a> Transaction<'a> {
         Some(Message { prefix: prefix, header: fixed_list_header(fields.len()), fields: fields, chain: None })
     }
 
-    pub fn signing_hash(&self) -> Option<[u8; 32]> {
+    pub fn signing_hash(&self) -> Option<[u8; 32]>
+        ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → it ≡ specs.keccak (specs.signed t) }
+        ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
+        ensures some { result ≢ None → specs.kind_of self.now.tx_type ≢ specs.deposit }
+    {
         match self.message() {
             None => None,
             Some(message) => Some(message.hash()),

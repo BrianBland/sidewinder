@@ -548,6 +548,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn covers(&mut self, account: usize, amount: U256) -> bool
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures db { self.new.db ≡ self.old.db }
         ensures world { self.new.world ≡ self.old.world }
         ensures enough { result ≡ leb (specs.value amount) (specs.balance_at account self.old.world) }
@@ -597,6 +598,7 @@ impl<D: Database> Journal<D> {
               → specs.Turned it.now address.now specs.warm self.old.world self.new.world
                 × (specs.account_place address.now self.new.world ≡ Some result.0) × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures led { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → specs.Led it.now self.old.world self.new.world }
     {
         let account = self.load_account(address);
         (account, self.warm_account(account))
@@ -628,6 +630,7 @@ impl<D: Database> Journal<D> {
                   self.old.world self.new.world
                 × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures led { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → specs.Led it.now self.old.world self.new.world }
     {
         let account = self.load_account(address);
         let slot = self.slot_position(account, key);
@@ -830,6 +833,7 @@ impl<D: Database> Journal<D> {
         ensures step {
             self.new.world ≡ specs.run (specs.with_mark account (specs.set_code account specs.empty_code_hash self.old.empty_code)) self.old.world
         }
+        ensures there { specs.HasAccount account self.old.world }
     {
         let code = Rc::clone(&self.empty_code);
         self.set_code(account, KECCAK_EMPTY, code);
@@ -1183,6 +1187,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn take_logs(&mut self) -> Vec<Log>
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures db { self.new.db ≡ self.old.db }
         ensures taken { result ≡ self.old.world.logs }
         ensures left { self.new.world ≡ record self.old.world { logs = [] } }
@@ -1226,6 +1231,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn revert(&mut self, checkpoint: Checkpoint)
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.revert checkpoint.undo_len checkpoint.logs_len self.old.world }
     {
@@ -1242,6 +1248,7 @@ impl<D: Database> Journal<D> {
     }
 
     fn follow_undo(&mut self)
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures db { self.new.db ≡ self.old.db }
         ensures world { self.new.world ≡ self.old.world }
     {
@@ -1278,6 +1285,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn end_tx(&mut self)
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures db { self.new.db ≡ self.old.db }
         ensures step { self.new.world ≡ specs.closed (specs.marks self.old.world.undo) self.old.world }
     {

@@ -1,0 +1,208 @@
+from Rattle.chainspec.specs use fork_has
+from Rattle.chainspec.types use Eip7702, fork-Fork as Fork
+from Rattle.evm.specs use Account, Base, Loaded, Same, World, face
+from Rattle.evm.specs.Lemmas.Effects use face_at, held_there, loaded_place, loaded_same, turned_after
+from Rattle.executor.specs.Lemmas.Ending use no_logs
+from Rattle.executor.specs use AllHeard, Heard, Minted, OnlyMinted, creates, intrinsic, plus
+from Rattle.types.specs.Transactions use Suits
+from Rattle.types.specs use
+    Delegation, Formed, Kind, Transaction, access_list, blob, deposit, fee_market, key_count, legacy, paid, set_code
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Option, Some, ℕ, [], cond, false, inl, inr, length, ltb, refl, true, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.evm.types use types-ExitStatus as ExitStatus, types-HaltReason as HaltReason
+from Rattle.evm.types.types-ExitStatus use Halt, Revert, Success
+from Rattle.executor.specs use Executed, Failed, Run, Worked, above_zero, data_floor, halted, settle_gas_spec, succeeded
+from Rattle.executor.types use
+    fees-FeeCredits as FeeCredits, transaction-BlockContext as BlockContext, transaction-TxOutcome as TxOutcome
+from RattleGenerated.Prelude use Ok, Result
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use i64, u64
+from RattleOwnership.References use RefValue
+from RattleTyping.Scalars use converted, int_sort, truncating
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+none_delegated : (kind : Kind) (t : Transaction) → Suits kind t → kind ≢ set_code → t.delegations ≡ []
+none_delegated legacy _ suits _ = grind only suits
+none_delegated access_list _ suits _ = grind only suits
+none_delegated fee_market _ suits _ = grind only suits
+none_delegated blob _ suits _ = grind only suits
+none_delegated deposit _ suits _ = grind only suits
+none_delegated set_code _ _ other = absurd (other refl)
+
+pub no_delegations : (t : Transaction) → Formed t → t.kind ≢ set_code → t.delegations ≡ []
+no_delegations t formed other = none_delegated t.kind t formed.suits other
+
+one_small : (alive : Bool) (back : ℕ) → back ≡ cond alive 12500 0 → back ≤ 12500
+one_small true _ is = omega only is
+one_small false _ is = omega only is
+
+heard_small : (base : Base) (chain : ℕ) (d : Delegation) (back : ℕ) (w v : World) → Heard base chain d back w v → back ≤ 12500
+heard_small _ _ _ _ _ _ (_, _, inl past) = omega only past.0
+heard_small base _ _ back w _ (_, _, inr done) = one_small (face base w done.0).alive back done.1.given_back
+
+-- What the authorizations give back is less than what the transaction paid for them.
+pub all_small : (base : Base) (chain : ℕ) (all : List Delegation) (back : ℕ) (w v : World)
+    → AllHeard base chain all back w v → back ≤ 12500 * length all
+all_small _ _ [] _ _ _ p = omega only p.0
+all_small base chain (d ∷ rest) back w v p =
+    omega only (heard_small base chain d p.1 w p.0 p.3, all_small base chain rest p.2 p.0 v p.4, p.5)
+
+pub paid_for : (fork : Fork) (t : Transaction) → fork_has fork Eip7702 ≡ true → 25000 * length t.delegations ≤ intrinsic fork t
+paid_for fork t on = grind only on
+
+pub none_paid : (fork : Fork) (t : Transaction) → t.delegations ≡ [] → 25000 * length t.delegations ≤ intrinsic fork t
+none_paid fork t none = omega only (ap length none)
+
+lowest : (price tip base it : ℕ)
+    → Some it ≡ cond (ltb price base) None (Some (cond (ltb price (base + tip)) price (base + tip)))
+    → base ≤ it
+lowest price tip base it is = grind only is
+
+pub covers_base : (kind : Kind) (price tip base it : ℕ) → kind ≢ deposit → Some it ≡ paid kind price tip base → base ≤ it
+covers_base deposit _ _ _ _ other _ = absurd (other refl)
+covers_base legacy price tip base it _ is = lowest price tip base it is
+covers_base access_list price tip base it _ is = lowest price tip base it is
+covers_base fee_market price tip base it _ is = lowest price tip base it is
+covers_base blob price tip base it _ is = lowest price tip base it is
+covers_base set_code price tip base it _ is = lowest price tip base it is
+
+pub minted_after : (base : Base) (sender : List ℕ) (mint : ℕ) (next : Option ℕ) (u v w : World)
+    → Same base u v
+    → Minted base sender mint next v w
+    → Minted base sender mint next u w
+minted_after base sender mint next u v w still p = record {
+    balance = p.balance;
+    right = subst (λ f. value f.balance + mint < 2 ^ 256 → value p.balance ≡ value f.balance + mint) (still.accounts sender) p.right;
+    full = subst (λ f. 2 ^ 256 ≤ value f.balance + mint → value p.balance ≡ 2 ^ 256 - 1) (still.accounts sender) p.full;
+    turned = turned_after base sender _ u v w still p.turned
+  }
+
+pub only_after : (base : Base) (sender : List ℕ) (mint nonce : ℕ) (u v w : World)
+    → Same base u v
+    → OnlyMinted base sender mint nonce v w
+    → OnlyMinted base sender mint nonce u w
+only_after base sender mint nonce u v w still p = record {
+    after = p.after;
+    balance = p.balance;
+    right = p.right ∙ ap (λ f. plus (value f.balance) mint) (still.accounts sender);
+    turned = turned_after base sender _ (record u { logs = [] }) (record v { logs = [] }) p.after (no_logs base u v still) p.turned;
+    ended = p.ended
+  }
+
+-- For a deposit the new nonce is one more than the old one, unless the creation counts it.
+pub next_of : (to : Option (List ℕ)) (t : Transaction) (nonce : ℕ) (n : Option ℕ)
+    → to ≡ t.to
+    → ((to ≡ None) × (n ≡ None)) ⊎ ((to ≢ None) × (n ≡ Some (nonce + 1)))
+    → n ≡ cond (creates t.to) None (Some (nonce + 1))
+next_of None _ nonce _ is (inl way) = way.1 ∙ ap (λ to. cond (creates to) None (Some (nonce + 1))) is
+next_of (Some _) _ _ _ _ (inl way) = absurd (grind only way.0)
+next_of None _ _ _ _ (inr way) = absurd (way.0 refl)
+next_of (Some _) _ nonce _ is (inr way) = way.1 ∙ ap (λ to. cond (creates to) None (Some (nonce + 1))) is
+
+-- The nonce that is read from the account just loaded.
+pub nonce_read : (base : Base) (from : List ℕ) (u h : World) (place nonce : ℕ)
+    → Loaded base from u h place
+    → ((a : Account) → get_elem? h.accounts place ≡ Some a → nonce ≡ a.info.nonce)
+    → nonce ≡ (face base u from).nonce
+nonce_read base from u h place nonce loaded seen =
+    let at = loaded_place base from u h place loaded in
+    let a = held_there h from place at in
+    seen a.0 a.1
+      ∙ ap (λ f. f.nonce) (sym (face_at base h from place a.0 at a.1) ∙ (loaded_same base from u h place loaded).accounts from)
+
+pub opened : (base : Base) (t : Transaction) (from : List ℕ) (to : Option (List ℕ)) (next : Option ℕ) (mint nonce place : ℕ) (u h m : World)
+    → Loaded base from u h place
+    → ((a : Account) → get_elem? h.accounts place ≡ Some a → nonce ≡ a.info.nonce)
+    → from ≡ t.from_address
+    → mint ≡ t.mint
+    → to ≡ t.to
+    → ((to ≡ None) × (next ≡ None)) ⊎ ((to ≢ None) × (next ≡ Some (nonce + 1)))
+    → Minted base from mint next h m
+    → Minted base t.from_address t.mint (cond (creates t.to) None (Some ((face base u t.from_address).nonce + 1))) u m
+opened base t from to next mint nonce place u h m loaded seen who much where_to numbered p =
+    let read : nonce ≡ (face base u t.from_address).nonce =
+      nonce_read base from u h place nonce loaded seen ∙ ap (λ a. (face base u a).nonce) who in
+    let next_is : next ≡ cond (creates t.to) None (Some ((face base u t.from_address).nonce + 1)) =
+      next_of to t nonce next where_to numbered ∙ ap (λ n. cond (creates t.to) None (Some (n + 1))) read in
+    subst (λ next. Minted base t.from_address t.mint next u m) next_is
+      (subst (λ mint. Minted base t.from_address mint next u m) much
+        (subst (λ from. Minted base from mint next u m) who
+          (minted_after base from mint next u h m (loaded_same base from u h place loaded) p)))
+
+pub only_left : (base : Base) (t : Transaction) (from : List ℕ) (mint nonce place : ℕ) (u h v : World)
+    → Loaded base from u h place
+    → ((a : Account) → get_elem? h.accounts place ≡ Some a → nonce ≡ a.info.nonce)
+    → from ≡ t.from_address
+    → mint ≡ t.mint
+    → OnlyMinted base from mint (nonce + 1) h v
+    → OnlyMinted base t.from_address t.mint ((face base u t.from_address).nonce + 1) u v
+only_left base t from mint nonce place u h v loaded seen who much p =
+    let read : nonce ≡ (face base u t.from_address).nonce =
+      nonce_read base from u h place nonce loaded seen ∙ ap (λ a. (face base u a).nonce) who in
+    subst (λ n. OnlyMinted base t.from_address t.mint (n + 1) u v) read
+      (subst (λ mint. OnlyMinted base t.from_address mint (nonce + 1) u v) much
+        (subst (λ from. OnlyMinted base from mint (nonce + 1) u v) who
+          (only_after base from mint (nonce + 1) u h v (loaded_same base from u h place loaded) p)))
+
+pub signed_small {𝓁} : (n : ℕ) → n < 2 ^ 63 → (converted {𝓁} truncating (int_sort u64) (int_sort i64) n).result ≡ pos n
+signed_small n small = grind only small
+
+pub no_success : (s : ExitStatus) → (s ≡ Revert) ⊎ ((why : HaltReason) × (s ≡ Halt why)) → succeeded s ≡ false
+no_success s (inl is) = ap succeeded is
+no_success s (inr is) = ap succeeded is.1
+
+abbrev ok_or : {X E : Type 0} → X → Result X E → X
+ok_or _ (Ok x) = x
+ok_or other (Err _) = other
+
+same_results : (X E : Type 0) (a b : X) (r q : Result X E) → r ≡ Ok a → q ≡ Ok b → r ≡ q → a ≡ b
+same_results X E a b r q one two is = ap (ok_or a) (sym one ∙ is ∙ two)
+
+pub ok_same : {X E : Type 0} (a b : X) (r : Result X E) → r ≡ Ok a → r ≡ Ok b → a ≡ b
+ok_same {X} {E} a b r one two = same_results X E a b r r one two refl
+
+pub lent : {X : Type 0} (o : Option X) (r : Option (RefValue X)) (x : X)
+    → o ≡ elim r [ Some value ↦ Some value.now | None ↦ None ]
+    → o ≡ Some x
+    → r ≡ Some (record { now = x })
+lent o (Some value) x is there = ap (λ y. Some (record { now = y })) (some-injective _ _ (sym is ∙ there))
+lent o None x is there = absurd (grind only (is, there))
+
+pub not_lent : {X : Type 0} (o : Option X) (r : Option (RefValue X))
+    → o ≡ elim r [ Some value ↦ Some value.now | None ↦ None ]
+    → o ≡ None
+    → r ≡ None
+not_lent o (Some value) is none = absurd (grind only (is, none))
+not_lent o None is none = refl
+
+pub back_fits : (fork : Fork) (t : Transaction) (back : ℕ)
+    → back ≤ 12500 * length t.delegations
+    → 25000 * length t.delegations ≤ intrinsic fork t
+    → intrinsic fork t ≤ t.gas
+    → t.gas < 2 ^ 63
+    → back < 2 ^ 63
+back_fits fork t back a b c d = omega only (a, b, c, d)
+
+settled_small : (gas left back floor : ℕ) → floor ≤ gas → settle_gas_spec gas left back floor ≤ gas
+settled_small gas left back floor low = omega only low
+
+-- No transaction takes more of the block than what it had left.
+pub no_more : (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (raw sender : List ℕ) (gas room : ℕ) (defer : Bool)
+      (w v : World) (out : TxOutcome) (later : Option FeeCredits)
+    → Executed how base context t raw sender gas room defer w v out later
+    → (out.gas_used ≤ gas) × (out.da_footprint ≤ room)
+no_more how base context t _ _ gas room _ w v out _ (inl (_, fits, _, p)) = (used p.does, omega only p.footprint_is)
+  where
+    used : Failed how base context t w v out ⊎ Worked how base context t w v out → out.gas_used ≤ gas
+    used (inl failed) = omega only (failed.gas_used, fits)
+    used (inr worked) =
+        omega only (worked.gas_used, fits,
+          settled_small t.gas worked.result.gas_left (cond out.success (above_zero worked.result.gas_refund) 0) (data_floor context.fork t)
+            worked.may_run.gas.calldata_floor)
+no_more _ _ context t _ _ gas room _ _ _ out _ (inr (_, _, p)) =
+    (omega only (p.gas_used, p.fair.room,
+        settled_small t.gas p.result.gas_left (above_zero p.refund) (data_floor context.fork t) p.fair.gas.calldata_floor),
+      p.footprint_fits)
