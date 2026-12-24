@@ -17,14 +17,12 @@ use evm::ENV_BLOB_BASEFEE;
 use evm::ENV_NUMBER;
 use evm::ENV_PREVRANDAO;
 use evm::ENV_TIMESTAMP;
-use evm::FIELD_BALANCE;
-use evm::FIELD_CODE;
-use evm::FIELD_LIVE;
-use evm::FIELD_NONCE;
 use evm::KECCAK_EMPTY;
 use l1fee::L1BlockInfo;
 use u256::U256;
 
+use crate::holding::account_read_holds;
+use crate::holding::guard_holds;
 use crate::receipt::bloom_of;
 use crate::receipt::encode_logs;
 use crate::transaction::execute_with_fees;
@@ -120,41 +118,6 @@ impl ContextStamp {
     fn field_holds(&self, field: u8, same: bool) -> bool {
         (self.reads & field) == 0 || same
     }
-}
-
-pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8, floor: U256) -> bool {
-    let before = match seen {
-        Some(info) => info,
-        None => &AccountInfo::EMPTY,
-    };
-    let after = match now {
-        Some(info) => info,
-        None => &AccountInfo::EMPTY,
-    };
-    let seen_void = match seen {
-        Some(info) => info.is_empty(),
-        None => false,
-    };
-    let now_void = match now {
-        Some(info) => info.is_empty(),
-        None => false,
-    };
-    if seen_void != now_void {
-        return false;
-    }
-    if (fields & FIELD_LIVE) != 0 && before.is_empty() != after.is_empty() {
-        return false;
-    }
-    if (fields & FIELD_BALANCE) != 0 && before.balance != after.balance {
-        return false;
-    }
-    if (fields & FIELD_NONCE) != 0 && before.nonce != after.nonce {
-        return false;
-    }
-    if (fields & FIELD_CODE) != 0 && before.code_hash != after.code_hash {
-        return false;
-    }
-    !after.balance.lt(floor)
 }
 
 pub fn capture_writes<D: Database>(
@@ -329,7 +292,7 @@ pub fn guards_hold<D: Database>(journal: &mut Journal<D>, guards: &[SlotGuard]) 
             Some(value) => value,
             None => journal.db_storage(&guard.address, &guard.key),
         };
-        if !guard.predicate.holds_for(value) {
+        if !guard_holds(&guard.predicate, value) {
             return false;
         }
     }

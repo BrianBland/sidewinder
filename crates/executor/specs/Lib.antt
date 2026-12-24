@@ -13,6 +13,9 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, max, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
     ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 
+pub mod Holding
+pub from Rattle.executor.specs.Holding use *
+
 abbrev pub eq_bytes : List ℕ → List ℕ → Bool
 eq_bytes [] [] = true
 eq_bytes (x ∷ xs) (y ∷ ys) = eqb x y && eq_bytes xs ys

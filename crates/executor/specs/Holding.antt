@@ -1,0 +1,66 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.types use journal-Predicate as Predicate, journal-Test, types-AccountInfo as AccountInfo
+from Rattle.evm.types.journal-Test use Eq, Gt, IsZero, Lt
+from Rattle.evm.specs use empty_info
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, refl, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+
+abbrev pub eq_list : List ℕ → List ℕ → Bool
+eq_list [] [] = true
+eq_list (x ∷ xs) (y ∷ ys) = eqb x y && eq_list xs ys
+eq_list _ _ = false
+
+abbrev pub blank : AccountInfo → Bool
+blank info = eqb info.nonce 0 && eqb (value info.balance) 0 && eq_list info.code_hash empty_info.code_hash
+
+abbrev pub shown : Option AccountInfo → AccountInfo
+shown None = empty_info
+shown (Some info) = info
+
+abbrev pub hollow : Option AccountInfo → Bool
+hollow None = false
+hollow (Some info) = blank info
+
+abbrev pub Reads : ℕ → ℕ → Type 0
+Reads fields field = bit_and fields field ≢ 0
+
+abbrev pub Agrees : Option AccountInfo → Option AccountInfo → ℕ → U256 → Type 0
+Agrees seen now fields floor =
+  (hollow seen ≡ hollow now)
+  × (Reads fields 8 → blank (shown seen) ≡ blank (shown now))
+  × (Reads fields 1 → value (shown seen).balance ≡ value (shown now).balance)
+  × (Reads fields 2 → (shown seen).nonce ≡ (shown now).nonce)
+  × (Reads fields 4 → (shown seen).code_hash ≡ (shown now).code_hash)
+  × (value floor ≤ value (shown now).balance)
+
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 2 ^ 256
+
+abbrev pub outcome : Predicate → ℕ → Bool
+outcome guard slot =
+  let left = plus slot (value guard.offset) in
+  let right = cond guard.same (plus slot (value guard.operand)) (value guard.operand) in
+  elim guard.test [
+      Lt ↦ ltb left right
+    | Gt ↦ ltb right left
+    | Eq ↦ eqb left right
+    | IsZero ↦ eqb left 0
+    ]
+
+abbrev pub Upheld : Predicate → ℕ → Type 0
+Upheld guard slot = outcome guard slot ≡ guard.holds
+
+pub eq_list_same : (xs : List ℕ) → eq_list xs xs ≡ true
+eq_list_same [] = refl
+eq_list_same (x ∷ xs) = grind (eq_list_same xs)
+
+pub eq_list_sound : (xs ys : List ℕ) → eq_list xs ys ≡ true → xs ≡ ys
+eq_list_sound [] [] _ = refl
+eq_list_sound [] (_ ∷ _) e = absurd (grind only e)
+eq_list_sound (_ ∷ _) [] e = absurd (grind only e)
+eq_list_sound (x ∷ xs) (y ∷ ys) e =
+  let heads : x ≡ y = grind only e in
+  let tails : xs ≡ ys = eq_list_sound xs ys (grind only e) in
+  grind only (heads, tails)

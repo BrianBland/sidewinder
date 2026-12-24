@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+use evm::AccountInfo;
+use evm::Predicate;
+use evm::Test;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_LIVE;
+use evm::FIELD_NONCE;
+use evm::KECCAK_EMPTY;
+use u256::U256;
+
+#[total]
+#[inline(always)]
+pub(crate) fn same_bytes<const N: usize>(left: &[u8; N], right: &[u8; N]) -> bool
+    ensures { result ≡ specs.eq_list left.now right.now }
+{
+    let mut same = true;
+    let mut i = 0usize;
+    while i < N {
+        same = same & (left[i] == right[i]);
+        i += 1;
+    }
+    same
+}
+
+#[total]
+#[inline(always)]
+fn blank(info: &AccountInfo) -> bool
+    ensures { result ≡ specs.blank info.now }
+{
+    info.nonce == 0 && info.balance.is_zero() && same_bytes(&info.code_hash, &KECCAK_EMPTY)
+}
+
+#[total]
+#[inline]
+pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8, floor: U256) -> bool
+    ensures sound { result ≡ true → specs.Agrees seen.now now.now fields floor }
+    ensures complete { specs.Agrees seen.now now.now fields floor → result ≡ true }
+{
+    let nothing = AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY };
+    let (before, seen_void) = match seen {
+        Some(info) => (info, blank(info)),
+        None => (&nothing, false),
+    };
+    let (after, now_void) = match now {
+        Some(info) => (info, blank(info)),
+        None => (&nothing, false),
+    };
+    if seen_void != now_void {
+        return false;
+    }
+    if (fields & FIELD_LIVE) != 0 && blank(before) != blank(after) {
+        return false;
+    }
+    if (fields & FIELD_BALANCE) != 0 && !before.balance.eq(after.balance) {
+        return false;
+    }
+    if (fields & FIELD_NONCE) != 0 && before.nonce != after.nonce {
+        return false;
+    }
+    if (fields & FIELD_CODE) != 0 && !same_bytes(&before.code_hash, &after.code_hash) {
+        return false;
+    }
+    !after.balance.lt(floor)
+}
+
+#[total]
+#[inline]
+pub(crate) fn guard_holds(guard: &Predicate, slot: U256) -> bool
+    ensures sound { result ≡ true → specs.Upheld guard.now (specs.value slot) }
+    ensures complete { specs.Upheld guard.now (specs.value slot) → result ≡ true }
+{
+    let left = slot.add(guard.offset);
+    let right = if guard.same { slot.add(guard.operand) } else { guard.operand };
+    let outcome = match guard.test {
+        Test::Lt => left.lt(right),
+        Test::Gt => right.lt(left),
+        Test::Eq => left.eq(right),
+        Test::IsZero => left.is_zero(),
+    };
+    outcome == guard.holds
+}

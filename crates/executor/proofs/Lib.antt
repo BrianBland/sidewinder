@@ -5,12 +5,14 @@ from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.executor.crate.needs use
     fees-settle_fees-returns-clause-components-goal,
     fees-settle_fees-returns-clause-conservation-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.executor.specs use eq_list_same, eq_list_sound
 from Rattle.u256.specs use number, value
 from RattleGenerated.Prelude use List, Some, [], inl, inr, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
 from native.List use get_elem?, lengths
 from std.List use append-nil, append_assoc
 
-pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, drop_next, eq_list_same, eq_list_sound)
 
 number_below : (limbs : List ℕ) → length limbs ≡ 4
     → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64) → number limbs < 2 ^ 256

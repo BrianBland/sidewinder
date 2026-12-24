@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.executor.crate.given use holding-same_bytes-given
+from Rattle.executor.specs use eq_list
+from RattleGenerated.Prelude use cond, drop, false, length, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub holding-same_bytes {𝓁} : (g : _) → holding-same_bytes-given {𝓁, _} g
+holding-same_bytes g = record {
+  loop-i = λ now.
+    (now.i ≤ length now.left.now)
+    × (cond now.same (eq_list (drop now.i now.left.now) (drop now.i now.right.now)) false ≡ eq_list now.left.now now.right.now);
+  loop-i-measure = λ now. length now.left - now.i;
+}
