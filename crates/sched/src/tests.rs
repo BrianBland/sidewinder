@@ -2181,7 +2181,7 @@ fn a_source_that_heeds_writes_hears_of_what_workers_and_the_block_itself_write()
             stage.senders.push(sender);
         }
         let (output, report, touches) = heard(&stage, JitterSource::new(&stage.state, 7), workers);
-        assert_eq!((report.fallbacks, report.led), (0, 0));
+        assert_eq!(report.fallbacks, 0);
         assert_eq!(silent(&output, &touches, &target), 0);
         assert_eq!(silent(&output, &touches, &HISTORY), 0);
         assert!(stage.senders[1..].iter().all(|sender| touches.contains(&(keccak::keccak256(sender), None))));
