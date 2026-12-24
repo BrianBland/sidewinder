@@ -1,0 +1,193 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.sched.crate.needs use
+    timeline-impl-Timeline-below-returns-goal, timeline-impl-Timeline-insert-returns-clause-ordered-goal,
+    timeline-impl-Timeline-insert-returns-clause-placed-goal,
+    timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered-goal,
+    timeline-impl-Timeline-insert-returns-then-tx-tx-clause-placed-goal,
+    timeline-impl-Timeline-lower_bound-loop-low-init-goal, timeline-impl-Timeline-lower_bound-loop-low-preserved-goal,
+    timeline-impl-Timeline-lower_bound-returns-clause-splits-goal,
+    timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered-goal,
+    timeline-impl-Timeline-mark-returns-then-tx-tx-clause-values-goal,
+    timeline-impl-Timeline-resolve-loop-position-init-goal, timeline-impl-Timeline-resolve-loop-position-preserved-goal,
+    timeline-impl-Timeline-resolve-returns-goal, timeline-impl-Timeline-resolve-returns-then-not-delta-goal,
+    timeline-impl-Timeline-sweep-returns-clause-swept-goal,
+    timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered-goal,
+    timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept-goal
+from Prim.Native.Nat use suc
+from Rattle.sched.specs use before, plus, settle, since, swept
+from Rattle.sched.specs.Lemmas.Timeline use
+    before_take, high_side, in_order, latest_take, low_side, placed_from, placed_insert, placed_set, plus_first,
+    plus_none, plus_shift, set_from, set_told, settle_small, since_none, swept_at, swept_from, swept_same, window_step
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use [], inl, inr, refl, take, true, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+from std.Path use sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
+
+pub timeline-impl-Timeline-lower_bound-loop-low-init {𝓁} : timeline-impl-Timeline-lower_bound-loop-low-init-goal {𝓁}
+timeline-impl-Timeline-lower_bound-loop-low-init known =
+    (grind, grind, λ _ i e less _. absurd (omega only less),
+     λ _ i e more at. absurd (grind (elements, lengths, more, at)))
+
+pub timeline-impl-Timeline-lower_bound-loop-low-preserved {𝓁} :
+    timeline-impl-Timeline-lower_bound-loop-low-preserved-goal {𝓁}
+timeline-impl-Timeline-lower_bound-loop-low-preserved known =
+    let inv = known.loop-low.invariant in
+    elim known.if-tx-tx.branch [
+        inl way ↦
+          (grind, grind,
+           λ sorted i e less at. low_side known.args.self.now.entries known.middle.result known.args.tx
+               known.element-value.value sorted (grind) (grind) i e (grind) at,
+           λ sorted i e more at. inv.3 sorted i e (grind) at)
+      | inr way ↦
+          (grind, grind, λ sorted i e less at. inv.2 sorted i e (grind) at,
+           λ sorted i e more at. high_side known.args.self.now.entries known.middle.result known.args.tx
+               known.element-value.value sorted (grind) (grind) i e (grind) at)
+      ]
+
+pub timeline-impl-Timeline-lower_bound-returns-clause-splits {𝓁} :
+    timeline-impl-Timeline-lower_bound-returns-clause-splits-goal {𝓁}
+timeline-impl-Timeline-lower_bound-returns-clause-splits known sorted =
+    let inv = known.loop-low.invariant in
+    before_take known.args.tx known.args.self.now.entries known.loop-low.low (inv.2 sorted)
+        (λ i e more at. inv.3 sorted i e (grind) at)
+
+pub timeline-impl-Timeline-below-returns {𝓁} : timeline-impl-Timeline-below-returns-goal {𝓁}
+timeline-impl-Timeline-below-returns known sorted = grind (elements, lengths, latest_take)
+
+pub timeline-impl-Timeline-resolve-loop-position-init {𝓁} : timeline-impl-Timeline-resolve-loop-position-init-goal {𝓁}
+timeline-impl-Timeline-resolve-loop-position-init known =
+    (grind, λ sorted base small. grind (known.lower_bound-position.ensures.splits sorted, plus_none, settle_small))
+
+pub timeline-impl-Timeline-insert-returns-then-tx-tx-clause-placed {𝓁} :
+    timeline-impl-Timeline-insert-returns-then-tx-tx-clause-placed-goal {𝓁}
+timeline-impl-Timeline-insert-returns-then-tx-tx-clause-placed known sorted =
+    let made = placed_set 0 known.args.self.old.entries known.lower_bound-position.result known.element-value-3.value
+        known.args.entry sorted (grind) (grind) in
+    grind (made)
+
+pub timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered {𝓁} :
+    timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered-goal {𝓁}
+timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered known sorted =
+    let made = set_from 0 known.args.self.old.entries known.lower_bound-position.result known.element-value-3.value
+        known.args.entry sorted (grind) (grind) in
+    grind (made)
+
+pub timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered {𝓁} :
+    timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered-goal {𝓁}
+timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered known sorted =
+    let made = set_from 0 known.args.self.old.entries known.lower_bound-position.result known.element-value-2.value
+        (record known.element-value-2.value { estimate = true }) sorted (grind) refl in
+    grind (made)
+
+pub timeline-impl-Timeline-mark-returns-then-tx-tx-clause-values {𝓁} :
+    timeline-impl-Timeline-mark-returns-then-tx-tx-clause-values-goal {𝓁}
+timeline-impl-Timeline-mark-returns-then-tx-tx-clause-values known =
+    let made = set_told known.args.self.old.entries known.lower_bound-position.result known.element-value-2.value
+        (record known.element-value-2.value { estimate = true }) (grind) refl refl refl in
+    grind (made)
+
+pub timeline-impl-Timeline-resolve-returns-then-not-delta {𝓁} :
+    timeline-impl-Timeline-resolve-returns-then-not-delta-goal {𝓁}
+timeline-impl-Timeline-resolve-returns-then-not-delta known sorted base small =
+    let es = known.args.self.now.entries in
+    let e = known.element-value.value in
+    let inv = known.loop-position.invariant.1 sorted base small in
+    let place : known.position.result + 1 ≡ known.loop-position.position = grind in
+    let step = window_step es known.position.result known.args.floor base (value known.loop-position.sum) e (grind) (grind) in
+    let first = plus_first (value e.value) (value known.loop-position.sum) in
+    grind (place, step, inv, first)
+
+pub timeline-impl-Timeline-resolve-loop-position-preserved {𝓁} :
+    timeline-impl-Timeline-resolve-loop-position-preserved-goal {𝓁}
+timeline-impl-Timeline-resolve-loop-position-preserved known =
+    (grind, λ sorted base small.
+      let es = known.args.self.now.entries in
+      let e = known.element-value.value in
+      let inv = known.loop-position.invariant.1 sorted base small in
+      let place : known.position.result + 1 ≡ known.loop-position.position = grind in
+      let step = window_step es known.position.result known.args.floor base (value known.loop-position.sum) e (grind) (grind) in
+      let shift = plus_shift (settle base (since known.args.floor (take known.position.result es))) (value e.value)
+          (value known.loop-position.sum) in
+      grind (place, step, inv, shift))
+
+pub timeline-impl-Timeline-resolve-returns {𝓁} : timeline-impl-Timeline-resolve-returns-goal {𝓁}
+timeline-impl-Timeline-resolve-returns known sorted base small =
+    let es = known.args.self.now.entries in
+    let inv = known.loop-position.invariant.1 sorted base small in
+    elim known.after-loop-position.branch [
+        inl way ↦
+          let gone = since_none known.args.floor es way.position.result 0 way.element-value.value sorted (grind) (grind) in
+          let place : suc way.position.result ≡ known.loop-position.position = grind in
+          grind (gone, place, inv)
+      | inr way ↦ grind (inv, elements)
+      ]
+
+pub timeline-impl-Timeline-insert-returns-clause-placed {𝓁} : timeline-impl-Timeline-insert-returns-clause-placed-goal {𝓁}
+timeline-impl-Timeline-insert-returns-clause-placed known sorted =
+    let made = placed_insert known.args.self.old.entries known.lower_bound-position.result known.args.entry (grind)
+        (known.lower_bound-position.ensures.early sorted)
+        (λ x at.
+          let low = known.lower_bound-position.ensures.late sorted known.lower_bound-position.result x (grind) at in
+          elim known.not-then-position-len.branch [
+              inl way ↦ absurd (grind (elements, lengths))
+            | inr way ↦ grind (low)
+            ]) in
+    grind (made)
+
+pub timeline-impl-Timeline-insert-returns-clause-ordered {𝓁} : timeline-impl-Timeline-insert-returns-clause-ordered-goal {𝓁}
+timeline-impl-Timeline-insert-returns-clause-ordered known sorted =
+    let made = timeline-impl-Timeline-insert-returns-clause-placed known sorted in
+    let fine = placed_from 0 known.args.entry known.args.self.old.entries sorted omega in
+    grind (made, fine)
+
+pub timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept {𝓁} :
+    timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept-goal {𝓁}
+timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept known sorted =
+    let made = swept_at 0 known.args.tx known.args.round known.args.self.old.entries known.lower_bound-position.result
+        known.element-value.value sorted (grind) (grind) (grind) in
+    grind (made)
+
+pub timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered {𝓁} :
+    timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered-goal {𝓁}
+timeline-impl-Timeline-sweep-returns-then-round-round-clause-ordered known sorted =
+    let made = timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept known sorted in
+    let fine = swept_from 0 known.args.tx known.args.round known.args.self.old.entries sorted in
+    grind (made, fine)
+
+pub timeline-impl-Timeline-sweep-returns-clause-swept {𝓁} : timeline-impl-Timeline-sweep-returns-clause-swept-goal {𝓁}
+timeline-impl-Timeline-sweep-returns-clause-swept known sorted =
+    let es = known.args.self.old.entries in
+    let p = known.lower_bound-position.result in
+    let early = known.lower_bound-position.ensures.early sorted in
+    let late = known.lower_bound-position.ensures.late sorted in
+    let kept = swept_same known.args.tx known.args.round es (λ i e at own.
+      let cases : (i < p) ⊎ ((i ≡ p) ⊎ (p < i)) = omega in
+      elim cases [
+          inl less ↦ absurd (omega only (early i e less at, own))
+        | inr (inl even) ↦
+            elim known.not-then-position-len.branch [
+                inl way ↦ absurd (grind (elements, lengths))
+              | inr (inl way) ↦ absurd (grind)
+              | inr (inr way) ↦ grind
+              ]
+        | inr (inr more) ↦
+            elim known.not-then-position-len.branch [
+                inl way ↦ absurd (grind (elements, lengths))
+              | inr (inl way) ↦
+                  let here = late p way.element-value.value (grind) (grind) in
+                  let next = in_order 0 es p i way.element-value.value e sorted more (grind) at in
+                  absurd (omega only (here, next, own))
+              | inr (inr way) ↦
+                  let here = late p way.element-value.value (grind) (grind) in
+                  let next = in_order 0 es p i way.element-value.value e sorted more (grind) at in
+                  absurd (omega only (here, next, own))
+              ]
+        ]) in
+    grind (kept)

@@ -1,0 +1,56 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.types use timeline-Entry as Entry, timeline-Resolved as Resolved
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, not, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+pub mod Lemmas
+
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 2 ^ 256
+
+-- A transaction's write to a place either sets it or adds to it.
+abbrev pub written : ℕ → Entry → ℕ
+written held e = cond e.delta (plus held (value e.value)) (value e.value % 2 ^ 256)
+
+-- The writes of a list, carried out one after the other.
+abbrev pub settle : ℕ → List Entry → ℕ
+settle held [] = held
+settle held (e ∷ rest) = settle (written held e) rest
+
+abbrev pub before : ℕ → List Entry → List Entry
+before _ [] = []
+before t (e ∷ rest) = cond (ltb e.tx t) (e ∷ before t rest) (before t rest)
+
+abbrev pub since : ℕ → List Entry → List Entry
+since _ [] = []
+since t (e ∷ rest) = cond (leb t e.tx) (e ∷ since t rest) (since t rest)
+
+abbrev pub latest : List Entry → Option Entry
+latest [] = None
+latest (e ∷ []) = Some e
+latest (_ ∷ e ∷ rest) = latest (e ∷ rest)
+
+-- One write for each transaction, in block order.
+abbrev pub From : ℕ → List Entry → Type 0
+From _ [] = ⊤
+From t (e ∷ rest) = (t ≤ e.tx) × From (suc e.tx) rest
+
+abbrev pub Ordered : List Entry → Type 0
+Ordered es = From 0 es
+
+abbrev pub read_over : ℕ → Resolved → ℕ
+read_over base seen = elim seen.value [ None ↦ plus base (value seen.sum) | Some it ↦ value it ]
+
+abbrev pub placed : Entry → List Entry → List Entry
+placed e [] = e ∷ []
+placed e (x ∷ rest) = cond (ltb x.tx e.tx) (x ∷ placed e rest) (cond (eqb x.tx e.tx) (e ∷ rest) (e ∷ x ∷ rest))
+
+abbrev pub swept : ℕ → ℕ → List Entry → List Entry
+swept _ _ [] = []
+swept t round (x ∷ rest) = cond (eqb x.tx t && not (eqb x.round round)) rest (x ∷ swept t round rest)
+
+abbrev pub told : List Entry → List (ℕ × Bool × U256)
+told [] = []
+told (e ∷ rest) = (e.tx, e.delta, e.value) ∷ told rest

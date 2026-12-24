@@ -12,6 +12,7 @@ mod shared;
 mod solo;
 mod state;
 mod stride;
+mod timeline;
 
 mod versions;
 

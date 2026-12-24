@@ -2,19 +2,12 @@ use u256::U256;
 
 use crate::cast::Cast;
 use crate::climbers::Steps;
+use crate::timeline::Resolved;
+use crate::timeline::Timeline;
+pub use crate::timeline::Entry;
 
 const LONGEST_LEAP: u32 = 256;
 const MOST_STEPS: usize = 4;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Entry {
-    pub tx: u32,
-    pub round: u32,
-    pub estimate: bool,
-    pub delta: bool,
-    pub value: U256,
-    pub start: Option<U256>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Trend {
@@ -31,18 +24,18 @@ pub struct Landed {
 }
 
 pub struct Versions {
-    entries: Vec<Entry>,
+    entries: Timeline,
     trend: Trend,
     steps: Steps,
 }
 
 impl Versions {
     pub fn new() -> Versions {
-        Versions { entries: Vec::new(), trend: Trend::Unknown, steps: Vec::new() }
+        Versions { entries: Timeline::new(), trend: Trend::Unknown, steps: Vec::new() }
     }
 
     pub fn climbing(steps: Steps) -> Versions {
-        Versions { entries: Vec::new(), trend: Trend::Climbs, steps }
+        Versions { entries: Timeline::new(), trend: Trend::Climbs, steps }
     }
 
     pub fn len(&self) -> usize {
@@ -50,30 +43,21 @@ impl Versions {
     }
 
     pub fn at(&self, position: usize) -> Entry {
-        self.entries[position]
+        self.entries.at(position)
     }
 
     pub fn lower_bound(&self, tx: u32) -> usize {
-        let mut low: usize = 0;
-        let mut high: usize = self.entries.len();
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if self.entries[middle].tx < tx {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        low
+        self.entries.lower_bound(tx)
     }
 
+    #[inline(always)]
     pub fn below(&self, tx: u32) -> Option<Entry> {
-        let position = self.lower_bound(tx);
-        if position == 0 {
-            None
-        } else {
-            Some(self.entries[position - 1])
-        }
+        self.entries.below(tx)
+    }
+
+    #[inline(always)]
+    pub fn resolve(&self, tx: u32, floor: u32) -> Resolved {
+        self.entries.resolve(tx, floor)
     }
 
     pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool {
@@ -88,9 +72,10 @@ impl Versions {
         let lowest = settled.max(tx.saturating_sub(LONGEST_LEAP));
         let mut position = self.lower_bound(tx);
         let mut sum = U256::ZERO;
+        let entries = self.entries.as_slice();
         let mut asked: Option<(u64, U256)> = None;
         for version in (lowest.max(floor) + 1..tx).rev() {
-            match position.checked_sub(1).map(|below| self.entries[below]).filter(|entry| entry.tx == version) {
+            match position.checked_sub(1).map(|below| entries[below]).filter(|entry| entry.tx == version) {
                 Some(entry) => {
                     position -= 1;
                     match entry.start {
@@ -110,7 +95,7 @@ impl Versions {
                 }
             }
         }
-        while let Some(entry) = position.checked_sub(1).map(|below| self.entries[below]).filter(|entry| entry.tx >= floor) {
+        while let Some(entry) = position.checked_sub(1).map(|below| entries[below]).filter(|entry| entry.tx >= floor) {
             if !entry.delta {
                 return (Some(entry.value.add(sum)), U256::ZERO);
             }
@@ -121,7 +106,7 @@ impl Versions {
     }
 
     fn step(&self, purpose: u64, cast: &Cast) -> U256 {
-        for entry in self.entries.iter().rev() {
+        for entry in self.entries.as_slice().iter().rev() {
             if let (Some(start), true) = (entry.start, cast.purpose(entry.tx) == purpose) {
                 return entry.value.sub(start);
             }
@@ -131,7 +116,7 @@ impl Versions {
 
     pub fn steps(&self, cast: &Cast) -> Steps {
         let mut steps: Steps = Vec::with_capacity(MOST_STEPS);
-        let fresh = self.entries.iter().rev().filter_map(|entry| Some((cast.purpose(entry.tx), entry.value.sub(entry.start?))));
+        let fresh = self.entries.as_slice().iter().rev().filter_map(|entry| Some((cast.purpose(entry.tx), entry.value.sub(entry.start?))));
         for (purpose, step) in fresh.chain(self.steps.iter().copied()) {
             if steps.len() == MOST_STEPS {
                 break;
@@ -146,7 +131,7 @@ impl Versions {
     pub fn put_from(&mut self, tx: u32, round: u32, start: Option<U256>, value: U256, cast: &Cast) -> Landed {
         let entry = Entry { tx, round, estimate: false, delta: false, value, start };
         let position = self.lower_bound(tx);
-        let held = self.entries.get(position).filter(|held| held.tx == tx).copied();
+        let held = self.entries.as_slice().get(position).filter(|held| held.tx == tx).copied();
         let climbed = self.climbs();
         let foretold = climbed && held.is_none() && start.is_some_and(|start| cast.awaited(tx).is_some_and(|purpose| self.step(purpose, cast) == value.sub(start)));
         let changed = self.insert(entry);
@@ -173,32 +158,14 @@ impl Versions {
     }
 
     fn insert(&mut self, entry: Entry) -> bool {
-        let tx = entry.tx;
-        let position = self.lower_bound(tx);
-        if position < self.entries.len() && self.entries[position].tx == tx {
-            let held = self.entries[position];
-            self.entries[position] = entry;
-            return held.delta != entry.delta || held.value != entry.value;
-        }
-        self.entries.insert(position, entry);
-        true
+        self.entries.insert(entry)
     }
 
     pub fn mark(&mut self, tx: u32) -> bool {
-        let position = self.lower_bound(tx);
-        let found = self.entries.get(position).is_some_and(|held| held.tx == tx);
-        if found {
-            self.entries[position].estimate = true;
-        }
-        found && !self.climbs()
+        self.entries.mark(tx) && !self.climbs()
     }
 
     pub fn sweep(&mut self, tx: u32, round: u32) -> bool {
-        let position = self.lower_bound(tx);
-        let stale = self.entries.get(position).is_some_and(|held| held.tx == tx && held.round != round);
-        if stale {
-            let _ = self.entries.remove(position);
-        }
-        stale
+        self.entries.sweep(tx, round)
     }
 }

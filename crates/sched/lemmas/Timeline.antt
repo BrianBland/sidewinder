@@ -1,0 +1,221 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, take_next
+from Rattle.sched.specs use From, Ordered, before, latest, placed, plus, settle, since, swept, told, written
+from Rattle.sched.types use timeline-Entry as Entry
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, not, refl, take, true, ℕ, ◌%◌, ◌&&◌,
+    ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub at_least : (t : ℕ) (es : List Entry) (i : ℕ) (e : Entry) → From t es → get_elem? es i ≡ Some e → t + i ≤ e.tx
+at_least t [] i e _ at = absurd (grind only at)
+at_least t (x ∷ es) zero e sorted at =
+    let same : x ≡ e = grind only at in
+    let low : t ≤ x.tx = sorted.0 in
+    let moved : x.tx ≡ e.tx = ap (λ (it : Entry). it.tx) same in
+    omega only (low, moved)
+at_least t (x ∷ es) (suc i) e sorted at =
+    let rest : suc x.tx + i ≤ e.tx = at_least (suc x.tx) es i e sorted.1 (grind only at) in
+    omega only (rest, sorted.0)
+
+pub in_order : (t : ℕ) (es : List Entry) (i j : ℕ) (a b : Entry)
+    → From t es → i < j → get_elem? es i ≡ Some a → get_elem? es j ≡ Some b → a.tx < b.tx
+in_order t [] i j a b _ _ at _ = absurd (grind only at)
+in_order t (x ∷ es) i zero a b _ less _ _ = absurd (omega only less)
+in_order t (x ∷ es) zero (suc j) a b sorted _ first second =
+    let same : x ≡ a = grind only first in
+    let moved : x.tx ≡ a.tx = ap (λ (it : Entry). it.tx) same in
+    let rest : suc x.tx + j ≤ b.tx = at_least (suc x.tx) es j b sorted.1 (grind only second) in
+    omega only (moved, rest)
+in_order t (x ∷ es) (suc i) (suc j) a b sorted less first second =
+    in_order (suc x.tx) es i j a b sorted.1 (omega only less) (grind only first) (grind only second)
+
+pub before_none : (t : ℕ) (es : List Entry)
+    → ((i : ℕ) (e : Entry) → get_elem? es i ≡ Some e → t ≤ e.tx) → before t es ≡ []
+before_none t [] _ = refl
+before_none t (x ∷ es) late =
+    let here : t ≤ x.tx = late 0 x refl in
+    let rest : before t es ≡ [] = before_none t es (λ i e at. late (suc i) e (grind only at)) in
+    grind only (here, rest)
+
+pub before_take : (t : ℕ) (es : List Entry) (r : ℕ)
+    → ((i : ℕ) (e : Entry) → i < r → get_elem? es i ≡ Some e → e.tx < t)
+    → ((i : ℕ) (e : Entry) → r ≤ i → get_elem? es i ≡ Some e → t ≤ e.tx)
+    → before t es ≡ take r es
+before_take t [] r _ _ = grind (elements, lengths)
+before_take t (x ∷ es) zero _ late =
+    before_none t (x ∷ es) (λ i e at. late i e omega at) ∙ grind (elements, lengths)
+before_take t (x ∷ es) (suc r) early late =
+    let here : x.tx < t = early 0 x omega refl in
+    let rest : before t es ≡ take r es =
+        before_take t es r (λ i e less at. early (suc i) e (omega only less) (grind only at))
+            (λ i e more at. late (suc i) e (omega only more) (grind only at)) in
+    grind (here, rest, elements)
+
+pub settle_snoc : (held : ℕ) (es : List Entry) (e : Entry) → settle held (es ++ e ∷ []) ≡ written (settle held es) e
+settle_snoc held [] e = refl
+settle_snoc held (x ∷ es) e = settle_snoc (written held x) es e
+
+pub since_snoc : (t : ℕ) (es : List Entry) (e : Entry) → t ≤ e.tx → since t (es ++ e ∷ []) ≡ since t es ++ e ∷ []
+since_snoc t [] e late = grind only late
+since_snoc t (x ∷ es) e late = grind (since_snoc t es e late)
+
+pub since_none : (t : ℕ) (es : List Entry) (i : ℕ) (from : ℕ) (e : Entry)
+    → From from es → get_elem? es i ≡ Some e → e.tx < t → since t (take (suc i) es) ≡ []
+since_none t [] i from e _ at _ = absurd (grind only at)
+since_none t (x ∷ es) zero from e _ at early =
+    let same : x ≡ e = grind only at in
+    let moved : x.tx ≡ e.tx = ap (λ (it : Entry). it.tx) same in
+    grind (moved, early, elements)
+since_none t (x ∷ es) (suc i) from e sorted at early =
+    let further : get_elem? es i ≡ Some e = grind only at in
+    let less : x.tx < e.tx = in_order from (x ∷ es) 0 (suc i) x e sorted omega refl at in
+    let rest : since t (take (suc i) es) ≡ [] = since_none t es i (suc x.tx) e sorted.1 further early in
+    grind (less, early, rest, elements)
+
+pub latest_take : (es : List Entry) (i : ℕ) (e : Entry) → get_elem? es i ≡ Some e → latest (take (suc i) es) ≡ Some e
+latest_take [] i e at = absurd (grind only at)
+latest_take (x ∷ es) zero e at = grind (at, elements)
+latest_take (x ∷ []) (suc i) e at = absurd (grind only at)
+latest_take (x ∷ y ∷ es) (suc i) e at = latest_take (y ∷ es) i e (grind only at)
+
+pub at_most : (t : ℕ) (es : List Entry) (i j : ℕ) (a b : Entry)
+    → From t es → i ≤ j → get_elem? es i ≡ Some a → get_elem? es j ≡ Some b → a.tx ≤ b.tx
+at_most t es i j a b sorted near first second =
+    let cases : (i < j) ⊎ (i ≡ j) = omega only near in
+    elim cases [
+        inl less ↦ omega only (in_order t es i j a b sorted less first second)
+      | inr even ↦
+          let same : a ≡ b = grind only (even, first, second) in
+          let moved : a.tx ≡ b.tx = ap (λ (it : Entry). it.tx) same in
+          omega only moved
+      ]
+
+pub low_side : (es : List Entry) (m t : ℕ) (x : Entry) → Ordered es → get_elem? es m ≡ Some x → x.tx < t
+    → (i : ℕ) (e : Entry) → i < m + 1 → get_elem? es i ≡ Some e → e.tx < t
+low_side es m t x sorted at small i e less here =
+    omega only (at_most 0 es i m e x sorted (omega only less) here at, small)
+
+pub high_side : (es : List Entry) (m t : ℕ) (x : Entry) → Ordered es → get_elem? es m ≡ Some x → t ≤ x.tx
+    → (i : ℕ) (e : Entry) → m ≤ i → get_elem? es i ≡ Some e → t ≤ e.tx
+high_side es m t x sorted at big i e more here =
+    omega only (at_most 0 es m i x e sorted more at here, big)
+
+pub settle_small : (held : ℕ) (es : List Entry) → held < 2 ^ 256 → settle held es < 2 ^ 256
+settle_small held [] small = small
+settle_small held (e ∷ es) small = settle_small (written held e) es (written_small held e)
+  where
+    written_small : (held : ℕ) (e : Entry) → written held e < 2 ^ 256
+    written_small held e = grind
+
+pub plus_none : (a : ℕ) → a < 2 ^ 256 → plus a 0 ≡ a
+plus_none a small = grind only small
+
+pub plus_shift : (a b c : ℕ) → plus (plus a b) c ≡ plus a (plus c b)
+plus_shift a b c = grind
+
+pub plus_first : (v sum : ℕ) → plus (v % 2 ^ 256) sum ≡ plus v sum
+plus_first v sum = grind
+
+pub window_step : (es : List Entry) (i floor held sum : ℕ) (e : Entry)
+    → get_elem? es i ≡ Some e → floor ≤ e.tx
+    → plus (settle held (since floor (take (i + 1) es))) sum
+      ≡ plus (written (settle held (since floor (take i es))) e) sum
+window_step es i floor held sum e at late =
+    let more : take (i + 1) es ≡ take i es ++ e ∷ [] = grind (elements, lengths, take_next, at) in
+    ap (λ (it : List Entry). plus (settle held (since floor it)) sum) more
+    ∙ ap (λ (it : List Entry). plus (settle held it) sum) (since_snoc floor (take i es) e late)
+    ∙ ap (λ (it : ℕ). plus it sum) (settle_snoc held (since floor (take i es)) e)
+
+pub placed_set : (t : ℕ) (es : List Entry) (i : ℕ) (x e : Entry)
+    → From t es → get_elem? es i ≡ Some x → x.tx ≡ e.tx → set es i e ≡ placed e es
+placed_set t [] i x e _ at _ = absurd (grind only at)
+placed_set t (y ∷ es) zero x e _ at even =
+    let same : y ≡ x = grind only at in
+    let moved : y.tx ≡ x.tx = ap (λ (it : Entry). it.tx) same in
+    grind (moved, even)
+placed_set t (y ∷ es) (suc i) x e sorted at even =
+    let less : y.tx < x.tx = in_order t (y ∷ es) 0 (suc i) y x sorted omega refl at in
+    let rest : set es i e ≡ placed e es = placed_set (suc y.tx) es i x e sorted.1 (grind only at) even in
+    grind (less, even, rest)
+
+pub placed_insert : (es : List Entry) (i : ℕ) (e : Entry)
+    → i ≤ length es
+    → ((j : ℕ) (x : Entry) → j < i → get_elem? es j ≡ Some x → x.tx < e.tx)
+    → ((x : Entry) → get_elem? es i ≡ Some x → e.tx < x.tx)
+    → take i es ++ e ∷ drop i es ≡ placed e es
+placed_insert [] zero e _ _ _ = grind (elements)
+placed_insert [] (suc i) e within _ _ = absurd (omega (within, lengths))
+placed_insert (y ∷ es) zero e _ _ late =
+    let more : e.tx < y.tx = late y refl in
+    grind (more, elements)
+placed_insert (y ∷ es) (suc i) e within early late =
+    let less : y.tx < e.tx = early 0 y omega refl in
+    let rest : take i es ++ e ∷ drop i es ≡ placed e es =
+        placed_insert es i e (omega (within, lengths))
+            (λ j x near at. early (suc j) x (omega only near) (grind only at)) (λ x at. late x (grind only at)) in
+    grind (less, rest, elements)
+
+pub from_less : (t u : ℕ) (es : List Entry) → From t es → u ≤ t → From u es
+from_less t u [] _ _ = tt
+from_less t u (x ∷ es) sorted less = (omega only (sorted.0, less), sorted.1)
+
+pub placed_from : (t : ℕ) (e : Entry) (es : List Entry) → From t es → t ≤ e.tx → From t (placed e es)
+placed_from t e [] _ low = (low, tt)
+placed_from t e (x ∷ es) sorted low =
+    go (λ less. placed_from (suc x.tx) e es sorted.1 less) (ltb x.tx e.tx) refl (eqb x.tx e.tx) refl
+  where
+    go : (x.tx < e.tx → From (suc x.tx) (placed e es)) → (less : Bool) → ltb x.tx e.tx ≡ less → (even : Bool) → eqb x.tx e.tx ≡ even
+        → From t (cond less (x ∷ placed e es) (cond even (e ∷ es) (e ∷ x ∷ es)))
+    go rest true is _ _ = (sorted.0, rest (grind only is))
+    go _ false is true even = (low, from_less (suc x.tx) (suc e.tx) es sorted.1 (grind only even))
+    go _ false is false even = (low, (grind only (is, even), sorted.1))
+
+pub set_from : (t : ℕ) (es : List Entry) (i : ℕ) (x y : Entry)
+    → From t es → get_elem? es i ≡ Some x → y.tx ≡ x.tx → From t (set es i y)
+set_from t es i x y sorted at even =
+    subst (From t) (sym (placed_set t es i x y sorted at (sym even)))
+        (placed_from t y es sorted (omega only (at_least t es i x sorted at, even)))
+
+pub set_told : (es : List Entry) (i : ℕ) (x y : Entry)
+    → get_elem? es i ≡ Some x → y.tx ≡ x.tx → y.delta ≡ x.delta → y.value ≡ x.value → told (set es i y) ≡ told es
+set_told [] i x y at _ _ _ = absurd (grind only at)
+set_told (z ∷ es) zero x y at a b c =
+    let same : z ≡ x = grind only at in
+    grind (same, a, b, c)
+set_told (z ∷ es) (suc i) x y at a b c =
+    let rest : told (set es i y) ≡ told es = set_told es i x y (grind only at) a b c in
+    grind only rest
+
+pub swept_same : (t round : ℕ) (es : List Entry)
+    → ((i : ℕ) (e : Entry) → get_elem? es i ≡ Some e → e.tx ≡ t → e.round ≡ round) → swept t round es ≡ es
+swept_same t round [] _ = refl
+swept_same t round (x ∷ es) own =
+    let here : x.tx ≡ t → x.round ≡ round = own 0 x refl in
+    let rest : swept t round es ≡ es = swept_same t round es (λ i e at. own (suc i) e (grind only at)) in
+    grind (here, rest)
+
+pub swept_at : (low t round : ℕ) (es : List Entry) (i : ℕ) (x : Entry)
+    → From low es → get_elem? es i ≡ Some x → x.tx ≡ t → x.round ≢ round
+    → take i es ++ drop (i + 1) es ≡ swept t round es
+swept_at low t round [] i x _ at _ _ = absurd (grind only at)
+swept_at low t round (y ∷ es) zero x _ at is other =
+    let same : y ≡ x = grind only at in
+    let moved : y.tx ≡ x.tx = ap (λ (it : Entry). it.tx) same in
+    let turned : y.round ≡ x.round = ap (λ (it : Entry). it.round) same in
+    grind (moved, turned, is, other, elements)
+swept_at low t round (y ∷ es) (suc i) x sorted at is other =
+    let less : y.tx < x.tx = in_order low (y ∷ es) 0 (suc i) y x sorted omega refl at in
+    let rest : take i es ++ drop (i + 1) es ≡ swept t round es =
+        swept_at (suc y.tx) t round es i x sorted.1 (grind only at) is other in
+    grind (less, is, rest, elements)
+
+pub swept_from : (low t round : ℕ) (es : List Entry) → From low es → From low (swept t round es)
+swept_from low t round [] _ = tt
+swept_from low t round (x ∷ es) sorted = go (swept_from (suc x.tx) t round es sorted.1) (eqb x.tx t && not (eqb x.round round))
+  where
+    go : From (suc x.tx) (swept t round es) → (gone : Bool) → From low (cond gone es (x ∷ swept t round es))
+    go _ true = from_less (suc x.tx) low es sorted.1 (omega only sorted.0)
+    go rest false = (sorted.0, rest)

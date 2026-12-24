@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+use u256::U256;
+
+ghost { from native.List use get_elem? };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub tx: u32,
+    pub round: u32,
+    pub estimate: bool,
+    pub delta: bool,
+    pub value: U256,
+    pub start: Option<U256>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Resolved {
+    pub value: Option<U256>,
+    pub sum: U256,
+    pub blocker: Option<u32>,
+    pub absolute_blocker: Option<u32>,
+}
+
+pub struct Timeline {
+    entries: Vec<Entry>,
+}
+
+impl Timeline {
+    #[total]
+    pub fn new() -> Timeline
+        ensures { result.entries ≡ [] }
+    {
+        Timeline { entries: Vec::new() }
+    }
+
+    #[total]
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[Entry]
+        ensures { result.now ≡ self.now.entries }
+    {
+        self.entries.as_slice()
+    }
+
+    #[total]
+    #[inline(always)]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+    {
+        self.entries.len()
+    }
+
+    #[inline(always)]
+    pub fn at(&self, position: usize) -> Entry
+        ensures { get_elem? self.now.entries position ≡ Some result }
+        panics_only_if { length self.now.entries ≤ position }
+    {
+        self.entries[position]
+    }
+
+    #[total]
+    pub fn lower_bound(&self, tx: u32) -> usize
+        ensures within { result ≤ length self.now.entries }
+        ensures early {
+            specs.Ordered self.now.entries → (i : ℕ) (e : types.timeline-Entry) → i < result
+              → get_elem? self.now.entries i ≡ Some e → e.tx < tx
+        }
+        ensures late {
+            specs.Ordered self.now.entries → (i : ℕ) (e : types.timeline-Entry) → result ≤ i
+              → get_elem? self.now.entries i ≡ Some e → tx ≤ e.tx
+        }
+        ensures splits { specs.Ordered self.now.entries → specs.before tx self.now.entries ≡ take result self.now.entries }
+    {
+        let mut low: usize = 0;
+        let mut high: usize = self.entries.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.entries[middle].tx < tx {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
+    #[total]
+    #[inline(always)]
+    pub fn below(&self, tx: u32) -> Option<Entry>
+        ensures { specs.Ordered self.now.entries → result ≡ specs.latest (specs.before tx self.now.entries) }
+    {
+        let position = self.lower_bound(tx);
+        if position == 0 {
+            None
+        } else {
+            Some(self.entries[position - 1])
+        }
+    }
+
+    #[total]
+    #[inline(always)]
+    pub fn resolve(&self, tx: u32, floor: u32) -> Resolved
+        ensures {
+            specs.Ordered self.now.entries → (base : ℕ) → base < 2 ^ 256
+              → specs.read_over base result ≡ specs.settle base (specs.since floor (specs.before tx self.now.entries))
+        }
+    {
+        let mut sum = U256([0, 0, 0, 0]);
+        let mut blocker: Option<u32> = None;
+        let mut position = self.lower_bound(tx);
+        while position > 0 {
+            position -= 1;
+            let entry = self.entries[position];
+            if entry.tx < floor {
+                break;
+            }
+            if entry.estimate && blocker.is_none() {
+                blocker = Some(entry.tx);
+            }
+            if !entry.delta {
+                let absolute_blocker = if entry.estimate { Some(entry.tx) } else { None };
+                return Resolved { value: Some(entry.value.add(sum)), sum: U256([0, 0, 0, 0]), blocker, absolute_blocker };
+            }
+            sum = sum.add(entry.value);
+        }
+        Resolved { value: None, sum, blocker, absolute_blocker: None }
+    }
+
+    #[total]
+    pub fn insert(&mut self, entry: Entry) -> bool
+        ensures placed { specs.Ordered self.old.entries → self.new.entries ≡ specs.placed entry self.old.entries }
+        ensures ordered { specs.Ordered self.old.entries → specs.Ordered self.new.entries }
+    {
+        let tx = entry.tx;
+        let position = self.lower_bound(tx);
+        if position < self.entries.len() && self.entries[position].tx == tx {
+            let held = self.entries[position];
+            self.entries[position] = entry;
+            return held.delta != entry.delta || !held.value.eq(entry.value);
+        }
+        self.entries.insert(position, entry);
+        true
+    }
+
+    #[total]
+    pub fn mark(&mut self, tx: u32) -> bool
+        ensures ordered { specs.Ordered self.old.entries → specs.Ordered self.new.entries }
+        ensures values { specs.told self.new.entries ≡ specs.told self.old.entries }
+    {
+        let position = self.lower_bound(tx);
+        if position < self.entries.len() && self.entries[position].tx == tx {
+            self.entries[position].estimate = true;
+            return true;
+        }
+        false
+    }
+
+    #[total]
+    pub fn sweep(&mut self, tx: u32, round: u32) -> bool
+        ensures ordered { specs.Ordered self.old.entries → specs.Ordered self.new.entries }
+        ensures swept { specs.Ordered self.old.entries → self.new.entries ≡ specs.swept tx round self.old.entries }
+    {
+        let position = self.lower_bound(tx);
+        if position < self.entries.len() && self.entries[position].tx == tx && self.entries[position].round != round {
+            let _ = self.entries.remove(position);
+            return true;
+        }
+        false
+    }
+}

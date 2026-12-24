@@ -15,6 +15,7 @@ use crate::cast::Cast;
 use crate::climbers::Climb;
 use crate::climbers::Climber;
 use crate::credits::Credits;
+use crate::timeline::Resolved;
 use crate::versions::Entry;
 use crate::versions::Landed;
 use crate::versions::Versions;
@@ -254,9 +255,7 @@ impl SlotShard {
             Some(clear) => clear.tx,
             None => 0,
         };
-        let mut sum = U256::ZERO;
-        let mut blocker: Option<u32> = None;
-        let mut absolute_blocker: Option<u32> = None;
+        let mut seen = Resolved { value: None, sum: U256::ZERO, blocker: None, absolute_blocker: None };
         match self.slots.get(&(*address, key.0)) {
             Some(versions) => {
                 if versions.climbs() {
@@ -266,27 +265,14 @@ impl SlotShard {
                     }
                     return SlotView { value: Some(delta), delta: U256::ZERO, blocker: None, absolute_blocker: None };
                 }
-                let mut position = versions.lower_bound(tx);
-                while position > 0 {
-                    position -= 1;
-                    let entry = versions.at(position);
-                    if entry.tx < floor {
-                        break;
-                    }
-                    if entry.estimate && blocker.is_none() {
-                        blocker = Some(entry.tx);
-                    }
-                    if !entry.delta {
-                        if entry.estimate {
-                            absolute_blocker = Some(entry.tx);
-                        }
-                        return SlotView { value: Some(entry.value.add(sum)), delta: U256::ZERO, blocker, absolute_blocker };
-                    }
-                    sum = sum.add(entry.value);
+                seen = versions.resolve(tx, floor);
+                if seen.value.is_some() {
+                    return SlotView { value: seen.value, delta: U256::ZERO, blocker: seen.blocker, absolute_blocker: seen.absolute_blocker };
                 }
             }
             None => {}
         }
+        let Resolved { sum, mut blocker, mut absolute_blocker, .. } = seen;
         match cleared {
             Some(clear) => {
                 if clear.estimate {
