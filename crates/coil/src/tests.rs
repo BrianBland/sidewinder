@@ -6279,6 +6279,88 @@ fn four_hands_move_a_storage_between_its_homes_as_one_does() {
 }
 
 #[test]
+fn a_filter_never_outlives_the_extent_it_was_sown_for() {
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.hot_account_sets = 1;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let (owner, ballast) = ([0x44u8; 20], [0x45u8; 20]);
+    let key = keccak::keccak256_20(&owner);
+    for hands in [1usize, 4] {
+        let mut rng = Rng(0x5eed + hands as u64);
+        let path = fresh_prefix();
+        let mut roomy = config;
+        roomy.pool_pages = 8192;
+        let mut store = Store::create(&path, roomy).unwrap();
+        let mut changes = ChangeSet::new();
+        for part in 0..10u64 {
+            changes.clear();
+            changes.set_account(&ballast, &random_account(&mut rng, true));
+            for slot in part * 4000..(part + 1) * 4000 {
+                changes.set_slot(&ballast, &sieve_slot(slot), U256::ONE);
+            }
+            store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
+            store.checkpoint().unwrap();
+        }
+        drop(store);
+        let mut store = Store::open(&path, config).unwrap();
+        store.share_strides(hands, 8);
+        let mut slots: BTreeMap<u64, U256> = BTreeMap::new();
+        let mut homes = [0u64; 4];
+        for round in 0..96u64 {
+            changes.clear();
+            changes.set_account(&owner, &random_account(&mut rng, true));
+            let phase = round % 8;
+            let (keep, more) = match phase {
+                0..4 => (usize::MAX, 200 + rng.below(1500)),
+                4 => (2, 0),
+                5 => (0, 0),
+                6 => (0, 3),
+                _ => (usize::MAX, 12),
+            };
+            let leaving: Vec<u64> = slots.keys().skip(keep).copied().collect();
+            for slot in leaving {
+                changes.set_slot(&owner, &sieve_slot(slot), U256::ZERO);
+                slots.remove(&slot);
+            }
+            for _ in 0..more {
+                let (slot, value) = (rng.below(1 << 30) * 2, U256([1 + rng.next(), rng.next(), rng.next(), rng.next()]));
+                changes.set_slot(&owner, &sieve_slot(slot), value);
+                slots.insert(slot, value);
+            }
+            store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
+            let home = store.storage_home(&key).unwrap();
+            homes[home as usize] += 1;
+            let sown = store.sieve_stats();
+            assert!(home == LOCATOR_EXTENT || sown.filters == 0, "a filter is left for home {} in round {}: {:?}", home, round, sown);
+            store.checkpoint().unwrap();
+            for pass in 0..2 {
+                for (slot, value) in slots.iter() {
+                    assert_eq!(store.storage(&owner, &sieve_slot(*slot)).unwrap(), *value, "slot {} in round {} pass {}", slot, round, pass);
+                }
+                for _ in 0..1200 {
+                    assert_eq!(store.storage(&ballast, &sieve_slot(rng.below(40000))).unwrap(), U256::ONE);
+                }
+                for _ in 0..40 {
+                    let absent = sieve_slot(rng.below(1 << 30) * 2 + 1);
+                    assert_eq!(store.poke_storage(&owner, &absent).unwrap().unwrap_or(U256::ZERO), U256::ZERO);
+                    store.prefetch_poll(true).unwrap();
+                    assert_eq!(store.storage(&owner, &absent).unwrap(), U256::ZERO);
+                }
+                store.sieve_step(64).unwrap();
+            }
+        }
+        let stats = store.sieve_stats();
+        assert!(homes.iter().all(|seen| *seen >= 12), "{:?}", homes);
+        assert!(stats.built >= 12 && stats.dropped >= 12 && stats.answered > 100, "{:?}", stats);
+        drop(store);
+        remove_files(&path);
+    }
+}
+
+#[test]
 fn a_move_between_homes_survives_a_crash_at_every_write_of_its_checkpoint_and_a_cut_log() {
     let mut tag = 7300u32;
     for from in 0..4 {
