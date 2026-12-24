@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub use crate::aides::Input;
 
 const SPARSE: usize = 64;
+pub const MOST: u64 = 1 << 16;
 
 pub struct Layer {
     writes: Arc<Writes>,
@@ -288,7 +289,7 @@ fn window(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], s
             }
             checked.push(Checked { header: header.clone(), hash: *hash, transactions: node::transactions_of(body).map_or(0, |list| list.len()), elapsed });
         }
-        let full = start + checked.len() == inputs.len() || layer.weight >= run.window_slots;
+        let full = start + checked.len() == inputs.len() || layer.weight >= run.window_slots || checked.len() + sched::STRIDE_TRANSACTIONS / 2 > coil::MAX_STRIDE as usize;
         let (hand_over, whole) = std::sync::mpsc::channel();
         layer.writes = aides.turn(layer.writes, full.then_some(hand_over));
         if full {
@@ -356,14 +357,15 @@ fn settle(run: &mut CoilRun, chain: &chainspec::ChainConfig, window: Window, wor
     Ok(checked)
 }
 
-pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun)) -> (Vec<Checked>, Option<Stop>) {
+pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun) -> bool) -> (Vec<Checked>, Option<Stop>) {
     let (bench, tasks) = Bench::new(inputs.len());
     std::thread::scope(|scope| advance(run, chain, inputs, &Aides::start(scope, chain, inputs, &bench, tasks), prepare, committed))
 }
 
-fn advance(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], aides: &Aides, prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun)) -> (Vec<Checked>, Option<Stop>) {
+fn advance(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], aides: &Aides, prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun) -> bool) -> (Vec<Checked>, Option<Stop>) {
     let mut done: Vec<Checked> = Vec::with_capacity(inputs.len());
     let mut held: Option<Window> = None;
+    let mut going = true;
     let mut finish = |run: &mut CoilRun, done: &mut Vec<Checked>, window: Window, worked: Option<Worked>| {
         if let Some(stop) = aides.flawed(done.len(), Some(done.len() + window.checked.len())) {
             match worked {
@@ -376,22 +378,27 @@ fn advance(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], 
         let writes = Arc::clone(&window.layer.writes);
         done.extend(settle(run, chain, window, worked)?);
         aides.discard(writes);
-        committed(run);
-        Ok(())
+        Ok(committed(run))
     };
     let stop = loop {
         let at = done.len() + held.as_ref().map_or(0, |window| window.checked.len());
-        let ended = at == inputs.len();
+        let ended = at == inputs.len() || !going;
         let next = match held.take() {
             None if ended => return (done, None),
             None => window(run, chain, inputs, at, None, aides, prepare),
             Some(below) if ended || !run.overlap => match finish(run, &mut done, below, None) {
-                Ok(()) => continue,
+                Ok(more) => {
+                    going = more;
+                    continue;
+                }
                 Err(stop) => break stop,
             },
             Some(mut below) => match beside(run, inputs[at - 1].header.number, below.whole.take(), |run| window(run, chain, inputs, at, Some(&below), aides, prepare)) {
                 Ok((next, worked)) => match finish(run, &mut done, below, Some(worked)) {
-                    Ok(()) => next,
+                    Ok(more) => {
+                        going = more;
+                        next
+                    }
                     Err(stop) => break stop,
                 },
                 Err(stop) => break stop,
@@ -456,7 +463,7 @@ impl Replay {
                 1 => header.receipts_root[14] ^= 1,
                 _ => header.logs_bloom[75] ^= 1,
             }
-            match execute(&mut self.run, chain, &inputs, &mut |_, index, _, _| Some(blocks[index].3.clone()), &mut |_| {}) {
+            match execute(&mut self.run, chain, &inputs, &mut |_, index, _, _| Some(blocks[index].3.clone()), &mut |_| true) {
                 (done, Some(Stop::Block(reason))) if done.is_empty() => assert_eq!(reason, format!("verification mismatch at {}", blocks[bad].1.number)),
                 _ => panic!("bad header at position {}", bad),
             }
@@ -474,7 +481,10 @@ impl Replay {
             inputs[bad].header.gas_used ^= 1;
         }
         let mut heads = Vec::new();
-        let (done, stop) = execute(&mut self.run, chain, &inputs, &mut |_, index, _, _| Some(batch[index].3.clone()), &mut |run| heads.push(run.store.head()));
+        let (done, stop) = execute(&mut self.run, chain, &inputs, &mut |_, index, _, _| Some(batch[index].3.clone()), &mut |run| {
+            heads.push(run.store.head());
+            true
+        });
         match (bad, stop) {
             (None, None) => assert_eq!(done.len(), batch.len()),
             (Some(bad), Some(Stop::Block(reason))) => {

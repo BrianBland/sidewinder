@@ -3103,7 +3103,7 @@ fn main() {
     let mut tag = "latest".to_string();
     let mut count: u64 = 2000;
     let mut until: u64 = 0;
-    let mut stride = 2048u64;
+    let mut stride = 8192u64;
     let mut stride_slots = 1usize << 18;
     let mut stride_beside = true;
     let mut bootnodes: Vec<String> = Vec::new();
@@ -3365,7 +3365,7 @@ fn main() {
     }
     let stop_signal = || if graceful { sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") } else { None };
     let mut stopped: Option<u32> = None;
-    assert!((1..=coil::MAX_STRIDE).contains(&stride), "--stride must be in 1..={}", coil::MAX_STRIDE);
+    assert!((1..=stride::MOST).contains(&stride), "--stride must be in 1..={}", stride::MOST);
     if follow && undo_blocks == 0 {
         undo_blocks = 1 << 14;
     }
@@ -4151,8 +4151,11 @@ fn main() {
                                 let olds = run.roots.take_olds();
                                 svc.commit_stride(run.store.head().number, run.store.head().hash, run.store.last_record(), olds);
                             }
+                            !halt::asked()
                         };
-                        let room = PENDING_BYTES.saturating_sub(pending.fetched_bytes());
+                        let taken: usize = inputs.iter().map(|input| input.body.len()).sum();
+                        let room = (PENDING_BYTES + taken).saturating_sub(pending.fetched_bytes());
+                        net.set_emit_ceiling(last + 1 + if room == 0 { 0 } else { fetch_ahead });
                         let finished = std::sync::atomic::AtomicBool::new(false);
                         let (checked, stop) = std::thread::scope(|scope| {
                             let (net, seen) = (&mut net, &finished);
