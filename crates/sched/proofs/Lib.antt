@@ -2,8 +2,19 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
 from Rattle.sched.crate.needs use
+    scheduler-impl-Scheduler-new-loop-index-preserved-goal, scheduler-impl-Scheduler-settle_kept-resume-allowed-goal,
+    scheduler-impl-Scheduler-settle_kept-loop-tx-preserved-goal, scheduler-impl-Scheduler-claim-returns-clause-turn-goal,
+    scheduler-impl-Scheduler-claim-returns-clause-state-goal, scheduler-impl-Scheduler-land-resume-allowed-goal,
+    scheduler-impl-Scheduler-land-doubt_all-allowed-goal, scheduler-impl-Scheduler-land-sub-active-allowed-goal,
+    scheduler-impl-Scheduler-resume-loop-index-init-goal, scheduler-impl-Scheduler-resume-matches!check_bound-allowed-goal,
+    scheduler-impl-Scheduler-resume-loop-index-preserved-goal, scheduler-impl-Scheduler-finish_execution-owns-allowed-goal,
+    scheduler-impl-Scheduler-finish_execution-withdraw-allowed-goal,
+    scheduler-impl-Scheduler-finish_execution-resume-allowed-goal,
+    scheduler-impl-Scheduler-finish_execution-check_bound-else-overtaken-allowed-goal,
+    scheduler-impl-Scheduler-finish_execution-validate-allowed-goal,
+    scheduler-impl-Scheduler-finish_execution-sub-active-allowed-goal,
     timeline-impl-Timeline-credited-loop-position-init-goal, timeline-impl-Timeline-credited-loop-position-preserved-goal,
     timeline-impl-Timeline-credited-returns-clause-sum-goal,
     timeline-impl-Timeline-below-returns-goal, timeline-impl-Timeline-insert-returns-clause-ordered-goal,
@@ -24,12 +35,20 @@ from Rattle.sched.specs use before, plus, settle, since, swept
 from Rattle.sched.specs.Lemmas.Timeline use
     before_take, high_side, in_order, latest_take, low_side, placed_from, placed_insert, placed_set, plus_first,
     plus_none, plus_shift, set_from, set_told, settle_small, since_none, swept_at, swept_from, swept_same, window_step
+from Rattle.sched.specs.Lemmas.Desk use
+    active_doubt_all, active_resume, checking_doubt_all, checking_resume, count_doubt_all, count_resume, all_below_first,
+    fit_doubt_all, kept_resume, room_wake, got, set_at, set_got, snoc_same, tame_taken, wake_is, tame_doubt_all, tame_ran, tame_resume, tame_settled, tame_settle_kept
+from Rattle.sched.specs.Scheduling use
+    Fit, Tame, all_below, doubt_all, now, ran, resume, settle_kept, settled, wake, wake_all
+from Rattle.sched.types.scheduler-Status use Executed, Ready, Settled
 from Rattle.sched.specs.Lemmas.View use balance_split, paid_step, since_early
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use [], inl, inr, refl, take, true, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use [], Some, inl, inr, refl, take, true, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use elements, lengths
 from std.List use append-nil, append_assoc
-from std.Path use sym, ◌∙◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+from native.List use drop, get_elem?, get_or, replicate, set
 
 pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)
 
@@ -243,3 +262,203 @@ timeline-impl-Timeline-credited-returns-clause-sum known sorted =
           let gone = since_early known.args.from es last (λ i e less at. early i e (omega only (less, past.1)) at) in
           grind (past.0, held, splits, none, gone)
       ]
+
+pub scheduler-impl-Scheduler-land-resume-allowed {𝓁} : scheduler-impl-Scheduler-land-resume-allowed-goal {𝓁}
+scheduler-impl-Scheduler-land-resume-allowed known bad fine =
+    let made = known.settle.ensures.value in
+    bad (subst Tame (sym made) (tame_settled known.args.tx known.args.self.old fine.0), grind only (made, fine.1))
+
+pub scheduler-impl-Scheduler-land-doubt_all-allowed {𝓁} : scheduler-impl-Scheduler-land-doubt_all-allowed-goal {𝓁}
+scheduler-impl-Scheduler-land-doubt_all-allowed known bad fine =
+    let tx = known.args.tx in
+    let made = known.resume.ensures.value ∙ ap (resume tx) known.settle.ensures.value in
+    let after = tame_resume tx (settled tx known.args.self.old) (tame_settled tx known.args.self.old fine.0) in
+    let count = ap (λ x. x.count) made ∙ count_resume tx (settled tx known.args.self.old) in
+    bad (subst Fit (sym made) after.0, subst (λ n. all_below n known.args.readers.now) (sym count) fine.2)
+
+pub scheduler-impl-Scheduler-land-sub-active-allowed {𝓁} : scheduler-impl-Scheduler-land-sub-active-allowed-goal {𝓁}
+scheduler-impl-Scheduler-land-sub-active-allowed known bad fine =
+    let tx = known.args.tx in
+    let made = known.resume.ensures.value ∙ ap (resume tx) known.settle.ensures.value in
+    let one = ap (λ x. x.active) made ∙ active_resume tx (settled tx known.args.self.old) in
+    let two = ap (λ x. x.active) known.doubt_all.ensures.value ∙ active_doubt_all known.args.readers.now known.borrow-resume.new in
+    omega only (one, two, bad, fine.3)
+
+pub scheduler-impl-Scheduler-finish_execution-owns-allowed {𝓁} : scheduler-impl-Scheduler-finish_execution-owns-allowed-goal {𝓁}
+scheduler-impl-Scheduler-finish_execution-owns-allowed known bad fine =
+    let made = known.doubt_all.ensures.value in
+    let count = ap (λ x. x.count) made ∙ count_doubt_all known.args.readers.now known.args.self.old in
+    bad (subst Fit (sym made) (fit_doubt_all known.args.readers.now known.args.self.old fine.0.0), grind only (count, fine.1))
+
+pub scheduler-impl-Scheduler-finish_execution-withdraw-allowed {𝓁} :
+    scheduler-impl-Scheduler-finish_execution-withdraw-allowed-goal {𝓁}
+scheduler-impl-Scheduler-finish_execution-withdraw-allowed known bad fine =
+    let one = ap (λ x. x.active) known.doubt_all.ensures.value ∙ active_doubt_all known.args.readers.now known.args.self.old in
+    bad (grind only (one, fine.3))
+
+pub scheduler-impl-Scheduler-finish_execution-resume-allowed {𝓁} :
+    scheduler-impl-Scheduler-finish_execution-resume-allowed-goal {𝓁}
+scheduler-impl-Scheduler-finish_execution-resume-allowed known bad fine =
+    let made = known.doubt_all.ensures.value in
+    let told = subst Tame (sym made) (tame_doubt_all known.args.readers.now known.args.self.old fine.0) in
+    let after = tame_ran known.args.tx known.borrow-doubt_all.new told in
+    let same = known.end-value in
+    let count = ap (λ x. x.count) made ∙ count_doubt_all known.args.readers.now known.args.self.old in
+    bad (grind)
+
+pub scheduler-impl-Scheduler-new-loop-index-preserved {𝓁} : scheduler-impl-Scheduler-new-loop-index-preserved-goal {𝓁}
+scheduler-impl-Scheduler-new-loop-index-preserved known =
+    let inv = known.loop-index.invariant in
+    let next : known.index.result ≡ known.loop-index.index + 1 = grind in
+    let status = snoc_same known.loop-index.index Ready known.loop-index.status inv.1 in
+    let turns = snoc_same known.loop-index.index 0 known.loop-index.incarnation inv.2 in
+    let deps = snoc_same known.loop-index.index [] known.loop-index.dependents inv.3 in
+    (grind, grind only (known.push.ensures.value, status, next), grind only (known.push-2.ensures.value, turns, next),
+     grind only (known.push-3.ensures.value, known.new.ensures.value, deps, next))
+
+pub scheduler-impl-Scheduler-claim-returns-clause-turn {𝓁} : scheduler-impl-Scheduler-claim-returns-clause-turn-goal {𝓁}
+scheduler-impl-Scheduler-claim-returns-clause-turn known =
+    let tx = known.args.tx in
+    let s = known.args.self.old in
+    let now = got s.status tx Settled known.element-value.value (grind) in
+    let out = got known.match-deref.self-incarnation tx 0 known.element-value-3.value (grind) in
+    elim known.match-deref.branch [
+        inl way ↦ elim way.in-Ready.is [ inl it ↦ grind (now, out) | inr it ↦ grind (now, out) ]
+      | inr (inl way) ↦
+          let last = set_at s.incarnation tx (way.element-value-2.value + 1) known.element-value-3.value (grind) in
+          grind (now, last, got s.incarnation tx 0 way.element-value-2.value (grind))
+      | inr (inr way) ↦
+          let last = set_at s.incarnation tx (way.element-value-2.value + 1) known.element-value-3.value (grind) in
+          grind (now, last, got s.incarnation tx 0 way.element-value-2.value (grind))
+      ]
+
+pub scheduler-impl-Scheduler-claim-returns-clause-state {𝓁} : scheduler-impl-Scheduler-claim-returns-clause-state-goal {𝓁}
+scheduler-impl-Scheduler-claim-returns-clause-state known =
+    let turns : set known.args.self.old.incarnation known.args.tx known.element-value-3.value ≡ known.match-deref.self-incarnation =
+        elim known.match-deref.branch [
+            inl way ↦ grind (set_got known.args.self.old.incarnation known.args.tx known.element-value-3.value (grind))
+          | inr (inl way) ↦
+              grind (set_at known.args.self.old.incarnation known.args.tx (way.element-value-2.value + 1)
+                  known.element-value-3.value (grind))
+          | inr (inr way) ↦
+              grind (set_at known.args.self.old.incarnation known.args.tx (way.element-value-2.value + 1)
+                  known.element-value-3.value (grind))
+          ] in
+    grind (turns)
+
+pub scheduler-impl-Scheduler-settle_kept-resume-allowed {𝓁} : scheduler-impl-Scheduler-settle_kept-resume-allowed-goal {𝓁}
+scheduler-impl-Scheduler-settle_kept-resume-allowed known bad fine =
+    let inv = known.loop-tx.invariant in
+    let made = known.settle.ensures.value in
+    let tame = subst Tame (sym made) (tame_settled known.loop-tx.tx known.loop-tx.self (inv.3 fine.0)) in
+    bad (tame, grind only (ap (λ x. x.count) made, inv.2, fine.1, known.loop-tx-test.is))
+
+pub scheduler-impl-Scheduler-settle_kept-loop-tx-preserved {𝓁} :
+    scheduler-impl-Scheduler-settle_kept-loop-tx-preserved-goal {𝓁}
+scheduler-impl-Scheduler-settle_kept-loop-tx-preserved known =
+    let inv = known.loop-tx.invariant in
+    let s = known.loop-tx.self in
+    let t = known.loop-tx.tx in
+    let made : known.borrow-resume.new ≡ settle_kept t s =
+        known.resume.ensures.value ∙ ap (λ x. resume t (record x { kept = x.kept - 1 })) known.settle.ensures.value in
+    let next : (t + 1) % 2 ^ 32 ≡ suc t = grind in
+    let left : known.args.to - t ≡ suc (known.args.to - suc t) = omega (known.loop-tx-test.is) in
+    let count = ap (λ x. x.count) made ∙ count_resume t (record (settled t s) { kept = s.kept - 1 }) in
+    let held = ap (λ x. x.kept) made ∙ kept_resume t (record (settled t s) { kept = s.kept - 1 }) in
+    (grind only (made, next, left, inv.0), refl, grind only (count, inv.2),
+     λ tame. subst Tame (sym made) (tame_settle_kept t s (inv.3 tame)),
+     λ enough. let was = inv.4 enough in grind only (held, next, was, known.loop-tx-test.is))
+
+pub scheduler-impl-Scheduler-resume-loop-index-init {𝓁} : scheduler-impl-Scheduler-resume-loop-index-init-goal {𝓁}
+scheduler-impl-Scheduler-resume-loop-index-init known =
+    let mine : known.replace-waiting.result ≡ get_or known.args.self.old.dependents known.args.tx [] =
+        grind (got known.args.self.old.dependents known.args.tx [] known.element-value.value (grind)) in
+    let left : known.borrow-deref_mut.new ≡ set known.args.self.old.dependents known.args.tx [] = grind in
+    (grind, grind only (mine, left), refl, λ tame less.
+      (subst (λ d. Tame (record known.args.self.old { dependents = d })) (sym left)
+         (tame_taken known.args.tx known.args.self.old tame),
+       subst (all_below known.args.self.old.count) (sym mine) (tame.2 known.args.tx less)))
+
+pub scheduler-impl-Scheduler-resume-matches!check_bound-allowed {𝓁} :
+    scheduler-impl-Scheduler-resume-matches!check_bound-allowed-goal {𝓁}
+scheduler-impl-Scheduler-resume-matches!check_bound-allowed known bad fine =
+    let inv = known.loop-index.invariant in
+    let held = inv.3 fine.0 fine.1 in
+    let one = all_below_first known.args.self.old.count known.replace-waiting.result known.loop-index.index
+        known.element-value-2.value (grind) held.1 in
+    grind (one.0, held.0.0.0, bad)
+
+pub scheduler-impl-Scheduler-resume-loop-index-preserved {𝓁} : scheduler-impl-Scheduler-resume-loop-index-preserved-goal {𝓁}
+scheduler-impl-Scheduler-resume-loop-index-preserved known =
+    let inv = known.loop-index.invariant in
+    let r = known.element-value-2.value in
+    let here : get_elem? known.replace-waiting.result known.loop-index.index ≡ Some r = grind in
+    let next : known.loop-index.index + 1 ≡ known.index.result = grind in
+    let s = record known.args.self.old {
+          execution_index = known.loop-index.self-execution_index;
+          status = known.loop-index.self-status;
+          incarnation = known.loop-index.self-incarnation;
+          dependents = known.borrow-deref_mut.new
+        } in
+    let stood = got known.loop-index.self-status r Settled known.element-value-3.value (grind) in
+    let made = wake_is r s known.if-matches.self-execution_index known.if-matches.self-status known.if-matches.self-incarnation
+        (elim known.if-matches.branch [
+            inl way ↦
+              let was = got known.loop-index.self-incarnation r 0 way.element-value-5.value (grind) in
+              inl (elim known.matches!match-deref.branch [
+                  inl yes_it ↦ grind (stood, yes_it.matches!in-Suspended.is)
+                | inr no_it ↦ absurd (grind (no_it.value-is, way.if-matches.is))
+                ], grind, grind (was), elim way.if-resumed-execution_index.branch [ inl low ↦ grind | inr high ↦ grind ])
+          | inr way ↦ inr (elim known.matches!match-deref.branch [
+                  inl yes_it ↦ absurd (grind (yes_it.value-is, way.if-matches.is))
+                | inr no_it ↦ grind_qf (stood, no_it.matches!in_default.is)
+                ], grind, grind, grind)
+          ]) in
+    (grind, ap (λ x. wake_all (drop known.index.result known.replace-waiting.result) x) made
+       ∙ ap (λ i. wake_all (drop i known.replace-waiting.result) (wake r s)) (sym next)
+       ∙ sym (ap (λ ts. wake_all ts s) (drop_next known.replace-waiting.result known.loop-index.index here)) ∙ inv.1,
+     refl, λ tame less.
+       let held = inv.3 tame less in
+       (subst Tame (sym made) (room_wake r s held.0),
+        subst (λ i. all_below known.args.self.old.count (drop i known.replace-waiting.result)) next
+          (all_below_first known.args.self.old.count known.replace-waiting.result known.loop-index.index r here held.1).1))
+
+pub scheduler-impl-Scheduler-finish_execution-check_bound-else-overtaken-allowed {𝓁} :
+    scheduler-impl-Scheduler-finish_execution-check_bound-else-overtaken-allowed-goal {𝓁}
+scheduler-impl-Scheduler-finish_execution-check_bound-else-overtaken-allowed known bad fine =
+    let tx = known.args.tx in
+    let s = known.args.self.old in
+    let ts = known.args.readers.now in
+    let state : known.borrow-resume.new ≡ ran tx known.borrow-doubt_all.new = known.resume.ensures.value
+        ∙ ap (λ z. resume tx (record known.borrow-doubt_all.new { status = z })) (grind) in
+    let made = state ∙ ap (ran tx) known.doubt_all.ensures.value in
+    let tame = tame_resume tx (now tx Executed (doubt_all ts s)) (tame_ran tx (doubt_all ts s) (tame_doubt_all ts s fine.0)) in
+    let count = ap (λ x. x.count) made ∙ count_resume tx (now tx Executed (doubt_all ts s)) ∙ count_doubt_all ts s in
+    let fit = subst Fit (sym made) tame.0 in
+    grind only (fit.3, count, fine.1, bad, known.deref.ensures.value)
+
+pub scheduler-impl-Scheduler-finish_execution-validate-allowed {𝓁} :
+    scheduler-impl-Scheduler-finish_execution-validate-allowed-goal {𝓁}
+scheduler-impl-Scheduler-finish_execution-validate-allowed known bad fine =
+    let tx = known.args.tx in
+    let s = known.args.self.old in
+    let ts = known.args.readers.now in
+    let state : known.borrow-resume.new ≡ ran tx known.borrow-doubt_all.new = known.resume.ensures.value
+        ∙ ap (λ z. resume tx (record known.borrow-doubt_all.new { status = z })) (grind) in
+    let made = state ∙ ap (ran tx) known.doubt_all.ensures.value in
+    let tame = tame_resume tx (now tx Executed (doubt_all ts s)) (tame_ran tx (doubt_all ts s) (tame_doubt_all ts s fine.0)) in
+    let count = ap (λ x. x.count) made ∙ count_resume tx (now tx Executed (doubt_all ts s)) ∙ count_doubt_all ts s in
+    let checks = ap (λ x. x.checking) made ∙ checking_resume tx (now tx Executed (doubt_all ts s)) ∙ checking_doubt_all ts s in
+    bad (subst Fit (sym made) tame.0, grind only (count, fine.1), grind only (checks, fine.4 tx))
+
+pub scheduler-impl-Scheduler-finish_execution-sub-active-allowed {𝓁} :
+    scheduler-impl-Scheduler-finish_execution-sub-active-allowed-goal {𝓁}
+scheduler-impl-Scheduler-finish_execution-sub-active-allowed known bad fine =
+    let tx = known.args.tx in
+    let s = known.args.self.old in
+    let ts = known.args.readers.now in
+    let state : known.borrow-resume.new ≡ ran tx known.borrow-doubt_all.new = known.resume.ensures.value
+        ∙ ap (λ z. resume tx (record known.borrow-doubt_all.new { status = z })) (grind) in
+    let made = state ∙ ap (ran tx) known.doubt_all.ensures.value in
+    let active = ap (λ x. x.active) made ∙ active_resume tx (now tx Executed (doubt_all ts s)) ∙ active_doubt_all ts s in
+    omega only (active, bad, fine.3)

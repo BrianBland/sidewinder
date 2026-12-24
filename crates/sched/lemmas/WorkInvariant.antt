@@ -1,0 +1,136 @@
+from Prim.Native.Nat use suc
+from Rattle.sched.specs.Scheduling use Fit, in_doubt, stands, turn
+from Rattle.sched.specs.Working use
+    Began, Calm, Checking, Checks, Claimed, Closing, Event, Free, Hand, Handed, Idle, Lead, Leading, Passed, Refuted,
+    Reported, Running, World, among, hand, late, meets, outside, At
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing
+from RattleGenerated.Prelude use List, None, Some, [], length, true, ℕ, ⊤, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+abbrev pub tx_of : Hand → ℕ
+tx_of (Running t _ _ _ _ _) = t
+tx_of (Closing t _ _ _ _) = t
+tx_of _ = 0
+
+abbrev pub pend_of : Hand → List ℕ
+pend_of (Running _ _ _ _ pend _) = pend
+pend_of (Closing _ _ _ _ pend) = pend
+pend_of _ = []
+
+abbrev pub told_of : Hand → List ℕ
+told_of (Running _ _ _ _ _ told) = told
+told_of (Reported _ _ _ _ told) = told
+told_of (Refuted _ _ told) = told
+told_of _ = []
+
+-- A change of these reads is under way to the desk: in what has changed and is not noted, or in the readers named.
+abbrev pub says : Hand → (r : ℕ) → (reads : List ℕ) → Type 0
+says h r reads = ((tx_of h < r) × (meets reads (pend_of h) ≡ true)) ⊎ among r (told_of h)
+
+abbrev pub lead_says : Lead → (r : ℕ) → (reads : List ℕ) → Type 0
+lead_says (Leading t _ pend told) r reads = ((t < r) × (meets reads pend ≡ true)) ⊎ among r told
+lead_says _ _ _ = ⊥
+
+abbrev pub Pending : World → (r : ℕ) → (reads : List ℕ) → Type 0
+Pending w r reads =
+    (in_doubt w.desk r ≡ true) ⊎ ((q : ℕ) × says (hand w q) r reads) ⊎ lead_says w.lead r reads
+    ⊎ ((f : ℕ) × (w.alone ≡ Some f) × (f < r))
+
+abbrev pub Good : World → (r : ℕ) → (reads : List ℕ) → (n : ℕ) → Type 0
+Good w r reads n = Calm reads n r w.past ⊎ Pending w r reads
+
+abbrev pub Open : World → (p t i : ℕ) → Type 0
+Open w p t i =
+    (t < w.desk.count) × (i ≤ turn w.desk t)
+    × (i ≡ turn w.desk t → (stands w.desk t ≡ Executing) × (w.owner t ≡ Some p))
+
+abbrev pub Shut : World → (p t i : ℕ) → Type 0
+Shut w p t i =
+    (t < w.desk.count) × (stands w.desk t ≡ Executing)
+    × (((i ≡ turn w.desk t) × (w.owner t ≡ Some p)) ⊎ ((suc i ≡ turn w.desk t) × (w.lead ≡ Claimed t (turn w.desk t))))
+
+abbrev pub Later : (t count : ℕ) → List ℕ → Type 0
+Later t count told = (r : ℕ) → among r told → (t < r) × (r < count)
+
+abbrev pub Tried : World → (t i born mark : ℕ) → Type 0
+Tried w t i born mark =
+    i ≡ turn w.desk t → At w.past born (Began t i) × (Good w t (w.seen t i) born ⊎ (late mark t (w.seen t i) w.notes ≡ true))
+
+abbrev pub Holds : World → ℕ → Hand → Type 0
+Holds w p Free = ⊤
+Holds w p (Handed t i) = Open w p t i
+Holds w p (Running t i born mark pend told) =
+    Open w p t i × Later t w.desk.count told × (mark ≤ length w.notes) × Tried w t i born mark
+Holds w p (Closing t i born mark pend) = Shut w p t i × (mark ≤ length w.notes) × Tried w t i born mark
+Holds w p (Reported t i born overtaken told) =
+    Shut w p t i × Later t w.desk.count told
+    × (i ≡ turn w.desk t → (w.filed t ≡ Some i) × At w.past born (Began t i)
+        × (Good w t (w.seen t i) born ⊎ (overtaken ≡ true)))
+Holds w p (Checking t i born) = (t < w.desk.count) × At w.past born (Checks t i)
+Holds w p (Refuted t i told) =
+    (t < w.desk.count) × (i ≡ turn w.desk t) × (stands w.desk t ≡ Aborting) × (w.owner t ≡ Some p) × Later t w.desk.count told
+
+abbrev pub Taken : World → (t i : ℕ) → Type 0
+Taken w t i = (t < w.desk.count) × (stands w.desk t ≡ Executing) × (turn w.desk t ≡ i) × (w.owner t ≡ None)
+
+abbrev pub Leads : World → Lead → Type 0
+Leads w Idle = ⊤
+Leads w (Claimed t i) = Taken w t i
+Leads w (Leading t i pend told) = Taken w t i × Later t w.desk.count told
+
+abbrev pub Evidence : World → (t i n : ℕ) → Type 0
+Evidence w t i n = At w.past n (Began t i) ⊎ (At w.past n (Checks t i) × ((m : ℕ) × At w.past m (Passed t i n)))
+
+-- A finished run stands on something, or the news that it does not is under way, or a check is.
+abbrev pub Stands_on : World → (r i : ℕ) → Type 0
+Stands_on w r i =
+    Pending w r (w.seen r i) ⊎ ((n : ℕ) × Evidence w r i n × Calm (w.seen r i) n r w.past)
+    ⊎ ((q n : ℕ) × (hand w q ≡ Checking r i n) × Calm (w.seen r i) n r w.past)
+
+abbrev pub Fine : World → ℕ → Type 0
+Fine w r = stands w.desk r ≡ Executed → (w.filed r ≡ Some (turn w.desk r)) × Stands_on w r (turn w.desk r)
+
+pub record Inv (w : World) : Type 0 where
+  pub fit : Fit w.desk
+  pub holds : (q : ℕ) → Holds w q (hand w q)
+  pub leads : Leads w w.lead
+  pub fine : (r : ℕ) → r < w.desk.count → Fine w r
+  pub low : (r : ℕ) → r < w.desk.count → stands w.desk r ≡ Executed → in_doubt w.desk r ≡ true → w.desk.validation_index ≤ r
+  pub rests : (f : ℕ) → w.alone ≡ Some f → w.desk.resting ≡ true
+
+-- A transaction that another worker runs, or that the move is not about.
+abbrev pub Safe : World → (p t r : ℕ) → Type 0
+Safe w p t r = (r ≢ t) ⊎ ((q : ℕ) × (q ≢ p) × (stands w.desk r ≡ Executing) × (w.owner r ≡ Some q))
+
+-- What a move of p about t does to everybody else.
+pub record Shift (w new : World) (p t : ℕ) : Type 0 where
+  pub fit : Fit new.desk
+  pub count : new.desk.count ≡ w.desk.count
+  pub seen : new.seen ≡ w.seen
+  pub hands : (q : ℕ) → q ≢ p → hand new q ≡ hand w q
+  pub up : (r : ℕ) → turn w.desk r ≤ turn new.desk r
+  pub open_ : (r q : ℕ) → q ≢ p → turn new.desk r ≡ turn w.desk r → stands w.desk r ≡ Executing → w.owner r ≡ Some q
+      → (stands new.desk r ≡ Executing) × (new.owner r ≡ Some q)
+  pub shut : (r q : ℕ) → q ≢ p → stands w.desk r ≡ Executing → w.owner r ≡ Some q
+      → (stands new.desk r ≡ Executing)
+        × ((turn new.desk r ≡ turn w.desk r) ⊎ ((turn new.desk r ≡ suc (turn w.desk r)) × (new.lead ≡ Claimed r (turn new.desk r))))
+  pub waited : (r q : ℕ) → q ≢ p → (outside (hand w q) r → ⊥) → w.lead ≡ Claimed r (turn w.desk r)
+      → (stands new.desk r ≡ Executing) × (turn new.desk r ≡ turn w.desk r) × (new.lead ≡ w.lead)
+  pub taken_back : (r q : ℕ) → q ≢ p → stands w.desk r ≡ Aborting → w.owner r ≡ Some q
+      → (stands new.desk r ≡ Aborting) × (turn new.desk r ≡ turn w.desk r) × (new.owner r ≡ Some q)
+  pub filed : (r q : ℕ) → q ≢ p → stands w.desk r ≡ Executing → w.owner r ≡ Some q → new.filed r ≡ w.filed r
+  pub past : (n : ℕ) (e : Event) → At w.past n e → At new.past n e
+  pub notes : length w.notes ≤ length new.notes
+  pub late_ : (mark r : ℕ) (reads : List ℕ) → late mark r reads w.notes ≡ true → late mark r reads new.notes ≡ true
+  pub calm : (r n : ℕ) (reads : List ℕ) → r < w.desk.count → Safe w p t r → Calm reads n r w.past
+      → Good new r reads n
+  -- For who runs: the news has arrived, is still under way, or is in a note that he will see.
+  pub running : (r mark : ℕ) (reads : List ℕ) → r < w.desk.count → Safe w p t r → mark ≤ length w.notes → Pending w r reads
+      → Pending new r reads ⊎ (late mark r reads new.notes ≡ true)
+  -- For who has finished, the ledger has his reads.
+  pub known : (r i : ℕ) → r < w.desk.count → Safe w p t r → w.filed r ≡ Some i → Pending w r (w.seen r i)
+      → Pending new r (w.seen r i)
+  -- Finished runs that the move is not about.
+  pub still : (r : ℕ) → r ≢ t → stands new.desk r ≡ Executed
+      → (stands w.desk r ≡ Executed) × (turn new.desk r ≡ turn w.desk r) × (new.filed r ≡ w.filed r)
+  pub low : (r : ℕ) → r < w.desk.count → r ≢ t → stands new.desk r ≡ Executed → in_doubt new.desk r ≡ true
+      → ((in_doubt w.desk r ≡ true) × (new.desk.validation_index ≤ w.desk.validation_index)) ⊎ (new.desk.validation_index ≤ r)

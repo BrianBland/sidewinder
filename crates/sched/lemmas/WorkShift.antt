@@ -1,0 +1,156 @@
+from Prim.Native.Nat use suc
+from Rattle.sched.specs.Lemmas.WorkDrift use Drift
+from Rattle.sched.specs.Lemmas.WorkInvariant use Inv, Leads, Pending, Safe, Shift, lead_says, says
+from Rattle.sched.specs.Scheduling use in_doubt, stands, turn
+from Rattle.sched.specs.Working use At, Calm, Claimed, Event, World, hand, harms, late, meets, outside
+from Rattle.sched.types.scheduler-Status use Aborting, Executing
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], false, inl, inr, leb, length, ltb, true, ℕ, ◌&&◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Decide use ℕ_discrete
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- What the others may count on for one transaction.
+abbrev pub About : (w new : World) → (p r : ℕ) → Type 0
+About w new p r =
+    ((q : ℕ) → q ≢ p → turn new.desk r ≡ turn w.desk r → stands w.desk r ≡ Executing → w.owner r ≡ Some q
+        → (stands new.desk r ≡ Executing) × (new.owner r ≡ Some q))
+    × ((q : ℕ) → q ≢ p → stands w.desk r ≡ Executing → w.owner r ≡ Some q
+        → (stands new.desk r ≡ Executing)
+          × ((turn new.desk r ≡ turn w.desk r) ⊎ ((turn new.desk r ≡ suc (turn w.desk r)) × (new.lead ≡ Claimed r (turn new.desk r)))))
+    × ((q : ℕ) → q ≢ p → stands w.desk r ≡ Aborting → w.owner r ≡ Some q
+        → (stands new.desk r ≡ Aborting) × (turn new.desk r ≡ turn w.desk r) × (new.owner r ≡ Some q))
+    × ((q : ℕ) → q ≢ p → stands w.desk r ≡ Executing → w.owner r ≡ Some q → new.filed r ≡ w.filed r)
+
+-- No other worker has a claim to this transaction.
+abbrev pub Mine : World → (p r : ℕ) → Type 0
+Mine w p r = (q : ℕ) → q ≢ p → (stands w.desk r ≡ Executing) ⊎ (stands w.desk r ≡ Aborting) → w.owner r ≡ Some q → ⊥
+
+pub about_mine : {w new : World} {p r : ℕ} → Mine w p r → About w new p r
+about_mine mine =
+    (λ q other _ run own. absurd (mine q other (inl run) own), λ q other run own. absurd (mine q other (inl run) own),
+     λ q other back own. absurd (mine q other (inr back) own), λ q other run own. absurd (mine q other (inl run) own))
+
+abbrev pub Waited : (w new : World) → (p : ℕ) → Type 0
+Waited w new p =
+    (r q : ℕ) → q ≢ p → (outside (hand w q) r → ⊥) → w.lead ≡ Claimed r (turn w.desk r)
+    → (stands new.desk r ≡ stands w.desk r) × (turn new.desk r ≡ turn w.desk r) × (new.lead ≡ w.lead)
+
+-- The news that p, or the caller, has in hand.
+abbrev pub Carries : World → (p r : ℕ) → List ℕ → Type 0
+Carries w p r reads =
+    says (hand w p) r reads ⊎ lead_says w.lead r reads ⊎ ((f : ℕ) × (w.alone ≡ Some f) × (f < r))
+
+-- It is still under way, or it is in the note that was just made.
+abbrev pub Arrives : (w new : World) → (r : ℕ) → List ℕ → Type 0
+Arrives w new r reads =
+    Pending new r reads
+    ⊎ ((x : ℕ) × (keys : List ℕ) × (new.notes ≡ (x, keys) ∷ w.notes) × (x < r) × (meets reads keys ≡ true)
+        × ((i : ℕ) → w.filed r ≡ Some i → reads ≡ w.seen r i → Pending new r reads))
+
+-- U are the transactions that the move leaves alone, V those of which no news is lost.
+pub record Plan (w new : World) (p t : ℕ) (U V : ℕ → Type 0) : Type 0 where
+  pub drift : Drift U w.desk new.desk
+  pub wide : (r : ℕ) → r ≢ t → U r
+  pub free : (r : ℕ) → Safe w p t r → V r
+  pub doubts : (r : ℕ) → V r → in_doubt w.desk r ≡ true → in_doubt new.desk r ≡ true
+  pub about : (r : ℕ) → U r ⊎ About w new p r
+  pub waited : Waited w new p
+  pub seen : new.seen ≡ w.seen
+  pub hands : (q : ℕ) → q ≢ p → hand new q ≡ hand w q
+  pub owner : (r : ℕ) → U r → new.owner r ≡ w.owner r
+  pub filed : (r : ℕ) → U r → new.filed r ≡ w.filed r
+  pub past : (new.past ≡ w.past) ⊎ ((e : Event) × (new.past ≡ e ∷ w.past)
+      × ((r : ℕ) (reads : List ℕ) → r < w.desk.count → V r → harms reads r e ≡ true → Pending new r reads))
+  pub notes : (new.notes ≡ w.notes) ⊎ ((n : ℕ × List ℕ) × (new.notes ≡ n ∷ w.notes))
+  pub news : (r : ℕ) (reads : List ℕ) → r < w.desk.count → V r → Carries w p r reads → Arrives w new r reads
+
+pub both_ways : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+both_ways true = inl refl
+both_ways false = inr refl
+
+pub arrives : {w new : World} {p t : ℕ} {U V : ℕ → Type 0} → Plan w new p t U V → (r : ℕ) (reads : List ℕ)
+    → r < w.desk.count → V r → Pending w r reads → Arrives w new r reads
+arrives {w} {new} {p} plan r reads less u (inl doubt) = inl (inl (plan.doubts r u doubt))
+arrives {w} {new} {p} plan r reads less u (inr (inl it)) = elim (ℕ_discrete it.0 p) [
+      yes e ↦ plan.news r reads less u (inl (subst (λ q. says (hand w q) r reads) e it.1))
+    | no other ↦ inl (inr (inl (it.0, subst (λ h. says h r reads) (sym (plan.hands it.0 other)) it.1)))
+    ]
+arrives plan r reads less u (inr (inr it)) = plan.news r reads less u (inr it)
+
+pub shift : {w new : World} {p t : ℕ} {U V : ℕ → Type 0} → Inv w → Plan w new p t U V → Shift w new p t
+shift {w} {new} {p} {t} {U} {V} inv plan = record {
+  fit = plan.drift.fit;
+  count = plan.drift.count;
+  seen = plan.seen;
+  hands = plan.hands;
+  up = plan.drift.up;
+  open_ = λ r q other same run own. elim (plan.about r) [
+      inl u ↦ elim (plan.drift.ways r u) [
+          inl still ↦ (still.0 ∙ run, plan.owner r u ∙ own)
+        | inr up_ ↦ absurd (grind_qf (up_, run))
+        ]
+    | inr it ↦ it.0 q other same run own
+    ];
+  shut = λ r q other run own. elim (plan.about r) [
+      inl u ↦ elim (plan.drift.ways r u) [
+          inl still ↦ (still.0 ∙ run, inl still.1)
+        | inr up_ ↦ absurd (grind_qf (up_, run))
+        ]
+    | inr it ↦ it.1 q other run own
+    ];
+  waited = λ r q other inside is.
+      let run : stands w.desk r ≡ Executing = (subst (Leads w) is inv.leads).1 in
+      let it = plan.waited r q other inside is in
+      (it.0 ∙ run, it.1, it.2);
+  taken_back = λ r q other back own. elim (plan.about r) [
+      inl u ↦ elim (plan.drift.ways r u) [
+          inl still ↦ (still.0 ∙ back, still.1, plan.owner r u ∙ own)
+        | inr up_ ↦ absurd (grind_qf (up_, back))
+        ]
+    | inr it ↦ it.2 q other back own
+    ];
+  filed = λ r q other run own. elim (plan.about r) [
+      inl u ↦ plan.filed r u
+    | inr it ↦ it.3 q other run own
+    ];
+  past = λ n e at. elim plan.past [
+      inl same ↦ subst (λ l. At l n e) (sym same) at
+    | inr more ↦ subst (λ l. At l n e) (sym more.1) (inr at)
+    ];
+  notes = elim plan.notes [
+      inl same ↦ omega (ap length same)
+    | inr more ↦ omega (ap length more.1)
+    ];
+  late_ = λ mark r reads was. elim plan.notes [
+      inl same ↦ ap (late mark r reads) same ∙ was
+    | inr more ↦ ap (late mark r reads) more.1 ∙ or_right (leb mark (length w.notes) && (ltb more.0.0 r && meets reads more.0.1)) (late mark r reads w.notes) was
+    ];
+  calm = λ r n reads less safe was. elim plan.past [
+      inl same ↦ inl (subst (Calm reads n r) (sym same) was)
+    | inr more ↦ elim (both_ways (harms reads r more.0)) [
+          inl harm ↦ inr (more.2 r reads less (plan.free r safe) harm)
+        | inr none ↦ inl (subst (Calm reads n r) (sym more.1) (λ _. none, was))
+        ]
+    ];
+  running = λ r mark reads less safe room was. elim (arrives plan r reads less (plan.free r safe) was) [
+      inl on ↦ inl on
+    | inr noted ↦ inr (ap (late mark r reads) noted.2 ∙ or_left mark noted.0 r reads noted.1 room noted.3 noted.4)
+    ];
+  known = λ r i less safe filed was. elim (arrives plan r (w.seen r i) less (plan.free r safe) was) [
+      inl on ↦ on
+    | inr noted ↦ noted.5 i filed refl
+    ];
+  still = λ r other done.
+      let u = plan.wide r other in
+      elim (plan.drift.ways r u) [
+          inl same ↦ (sym same.0 ∙ done, same.1, plan.filed r u)
+        | inr up_ ↦ absurd (grind_qf (up_, done))
+        ];
+  low = λ r less other done was. inr (plan.drift.low r (plan.wide r other) (inv.low r) (subst (λ n. r < n) (sym plan.drift.count) less) done was);
+}
+  where
+    or_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+    or_right a b e = grind_qf
+    or_left : (mark x r : ℕ) (reads keys : List ℕ) → mark ≤ length w.notes → x < r → meets reads keys ≡ true
+        → ((leb mark (length w.notes) && (ltb x r && meets reads keys)) || late mark r reads w.notes) ≡ true
+    or_left mark x r reads keys a b c = grind_qf (a, b, c)

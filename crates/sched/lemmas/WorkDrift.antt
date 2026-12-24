@@ -1,0 +1,178 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Lemmas.Desk use fit_doubt, fit_wake, wake_frame, woken
+from Rattle.sched.specs.Scheduling use
+    Between, Doubtful, Fit, doubt, doubt_all, doubt_span, in_doubt, moved_to, now, resume, stands, turn, wake,
+    wake_all
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status
+from Rattle.sched.types.scheduler-Status use Executed, Ready, Settled, Suspended
+from RattleGenerated.Prelude use List, [], false, inl, inr, length, true, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, get_or, lengths, set
+from native.Decide use ℕ_discrete
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- It stands as before, or it waited and was made ready for its next turn.
+abbrev pub Ways : (d e : Scheduler) → ℕ → Type 0
+Ways d e r =
+    ((stands e r ≡ stands d r) × (turn e r ≡ turn d r))
+    ⊎ ((stands d r ≡ Suspended) × (stands e r ≡ Ready) × (turn e r ≡ suc (turn d r)))
+
+abbrev pub Low : Scheduler → ℕ → Type 0
+Low d r = r < d.count → stands d r ≡ Executed → in_doubt d r ≡ true → d.validation_index ≤ r
+
+-- What a change of the desk leaves as it was, for the transactions in U.
+pub record Drift (U : ℕ → Type 0) (d e : Scheduler) : Type 0 where
+  pub fit : Fit e
+  pub count : e.count ≡ d.count
+  pub ways : (r : ℕ) → U r → Ways d e r
+  pub up : (r : ℕ) → turn d r ≤ turn e r
+  pub doubts : (r : ℕ) → U r → in_doubt d r ≡ true → in_doubt e r ≡ true
+  pub low : (r : ℕ) → U r → Low d r → Low e r
+
+pub Drift_refl : {U : ℕ → Type 0} (d : Scheduler) → Fit d → Drift U d d
+Drift_refl d fit = record {
+  fit = fit; count = refl; ways = λ _ _. inl (refl, refl); up = λ _. omega; doubts = λ _ _ a. a; low = λ _ _ l. l;
+}
+
+pub drift_then : {U : ℕ → Type 0} {d e f : Scheduler} → Drift U d e → Drift U e f → Drift U d f
+drift_then {U} {d} {e} {f} a b = record {
+  fit = b.fit;
+  count = b.count ∙ a.count;
+  ways = λ r u. let one = a.ways r u in let more = b.ways r u in elim one [
+      inl still ↦ elim more [ inl same ↦ grind_qf (still, same) | inr up_ ↦ grind_qf (still, up_) ]
+    | inr up_ ↦ elim more [ inl same ↦ grind_qf (up_, same) | inr again ↦ absurd (grind_qf (up_, again)) ]
+    ];
+  up = λ r. omega (a.up r, b.up r);
+  doubts = λ r u was. b.doubts r u (a.doubts r u was);
+  low = λ r u l. b.low r u (a.low r u l);
+}
+
+-- The arrays are the same; the indices and the counters may not be.
+pub drift_same : {U : ℕ → Type 0} (d e : Scheduler) → Fit d → e.count ≡ d.count → e.status ≡ d.status → e.incarnation ≡ d.incarnation
+    → e.doubted ≡ d.doubted → length e.dependents ≡ length d.dependents → length e.checking ≡ length d.checking
+    → e.validation_index ≡ d.validation_index → Drift U d e
+drift_same d e fit count status turns doubted dependents checking index = record {
+  fit = grind_qf (fit, count, status, turns, doubted, dependents, checking);
+  count = count;
+  ways = λ r _. inl (ap (λ l. get_or l r Settled) status, ap (λ l. get_or l r 0) turns);
+  up = λ r. subst (λ l. turn d r ≤ get_or l r 0) (sym turns) omega;
+  doubts = λ r _ was. ap (λ l. get_or l r false) doubted ∙ was;
+  low = λ r _ l less done was.
+      subst (λ n. n ≤ r) (sym index)
+        (l (subst (λ n. r < n) count less) (sym (ap (λ l. get_or l r Settled) status) ∙ done)
+          (sym (ap (λ l. get_or l r false) doubted) ∙ was));
+}
+
+pub drift_doubt : {U : ℕ → Type 0} (t : ℕ) (d : Scheduler) → Fit d → Drift U d (doubt t d)
+drift_doubt t d fit = record {
+  fit = fit_doubt t d fit;
+  count = refl;
+  ways = λ _ _. inl (refl, refl);
+  up = λ _. omega;
+  doubts = λ r _ was. grind (elements, lengths);
+  low = λ r _ l less done was. elim (ℕ_discrete r t) [
+      yes e ↦ omega (e)
+    | no other ↦ omega (l less done (at_other r other was))
+    ];
+}
+  where
+    at_other : (r : ℕ) → r ≢ t → in_doubt (doubt t d) r ≡ true → in_doubt d r ≡ true
+    at_other r other was = grind (elements, lengths)
+
+pub drift_doubt_all : {U : ℕ → Type 0} (ts : List ℕ) (d : Scheduler) → Fit d → Drift U d (doubt_all ts d)
+drift_doubt_all [] d fit = Drift_refl d fit
+drift_doubt_all (t ∷ rest) d fit = drift_then (drift_doubt t d fit) (drift_doubt_all rest (doubt t d) (fit_doubt t d fit))
+
+pub drift_doubt_span : {U : ℕ → Type 0} (left from_ : ℕ) (d : Scheduler) → Fit d → Drift U d (doubt_span left from_ d)
+drift_doubt_span zero from_ d fit = Drift_refl d fit
+drift_doubt_span (suc left) t d fit =
+    drift_then (drift_doubt t d fit) (drift_doubt_span left (suc t) (doubt t d) (fit_doubt t d fit))
+
+pub drift_wake : {U : ℕ → Type 0} (t : ℕ) (d : Scheduler) → Fit d → Drift U d (wake t d)
+drift_wake t d fit = record {
+  fit = fit_wake t d fit;
+  count = ap (λ x. x.count) (wake_frame t d);
+  ways = λ r _. woken t r d fit;
+  up = λ r. elim (woken t r d fit) [ inl still ↦ omega (still.1) | inr up_ ↦ omega (up_.2) ];
+  doubts = λ r _ was. ap (λ x. in_doubt x r) (wake_frame t d) ∙ was;
+  low = λ r _ l less done was.
+      let had : stands d r ≡ Executed = elim (woken t r d fit) [ inl still ↦ sym still.0 ∙ done | inr up_ ↦ absurd (grind_qf (up_, done)) ] in
+      subst (λ n. n ≤ r) (sym (ap (λ x. x.validation_index) (wake_frame t d)))
+        (l (subst (λ n. r < n) (ap (λ x. x.count) (wake_frame t d)) less) had
+          (sym (ap (λ x. in_doubt x r) (wake_frame t d)) ∙ was));
+}
+
+pub drift_wake_all : {U : ℕ → Type 0} (ts : List ℕ) (d : Scheduler) → Fit d → Drift U d (wake_all ts d)
+drift_wake_all [] d fit = Drift_refl d fit
+drift_wake_all (t ∷ rest) d fit = drift_then (drift_wake t d fit) (drift_wake_all rest (wake t d) (fit_wake t d fit))
+
+pub fit_taken : (t : ℕ) (d : Scheduler) → Fit d → Fit (record d { dependents = set d.dependents t [] })
+fit_taken t d fit = grind (lengths)
+
+pub drift_resume : {U : ℕ → Type 0} (t : ℕ) (d : Scheduler) → Fit d → Drift U d (resume t d)
+drift_resume t d fit =
+    drift_then
+      (drift_same d (record d { dependents = set d.dependents t [] }) fit refl refl refl refl (grind (lengths)) refl refl)
+      (drift_wake_all (get_or d.dependents t []) (record d { dependents = set d.dependents t [] }) (fit_taken t d fit))
+
+abbrev pub But : ℕ → ℕ → Type 0
+But t r = r ≢ t
+
+pub drift_now : (t : ℕ) (to : Status) (d : Scheduler) → Fit d → Drift (But t) d (now t to d)
+drift_now t to d fit = record {
+  fit = grind (lengths);
+  count = refl;
+  ways = λ r other. inl (at_ r other, refl);
+  up = λ _. omega;
+  doubts = λ _ _ was. was;
+  low = λ r other l less done was. l less (sym (at_ r other) ∙ done) was;
+}
+  where
+    at_ : (r : ℕ) → r ≢ t → stands (now t to d) r ≡ stands d r
+    at_ r other = grind (elements, lengths)
+
+pub drift_turn : (t n : ℕ) (d : Scheduler) → Fit d → turn d t ≤ n
+    → Drift (But t) d (record d { incarnation = set d.incarnation t n })
+drift_turn t n d fit more = record {
+  fit = grind (lengths);
+  count = refl;
+  ways = λ r other. inl (refl, at_ r other);
+  up = λ r. grind (elements, lengths);
+  doubts = λ _ _ was. was;
+  low = λ r _ l. l;
+}
+  where
+    at_ : (r : ℕ) → r ≢ t → get_or (set d.incarnation t n) r 0 ≡ turn d r
+    at_ r other = grind (elements, lengths)
+
+-- The indices have moved on past what needs no work.
+pub drift_moved : {U : ℕ → Type 0} (check run : ℕ) (d : Scheduler) → Fit d → d.validation_index ≤ check
+    → ((t : ℕ) → U t → Between d.validation_index check t → Doubtful d t → ⊥) → Drift U d (moved_to check run d)
+drift_moved check run d fit more skipped = record {
+  fit = fit;
+  count = refl;
+  ways = λ _ _. inl (refl, refl);
+  up = λ _. omega;
+  doubts = λ _ _ was. was;
+  low = λ r u l less done was.
+      elim (ltb_dec r check) [
+          inl under ↦ absurd (skipped r u (l less done was, under) (done, was))
+        | inr over ↦ over
+        ];
+}
+  where
+    ltb_dec : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    ltb_dec a b = omega
+
+-- One is no longer in doubt.
+pub drift_sure : (t : ℕ) (d e : Scheduler) → Fit d → e ≡ record d { doubted = set d.doubted t false } → Drift (But t) d e
+drift_sure t d e fit is = subst (Drift (But t) d) (sym is) record {
+  fit = grind (lengths);
+  count = refl;
+  ways = λ _ _. inl (refl, refl);
+  up = λ _. omega;
+  doubts = λ r other was. grind (elements, lengths);
+  low = λ r other l less done was. l less done (at_ r other was);
+}
+  where
+    at_ : (r : ℕ) → r ≢ t → get_or (set d.doubted t false) r false ≡ true → in_doubt d r ≡ true
+    at_ r other was = grind (elements, lengths)

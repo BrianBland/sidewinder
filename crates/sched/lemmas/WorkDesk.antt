@@ -1,0 +1,176 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Lemmas.Desk use all_woken, frame_doubt, fit_doubt
+from Rattle.sched.specs.Lemmas.WorkCarry use carried
+from Rattle.sched.specs.Lemmas.WorkDrift use But, Drift, drift_doubt_all, drift_doubt_span, fit_taken
+from Rattle.sched.specs.Lemmas.WorkInvariant use Holds, Inv, Leads, Open, Pending, Safe, Shift, Taken
+from Rattle.sched.specs.Lemmas.WorkQuiet use All
+from Rattle.sched.specs.Lemmas.WorkShift use About, Carries, Mine, Plan, about_mine, shift
+from Rattle.sched.specs.Scheduling use Fit, doubt, doubt_all, doubt_span, in_doubt, now, resume, stands, turn
+from Rattle.sched.specs.Working use Checking, Claimed, Event, Idle, Lead, Leading, World, among, hand, harms, put
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status
+from Rattle.sched.types.scheduler-Status use Executing, Suspended
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, false, inl, inr, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Decide use ℕ_discrete
+from native.List use elements, get_or, lengths, set
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Whoever is named is in doubt afterwards.
+pub doubted_one : (t : ℕ) (d : Scheduler) → Fit d → t < d.count → in_doubt (doubt t d) t ≡ true
+doubted_one t d fit less = grind (elements, lengths)
+
+pub doubted_in : (ts : List ℕ) (r : ℕ) (d : Scheduler) → Fit d → r < d.count → among r ts → in_doubt (doubt_all ts d) r ≡ true
+doubted_in [] r d fit less it = absurd it
+doubted_in (t ∷ rest) r d fit less (inl e) =
+    (drift_doubt_all {U = All} rest (doubt t d) (fit_doubt t d fit)).doubts r tt
+      (subst (λ x. in_doubt (doubt t d) x ≡ true) (sym e) (doubted_one t d fit (subst (λ x. x < d.count) e less)))
+doubted_in (t ∷ rest) r d fit less (inr it) = doubted_in rest r (doubt t d) (fit_doubt t d fit) less it
+
+pub doubted_from : (left from_ r : ℕ) (d : Scheduler) → Fit d → r < d.count → from_ ≤ r → r < from_ + left → in_doubt (doubt_span left from_ d) r ≡ true
+doubted_from zero from_ r d fit less a b = absurd (omega (a, b))
+doubted_from (suc left) t r d fit less a b = elim (ℕ_discrete r t) [
+      yes e ↦ (drift_doubt_span {U = All} left (suc t) (doubt t d) (fit_doubt t d fit)).doubts r tt
+        (subst (λ x. in_doubt (doubt t d) x ≡ true) (sym e) (doubted_one t d fit (subst (λ x. x < d.count) e less)))
+    | no other ↦ doubted_from left (suc t) r (doubt t d) (fit_doubt t d fit) less omega omega
+    ]
+
+-- The desks of these moves: how anyone's status is after them.
+pub alike : (ts : List ℕ) (d : Scheduler) (r : ℕ)
+    → (stands (doubt_all ts d) r ≡ stands d r) × (turn (doubt_all ts d) r ≡ turn d r)
+alike ts d r = (ap (λ x. stands x r) (frame_doubt ts d), ap (λ x. turn x r) (frame_doubt ts d))
+
+-- One that does not wait is not moved when others are made ready.
+pub firm : (t r : ℕ) (d : Scheduler) → Fit d → stands d r ≢ Suspended → (stands (resume t d) r ≡ stands d r) × (turn (resume t d) r ≡ turn d r)
+firm t r d fit not_ =
+    elim (all_woken (get_or d.dependents t []) r (record d { dependents = set d.dependents t [] }) (fit_taken t d fit)) [
+        inl it ↦ it
+      | inr up ↦ absurd (not_ up.0)
+      ]
+
+pub now_at : (t : ℕ) (to : Status) (d : Scheduler) → Fit d → t < d.count → stands (now t to d) t ≡ to
+now_at t to d fit less = grind (elements, lengths)
+
+pub put_at : {A : Type 0} (f : ℕ → A) (t : ℕ) (it : A) → put f t it t ≡ it
+put_at f t it = grind_qf
+
+pub put_other : {A : Type 0} (f : ℕ → A) (t r : ℕ) (it : A) → r ≢ t → put f t it r ≡ f r
+put_other f t r it other = go (eqb r t) refl
+  where
+    go : (b : Bool) → eqb r t ≡ b → cond b it (f r) ≡ f r
+    go true is = absurd (other (grind_qf (is)))
+    go false _ = refl
+
+pub safe_but : {w : World} {p t : ℕ} → Mine w p t → (r : ℕ) → Safe w p t r → But t r
+safe_but {w} {p} {t} mine r (inl other) = other
+safe_but {w} {p} {t} mine r (inr it) = λ e. mine it.0 it.1 (inl (subst (λ x. stands w.desk x ≡ Executing) e it.2)) (subst (λ x. w.owner x ≡ Some it.0) e it.3)
+
+pub not_t : (t r : ℕ) → But t r ⊎ (r ≡ t)
+not_t t r = elim (ℕ_discrete r t) [ yes e ↦ inr e | no other ↦ inl other ]
+
+pub about_but : (w new : World) (p t : ℕ) → Mine w p t → (r : ℕ) → But t r ⊎ About w new p r
+about_but w new p t mine r = elim (not_t t r) [
+      inl other ↦ inl other
+    | inr e ↦ inr (about_mine {w = w} {new = new} (subst (Mine w p) (sym e) mine))
+    ]
+
+-- For moves of a worker p about t, of which nobody else holds the turn.
+pub busy_plan : (w new : World) (p t : ℕ) → Inv w → Mine w p t → (w.lead ≡ Claimed t (turn w.desk t) → ⊥)
+    → Drift (But t) w.desk new.desk → new.seen ≡ w.seen → ((q : ℕ) → q ≢ p → hand new q ≡ hand w q)
+    → ((r : ℕ) → But t r → new.owner r ≡ w.owner r) → new.filed ≡ w.filed
+    → ((r : ℕ) → w.lead ≡ Claimed r (turn w.desk r) → new.lead ≡ w.lead)
+    → (new.past ≡ w.past) ⊎ ((e : Event) × (new.past ≡ e ∷ w.past) × ((r : ℕ) (reads : List ℕ) → harms reads r e ≡ true → ⊥))
+    → new.notes ≡ w.notes
+    → ((r : ℕ) (reads : List ℕ) → r < w.desk.count → But t r → Carries w p r reads → Pending new r reads)
+    → Plan w new p t (But t) (But t)
+busy_plan w new p t inv mine free drift seen hands owner filed lead past notes news = record {
+  drift = drift;
+  wide = λ _ other. other;
+  free = safe_but {w = w} {p = p} mine;
+  doubts = drift.doubts;
+  about = about_but w new p t mine;
+  waited = λ r q _ _ is. elim (not_t t r) [
+      inl other ↦ elim (drift.ways r other) [
+          inl still ↦ (still.0, still.1, lead r is)
+        | inr up ↦ absurd (grind_qf (up, (subst (Leads w) is inv.leads).1))
+        ]
+    | inr e ↦ absurd (free (subst (λ x. w.lead ≡ Claimed x (turn w.desk x)) e is))
+    ];
+  seen = seen;
+  hands = hands;
+  owner = owner;
+  filed = λ r _. ap (λ f. f r) filed;
+  past = elim past [ inl it ↦ inl it | inr it ↦ inr (it.0, it.1, λ r reads _ _ harm. absurd (it.2 r reads harm)) ];
+  notes = inl notes;
+  news = λ r reads less u it. inl (news r reads less u it);
+}
+
+-- And for those that change nobody's status.
+pub calm_plan : (w new : World) (p t : ℕ) → Inv w → Drift All w.desk new.desk → ((r : ℕ) → (stands new.desk r ≡ stands w.desk r) × (turn new.desk r ≡ turn w.desk r))
+    → new.seen ≡ w.seen → ((q : ℕ) → q ≢ p → hand new q ≡ hand w q) → new.owner ≡ w.owner → new.filed ≡ w.filed
+    → ((r : ℕ) → w.lead ≡ Claimed r (turn w.desk r) → new.lead ≡ w.lead)
+    → (new.past ≡ w.past) ⊎ ((e : Event) × (new.past ≡ e ∷ w.past) × ((r : ℕ) (reads : List ℕ) → harms reads r e ≡ true → ⊥))
+    → new.notes ≡ w.notes
+    → ((r : ℕ) (reads : List ℕ) → r < w.desk.count → Carries w p r reads → Pending new r reads)
+    → Plan w new p t All All
+calm_plan w new p t inv drift same_ seen hands owner filed lead past notes news = record {
+  drift = drift;
+  wide = λ _ _. tt;
+  free = λ _ _. tt;
+  doubts = drift.doubts;
+  about = λ _. inl tt;
+  waited = λ r q _ _ is. ((same_ r).0, (same_ r).1, lead r is);
+  seen = seen;
+  hands = hands;
+  owner = λ r _. ap (λ f. f r) owner;
+  filed = λ r _. ap (λ f. f r) filed;
+  past = elim past [ inl it ↦ inl it | inr it ↦ inr (it.0, it.1, λ r reads _ _ harm. absurd (it.2 r reads harm)) ];
+  notes = inl notes;
+  news = λ r reads less _ it. inl (news r reads less it);
+}
+
+-- A worker's move leaves the caller what it has.
+pub leads_on : (w new : World) (t : ℕ) → Drift (But t) w.desk new.desk → ((r : ℕ) → But t r → new.owner r ≡ w.owner r)
+    → (stands w.desk t ≡ Executing → w.owner t ≡ None → ⊥) → (l : Lead) → Leads w l → Leads new l
+leads_on w new t drift owner not_ l it = go l it
+  where
+    taken : (r i : ℕ) → Taken w r i → Taken new r i
+    taken r i (less, run, is, none) = elim (not_t t r) [
+          inl other ↦ elim (drift.ways r other) [
+              inl still ↦ (subst (λ n. r < n) (sym drift.count) less, still.0 ∙ run, still.1 ∙ is, owner r other ∙ none)
+            | inr up ↦ absurd (grind_qf (up, run))
+            ]
+        | inr e ↦ absurd (not_ (subst (λ x. stands w.desk x ≡ Executing) e run) (subst (λ x. w.owner x ≡ None) e none))
+        ]
+    go : (m : Lead) → Leads w m → Leads new m
+    go Idle _ = tt
+    go (Claimed r i) was = taken r i was
+    go (Leading r i pend told) was =
+        (taken r i was.0, λ x on. let l_ = was.1 x on in (l_.0, subst (λ n. x < n) (sym drift.count) l_.1))
+
+pub leads_calm : (w new : World) → Drift All w.desk new.desk → ((r : ℕ) → (stands new.desk r ≡ stands w.desk r) × (turn new.desk r ≡ turn w.desk r))
+    → new.owner ≡ w.owner → (l : Lead) → Leads w l → Leads new l
+leads_calm w new drift same_ owner l it = go l it
+  where
+    taken : (r i : ℕ) → Taken w r i → Taken new r i
+    taken r i (less, run, is, none) =
+        (subst (λ n. r < n) (sym drift.count) less, (same_ r).0 ∙ run, (same_ r).1 ∙ is, ap (λ f. f r) owner ∙ none)
+    go : (m : Lead) → Leads w m → Leads new m
+    go Idle _ = tt
+    go (Claimed r i) was = taken r i was
+    go (Leading r i pend told) was =
+        (taken r i was.0, λ x on. let l_ = was.1 x on in (l_.0, subst (λ n. x < n) (sym drift.count) l_.1))
+
+-- Moves after which every status is as it was.
+pub settle_calm : (w new : World) (p : ℕ) → Inv w → Drift All w.desk new.desk → ((t : ℕ) → Plan w new p t All All)
+    → ((r i n : ℕ) → hand w p ≡ Checking r i n → ⊥)
+    → ((s : Shift w new p w.desk.count) → Holds new p (hand new p)) → Leads new new.lead
+    → ((f : ℕ) → new.alone ≡ Some f → new.desk.resting ≡ true) → Inv new
+settle_calm w new p inv drift plan unchecked mine lead rests =
+    let s = shift inv (plan w.desk.count) in
+    let none : w.desk.count < new.desk.count → ⊥ = λ less. omega (less, drift.count) in
+    carried inv s (λ r i n _. unchecked r i n) (mine s) lead (λ less. absurd (none less)) (λ less. absurd (none less)) rests
+
+pub same_open : (w new : World) (p t i : ℕ) → new.desk.count ≡ w.desk.count → (stands new.desk t ≡ stands w.desk t) × (turn new.desk t ≡ turn w.desk t)
+    → new.owner t ≡ w.owner t → Open w p t i → Open new p t i
+same_open w new p t i count (s, u) owner (less, low, had) =
+    (subst (λ n. t < n) (sym count) less, omega (low, u), λ e. let h = had (e ∙ u) in (s ∙ h.0, owner ∙ h.1))

@@ -1,0 +1,221 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, drop_next
+from Rattle.sched.specs.Scheduling use
+    Fit, Tame, Turns, all_below, back_to, doubt, doubt_all, doubt_span, in_doubt, next_turn, now, resume, same, settle_kept,
+    settled, stands, turn, wake, wake_all
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing, Kept, Ready, Settled, Suspended
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, min, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?-eq-get_or, set-get_or, replicate, replicate-append-replicate, drop, elements, get_elem?, get_or, get_or-eq_default, get_or-set_same, lengths, set, set_of_length-le
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- What the loops leave alone.
+pub frame_doubt : (ts : List ℕ) (s : Scheduler)
+    → doubt_all ts s ≡ record s { doubted = (doubt_all ts s).doubted; validation_index = (doubt_all ts s).validation_index }
+frame_doubt [] s = refl
+frame_doubt (t ∷ rest) s = frame_doubt rest (doubt t s)
+
+pub wake_frame : (t : ℕ) (s : Scheduler)
+    → wake t s ≡ record s {
+        status = (wake t s).status;
+        incarnation = (wake t s).incarnation;
+        execution_index = (wake t s).execution_index
+      }
+wake_frame t s = go (same (stands s t) Suspended)
+  where
+    go : (b : Bool)
+        → cond b (back_to t (next_turn t (now t Ready s))) s
+          ≡ record s {
+              status = (cond b (back_to t (next_turn t (now t Ready s))) s).status;
+              incarnation = (cond b (back_to t (next_turn t (now t Ready s))) s).incarnation;
+              execution_index = (cond b (back_to t (next_turn t (now t Ready s))) s).execution_index
+            }
+    go true = refl
+    go false = refl
+
+pub frame_wake : (ts : List ℕ) (s : Scheduler)
+    → wake_all ts s ≡ record s {
+        status = (wake_all ts s).status;
+        incarnation = (wake_all ts s).incarnation;
+        execution_index = (wake_all ts s).execution_index
+      }
+frame_wake [] s = refl
+frame_wake (t ∷ rest) s =
+    frame_wake rest (wake t s)
+    ∙ ap (λ x. record x {
+            status = (wake_all rest (wake t s)).status;
+            incarnation = (wake_all rest (wake t s)).incarnation;
+            execution_index = (wake_all rest (wake t s)).execution_index
+          }) (wake_frame t s)
+
+pub same_is : (a b : Status) → same a b ≡ true → a ≡ b
+same_is a b e = grind_qf
+
+pub fit_doubt : (t : ℕ) (s : Scheduler) → Fit s → Fit (doubt t s)
+fit_doubt t s fit = grind (lengths)
+
+pub fit_wake : (t : ℕ) (s : Scheduler) → Fit s → Fit (wake t s)
+fit_wake t s fit = go (same (stands s t) Suspended)
+  where
+    go : (b : Bool) → Fit (cond b (back_to t (next_turn t (now t Ready s))) s)
+    go true = grind (lengths)
+    go false = fit
+
+-- Who waits after one was woken waited before, and its turn is the same.
+pub woken : (t r : ℕ) (s : Scheduler) → Fit s
+    → ((stands (wake t s) r ≡ stands s r) × (turn (wake t s) r ≡ turn s r))
+      ⊎ ((stands s r ≡ Suspended) × (stands (wake t s) r ≡ Ready) × (turn (wake t s) r ≡ suc (turn s r)))
+woken t r s fit = go (same (stands s t) Suspended) refl
+  where
+    go : (b : Bool) → same (stands s t) Suspended ≡ b
+        → ((stands (cond b (back_to t (next_turn t (now t Ready s))) s) r ≡ stands s r)
+             × (turn (cond b (back_to t (next_turn t (now t Ready s))) s) r ≡ turn s r))
+          ⊎ ((stands s r ≡ Suspended) × (stands (cond b (back_to t (next_turn t (now t Ready s))) s) r ≡ Ready)
+             × (turn (cond b (back_to t (next_turn t (now t Ready s))) s) r ≡ suc (turn s r)))
+    go false _ = inl (refl, refl)
+    go true is = grind (elements, lengths, same_is (stands s t) Suspended is)
+
+pub fit_doubt_all : (ts : List ℕ) (s : Scheduler) → Fit s → Fit (doubt_all ts s)
+fit_doubt_all [] s fit = fit
+fit_doubt_all (t ∷ rest) s fit = fit_doubt_all rest (doubt t s) (fit_doubt t s fit)
+
+pub fit_wake_all : (ts : List ℕ) (s : Scheduler) → Fit s → Fit (wake_all ts s)
+fit_wake_all [] s fit = fit
+fit_wake_all (t ∷ rest) s fit = fit_wake_all rest (wake t s) (fit_wake t s fit)
+
+pub all_woken : (ts : List ℕ) (r : ℕ) (s : Scheduler) → Fit s
+    → ((stands (wake_all ts s) r ≡ stands s r) × (turn (wake_all ts s) r ≡ turn s r))
+      ⊎ ((stands s r ≡ Suspended) × (stands (wake_all ts s) r ≡ Ready) × (turn (wake_all ts s) r ≡ suc (turn s r)))
+all_woken [] r s fit = inl (refl, refl)
+all_woken (t ∷ rest) r s fit =
+    let one = woken t r s fit in
+    let more = all_woken rest r (wake t s) (fit_wake t s fit) in
+    elim one [
+        inl still ↦ elim more [ inl same ↦ grind_qf (still, same) | inr up ↦ grind_qf (still, up) ]
+      | inr up ↦ elim more [ inl same ↦ grind_qf (up, same) | inr again ↦ absurd (grind_qf (up, again)) ]
+      ]
+
+pub turns_wake_all : (ts : List ℕ) (s : Scheduler) → Fit s → Turns s → Turns (wake_all ts s)
+turns_wake_all ts s fit room r waits =
+    elim (all_woken ts r s fit) [
+        inl still ↦ grind_qf (still, room r, waits)
+      | inr up ↦ absurd (grind_qf (up, waits))
+      ]
+
+pub count_wake : (t : ℕ) (s : Scheduler) → (wake t s).count ≡ s.count
+count_wake t s = ap (λ x. x.count) (wake_frame t s)
+
+pub count_wake_all : (ts : List ℕ) (s : Scheduler) → (wake_all ts s).count ≡ s.count
+count_wake_all ts s = ap (λ x. x.count) (frame_wake ts s)
+
+pub tame_wake_all : (ts : List ℕ) (s : Scheduler) → Tame s → Tame (wake_all ts s)
+tame_wake_all ts s tame =
+    (fit_wake_all ts s tame.0, turns_wake_all ts s tame.0 tame.1, λ t less.
+      let deps : (wake_all ts s).dependents ≡ s.dependents = ap (λ x. x.dependents) (frame_wake ts s) in
+      let count = count_wake_all ts s in
+      let was = tame.2 t (grind only (less, count)) in
+      grind only (was, deps, count))
+
+-- Taking a list of waiters leaves a tame scheduler, and so does a new place for one transaction that does not wait.
+pub tame_taken : (t : ℕ) (s : Scheduler) → Tame s → Tame (record s { dependents = set s.dependents t [] })
+tame_taken t s tame =
+    ((grind (lengths, tame.0)), tame.1, λ r less.
+      let cases : (r ≡ t) ⊎ (r ≢ t) = grind in
+      elim cases [
+          inl here ↦ grind (elements, tame.0, less, here)
+        | inr other ↦ grind (elements, tame.0, tame.2 r less, other)
+        ])
+
+pub tame_resume : (t : ℕ) (s : Scheduler) → Tame s → Tame (resume t s)
+tame_resume t s tame =
+    tame_wake_all (get_or s.dependents t []) (record s { dependents = set s.dependents t [] }) (tame_taken t s tame)
+
+pub stays : (t : ℕ) (to : Status) (s : Scheduler) → to ≢ Suspended → stands (now t to s) t ≡ Suspended → ⊥
+stays t to s other waits =
+    let cases : (t < length s.status) ⊎ (length s.status ≤ t) = omega in
+    elim cases [
+        inl inside ↦ other (sym (get_or-set_same s.status t to Settled inside) ∙ waits)
+      | inr out ↦ grind only (waits, set_of_length-le s.status t to out, get_or-eq_default s.status Settled out)
+      ]
+
+pub tame_now : (t : ℕ) (to : Status) (s : Scheduler) → to ≢ Suspended → Tame s → Tame (now t to s)
+tame_now t to s other tame =
+    (grind (lengths, tame.0), λ r waits.
+       let cases : (r ≡ t) ⊎ (r ≢ t) = grind in
+       elim cases [
+           inl here ↦ absurd (stays t to s other (ap (stands (now t to s)) (sym here) ∙ waits))
+         | inr apart ↦ grind (elements, tame.0, tame.1 r, waits, apart)
+         ], tame.2)
+
+pub tame_settled : (t : ℕ) (s : Scheduler) → Tame s → Tame (settled t s)
+tame_settled t s tame = tame_now t Settled s (λ e. grind_qf (e)) tame
+
+pub tame_ran : (t : ℕ) (s : Scheduler) → Tame s → Tame (now t Executed s)
+tame_ran t s tame = tame_now t Executed s (λ e. grind_qf (e)) tame
+
+pub count_resume : (t : ℕ) (s : Scheduler) → (resume t s).count ≡ s.count
+count_resume t s = count_wake_all (get_or s.dependents t []) (record s { dependents = set s.dependents t [] })
+
+pub active_resume : (t : ℕ) (s : Scheduler) → (resume t s).active ≡ s.active
+active_resume t s = ap (λ x. x.active) (frame_wake (get_or s.dependents t []) (record s { dependents = set s.dependents t [] }))
+
+pub kept_resume : (t : ℕ) (s : Scheduler) → (resume t s).kept ≡ s.kept
+kept_resume t s = ap (λ x. x.kept) (frame_wake (get_or s.dependents t []) (record s { dependents = set s.dependents t [] }))
+
+pub checking_resume : (t : ℕ) (s : Scheduler) → (resume t s).checking ≡ s.checking
+checking_resume t s = ap (λ x. x.checking) (frame_wake (get_or s.dependents t []) (record s { dependents = set s.dependents t [] }))
+
+pub count_doubt_all : (ts : List ℕ) (s : Scheduler) → (doubt_all ts s).count ≡ s.count
+count_doubt_all ts s = ap (λ x. x.count) (frame_doubt ts s)
+
+pub active_doubt_all : (ts : List ℕ) (s : Scheduler) → (doubt_all ts s).active ≡ s.active
+active_doubt_all ts s = ap (λ x. x.active) (frame_doubt ts s)
+
+pub checking_doubt_all : (ts : List ℕ) (s : Scheduler) → (doubt_all ts s).checking ≡ s.checking
+checking_doubt_all ts s = ap (λ x. x.checking) (frame_doubt ts s)
+
+pub tame_doubt_all : (ts : List ℕ) (s : Scheduler) → Tame s → Tame (doubt_all ts s)
+tame_doubt_all ts s tame =
+    let same : doubt_all ts s
+        ≡ record s { doubted = (doubt_all ts s).doubted; validation_index = (doubt_all ts s).validation_index } = frame_doubt ts s in
+    let status : (doubt_all ts s).status ≡ s.status = ap (λ x. x.status) same in
+    let turns : (doubt_all ts s).incarnation ≡ s.incarnation = ap (λ x. x.incarnation) same in
+    let deps : (doubt_all ts s).dependents ≡ s.dependents = ap (λ x. x.dependents) same in
+    let count = count_doubt_all ts s in
+    (fit_doubt_all ts s tame.0, λ r waits. grind only (status, turns, tame.1 r, waits),
+     λ r less. grind only (deps, count, tame.2 r, less))
+
+pub room_wake : (t : ℕ) (s : Scheduler) → Tame s → Tame (wake t s)
+room_wake t s tame = tame_wake_all (t ∷ []) s tame
+
+pub all_below_first : (n : ℕ) (ts : List ℕ) (i t : ℕ) → get_elem? ts i ≡ Some t → all_below n (drop i ts)
+    → (t < n) × all_below n (drop (i + 1) ts)
+all_below_first n ts i t at below = subst (all_below n) (drop_next ts i at) below
+
+pub tame_settle_kept : (t : ℕ) (s : Scheduler) → Tame s → Tame (settle_kept t s)
+tame_settle_kept t s tame = tame_resume t (record (settled t s) { kept = s.kept - 1 }) (tame_settled t s tame)
+
+-- One round of the loop that wakes who waited.
+pub wake_is : (t : ℕ) (s : Scheduler) (run : ℕ) (status : List Status) (turns : List ℕ)
+    → ((same (stands s t) Suspended ≡ true) × (status ≡ set s.status t Ready) × (turns ≡ set s.incarnation t (suc (turn s t)))
+         × (run ≡ min s.execution_index t))
+      ⊎ ((same (stands s t) Suspended ≡ false) × (status ≡ s.status) × (turns ≡ s.incarnation) × (run ≡ s.execution_index))
+    → record s { execution_index = run; status = status; incarnation = turns } ≡ wake t s
+wake_is t s run status turns (inl here) = grind_qf (here)
+wake_is t s run status turns (inr other) = grind_qf (other)
+
+pub snoc_same : {A : Type 0} → (n : ℕ) (a : A) (xs : List A) → xs ≡ replicate n a → xs ++ [ a ] ≡ replicate (n + 1) a
+unfolding replicate
+snoc_same n a xs is = grind (is, replicate-append-replicate n 1 a)
+
+pub got : {A : Type 0} (list : List A) (i : ℕ) (d v : A) → get_elem? list i ≡ Some v → get_or list i d ≡ v
+got list i d v at = grind (at_bound list i at, get_elem?-eq-get_or list d (at_bound list i at), at)
+
+pub set_got : {A : Type 0} (list : List A) (i : ℕ) (v : A) → get_elem? list i ≡ Some v → set list i v ≡ list
+set_got list i v at = subst (λ x. set list i x ≡ list) (got list i v v at) (set-get_or list i v)
+
+pub set_at : {A : Type 0} (list : List A) (i : ℕ) (v w : A) → get_elem? (set list i v) i ≡ Some w → w ≡ v
+set_at list i v w at =
+    let inside : i < length list = grind (at_bound (set list i v) i at, lengths) in
+    grind_qf (at, at_set_same list i v inside)

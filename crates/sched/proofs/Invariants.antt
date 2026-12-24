@@ -2,12 +2,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sched.crate.given use
+    scheduler-impl-Scheduler-new-given, scheduler-impl-Scheduler-resume_after-given,
+    scheduler-impl-Scheduler-settle_kept-given, scheduler-impl-Scheduler-next_task-given,
+    scheduler-impl-Scheduler-doubt_all-given, scheduler-impl-Scheduler-resume-given,
     timeline-impl-Timeline-credited-given, timeline-impl-Timeline-lower_bound-given, timeline-impl-Timeline-resolve-given
+from Rattle.sched.specs.Scheduling use
+    Fit, Resting, Skipped, Tame, all_below, doubt_all, doubt_span, moved_to, rested, resume, settle_span, wake_all
+from Rattle.sched.types.scheduler-Status use Ready
 from Rattle.sched.specs use Ordered, before, plus, settle, since, total
 from Rattle.sched.types use timeline-Entry as Entry
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use Some, false, length, take, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from native.List use get_elem?
+from RattleGenerated.Prelude use [], Some, false, length, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use drop, get_elem?, get_or, replicate
 
 abbrev pub timeline-impl-Timeline-lower_bound {𝓁} : timeline-impl-Timeline-lower_bound-given {𝓁, _}
 timeline-impl-Timeline-lower_bound = record {
@@ -39,4 +45,56 @@ timeline-impl-Timeline-credited = record {
         → value now.credited.sum ≡ total (since now.from (take now.position now.self.now.entries)))
     × (now.credited.any ≡ false → value now.credited.sum ≡ 0);
   loop-position-measure = λ now. now.end - now.position;
+}
+
+abbrev pub scheduler-impl-Scheduler-new {𝓁} : scheduler-impl-Scheduler-new-given {𝓁, _}
+scheduler-impl-Scheduler-new = record {
+  loop-index = λ now.
+    (now.index ≤ now.count) × (now.status ≡ replicate now.index Ready) × (now.incarnation ≡ replicate now.index 0)
+    × (now.dependents ≡ replicate now.index []);
+  loop-index-measure = λ now. now.count - now.index;
+}
+
+abbrev pub scheduler-impl-Scheduler-resume_after {𝓁} : scheduler-impl-Scheduler-resume_after-given {𝓁, _}
+scheduler-impl-Scheduler-resume_after = record {
+  loop-reader = λ now.
+    (doubt_span (now.reader-end - now.reader) now.reader now.self.old ≡ rested now.args.renewed now.args.self.old)
+    × (now.reader-end ≡ now.self.old.count) × (now.self.old.count ≡ now.args.self.old.count)
+    × (Fit now.args.self.old → Fit now.self.old);
+}
+
+abbrev pub scheduler-impl-Scheduler-settle_kept {𝓁} : scheduler-impl-Scheduler-settle_kept-given {𝓁, _}
+scheduler-impl-Scheduler-settle_kept = record {
+  loop-tx = λ now.
+    (settle_span (now.tx-end - now.tx) now.tx now.self.old ≡ settle_span (now.to - now.from) now.from now.args.self.old)
+    × (now.tx-end ≡ now.to) × (now.self.old.count ≡ now.args.self.old.count) × (Tame now.args.self.old → Tame now.self.old)
+    × (now.to - now.from ≤ now.args.self.old.kept → now.to - now.tx ≤ now.self.old.kept);
+}
+
+abbrev pub scheduler-impl-Scheduler-doubt_all {𝓁} : scheduler-impl-Scheduler-doubt_all-given {𝓁, _}
+scheduler-impl-Scheduler-doubt_all = record {
+  loop-reader = λ now.
+    (doubt_all now.reader-iterator now.self.old ≡ doubt_all now.readers.now now.args.self.old)
+    × (now.self.old.count ≡ now.args.self.old.count) × (Fit now.args.self.old → Fit now.self.old)
+    × (all_below now.args.self.old.count now.readers.now → all_below now.args.self.old.count now.reader-iterator);
+}
+
+abbrev pub scheduler-impl-Scheduler-resume {𝓁} : scheduler-impl-Scheduler-resume-given {𝓁, _}
+scheduler-impl-Scheduler-resume = record {
+  loop-index = λ now.
+    (now.index ≤ length now.waiting) × (wake_all (drop now.index now.waiting) now.self.old ≡ resume now.tx now.args.self.old)
+    × (now.self.old.count ≡ now.args.self.old.count)
+    × (Tame now.args.self.old → now.tx < now.args.self.old.count
+        → Tame now.self.old × all_below now.args.self.old.count (drop now.index now.waiting));
+  loop-index-measure = λ now. length now.waiting - now.index;
+}
+
+abbrev pub scheduler-impl-Scheduler-next_task {𝓁} : scheduler-impl-Scheduler-next_task-given {𝓁, _}
+scheduler-impl-Scheduler-next_task = record {
+  loop-self = λ now.
+    (Resting now.args.self.old → ⊥)
+    × Skipped now.args.self.old now.self.old.validation_index now.self.old.execution_index
+    × (now.self.old ≡ moved_to now.self.old.validation_index now.self.old.execution_index now.args.self.old);
+  loop-self-measure = λ now.
+    (now.self.count - now.self.validation_index) + (now.self.count - now.self.execution_index);
 }

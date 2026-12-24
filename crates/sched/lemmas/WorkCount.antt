@@ -1,0 +1,185 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Lemmas.Desk use active_doubt_all, active_resume
+from Rattle.sched.specs.Lemmas.WorkMoves use ways_to_wait
+from Rattle.sched.specs.Lemmas.WorkQuiet use busy, in_range
+from Rattle.sched.specs.Lemmas.WorkTasks use rerun_task
+from Rattle.sched.specs.Lemmas.WorkTurns use finish_task
+from Rattle.sched.specs.Scheduling use
+    Next, back_to, checked, doubt, doubt_all, doubt_span, in_doubt, landed, next_turn, now, owns, ran, rested, resume,
+    same, settled, stands, waits_for
+from Rattle.sched.specs.Working use
+    Checking, Claimed, Closing, Free, Hand, Handed, Idle, Lead, Leading, May, Move, Refuted, Reported, Running, World,
+    after, hand
+from Rattle.sched.specs.Working.Move use
+    Asks, Begins, Changes, Claims, Closes, Doubts, Enters, Files, Finishes, GivesBack, Halts, Idles, Lands,
+    LandsAlone, Lapses, LeadChanges, LeadDoubts, LeadTells, Passes, Publishes, Quits, QuitsLater, Rechecks, Refutes,
+    Releases, Reruns, Restarts, Rests, Retracts, Runs, Settles, SettlesKept, Tells, Waits, WaitsLater, Wakes, Writes
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Task as Task
+from Rattle.sched.types.scheduler-Status use Executed, Kept, Ready
+from Rattle.sched.types.scheduler-Task use Done, Execute, Validate, Wait
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, not, true, ℕ, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_or, set
+from std.Path use ap, refl, ◌∙◌
+
+-- The desk's count of who is at work is right.
+abbrev pub load : Hand → ℕ
+load Free = 0
+load _ = 1
+
+abbrev pub crew : List Hand → ℕ
+crew [] = 0
+crew (h ∷ rest) = load h + crew rest
+
+abbrev pub lead_load : Lead → ℕ
+lead_load Idle = 0
+lead_load _ = 1
+
+abbrev pub Counted : World → Type 0
+Counted w = w.desk.active ≡ crew w.hands + lead_load w.lead
+
+pub crew_set : (hs : List Hand) (p : ℕ) (h : Hand) → p < length hs → crew (set hs p h) + load (get_or hs p Free) ≡ crew hs + load h
+crew_set [] p h less = absurd (omega (less))
+crew_set (x ∷ rest) zero h less = omega
+crew_set (x ∷ rest) (suc p) h less = omega (crew_set rest p h omega)
+
+pub crew_none : (hs : List Hand) (p : ℕ) → crew hs ≡ 0 → get_or hs p Free ≡ Free
+crew_none [] p e = refl
+crew_none (Free ∷ rest) zero e = refl
+crew_none (x ∷ rest) (suc p) e = crew_none rest p omega
+crew_none (Handed _ _ ∷ rest) zero e = absurd (omega (e))
+crew_none (Running _ _ _ _ _ _ ∷ rest) zero e = absurd (omega (e))
+crew_none (Closing _ _ _ _ _ ∷ rest) zero e = absurd (omega (e))
+crew_none (Reported _ _ _ _ _ ∷ rest) zero e = absurd (omega (e))
+crew_none (Checking _ _ _ ∷ rest) zero e = absurd (omega (e))
+crew_none (Refuted _ _ _ ∷ rest) zero e = absurd (omega (e))
+
+pub load_busy : (h : Hand) → busy h ≡ true → load h ≡ 1
+load_busy Free e = absurd (grind_qf (e))
+load_busy (Handed _ _) _ = refl
+load_busy (Running _ _ _ _ _ _) _ = refl
+load_busy (Closing _ _ _ _ _) _ = refl
+load_busy (Reported _ _ _ _ _) _ = refl
+load_busy (Checking _ _ _) _ = refl
+load_busy (Refuted _ _ _) _ = refl
+
+-- One that had something takes up something else, or nothing.
+pub swaps : (w : World) (p : ℕ) (old h : Hand) (active : ℕ) (lead : Lead) → Counted w → hand w p ≡ old → busy old ≡ true
+    → lead_load lead ≡ lead_load w.lead → active + 1 ≡ w.desk.active + load h → active ≡ crew (set w.hands p h) + lead_load lead
+swaps w p old h active lead was at is same_ more =
+    let one = crew_set w.hands p h (in_range w.hands p old at is) in
+    let it : load (hand w p) ≡ 1 = ap load at ∙ load_busy old is in
+    omega (was, same_, more, one, it)
+
+pub active_less : (w : World) (p : ℕ) (old : Hand) → Counted w → hand w p ≡ old → busy old ≡ true → 0 < w.desk.active
+active_less w p old was at is =
+    let one = crew_set w.hands p Free (in_range w.hands p old at is) in
+    omega (was, one, ap load at ∙ load_busy old is)
+
+pub frees : (w : World) (p : ℕ) (old : Hand) (active : ℕ) → Counted w → hand w p ≡ old → busy old ≡ true → active ≡ w.desk.active - 1
+    → active ≡ crew (set w.hands p Free) + lead_load w.lead
+frees w p old active was at is less = swaps w p old Free active w.lead was at is refl (omega (less, active_less w p old was at is))
+
+pub keeps_on : (w : World) (p : ℕ) (old h : Hand) (active : ℕ) → Counted w → hand w p ≡ old → busy old ≡ true → load h ≡ 1 → active ≡ w.desk.active
+    → active ≡ crew (set w.hands p h) + lead_load w.lead
+keeps_on w p old h active was at is one same_ = swaps w p old h active w.lead was at is refl (omega (one, same_))
+
+pub takes : (w : World) (p : ℕ) (h : Hand) (active : ℕ) → Counted w → p < length w.hands → hand w p ≡ Free → load h ≡ 1 → active ≡ suc w.desk.active
+    → active ≡ crew (set w.hands p h) + lead_load w.lead
+takes w p h active was room at one more = omega (was, crew_set w.hands p h room, ap load at, one, more)
+
+pub active_ran : (t : ℕ) (told : List ℕ) (d : Scheduler) → (ran t (doubt_all told d)).active ≡ d.active
+active_ran t told d = active_resume t (now t Executed (doubt_all told d)) ∙ active_doubt_all told d
+
+pub active_span : (left from_ : ℕ) (d : Scheduler) → (doubt_span left from_ d).active ≡ d.active
+active_span zero from_ d = refl
+active_span (suc left) t d = active_span left (suc t) (doubt t d)
+
+pub waits_less : (d : Scheduler) (t i b : ℕ) → (waits_for t i b d).0 ≡ true → (waits_for t i b d).1.active ≡ d.active - 1
+waits_less d t i b yes_ = elim (ways_to_wait d t i b yes_) [ inl is ↦ ap (λ x. x.active) is | inr is ↦ ap (λ x. x.active) is.1 ]
+
+pub counts_finish : (w : World) (p t i : ℕ) (overtaken : Bool) (told : List ℕ) (old : Hand) (a b : Bool) → Counted w → hand w p ≡ old → busy old ≡ true
+    → Counted (finish_task p t i overtaken told w a b)
+counts_finish w p t i overtaken told old false b was at is =
+    frees w p old ((doubt_all told w.desk).active - 1) was at is (ap (λ n. n - 1) (active_doubt_all told w.desk))
+counts_finish w p t i overtaken told old true true was at is =
+    keeps_on w p old _ (ran t (doubt_all told w.desk)).active was at is refl (active_ran t told w.desk)
+counts_finish w p t i overtaken told old true false was at is =
+    frees w p old ((ran t (doubt_all told w.desk)).active - 1) was at is (ap (λ n. n - 1) (active_ran t told w.desk))
+
+pub counts_rerun : (w : World) (p t : ℕ) (d : Scheduler) (old : Hand) (a b : Bool) → Counted w → hand w p ≡ old → busy old ≡ true
+    → d.active ≡ w.desk.active → Counted (rerun_task p t d w a b)
+counts_rerun w p t d old true true was at is same_ = frees w p old (d.active - 1) was at is (ap (λ n. n - 1) same_)
+counts_rerun w p t d old true false was at is same_ = keeps_on w p old _ d.active was at is refl same_
+counts_rerun w p t d old false b was at is same_ = frees w p old (d.active - 1) was at is (ap (λ n. n - 1) same_)
+
+pub leads_on_ : (w : World) (old new : Lead) (active : ℕ) → Counted w → w.lead ≡ old → lead_load new ≡ lead_load old → active ≡ w.desk.active
+    → active ≡ crew w.hands + lead_load new
+leads_on_ w old new active was is same_ still = omega (was, ap lead_load is, same_, still)
+
+pub leads_off : (w : World) (old : Lead) (active : ℕ) → Counted w → w.lead ≡ old → lead_load old ≡ 1 → active ≡ w.desk.active - 1
+    → active ≡ crew w.hands + 0
+leads_off w old active was is one less = omega (was, ap lead_load is, one, less)
+
+pub active_landed : (t : ℕ) (told : List ℕ) (d : Scheduler) → (landed t told d).active ≡ d.active - 1
+active_landed t told d = ap (λ n. n - 1) (active_doubt_all told (resume t (settled t d)) ∙ active_resume t (settled t d))
+
+pub active_idle : (d e : Scheduler) (task : Task) → (task ≡ Wait) ⊎ (task ≡ Done) → Next d task e → e.active ≡ d.active
+active_idle d e Wait _ (inl (_, is)) = ap (λ x. x.active) is
+active_idle d e Wait _ (inr (_, (_, _, _, _, _, is))) = ap (λ x. x.active) is
+active_idle d e Done _ (_, (_, _, _, _, _, is)) = ap (λ x. x.active) is
+active_idle d e (Execute _ _) off _ = absurd (elim off [ inl x ↦ grind_qf (x) | inr x ↦ grind_qf (x) ])
+active_idle d e (Validate _ _) off _ = absurd (elim off [ inl x ↦ grind_qf (x) | inr x ↦ grind_qf (x) ])
+
+pub counts : (w : World) (m : Move) → Counted w → May w m → Counted (after w m)
+counts w (Idles p task d) was (_, which, next) = active_idle w.desk d task which next ∙ was
+counts w (Runs p t i d) was (room, at, (_, (_, _, _, _, _, _, _, is))) = takes w p _ d.active was room at refl (ap (λ x. x.active) is)
+counts w (Rechecks p t i d) was (room, at, (_, (_, _, _, _, _, is))) = takes w p _ d.active was room at refl (ap (λ x. x.active) is)
+counts w (Begins p t i) was at = keeps_on w p (Handed t i) _ _ was at refl refl refl
+counts w (Restarts p t i born mark pend told) was at = keeps_on w p (Running t i born mark pend told) _ _ was at refl refl refl
+counts w (Changes p t i born mark pend told keys) was at = keeps_on w p (Running t i born mark pend told) _ _ was at refl refl refl
+counts w (Tells p t i born mark pend readers) was (at, _) = keeps_on w p (Running t i born mark pend []) _ _ was at refl refl refl
+counts w (Doubts p t i born mark pend told) was at =
+    keeps_on w p (Running t i born mark pend told) _ _ was at refl refl (active_doubt_all told w.desk)
+counts w (Waits p t i b) was (at, yes_) = frees w p (Handed t i) _ was at refl (waits_less w.desk t i b yes_)
+counts w (WaitsLater p t i born mark b) was (at, yes_) = frees w p (Running t i born mark [] []) _ was at refl (waits_less w.desk t i b yes_)
+counts w (Quits p t i) was (at, _) = frees w p (Handed t i) _ was at refl refl
+counts w (QuitsLater p t i born mark) was (at, _) = frees w p (Running t i born mark [] []) _ was at refl refl
+counts w (Closes p t i born mark) was (at, _) = keeps_on w p (Running t i born mark [] []) _ _ was at refl refl refl
+counts w (Writes p t i born mark pend keys) was at = keeps_on w p (Closing t i born mark pend) _ _ was at refl refl refl
+counts w (Files p t i born mark pend overtaken readers) was (at, _, _) = keeps_on w p (Closing t i born mark pend) _ _ was at refl refl refl
+counts w (Finishes p t i born overtaken told) was at =
+    counts_finish w p t i overtaken told (Reported t i born overtaken told) (owns (doubt_all told w.desk) t i)
+      (overtaken || in_doubt (ran t (doubt_all told w.desk)) t) was at refl
+counts w (Passes p t i born) was at = frees w p (Checking t i born) _ was at refl refl
+counts w (Lapses p t i born) was (at, _) = frees w p (Checking t i born) _ was at refl refl
+counts w (Refutes p t i born) was (at, _) = keeps_on w p (Checking t i born) _ _ was at refl refl refl
+counts w (Retracts p t i keys readers) was (at, _) = keeps_on w p (Refuted t i []) _ _ was at refl refl refl
+counts w (Reruns p t i told) was at =
+    let d = next_turn t (now t Ready (checked t (doubt_all told w.desk))) in
+    counts_rerun w p t d (Refuted t i told) (ltb t d.execution_index && not d.halted) d.resting was at refl (active_doubt_all told w.desk)
+counts w (Claims t i race) was (idle, _, _) = omega (was, ap lead_load idle)
+counts w (Enters t i) was (is, _) = leads_on_ w (Claimed t i) (Leading t i [] []) _ was is refl refl
+counts w (LeadChanges t i pend told keys) was is = leads_on_ w (Leading t i pend told) (Leading t i (keys ++ pend) told) _ was is refl refl
+counts w (LeadTells t i pend readers) was (is, _) = leads_on_ w (Leading t i pend []) (Leading t i [] readers) _ was is refl refl
+counts w (LeadDoubts t i pend told) was is = leads_on_ w (Leading t i pend told) (Leading t i pend []) _ was is refl (active_doubt_all told w.desk)
+counts w (GivesBack t i) was is = leads_off w (Leading t i [] []) _ was is refl refl
+counts w (Lands t i told) was is = leads_off w (Leading t i [] told) _ was is refl (active_landed t told w.desk)
+counts w (LandsAlone t i told) was (is, _, _) = leads_off w (Leading t i [] told) _ was is refl (active_landed t told w.desk)
+counts w (Publishes f t keys) was _ = was
+counts w Wakes was _ = go w.alone ∙ was
+  where
+    go : (a : Option ℕ) → (rested a w.desk).active ≡ w.desk.active
+    go None = refl
+    go (Some f) = active_span (w.desk.count - suc f) (suc f) (record w.desk { resting = false })
+counts w (Settles t) was _ = was
+counts w (SettlesKept t) was _ = active_resume t (record (settled t w.desk) { kept = w.desk.kept - 1 }) ∙ was
+counts w (Releases t) was _ = go (same (stands w.desk t) Kept) ∙ was
+  where
+    go : (b : Bool) → (cond b (back_to t (record (now t Ready w.desk) { kept = w.desk.kept - 1 })) w.desk).active ≡ w.desk.active
+    go true = refl
+    go false = refl
+counts w (Asks t) was _ = was
+counts w Rests was _ = was
+counts w Halts was _ = was

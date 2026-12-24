@@ -1,0 +1,642 @@
+from Prim.Native.Nat use min, suc, zero
+from Rattle.sched.specs.Lemmas.Desk use fit_doubt_all, same_is
+from Rattle.sched.specs.Lemmas.WorkDrift use
+    But, Drift, drift_doubt, drift_doubt_all, drift_doubt_span, drift_moved, drift_now, drift_resume, drift_same,
+    drift_sure, drift_then, drift_turn, Drift_refl
+from Rattle.sched.specs.Lemmas.WorkInvariant use Holds, Inv, Leads
+from Rattle.sched.specs.Lemmas.WorkQuiet use busy, All, hand_here, hand_now, hand_other, in_range
+from Rattle.sched.specs.Lemmas.WorkDesk use alike, not_t, now_at
+from Rattle.sched.specs.Lemmas.WorkMoves use gone, less_same, drift_parked, parked
+from Rattle.sched.specs.Lemmas.WorkTurns use drift_check, drift_ran, finish_task, fit_ran, ran_at
+from Rattle.sched.specs.Lemmas.WorkTasks use drift_ahead, drift_less_checks, refuses, rerun_task
+from Rattle.sched.specs.Lemmas.WorkLead use claims_so, drift_landed, drift_settled, settled_at
+from Rattle.sched.specs.Lemmas.WorkSound use
+    Sound, keeps_none, keeps_set, one_kept, kept_now, now_other, sound_doubts, sound_ended, sound_moved, sound_parked,
+    sound_ready, sound_same, sound_taken
+from Rattle.sched.specs.Lemmas.WorkTruth use done_is_vouched, reached
+from Rattle.sched.specs.Scheduling use
+    claims, given_back, landed, rested, settle_kept, Fit, Next, Skipped, back_to, checked, doubt, doubt_all,
+    doubt_span, handed_check, handed_run, in_doubt, moved_to, next_turn, now, one_less, one_more, owns, ran, resume,
+    same, settled, stands, turn, waits_for
+from Rattle.sched.specs.Working use
+    Checking, Claimed, Closing, Free, Hand, Handed, Idle, Lead, Leading, May, Move, Refuted, Reported, Running, Opens,
+    Reached, World, open_, then_, after, at_desk, hand, keeps
+from Rattle.sched.specs.Working.Move use
+    Asks, Begins, Changes, Claims, Closes, Doubts, Enters, Files, Finishes, GivesBack, Halts, Idles, Lands,
+    LandsAlone, Lapses, LeadChanges, LeadDoubts, LeadTells, Passes, Publishes, Quits, QuitsLater, Rechecks, Refutes,
+    Releases, Reruns, Restarts, Rests, Retracts, Runs, Settles, SettlesKept, Tells, Waits, WaitsLater, Wakes, Writes
+from Rattle.sched.types.scheduler-Task use Done, Execute, Validate, Wait
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status, scheduler-Task as Task
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing, Kept, Ready, Settled, Suspended
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, not, true, ℕ, ◌&&◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Decide use ℕ_discrete
+from native.List use elements, get_or, lengths, set
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Whose run this is, in the hand of a worker, and in the caller's.
+abbrev pub runs : Hand → (t i : ℕ) → Type 0
+runs (Handed a b) t i = (a ≡ t) × (b ≡ i)
+runs (Running a b _ _ _ _) t i = (a ≡ t) × (b ≡ i)
+runs (Closing a b _ _ _) t i = (a ≡ t) × (b ≡ i)
+runs (Reported a b _ _ _) t i = (a ≡ t) × (b ≡ i)
+runs _ _ _ = ⊥
+
+abbrev pub refuted : Hand → ℕ → Type 0
+refuted (Refuted a _ _) t = a ≡ t
+refuted _ _ = ⊥
+
+abbrev pub lead_has : Lead → (t i : ℕ) → Type 0
+lead_has Idle _ _ = ⊥
+lead_has (Claimed a b) t i = (a ≡ t) × (b ≡ i)
+lead_has (Leading a b _ _) t i = (a ≡ t) × (b ≡ i)
+
+abbrev pub Run : World → ℕ → Type 0
+Run w t = ((q : ℕ) × runs (hand w q) t (turn w.desk t)) ⊎ lead_has w.lead t (turn w.desk t)
+
+abbrev pub Back : World → ℕ → Type 0
+Back w t = (q : ℕ) × refuted (hand w q) t
+
+-- Somebody sees to every transaction that runs or is taken back, and the desk forgets nobody.
+pub record Live (w : World) : Type 0 where
+  pub sound : Sound w.desk
+  pub run : (t : ℕ) → t < w.desk.count → stands w.desk t ≡ Executing → Run w t
+  pub back : (t : ℕ) → t < w.desk.count → stands w.desk t ≡ Aborting → Back w t
+
+pub live_on : (w new : World) (p : ℕ) {U : ℕ → Type 0} → Live w → Sound new.desk → Drift U w.desk new.desk
+    → ((q : ℕ) → q ≢ p → hand new q ≡ hand w q)
+    → ((r : ℕ) → U r → stands w.desk r ≡ Executing → runs (hand w p) r (turn w.desk r) → runs (hand new p) r (turn w.desk r))
+    → ((r : ℕ) → U r → refuted (hand w p) r → refuted (hand new p) r)
+    → ((r : ℕ) → U r → lead_has w.lead r (turn w.desk r) → lead_has new.lead r (turn w.desk r))
+    → ((r : ℕ) → r < w.desk.count → U r ⊎ ((stands new.desk r ≡ Executing → Run new r) × (stands new.desk r ≡ Aborting → Back new r))) → Live new
+live_on w new p {U} live sound drift hands run_ back_ lead_ rest = record {
+  sound = sound;
+  run = λ r less is. elim (rest r (subst (λ n. r < n) drift.count less)) [
+      inr it ↦ it.0 is
+    | inl u ↦ elim (drift.ways r u) [
+          inr up ↦ absurd (grind_qf (up, is))
+        | inl still ↦
+            let was = sym still.0 ∙ is in
+            elim (live.run r (subst (λ n. r < n) drift.count less) was) [
+                inl it ↦ elim (ℕ_discrete it.0 p) [
+                    yes e ↦ inl (p, subst (runs (hand new p) r) (sym still.1) (run_ r u was (subst (λ q. runs (hand w q) r (turn w.desk r)) e it.1)))
+                  | no other ↦ inl (it.0, subst (runs (hand new it.0) r) (sym still.1)
+                      (subst (λ h. runs h r (turn w.desk r)) (sym (hands it.0 other)) it.1))
+                  ]
+              | inr l ↦ inr (subst (lead_has new.lead r) (sym still.1) (lead_ r u l))
+              ]
+        ]
+    ];
+  back = λ r less is. elim (rest r (subst (λ n. r < n) drift.count less)) [
+      inr it ↦ it.1 is
+    | inl u ↦ elim (drift.ways r u) [
+          inr up ↦ absurd (grind_qf (up, is))
+        | inl still ↦
+            let it = live.back r (subst (λ n. r < n) drift.count less) (sym still.0 ∙ is) in
+            elim (ℕ_discrete it.0 p) [
+                yes e ↦ (p, back_ r u (subst (λ q. refuted (hand w q) r) e it.1))
+              | no other ↦ (it.0, subst (λ h. refuted h r) (sym (hands it.0 other)) it.1)
+              ]
+        ]
+    ];
+}
+
+-- The worker goes on with what it has, or it lets go of what is no longer its own.
+pub live_same : (w new : World) (p : ℕ) (old h : Hand) → Live w → Sound new.desk → Drift All w.desk new.desk
+    → new.hands ≡ set w.hands p h → new.lead ≡ w.lead → hand w p ≡ old → busy old ≡ true
+    → ((r : ℕ) → stands w.desk r ≡ Executing → runs old r (turn w.desk r) → runs h r (turn w.desk r))
+    → ((r : ℕ) → refuted old r → refuted h r) → Live new
+live_same w new p old h live sound drift hands lead at is run_ back_ =
+    let here : hand new p ≡ h = ap (λ l. get_or l p Free) hands ∙ hand_now w.hands p old h at is in
+    live_on w new p live sound drift (λ q other. ap (λ l. get_or l q Free) hands ∙ hand_other w.hands p q h other)
+      (λ r _ x it. subst (λ y. runs y r (turn w.desk r)) (sym here) (run_ r x (subst (λ y. runs y r (turn w.desk r)) at it)))
+      (λ r _ it. subst (λ y. refuted y r) (sym here) (back_ r (subst (λ y. refuted y r) at it)))
+      (λ r _ it. subst (λ l. lead_has l r (turn w.desk r)) (sym lead) it) (λ r _. inl tt)
+
+-- The worker is done with t, or takes up something new about it.
+pub live_turn : (w new : World) (p t : ℕ) (old h : Hand) → Live w → Sound new.desk → Drift (But t) w.desk new.desk
+    → new.hands ≡ set w.hands p h → new.lead ≡ w.lead → p < length w.hands → hand w p ≡ old
+    → ((r i : ℕ) → runs old r i → r ≡ t) → ((r : ℕ) → refuted old r → r ≡ t)
+    → (stands new.desk t ≡ Executing → runs h t (turn new.desk t)) → (stands new.desk t ≡ Aborting → refuted h t) → Live new
+live_turn w new p t old h live sound drift hands lead room at run_ back_ now_run now_back =
+    let here : hand new p ≡ h = ap (λ l. get_or l p Free) hands ∙ hand_here w.hands p h room in
+    live_on w new p live sound drift (λ q other. ap (λ l. get_or l q Free) hands ∙ hand_other w.hands p q h other)
+      (λ r other _ it. absurd (other (run_ r (turn w.desk r) (subst (λ y. runs y r (turn w.desk r)) at it))))
+      (λ r other it. absurd (other (back_ r (subst (λ y. refuted y r) at it))))
+      (λ r _ it. subst (λ l. lead_has l r (turn w.desk r)) (sym lead) it)
+      (λ r _. elim (not_t t r) [
+          inl other ↦ inl other
+        | inr e ↦ inr (subst (λ x. (stands new.desk x ≡ Executing → Run new x) × (stands new.desk x ≡ Aborting → Back new x)) (sym e)
+            (λ x. inl (p, subst (λ y. runs y t (turn new.desk t)) (sym here) (now_run x)), λ x. (p, subst (λ y. refuted y t) (sym here) (now_back x))))
+        ])
+
+pub live_lead : (w new : World) → Live w → Sound new.desk → Drift All w.desk new.desk → new.hands ≡ w.hands
+    → ((r i : ℕ) → lead_has w.lead r i → lead_has new.lead r i) → Live new
+live_lead w new live sound drift hands lead =
+    let still : (q : ℕ) → hand new q ≡ hand w q = λ q. ap (λ l. get_or l q Free) hands in
+    live_on w new 0 live sound drift (λ q _. still q) (λ r _ _ it. subst (λ y. runs y r (turn w.desk r)) (sym (still 0)) it)
+      (λ r _ it. subst (λ y. refuted y r) (sym (still 0)) it) (λ r _. lead r (turn w.desk r)) (λ r _. inl tt)
+
+pub live_lead_turn : (w new : World) (t : ℕ) → Live w → Sound new.desk → Drift (But t) w.desk new.desk → new.hands ≡ w.hands
+    → ((r i : ℕ) → r ≢ t → lead_has w.lead r i → lead_has new.lead r i)
+    → (stands new.desk t ≡ Executing → lead_has new.lead t (turn new.desk t)) → stands new.desk t ≢ Aborting → Live new
+live_lead_turn w new t live sound drift hands lead now_run now_back =
+    let still : (q : ℕ) → hand new q ≡ hand w q = λ q. ap (λ l. get_or l q Free) hands in
+    live_on w new 0 live sound drift (λ q _. still q) (λ r _ _ it. subst (λ y. runs y r (turn w.desk r)) (sym (still 0)) it)
+      (λ r _ it. subst (λ y. refuted y r) (sym (still 0)) it) (λ r other. lead r (turn w.desk r) other)
+      (λ r _. elim (not_t t r) [
+          inl other ↦ inl other
+        | inr e ↦ inr (subst (λ x. (stands new.desk x ≡ Executing → Run new x) × (stands new.desk x ≡ Aborting → Back new x)) (sym e)
+            (λ x. inr (now_run x), λ x. absurd (now_back x)))
+        ])
+
+pub not_now : (d : Scheduler) (t : ℕ) (a b : Status) → stands d t ≡ a → a ≢ b → stands d t ≢ b
+not_now d t a b is other x = other (sym is ∙ x)
+
+pub lost : (d : Scheduler) (t i r : ℕ) {A : Type 0} → owns d t i ≡ false → stands d r ≡ Executing → (t ≡ r) × (i ≡ turn d r) → A
+lost d t i r off is it = absurd (grind_qf (off, is, it))
+
+pub waits_split : (d : Scheduler) (t i b : ℕ) → (waits_for t i b d).0 ≡ true
+    → ((owns d t i ≡ false) × ((waits_for t i b d).1 ≡ one_less d))
+      ⊎ ((owns d t i ≡ true) × (b < t) × (stands d b ≢ Executed) × (stands d b ≢ Settled) × ((waits_for t i b d).1 ≡ parked t b d))
+waits_split d t i b yes_ = grind_qf (yes_)
+
+pub sound_wait : (w : World) (t i b : ℕ) → Inv w → Live w → t < w.desk.count → (waits_for t i b w.desk).0 ≡ true → Sound (waits_for t i b w.desk).1
+sound_wait w t i b inv live less yes_ = elim (waits_split w.desk t i b yes_) [
+      inl it ↦ subst Sound (sym it.1) (sound_same w.desk (one_less w.desk) refl refl refl refl refl refl live.sound)
+    | inr it ↦ subst Sound (sym it.4)
+        (sound_parked t b w.desk inv.fit less (not_now w.desk t Executing Kept (is_running w.desk it.0) (λ x. absurd (grind_qf (x)))) it.1 it.2 it.3 live.sound)
+    ]
+  where
+    is_running : (d : Scheduler) → owns d t i ≡ true → stands d t ≡ Executing
+    is_running d on = grind_qf (on)
+
+pub live_wait : (w : World) (p t i b : ℕ) (old : Hand) → Inv w → Live w → t < w.desk.count → hand w p ≡ old → busy old ≡ true
+    → ((r j : ℕ) → runs old r j → (t ≡ r) × (i ≡ j)) → ((r : ℕ) → refuted old r → ⊥)
+    → (waits_for t i b w.desk).0 ≡ true → Live (gone w p (waits_for t i b w.desk).1)
+live_wait w p t i b old inv live less at is run_ back_ yes_ =
+    let sound = sound_wait w t i b inv live less yes_ in
+    elim (waits_split w.desk t i b yes_) [
+      inl it ↦ live_same w (gone w p (waits_for t i b w.desk).1) p old Free live sound
+        (subst (Drift All w.desk) (sym it.1) (less_same w.desk inv.fit)) refl refl at is
+        (λ r x y. lost w.desk t i r it.0 x (run_ r (turn w.desk r) y)) (λ r x. absurd (back_ r x))
+    | inr it ↦
+        let to : stands (waits_for t i b w.desk).1 t ≡ Suspended = ap (λ d. stands d t) it.4 ∙ now_at t Suspended w.desk inv.fit less in
+        live_turn w (gone w p (waits_for t i b w.desk).1) p t old Free live sound
+          (subst (Drift (But t) w.desk) (sym it.4) (drift_parked t b w.desk inv.fit)) refl refl (in_range w.hands p old at is) at
+          (λ r j x. sym (run_ r j x).0) (λ r x. absurd (back_ r x)) (λ x. absurd (grind_qf (sym to ∙ x))) (λ x. absurd (grind_qf (sym to ∙ x)))
+    ]
+
+pub sound_ran : (t : ℕ) (told : List ℕ) (d : Scheduler) → Fit d → t < d.count → stands d t ≡ Executing → Sound d → Sound (ran t (doubt_all told d))
+sound_ran t told d fit less is s =
+    let one = doubt_all told d in
+    let fit_ = fit_doubt_all told d fit in
+    let same_ = alike told d t in
+    let less_ : t < one.count = subst (λ n. t < n) (sym (drift_doubt_all {U = All} told d fit).count) less in
+    let s_ = sound_doubts told d s in
+    sound_ended t one.kept Executed one fit_ less_ (inl refl)
+      (kept_now t Executed one fit_ less_ (λ x. absurd (grind_qf (x))) (not_now one t Executing Kept (same_.0 ∙ is) (λ x. absurd (grind_qf (x)))) s_.kept)
+      s_ (now t Executed one) refl refl refl refl refl refl (fit_ran t told d fit)
+
+pub sound_landed : (t kept_ : ℕ) (d : Scheduler) → Fit d → t < d.count → kept_ ≡ keeps (set d.status t Settled) → Sound d
+    → Sound (resume t (record (settled t d) { kept = kept_ }))
+sound_landed t kept_ d fit less count s =
+    sound_ended t kept_ Settled d fit less (inr refl) count s (record (settled t d) { kept = kept_ }) refl refl refl refl refl refl
+      (drift_settled t kept_ d fit).fit
+
+-- A finished one is settled. Nobody waits for it any more.
+pub sound_over : (t : ℕ) (d : Scheduler) → Fit d → t < d.count → stands d t ≡ Executed → Sound d → Sound (settled t d)
+sound_over t d fit less_ was s = record {
+  ready = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ absurd (grind_qf (sym to ∙ subst (λ x. stands (now t Settled d) x ≡ Ready) e is))
+    | no other ↦ s.ready r less (sym (now_other t r Settled d other) ∙ is)
+    ];
+  waits = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ absurd (grind_qf (sym to ∙ subst (λ x. stands (now t Settled d) x ≡ Suspended) e is))
+    | no other ↦
+        let it = s.waits r less (sym (now_other t r Settled d other) ∙ is) in
+        let apart_ : it.0 ≢ t = λ e. it.3 (subst (λ x. stands d x ≡ Executed) (sym e) was) in
+        (it.0, it.1, it.2, λ x. it.3 (sym (now_other t it.0 Settled d apart_) ∙ x), λ x. it.4 (sym (now_other t it.0 Settled d apart_) ∙ x))
+    ];
+  kept = kept_now t Settled d fit less_ (λ x. absurd (grind_qf (x))) (not_now d t Executed Kept was (λ x. absurd (grind_qf (x)))) s.kept;
+}
+  where
+    to : stands (now t Settled d) t ≡ Settled
+    to = now_at t Settled d fit less_
+
+pub sound_span : (left from_ : ℕ) (d : Scheduler) → Sound d → Sound (doubt_span left from_ d)
+sound_span zero from_ d s = s
+sound_span (suc left) t d s = sound_span left (suc t) (doubt t d) (sound_doubts (t ∷ []) d s)
+
+pub set_twice : (l : List Status) (t : ℕ) (a b : Status) → set (set l t a) t b ≡ set l t b
+set_twice [] t a b = refl
+set_twice (x ∷ rest) zero a b = refl
+set_twice (x ∷ rest) (suc t) a b = ap (λ l. x ∷ l) (set_twice rest t a b)
+
+pub live_idles : (w : World) (p : ℕ) (task : Task) (d : Scheduler) → Inv w → Live w → May w (Idles p task d) → Live (at_desk d w)
+live_idles w p task d inv live (at, off, next) = go task off next
+  where
+    ahead : (check run : ℕ) → Skipped w.desk check run → d ≡ moved_to check run w.desk → Live (at_desk d w)
+    ahead check run skipped is =
+        live_lead w (at_desk d w) live (subst Sound (sym is) (sound_moved check run w.desk skipped live.sound))
+          (subst (Drift All w.desk) (sym is) (drift_moved check run w.desk inv.fit skipped.0 (λ r _. skipped.2 r))) refl (λ _ _ x. x)
+    go : (task_ : Task) → (task_ ≡ Wait) ⊎ (task_ ≡ Done) → Next w.desk task_ d → Live (at_desk d w)
+    go Wait _ (inl (_, is)) = subst (λ x. Live (at_desk x w)) (sym is) live
+    go Wait _ (inr (_, (check, run, skipped, _, _, is))) = ahead check run skipped is
+    go Done _ (_, (check, run, skipped, _, _, is)) = ahead check run skipped is
+    go (Execute _ _) x _ = absurd (elim x [ inl y ↦ grind_qf (y) | inr y ↦ grind_qf (y) ])
+    go (Validate _ _) x _ = absurd (elim x [ inl y ↦ grind_qf (y) | inr y ↦ grind_qf (y) ])
+
+pub live_runs : (w : World) (p t i : ℕ) (d : Scheduler) → Inv w → Live w → May w (Runs p t i d) → Live (after w (Runs p t i d))
+live_runs w p t i d inv live (room, at, (_, (check, skipped, _, less, _, ready, turn_, is))) =
+    let mid = one_more (moved_to check (suc t) w.desk) in
+    let e = handed_run t mid in
+    let was : Sound (moved_to check t w.desk) = sound_moved check t w.desk skipped live.sound in
+    let taken : Sound (now t Executing (moved_to check t w.desk)) =
+        sound_taken t Executing (moved_to check t w.desk) inv.fit less (not_now w.desk t Ready Kept ready (λ x. absurd (grind_qf (x)))) (inl refl) was in
+    let sound : Sound e = record {
+          ready = λ r under s. elim (ℕ_discrete r t) [
+              yes x ↦ absurd (grind_qf (sym (now_at t Executing w.desk inv.fit less) ∙ subst (λ y. stands (now t Executing w.desk) y ≡ Ready) x s))
+            | no other ↦ elim (taken.ready r under s) [ inl h ↦ inl h | inr l ↦ inr (omega (l, other)) ]
+            ];
+          waits = taken.waits;
+          kept = taken.kept;
+        } in
+    let one = drift_now t Executing mid inv.fit in
+    let drift = drift_then (drift_ahead check (suc t) w.desk inv.fit skipped.0 (λ r _. skipped.2 r))
+        (drift_then one (drift_sure t (now t Executing mid) e one.fit refl)) in
+    let new = after w (Runs p t i d) in
+    live_turn w new p t Free (Handed t i) live (subst Sound (sym is) sound) (subst (Drift (But t) w.desk) (sym is) drift) refl refl room at
+      (λ r j x. absurd x) (λ r x. absurd x) (λ _. (refl, turn_ ∙ ap (λ x. turn x t) (sym is)))
+      (λ x. absurd (grind_qf (sym (now_at t Executing w.desk inv.fit less) ∙ ap (λ y. stands y t) (sym is) ∙ x)))
+
+pub live_rechecks : (w : World) (p t i : ℕ) (d : Scheduler) → Inv w → Live w → May w (Rechecks p t i d) → Live (after w (Rechecks p t i d))
+live_rechecks w p t i d inv live (room, at, (_, (run, skipped, less, (done, doubt_), turn_, is))) =
+    let mid = one_more (moved_to (suc t) run w.desk) in
+    let under : t < w.desk.count = omega (less) in
+    let was = sound_moved t run w.desk skipped live.sound in
+    let sound : Sound (handed_check t mid) = sound_same (moved_to t run w.desk) (handed_check t mid) refl refl refl refl refl refl was in
+    let one = drift_ahead {U = But t} (suc t) run w.desk inv.fit (omega (skipped.0)) (λ r other between it. skipped.2 r (between.0, omega (between.1, other)) it) in
+    let drift = drift_then one (drift_check t mid inv.fit) in
+    let new = after w (Rechecks p t i d) in
+    live_turn w new p t Free (Checking t i (length w.past)) live (subst Sound (sym is) sound) (subst (Drift (But t) w.desk) (sym is) drift) refl refl room at
+      (λ r j x. absurd x) (λ r x. absurd x) (λ x. absurd (grind_qf (sym done ∙ ap (λ y. stands y t) (sym is) ∙ x)))
+      (λ x. absurd (grind_qf (sym done ∙ ap (λ y. stands y t) (sym is) ∙ x)))
+
+pub live_finishes : (w : World) (p t i born : ℕ) (overtaken : Bool) (told : List ℕ) → Inv w → Live w → May w (Finishes p t i born overtaken told)
+    → Live (after w (Finishes p t i born overtaken told))
+live_finishes w p t i born overtaken told inv live at =
+    go (owns (doubt_all told w.desk) t i) (overtaken || in_doubt (ran t (doubt_all told w.desk)) t) refl
+  where
+    h : Hand
+    h = Reported t i born overtaken told
+    one : Scheduler
+    one = doubt_all told w.desk
+    two : Scheduler
+    two = ran t one
+    old : Holds w p h
+    old = subst (Holds w p) at (inv.holds p)
+    same_ : (r : ℕ) → (stands one r ≡ stands w.desk r) × (turn one r ≡ turn w.desk r)
+    same_ = alike told w.desk
+    room : p < length w.hands
+    room = in_range w.hands p h at refl
+    is_running : (d : Scheduler) → owns d t i ≡ true → stands d t ≡ Executing
+    is_running d on = grind_qf (on)
+    ends : (stands two t ≡ Executed) × (turn two t ≡ turn w.desk t)
+    ends = ran_at t told w.desk inv.fit old.0.0
+    go : (a b : Bool) → owns one t i ≡ a → Live (finish_task p t i overtaken told w a b)
+    go false b off =
+        live_same w (gone w p (one_less one)) p h Free live
+          (sound_same one (one_less one) refl refl refl refl refl refl (sound_doubts told w.desk live.sound))
+          (drift_then (drift_doubt_all told w.desk inv.fit) (less_same one (fit_doubt_all told w.desk inv.fit))) refl refl at refl
+          (λ r x it. lost one t i r off ((same_ r).0 ∙ x) (it.0, it.1 ∙ sym (same_ r).1)) (λ r x. absurd x)
+    go true true on =
+        let sound = sound_ran t told w.desk inv.fit old.0.0 (sym (same_ t).0 ∙ is_running one on) live.sound in
+        let drift = drift_ran t told w.desk inv.fit in
+        live_turn w (finish_task p t i overtaken told w true true) p t h (Checking t (turn two t) (length w.past)) live
+          (sound_same two (handed_check t two) refl refl refl refl refl refl sound) (drift_then drift (drift_check t two drift.fit)) refl refl room at
+          (λ r j x. sym x.0) (λ r x. absurd x) (λ x. absurd (grind_qf (sym ends.0 ∙ x))) (λ x. absurd (grind_qf (sym ends.0 ∙ x)))
+    go true false on =
+        let sound = sound_ran t told w.desk inv.fit old.0.0 (sym (same_ t).0 ∙ is_running one on) live.sound in
+        let drift = drift_ran t told w.desk inv.fit in
+        live_turn w (gone w p (one_less two)) p t h Free live
+          (sound_same two (one_less two) refl refl refl refl refl refl sound)
+          (drift_then drift (drift_same two (one_less two) drift.fit refl refl refl refl refl refl refl)) refl refl room at
+          (λ r j x. sym x.0) (λ r x. absurd x) (λ x. absurd (grind_qf (sym ends.0 ∙ x))) (λ x. absurd (grind_qf (sym ends.0 ∙ x)))
+
+pub live_refutes : (w : World) (p t i born : ℕ) → Inv w → Live w → May w (Refutes p t i born) → Live (after w (Refutes p t i born))
+live_refutes w p t i born inv live (at, yes_) =
+    let old : Holds w p (Checking t i born) = subst (Holds w p) at (inv.holds p) in
+    let is = refuses w.desk t i yes_ in
+    let to = now_at t Aborting w.desk inv.fit old.0 in
+    live_turn w (after w (Refutes p t i born)) p t (Checking t i born) (Refuted t i []) live
+      (sound_taken t Aborting w.desk inv.fit old.0 (not_now w.desk t Executed Kept is.0 (λ x. absurd (grind_qf (x)))) (inr refl) live.sound)
+      (drift_now t Aborting w.desk inv.fit) refl refl (in_range w.hands p (Checking t i born) at refl) at (λ r j x. absurd x) (λ r x. absurd x)
+      (λ x. absurd (grind_qf (sym to ∙ x))) (λ _. refl)
+
+pub ahead_or : (d : Scheduler) (t : ℕ) → (ltb t d.execution_index && not d.halted) ≡ false → (d.halted ≡ true) ⊎ (d.execution_index ≤ t)
+ahead_or d t off = go d.halted refl
+  where
+    go : (b : Bool) → d.halted ≡ b → (d.halted ≡ true) ⊎ (d.execution_index ≤ t)
+    go true is = inl is
+    go false is = inr (not_less (less_ (ltb t d.execution_index) (ap (λ b. ltb t d.execution_index && not b) (sym is) ∙ off)))
+      where
+        less_ : (b : Bool) → (b && true) ≡ false → b ≡ false
+        less_ b e = grind_qf (e)
+        not_less : ltb t d.execution_index ≡ false → d.execution_index ≤ t
+        not_less e = grind_qf (e)
+
+pub live_reruns : (w : World) (p t i : ℕ) (told : List ℕ) → Inv w → Live w → May w (Reruns p t i told) → Live (after w (Reruns p t i told))
+live_reruns w p t i told inv live at = go (ltb t d.execution_index && not d.halted) d.resting refl
+  where
+    h : Hand
+    h = Refuted t i told
+    one : Scheduler
+    one = checked t (doubt_all told w.desk)
+    two : Scheduler
+    two = now t Ready one
+    d : Scheduler
+    d = next_turn t two
+    old : Holds w p h
+    old = subst (Holds w p) at (inv.holds p)
+    room : p < length w.hands
+    room = in_range w.hands p h at refl
+    fit1 : Fit one
+    fit1 = grind (fit_doubt_all told w.desk inv.fit, lengths)
+    drift1 : Drift All w.desk (doubt_all told w.desk)
+    drift1 = drift_doubt_all told w.desk inv.fit
+    drift2 : Drift (But t) w.desk one
+    drift2 = drift_then (drift_doubt_all told w.desk inv.fit)
+        (drift_same (doubt_all told w.desk) one drift1.fit refl refl refl refl refl (grind (lengths)) refl)
+    less_ : t < one.count
+    less_ = subst (λ n. t < n) (sym drift1.count) old.0
+    was : stands one t ≡ Aborting
+    was = (alike told w.desk t).0 ∙ old.2
+    s1 : Sound one
+    s1 = sound_same (doubt_all told w.desk) one refl refl refl refl refl refl (sound_doubts told w.desk live.sound)
+    never : stands one t ≢ Kept
+    never = not_now one t Aborting Kept was (λ x. absurd (grind_qf (x)))
+    count : one.kept ≡ keeps (set one.status t Ready)
+    count = kept_now t Ready one fit1 less_ (λ x. absurd (grind_qf (x))) never s1.kept
+    drift3 : Drift (But t) w.desk two
+    drift3 = drift_then drift2 (drift_now t Ready one fit1)
+    drift : Drift (But t) w.desk d
+    drift = drift_then drift3 (drift_turn t (suc (turn two t)) two drift3.fit omega)
+    ready : stands d t ≡ Ready
+    ready = now_at t Ready one fit1 less_
+    go : (a b : Bool) → (ltb t d.execution_index && not d.halted) ≡ a → Live (rerun_task p t d w a b)
+    go true true _ =
+        live_turn w (gone w p (one_less (back_to t d))) p t h Free live
+          (sound_same (record two { execution_index = min one.execution_index t }) (one_less (back_to t d)) refl refl refl refl refl refl
+            (sound_ready t (min one.execution_index t) one.kept one fit1 less_ omega (inr omega) count s1))
+          (drift_then drift (drift_same d (one_less (back_to t d)) drift.fit refl refl refl refl refl refl refl)) refl refl room at
+          (λ r j x. absurd x) (λ r x. sym x) (λ x. absurd (grind_qf (sym ready ∙ x))) (λ x. absurd (grind_qf (sym ready ∙ x)))
+    go true false _ =
+        let e = handed_run t d in
+        let four = drift_now t Executing d drift.fit in
+        let to : stands e t ≡ Executing = now_at t Executing d drift.fit less_ in
+        live_turn w (rerun_task p t d w true false) p t h (Handed t (turn d t)) live
+          (sound_same (now t Executing one) e refl (set_twice one.status t Ready Executing) refl refl refl refl
+            (sound_taken t Executing one fit1 less_ never (inl refl) s1))
+          (drift_then drift (drift_then four (drift_sure t (now t Executing d) e four.fit refl))) refl refl room at
+          (λ r j x. absurd x) (λ r x. sym x) (λ _. (refl, refl)) (λ x. absurd (grind_qf (sym to ∙ x)))
+    go false b off =
+        live_turn w (gone w p (one_less d)) p t h Free live
+          (sound_same two (one_less d) refl refl refl refl refl refl
+            (sound_ready t one.execution_index one.kept one fit1 less_ omega (ahead_or d t off) count s1))
+          (drift_then drift (drift_same d (one_less d) drift.fit refl refl refl refl refl refl refl)) refl refl room at
+          (λ r j x. absurd x) (λ r x. sym x) (λ x. absurd (grind_qf (sym ready ∙ x))) (λ x. absurd (grind_qf (sym ready ∙ x)))
+
+pub live_claims : (w : World) (t i : ℕ) (race : Bool) → Inv w → Live w → May w (Claims t i race) → Live (after w (Claims t i race))
+live_claims w t i race inv live (idle, less, may) =
+    let case_ = claims_so w.desk t race i may in
+    let one = drift_now t Executing w.desk inv.fit in
+    let two = drift_then one (drift_turn t i (now t Executing w.desk) one.fit (elim case_ [ inl a ↦ omega (a.1) | inr b ↦ omega (b.1) ])) in
+    let mid = record (now t Executing w.desk) { incarnation = set w.desk.incarnation t i } in
+    let to = now_at t Executing w.desk inv.fit less in
+    live_lead_turn w (after w (Claims t i race)) t live
+      (sound_same (now t Executing w.desk) (one_more mid) refl refl refl refl refl refl
+        (sound_taken t Executing w.desk inv.fit less (never w.desk may) (inl refl) live.sound))
+      (drift_then two (drift_same mid (one_more mid) two.fit refl refl refl refl refl refl refl)) refl
+      (λ r j _ x. absurd (subst (λ l. lead_has l r j) idle x)) (λ _. (refl, sym (turn_at w.desk inv.fit less))) (λ x. absurd (grind_qf (sym to ∙ x)))
+  where
+    never : (d : Scheduler) → claims d t race ≡ Some i → stands d t ≢ Kept
+    never d is x = absurd (grind_qf (is, x))
+    turn_at : (d : Scheduler) → Fit d → t < d.count → get_or (set d.incarnation t i) t 0 ≡ i
+    turn_at d fit under = grind (elements, lengths)
+
+pub live_gives_back : (w : World) (t i : ℕ) → Inv w → Live w → May w (GivesBack t i) → Live (after w (GivesBack t i))
+live_gives_back w t i inv live is =
+    let old : Leads w (Leading t i [] []) = subst (Leads w) is inv.leads in
+    let never = not_now w.desk t Executing Kept old.0.1 (λ x. absurd (grind_qf (x))) in
+    let to = now_at t Ready w.desk inv.fit old.0.0 in
+    let one = drift_now t Ready w.desk inv.fit in
+    let two = drift_then one (drift_turn t (suc (turn w.desk t)) (now t Ready w.desk) one.fit omega) in
+    live_lead_turn w (after w (GivesBack t i)) t live
+      (sound_same (record (now t Ready w.desk) { execution_index = min w.desk.execution_index t }) (given_back t w.desk) refl refl refl refl refl refl
+        (sound_ready t (min w.desk.execution_index t) w.desk.kept w.desk inv.fit old.0.0 omega (inr omega)
+          (kept_now t Ready w.desk inv.fit old.0.0 (λ x. absurd (grind_qf (x))) never live.sound.kept) live.sound))
+      (drift_then two (drift_same (next_turn t (now t Ready w.desk)) (given_back t w.desk) two.fit refl refl refl refl refl refl refl)) refl
+      (λ r j other x. absurd (other (sym (subst (λ l. lead_has l r j) is x).0))) (λ x. absurd (grind_qf (sym to ∙ x))) (λ x. absurd (grind_qf (sym to ∙ x)))
+
+pub live_landed : (w new : World) (t i : ℕ) (told : List ℕ) → Inv w → Live w → w.lead ≡ Leading t i [] told → new.desk ≡ landed t told w.desk
+    → new.hands ≡ w.hands → Live new
+live_landed w new t i told inv live is desk hands =
+    let old : Leads w (Leading t i [] told) = subst (Leads w) is inv.leads in
+    let never = not_now w.desk t Executing Kept old.0.1 (λ x. absurd (grind_qf (x))) in
+    let two = resume t (settled t w.desk) in
+    let to : stands new.desk t ≡ Settled = ap (λ d. stands d t) desk ∙ (alike told two t).0 ∙ settled_at t w.desk.kept w.desk inv.fit old.0.0 in
+    let sound = sound_doubts told two (sound_landed t w.desk.kept w.desk inv.fit old.0.0
+        (kept_now t Settled w.desk inv.fit old.0.0 (λ x. absurd (grind_qf (x))) never live.sound.kept) live.sound) in
+    live_lead_turn w new t live
+      (subst Sound (sym desk) (sound_same (doubt_all told two) (landed t told w.desk) refl refl refl refl refl refl sound))
+      (subst (Drift (But t) w.desk) (sym desk) (drift_landed t told w.desk inv.fit)) hands
+      (λ r j other x. absurd (other (sym (subst (λ l. lead_has l r j) is x).0))) (λ x. absurd (grind_qf (sym to ∙ x))) (λ x. absurd (grind_qf (sym to ∙ x)))
+
+pub live_final : (w : World) (t : ℕ) (d : Scheduler) → Live w → Sound d → Drift (But t) w.desk d → stands d t ≢ Executing → stands d t ≢ Aborting
+    → Live (at_desk d w)
+live_final w t d live sound drift a b =
+    live_lead_turn w (at_desk d w) t live sound drift refl (λ _ _ _ x. x) (λ x. absurd (a x)) b
+
+pub live_settles_kept : (w : World) (t : ℕ) → Inv w → Live w → May w (SettlesKept t) → Live (after w (SettlesKept t))
+live_settles_kept w t inv live (less, is) =
+    let k = w.desk.kept - 1 in
+    let one = drift_settled t k w.desk inv.fit in
+    let to = settled_at t k w.desk inv.fit less in
+    let count : k ≡ keeps (set w.desk.status t Settled) =
+        omega (live.sound.kept, keeps_set w.desk.status t Settled (subst (λ n. t < n) (sym inv.fit.0) less), ap one_kept is) in
+    live_final w t (settle_kept t w.desk) live (sound_landed t k w.desk inv.fit less count live.sound)
+      (drift_then one (drift_resume t (record (settled t w.desk) { kept = k }) one.fit))
+      (λ x. absurd (grind_qf (sym to ∙ x))) (λ x. absurd (grind_qf (sym to ∙ x)))
+
+pub live_releases : (w : World) (t : ℕ) → Inv w → Live w → May w (Releases t) → Live (after w (Releases t))
+live_releases w t inv live less = go (same (stands w.desk t) Kept) refl
+  where
+    k : ℕ
+    k = w.desk.kept - 1
+    e : Scheduler
+    e = back_to t (record (now t Ready w.desk) { kept = k })
+    go : (b : Bool) → same (stands w.desk t) Kept ≡ b → Live (at_desk (cond b e w.desk) w)
+    go false _ = live
+    go true yes_ =
+        let is = same_is (stands w.desk t) Kept yes_ in
+        let one = drift_now t Ready w.desk inv.fit in
+        let to = now_at t Ready w.desk inv.fit less in
+        let count : k ≡ keeps (set w.desk.status t Ready) =
+            omega (live.sound.kept, keeps_set w.desk.status t Ready (subst (λ n. t < n) (sym inv.fit.0) less), ap one_kept is) in
+        live_final w t e live (sound_ready t (min w.desk.execution_index t) k w.desk inv.fit less omega (inr omega) count live.sound)
+          (drift_then one (drift_same (now t Ready w.desk) e one.fit refl refl refl refl refl refl refl))
+          (λ x. absurd (grind_qf (sym to ∙ x))) (λ x. absurd (grind_qf (sym to ∙ x)))
+
+pub live_wakes : (w : World) → Inv w → Live w → Live (after w Wakes)
+live_wakes w inv live = go w.alone
+  where
+    calm_ : Scheduler
+    calm_ = record w.desk { resting = false }
+    one : Drift All w.desk calm_
+    one = drift_same w.desk calm_ inv.fit refl refl refl refl refl refl refl
+    s1 : Sound calm_
+    s1 = sound_same w.desk calm_ refl refl refl refl refl refl live.sound
+    go : (a : Option ℕ) → Live (record (at_desk (rested a w.desk) w) { alone = None })
+    go None = live_lead w (record (at_desk (rested None w.desk) w) { alone = None }) live s1 one refl (λ _ _ x. x)
+    go (Some f) =
+        let left = w.desk.count - suc f in
+        live_lead w (record (at_desk (rested (Some f) w.desk) w) { alone = None }) live (sound_span left (suc f) calm_ s1)
+          (drift_then one (drift_doubt_span left (suc f) calm_ inv.fit)) refl (λ _ _ x. x)
+
+pub live_calm : (w new : World) → Inv w → Live w → new.desk ≡ w.desk → new.hands ≡ w.hands → ((r i : ℕ) → lead_has w.lead r i → lead_has new.lead r i) → Live new
+live_calm w new inv live desk hands lead =
+    live_lead w new live (subst Sound (sym desk) live.sound) (subst (Drift All w.desk) (sym desk) (Drift_refl w.desk inv.fit)) hands lead
+
+pub live_quiet : (w new : World) (p : ℕ) (old h : Hand) → Inv w → Live w → new.desk ≡ w.desk → new.hands ≡ set w.hands p h → new.lead ≡ w.lead
+    → hand w p ≡ old → busy old ≡ true → ((r i : ℕ) → runs old r i → runs h r i) → ((r : ℕ) → refuted old r → refuted h r) → Live new
+live_quiet w new p old h inv live desk hands lead at is run_ back_ =
+    live_same w new p old h live (subst Sound (sym desk) live.sound) (subst (Drift All w.desk) (sym desk) (Drift_refl w.desk inv.fit)) hands lead at is
+      (λ r _. run_ r (turn w.desk r)) back_
+
+pub live_moves : (w : World) (m : Move) → Inv w → Live w → May w m → Live (after w m)
+live_moves w (Idles p task d) inv live may = live_idles w p task d inv live may
+live_moves w (Runs p t i d) inv live may = live_runs w p t i d inv live may
+live_moves w (Rechecks p t i d) inv live may = live_rechecks w p t i d inv live may
+live_moves w (Begins p t i) inv live at = live_quiet w _ p (Handed t i) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Restarts p t i born mark pend told) inv live at =
+    live_quiet w _ p (Running t i born mark pend told) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Changes p t i born mark pend told keys) inv live at =
+    live_quiet w _ p (Running t i born mark pend told) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Tells p t i born mark pend readers) inv live (at, _) =
+    live_quiet w _ p (Running t i born mark pend []) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Doubts p t i born mark pend told) inv live at =
+    live_same w (after w (Doubts p t i born mark pend told)) p (Running t i born mark pend told) (Running t i born mark pend []) live
+      (sound_doubts told w.desk live.sound) (drift_doubt_all told w.desk inv.fit) refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Waits p t i b) inv live (at, yes_) =
+    let old : Holds w p (Handed t i) = subst (Holds w p) at (inv.holds p) in
+    live_wait w p t i b (Handed t i) inv live old.0 at refl (λ _ _ x. x) (λ _ x. x) yes_
+live_moves w (WaitsLater p t i born mark b) inv live (at, yes_) =
+    let old : Holds w p (Running t i born mark [] []) = subst (Holds w p) at (inv.holds p) in
+    live_wait w p t i b (Running t i born mark [] []) inv live old.0.0 at refl (λ _ _ x. x) (λ _ x. x) yes_
+live_moves w (Quits p t i) inv live (at, off) =
+    live_same w (after w (Quits p t i)) p (Handed t i) Free live (sound_same w.desk (one_less w.desk) refl refl refl refl refl refl live.sound)
+      (less_same w.desk inv.fit) refl refl at refl (λ r x it. lost w.desk t i r off x it) (λ _ x. x)
+live_moves w (QuitsLater p t i born mark) inv live (at, off) =
+    live_same w (after w (QuitsLater p t i born mark)) p (Running t i born mark [] []) Free live
+      (sound_same w.desk (one_less w.desk) refl refl refl refl refl refl live.sound)
+      (less_same w.desk inv.fit) refl refl at refl (λ r x it. lost w.desk t i r off x it) (λ _ x. x)
+live_moves w (Closes p t i born mark) inv live (at, _) =
+    live_quiet w _ p (Running t i born mark [] []) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Writes p t i born mark pend keys) inv live at =
+    live_quiet w _ p (Closing t i born mark pend) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Files p t i born mark pend overtaken readers) inv live (at, _, _) =
+    live_quiet w _ p (Closing t i born mark pend) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Finishes p t i born overtaken told) inv live may = live_finishes w p t i born overtaken told inv live may
+live_moves w (Passes p t i born) inv live at =
+    live_same w (after w (Passes p t i born)) p (Checking t i born) Free live
+      (sound_same w.desk (one_less (checked t w.desk)) refl refl refl refl refl refl live.sound) (drift_less_checks t w.desk inv.fit) refl refl at refl
+      (λ _ _ x. x) (λ _ x. x)
+live_moves w (Lapses p t i born) inv live (at, _) =
+    live_same w (after w (Lapses p t i born)) p (Checking t i born) Free live
+      (sound_same w.desk (one_less (checked t w.desk)) refl refl refl refl refl refl live.sound) (drift_less_checks t w.desk inv.fit) refl refl at refl
+      (λ _ _ x. x) (λ _ x. x)
+live_moves w (Refutes p t i born) inv live may = live_refutes w p t i born inv live may
+live_moves w (Retracts p t i keys readers) inv live (at, _) = live_quiet w _ p (Refuted t i []) _ inv live refl refl refl at refl (λ _ _ x. x) (λ _ x. x)
+live_moves w (Reruns p t i told) inv live may = live_reruns w p t i told inv live may
+live_moves w (Claims t i race) inv live may = live_claims w t i race inv live may
+live_moves w (Enters t i) inv live (is, _) = live_calm w _ inv live refl refl (λ r j x. subst (λ l. lead_has l r j) is x)
+live_moves w (LeadChanges t i pend told keys) inv live is = live_calm w _ inv live refl refl (λ r j x. subst (λ l. lead_has l r j) is x)
+live_moves w (LeadTells t i pend readers) inv live (is, _) = live_calm w _ inv live refl refl (λ r j x. subst (λ l. lead_has l r j) is x)
+live_moves w (LeadDoubts t i pend told) inv live is =
+    live_lead w _ live (sound_doubts told w.desk live.sound) (drift_doubt_all told w.desk inv.fit) refl (λ r j x. subst (λ l. lead_has l r j) is x)
+live_moves w (GivesBack t i) inv live may = live_gives_back w t i inv live may
+live_moves w (Lands t i told) inv live is = live_landed w _ t i told inv live is refl refl
+live_moves w (LandsAlone t i told) inv live (is, _, _) = live_landed w _ t i told inv live is refl refl
+live_moves w (Publishes f t keys) inv live _ = live_calm w _ inv live refl refl (λ _ _ x. x)
+live_moves w Wakes inv live _ = live_wakes w inv live
+live_moves w (Settles t) inv live (less, done) =
+    let to = now_at t Settled w.desk inv.fit less in
+    live_final w t (settled t w.desk) live (sound_over t w.desk inv.fit less done live.sound) (drift_settled t w.desk.kept w.desk inv.fit)
+      (λ x. absurd (grind_qf (sym to ∙ x))) (λ x. absurd (grind_qf (sym to ∙ x)))
+live_moves w (SettlesKept t) inv live may = live_settles_kept w t inv live may
+live_moves w (Releases t) inv live may = live_releases w t inv live may
+live_moves w (Asks t) inv live _ =
+    live_lead w _ live (sound_doubts (t ∷ []) w.desk live.sound) (drift_doubt t w.desk inv.fit) refl (λ _ _ x. x)
+live_moves w Rests inv live _ =
+    let d = record w.desk { resting = true } in
+    live_lead w (at_desk d w) live (sound_same w.desk d refl refl refl refl refl refl live.sound)
+      (drift_same w.desk d inv.fit refl refl refl refl refl refl refl) refl (λ _ _ x. x)
+live_moves w Halts inv live _ =
+    let d = record w.desk { halted = true } in
+    live_lead w (at_desk d w) live (record { ready = λ _ _ _. inl refl; waits = live.sound.waits; kept = live.sound.kept; })
+      (drift_same w.desk d inv.fit refl refl refl refl refl refl refl) refl (λ _ _ x. x)
+
+pub live_opens : (w : World) → Opens w → Live w
+live_opens w (_, _, _, _, first, _, _, kept_, all) = record {
+  sound = record {
+      ready = λ r _ _. inr (omega (first));
+      waits = λ r less is. absurd (at_first r less Suspended is (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))));
+      kept = kept_;
+    };
+  run = λ r less is. absurd (at_first r less Executing is (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))));
+  back = λ r less is. absurd (at_first r less Aborting is (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))));
+}
+  where
+    at_first : (r : ℕ) → r < w.desk.count → (s : Status) → stands w.desk r ≡ s → Ready ≢ s → Kept ≢ s → Executed ≢ s → ⊥
+    at_first r less s is a b c = elim (all r less).1 [ inl x ↦ a (sym x ∙ is) | inr (inl x) ↦ b (sym x ∙ is) | inr (inr x) ↦ c (sym x.0 ∙ is) ]
+
+pub lives : (w : World) → Reached w → Live w
+lives w (open_ _ start) = live_opens w start
+lives _ (then_ w m r may) = live_moves w m (reached w r).0 (lives w r) may
+
+-- When the desk says that the block is done, and it was not halted, every transaction has finished.
+pub done_is_all : (w : World) (after_ : Scheduler) → Reached w → Next w.desk Done after_ → w.desk.halted ≡ false
+    → (t : ℕ) → t < w.desk.count → (stands w.desk t ≡ Executed) ⊎ (stands w.desk t ≡ Settled)
+done_is_all w after_ r next going t less = upto (suc t) t omega less
+  where
+    live : Live w
+    live = lives w r
+    idle : ((p : ℕ) → hand w p ≡ Free) × (w.lead ≡ Idle)
+    idle = let it = done_is_vouched w after_ r next going in (it.0, it.1)
+    none_kept : w.desk.kept ≡ 0
+    none_kept = elim next.1.4.1 [ inl h ↦ absurd (grind_qf (sym going ∙ h)) | inr z ↦ z.0 ]
+    all_out : w.desk.count ≤ next.1.1
+    all_out = elim next.1.3.1 [ inl h ↦ absurd (grind_qf (sym going ∙ h)) | inr l ↦ l ]
+    upto : (n s : ℕ) → s < n → s < w.desk.count → (stands w.desk s ≡ Executed) ⊎ (stands w.desk s ≡ Settled)
+    upto zero s under _ = absurd (omega (under))
+    upto (suc n) s under less_ = by (stands w.desk s) refl (upto n)
+      where
+        by : (x : Status) → stands w.desk s ≡ x → ((b : ℕ) → b < n → b < w.desk.count → (stands w.desk b ≡ Executed) ⊎ (stands w.desk b ≡ Settled))
+            → (stands w.desk s ≡ Executed) ⊎ (stands w.desk s ≡ Settled)
+        by Executed is _ = inl is
+        by Settled is _ = inr is
+        by Ready is _ = elim (live.sound.ready s less_ is) [
+              inl h ↦ absurd (grind_qf (sym going ∙ h))
+            | inr l ↦ absurd (next.1.2.3 s (l, omega (less_, all_out)) is)
+            ]
+        by Kept is _ = absurd (keeps_none w.desk.status s (sym live.sound.kept ∙ none_kept) is)
+        by Suspended is before_ =
+            let it = live.sound.waits s less_ is in
+            elim (before_ it.0 (omega (it.1, under)) (omega (it.1, less_))) [ inl x ↦ absurd (it.3 x) | inr x ↦ absurd (it.4 x) ]
+        by Aborting is _ = let it = live.back s less_ is in absurd (subst (λ h. refuted h s) (idle.0 it.0) it.1)
+        by Executing is _ = elim (live.run s less_ is) [
+              inl it ↦ absurd (subst (λ h. runs h s (turn w.desk s)) (idle.0 it.0) it.1)
+            | inr l ↦ absurd (subst (λ x. lead_has x s (turn w.desk s)) idle.1 l)
+            ]

@@ -1,0 +1,162 @@
+from Prim.Native.Nat use suc
+from Rattle.sched.specs.Lemmas.WorkInvariant use
+    Evidence, Fine, Good, Holds, Inv, Later, Leads, Open, Pending, Safe, Shift, Shut, Stands_on
+from Rattle.sched.specs.Scheduling use in_doubt, stands, turn
+from Rattle.sched.specs.Working use
+    Began, Calm, Checking, Checks, Claimed, Closing, Free, Hand, Handed, Passed, Refuted, Reported, Running, World,
+    hand, late, outside
+from Rattle.sched.types.scheduler-Status use Executed, Executing
+from RattleGenerated.Prelude use List, Some, [], inl, inr, length, true, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Decide use ℕ_discrete
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub good_on : {w new : World} {p t : ℕ} → Shift w new p t → (r i n : ℕ) → r < w.desk.count → Safe w p t r
+    → w.filed r ≡ Some i → Good w r (w.seen r i) n → Good new r (new.seen r i) n
+good_on {w} {new} s r i n less safe filed good =
+    subst (λ f. Good new r (f r i) n) (sym s.seen) (elim good [
+        inl calm ↦ s.calm r n (w.seen r i) less safe calm
+      | inr news ↦ inr (s.known r i less safe filed news)
+      ])
+
+pub tried_on : {w new : World} {p t : ℕ} → Shift w new p t → (r i born mark : ℕ) → r < w.desk.count → Safe w p t r
+    → mark ≤ length w.notes
+    → Good w r (w.seen r i) born ⊎ (late mark r (w.seen r i) w.notes ≡ true)
+    → Good new r (new.seen r i) born ⊎ (late mark r (new.seen r i) new.notes ≡ true)
+tried_on {w} {new} s r i born mark less safe room was =
+    subst (λ f. Good new r (f r i) born ⊎ (late mark r (f r i) new.notes ≡ true)) (sym s.seen) (elim was [
+        inl (inl calm) ↦ inl (s.calm r born (w.seen r i) less safe calm)
+      | inl (inr news) ↦ elim (s.running r mark (w.seen r i) less safe room news) [ inl more ↦ inl (inr more) | inr seen ↦ inr seen ]
+      | inr seen ↦ inr (s.late_ mark r (w.seen r i) seen)
+      ])
+
+-- A turn that is the present one now was so before.
+pub same_turn : (i before after : ℕ) → i ≤ before → before ≤ after → i ≡ after → (i ≡ before) × (after ≡ before)
+same_turn i before after a b e = (omega, omega)
+
+pub open_on : {w new : World} {p t : ℕ} → Shift w new p t → (q r i : ℕ) → q ≢ p → Open w q r i → Open new q r i
+open_on {w} {new} s q r i other o =
+    (subst (λ n. r < n) (sym s.count) o.0, omega (o.1, s.up r), λ now_.
+      let e = same_turn i (turn w.desk r) (turn new.desk r) o.1 (s.up r) now_ in
+      let had = o.2 e.0 in
+      s.open_ r q other e.1 had.0 had.1)
+
+pub later_on : {w new : World} {p t : ℕ} → Shift w new p t → (r : ℕ) (told : List ℕ)
+    → Later r w.desk.count told → Later r new.desk.count told
+later_on s r told l = subst (λ n. Later r n told) (sym s.count) l
+
+pub shut_on : {w new : World} {p t : ℕ} → Shift w new p t → (q r i : ℕ) → q ≢ p → (outside (hand w q) r → ⊥)
+    → (owned : i ≡ turn w.desk r → w.owner r ≡ Some q → stands w.desk r ≡ Executing → turn new.desk r ≡ turn w.desk r → new.owner r ≡ Some q)
+    → Shut w q r i → Shut new q r i
+shut_on {w} {new} s q r i other inside owned o =
+    let less = subst (λ n. r < n) (sym s.count) o.0 in
+    elim o.2 [
+        inl mine ↦
+          let next = s.shut r q other o.1 mine.1 in
+          (less, next.0, elim next.1 [
+              inl same ↦ inl (mine.0 ∙ sym same, owned mine.0 mine.1 o.1 same)
+            | inr taken ↦ inr (ap suc mine.0 ∙ sym taken.0, taken.1)
+            ])
+      | inr gone ↦
+          let next = s.waited r q other inside gone.1 in
+          (less, next.0, inr (gone.0 ∙ sym next.1, next.2 ∙ gone.1 ∙ ap (Claimed r) (sym next.1)))
+      ]
+
+pub safe_by : (w : World) (p t r q i : ℕ) → q ≢ p → Open w q r i → i ≡ turn w.desk r → Safe w p t r
+safe_by w p t r q i other o e = let had = o.2 e in inr (q, other, had.0, had.1)
+
+pub holds_on : {w new : World} {p t : ℕ} → Shift w new p t → (q : ℕ) → q ≢ p → (h : Hand) → hand w q ≡ h
+    → Holds w q h → Holds new q h
+holds_on s q other Free at old = tt
+holds_on s q other (Handed r i) at old = open_on s q r i other old
+holds_on {w} {new} {p} {t} s q other (Running r i born mark pend told) at old =
+    (open_on s q r i other old.0, later_on s r told old.1, omega (old.2, s.notes), λ now_.
+      let e = same_turn i (turn w.desk r) (turn new.desk r) old.0.1 (s.up r) now_ in
+      let was = old.3 e.0 in
+      (s.past born (Began r i) was.0,
+       tried_on s r i born mark old.0.0 (safe_by w p t r q i other old.0 e.0) old.2 was.1))
+holds_on {w} {new} {p} {t} s q other (Closing r i born mark pend) at old =
+    let inside : outside (hand w q) r → ⊥ = λ o. subst (λ h. outside h r) at o refl in
+    let mine : i ≤ turn w.desk r = elim old.0.2 [ inl a ↦ omega (a.0) | inr b ↦ omega (b.0) ] in
+    (shut_on s q r i other inside (λ _ own run same. (s.open_ r q other same run own).1) old.0, omega (old.1, s.notes), λ now_.
+      let e = same_turn i (turn w.desk r) (turn new.desk r) mine (s.up r) now_ in
+      let was = old.2 e.0 in
+      let safe : Safe w p t r = elim old.0.2 [ inl a ↦ inr (q, other, old.0.1, a.1) | inr b ↦ absurd (omega (b.0, e.0)) ] in
+      (s.past born (Began r i) was.0, tried_on s r i born mark old.0.0 safe old.1 was.1))
+holds_on {w} {new} {p} {t} s q other (Reported r i born overtaken told) at old =
+    let inside : outside (hand w q) r → ⊥ = λ o. subst (λ h. outside h r) at o refl in
+    let mine : i ≤ turn w.desk r = elim old.0.2 [ inl a ↦ omega (a.0) | inr b ↦ omega (b.0) ] in
+    (shut_on s q r i other inside (λ _ own run same. (s.open_ r q other same run own).1) old.0, later_on s r told old.1, λ now_.
+      let e = same_turn i (turn w.desk r) (turn new.desk r) mine (s.up r) now_ in
+      let was = old.2 e.0 in
+      let own : w.owner r ≡ Some q = elim old.0.2 [ inl a ↦ a.1 | inr b ↦ absurd (omega (b.0, e.0)) ] in
+      (s.filed r q other old.0.1 own ∙ was.0, s.past born (Began r i) was.1, elim was.2 [
+          inl good ↦ inl (good_on s r i born old.0.0 (inr (q, other, old.0.1, own)) was.0 good)
+        | inr seen ↦ inr seen
+        ]))
+holds_on s q other (Checking r i born) at old = (subst (λ n. r < n) (sym s.count) old.0, s.past born (Checks r i) old.1)
+holds_on s q other (Refuted r i told) at old =
+    let next = s.taken_back r q other old.2 old.3 in
+    (subst (λ n. r < n) (sym s.count) old.0, old.1 ∙ sym next.1, next.0, next.2, later_on s r told old.4)
+
+pub evidence_on : {w new : World} {p t : ℕ} → Shift w new p t → (r i n : ℕ) → Evidence w r i n → Evidence new r i n
+evidence_on s r i n (inl run) = inl (s.past n (Began r i) run)
+evidence_on s r i n (inr check) = inr (s.past n (Checks r i) check.0, (check.1.0, s.past check.1.0 (Passed r i n) check.1.1))
+
+pub stands_on : {w new : World} {p t : ℕ} → Shift w new p t → (r i : ℕ) → r < w.desk.count → r ≢ t → w.filed r ≡ Some i
+    → ((n : ℕ) → hand w p ≡ Checking r i n → Calm (w.seen r i) n r new.past → Stands_on new r i)
+    → Stands_on w r i → Stands_on new r i
+stands_on {w} {new} {p} {t} s r i less other filed mine was = elim was [
+      inl news ↦ inl (seen_ (s.known r i less (inl other) filed news))
+    | inr (inl on) ↦ elim (s.calm r on.0 (w.seen r i) less (inl other) on.2) [
+          inl calm ↦ inr (inl (on.0, evidence_on s r i on.0 on.1, calm_ on.0 calm))
+        | inr news ↦ inl (seen_ news)
+        ]
+    | inr (inr check) ↦ elim (s.calm r check.1 (w.seen r i) less (inl other) check.3) [
+          inl calm ↦ elim (ℕ_discrete check.0 p) [
+              yes e ↦ mine check.1 (ap (hand w) (sym e) ∙ check.2) calm
+            | no apart ↦ inr (inr (check.0, check.1, s.hands check.0 apart ∙ check.2, calm_ check.1 calm))
+            ]
+        | inr news ↦ inl (seen_ news)
+        ]
+    ]
+  where
+    seen_ : Pending new r (w.seen r i) → Pending new r (new.seen r i)
+    seen_ it = subst (λ f. Pending new r (f r i)) (sym s.seen) it
+    calm_ : (n : ℕ) → Calm (w.seen r i) n r new.past → Calm (new.seen r i) n r new.past
+    calm_ n it = subst (λ f. Calm (f r i) n r new.past) (sym s.seen) it
+
+-- What holds for all still holds for all, if it holds for the worker and the transaction that the move is about.
+pub carried : {w new : World} {p t : ℕ} → Inv w → Shift w new p t → ((r i n : ℕ) → r ≢ t → hand w p ≡ Checking r i n → ⊥) → Holds new p (hand new p) → Leads new new.lead
+    → (t < new.desk.count → Fine new t)
+    → (t < new.desk.count → stands new.desk t ≡ Executed → in_doubt new.desk t ≡ true → new.desk.validation_index ≤ t)
+    → ((f : ℕ) → new.alone ≡ Some f → new.desk.resting ≡ true)
+    → Inv new
+carried {w} {new} {p} {t} inv s unchecked mine lead fine low rests = record {
+  fit = s.fit;
+  holds = λ q. elim (ℕ_discrete q p) [
+      yes e ↦ subst (λ x. Holds new x (hand new x)) (sym e) mine
+    | no other ↦
+        subst (Holds new q) (sym (s.hands q other)) (holds_on s q other (hand w q) refl (inv.holds q))
+    ];
+  leads = lead;
+  fine = λ r less. elim (ℕ_discrete r t) [
+      yes e ↦ subst (Fine new) (sym e) (fine (subst (λ x. x < new.desk.count) e less))
+    | no other ↦ λ done.
+        let was = s.still r other done in
+        let less_ = subst (λ n. r < n) s.count less in
+        let had = inv.fine r less_ was.0 in
+        let now_ = stands_on s r (turn w.desk r) less_ other had.0 (λ n at _. absurd (unchecked r (turn w.desk r) n other at)) had.1 in
+        (was.2 ∙ had.0 ∙ ap Some (sym was.1), subst (Stands_on new r) (sym was.1) now_)
+    ];
+  low = λ r less. elim (ℕ_discrete r t) [
+      yes e ↦ subst (λ x. stands new.desk x ≡ Executed → in_doubt new.desk x ≡ true → new.desk.validation_index ≤ x) (sym e)
+          (low (subst (λ x. x < new.desk.count) e less))
+    | no other ↦ λ done doubt.
+        let less_ = subst (λ n. r < n) s.count less in
+        elim (s.low r less_ other done doubt) [
+            inl old ↦ omega (inv.low r less_ (s.still r other done).0 old.0, old.1)
+          | inr now_ ↦ now_
+          ]
+    ];
+  rests = rests;
+}

@@ -1,0 +1,300 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Scheduling use
+    Fit, Next, claimed, claims, doubt, doubt_all, finish_check, finish_run, given_back, in_doubt, landed, now, one_less, owns,
+    refutes, released, rested, same, settle_kept, settled, stands, turn, waits_for
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status, scheduler-Task as Task
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing, Kept, Ready, Settled, Suspended
+from Rattle.sched.types.scheduler-Task use Done, Execute, Validate, Wait
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, set
+
+-- The order in which `engine.rs` calls the scheduler, as a state machine: the desk (the scheduler, under its lock), what
+-- each worker has in hand, what the caller has in hand, and the ledger. A move is what one thread does under one lock,
+-- so the moves of different threads may come in any order.
+--
+-- Places in the state are the keys that the ledger works with. Nothing is assumed of what a run reads: `seen t i` is what
+-- the last try of run i of transaction t will have read, for any table that one likes.
+abbrev pub has : ℕ → List ℕ → Bool
+has _ [] = false
+has k (x ∷ rest) = eqb k x || has k rest
+
+abbrev pub meets : List ℕ → List ℕ → Bool
+meets [] _ = false
+meets (k ∷ rest) keys = has k keys || meets rest keys
+
+abbrev pub among : ℕ → List ℕ → Type 0
+among _ [] = ⊥
+among t (x ∷ rest) = (t ≡ x) ⊎ among t rest
+
+-- What has happened, the latest first. The place of an event is the number of events before it.
+pub data Event : Type 0 where
+  -- A run starts to read, or starts over.
+  Began : (t turn_of : ℕ) → Event
+  -- A check starts to read again what that run read.
+  Checks : (t turn_of : ℕ) → Event
+  -- The check that started at that place has found every read as the run had it.
+  Passed : (t turn_of at : ℕ) → Event
+  -- What later transactions read at these keys is no longer the same, by the doing of this transaction.
+  Changed : (t : ℕ) → (keys : List ℕ) → Event
+
+pub data Hand : Type 0 where
+  Free : Hand
+  -- A run was handed out. The worker has not looked at the ledger yet.
+  Handed : (t turn_of : ℕ) → Hand
+  -- It reads. `born` is the place of its start, `mark` how many notes the ledger held then, `pend` what it changed and has
+  -- told nobody, `told` the readers that the ledger named and the desk has not heard of.
+  Running : (t turn_of born mark : ℕ) → (pend told : List ℕ) → Hand
+  -- It holds the lock of the transaction's slot, and still had its turn when it took it.
+  Closing : (t turn_of born mark : ℕ) → (pend : List ℕ) → Hand
+  -- The ledger has its reads and its changes. The desk has not heard of it.
+  Reported : (t turn_of born : ℕ) → (late : Bool) → (told : List ℕ) → Hand
+  Checking : (t turn_of born : ℕ) → Hand
+  -- A check failed, and this worker was the one to say so.
+  Refuted : (t turn_of : ℕ) → (told : List ℕ) → Hand
+
+pub data Lead : Type 0 where
+  Idle : Lead
+  -- The caller has taken the turn, and waits for the slot's lock.
+  Claimed : (t turn_of : ℕ) → Lead
+  Leading : (t turn_of : ℕ) → (pend told : List ℕ) → Lead
+
+pub record World : Type 0 where
+  pub desk : Scheduler
+  pub hands : List Hand
+  pub lead : Lead
+  -- The run whose reads the ledger holds.
+  pub filed : ℕ → Option ℕ
+  pub notes : List (ℕ × List ℕ)
+  -- The first transaction whose changes the caller keeps to itself while the workers rest.
+  pub alone : Option ℕ
+  pub past : List Event
+  pub seen : ℕ → ℕ → List ℕ
+  -- Who has the turn of a transaction that runs or is taken back: a worker, or the caller. Kept for the proof.
+  pub owner : ℕ → Option ℕ
+
+abbrev pub put : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+put f t it r = cond (eqb r t) it (f r)
+
+abbrev pub hand : World → ℕ → Hand
+hand w p = get_or w.hands p Free
+
+abbrev pub holding : ℕ → Hand → World → World
+holding p h w = record w { hands = set w.hands p h }
+
+abbrev pub tell : Event → World → World
+tell e w = record w { past = e ∷ w.past }
+
+abbrev pub at_desk : Scheduler → World → World
+at_desk d w = record w { desk = d }
+
+abbrev pub own : ℕ → Option ℕ → World → World
+own t who w = record w { owner = put w.owner t who }
+
+abbrev pub note : ℕ → List ℕ → World → World
+note t keys w = record w { notes = (t, keys) ∷ w.notes }
+
+-- `Ledger::finish`: has one before this transaction noted a change of what it read, since the notes were that many?
+abbrev pub late : (mark t : ℕ) → (reads : List ℕ) → List (ℕ × List ℕ) → Bool
+late _ _ _ [] = false
+late mark t reads (it ∷ older) = (leb mark (length older) && (ltb it.0 t && meets reads it.1)) || late mark t reads older
+
+-- `Ledger::note`: the readers that are named are later ones, and every later one whose filed reads meet the keys is among
+-- them. There may be more, since the ledger keeps a filter of the reads.
+abbrev pub Names : World → ℕ → List ℕ → List ℕ → Type 0
+Names w t keys readers =
+    ((r : ℕ) → among r readers → (t < r) × (r < w.desk.count))
+    × ((r i : ℕ) → t < r → r < w.desk.count → w.filed r ≡ Some i → meets (w.seen r i) keys ≡ true → among r readers)
+
+pub data Move : Type 0 where
+  Idles : (p : ℕ) → (task : Task) → (desk : Scheduler) → Move
+  Runs : (p t i : ℕ) → (desk : Scheduler) → Move
+  Rechecks : (p t i : ℕ) → (desk : Scheduler) → Move
+  Begins : (p t i : ℕ) → Move
+  Restarts : (p t i born mark : ℕ) → (pend told : List ℕ) → Move
+  Changes : (p t i born mark : ℕ) → (pend told keys : List ℕ) → Move
+  Tells : (p t i born mark : ℕ) → (pend readers : List ℕ) → Move
+  Doubts : (p t i born mark : ℕ) → (pend told : List ℕ) → Move
+  Waits : (p t i blocker : ℕ) → Move
+  WaitsLater : (p t i born mark blocker : ℕ) → Move
+  Quits : (p t i : ℕ) → Move
+  QuitsLater : (p t i born mark : ℕ) → Move
+  Closes : (p t i born mark : ℕ) → Move
+  Writes : (p t i born mark : ℕ) → (pend keys : List ℕ) → Move
+  Files : (p t i born mark : ℕ) → (pend : List ℕ) → (overtaken : Bool) → (readers : List ℕ) → Move
+  Finishes : (p t i born : ℕ) → (overtaken : Bool) → (told : List ℕ) → Move
+  Passes : (p t i born : ℕ) → Move
+  Lapses : (p t i born : ℕ) → Move
+  Refutes : (p t i born : ℕ) → Move
+  Retracts : (p t i : ℕ) → (keys readers : List ℕ) → Move
+  Reruns : (p t i : ℕ) → (told : List ℕ) → Move
+  Claims : (t i : ℕ) → (race : Bool) → Move
+  Enters : (t i : ℕ) → Move
+  LeadChanges : (t i : ℕ) → (pend told keys : List ℕ) → Move
+  LeadTells : (t i : ℕ) → (pend readers : List ℕ) → Move
+  LeadDoubts : (t i : ℕ) → (pend told : List ℕ) → Move
+  GivesBack : (t i : ℕ) → Move
+  Lands : (t i : ℕ) → (told : List ℕ) → Move
+  LandsAlone : (t i : ℕ) → (told : List ℕ) → Move
+  Publishes : (first t : ℕ) → (keys : List ℕ) → Move
+  Wakes : Move
+  Settles : (t : ℕ) → Move
+  SettlesKept : (t : ℕ) → Move
+  Releases : (t : ℕ) → Move
+  Asks : (t : ℕ) → Move
+  Rests : Move
+  Halts : Move
+
+abbrev pub outside : Hand → ℕ → Type 0
+outside (Closing t _ _ _ _) r = t ≢ r
+outside (Reported t _ _ _ _) r = t ≢ r
+outside _ _ = ⊤
+
+abbrev pub first_of : Option ℕ → ℕ → Option ℕ
+first_of None t = Some t
+first_of (Some f) _ = Some f
+
+-- When a thread may make a move.
+abbrev pub May : World → Move → Type 0
+-- fn next_task: a worker with free hands asks the desk.
+May w (Idles p task d) = (hand w p ≡ Free) × ((task ≡ Wait) ⊎ (task ≡ Done)) × Next w.desk task d
+May w (Runs p t i d) = (p < length w.hands) × (hand w p ≡ Free) × Next w.desk (Execute t i) d
+May w (Rechecks p t i d) = (p < length w.hands) × (hand w p ≡ Free) × Next w.desk (Validate t i) d
+-- fn execute: each try starts with a look at the length of the ledger.
+May w (Begins p t i) = hand w p ≡ Handed t i
+May w (Restarts p t i born mark pend told) = hand w p ≡ Running t i born mark pend told
+-- What it changes, it tells the ledger, and the desk hears of the readers.
+May w (Changes p t i born mark pend told keys) = hand w p ≡ Running t i born mark pend told
+May w (Tells p t i born mark pend readers) = (hand w p ≡ Running t i born mark pend []) × Names w t pend readers
+May w (Doubts p t i born mark pend told) = hand w p ≡ Running t i born mark pend told
+-- fn suspend, before the first try and after one that met an estimate; fn orphaned.
+May w (Waits p t i blocker) = (hand w p ≡ Handed t i) × ((waits_for t i blocker w.desk).0 ≡ true)
+May w (WaitsLater p t i born mark blocker) =
+    (hand w p ≡ Running t i born mark [] []) × ((waits_for t i blocker w.desk).0 ≡ true)
+May w (Quits p t i) = (hand w p ≡ Handed t i) × (owns w.desk t i ≡ false)
+May w (QuitsLater p t i born mark) = (hand w p ≡ Running t i born mark [] []) × (owns w.desk t i ≡ false)
+-- The end of fn execute, all of it under the lock of the slot.
+May w (Closes p t i born mark) = (hand w p ≡ Running t i born mark [] []) × (owns w.desk t i ≡ true)
+May w (Writes p t i born mark pend keys) = hand w p ≡ Closing t i born mark pend
+May w (Files p t i born mark pend overtaken readers) =
+    (hand w p ≡ Closing t i born mark pend) × (late mark t (w.seen t i) w.notes ≡ true → overtaken ≡ true)
+    × Names w t pend readers
+May w (Finishes p t i born overtaken told) = hand w p ≡ Reported t i born overtaken told
+-- fn validate. A check that fails may find that another was quicker, or that the caller has taken the turn.
+May w (Passes p t i born) = hand w p ≡ Checking t i born
+May w (Lapses p t i born) = (hand w p ≡ Checking t i born) × (refutes w.desk t i ≡ false)
+May w (Refutes p t i born) = (hand w p ≡ Checking t i born) × (refutes w.desk t i ≡ true)
+May w (Retracts p t i keys readers) = (hand w p ≡ Refuted t i []) × Names w t keys readers
+May w (Reruns p t i told) = hand w p ≡ Refuted t i told
+-- Board::lead, by the caller alone.
+May w (Claims t i race) = (w.lead ≡ Idle) × (t < w.desk.count) × (claims w.desk t race ≡ Some i)
+May w (Enters t i) = (w.lead ≡ Claimed t i) × ((p : ℕ) → outside (hand w p) t)
+May w (LeadChanges t i pend told keys) = w.lead ≡ Leading t i pend told
+May w (LeadTells t i pend readers) = (w.lead ≡ Leading t i pend []) × Names w t pend readers
+May w (LeadDoubts t i pend told) = w.lead ≡ Leading t i pend told
+May w (GivesBack t i) = w.lead ≡ Leading t i [] []
+May w (Lands t i told) = w.lead ≡ Leading t i [] told
+-- While the workers rest, it keeps to itself what its transactions change. Board::wake makes that public.
+May w (LandsAlone t i told) =
+    (w.lead ≡ Leading t i [] told) × (w.desk.resting ≡ true) × ((f : ℕ) → w.alone ≡ Some f → f ≤ t)
+May w (Publishes f t keys) = (w.alone ≡ Some f) × (f ≤ t)
+May w Wakes = ⊤
+-- Board::settle_executed, settle_kept, recheck, settle_next. What a kept transaction changes is told to nobody: it is
+-- not in the trace, and a run that had read it is found when its turn to be settled comes (`BlockExecutor::holds`).
+May w (Settles t) = (t < w.desk.count) × (stands w.desk t ≡ Executed)
+May w (SettlesKept t) = (t < w.desk.count) × (stands w.desk t ≡ Kept)
+May w (Releases t) = t < w.desk.count
+May w (Asks t) = t < w.desk.count
+May w Rests = ⊤
+May w Halts = ⊤
+
+-- What the worker has in hand after `finish_execution` or `finish_validation` gave it a task or none.
+abbrev pub given : ℕ → Task → World → World
+given p (Execute t i) w = own t (Some p) (holding p (Handed t i) w)
+given p (Validate t i) w = tell (Checks t i) (holding p (Checking t i (length w.past)) w)
+given p _ w = holding p Free w
+
+abbrev pub after : World → Move → World
+after w (Idles p task d) = at_desk d w
+after w (Runs p t i d) = given p (Execute t i) (at_desk d w)
+after w (Rechecks p t i d) = given p (Validate t i) (at_desk d w)
+after w (Begins p t i) = tell (Began t i) (holding p (Running t i (length w.past) (length w.notes) [] []) w)
+after w (Restarts p t i born mark pend told) =
+    tell (Began t i) (holding p (Running t i (length w.past) (length w.notes) pend told) w)
+after w (Changes p t i born mark pend told keys) =
+    tell (Changed t keys) (holding p (Running t i born mark (keys ++ pend) told) w)
+after w (Tells p t i born mark pend readers) = note t pend (holding p (Running t i born mark [] readers) w)
+after w (Doubts p t i born mark pend told) =
+    at_desk (doubt_all told w.desk) (holding p (Running t i born mark pend []) w)
+after w (Waits p t i blocker) = at_desk (waits_for t i blocker w.desk).1 (holding p Free w)
+after w (WaitsLater p t i born mark blocker) = at_desk (waits_for t i blocker w.desk).1 (holding p Free w)
+after w (Quits p t i) = at_desk (one_less w.desk) (holding p Free w)
+after w (QuitsLater p t i born mark) = at_desk (one_less w.desk) (holding p Free w)
+after w (Closes p t i born mark) = holding p (Closing t i born mark []) w
+after w (Writes p t i born mark pend keys) = tell (Changed t keys) (holding p (Closing t i born mark (keys ++ pend)) w)
+after w (Files p t i born mark pend overtaken readers) =
+    note t pend (record (holding p (Reported t i born overtaken readers) w) { filed = put w.filed t (Some i) })
+after w (Finishes p t i born overtaken told) =
+    given p (finish_run t i overtaken told w.desk).0 (at_desk (finish_run t i overtaken told w.desk).1 w)
+after w (Passes p t i born) = tell (Passed t i born) (at_desk (finish_check t false w.desk).1 (holding p Free w))
+after w (Lapses p t i born) = at_desk (finish_check t false w.desk).1 (holding p Free w)
+after w (Refutes p t i born) = own t (Some p) (at_desk (now t Aborting w.desk) (holding p (Refuted t i []) w))
+after w (Retracts p t i keys readers) = note t keys (holding p (Refuted t i readers) w)
+after w (Reruns p t i told) =
+    given p (finish_check t true (doubt_all told w.desk)).0
+      (at_desk (finish_check t true (doubt_all told w.desk)).1 w)
+after w (Claims t i race) = own t None (record (at_desk (claimed t (Some i) w.desk) w) { lead = Claimed t i })
+after w (Enters t i) = record w { lead = Leading t i [] [] }
+after w (LeadChanges t i pend told keys) = tell (Changed t keys) (record w { lead = Leading t i (keys ++ pend) told })
+after w (LeadTells t i pend readers) = note t pend (record w { lead = Leading t i [] readers })
+after w (LeadDoubts t i pend told) = record (at_desk (doubt_all told w.desk) w) { lead = Leading t i pend [] }
+after w (GivesBack t i) = record (at_desk (given_back t w.desk) w) { lead = Idle }
+after w (Lands t i told) = record (at_desk (landed t told w.desk) w) { lead = Idle }
+after w (LandsAlone t i told) =
+    record (at_desk (landed t told w.desk) w) { lead = Idle; alone = first_of w.alone t }
+after w (Publishes f t keys) = tell (Changed t keys) w
+after w Wakes = record (at_desk (rested w.alone w.desk) w) { alone = None }
+after w (Settles t) = at_desk (settled t w.desk) w
+after w (SettlesKept t) = at_desk (settle_kept t w.desk) w
+after w (Releases t) = at_desk (released t w.desk) w
+after w (Asks t) = at_desk (doubt t w.desk) w
+after w Rests = at_desk (record w.desk { resting = true }) w
+after w Halts = at_desk (record w.desk { halted = true }) w
+
+abbrev pub keeps : List Status → ℕ
+keeps [] = 0
+keeps (s ∷ rest) = cond (same s Kept) 1 0 + keeps rest
+
+-- `Board::new`. A transaction that came with a run from before starts as finished and in doubt.
+abbrev pub Opens : World → Type 0
+Opens w =
+    Fit w.desk × (w.lead ≡ Idle) × (w.alone ≡ None) × (w.desk.active ≡ 0) × (w.desk.execution_index ≡ 0)
+    × (w.desk.validation_index ≡ 0) × ((p : ℕ) → hand w p ≡ Free) × (w.desk.kept ≡ keeps w.desk.status)
+    × ((t : ℕ) → t < w.desk.count →
+        (get_or w.desk.dependents t [] ≡ [])
+        × ((stands w.desk t ≡ Ready) ⊎ (stands w.desk t ≡ Kept)
+           ⊎ ((stands w.desk t ≡ Executed) × (in_doubt w.desk t ≡ true) × (w.filed t ≡ Some (turn w.desk t)))))
+
+pub data Reached : World → Type 0 where
+  open_ : (w : World) → Opens w → Reached w
+  then_ : (w : World) (m : Move) → Reached w → May w m → Reached (after w m)
+
+abbrev pub At : List Event → ℕ → Event → Type 0
+At [] _ _ = ⊥
+At (x ∷ older) n e = ((n ≡ length older) × (x ≡ e)) ⊎ At older n e
+
+abbrev pub harms : List ℕ → ℕ → Event → Bool
+harms reads t (Changed w keys) = ltb w t && meets reads keys
+harms _ _ _ = false
+
+-- No earlier transaction has changed anything of these reads since that place.
+abbrev pub Calm : (reads : List ℕ) → (n t : ℕ) → List Event → Type 0
+Calm _ _ _ [] = ⊤
+Calm reads n t (e ∷ older) = (n < length older → harms reads t e ≡ false) × Calm reads n t older
+
+-- The run itself, or a check of it that passed, began at a place since which nothing that it read was changed.
+abbrev pub Vouched : World → (t i : ℕ) → Type 0
+Vouched w t i =
+    (n : ℕ) × (At w.past n (Began t i) ⊎ (At w.past n (Checks t i) × ((m : ℕ) × At w.past m (Passed t i n))))
+    × Calm (w.seen t i) n t w.past

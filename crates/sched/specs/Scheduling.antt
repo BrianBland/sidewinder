@@ -1,0 +1,245 @@
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status, scheduler-Task as Task
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing, Kept, Ready, Settled, Suspended
+from Rattle.sched.types.scheduler-Task use Done, Execute, Validate, Wait
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, min, not, true, ℕ, ⊤,
+    ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, set
+
+-- Gelashvili et al., "Block-STM" (2022), algorithms 4 and 5: the collaborative scheduler. Its status array holds for each
+-- transaction the number of its present incarnation and where that stands. READY_TO_EXECUTE is Ready, ABORTING is
+-- Aborting. Where we depart from the paper:
+--   * a finished run is checked only when it is in doubt, because something it read was changed, instead of after every
+--     change below it. The mark goes away when the check, or a new run, is handed out;
+--   * who waits for another transaction is Suspended, and gets its next incarnation when that one has finished;
+--   * Settled is a transaction whose changes are in the final state. Nothing runs or checks it again;
+--   * Kept is one that the caller runs itself when its turn comes;
+--   * the caller may claim a transaction and lead it, may let the workers rest, and may halt them.
+abbrev pub same : Status → Status → Bool
+same Ready Ready = true
+same Executing Executing = true
+same Executed Executed = true
+same Settled Settled = true
+same Aborting Aborting = true
+same Suspended Suspended = true
+same Kept Kept = true
+same _ _ = false
+
+abbrev pub stands : Scheduler → ℕ → Status
+stands s t = get_or s.status t Settled
+
+abbrev pub turn : Scheduler → ℕ → ℕ
+turn s t = get_or s.incarnation t 0
+
+abbrev pub in_doubt : Scheduler → ℕ → Bool
+in_doubt s t = get_or s.doubted t false
+
+-- One entry for each transaction in every array.
+abbrev pub Fit : Scheduler → Type 0
+Fit s =
+    (length s.status ≡ s.count) × (length s.incarnation ≡ s.count) × (length s.dependents ≡ s.count)
+    × (length s.doubted ≡ s.count) × (length s.checking ≡ s.count)
+
+abbrev pub now : ℕ → Status → Scheduler → Scheduler
+now t to s = record s { status = set s.status t to }
+
+abbrev pub next_turn : ℕ → Scheduler → Scheduler
+next_turn t s = record s { incarnation = set s.incarnation t (suc (turn s t)) }
+
+-- The paper's decrease_validation_idx, for one transaction that is in doubt.
+abbrev pub doubt : ℕ → Scheduler → Scheduler
+doubt t s = record s { doubted = set s.doubted t true; validation_index = min s.validation_index t }
+
+abbrev pub doubt_all : List ℕ → Scheduler → Scheduler
+doubt_all [] s = s
+doubt_all (t ∷ rest) s = doubt_all rest (doubt t s)
+
+-- The paper's decrease_execution_idx.
+abbrev pub back_to : ℕ → Scheduler → Scheduler
+back_to t s = record s { execution_index = min s.execution_index t }
+
+-- The paper's set_ready_status, for one that waited.
+abbrev pub wake : ℕ → Scheduler → Scheduler
+wake t s = cond (same (stands s t) Suspended) (back_to t (next_turn t (now t Ready s))) s
+
+abbrev pub wake_all : List ℕ → Scheduler → Scheduler
+wake_all [] s = s
+wake_all (t ∷ rest) s = wake_all rest (wake t s)
+
+-- The paper's resume_dependencies: the list is taken, and each of its transactions made ready.
+abbrev pub resume : ℕ → Scheduler → Scheduler
+resume t s = wake_all (get_or s.dependents t []) (record s { dependents = set s.dependents t [] })
+
+abbrev pub settled : ℕ → Scheduler → Scheduler
+settled t s = record s { status = set s.status t Settled; owed = s.owed - 1 }
+
+abbrev pub settle_kept : ℕ → Scheduler → Scheduler
+settle_kept t s = resume t (record (settled t s) { kept = s.kept - 1 })
+
+-- The transactions from one place on, as many as are left.
+abbrev pub settle_span : (left from : ℕ) → Scheduler → Scheduler
+settle_span zero _ s = s
+settle_span (suc left) t s = settle_span left (suc t) (settle_kept t s)
+
+abbrev pub doubt_span : (left from : ℕ) → Scheduler → Scheduler
+doubt_span zero _ s = s
+doubt_span (suc left) t s = doubt_span left (suc t) (doubt t s)
+
+-- A task that is handed out: a run, or the check of the present run.
+abbrev pub handed_run : ℕ → Scheduler → Scheduler
+handed_run t s = record s { status = set s.status t Executing; doubted = set s.doubted t false }
+
+abbrev pub run_of : ℕ → Scheduler → Task
+run_of t s = Execute t (turn s t)
+
+abbrev pub check_of : ℕ → Scheduler → Task
+check_of t s = Validate t (turn s t)
+
+abbrev pub handed_check : ℕ → Scheduler → Scheduler
+handed_check t s = record s { doubted = set s.doubted t false; checking = set s.checking t (suc (get_or s.checking t 0)) }
+
+abbrev pub one_more : Scheduler → Scheduler
+one_more s = record s { active = suc s.active }
+
+abbrev pub one_less : Scheduler → Scheduler
+one_less s = record s { active = s.active - 1 }
+
+abbrev pub moved_to : (check run : ℕ) → Scheduler → Scheduler
+moved_to check run s = record s { validation_index = check; execution_index = run }
+
+abbrev pub Doubtful : Scheduler → ℕ → Type 0
+Doubtful s t = (stands s t ≡ Executed) × (in_doubt s t ≡ true)
+
+abbrev pub Between : (low high : ℕ) → ℕ → Type 0
+Between low high t = (low ≤ t) × (t < high)
+
+-- The paper's next_task. The two indices move on past whatever needs no work: from `s` they arrive at `check` and `run`.
+-- A check goes before a run.
+abbrev pub Skipped : Scheduler → (check run : ℕ) → Type 0
+Skipped s check run =
+    (s.validation_index ≤ check) × (s.execution_index ≤ run)
+    × ((t : ℕ) → Between s.validation_index check t → Doubtful s t → ⊥)
+    × ((t : ℕ) → Between s.execution_index run t → stands s t ≡ Ready → ⊥)
+
+abbrev pub Resting : Scheduler → Type 0
+Resting s = (s.resting ≡ true) × (s.halted ≡ false)
+
+abbrev pub Over : Scheduler → Type 0
+Over s = (s.active ≡ 0) × ((s.halted ≡ true) ⊎ ((s.kept ≡ 0) × (s.owed ≡ 0)))
+
+-- Nothing is left to hand out.
+abbrev pub Dry : Scheduler → (check run : ℕ) → Type 0
+Dry s check run = (min run s.count ≤ check) × ((s.halted ≡ true) ⊎ (s.count ≤ run))
+
+abbrev pub Next : Scheduler → Task → Scheduler → Type 0
+Next s (Validate t turn_of) after =
+    (Resting s → ⊥) × ((run : ℕ) × Skipped s t run × (t < min run s.count) × Doubtful s t × (turn_of ≡ turn s t)
+        × (after ≡ handed_check t (one_more (moved_to (suc t) run s))))
+Next s (Execute t turn_of) after =
+    (Resting s → ⊥) × ((check : ℕ) × Skipped s check t × (min t s.count ≤ check) × (t < s.count) × (s.halted ≡ false)
+        × (stands s t ≡ Ready) × (turn_of ≡ turn s t) × (after ≡ handed_run t (one_more (moved_to check (suc t) s))))
+Next s Wait after =
+    (Resting s × (after ≡ s))
+    ⊎ ((Resting s → ⊥) × ((check run : ℕ) × Skipped s check run × Dry s check run × (Over s → ⊥) × (after ≡ moved_to check run s)))
+Next s Done after =
+    (Resting s → ⊥) × ((check run : ℕ) × Skipped s check run × Dry s check run × Over s × (after ≡ moved_to check run s))
+
+-- Every one that waits may still take its next turn. A turn is counted in 32 bits.
+abbrev pub Turns : Scheduler → Type 0
+Turns s = (t : ℕ) → stands s t ≡ Suspended → suc (turn s t) < 2 ^ 32
+
+abbrev pub all_below : ℕ → List ℕ → Type 0
+all_below _ [] = ⊤
+all_below n (t ∷ rest) = (t < n) × all_below n rest
+
+abbrev pub owns : Scheduler → (t turn_of : ℕ) → Bool
+owns s t turn_of = same (stands s t) Executing && eqb (turn s t) turn_of
+
+abbrev pub finished : Status → Bool
+finished s = same s Executed || same s Settled
+
+-- The paper's add_dependency. True: the run is given up, and its turn comes again when the blocker has finished.
+abbrev pub waits_for : (t turn_of blocker : ℕ) → Scheduler → Bool × Scheduler
+waits_for t turn_of blocker s =
+    cond (not (owns s t turn_of)) (true, one_less s)
+        (cond (leb t blocker || finished (stands s blocker)) (false, s)
+            (true, one_less (record s {
+              status = set s.status t Suspended;
+              dependents = set s.dependents blocker (get_or s.dependents blocker [] ++ [ t ])
+            })))
+
+-- The caller takes a transaction for itself. A run of it that is under way, or done, loses its turn.
+abbrev pub claims : Scheduler → (t : ℕ) → (race : Bool) → Option ℕ
+claims s t race =
+    cond s.halted None (elim (stands s t) [
+        Ready ↦ Some (turn s t)
+      | Suspended ↦ Some (turn s t)
+      | Executing ↦ cond race (Some (suc (turn s t))) None
+      | Executed ↦ Some (suc (turn s t))
+      | _ ↦ None
+      ])
+
+abbrev pub claimed : ℕ → Option ℕ → Scheduler → Scheduler
+claimed _ None s = s
+claimed t (Some it) s = one_more (record s { status = set s.status t Executing; incarnation = set s.incarnation t it })
+
+abbrev pub given_back : ℕ → Scheduler → Scheduler
+given_back t s = one_less (back_to t (next_turn t (now t Ready s)))
+
+abbrev pub landed : ℕ → List ℕ → Scheduler → Scheduler
+landed t readers s = one_less (doubt_all readers (resume t (settled t s)))
+
+-- The paper's finish_execution. The run is recorded; whoever read what it changed is in doubt; it is itself, if something
+-- it read was changed while it ran, and then the check comes at once.
+abbrev pub ran : (t : ℕ) → Scheduler → Scheduler
+ran t s = resume t (now t Executed s)
+
+abbrev pub finish_run : (t turn_of : ℕ) → (overtaken : Bool) → List ℕ → Scheduler → Task × Scheduler
+finish_run t turn_of overtaken readers s =
+    let told = doubt_all readers s in
+    cond (not (owns told t turn_of)) (Wait, one_less told)
+        (let after = ran t told in
+         cond (overtaken || in_doubt after t) (Validate t (turn after t), handed_check t after) (Wait, one_less after))
+
+-- The paper's try_validation_abort.
+abbrev pub refutes : Scheduler → (t turn_of : ℕ) → Bool
+refutes s t turn_of = same (stands s t) Executed && eqb (turn s t) turn_of
+
+-- The paper's finish_validation. An aborted one runs again, at once where that is possible.
+abbrev pub checked : ℕ → Scheduler → Scheduler
+checked t s = record s { checking = set s.checking t (get_or s.checking t 0 - 1) }
+
+abbrev pub finish_check : (t : ℕ) → (aborted : Bool) → Scheduler → Task × Scheduler
+finish_check t false s = (Wait, one_less (checked t s))
+finish_check t true s =
+    let after = next_turn t (now t Ready (checked t s)) in
+    cond (ltb t s.execution_index && not s.halted)
+        (cond s.resting (Wait, one_less (back_to t after)) (Execute t (turn after t), handed_run t after))
+        (Wait, one_less after)
+
+abbrev pub begun : ℕ → Scheduler → Type 0
+begun n s =
+    Fit s × (s.count ≡ n) × (s.execution_index ≡ 0) × (s.validation_index ≡ 0) × (s.active ≡ 0) × (s.kept ≡ 0)
+    × (s.owed ≡ 0) × (s.halted ≡ false) × (s.resting ≡ false)
+    × ((t : ℕ) → t < n → (stands s t ≡ Ready) × (turn s t ≡ 0) × (get_or s.dependents t [] ≡ []) × (in_doubt s t ≡ false)
+        × (get_or s.checking t 0 ≡ 0))
+
+-- What a scheduler looks like at any time: arrays that fit, waiters that exist, turns with room.
+abbrev pub Tame : Scheduler → Type 0
+Tame s = Fit s × Turns s × ((t : ℕ) → t < s.count → all_below s.count (get_or s.dependents t []))
+
+abbrev pub Checks : Scheduler → Type 0
+Checks s = (t : ℕ) → suc (get_or s.checking t 0) < 2 ^ 32
+
+abbrev pub kept : ℕ → Scheduler → Scheduler
+kept t s = record (now t Kept s) { kept = suc s.kept }
+
+abbrev pub released : ℕ → Scheduler → Scheduler
+released t s = cond (same (stands s t) Kept) (back_to t (record (now t Ready s) { kept = s.kept - 1 })) s
+
+-- The rest ends. What the caller changed while it was alone it has just made public, from one transaction on: whoever
+-- ran behind that one may have read what was there before.
+abbrev pub rested : Option ℕ → Scheduler → Scheduler
+rested None s = record s { resting = false }
+rested (Some t) s = doubt_span (s.count - suc t) (suc t) (record s { resting = false })

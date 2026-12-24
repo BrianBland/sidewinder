@@ -1,0 +1,258 @@
+from Prim.Native.Nat use suc
+from Rattle.sched.specs.Lemmas.Desk use fit_doubt_all, frame_doubt, same_is
+from Rattle.sched.specs.Lemmas.WorkCarry use carried, stands_on
+from Rattle.sched.specs.Lemmas.WorkDrift use
+    But, Drift, drift_doubt_all, drift_moved, drift_now, drift_same, drift_sure, drift_then, drift_turn
+from Rattle.sched.specs.Lemmas.WorkInvariant use Holds, Inv, Leads, Pending, Stands_on, lead_says, says
+from Rattle.sched.specs.Lemmas.WorkQuiet use All, apart, hand_here, hand_now, hand_other, in_range, meets_none
+from Rattle.sched.specs.Lemmas.WorkDesk use
+    busy_plan, calm_plan, doubted_in, leads_calm, leads_on, now_at, put_at, put_other, settle_calm
+from Rattle.sched.specs.Lemmas.WorkMoves use drops, free_idle, mine_idle, mine_own
+from Rattle.sched.specs.Lemmas.WorkTurns use checks_now
+from Rattle.sched.specs.Lemmas.WorkShift use Mine, Plan, shift
+from Rattle.sched.specs.Scheduling use
+    Between, Doubtful, Fit, Skipped, back_to, checked, doubt_all, handed_run, in_doubt, moved_to, next_turn, now,
+    one_less, one_more, refutes, same, stands, turn
+from Rattle.sched.specs.Working use
+    Calm, Checking, Event, Free, Hand, Handed, May, Passed, Refuted, World, after, at_desk, given, hand, harms
+from Rattle.sched.specs.Working.Move use Idles, Lapses, Passes, Rechecks, Refutes, Reruns, Runs
+from Rattle.sched.types.scheduler-Task use Done, Execute, Validate, Wait
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Task as Task
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing, Ready
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, inl, inr, length, ltb, not, true, ℕ, ◌&&◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, lengths, set
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub refuses : (d : Scheduler) (t i : ℕ) → refutes d t i ≡ true → (stands d t ≡ Executed) × (i ≡ turn d t)
+refuses d t i e = go (same (stands d t) Executed) refl e
+  where
+    go : (b : Bool) → same (stands d t) Executed ≡ b → (b && eqb (turn d t) i) ≡ true → (stands d t ≡ Executed) × (i ≡ turn d t)
+    go true is on = (same_is (stands d t) Executed is, grind_qf (on))
+    go false _ off = absurd (grind_qf (off))
+
+pub refutes_so : (d : Scheduler) (t i : ℕ) → stands d t ≡ Executed → i ≡ turn d t → refutes d t i ≡ true
+refutes_so d t i a b = grind_qf (a, b)
+
+pub drift_less_checks : (t : ℕ) (d : Scheduler) → Fit d → Drift All d (one_less (checked t d))
+drift_less_checks t d fit = drift_same d (one_less (checked t d)) fit refl refl refl refl refl (grind (lengths)) refl
+
+-- The end of a check that aborts nothing. Either it has passed, or it was not about the present run.
+pub ends_check : (w new : World) (p t i born : ℕ) → Inv w → hand w p ≡ Checking t i born → new.desk ≡ one_less (checked t w.desk)
+    → new.hands ≡ set w.hands p Free → new.seen ≡ w.seen → new.filed ≡ w.filed → new.owner ≡ w.owner → new.lead ≡ w.lead → new.alone ≡ w.alone
+    → new.notes ≡ w.notes
+    → (new.past ≡ w.past) ⊎ ((e : Event) × (new.past ≡ e ∷ w.past) × ((r : ℕ) (reads : List ℕ) → harms reads r e ≡ true → ⊥))
+    → (stands w.desk t ≡ Executed → i ≡ turn w.desk t → Calm (w.seen t i) born t new.past → Stands_on new t i) → Inv new
+ends_check w new p t i born inv at desk hands seen filed owner lead alone notes past mine =
+    let old : Holds w p (Checking t i born) = subst (Holds w p) at (inv.holds p) in
+    let drift : Drift All w.desk new.desk = subst (Drift All w.desk) (sym desk) (drift_less_checks t w.desk inv.fit) in
+    let same_ : (r : ℕ) → (stands new.desk r ≡ stands w.desk r) × (turn new.desk r ≡ turn w.desk r) =
+        λ r. (ap (λ d. stands d r) desk, ap (λ d. turn d r) desk) in
+    let other_ : (q : ℕ) → q ≢ p → hand new q ≡ hand w q = λ q other. ap (λ l. get_or l q Free) hands ∙ hand_other w.hands p q Free other in
+    let plan : (x : ℕ) → Plan w new p x All All = λ x. calm_plan w new p x inv drift same_ seen other_ owner filed (λ _ _. lead) past notes
+        (λ r reads less it. elim it [
+            inl s ↦ elim (subst (λ x. says x r reads) at s) [ inl a ↦ absurd (meets_none reads a.1) | inr b ↦ absurd b ]
+          | inr (inl l) ↦ inr (inr (inl (subst (λ x. lead_says x r reads) (sym lead) l)))
+          | inr (inr a) ↦ inr (inr (inr (a.0, alone ∙ a.1, a.2)))
+          ]) in
+    let far = shift inv (plan w.desk.count) in
+    let count : w.desk.count ≡ new.desk.count = sym drift.count in
+    carried inv (shift inv (plan t)) (λ r j n other is. other (grind_qf (sym at ∙ is)))
+      (free_now (hand new p) (ap (λ l. get_or l p Free) hands ∙ hand_now w.hands p (Checking t i born) Free at refl))
+      (subst (Leads new) (sym lead) (leads_calm w new drift same_ owner w.lead inv.leads))
+      (λ less done.
+        let done_ = sym (same_ t).0 ∙ done in
+        let had = inv.fine t old.0 done_ in
+        (ap (λ f. f t) filed ∙ had.0 ∙ ap Some (sym (same_ t).1),
+         subst (Stands_on new t) (sym (same_ t).1)
+          (stands_on far t (turn w.desk t) old.0 (apart t w.desk.count old.0) had.0
+            (λ n is calm.
+              let it = same_check t i born (turn w.desk t) n (sym at ∙ is) in
+              subst (Stands_on new t) it.0 (mine done_ it.0 (subst (λ x. Calm (w.seen t x) born t new.past) (sym it.0)
+                (subst (λ x. Calm (w.seen t (turn w.desk t)) x t new.past) (sym it.1) calm))))
+            had.1)))
+      (λ less done doubt_. drift.low t tt (inv.low t) less done doubt_)
+      (λ f is. ap (λ d. d.resting) desk ∙ inv.rests f (sym alone ∙ is))
+  where
+    same_check : (a b c d e : ℕ) → Checking a b c ≡ Checking a d e → (b ≡ d) × (c ≡ e)
+    same_check a b c d e is = (grind_qf (is), grind_qf (is))
+    free_now : (x : Hand) → x ≡ Free → Holds new p x
+    free_now x is = subst (Holds new p) (sym is) tt
+
+pub inv_passes : (w : World) (p t i born : ℕ) → Inv w → May w (Passes p t i born) → Inv (after w (Passes p t i born))
+inv_passes w p t i born inv at =
+    let new = after w (Passes p t i born) in
+    let old : Holds w p (Checking t i born) = subst (Holds w p) at (inv.holds p) in
+    ends_check w new p t i born inv at refl refl refl refl refl refl refl refl
+      (inr (Passed t i born, refl, λ _ _ harm. absurd (grind_qf (harm))))
+      (λ _ _ calm. inr (inl (born, inr (inr old.1, (length w.past, inl (refl, refl))), calm)))
+
+pub inv_lapses : (w : World) (p t i born : ℕ) → Inv w → May w (Lapses p t i born) → Inv (after w (Lapses p t i born))
+inv_lapses w p t i born inv (at, not_) =
+    ends_check w (after w (Lapses p t i born)) p t i born inv at refl refl refl refl refl refl refl refl (inl refl)
+      (λ done is _. absurd (grind_qf (sym not_ ∙ refutes_so w.desk t i done is)))
+
+pub inv_refutes : (w : World) (p t i born : ℕ) → Inv w → May w (Refutes p t i born) → Inv (after w (Refutes p t i born))
+inv_refutes w p t i born inv (at, yes_) =
+    let h = Refuted t i [] in
+    let new = after w (Refutes p t i born) in
+    let old : Holds w p (Checking t i born) = subst (Holds w p) at (inv.holds p) in
+    let is = refuses w.desk t i yes_ in
+    let here : hand new p ≡ h = hand_now w.hands p (Checking t i born) h at refl in
+    let drift = drift_now t Aborting w.desk inv.fit in
+    let to = now_at t Aborting w.desk inv.fit old.0 in
+    let owner_ : (r : ℕ) → But t r → new.owner r ≡ w.owner r = λ r. put_other w.owner t r (Some p) in
+    let idle : stands w.desk t ≢ Executing = λ x. absurd (grind_qf (sym is.0 ∙ x)) in
+    let plan = busy_plan w new p t inv (mine_idle w p t idle (λ x. absurd (grind_qf (sym is.0 ∙ x)))) (free_idle w t inv idle) drift refl
+        (λ q. hand_other w.hands p q h) owner_ refl (λ _ _. refl) (inl refl) refl
+        (λ r reads less _ it. elim it [
+            inl s ↦ elim (subst (λ x. says x r reads) at s) [ inl a ↦ absurd (meets_none reads a.1) | inr b ↦ absurd b ]
+          | inr (inl l) ↦ inr (inr (inl l))
+          | inr (inr a) ↦ inr (inr (inr a))
+          ]) in
+    carried inv (shift inv plan) (λ r j n other x. other (grind_qf (sym at ∙ x)))
+      (subst (Holds new p) (sym here) (old.0, is.1, to, put_at w.owner t (Some p), λ _ off. absurd off))
+      (leads_on w new t drift owner_ (λ x _. idle x) w.lead inv.leads)
+      (λ _ done. absurd (grind_qf (sym to ∙ done))) (λ _ done. absurd (grind_qf (sym to ∙ done))) inv.rests
+
+-- A run is handed to p.
+pub runs_now : (w : World) (p t : ℕ) (h : Hand) (d : Scheduler) → Inv w → t < w.desk.count → p < length w.hands → hand w p ≡ h
+    → ((r i n : ℕ) → r ≢ t → h ≡ Checking r i n → ⊥) → Mine w p t → (stands w.desk t ≢ Executing)
+    → Drift (But t) w.desk d → d.resting ≡ w.desk.resting
+    → ((r : ℕ) (reads : List ℕ) → r < w.desk.count → r ≢ t → says h r reads → in_doubt d r ≡ true)
+    → Inv (given p (Execute t (turn d t)) (at_desk (handed_run t d) w))
+runs_now w p t h d inv less room at unchecked mine idle drift resting news =
+    let i = turn d t in
+    let e = handed_run t d in
+    let new = given p (Execute t i) (at_desk e w) in
+    let less_ : t < d.count = subst (λ x. t < x) (sym drift.count) less in
+    let here : hand new p ≡ Handed t i = hand_here w.hands p (Handed t i) room in
+    let one = drift_now t Executing d drift.fit in
+    let more = drift_then one (drift_sure t (now t Executing d) e one.fit refl) in
+    let drift_ = drift_then drift more in
+    let to : stands e t ≡ Executing = now_at t Executing d drift.fit less_ in
+    let owner_ : (r : ℕ) → But t r → new.owner r ≡ w.owner r = λ r. put_other w.owner t r (Some p) in
+    let plan = busy_plan w new p t inv mine (free_idle w t inv idle) drift_ refl (λ q. hand_other w.hands p q (Handed t i)) owner_ refl
+        (λ _ _. refl) (inl refl) refl
+        (λ r reads under other it. elim it [
+            inl s ↦ inl (more.doubts r other (news r reads under other (subst (λ x. says x r reads) at s)))
+          | inr (inl l) ↦ inr (inr (inl l))
+          | inr (inr a) ↦ inr (inr (inr a))
+          ]) in
+    carried inv (shift inv plan) (λ r j n other x. unchecked r j n other (sym at ∙ x))
+      (subst (Holds new p) (sym here) (less_, omega, λ _. (to, put_at w.owner t (Some p))))
+      (leads_on w new t drift_ owner_ (λ x _. idle x) w.lead inv.leads)
+      (λ _ done. absurd (grind_qf (sym to ∙ done))) (λ _ done. absurd (grind_qf (sym to ∙ done))) (λ f is. resting ∙ inv.rests f is)
+
+pub free_says : (r : ℕ) (reads : List ℕ) (A : Type 0) → says Free r reads → A
+free_says r reads A (inl a) = absurd (meets_none reads a.1)
+free_says r reads A (inr b) = absurd b
+
+pub drift_ahead : {U : ℕ → Type 0} (check run : ℕ) (d : Scheduler) → Fit d → d.validation_index ≤ check
+    → ((r : ℕ) → U r → Between d.validation_index check r → Doubtful d r → ⊥) → Drift U d (one_more (moved_to check run d))
+drift_ahead check run d fit more skipped =
+    drift_then (drift_moved check run d fit more skipped)
+      (drift_same (moved_to check run d) (one_more (moved_to check run d)) fit refl refl refl refl refl refl refl)
+
+pub inv_runs : (w : World) (p t i : ℕ) (d : Scheduler) → Inv w → May w (Runs p t i d) → Inv (after w (Runs p t i d))
+inv_runs w p t i d inv (room, at, (_, (check, skipped, _, less, _, ready, turn_, is))) =
+    let mid = one_more (moved_to check (suc t) w.desk) in
+    subst (λ x. Inv (given p (Execute t x) (at_desk d w))) (sym turn_)
+      (subst (λ x. Inv (given p (Execute t (turn w.desk t)) (at_desk x w))) (sym is)
+        (runs_now w p t Free mid inv less room at (λ r j n _ x. absurd (grind_qf (x)))
+          (mine_idle w p t (λ x. absurd (grind_qf (sym ready ∙ x))) (λ x. absurd (grind_qf (sym ready ∙ x)))) (λ x. absurd (grind_qf (sym ready ∙ x)))
+          (drift_ahead check (suc t) w.desk inv.fit skipped.0 (λ r _. skipped.2 r)) refl
+          (λ r reads _ _ s. free_says r reads (in_doubt mid r ≡ true) s)))
+
+pub inv_rechecks : (w : World) (p t i : ℕ) (d : Scheduler) → Inv w → May w (Rechecks p t i d) → Inv (after w (Rechecks p t i d))
+inv_rechecks w p t i d inv (room, at, (_, (run, skipped, less, (done, doubt_), turn_, is))) =
+    let mid = one_more (moved_to (suc t) run w.desk) in
+    let under : t < w.desk.count = omega (less) in
+    let idle : stands w.desk t ≢ Executing = λ x. absurd (grind_qf (sym done ∙ x)) in
+    subst (λ x. Inv (given p (Validate t x) (at_desk d w))) (sym turn_)
+      (subst (λ x. Inv (given p (Validate t (turn w.desk t)) (at_desk x w))) (sym is)
+        (checks_now w p t Free mid inv under room at (λ r j n x. absurd (grind_qf (x)))
+          (mine_idle w p t idle (λ x. absurd (grind_qf (sym done ∙ x)))) (free_idle w t inv idle) (λ x _. idle x)
+          (drift_ahead (suc t) run w.desk inv.fit (omega (skipped.0)) (λ r other between it. skipped.2 r (between.0, omega (between.1, other)) it))
+          (inv.fine t under done).0 refl (λ r reads _ _ s. free_says r reads (in_doubt mid r ≡ true) s)))
+
+-- A worker that finds nothing to do.
+pub idles : (w : World) (p : ℕ) (d : Scheduler) → Inv w → hand w p ≡ Free → Drift All w.desk d
+    → ((r : ℕ) → (stands d r ≡ stands w.desk r) × (turn d r ≡ turn w.desk r)) → d.resting ≡ w.desk.resting → Inv (at_desk d w)
+idles w p d inv at drift same_ resting =
+    let new = at_desk d w in
+    settle_calm w new p inv drift
+      (λ t. calm_plan w new p t inv drift same_ refl (λ _ _. refl) refl refl (λ _ _. refl) (inl refl) refl
+        (λ r reads less it. elim it [
+            inl s ↦ free_says r reads (Pending new r reads) (subst (λ x. says x r reads) at s)
+          | inr (inl l) ↦ inr (inr (inl l))
+          | inr (inr a) ↦ inr (inr (inr a))
+          ]))
+      (λ r i n is. absurd (grind_qf (sym at ∙ is))) (λ _. subst (Holds new p) (sym at) tt)
+      (leads_calm w new drift same_ refl w.lead inv.leads) (λ f is. resting ∙ inv.rests f is)
+
+pub idles_ahead : (w : World) (p check run : ℕ) (d : Scheduler) → Inv w → hand w p ≡ Free → Skipped w.desk check run → d ≡ moved_to check run w.desk
+    → Inv (at_desk d w)
+idles_ahead w p check run d inv at skipped is =
+    subst (λ x. Inv (at_desk x w)) (sym is)
+      (idles w p (moved_to check run w.desk) inv at (drift_moved check run w.desk inv.fit skipped.0 (λ r _. skipped.2 r)) (λ _. (refl, refl)) refl)
+
+pub inv_idles : (w : World) (p : ℕ) (task : Task) (d : Scheduler) → Inv w → May w (Idles p task d) → Inv (after w (Idles p task d))
+inv_idles w p Wait d inv (at, _, inl (_, is)) = subst (λ x. Inv (at_desk x w)) (sym is) inv
+inv_idles w p Wait d inv (at, _, inr (_, (check, run, skipped, _, _, is))) = idles_ahead w p check run d inv at skipped is
+inv_idles w p Done d inv (at, _, (_, (check, run, skipped, _, _, is))) = idles_ahead w p check run d inv at skipped is
+inv_idles w p (Execute t i) d inv (_, off, _) = absurd (elim off [ inl x ↦ grind_qf (x) | inr x ↦ grind_qf (x) ])
+inv_idles w p (Validate t i) d inv (_, off, _) = absurd (elim off [ inl x ↦ grind_qf (x) | inr x ↦ grind_qf (x) ])
+
+-- The one that was refuted runs again, at once or later.
+abbrev pub rerun_task : (p t : ℕ) (d : Scheduler) → World → Bool → Bool → World
+rerun_task p t d w a b =
+    let out = cond {A = Task × Scheduler} a
+        (cond {A = Task × Scheduler} b (Wait, one_less (back_to t d)) (Execute t (turn d t), handed_run t d)) (Wait, one_less d) in
+    given p out.0 (at_desk out.1 w)
+
+pub inv_reruns : (w : World) (p t i : ℕ) (told : List ℕ) → Inv w → May w (Reruns p t i told) → Inv (after w (Reruns p t i told))
+inv_reruns w p t i told inv at = go (ltb t d.execution_index && not d.halted) d.resting
+  where
+    h : Hand
+    h = Refuted t i told
+    one : Scheduler
+    one = doubt_all told w.desk
+    two : Scheduler
+    two = now t Ready (checked t one)
+    d : Scheduler
+    d = next_turn t two
+    old : Holds w p h
+    old = subst (Holds w p) at (inv.holds p)
+    fit1 : Fit one
+    fit1 = fit_doubt_all told w.desk inv.fit
+    count1 : one.count ≡ w.desk.count
+    count1 = (drift_doubt_all {U = All} told w.desk inv.fit).count
+    drift2 : Drift (But t) one two
+    drift2 = drift_then (drift_same one (checked t one) fit1 refl refl refl refl refl (grind (lengths)) refl)
+        (drift_now t Ready (checked t one) (grind (fit1, lengths)))
+    drift : Drift (But t) w.desk d
+    drift = drift_then (drift_doubt_all told w.desk inv.fit) (drift_then drift2 (drift_turn t (suc (turn two t)) two drift2.fit omega))
+    ready : stands d t ≡ Ready
+    ready = now_at t Ready (checked t one) (grind (fit1, lengths)) (subst (λ n. t < n) (sym count1) old.0)
+    resting_ : one.resting ≡ w.desk.resting
+    resting_ = ap (λ x. x.resting) (frame_doubt told w.desk)
+    told_ : (r : ℕ) (reads : List ℕ) → r < w.desk.count → says h r reads → in_doubt d r ≡ true
+    told_ r reads less (inl a) = absurd (meets_none reads a.1)
+    told_ r reads less (inr b) = doubted_in told r w.desk inv.fit less b
+    not_check : (r j n : ℕ) → h ≡ Checking r j n → ⊥
+    not_check r j n is = absurd (grind_qf (is))
+    done_not : stands d t ≢ Executed
+    done_not x = absurd (grind_qf (sym ready ∙ x))
+    go : (a b : Bool) → Inv (rerun_task p t d w a b)
+    go true true =
+        drops w p t h (one_less (back_to t d)) inv old.0 at not_check old.3
+          (drift_then drift (drift_same d (one_less (back_to t d)) drift.fit refl refl refl refl refl refl refl)) done_not resting_
+          (λ r reads less _ s. told_ r reads less s)
+    go true false =
+        runs_now w p t h d inv old.0 (in_range w.hands p h at refl) at (λ r j n _. not_check r j n) (mine_own w p t old.3)
+          (λ x. absurd (grind_qf (sym old.2 ∙ x))) drift resting_ (λ r reads less _ s. told_ r reads less s)
+    go false b =
+        drops w p t h (one_less d) inv old.0 at not_check old.3
+          (drift_then drift (drift_same d (one_less d) drift.fit refl refl refl refl refl refl refl)) done_not resting_
+          (λ r reads less _ s. told_ r reads less s)

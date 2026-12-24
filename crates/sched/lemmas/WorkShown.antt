@@ -1,0 +1,79 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Scheduling use Between, Doubtful, Next, handed_run, in_doubt, moved_to, one_more, stands, turn
+from Rattle.sched.specs.Working use Free, Idle, Opens, Reached, World, after, open_, then_
+from Rattle.sched.specs.Working.Move use Begins, Closes, Files, Finishes, Runs, Settles
+from Rattle.sched.types use scheduler-Scheduler as Scheduler
+from Rattle.sched.types.scheduler-Status use Executed, Kept, Ready
+from Rattle.sched.types.scheduler-Task use Done
+from RattleGenerated.Prelude use None, Some, [], false, inl, inr, true, ℕ, ◌∷◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from std.Path use refl
+
+-- The rules leave room for a block to end: here one of a single transaction, run by a single worker.
+abbrev pub fresh : Scheduler
+fresh = record {
+  count = 1; execution_index = 0; validation_index = 0; active = 0; status = Ready ∷ []; incarnation = 0 ∷ []; doubted = false ∷ [];
+  checking = 0 ∷ []; dependents = [] ∷ []; kept = 0; owed = 1; halted = false; resting = false;
+}
+
+abbrev pub alone_ : World
+alone_ = record {
+  desk = fresh; hands = Free ∷ []; lead = Idle; filed = λ _. None; notes = []; alone = None; past = []; seen = λ _ _. 7 ∷ []; owner = λ _. None;
+}
+
+abbrev pub taken_ : Scheduler
+taken_ = handed_run 0 (one_more (moved_to 0 1 fresh))
+
+abbrev pub w1 : World
+w1 = after alone_ (Runs 0 0 0 taken_)
+
+abbrev pub w2 : World
+w2 = after w1 (Begins 0 0 0)
+
+abbrev pub w3 : World
+w3 = after w2 (Closes 0 0 0 0 0)
+
+abbrev pub w4 : World
+w4 = after w3 (Files 0 0 0 0 0 [] false [])
+
+abbrev pub w5 : World
+w5 = after w4 (Finishes 0 0 0 0 false [])
+
+abbrev pub w6 : World
+w6 = after w5 (Settles 0)
+
+pub nothing : (low : ℕ) (A : ℕ → Type 0) → (t : ℕ) → (low ≤ t) × (t < low) → A t → ⊥
+nothing low A t between _ = absurd (omega (between))
+
+pub starts : Opens alone_
+starts =
+    ((refl, refl, refl, refl, refl), refl, refl, refl, refl, refl, free, refl, all)
+  where
+    free : (p : ℕ) → get_or (Free ∷ []) p Free ≡ Free
+    free zero = refl
+    free (suc zero) = refl
+    free (suc (suc p)) = refl
+    all : (t : ℕ) → t < 1
+        → (get_or fresh.dependents t [] ≡ [])
+          × ((stands fresh t ≡ Ready) ⊎ (stands fresh t ≡ Kept)
+             ⊎ ((stands fresh t ≡ Executed) × (in_doubt fresh t ≡ true) × (alone_.filed t ≡ Some (turn fresh t))))
+    all zero _ = (refl, inl refl)
+    all (suc t) less = absurd (omega (less))
+
+pub ends : Reached w6
+ends =
+    then_ w5 (Settles 0) (then_ w4 (Finishes 0 0 0 0 false []) (then_ w3 (Files 0 0 0 0 0 [] false []) (then_ w2 (Closes 0 0 0 0 0) (then_ w1 (Begins 0 0 0)
+      (then_ alone_ (Runs 0 0 0 taken_) (open_ alone_ starts)
+        (omega, refl, (λ rest. absurd (grind_qf (rest.0)),
+          (0, (omega, omega, λ t b. nothing 0 (Doubtful fresh) t b, λ t b. nothing 0 (λ x. stands fresh x ≡ Ready) t b), omega, omega, refl, refl, refl, refl))))
+      refl) (refl, refl)) (refl, λ late_. absurd (grind_qf (late_)), (λ _ off. absurd off, λ r i _ _ _ off. absurd (grind_qf (off))))) refl)
+      (omega, refl)
+
+pub a_block_ends : (w : World) × (d : Scheduler) × Reached w × Next w.desk Done d × (w.desk.halted ≡ false)
+a_block_ends =
+    (w6, moved_to 1 1 w6.desk, ends, (λ rest. absurd (grind_qf (rest.0)),
+      (1, 1, (omega, omega, sure, λ t b. nothing 1 (λ x. stands w6.desk x ≡ Ready) t b), (omega, inr omega), (refl, inr (refl, refl)), refl)), refl)
+  where
+    sure : (t : ℕ) → Between 0 1 t → Doubtful w6.desk t → ⊥
+    sure zero _ d = absurd (grind_qf (d.0))
+    sure (suc t) b _ = absurd (omega (b))

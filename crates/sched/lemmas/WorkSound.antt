@@ -1,0 +1,299 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Lemmas.Desk use all_woken, fit_wake, frame_doubt, frame_wake, same_is, wake_frame
+from Rattle.sched.specs.Lemmas.WorkDesk use now_at
+from Rattle.sched.specs.Lemmas.WorkDrift use fit_taken
+from Rattle.sched.specs.Lemmas.WorkMoves use parked
+from Rattle.sched.specs.Scheduling use
+    Fit, Skipped, back_to, doubt_all, moved_to, next_turn, now, resume, same, stands, wake, wake_all
+from Rattle.sched.specs.Working use among, keeps
+from Rattle.sched.types use scheduler-Scheduler as Scheduler, scheduler-Status as Status
+from Rattle.sched.types.scheduler-Status use Aborting, Executed, Executing, Kept, Ready, Settled, Suspended
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, inl, inr, length, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Decide use ℕ_discrete
+from native.List use elements, get_or, lengths, set
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub one_kept : Status → ℕ
+one_kept s = cond (same s Kept) 1 0
+
+pub keeps_set : (l : List Status) (t : ℕ) (to : Status) → t < length l → keeps (set l t to) + one_kept (get_or l t Settled) ≡ keeps l + one_kept to
+keeps_set [] t to less = absurd (omega (less))
+keeps_set (s ∷ rest) zero to less = omega
+keeps_set (s ∷ rest) (suc t) to less = omega (keeps_set rest t to omega)
+
+pub keeps_none : (l : List Status) (t : ℕ) → keeps l ≡ 0 → get_or l t Settled ≢ Kept
+keeps_none [] t none is = absurd (grind_qf (is))
+keeps_none (s ∷ rest) zero none is = absurd (omega (none, ap one_kept is))
+keeps_none (s ∷ rest) (suc t) none is = keeps_none rest t omega is
+
+pub kept_not : (s : Status) → s ≢ Kept → one_kept s ≡ 0
+kept_not Ready _ = refl
+kept_not Executing _ = refl
+kept_not Executed _ = refl
+kept_not Settled _ = refl
+kept_not Aborting _ = refl
+kept_not Suspended _ = refl
+kept_not Kept other = absurd (other refl)
+
+abbrev pub Waiting : Scheduler → ℕ → Type 0
+Waiting d t = (b : ℕ) × (b < t) × among t (get_or d.dependents b []) × (stands d b ≢ Executed) × (stands d b ≢ Settled)
+
+-- Nobody is forgotten: whoever is ready is still ahead of the index, whoever waits is on the list of an earlier one
+-- that has not finished, and the number of kept ones is right.
+pub record Sound (d : Scheduler) : Type 0 where
+  pub ready : (t : ℕ) → t < d.count → stands d t ≡ Ready → (d.halted ≡ true) ⊎ (d.execution_index ≤ t)
+  pub waits : (t : ℕ) → t < d.count → stands d t ≡ Suspended → Waiting d t
+  pub kept : d.kept ≡ keeps d.status
+
+-- What the desk's other fields hold does not matter for this.
+pub sound_same : (d e : Scheduler) → e.count ≡ d.count → e.status ≡ d.status → e.dependents ≡ d.dependents → e.halted ≡ d.halted
+    → e.execution_index ≡ d.execution_index → e.kept ≡ d.kept → Sound d → Sound e
+sound_same d e count status dependents halted index kept_ s = record {
+  ready = λ t less is. elim (s.ready t (subst (λ n. t < n) count less) (sym (ap (λ l. get_or l t Settled) status) ∙ is)) [
+      inl h ↦ inl (halted ∙ h)
+    | inr l ↦ inr (subst (λ n. n ≤ t) (sym index) l)
+    ];
+  waits = λ t less is.
+      let it = s.waits t (subst (λ n. t < n) count less) (sym (ap (λ l. get_or l t Settled) status) ∙ is) in
+      (it.0, it.1, subst (λ l. among t (get_or l it.0 [])) (sym dependents) it.2,
+       λ x. it.3 (sym (ap (λ l. get_or l it.0 Settled) status) ∙ x), λ x. it.4 (sym (ap (λ l. get_or l it.0 Settled) status) ∙ x));
+  kept = kept_ ∙ s.kept ∙ ap keeps (sym status);
+}
+
+pub sound_doubts : (ts : List ℕ) (d : Scheduler) → Sound d → Sound (doubt_all ts d)
+sound_doubts ts d =
+    let f = frame_doubt ts d in
+    sound_same d (doubt_all ts d) (ap (λ x. x.count) f) (ap (λ x. x.status) f) (ap (λ x. x.dependents) f) (ap (λ x. x.halted) f)
+      (ap (λ x. x.execution_index) f) (ap (λ x. x.kept) f)
+
+pub sound_moved : (check run : ℕ) (d : Scheduler) → Skipped d check run → Sound d → Sound (moved_to check run d)
+sound_moved check run d skipped s = record {
+  ready = λ t less is. elim (s.ready t less is) [
+      inl h ↦ inl h
+    | inr l ↦ inr (elim (less_or t run) [ inl under ↦ absurd (skipped.3 t (l, under) is) | inr over ↦ over ])
+    ];
+  waits = s.waits;
+  kept = s.kept;
+}
+  where
+    less_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    less_or a b = omega
+
+pub now_other : (t r : ℕ) (to : Status) (d : Scheduler) → r ≢ t → stands (now t to d) r ≡ stands d r
+now_other t r to d other = grind (elements, lengths)
+
+pub kept_now : (t : ℕ) (to : Status) (d : Scheduler) → Fit d → t < d.count → to ≢ Kept → stands d t ≢ Kept → d.kept ≡ keeps d.status
+    → d.kept ≡ keeps (set d.status t to)
+kept_now t to d fit less a b was =
+    omega (was, keeps_set d.status t to (subst (λ n. t < n) (sym fit.0) less), kept_not to a, kept_not (stands d t) b)
+
+-- One is taken: it runs, or is taken back.
+pub sound_taken : (t : ℕ) (to : Status) (d : Scheduler) → Fit d → t < d.count → stands d t ≢ Kept → (to ≡ Executing) ⊎ (to ≡ Aborting) → Sound d
+    → Sound (now t to d)
+sound_taken t to d fit less_ not_ which s = record {
+  ready = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ absurd (is_not Ready (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) (subst (λ x. stands (now t to d) x ≡ Ready) e is))
+    | no other ↦ s.ready r less (sym (now_other t r to d other) ∙ is)
+    ];
+  waits = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ absurd (is_not Suspended (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) (subst (λ x. stands (now t to d) x ≡ Suspended) e is))
+    | no other ↦
+        let it = s.waits r less (sym (now_other t r to d other) ∙ is) in
+        (it.0, it.1, it.2, stays it.0 Executed (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) it.3,
+         stays it.0 Settled (λ x. absurd (grind_qf (x))) (λ x. absurd (grind_qf (x))) it.4)
+    ];
+  kept = kept_now t to d fit less_ (λ x. elim which [ inl a ↦ absurd (grind_qf (sym a ∙ x)) | inr a ↦ absurd (grind_qf (sym a ∙ x)) ]) not_ s.kept;
+}
+  where
+    is_not : (x : Status) → Executing ≢ x → Aborting ≢ x → stands (now t to d) t ≡ x → ⊥
+    is_not x a b is = elim which [
+          inl e ↦ a (sym e ∙ sym (now_at t to d fit less_) ∙ is)
+        | inr e ↦ b (sym e ∙ sym (now_at t to d fit less_) ∙ is)
+        ]
+    stays : (b : ℕ) (x : Status) → Executing ≢ x → Aborting ≢ x → stands d b ≢ x → stands (now t to d) b ≢ x
+    stays b x p q was is = elim (ℕ_discrete b t) [
+          yes e ↦ is_not x p q (subst (λ y. stands (now t to d) y ≡ x) e is)
+        | no other ↦ was (sym (now_other t b to d other) ∙ is)
+        ]
+
+-- One is made ready, and the index goes back to it if it has to.
+pub sound_ready : (t index kept_ : ℕ) (d : Scheduler) → Fit d → t < d.count → index ≤ d.execution_index → (d.halted ≡ true) ⊎ (index ≤ t)
+    → kept_ ≡ keeps (set d.status t Ready) → Sound d → Sound (record (now t Ready d) { execution_index = index; kept = kept_ })
+sound_ready t index kept_ d fit less_ back ahead count s = record {
+  ready = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ elim ahead [ inl h ↦ inl h | inr l ↦ inr (omega (e, l)) ]
+    | no other ↦ elim (s.ready r less (sym (now_other t r Ready d other) ∙ is)) [ inl h ↦ inl h | inr l ↦ inr (omega (l, back)) ]
+    ];
+  waits = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ absurd (grind_qf (sym to ∙ subst (λ x. stands (now t Ready d) x ≡ Suspended) e is))
+    | no other ↦
+        let it = s.waits r less (sym (now_other t r Ready d other) ∙ is) in
+        (it.0, it.1, it.2, stays it.0 Executed (λ x. absurd (grind_qf (x))) it.3, stays it.0 Settled (λ x. absurd (grind_qf (x))) it.4)
+    ];
+  kept = count;
+}
+  where
+    to : stands (now t Ready d) t ≡ Ready
+    to = now_at t Ready d fit less_
+    stays : (b : ℕ) (x : Status) → Ready ≢ x → stands d b ≢ x → stands (now t Ready d) b ≢ x
+    stays b x p was is = elim (ℕ_discrete b t) [
+          yes e ↦ p (sym to ∙ subst (λ y. stands (now t Ready d) y ≡ x) e is)
+        | no other ↦ was (sym (now_other t b Ready d other) ∙ is)
+        ]
+
+pub among_snoc : (t : ℕ) (l : List ℕ) → among t (l ++ [ t ])
+among_snoc t [] = inl refl
+among_snoc t (x ∷ rest) = inr (among_snoc t rest)
+
+pub among_more : (r t : ℕ) (l : List ℕ) → among r l → among r (l ++ [ t ])
+among_more r t (x ∷ rest) (inl e) = inl e
+among_more r t (x ∷ rest) (inr it) = inr (among_more r t rest it)
+among_more r t [] it = absurd it
+
+-- One waits for an earlier one that has not finished.
+pub sound_parked : (t b : ℕ) (d : Scheduler) → Fit d → t < d.count → stands d t ≢ Kept → b < t → stands d b ≢ Executed → stands d b ≢ Settled
+    → Sound d → Sound (parked t b d)
+sound_parked t b d fit less_ not_ below x1 x2 s = record {
+  ready = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ absurd (grind_qf (sym to ∙ subst (λ x. stands (now t Suspended d) x ≡ Ready) e is))
+    | no other ↦ s.ready r less (sym (now_other t r Suspended d other) ∙ is)
+    ];
+  waits = λ r less is. elim (ℕ_discrete r t) [
+      yes e ↦ (b, omega (below, e), subst (λ x. among x (get_or (parked t b d).dependents b [])) (sym e)
+          (subst (among t) (sym here) (among_snoc t (get_or d.dependents b []))), stays b Executed (λ x. absurd (grind_qf (x))) x1, stays b Settled (λ x. absurd (grind_qf (x))) x2)
+    | no other ↦
+        let it = s.waits r less (sym (now_other t r Suspended d other) ∙ is) in
+        (it.0, it.1, listed r it.0 it.2, stays it.0 Executed (λ x. absurd (grind_qf (x))) it.3, stays it.0 Settled (λ x. absurd (grind_qf (x))) it.4)
+    ];
+  kept = kept_now t Suspended d fit less_ (λ x. absurd (grind_qf (x))) not_ s.kept;
+}
+  where
+    to : stands (now t Suspended d) t ≡ Suspended
+    to = now_at t Suspended d fit less_
+    here : get_or (parked t b d).dependents b [] ≡ get_or d.dependents b [] ++ [ t ]
+    here = grind (elements, lengths)
+    there : (c : ℕ) → c ≢ b → get_or (parked t b d).dependents c [] ≡ get_or d.dependents c []
+    there c other = grind (elements, lengths)
+    listed : (r c : ℕ) → among r (get_or d.dependents c []) → among r (get_or (parked t b d).dependents c [])
+    listed r c it = elim (ℕ_discrete c b) [
+          yes e ↦ subst (λ x. among r (get_or (parked t b d).dependents x [])) (sym e)
+              (subst (among r) (sym here) (among_more r t (get_or d.dependents b []) (subst (λ x. among r (get_or d.dependents x [])) e it)))
+        | no other ↦ subst (among r) (sym (there c other)) it
+        ]
+    stays : (c : ℕ) (x : Status) → Suspended ≢ x → stands d c ≢ x → stands (now t Suspended d) c ≢ x
+    stays c x p was is = elim (ℕ_discrete c t) [
+          yes e ↦ p (sym to ∙ subst (λ y. stands (now t Suspended d) y ≡ x) e is)
+        | no other ↦ was (sym (now_other t c Suspended d other) ∙ is)
+        ]
+
+-- Waking one.
+abbrev pub Woken : (ts : List ℕ) → (d e : Scheduler) → Type 0
+Woken ts d e =
+    (e.execution_index ≤ d.execution_index)
+    × ((r : ℕ) → r < d.count → stands e r ≡ Ready → (stands d r ≡ Ready) ⊎ (e.execution_index ≤ r))
+    × ((r : ℕ) → r < d.count → stands e r ≡ Suspended → among r ts → ⊥)
+    × (keeps e.status ≡ keeps d.status)
+
+pub beyond : (l : List Status) (t : ℕ) → length l ≤ t → get_or l t Settled ≡ Settled
+beyond l t over = grind (elements, lengths)
+
+pub wake_one : (t : ℕ) (d : Scheduler) → Fit d → Woken (t ∷ []) d (wake t d)
+wake_one t d fit = go (same (stands d t) Suspended) refl
+  where
+    go : (b : Bool) → same (stands d t) Suspended ≡ b → Woken (t ∷ []) d (cond b (back_to t (next_turn t (now t Ready d))) d)
+    go false is = (omega, λ r _ ready. inl ready, λ r _ waits it. elim it [
+          inl e ↦ absurd (grind_qf (is, subst (λ x. stands d x ≡ Suspended) e waits))
+        | inr off ↦ absurd off
+        ], refl)
+    go true is =
+        let was = same_is (stands d t) Suspended is in
+        (omega, λ r _ ready. elim (ℕ_discrete r t) [
+              yes e ↦ inr (omega (e))
+            | no other ↦ inl (sym (now_other t r Ready d other) ∙ ready)
+            ],
+         λ r less waits it. elim it [
+              inl e ↦ absurd (grind_qf (sym (now_at t Ready d fit (subst (λ x. x < d.count) e less)) ∙ subst (λ x. stands (now t Ready d) x ≡ Suspended) e waits))
+            | inr off ↦ absurd off
+            ],
+         kept_same was)
+      where
+        less_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+        less_or a b = omega
+        kept_same : stands d t ≡ Suspended → keeps (set d.status t Ready) ≡ keeps d.status
+        kept_same was = elim (less_or t (length d.status)) [
+              inl less ↦ omega (keeps_set d.status t Ready less, ap one_kept was)
+            | inr over ↦ absurd (grind_qf (sym was ∙ beyond d.status t over))
+            ]
+
+pub wake_many : (ts : List ℕ) (d : Scheduler) → Fit d → Woken ts d (wake_all ts d)
+wake_many [] d fit = (omega, λ _ _ ready. inl ready, λ _ _ _ off. off, refl)
+wake_many (t ∷ rest) d fit =
+    let one = wake_one t d fit in
+    let fit_ = fit_wake t d fit in
+    let more = wake_many rest (wake t d) fit_ in
+    let count : (wake t d).count ≡ d.count = ap (λ x. x.count) (wake_frame t d) in
+    (omega (one.0, more.0),
+     λ r less ready. elim (more.1 r (subst (λ n. r < n) (sym count) less) ready) [
+        inl was ↦ elim (one.1 r less was) [ inl it ↦ inl it | inr l ↦ inr (omega (l, more.0)) ]
+      | inr l ↦ inr l
+      ],
+     λ r less waits it. elim it [
+        inl e ↦ elim (all_woken rest r (wake t d) fit_) [
+            inl still ↦ one.2 r less (sym still.0 ∙ waits) (inl e)
+          | inr up ↦ absurd (grind_qf (up, waits))
+          ]
+      | inr l ↦ more.2 r (subst (λ n. r < n) (sym count) less) waits l
+      ],
+     more.3 ∙ one.3)
+
+-- One has finished, and who waited for it is made ready.
+pub sound_ended : (t kept_ : ℕ) (to : Status) (d : Scheduler) → Fit d → t < d.count → (to ≡ Executed) ⊎ (to ≡ Settled)
+    → kept_ ≡ keeps (set d.status t to) → Sound d → (e : Scheduler) → e.count ≡ d.count → e.status ≡ set d.status t to → e.dependents ≡ d.dependents
+    → e.halted ≡ d.halted → e.execution_index ≡ d.execution_index → e.kept ≡ kept_ → Fit e → Sound (resume t e)
+sound_ended t kept_ to d fit less_ which counted s e count status dependents halted index keeps_ fit_ = record {
+  ready = λ r less is.
+      let under = subst (λ n. r < n) (ap (λ x. x.count) frame) less in
+      elim (all.1 r under is) [
+          inl was ↦ elim (s.ready r (subst (λ n. r < n) count under) (old r Ready (λ x. elim which [ inl a ↦ absurd (grind_qf (sym a ∙ x)) | inr a ↦ absurd (grind_qf (sym a ∙ x)) ]) was).0) [
+              inl h ↦ inl (ap (λ x. x.halted) frame ∙ halted ∙ h)
+            | inr l ↦ inr (omega (all.0, index, l))
+            ]
+        | inr l ↦ inr l
+        ];
+  waits = λ r less is.
+      let under = subst (λ n. r < n) (ap (λ x. x.count) frame) less in
+      let was : stands e r ≡ Suspended = elim (all_woken ts r mid (fit_taken t e fit_)) [ inl still ↦ sym still.0 ∙ is | inr up ↦ up.0 ] in
+      let had = old r Suspended (λ x. elim which [ inl a ↦ absurd (grind_qf (sym a ∙ x)) | inr a ↦ absurd (grind_qf (sym a ∙ x)) ]) was in
+      let it = s.waits r (subst (λ n. r < n) count under) had.0 in
+      let listed : among r (get_or e.dependents it.0 []) = subst (λ l. among r (get_or l it.0 [])) (sym dependents) it.2 in
+      let other : it.0 ≢ t = λ x. all.2 r under is (subst (λ y. among r (get_or e.dependents y [])) x listed) in
+      (it.0, it.1, subst (λ l. among r (get_or l it.0 [])) (sym (ap (λ x. x.dependents) frame)) (subst (among r) (sym (there it.0 other)) listed),
+       still_not it.0 Executed other (λ x. absurd (grind_qf (x))) it.3, still_not it.0 Settled other (λ x. absurd (grind_qf (x))) it.4);
+  kept = ap (λ x. x.kept) frame ∙ keeps_ ∙ counted ∙ sym (ap keeps status) ∙ sym all.3;
+}
+  where
+    ts : List ℕ
+    ts = get_or e.dependents t []
+    mid : Scheduler
+    mid = record e { dependents = set e.dependents t [] }
+    frame : resume t e ≡ record mid {
+        status = (wake_all ts mid).status;
+        incarnation = (wake_all ts mid).incarnation;
+        execution_index = (wake_all ts mid).execution_index
+      }
+    frame = frame_wake ts mid
+    all : Woken ts mid (wake_all ts mid)
+    all = wake_many ts mid (fit_taken t e fit_)
+    there : (c : ℕ) → c ≢ t → get_or (set e.dependents t []) c [] ≡ get_or e.dependents c []
+    there c other = grind (elements, lengths)
+    old : (r : ℕ) (x : Status) → to ≢ x → stands e r ≡ x → (stands d r ≡ x) × (r ≢ t)
+    old r x not_ is =
+        let was : stands (now t to d) r ≡ x = sym (ap (λ l. get_or l r Settled) status) ∙ is in
+        let other : r ≢ t = λ y. not_ (sym (now_at t to d fit less_) ∙ subst (λ z. stands (now t to d) z ≡ x) y was) in
+        (sym (now_other t r to d other) ∙ was, other)
+    still_not : (c : ℕ) (x : Status) → c ≢ t → Ready ≢ x → stands d c ≢ x → stands (wake_all ts mid) c ≢ x
+    still_not c x other not_ was is = elim (all_woken ts c mid (fit_taken t e fit_)) [
+          inl still ↦ was (sym (now_other t c to d other) ∙ sym (ap (λ l. get_or l c Settled) status) ∙ sym still.0 ∙ is)
+        | inr up ↦ not_ (sym up.1 ∙ is)
+        ]

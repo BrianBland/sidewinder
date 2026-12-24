@@ -1,0 +1,189 @@
+from Prim.Native.Nat use suc
+from Rattle.sched.specs.Lemmas.WorkCarry use carried
+from Rattle.sched.specs.Lemmas.WorkDrift use But, Drift_refl
+from Rattle.sched.specs.Lemmas.WorkInvariant use Holds, Inv, Leads, Pending, Stands_on, lead_says, says
+from Rattle.sched.specs.Lemmas.WorkQuiet use
+    inv_begins, inv_changes, inv_closes, inv_enters, inv_lead_changes, inv_lead_tells, inv_publishes, inv_restarts,
+    inv_retracts, inv_tells, inv_writes, leads_same, hand_now, hand_other, says_here
+from Rattle.sched.specs.Lemmas.WorkDesk use about_but, safe_but, put_at, put_other
+from Rattle.sched.specs.Lemmas.WorkMoves use
+    inv_doubts, inv_quits, inv_quits_later, inv_waits, inv_waits_later, mine_own
+from Rattle.sched.specs.Lemmas.WorkTurns use inv_finishes
+from Rattle.sched.specs.Lemmas.WorkCount use Counted, counts, crew, crew_none, lead_load, load
+from Rattle.sched.specs.Lemmas.WorkLead use
+    inv_asks, inv_claims, inv_gives_back, inv_halts, inv_lands, inv_lands_alone, inv_lead_doubts, inv_releases,
+    inv_rests, inv_settles, inv_settles_kept, inv_wakes, mine_none
+from Rattle.sched.specs.Lemmas.WorkTasks use
+    free_says, inv_idles, inv_lapses, inv_passes, inv_rechecks, inv_refutes, inv_reruns, inv_runs
+from Rattle.sched.specs.Lemmas.WorkShift use Mine, Plan, shift
+from Rattle.sched.specs.Scheduling use Next, stands, turn
+from Rattle.sched.specs.Working use
+    Claimed, Closing, Free, Hand, Idle, Lead, Leading, May, Move, Reported, Opens, Reached, Vouched, World, open_,
+    then_, after, hand, meets
+from Rattle.sched.specs.Working.Move use
+    Asks, Begins, Changes, Claims, Closes, Doubts, Enters, Files, Finishes, GivesBack, Halts, Idles, Lands,
+    LandsAlone, Lapses, LeadChanges, LeadDoubts, LeadTells, Passes, Publishes, Quits, QuitsLater, Rechecks, Refutes,
+    Releases, Reruns, Restarts, Rests, Retracts, Runs, Settles, SettlesKept, Tells, Waits, WaitsLater, Wakes, Writes
+from Rattle.sched.types.scheduler-Task use Done
+from Rattle.sched.types use scheduler-Scheduler as Scheduler
+from Rattle.sched.types.scheduler-Status use Executed
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Decide use ℕ_discrete
+from native.List use get_or
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The end of a run, under the lock of its slot: the ledger gets its reads and its changes.
+pub inv_files : (w : World) (p t i born mark : ℕ) (pend : List ℕ) (overtaken : Bool) (readers : List ℕ) → Inv w
+    → May w (Files p t i born mark pend overtaken readers) → Inv (after w (Files p t i born mark pend overtaken readers))
+inv_files w p t i born mark pend overtaken readers inv (at, seen_, names) =
+    let old_h = Closing t i born mark pend in
+    let h = Reported t i born overtaken readers in
+    let new = after w (Files p t i born mark pend overtaken readers) in
+    let old : Holds w p old_h = subst (Holds w p) at (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p old_h h at refl in
+    let mine : Mine w p t = elim old.0.2 [
+          inl a ↦ mine_own w p t a.1
+        | inr b ↦ mine_none w p t (subst (Leads w) b.1 inv.leads).3
+        ] in
+    let filed_ : (r : ℕ) → But t r → new.filed r ≡ w.filed r = λ r. put_other w.filed t r (Some i) in
+    let plan : Plan w new p t (But t) (But t) = record {
+          drift = Drift_refl w.desk inv.fit;
+          wide = λ _ other. other;
+          free = safe_but {w = w} {p = p} mine;
+          doubts = λ _ _ was. was;
+          about = about_but w new p t mine;
+          waited = λ _ _ _ _ _. (refl, refl, refl);
+          seen = refl;
+          hands = λ q. hand_other w.hands p q h;
+          owner = λ _ _. refl;
+          filed = filed_;
+          past = inl refl;
+          notes = inr ((t, pend), refl);
+          news = λ r reads less other it. elim it [
+              inl s ↦ elim (subst (λ x. says x r reads) at s) [
+                  inl a ↦ inr (t, pend, refl, a.0, a.1, λ j filed is.
+                    says_here new h here (inr (names.1 r j a.0 less filed (subst (λ x. meets x pend ≡ true) is a.1))))
+                | inr b ↦ absurd b
+                ]
+            | inr rest ↦ inl (inr (inr rest))
+            ];
+        } in
+    let still : Pending w t (w.seen t i) → Pending new t (w.seen t i) = λ it. elim it [
+          inl doubt_ ↦ inl doubt_
+        | inr (inl s) ↦ elim (ℕ_discrete s.0 p) [
+              yes e ↦ elim (subst (λ x. says x t (w.seen t i)) (ap (hand w) e ∙ at) s.1) [ inl a ↦ absurd (omega (a.0)) | inr b ↦ absurd b ]
+            | no other ↦ inr (inl (s.0, subst (λ x. says x t (w.seen t i)) (sym (hand_other w.hands p s.0 h other)) s.1))
+            ]
+        | inr (inr rest) ↦ inr (inr rest)
+        ] in
+    carried inv (shift inv plan) (λ r j n _ is. absurd (grind_qf (sym at ∙ is)))
+      (subst (Holds new p) (sym here) (old.0, names.0, λ now_. let was = old.2 now_ in
+        (put_at w.filed t (Some i), was.0, elim was.1 [
+            inl (inl calm) ↦ inl (inl calm)
+          | inl (inr news) ↦ inl (inr (still news))
+          | inr late_ ↦ inr (seen_ late_)
+          ])))
+      (leads_same w new refl refl w.lead inv.leads) (λ _ done. absurd (grind_qf (sym old.0.1 ∙ done))) (inv.low t) inv.rests
+
+pub inv_opens : (w : World) → Opens w → Inv w
+inv_opens w (fit, idle, alone, _, _, low, free, _, all) = record {
+  fit = fit;
+  holds = λ q. subst (Holds w q) (sym (free q)) tt;
+  leads = subst (Leads w) (sym idle) tt;
+  fine = λ r less done. elim (all r less).1 [
+      inl x ↦ absurd (grind_qf (sym x ∙ done))
+    | inr (inl x) ↦ absurd (grind_qf (sym x ∙ done))
+    | inr (inr x) ↦ (x.2, inl (inl x.1))
+    ];
+  low = λ r _ _ _. omega (low);
+  rests = λ f x. absurd (grind_qf (sym alone ∙ x));
+}
+
+pub inv_moves : (w : World) (m : Move) → Inv w → May w m → Inv (after w m)
+inv_moves w (Idles p task d) = inv_idles w p task d
+inv_moves w (Runs p t i d) = inv_runs w p t i d
+inv_moves w (Rechecks p t i d) = inv_rechecks w p t i d
+inv_moves w (Begins p t i) = inv_begins w p t i
+inv_moves w (Restarts p t i born mark pend told) = inv_restarts w p t i born mark pend told
+inv_moves w (Changes p t i born mark pend told keys) = inv_changes w p t i born mark pend told keys
+inv_moves w (Tells p t i born mark pend readers) = inv_tells w p t i born mark pend readers
+inv_moves w (Doubts p t i born mark pend told) = inv_doubts w p t i born mark pend told
+inv_moves w (Waits p t i b) = inv_waits w p t i b
+inv_moves w (WaitsLater p t i born mark b) = inv_waits_later w p t i born mark b
+inv_moves w (Quits p t i) = inv_quits w p t i
+inv_moves w (QuitsLater p t i born mark) = inv_quits_later w p t i born mark
+inv_moves w (Closes p t i born mark) = inv_closes w p t i born mark
+inv_moves w (Writes p t i born mark pend keys) = inv_writes w p t i born mark pend keys
+inv_moves w (Files p t i born mark pend overtaken readers) = inv_files w p t i born mark pend overtaken readers
+inv_moves w (Finishes p t i born overtaken told) = inv_finishes w p t i born overtaken told
+inv_moves w (Passes p t i born) = inv_passes w p t i born
+inv_moves w (Lapses p t i born) = inv_lapses w p t i born
+inv_moves w (Refutes p t i born) = inv_refutes w p t i born
+inv_moves w (Retracts p t i keys readers) = inv_retracts w p t i keys readers
+inv_moves w (Reruns p t i told) = inv_reruns w p t i told
+inv_moves w (Claims t i race) = inv_claims w t i race
+inv_moves w (Enters t i) = inv_enters w t i
+inv_moves w (LeadChanges t i pend told keys) = inv_lead_changes w t i pend told keys
+inv_moves w (LeadTells t i pend readers) = inv_lead_tells w t i pend readers
+inv_moves w (LeadDoubts t i pend told) = inv_lead_doubts w t i pend told
+inv_moves w (GivesBack t i) = inv_gives_back w t i
+inv_moves w (Lands t i told) = inv_lands w t i told
+inv_moves w (LandsAlone t i told) = inv_lands_alone w t i told
+inv_moves w (Publishes f t keys) = inv_publishes w f t keys
+inv_moves w Wakes = λ inv _. inv_wakes w inv
+inv_moves w (Settles t) = inv_settles w t
+inv_moves w (SettlesKept t) = inv_settles_kept w t
+inv_moves w (Releases t) = inv_releases w t
+inv_moves w (Asks t) = inv_asks w t
+inv_moves w Rests = λ inv _. inv_rests w inv
+inv_moves w Halts = λ inv _. inv_halts w inv
+
+pub crew_free : (hs : List Hand) → ((p : ℕ) → get_or hs p Free ≡ Free) → crew hs ≡ 0
+crew_free [] all = refl
+crew_free (h ∷ rest) all = omega (ap load (all 0), crew_free rest (λ p. all (suc p)))
+
+-- Whatever the order in which the threads have made their moves.
+pub reached : (w : World) → Reached w → Inv w × Counted w
+reached w (open_ _ start) =
+    (inv_opens w start, start.3 ∙ omega (crew_free w.hands start.6, ap lead_load start.1))
+reached _ (then_ w m r may) = let was = reached w r in (inv_moves w m was.0 may, counts w m was.1 may)
+
+pub lead_free : (l : Lead) → lead_load l ≡ 0 → l ≡ Idle
+lead_free Idle _ = refl
+lead_free (Claimed _ _) e = absurd (omega (e))
+lead_free (Leading _ _ _ _) e = absurd (omega (e))
+
+-- The desk says that the block is done, and it was not halted: nothing is under way any more, and the present run of
+-- every finished transaction, or a check of it that has passed, began at a place since which no earlier transaction has
+-- changed anything that this run read.
+pub done_is_vouched : (w : World) (after_ : Scheduler) → Reached w → Next w.desk Done after_ → w.desk.halted ≡ false
+    → ((p : ℕ) → hand w p ≡ Free) × (w.lead ≡ Idle) × (w.alone ≡ None)
+      × ((t : ℕ) → t < w.desk.count → stands w.desk t ≡ Executed → (w.filed t ≡ Some (turn w.desk t)) × Vouched w t (turn w.desk t))
+done_is_vouched w after_ r (awake, (check, run, skipped, dry, over, _)) going =
+    (free, idle, alone, λ t less done. let it = inv.fine t less done in (it.0, sure t less done it.1))
+  where
+    inv : Inv w
+    inv = (reached w r).0
+    none : crew w.hands + lead_load w.lead ≡ 0
+    none = sym (reached w r).1 ∙ over.0
+    free : (p : ℕ) → hand w p ≡ Free
+    free p = crew_none w.hands p (omega (none))
+    idle : w.lead ≡ Idle
+    idle = lead_free w.lead (omega (none))
+    alone_ : (a : Option ℕ) → w.alone ≡ a → a ≡ None
+    alone_ None _ = refl
+    alone_ (Some f) is = absurd (awake (inv.rests f is, going))
+    alone : w.alone ≡ None
+    alone = alone_ w.alone refl
+    past_all : w.desk.count ≤ check
+    past_all = elim dry.1 [ inl halted ↦ absurd (grind_qf (sym going ∙ halted)) | inr all ↦ omega (dry.0, all) ]
+    settled_ : (t : ℕ) → t < w.desk.count → stands w.desk t ≡ Executed → Pending w t (w.seen t (turn w.desk t)) → ⊥
+    settled_ t less done (inl doubt_) = skipped.2 t (inv.low t less done doubt_, omega (less, past_all)) (done, doubt_)
+    settled_ t less done (inr (inl s)) = free_says t (w.seen t (turn w.desk t)) ⊥ (subst (λ x. says x t (w.seen t (turn w.desk t))) (free s.0) s.1)
+    settled_ t less done (inr (inr (inl l))) = subst (λ x. lead_says x t (w.seen t (turn w.desk t))) idle l
+    settled_ t less done (inr (inr (inr a))) = absurd (grind_qf (sym alone ∙ a.1))
+    sure : (t : ℕ) → t < w.desk.count → stands w.desk t ≡ Executed → Stands_on w t (turn w.desk t) → Vouched w t (turn w.desk t)
+    sure t less done (inl news) = absurd (settled_ t less done news)
+    sure t less done (inr (inl on)) = on
+    sure t less done (inr (inr on)) = absurd (grind_qf (sym (free on.0) ∙ on.2))

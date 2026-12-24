@@ -1,0 +1,373 @@
+from Rattle.sched.specs.Lemmas.WorkCarry use carried, tried_on
+from Rattle.sched.specs.Lemmas.WorkDrift use Drift, Drift_refl
+from Rattle.sched.specs.Lemmas.WorkInvariant use Holds, Inv, Leads, Open, Pending, Shift, lead_says, says
+from Rattle.sched.specs.Lemmas.WorkShift use Arrives, Carries, Plan, Waited, shift
+from Rattle.sched.specs.Scheduling use in_doubt, owns, same, stands, turn
+from Rattle.sched.specs.Working use
+    Began, Calm, Changed, Checking, Claimed, Closing, Event, Free, Hand, Handed, Idle, Lead, Leading, May, Refuted,
+    Running, World, after, hand, harms, has, meets, outside
+from Rattle.sched.specs.Working.Move use
+    Begins, Changes, Closes, Enters, LeadChanges, LeadTells, Publishes, Restarts, Retracts, Tells, Writes
+from Rattle.sched.types use scheduler-Scheduler as Scheduler
+from Rattle.sched.types.scheduler-Status use Executing
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], eqb, false, inl, inr, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
+    ◌⊎◌
+from native.List use elements, get_or, lengths, set
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub calm_now : (reads : List ℕ) (n t : ℕ) (past : List Event) → length past ≤ n → Calm reads n t past
+calm_now reads n t [] _ = tt
+calm_now reads n t (e ∷ older) all = (λ less. absurd (omega (less, all)), calm_now reads n t older omega)
+
+pub meets_none : (reads : List ℕ) → meets reads [] ≡ true → ⊥
+meets_none [] e = absurd (grind_qf (e))
+meets_none (_ ∷ rest) e = meets_none rest e
+
+pub either_true : (a b c d : Bool) → (a ≡ true → c ≡ true) → (b ≡ true → d ≡ true) → (a || b) ≡ true → (c || d) ≡ true
+either_true true b c d f g e = ap (λ x. x || d) (f refl)
+either_true false b c d f g e = go c (g e)
+  where
+    go : (x : Bool) → d ≡ true → (x || d) ≡ true
+    go true _ = refl
+    go false is = is
+
+pub has_left : (k : ℕ) (a b : List ℕ) → has k a ≡ true → has k (a ++ b) ≡ true
+has_left k [] b e = absurd (grind_qf (e))
+has_left k (x ∷ rest) b e = either_true (eqb k x) (has k rest) (eqb k x) (has k (rest ++ b)) (λ i. i) (has_left k rest b) e
+
+pub has_right : (k : ℕ) (a b : List ℕ) → has k b ≡ true → has k (a ++ b) ≡ true
+has_right k [] b e = e
+has_right k (x ∷ rest) b e = either_true (eqb k x) (has k b) (eqb k x) (has k (rest ++ b)) (λ i. i) (has_right k rest b) (or_so (eqb k x) (has k b) e)
+  where
+    or_so : (a b : Bool) → b ≡ true → (a || b) ≡ true
+    or_so true _ _ = refl
+    or_so false _ is = is
+
+pub meets_left : (reads a b : List ℕ) → meets reads a ≡ true → meets reads (a ++ b) ≡ true
+meets_left [] a b e = e
+meets_left (k ∷ rest) a b e = either_true (has k a) (meets rest a) (has k (a ++ b)) (meets rest (a ++ b)) (has_left k a b) (meets_left rest a b) e
+
+pub meets_right : (reads a b : List ℕ) → meets reads b ≡ true → meets reads (a ++ b) ≡ true
+meets_right [] a b e = e
+meets_right (k ∷ rest) a b e = either_true (has k b) (meets rest b) (has k (a ++ b)) (meets rest (a ++ b)) (has_right k a b) (meets_right rest a b) e
+
+pub hand_other : (hs : List Hand) (p q : ℕ) (h : Hand) → q ≢ p → get_or (set hs p h) q Free ≡ get_or hs q Free
+hand_other hs p q h other = grind (elements, lengths)
+
+pub hand_here : (hs : List Hand) (p : ℕ) (h : Hand) → p < length hs → get_or (set hs p h) p Free ≡ h
+hand_here hs p h less = grind (elements, lengths)
+
+abbrev pub busy : Hand → Bool
+busy Free = false
+busy _ = true
+
+pub in_range : (hs : List Hand) (p : ℕ) (h : Hand) → get_or hs p Free ≡ h → busy h ≡ true → p < length hs
+in_range hs p h at is = elim (less_or p (length hs)) [
+      inl less ↦ less
+    | inr past ↦ absurd (grind_qf (ap busy (sym (beyond hs p past) ∙ at), is))
+    ]
+  where
+    less_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    less_or a b = omega
+    beyond : (l : List Hand) (i : ℕ) → length l ≤ i → get_or l i Free ≡ Free
+    beyond l i past = grind (elements, lengths)
+
+-- What p has in hand after the move, if it had something before.
+pub hand_now : (hs : List Hand) (p : ℕ) (old new : Hand) → get_or hs p Free ≡ old → busy old ≡ true → get_or (set hs p new) p Free ≡ new
+hand_now hs p old new at is = hand_here hs p new (in_range hs p old at is)
+
+pub harms_only : (reads : List ℕ) (r t : ℕ) (keys : List ℕ) → harms reads r (Changed t keys) ≡ true → (t < r) × (meets reads keys ≡ true)
+harms_only reads r t keys e = go (ltb t r) refl e
+  where
+    go : (c : Bool) → ltb t r ≡ c → (c && meets reads keys) ≡ true → (t < r) × (meets reads keys ≡ true)
+    go true is on = (grind_qf (is), on)
+    go false _ off = absurd (grind_qf (off))
+
+-- The plan of a move that leaves the desk as it is.
+abbrev pub All : ℕ → Type 0
+All _ = ⊤
+
+pub on_other : (w new : World) {r : ℕ} {reads : List ℕ} → in_doubt new.desk r ≡ in_doubt w.desk r → new.lead ≡ w.lead → new.alone ≡ w.alone
+    → lead_says w.lead r reads ⊎ ((f : ℕ) × (w.alone ≡ Some f) × (f < r)) → Pending new r reads
+on_other w new {r} {reads} _ lead alone (inl it) = inr (inr (inl (subst (λ l. lead_says l r reads) (sym lead) it)))
+on_other w new _ lead alone (inr it) = inr (inr (inr (it.0, alone ∙ it.1, it.2)))
+
+pub says_here : (new : World) {p r : ℕ} {reads : List ℕ} (h : Hand) → hand new p ≡ h → says h r reads → Pending new r reads
+says_here new {p} {r} {reads} h at it = inr (inl (p, subst (λ x. says x r reads) (sym at) it))
+
+abbrev pub Past : (w new : World) → Type 0
+Past w new = (new.past ≡ w.past) ⊎ ((e : Event) × (new.past ≡ e ∷ w.past)
+      × ((r : ℕ) (reads : List ℕ) → r < w.desk.count → ⊤ → harms reads r e ≡ true → Pending new r reads))
+
+pub quiet : (w new : World) (p : ℕ) → Inv w → new.desk ≡ w.desk → new.seen ≡ w.seen → ((q : ℕ) → q ≢ p → hand new q ≡ hand w q)
+    → new.owner ≡ w.owner → new.filed ≡ w.filed → Waited w new p → Past w new
+    → (new.notes ≡ w.notes) ⊎ ((n : ℕ × List ℕ) × (new.notes ≡ n ∷ w.notes))
+    → ((r : ℕ) (reads : List ℕ) → r < w.desk.count → Carries w p r reads → Arrives w new r reads)
+    → (t : ℕ) → Plan w new p t All All
+quiet w new p inv desk seen hands owner filed waited past notes news t = record {
+  drift = subst (λ d. Drift All w.desk d) (sym desk) (Drift_refl w.desk inv.fit);
+  wide = λ _ _. tt;
+  free = λ _ _. tt;
+  doubts = λ r _ was. ap (λ d. in_doubt d r) desk ∙ was;
+  about = λ _. inl tt;
+  waited = waited;
+  seen = seen;
+  hands = hands;
+  owner = λ r _. ap (λ f. f r) owner;
+  filed = λ r _. ap (λ f. f r) filed;
+  past = past;
+  notes = notes;
+  news = λ r reads less _. news r reads less;
+}
+
+-- A move that is about nobody's status: only the worker's own hand is left to look at.
+pub settle_quiet : (w new : World) (p : ℕ) → Inv w → new.desk ≡ w.desk → ((t : ℕ) → Plan w new p t All All)
+    → ((r i n : ℕ) → hand w p ≡ Checking r i n → ⊥)
+    → ((s : Shift w new p w.desk.count) → Holds new p (hand new p)) → Leads new new.lead → new.alone ≡ w.alone → Inv new
+settle_quiet w new p inv desk plan unchecked mine lead alone =
+    let s = shift inv (plan w.desk.count) in
+    let none : w.desk.count < new.desk.count → ⊥ = λ less. omega (less, ap (λ d. d.count) desk) in
+    carried inv s (λ r i n _. unchecked r i n) (mine s) lead (λ less. absurd (none less)) (λ less. absurd (none less))
+      (λ f is. ap (λ d. d.resting) desk ∙ inv.rests f (sym alone ∙ is))
+
+pub leads_same : (w new : World) → new.desk ≡ w.desk → new.owner ≡ w.owner → (l : Lead) → Leads w l → Leads new l
+leads_same w new desk owner Idle it = tt
+leads_same w new desk owner (Claimed t i) it = grind_qf (desk, owner, it)
+leads_same w new desk owner (Leading t i pend told) it =
+    (grind_qf (desk, owner, it.0), λ r on. let l = it.1 r on in (l.0, subst (λ d. r < d.count) (sym desk) l.1))
+
+pub waited_same : (w new : World) {p : ℕ} → new.desk ≡ w.desk → new.lead ≡ w.lead → Waited w new p
+waited_same w new desk lead r q _ _ _ = (ap (λ d. stands d r) desk, ap (λ d. turn d r) desk, lead)
+
+pub owned : (d : Scheduler) (t i : ℕ) → owns d t i ≡ true → i ≡ turn d t
+owned d t i e = go (same (stands d t) Executing) e
+  where
+    go : (b : Bool) → (b && eqb (turn d t) i) ≡ true → i ≡ turn d t
+    go true is = grind_qf (is)
+    go false off = absurd (grind_qf (off))
+
+pub inv_begins : (w : World) (p t i : ℕ) → Inv w → May w (Begins p t i) → Inv (after w (Begins p t i))
+inv_begins w p t i inv may =
+    let h = Running t i (length w.past) (length w.notes) [] [] in
+    let new = after w (Begins p t i) in
+    let old : Open w p t i = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Handed t i) h may refl in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl)
+        (inr (Began t i, refl, λ _ _ _ _ no. absurd (grind_qf (no)))) (inl refl)
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) may mine) [
+                inl a ↦ absurd (meets_none reads a.1)
+              | inr b ↦ absurd b
+              ]
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ _. subst (Holds new p) (sym here)
+        (old, λ _ no. absurd no, omega, λ _. (inl (refl, refl), inl (inl (λ no. absurd (omega (no)), calm_now (w.seen t i) (length w.past) t w.past omega)))))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+pub apart : (r n : ℕ) → r < n → r ≢ n
+apart r n less e = omega (less, e)
+
+pub inv_restarts : (w : World) (p t i born mark : ℕ) (pend told : List ℕ) → Inv w → May w (Restarts p t i born mark pend told)
+    → Inv (after w (Restarts p t i born mark pend told))
+inv_restarts w p t i born mark pend told inv may =
+    let h = Running t i (length w.past) (length w.notes) pend told in
+    let new = after w (Restarts p t i born mark pend told) in
+    let old : Holds w p (Running t i born mark pend told) = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Running t i born mark pend told) h may refl in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl)
+        (inr (Began t i, refl, λ _ _ _ _ no. absurd (grind_qf (no)))) (inl refl)
+        (λ r reads less it. elim it [
+            inl mine ↦ inl (says_here new h here (subst (λ x. says x r reads) may mine))
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ _. subst (Holds new p) (sym here)
+        (old.0, old.1, omega, λ _. (inl (refl, refl), inl (inl (λ no. absurd (omega (no)), calm_now (w.seen t i) (length w.past) t w.past omega)))))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+pub inv_changes : (w : World) (p t i born mark : ℕ) (pend told keys : List ℕ) → Inv w → May w (Changes p t i born mark pend told keys)
+    → Inv (after w (Changes p t i born mark pend told keys))
+inv_changes w p t i born mark pend told keys inv may =
+    let h = Running t i born mark (keys ++ pend) told in
+    let new = after w (Changes p t i born mark pend told keys) in
+    let old : Holds w p (Running t i born mark pend told) = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Running t i born mark pend told) h may refl in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl)
+        (inr (Changed t keys, refl, λ r reads _ _ harm.
+          let it = harms_only reads r t keys harm in says_here new h here (inl (it.0, meets_left reads keys pend it.1)))) (inl refl)
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) may mine) [
+                inl a ↦ inl (says_here new h here (inl (a.0, meets_right reads keys pend a.1)))
+              | inr b ↦ inl (says_here new h here (inr b))
+              ]
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ s. subst (Holds new p) (sym here)
+        (old.0, old.1, old.2, λ now_. let was = old.3 now_ in
+          (inr was.0, tried_on s t i born mark old.0.0 (inl (apart t w.desk.count old.0.0)) old.2 was.1)))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+pub inv_tells : (w : World) (p t i born mark : ℕ) (pend readers : List ℕ) → Inv w → May w (Tells p t i born mark pend readers)
+    → Inv (after w (Tells p t i born mark pend readers))
+inv_tells w p t i born mark pend readers inv (may, names) =
+    let h = Running t i born mark [] readers in
+    let new = after w (Tells p t i born mark pend readers) in
+    let old : Holds w p (Running t i born mark pend []) = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Running t i born mark pend []) h may refl in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl) (inl refl) (inr ((t, pend), refl))
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) may mine) [
+                inl a ↦ inr (t, pend, refl, a.0, a.1, λ j filed is.
+                  says_here new h here (inr (names.1 r j a.0 less filed (subst (λ x. meets x pend ≡ true) is a.1))))
+              | inr b ↦ absurd b
+              ]
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ s. subst (Holds new p) (sym here)
+        (old.0, names.0, omega (old.2), λ now_. let was = old.3 now_ in
+          (was.0, tried_on s t i born mark old.0.0 (inl (apart t w.desk.count old.0.0)) old.2 was.1)))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+pub inv_closes : (w : World) (p t i born mark : ℕ) → Inv w → May w (Closes p t i born mark) → Inv (after w (Closes p t i born mark))
+inv_closes w p t i born mark inv (may, mine_) =
+    let h = Closing t i born mark [] in
+    let new = after w (Closes p t i born mark) in
+    let old : Holds w p (Running t i born mark [] []) = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Running t i born mark [] []) h may refl in
+    let turn_ : i ≡ turn w.desk t = owned w.desk t i mine_ in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl) (inl refl) (inl refl)
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) may mine) [
+                inl a ↦ absurd (meets_none reads a.1)
+              | inr b ↦ absurd b
+              ]
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ s. subst (Holds new p) (sym here)
+        ((old.0.0, (old.0.2 turn_).0, inl (turn_, (old.0.2 turn_).1)), old.2, λ now_. let was = old.3 now_ in
+          (was.0, tried_on s t i born mark old.0.0 (inl (apart t w.desk.count old.0.0)) old.2 was.1)))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+pub inv_writes : (w : World) (p t i born mark : ℕ) (pend keys : List ℕ) → Inv w → May w (Writes p t i born mark pend keys)
+    → Inv (after w (Writes p t i born mark pend keys))
+inv_writes w p t i born mark pend keys inv may =
+    let h = Closing t i born mark (keys ++ pend) in
+    let new = after w (Writes p t i born mark pend keys) in
+    let old : Holds w p (Closing t i born mark pend) = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Closing t i born mark pend) h may refl in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl)
+        (inr (Changed t keys, refl, λ r reads _ _ harm.
+          let it = harms_only reads r t keys harm in says_here new h here (inl (it.0, meets_left reads keys pend it.1)))) (inl refl)
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) may mine) [
+                inl a ↦ inl (says_here new h here (inl (a.0, meets_right reads keys pend a.1)))
+              | inr b ↦ absurd b
+              ]
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ s. subst (Holds new p) (sym here)
+        (old.0, old.1, λ now_. let was = old.2 now_ in
+          (inr was.0, tried_on s t i born mark old.0.0 (inl (apart t w.desk.count old.0.0)) old.1 was.1)))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+pub inv_retracts : (w : World) (p t i : ℕ) (keys readers : List ℕ) → Inv w → May w (Retracts p t i keys readers)
+    → Inv (after w (Retracts p t i keys readers))
+inv_retracts w p t i keys readers inv (may, names) =
+    let h = Refuted t i readers in
+    let new = after w (Retracts p t i keys readers) in
+    let old : Holds w p (Refuted t i []) = subst (Holds w p) may (inv.holds p) in
+    let here : hand new p ≡ h = hand_now w.hands p (Refuted t i []) h may refl in
+    settle_quiet w new p inv refl
+      (quiet w new p inv refl refl (λ q. hand_other w.hands p q h) refl refl (waited_same w new refl refl) (inl refl) (inr ((t, keys), refl))
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) may mine) [
+                inl a ↦ absurd (meets_none reads a.1)
+              | inr b ↦ absurd b
+              ]
+          | inr rest ↦ inl (on_other w new refl refl refl rest)
+          ]))
+      (λ r j n at. absurd (grind_qf (sym may ∙ at)))
+      (λ s. subst (Holds new p) (sym here) (old.0, old.1, old.2, old.3, names.0))
+      (leads_same w new refl refl w.lead inv.leads) refl
+
+-- The moves of the caller leave every hand as it is. The worker in the lemmas is one that does not exist.
+pub nobody : (w : World) → hand w (length w.hands) ≡ Free
+nobody w = grind (elements, lengths)
+
+pub inv_lead : (w new : World) → Inv w → new.desk ≡ w.desk → new.seen ≡ w.seen → new.hands ≡ w.hands → new.owner ≡ w.owner → new.filed ≡ w.filed
+    → Waited w new (length w.hands) → Past w new → (new.notes ≡ w.notes) ⊎ ((n : ℕ × List ℕ) × (new.notes ≡ n ∷ w.notes))
+    → ((r : ℕ) (reads : List ℕ) → r < w.desk.count → lead_says w.lead r reads → Arrives w new r reads)
+    → Leads new new.lead → new.alone ≡ w.alone → Inv new
+inv_lead w new inv desk seen hands owner filed waited past notes news lead alone =
+    let p = length w.hands in
+    let same_ : (q : ℕ) → hand new q ≡ hand w q = λ q. ap (λ l. get_or l q Free) hands in
+    settle_quiet w new p inv desk
+      (quiet w new p inv desk seen (λ q _. same_ q) owner filed waited past notes
+        (λ r reads less it. elim it [
+            inl mine ↦ elim (subst (λ x. says x r reads) (nobody w) mine) [
+                inl a ↦ absurd (meets_none reads a.1)
+              | inr b ↦ absurd b
+              ]
+          | inr (inl l) ↦ news r reads less l
+          | inr (inr a) ↦ inl (inr (inr (inr (a.0, alone ∙ a.1, a.2))))
+          ]))
+      (λ r j n at. absurd (grind_qf (sym (nobody w) ∙ at)))
+      (λ s. subst (Holds new p) (sym (same_ p ∙ nobody w)) tt) lead alone
+
+pub inv_enters : (w : World) (t i : ℕ) → Inv w → May w (Enters t i) → Inv (after w (Enters t i))
+inv_enters w t i inv (is, out) =
+    let new = after w (Enters t i) in
+    let old : Leads w (Claimed t i) = subst (Leads w) is inv.leads in
+    inv_lead w new inv refl refl refl refl refl
+      (λ r q _ inside at. absurd (inside (subst (outside (hand w q)) (same_tx t i r (turn w.desk r) (sym is ∙ at)) (out q))))
+      (inl refl) (inl refl) (λ r reads _ l. absurd (subst (λ x. lead_says x r reads) is l)) (old, λ _ no. absurd no) refl
+  where
+    same_tx : (a b c d : ℕ) → Claimed a b ≡ Claimed c d → a ≡ c
+    same_tx a b c d e = grind_qf (e)
+
+pub inv_lead_changes : (w : World) (t i : ℕ) (pend told keys : List ℕ) → Inv w → May w (LeadChanges t i pend told keys)
+    → Inv (after w (LeadChanges t i pend told keys))
+inv_lead_changes w t i pend told keys inv is =
+    let new = after w (LeadChanges t i pend told keys) in
+    let old : Leads w (Leading t i pend told) = subst (Leads w) is inv.leads in
+    inv_lead w new inv refl refl refl refl refl
+      (λ r q _ inside at. absurd (grind_qf (sym is ∙ at)))
+      (inr (Changed t keys, refl, λ r reads _ _ harm.
+        let it = harms_only reads r t keys harm in inr (inr (inl (inl (it.0, meets_left reads keys pend it.1)))))) (inl refl)
+      (λ r reads _ l. elim (subst (λ x. lead_says x r reads) is l) [
+          inl a ↦ inl (inr (inr (inl (inl (a.0, meets_right reads keys pend a.1)))))
+        | inr b ↦ inl (inr (inr (inl (inr b))))
+        ]) old refl
+
+pub inv_lead_tells : (w : World) (t i : ℕ) (pend readers : List ℕ) → Inv w → May w (LeadTells t i pend readers)
+    → Inv (after w (LeadTells t i pend readers))
+inv_lead_tells w t i pend readers inv (is, names) =
+    let new = after w (LeadTells t i pend readers) in
+    let old : Leads w (Leading t i pend []) = subst (Leads w) is inv.leads in
+    inv_lead w new inv refl refl refl refl refl
+      (λ r q _ inside at. absurd (grind_qf (sym is ∙ at))) (inl refl) (inr ((t, pend), refl))
+      (λ r reads less l. elim (subst (λ x. lead_says x r reads) is l) [
+          inl a ↦ inr (t, pend, refl, a.0, a.1, λ j filed same.
+            inr (inr (inl (inr (names.1 r j a.0 less filed (subst (λ x. meets x pend ≡ true) same a.1))))))
+        | inr b ↦ absurd b
+        ]) (old.0, names.0) refl
+
+pub inv_publishes : (w : World) (first t : ℕ) (keys : List ℕ) → Inv w → May w (Publishes first t keys) → Inv (after w (Publishes first t keys))
+inv_publishes w first t keys inv (is, low) =
+    let new = after w (Publishes first t keys) in
+    inv_lead w new inv refl refl refl refl refl (waited_same w new refl refl)
+      (inr (Changed t keys, refl, λ r reads _ _ harm. inr (inr (inr (first, is, omega (low, (harms_only reads r t keys harm).0)))))) (inl refl)
+      (λ r reads less l. inl (inr (inr (inl l)))) (leads_same w new refl refl w.lead inv.leads) refl

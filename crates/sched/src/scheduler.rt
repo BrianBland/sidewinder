@@ -1,0 +1,442 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_or };
+ghost { from Prim.Native.Nat use suc };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Ready,
+    Executing,
+    Executed,
+    Settled,
+    Aborting,
+    Suspended,
+    Kept,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Task {
+    Execute { tx: u32, incarnation: u32 },
+    Validate { tx: u32, incarnation: u32 },
+    Wait,
+    Done,
+}
+
+pub struct Scheduler {
+    count: u32,
+    execution_index: u32,
+    validation_index: u32,
+    active: u32,
+    status: Vec<Status>,
+    incarnation: Vec<u32>,
+    dependents: Vec<Vec<u32>>,
+    doubted: Vec<bool>,
+    checking: Vec<u32>,
+    halted: bool,
+    resting: bool,
+    kept: u32,
+    owed: u32,
+}
+
+impl Scheduler {
+    #[total]
+    pub fn new(count: u32) -> Scheduler
+        ensures { specs.begun count result }
+    {
+        let mut status: Vec<Status> = Vec::with_capacity(count as usize);
+        let mut incarnation: Vec<u32> = Vec::with_capacity(count as usize);
+        let mut dependents: Vec<Vec<u32>> = Vec::with_capacity(count as usize);
+        let mut index: u32 = 0;
+        while index < count {
+            status.push(Status::Ready);
+            incarnation.push(0);
+            dependents.push(Vec::new());
+            index += 1;
+        }
+        Scheduler { count, execution_index: 0, validation_index: 0, active: 0, status, incarnation, dependents, doubted: vec![false; count as usize], checking: vec![0; count as usize], halted: false, resting: false, kept: 0, owed: 0 }
+    }
+
+    #[total]
+    pub fn hold(&mut self)
+        ensures { self.new ≡ record self.old { owed = self.old.count } }
+    {
+        self.owed = self.count;
+    }
+
+    #[total]
+    pub fn halt(&mut self)
+        ensures { self.new ≡ record self.old { halted = true } }
+    {
+        self.halted = true;
+    }
+
+    #[total]
+    pub fn rest(&mut self)
+        ensures { self.new ≡ record self.old { resting = true } }
+    {
+        self.resting = true;
+    }
+
+    pub fn resume_after(&mut self, renewed: Option<u32>)
+        ensures { self.new ≡ specs.rested renewed self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × ((t : ℕ) → renewed ≡ Some t → t < self.old.count)) }
+    {
+        self.resting = false;
+        if let Some(tx) = renewed {
+            for reader in tx + 1..self.count {
+                self.doubt(reader);
+            }
+        }
+    }
+
+    pub fn doubt(&mut self, tx: u32)
+        ensures { self.new ≡ specs.doubt tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count) }
+    {
+        self.doubted[tx as usize] = true;
+        self.validation_index = self.validation_index.min(tx);
+    }
+
+    #[total]
+    pub fn halted(&self) -> bool
+        ensures { result ≡ self.now.halted }
+    {
+        self.halted
+    }
+
+    pub fn preset_executed(&mut self, tx: u32)
+        ensures { self.new ≡ specs.doubt tx (specs.now tx types.scheduler-Status.Executed self.old) }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count) }
+    {
+        self.status[tx as usize] = Status::Executed;
+        self.doubt(tx);
+    }
+
+    pub fn keep(&mut self, tx: u32)
+        ensures { self.new ≡ specs.kept tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × suc self.old.kept < 2 ^ 32) }
+    {
+        self.status[tx as usize] = Status::Kept;
+        self.kept += 1;
+    }
+
+    pub fn release(&mut self, tx: u32)
+        ensures { self.new ≡ specs.released tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × (specs.stands self.old tx ≡ types.scheduler-Status.Kept → 0 < self.old.kept)) }
+    {
+        if matches!(self.status[tx as usize], Status::Kept) {
+            self.status[tx as usize] = Status::Ready;
+            self.kept -= 1;
+            if self.execution_index > tx {
+                self.execution_index = tx;
+            }
+        }
+    }
+
+    pub fn settle_kept(&mut self, from: u32, to: u32)
+        ensures { self.new ≡ specs.settle_span (to - from) from self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Tame self.old × to ≤ self.old.count × to - from ≤ self.old.kept) }
+    {
+        for tx in from..to {
+            self.settle(tx);
+            self.kept -= 1;
+            self.resume(tx);
+        }
+    }
+
+    #[total]
+    pub fn more(&self) -> bool
+        ensures { result ≡ (ltb self.now.execution_index self.now.count || ltb self.now.validation_index (min self.now.execution_index self.now.count)) }
+    {
+        self.execution_index < self.count || self.validation_index < self.execution_index.min(self.count)
+    }
+
+    #[total]
+    pub fn stalled(&self) -> bool
+        ensures { result ≡ true → (self.now.active ≡ 0) × (self.now.count ≤ self.now.execution_index) × (self.now.count ≤ self.now.validation_index) }
+    {
+        self.active == 0 && !self.halted && !self.resting && !self.more()
+    }
+
+    pub fn status(&self, tx: u32) -> Status
+        ensures { result ≡ specs.stands self.now tx }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.now × tx < self.now.count) }
+    {
+        self.status[tx as usize]
+    }
+
+    pub fn incarnation(&self, tx: u32) -> u32
+        ensures { result ≡ specs.turn self.now tx }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.now × tx < self.now.count) }
+    {
+        self.incarnation[tx as usize]
+    }
+
+    #[total]
+    pub fn staffed(&self) -> bool
+        ensures { result ≡ true → (self.now.halted ≡ false) × (self.now.resting ≡ false) }
+    {
+        !self.halted && !self.resting && (self.active > 0 || self.more() || self.kept > 0 || self.owed > 0)
+    }
+
+    pub fn doubted(&self, tx: u32) -> bool
+        ensures { result ≡ (specs.in_doubt self.now tx || ltb 0 (get_or self.now.checking tx 0)) }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.now × tx < self.now.count) }
+    {
+        self.doubted[tx as usize] || self.checking[tx as usize] > 0
+    }
+
+    pub fn settle(&mut self, tx: u32)
+        ensures { self.new ≡ specs.settled tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count) }
+    {
+        self.status[tx as usize] = Status::Settled;
+        self.owed = self.owed.saturating_sub(1);
+    }
+
+    #[total]
+    pub fn active(&self) -> u32
+        ensures { result ≡ self.now.active }
+    {
+        self.active
+    }
+
+    #[total]
+    pub fn finished(&self) -> bool
+        ensures {
+            result ≡ true ↔ (self.now.count ≤ self.now.execution_index) × (self.now.count ≤ self.now.validation_index)
+              × (self.now.active ≡ 0) × (self.now.kept ≡ 0) × (self.now.owed ≡ 0)
+        }
+    {
+        self.execution_index >= self.count && self.validation_index >= self.count && self.active == 0 && self.kept == 0 && self.owed == 0
+    }
+
+    pub fn next_task(&mut self) -> Task
+        ensures { specs.Next self.old result self.new }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × suc self.old.active < 2 ^ 32 × specs.Checks self.old) }
+    {
+        if self.resting && !self.halted {
+            return Task::Wait;
+        }
+        loop {
+            if self.validation_index < self.execution_index && self.validation_index < self.count {
+                let tx = self.validation_index;
+                self.validation_index += 1;
+                if matches!(self.status[tx as usize], Status::Executed) && self.doubted[tx as usize] {
+                    self.active += 1;
+                    return self.validate(tx);
+                }
+            } else if !self.halted && self.execution_index < self.count {
+                let tx = self.execution_index;
+                self.execution_index += 1;
+                if matches!(self.status[tx as usize], Status::Ready) {
+                    self.active += 1;
+                    return self.execute(tx);
+                }
+            } else if self.active == 0 && ((self.kept == 0 && self.owed == 0) || self.halted) {
+                return Task::Done;
+            } else {
+                return Task::Wait;
+            }
+        }
+    }
+
+    fn validate(&mut self, tx: u32) -> Task
+        ensures task { result ≡ specs.check_of tx self.old }
+        ensures state { self.new ≡ specs.handed_check tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × suc (get_or self.old.checking tx 0) < 2 ^ 32) }
+    {
+        self.doubted[tx as usize] = false;
+        self.checking[tx as usize] += 1;
+        Task::Validate { tx, incarnation: self.incarnation[tx as usize] }
+    }
+
+    fn execute(&mut self, tx: u32) -> Task
+        ensures task { result ≡ specs.run_of tx self.old }
+        ensures state { self.new ≡ specs.handed_run tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count) }
+    {
+        self.status[tx as usize] = Status::Executing;
+        self.doubted[tx as usize] = false;
+        Task::Execute { tx, incarnation: self.incarnation[tx as usize] }
+    }
+
+    pub fn owns(&self, tx: u32, incarnation: u32) -> bool
+        ensures { result ≡ specs.owns self.now tx incarnation }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.now × tx < self.now.count) }
+    {
+        matches!(self.status[tx as usize], Status::Executing) && self.incarnation[tx as usize] == incarnation
+    }
+
+    pub fn withdraw(&mut self)
+        ensures { self.new ≡ specs.one_less self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (0 < self.old.active) }
+    {
+        self.active -= 1;
+    }
+
+    pub fn add_dependency(&mut self, tx: u32, incarnation: u32, blocker: u32) -> bool
+        ensures { (result, self.new) ≡ specs.waits_for tx incarnation blocker self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × 0 < self.old.active) }
+    {
+        if !self.owns(tx, incarnation) {
+            self.withdraw();
+            return true;
+        }
+        if blocker >= tx || matches!(self.status[blocker as usize], Status::Executed | Status::Settled) {
+            return false;
+        }
+        self.status[tx as usize] = Status::Suspended;
+        self.dependents[blocker as usize].push(tx);
+        self.active -= 1;
+        true
+    }
+
+    pub fn claim(&mut self, tx: u32, race: bool) -> Option<u32>
+        ensures turn { result ≡ specs.claims self.old tx race }
+        ensures state { self.new ≡ specs.claimed tx result self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × suc self.old.active < 2 ^ 32 × suc (specs.turn self.old tx) < 2 ^ 32) }
+    {
+        if self.halted {
+            return None;
+        }
+        match self.status[tx as usize] {
+            Status::Ready | Status::Suspended => {}
+            Status::Executing => {
+                if !race {
+                    return None;
+                }
+                self.incarnation[tx as usize] += 1;
+            }
+            Status::Executed => self.incarnation[tx as usize] += 1,
+            Status::Settled | Status::Aborting | Status::Kept => return None,
+        }
+        self.status[tx as usize] = Status::Executing;
+        self.active += 1;
+        Some(self.incarnation[tx as usize])
+    }
+
+    pub fn give_back(&mut self, tx: u32)
+        ensures { self.new ≡ specs.given_back tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × 0 < self.old.active × suc (specs.turn self.old tx) < 2 ^ 32) }
+    {
+        self.status[tx as usize] = Status::Ready;
+        self.incarnation[tx as usize] += 1;
+        if self.execution_index > tx {
+            self.execution_index = tx;
+        }
+        self.active -= 1;
+    }
+
+    pub fn land(&mut self, tx: u32, readers: &[u32])
+        ensures { self.new ≡ specs.landed tx readers.now self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Tame self.old × tx < self.old.count × specs.all_below self.old.count readers.now × 0 < self.old.active) }
+    {
+        self.settle(tx);
+        self.resume(tx);
+        self.doubt_all(readers);
+        self.active -= 1;
+    }
+
+    pub fn doubt_all(&mut self, readers: &[u32])
+        ensures { self.new ≡ specs.doubt_all readers.now self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × specs.all_below self.old.count readers.now) }
+    {
+        for reader in readers {
+            self.doubt(*reader);
+        }
+    }
+
+    fn resume(&mut self, tx: u32)
+        ensures { self.new ≡ specs.resume tx self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Tame self.old × tx < self.old.count) }
+    {
+        let waiting = std::mem::replace(&mut self.dependents[tx as usize], Vec::new());
+        let mut index: usize = 0;
+        while index < waiting.len() {
+            let resumed = waiting[index];
+            if matches!(self.status[resumed as usize], Status::Suspended) {
+                self.status[resumed as usize] = Status::Ready;
+                self.incarnation[resumed as usize] += 1;
+                if resumed < self.execution_index {
+                    self.execution_index = resumed;
+                }
+            }
+            index += 1;
+        }
+    }
+
+    pub fn finish_execution(&mut self, tx: u32, incarnation: u32, overtaken: bool, readers: &[u32]) -> Task
+        ensures { (result, self.new) ≡ specs.finish_run tx incarnation overtaken readers.now self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Tame self.old × tx < self.old.count × specs.all_below self.old.count readers.now × 0 < self.old.active × specs.Checks self.old) }
+    {
+        self.doubt_all(readers);
+        if !self.owns(tx, incarnation) {
+            self.withdraw();
+            return Task::Wait;
+        }
+        self.status[tx as usize] = Status::Executed;
+        self.resume(tx);
+        if overtaken || self.doubted[tx as usize] {
+            return self.validate(tx);
+        }
+        self.active -= 1;
+        Task::Wait
+    }
+
+    pub fn try_validation_abort(&mut self, tx: u32, incarnation: u32) -> bool
+        ensures verdict { result ≡ specs.refutes self.old tx incarnation }
+        ensures state { self.new ≡ cond result (specs.now tx types.scheduler-Status.Aborting self.old) self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count) }
+    {
+        if matches!(self.status[tx as usize], Status::Executed) && self.incarnation[tx as usize] == incarnation {
+            self.status[tx as usize] = Status::Aborting;
+            return true;
+        }
+        false
+    }
+
+    pub fn finish_validation(&mut self, tx: u32, aborted: bool) -> Task
+        ensures { (result, self.new) ≡ specs.finish_check tx aborted self.old }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Fit self.old × tx < self.old.count × 0 < self.old.active × 0 < get_or self.old.checking tx 0 × suc (specs.turn self.old tx) < 2 ^ 32) }
+    {
+        self.checking[tx as usize] -= 1;
+        if aborted {
+            self.status[tx as usize] = Status::Ready;
+            self.incarnation[tx as usize] += 1;
+            if self.execution_index > tx && !self.halted {
+                if self.resting {
+                    self.execution_index = tx;
+                } else {
+                    return self.execute(tx);
+                }
+            }
+        }
+        self.active -= 1;
+        Task::Wait
+    }
+}

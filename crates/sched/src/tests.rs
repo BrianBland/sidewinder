@@ -3670,6 +3670,25 @@ fn a_resting_scheduler_hands_out_nothing_and_resumes_where_it_stood() {
 }
 
 #[test]
+fn a_run_beyond_a_resumed_one_is_checked_when_the_rest_ends() {
+    use crate::Task;
+    let mut scheduler = crate::Scheduler::new(3);
+    for tx in 0..3 {
+        assert_eq!(scheduler.next_task(), Task::Execute { tx, incarnation: 0 });
+    }
+    assert!(scheduler.add_dependency(1, 0, 0));
+    assert_eq!(scheduler.finish_execution(2, 0, false, &[]), Task::Wait);
+    scheduler.rest();
+    assert_eq!(scheduler.claim(0, true), Some(1));
+    scheduler.withdraw();
+    scheduler.land(0, &[]);
+    scheduler.resume_after(Some(0));
+    assert!(scheduler.doubted(2));
+    assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 1 });
+    assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
+}
+
+#[test]
 fn a_run_stays_in_doubt_until_its_check_has_ended() {
     use crate::Task;
     let mut scheduler = crate::Scheduler::new(1);

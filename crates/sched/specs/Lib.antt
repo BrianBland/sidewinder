@@ -1,4 +1,5 @@
 from Prim.Native.Nat use suc, zero
+pub from Rattle.sched.specs.Scheduling use *
 from Rattle.sched.types use timeline-Entry as Entry, timeline-Resolved as Resolved
 pub from Rattle.executor.specs use blank, shown
 pub from Rattle.u256.specs use of_big_endian, value
@@ -7,6 +8,8 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, not, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 
 pub mod Lemmas
+pub mod Scheduling
+pub mod Working
 
 abbrev pub plus : ℕ → ℕ → ℕ
 plus a b = (a + b) % 2 ^ 256

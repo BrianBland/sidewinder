@@ -259,7 +259,6 @@ fn execute<'a, S: StateReader, L: Lanes>(
     let cap = if patience == u32::MAX { 0 } else { patience.min(MAX_MISS_ROUNDS) };
     let waits = shared.base.waits();
     let mut rounds: u32 = 0;
-    let mut touched: Vec<u64> = Vec::new();
     loop {
         let since = shared.board.ledger.length();
         lane.begin();
@@ -322,7 +321,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             if orphaned(shared, tx, incarnation) {
                 return (Task::Wait, view);
             }
-            touched.extend(shared.board.memory.record(
+            let mut touched = shared.board.memory.record(
                 version,
                 round,
                 speculation.writes.as_slice(),
@@ -330,11 +329,12 @@ fn execute<'a, S: StateReader, L: Lanes>(
                 &[],
                 speculation.deltas.as_slice(),
                 &mut locations,
-            ));
+            );
             let _ = doubt(&shared.board.memory, version, locations.as_slice(), &speculation.sender);
             shared.board.memory.sweep(version, round, slot.locations.as_slice(), &mut touched);
             slot.locations = locations;
             drop(slot);
+            shared.board.touch(tx, &touched);
             view.settle_wanted();
             rounds += 1;
             let _ = shared.board.rounds.fetch_add(1, Ordering::Relaxed);
@@ -349,7 +349,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
         if orphaned(shared, tx, incarnation) {
             return (Task::Wait, view);
         }
-        touched.extend(shared.board.memory.record(
+        let mut touched = shared.board.memory.record(
             version,
             incarnation,
             speculation.writes.as_slice(),
@@ -357,7 +357,7 @@ fn execute<'a, S: StateReader, L: Lanes>(
             credits.as_slice(),
             speculation.deltas.as_slice(),
             &mut locations,
-        ));
+        );
         shared.board.memory.sweep(version, incarnation, slot.locations.as_slice(), &mut touched);
         shared.board.memory.ran(version);
         slot.locations = locations;
