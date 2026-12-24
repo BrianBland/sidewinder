@@ -164,8 +164,8 @@ pub fn headers(input: &[u8]) -> u64 {
         }
     }
     if let (Some(header), Some(known)) = (node::parse_header(input), node::parse_header(&sample_header())) {
-        digest.text(&node::header_fault(&chainspec::BASE_MAINNET, &known, &header, input));
-        digest.text(&node::header_fault(&chainspec::BASE_SEPOLIA, &header, &known, &sample_header()));
+        digest.text(&node::header_fault(&chainspec::BASE_MAINNET, &known, input));
+        digest.text(&node::header_fault(&chainspec::BASE_SEPOLIA, &header, &sample_header()));
     }
     let light = elnet::chain::parse_header(input);
     let running = node::parse_header(input);

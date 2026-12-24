@@ -355,6 +355,21 @@ sat32 n = min (2 ^ 32 - 1) n
 abbrev pub ceil_div : ℕ → ℕ → ℕ
 ceil_div a b = cond (eqb b 0) 0 ((a + b - 1) / b)
 
+-- The schedule of a chain that has a time for Denim and a block interval before it.
+abbrev pub denim_schedule_of : ChainConfig → Option DenimSchedule
+denim_schedule_of c =
+  elim c.denim_timestamp [
+    None ↦ None
+  | Some activation ↦
+    cond (eqb c.block_time 0) None
+      (Some (record {
+        genesis_block_number = c.genesis_l2_number;
+        genesis_timestamp = c.genesis_l2_time;
+        legacy_block_interval = c.block_time;
+        denim_activation_timestamp = activation;
+      }))
+  ]
+
 abbrev pub denim_activation_offset_spec : DenimSchedule → ℕ
 denim_activation_offset_spec s =
   ceil_div (s.denim_activation_timestamp - s.genesis_timestamp) s.legacy_block_interval

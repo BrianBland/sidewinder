@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.node.crate.needs use
+    header-parse_header-returns-in-None-clause-complete-goal, rules-header_fault-returns-clause-complete-goal,
+    rules-same-loop-index-preserved-goal, rules-same-returns-goal
+from Rattle.node.specs use Header, InOrder, IsHeader, Valid, above, header_of, header_wire
+from Rattle.node.specs.Lemmas.Same use one-header, wire-same
+from Rattle.rlp.specs.Lemmas.Lists use taken_next
+from RattleGenerated.Prelude use
+    List, [], inl, inr, length, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from native.List use take-length
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists)
+
+widest : (size : PointerSize) → 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ] ≤ 2 ^ 64
+widest bits32 = omega
+widest bits64 = omega
+
+wide : (target : Target) {n : ℕ} → 2 * n < address_space target → n < 2 ^ 64
+wide target small = omega (small, widest target.pointer_size)
+
+same-header : (target : Target) (raw : List ℕ) (h t : Header) → 2 * length raw < address_space target
+    → IsHeader h → IsHeader t → InOrder h → InOrder t → raw ≡ header_wire h → raw ≡ header_wire t → h ≡ t
+same-header target raw h t few is other order order_t one two =
+    one-header h t (wire-same h t is other order order_t (omega (wide target few, ap length one)) (sym one ∙ two))
+
+pub header-parse_header-returns-in-None-clause-complete {𝓁} : header-parse_header-returns-in-None-clause-complete-goal {𝓁}
+header-parse_header-returns-in-None-clause-complete known h is order priced wire =
+    let decoded = known.decode_header.ensures.sound known.in-Ok.field-0 known.in-Ok.is in
+    let one : h ≡ header_of known.in-Ok.field-0
+          = same-header known.target known.args.raw.now h (header_of known.in-Ok.field-0) known.ranges.raw-length is decoded.0 order decoded.1 wire decoded.2 in
+    let fee = ap (λ (it : Header). it.base_fee) one in
+    grind (fee, priced)
+
+pub rules-same-loop-index-preserved {𝓁} : rules-same-loop-index-preserved-goal {𝓁}
+rules-same-loop-index-preserved known =
+    let now = known.loop-index.invariant in
+    let one = taken_next known.args.left.now known.loop-index.index known.element-left.is in
+    let two = taken_next known.args.right.now known.loop-index.index known.element-right.is in
+    let both = ap (λ (k : ℕ). take known.loop-index.index known.args.left.now ++ [ k ]) known.if-left-right.is in
+    let front = ap (λ (l : List ℕ). l ++ [ known.element-right.value ]) now.2 in
+    grind (now, one, two, both, front)
+
+pub rules-same-returns {𝓁} : rules-same-returns-goal {𝓁}
+rules-same-returns known =
+    let now = known.loop-index.invariant in
+    let whole : known.loop-index.index ≡ length known.args.left.now = grind (now) in
+    let one = take-length known.args.left.now in
+    let two = take-length known.args.right.now in
+    grind (now, whole, one, two)
+
+pub rules-header_fault-returns-clause-complete {𝓁} : rules-header_fault-returns-clause-complete-goal {𝓁}
+rules-header_fault-returns-clause-complete known small accepted =
+    let decoded = known.decode_header.ensures.sound known.in-Ok.field-0 known.in-Ok.is in
+    let one : accepted.header ≡ header_of known.in-Ok.field-0
+          = same-header known.target known.args.raw.now accepted.header (header_of known.in-Ok.field-0) known.ranges.raw-length
+              accepted.is_header decoded.0 accepted.in_order decoded.1 accepted.wire decoded.2 in
+    let valid : Valid known.args.chain.now (above known.args.parent.now) (header_of known.in-Ok.field-0)
+          = subst (Valid known.args.chain.now (above known.args.parent.now)) one accepted.valid in
+    let own = known.own_fault.ensures.complete valid.sound in
+    elim known.match-own_fault.branch [
+        inl way ↦ absurd (grind only (own, way.in-Some.is))
+      | inr way ↦ way.value-is ∙ way.link_fault.ensures.complete small valid.follows
+    ]

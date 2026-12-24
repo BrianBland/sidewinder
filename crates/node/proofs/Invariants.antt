@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.node.crate.given use rules-same-given
+from RattleGenerated.Prelude use length, take, ℕ, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub rules-same {𝓁} : rules-same-given {𝓁, _}
+rules-same = record {
+  loop-index = λ now.
+    (now.index ≤ length now.left.now) × (length now.left.now ≡ length now.right.now)
+    × (take now.index now.left.now ≡ take now.index now.right.now);
+  loop-index-measure = λ now. length now.left - now.index;
+}

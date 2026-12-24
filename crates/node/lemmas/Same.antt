@@ -1,0 +1,212 @@
+from Rattle.rlp.specs use bytes, header, scalar, sequence, string
+from Rattle.rlp.specs.Lemmas.Frames use is_single
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique, scalar-same
+from Rattle.types.specs use Header, InOrder, IsHeader, Sized, Within, header_wire, later, num, number
+from Rattle.types.specs.Lemmas.Headers use Ends, header-cut, header_front, order-ends, some-bytes, tail_0, tail_1, tail_2, tail_3, tail_4, tail_5
+from Rattle.types.specs.Lemmas.Values use scalar-few
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use length-append, lengths
+from std.List use append-nil
+from std.Path use ap, sym, ◌∙◌
+
+-- Two headers with the same bytes are the same header.
+peel : (x y a b : List ℕ) → length x < 2 ^ 64 → length y < 2 ^ 64 → string x ++ a ≡ string y ++ b → (x ≡ y) × (a ≡ b)
+peel x y a b small other same =
+    let parts : (false ≡ false) × (x ≡ y) × (a ≡ b) = frame-unique false false x y a b small other same in (parts.1, parts.2)
+
+short : (n : ℕ) → n < 2 ^ 256 → length (scalar n) < 2 ^ 64
+short n small = omega (scalar-few n 32 small)
+
+peel-number : (n m : ℕ) (a b : List ℕ) → n < 2 ^ 256 → m < 2 ^ 256 → number n ++ a ≡ number m ++ b → (n ≡ m) × (a ≡ b)
+peel-number n m a b small other same =
+    let parts : (scalar n ≡ scalar m) × (a ≡ b) = peel (scalar n) (scalar m) a b (short n small) (short m other) same in
+    (scalar-same n m parts.0, parts.1)
+
+no-front : (a b : List ℕ) → a ++ b ≡ [] → a ≡ []
+no-front [] _ _ = refl
+no-front (_ ∷ _) _ same = absurd (grind only same)
+
+peel-later-number : (n m : Option ℕ) (a b : List ℕ) → Within (2 ^ 256) n → Within (2 ^ 256) m → (n ≡ None → a ≡ []) → (m ≡ None → b ≡ [])
+    → later num n ++ a ≡ later num m ++ b → (n ≡ m) × (a ≡ b)
+peel-later-number None None a b _ _ _ _ same = (refl, same)
+peel-later-number None (Some m) a b _ _ end _ same =
+    absurd (some-bytes (num m) (no-front (number m) b (sym same ∙ end refl)))
+peel-later-number (Some n) None a b _ _ _ end same =
+    absurd (some-bytes (num n) (no-front (number n) a (same ∙ end refl)))
+peel-later-number (Some n) (Some m) a b small other _ _ same =
+    let parts : (n ≡ m) × (a ≡ b) = peel-number n m a b small other same in (ap Some parts.0, parts.1)
+
+peel-later-hash : (x y : Option (List ℕ)) (a b : List ℕ) → Sized 32 x → Sized 32 y → (x ≡ None → a ≡ []) → (y ≡ None → b ≡ [])
+    → later bytes x ++ a ≡ later bytes y ++ b → (x ≡ y) × (a ≡ b)
+peel-later-hash None None a b _ _ _ _ same = (refl, same)
+peel-later-hash None (Some y) a b _ _ end _ same =
+    absurd (some-bytes (bytes y) (no-front (string y) b (sym same ∙ end refl)))
+peel-later-hash (Some x) None a b _ _ _ end same =
+    absurd (some-bytes (bytes x) (no-front (string x) a (same ∙ end refl)))
+peel-later-hash (Some x) (Some y) a b size other _ _ same =
+    let parts : (x ≡ y) × (a ≡ b) = peel x y a b (omega size) (omega other) same in (ap Some parts.0, parts.1)
+
+wider : (n : Option ℕ) → Within (2 ^ 64) n → Within (2 ^ 256) n
+wider None w = w
+wider (Some n) w = omega w
+
+behind : (a b : List ℕ) → length b ≤ length (a ++ b)
+behind a b = omega (length-append a b)
+
+before : (a b : List ℕ) → length a ≤ length (a ++ b)
+before a b = omega (length-append a b)
+
+string-few : (x : List ℕ) → length x ≤ length (string x)
+string-few x = cases (is_single x) refl
+  where
+    cases : (b : Bool) → is_single x ≡ b → length x ≤ length (string x)
+    cases b is = grind (length-append (header 128 (length x)) x)
+
+extra-few : (h : Header) (x : List ℕ) → length (header_front h x) < 2 ^ 64 → length h.extra_data < 2 ^ 64
+extra-few h x small =
+    let r0 : length (string h.ommers_hash ++ (string h.beneficiary ++ (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))))))))) < 2 ^ 64 = omega (small, length-append (string h.parent_hash) (string h.ommers_hash ++ (string h.beneficiary ++ (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))))))))) in
+    let r1 : length (string h.beneficiary ++ (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))))))) < 2 ^ 64 = omega (r0, length-append (string h.ommers_hash) (string h.beneficiary ++ (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))))))))) in
+    let r2 : length (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))))))) < 2 ^ 64 = omega (r1, length-append (string h.beneficiary) (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))))))) in
+    let r3 : length (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))))) < 2 ^ 64 = omega (r2, length-append (string h.state_root) (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))))))) in
+    let r4 : length (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))))) < 2 ^ 64 = omega (r3, length-append (string h.transactions_root) (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))))) in
+    let r5 : length (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))) < 2 ^ 64 = omega (r4, length-append (string h.receipts_root) (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))))) in
+    let r6 : length (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))) < 2 ^ 64 = omega (r5, length-append (string h.logs_bloom) (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))) in
+    let r7 : length (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))) < 2 ^ 64 = omega (r6, length-append (number h.difficulty) (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))))) in
+    let r8 : length (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))) < 2 ^ 64 = omega (r7, length-append (number h.number) (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))))) in
+    let r9 : length (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))) < 2 ^ 64 = omega (r8, length-append (number h.gas_limit) (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))))) in
+    let r10 : length (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))) < 2 ^ 64 = omega (r9, length-append (number h.gas_used) (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))))) in
+    let r11 : length (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x))) < 2 ^ 64 = omega (r10, length-append (number h.timestamp) (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ x)))) in
+    omega (r11, length-append (string h.extra_data) (string h.mix_hash ++ (string h.nonce ++ x)), string-few h.extra_data)
+
+pub record Alike (h t : Header) : Type 0 where
+  pub parent_hash : h.parent_hash ≡ t.parent_hash
+  pub ommers_hash : h.ommers_hash ≡ t.ommers_hash
+  pub beneficiary : h.beneficiary ≡ t.beneficiary
+  pub state_root : h.state_root ≡ t.state_root
+  pub transactions_root : h.transactions_root ≡ t.transactions_root
+  pub receipts_root : h.receipts_root ≡ t.receipts_root
+  pub logs_bloom : h.logs_bloom ≡ t.logs_bloom
+  pub difficulty : h.difficulty ≡ t.difficulty
+  pub number : h.number ≡ t.number
+  pub gas_limit : h.gas_limit ≡ t.gas_limit
+  pub gas_used : h.gas_used ≡ t.gas_used
+  pub timestamp : h.timestamp ≡ t.timestamp
+  pub extra_data : h.extra_data ≡ t.extra_data
+  pub mix_hash : h.mix_hash ≡ t.mix_hash
+  pub nonce : h.nonce ≡ t.nonce
+  pub base_fee : h.base_fee ≡ t.base_fee
+  pub withdrawals_root : h.withdrawals_root ≡ t.withdrawals_root
+  pub blob_gas_used : h.blob_gas_used ≡ t.blob_gas_used
+  pub excess_blob_gas : h.excess_blob_gas ≡ t.excess_blob_gas
+  pub beacon_root : h.beacon_root ≡ t.beacon_root
+  pub requests_hash : h.requests_hash ≡ t.requests_hash
+
+pub front-same : (h t : Header) → IsHeader h → IsHeader t → InOrder h → InOrder t → length h.extra_data < 2 ^ 64 → length t.extra_data < 2 ^ 64
+    → header_front h (tail_0 h) ≡ header_front t (tail_0 t) → Alike h t
+front-same h t is other order order_t few few_t same =
+    let ends : Ends h = order-ends h order in
+    let ends_t : Ends t = order-ends t order_t in
+    let s0 : (h.parent_hash ≡ t.parent_hash) × ((string h.ommers_hash ++ (string h.beneficiary ++ (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h)))))))))))))) ≡ (string t.ommers_hash ++ (string t.beneficiary ++ (string t.state_root ++ (string t.transactions_root ++ (string t.receipts_root ++ (string t.logs_bloom ++ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))))))))))))))
+          = peel h.parent_hash t.parent_hash _ _ (omega is.parent_hash) (omega other.parent_hash) same in
+    let s1 : (h.ommers_hash ≡ t.ommers_hash) × ((string h.beneficiary ++ (string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h))))))))))))) ≡ (string t.beneficiary ++ (string t.state_root ++ (string t.transactions_root ++ (string t.receipts_root ++ (string t.logs_bloom ++ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t))))))))))))))
+          = peel h.ommers_hash t.ommers_hash _ _ (omega is.ommers_hash) (omega other.ommers_hash) s0.1 in
+    let s2 : (h.beneficiary ≡ t.beneficiary) × ((string h.state_root ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h)))))))))))) ≡ (string t.state_root ++ (string t.transactions_root ++ (string t.receipts_root ++ (string t.logs_bloom ++ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))))))))))))
+          = peel h.beneficiary t.beneficiary _ _ (omega is.beneficiary) (omega other.beneficiary) s1.1 in
+    let s3 : (h.state_root ≡ t.state_root) × ((string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h))))))))))) ≡ (string t.transactions_root ++ (string t.receipts_root ++ (string t.logs_bloom ++ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t))))))))))))
+          = peel h.state_root t.state_root _ _ (omega is.state_root) (omega other.state_root) s2.1 in
+    let s4 : (h.transactions_root ≡ t.transactions_root) × ((string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h)))))))))) ≡ (string t.receipts_root ++ (string t.logs_bloom ++ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))))))))))
+          = peel h.transactions_root t.transactions_root _ _ (omega is.transactions_root) (omega other.transactions_root) s3.1 in
+    let s5 : (h.receipts_root ≡ t.receipts_root) × ((string h.logs_bloom ++ (number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h))))))))) ≡ (string t.logs_bloom ++ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t))))))))))
+          = peel h.receipts_root t.receipts_root _ _ (omega is.receipts_root) (omega other.receipts_root) s4.1 in
+    let s6 : (h.logs_bloom ≡ t.logs_bloom) × ((number h.difficulty ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h)))))))) ≡ (number t.difficulty ++ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))))))))
+          = peel h.logs_bloom t.logs_bloom _ _ (omega is.logs_bloom) (omega other.logs_bloom) s5.1 in
+    let s7 : (h.difficulty ≡ t.difficulty) × ((number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h))))))) ≡ (number t.number ++ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t))))))))
+          = peel-number h.difficulty t.difficulty _ _ (omega is.difficulty) (omega other.difficulty) s6.1 in
+    let s8 : (h.number ≡ t.number) × ((number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h)))))) ≡ (number t.gas_limit ++ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))))))
+          = peel-number h.number t.number _ _ (omega is.number) (omega other.number) s7.1 in
+    let s9 : (h.gas_limit ≡ t.gas_limit) × ((number h.gas_used ++ (number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h))))) ≡ (number t.gas_used ++ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t))))))
+          = peel-number h.gas_limit t.gas_limit _ _ (omega is.gas_limit) (omega other.gas_limit) s8.1 in
+    let s10 : (h.gas_used ≡ t.gas_used) × ((number h.timestamp ++ (string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h)))) ≡ (number t.timestamp ++ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))))
+          = peel-number h.gas_used t.gas_used _ _ (omega is.gas_used) (omega other.gas_used) s9.1 in
+    let s11 : (h.timestamp ≡ t.timestamp) × ((string h.extra_data ++ (string h.mix_hash ++ (string h.nonce ++ tail_0 h))) ≡ (string t.extra_data ++ (string t.mix_hash ++ (string t.nonce ++ tail_0 t))))
+          = peel-number h.timestamp t.timestamp _ _ (omega is.timestamp) (omega other.timestamp) s10.1 in
+    let s12 : (h.extra_data ≡ t.extra_data) × ((string h.mix_hash ++ (string h.nonce ++ tail_0 h)) ≡ (string t.mix_hash ++ (string t.nonce ++ tail_0 t)))
+          = peel h.extra_data t.extra_data _ _ few few_t s11.1 in
+    let s13 : (h.mix_hash ≡ t.mix_hash) × ((string h.nonce ++ tail_0 h) ≡ (string t.nonce ++ tail_0 t))
+          = peel h.mix_hash t.mix_hash _ _ (omega is.mix_hash) (omega other.mix_hash) s12.1 in
+    let s14 : (h.nonce ≡ t.nonce) × (tail_0 h ≡ tail_0 t)
+          = peel h.nonce t.nonce _ _ (omega is.nonce) (omega other.nonce) s13.1 in
+    let s15 : (h.base_fee ≡ t.base_fee) × (tail_1 h ≡ tail_1 t)
+          = peel-later-number h.base_fee t.base_fee (tail_1 h) (tail_1 t) is.base_fee other.base_fee ends.base_fee ends_t.base_fee s14.1 in
+    let s16 : (h.withdrawals_root ≡ t.withdrawals_root) × (tail_2 h ≡ tail_2 t)
+          = peel-later-hash h.withdrawals_root t.withdrawals_root (tail_2 h) (tail_2 t) is.withdrawals_root other.withdrawals_root ends.withdrawals_root ends_t.withdrawals_root s15.1 in
+    let s17 : (h.blob_gas_used ≡ t.blob_gas_used) × (tail_3 h ≡ tail_3 t)
+          = peel-later-number h.blob_gas_used t.blob_gas_used (tail_3 h) (tail_3 t) (wider h.blob_gas_used is.blob_gas_used) (wider t.blob_gas_used other.blob_gas_used) ends.blob_gas_used ends_t.blob_gas_used s16.1 in
+    let s18 : (h.excess_blob_gas ≡ t.excess_blob_gas) × (tail_4 h ≡ tail_4 t)
+          = peel-later-number h.excess_blob_gas t.excess_blob_gas (tail_4 h) (tail_4 t) (wider h.excess_blob_gas is.excess_blob_gas) (wider t.excess_blob_gas other.excess_blob_gas) ends.excess_blob_gas ends_t.excess_blob_gas s17.1 in
+    let s19 : (h.beacon_root ≡ t.beacon_root) × (tail_5 h ≡ tail_5 t)
+          = peel-later-hash h.beacon_root t.beacon_root (tail_5 h) (tail_5 t) is.beacon_root other.beacon_root ends.beacon_root ends_t.beacon_root s18.1 in
+    let s20 : (h.requests_hash ≡ t.requests_hash) × ([] ≡ [])
+          = peel-later-hash h.requests_hash t.requests_hash [] [] is.requests_hash other.requests_hash (λ _. refl) (λ _. refl) s19.1 in
+    record {
+      parent_hash = s0.0;
+      ommers_hash = s1.0;
+      beneficiary = s2.0;
+      state_root = s3.0;
+      transactions_root = s4.0;
+      receipts_root = s5.0;
+      logs_bloom = s6.0;
+      difficulty = s7.0;
+      number = s8.0;
+      gas_limit = s9.0;
+      gas_used = s10.0;
+      timestamp = s11.0;
+      extra_data = s12.0;
+      mix_hash = s13.0;
+      nonce = s14.0;
+      base_fee = s15.0;
+      withdrawals_root = s16.0;
+      blob_gas_used = s17.0;
+      excess_blob_gas = s18.0;
+      beacon_root = s19.0;
+      requests_hash = s20.0;
+    }
+
+pub wire-same : (h t : Header) → IsHeader h → IsHeader t → InOrder h → InOrder t → length (header_wire h) < 2 ^ 64
+    → header_wire h ≡ header_wire t → Alike h t
+wire-same h t is other order order_t few same =
+    let p : List ℕ = header_front h (tail_0 h) in
+    let q : List ℕ = header_front t (tail_0 t) in
+    let one : header_wire h ≡ sequence p = header-cut h (order-ends h order) in
+    let two : header_wire t ≡ sequence q = header-cut t (order-ends t order_t) in
+    let small : length p < 2 ^ 64 = omega (few, ap length one, length-append (header 192 (length p)) p) in
+    let small_t : length q < 2 ^ 64 = omega (few, ap length same, ap length two, length-append (header 192 (length q)) q) in
+    let parts : (true ≡ true) × (p ≡ q) × ([] ≡ [])
+          = frame-unique true true p q [] [] small small_t (append-nil (sequence p) ∙ (sym one ∙ (same ∙ (two ∙ sym (append-nil (sequence q)))))) in
+    front-same h t is other order order_t (extra-few h (tail_0 h) small) (extra-few t (tail_0 t) small_t) parts.1
+
+pub one-header : (h t : Header) → Alike h t → h ≡ t
+one-header h t same = λ i. record {
+  parent_hash = same.parent_hash i;
+  ommers_hash = same.ommers_hash i;
+  beneficiary = same.beneficiary i;
+  state_root = same.state_root i;
+  transactions_root = same.transactions_root i;
+  receipts_root = same.receipts_root i;
+  logs_bloom = same.logs_bloom i;
+  difficulty = same.difficulty i;
+  number = same.number i;
+  gas_limit = same.gas_limit i;
+  gas_used = same.gas_used i;
+  timestamp = same.timestamp i;
+  extra_data = same.extra_data i;
+  mix_hash = same.mix_hash i;
+  nonce = same.nonce i;
+  base_fee = same.base_fee i;
+  withdrawals_root = same.withdrawals_root i;
+  blob_gas_used = same.blob_gas_used i;
+  excess_blob_gas = same.excess_blob_gas i;
+  beacon_root = same.beacon_root i;
+  requests_hash = same.requests_hash i;
+}

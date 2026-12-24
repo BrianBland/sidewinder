@@ -89,6 +89,21 @@ pub fn base_time_deposit_tx(cfg: &ChainConfig, l2_block_number: u64, timestamp_m
     }))
 }
 
+pub fn base_time_holds(cfg: &ChainConfig, l2_block_number: u64, transactions: &[&[u8]]) -> bool {
+    let schedule = match cfg.denim_schedule() {
+        Some(schedule) => schedule,
+        None => return true,
+    };
+    if l2_block_number == schedule.genesis_block_number || !schedule.is_subsecond_active_at_block(l2_block_number) {
+        return true;
+    }
+    let (_, millis) = schedule.timestamp_parts_for_block(l2_block_number);
+    match (transactions.get(1), base_time_deposit_tx(cfg, l2_block_number, millis)) {
+        (Some(given), Some(due)) => *given == due.as_slice(),
+        _ => false,
+    }
+}
+
 pub fn prepare_payload_attributes(
     cfg: &ChainConfig,
     schedule: &L1BlobSchedule,

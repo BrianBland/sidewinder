@@ -948,3 +948,23 @@ fn mutated_deposit_logs_decode_like_the_reference() {
     }
     assert!(accepted >= 5 && accepted < index);
 }
+
+#[test]
+fn a_block_after_denim_says_its_milliseconds_in_its_second_transaction() {
+    let number = 71_988_786u64;
+    let time = unhex("7ef877a0f1f36d17c0dacab838fff1a52ec7045a7626c97330243befd76899810902e6c294deaddeaddeaddeaddeaddeaddeaddeaddead00019442000000000000000000000000000000000000308080830f424080a486bdf3940000000000000000000000000000000000000000000000000000000000000320");
+    let first: &[u8] = &[0x7e];
+    let chain = &chainspec::BASE_MAINNET;
+    assert!(crate::base_time_holds(chain, number, &[first, &time]));
+    assert!(!crate::base_time_holds(chain, number + 1, &[first, &time]));
+    assert!(!crate::base_time_holds(chain, number + 5, &[first, &time]));
+    assert!(!crate::base_time_holds(chain, number, &[&time, first]));
+    assert!(!crate::base_time_holds(chain, number, &[first]));
+    let mut late = time.clone();
+    *late.last_mut().unwrap() ^= 0x20;
+    assert!(!crate::base_time_holds(chain, number, &[first, &late]));
+    let start = chain.denim_schedule().unwrap().activation_block_number();
+    assert!(!crate::base_time_holds(chain, start, &[first]));
+    assert!(crate::base_time_holds(chain, start - 1, &[first]));
+    assert!(crate::base_time_holds(chain, chain.genesis_l2_number, &[]));
+}

@@ -144,7 +144,7 @@ pub fn candidates<'a>(pending: &'a Shelf, chain: &chainspec::ChainConfig, mut pa
         };
         let Some(header) = node::parse_header(&block.header) else { return Vec::new() };
         let prior = inputs.last().map(|input| &input.header).or(previous);
-        if header.number != number || header.parent_hash != parent || prior.is_some_and(|above| node::header_fault(chain, above, &header, &block.header).is_some()) {
+        if header.number != number || header.parent_hash != parent || prior.is_some_and(|above| node::header_fault(chain, above, &block.header).is_some()) || !time_holds(chain, number, &block.body) {
             return Vec::new();
         }
         parent = block.hash;

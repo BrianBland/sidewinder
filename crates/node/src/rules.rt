@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+use chainspec::ChainConfig;
+use chainspec::Fork;
+use chainspec::HeaderFields;
+use types::Header;
+
+use crate::header::ExecHeader;
+
+const MAX_EXTRA_DATA_BYTES: usize = 32;
+ghost { from Rattle.u256.specs use value };
+
+const ZERO_NONCE: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+const MAX_GAS_LIMIT: u64 = 0x7fff_ffff_ffff_ffff;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeaderFault {
+    Undecodable,
+    Number,
+    Timestamp,
+    GasLimit,
+    GasUsed,
+    BaseFee,
+    ExtraData,
+    ProofOfWork,
+    BlobGas,
+    BeaconRoot,
+    Requests,
+    Withdrawals,
+}
+
+const EMPTY_OMMERS: [u8; 32] = [
+    0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a, 0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a,
+    0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
+];
+const EMPTY_TRIE: [u8; 32] = [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e, 0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c,
+    0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+];
+const EMPTY_REQUESTS: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b,
+    0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+
+#[total]
+fn same(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ true ↔ left.now ≡ right.now }
+{
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index: usize = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+#[total]
+fn extra_data_holds(chain: &ChainConfig, timestamp: u64, extra_data: &[u8]) -> bool
+    ensures sound { result ≡ true → specs.ExtraData chain.now timestamp extra_data.now }
+    ensures complete { specs.ExtraData chain.now timestamp extra_data.now → result ≡ true }
+{
+    if extra_data.len() > MAX_EXTRA_DATA_BYTES {
+        return false;
+    }
+    let decoded = if chain.is_active(Fork::Jovian, timestamp) {
+        chainspec::decode_jovian_extra_data(extra_data)
+    } else if chain.is_active(Fork::Holocene, timestamp) {
+        chainspec::decode_holocene_extra_data(extra_data)
+    } else {
+        return true;
+    };
+    match decoded {
+        Ok(params) => params.denominator != 0 && params.elasticity != 0,
+        Err(_) => false,
+    }
+}
+
+#[total]
+fn blob_gas_holds(chain: &ChainConfig, header: &Header) -> bool
+    ensures sound { result ≡ true → specs.BlobFields chain.now (specs.header_of header.now) }
+    ensures complete { specs.BlobFields chain.now (specs.header_of header.now) → result ≡ true }
+{
+    if !chain.is_active(Fork::Ecotone, header.timestamp) {
+        return header.blob_gas_used.is_none() && header.excess_blob_gas.is_none();
+    }
+    match (header.blob_gas_used, header.excess_blob_gas) {
+        (Some(used), Some(excess)) => {
+            let limit = if chain.is_active(Fork::Jovian, header.timestamp) { header.gas_limit } else { 0 };
+            excess == 0 && used <= limit
+        }
+        _ => false,
+    }
+}
+
+#[total]
+fn withdrawals_hold(chain: &ChainConfig, header: &Header) -> bool
+    ensures sound { result ≡ true → specs.WithdrawalsField chain.now (specs.header_of header.now) }
+    ensures complete { specs.WithdrawalsField chain.now (specs.header_of header.now) → result ≡ true }
+{
+    if chain.is_active(Fork::Isthmus, header.timestamp) {
+        return header.withdrawals_root.is_some();
+    }
+    if !chain.is_active(Fork::Canyon, header.timestamp) {
+        return header.withdrawals_root.is_none();
+    }
+    match &header.withdrawals_root {
+        Some(root) => same(root.as_slice(), EMPTY_TRIE.as_slice()),
+        None => false,
+    }
+}
+
+#[total]
+fn beacon_root_holds(chain: &ChainConfig, header: &Header) -> bool
+    ensures sound { result ≡ true → specs.BeaconField chain.now (specs.header_of header.now) }
+    ensures complete { specs.BeaconField chain.now (specs.header_of header.now) → result ≡ true }
+{
+    if chain.is_active(Fork::Ecotone, header.timestamp) {
+        header.parent_beacon_block_root.is_some()
+    } else {
+        header.parent_beacon_block_root.is_none()
+    }
+}
+
+#[total]
+fn requests_hold(chain: &ChainConfig, header: &Header) -> bool
+    ensures sound { result ≡ true → specs.RequestsField chain.now (specs.header_of header.now) }
+    ensures complete { specs.RequestsField chain.now (specs.header_of header.now) → result ≡ true }
+{
+    if !chain.is_active(Fork::Isthmus, header.timestamp) {
+        return header.requests_hash.is_none();
+    }
+    match &header.requests_hash {
+        Some(hash) => same(hash.as_slice(), EMPTY_REQUESTS.as_slice()),
+        None => false,
+    }
+}
+
+#[total]
+fn own_fault(chain: &ChainConfig, header: &Header) -> Option<HeaderFault>
+    ensures sound { result ≡ None → specs.Sound chain.now (specs.header_of header.now) }
+    ensures complete { specs.Sound chain.now (specs.header_of header.now) → result ≡ None }
+{
+    if header.gas_limit > MAX_GAS_LIMIT {
+        return Some(HeaderFault::GasLimit);
+    }
+    if header.gas_used > header.gas_limit {
+        return Some(HeaderFault::GasUsed);
+    }
+    if !same(header.ommers_hash.as_slice(), EMPTY_OMMERS.as_slice()) || !header.difficulty.is_zero() || !same(header.nonce.as_slice(), ZERO_NONCE.as_slice()) {
+        return Some(HeaderFault::ProofOfWork);
+    }
+    if !extra_data_holds(chain, header.timestamp, header.extra_data) {
+        return Some(HeaderFault::ExtraData);
+    }
+    if !withdrawals_hold(chain, header) {
+        return Some(HeaderFault::Withdrawals);
+    }
+    if !blob_gas_holds(chain, header) {
+        return Some(HeaderFault::BlobGas);
+    }
+    if !beacon_root_holds(chain, header) {
+        return Some(HeaderFault::BeaconRoot);
+    }
+    if !requests_hold(chain, header) {
+        return Some(HeaderFault::Requests);
+    }
+    None
+}
+
+#[total]
+fn on_schedule(chain: &ChainConfig, number: u64, timestamp: u64) -> bool
+    ensures sound { result ≡ true → specs.OnSchedule (specs.denim_schedule_of chain.now) number timestamp }
+    ensures complete { specs.OnSchedule (specs.denim_schedule_of chain.now) number timestamp → result ≡ true }
+{
+    match chain.denim_schedule() {
+        Some(schedule) => match schedule.validate_header_timestamp(number, timestamp) {
+            Ok(_) => true,
+            Err(_) => false,
+        },
+        None => true,
+    }
+}
+
+#[total]
+fn link_fault(chain: &ChainConfig, parent: &ExecHeader, header: &Header) -> Option<HeaderFault>
+    ensures sound { value parent.now.base_fee < 2 ^ 64 → result ≡ None → specs.Follows chain.now (specs.above parent.now) (specs.header_of header.now) }
+    ensures complete { value parent.now.base_fee < 2 ^ 64 → specs.Follows chain.now (specs.above parent.now) (specs.header_of header.now) → result ≡ None }
+{
+    if parent.number == u64::MAX || header.number != parent.number + 1 {
+        return Some(HeaderFault::Number);
+    }
+    if !chain.is_timestamp_valid_after_parent(header.timestamp, parent.timestamp) || !on_schedule(chain, header.number, header.timestamp) {
+        return Some(HeaderFault::Timestamp);
+    }
+    let above = HeaderFields {
+        timestamp: parent.timestamp,
+        gas_limit: parent.gas_limit,
+        gas_used: parent.gas_used,
+        base_fee_per_gas: Some(parent.base_fee.low_u64()),
+        blob_gas_used: parent.blob_gas_used,
+        extra_data: parent.extra_data.as_slice(),
+    };
+    match (chain.next_base_fee(&above, header.timestamp), header.base_fee) {
+        (Some(expected), Some(base_fee)) => {
+            if base_fee.eq_u64(expected) {
+                None
+            } else {
+                Some(HeaderFault::BaseFee)
+            }
+        }
+        _ => Some(HeaderFault::BaseFee),
+    }
+}
+
+#[total]
+pub fn header_fault(chain: &ChainConfig, parent: &ExecHeader, raw: &[u8]) -> Option<HeaderFault>
+    ensures accepted { value parent.now.base_fee < 2 ^ 64 → result ≡ None → specs.Accepted chain.now (specs.above parent.now) raw.now }
+    ensures complete { value parent.now.base_fee < 2 ^ 64 → specs.Accepted chain.now (specs.above parent.now) raw.now → result ≡ None }
+{
+    let header = match types::decode_header(raw) {
+        Ok(header) => header,
+        Err(_) => return Some(HeaderFault::Undecodable),
+    };
+    match own_fault(chain, &header) {
+        Some(fault) => Some(fault),
+        None => link_fault(chain, parent, &header),
+    }
+}

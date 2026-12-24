@@ -1095,6 +1095,13 @@ impl<'r> Engine<'r> {
 
     fn admit(&mut self, block: Block, roll: Option<std::sync::Arc<executor::Roll>>) -> Result<(), String> {
         let started = crate::now_ns();
+        if let Some(fault) = node::header_fault(self.chain, &self.head, &block.header_rlp) {
+            return Err(format!("header fault {:?}", fault));
+        }
+        let leading: Vec<&[u8]> = block.transactions.iter().take(2).collect();
+        if !derive::base_time_holds(self.chain, block.header.number, &leading) {
+            return Err("wrong time deposit".to_string());
+        }
         let matched = match &self.sealed {
             Some(sealed) => sealed.hash == block.hash,
             None => false,

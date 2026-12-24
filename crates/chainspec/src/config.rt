@@ -396,7 +396,10 @@ impl ChainConfig {
         }
     }
 
-    pub fn denim_schedule(&self) -> Option<DenimSchedule> {
+    #[total]
+    pub fn denim_schedule(&self) -> Option<DenimSchedule>
+        ensures { result ≡ specs.denim_schedule_of self.now }
+    {
         match self.denim_timestamp {
             Some(activation) => {
                 if self.block_time == 0 {
@@ -414,11 +417,17 @@ impl ChainConfig {
         }
     }
 
-    pub fn allows_equal_parent_timestamp(&self, timestamp: u64, parent_timestamp: u64) -> bool {
+    #[total]
+    pub fn allows_equal_parent_timestamp(&self, timestamp: u64, parent_timestamp: u64) -> bool
+        ensures { result ≡ (specs.fork_is_active self.now types.fork-Fork.Denim timestamp && specs.fork_is_active self.now types.fork-Fork.Denim parent_timestamp) }
+    {
         self.is_active(Fork::Denim, timestamp) && self.is_active(Fork::Denim, parent_timestamp)
     }
 
-    pub fn is_timestamp_valid_after_parent(&self, timestamp: u64, parent_timestamp: u64) -> bool {
+    #[total]
+    pub fn is_timestamp_valid_after_parent(&self, timestamp: u64, parent_timestamp: u64) -> bool
+        ensures { result ≡ cond (eqb timestamp parent_timestamp) (specs.fork_is_active self.now types.fork-Fork.Denim timestamp) (ltb parent_timestamp timestamp) }
+    {
         if timestamp < parent_timestamp {
             return false;
         }

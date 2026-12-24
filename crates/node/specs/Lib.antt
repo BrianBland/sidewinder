@@ -1,0 +1,170 @@
+pub from Rattle.chainspec.specs use denim_schedule_of
+from Rattle.chainspec.specs use be_nat, denim_is_subsecond_spec, denim_timestamp_parts_spec, fork_is_active, next_base_fee_spec
+from Rattle.chainspec.types use
+    Canyon, Denim, Ecotone, Holocene, Isthmus, Jovian, config-ChainConfig as ChainConfig, denim-DenimSchedule as DenimSchedule
+from Rattle.node.types use header-ExecHeader as ExecHeader
+pub from Rattle.types.specs use Header, InOrder, IsHeader, header_of, header_wire
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, false, length, take, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_or
+
+pub mod Lemmas
+
+-- Hashes that stand for "nothing": Keccak of the empty RLP list (no ommers, EIP-3675), the root of an empty trie (no
+-- withdrawals, EIP-4895), and SHA-256 of no bytes (no requests, EIP-7685).
+abbrev pub NO_OMMERS : List ℕ
+NO_OMMERS =
+    [ 29, 204, 77, 232, 222, 199, 93, 122, 171, 133, 181, 103, 182, 204, 212, 26,
+      211, 18, 69, 27, 148, 138, 116, 19, 240, 161, 66, 253, 64, 212, 147, 71 ]
+
+abbrev pub NO_WITHDRAWALS : List ℕ
+NO_WITHDRAWALS =
+    [ 86, 232, 31, 23, 27, 204, 85, 166, 255, 131, 69, 230, 146, 192, 248, 110,
+      91, 72, 224, 27, 153, 108, 173, 192, 1, 98, 47, 181, 227, 99, 180, 33 ]
+
+abbrev pub NO_REQUESTS : List ℕ
+NO_REQUESTS =
+    [ 227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36,
+      39, 174, 65, 228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85 ]
+
+-- What the rules read of the parent.
+pub record Above : Type 0 where
+  pub number : ℕ
+  pub timestamp : ℕ
+  pub gas_limit : ℕ
+  pub gas_used : ℕ
+  pub base_fee : ℕ
+  pub blob_gas_used : Option ℕ
+  pub extra_data : List ℕ
+
+abbrev pub above : ExecHeader → Above
+above h = record {
+  number = h.number; timestamp = h.timestamp; gas_limit = h.gas_limit; gas_used = h.gas_used; base_fee = value h.base_fee;
+  blob_gas_used = h.blob_gas_used; extra_data = h.extra_data;
+}
+
+-- OP Stack, "EIP-1559 parameters in block header": a version byte, then the denominator and the elasticity as two numbers
+-- of four bytes, neither of them zero.
+pub record Priced (size version : ℕ) (extra : List ℕ) : Type 0 where
+  pub length_is : length extra ≡ size
+  pub version_is : get_or extra 0 0 ≡ version
+  pub denominator : be_nat (take 4 (drop 1 extra)) ≢ 0
+  pub elasticity : be_nat (take 4 (drop 5 extra)) ≢ 0
+
+-- Holocene: 9 bytes, version 0. Jovian: 17 bytes, version 1, with the minimum base fee behind. Nothing before Holocene.
+abbrev pub Parameters : (jovian holocene : Bool) → List ℕ → Type 0
+Parameters true _ extra = Priced 17 1 extra
+Parameters false true extra = Priced 9 0 extra
+Parameters false false _ = ⊤
+
+-- The field is missing before Canyon (EIP-4895), then the root of no withdrawals. From Isthmus on it is the storage root of
+-- the message passer, which is compared with the state after the block.
+abbrev pub WithdrawalsRoot : (isthmus canyon : Bool) → Option (List ℕ) → Type 0
+WithdrawalsRoot true _ root = root ≢ None
+WithdrawalsRoot false true root = root ≡ Some NO_WITHDRAWALS
+WithdrawalsRoot false false root = root ≡ None
+
+-- EIP-4844's fields come with Ecotone. No block has blobs, so both are zero; from Jovian on the first is the block's DA
+-- footprint, which must stay within the gas limit.
+abbrev pub BlobGas : (jovian ecotone : Bool) → (limit : ℕ) (used excess : Option ℕ) → Type 0
+BlobGas true true limit used excess = (excess ≡ Some 0) × ((n : ℕ) × (used ≡ Some n) × (n ≤ limit))
+BlobGas false true _ used excess = (excess ≡ Some 0) × (used ≡ Some 0)
+BlobGas _ false _ used excess = (excess ≡ None) × (used ≡ None)
+
+-- EIP-4788, from Ecotone on.
+abbrev pub BeaconRoot : (ecotone : Bool) → Option (List ℕ) → Type 0
+BeaconRoot true root = root ≢ None
+BeaconRoot false root = root ≡ None
+
+-- EIP-7685, from Isthmus on, always empty.
+abbrev pub RequestsHash : (isthmus : Bool) → Option (List ℕ) → Type 0
+RequestsHash true hash = hash ≡ Some NO_REQUESTS
+RequestsHash false hash = hash ≡ None
+
+-- Denim: from its first block on, the number of a block fixes its time.
+abbrev pub OnSchedule : Option DenimSchedule → (number timestamp : ℕ) → Type 0
+OnSchedule None _ _ = ⊤
+OnSchedule (Some schedule) number timestamp =
+    number ≢ schedule.genesis_block_number → denim_is_subsecond_spec schedule number ≡ true
+    → timestamp ≡ (denim_timestamp_parts_spec schedule number).0
+
+-- Each rule at the time of the block.
+abbrev pub ExtraData : ChainConfig → ℕ → List ℕ → Type 0
+ExtraData c at extra = (length extra ≤ 32) × Parameters (fork_is_active c Jovian at) (fork_is_active c Holocene at) extra
+
+abbrev pub WithdrawalsField : ChainConfig → Header → Type 0
+WithdrawalsField c h = WithdrawalsRoot (fork_is_active c Isthmus h.timestamp) (fork_is_active c Canyon h.timestamp) h.withdrawals_root
+
+abbrev pub BlobFields : ChainConfig → Header → Type 0
+BlobFields c h = BlobGas (fork_is_active c Jovian h.timestamp) (fork_is_active c Ecotone h.timestamp) h.gas_limit h.blob_gas_used h.excess_blob_gas
+
+abbrev pub BeaconField : ChainConfig → Header → Type 0
+BeaconField c h = BeaconRoot (fork_is_active c Ecotone h.timestamp) h.beacon_root
+
+abbrev pub RequestsField : ChainConfig → Header → Type 0
+RequestsField c h = RequestsHash (fork_is_active c Isthmus h.timestamp) h.requests_hash
+
+-- What a header must be by itself.
+pub record Sound (c : ChainConfig) (h : Header) : Type 0 where
+  -- EIP-1985: a gas limit is below 2^63. Yellow Paper 4.4.4: no more gas is used than that.
+  pub gas_limit : h.gas_limit < 2 ^ 63
+  pub gas_used : h.gas_used ≤ h.gas_limit
+  -- EIP-3675: what is left of proof of work, and at most 32 bytes of extra data.
+  pub ommers_hash : h.ommers_hash ≡ NO_OMMERS
+  pub difficulty : h.difficulty ≡ 0
+  pub nonce : h.nonce ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+  pub extra_data : ExtraData c h.timestamp h.extra_data
+  pub withdrawals_root : WithdrawalsField c h
+  pub blob_gas : BlobFields c h
+  pub beacon_root : BeaconField c h
+  pub requests_hash : RequestsField c h
+
+-- What it must be as the child of `parent`.
+pub record Follows (c : ChainConfig) (parent : Above) (h : Header) : Type 0 where
+  -- Yellow Paper 4.4.4: the next number, and a later time; Denim puts several blocks into one second.
+  pub number : h.number ≡ parent.number + 1
+  pub later : parent.timestamp ≤ h.timestamp
+  pub same_second : h.timestamp ≡ parent.timestamp → fork_is_active c Denim h.timestamp ≡ true
+  pub schedule : OnSchedule (denim_schedule_of c) h.number h.timestamp
+  -- EIP-1559 with the parameters of the parent's extra data.
+  pub base_fee : h.base_fee ≢ None
+  pub price : h.base_fee ≡ next_base_fee_spec c parent.timestamp parent.gas_limit parent.gas_used (Some parent.base_fee)
+      parent.blob_gas_used parent.extra_data h.timestamp
+
+pub record Valid (c : ChainConfig) (parent : Above) (h : Header) : Type 0 where
+  pub sound : Sound c h
+  pub follows : Follows c parent h
+
+-- The bytes are those of a header that keeps every rule.
+pub record Accepted (c : ChainConfig) (parent : Above) (raw : List ℕ) : Type 0 where
+  pub header : Header
+  pub is_header : IsHeader header
+  pub in_order : InOrder header
+  pub wire : raw ≡ header_wire header
+  pub valid : Valid c parent header
+
+-- What the node keeps of a header, field by field, with the bytes it was read from.
+pub record Shows (it : ExecHeader) (h : Header) : Type 0 where
+  pub parent_hash : it.parent_hash ≡ h.parent_hash
+  pub coinbase : it.coinbase ≡ h.beneficiary
+  pub state_root : it.state_root ≡ h.state_root
+  pub receipts_root : it.receipts_root ≡ h.receipts_root
+  pub logs_bloom : it.logs_bloom ≡ h.logs_bloom
+  pub number : it.number ≡ h.number
+  pub gas_limit : it.gas_limit ≡ h.gas_limit
+  pub gas_used : it.gas_used ≡ h.gas_used
+  pub timestamp : it.timestamp ≡ h.timestamp
+  pub prevrandao : it.prevrandao ≡ h.mix_hash
+  pub base_fee : Some (value it.base_fee) ≡ h.base_fee
+  pub blob_gas_used : it.blob_gas_used ≡ h.blob_gas_used
+  pub beacon_root : it.parent_beacon_block_root ≡ h.beacon_root
+  pub extra_data : it.extra_data ≡ h.extra_data
+  pub withdrawals_root : it.withdrawals_root ≡ h.withdrawals_root
+
+pub record Holds (it : ExecHeader) (raw : List ℕ) : Type 0 where
+  pub header : Header
+  pub is_header : IsHeader header
+  pub in_order : InOrder header
+  pub wire : raw ≡ header_wire header
+  pub shows : Shows it header

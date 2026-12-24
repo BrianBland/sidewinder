@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+use evm::Address;
+use evm::B256;
+use u256::U256;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExecHeader {
+    pub parent_hash: B256,
+    pub coinbase: Address,
+    pub state_root: B256,
+    pub receipts_root: B256,
+    pub logs_bloom: [u8; 256],
+    pub number: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub timestamp: u64,
+    pub prevrandao: B256,
+    pub base_fee: U256,
+    pub blob_gas_used: Option<u64>,
+    pub parent_beacon_block_root: Option<B256>,
+    pub extra_data: Vec<u8>,
+    pub withdrawals_root: Option<B256>,
+}
+
+#[total]
+pub fn parse_header(raw: &[u8]) -> Option<ExecHeader>
+    ensures sound { (it : _) → result ≡ Some it → specs.Holds it raw.now }
+    ensures complete { (h : specs.Header) → specs.IsHeader h → specs.InOrder h → h.base_fee ≢ None → raw.now ≡ specs.header_wire h → result ≢ None }
+{
+    let header = match types::decode_header(raw) {
+        Ok(header) => header,
+        Err(_) => return None,
+    };
+    let base_fee = match header.base_fee {
+        Some(base_fee) => base_fee,
+        None => return None,
+    };
+    Some(ExecHeader {
+        parent_hash: header.parent_hash,
+        coinbase: header.beneficiary,
+        state_root: header.state_root,
+        receipts_root: header.receipts_root,
+        logs_bloom: header.logs_bloom,
+        number: header.number,
+        gas_limit: header.gas_limit,
+        gas_used: header.gas_used,
+        timestamp: header.timestamp,
+        prevrandao: header.mix_hash,
+        base_fee,
+        blob_gas_used: header.blob_gas_used,
+        parent_beacon_block_root: header.parent_beacon_block_root,
+        extra_data: header.extra_data.to_vec(),
+        withdrawals_root: header.withdrawals_root,
+    })
+}

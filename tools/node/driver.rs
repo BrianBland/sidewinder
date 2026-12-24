@@ -3099,6 +3099,10 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     }
 }
 
+fn time_holds(chain: &chainspec::ChainConfig, number: u64, body: &[u8]) -> bool {
+    node::transactions_of(body).is_some_and(|transactions| derive::base_time_holds(chain, number, &transactions))
+}
+
 fn refuse(block: &Item, reason: &str, follow: bool, guide: &mut Guide, net: &mut Node, pending: &mut Shelf, recovery: &mut node::Recovery, halted: &mut Option<String>) {
     let now = now_ns();
     recovery.forget(sender_key(&block.hash));
@@ -4262,12 +4266,16 @@ fn main() {
                 }
             };
             let fault = match previous.as_ref() {
-                Some(above) => node::header_fault(chain, above, &header, block.header.as_slice()),
+                Some(above) => node::header_fault(chain, above, block.header.as_slice()),
                 None if head_stamp.1 > header.timestamp => Some(node::HeaderFault::Timestamp),
                 None => None,
             };
             if let Some(fault) = fault {
                 refuse(&block, &format!("header fault {:?}", fault), follow, &mut guide, &mut net, &mut pending, &mut recovery, &mut halted);
+                break;
+            }
+            if !time_holds(chain, header.number, block.body.as_slice()) {
+                refuse(&block, "wrong time deposit", follow, &mut guide, &mut net, &mut pending, &mut recovery, &mut halted);
                 break;
             }
             let natives = natives_for(chain, header.timestamp);

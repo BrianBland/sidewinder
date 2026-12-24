@@ -22,6 +22,7 @@ mod tests;
 mod vectors;
 
 pub use crate::attributes::base_time_deposit_tx;
+pub use crate::attributes::base_time_holds;
 pub use crate::attributes::prepare_payload_attributes;
 pub use crate::attributes::AttributesError;
 pub use crate::attributes::L1Epoch;
