@@ -137,7 +137,7 @@ fn root_config(args: &Args) -> Config {
     config.backing = PageBacking::Transparent;
     config.account_hint = args.number("account-hint", 0);
     config.eager_storage = args.number("lazy-storage", 0) == 0;
-    config.memo_leaves = args.number("memo-leaves", 1 << 21) as usize;
+    config.memo_bytes = (args.number("memo-mb", 768) as usize) << 20;
     config.root_lanes = args.number("root-lanes", 4) as usize;
     config.stream_fold = args.number("stream-fold", 1) == 1;
     config

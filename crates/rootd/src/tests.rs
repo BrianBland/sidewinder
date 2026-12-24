@@ -904,9 +904,9 @@ fn lifecycle_sparse_frontier() {
 #[test]
 fn memoised_slots_reuse_leaf_nodes_and_reach_the_same_roots_as_rescanning() {
     let mut runs: Vec<Stats> = Vec::new();
-    for memo_leaves in [0usize, 1 << 16] {
+    for memo_bytes in [0usize, 24 << 20] {
         let mut config = root_config(1, 1);
-        config.memo_leaves = memo_leaves;
+        config.memo_bytes = memo_bytes;
         let mut harness = Harness::with_config(80 + runs.len() as u32, 0x3e30_0001, config);
         let mut round = 0u64;
         while round < 8 {
@@ -2483,7 +2483,7 @@ fn streamed_feeds_reach_the_applied_roots_and_changes() {
 #[test]
 fn streamed_folds_with_rewrites_and_temporaries_reach_the_applied_roots() {
     let mut config = root_config(1, 1);
-    config.memo_leaves = 0;
+    config.memo_bytes = 0;
     let stats = streamed_lockstep(302, 0x57e4_0002, config, Split { feeds: 6, folds: true, noise: true, lossy: false, near: false });
     assert!(stats.folds > stats.feeds && stats.regrown > 0);
 }

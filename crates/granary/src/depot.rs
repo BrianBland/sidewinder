@@ -1,11 +1,10 @@
 use crate::class::{piece_of, CLASSES};
-use std::alloc::{GlobalAlloc, Layout, System};
+use crate::yard::map_aligned;
 use std::cell::UnsafeCell;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 const CHUNK: usize = 1 << 24;
-const HUGE_PAGE: usize = 1 << 21;
 const PIECE_SIZES: usize = 5;
 const SPINS: u32 = 64;
 
@@ -46,7 +45,7 @@ impl Stack {
     }
 }
 
-fn lock(flag: &AtomicBool) {
+pub fn lock(flag: &AtomicBool) {
     let mut spins: u32 = 0;
     while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         while flag.load(Ordering::Relaxed) {
@@ -94,7 +93,7 @@ pub fn piece(class: usize) -> *mut u8 {
     lock(&QUARRY.locked);
     let ground = unsafe { &mut (*QUARRY.grounds.get())[size] };
     if ground.left < bytes {
-        ground.at = unsafe { System.alloc(Layout::from_size_align_unchecked(CHUNK, HUGE_PAGE)) };
+        ground.at = map_aligned(CHUNK);
         ground.left = if ground.at.is_null() { 0 } else { CHUNK };
         RESERVED.fetch_add(ground.left, Ordering::Relaxed);
     }

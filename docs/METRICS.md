@@ -58,6 +58,10 @@ scrape_configs:
 | `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool, Engine API mode only |
 | `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
 | `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |
+| `sidewinder_heap_small_bytes` | gauge | bytes | what the heap has set aside for blocks up to 32 KiB; it stays with the process |
+| `sidewinder_heap_large_bytes` | gauge | bytes | larger blocks, in use or kept for the next request |
+| `sidewinder_heap_idle_bytes` | gauge | bytes | the part of `sidewinder_heap_large_bytes` that is kept for the next request |
+| `sidewinder_heap_returned_bytes_total` | counter | bytes | memory of larger blocks given back to the system because nobody needed them for a second |
 | `sidewinder_process_open_fds` | gauge | descriptors | open descriptors, read from `/proc` when scraped |
 
 A payload this node built itself is only committed when it comes back, so it counts in the commit histogram and not in those for execution and state root.

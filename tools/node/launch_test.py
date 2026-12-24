@@ -172,7 +172,7 @@ class Sizing(unittest.TestCase):
             previous = sizes
 
     def test_the_tops_of_the_trie_get_what_the_caches_leave(self):
-        self.assertEqual([launch.sizing(32, gigabytes << 30)["arena_gb"] for gigabytes in (8, 16, 32, 48, 64, 125)], [1, 4, 13, 24, 35, 48])
+        self.assertEqual([launch.sizing(32, gigabytes << 30)["arena_gb"] for gigabytes in (8, 16, 32, 48, 64, 125)], [1, 3, 12, 23, 34, 48])
 
 
 class Flags(unittest.TestCase):

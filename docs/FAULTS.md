@@ -41,7 +41,7 @@ Nobody checks the size limit of EIP-7934, which the reference node does not appl
 - The word on why it stopped is written past the lock of standard output, which another thread may hold for ever.
 
 ## Memory
-`I memory_mb` at the start lists the budget; the node refuses to start when the sum exceeds the machine's memory or its control group's limit (`--memory-mb` overrides). `rest` is everything without a flag of its own: 512 MB, and 48 MB for each block of `--lookahead`, whose threads execute ahead of the head. That comes from measured syncs, where it reached 2 GB. `trie` is what the state-root engine holds today; during a sync from genesis it grows, so a later start can ask for more than the first one.
+`I memory_mb` at the start lists the budget; the node refuses to start when the sum exceeds the machine's memory or its control group's limit (`--memory-mb` overrides). `rest` is everything without a flag of its own: 512 MB, and 48 MB for each block of `--lookahead`, whose threads execute ahead of the head. That comes from measured syncs, where it reached 2 GB. `idle_heap` is what the heap may keep of freed large blocks (NODE.md): a thirty-second of the memory, at most 512 MB. `trie` is what the state-root engine holds today; during a sync from genesis it grows, so a later start can ask for more than the first one.
 
 | what grows | who feeds it | bound |
 |---|---|---|

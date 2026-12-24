@@ -194,6 +194,14 @@ fn start_keepalive(path: String, period_ms: u64, toggle_s: u64) {
     });
 }
 
+fn rake_the_heap() {
+    let raking = || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        granary::tidy();
+    };
+    let _ = std::thread::Builder::new().name("rake".to_string()).spawn(raking).expect("rake thread");
+}
+
 fn run_delay(path: &std::path::Path) -> u64 {
     match std::fs::read_to_string(path) {
         Ok(text) => match text.split_whitespace().nth(1) {
@@ -696,7 +704,7 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     GenesisStart { chain, header, hash, timestamp: genesis.timestamp, base, overlay, roots, hashes }
 }
 
-fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb: usize, arena_mb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_leaves: usize, root_lanes: usize, pace: coil::Pace, undo_blocks: usize) -> CoilRun {
+fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb: usize, arena_mb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_mb: usize, root_lanes: usize, pace: coil::Pace, undo_blocks: usize) -> CoilRun {
     let mut config = coil::Config::new();
     if undo_blocks > 0 {
         config.undo_blocks = undo_blocks;
@@ -717,7 +725,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     let opened = now_ns();
     let mut root_config = rootd::Config::new();
     root_config.arena_bytes = arena_mb << 20;
-    root_config.memo_leaves = memo_leaves;
+    root_config.memo_bytes = memo_mb << 20;
     root_config.root_lanes = root_lanes;
     root_config.grow_beside = true;
     root_config.backing = sysraw::PageBacking::Transparent;
@@ -1073,6 +1081,7 @@ fn coil_finish(run: &mut CoilRun) {
     let final_began = now_ns();
     run.store.checkpoint().expect("coil final checkpoint");
     run.store.checkpoint_settle().expect("coil checkpoint settle");
+    println!("F\theap\tsmall_mb={}\tlarge_mb={}\tidle_mb={}\treturned_mb={}", granary::reserved_bytes() >> 20, granary::held_bytes() >> 20, granary::idle_bytes() >> 20, granary::returned_bytes() >> 20);
     println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
     run.store.sync().expect("coil sync");
     let cover_began = now_ns();
@@ -3146,7 +3155,7 @@ fn main() {
     let mut recover_threads: usize = 2;
     let mut arena_mb: usize = 48 << 10;
     let mut memory_mb: u64 = 0;
-    let mut memo_leaves: usize = 1 << 21;
+    let mut memo_mb: usize = 768;
     let mut root_lanes: usize = 8;
     let mut root_hints: u64 = 1;
     let mut capture = String::new();
@@ -3272,7 +3281,7 @@ fn main() {
             "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
             "--arena-gb" => arena_mb = value().parse::<usize>().expect("arena gb") << 10,
             "--arena-mb" => arena_mb = value().parse().expect("arena mb"),
-            "--root-memo-leaves" => memo_leaves = value().parse().expect("root memo leaves"),
+            "--root-memo-mb" => memo_mb = value().parse().expect("root memo mb"),
             "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
             "--root-hints" => root_hints = value().parse().expect("root hints"),
             "--capture-changes" => capture = value(),
@@ -3458,6 +3467,7 @@ fn main() {
         }
     }
     claim(&claimed);
+    rake_the_heap();
     let started_from = if genesis_path.is_empty() {
         None
     } else {
@@ -3536,7 +3546,7 @@ fn main() {
             sieve: (sieve_mb as u64) << 20,
             code: CODE_CACHE as u64,
             jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
-            memo_leaves: memo_leaves as u64,
+            memo: (memo_mb as u64) << 20,
             waiting: if engine_port == 0 { 2 * PENDING_BYTES as u64 } else { 0 },
             rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
@@ -3545,7 +3555,8 @@ fn main() {
         let plan = memory::check(&wants).unwrap_or_else(|reason| halt::stop(&reason));
         println!("{}", plan.line);
         let arena_mb = (plan.arena >> 20) as usize;
-        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_mb, arena_mb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_leaves, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
+        granary::allow_idle(plan.idle as usize);
+        let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_mb, arena_mb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_mb, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);
         if keepalive_ms > 0 {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
@@ -4440,7 +4451,7 @@ fn main() {
             metrics::downloads(&stats, fetched, net.peer_latest());
             writeln!(
                 lock,
-                "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\thash=0x{}\texec_s={:.1}\tmgas={:.1}",
+                "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\thash=0x{}\texec_s={:.1}\tmgas={:.1}\tresident_mb={}",
                 (now - started) / 1_000_000,
                 stats.ready,
                 net.peer_latest(),
@@ -4450,7 +4461,8 @@ fn main() {
                 next_number - 1,
                 hex(&parent),
                 exec_nanos as f64 / 1e9,
-                gas as f64 / 1e6
+                gas as f64 / 1e6,
+                metrics::resident_bytes().unwrap_or(0) >> 20
             )
             .unwrap();
             if let Some(run) = coil_run.as_ref() {

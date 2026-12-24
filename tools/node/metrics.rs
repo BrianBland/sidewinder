@@ -123,7 +123,7 @@ pub fn proof_history(oldest: u64, bytes: u64) {
     PROOF_HISTORY_BYTES.set(Some(bytes));
 }
 
-fn resident_bytes() -> Option<u64> {
+pub fn resident_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;
     Some(text.split_whitespace().nth(1)?.parse::<u64>().ok()? * PAGE_BYTES)
 }
@@ -185,6 +185,10 @@ fn render() -> Vec<u8> {
     page.gauge(b"sidewinder_proof_history_disk_bytes", b"Size of the proof history on disk.", PROOF_HISTORY_BYTES.value());
     page.counter(b"sidewinder_proof_history_gaps_total", b"Times proofs at older blocks were given up for another reason than the disk budget.", PROOF_HISTORY_GAPS.total());
     page.gauge(b"sidewinder_process_resident_memory_bytes", b"Resident memory of the process.", resident_bytes());
+    page.gauge(b"sidewinder_heap_small_bytes", b"Memory the heap has set aside for blocks up to 32 KiB. It is not given back.", Some(granary::reserved_bytes() as u64));
+    page.gauge(b"sidewinder_heap_large_bytes", b"Memory in larger blocks, in use or kept for the next request.", Some(granary::held_bytes() as u64));
+    page.gauge(b"sidewinder_heap_idle_bytes", b"The part of sidewinder_heap_large_bytes that is kept for the next request.", Some(granary::idle_bytes() as u64));
+    page.counter(b"sidewinder_heap_returned_bytes_total", b"Memory of large blocks given back to the system.", granary::returned_bytes() as u64);
     page.gauge(b"sidewinder_process_open_fds", b"Open file descriptors of the process.", open_files());
     page.into_bytes()
 }

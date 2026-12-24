@@ -84,9 +84,15 @@ pub fn range_id(key: &MemoKey) -> u64 {
     (trie as u64 | (generation as u64) << 32).wrapping_mul(0xd6e8_feb8_6659_fd93) ^ prefix ^ (depth as u64) << 56
 }
 
+const EACH: usize = 64;
+
+fn weight<V: LeafValue>(leaves: &Vec<Leaf<V>>) -> usize {
+    EACH + leaves.capacity() * size_of::<Leaf<V>>()
+}
+
 pub struct Memo<K: Copy + Eq + Hash, V: LeafValue> {
     entries: HashMap<K, (Vec<Leaf<V>>, u64)>,
-    leaves: usize,
+    bytes: usize,
     budget: usize,
     clock: u64,
     pub hits: u64,
@@ -96,13 +102,13 @@ pub struct Memo<K: Copy + Eq + Hash, V: LeafValue> {
 
 impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
     pub fn new(budget: usize) -> Memo<K, V> {
-        Memo { entries: HashMap::default(), leaves: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
+        Memo { entries: HashMap::default(), bytes: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
     }
 
     pub fn take(&mut self, key: &K) -> Option<Vec<Leaf<V>>> {
         match self.entries.remove(key) {
             Some((leaves, _)) => {
-                self.leaves -= leaves.len();
+                self.bytes -= weight(&leaves);
                 self.hits += 1;
                 Some(leaves)
             }
@@ -119,18 +125,19 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
     }
 
     pub fn lay(&mut self, key: K, leaves: Vec<Leaf<V>>) {
-        if self.budget == 0 || leaves.len() > self.budget / 4 {
+        let bytes = weight(&leaves);
+        if self.budget == 0 || bytes > self.budget / 4 {
             return;
         }
         self.clock += 1;
-        self.leaves += leaves.len();
+        self.bytes += bytes;
         if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
-            self.leaves -= old.len();
+            self.bytes -= weight(&old);
         }
     }
 
     pub fn trim(&mut self) {
-        if self.leaves > self.budget {
+        if self.bytes > self.budget {
             self.evict();
         }
     }
@@ -142,12 +149,12 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.1 > cutoff);
         self.evictions += (before - self.entries.len()) as u64;
-        self.leaves = self.entries.values().map(|entry| entry.0.len()).sum();
+        self.bytes = self.entries.values().map(|entry| weight(&entry.0)).sum();
     }
 
     pub fn remove(&mut self, key: &K) {
         if let Some((old, _)) = self.entries.remove(key) {
-            self.leaves -= old.len();
+            self.bytes -= weight(&old);
         }
     }
 
@@ -157,11 +164,11 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.leaves = 0;
+        self.bytes = 0;
     }
 
-    pub fn len(&self) -> usize {
-        self.leaves
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 

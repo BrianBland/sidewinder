@@ -1036,7 +1036,7 @@ fn reseals_and_retreats_keep_rootd_on_the_roots_of_a_full_recompute() {
     remove_files(prefix.as_slice());
     let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
     let mut config = root_config();
-    config.memo_leaves = 8;
+    config.memo_bytes = 4096;
     let mut roots = RootState::build(&mut store, config, 0).unwrap();
     let mut model = Model { accounts: BTreeMap::new() };
     let mut draw = 0u64;
@@ -1103,7 +1103,7 @@ fn warmth_reports_cold_ranges_until_rootd_can_apply_without_a_read() {
     }
     store.commit(&block(1), &mut changes).unwrap();
     let mut config = root_config();
-    config.memo_leaves = 8;
+    config.memo_bytes = 4096;
     config.eager_storage = false;
     let mut roots = RootState::build(&mut store, config, 1).unwrap();
     assert!(roots.account_trie().depth > 0);

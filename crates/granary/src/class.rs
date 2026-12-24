@@ -1,5 +1,7 @@
-pub const LARGEST: usize = 1 << 16;
-pub const CLASSES: usize = 44;
+pub const LARGEST: usize = 1 << 15;
+pub const CLASSES: usize = 40;
+pub const LARGEST_LOT: usize = 1 << 26;
+pub const LOTS: usize = 44;
 pub const UNIT: usize = 16;
 
 const LEAST_PIECE: usize = 1 << 14;

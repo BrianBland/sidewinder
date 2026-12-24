@@ -268,7 +268,7 @@ def arguments():
     parser.add_argument("--value-mb", type=int, default=256)
     parser.add_argument("--jit", type=int, default=0)
     parser.add_argument("--jit-mb", type=int, default=512)
-    parser.add_argument("--root-memo-leaves", type=int)
+    parser.add_argument("--root-memo-mb", type=int)
     parser.add_argument("--root-lanes", type=int)
     parser.add_argument("--root-hints", type=int)
     parser.add_argument("--capture-changes", default="")
@@ -447,8 +447,8 @@ def plan(args, driver):
         command.append("--sync-checkpoints")
     if args.checkpoint_pages:
         command += ["--checkpoint-pages", str(args.checkpoint_pages)]
-    if args.root_memo_leaves is not None:
-        command += ["--root-memo-leaves", str(args.root_memo_leaves)]
+    if args.root_memo_mb is not None:
+        command += ["--root-memo-mb", str(args.root_memo_mb)]
     if args.capture_changes:
         command += ["--capture-changes", args.capture_changes]
     if args.root_lanes is not None:

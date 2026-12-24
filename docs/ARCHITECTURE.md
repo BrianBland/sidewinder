@@ -50,6 +50,7 @@ flowchart TD
 | `recover*` | sender recovery; behind the Engine API also transaction hashes, sizes and trie leaves (`executor::Roll`) |
 | `front` | Engine API and JSON-RPC intake |
 | `jit` | with `--jit N`: compiles hot contract code off the block thread |
+| `rake` | once a second gives the pages of large blocks nobody needed back to the kernel |
 | `tiller` | touches the page pool's memory after start, then ends |
 | checkpoint | seals and writes pages while commits continue |
 | JSON-RPC | with `--rpc-listen`: connections, a state view fed by the main thread through a channel, workers, all at low priority (docs/RPC.md) |

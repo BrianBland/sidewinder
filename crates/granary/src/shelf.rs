@@ -1,5 +1,6 @@
-use crate::class::{batch_of, bytes_of, class_of, need, piece_of, CLASSES, LARGEST};
+use crate::class::{batch_of, bytes_of, class_of, need, piece_of, CLASSES, LARGEST, LARGEST_LOT};
 use crate::depot::{fetch, piece, store, Node, Stack};
+use crate::yard;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::null_mut;
@@ -144,12 +145,37 @@ fn give(at: *mut u8, class: usize) -> *mut u8 {
     null_mut()
 }
 
+const PAGE: usize = 1 << 12;
+const WIDEST: usize = 1 << 21;
+
+fn span(layout: Layout) -> usize {
+    if layout.size() > LARGEST_LOT { layout.size() } else { need(layout.size(), layout.align()) }
+}
+
+#[cold]
+#[inline(never)]
+fn large(layout: Layout) -> (*mut u8, bool) {
+    if layout.align() > WIDEST {
+        return (unsafe { System.alloc_zeroed(layout) }, true);
+    }
+    yard::take(span(layout))
+}
+
+#[cold]
+#[inline(never)]
+fn drop_large(at: *mut u8, layout: Layout) {
+    if layout.align() > WIDEST {
+        return unsafe { System.dealloc(at, layout) };
+    }
+    yard::give(at, span(layout));
+}
+
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let need = need(layout.size(), layout.align());
         if need > LARGEST {
-            return unsafe { System.alloc(layout) };
+            return large(layout).0;
         }
         take(class_of(need))
     }
@@ -158,7 +184,7 @@ unsafe impl GlobalAlloc for Heap {
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         let need = need(layout.size(), layout.align());
         if need > LARGEST {
-            return unsafe { System.dealloc(at, layout) };
+            return drop_large(at, layout);
         }
         give(at, class_of(need));
     }
@@ -166,11 +192,8 @@ unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let need = need(layout.size(), layout.align());
-        if need > LARGEST {
-            return unsafe { System.alloc_zeroed(layout) };
-        }
-        let at = take(class_of(need));
-        if !at.is_null() {
+        let (at, clean) = if need > LARGEST { large(layout) } else { (take(class_of(need)), false) };
+        if !at.is_null() && !clean {
             unsafe { at.write_bytes(0, layout.size()) };
         }
         at
@@ -178,12 +201,14 @@ unsafe impl GlobalAlloc for Heap {
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let wanted = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
-        let (old, new) = (need(layout.size(), layout.align()), need(size, layout.align()));
-        if old > LARGEST && new > LARGEST {
-            return unsafe { System.realloc(at, layout, size) };
-        }
-        if old <= LARGEST && new <= LARGEST && class_of(old) == class_of(new) {
-            return at;
+        if layout.align() <= WIDEST {
+            let (old, new) = (span(layout), span(wanted));
+            if old <= LARGEST_LOT && new <= LARGEST_LOT && class_of(old) == class_of(new) {
+                return at;
+            }
+            if old > LARGEST_LOT && new > LARGEST_LOT && layout.align() <= PAGE {
+                return yard::resize(at, old, new);
+            }
         }
         let to = unsafe { self.alloc(wanted) };
         if !to.is_null() {

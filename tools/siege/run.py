@@ -209,7 +209,7 @@ class Siege:
     def command(self, enodes, seconds, datadir):
         command = [self.driver, "--genesis", self.genesis, "--datadir", self.path(datadir), "--block-time", "1", "--pool-mb", "384", "--arena-mb", "256",
                                   "--count", "100000000", "--duration-ms", str(seconds * 1000), "--persist-every", "64", "--checkpoint-pages", "64",
-                                  "--root-memo-leaves", "65536", "--value-mb", "16", "--first-word-s", "1"]
+                                  "--root-memo-mb", "24", "--value-mb", "16", "--first-word-s", "1"]
         if self.askers:
             command += RPC
         for enode in enodes:

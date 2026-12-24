@@ -307,7 +307,7 @@ fn beside<T>(run: &mut CoilRun, number: u64, whole: Option<Receiver<Writes>>, du
     let mut changes = std::mem::replace(&mut run.changes, coil::ChangeSet::new());
     let idle = match run.idle_roots.take() {
         Some(idle) => idle,
-        None => rootd::RootState::empty(rootd::Config { arena_bytes: 1 << 20, memo_leaves: 0, root_lanes: 0, ..rootd::Config::new() }).map_err(|error| Stop::Node(format!("idle roots {:?}", error)))?,
+        None => rootd::RootState::empty(rootd::Config { arena_bytes: 1 << 20, memo_bytes: 0, root_lanes: 0, ..rootd::Config::new() }).map_err(|error| Stop::Node(format!("idle roots {:?}", error)))?,
     };
     let mut roots = std::mem::replace(&mut run.roots, idle);
     let prior = roots.root();

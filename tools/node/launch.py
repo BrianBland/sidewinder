@@ -107,7 +107,7 @@ def core_count():
 
 CODE_CACHE_MB = 512
 CHECKPOINT_ROOM_MB = 2048
-REST_MB = 512 + 704 + 1024 + CHECKPOINT_ROOM_MB
+REST_MB = 512 + 1024 + CHECKPOINT_ROOM_MB
 EACH_BLOCK_AHEAD_MB = 48
 LEAST_TRIE_MB = 64
 RPC_WORKER_MB = 64 + 128 + 16
@@ -132,13 +132,14 @@ def sizing(cores, memory_bytes, rpc=False):
         "value_mb": clamp(megabytes // 16, 64, 2048),
         "sieve_mb": clamp(megabytes // 16, 0, 4096),
         "jit_mb": clamp(megabytes // 32, 64, 512),
+        "memo_mb": clamp(megabytes // 24, 64, 768),
         "lookahead": clamp(min(cores, megabytes // 1024), 4, 32),
         "rpc_workers": clamp(cores // 4, 2, 4),
         "rpc_history_mb": clamp(megabytes // 32, 64, 1024),
         "rpc_history_gb": clamp(megabytes // 1024, 4, 64),
         "state_history_gb": clamp(megabytes // 2048, 4, 32),
     }
-    sizes["rest_mb"] = REST_MB + sizes["lookahead"] * EACH_BLOCK_AHEAD_MB
+    sizes["rest_mb"] = REST_MB + sizes["memo_mb"] + clamp(megabytes // 32, 64, 512) + sizes["lookahead"] * EACH_BLOCK_AHEAD_MB
 
     def total():
         return sizes["pool_gb"] * 1024 + sizes["value_mb"] + sizes["sieve_mb"] + sizes["jit_mb"] + CODE_CACHE_MB
@@ -176,7 +177,7 @@ def default_flags(sizes):
         "--patience", "32", "--patience-waits", "4", "--runahead", "1",
         "--pool-gb", str(sizes["pool_gb"]), "--arena-gb", str(sizes["arena_gb"]),
         "--value-mb", str(sizes["value_mb"]), "--sieve-mb", str(sizes["sieve_mb"]),
-        "--jit", "16", "--jit-mb", str(sizes["jit_mb"]),
+        "--jit", "16", "--jit-mb", str(sizes["jit_mb"]), "--root-memo-mb", str(sizes["memo_mb"]),
         "--checkpoint-pace-mb-s", "32", "--checkpoint-depth", "4", "--persist-pace-mb-s", "32",
         "--rpc-workers", str(sizes["rpc_workers"]), "--rpc-history-mb", str(sizes["rpc_history_mb"]),
         "--rpc-history-gb", str(sizes["rpc_history_gb"]), "--state-history-gb", str(sizes["state_history_gb"]),
