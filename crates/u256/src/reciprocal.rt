@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 const fn seeds() -> [u16; 256] {
     let mut table = [0u16; 256];
     let mut index = 0usize;
@@ -53,7 +54,13 @@ pub(crate) fn of_pair(upper: u64, lower: u64) -> u64 {
 }
 
 #[inline(always)]
-pub(crate) fn divide_two(upper: u64, lower: u64, divisor: u64, inverse: u64) -> (u64, u64) {
+#[total]
+pub(crate) fn divide_two(upper: u64, lower: u64, divisor: u64, inverse: u64) -> (u64, u64)
+    ensures {
+        2 ^ 63 ≤ divisor → upper < divisor → inverse ≡ specs.reciprocal divisor
+        → (result.0 * divisor + result.1 ≡ upper * 2 ^ 64 + lower) × (result.1 < divisor)
+    }
+{
     let (low, top) = inverse.carrying_mul(upper, lower);
     let mut digit = top.wrapping_add(upper).wrapping_add(1);
     let mut rest = lower.wrapping_sub(digit.wrapping_mul(divisor));
@@ -69,7 +76,16 @@ pub(crate) fn divide_two(upper: u64, lower: u64, divisor: u64, inverse: u64) -> 
 }
 
 #[inline(always)]
-pub(crate) fn divide_three(high: u64, middle: u64, low: u64, upper: u64, lower: u64, inverse: u64) -> (u64, u64, u64) {
+#[total]
+pub(crate) fn divide_three(high: u64, middle: u64, low: u64, upper: u64, lower: u64, inverse: u64) -> (u64, u64, u64)
+    ensures {
+        2 ^ 63 ≤ upper → high * 2 ^ 64 + middle < upper * 2 ^ 64 + lower
+        → inverse ≡ specs.reciprocal_wide (upper * 2 ^ 64 + lower)
+        → (result.0 * (upper * 2 ^ 64 + lower) + (result.1 * 2 ^ 64 + result.2)
+            ≡ high * 2 ^ 128 + middle * 2 ^ 64 + low)
+            × (result.1 * 2 ^ 64 + result.2 < upper * 2 ^ 64 + lower)
+    }
+{
     let (below, top) = inverse.carrying_mul(high, middle);
     let mut digit = top.wrapping_add(high);
     let divisor = ((upper as u128) << 64) | (lower as u128);

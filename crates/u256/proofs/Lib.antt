@@ -10,6 +10,7 @@ pub mod Limbs
 pub mod Logs
 pub mod Powers
 pub mod Products
+pub mod Recip
 pub mod Shifts
 pub mod Signs
 pub mod Words
@@ -34,7 +35,9 @@ from Rattle.u256.crate.needs use
     shift-impl-U256-shr_bits-returns-goal, shift-impl-U256-shr_bits-returns-then-bits-ge256-goal,
     signed-impl-U256-is_negative-returns-goal, signed-impl-U256-negated_if-returns-goal,
     signed-impl-U256-signextend-loop-index-init-goal, signed-impl-U256-signextend-loop-index-preserved-goal,
-    signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal
+    signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal,
+    reciprocal-divide_three-returns-goal, reciprocal-divide_two-returns-goal
+from Rattle.u256.crate.proofs.Recip use three_adjust, three_estimate, two_adjust, two_estimate
 from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
 from Rattle.u256.crate.proofs.Shifts use
     blank_limbs, blank_next, empty_limbs, filled_next, sar_any, sar_fill, shl_any, shl_out, shl_word, shr_any,
@@ -47,7 +50,7 @@ from Rattle.u256.crate.proofs.Limbs use at_get, limbs4, limbs8, step, stop
 from Rattle.u256.crate.proofs.Powers use exp_keep, exp_square, exp_take, exp_whole, pow_none, pow_one
 from Rattle.u256.crate.proofs.Logs use clz_top, log2_shifted
 from Rattle.u256.crate.proofs.Products use full_product, low_product
-from Rattle.u256.specs use byte, clz, number, sar, signed_as, value, wide
+from Rattle.u256.specs use byte, clz, number, reciprocal_wide, sar, signed_as, value, wide
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -610,3 +613,80 @@ signed-impl-U256-negated_if-returns known =
         known.ranges-a.a known.ranges-b.b known.ranges-c.c known.ranges-d.d known.wrapping_sub-mask.range
         known.wrapping_sub-mask.ensures.low_bits known.add.ensures.value in
     core ∙ ap (λ whole. signed_as known.args.negative whole) (sym same)
+
+pub reciprocal-divide_two-returns {𝓁} : reciprocal-divide_two-returns-goal {𝓁}
+reciprocal-divide_two-returns known = λ normal under exact.
+    let top = known.carrying_mul-low.result.1 in
+    let low = known.carrying_mul-low.result.0 in
+    let product : known.args.inverse * known.args.upper + known.args.lower ≡ top * 2 ^ 64 + low =
+        omega known.carrying_mul-low.ensures.value in
+    let est = two_estimate known.args.divisor known.args.upper known.args.lower known.args.inverse top low normal
+        known.ranges.divisor under known.ranges.lower known.carrying_mul-low.range-field-0 exact product in
+    two_adjust known.much.result known.args.divisor known.args.upper known.args.lower top low
+        known.wrapping_add.result known.wrapping_add-digit.result known.wrapping_mul.result
+        known.wrapping_sub-rest.result known.wrapping_sub-digit.result known.if-much.value
+        known.wrapping_add-rest.result known.if-rest-divisor.digit known.if-rest-divisor.rest normal
+        known.ranges.divisor under known.ranges.lower known.carrying_mul-low.range-field-0 est
+        known.wrapping_add.ensures.value known.wrapping_add-digit.ensures.value known.wrapping_mul.ensures.value
+        known.wrapping_sub-rest.ensures.value known.much.is known.wrapping_sub-digit.ensures.value
+        (elim known.if-much.branch [
+          | inl way ↦ way.value-is ∙ ap (λ much. cond much known.args.divisor 0) (sym way.if-much.is)
+          | inr way ↦ way.value-is ∙ ap (λ much. cond much known.args.divisor 0) (sym way.if-much.is)
+        ])
+        known.wrapping_add-rest.ensures.value
+        (elim known.if-rest-divisor.branch [
+          | inl way ↦ inl (way.if-rest-divisor.is,
+              way.digit-is ∙ way.wrapping_add-digit-then-rest-divisor.ensures.value,
+              way.rest-is ∙ way.wrapping_sub-rest-then-rest-divisor.ensures.value)
+          | inr way ↦ inr (way.if-rest-divisor.is, way.digit-is, way.rest-is)
+        ])
+
+pub reciprocal-divide_three-returns {𝓁} : reciprocal-divide_three-returns-goal {𝓁}
+reciprocal-divide_three-returns known = λ normal under exact.
+    let top = known.carrying_mul-below.result.1 in
+    let below = known.carrying_mul-below.result.0 in
+    let product : known.args.inverse * known.args.high + known.args.middle ≡ top * 2 ^ 64 + below =
+        omega known.carrying_mul-below.ensures.value in
+    let raised : known.shl.result ≡ known.args.upper * 2 ^ 64 = grind (known.shl.ensures.value) in
+    let wide = known.divisor.is ∙ ap (λ whole. bit_or whole known.args.lower) raised
+        ∙ mul-two-pow-bit_or 64 known.args.upper known.args.lower known.ranges.lower in
+    let lifted : known.shl-2.result ≡ known.wrapping_sub-left.result * 2 ^ 64 =
+        grind (known.shl-2.ensures.value, known.wrapping_sub-left.range) in
+    let joined = ap (λ whole. bit_or whole known.args.low) lifted
+        ∙ mul-two-pow-bit_or 64 known.wrapping_sub-left.result known.args.low known.ranges.low in
+    let partial : known.mul.result ≡ known.args.lower * known.wrapping_add-digit.result =
+        grind (known.mul.ensures.value) in
+    let upper : known.shr.result ≡ known.wrapping_sub-rest.result / 2 ^ 64 = grind (known.shr.ensures.value) in
+    let last : known.shr-2.result ≡ known.if-rest-divisor.rest / 2 ^ 64 = grind (known.shr-2.ensures.value) in
+    let est = three_estimate known.divisor.result known.args.high known.args.middle
+        known.args.low known.args.inverse top below (omega (normal, wide))
+        (omega (known.ranges.upper, known.ranges.lower, wide)) (omega (under, wide)) known.ranges.middle
+        known.ranges.low known.carrying_mul-below.range-field-0
+        (exact ∙ ap (λ whole. reciprocal_wide whole) (sym wide)) product in
+    let fin = three_adjust known.much.result known.args.upper known.args.lower known.divisor.result
+        known.args.high known.args.middle known.args.low top below known.wrapping_add-digit.result
+        known.wrapping_mul.result known.wrapping_sub-left.result
+        (bit_or known.shl-2.result known.args.low) known.mul.result known.wrapping_sub.result
+        known.wrapping_sub-rest.result known.wrapping_add-digit-2.result known.shr.result
+        known.wrapping_sub-digit.result known.if-much.value known.wrapping_add-rest.result
+        known.if-rest-divisor.digit known.if-rest-divisor.rest (omega (normal, wide))
+        (omega (known.ranges.upper, known.ranges.lower, wide)) known.ranges.lower (omega (under, wide))
+        known.ranges.middle known.ranges.low known.carrying_mul-below.range-field-0 est wide
+        known.wrapping_add-digit.ensures.value known.wrapping_mul.ensures.value
+        known.wrapping_sub-left.ensures.value joined partial known.wrapping_sub.ensures.value
+        known.wrapping_sub-rest.ensures.value known.wrapping_add-digit-2.ensures.value upper known.much.is
+        known.wrapping_sub-digit.ensures.value
+        (elim known.if-much.branch [
+          | inl way ↦ way.value-is ∙ ap (λ much. cond much known.divisor.result 0) (sym way.if-much.is)
+          | inr way ↦ way.value-is ∙ ap (λ much. cond much known.divisor.result 0) (sym way.if-much.is)
+        ])
+        known.wrapping_add-rest.ensures.value
+        (elim known.if-rest-divisor.branch [
+          | inl way ↦ inl (way.if-rest-divisor.is,
+              way.digit-is ∙ way.wrapping_add-digit-then-rest-divisor.ensures.value,
+              way.rest-is ∙ way.wrapping_sub-rest-then-rest-divisor.ensures.value)
+          | inr way ↦ inr (way.if-rest-divisor.is, way.digit-is, way.rest-is)
+        ]) in
+    let spread = ap (λ whole. known.if-rest-divisor.digit * whole) wide in
+    (omega (fin.0, fin.1, last, spread, wide),
+     omega (fin.1, last, wide))

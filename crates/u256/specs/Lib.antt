@@ -53,3 +53,12 @@ signextend index word =
             (word % 2 ^ (8 * index + 8) + (2 ^ 256 - 2 ^ (8 * index + 8)))
             (word % 2 ^ (8 * index + 8)))
         word
+
+-- Möller and Granlund, "Improved division by invariant integers", (2): the reciprocal of a divisor whose top
+-- bit is set.
+abbrev pub reciprocal : ℕ → ℕ
+reciprocal divisor = (2 ^ 128 - 1) / divisor - 2 ^ 64
+
+-- The same paper, (3): the reciprocal of a two-word divisor whose top bit is set.
+abbrev pub reciprocal_wide : ℕ → ℕ
+reciprocal_wide divisor = (2 ^ 192 - 1) / divisor - 2 ^ 64

@@ -1,0 +1,270 @@
+from RattleGenerated.Prelude use
+    Bool, cond, false, inl, inr, leb, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use mod-add-div, mod-lt, mul-le-mul, mul-le-mul_left, mul-le-mul_right, mul-mod
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub recip_law : (d v : ℕ) → 2 ^ 63 ≤ d → d < 2 ^ 64 → v ≡ (2 ^ 128 - 1) / d - 2 ^ 64
+    → (rem : ℕ) × (rem < d) × (rem + d * v + 2 ^ 64 * d + 1 ≡ 2 ^ 128)
+recip_law d v low high is =
+    let whole = (2 ^ 128 - 1) / d in
+    let split = mod-add-div (2 ^ 128 - 1) d in
+    let small : (2 ^ 128 - 1) % d < d = mod-lt (2 ^ 128 - 1) omega in
+    let sides : (whole < 2 ^ 64) ⊎ (2 ^ 64 ≤ whole) = omega in
+    let big : 2 ^ 64 ≤ whole = elim sides [
+      | inl less ↦
+          let most : whole ≤ 2 ^ 64 - 1 = omega in
+          absurd (omega (split, small, mul-le-mul_left d most))
+      | inr more ↦ more
+    ] in
+    let sum : whole ≡ v + 2 ^ 64 = omega in
+    let law = ap (λ count. d * count) sum in
+    ((2 ^ 128 - 1) % d, small, omega (split, law))
+
+pub two_estimate : (d u1 u0 v top low : ℕ) → 2 ^ 63 ≤ d → d < 2 ^ 64 → u1 < d → u0 < 2 ^ 64 → low < 2 ^ 64
+    → v ≡ (2 ^ 128 - 1) / d - 2 ^ 64 → v * u1 + u0 ≡ top * 2 ^ 64 + low
+    → ((top + u1 + 1) * d ≤ u1 * 2 ^ 64 + u0 + d)
+        × (low + (top + u1 + 1) * d < u1 * 2 ^ 64 + u0 + 2 ^ 64)
+        × ((u1 * 2 ^ 64 + u0 + d < (top + u1 + 1) * d + 2 ^ 64) ⊎ (u1 * 2 ^ 64 + u0 < (top + u1 + 1) * d + low))
+two_estimate d u1 u0 v top low dl dh su1 su0 sl is prod =
+    let law = recip_law d v dl dh is in
+    let a = 2 ^ 64 - d in
+    let gap : a + d ≡ 2 ^ 64 = omega in
+    let f2 = ap (λ whole. whole * u1) law.2 in
+    let f3 = ap (λ whole. whole * d) prod in
+    let g1 = ap (λ whole. whole * u0) gap in
+    let g2 = ap (λ whole. whole * low) gap in
+    let g3 = ap (λ whole. d * whole) gap in
+    let g4 = ap (λ whole. a * whole) gap in
+    let k : law.0 + 1 ≤ d = omega law.1 in
+    let b1 = mul-le-mul_right u1 k in
+    let next : u1 + 1 ≤ d = omega in
+    let b2 = mul-le-mul_left d next in
+    let m0 : u0 ≤ 2 ^ 64 - 1 = omega in
+    let b3 = mul-le-mul_left a m0 in
+    let ml : low ≤ 2 ^ 64 - 1 = omega in
+    let b4 = mul-le-mul_left a ml in
+    let sides : (low < a) ⊎ (a ≤ low) = omega in
+    (omega (f2, f3, g1),
+     omega (f2, f3, g1, g2, b4),
+     elim sides [
+       | inl less ↦
+           let room : low + 1 ≤ a = omega in
+           inl (omega (f2, f3, g1, g2, g3, b1, b2, b3, mul-le-mul_left d room))
+       | inr more ↦ inr (omega (f2, f3, g1, g2, g3, g4, b1, b2, b3, mul-le-mul_left a more))
+     ])
+
+mul_wrapped : (x y d : ℕ) → x % 2 ^ 64 ≡ y % 2 ^ 64 → x * d % 2 ^ 64 ≡ y * d % 2 ^ 64
+mul_wrapped x y d same =
+    mul-mod x d (2 ^ 64) ∙ ap (λ low. low * (d % 2 ^ 64) % 2 ^ 64) same ∙ sym (mul-mod y d (2 ^ 64))
+
+pub settle : (d digit rest count u1 u0 : ℕ) → u1 < d → u0 < 2 ^ 64 → digit ≡ count % 2 ^ 64
+    → count * d + rest ≡ u1 * 2 ^ 64 + u0 → rest < d → (digit * d + rest ≡ u1 * 2 ^ 64 + u0) × (rest < d)
+settle d digit rest count u1 u0 su1 su0 is whole small =
+    let sides : (count < 2 ^ 64) ⊎ (2 ^ 64 ≤ count) = omega in
+    let fits : count < 2 ^ 64 = elim sides [
+      | inl less ↦ less
+      | inr more ↦ absurd (omega (mul-le-mul_right d more, whole))
+    ] in
+    let same : digit ≡ count = omega in
+    let product = ap (λ factor. factor * d) same in
+    (omega (product, whole), small)
+
+pub two_adjust : (much : Bool) (d u1 u0 top low w1 g0 m r0 g1 add r1 digit rest : ℕ)
+    → 2 ^ 63 ≤ d → d < 2 ^ 64 → u1 < d → u0 < 2 ^ 64 → low < 2 ^ 64
+    → ((top + u1 + 1) * d ≤ u1 * 2 ^ 64 + u0 + d)
+        × (low + (top + u1 + 1) * d < u1 * 2 ^ 64 + u0 + 2 ^ 64)
+        × ((u1 * 2 ^ 64 + u0 + d < (top + u1 + 1) * d + 2 ^ 64) ⊎ (u1 * 2 ^ 64 + u0 < (top + u1 + 1) * d + low))
+    → w1 ≡ (top + u1) % 2 ^ 64 → g0 ≡ (w1 + 1) % 2 ^ 64 → m ≡ g0 * d % 2 ^ 64
+    → r0 ≡ (u0 + 2 ^ 64 - m) % 2 ^ 64 → much ≡ ltb low r0 → g1 ≡ (g0 + 2 ^ 64 - cond much 1 0) % 2 ^ 64
+    → add ≡ cond much d 0 → r1 ≡ (r0 + add) % 2 ^ 64
+    → ((d ≤ r1) × (digit ≡ (g1 + 1) % 2 ^ 64) × (rest ≡ (r1 + 2 ^ 64 - d) % 2 ^ 64))
+        ⊎ ((r1 < d) × (digit ≡ g1) × (rest ≡ r1))
+    → (digit * d + rest ≡ u1 * 2 ^ 64 + u0) × (rest < d)
+two_adjust true d u1 u0 top low w1 g0 m r0 g1 add r1 digit rest dl dh su1 su0 sl est c1 c2 c3 c4 mi c5 ai c6 end =
+    let over : low < r0 = grind in
+    let same : g0 % 2 ^ 64 ≡ (top + u1 + 1) % 2 ^ 64 = omega in
+    let wrapped = c3 ∙ mul_wrapped g0 (top + u1 + 1) d same in
+    elim end [
+      | inl back ↦ elim est.2 [
+          | inl room ↦ settle d digit rest (top + u1 + 1) u1 u0 su1 su0 (omega (back.1, c5, c2, c1))
+              (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, room, over))
+              (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, room, over))
+          | inr under ↦ absurd (omega (wrapped, c4, c6, ai, back.0, est.0, est.1, under, over))
+        ]
+      | inr stay ↦ settle d digit rest (top + u1) u1 u0 su1 su0 (omega (stay.1, c5, c2, c1))
+          (omega (wrapped, c4, c6, ai, stay.0, stay.2, est.0, est.1, over))
+          (omega (stay.0, stay.2))
+    ]
+two_adjust false d u1 u0 top low w1 g0 m r0 g1 add r1 digit rest dl dh su1 su0 sl est c1 c2 c3 c4 mi c5 ai c6 end =
+    let under : r0 ≤ low = grind in
+    let same : g0 % 2 ^ 64 ≡ (top + u1 + 1) % 2 ^ 64 = omega in
+    let wrapped = c3 ∙ mul_wrapped g0 (top + u1 + 1) d same in
+    elim end [
+      | inl back ↦ settle d digit rest (top + u1 + 2) u1 u0 su1 su0 (omega (back.1, c5, c2, c1))
+          (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, under))
+          (omega (wrapped, c4, c6, ai, back.0, back.2, est.0, est.1, under))
+      | inr stay ↦ settle d digit rest (top + u1 + 1) u1 u0 su1 su0 (omega (stay.1, c5, c2, c1))
+          (omega (wrapped, c4, c6, ai, stay.0, stay.2, est.0, est.1, under))
+          (omega (stay.0, stay.2))
+    ]
+
+pub recip_law_wide : (d v : ℕ) → 2 ^ 127 ≤ d → d < 2 ^ 128 → v ≡ (2 ^ 192 - 1) / d - 2 ^ 64
+    → (rem : ℕ) × (rem < d) × (rem + d * v + 2 ^ 64 * d + 1 ≡ 2 ^ 192)
+recip_law_wide d v low high is =
+    let whole = (2 ^ 192 - 1) / d in
+    let split = mod-add-div (2 ^ 192 - 1) d in
+    let small : (2 ^ 192 - 1) % d < d = mod-lt (2 ^ 192 - 1) omega in
+    let sides : (whole < 2 ^ 64) ⊎ (2 ^ 64 ≤ whole) = omega in
+    let big : 2 ^ 64 ≤ whole = elim sides [
+      | inl less ↦
+          let most : whole ≤ 2 ^ 64 - 1 = omega in
+          absurd (omega (split, small, mul-le-mul_left d most))
+      | inr more ↦ more
+    ] in
+    let sum : whole ≡ v + 2 ^ 64 = omega in
+    let law = ap (λ count. d * count) sum in
+    ((2 ^ 192 - 1) % d, small, omega (split, law))
+
+three_star : (d a u2 u1 u0 v rem : ℕ) → 2 ^ 127 ≤ d → a + d ≡ 2 ^ 128 → u2 * 2 ^ 64 + u1 < d → u1 < 2 ^ 64
+    → u0 < 2 ^ 64 → rem < d → rem + d * v + 2 ^ 64 * d + 1 ≡ 2 ^ 192
+    → 2 ^ 64 * ((rem + 1) * u2 + a * u1 + 2 ^ 64 * u0) < a * a + 2 ^ 128 * d
+three_star d a u2 u1 u0 v rem dl gap under s1 s0 small law =
+    let next : u2 * 2 ^ 64 + u1 + 1 ≤ d = omega in
+    let ad = ap (λ whole. a * whole) gap in
+    let sides : (2 ^ 64 * a ≤ d) ⊎ (d < 2 ^ 64 * a) = omega in
+    elim sides [
+      | inl thin ↦
+          let ka : rem + 1 ≤ 2 ^ 64 * a = omega in
+          let p1 = mul-le-mul_right u2 ka in
+          let p2 = mul-le-mul_left a next in
+          let t = 2 ^ 64 - 1 - a in
+          let tsum : a + t ≡ 2 ^ 64 - 1 = omega in
+          let sq = ap (λ whole. whole * whole) tsum in
+          let at = ap (λ whole. a * whole) tsum in
+          omega (p1, p2, ad, sq, at)
+      | inr wide ↦
+          let k1 : rem + 1 ≤ d = omega in
+          let p1 = mul-le-mul_right u2 k1 in
+          let p2 = mul-le-mul_left d next in
+          let e = 2 ^ 64 * a - d in
+          let esum : e + d ≡ 2 ^ 64 * a = omega in
+          let most : u1 ≤ 2 ^ 64 - 1 = omega in
+          let p3 = mul-le-mul_left e most in
+          let eu = ap (λ whole. whole * u1) esum in
+          let dd = ap (λ whole. whole * d) gap in
+          omega (p1, p2, p3, eu, dd, ad, esum)
+    ]
+
+pub three_estimate : (d u2 u1 u0 v top q0 : ℕ) → 2 ^ 127 ≤ d → d < 2 ^ 128 → u2 * 2 ^ 64 + u1 < d
+    → u1 < 2 ^ 64 → u0 < 2 ^ 64 → q0 < 2 ^ 64
+    → v ≡ (2 ^ 192 - 1) / d - 2 ^ 64 → v * u2 + u1 ≡ top * 2 ^ 64 + q0
+    → (top + u2 < 2 ^ 64)
+        × ((top + u2 + 1) * d ≤ u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 + d)
+        × (q0 * 2 ^ 64 + (top + u2 + 1) * d ≤ u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 + 2 ^ 128)
+        × ((u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 < (top + u2 + 1) * d + q0 * 2 ^ 64)
+            ⊎ (u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 + d < (top + u2 + 1) * d + 2 ^ 128))
+three_estimate d u2 u1 u0 v top q0 dl dh under s1 s0 sq is prod =
+    let law = recip_law_wide d v dl dh is in
+    let a = 2 ^ 128 - d in
+    let gap : a + d ≡ 2 ^ 128 = omega in
+    let f2 = ap (λ whole. whole * u2) law.2 in
+    let f3 = ap (λ whole. whole * d) prod in
+    let g1 = ap (λ whole. whole * u1) gap in
+    let g2 = ap (λ whole. whole * q0) gap in
+    let ad = ap (λ whole. a * whole) gap in
+    let next : u2 * 2 ^ 64 + u1 + 1 ≤ d = omega in
+    let wide = mul-le-mul_left (v + 2 ^ 64) next in
+    let mq : q0 ≤ 2 ^ 64 = omega in
+    let b2 = mul-le-mul_left a mq in
+    let star = three_star d a u2 u1 u0 v law.0 dl gap under s1 s0 law.1 law.2 in
+    let sides : (u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 < (top + u2 + 1) * d + q0 * 2 ^ 64)
+        ⊎ ((top + u2 + 1) * d + q0 * 2 ^ 64 ≤ u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0) = omega in
+    (omega (wide, law.2, prod),
+     omega (f2, f3, g1),
+     omega (f2, f3, g1, g2, b2),
+     elim sides [
+       | inl less ↦ inl less
+       | inr reach ↦
+           let parts : (2 ^ 64 * q0 < a) ⊎ (a ≤ 2 ^ 64 * q0) = omega in
+           let low : 2 ^ 64 * q0 < a = elim parts [
+             | inl fine ↦ fine
+             | inr big ↦ absurd (omega (mul-le-mul_left a big, star, f2, f3, g1, g2, reach))
+           ] in
+           let step : 2 ^ 64 * q0 + 1 ≤ a = omega in
+           inr (omega (mul-le-mul_right d step, star, f2, f3, g1, g2, ad, reach))
+     ])
+
+pub three_adjust : (much : Bool) (d1 d0 dv u2 u1 u0 top q0 g0 m left x mm w r0 g1 hi g2 add r1 digit rest : ℕ)
+    → 2 ^ 127 ≤ dv → dv < 2 ^ 128 → d0 < 2 ^ 64 → u2 * 2 ^ 64 + u1 < dv → u1 < 2 ^ 64 → u0 < 2 ^ 64 → q0 < 2 ^ 64
+    → (top + u2 < 2 ^ 64)
+        × ((top + u2 + 1) * dv ≤ u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 + dv)
+        × (q0 * 2 ^ 64 + (top + u2 + 1) * dv ≤ u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 + 2 ^ 128)
+        × ((u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 < (top + u2 + 1) * dv + q0 * 2 ^ 64)
+            ⊎ (u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 + dv < (top + u2 + 1) * dv + 2 ^ 128))
+    → dv ≡ d1 * 2 ^ 64 + d0 → g0 ≡ (top + u2) % 2 ^ 64 → m ≡ g0 * d1 % 2 ^ 64
+    → left ≡ (u1 + 2 ^ 64 - m) % 2 ^ 64 → x ≡ left * 2 ^ 64 + u0 → mm ≡ d0 * g0
+    → w ≡ (x + 2 ^ 128 - mm) % 2 ^ 128 → r0 ≡ (w + 2 ^ 128 - dv) % 2 ^ 128 → g1 ≡ (g0 + 1) % 2 ^ 64
+    → hi ≡ r0 / 2 ^ 64 → much ≡ leb q0 (hi % 2 ^ 64) → g2 ≡ (g1 + 2 ^ 64 - cond much 1 0) % 2 ^ 64
+    → add ≡ cond much dv 0 → r1 ≡ (r0 + add) % 2 ^ 128
+    → ((dv ≤ r1) × (digit ≡ (g2 + 1) % 2 ^ 64) × (rest ≡ (r1 + 2 ^ 128 - dv) % 2 ^ 128))
+        ⊎ ((r1 < dv) × (digit ≡ g2) × (rest ≡ r1))
+    → (digit * dv + rest ≡ u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0) × (rest < dv)
+three_adjust true d1 d0 dv u2 u1 u0 top q0 g0 m left x mm w r0 g1 hi g2 add r1 digit rest dl dh sd0 under su1 su0 sq est dis c1 c2 c3 xi c4 c5 c6 c7 his mi c9 ai c11 end =
+    let side : q0 ≤ hi % 2 ^ 64 = grind in
+    let gis : g0 ≡ top + u2 = omega (c1, est.0) in
+    let pa = ap (λ whole. g0 * whole) dis in
+    let pc = ap (λ whole. (whole + 1) * dv) gis in
+    let m0 : d0 ≤ 2 ^ 64 - 1 = omega in
+    let mg : g0 ≤ 2 ^ 64 - 1 = omega in
+    let cap = mul-le-mul m0 mg in
+    let span : u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 < (top + u2 + 1) * dv + 2 ^ 128 = elim est.3 [
+      | inl short ↦ omega short
+      | inr room ↦ omega room
+    ] in
+    let less : (top + u2) * dv + dv ≡ (top + u2 + 1) * dv = omega only (gis) in
+    let more : (top + u2 + 2) * dv ≡ (top + u2 + 1) * dv + dv = omega only (gis) in
+    elim end [
+      | inl back ↦ elim est.3 [
+          | inl short ↦ absurd (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, back.0, short, side))
+          | inr room ↦
+              let fin = settle dv digit rest (top + u2 + 1) (u2 * 2 ^ 64 + u1) u0 under su0
+                  (omega (back.1, c9, c7, gis))
+                  (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, back.0, back.2, side, room))
+                  (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, back.0, back.2, side, room)) in
+              (omega fin.0, fin.1)
+        ]
+      | inr stay ↦
+          let fin = settle dv digit rest (top + u2) (u2 * 2 ^ 64 + u1) u0 under su0
+              (omega (stay.1, c9, c7, gis))
+              (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, stay.0, stay.2, side, less))
+              (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, stay.0, stay.2, side, less)) in
+          (omega fin.0, fin.1)
+    ]
+three_adjust false d1 d0 dv u2 u1 u0 top q0 g0 m left x mm w r0 g1 hi g2 add r1 digit rest dl dh sd0 under su1 su0 sq est dis c1 c2 c3 xi c4 c5 c6 c7 his mi c9 ai c11 end =
+    let side : hi % 2 ^ 64 < q0 = grind in
+    let gis : g0 ≡ top + u2 = omega (c1, est.0) in
+    let pa = ap (λ whole. g0 * whole) dis in
+    let pc = ap (λ whole. (whole + 1) * dv) gis in
+    let m0 : d0 ≤ 2 ^ 64 - 1 = omega in
+    let mg : g0 ≤ 2 ^ 64 - 1 = omega in
+    let cap = mul-le-mul m0 mg in
+    let span : u2 * 2 ^ 128 + u1 * 2 ^ 64 + u0 < (top + u2 + 1) * dv + 2 ^ 128 = elim est.3 [
+      | inl short ↦ omega short
+      | inr room ↦ omega room
+    ] in
+    let less : (top + u2) * dv + dv ≡ (top + u2 + 1) * dv = omega only (gis) in
+    let more : (top + u2 + 2) * dv ≡ (top + u2 + 1) * dv + dv = omega only (gis) in
+    elim end [
+      | inl back ↦
+          let fin = settle dv digit rest (top + u2 + 2) (u2 * 2 ^ 64 + u1) u0 under su0
+              (omega (back.1, c9, c7, gis))
+              (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, back.0, back.2, side, more))
+              (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, back.0, back.2, side, more)) in
+          (omega fin.0, fin.1)
+      | inr stay ↦
+          let fin = settle dv digit rest (top + u2 + 1) (u2 * 2 ^ 64 + u1) u0 under su0
+              (omega (stay.1, c9, c7, gis))
+              (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, stay.0, stay.2, side))
+              (omega (pa, pc, cap, c2, c3, xi, c4, c5, c6, his, ai, c11, est.1, est.2, span, stay.0, stay.2, side)) in
+          (omega fin.0, fin.1)
+    ]
