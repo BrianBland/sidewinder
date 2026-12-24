@@ -223,7 +223,7 @@ enum Undo {
     Storage { account: u32, slot: u32, previous_tag: u32, previous: U256 },
     Transient { position: u32, previous: U256 },
     Touched { account: u32 },
-    Created { account: u32, previous_created_tx: u64, previous_storage_cleared: bool },
+    Created { account: u32, previous_created_tx: u64, previous_storage_cleared: bool, previous_slots: usize },
     Destroyed { account: u32 },
 }
 
@@ -666,6 +666,22 @@ impl<D: Database> Journal<D> {
         self.accounts[account].slot_index.insert(key, position);
     }
 
+    #[inline]
+    fn advance_tx(&mut self) {
+        if self.tx < u32::MAX as u64 {
+            self.tx += 1;
+            return;
+        }
+        for item in self.accounts.iter_mut() {
+            item.warm_tx = 0;
+            item.created_tx = 0;
+            for slot in item.slots.iter_mut() {
+                slot.accessed_tx = 0;
+            }
+        }
+        self.tx = 1;
+    }
+
     pub fn finish_commit(&mut self) {
         let mut index: usize = 0;
         while index < self.commit_touched.len() {
@@ -674,7 +690,7 @@ impl<D: Database> Journal<D> {
             index += 1;
         }
         self.commit_touched.clear();
-        self.tx += 1;
+        self.advance_tx();
     }
 
     pub fn account(&self, account: usize) -> &Account {
@@ -948,7 +964,8 @@ impl<D: Database> Journal<D> {
         self.touch(account);
         let previous_created_tx = self.accounts[account].created_tx;
         let previous_storage_cleared = self.accounts[account].storage_cleared;
-        self.undo.push(Undo::Created { account: account as u32, previous_created_tx, previous_storage_cleared });
+        let previous_slots = self.accounts[account].slots.len();
+        self.undo.push(Undo::Created { account: account as u32, previous_created_tx, previous_storage_cleared, previous_slots });
         self.accounts[account].created_tx = self.tx;
         self.accounts[account].storage_cleared = true;
         self.set_nonce(account, 1);
@@ -1313,9 +1330,17 @@ impl<D: Database> Journal<D> {
             Undo::Touched { account } => {
                 self.accounts[account as usize].touched = false;
             }
-            Undo::Created { account, previous_created_tx, previous_storage_cleared } => {
-                self.accounts[account as usize].created_tx = previous_created_tx;
-                self.accounts[account as usize].storage_cleared = previous_storage_cleared;
+            Undo::Created { account, previous_created_tx, previous_storage_cleared, previous_slots } => {
+                let item = &mut self.accounts[account as usize];
+                item.created_tx = previous_created_tx;
+                item.storage_cleared = previous_storage_cleared;
+                if !previous_storage_cleared && item.slots.len() > previous_slots {
+                    item.slots.truncate(previous_slots);
+                    item.slot_index = SlotIndex::new();
+                    for (index, slot) in item.slots.iter().enumerate() {
+                        item.slot_index.insert(slot.key, index);
+                    }
+                }
             }
             Undo::Destroyed { account } => {
                 self.accounts[account as usize].destroyed = false;
@@ -1411,7 +1436,7 @@ impl<D: Database> Journal<D> {
         self.undo.clear();
         self.transient.clear();
         self.fleeting.clear();
-        self.tx += 1;
+        self.advance_tx();
     }
 
     pub fn read_set(&self) -> &ReadSet {
@@ -1473,5 +1498,41 @@ impl<D: Database> Journal<D> {
         self.accounts.clear();
         self.index.clear();
         diff
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::Journal;
+    use crate::InMemoryDb;
+    use u256::U256;
+
+    #[test]
+    fn creation_revert_discards_synthetic_slots() {
+        let address = [1u8; 20];
+        let mut db = InMemoryDb::new();
+        db.set_account(&address, U256::ONE, 0);
+        db.set_storage(&address, U256::ZERO, U256::ONE);
+        let mut journal = Journal::new(db);
+        let account = journal.load_account(&address);
+        assert!(!journal.has_collision(account, false));
+        let mark = journal.checkpoint();
+        journal.mark_created(account);
+        assert_eq!(journal.sload(account, U256::ZERO), (U256::ZERO, true));
+        journal.revert(mark);
+        assert_eq!(journal.sload(account, U256::ZERO), (U256::ONE, true));
+    }
+
+    #[test]
+    fn first_access_after_stamp_rollover_is_cold() {
+        let mut journal = Journal::new(InMemoryDb::new());
+        let account = journal.load_account(&[2u8; 20]);
+        journal.warm_account(account);
+        journal.sload(account, U256::ONE);
+        journal.tx = u32::MAX as u64;
+        journal.end_tx();
+        assert!(journal.warm_account(account));
+        assert!(journal.sload(account, U256::ZERO).1);
+        assert!(journal.sload(account, U256::ONE).1);
     }
 }
