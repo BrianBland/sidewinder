@@ -62,7 +62,7 @@ Details: [NET.md](NET.md).
 
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
-- 75 of 82 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 76 of 83 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
 - 36 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
@@ -88,7 +88,7 @@ Details: [NET.md](NET.md).
 
 ### Proofs and toolchain
 - The node that runs is built by rustc. Rattle builds it as well (`bazel build //tools/node:node_driver`), unproved as a whole program and with portable code only, and the gate replays 200 mainnet blocks through a Rattle build of the same engine. Nobody has run the Rattle-built node for longer than its tests take.
-- Seven crates are not proved. Results are proved for 182 of 7,370 functions: RLP, hex, pages of the store, base fee, L1 fee and forks ([PROOFS.md](PROOFS.md)).
+- Seven crates are not proved. Results are proved for 196 of 7,379 functions: RLP, hex, pages of the store, base fee, L1 fee, forks and the gas prices that depend on their arguments ([PROOFS.md](PROOFS.md)).
 - `toolchain/rattle-isa.patch` adds 19 AVX-512 instructions to Rattle's assembly model. Their agreement with the processor rests on differential tests: the refinement proof was not extended to them.
 - No proved assembly kernel is in the tree. The fast paths are rustc-only.
 - zstd decompression is not tuned.
