@@ -10,7 +10,7 @@ Two different claims, with two different toolchains. Do not merge them when quot
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
 ## Functional correctness: begun
-A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 380 of 7,543 functions have a contract.
+A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 408 of 7,592 functions have a contract.
 
 | code | proved | against | not covered |
 |---|---|---|---|
@@ -32,9 +32,10 @@ A contract beside a function (`ensures`, in files that end in `.rt`) says what t
 | `fastlz` | the length that the reference compressor gives, step for step with its hash table, for data of any size (modulo 2^32) | OP Stack specification, Fjord | |
 | `l1fee`: fees | data fee, operator fee with its refund, and footprint of each fork, saturating at 256 bits; two L1 blocks that `same_fees` calls equal give every transaction the same fees | OP Stack specification | |
 | `l1fee`: L1 attributes | each field comes from its offset; any other selector or length is refused | OP Stack specification | |
-| `executor`: fees of a transaction | the most it can cost, refused exactly when that does not fit in 256 bits; what is taken before it runs, never more than that; gas used after refund and floor; what goes back and what goes to the block's producer and the three vaults, which together is what was taken | EIP-1559, 3529, 7623; OP Stack specification | that the account's balance changes by these amounts, which is up to the journal |
+| `evm`: the journal | a call that is reverted leaves no trace: after any sequence of loads, writes, transfers, creations and nested calls, `revert` gives back every balance, nonce, code, storage and transient slot, warm mark and log of its checkpoint, and keeps only values read from the state; SLOAD and SSTORE give the present and original value and whether the slot was cold; a new transaction starts with nothing warm and no transient storage | Yellow Paper, 6 and 9; EIP-1153, 2200, 2929, 6780 | the hash indexes that find an account or a slot; that `revert` never panics; what is written to the state after a transaction; the instructions that call the journal |
+| `executor`: fees of a transaction | the most it can cost, refused exactly when that does not fit in 256 bits; what is taken before it runs, never more than that; gas used after refund and floor; what goes back and what goes to the block's producer and the three vaults, which together is what was taken | EIP-1559, 3529, 7623; OP Stack specification | that the account's balance changes by these amounts |
 
-The contracts were tried before they were trusted: 342 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
+The contracts were tried before they were trusted: 377 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
 
 Everything else rests on tests against outside references (docs/ARCHITECTURE.md, Correctness). No theorem says yet that the interpreter follows the EVM specification, that keccak is keccak, or that parallel execution equals serial execution.
 
