@@ -1,0 +1,76 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.bucket.crate.needs use
+    size-bucket-mul-allowed-goal, size-bucket-returns-clause-grown-goal, size-bucket-returns-clause-within-goal,
+    size-first-mul-allowed-goal, size-first-returns-clause-inverse-goal, size-last-add-allowed-goal,
+    size-last-returns-clause-inverse-goal, size-last-returns-clause-most-goal, size-pages-returns-goal
+from Rattle.bucket.crate.proofs.Parts use
+    bucket-grown, bucket-within, first-edge, first-high, first-in, first-low, many-range, depth-range, pages-fit, part-fits
+from Rattle.bucket.specs use first
+from RattleGenerated.Prelude use ℕ, inl, inr, refl, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub mod Parts
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub size-pages-returns {𝓁} : size-pages-returns-goal {𝓁}
+size-pages-returns known =
+  let fit = pages-fit known.args.size known.ranges.size in
+  grind only (fit, known.many.ensures.value, known.depth.ensures.value)
+
+pub size-bucket-mul-allowed {𝓁} : size-bucket-mul-allowed-goal {𝓁}
+size-bucket-mul-allowed known over =
+  let fits = part-fits known.args.size known.args.head known.ranges.size known.ranges.head in
+  grind only (fits, over, known.many.ensures.value, known.depth.ensures.value)
+
+pub size-bucket-returns-clause-within {𝓁} : size-bucket-returns-clause-within-goal {𝓁}
+size-bucket-returns-clause-within known =
+  let within = bucket-within known.args.size known.args.head known.ranges.size known.ranges.head in
+  grind only (within, known.many.ensures.value, known.depth.ensures.value)
+
+pub size-bucket-returns-clause-grown {𝓁} : size-bucket-returns-clause-grown-goal {𝓁}
+size-bucket-returns-clause-grown known from le =
+  let grown = bucket-grown from known.args.size known.args.head le known.ranges.size in
+  grind only (grown, known.many.ensures.value, known.depth.ensures.value)
+
+pub size-first-mul-allowed {𝓁} : size-first-mul-allowed-goal {𝓁}
+size-first-mul-allowed known over =
+  let fit = pages-fit known.args.size known.ranges.size in
+  omega only (fit, over)
+
+pub size-first-returns-clause-inverse {𝓁} : size-first-returns-clause-inverse-goal {𝓁}
+size-first-returns-clause-inverse known lt =
+  let inside = first-in known.args.size known.args.bucket known.ranges.size lt in
+  grind only (inside.0, inside.1, known.many-many.ensures.value, known.depth.ensures.value)
+
+pub size-last-add-allowed {𝓁} : size-last-add-allowed-goal {𝓁}
+size-last-add-allowed known over =
+  let fit = pages-fit known.args.size known.ranges.size in
+  omega only (fit, over, known.ranges.bucket)
+
+pub size-last-returns-clause-inverse {𝓁} : size-last-returns-clause-inverse-goal {𝓁}
+size-last-returns-clause-inverse known lt =
+  let some : 1 ≤ known.args.bucket + 1 = omega in
+  let edge = first-edge known.args.size (known.args.bucket + 1) known.ranges.size some (omega only (lt)) in
+  let exact : known.if-next-eq0.value ≡ first known.args.size (known.args.bucket + 1) - 1 =
+    elim known.if-next-eq0.branch [
+      inl way ↦ omega only (way.if-next-eq0.is, way.value-is, known.first-next.ensures.value, edge.0, edge.1)
+    | inr way ↦ omega only (way.if-next-eq0.is, way.value-is, known.first-next.ensures.value, edge.0, edge.1)
+    ] in
+  grind only (exact, edge.2)
+
+pub size-last-returns-clause-most {𝓁} : size-last-returns-clause-most-goal {𝓁}
+size-last-returns-clause-most known key lt word above =
+  let some : 1 ≤ known.args.bucket + 1 = omega in
+  let edge = first-edge known.args.size (known.args.bucket + 1) known.ranges.size some (omega only (lt)) in
+  let exact : known.if-next-eq0.value ≡ first known.args.size (known.args.bucket + 1) - 1 =
+    elim known.if-next-eq0.branch [
+      inl way ↦ omega only (way.if-next-eq0.is, way.value-is, known.first-next.ensures.value, edge.0, edge.1)
+    | inr way ↦ omega only (way.if-next-eq0.is, way.value-is, known.first-next.ensures.value, edge.0, edge.1)
+    ] in
+  let reached : first known.args.size (known.args.bucket + 1) ≤ key = omega only (exact, above, edge.0) in
+  let high = first-high known.args.size (known.args.bucket + 1) key reached in
+  omega only (high)

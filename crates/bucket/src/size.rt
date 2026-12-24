@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+pub const LARGEST: u8 = 239;
+
+#[inline(always)]
+pub fn many(size: u8) -> u64
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures value { result ≡ specs.many size }
+    ensures range { (1 ≤ result) × (result ≤ 15) }
+{
+    if size < 15 { size as u64 + 1 } else { 8 + (size as u64 - 15) % 8 }
+}
+
+#[inline(always)]
+pub fn depth(size: u8) -> u32
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures value { result ≡ specs.depth size }
+    ensures range { result ≤ 31 }
+{
+    if size < 15 { 0 } else { (size as u32 - 15) / 8 + 1 }
+}
+
+#[inline(always)]
+pub fn pages(size: u8) -> u64
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures value { result ≡ specs.pages size }
+{
+    many(size) << depth(size)
+}
+
+#[inline(always)]
+pub fn skip(size: u8) -> usize
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures value { result ≡ specs.depth size / 8 }
+{
+    depth(size) as usize / 8
+}
+
+#[inline(always)]
+pub fn bucket(size: u8, head: u64) -> u64
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures value { result ≡ specs.bucket size head }
+    ensures within { result < specs.pages size }
+    ensures ordered { (other : ℕ) → other ≤ head → specs.bucket size other ≤ result }
+    ensures grown { (from : ℕ) → from ≤ size → specs.bucket from head ≤ result }
+{
+    ((head >> (57 - depth(size))) * many(size)) >> 7
+}
+
+#[inline(always)]
+pub fn first(size: u8, bucket: u64) -> u64
+    total_if { ⊤ }
+    panics_only_if { specs.pages size < bucket }
+    ensures value { result ≡ specs.first size bucket % 2 ^ 64 }
+    ensures inverse { bucket < specs.pages size → specs.bucket size result ≡ bucket }
+    ensures least { (key : ℕ) → bucket < specs.pages size → key < result → specs.bucket size key < bucket }
+{
+    let many = many(size);
+    ((bucket * 128 + many - 1) / many) << (57 - depth(size))
+}
+
+#[inline(always)]
+pub fn last(size: u8, bucket: u64) -> u64
+    total_if { ⊤ }
+    panics_only_if { specs.pages size ≤ bucket }
+    ensures inverse { bucket < specs.pages size → specs.bucket size result ≡ bucket }
+    ensures most { (key : ℕ) → bucket < specs.pages size → key < 2 ^ 64 → result < key → bucket < specs.bucket size key }
+{
+    let next = first(size, bucket + 1);
+    if next == 0 { u64::MAX } else { next - 1 }
+}
+
+pub fn fitting(wanted: u64) -> u8 {
+    if wanted <= 15 {
+        return if wanted == 0 { 0 } else { (wanted - 1) as u8 };
+    }
+    if wanted > 4_294_967_296 {
+        return LARGEST;
+    }
+    let below = wanted - 1;
+    let mut depth = 60 - below.leading_zeros();
+    let mut many = (below >> depth) + 1;
+    if many == 16 {
+        many = 8;
+        depth += 1;
+    }
+    (15 + 8 * (depth - 1) + (many as u32 - 8)) as u8
+}
+
+pub fn order(size: u8) -> u8 {
+    let pages = pages(size);
+    let mut order = 0u8;
+    while (1u64 << order) < pages {
+        order += 1;
+    }
+    order
+}

@@ -1,0 +1,26 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, ℕ, cond, eqb, false, leb, ltb, true, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- A segment has `many size * 2 ^ depth size` pages. Sizes below 15 count pages one by one; from there on every
+-- power of two is cut into eight steps, so that a segment can grow by an eighth at most.
+abbrev pub many : ℕ → ℕ
+many size = cond (ltb size 15) (size + 1) (8 + (size - 15) % 8)
+
+abbrev pub depth : ℕ → ℕ
+depth size = cond (ltb size 15) 0 ((size - 15) / 8 + 1)
+
+abbrev pub pages : ℕ → ℕ
+pages size = many size * 2 ^ depth size
+
+-- The bucket of a key is read from the first eight bytes of the key, `head`: its top `depth + 7` bits name one
+-- of `128 * 2 ^ depth` equal parts of the key space, and `many` buckets share each 128 parts.
+abbrev pub part : ℕ → ℕ → ℕ
+part size head = head / 2 ^ (57 - depth size)
+
+abbrev pub bucket : ℕ → ℕ → ℕ
+bucket size head = part size head * many size / 128
+
+-- The first head of a bucket; for the bucket after the last one it is 2 ^ 64.
+abbrev pub first : ℕ → ℕ → ℕ
+first size bucket = (bucket * 128 + many size - 1) / many size * 2 ^ (57 - depth size)

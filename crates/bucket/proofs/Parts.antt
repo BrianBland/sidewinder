@@ -1,0 +1,211 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, inl, inr, leb, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use two-pow-pos
+from native.Nat use
+    add-mul, div-add-mod', div-div-eq-div-mul, div-eq_of_lt-le, div-le_self, div-lt_iff_lt-mul,
+    le-div_iff_mul-le, mod-lt, mul-div_left, mul-le-mul, mul-le-mul_left, mul-le-mul_right, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.bucket.specs use bucket, depth, first, many, pages, part
+from native.Nat use pow-le-pow_right
+
+-- The key space has 2 ^ (7 + d) parts of 2 ^ (57 - d) heads each.
+pub whole : (d : ℕ) → d ≤ 57 → 2 ^ (7 + d) * 2 ^ (57 - d) ≡ 2 ^ 64
+whole d le =
+  let sum : 7 + d + (57 - d) ≡ 64 = omega only (le) in
+  sym (pow-add 2 (7 + d) (57 - d)) ∙ ap (λ e. 2 ^ e) sum
+
+pub parts : (d : ℕ) → 2 ^ (7 + d) ≡ 128 * 2 ^ d
+parts d = pow-add 2 7 d
+
+pub part-below : (d head : ℕ) → d ≤ 57 → head < 2 ^ 64 → head / 2 ^ (57 - d) < 2 ^ (7 + d)
+part-below d head le lt =
+  let all = whole d le in
+  (div-lt_iff_lt-mul (two-pow-pos (57 - d))).1 (omega only (all, lt))
+
+-- A part below the last one lies in a bucket below the last one.
+pub bucket-below : (m d q : ℕ) → 1 ≤ m → q < 2 ^ (7 + d) → q * m / 128 < m * 2 ^ d
+bucket-below m d q some lt =
+  let next : q + 1 ≤ 128 * 2 ^ d = omega only (lt, parts d) in
+  let scaled : (q + 1) * m ≤ 128 * 2 ^ d * m = mul-le-mul_right m next in
+  let apart : (q + 1) * m ≡ q * m + 1 * m = add-mul q 1 m in
+  grind only (scaled, apart, some)
+
+pub grown-level : (m n q : ℕ) → m ≤ n → q * m / 128 ≤ q * n / 128
+grown-level m n q le =
+  let scaled : q * m ≤ q * n = mul-le-mul_left q le in
+  omega only (scaled)
+
+pub halved : (head k e : ℕ) → 1 ≤ e → head / 2 ^ (k + e) ≤ head / 2 ^ k / 2
+halved head k e some =
+  let split : 2 ^ (k + e) ≡ 2 ^ k * 2 ^ e = pow-add 2 k e in
+  let sum : e ≡ 1 + (e - 1) = omega only (some) in
+  let one : 2 ^ e ≡ 2 ^ (1 + (e - 1)) = ap (λ x. 2 ^ x) sum in
+  let rest : 2 ^ (1 + (e - 1)) ≡ 2 ^ 1 * 2 ^ (e - 1) = pow-add 2 1 (e - 1) in
+  let first : head / 2 ^ k / 2 / 2 ^ (e - 1) ≡ head / 2 ^ k / (2 * 2 ^ (e - 1)) =
+    div-div-eq-div-mul (head / 2 ^ k) 2 (2 ^ (e - 1)) in
+  let second : head / 2 ^ k / (2 * 2 ^ (e - 1)) ≡ head / (2 ^ k * (2 * 2 ^ (e - 1))) =
+    div-div-eq-div-mul head (2 ^ k) (2 * 2 ^ (e - 1)) in
+  let less : head / 2 ^ k / 2 / 2 ^ (e - 1) ≤ head / 2 ^ k / 2 = div-le_self (head / 2 ^ k / 2) (2 ^ (e - 1)) in
+  grind only (split, one, rest, first, second, less)
+
+pub grown-deeper : (m n small large : ℕ) → small ≤ large / 2 → m ≤ 15 → 8 ≤ n → small * m / 128 ≤ large * n / 128
+grown-deeper m n small large half most least =
+  let scaled : small * m ≤ large / 2 * 15 = mul-le-mul half most in
+  let wider : large * 8 ≤ large * n = mul-le-mul_left large least in
+  omega only (scaled, wider)
+
+-- The first part of a bucket: the bucket's number times 128 over m, rounded up.
+pub ceiling : (m b : ℕ) → 1 ≤ m → (b * 128 ≤ (b * 128 + m - 1) / m * m) × ((b * 128 + m - 1) / m * m ≤ b * 128 + m - 1)
+ceiling m b some =
+  let whole_part : (b * 128 + m - 1) / m * m + (b * 128 + m - 1) % m ≡ b * 128 + m - 1 = div-add-mod' (b * 128 + m - 1) m in
+  let rest : (b * 128 + m - 1) % m < m = mod-lt (b * 128 + m - 1) (omega only (some)) in
+  (omega only (whole_part, rest, some), omega only (whole_part))
+
+pub first-most : (m d b : ℕ) → 1 ≤ m → b ≤ m * 2 ^ d → (b * 128 + m - 1) / m ≤ 2 ^ (7 + d)
+first-most m d b some le =
+  let apart : (2 ^ (7 + d) + 1) * m ≡ 2 ^ (7 + d) * m + 1 * m = add-mul (2 ^ (7 + d)) 1 m in
+  let under : b * 128 + m - 1 < (2 ^ (7 + d) + 1) * m = grind only (apart, parts d, le, some) in
+  let strict : (b * 128 + m - 1) / m < 2 ^ (7 + d) + 1 = (div-lt_iff_lt-mul (omega only (some))).1 under in
+  omega only (strict)
+
+pub first-below : (m d b : ℕ) → 1 ≤ m → m ≤ 128 → b < m * 2 ^ d → (b * 128 + m - 1) / m < 2 ^ (7 + d)
+first-below m d b some most lt =
+  let under : b * 128 + m - 1 < 2 ^ (7 + d) * m = grind only (parts d, lt, some, most) in
+  (div-lt_iff_lt-mul (omega only (some))).1 under
+
+pub first-fits : (d c : ℕ) → d ≤ 57 → c < 2 ^ (7 + d) → c * 2 ^ (57 - d) < 2 ^ 64
+first-fits d c le lt =
+  let next : c + 1 ≤ 2 ^ (7 + d) = omega only (lt) in
+  let scaled : (c + 1) * 2 ^ (57 - d) ≤ 2 ^ (7 + d) * 2 ^ (57 - d) = mul-le-mul_right (2 ^ (57 - d)) next in
+  let apart : (c + 1) * 2 ^ (57 - d) ≡ c * 2 ^ (57 - d) + 1 * 2 ^ (57 - d) = add-mul c 1 (2 ^ (57 - d)) in
+  omega only (scaled, apart, whole d le, two-pow-pos (57 - d))
+
+pub first-whole : (d c : ℕ) → d ≤ 57 → c ≤ 2 ^ (7 + d) → c * 2 ^ (57 - d) ≤ 2 ^ 64
+first-whole d c le most =
+  let scaled : c * 2 ^ (57 - d) ≤ 2 ^ (7 + d) * 2 ^ (57 - d) = mul-le-mul_right (2 ^ (57 - d)) most in
+  omega only (scaled, whole d le)
+
+-- The first head of a bucket is in that bucket.
+pub first-inverse : (m k b : ℕ) → 1 ≤ m → m ≤ 128
+    → (b * 128 + m - 1) / m * 2 ^ k / 2 ^ k * m / 128 ≡ b
+first-inverse m k b some most =
+  let back : (b * 128 + m - 1) / m * 2 ^ k / 2 ^ k ≡ (b * 128 + m - 1) / m = mul-div_left ((b * 128 + m - 1) / m) (two-pow-pos k) in
+  let bounds = ceiling m b some in
+  let exact : (b * 128 + m - 1) / m * m / 128 ≡ b = omega only (bounds.0, bounds.1, some, most) in
+  ap (λ c. c * m / 128) back ∙ exact
+
+-- A head below the first head of a bucket is in a lower bucket.
+pub first-least : (m k b key : ℕ) → 1 ≤ m → key < (b * 128 + m - 1) / m * 2 ^ k → key / 2 ^ k * m / 128 < b
+first-least m k b key some lt =
+  let lower : key / 2 ^ k < (b * 128 + m - 1) / m = (div-lt_iff_lt-mul (two-pow-pos k)).1 lt in
+  let next : key / 2 ^ k + 1 ≤ (b * 128 + m - 1) / m = omega only (lower) in
+  let scaled : (key / 2 ^ k + 1) * m ≤ (b * 128 + m - 1) / m * m = mul-le-mul_right m next in
+  let apart : (key / 2 ^ k + 1) * m ≡ key / 2 ^ k * m + 1 * m = add-mul (key / 2 ^ k) 1 m in
+  let bounds = ceiling m b some in
+  omega only (scaled, apart, bounds.1, some)
+
+-- A head from the first head of a bucket on is in that bucket or a higher one.
+pub first-most-keys : (m k b key : ℕ) → 1 ≤ m → (b * 128 + m - 1) / m * 2 ^ k ≤ key → b ≤ key / 2 ^ k * m / 128
+first-most-keys m k b key some le =
+  let upper : (b * 128 + m - 1) / m ≤ key / 2 ^ k = (le-div_iff_mul-le (two-pow-pos k)).1 le in
+  let scaled : (b * 128 + m - 1) / m * m ≤ key / 2 ^ k * m = mul-le-mul_right m upper in
+  let bounds = ceiling m b some in
+  omega only (scaled, bounds.0)
+
+-- The head just below the first head of a bucket is in the bucket before it.
+pub before-part : (c k : ℕ) → 1 ≤ c → (c * 2 ^ k - 1) / 2 ^ k ≡ c - 1
+before-part c k some =
+  let apart : (c - 1 + 1) * 2 ^ k ≡ (c - 1) * 2 ^ k + 1 * 2 ^ k = add-mul (c - 1) 1 (2 ^ k) in
+  let sum : c - 1 + 1 ≡ c = omega only (some) in
+  let same : (c - 1 + 1) * 2 ^ k ≡ c * 2 ^ k = ap (λ x. x * 2 ^ k) sum in
+  let positive = two-pow-pos k in
+  div-eq_of_lt-le (2 ^ k) (omega only (apart, same, positive)) (omega only (apart, same, positive))
+
+pub before-first : (m k b : ℕ) → 1 ≤ m → m ≤ 128 → 1 ≤ b
+    → ((b * 128 + m - 1) / m * 2 ^ k - 1) / 2 ^ k * m / 128 ≡ b - 1
+before-first m k b some most positive =
+  let bounds = ceiling m b some in
+  let c_some : 1 ≤ (b * 128 + m - 1) / m = (le-div_iff_mul-le (omega only (some))).1 (omega only (positive, some)) in
+  let back = before-part ((b * 128 + m - 1) / m) k c_some in
+  let apart : ((b * 128 + m - 1) / m - 1 + 1) * m ≡ ((b * 128 + m - 1) / m - 1) * m + 1 * m = add-mul ((b * 128 + m - 1) / m - 1) 1 m in
+  let sum : (b * 128 + m - 1) / m - 1 + 1 ≡ (b * 128 + m - 1) / m = omega only (c_some) in
+  let same : ((b * 128 + m - 1) / m - 1 + 1) * m ≡ (b * 128 + m - 1) / m * m = ap (λ x. x * m) sum in
+  let exact : ((b * 128 + m - 1) / m - 1) * m / 128 ≡ b - 1 = omega only (apart, same, bounds.0, bounds.1, some, most, positive) in
+  ap (λ c. c * m / 128) back ∙ exact
+
+-- What the lemmas above say of a size.
+pub many-range : (size : ℕ) → (1 ≤ many size) × (many size ≤ 15)
+many-range size = (grind, grind)
+
+pub depth-range : (size : ℕ) → size < 256 → depth size ≤ 31
+depth-range size small = grind only (small)
+
+pub pages-fit : (size : ℕ) → size < 256 → pages size ≤ 15 * 2 ^ 31
+pages-fit size small =
+  let two : 0 < 2 = omega in
+  let power : 2 ^ depth size ≤ 2 ^ 31 = pow-le-pow_right two (depth-range size small) in
+  mul-le-mul (many-range size).1 power
+
+pub part-fits : (size head : ℕ) → size < 256 → head < 2 ^ 64 → part size head * many size < 2 ^ 64
+part-fits size head small word =
+  let deep = depth-range size small in
+  let below : part size head < 2 ^ (7 + depth size) = part-below (depth size) head (omega only (deep)) word in
+  let two : 0 < 2 = omega in
+  let sum : 7 + depth size ≤ 38 = omega only (deep) in
+  let power : 2 ^ (7 + depth size) ≤ 2 ^ 38 = pow-le-pow_right two sum in
+  let under : part size head ≤ 2 ^ 38 = omega only (below, power) in
+  let scaled : part size head * many size ≤ 2 ^ 38 * 15 = mul-le-mul under (many-range size).1 in
+  omega only (scaled)
+
+pub bucket-within : (size head : ℕ) → size < 256 → head < 2 ^ 64 → bucket size head < pages size
+bucket-within size head small word =
+  let deep = depth-range size small in
+  let below : part size head < 2 ^ (7 + depth size) = part-below (depth size) head (omega only (deep)) word in
+  bucket-below (many size) (depth size) (part size head) (many-range size).0 below
+
+pub bucket-grown : (from size head : ℕ) → from ≤ size → size < 256 → bucket from head ≤ bucket size head
+bucket-grown from size head le small =
+  let cases : (depth from ≡ depth size) ⊎ (depth from < depth size) = grind only (le, small) in
+  elim cases [
+    inl same ↦
+      let wider : many from ≤ many size = grind only (le, small, same) in
+      let level = grown-level (many from) (many size) (part size head) wider in
+      let parts_same : part from head ≡ part size head = ap (λ d. head / 2 ^ (57 - d)) same in
+      subst (λ q. q * many from / 128 ≤ part size head * many size / 128) (sym parts_same) level
+  | inr deeper ↦
+      let deep = depth-range size small in
+      let wide : 8 ≤ many size = grind only (le, small, deeper) in
+      let sum : 57 - depth from ≡ 57 - depth size + (depth size - depth from) = omega only (deeper, deep) in
+      let power : 2 ^ (57 - depth from) ≡ 2 ^ (57 - depth size + (depth size - depth from)) = ap (λ x. 2 ^ x) sum in
+      let half = halved head (57 - depth size) (depth size - depth from) (omega only (deeper)) in
+      let small_part : part from head ≤ part size head / 2 = subst (λ p. head / p ≤ part size head / 2) (sym power) half in
+      grown-deeper (many from) (many size) (part from head) (part size head) small_part (many-range from).1 wide
+  ]
+
+pub first-in : (size b : ℕ) → size < 256 → b < pages size → (first size b < 2 ^ 64) × (bucket size (first size b) ≡ b)
+first-in size b small lt =
+  let deep = depth-range size small in
+  let range = many-range size in
+  let below = first-below (many size) (depth size) b range.0 (omega only (range.1)) lt in
+  let fits = first-fits (depth size) ((b * 128 + many size - 1) / many size) (omega only (deep)) below in
+  (fits, first-inverse (many size) (57 - depth size) b range.0 (omega only (range.1)))
+
+pub first-low : (size b key : ℕ) → key < first size b → bucket size key < b
+first-low size b key lt = first-least (many size) (57 - depth size) b key (many-range size).0 lt
+
+pub first-high : (size b key : ℕ) → first size b ≤ key → b ≤ bucket size key
+first-high size b key le = first-most-keys (many size) (57 - depth size) b key (many-range size).0 le
+
+pub first-edge : (size b : ℕ) → size < 256 → 1 ≤ b → b ≤ pages size
+    → (1 ≤ first size b) × (first size b ≤ 2 ^ 64) × (bucket size (first size b - 1) ≡ b - 1)
+first-edge size b small some le =
+  let deep = depth-range size small in
+  let range = many-range size in
+  let most = first-most (many size) (depth size) b range.0 le in
+  let whole_most = first-whole (depth size) ((b * 128 + many size - 1) / many size) (omega only (deep)) most in
+  let c_some : 1 ≤ (b * 128 + many size - 1) / many size = (le-div_iff_mul-le (omega only (range.0))).1 (omega only (some, range.0)) in
+  let scaled : 1 * 2 ^ (57 - depth size) ≤ (b * 128 + many size - 1) / many size * 2 ^ (57 - depth size) = mul-le-mul_right (2 ^ (57 - depth size)) c_some in
+  let positive = two-pow-pos (57 - depth size) in
+  (omega only (scaled, positive), whole_most, before-first (many size) (57 - depth size) b range.0 (omega only (range.1)) some)
