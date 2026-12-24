@@ -10,7 +10,7 @@ Two different claims, with two different toolchains. Do not merge them when quot
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
 ## Functional correctness: begun
-A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 289 of 7,508 functions have a contract.
+A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 318 of 7,526 functions have a contract.
 
 | code | proved | against | not covered |
 |---|---|---|---|
@@ -25,12 +25,14 @@ A contract beside a function (`ensures`, in files that end in `.rt`) says what t
 | `page`: checksums | are the two of the format; `verify` accepts exactly the pages with a right header and sum, and a sealed page is one | docs/STORE.md | how well a checksum finds damage |
 | `gas`: prices that the EVM computes | intrinsic and floor gas, memory, SSTORE with its refund, copies, KECCAK256, LOG, EXP, CREATE, the 63/64 rule and the stipend, for every input; over a transaction without reverts, the net refund of one slot is at most 2,000 gas more than what its writes cost above warm ones | Yellow Paper; EIP-150, 2028, 2200, 2929, 2930, 3529, 3860, 7623, 7702 | fixed prices of opcodes; which slots and accounts are warm; the interpreters around these functions; the prices the JIT puts into its code |
 | `chainspec`: base fee, `extraData` | the next base fee with Holocene's and Jovian's parameters, the footprint and the minimum; exact below 2^64, above it the low 64 bits | EIP-1559, OP Stack specification | |
-| `chainspec`: forks | their order, what each brings, and from which timestamp | the table in the specification, which is written by hand | `fork_at` and helpers |
+| `chainspec`: forks | their order, what each brings, from which timestamp, which one holds at a time and which EVM rules it runs | the table in the specification, which is written by hand | |
 | `chainspec`: Denim's schedule | first block, times of blocks, calldata of BaseTime | vectors of Base | |
-| `l1fee`: fees | data fee, operator fee with its refund, and footprint of each fork, saturating at 256 bits | OP Stack specification | the length that FastLZ gives, on which the fee since Fjord depends |
+| `fastlz` | the length that the reference compressor gives, step for step with its hash table, for data of any size (modulo 2^32) | OP Stack specification, Fjord | |
+| `l1fee`: fees | data fee, operator fee with its refund, and footprint of each fork, saturating at 256 bits; two L1 blocks that `same_fees` calls equal give every transaction the same fees | OP Stack specification | |
 | `l1fee`: L1 attributes | each field comes from its offset; any other selector or length is refused | OP Stack specification | |
+| `executor`: fees of a transaction | the most it can cost, refused exactly when that does not fit in 256 bits; what is taken before it runs, never more than that; gas used after refund and floor; what goes back and what goes to the block's producer and the three vaults, which together is what was taken | EIP-1559, 3529, 7623; OP Stack specification | that the account's balance changes by these amounts, which is up to the journal |
 
-The contracts were tried before they were trusted: 201 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
+The contracts were tried before they were trusted: 217 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
 
 Everything else rests on tests against outside references (docs/ARCHITECTURE.md, Correctness). No theorem says yet that the interpreter follows the EVM specification, that keccak is keccak, or that parallel execution equals serial execution.
 
