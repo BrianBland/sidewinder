@@ -1,0 +1,216 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.u256.specs use Prepared, number, reciprocal, reciprocal_wide
+from RattleGenerated.Prelude use
+    List, [], bit_and, bit_or, inl, inr, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_or-lt-two-pow, log2_self-le, lt-log2_self, mul-two-pow-bit_or, two-pow-pos
+from native.Nat use div-eq_of_lt, div-le_self, mod-add-div, mod-lt, mul-le-mul_left, mul-le-mul_right, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub positive : (n : ℕ) → n ≢ 0 → 0 < n
+positive n differs =
+    let sides : (n ≡ 0) ⊎ (0 < n) = omega in
+    elim sides [
+      | inl none ↦ absurd (differs none)
+      | inr some ↦ some
+    ]
+
+pub halves : (s : ℕ) → s < 64 → 2 ^ 64 ≡ 2 ^ s * 2 ^ (64 - s)
+halves s small =
+    let same : 64 ≡ s + (64 - s) = omega in
+    ap (λ e. 2 ^ e) same ∙ pow-add 2 s (64 - s)
+
+pub shifted : (x s : ℕ) → s < 64 → x * 2 ^ s % 2 ^ 64 + 2 ^ 64 * (x / 2 ^ (64 - s)) ≡ x * 2 ^ s
+shifted x s small =
+    let whole = halves s small in
+    let split = mod-add-div x (2 ^ (64 - s)) in
+    let under : x % 2 ^ (64 - s) < 2 ^ (64 - s) = mod-lt x (two-pow-pos (64 - s)) in
+    let scaled = ap (λ count. count * 2 ^ s) split in
+    let lifted = ap (λ count. count * (x / 2 ^ (64 - s))) whole in
+    let cap = mul-le-mul_right (2 ^ s) under in
+    omega (whole, scaled, lifted, cap)
+
+pub joined : (x y s : ℕ) → y < 2 ^ 64 → s < 64
+    → bit_or (x * 2 ^ s % 2 ^ 64) (y / 2 ^ (64 - s)) + 2 ^ 64 * (x / 2 ^ (64 - s)) ≡ x * 2 ^ s + y / 2 ^ (64 - s)
+joined x y s ys small =
+    let whole = halves s small in
+    let split = mod-add-div x (2 ^ (64 - s)) in
+    let under : x % 2 ^ (64 - s) < 2 ^ (64 - s) = mod-lt x (two-pow-pos (64 - s)) in
+    let scaled = ap (λ count. count * 2 ^ s) split in
+    let lifted = ap (λ count. count * (x / 2 ^ (64 - s))) whole in
+    let cap = mul-le-mul_right (2 ^ s) under in
+    let low : x * 2 ^ s % 2 ^ 64 ≡ x % 2 ^ (64 - s) * 2 ^ s = omega (whole, scaled, lifted, cap) in
+    let other = mod-add-div y (2 ^ (64 - s)) in
+    let sides : (y / 2 ^ (64 - s) < 2 ^ s) ⊎ (2 ^ s ≤ y / 2 ^ (64 - s)) = omega in
+    let fits : y / 2 ^ (64 - s) < 2 ^ s = elim sides [
+      | inl fine ↦ fine
+      | inr big ↦ absurd (omega (mul-le-mul_left (2 ^ (64 - s)) big, other, whole, ys))
+    ] in
+    let sum = ap (λ word. bit_or word (y / 2 ^ (64 - s))) low
+        ∙ mul-two-pow-bit_or s (x % 2 ^ (64 - s)) (y / 2 ^ (64 - s)) fits in
+    omega (sum, whole, scaled, lifted)
+
+pub normal_top : (top count s : ℕ) → 0 < top → top < 2 ^ 64 → LeadingZeros 64 top count → s ≡ count % 64
+    → (2 ^ 63 ≤ top * 2 ^ s) × (top * 2 ^ s < 2 ^ 64)
+normal_top top count s some small zeros sis =
+    let place = zeros.above_one some in
+    let under = mul-le-mul_right (2 ^ s) (log2_self-le top some) in
+    let over = mul-le-mul_right (2 ^ s) (lt-log2_self top) in
+    let low = pow-add 2 (log2 top) s in
+    let high = pow-add 2 (suc (log2 top)) s in
+    let first : log2 top + s ≡ 63 = omega (place, sis) in
+    let second : suc (log2 top) + s ≡ 64 = omega (place, sis) in
+    let bottom = ap (λ e. 2 ^ e) first in
+    let ceiling = ap (λ e. 2 ^ e) second in
+    (omega only (under, low, bottom), omega only (over, high, ceiling, two-pow-pos s))
+
+pub below : (x s : ℕ) → s < 64 → x * 2 ^ s < 2 ^ 64 → x / 2 ^ (64 - s) ≡ 0
+below x s small fits =
+    let whole = halves s small in
+    let sides : (x < 2 ^ (64 - s)) ⊎ (2 ^ (64 - s) ≤ x) = omega in
+    elim sides [
+      | inl less ↦ div-eq_of_lt less
+      | inr more ↦ absurd (omega (mul-le-mul_right (2 ^ s) more, whole, fits))
+    ]
+
+pub none : (x s : ℕ) → x ≡ 0 → (x / 2 ^ (64 - s) ≡ 0) × (x * 2 ^ s ≡ 0)
+none x s gone = (omega (div-le_self x (2 ^ (64 - s)), gone), omega (ap (λ count. count * 2 ^ s) gone))
+
+pub pair_at : (hv gv h g inverse : ℕ) → hv ≡ h → gv ≡ g
+    → (2 ^ 63 ≤ hv → inverse ≡ reciprocal_wide (hv * 2 ^ 64 + gv)) → 2 ^ 63 ≤ h
+    → inverse ≡ reciprocal_wide (h * 2 ^ 64 + g)
+pair_at hv gv h g inverse his gis fact big =
+    let same : hv * 2 ^ 64 + gv ≡ h * 2 ^ 64 + g = omega (his, gis) in
+    fact (omega (big, his)) ∙ ap (λ n. reciprocal_wide n) same
+
+pub limb_at : (ev e inverse : ℕ) → ev ≡ e → (2 ^ 63 ≤ ev → inverse ≡ reciprocal ev) → 2 ^ 63 ≤ e
+    → inverse ≡ reciprocal e
+limb_at ev e inverse eis fact big = fact (omega (big, eis)) ∙ ap (λ n. reciprocal n) eis
+
+top_is : (a b c d top : ℕ)
+    → ((0 < d) × (top ≡ d))
+        ⊎ (((d ≡ 0) × (0 < c) × (top ≡ c))
+          ⊎ (((d ≡ 0) × (c ≡ 0) × (0 < b) × (top ≡ b)) ⊎ ((d ≡ 0) × (c ≡ 0) × (b ≡ 0) × (top ≡ a))))
+    → (0 < d → top ≡ d) × (d ≡ 0 → 0 < c → top ≡ c) × (d ≡ 0 → c ≡ 0 → 0 < b → top ≡ b)
+        × (d ≡ 0 → c ≡ 0 → b ≡ 0 → top ≡ a)
+top_is a b c d top fact = elim fact [
+  | inl four ↦ (λ p. four.1, λ p q. absurd (omega (four.0, p)), λ p q r. absurd (omega (four.0, p)),
+      λ p q r. absurd (omega (four.0, p)))
+  | inr rest ↦ elim rest [
+      | inl three ↦ (λ p. absurd (omega (three.0, p)), λ p q. three.2, λ p q r. absurd (omega (three.1, q)),
+          λ p q r. absurd (omega (three.1, q)))
+      | inr last ↦ elim last [
+          | inl two ↦ (λ p. absurd (omega (two.0, p)), λ p q. absurd (omega (two.1, q)), λ p q r. two.3,
+              λ p q r. absurd (omega (two.2, r)))
+          | inr one ↦ (λ p. absurd (omega (one.0, p)), λ p q. absurd (omega (one.1, q)),
+              λ p q r. absurd (omega (one.2, r)), λ p q r. one.3)
+        ]
+    ]
+]
+
+pub prepare : (a b c d top count s up0 up1 up2 e f g h size scaled inverse : ℕ)
+    → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → LeadingZeros 64 top count → s ≡ bit_and count 63
+    → up0 ≡ a / 2 ^ (64 - s) → up1 ≡ b / 2 ^ (64 - s) → up2 ≡ c / 2 ^ (64 - s)
+    → e ≡ a * 2 ^ s % 2 ^ 64 → f ≡ bit_or (b * 2 ^ s % 2 ^ 64) up0 → g ≡ bit_or (c * 2 ^ s % 2 ^ 64) up1
+    → h ≡ bit_or (d * 2 ^ s % 2 ^ 64) up2
+    → size ≡ a + 2 ^ 64 * (b + 2 ^ 64 * (c + 2 ^ 64 * d)) → scaled ≡ number (e ∷ f ∷ g ∷ h ∷ [])
+    → ((0 < d) × (top ≡ d))
+        ⊎ (((d ≡ 0) × (0 < c) × (top ≡ c))
+          ⊎ (((d ≡ 0) × (c ≡ 0) × (0 < b) × (top ≡ b)) ⊎ ((d ≡ 0) × (c ≡ 0) × (b ≡ 0) × (top ≡ a))))
+    → ((0 < d) × (2 ^ 63 ≤ h → inverse ≡ reciprocal_wide (h * 2 ^ 64 + g)))
+        ⊎ (((d ≡ 0) × (0 < c) × (2 ^ 63 ≤ g → inverse ≡ reciprocal_wide (g * 2 ^ 64 + f)))
+          ⊎ (((d ≡ 0) × (c ≡ 0) × (0 < b) × (2 ^ 63 ≤ f → inverse ≡ reciprocal_wide (f * 2 ^ 64 + e)))
+            ⊎ ((d ≡ 0) × (c ≡ 0) × (b ≡ 0) × (2 ^ 63 ≤ e → inverse ≡ reciprocal e))))
+    → Prepared size scaled inverse s
+prepare a b c d top count s up0 up1 up2 e f g h size scaled inverse ra rb rc rd zeros sbits u0 u1 u2 eis fis gis
+    his sizeis scaledis topfact invfact =
+    let sis : s ≡ count % 64 = sbits ∙ bit_and-two-pow-sub-one 6 count in
+    let small : s < 64 = omega sis in
+    let tops = top_is a b c d top topfact in
+    let j0 = shifted a s small in
+    let j1 = joined b a s ra small in
+    let j2 = joined c b s rb small in
+    let j3 = joined d c s rc small in
+    let f2 = fis ∙ ap (λ up. bit_or (b * 2 ^ s % 2 ^ 64) up) u0 in
+    let g2 = gis ∙ ap (λ up. bit_or (c * 2 ^ s % 2 ^ 64) up) u1 in
+    let h2 = his ∙ ap (λ up. bit_or (d * 2 ^ s % 2 ^ 64) up) u2 in
+    let grown = ap (λ n. n * 2 ^ s) sizeis in
+    let sum : scaled + 2 ^ 256 * (d / 2 ^ (64 - s)) ≡ size * 2 ^ s =
+        omega (j0, j1, j2, j3, eis, f2, g2, h2, grown, scaledis) in
+    let re : e < 2 ^ 64 = omega eis in
+    let rf : f < 2 ^ 64 = subst (λ w. w < 2 ^ 64) (sym f2) (bit_or-lt-two-pow 64 (b * 2 ^ s % 2 ^ 64)
+        (a / 2 ^ (64 - s)) omega (omega (div-le_self a (2 ^ (64 - s)), ra))) in
+    let rg : g < 2 ^ 64 = subst (λ w. w < 2 ^ 64) (sym g2) (bit_or-lt-two-pow 64 (c * 2 ^ s % 2 ^ 64)
+        (b / 2 ^ (64 - s)) omega (omega (div-le_self b (2 ^ (64 - s)), rb))) in
+    elim invfact [
+      | inl four ↦
+          let nt = normal_top d count s four.0 rd (subst (λ t. LeadingZeros 64 t count) (tops.0 four.0) zeros)
+              sis in
+          let top0 = below d s small nt.1 in
+          let exact : scaled ≡ size * 2 ^ s = omega (sum, top0) in
+          let hbig : 2 ^ 63 ≤ h = omega (j3, h2, top0, nt.0) in
+          let cut : scaled / 2 ^ 128 ≡ h * 2 ^ 64 + g = omega (scaledis, re, rf) in
+          (small, exact,
+           λ low high. absurd (omega (sizeis, four.0, high)),
+           λ low high. absurd (omega (sizeis, four.0, high)),
+           λ low high. absurd (omega (sizeis, four.0, high)),
+           λ low. (omega (exact, grown, nt.0), four.1 hbig ∙ ap (λ n. reciprocal_wide n) (sym cut)))
+      | inr rest ↦ elim rest [
+          | inl three ↦
+              let nt = normal_top c count s three.1 rc
+                  (subst (λ t. LeadingZeros 64 t count) (tops.1 three.0 three.1) zeros) sis in
+              let dn = none d s three.0 in
+              let c0 = below c s small nt.1 in
+              let exact : scaled ≡ size * 2 ^ s = omega (sum, dn.0) in
+              let hz : h ≡ 0 = omega (j3, h2, dn.0, dn.1, c0) in
+              let gbig : 2 ^ 63 ≤ g = omega (j2, g2, c0, nt.0) in
+              let cut : scaled / 2 ^ 64 ≡ g * 2 ^ 64 + f = omega (scaledis, re, hz) in
+              (small, exact,
+               λ low high. absurd (omega (sizeis, three.1, high)),
+               λ low high. absurd (omega (sizeis, three.1, high)),
+               λ low high. (omega (exact, grown, nt.0), omega (scaledis, re, rf, rg, hz),
+                   three.2 gbig ∙ ap (λ n. reciprocal_wide n) (sym cut)),
+               λ low. absurd (omega (sizeis, three.0, ra, rb, rc, low)))
+          | inr last ↦ elim last [
+              | inl two ↦
+                  let nt = normal_top b count s two.2 rb
+                      (subst (λ t. LeadingZeros 64 t count) (tops.2 two.0 two.1 two.2) zeros) sis in
+                  let dn = none d s two.0 in
+                  let cn = none c s two.1 in
+                  let b0 = below b s small nt.1 in
+                  let exact : scaled ≡ size * 2 ^ s = omega (sum, dn.0) in
+                  let hz : h ≡ 0 = omega (j3, h2, dn.0, dn.1, cn.0) in
+                  let gz : g ≡ 0 = omega (j2, g2, cn.0, cn.1, b0) in
+                  let fbig : 2 ^ 63 ≤ f = omega (j1, f2, b0, nt.0) in
+                  let cut : scaled ≡ f * 2 ^ 64 + e = omega (scaledis, hz, gz) in
+                  (small, exact,
+                   λ low high. absurd (omega (sizeis, two.2, high)),
+                   λ low high. (omega (exact, grown, nt.0), omega (scaledis, re, rf, hz, gz),
+                       two.3 fbig ∙ ap (λ n. reciprocal_wide n) (sym cut)),
+                   λ low high. absurd (omega (sizeis, two.0, two.1, ra, rb, low)),
+                   λ low. absurd (omega (sizeis, two.0, two.1, ra, rb, low)))
+              | inr one ↦
+                  let dn = none d s one.0 in
+                  let cn = none c s one.1 in
+                  let bn = none b s one.2 in
+                  let exact : scaled ≡ size * 2 ^ s = omega (sum, dn.0) in
+                  let hz : h ≡ 0 = omega (j3, h2, dn.0, dn.1, cn.0) in
+                  let gz : g ≡ 0 = omega (j2, g2, cn.0, cn.1, bn.0) in
+                  (small, exact,
+                   λ some high.
+                       let apos : 0 < a = omega (sizeis, some, one.0, one.1, one.2) in
+                       let nt = normal_top a count s apos ra
+                           (subst (λ t. LeadingZeros 64 t count) (tops.3 one.0 one.1 one.2) zeros) sis in
+                       let a0 = below a s small nt.1 in
+                       let fz : f ≡ 0 = omega (j1, f2, bn.0, bn.1, a0) in
+                       let ebig : 2 ^ 63 ≤ e = omega (j0, eis, a0, nt.0) in
+                       let cut : scaled ≡ e = omega (scaledis, hz, gz, fz) in
+                       (omega (cut, ebig), omega (cut, re), one.3 ebig ∙ ap (λ n. reciprocal n) (sym cut)),
+                   λ low high. absurd (omega (sizeis, one.0, one.1, one.2, ra, low)),
+                   λ low high. absurd (omega (sizeis, one.0, one.1, one.2, ra, low)),
+                   λ low. absurd (omega (sizeis, one.0, one.1, one.2, ra, low)))
+            ]
+        ]
+    ]

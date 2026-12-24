@@ -1,8 +1,13 @@
+#![dialect(Rust)]
 use crate::reciprocal::{divide_three, divide_two, of_limb, of_pair};
 use crate::{U256, U512};
 
 #[inline(always)]
-pub(crate) fn above(word: u64, shift: u32) -> u64 {
+#[total]
+pub(crate) fn above(word: u64, shift: u32) -> u64
+    requires { shift ≤ 63 }
+    ensures { result ≡ word / 2 ^ (64 - shift) }
+{
     (word >> 1) >> (63 - shift)
 }
 
@@ -17,7 +22,13 @@ pub struct Divisor {
 
 impl Divisor {
     #[inline(always)]
-    pub fn new(value: U256) -> Divisor {
+    #[total]
+    pub fn new(value: U256) -> Divisor
+        ensures {
+            (result.value ≡ value)
+            × specs.Prepared (specs.value value) (specs.value result.scaled) result.inverse result.shift
+        }
+    {
         let [a, b, c, d] = value.0;
         let top = if d != 0 {
             d

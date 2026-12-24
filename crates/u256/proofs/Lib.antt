@@ -13,6 +13,7 @@ pub mod Pairs
 pub mod Powers
 pub mod Products
 pub mod Recip
+pub mod Scale
 pub mod Shifts
 pub mod Signs
 pub mod Words
@@ -39,9 +40,10 @@ from Rattle.u256.crate.needs use
     signed-impl-U256-signextend-loop-index-init-goal, signed-impl-U256-signextend-loop-index-preserved-goal,
     signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal,
     reciprocal-divide_three-returns-goal, reciprocal-divide_two-returns-goal, reciprocal-of_limb-returns-goal,
-    reciprocal-of_pair-returns-goal
+    reciprocal-of_pair-returns-goal, div-impl-Divisor-new-returns-goal
 from Rattle.u256.crate.proofs.Newton use newton_one, newton_three, newton_two
 from Rattle.u256.crate.proofs.Pairs use carried, pair_first, pair_second, uncarried
+from Rattle.u256.crate.proofs.Scale use limb_at, pair_at, positive, prepare
 from Rattle.u256.crate.proofs.Recip use three_adjust, three_estimate, two_adjust, two_estimate
 from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
 from Rattle.u256.crate.proofs.Shifts use
@@ -817,3 +819,67 @@ reciprocal-of_pair-returns known = λ normal.
               inl (uncarried known.overflowing_add-rest-2.result.1 (p + t1)
                   known.overflowing_add-rest-2.ensures.overflow way.if-over-2.is, way.inverse-is)
         ])
+
+pub div-impl-Divisor-new-returns {𝓁} : div-impl-Divisor-new-returns-goal {𝓁}
+div-impl-Divisor-new-returns known =
+    let a = known.element-value-field-0.value in
+    let b = known.element-value-field-0-2.value in
+    let c = known.element-value-field-0-3.value in
+    let d = known.element-value-field-0-4.value in
+    let s = known.shift.result in
+    let e = a * 2 ^ s % 2 ^ 64 in
+    let f = bit_or (b * 2 ^ s % 2 ^ 64) known.above.result in
+    let g = bit_or (c * 2 ^ s % 2 ^ 64) known.above-2.result in
+    let h = bit_or (d * 2 ^ s % 2 ^ 64) known.above-3.result in
+    let scaled = e ∷ f ∷ g ∷ h ∷ [] in
+    (refl, prepare a b c d known.if-d-ne0.top known.leading_zeros.result s known.above.result
+        known.above-2.result known.above-3.result e f g h _ _ known.if-d-ne0-2.inverse known.ranges-a.a
+        known.ranges-b.b known.ranges-c.c known.ranges-d.d known.leading_zeros.ensures.value known.shift.is
+        known.above.ensures.value known.above-2.ensures.value known.above-3.ensures.value refl refl refl refl
+        (number_of known.args.value.field-0 a b c d known.ranges.value-field-0-length
+            known.element-value-field-0.is known.element-value-field-0-2.is known.element-value-field-0-3.is
+            known.element-value-field-0-4.is)
+        refl
+        (elim known.if-d-ne0.branch [
+          | inl way ↦ inl (positive d way.if-d-ne0.is, way.top-is)
+          | inr way ↦ inr (elim way.if-c-ne0.branch [
+              | inl deep ↦ inl (way.if-d-ne0.is, positive c deep.if-c-ne0.is, way.top-is ∙ deep.top-is)
+              | inr deep ↦ inr (elim deep.if-b-ne0.branch [
+                  | inl last ↦ inl (way.if-d-ne0.is, deep.if-c-ne0.is, positive b last.if-b-ne0.is,
+                      way.top-is ∙ deep.top-is ∙ last.top-is)
+                  | inr last ↦ inr (way.if-d-ne0.is, deep.if-c-ne0.is, last.if-b-ne0.is,
+                      way.top-is ∙ deep.top-is ∙ last.top-is)
+                ])
+            ])
+        ])
+        (elim known.if-d-ne0-2.branch [
+          | inl way ↦ inl (positive d way.if-d-ne0-2.is,
+              λ big. way.inverse-is ∙ pair_at way.element-scaled.value way.element-scaled-2.value h g
+                  way.of_pair-inverse.result (sym (at_get scaled 3 _ way.element-scaled.is))
+                  (sym (at_get scaled 2 _ way.element-scaled-2.is)) way.of_pair-inverse.ensures.value big)
+          | inr way ↦ inr (elim way.if-c-ne0-else-d-ne0.branch [
+              | inl deep ↦ inl (way.if-d-ne0-2.is, positive c deep.if-c-ne0-else-d-ne0.is,
+                  λ big. way.inverse-is ∙ deep.inverse-is
+                      ∙ pair_at deep.element-scaled.value deep.element-scaled-2.value g f
+                          deep.of_pair-inverse-then-c-ne0.result
+                          (sym (at_get scaled 2 _ deep.element-scaled.is))
+                          (sym (at_get scaled 1 _ deep.element-scaled-2.is))
+                          deep.of_pair-inverse-then-c-ne0.ensures.value big)
+              | inr deep ↦ inr (elim deep.if-b-ne0-else-c-ne0.branch [
+                  | inl last ↦ inl (way.if-d-ne0-2.is, deep.if-c-ne0-else-d-ne0.is,
+                      positive b last.if-b-ne0-else-c-ne0.is,
+                      λ big. way.inverse-is ∙ deep.inverse-is ∙ last.inverse-is
+                          ∙ pair_at last.element-scaled.value last.element-scaled-2.value f e
+                              last.of_pair-inverse-then-b-ne0.result
+                              (sym (at_get scaled 1 _ last.element-scaled.is))
+                              (sym (at_get scaled 0 _ last.element-scaled-2.is))
+                              last.of_pair-inverse-then-b-ne0.ensures.value big)
+                  | inr last ↦ inr (way.if-d-ne0-2.is, deep.if-c-ne0-else-d-ne0.is,
+                      last.if-b-ne0-else-c-ne0.is,
+                      λ big. way.inverse-is ∙ deep.inverse-is ∙ last.inverse-is
+                          ∙ limb_at last.element-scaled.value e last.of_limb-inverse.result
+                              (sym (at_get scaled 0 _ last.element-scaled.is))
+                              last.of_limb-inverse.ensures.value big)
+                ])
+            ])
+        ]))

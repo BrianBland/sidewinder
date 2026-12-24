@@ -62,3 +62,16 @@ reciprocal divisor = (2 ^ 128 - 1) / divisor - 2 ^ 64
 -- The same paper, (3): the reciprocal of a two-word divisor whose top bit is set.
 abbrev pub reciprocal_wide : ℕ → ℕ
 reciprocal_wide divisor = (2 ^ 192 - 1) / divisor - 2 ^ 64
+
+-- Knuth, The Art of Computer Programming, volume 2, 4.3.1, algorithm D, step D1: the divisor is shifted left
+-- until the top bit of its highest non-zero word is set. With it goes the reciprocal of that word, for a
+-- divisor of one word, or of its two highest words (Möller and Granlund, section 4).
+abbrev pub Prepared : (size scaled inverse shift : ℕ) → Type 0
+Prepared size scaled inverse shift =
+    (shift < 64) × (scaled ≡ size * 2 ^ shift)
+    × (0 < size → size < 2 ^ 64 → (2 ^ 63 ≤ scaled) × (scaled < 2 ^ 64) × (inverse ≡ reciprocal scaled))
+    × (2 ^ 64 ≤ size → size < 2 ^ 128
+        → (2 ^ 127 ≤ scaled) × (scaled < 2 ^ 128) × (inverse ≡ reciprocal_wide scaled))
+    × (2 ^ 128 ≤ size → size < 2 ^ 192
+        → (2 ^ 191 ≤ scaled) × (scaled < 2 ^ 192) × (inverse ≡ reciprocal_wide (scaled / 2 ^ 64)))
+    × (2 ^ 192 ≤ size → (2 ^ 255 ≤ scaled) × (inverse ≡ reciprocal_wide (scaled / 2 ^ 128)))
