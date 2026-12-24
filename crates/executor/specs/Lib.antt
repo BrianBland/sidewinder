@@ -1,4 +1,4 @@
-from Rattle.chainspec.specs use fork_has
+pub from Rattle.chainspec.specs use fork_has
 from Rattle.chainspec.types use OperatorFee, fork-Fork as Fork
 from Rattle.executor.types use
     fees-FeeCredits as FeeCredits,
@@ -13,6 +13,11 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, max, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
     ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 
+pub mod Validity
+pub from Rattle.executor.specs.Validity use *
+pub from Rattle.types.specs use Formed, Shows, Transaction, deposit, of_big_endian
+pub from Rattle.chainspec.types use DaFootprint
+pub from Rattle.l1fee.specs use flz_u32_spec
 pub mod Applying
 pub from Rattle.executor.specs.Applying use *
 pub mod Holding

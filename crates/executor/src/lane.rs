@@ -21,6 +21,7 @@ use crate::speculative::Changes;
 use crate::transaction::credit_fees;
 use crate::transaction::BlockContext;
 use crate::transaction::FeeCredits;
+use crate::validity::lane_takes;
 
 #[derive(Clone, Copy)]
 struct Fare {
@@ -90,11 +91,10 @@ impl Lane {
             None => types::transfer_of(raw)?,
         };
         let fare = (*self.fare.get_or_insert_with(|| fare_of(context)))?;
-        let priced = tx.max_fee < LANE_PRICE_LIMIT && tx.max_tip <= tx.max_fee && tx.max_fee >= fare.base_fee;
-        if tx.gas_limit != TRANSFER_GAS || gas_left < TRANSFER_GAS || !priced || tx.value == 0 || tx.to == *sender || self.trips == LANE_MAX_TRIPS {
+        if !lane_takes(context.chain_id, fare.base_fee, gas_left, &tx) || tx.max_fee >= LANE_PRICE_LIMIT || tx.value == 0 || tx.to == *sender || self.trips == LANE_MAX_TRIPS {
             return None;
         }
-        if tx.chain_id.is_some_and(|id| id != context.chain_id) || context.precompiles.contains(&tx.to) || natives.contains(&tx.to) {
+        if context.precompiles.contains(&tx.to) || natives.contains(&tx.to) {
             return None;
         }
         let toll = fare.tariff.toll(prepared.map_or_else(|| l1fee::fastlz_size(raw), |prepared| prepared.size));

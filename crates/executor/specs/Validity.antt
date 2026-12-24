@@ -1,0 +1,102 @@
+from Rattle.chainspec.specs use fork_has, fork_is_at_least
+from Rattle.chainspec.types use Canyon, DaFootprint, Eip7702, TransactionGasLimitCap, fork-Fork as Fork
+from Rattle.executor.types use validity-Terms as Terms
+from Rattle.gas.specs use Brings, floor, standard
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.l1fee.specs use da_footprint_spec, flz_u32_spec
+from Rattle.types.specs use Transaction, access_list, fee_market, legacy, blob, deposit, key_count, paid, set_code
+from Rattle.types.types use transfer-Transfer as Transfer
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, length, take, true, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- When the EIPs that decide over a transaction hold: Shanghai's 3860 from Canyon on, Prague's 7702 and 7623 from Isthmus
+-- on, and Osaka's 7825 from Azul on.
+abbrev pub Follows : Fork → Spec → Type 0
+Follows fork rules =
+    Brings rules (fork_is_at_least fork Canyon) (fork_has fork Eip7702) (fork_has fork Eip7702) (fork_has fork TransactionGasLimitCap)
+
+abbrev pub creates : Option (List ℕ) → Bool
+creates None = true
+creates (Some _) = false
+
+-- Yellow Paper 6.2, with EIP-2028, 2930, 3860 and 7702: what a transaction pays before its code runs.
+abbrev pub intrinsic : Fork → Transaction → ℕ
+intrinsic fork t =
+    standard t.input (creates t.to) (fork_is_at_least fork Canyon) (fork_has fork Eip7702) (length t.entries) (key_count t.entries)
+        (length t.delegations)
+
+-- EIP-7623: what its data costs at least.
+abbrev pub data_floor : Fork → Transaction → ℕ
+data_floor fork t = floor t.input (fork_has fork Eip7702)
+
+pub record Paid (fork : Fork) (t : Transaction) : Type 0 where
+  pub intrinsic_gas : intrinsic fork t ≤ t.gas
+  pub calldata_floor : data_floor fork t ≤ t.gas
+
+-- The rules for a transaction with a signature that need no account. `Formed` has said before that its nonce is below
+-- 2^64, its amounts below 2^256, and that one of EIP-7702 names a destination.
+pub record Fair (fork : Fork) (chain base_fee gas_left : ℕ) (t : Transaction) : Type 0 where
+  -- A deposit has rules of its own, see `Runs`. The OP Stack has no transactions with blobs.
+  pub signed : t.kind ≢ deposit
+  pub no_blobs : t.kind ≢ blob
+  -- EIP-7702: from Isthmus on, and with at least one authorization.
+  pub delegation : t.kind ≡ set_code → fork_has fork Eip7702 ≡ true
+  pub authorized : t.kind ≡ set_code → t.delegations ≢ []
+  -- EIP-155: a transaction that names a chain names this one.
+  pub this_chain : (id : ℕ) → t.chain ≡ Some id → id ≡ chain
+  -- Yellow Paper 6.2: the block has room for all its gas. EIP-7825: no more than 2^24.
+  pub room : t.gas ≤ gas_left
+  pub cap : fork_has fork TransactionGasLimitCap ≡ true → t.gas ≤ 2 ^ 24
+  -- EIP-1559: it pays the base fee, and its tip is within its fee.
+  pub base_fee_paid : base_fee ≤ t.price
+  pub tip : t.tip ≤ t.price
+  -- Yellow Paper 6.2, EIP-7623.
+  pub gas : Paid fork t
+  -- EIP-3860.
+  pub initcode : t.to ≡ None → fork_is_at_least fork Canyon ≡ true → length t.input ≤ 49152
+
+-- What it is then taken to pay.
+pub record Priced (fork : Fork) (base_fee : ℕ) (t : Transaction) (it : Terms) : Type 0 where
+  pub gas_price : Some (value it.gas_price) ≡ paid t.kind t.price t.tip base_fee
+  pub standard_gas : it.intrinsic.standard ≡ intrinsic fork t
+  pub floor_gas : it.intrinsic.floor ≡ data_floor fork t
+
+-- A deposit is never refused, but it fails without running if this does not hold. No limit on initcode, no cap on gas.
+pub record Runs (fork : Fork) (t : Transaction) : Type 0 where
+  pub user : t.system ≡ false
+  pub gas : Paid fork t
+
+-- EIP-3607 with EIP-7702: the sender has no code, or only a delegation (0xef0100 and an address).
+abbrev pub MaySend : List ℕ → Type 0
+MaySend code = (code ≡ []) ⊎ ((length code ≡ 23) × (take 3 code ≡ [ 239, 1, 0 ]))
+
+-- Yellow Paper 6.2: the nonce is the sender's. EIP-2681: it can still grow.
+pub record Sends (tx_nonce nonce : ℕ) (code : List ℕ) : Type 0 where
+  pub same_nonce : nonce ≡ tx_nonce
+  pub not_last : nonce + 1 < 2 ^ 64
+  pub bare : MaySend code
+
+-- OP Stack, Jovian: what a transaction takes of the block's room for data.
+abbrev pub footprint : Fork → (scalar : ℕ) → List ℕ → ℕ
+footprint fork scalar raw = cond (fork_has fork DaFootprint) (da_footprint_spec (flz_u32_spec raw) scalar) 0
+
+-- The order of secp256k1.
+abbrev pub ORDER : ℕ
+ORDER = 115792089237316195423570985008687907852837564279074904382605163141518161494337
+
+-- Yellow Paper, appendix F, with EIP-2: 0 < r < n and 0 < s ≤ n / 2.
+abbrev pub InRange : (r s : ℕ) → Type 0
+InRange r s = (0 < r) × (r < ORDER) × (0 < s) × (s ≤ 57896044618658097711785492504343953926418782139537452191302581570759080747168)
+
+-- A payment without data as the short reader sees it.
+pub record Plain (it : Transfer) (t : Transaction) : Type 0 where
+  pub kind : (t.kind ≡ legacy) ⊎ (t.kind ≡ access_list) ⊎ (t.kind ≡ fee_market)
+  pub chain : it.chain_id ≡ t.chain
+  pub gas : it.gas_limit ≡ t.gas
+  pub price : it.max_fee ≡ t.price
+  pub tip : it.max_tip ≡ t.tip
+  pub to : Some it.to ≡ t.to
+  pub input : t.input ≡ []
+  pub entries : t.entries ≡ []
+  pub delegations : t.delegations ≡ []

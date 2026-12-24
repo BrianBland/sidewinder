@@ -1,4 +1,5 @@
 from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.gas.types use spec-Spec as Spec
 from RattleGenerated.Prelude use ◌+ℤ◌, ◌-ℤ◌
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
@@ -60,3 +61,11 @@ floor calldata enabled = cond enabled (21000 + 10 * tokens calldata) 0
 abbrev pub units : ℕ → ℕ → ℕ → ℕ → Type 0
 units size width price gas =
     gas ≡ price * ((size + width - 1) / width)
+
+-- Which of the EIPs that decide over a transaction a set of rules has: 3860 with its limit, 7702, 7623 and 7825.
+pub record Brings (rules : Spec) (initcode delegation calldata_floor gas_cap : Bool) : Type 0 where
+  pub initcode_is : rules.eip3860_initcode ≡ initcode
+  pub limit : initcode ≡ true → rules.max_initcode_size ≡ 49152
+  pub delegation_is : rules.eip7702_delegation ≡ delegation
+  pub floor_is : rules.eip7623_calldata_floor ≡ calldata_floor
+  pub cap_is : rules.eip7825_tx_gas_cap ≡ gas_cap

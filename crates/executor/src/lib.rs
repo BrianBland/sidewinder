@@ -9,6 +9,7 @@ mod roll;
 mod simulate;
 mod speculative;
 mod transaction;
+mod validity;
 
 #[cfg(test)]
 mod simulate_tests;

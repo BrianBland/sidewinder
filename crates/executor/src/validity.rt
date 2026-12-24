@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+
+use chainspec::EvmSpec;
+use chainspec::Feature;
+use chainspec::Fork;
+use evm::intrinsic_gas;
+use evm::IntrinsicGas;
+use evm::Spec;
+use types::Transaction;
+use types::Transfer;
+use types::TxType;
+use u256::U256;
+
+pub const TX_GAS_LIMIT_CAP: u64 = 16_777_216;
+pub const TRANSFER_GAS: u64 = 21_000;
+
+const LAST_NONCE: u64 = 0xffff_ffff_ffff_ffff;
+const ORDER: U256 = U256([0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff]);
+const HALF_ORDER: U256 = U256([0xdfe9_2f46_681b_20a0, 0x5d57_6e73_57a4_501d, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TxError {
+    Malformed,
+    UnsupportedFork,
+    UnsupportedType,
+    InvalidSignature,
+    ChainIdMismatch,
+    GasLimitAboveBlockRemainder,
+    GasLimitAboveCap,
+    DaFootprintAboveBlockRemainder,
+    FeeCapBelowBaseFee,
+    TipAboveFeeCap,
+    IntrinsicGasAboveLimit,
+    InitcodeTooLarge,
+    NonceMismatch,
+    NonceOverflow,
+    SenderHasCode,
+    InsufficientFunds,
+    EmptyAuthorizationList,
+    AuthorizationCreate,
+    MissingL1Info,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Terms {
+    pub gas_price: U256,
+    pub intrinsic: IntrinsicGas,
+}
+
+#[total]
+pub fn evm_spec_for(fork: Fork) -> Option<Spec>
+    ensures { (rules : _) → result ≡ Some rules → specs.Follows fork rules }
+    ensures always { result ≢ None }
+{
+    let mut spec = match fork.evm_spec() {
+        EvmSpec::Merge => Spec::merge(),
+        EvmSpec::Shanghai => Spec::shanghai(),
+        EvmSpec::Cancun => Spec::cancun(),
+        EvmSpec::Prague => Spec::prague(),
+        EvmSpec::Osaka => Spec::osaka(),
+    };
+    spec.eip7610_storage_collision = false;
+    spec.eip7825_tx_gas_cap = fork.has(Feature::TransactionGasLimitCap);
+    Some(spec)
+}
+
+#[total]
+pub(crate) fn signature_in_range(r: &[u8; 32], s: &[u8; 32]) -> bool
+    ensures { result ≡ true ↔ specs.InRange (specs.of_big_endian r.now) (specs.of_big_endian s.now) }
+{
+    let r = U256::from_be_bytes(r);
+    let s = U256::from_be_bytes(s);
+    !r.is_zero() && r.lt(ORDER) && !s.is_zero() && !HALF_ORDER.lt(s)
+}
+
+#[total]
+#[inline]
+pub(crate) fn intrinsic_of(spec: &Spec, tx: &Transaction, input: &[u8]) -> Option<IntrinsicGas>
+    ensures sound {
+        (fork : _) (t : specs.Transaction) (it : _) → specs.Follows fork spec.now → specs.Shows tx.now t → input.now ≡ t.input → t.gas < 2 ^ 63
+            → result ≡ Some it → specs.Paid fork t × (it.standard ≡ specs.intrinsic fork t) × (it.floor ≡ specs.data_floor fork t)
+    }
+    ensures complete {
+        (fork : _) (t : specs.Transaction) → specs.Follows fork spec.now → specs.Shows tx.now t → input.now ≡ t.input → t.gas < 2 ^ 63
+            → specs.Paid fork t → result ≢ None
+    }
+{
+    let intrinsic = intrinsic_gas(
+        spec,
+        input,
+        tx.is_create(),
+        tx.access_list_addresses as u64,
+        tx.access_list_storage_keys as u64,
+        tx.authorization_count as u64,
+    );
+    if tx.gas_limit < intrinsic.standard || tx.gas_limit < intrinsic.floor {
+        return None;
+    }
+    Some(intrinsic)
+}
+
+#[total]
+#[inline]
+pub(crate) fn terms_of(spec: &Spec, chain_id: u64, base_fee: U256, gas_left: u64, tx: &Transaction, input: &[u8]) -> Result<Terms, TxError>
+    ensures sound {
+        (fork : _) (t : specs.Transaction) (it : _) → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input
+            → gas_left < 2 ^ 63 → result ≡ Ok it
+            → specs.Fair fork chain_id (specs.value base_fee) gas_left t × specs.Priced fork (specs.value base_fee) t it
+    }
+    ensures complete {
+        (fork : _) (t : specs.Transaction) (e : _) → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input
+            → gas_left < 2 ^ 63 → specs.Fair fork chain_id (specs.value base_fee) gas_left t → result ≢ Err e
+    }
+{
+    if tx.gas_limit > gas_left {
+        return Err(TxError::GasLimitAboveBlockRemainder);
+    }
+    match tx.tx_type {
+        TxType::Deposit => return Err(TxError::UnsupportedType),
+        TxType::Eip4844 => return Err(TxError::UnsupportedType),
+        TxType::Eip7702 => {
+            if !spec.eip7702_delegation {
+                return Err(TxError::UnsupportedType);
+            }
+            if tx.is_create() {
+                return Err(TxError::AuthorizationCreate);
+            }
+            if tx.authorization_count == 0 {
+                return Err(TxError::EmptyAuthorizationList);
+            }
+        }
+        _ => {}
+    }
+    match tx.chain_id {
+        Some(id) => {
+            if id != chain_id {
+                return Err(TxError::ChainIdMismatch);
+            }
+        }
+        None => {}
+    }
+    if spec.eip7825_tx_gas_cap && tx.gas_limit > TX_GAS_LIMIT_CAP {
+        return Err(TxError::GasLimitAboveCap);
+    }
+    let gas_price = match tx.effective_gas_price(base_fee) {
+        Some(price) => price,
+        None => return Err(TxError::FeeCapBelowBaseFee),
+    };
+    if tx.uses_fee_market() && tx.max_fee_per_gas.lt(tx.max_priority_fee_per_gas) {
+        return Err(TxError::TipAboveFeeCap);
+    }
+    let intrinsic = match intrinsic_of(spec, tx, input) {
+        Some(intrinsic) => intrinsic,
+        None => return Err(TxError::IntrinsicGasAboveLimit),
+    };
+    if spec.eip3860_initcode && tx.is_create() && input.len() > spec.max_initcode_size {
+        return Err(TxError::InitcodeTooLarge);
+    }
+    Ok(Terms { gas_price, intrinsic })
+}
+
+#[total]
+#[inline]
+pub(crate) fn deposit_terms(spec: &Spec, tx: &Transaction, input: &[u8]) -> Option<IntrinsicGas>
+    ensures sound {
+        (fork : _) (t : specs.Transaction) (it : _) → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input
+            → t.kind ≡ specs.deposit → t.gas < 2 ^ 63 → result ≡ Some it
+            → specs.Runs fork t × (it.standard ≡ specs.intrinsic fork t) × (it.floor ≡ specs.data_floor fork t)
+    }
+    ensures complete {
+        (fork : _) (t : specs.Transaction) → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input
+            → t.kind ≡ specs.deposit → t.gas < 2 ^ 63 → specs.Runs fork t → result ≢ None
+    }
+{
+    if tx.is_system_tx {
+        return None;
+    }
+    intrinsic_of(spec, tx, input)
+}
+
+#[total]
+#[inline]
+pub(crate) fn may_send(code: &[u8]) -> bool
+    ensures { result ≡ true ↔ specs.MaySend code.now }
+{
+    code.len() == 0 || (code.len() == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00)
+}
+
+#[total]
+#[inline]
+pub(crate) fn sender_fault(tx_nonce: u64, nonce: u64, code: &[u8]) -> Option<TxError>
+    ensures sound { result ≡ None → specs.Sends tx_nonce nonce code.now }
+    ensures complete { specs.Sends tx_nonce nonce code.now → result ≡ None }
+{
+    if nonce != tx_nonce {
+        return Some(TxError::NonceMismatch);
+    }
+    if nonce == LAST_NONCE {
+        return Some(TxError::NonceOverflow);
+    }
+    if !may_send(code) {
+        return Some(TxError::SenderHasCode);
+    }
+    None
+}
+
+#[total]
+#[inline]
+pub(crate) fn footprint_of(fork: Fork, scalar: u16, size: Option<u32>, da_left: u64) -> Option<u64>
+    ensures sound {
+        (raw : List ℕ) (it : ℕ) → (specs.fork_has fork specs.DaFootprint ≡ true → size ≡ Some (specs.flz_u32_spec raw)) → result ≡ Some it
+            → (it ≡ specs.footprint fork scalar raw) × (it ≤ da_left)
+    }
+    ensures complete {
+        (raw : List ℕ) → (specs.fork_has fork specs.DaFootprint ≡ true → size ≡ Some (specs.flz_u32_spec raw)) → specs.footprint fork scalar raw ≤ da_left → result ≢ None
+    }
+{
+    if !fork.has(Feature::DaFootprint) {
+        return Some(0);
+    }
+    match size {
+        Some(size) => {
+            let footprint = l1fee::da_footprint_from_fastlz_size(size, scalar);
+            if footprint > da_left { None } else { Some(footprint) }
+        }
+        None => Some(0),
+    }
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn lane_takes(chain_id: u64, base_fee: u128, gas_left: u64, tx: &Transfer) -> bool
+    ensures {
+        (fork : _) (t : specs.Transaction) → specs.Plain tx.now t → result ≡ true
+            → specs.Fair fork chain_id base_fee gas_left t × (specs.intrinsic fork t ≡ t.gas) × (specs.data_floor fork t ≤ t.gas)
+    }
+{
+    let here = match tx.chain_id {
+        Some(id) => id == chain_id,
+        None => true,
+    };
+    here && tx.gas_limit == TRANSFER_GAS && gas_left >= TRANSFER_GAS && tx.max_tip <= tx.max_fee && tx.max_fee >= base_fee
+}

@@ -1,8 +1,6 @@
-use chainspec::EvmSpec;
 use chainspec::Feature;
 use chainspec::Fork;
 use evm::apply_authorization;
-use evm::intrinsic_gas;
 use evm::Address;
 use evm::AuthOutcome;
 use evm::Authorization;
@@ -25,31 +23,17 @@ use types::Transaction;
 use types::TxType;
 use u256::U256;
 
-pub const TX_GAS_LIMIT_CAP: u64 = 16_777_216;
-pub const DEPOSIT_RECEIPT_VERSION: u64 = 1;
+use crate::validity::deposit_terms;
+use crate::validity::footprint_of;
+use crate::validity::sender_fault;
+use crate::validity::signature_in_range;
+use crate::validity::terms_of;
+use crate::validity::Terms;
+pub use crate::validity::evm_spec_for;
+pub use crate::validity::TxError;
+pub use crate::validity::TX_GAS_LIMIT_CAP;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TxError {
-    Malformed,
-    UnsupportedFork,
-    UnsupportedType,
-    InvalidSignature,
-    ChainIdMismatch,
-    GasLimitAboveBlockRemainder,
-    GasLimitAboveCap,
-    DaFootprintAboveBlockRemainder,
-    FeeCapBelowBaseFee,
-    TipAboveFeeCap,
-    IntrinsicGasAboveLimit,
-    InitcodeTooLarge,
-    NonceMismatch,
-    NonceOverflow,
-    SenderHasCode,
-    InsufficientFunds,
-    EmptyAuthorizationList,
-    AuthorizationCreate,
-    MissingL1Info,
-}
+pub const DEPOSIT_RECEIPT_VERSION: u64 = 1;
 
 pub struct SignatureRecoverer;
 
@@ -73,7 +57,7 @@ pub fn recover_sender(tx: &Transaction) -> Option<Address> {
         Some(signature) => signature,
         None => return None,
     };
-    if !secp256k1::is_low_s(&signature.s) {
+    if !signature_in_range(&signature.r, &signature.s) {
         return None;
     }
     secp256k1::recover_address(&digest, &signature.r, &signature.s, signature.recovery_id)
@@ -93,7 +77,7 @@ pub fn recover_senders(raws: &[&[u8]]) -> Vec<Option<Address>> {
                 } else {
                     match (tx.signing_hash(), tx.signature()) {
                         (Some(digest), Some(signature)) => {
-                            if secp256k1::is_low_s(&signature.s) {
+                            if signature_in_range(&signature.r, &signature.s) {
                                 inputs.push(secp256k1::RecoverInput {
                                     msg_hash: digest,
                                     r: signature.r,
@@ -118,19 +102,6 @@ pub fn recover_senders(raws: &[&[u8]]) -> Vec<Option<Address>> {
         at += 1;
     }
     out
-}
-
-pub fn evm_spec_for(fork: Fork) -> Option<Spec> {
-    let mut spec = match fork.evm_spec() {
-        EvmSpec::Merge => Spec::merge(),
-        EvmSpec::Shanghai => Spec::shanghai(),
-        EvmSpec::Cancun => Spec::cancun(),
-        EvmSpec::Prague => Spec::prague(),
-        EvmSpec::Osaka => Spec::osaka(),
-    };
-    spec.eip7610_storage_collision = false;
-    spec.eip7825_tx_gas_cap = fork.has(Feature::TransactionGasLimitCap);
-    Some(spec)
 }
 
 #[derive(Clone)]
@@ -251,24 +222,13 @@ fn execute_deposit<D: Database, N: NativeSet>(
     let nonce = journal.nonce(sender_account);
     let start = journal.checkpoint();
     let input = tx.input();
-    let intrinsic = intrinsic_gas(
-        &context.spec,
-        input,
-        tx.is_create(),
-        tx.access_list_addresses as u64,
-        tx.access_list_storage_keys as u64,
-        0,
-    );
-    let mut valid = !tx.is_system_tx;
-    if tx.gas_limit < intrinsic.standard || tx.gas_limit < intrinsic.floor {
-        valid = false;
-    }
-    let mut halted = !valid;
+    let terms = deposit_terms(&context.spec, tx, input);
+    let mut halted = terms.is_none();
     let mut success = false;
     let mut gas_used = tx.gas_limit;
     let mut created_address: Option<Address> = None;
     let mut output: Vec<u8> = Vec::new();
-    if valid {
+    if let Some(intrinsic) = terms {
         let (credited, overflowed) = journal.balance(sender_account).overflowing_add(mint);
         let balance = if overflowed { U256([0xffff_ffff_ffff_ffff; 4]) } else { credited };
         journal.touch(sender_account);
@@ -392,87 +352,28 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
     defer_fee_credits: bool,
     known_size: Option<u32>,
 ) -> Result<(TxOutcome, Option<FeeCredits>), TxError> {
-    if tx.gas_limit > block_gas_remaining {
-        return Err(TxError::GasLimitAboveBlockRemainder);
-    }
     if tx.is_deposit() {
+        if tx.gas_limit > block_gas_remaining {
+            return Err(TxError::GasLimitAboveBlockRemainder);
+        }
         return Ok((execute_deposit(machine, journal, context, natives, tx), None));
     }
-    match tx.tx_type {
-        TxType::Eip4844 => return Err(TxError::UnsupportedType),
-        TxType::Eip7702 => {
-            if !context.spec.eip7702_delegation {
-                return Err(TxError::UnsupportedType);
-            }
-            if tx.is_create() {
-                return Err(TxError::AuthorizationCreate);
-            }
-            if tx.authorization_count == 0 {
-                return Err(TxError::EmptyAuthorizationList);
-            }
-        }
-        _ => {}
-    }
-    match tx.chain_id {
-        Some(chain_id) => {
-            if chain_id != context.chain_id {
-                return Err(TxError::ChainIdMismatch);
-            }
-        }
-        None => {}
-    }
-    if context.spec.eip7825_tx_gas_cap && tx.gas_limit > TX_GAS_LIMIT_CAP {
-        return Err(TxError::GasLimitAboveCap);
-    }
     let base_fee = context.block.basefee;
-    let gas_price = match tx.effective_gas_price(base_fee) {
-        Some(price) => price,
-        None => return Err(TxError::FeeCapBelowBaseFee),
-    };
-    if tx.uses_fee_market() && tx.max_fee_per_gas.lt(tx.max_priority_fee_per_gas) {
-        return Err(TxError::TipAboveFeeCap);
-    }
     let input = tx.input();
-    let intrinsic = intrinsic_gas(
-        &context.spec,
-        input,
-        tx.is_create(),
-        tx.access_list_addresses as u64,
-        tx.access_list_storage_keys as u64,
-        tx.authorization_count as u64,
-    );
-    if tx.gas_limit < intrinsic.standard || tx.gas_limit < intrinsic.floor {
-        return Err(TxError::IntrinsicGasAboveLimit);
-    }
-    if tx.is_create() && input.len() > context.spec.max_initcode_size {
-        return Err(TxError::InitcodeTooLarge);
-    }
+    let Terms { gas_price, intrinsic } = terms_of(&context.spec, context.chain_id, base_fee, block_gas_remaining, tx, input)?;
     let info = match &context.l1_info {
         Some(info) => info,
         None => return Err(TxError::MissingL1Info),
     };
     let size = if context.fork.has(Feature::FastLzL1Fees) { Some(known_size.unwrap_or_else(|| l1fee::fastlz_size(tx.raw))) } else { None };
-    let mut da_footprint: u64 = 0;
-    if let (true, Some(size)) = (context.fork.has(Feature::DaFootprint), size) {
-        da_footprint = l1fee::da_footprint_from_fastlz_size(size, info.da_footprint_gas_scalar);
-        if da_footprint > block_da_footprint_remaining {
-            return Err(TxError::DaFootprintAboveBlockRemainder);
-        }
-    }
+    let da_footprint = match footprint_of(context.fork, info.da_footprint_gas_scalar, size, block_da_footprint_remaining) {
+        Some(footprint) => footprint,
+        None => return Err(TxError::DaFootprintAboveBlockRemainder),
+    };
     let sender_account = journal.load_account(sender);
     let nonce = journal.nonce(sender_account);
-    if nonce != tx.nonce {
-        return Err(TxError::NonceMismatch);
-    }
-    if nonce == 0xffff_ffff_ffff_ffff {
-        return Err(TxError::NonceOverflow);
-    }
-    let sender_code = journal.code(sender_account);
-    if !sender_code.is_empty() {
-        match sender_code.delegation_target() {
-            Some(_) => {}
-            None => return Err(TxError::SenderHasCode),
-        }
+    if let Some(fault) = sender_fault(tx.nonce, nonce, journal.code(sender_account).bytes()) {
+        return Err(fault);
     }
     let l1_cost = U256::from_be_bytes(&match size {
         Some(size) => l1fee::l1_data_fee_from_fastlz_size(info, tx.raw, size),

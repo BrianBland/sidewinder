@@ -14,6 +14,7 @@ use evm::TxEnv;
 use precompiles::BasePrecompiles;
 use u256::U256;
 
+pub use crate::validity::TRANSFER_GAS;
 use crate::transaction::checked_add;
 use crate::transaction::evm_spec_for;
 use crate::transaction::times_gas;
@@ -21,7 +22,6 @@ use crate::transaction::BlockContext;
 use crate::transaction::TxError;
 use crate::transaction::TX_GAS_LIMIT_CAP;
 
-pub const TRANSFER_GAS: u64 = 21_000;
 const CALL_STIPEND: u64 = 2_300;
 
 pub struct Simulation {
