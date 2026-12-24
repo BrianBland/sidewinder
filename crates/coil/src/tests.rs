@@ -5373,3 +5373,608 @@ fn whole_keys_and_words_read_like_their_bytes() {
         assert_eq!(page::word_at(&bytes, 33), None);
     }
 }
+
+struct Wide {
+    holder: [u8; 32],
+    value: AccountValue,
+    slots: BTreeMap<[u8; 32], U256>,
+    accounts: BTreeMap<[u8; 32], AccountValue>,
+    lone: BTreeMap<[u8; 32], ([u8; 32], U256)>,
+    in_place: u32,
+    moved: u32,
+    shrunk: u32,
+    global: u32,
+    fronts: BTreeSet<(u64, u64)>,
+}
+
+fn widening_config() -> Config {
+    let mut config = small_config();
+    config.pool_pages = 256;
+    config.hot_account_sets = 1;
+    config.hot_slot_sets = 1;
+    config
+}
+
+fn wide_new(rng: &mut Rng) -> Wide {
+    Wide {
+        holder: rng.bytes32(),
+        value: random_account(rng, true),
+        slots: BTreeMap::new(),
+        accounts: BTreeMap::new(),
+        lone: BTreeMap::new(),
+        in_place: 0,
+        moved: 0,
+        shrunk: 0,
+        global: 0,
+        fronts: BTreeSet::new(),
+    }
+}
+
+fn wide_block(wide: &mut Wide, rng: &mut Rng, changes: &mut ChangeSet, adds: u64, drops: u64) {
+    changes.clear();
+    changes.set_account_hashed(&wide.holder, &wide.value);
+    for _ in 0..adds {
+        let slot = rng.bytes32();
+        let word = rng.word();
+        changes.set_slot_hashed(&wide.holder, &slot, word);
+        wide.slots.insert(slot, word);
+    }
+    for turn in 0..drops + rng.below(3) {
+        if wide.slots.is_empty() {
+            break;
+        }
+        let slot = *wide.slots.keys().nth(rng.below(wide.slots.len() as u64) as usize).unwrap();
+        if turn < drops || rng.below(3) == 0 {
+            changes.set_slot_hashed(&wide.holder, &slot, U256::ZERO);
+            wide.slots.remove(&slot);
+        } else {
+            let word = rng.word();
+            changes.set_slot_hashed(&wide.holder, &slot, word);
+            wide.slots.insert(slot, word);
+        }
+    }
+    if adds > 0 {
+        for _ in 0..3 {
+            let key = rng.bytes32();
+            let value = random_account(rng, false);
+            changes.set_account_hashed(&key, &value);
+            wide.accounts.insert(key, value);
+            if rng.below(4) != 0 {
+                let slot = rng.bytes32();
+                let word = rng.word();
+                changes.set_slot_hashed(&key, &slot, word);
+                wide.lone.insert(key, (slot, word));
+            }
+        }
+    }
+    wide.accounts.insert(wide.holder, wide.value);
+}
+
+fn wide_note(store: &mut Store, wide: &mut Wide) {
+    match store.extent_hashed(&wide.holder).unwrap() {
+        Some((extent, bytes)) if extent.settled() => {
+            let pages = extent.buckets();
+            assert!(bytes <= crate::store::grow_bytes(pages), "{} bytes in {} pages", bytes, pages);
+            assert!(pages == 1 || bytes >= 1024 * pages, "{} bytes in {} pages", bytes, pages);
+        }
+        Some((extent, _)) => {
+            wide.fronts.insert((extent.base, extent.front));
+            if extent.from_base == extent.base {
+                wide.in_place += 1;
+            } else if crate::segment::pages(extent.from_size) < extent.buckets() {
+                wide.moved += 1;
+            } else {
+                wide.shrunk += 1;
+            }
+        }
+        None => assert!(wide.slots.len() < 40),
+    }
+    let (accounts, small) = store.global_segments();
+    wide.global += (!accounts.settled()) as u32 + (!small.settled()) as u32;
+}
+
+fn wide_read(store: &mut Store, wide: &Wide, rng: &mut Rng) {
+    for (slot, word) in wide.slots.iter() {
+        assert_eq!(store.storage_hashed(&wide.holder, slot).unwrap(), *word);
+    }
+    for _ in 0..40 {
+        let absent = rng.bytes32();
+        assert_eq!(store.storage_hashed(&wide.holder, &absent).unwrap(), wide.slots.get(&absent).copied().unwrap_or(U256::ZERO));
+    }
+    let wanted: Vec<([u8; 32], U256)> = wide.slots.iter().map(|entry| (*entry.0, *entry.1)).collect();
+    let mut seen: Vec<([u8; 32], U256)> = Vec::new();
+    store
+        .scan_storage(&wide.holder, &ZERO, None, |slot, value| {
+            seen.push((*slot, value));
+            true
+        })
+        .unwrap();
+    assert!(seen == wanted);
+    assert!(read_slots(store, &wide.holder, &ZERO, None).0 == wanted);
+    let low = rng.bytes32();
+    let high = rng.bytes32();
+    let (low, high) = if low <= high { (low, high) } else { (high, low) };
+    let ranged: Vec<([u8; 32], U256)> = wide.slots.range(low..high).map(|entry| (*entry.0, *entry.1)).collect();
+    seen.clear();
+    store
+        .scan_storage(&wide.holder, &low, Some(&high), |slot, value| {
+            seen.push((*slot, value));
+            true
+        })
+        .unwrap();
+    assert!(seen == ranged);
+    assert!(read_slots(store, &wide.holder, &low, Some(&high)).0 == ranged);
+    for (key, value) in wide.accounts.iter() {
+        assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
+        assert_eq!(read_account(store, key), Some(*value));
+    }
+    assert_eq!(store.account_hashed(&low).unwrap(), wide.accounts.get(&low).copied());
+    let every: Vec<([u8; 32], AccountValue)> = wide.accounts.iter().map(|entry| (*entry.0, *entry.1)).collect();
+    let mut found: Vec<([u8; 32], AccountValue)> = Vec::new();
+    store
+        .scan_accounts(&ZERO, None, |key, value| {
+            found.push((*key, *value));
+            true
+        })
+        .unwrap();
+    assert!(found == every);
+    let between: Vec<([u8; 32], AccountValue)> = wide.accounts.range(low..high).map(|entry| (*entry.0, *entry.1)).collect();
+    assert!(view_accounts(store, &low, Some(&high)) == between);
+    for (key, (slot, word)) in wide.lone.iter() {
+        assert_eq!(store.storage_hashed(key, slot).unwrap(), *word);
+    }
+}
+
+fn wide_batch(store: &mut Store, wide: &Wide) {
+    let pairs: Vec<([u8; 32], [u8; 32])> = wide.slots.keys().map(|slot| (wide.holder, *slot)).chain(wide.lone.iter().map(|entry| (*entry.0, (entry.1).0))).collect();
+    let words: Vec<U256> = wide.slots.values().copied().chain(wide.lone.values().map(|entry| entry.1)).collect();
+    let mut got = vec![U256::ZERO; pairs.len()];
+    store.get_slots(pairs.as_slice(), got.as_mut_slice()).unwrap();
+    assert!(got == words);
+    let keys: Vec<[u8; 32]> = wide.accounts.keys().copied().collect();
+    let mut out: Vec<Option<AccountValue>> = vec![None; keys.len()];
+    store.get_accounts(keys.as_slice(), out.as_mut_slice()).unwrap();
+    assert!(out.iter().zip(wide.accounts.values()).all(|(got, value)| *got == Some(*value)));
+}
+
+fn wide_asked(store: &mut Store, wide: &Wide) {
+    let Some((extent, _)) = store.extent_hashed(&wide.holder).unwrap() else { return };
+    let sample: Vec<([u8; 32], U256)> = wide.slots.iter().step_by(wide.slots.len() / 60 + 1).map(|entry| (*entry.0, *entry.1)).collect();
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&wide.holder, &wide.value);
+    for (slot, word) in sample.iter() {
+        let _ = store.load_page(extent.base + extent.bucket(slot));
+        changes.set_slot_hashed(&wide.holder, slot, *word);
+    }
+    store.prefetch_changes(&mut changes).unwrap();
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    let locator = match store.reader().account(&wide.holder) {
+        Ok(Some((_, locator))) => locator,
+        _ => panic!("the account was asked for and is away"),
+    };
+    for (slot, word) in sample.iter() {
+        assert!(matches!(store.reader().slot(&locator, &wide.holder, slot), Ok(found) if found == *word));
+    }
+}
+
+fn wide_snapshot(store: &mut Store, wide: &Wide) {
+    let (reader, state) = store.snapshot().unwrap();
+    for (slot, word) in wide.slots.iter().step_by(3) {
+        assert_eq!(reader.slot_hashed(&state, &wide.holder, slot).unwrap(), crate::snapshot::Glance::Ready(*word));
+    }
+    let wanted: Vec<([u8; 32], U256)> = wide.slots.iter().map(|entry| (*entry.0, *entry.1)).collect();
+    let middle = [0x80u8; 32];
+    let parts = reader.slots_between(&state, &wide.holder, &[(ZERO, Some(middle)), (middle, None)], 1 << 30).unwrap();
+    match parts {
+        crate::snapshot::Glance::Ready(parts) => assert!(parts.concat() == wanted),
+        crate::snapshot::Glance::Superseded => panic!("a settled checkpoint was superseded"),
+    }
+    let every: Vec<([u8; 32], AccountValue)> = wide.accounts.iter().map(|entry| (*entry.0, *entry.1)).collect();
+    assert!(reader.accounts_between(&state, &ZERO, None, 1 << 30).unwrap() == crate::snapshot::Glance::Ready(every));
+    for (key, (slot, word)) in wide.lone.iter().step_by(5) {
+        assert_eq!(reader.slot_hashed(&state, key, slot).unwrap(), crate::snapshot::Glance::Ready(*word));
+    }
+}
+
+fn wide_commit(store: &mut Store, changes: &mut ChangeSet, strides: bool, rng: &mut Rng) {
+    if strides && rng.below(3) != 0 {
+        let end = stride_after(store, 2 + rng.below(5));
+        store.commit_stride(&end, changes).unwrap();
+    } else {
+        store.commit(&block_info(store.head().number + 1), changes).unwrap();
+    }
+}
+
+fn wide_adds(rng: &mut Rng, first: bool) -> u64 {
+    if first {
+        400
+    } else if rng.below(40) == 0 {
+        60
+    } else {
+        1 + rng.below(4)
+    }
+}
+
+fn widening(seed: u64, strides: bool) {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(seed);
+    let config = widening_config();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    if strides {
+        store.share_strides(4, 8);
+    }
+    let mut wide = wide_new(&mut rng);
+    let mut changes = ChangeSet::new();
+    for block in 0..640u64 {
+        let adds = wide_adds(&mut rng, block == 0);
+        wide_block(&mut wide, &mut rng, &mut changes, adds, 0);
+        wide_commit(&mut store, &mut changes, strides, &mut rng);
+        wide_note(&mut store, &mut wide);
+        wide_read(&mut store, &wide, &mut rng);
+        if block % 11 == 10 {
+            store.checkpoint().unwrap();
+            wide_snapshot(&mut store, &wide);
+        }
+        if block % 53 == 52 || (block % 5 == 0 && store.extent_hashed(&wide.holder).unwrap().is_some_and(|(extent, _)| !extent.settled() && extent.front * 2 > extent.buckets() / 2 && extent.front * 2 < extent.buckets() * 3 / 2 && extent.buckets() > 12)) {
+            drop(store);
+            store = Store::open(prefix.as_slice(), config).unwrap();
+            if strides {
+                store.share_strides(4, 8);
+            }
+            wide_asked(&mut store, &wide);
+            wide_batch(&mut store, &wide);
+            wide_read(&mut store, &wide, &mut rng);
+        }
+    }
+    assert!(wide.slots.len() > 1500);
+    assert!(wide.in_place >= 20 && wide.moved >= 5 && wide.global >= 10 && wide.fronts.len() >= 40, "{} {} {} {}", wide.in_place, wide.moved, wide.global, wide.fronts.len());
+    while wide.slots.len() > 0 {
+        wide_block(&mut wide, &mut rng, &mut changes, 0, 30);
+        wide_commit(&mut store, &mut changes, strides, &mut rng);
+        wide_note(&mut store, &mut wide);
+        wide_read(&mut store, &wide, &mut rng);
+        if wide.slots.len() % 7 == 0 {
+            store.checkpoint().unwrap();
+            wide_snapshot(&mut store, &wide);
+        }
+    }
+    assert!(wide.shrunk >= 3, "{}", wide.shrunk);
+    assert!(store.extent_hashed(&wide.holder).unwrap().is_none());
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    wide_read(&mut store, &wide, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn every_key_is_read_while_a_front_moves() {
+    widening(0x57e9, false);
+}
+
+#[test]
+fn every_key_is_read_while_four_threads_write_beside_a_moving_front() {
+    widening(0x57ea, true);
+}
+
+#[test]
+fn a_checkpoint_cut_at_any_stage_while_fronts_move_loses_no_key() {
+    for fault in [FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let mut rng = Rng(0xc07 + fault as u64);
+        let config = widening_config();
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut wide = wide_new(&mut rng);
+        let mut changes = ChangeSet::new();
+        let (mut beside, mut apart) = (0u32, 0u32);
+        let mut block = 0u64;
+        while beside < 6 || apart < 2 {
+            assert!(block < 4000);
+            let adds = wide_adds(&mut rng, block == 0);
+            wide_block(&mut wide, &mut rng, &mut changes, adds, 0);
+            wide_commit(&mut store, &mut changes, false, &mut rng);
+            block += 1;
+            let moving = match store.extent_hashed(&wide.holder).unwrap() {
+                Some((extent, _)) if !extent.settled() => Some(extent.from_base == extent.base),
+                _ => None,
+            };
+            if block % 9 == 0 && moving.is_none() {
+                store.checkpoint().unwrap();
+            }
+            match moving {
+                Some(true) if rng.below(4) == 0 => beside += 1,
+                Some(false) => apart += 1,
+                _ => continue,
+            }
+            assert_eq!(store.checkpoint_interrupted(fault), Err(Error::Injected));
+            drop(store);
+            store = Store::open(prefix.as_slice(), config).unwrap();
+            assert_eq!(store.head().number, block);
+            wide_read(&mut store, &wide, &mut rng);
+        }
+        store.checkpoint().unwrap();
+        wide_snapshot(&mut store, &wide);
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        wide_batch(&mut store, &wide);
+        wide_read(&mut store, &wide, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+}
+
+#[test]
+fn an_overlay_goes_on_with_the_fronts_of_its_base_and_leaves_the_base_alone() {
+    let base = fresh_prefix();
+    let top = fresh_prefix();
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+    let mut rng = Rng(0x0b1a);
+    let config = widening_config();
+    let mut store = Store::create(base.as_slice(), config).unwrap();
+    let mut wide = wide_new(&mut rng);
+    let mut changes = ChangeSet::new();
+    let mut block = 0u64;
+    loop {
+        assert!(block < 2000);
+        let adds = wide_adds(&mut rng, block == 0);
+        wide_block(&mut wide, &mut rng, &mut changes, adds, 0);
+        wide_commit(&mut store, &mut changes, false, &mut rng);
+        block += 1;
+        let (accounts, small) = store.global_segments();
+        let extent = store.extent_hashed(&wide.holder).unwrap();
+        if block > 200 && extent.is_some_and(|(extent, _)| !extent.settled() && extent.from_base == extent.base) && (!accounts.settled() || !small.settled()) {
+            break;
+        }
+    }
+    store.checkpoint().unwrap();
+    drop(store);
+    let pages = crate::io::path(base.as_slice(), b".pages");
+    let before = std::fs::read(std::str::from_utf8(&pages[0..pages.len() - 1]).unwrap()).unwrap();
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    wide_read(&mut store, &wide, &mut rng);
+    for block in 0..300u64 {
+        let adds = wide_adds(&mut rng, false);
+        wide_block(&mut wide, &mut rng, &mut changes, adds, 0);
+        wide_commit(&mut store, &mut changes, false, &mut rng);
+        wide_note(&mut store, &mut wide);
+        wide_read(&mut store, &wide, &mut rng);
+        if block % 13 == 12 {
+            store.checkpoint().unwrap();
+            wide_snapshot(&mut store, &wide);
+        }
+        if block % 71 == 70 {
+            drop(store);
+            store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+            wide_asked(&mut store, &wide);
+            wide_batch(&mut store, &wide);
+            wide_read(&mut store, &wide, &mut rng);
+        }
+    }
+    assert!(wide.in_place >= 10 && wide.moved >= 3 && wide.global >= 5, "{} {} {}", wide.in_place, wide.moved, wide.global);
+    drop(store);
+    let after = std::fs::read(std::str::from_utf8(&pages[0..pages.len() - 1]).unwrap()).unwrap();
+    assert!(before == after);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+}
+
+fn full_word(rng: &mut Rng) -> U256 {
+    U256([rng.next(), rng.next(), rng.next(), rng.next() | 1 << 63])
+}
+
+fn weighed(store: &mut Store, wide: &Wide) -> (u64, bool) {
+    let (extent, bytes) = store.extent_hashed(&wide.holder).unwrap().unwrap();
+    let mut weight = 0u64;
+    for slot in wide.slots.keys() {
+        weight += 68 - crate::segment::skip(extent.home(slot).1) as u64;
+    }
+    assert_eq!(bytes, weight);
+    (extent.buckets(), !extent.settled() && extent.skip() != extent.older().skip())
+}
+
+#[test]
+fn a_front_between_sizes_that_skip_different_bytes_keeps_every_key_and_the_weight() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x5c1b);
+    let mut config = widening_config();
+    config.pool_pages = 4096;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut wide = wide_new(&mut rng);
+    wide.accounts.insert(wide.holder, wide.value);
+    let mut changes = ChangeSet::new();
+    let (mut mixed_up, mut mixed_down, mut most) = (0u32, 0u32, 0u64);
+    for block in 0..34u64 {
+        changes.clear();
+        changes.set_account_hashed(&wide.holder, &wide.value);
+        for _ in 0..if block == 0 { 80_000 } else { 700 } {
+            let slot = rng.bytes32();
+            let word = full_word(&mut rng);
+            changes.set_slot_hashed(&wide.holder, &slot, word);
+            wide.slots.insert(slot, word);
+        }
+        store.commit(&block_info(block + 1), &mut changes).unwrap();
+        let (pages, mixed) = weighed(&mut store, &wide);
+        most = most.max(pages);
+        mixed_up += mixed as u32;
+        wide_read(&mut store, &wide, &mut rng);
+        if mixed && mixed_up % 3 == 1 {
+            store.checkpoint().unwrap();
+            wide_snapshot(&mut store, &wide);
+            drop(store);
+            store = Store::open(prefix.as_slice(), config).unwrap();
+            wide_batch(&mut store, &wide);
+            weighed(&mut store, &wide);
+        }
+    }
+    assert!(most >= 2304 && mixed_up >= 3, "{} pages, {} blocks with two skips", most, mixed_up);
+    let mut block = 34u64;
+    while wide.slots.len() > 20_000 {
+        changes.clear();
+        changes.set_account_hashed(&wide.holder, &wide.value);
+        let doomed: Vec<[u8; 32]> = wide.slots.keys().step_by(1 + rng.below(5) as usize).take(4000).copied().collect();
+        for slot in doomed.iter() {
+            changes.set_slot_hashed(&wide.holder, slot, U256::ZERO);
+            wide.slots.remove(slot);
+        }
+        block += 1;
+        store.commit(&block_info(block), &mut changes).unwrap();
+        let (_, mixed) = weighed(&mut store, &wide);
+        mixed_down += mixed as u32;
+        wide_read(&mut store, &wide, &mut rng);
+        if mixed && mixed_down == 1 {
+            drop(store);
+            store = Store::open(prefix.as_slice(), config).unwrap();
+            weighed(&mut store, &wide);
+            wide_read(&mut store, &wide, &mut rng);
+        }
+    }
+    assert!(mixed_down >= 1);
+    let (pages, _) = weighed(&mut store, &wide);
+    assert!(pages < 2048);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn an_extent_given_up_while_its_front_moves_returns_every_page() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x1eaf);
+    let config = widening_config();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut wide = wide_new(&mut rng);
+    wide.accounts.insert(wide.holder, wide.value);
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&wide.holder, &wide.value);
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let empty = store.allocated_pages();
+    let (mut beside, mut apart, mut chained) = (0u32, 0u32, 0u32);
+    for round in 0..12u64 {
+        changes.clear();
+        changes.set_account_hashed(&wide.holder, &wide.value);
+        for cluster in 0..32u8 {
+            for _ in 0..70 {
+                let mut slot = rng.bytes32();
+                slot[0] = cluster * 8 + 4;
+                slot[1] = 0x55;
+                slot[2] = round as u8;
+                let word = full_word(&mut rng);
+                changes.set_slot_hashed(&wide.holder, &slot, word);
+                wide.slots.insert(slot, word);
+            }
+        }
+        for _ in 0..300 + round * 150 {
+            let slot = rng.bytes32();
+            let word = full_word(&mut rng);
+            changes.set_slot_hashed(&wide.holder, &slot, word);
+            wide.slots.insert(slot, word);
+        }
+        store.commit(&block_info(store.head().number + 1), &mut changes).unwrap();
+        let mut blocks = 0u32;
+        loop {
+            blocks += 1;
+            assert!(blocks < 3000);
+            changes.clear();
+            changes.set_account_hashed(&wide.holder, &wide.value);
+            for _ in 0..2 {
+                let slot = rng.bytes32();
+                let word = full_word(&mut rng);
+                changes.set_slot_hashed(&wide.holder, &slot, word);
+                wide.slots.insert(slot, word);
+            }
+            store.commit(&block_info(store.head().number + 1), &mut changes).unwrap();
+            let (extent, _) = store.extent_hashed(&wide.holder).unwrap().unwrap();
+            let half = extent.front * 4 > extent.buckets() && extent.front * 4 < extent.buckets() * 3;
+            if half && (extent.from_base == extent.base) == (round % 3 != 0) {
+                beside += (extent.from_base == extent.base) as u32;
+                apart += (extent.from_base != extent.base) as u32;
+                break;
+            }
+        }
+        chained += (store.stats().overflow_pages > 0) as u32;
+        wide_read(&mut store, &wide, &mut rng);
+        if round % 4 == 1 {
+            store.checkpoint().unwrap();
+        }
+        let keep = if round % 2 == 0 { 0 } else { 5 };
+        loop {
+            changes.clear();
+            changes.set_account_hashed(&wide.holder, &wide.value);
+            let doomed: Vec<[u8; 32]> = wide.slots.keys().skip(keep).copied().collect();
+            for slot in doomed.iter() {
+                changes.set_slot_hashed(&wide.holder, slot, U256::ZERO);
+                wide.slots.remove(slot);
+            }
+            store.commit(&block_info(store.head().number + 1), &mut changes).unwrap();
+            wide_read(&mut store, &wide, &mut rng);
+            if wide.slots.is_empty() {
+                break;
+            }
+            assert!(store.extent_hashed(&wide.holder).unwrap().is_none());
+            let last: Vec<[u8; 32]> = wide.slots.keys().copied().collect();
+            changes.clear();
+            changes.set_account_hashed(&wide.holder, &wide.value);
+            for slot in last.iter() {
+                changes.set_slot_hashed(&wide.holder, slot, U256::ZERO);
+                wide.slots.remove(slot);
+            }
+            store.commit(&block_info(store.head().number + 1), &mut changes).unwrap();
+        }
+        store.checkpoint().unwrap();
+        assert_eq!(store.allocated_pages(), empty, "round {}", round);
+    }
+    assert!(beside >= 4 && apart >= 2 && chained >= 8, "{} {} {}", beside, apart, chained);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+fn shapes(seed: u64, strides: bool, reopen: u64) -> Vec<(Option<(Segment, u64)>, (Segment, Segment), (u64, u64))> {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(seed);
+    let config = widening_config();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut wide = wide_new(&mut rng);
+    let mut changes = ChangeSet::new();
+    let mut seen = Vec::new();
+    for block in 0..420u64 {
+        if strides {
+            store.share_strides(4, 8);
+        }
+        let adds = wide_adds(&mut rng, block == 0);
+        wide_block(&mut wide, &mut rng, &mut changes, adds, if block > 300 { 9 } else { 0 });
+        wide_commit(&mut store, &mut changes, strides, &mut rng);
+        seen.push((store.extent_hashed(&wide.holder).unwrap(), store.global_segments(), store.weights()));
+        if block % 17 == 16 {
+            store.checkpoint().unwrap();
+        }
+        if reopen > 0 && block % reopen == reopen - 1 {
+            drop(store);
+            store = Store::open(prefix.as_slice(), config).unwrap();
+            let again = (store.extent_hashed(&wide.holder).unwrap(), store.global_segments(), store.weights());
+            assert!(seen.last() == Some(&again), "block {}: {:?} became {:?}", block, seen.last(), again);
+        }
+    }
+    wide_read(&mut store, &wide, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+    seen
+}
+
+#[test]
+fn a_store_opened_again_lays_its_segments_as_one_that_stayed_open() {
+    for strides in [false, true] {
+        let straight = shapes(0x1a7, strides, 0);
+        let reopened = shapes(0x1a7, strides, 5);
+        assert!(straight.iter().any(|shape| shape.0.is_some_and(|(extent, _)| !extent.settled())));
+        for (block, (one, other)) in straight.iter().zip(reopened.iter()).enumerate() {
+            assert!(one == other, "block {}: {:?} and {:?}", block, one, other);
+        }
+    }
+}

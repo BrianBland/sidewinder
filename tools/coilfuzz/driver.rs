@@ -50,6 +50,7 @@ struct Options {
     unwind: bool,
     reopen: bool,
     scrub: bool,
+    cuts: bool,
     hands: usize,
 }
 
@@ -255,6 +256,8 @@ fn run(options: &Options) -> u64 {
     let mut lists: Vec<Vec<u64>> = Vec::new();
     let mut feed: Vec<u64> = Vec::new();
     let mut unwinds = 0u64;
+    let mut cuts = 0u64;
+    let mut cuts_moving = 0u64;
     let mut strides = 0u64;
     let mut scrub = ScrubCheck { held: None, visits: 0, aborts: 0, bad: 0 };
     let mut block = 0u64;
@@ -386,6 +389,28 @@ fn run(options: &Options) -> u64 {
             }
             unwinds += 1;
         }
+        if options.cuts && rng.below(150) == 0 {
+            let stage = 1 + rng.below(4) as u8;
+            let (first, second) = store.global_segments();
+            let mut moving = !first.settled() || !second.settled();
+            for grower in growers.iter() {
+                moving |= store.extent_hashed(grower).unwrap().is_some_and(|(extent, _)| !extent.settled());
+            }
+            cuts_moving += moving as u64;
+            let cut = store.checkpoint_interrupted(stage);
+            if cut.is_err() && cut != Err(coil::Error::Injected) {
+                println!("cut at stage {} of block {} gave {:?}", stage, block, cut);
+                failures += 1;
+            }
+            drop(store);
+            store = open(options, &base, &top, &mut rng);
+            scrub.held = None;
+            let all: Vec<[u8; 32]> = accounts.keys().copied().collect();
+            if store.head().number != number - 1 || !check(&mut store, &accounts, &slots, &all, &format!("cut at stage {} of block {}", stage, block)) {
+                failures += 1;
+            }
+            cuts += 1;
+        }
         if options.reopen && block % 1000 == 999 {
             store.sync().unwrap();
             drop(store);
@@ -398,7 +423,7 @@ fn run(options: &Options) -> u64 {
         failures += 1;
     }
     let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
-    println!("seed {} blocks {} strides {} unwinds {} growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} failures {}", options.seed, block, strides, unwinds, sizes, scrub.visits, scrub.aborts, store.scrub_passes(), failures);
+    println!("seed {} blocks {} strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} failures {}", options.seed, block, strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, store.scrub_passes(), failures);
     drop(store);
     remove(&base);
     remove(&top);
@@ -427,6 +452,7 @@ fn main() {
         unwind: number("unwind", 1) == 1,
         reopen: number("reopen", 1) == 1,
         scrub: number("scrub", 1) == 1,
+        cuts: number("cuts", 1) == 1,
         hands: number("hands", 4) as usize,
     };
     std::fs::create_dir_all(&options.dir).unwrap();

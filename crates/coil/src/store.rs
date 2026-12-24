@@ -1274,6 +1274,10 @@ impl Store {
         crate::scrub::step(&mut self.pool, &mut scratch[0..SCRATCH_PAGES * PAGE_SIZE], self.accounts, self.small, &mut self.scrub, max_pages, extent_cap, visit)
     }
 
+    pub fn global_segments(&self) -> (Segment, Segment) {
+        (self.accounts, self.small)
+    }
+
     #[cfg(test)]
     pub(crate) fn weights(&self) -> (u64, u64) {
         (self.account_bytes, self.small_bytes)
@@ -2548,6 +2552,13 @@ impl Store {
         }
         let grown = bytes.saturating_sub(before);
         self.sweep(Some(account_key), &mut extent, &mut bytes, grown, lsn)?;
+        let size = ideal_size(bytes);
+        if extent.settled() && bytes > grow_bytes(extent.buckets()) && size != extent.size {
+            if let Some(relaid) = self.relaid.as_mut() {
+                relaid.push(*account_key);
+            }
+            self.widen(account_key, &mut extent, size, 1, bytes / SLOT_LEAST_BYTES);
+        }
         Ok(Locator::extent(&extent, bytes))
     }
 

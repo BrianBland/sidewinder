@@ -666,9 +666,7 @@ pub fn advance(pool: &mut Pool, allocator: &mut Allocator, sweep: &mut Sweep, se
                 pool.discard(*id)?;
                 allocator.free(*id, 0);
             }
-            if moving {
-                pool.discard(old.base + bucket)?;
-            }
+            pool.discard(old.base + bucket)?;
         }
         bucket += 1;
     }
