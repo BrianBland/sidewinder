@@ -471,6 +471,8 @@ struct CoilRun {
     stride_phases: [u64; 4],
     window_slots: usize,
     overlap: bool,
+    split_caches: bool,
+    quarters: Option<berth::Quarters>,
     beside: Option<std::sync::Arc<follow::Beside>>,
     beside_nanos: u64,
     idle_roots: Option<rootd::RootState>,
@@ -871,6 +873,8 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         stride_phases: [0u64; 4],
         window_slots: 1 << 16,
         overlap: true,
+        split_caches: false,
+        quarters: None,
         beside: None,
         beside_nanos: 0,
         idle_roots: None,
@@ -1013,7 +1017,9 @@ fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persisted_at = now_ns();
     run.persists += 1;
     let proof_files = run.proof_files.clone().zip(run.hashes.get(&block).copied());
+    let far = run.quarters.as_ref().map(berth::Quarters::far);
     let work = move || -> Result<(u64, rootd::PersistJob), String> {
+        far.iter().for_each(berth::Far::go);
         let started = now_ns();
         safe_on_disk()?;
         let mut proofs_kept = "-";
@@ -3106,6 +3112,7 @@ fn main() {
     let mut stride = 8192u64;
     let mut stride_slots = 1usize << 18;
     let mut stride_beside = true;
+    let mut stride_apart = true;
     let mut bootnodes: Vec<String> = Vec::new();
     let mut peers: Vec<String> = Vec::new();
     let mut duration_ms: u64 = 600_000;
@@ -3227,6 +3234,7 @@ fn main() {
             "--stride" => stride = value().parse().expect("stride"),
             "--stride-slots" => stride_slots = value().parse().expect("stride slots"),
             "--stride-beside" => stride_beside = value() != "0",
+            "--stride-apart" => stride_apart = value() != "0",
             "--until" => until = value().parse().expect("until"),
             "--bootnode" => bootnodes.push(value()),
             "--peer" => peers.push(value()),
@@ -3550,6 +3558,7 @@ fn main() {
         run.sieve_toggle_s = sieve_toggle_s;
         run.parallel = parallel;
         run.overlap = stride_beside && parallel > 0;
+        run.split_caches = stride_apart && parallel > 0;
         run.parallel_set = parallel;
         run.parallel_alternate = parallel_alternate;
         run.parallel_toggle_s = parallel_toggle_s;

@@ -226,6 +226,7 @@ def arguments():
     parser.add_argument("--stride", type=int)
     parser.add_argument("--stride-slots", type=int)
     parser.add_argument("--stride-beside", type=int, choices=(0, 1))
+    parser.add_argument("--stride-apart", type=int, choices=(0, 1))
     parser.add_argument("--until", type=int, default=0)
     parser.add_argument("--driver", default="")
     parser.add_argument("--duration", type=int, default=600)
@@ -390,6 +391,8 @@ def plan(args, driver):
         command += ["--stride-slots", str(args.stride_slots)]
     if args.stride_beside is not None:
         command += ["--stride-beside", str(args.stride_beside)]
+    if args.stride_apart is not None:
+        command += ["--stride-apart", str(args.stride_apart)]
     if args.until:
         command += ["--until", str(args.until)]
     if args.quiet:

@@ -314,9 +314,11 @@ fn beside<T>(run: &mut CoilRun, number: u64, whole: Option<Receiver<Writes>>, du
     let parked = Arc::clone(&run.parked);
     let helper = Arc::new(follow::Beside::new());
     run.beside = Some(Arc::clone(&helper));
+    let far = run.quarters.as_ref().map(berth::Quarters::far);
     let (out, served, root) = std::thread::scope(|scope| {
         let (roots, changes, theirs) = (&mut roots, &mut changes, &*helper);
         let job = scope.spawn(move || {
+            far.iter().for_each(berth::Far::go);
             theirs.work_out(roots, changes, number, &|| parked.nudge(), |changes| {
                 let whole = whole.and_then(|whole| whole.recv().ok()).expect("layer of a window");
                 follow::changes_from_diff(&whole.diff(), changes);
@@ -360,7 +362,13 @@ fn settle(run: &mut CoilRun, chain: &chainspec::ChainConfig, window: Window, wor
 pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun) -> bool) -> (Vec<Checked>, Option<Stop>) {
     let (bench, tasks) = Bench::new(inputs.len());
     let parked = Arc::clone(&run.parked);
-    std::thread::scope(|scope| advance(run, chain, inputs, &Aides::start(scope, chain, inputs, &bench, tasks, parked), prepare, committed))
+    std::thread::scope(|scope| {
+        let aides = Aides::start(scope, chain, inputs, &bench, tasks, parked);
+        run.quarters = if run.split_caches { berth::Quarters::taken(run.parallel) } else { None };
+        let out = advance(run, chain, inputs, &aides, prepare, committed);
+        run.quarters = None;
+        out
+    })
 }
 
 fn advance(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], aides: &Aides, prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun) -> bool) -> (Vec<Checked>, Option<Stop>) {
