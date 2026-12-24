@@ -1,10 +1,11 @@
+mod account;
 mod world;
 
 use keyed::HashMap;
 use std::rc::Rc;
 use u256::{slot::whole, U256};
 
-use crate::index::SlotIndex;
+pub use account::Account;
 use world::World;
 use crate::types::{AccountInfo, Address, Bytecode, Database, Log, B256, KECCAK_EMPTY};
 
@@ -96,23 +97,6 @@ struct Fleeting {
     address: Address,
     key: [u64; 4],
     present: U256,
-}
-
-pub struct Account {
-    pub address: Address,
-    pub info: AccountInfo,
-    pub db_info: Option<AccountInfo>,
-    pub code: Option<Rc<Bytecode>>,
-    pub exists: bool,
-    pub touched: bool,
-    pub destroyed: bool,
-    pub storage_cleared: bool,
-    pub storage_wiped: bool,
-    pub warm_tx: u64,
-    pub created_tx: u64,
-    pub read_index: usize,
-    pub slot_index: SlotIndex,
-    pub slots: Vec<Slot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,9 +227,7 @@ pub struct Trailed {
 
 pub struct Journal<D> {
     pub db: D,
-    index: HashMap<Address, u32>,
     world: World,
-    transient: HashMap<(Address, [u64; 4]), u32>,
     reads: ReadSet,
     empty_code: Rc<Bytecode>,
     tracing: bool,
@@ -259,12 +241,7 @@ pub struct Journal<D> {
 }
 
 pub(crate) struct Past<'a> {
-    index: &'a HashMap<Address, u32>,
-    accounts: &'a [Account],
-    fleeting: &'a [Fleeting],
-    transient: &'a HashMap<(Address, [u64; 4]), u32>,
-    undo: &'a [Undo],
-    tx: u64,
+    world: &'a World,
 }
 
 #[derive(Clone, Copy)]
@@ -286,14 +263,14 @@ pub(crate) enum Undone {
 
 impl<'a> Past<'a> {
     pub(crate) fn account(&self, address: &Address) -> Option<&'a Account> {
-        match self.index.get(address) {
-            Some(position) => Some(&self.accounts[*position as usize]),
+        match self.world.find(address) {
+            Some(position) => Some(self.world.account(position)),
             None => None,
         }
     }
 
     pub(crate) fn account_warm(&self, account: &Account) -> bool {
-        account.warm_tx == self.tx
+        account.warm_tx == self.world.tx()
     }
 
     pub(crate) fn slot(&self, address: &Address, key: U256) -> Option<PastSlot> {
@@ -301,10 +278,10 @@ impl<'a> Past<'a> {
             Some(account) => account,
             None => return None,
         };
-        match account.slot_index.find(key, account.slots.as_slice()) {
+        match account.find(key) {
             Some(position) => {
                 let slot = &account.slots[position];
-                let warm = slot.accessed_tx == self.tx as u32;
+                let warm = slot.accessed_tx == self.world.tx() as u32;
                 Some(PastSlot { present: slot.present, original: if warm { slot.original } else { slot.present }, warm })
             }
             None => {
@@ -318,27 +295,24 @@ impl<'a> Past<'a> {
     }
 
     pub(crate) fn transient(&self, address: &Address, key: U256) -> U256 {
-        match self.transient.get(&(*address, key.0)) {
-            Some(position) => self.fleeting[*position as usize].present,
-            None => U256::ZERO,
-        }
+        self.world.transient(address, key)
     }
 
     pub(crate) fn written_since(&self, checkpoint: Checkpoint) -> usize {
-        self.undo.len() - checkpoint.undo_len
+        self.world.undo().len() - checkpoint.undo_len
     }
 
     fn slot_name(&self, account: u32, slot: u32) -> (Address, U256) {
-        let account = &self.accounts[account as usize];
+        let account = self.world.account(account as usize);
         (account.address, account.slots[slot as usize].key)
     }
 
     pub(crate) fn undone(&self, checkpoint: Checkpoint) -> Vec<Undone> {
         let mut out: Vec<Undone> = Vec::new();
-        let mut index = self.undo.len();
+        let mut index = self.world.undo().len();
         while index > checkpoint.undo_len {
             index -= 1;
-            match &self.undo[index] {
+            match &self.world.undo()[index] {
                 Undo::Storage { account, slot, previous, .. } => {
                     let (address, key) = self.slot_name(*account, *slot);
                     out.push(Undone::Slot { address, key, value: *previous })
@@ -348,20 +322,20 @@ impl<'a> Past<'a> {
                     out.push(Undone::SlotWarmth { address, key })
                 }
                 Undo::Transient { position, previous } => {
-                    let held = &self.fleeting[*position as usize];
+                    let held = self.world.fleeting(*position as usize);
                     out.push(Undone::Transient { address: held.address, key: held.key, value: *previous })
                 }
                 Undo::Balance { account, previous } => {
-                    out.push(Undone::Balance { address: self.accounts[*account as usize].address, value: *previous })
+                    out.push(Undone::Balance { address: self.world.account(*account as usize).address, value: *previous })
                 }
                 Undo::Nonce { account, previous } => {
-                    out.push(Undone::Nonce { address: self.accounts[*account as usize].address, value: *previous })
+                    out.push(Undone::Nonce { address: self.world.account(*account as usize).address, value: *previous })
                 }
                 Undo::Code { account, previous } => {
-                    out.push(Undone::Code { address: self.accounts[*account as usize].address, hash: previous.0, code: previous.1.clone() })
+                    out.push(Undone::Code { address: self.world.account(*account as usize).address, hash: previous.0, code: previous.1.clone() })
                 }
                 Undo::AccountWarmed { account } => {
-                    out.push(Undone::AccountWarmth { address: self.accounts[*account as usize].address })
+                    out.push(Undone::AccountWarmth { address: self.world.account(*account as usize).address })
                 }
                 Undo::Touched { .. } | Undo::Created { .. } | Undo::Destroyed { .. } => {}
             }
@@ -381,9 +355,7 @@ impl<D: Database> Journal<D> {
     pub fn new(db: D) -> Journal<D> {
         Journal {
             db,
-            index: HashMap::default(),
             world: World::new(),
-            transient: HashMap::default(),
             reads: ReadSet { accounts: Vec::new(), storage: Vec::new() },
             empty_code: Rc::new(Bytecode::empty()),
             tracing: false,
@@ -411,23 +383,12 @@ impl<D: Database> Journal<D> {
     }
 
     pub(crate) fn past(&mut self) -> (&mut D, Past<'_>) {
-        let past = Past {
-            index: &self.index,
-            accounts: self.world.accounts(),
-            fleeting: self.world.fleeting(),
-            transient: &self.transient,
-            undo: self.world.undo(),
-            tx: self.world.tx(),
-        };
-        (&mut self.db, past)
+        (&mut self.db, Past { world: &self.world })
     }
 
     #[inline]
     pub fn held_account(&self, address: &Address) -> Option<usize> {
-        match self.index.get(address) {
-            Some(position) => Some(*position as usize),
-            None => None,
-        }
+        self.world.find(address)
     }
 
     pub fn load_account(&mut self, address: &Address) -> usize {
@@ -441,9 +402,7 @@ impl<D: Database> Journal<D> {
         let (db_info, from_base) = self.db.basic_from_base(address);
         let read_index = self.reads.accounts.len();
         self.reads.accounts.push(AccountRead { address: *address, info: db_info, fields: 0, floor: U256::ZERO, from_base });
-        let position = self.world.load_account(address, db_info, read_index);
-        self.index.insert(*address, position as u32);
-        position
+        self.world.load_account(address, db_info, read_index)
     }
 
     #[inline]
@@ -456,7 +415,7 @@ impl<D: Database> Journal<D> {
     #[inline]
     pub fn peek_slot(&self, account: usize, key: U256) -> Option<U256> {
         let entry = self.world.account(account);
-        if let Some(position) = entry.slot_index.find(key, entry.slots.as_slice()) {
+        if let Some(position) = entry.find(key) {
             return Some(entry.slots[position].present);
         }
         if entry.storage_cleared {
@@ -495,49 +454,43 @@ impl<D: Database> Journal<D> {
             Some(known) => self.db.basic_since(address, known),
             None => self.db.basic(address),
         };
-        let position = self.world.load_account(address, db_info, usize::MAX);
-        self.index.insert(*address, position as u32);
-        position
+        self.world.load_account(address, db_info, usize::MAX)
     }
 
     #[inline]
     pub fn commit_touch(&mut self, account: usize) {
-        if !self.world.account(account).touched {
-            self.world.outside(account).touched = true;
+        if self.world.mark(account) {
             self.commit_touched.push(account as u32);
         }
     }
 
     pub fn commit_created(&mut self, account: usize) {
         self.commit_touch(account);
-        self.world.outside(account).created_tx = self.world.tx();
-        self.world.outside(account).storage_cleared = true;
-        self.world.outside(account).info.nonce = 1;
+        self.world.renew(account);
     }
 
     #[inline]
     pub fn commit_balance(&mut self, account: usize, balance: U256) {
         self.commit_touch(account);
-        self.world.outside(account).info.balance = whole(balance);
+        self.world.put_balance(account, whole(balance));
     }
 
     #[inline]
     pub fn commit_credit(&mut self, account: usize, amount: U256) {
         self.commit_touch(account);
         let balance = whole(self.world.account(account).info.balance.add(amount));
-        self.world.outside(account).info.balance = balance;
+        self.world.put_balance(account, balance);
     }
 
     #[inline]
     pub fn commit_nonce(&mut self, account: usize, nonce: u64) {
         self.commit_touch(account);
-        self.world.outside(account).info.nonce = nonce;
+        self.world.put_nonce(account, nonce);
     }
 
     pub fn commit_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>) {
         self.commit_touch(account);
-        self.world.outside(account).code = Some(code);
-        self.world.outside(account).info.code_hash = code_hash;
+        self.world.put_code(account, code_hash, code);
     }
 
     pub fn commit_clear_code(&mut self, account: usize) {
@@ -552,7 +505,7 @@ impl<D: Database> Journal<D> {
         if let Some(position) = self.held_slot(account, key) {
             if self.world.account(account).slots[position].present != value {
                 self.commit_touch(account);
-                self.world.outside(account).slots[position].present = value;
+                self.world.put_slot(account, position, value);
             }
             return;
         }
@@ -568,17 +521,8 @@ impl<D: Database> Journal<D> {
         if db_value != value {
             self.commit_touch(account);
         }
-        let position = self.world.account(account).slots.len();
-        self.world.outside(account).slots.push(Slot {
-            key,
-            db_value,
-            original: db_value,
-            present: value,
-            accessed_tx: 0,
-            tag: TAG_NONE,
-            from_base: false,
-        });
-        self.world.outside(account).slot_index.insert(key, position);
+        let position = self.world.load_slot(account, key, db_value, false);
+        self.world.put_slot(account, position, value);
     }
 
     #[inline]
@@ -589,7 +533,7 @@ impl<D: Database> Journal<D> {
             let next = whole(present.add(delta));
             if present != next {
                 self.commit_touch(account);
-                self.world.outside(account).slots[position].present = next;
+                self.world.put_slot(account, position, next);
             }
             return;
         }
@@ -603,24 +547,15 @@ impl<D: Database> Journal<D> {
         if db_value != next {
             self.commit_touch(account);
         }
-        let position = self.world.account(account).slots.len();
-        self.world.outside(account).slots.push(Slot {
-            key,
-            db_value,
-            original: db_value,
-            present: next,
-            accessed_tx: 0,
-            tag: TAG_NONE,
-            from_base: false,
-        });
-        self.world.outside(account).slot_index.insert(key, position);
+        let position = self.world.load_slot(account, key, db_value, false);
+        self.world.put_slot(account, position, next);
     }
 
     pub fn finish_commit(&mut self) {
         let mut index: usize = 0;
         while index < self.commit_touched.len() {
             let account = self.commit_touched[index] as usize;
-            self.settle(account);
+            self.world.settle(account);
             index += 1;
         }
         self.commit_touched.clear();
@@ -818,13 +753,7 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn ferry(&mut self, from: usize, to: usize, spent: U256, value: U256) {
-        let sender = self.world.outside(from);
-        sender.info.balance = whole(sender.info.balance.sub(spent));
-        sender.info.nonce += 1;
-        sender.exists = true;
-        let receiver = self.world.outside(to);
-        receiver.info.balance = whole(receiver.info.balance.add(value));
-        receiver.exists = true;
+        self.world.ferry(from, to, spent, value);
     }
 
     pub fn set_nonce(&mut self, account: usize, nonce: u64) {
@@ -878,7 +807,7 @@ impl<D: Database> Journal<D> {
     #[inline]
     pub fn held_slot(&self, account: usize, key: U256) -> Option<usize> {
         let account = self.world.account(account);
-        account.slot_index.find(key, account.slots.as_slice())
+        account.find(key)
     }
 
     fn slot_position(&mut self, account: usize, key: U256) -> usize {
@@ -1089,19 +1018,12 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn tload(&self, address: &Address, key: U256) -> U256 {
-        match self.transient.get(&(*address, key.0)) {
-            Some(position) => self.world.fleeting()[*position as usize].present,
-            None => U256::ZERO,
-        }
+        self.world.transient(address, key)
     }
 
     pub fn tstore(&mut self, address: &Address, key: U256, value: U256) {
-        let next = self.world.fleeting().len() as u32;
-        let position = *self.transient.entry((*address, key.0)).or_insert(next);
-        if position == next {
-            self.world.load_transient(address, key.0);
-        }
-        self.world.store_transient(position as usize, value);
+        let position = self.world.load_transient(address, key);
+        self.world.store_transient(position, value);
     }
 
     pub fn log(&mut self, log: Log) {
@@ -1147,32 +1069,6 @@ impl<D: Database> Journal<D> {
 
     pub fn revert(&mut self, checkpoint: Checkpoint) {
         self.world.revert(checkpoint);
-    }
-
-    fn settle(&mut self, account: usize) {
-        self.world.outside(account).touched = false;
-        if self.world.account(account).destroyed || self.world.account(account).info.is_empty() {
-            let had_state = match self.world.account(account).db_info {
-                Some(_) => true,
-                None => false,
-            };
-            self.world.outside(account).info = AccountInfo::empty();
-            self.world.outside(account).code = None;
-            self.world.outside(account).exists = false;
-            self.world.outside(account).destroyed = false;
-            self.world.outside(account).storage_cleared = true;
-            if had_state {
-                self.world.outside(account).storage_wiped = true;
-            }
-            let mut index: usize = 0;
-            while index < self.world.account(account).slots.len() {
-                self.world.outside(account).slots[index].present = U256::ZERO;
-                self.world.outside(account).slots[index].db_value = U256::ZERO;
-                index += 1;
-            }
-        } else {
-            self.world.outside(account).exists = true;
-        }
     }
 
     pub fn set_trailing(&mut self, on: bool) {
@@ -1229,12 +1125,11 @@ impl<D: Database> Journal<D> {
                 _ => None,
             };
             match settled {
-                Some(account) => self.settle(account),
+                Some(account) => self.world.settle(account),
                 None => {}
             }
             index += 1;
         }
-        self.transient.clear();
         self.world.next_tx();
     }
 
@@ -1295,7 +1190,6 @@ impl<D: Database> Journal<D> {
             index += 1;
         }
         self.world.forget_accounts();
-        self.index.clear();
         diff
     }
 }

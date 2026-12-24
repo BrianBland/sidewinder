@@ -14,7 +14,6 @@ mod exec;
 mod flight;
 use gas;
 mod host;
-mod index;
 mod interpreter;
 mod journal;
 mod kcache;

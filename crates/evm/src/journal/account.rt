@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+use keyed::{same_hash, Keyed, Places};
+use std::marker::Model;
+use std::rc::Rc;
+use u256::U256;
+
+use super::Slot;
+use crate::types::{AccountInfo, Address, Bytecode, KECCAK_EMPTY};
+
+ghost { from native.List use get_elem? };
+
+pub struct Account {
+    pub address: Address,
+    pub info: AccountInfo,
+    pub db_info: Option<AccountInfo>,
+    pub code: Option<Rc<Bytecode>>,
+    pub exists: bool,
+    pub touched: bool,
+    pub destroyed: bool,
+    pub storage_cleared: bool,
+    pub storage_wiped: bool,
+    pub warm_tx: u64,
+    pub created_tx: u64,
+    pub read_index: usize,
+    pub slots: Vec<Slot>,
+    pub places: Places,
+    ghost filed: { specs.FiledSlots places slots },
+}
+
+impl Model for Account {
+    ghost Value = { specs.Account };
+    ghost Account = {
+        λ address info db_info code exists touched destroyed storage_cleared storage_wiped warm_tx created_tx read_index slots _.
+          record {
+            address = address;
+            info = info;
+            db_info = db_info;
+            code = code;
+            exists = exists;
+            touched = touched;
+            destroyed = destroyed;
+            storage_cleared = storage_cleared;
+            storage_wiped = storage_wiped;
+            warm_tx = warm_tx;
+            created_tx = created_tx;
+            read_index = read_index;
+            slots = slots
+          }
+    };
+}
+
+#[total]
+fn is_empty(info: &AccountInfo) -> bool
+    ensures { result ≡ specs.is_empty info.now }
+{
+    info.nonce == 0 && gas::same_word(info.balance, U256([0, 0, 0, 0])) && same_hash(&info.code_hash, &KECCAK_EMPTY)
+}
+
+#[inline(always)]
+#[total]
+fn seek(places: &Places, slots: &[Slot], tag: u32, key: U256) -> Option<usize>
+    requires { specs.FiledSlots places.now slots.now × (tag ≡ specs.key_tag places.now.keys key.field-0) }
+    ensures { result ≡ specs.place_by (specs.is_slot key.field-0) slots.now }
+{
+    let mut at = places.first(tag);
+    while let Some(place) = places.next(tag, &mut at) {
+        if place < slots.len() && gas::same_word(slots[place].key, key) {
+            return Some(place);
+        }
+    }
+    None
+}
+
+impl Account {
+    #[inline(always)]
+    #[total]
+    pub(super) fn new(address: &Address, loaded: Option<AccountInfo>, read_index: usize, keys: Keyed) -> Account
+        ensures { result ≡ specs.fresh_account address.now loaded read_index }
+    {
+        let info = match loaded {
+            Some(info) => info,
+            None => AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY },
+        };
+        Account {
+            address: *address,
+            info,
+            db_info: loaded,
+            code: None,
+            exists: loaded.is_some(),
+            touched: false,
+            destroyed: false,
+            storage_cleared: false,
+            storage_wiped: false,
+            warm_tx: 0,
+            created_tx: 0,
+            read_index,
+            slots: Vec::new(),
+            places: Places::with(keys),
+        }
+    }
+
+    #[inline]
+    #[total]
+    pub(super) fn find(&self, key: U256) -> Option<usize>
+        ensures place { result ≡ specs.place_by (specs.is_slot key.field-0) self.now.slots }
+        ensures only {
+            (place : _) (s : _) → get_elem? self.now.slots place ≡ Some s → specs.slot_name s ≡ key.field-0 → result ≡ Some place
+        }
+    {
+        seek(&self.places, self.slots.as_slice(), self.places.keys().tag_of_key(&key.0), key)
+    }
+
+    #[inline(always)]
+    pub(super) fn file(&mut self, slot: Slot) -> usize
+        total_if { length self.old.slots + 1 < 2 ^ 32 }
+        panics_only_if { 2 ^ 32 ≤ length self.old.slots + 1 }
+        ensures slots { self.new ≡ specs.with_filed slot self.old }
+        ensures place {
+            result ≡ specs.or_else (length self.old.slots) (specs.place_by (specs.is_slot slot.key.field-0) self.old.slots)
+        }
+        ensures held { specs.Names specs.slot_name slot.key.field-0 self.new.slots result }
+        ensures room { length self.new.slots < 2 ^ 32 }
+    {
+        let tag = self.places.keys().tag_of_key(&slot.key.0);
+        if let Some(place) = seek(&self.places, self.slots.as_slice(), tag, slot.key) {
+            return place;
+        }
+        let place = self.slots.len();
+        self.places.push(tag);
+        self.slots.push(slot);
+        place
+    }
+
+    #[total]
+    pub(super) fn cut(&mut self, count: usize)
+        ensures { self.new ≡ record self.old { slots = take count self.old.slots } }
+    {
+        if self.slots.len() <= count {
+            return;
+        }
+        self.slots.truncate(count);
+        self.places.clear();
+        let mut at = 0usize;
+        while at < self.slots.len() {
+            self.places.push(self.places.keys().tag_of_key(&self.slots[at].key.0));
+            at += 1;
+        }
+    }
+
+    #[total]
+    pub(super) fn settle(&mut self)
+        ensures { self.new ≡ specs.settled self.old }
+    {
+        self.touched = false;
+        if !self.destroyed && !is_empty(&self.info) {
+            self.exists = true;
+            return;
+        }
+        self.info = AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY };
+        self.code = None;
+        self.exists = false;
+        self.destroyed = false;
+        self.storage_cleared = true;
+        if self.db_info.is_some() {
+            self.storage_wiped = true;
+        }
+        let mut at = 0usize;
+        while at < self.slots.len() {
+            let slot = &mut self.slots[at];
+            slot.present = U256([0, 0, 0, 0]);
+            slot.db_value = U256([0, 0, 0, 0]);
+            at += 1;
+        }
+    }
+}

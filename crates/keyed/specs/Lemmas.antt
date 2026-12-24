@@ -2,3 +2,4 @@ pub mod Ring
 pub mod Filing
 pub mod Finding
 pub mod Walking
+pub mod Words

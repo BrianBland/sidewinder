@@ -1,16 +1,24 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.evm.crate.given use journal-world-cool-given, journal-world-impl-World-revert-given, journal-world-unstamp-given
-from Rattle.evm.specs use cooled, revert, unstamped
+from Rattle.evm.crate.given use
+    journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
+    journal-world-cool-given, journal-world-impl-World-revert-given, journal-world-seek_account-given,
+    journal-world-seek_fleeting-given, journal-world-unstamp-given
+from Rattle.evm.specs use cooled, emptied_slot, fleeting_name, key_tag, revert, slot_name, unstamped
+from Rattle.evm.specs.Lemmas.Filing use Left
 from Rattle.evm.specs.Lemmas.Grown use changed_to
-from RattleGenerated.Prelude use length, ◌-◌, ◌≡◌
+from Rattle.keyed.specs use left, tags
+from std.List use map
+from RattleGenerated.Prelude use length, take, ◌-◌, ◌≡◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
     loop-self = λ now.
-      revert now.checkpoint.undo_len now.checkpoint.logs_len now.self.old
-        ≡ revert now.checkpoint.undo_len now.checkpoint.logs_len now.args.self.old
+      (revert now.checkpoint.undo_len now.checkpoint.logs_len now.self.old
+          ≡ revert now.checkpoint.undo_len now.checkpoint.logs_len now.args.self.old)
+      × (map (λ a. a.address) now.fields_of-self.accounts ≡ map (λ a. a.address) now.args.self.old.accounts)
+      × (map fleeting_name now.fields_of-self.fleeting ≡ map fleeting_name now.args.self.old.fleeting)
 }
 
 abbrev pub journal-world-cool {𝓁} : journal-world-cool-given {𝓁, _}
@@ -23,4 +31,39 @@ abbrev pub journal-world-unstamp {𝓁} : journal-world-unstamp-given {𝓁, _}
 journal-world-unstamp = record {
     loop-at = λ now. now.accounts.old ≡ changed_to unstamped now.at now.args.accounts.old;
     loop-at-measure = λ now. length now.accounts - now.at
+}
+
+abbrev pub journal-account-seek {𝓁} : journal-account-seek-given {𝓁, _}
+journal-account-seek = record {
+    loop-places = λ now.
+      Left (map slot_name now.slots.now) now.key.field-0 (left now.places.now now.tag now.at);
+    loop-places-measure = λ now. length (left now.places now.tag now.at)
+}
+
+abbrev pub journal-world-seek_account {𝓁} : journal-world-seek_account-given {𝓁, _}
+journal-world-seek_account = record {
+    loop-places = λ now.
+      Left (map (λ a. a.address) now.accounts.now) now.address.now (left now.places.now now.tag now.at);
+    loop-places-measure = λ now. length (left now.places now.tag now.at)
+}
+
+abbrev pub journal-world-seek_fleeting {𝓁} : journal-world-seek_fleeting-given {𝓁, _}
+journal-world-seek_fleeting = record {
+    loop-places = λ now.
+      Left (map fleeting_name now.fleeting.now) (now.address.now, now.key.field-0) (left now.places.now now.tag now.at);
+    loop-places-measure = λ now. length (left now.places now.tag now.at)
+}
+
+abbrev pub journal-account-impl-Account-cut {𝓁} : journal-account-impl-Account-cut-given {𝓁, _}
+journal-account-impl-Account-cut = record {
+    loop-at = λ now.
+      tags now.fields_of-self.places
+        ≡ map (key_tag now.fields_of-self.places.keys) (take now.at (map slot_name now.fields_of-self.slots));
+    loop-at-measure = λ now. length now.fields_of-self.slots - now.at
+}
+
+abbrev pub journal-account-impl-Account-settle {𝓁} : journal-account-impl-Account-settle-given {𝓁, _}
+journal-account-impl-Account-settle = record {
+    loop-at = λ now. now.fields_of-self.slots ≡ changed_to emptied_slot now.at now.args.self.old.slots;
+    loop-at-measure = λ now. length now.fields_of-self.slots - now.at
 }

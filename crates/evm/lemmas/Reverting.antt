@@ -4,8 +4,9 @@ from Rattle.evm.types use journal-Undo as Undo
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
-from RattleGenerated.Prelude use List, Some, [], drop, length, refl, take, ℕ, ⊤, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
-from native.List use drop-append_of_le, drop_of_length-le, get_elem?, length-take_of_le, take-append_of_le, take_of_length-le
+from RattleGenerated.Prelude use List, Some, ℕ, [], drop, length, refl, take, ⊤, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use
+    drop-append_of_le, drop_of_length-le, get_elem?, length-take_of_le, take-append_of_le, take_of_length-le
 from std.Path use ap, sym, ◌∙◌
 
 pub undone_over : (entry : Undo) (w : World) (undo : List Undo)

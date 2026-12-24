@@ -7,7 +7,7 @@ mod places;
 #[cfg(test)]
 mod tests;
 
-pub use places::Places;
+pub use places::{same_address, same_hash, Places};
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, Keyed>;
 pub type HashSet<K> = std::collections::HashSet<K, Keyed>;

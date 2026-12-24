@@ -1,0 +1,408 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.evm.specs use
+    Account, Filed, World, added, adjust, after, cooled, emptied_slot, find_by, fleeting_name, fresh_slot, is_account,
+    is_fleeting, is_slot, load_slot, place_by, place_in, slot_name, slot_place, undone, unless_held, unstamped,
+    with_filed
+from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.evm.specs.Lemmas.Grown use adjust_at
+from Rattle.gas.specs use same
+from Rattle.keyed.specs use Has, tags
+from Rattle.keyed.types use Keyed, places-Places as Places
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], cond, eqb, false, inl, inr, length, refl, take, true, ◌++◌, ◌+◌, ◌<◌, ◌^◌,
+    ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, length-append, length-map, set
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub same_lists : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same_lists a b e = same_if_list_eq eqb a b e (λ x y h. grind)
+
+pub same_self : (a : List ℕ) → same a a ≡ true
+same_self [] = refl
+same_self (x ∷ xs) = grind (same_self xs)
+
+mod _ {A K : Type 0} (name : A → K) where
+  pub named_at : (i : ℕ) (xs : List A) (x : A) → get_elem? xs i ≡ Some x → get_elem? (map name xs) i ≡ Some (name x)
+  named_at _ [] _ found = absurd (grind only found)
+  named_at zero (y ∷ _) x found = grind only found
+  named_at (suc i) (_ ∷ xs) x found = named_at i xs x found
+
+  pub at_named : (i : ℕ) (xs : List A) (k : K)
+      → get_elem? (map name xs) i ≡ Some k
+      → (x : A) × (get_elem? xs i ≡ Some x) × (name x ≡ k)
+  at_named _ [] _ found = absurd (grind only found)
+  at_named zero (y ∷ _) k found = (y, refl, some-injective _ _ found)
+  at_named (suc i) (_ ∷ xs) k found = at_named i xs k found
+
+  pub named_push : (xs : List A) (x : A) → map name (xs ++ [ x ]) ≡ map name xs ++ [ name x ]
+  named_push [] _ = refl
+  named_push (y ∷ xs) x = ap (λ rest. name y ∷ rest) (named_push xs x)
+
+  pub all_renamed : (f : A → A) → ((x : A) → name (f x) ≡ name x) → (xs : List A) → map name (map f xs) ≡ map name xs
+  all_renamed _ _ [] = refl
+  all_renamed f same (x ∷ xs) = λ i. same x i ∷ all_renamed f same xs i
+
+  pub kept_name : (f : A → A)
+      → ((x : A) → name (f x) ≡ name x)
+      → (i : ℕ) (xs : List A)
+      → map name (adjust i f xs) ≡ map name xs
+  kept_name _ _ _ [] = refl
+  kept_name _ same zero (x ∷ xs) = ap (λ it. it ∷ map name xs) (same x)
+  kept_name f same (suc i) (x ∷ xs) = ap (λ rest. name x ∷ rest) (kept_name f same i xs)
+
+  pub renamed : (i : ℕ) (xs : List A) (x y : A)
+      → get_elem? xs i ≡ Some x
+      → name y ≡ name x
+      → map name (set xs i y) ≡ map name xs
+  renamed _ [] _ _ found _ = absurd (grind only found)
+  renamed zero (z ∷ xs) x y found is =
+      ap (λ it. it ∷ map name xs) (is ∙ ap name (sym (some-injective _ _ found)))
+  renamed (suc i) (z ∷ xs) x y found is = ap (λ rest. name z ∷ rest) (renamed i xs x y found is)
+
+  pub named_take : (n : ℕ) (xs : List A) → map name (take n xs) ≡ take n (map name xs)
+  named_take zero _ = refl
+  named_take (suc _) [] = refl
+  named_take (suc n) (x ∷ xs) = ap (λ rest. name x ∷ rest) (named_take n xs)
+
+mod _ {K : Type 0} where
+  pub in_take : (n i : ℕ) (xs : List K) (k : K) → get_elem? (take n xs) i ≡ Some k → get_elem? xs i ≡ Some k
+  in_take zero _ _ _ found = absurd (grind only found)
+  in_take (suc _) _ [] _ found = absurd (grind only found)
+  in_take (suc _) zero (_ ∷ _) _ found = found
+  in_take (suc n) (suc i) (_ ∷ xs) k found = in_take n i xs k found
+
+  pub take_next : (n : ℕ) (xs : List K) (k : K) → get_elem? xs n ≡ Some k → take (suc n) xs ≡ take n xs ++ [ k ]
+  take_next _ [] _ found = absurd (grind only found)
+  take_next zero (y ∷ xs) k found = ap (λ it. it ∷ []) (some-injective _ _ found)
+  take_next (suc n) (y ∷ xs) k found = ap (λ rest. y ∷ rest) (take_next n xs k found)
+
+  pub push_at : (i : ℕ) (xs : List K) (x k : K)
+      → get_elem? (xs ++ [ x ]) i ≡ Some k
+      → (get_elem? xs i ≡ Some k) ⊎ ((i ≡ length xs) × (k ≡ x))
+  push_at zero [] x k found = inr (refl, sym (some-injective _ _ found))
+  push_at (suc _) [] _ _ found = absurd (grind only found)
+  push_at zero (_ ∷ _) _ _ found = inl found
+  push_at (suc i) (_ ∷ xs) x k found =
+      elim (push_at i xs x k found) [ inl old ↦ inl old | inr new ↦ inr (ap suc new.0, new.1) ]
+
+  abbrev pub Left : List K → K → List ℕ → Type 0
+  Left names key rest = (place : ℕ) → get_elem? names place ≡ Some key → Has place rest
+
+  pub left_next : (names : List K) (key : K) (place : ℕ) (before rest : List ℕ)
+      → Left names key before
+      → before ≡ place ∷ rest
+      → (get_elem? names place ≡ Some key → ⊥)
+      → Left names key rest
+  left_next names key place before rest held is not_here other found =
+      elim (subst (Has other) is (held other found)) [
+        inl here ↦ absurd (not_here (ap (get_elem? names) here ∙ found))
+        | inr later ↦ later
+      ]
+
+mod _ {K : Type 0} (tag : Keyed → K → ℕ) where
+  pub left_start : (places : Places) (names : List K) (key : K) (rest : List ℕ)
+      → Filed tag places names
+      → ((place : ℕ) → get_elem? (tags places) place ≡ Some (tag places.keys key) → Has place rest)
+      → Left names key rest
+  left_start places names key rest filed complete place found =
+      complete place (ap (λ all. get_elem? all place) filed.tagged ∙ named_at (tag places.keys) place names key found)
+
+  pub filed_none : (places : Places) → tags places ≡ [] → Filed tag places []
+  filed_none places none =
+      record { tagged = none; apart = λ _ _ _ found _. absurd (grind only found); room = grind }
+
+  pub filed_push : (places new : Places) (names : List K) (key : K)
+      → Filed tag places names
+      → tags new ≡ tags places ++ [ tag places.keys key ]
+      → new.keys ≡ places.keys
+      → length (tags places) + 1 < 2 ^ 32
+      → ((i : ℕ) → get_elem? names i ≡ Some key → ⊥)
+      → Filed tag new (names ++ [ key ])
+  filed_push places new names key filed all keys room fresh =
+      record {
+        tagged =
+          all ∙ ap (λ old. old ++ [ tag places.keys key ]) filed.tagged ∙ sym (named_push (tag places.keys) names key)
+            ∙ ap (λ k. map (tag k) (names ++ [ key ])) (sym keys);
+        apart = λ i j k one two.
+          elim (push_at i names key k one) [
+            inl old ↦
+              elim (push_at j names key k two) [
+                inl other ↦ filed.apart i j k old other
+                | inr last ↦ absurd (fresh i (old ∙ ap (λ it. Some it) last.1))
+              ]
+            | inr first ↦
+              elim (push_at j names key k two) [
+                inl other ↦ absurd (fresh j (other ∙ ap (λ it. Some it) first.1))
+                | inr last ↦ first.0 ∙ sym last.0
+              ]
+          ];
+        room =
+          grind only (room, ap length filed.tagged, length-map names (tag places.keys), length-append names [ key ])
+      }
+
+  pub filed_cut : (places new : Places) (names : List K) (n : ℕ)
+      → Filed tag places names
+      → tags new ≡ map (tag new.keys) (take n names)
+      → length (take n names) ≤ length names
+      → Filed tag new (take n names)
+  filed_cut places new names n filed all short =
+      record {
+        tagged = all;
+        apart = λ i j k one two. filed.apart i j k (in_take n i names k one) (in_take n j names k two);
+        room = omega only (short, filed.room)
+      }
+
+pub shorter : {A : Type 0} (n : ℕ) (xs : List A) → length (take n xs) ≤ length xs
+shorter zero _ = omega
+shorter (suc _) [] = omega
+shorter (suc n) (_ ∷ xs) = omega only (shorter n xs)
+
+pub took_all : {A : Type 0} (n : ℕ) (xs : List A) → length xs ≤ n → take n xs ≡ xs
+took_all zero [] _ = refl
+took_all zero (_ ∷ _) short = absurd (omega only short)
+took_all (suc _) [] _ = refl
+took_all (suc n) (x ∷ xs) short = ap (λ rest. x ∷ rest) (took_all n xs (omega only short))
+
+mod _ {K : Type 0} (tag : Keyed → K → ℕ) where
+  pub refile_next : (names : List K) (n next : ℕ) (key : K) (places new : Places)
+      → tags places ≡ map (tag places.keys) (take n names)
+      → get_elem? names n ≡ Some key
+      → tags new ≡ tags places ++ [ tag places.keys key ]
+      → new.keys ≡ places.keys
+      → next ≡ n + 1
+      → tags new ≡ map (tag new.keys) (take next names)
+  refile_next names n next key places new before found all kept is =
+      let count : suc n ≡ next = omega only is in
+      all ∙ ap (λ old. old ++ [ tag places.keys key ]) before ∙ sym (named_push (tag places.keys) (take n names) key)
+        ∙ ap (map (tag places.keys)) (sym (take_next n names key found)) ∙ ap (λ k. map (tag k) (take (suc n) names)) (sym kept)
+        ∙ ap (λ m. map (tag new.keys) (take m names)) count
+
+mod _ {A K : Type 0} (name : A → K) (key : K) (test : A → Bool)
+    (yes : (x : A) → name x ≡ key → test x ≡ true) (only : (x : A) → test x ≡ true → name x ≡ key) where
+  pub sought_none : (xs : List A) → ((i : ℕ) → get_elem? (map name xs) i ≡ Some key → ⊥) → place_by test xs ≡ None
+  sought_none [] _ = refl
+  sought_none (x ∷ xs) none =
+      let later = sought_none xs (λ i found. none (suc i) found) in
+      go (test x) refl later
+    where
+      go : (hit : Bool) → test x ≡ hit → place_by test xs ≡ None → cond hit (Some 0) (after (place_by test xs)) ≡ None
+      go true here _ = absurd (none zero (ap (λ it. Some it) (only x here)))
+      go false _ later = ap after later
+
+  pub sought : (xs : List A) (place : ℕ) (x : A)
+      → get_elem? xs place ≡ Some x
+      → test x ≡ true
+      → ((i j : ℕ) (k : K) → get_elem? (map name xs) i ≡ Some k → get_elem? (map name xs) j ≡ Some k → i ≡ j)
+      → place_by test xs ≡ Some place
+  sought [] _ _ found _ _ = absurd (grind only found)
+  sought (y ∷ xs) zero x found hit _ =
+      ap (λ it. cond it (Some 0) (after (place_by test xs))) (ap test (some-injective _ _ found) ∙ hit)
+  sought (y ∷ xs) (suc place) x found hit apart =
+      let there = named_at name place xs x found in
+      let later = sought xs place x found hit (λ i j k one two. grind only (apart (suc i) (suc j) k one two)) in
+      go (test y) refl there later
+    where
+      go : (first : Bool)
+          → test y ≡ first
+          → get_elem? (map name xs) place ≡ Some (name x)
+          → place_by test xs ≡ Some place
+          → cond first (Some 0) (after (place_by test xs)) ≡ Some (suc place)
+      go true here there _ =
+          absurd (grind only (apart zero (suc place) key (ap (λ it. Some it) (only y here)) (there ∙ ap (λ it. Some it) (only x hit))))
+      go false _ _ later = ap after later
+
+  none_later : (hit : Bool) (o : Option ℕ) → cond hit (Some 0) (after o) ≡ None → (hit ≡ false) × (o ≡ None)
+  none_later true _ e = absurd (grind only e)
+  none_later false None _ = (refl, refl)
+  none_later false (Some _) e = absurd (grind only e)
+
+  pub missing : (xs : List A) (i : ℕ) → place_by test xs ≡ None → get_elem? (map name xs) i ≡ Some key → ⊥
+  missing [] _ _ found = grind only found
+  missing (x ∷ xs) zero none found =
+      grind only ((none_later (test x) (place_by test xs) none).0, yes x (some-injective _ _ found))
+  missing (x ∷ xs) (suc i) none found = missing xs i (none_later (test x) (place_by test xs) none).1 found
+
+  pub place_there : (xs : List A) (place : ℕ) → place_by test xs ≡ Some place → (x : A) × (get_elem? xs place ≡ Some x) × (name x ≡ key)
+  place_there [] _ found = absurd (grind only found)
+  place_there (x ∷ xs) place found = go (place_there xs) (test x) refl place found
+    where
+      up : (o : Option ℕ) (p : ℕ)
+          → after o ≡ Some p
+          → ((q : ℕ) → o ≡ Some q → (y : A) × (get_elem? xs q ≡ Some y) × (name y ≡ key))
+          → (y : A) × (get_elem? (x ∷ xs) p ≡ Some y) × (name y ≡ key)
+      up None _ e _ = absurd (grind only e)
+      up (Some q) p e later =
+          subst (λ at. (y : A) × (get_elem? (x ∷ xs) at ≡ Some y) × (name y ≡ key)) (some-injective _ _ e) (later q refl)
+      go : ((q : ℕ) → place_by test xs ≡ Some q → (y : A) × (get_elem? xs q ≡ Some y) × (name y ≡ key))
+          → (hit : Bool)
+          → test x ≡ hit
+          → (p : ℕ)
+          → cond hit (Some 0) (after (place_by test xs)) ≡ Some p
+          → (y : A) × (get_elem? (x ∷ xs) p ≡ Some y) × (name y ≡ key)
+      go _ true here p e =
+          subst (λ at. (y : A) × (get_elem? (x ∷ xs) at ≡ Some y) × (name y ≡ key)) (some-injective _ _ e) (x, refl, only x here)
+      go later false _ p e = up (place_by test xs) p e later
+
+pub is_slot_yes : (key : List ℕ) (s : Slot) → slot_name s ≡ key → is_slot key s ≡ true
+is_slot_yes key s is = ap (λ it. same it key) is ∙ same_self key
+
+pub is_slot_only : (key : List ℕ) (s : Slot) → is_slot key s ≡ true → slot_name s ≡ key
+is_slot_only key s = same_lists s.key.field-0 key
+
+pub is_account_yes : (address : List ℕ) (a : Account) → a.address ≡ address → is_account address a ≡ true
+is_account_yes address a is = ap (λ it. same it address) is ∙ same_self address
+
+pub is_account_only : (address : List ℕ) (a : Account) → is_account address a ≡ true → a.address ≡ address
+is_account_only address a = same_lists a.address address
+
+pub is_fleeting_yes : (address key : List ℕ) (s : Fleeting) → fleeting_name s ≡ (address, key) → is_fleeting address key s ≡ true
+is_fleeting_yes address key s is =
+    grind only (ap (λ it. same it.0 address) is ∙ same_self address, ap (λ it. same it.1 key) is ∙ same_self key)
+
+pub is_fleeting_only : (address key : List ℕ) (s : Fleeting) → is_fleeting address key s ≡ true → fleeting_name s ≡ (address, key)
+is_fleeting_only address key s hit =
+    let first = same_lists s.address address (grind only hit) in
+    let second = same_lists s.key key (grind only hit) in
+    λ i. (first i, second i)
+
+pub same_accounts : (i : ℕ) (xs : List Account) (x y : Account)
+    → get_elem? xs i ≡ Some x
+    → y.address ≡ x.address
+    → map (λ a. a.address) (set xs i y) ≡ map (λ a. a.address) xs
+same_accounts = renamed (λ a. a.address)
+
+pub same_slots : (i : ℕ) (xs : List Slot) (x y : Slot)
+    → get_elem? xs i ≡ Some x
+    → y.key ≡ x.key
+    → map slot_name (set xs i y) ≡ map slot_name xs
+same_slots i xs x y found is = renamed slot_name i xs x y found (ap (λ k. k.field-0) is)
+
+pub same_fleeting : (i : ℕ) (xs : List Fleeting) (x y : Fleeting)
+    → get_elem? xs i ≡ Some x
+    → fleeting_name y ≡ fleeting_name x
+    → map fleeting_name (set xs i y) ≡ map fleeting_name xs
+same_fleeting = renamed fleeting_name
+
+pub cooled_names : (xs : List Slot) → map slot_name (map cooled xs) ≡ map slot_name xs
+cooled_names = all_renamed slot_name cooled (λ _. refl)
+
+pub emptied_names : (xs : List Slot) → map slot_name (map emptied_slot xs) ≡ map slot_name xs
+emptied_names = all_renamed slot_name emptied_slot (λ _. refl)
+
+pub unstamped_names : (xs : List Account) → map (λ a. a.address) (map unstamped xs) ≡ map (λ a. a.address) xs
+unstamped_names = all_renamed (λ a. a.address) unstamped (λ _. refl)
+
+abbrev pub account_names : World → List (List ℕ)
+account_names w = map (λ a. a.address) w.accounts
+
+abbrev pub fleeting_names : World → List (List ℕ × List ℕ)
+fleeting_names w = map fleeting_name w.fleeting
+
+pub undone_names : (entry : Undo) (w : World)
+    → (account_names (undone entry w) ≡ account_names w) × (fleeting_names (undone entry w) ≡ fleeting_names w)
+undone_names (AccountWarmed i) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (SlotWarmed i _) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Balance i _) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Nonce i _) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Code i _) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Storage i _ _ _) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Transient p _) w = (refl, kept_name _ _ (λ _. refl) p w.fleeting)
+undone_names (Touched i) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Created i _ _ _) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+undone_names (Destroyed i) w = (kept_name _ _ (λ _. refl) i w.accounts, refl)
+
+pub undone_kept : (entry : Undo) (w v : World)
+    → undone entry w ≡ v
+    → (account_names v ≡ account_names w) × (fleeting_names v ≡ fleeting_names w)
+undone_kept entry w v is = subst (λ it. (account_names it ≡ account_names w) × (fleeting_names it ≡ fleeting_names w)) is (undone_names entry w)
+
+mod _ {A K : Type 0} (tag : Keyed → K → ℕ) (name : A → K) (key : K) (test : A → Bool)
+    (yes : (x : A) → name x ≡ key → test x ≡ true) (only : (x : A) → test x ≡ true → name x ≡ key) where
+  pub filed_grow : (places new : Places) (xs after : List A) (x : A)
+      → Filed tag places (map name xs)
+      → after ≡ xs ++ [ x ]
+      → name x ≡ key
+      → None ≡ place_by test xs
+      → tags new ≡ tags places ++ [ tag places.keys key ]
+      → new.keys ≡ places.keys
+      → length (tags places) + 1 < 2 ^ 32
+      → Filed tag new (map name after)
+  filed_grow places new xs after x filed is named none all keys room =
+      subst (Filed tag new)
+        (ap (λ k. map name xs ++ [ k ]) (sym named) ∙ sym (named_push name xs x) ∙ ap (map name) (sym is))
+        (filed_push tag places new (map name xs) key filed all keys room (λ i. missing name key test yes only xs i (sym none)))
+
+mod _ {A : Type 0} where
+  pub set_there : (i : ℕ) (xs : List A) (x y : A) → get_elem? xs i ≡ Some x → get_elem? (set xs i y) i ≡ Some y
+  set_there _ [] _ _ found = absurd (grind only found)
+  set_there zero (_ ∷ _) _ _ _ = refl
+  set_there (suc i) (_ ∷ xs) x y found = set_there i xs x y found
+
+  pub set_itself : (i : ℕ) (xs : List A) (x : A) → get_elem? xs i ≡ Some x → set xs i x ≡ xs
+  set_itself _ [] _ found = absurd (grind only found)
+  set_itself zero (y ∷ xs) x found = ap (λ it. it ∷ xs) (sym (some-injective _ _ found))
+  set_itself (suc i) (y ∷ xs) x found = ap (λ rest. y ∷ rest) (set_itself i xs x found)
+
+  after_some : (o : Option ℕ) (p : ℕ) → after o ≡ Some p → (q : ℕ) × (o ≡ Some q) × (p ≡ suc q)
+  after_some None _ e = absurd (grind only e)
+  after_some (Some q) p e = (q, refl, sym (some-injective _ _ e))
+
+  after_none : (o : Option ℕ) → after o ≡ None → o ≡ None
+  after_none None _ = refl
+  after_none (Some _) e = absurd (grind only e)
+
+  pub found_by : (test : A → Bool) (xs : List A) (p : ℕ) (x : A)
+      → place_by test xs ≡ Some p
+      → get_elem? xs p ≡ Some x
+      → find_by test xs ≡ Some x
+  found_by _ [] _ _ place _ = absurd (grind only place)
+  found_by test (y ∷ xs) p x place there =
+      go (test y) p place there (λ q later at. found_by test xs q x later at)
+    where
+      go : (hit : Bool) (p : ℕ)
+          → cond hit (Some 0) (after (place_by test xs)) ≡ Some p
+          → get_elem? (y ∷ xs) p ≡ Some x
+          → ((q : ℕ) → place_by test xs ≡ Some q → get_elem? xs q ≡ Some x → find_by test xs ≡ Some x)
+          → cond hit (Some y) (find_by test xs) ≡ Some x
+      go true p place there _ =
+          subst (λ at. get_elem? (y ∷ xs) at ≡ Some x) (sym (some-injective _ _ place)) there
+      go false p place there later =
+          let more = after_some (place_by test xs) p place in
+          later more.0 more.1 (subst (λ at. get_elem? (y ∷ xs) at ≡ Some x) more.2 there)
+
+  pub none_by : (test : A → Bool) (xs : List A) → place_by test xs ≡ None → find_by test xs ≡ None
+  none_by _ [] _ = refl
+  none_by test (y ∷ xs) none = go (test y) none (none_by test xs)
+    where
+      go : (hit : Bool)
+          → cond hit (Some 0) (after (place_by test xs)) ≡ None
+          → (place_by test xs ≡ None → find_by test xs ≡ None)
+          → cond hit (Some y) (find_by test xs) ≡ None
+      go true none _ = absurd (grind only none)
+      go false none later = later (after_none (place_by test xs) none)
+
+pub slot_filed : (w after : World) (i : ℕ) (a : Account) (key v : U256) (from_base : Bool)
+    → get_elem? w.accounts i ≡ Some a
+    → after ≡ record w { accounts = set w.accounts i (with_filed (fresh_slot key v from_base) a) }
+    → after ≡ unless_held (slot_place i key.field-0 w) (load_slot i key v from_base) w
+slot_filed w new i a key v from_base found is =
+    is ∙ go (place_by (is_slot key.field-0) a.slots)
+      ∙ ap (λ o. unless_held (place_in key.field-0 o) (load_slot i key v from_base) w) (sym found)
+  where
+    go : (o : Option ℕ)
+        → record w { accounts = set w.accounts i (record a { slots = added o (fresh_slot key v from_base) a.slots }) }
+          ≡ unless_held o (load_slot i key v from_base) w
+    go None =
+        ap (λ all. record w { accounts = all })
+          (sym (adjust_at i (λ it. record it { slots = it.slots ++ [ fresh_slot key v from_base ] }) w.accounts a found))
+    go (Some _) = ap (λ all. record w { accounts = all }) (set_itself i w.accounts a found)
+
+pub last_there : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ [ x ]) (length xs) ≡ Some x
+last_there [] _ = refl
+last_there (_ ∷ xs) x = last_there xs x

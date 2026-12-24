@@ -3,7 +3,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.keyed.crate.needs use
-    places-impl-Places-clear-invariant_of-self-goal, places-impl-Places-clear-loop-at-preserved-goal,
+    places-impl-Places-clear-invariant_of-self-2-goal, places-impl-Places-clear-loop-at-preserved-goal,
     places-impl-Places-first-returns-clause-complete-goal, places-impl-Places-next-loop-at-preserved-goal,
     places-impl-Places-next-loop-at-smaller-goal, places-impl-Places-next-returns-then-cell-eq0-clause-goes_on-goal,
     places-impl-Places-next-returns-then-shr-truncating_cast-clause-goes_on-goal,
@@ -13,19 +13,20 @@ from Rattle.keyed.crate.needs use
     places-impl-Places-widen-invariant_of-self-goal, places-impl-Places-widen-loop-at-init-goal,
     places-impl-Places-widen-loop-at-preserved-goal, places-impl-Places-widen-put-requires-goal,
     places-put-loop-cells-init-goal, places-put-loop-cells-preserved-goal, places-put-loop-cells-smaller-goal,
-    places-put-returns-goal
+    places-put-returns-goal, places-same_address-returns-goal, places-same_hash-returns-goal
 from Rattle.keyed.specs use
     Has, Power, Sound, entry, free, home, left, number_of, path, placed, ring, tag_of, tags, tags_in, zeros
 from Rattle.keyed.specs.Lemmas.Filing use length_set
 from Rattle.keyed.specs.Lemmas.Finding use complete, rightful, sound_push, sound_widened, tags_length
 from Rattle.keyed.specs.Lemmas.Ring use at_bound
+from Rattle.keyed.specs.Lemmas.Words use address_only, bytes_of, hash_only
 from Rattle.keyed.specs.Lemmas.Walking use
     Refilling, cell_is, cleared, clearing, emptied, fewer, free_here, free_next, got, has_room, left_end, left_step,
     masked, numbered_at, ready_same, ready_wide, refilling_cell, refilling_done, refilling_start, refilling_zero,
     refilling_zero_in, roomy, zeros_replicate
 from RattleGenerated.Prelude use
-    Some, ℕ, [], bit_and, cond, drop, eqb, false, inl, inr, length, true, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
-    ◌≢◌
+    Some, ℕ, [], bit_and, cond, drop, eqb, false, inl, inr, length, true, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌,
+    ◌≡◌, ◌≢◌
 from RattleLanguage.Target use address_space
 from native.List use get_elem?, set
 from native.Nat use mod-eq_of_lt
@@ -240,11 +241,23 @@ places-impl-Places-clear-loop-at-preserved known =
     let at = known.loop-at.at in
     let made : known.borrow-deref_mut.new ≡ set cells at 0 = grind in
     (made
-      ∙ clearing old cells at known.loop-at.invariant.0 (omega only (known.loop-at-test.is, known.len.ensures.value, known.loop-at.invariant.1))
+      ∙ clearing old cells at known.loop-at.invariant.0 (omega only (known.loop-at-test.is, known.len-2.ensures.value, known.loop-at.invariant.1))
       ∙ ap (λ n. zeros n ++ drop n old) (sym known.at.is), ap length made ∙ length_set cells at 0 ∙ known.loop-at.invariant.1)
 
-pub places-impl-Places-clear-invariant_of-self {𝓁} : places-impl-Places-clear-invariant_of-self-goal {𝓁}
-places-impl-Places-clear-invariant_of-self known =
+pub places-impl-Places-clear-invariant_of-self-2 {𝓁} : places-impl-Places-clear-invariant_of-self-2-goal {𝓁}
+places-impl-Places-clear-invariant_of-self-2 known =
     let old = known.args.self.old in
-    let made = cleared old.cells known.loop-at.self-cells known.loop-at.at known.loop-at.invariant.0 (omega only (known.loop-at-test.is, known.len.ensures.value)) known.loop-at.invariant.1 in
+    let made = cleared old.cells known.loop-at.self-cells known.loop-at.at known.loop-at.invariant.0 (omega only (known.loop-at-test.is, known.len-2.ensures.value)) known.loop-at.invariant.1 in
     record { sound = emptied old.cells known.loop-at.self-cells old.used known.ranges.self-invariant.sound made }
+
+pub places-same_address-returns {𝓁} : places-same_address-returns-goal {𝓁}
+places-same_address-returns known =
+    address_only known.args.left.now known.args.right.now _ known.ranges.left-length known.ranges.right-length
+      (bytes_of _ known.ranges.left-items) (bytes_of _ known.ranges.right-items)
+      (λ i. (eqb (known.word.ensures.value i) (known.word-2.ensures.value i) && eqb (known.word-3.ensures.value i) (known.word-4.ensures.value i)) && eqb (known.word-5.ensures.value i) (known.word-6.ensures.value i))
+
+pub places-same_hash-returns {𝓁} : places-same_hash-returns-goal {𝓁}
+places-same_hash-returns known =
+    hash_only known.args.left.now known.args.right.now _ known.ranges.left-length known.ranges.right-length
+      (bytes_of _ known.ranges.left-items) (bytes_of _ known.ranges.right-items)
+      (λ i. ((eqb (known.word.ensures.value i) (known.word-2.ensures.value i) && eqb (known.word-3.ensures.value i) (known.word-4.ensures.value i)) && eqb (known.word-5.ensures.value i) (known.word-6.ensures.value i)) && eqb (known.word-7.ensures.value i) (known.word-8.ensures.value i))

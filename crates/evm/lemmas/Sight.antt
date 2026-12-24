@@ -8,7 +8,7 @@ from Rattle.evm.specs.Lemmas.Grown use find_grown, grown_at
 from Rattle.evm.types use journal-Slot as Slot
 from Rattle.gas.specs use same
 from Rattle.u256.types use U256
-from RattleGenerated.Prelude use List, cond, eqb, false, refl, true, ℕ, ◌&&◌, ◌||◌, ◌≡◌
+from RattleGenerated.Prelude use List, ℕ, cond, eqb, false, refl, true, ◌&&◌, ◌||◌, ◌≡◌
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub same_lists : (a b : List ℕ) → same a b ≡ true → a ≡ b

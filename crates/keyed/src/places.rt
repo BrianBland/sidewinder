@@ -14,9 +14,9 @@ fn fold(left: u64, right: u64) -> u64
 }
 
 #[inline(always)]
-fn word(bytes: &[u8; 20], at: usize) -> u64
+fn word<const N: usize>(bytes: &[u8; N], at: usize) -> u64
     total_if { ⊤ }
-    panics_only_if { 12 < at }
+    panics_only_if { N < at + 8 }
     ensures { result ≡ specs.word bytes.now at }
 {
     u64::from_le_bytes([
@@ -29,6 +29,25 @@ fn word(bytes: &[u8; 20], at: usize) -> u64
         bytes[at + 6],
         bytes[at + 7],
     ])
+}
+
+#[inline(always)]
+#[total]
+pub fn same_address(left: &[u8; 20], right: &[u8; 20]) -> bool
+    ensures { result ≡ specs.same_bytes left.now right.now }
+{
+    (word(left, 0) == word(right, 0)) & (word(left, 8) == word(right, 8)) & (word(left, 12) == word(right, 12))
+}
+
+#[inline(always)]
+#[total]
+pub fn same_hash(left: &[u8; 32], right: &[u8; 32]) -> bool
+    ensures { result ≡ specs.same_bytes left.now right.now }
+{
+    (word(left, 0) == word(right, 0))
+        & (word(left, 8) == word(right, 8))
+        & (word(left, 16) == word(right, 16))
+        & (word(left, 24) == word(right, 24))
 }
 
 impl Keyed {
@@ -90,7 +109,16 @@ impl Places {
     pub fn new() -> Places
         ensures { specs.tags result ≡ [] }
     {
-        Places { cells: Vec::new(), used: 0, keys: Keyed::default() }
+        Places::with(Keyed::default())
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn with(keys: Keyed) -> Places
+        ensures tags { specs.tags result ≡ [] }
+        ensures keys { result.keys ≡ keys }
+    {
+        Places { cells: Vec::new(), used: 0, keys }
     }
 
     #[inline(always)]
@@ -183,6 +211,14 @@ impl Places {
         ensures tags { specs.tags self.new ≡ [] }
         ensures keys { self.new.keys ≡ self.old.keys }
     {
+        if self.used == 0 {
+            return;
+        }
+        if self.cells.len() / 16 > self.used {
+            self.cells = Vec::new();
+            self.used = 0;
+            return;
+        }
         let mut at = 0usize;
         while at < self.cells.len() {
             self.cells[at] = 0;

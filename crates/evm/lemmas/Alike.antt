@@ -3,7 +3,7 @@ from Rattle.evm.specs.Lemmas.Grown use Grown, grown_refl, grown_trans
 from Rattle.evm.types use
     journal-Fleeting as Fleeting, journal-Slot as Slot, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode
 from Rattle.u256.types use U256
-from RattleGenerated.Prelude use Bool, List, Option, cond, eqb, false, refl, ℕ, ⊤, ◌≡◌
+from RattleGenerated.Prelude use Bool, List, Option, ℕ, cond, eqb, false, refl, ◌≡◌
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub record SlotLook : Type 0 where

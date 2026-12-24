@@ -1,23 +1,87 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.evm.types use
-    journal-Account, journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, journal-world-World, types-AccountInfo as AccountInfo, types-Bytecode as Bytecode, types-Log as Log
+    journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, types-AccountInfo as AccountInfo,
+    types-Bytecode as Bytecode, types-Log as Log
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.gas.specs use same
+pub from Rattle.keyed.specs use address_tag, both_tag, key_tag
+from Rattle.keyed.specs use tags
+from Rattle.keyed.types use Keyed, places-Places as Places
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌,
-    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 from std.List use map
 
 pub mod Lemmas
 
-abbrev pub Account : Type 0
-Account = journal-Account ⊤
+pub record Account : Type 0 where
+  pub address : List ℕ
+  pub info : AccountInfo
+  pub db_info : Option AccountInfo
+  pub code : Option Bytecode
+  pub exists : Bool
+  pub touched : Bool
+  pub destroyed : Bool
+  pub storage_cleared : Bool
+  pub storage_wiped : Bool
+  pub warm_tx : ℕ
+  pub created_tx : ℕ
+  pub read_index : ℕ
+  pub slots : List Slot
 
-abbrev pub World : Type 0
-World = journal-world-World ⊤
+pub record World : Type 0 where
+  pub accounts : List Account
+  pub undo : List Undo
+  pub logs : List Log
+  pub fleeting : List Fleeting
+  pub tx : ℕ
+
+pub record Filed {K : Type 0} (tag : Keyed → K → ℕ) (places : Places) (names : List K) : Type 0 where
+  pub tagged : tags places ≡ map (tag places.keys) names
+  pub apart : (i j : ℕ) (k : K) → get_elem? names i ≡ Some k → get_elem? names j ≡ Some k → i ≡ j
+  pub room : length names < 2 ^ 32
+
+abbrev pub slot_name : Slot → List ℕ
+slot_name s = s.key.field-0
+
+abbrev pub FiledSlots : Places → List Slot → Type 0
+FiledSlots places slots = Filed key_tag places (map slot_name slots)
+
+abbrev pub FiledAccounts : Places → List Account → Type 0
+FiledAccounts places accounts = Filed address_tag places (map (λ a. a.address) accounts)
+
+abbrev pub fleeting_name : Fleeting → List ℕ × List ℕ
+fleeting_name s = (s.address, s.key)
+
+abbrev pub FiledFleeting : Places → List Fleeting → Type 0
+FiledFleeting places fleeting = Filed (λ keys name. both_tag keys name.0 name.1) places (map fleeting_name fleeting)
+
+abbrev pub after : Option ℕ → Option ℕ
+after None = None
+after (Some place) = Some (suc place)
+
+abbrev pub place_by : {A : Type 0} → (A → Bool) → List A → Option ℕ
+place_by _ [] = None
+place_by test (x ∷ rest) = cond (test x) (Some 0) (after (place_by test rest))
+
+abbrev pub Names : {A K : Type 0} → (A → K) → K → List A → ℕ → Type 0
+Names {A} name key list place = (x : A) × (get_elem? list place ≡ Some x) × (name x ≡ key)
+
+abbrev pub is_slot : List ℕ → Slot → Bool
+is_slot key s = same s.key.field-0 key
+
+abbrev pub is_account : List ℕ → Account → Bool
+is_account address a = same a.address address
+
+abbrev pub is_fleeting : List ℕ → List ℕ → Fleeting → Bool
+is_fleeting address key s = same s.address address && same s.key key
+
+abbrev pub or_else : {A : Type 0} → A → Option A → A
+or_else other None = other
+or_else _ (Some x) = x
 
 abbrev pub zero_word : U256
 zero_word = record { field-0 = [ 0, 0, 0, 0 ] }
@@ -57,6 +121,13 @@ with_code hash code a = record a { info = record a.info { code_hash = hash }; co
 
 abbrev pub with_slot : ℕ → (Slot → Slot) → Account → Account
 with_slot j change a = record a { slots = adjust j change a.slots }
+
+abbrev pub added : {A : Type 0} → Option ℕ → A → List A → List A
+added None x list = list ++ [ x ]
+added (Some _) _ list = list
+
+abbrev pub with_filed : Slot → Account → Account
+with_filed s a = record a { slots = added (place_by (is_slot (slot_name s)) a.slots) s a.slots }
 
 abbrev pub warmed : ℕ → Slot → Slot
 warmed tx s = cond (eqb s.accessed_tx tx) s (record s { accessed_tx = tx; original = s.present })
@@ -106,7 +177,6 @@ fresh_account address loaded read = record {
     warm_tx = 0;
     created_tx = 0;
     read_index = read;
-    slot_index = tt;
     slots = []
 }
 
@@ -186,6 +256,56 @@ rewind (entry ∷ rest) w = undone entry (rewind rest w)
 
 abbrev pub revert : ℕ → ℕ → World → World
 revert undos logs w = record (rewind (drop undos w.undo) w) { undo = take undos w.undo; logs = take logs w.logs }
+
+abbrev pub unless_held : Option ℕ → Op → World → World
+unless_held None op w = step op w
+unless_held (Some _) _ w = w
+
+abbrev pub place_in : List ℕ → Option Account → Option ℕ
+place_in _ None = None
+place_in key (Some a) = place_by (is_slot key) a.slots
+
+abbrev pub account_place : List ℕ → World → Option ℕ
+account_place address w = place_by (is_account address) w.accounts
+
+abbrev pub slot_place : ℕ → List ℕ → World → Option ℕ
+slot_place i key w = place_in key (get_elem? w.accounts i)
+
+abbrev pub fleeting_place : List ℕ → List ℕ → World → Option ℕ
+fleeting_place address key w = place_by (is_fleeting address key) w.fleeting
+
+abbrev pub renewed : ℕ → Account → Account
+renewed tx a = record a { created_tx = tx; storage_cleared = true; info = record a.info { nonce = 1 } }
+
+abbrev pub written : ℕ → ℕ → U256 → World → World
+written i j v w = slot_at i j (λ s. record s { present = v }) w
+
+abbrev pub paid : U256 → Account → Account
+paid left a = record a { info = record a.info { balance = left; nonce = a.info.nonce + 1 }; exists = true }
+
+abbrev pub gained : U256 → Account → Account
+gained balance a = record a { info = record a.info { balance = balance }; exists = true }
+
+abbrev pub is_empty : AccountInfo → Bool
+is_empty info = eqb info.nonce 0 && same info.balance.field-0 zero_word.field-0 && same info.code_hash empty_code_hash
+
+abbrev pub emptied_slot : Slot → Slot
+emptied_slot s = record s { present = zero_word; db_value = zero_word }
+
+abbrev pub emptied : Account → Account
+emptied a = record a {
+    info = empty_info;
+    code = None;
+    exists = false;
+    touched = false;
+    destroyed = false;
+    storage_cleared = true;
+    storage_wiped = is_some a.db_info || a.storage_wiped;
+    slots = map emptied_slot a.slots
+}
+
+abbrev pub settled : Account → Account
+settled a = cond (a.destroyed || is_empty a.info) (emptied a) (record a { touched = false; exists = true })
 
 abbrev pub cooled : Slot → Slot
 cooled s = record s { accessed_tx = 0 }
@@ -326,18 +446,14 @@ abbrev pub find_by : {A : Type 0} → (A → Bool) → List A → Option A
 find_by _ [] = None
 find_by test (x ∷ rest) = cond (test x) (Some x) (find_by test rest)
 
-abbrev pub or_else : {A : Type 0} → A → Option A → A
-or_else other None = other
-or_else _ (Some x) = x
-
 abbrev pub account_of : Base → World → List ℕ → Account
 account_of base w address =
-    or_else (fresh_account address (base.info address) 0) (find_by (λ a. same a.address address) w.accounts)
+    or_else (fresh_account address (base.info address) 0) (find_by (is_account address) w.accounts)
 
 abbrev pub slot_of : Base → Account → List ℕ → Slot
 slot_of base a key =
     or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false)
-      (find_by (λ s. same s.key.field-0 key) a.slots)
+      (find_by (is_slot key) a.slots)
 
 pub record Face : Type 0 where
   pub balance : U256
@@ -382,7 +498,7 @@ cell base w address key = cell_of (u32 w.tx) (slot_of base (account_of base w ad
 abbrev pub transient : World → List ℕ → List ℕ → U256
 transient w address key =
     (or_else (fresh_transient address key)
-      (find_by (λ s. same s.address address && same s.key key) w.fleeting)).present
+      (find_by (is_fleeting address key) w.fleeting)).present
 
 pub record Same (base : Base) (w after : World) : Type 0 where
   pub accounts : (address : List ℕ) → face base after address ≡ face base w address

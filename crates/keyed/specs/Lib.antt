@@ -1,5 +1,6 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.keyed.types use Keyed, places-Places as Places
 from RattleGenerated.Prelude use
     Bool, List, ℕ, [], bit_xor, cond, drop, eqb, false, length, ltb, take, true, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
@@ -107,6 +108,9 @@ left it tag at = cond (ltb at (length it.cells)) (tagged tag (path (ring at it.c
 
 abbrev pub folded : (left right : ℕ) → ℕ
 folded left right = bit_xor (left * right % 2 ^ 64) (left * right / 2 ^ 64)
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes = list_eq eqb
 
 abbrev pub word : List ℕ → (at : ℕ) → ℕ
 word bytes at =

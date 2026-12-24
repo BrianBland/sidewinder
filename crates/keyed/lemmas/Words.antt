@@ -1,0 +1,147 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.keyed.specs use same_bytes, word
+from RattleGenerated.Prelude use
+    Bool, List, Some, ℕ, [], eqb, false, inl, inr, length, refl, true, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub all_same : (l r : List ℕ)
+    → length l ≡ length r
+    → ((i : ℕ) → i < length l → get_or l i 0 ≡ get_or r i 0)
+    → l ≡ r
+all_same [] [] _ _ = refl
+all_same [] (_ ∷ _) size _ = absurd omega
+all_same (_ ∷ _) [] size _ = absurd omega
+all_same (x ∷ l) (y ∷ r) size each =
+    λ i. each zero omega i ∷ all_same l r (omega only size) (λ k below. each (suc k) (omega only below)) i
+
+digits : (a b x y : ℕ) → a < 256 → b < 256 → a + 256 * x ≡ b + 256 * y → (a ≡ b) × (x ≡ y)
+digits a b x y one two is = (omega, omega)
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = (i : ℕ) → get_or l i 0 < 256
+
+pub word_only : (l r : List ℕ) (at : ℕ)
+    → Bytes l
+    → Bytes r
+    → word l at ≡ word r at
+    → (i : ℕ) → at ≤ i → i < at + 8
+    → get_or l i 0 ≡ get_or r i 0
+word_only l r at left right is i low high =
+    let zero_ = digits _ _ _ _ (left at) (right at) is in
+    let one = digits _ _ _ _ (left (at + 1)) (right (at + 1)) zero_.1 in
+    let two = digits _ _ _ _ (left (at + 2)) (right (at + 2)) one.1 in
+    let three = digits _ _ _ _ (left (at + 3)) (right (at + 3)) two.1 in
+    let four = digits _ _ _ _ (left (at + 4)) (right (at + 4)) three.1 in
+    let five = digits _ _ _ _ (left (at + 5)) (right (at + 5)) four.1 in
+    let six = digits _ _ _ _ (left (at + 6)) (right (at + 6)) five.1 in
+    let seven = digits _ _ 0 0 (left (at + 7)) (right (at + 7)) six.1 in
+    pick at i low high zero_.0 one.0 two.0 three.0 four.0 five.0 six.0 seven.0
+  where
+    pick : (at i : ℕ) → at ≤ i → i < at + 8
+        → get_or l at 0 ≡ get_or r at 0
+        → get_or l (at + 1) 0 ≡ get_or r (at + 1) 0
+        → get_or l (at + 2) 0 ≡ get_or r (at + 2) 0
+        → get_or l (at + 3) 0 ≡ get_or r (at + 3) 0
+        → get_or l (at + 4) 0 ≡ get_or r (at + 4) 0
+        → get_or l (at + 5) 0 ≡ get_or r (at + 5) 0
+        → get_or l (at + 6) 0 ≡ get_or r (at + 6) 0
+        → get_or l (at + 7) 0 ≡ get_or r (at + 7) 0
+        → get_or l i 0 ≡ get_or r i 0
+    pick at i low high a b c d e f g h =
+        let which : (i ≡ at) ⊎ ((i ≡ at + 1) ⊎ ((i ≡ at + 2) ⊎ ((i ≡ at + 3) ⊎ ((i ≡ at + 4) ⊎ ((i ≡ at + 5) ⊎ ((i ≡ at + 6) ⊎ (i ≡ at + 7))))))) = omega in
+        let to = λ (k : ℕ) (is : i ≡ k) (same : get_or l k 0 ≡ get_or r k 0).
+          subst (λ n. get_or l n 0 ≡ get_or r n 0) (sym is) same in
+        elim which [
+          inl is ↦ to at is a
+          | inr (inl is) ↦ to (at + 1) is b
+          | inr (inr (inl is)) ↦ to (at + 2) is c
+          | inr (inr (inr (inl is))) ↦ to (at + 3) is d
+          | inr (inr (inr (inr (inl is)))) ↦ to (at + 4) is e
+          | inr (inr (inr (inr (inr (inl is))))) ↦ to (at + 5) is f
+          | inr (inr (inr (inr (inr (inr (inl is)))))) ↦ to (at + 6) is g
+          | inr (inr (inr (inr (inr (inr (inr is)))))) ↦ to (at + 7) is h
+        ]
+
+judged : (l r : List ℕ) (answer : Bool) → (answer ≡ true → l ≡ r) → (l ≡ r → answer ≡ true) → answer ≡ same_bytes l r
+judged l r true sure _ = sym (ap (same_bytes l) (sym (sure refl)) ∙ list_eq_itself eqb l (λ x. grind))
+judged l r false _ back = go (same_bytes l r) refl
+  where
+    go : (other : Bool) → same_bytes l r ≡ other → false ≡ same_bytes l r
+    go false is = sym is
+    go true is = back (same_if_list_eq eqb l r is (λ x y h. grind))  ∙ sym is
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false e = absurd (grind only e)
+both false _ e = absurd (grind only e)
+
+number_same : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+number_same a b e = grind
+
+number_self : (a : ℕ) → eqb a a ≡ true
+number_self a = grind
+
+joined : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+joined a b one two = grind only (one, two)
+
+pub address_only : (l r : List ℕ) (answer : Bool)
+    → length l ≡ 20
+    → length r ≡ 20
+    → Bytes l
+    → Bytes r
+    → answer ≡ ((eqb (word l 0) (word r 0) && eqb (word l 8) (word r 8)) && eqb (word l 12) (word r 12))
+    → answer ≡ same_bytes l r
+address_only l r answer one two left right is =
+    judged l r answer
+      (λ yes.
+        let last = both _ _ (sym is ∙ yes) in
+        let first = both _ _ last.0 in
+        all_same l r (one ∙ sym two)
+          (λ i below.
+            let where_ : (i < 0 + 8) ⊎ (((8 ≤ i) × (i < 8 + 8)) ⊎ ((12 ≤ i) × (i < 12 + 8))) = omega only (below, one) in
+            elim where_ [
+              inl at ↦ word_only l r 0 left right (number_same _ _ first.0) i omega at
+              | inr (inl at) ↦ word_only l r 8 left right (number_same _ _ first.1) i at.0 at.1
+              | inr (inr at) ↦ word_only l r 12 left right (number_same _ _ last.1) i at.0 at.1
+            ]))
+      (λ same.
+        let each = λ (at : ℕ). ap (λ it. eqb (word l at) (word it at)) (sym same) ∙ number_self (word l at) in
+        is ∙ joined _ _ (joined _ _ (each 0) (each 8)) (each 12))
+
+pub hash_only : (l r : List ℕ) (answer : Bool)
+    → length l ≡ 32
+    → length r ≡ 32
+    → Bytes l
+    → Bytes r
+    → answer
+      ≡ (((eqb (word l 0) (word r 0) && eqb (word l 8) (word r 8)) && eqb (word l 16) (word r 16))
+        && eqb (word l 24) (word r 24))
+    → answer ≡ same_bytes l r
+hash_only l r answer one two left right is =
+    judged l r answer
+      (λ yes.
+        let last = both _ _ (sym is ∙ yes) in
+        let third = both _ _ last.0 in
+        let first = both _ _ third.0 in
+        all_same l r (one ∙ sym two)
+          (λ i below.
+            let where_ : (i < 0 + 8) ⊎ (((8 ≤ i) × (i < 8 + 8)) ⊎ (((16 ≤ i) × (i < 16 + 8)) ⊎ ((24 ≤ i) × (i < 24 + 8)))) =
+              omega only (below, one)
+            in
+            elim where_ [
+              inl at ↦ word_only l r 0 left right (number_same _ _ first.0) i omega at
+              | inr (inl at) ↦ word_only l r 8 left right (number_same _ _ first.1) i at.0 at.1
+              | inr (inr (inl at)) ↦ word_only l r 16 left right (number_same _ _ third.1) i at.0 at.1
+              | inr (inr (inr at)) ↦ word_only l r 24 left right (number_same _ _ last.1) i at.0 at.1
+            ]))
+      (λ same.
+        let each = λ (at : ℕ). ap (λ it. eqb (word l at) (word it at)) (sym same) ∙ number_self (word l at) in
+        is ∙ joined _ _ (joined _ _ (joined _ _ (each 0) (each 8)) (each 16)) (each 24))
+
+pub bytes_of : (l : List ℕ) → ((i x : ℕ) → get_elem? l i ≡ Some x → x < 256) → Bytes l
+bytes_of [] _ zero = omega
+bytes_of [] _ (suc _) = omega
+bytes_of (x ∷ _) each zero = each zero x refl
+bytes_of (_ ∷ l) each (suc i) = bytes_of l (λ k y found. each (suc k) y found) i

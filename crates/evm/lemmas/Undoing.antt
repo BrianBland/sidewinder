@@ -1,4 +1,3 @@
-from Prim.Native.Nat use suc
 from Rattle.evm.specs use
     Account, AllReach, Base, HasAccount, HasSlot, Reaches, World, account_at, or_else, rewind, stored, u32, undone,
     with_slot
@@ -10,7 +9,7 @@ from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, Option, Some, [], cond, eqb, false, length, refl, take, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, Option, Some, ℕ, [], cond, eqb, false, length, refl, take, true, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌

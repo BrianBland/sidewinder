@@ -3,44 +3,67 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use with_lists
 from Rattle.evm.crate.needs use
+    journal-account-impl-Account-cut-invariant_of-self-goal, journal-account-impl-Account-cut-loop-at-preserved-goal,
+    journal-account-impl-Account-cut-returns-then-len-count-goal,
+    journal-account-impl-Account-file-invariant_of-self-goal,
+    journal-account-impl-Account-file-returns-clause-held-goal,
+    journal-account-impl-Account-file-returns-in-Some-clause-held-goal,
+    journal-account-impl-Account-find-returns-clause-only-goal,
+    journal-account-impl-Account-settle-invariant_of-self-2-goal,
+    journal-account-impl-Account-settle-loop-at-preserved-goal, journal-account-impl-Account-settle-returns-goal,
+    journal-account-is_empty-returns-goal, journal-account-seek-loop-places-init-goal,
+    journal-account-seek-loop-places-preserved-goal, journal-account-seek-loop-places-smaller-goal,
+    journal-account-seek-returns-goal, journal-account-seek-returns-then-same_word-goal,
     journal-world-cool-loop-at-preserved-goal, journal-world-cool-returns-goal,
+    journal-world-impl-World-find-returns-clause-only-goal,
+    journal-world-impl-World-load_account-invariant_of-self-goal,
+    journal-world-impl-World-load_account-returns-clause-held-goal,
+    journal-world-impl-World-load_account-returns-in-Some-clause-held-goal,
+    journal-world-impl-World-load_slot-returns-clause-held-goal,
+    journal-world-impl-World-load_slot-returns-clause-room-goal,
+    journal-world-impl-World-load_slot-returns-clause-step-goal,
+    journal-world-impl-World-load_transient-invariant_of-self-goal,
+    journal-world-impl-World-load_transient-returns-clause-held-goal,
+    journal-world-impl-World-load_transient-returns-in-Some-clause-held-goal,
+    journal-world-impl-World-next_tx-invariant_of-self-2-goal,
     journal-world-impl-World-open_contract-create-allowed-goal,
     journal-world-impl-World-open_contract-set_nonce-allowed-goal,
     journal-world-impl-World-revert-loop-self-preserved-goal, journal-world-impl-World-revert-returns-goal,
     journal-world-impl-World-sload-returns-clause-seen-goal, journal-world-impl-World-sstore-returns-clause-seen-goal,
-    journal-world-impl-World-sstore-returns-clause-step-goal, journal-world-impl-World-take_back-returns-in-Created-goal,
-    journal-world-unstamp-loop-at-preserved-goal, journal-world-unstamp-returns-goal
-from Rattle.evm.specs use cooled, slot_at_place, step, touch, u32, unchanged, unstamped
+    journal-world-impl-World-sstore-returns-clause-step-goal,
+    journal-world-impl-World-transient-check_bound-allowed-goal, journal-world-impl-World-transient-returns-goal,
+    journal-world-seek_account-loop-places-init-goal, journal-world-seek_account-loop-places-preserved-goal,
+    journal-world-seek_account-loop-places-smaller-goal, journal-world-seek_account-returns-goal,
+    journal-world-seek_account-returns-then-same_address-goal, journal-world-seek_fleeting-loop-places-init-goal,
+    journal-world-seek_fleeting-loop-places-preserved-goal, journal-world-seek_fleeting-loop-places-smaller-goal,
+    journal-world-seek_fleeting-returns-goal, journal-world-seek_fleeting-returns-then-same_word-goal,
+    journal-world-unstamp-invariant_of-item-goal, journal-world-unstamp-loop-at-preserved-goal,
+    journal-world-unstamp-returns-goal
+from Rattle.evm.specs use
+    Filed, Names, World, address_tag, both_tag, cooled, emptied, emptied_slot, find_by, fleeting_name, fresh_transient,
+    is_account, is_empty, is_fleeting, is_slot, is_some, key_tag, or_else, place_by, slot_name, step, touch, u32,
+    undone, unstamped
 from Rattle.evm.specs.Lemmas.Composites use
     compared, mapped_done, mapped_next, seen_warmed, stored_run, warmed_original, warmed_present
+from Rattle.evm.specs.Lemmas.Filing use
+    at_named, cooled_names, emptied_names, filed_cut, filed_grow, filed_none, found_by, is_account_only, is_account_yes,
+    is_fleeting_only, is_fleeting_yes, is_slot_only, is_slot_yes, last_there, left_next, left_start, named_at,
+    named_take, none_by, place_there, refile_next, same_accounts, same_fleeting, same_slots, set_there, shorter,
+    slot_filed, sought, sought_none, took_all, undone_kept, unstamped_names
+from Rattle.keyed.specs use Has, left, tags
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.evm.specs.Lemmas.Grown use adjust_at, adjust_length, changed_none
-from Rattle.evm.specs.Lemmas.Reverting use one_unit, popped, revert_done
+from Rattle.evm.specs.Lemmas.Reverting use popped, revert_done
 from Rattle.evm.specs.Lemmas.Steps use same_words
-from RattleGenerated.Prelude use Some, false, inl, inr, length, true, ◌≡◌, ◌≤◌
-from native.List use get_elem?, take_of_length-le
-from std.List use append-nil
-from std.Path use ap, sym, ◌∙◌
+from RattleGenerated.Prelude use
+    None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ◌++◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.evm.types use journal-Fleeting as Fleeting
+from std.Option use some-injective
+from native.List use get_elem?, length-map
+from std.List use append-nil, map
+from std.Path use ap, subst, sym, ◌∙◌
 
-pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil, changed_none)
-
-pub journal-world-impl-World-take_back-returns-in-Created {𝓁} : journal-world-impl-World-take_back-returns-in-Created-goal {𝓁}
-journal-world-impl-World-take_back-returns-in-Created known = grind (adjust_at, take_of_length-le, one_unit)
-
-pub journal-world-impl-World-revert-loop-self-preserved {𝓁} : journal-world-impl-World-revert-loop-self-preserved-goal {𝓁}
-journal-world-impl-World-revert-loop-self-preserved known =
-    elim known.match-pop.branch [
-      inl way ↦
-        popped known.args.checkpoint.undo_len known.args.checkpoint.logs_len known.loop-self.self known.match-pop.self
-            way.in-Some.field-0 known.borrow-pop.new known.pop.ensures.rest (sym way.in-Some.is ∙ known.pop.ensures.last)
-            (grind only (known.loop-self-test.is, known.len.ensures.value)) (way.self-is ∙ way.take_back.ensures.value)
-          ∙ known.loop-self.invariant
-      | inr way ↦ absurd (grind only (known.loop-self-test.is, known.len.ensures.value, known.pop.ensures.some way.in-None.is))
-    ]
-
-pub journal-world-impl-World-revert-returns {𝓁} : journal-world-impl-World-revert-returns-goal {𝓁}
-journal-world-impl-World-revert-returns known =
-    grind only (known.end-self, known.truncate.ensures.keeps, known.loop-self.invariant, known.loop-self-test.is, known.len.ensures.value,
-      revert_done known.args.checkpoint.undo_len known.args.checkpoint.logs_len known.loop-self.self)
+pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil, changed_none, same_accounts, same_slots, same_fleeting)
 
 pub journal-world-impl-World-open_contract-create-allowed {𝓁} : journal-world-impl-World-open_contract-create-allowed-goal {𝓁}
 journal-world-impl-World-open_contract-create-allowed known = grind (adjust_length)
@@ -60,14 +83,6 @@ journal-world-cool-returns known =
       ∙ mapped_done cooled known.loop-at.at known.args.slots.old known.loop-at.slots known.loop-at.invariant
           (grind only (known.loop-at-test.is, known.len.ensures.value))
 
-pub journal-world-unstamp-loop-at-preserved {𝓁} : journal-world-unstamp-loop-at-preserved-goal {𝓁}
-journal-world-unstamp-loop-at-preserved known =
-    mapped_next unstamped known.loop-at.at known.at.result known.args.accounts.old known.loop-at.accounts
-      known.borrow-deref_mut.new known.element-value.value known.loop-at.invariant
-      (grind only (known.element-value.is, known.deref_mut.ensures.before))
-      (grind only (known.end-value, known.end-item, known.cool.ensures.value, known.deref_mut.ensures.before, known.deref_mut.ensures.after))
-      known.at.is
-
 pub journal-world-unstamp-returns {𝓁} : journal-world-unstamp-returns-goal {𝓁}
 journal-world-unstamp-returns known =
     known.end-accounts
@@ -79,7 +94,7 @@ journal-world-impl-World-sload-returns-clause-seen known s before =
     let there =
       seen_warmed known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new known.element-value.value
         s known.element-value-2.value known.warm_slot-cold.ensures.step
-        (grind only (known.element-value.is, known.deref.ensures)) (grind only (known.element-value-2.is, known.deref-2.ensures))
+        (grind only (known.element-value.is, known.deref.ensures, known.fields_of-self.is)) (grind only (known.element-value-2.is, known.deref-2.ensures, known.fields_of-value.is))
         before
     in
     grind only (ap (λ it. it.present) there, warmed_present (u32 known.args.self.old.tx) s, known.warm_slot-cold.ensures.cold s before)
@@ -89,7 +104,7 @@ journal-world-impl-World-sstore-returns-clause-seen known s before =
     let there =
       seen_warmed known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new known.element-value.value
         s known.element-value-2.value known.warm_slot-cold.ensures.step
-        (grind only (known.element-value.is, known.deref.ensures)) (grind only (known.element-value-2.is, known.deref-2.ensures))
+        (grind only (known.element-value.is, known.deref.ensures, known.fields_of-self.is)) (grind only (known.element-value-2.is, known.deref-2.ensures, known.fields_of-value.is))
         before
     in
     (ap (λ it. it.present) there ∙ warmed_present (u32 known.args.self.old.tx) s,
@@ -104,7 +119,7 @@ journal-world-impl-World-sstore-returns-clause-step known =
     let same_word =
       compared i j word known.args.self.old known.borrow-warm_slot.new known.element-value.value known.element-value-2.value
         known.warm_slot-cold.ensures.allowed known.warm_slot-cold.ensures.step
-        (grind only (known.element-value.is, known.deref.ensures)) (grind only (known.element-value-2.is, known.deref-2.ensures))
+        (grind only (known.element-value.is, known.deref.ensures, known.fields_of-self.is)) (grind only (known.element-value-2.is, known.deref-2.ensures, known.fields_of-value.is))
     in
     elim known.if-not-same_word.branch [
       inl way ↦
@@ -116,3 +131,420 @@ journal-world-impl-World-sstore-returns-clause-step known =
           known.args.self.new (same_word ∙ sym known.same_word.ensures.value ∙ way.if-not-same_word.is)
           known.warm_slot-cold.ensures.step way.self-is known.store.ensures.step
     ]
+
+pub journal-account-seek-loop-places-init {𝓁} : journal-account-seek-loop-places-init-goal {𝓁}
+journal-account-seek-loop-places-init known =
+    left_start (key_tag) known.args.places.now (map slot_name known.args.slots.now) known.args.key.field-0 _ known.requires.0
+      (λ place there. known.first-at.ensures.complete place (there ∙ ap (λ it. Some it) (sym known.requires.1)))
+
+pub journal-account-seek-loop-places-preserved {𝓁} : journal-account-seek-loop-places-preserved-goal {𝓁}
+journal-account-seek-loop-places-preserved known =
+    left_next (map slot_name known.args.slots.now) known.args.key.field-0 known.in-Some.field-0 _ _ known.loop-places.invariant
+      (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is)
+      (λ there.
+        let x = at_named slot_name known.in-Some.field-0 known.args.slots.now known.args.key.field-0 there in
+        let hit = is_slot_yes known.args.key.field-0 x.0 x.2 in
+        elim known.not-then-place-len.branch [
+          inl way ↦ grind only (way.if-place-len.is, known.len.ensures.value, at_bound known.args.slots.now known.in-Some.field-0 x.1)
+          | inr way ↦ grind only (way, x.1, hit)
+        ])
+
+pub journal-account-seek-loop-places-smaller {𝓁} : journal-account-seek-loop-places-smaller-goal {𝓁}
+journal-account-seek-loop-places-smaller known =
+    let step : left known.args.places.now known.args.tag known.loop-places.at ≡ known.in-Some.field-0 ∷ left known.args.places.now known.args.tag known.borrow-next.new =
+      known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is in
+    omega only (ap length step)
+
+pub journal-account-seek-returns {𝓁} : journal-account-seek-returns-goal {𝓁}
+journal-account-seek-returns known =
+    sym (sought_none slot_name known.args.key.field-0 _ (is_slot_yes known.args.key.field-0) (is_slot_only known.args.key.field-0) known.args.slots.now
+      (λ i there.
+        subst (Has i)
+          (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-None.is)
+          (known.loop-places.invariant i there)))
+
+pub journal-world-seek_account-loop-places-init {𝓁} : journal-world-seek_account-loop-places-init-goal {𝓁}
+journal-world-seek_account-loop-places-init known =
+    left_start (address_tag) known.args.places.now (map (λ a. a.address) known.args.accounts.now) known.args.address.now _ known.requires.0
+      (λ place there. known.first-at.ensures.complete place (there ∙ ap (λ it. Some it) (sym known.requires.1)))
+
+pub journal-world-seek_account-loop-places-preserved {𝓁} : journal-world-seek_account-loop-places-preserved-goal {𝓁}
+journal-world-seek_account-loop-places-preserved known =
+    left_next (map (λ a. a.address) known.args.accounts.now) known.args.address.now known.in-Some.field-0 _ _ known.loop-places.invariant
+      (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is)
+      (λ there.
+        let x = at_named (λ a. a.address) known.in-Some.field-0 known.args.accounts.now known.args.address.now there in
+        let hit = is_account_yes known.args.address.now x.0 x.2 in
+        elim known.not-then-place-len.branch [
+          inl way ↦ grind only (way.if-place-len.is, known.len.ensures.value, at_bound known.args.accounts.now known.in-Some.field-0 x.1)
+          | inr way ↦ grind only (way, x.1, hit)
+        ])
+
+pub journal-world-seek_account-loop-places-smaller {𝓁} : journal-world-seek_account-loop-places-smaller-goal {𝓁}
+journal-world-seek_account-loop-places-smaller known =
+    let step : left known.args.places.now known.args.tag known.loop-places.at ≡ known.in-Some.field-0 ∷ left known.args.places.now known.args.tag known.borrow-next.new =
+      known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is in
+    omega only (ap length step)
+
+pub journal-world-seek_account-returns {𝓁} : journal-world-seek_account-returns-goal {𝓁}
+journal-world-seek_account-returns known =
+    sym (sought_none (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now) (is_account_only known.args.address.now) known.args.accounts.now
+      (λ i there.
+        subst (Has i)
+          (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-None.is)
+          (known.loop-places.invariant i there)))
+
+pub journal-world-seek_fleeting-loop-places-init {𝓁} : journal-world-seek_fleeting-loop-places-init-goal {𝓁}
+journal-world-seek_fleeting-loop-places-init known =
+    left_start (λ keys name. both_tag keys name.0 name.1) known.args.places.now (map fleeting_name known.args.fleeting.now) (known.args.address.now, known.args.key.field-0) _ known.requires.0
+      (λ place there. known.first-at.ensures.complete place (there ∙ ap (λ it. Some it) (sym known.requires.1)))
+
+pub journal-world-seek_fleeting-loop-places-preserved {𝓁} : journal-world-seek_fleeting-loop-places-preserved-goal {𝓁}
+journal-world-seek_fleeting-loop-places-preserved known =
+    left_next (map fleeting_name known.args.fleeting.now) (known.args.address.now, known.args.key.field-0) known.in-Some.field-0 _ _ known.loop-places.invariant
+      (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is)
+      (λ there.
+        let x = at_named fleeting_name known.in-Some.field-0 known.args.fleeting.now (known.args.address.now, known.args.key.field-0) there in
+        let hit = is_fleeting_yes known.args.address.now known.args.key.field-0 x.0 x.2 in
+        elim known.not-then-place-len.branch [
+          inl way ↦ grind only (way.if-place-len.is, known.len.ensures.value, at_bound known.args.fleeting.now known.in-Some.field-0 x.1)
+          | inr way ↦ grind only (way, x.1, hit)
+        ])
+
+pub journal-world-seek_fleeting-loop-places-smaller {𝓁} : journal-world-seek_fleeting-loop-places-smaller-goal {𝓁}
+journal-world-seek_fleeting-loop-places-smaller known =
+    let step : left known.args.places.now known.args.tag known.loop-places.at ≡ known.in-Some.field-0 ∷ left known.args.places.now known.args.tag known.borrow-next.new =
+      known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-Some.is in
+    omega only (ap length step)
+
+pub journal-world-seek_fleeting-returns {𝓁} : journal-world-seek_fleeting-returns-goal {𝓁}
+journal-world-seek_fleeting-returns known =
+    sym (sought_none fleeting_name (known.args.address.now, known.args.key.field-0) _ (is_fleeting_yes known.args.address.now known.args.key.field-0) (is_fleeting_only known.args.address.now known.args.key.field-0) known.args.fleeting.now
+      (λ i there.
+        subst (Has i)
+          (known.next.ensures.goes_on ∙ ap (λ it. elim it [ Some place ↦ place ∷ left known.args.places.now known.args.tag known.borrow-next.new | None ↦ [] ]) known.in-None.is)
+          (known.loop-places.invariant i there)))
+
+pub journal-account-seek-returns-then-same_word {𝓁} : journal-account-seek-returns-then-same_word-goal {𝓁}
+journal-account-seek-returns-then-same_word known =
+    sym (sought slot_name known.args.key.field-0 _ (is_slot_yes known.args.key.field-0) (is_slot_only known.args.key.field-0) known.args.slots.now
+      known.in-Some.field-0 known.element-slots.value known.element-slots.is (sym known.same_word.ensures.value ∙ known.if-same_word.is) known.requires.0.apart)
+
+pub journal-world-seek_account-returns-then-same_address {𝓁} : journal-world-seek_account-returns-then-same_address-goal {𝓁}
+journal-world-seek_account-returns-then-same_address known =
+    sym (sought (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now) (is_account_only known.args.address.now) known.args.accounts.now
+      known.in-Some.field-0 known.element-accounts.value known.element-accounts.is
+      (ap (is_account known.args.address.now) known.fields_of-accounts.is ∙ sym known.same_address.ensures.value ∙ known.if-same_address.is) known.requires.0.apart)
+
+pub journal-world-seek_fleeting-returns-then-same_word {𝓁} : journal-world-seek_fleeting-returns-then-same_word-goal {𝓁}
+journal-world-seek_fleeting-returns-then-same_word known =
+    sym (sought fleeting_name (known.args.address.now, known.args.key.field-0) _ (is_fleeting_yes known.args.address.now known.args.key.field-0) (is_fleeting_only known.args.address.now known.args.key.field-0) known.args.fleeting.now
+      known.in-Some.field-0 known.element-fleeting.value known.element-fleeting.is
+      (grind only (known.same_address.ensures.value, known.if-same_address.is, known.same_word.ensures.value, known.if-same_word.is)) known.requires.0.apart)
+
+pub journal-account-is_empty-returns {𝓁} : journal-account-is_empty-returns-goal {𝓁}
+journal-account-is_empty-returns known =
+    elim known.after-if-nonce-eq0.branch [
+      inl way ↦ grind only (way.if-nonce-eq0.is, way.same_word.ensures.value, way.if-same_word.is, way.same_hash.ensures.value, way.if-same_hash.is, way.value-is)
+      | inr way ↦
+        elim way.not-then-nonce-eq0.branch [
+          inl other ↦ grind only (other.if-nonce-eq0.is, way.value-is)
+          | inr (inl other) ↦ grind only (other.same_word.ensures.value, other.if-same_word.is, way.value-is)
+          | inr (inr other) ↦ grind only (other.same_hash.ensures.value, other.if-same_hash.is, way.value-is)
+        ]
+    ]
+
+pub journal-account-impl-Account-file-invariant_of-self {𝓁} : journal-account-impl-Account-file-invariant_of-self-goal {𝓁}
+journal-account-impl-Account-file-invariant_of-self known =
+    record {
+      filed =
+        filed_grow key_tag slot_name known.args.slot.key.field-0 _ (is_slot_yes known.args.slot.key.field-0)
+          (is_slot_only known.args.slot.key.field-0) known.fields_of-self.places known.borrow-push.new known.fields_of-self.slots
+          known.borrow-push-2.new known.args.slot known.invariant_of-self.filed known.push-2.ensures.value refl
+          (sym known.in-None.is ∙ known.seek.ensures.value ∙ ap (place_by (is_slot known.args.slot.key.field-0)) known.as_slice.ensures.value)
+          (known.push.ensures.tags ∙ ap (λ t. tags known.fields_of-self.places ++ [ t ])
+              (known.tag_of_key-tag.ensures.value ∙ ap (λ k. key_tag k known.args.slot.key.field-0) known.keys.ensures.value)) known.push.ensures.keys known.push.ensures.room
+    }
+
+pub journal-world-impl-World-load_account-invariant_of-self {𝓁} : journal-world-impl-World-load_account-invariant_of-self-goal {𝓁}
+journal-world-impl-World-load_account-invariant_of-self known =
+    record {
+      filed =
+        (filed_grow address_tag (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now)
+            (is_account_only known.args.address.now) known.fields_of-self.places known.borrow-push.new known.fields_of-self.accounts
+            known.borrow-push-2.new known.new.result known.invariant_of-self.filed.0 known.push-2.ensures.value
+            (ap (λ a. a.address) known.new.ensures.value)
+            (sym known.in-None.is ∙ known.seek_account.ensures.value ∙ ap (place_by (is_account known.args.address.now)) known.as_slice.ensures.value)
+            (known.push.ensures.tags ∙ ap (λ t. tags known.fields_of-self.places ++ [ t ])
+              (known.tag_of_address-tag.ensures.value ∙ ap (λ k. address_tag k known.args.address.now) known.keys.ensures.value)) known.push.ensures.keys
+            known.push.ensures.room,
+          known.invariant_of-self.filed.1)
+    }
+
+pub journal-world-impl-World-load_transient-invariant_of-self {𝓁} : journal-world-impl-World-load_transient-invariant_of-self-goal {𝓁}
+journal-world-impl-World-load_transient-invariant_of-self known =
+    record {
+      filed =
+        (known.invariant_of-self.filed.0,
+          filed_grow (λ keys name. both_tag keys name.0 name.1) fleeting_name (known.args.address.now, known.args.key.field-0) _
+            (is_fleeting_yes known.args.address.now known.args.key.field-0)
+            (is_fleeting_only known.args.address.now known.args.key.field-0) known.fields_of-self.passing known.borrow-push.new
+            known.fields_of-self.fleeting known.borrow-push-2.new _ known.invariant_of-self.filed.1 known.push-2.ensures.value refl
+            (sym known.in-None.is ∙ known.seek_fleeting.ensures.value ∙ ap (place_by (is_fleeting known.args.address.now known.args.key.field-0)) known.as_slice.ensures.value)
+            (known.push.ensures.tags ∙ ap (λ t. tags known.fields_of-self.passing ++ [ t ])
+              (known.tag_of_both-tag.ensures.value ∙ ap (λ k. both_tag k known.args.address.now known.args.key.field-0) known.keys.ensures.value)) known.push.ensures.keys known.push.ensures.room)
+    }
+
+pub journal-account-impl-Account-cut-returns-then-len-count {𝓁} : journal-account-impl-Account-cut-returns-then-len-count-goal {𝓁}
+journal-account-impl-Account-cut-returns-then-len-count known =
+    let size = ap (λ a. length a.slots) known.fields_of-self.is in
+    known.end-self
+      ∙ ap (λ s. record known.args.self.old { slots = s })
+          (sym (took_all known.args.count known.args.self.old.slots (omega only (known.if-len-count.is, known.len.ensures.value, size))))
+
+pub journal-account-impl-Account-cut-loop-at-preserved {𝓁} : journal-account-impl-Account-cut-loop-at-preserved-goal {𝓁}
+journal-account-impl-Account-cut-loop-at-preserved known =
+    refile_next key_tag (map slot_name known.borrow-truncate.new) known.loop-at.at known.at.result
+      known.element-value.value.key.field-0 known.loop-at.self-places known.borrow-push.new known.loop-at.invariant
+      (named_at slot_name known.loop-at.at known.borrow-truncate.new known.element-value.value
+        (grind only (known.element-value.is, known.deref.ensures.value)))
+      (known.push.ensures.tags ∙ ap (λ t. tags known.loop-at.self-places ++ [ t ])
+        (known.tag_of_key.ensures.value ∙ ap (λ k. key_tag k known.element-value.value.key.field-0) known.keys.ensures.value))
+      known.push.ensures.keys known.at.is
+
+pub journal-account-impl-Account-cut-invariant_of-self {𝓁} : journal-account-impl-Account-cut-invariant_of-self-goal {𝓁}
+journal-account-impl-Account-cut-invariant_of-self known =
+    let slots = known.fields_of-self.slots in
+    let count = known.args.count in
+    let new = known.loop-at.self-places in
+    let names : map slot_name known.borrow-truncate.new ≡ take count (map slot_name slots) =
+      ap (map slot_name) known.truncate.ensures.keeps ∙ named_take slot_name count slots in
+    let whole : take known.loop-at.at (map slot_name known.borrow-truncate.new) ≡ map slot_name known.borrow-truncate.new =
+      took_all known.loop-at.at (map slot_name known.borrow-truncate.new)
+        (omega only (length-map known.borrow-truncate.new slot_name, known.loop-at-test.is, known.len-2.ensures.value)) in
+    record {
+      filed =
+        subst (Filed key_tag new) (sym names)
+          (filed_cut key_tag known.fields_of-self.places new (map slot_name slots) count known.invariant_of-self.filed
+            (known.loop-at.invariant ∙ ap (map (key_tag new.keys)) (whole ∙ names)) (shorter count (map slot_name slots)))
+    }
+
+pub journal-world-impl-World-next_tx-invariant_of-self-2 {𝓁} : journal-world-impl-World-next_tx-invariant_of-self-2-goal {𝓁}
+journal-world-impl-World-next_tx-invariant_of-self-2 known =
+    record {
+      filed =
+        (subst (Filed address_tag known.fields_of-self.places)
+            (sym (ap (map (λ a. a.address)) known.unstamp.ensures.value ∙ unstamped_names known.fields_of-self.accounts))
+            known.invariant_of-self.filed.0,
+          subst (λ s. Filed (λ keys name. both_tag keys name.0 name.1) known.borrow-clear-3.new (map fleeting_name s))
+            (sym known.clear-2.ensures.empties) (filed_none (λ keys name. both_tag keys name.0 name.1) known.borrow-clear-3.new known.clear-3.ensures.tags))
+    }
+
+pub journal-world-unstamp-invariant_of-item {𝓁} : journal-world-unstamp-invariant_of-item-goal {𝓁}
+journal-world-unstamp-invariant_of-item known =
+    record {
+      filed =
+        subst (Filed key_tag known.fields_of-item.places)
+          (sym (ap (map slot_name) known.cool.ensures.value ∙ cooled_names known.fields_of-item.slots)) known.invariant_of-item.filed
+    }
+
+pub journal-world-unstamp-loop-at-preserved {𝓁} : journal-world-unstamp-loop-at-preserved-goal {𝓁}
+journal-world-unstamp-loop-at-preserved known =
+    mapped_next unstamped known.loop-at.at known.at.result known.args.accounts.old known.loop-at.accounts
+      known.borrow-deref_mut.new known.element-value.value known.loop-at.invariant
+      (grind only (known.element-value.is, known.deref_mut.ensures.before))
+      (grind only (known.end-value, known.end-item, known.cool.ensures.value, known.fields_of-item.is, known.deref_mut.ensures.before, known.deref_mut.ensures.after))
+      known.at.is
+
+pub journal-world-impl-World-load_slot-returns-clause-room {𝓁} : journal-world-impl-World-load_slot-returns-clause-room-goal {𝓁}
+journal-world-impl-World-load_slot-returns-clause-room known =
+    λ a found.
+      let there : get_elem? known.borrow-deref_mut.new known.args.account ≡ Some known.borrow-file.new =
+        ap (λ xs. get_elem? xs known.args.account) (grind only (known.deref_mut.ensures.after, known.end-value))
+          ∙ set_there known.args.account known.deref_mut.result.old known.element-value.value known.borrow-file.new known.element-value.is
+      in
+      let same : a ≡ known.borrow-file.new =
+        some-injective _ _ (sym found ∙ ap (λ w. get_elem? w.accounts known.args.account) known.end-self ∙ there)
+      in
+      subst (λ it. length it.slots < 2 ^ 32) (sym same) known.file.ensures.room
+
+pub journal-world-impl-World-load_slot-returns-clause-step {𝓁} : journal-world-impl-World-load_slot-returns-clause-step-goal {𝓁}
+journal-world-impl-World-load_slot-returns-clause-step known =
+    slot_filed known.args.self.old known.args.self.new known.args.account known.element-value.value known.args.key known.args.value
+      known.args.from_base (grind only (known.element-value.is, known.deref_mut.ensures.before, known.fields_of-self.is))
+      (grind only (known.end-self, known.fields_of-self.is, known.end-value, known.deref_mut.ensures.before,
+        known.deref_mut.ensures.after, known.file.ensures.slots))
+
+pub journal-world-impl-World-revert-loop-self-preserved {𝓁} : journal-world-impl-World-revert-loop-self-preserved-goal {𝓁}
+journal-world-impl-World-revert-loop-self-preserved known =
+    let undos = known.args.checkpoint.undo_len in
+    let logs = known.args.checkpoint.logs_len in
+    let w : World = record {
+      accounts = known.loop-self.self-accounts;
+      undo = known.loop-self.self-undo;
+      logs = known.fields_of-self.logs;
+      fleeting = known.loop-self.self-fleeting;
+      tx = known.fields_of-self.tx
+    } in
+    let before : World = record w { undo = known.borrow-pop.new } in
+    let after : World = record before { accounts = known.match-pop.self-accounts; fleeting = known.match-pop.self-fleeting } in
+    elim known.match-pop.branch [
+      inl way ↦
+        let entry = way.in-Some.field-0 in
+        let back : after ≡ undone entry before =
+          (λ i. record before { accounts = way.self-accounts-is i; fleeting = way.self-fleeting-is i })
+            ∙ sym (way.take_back.ensures.value before refl refl) in
+        let names = undone_kept entry before after (sym back) in
+        (popped undos logs w after entry known.borrow-pop.new known.pop.ensures.rest (sym way.in-Some.is ∙ known.pop.ensures.last)
+            (grind only (known.loop-self-test.is, known.len.ensures.value)) back
+          ∙ known.loop-self.invariant.0,
+          names.0 ∙ known.loop-self.invariant.1, names.1 ∙ known.loop-self.invariant.2)
+      | inr way ↦ absurd (grind only (known.loop-self-test.is, known.len.ensures.value, known.pop.ensures.some way.in-None.is))
+    ]
+
+pub journal-world-impl-World-revert-returns {𝓁} : journal-world-impl-World-revert-returns-goal {𝓁}
+journal-world-impl-World-revert-returns known =
+    let undos = known.args.checkpoint.undo_len in
+    let logs = known.args.checkpoint.logs_len in
+    let w : World = record {
+      accounts = known.loop-self.self-accounts;
+      undo = known.loop-self.self-undo;
+      logs = known.fields_of-self.logs;
+      fleeting = known.loop-self.self-fleeting;
+      tx = known.fields_of-self.tx
+    } in
+    known.end-self ∙ ap (λ l. record w { logs = l }) known.truncate.ensures.keeps
+      ∙ sym (revert_done undos logs w (omega only (known.loop-self-test.is, known.len.ensures.value)))
+      ∙ known.loop-self.invariant.0
+
+pub journal-world-impl-World-transient-returns {𝓁} : journal-world-impl-World-transient-returns-goal {𝓁}
+journal-world-impl-World-transient-returns known =
+    let place = ap (place_by (is_fleeting known.args.address.now known.args.key.field-0)) (sym known.as_slice.ensures.value) in
+    let fleeting = ap (λ w. w.fleeting) known.fields_of-self.is in
+    let seen = λ (o : Option Fleeting) (there : find_by (is_fleeting known.args.address.now known.args.key.field-0) known.fields_of-self.fleeting ≡ o).
+      ap (λ all. (or_else (fresh_transient known.args.address.now known.args.key.field-0) (find_by (is_fleeting known.args.address.now known.args.key.field-0) all)).present) fleeting
+        ∙ ap (λ it. (or_else (fresh_transient known.args.address.now known.args.key.field-0) it).present) there in
+    elim known.match-seek_fleeting.branch [
+      inl way ↦
+        way.value-is
+          ∙ sym (seen (Some way.element-value.value)
+              (found_by (is_fleeting known.args.address.now known.args.key.field-0) known.fields_of-self.fleeting way.in-Some.field-0 way.element-value.value
+                (place ∙ sym known.seek_fleeting.ensures.value ∙ way.in-Some.is)
+                (grind only (way.element-value.is, way.deref.ensures.value))))
+      | inr way ↦
+        way.value-is
+          ∙ sym (seen None
+              (none_by (is_fleeting known.args.address.now known.args.key.field-0) known.fields_of-self.fleeting (place ∙ sym known.seek_fleeting.ensures.value ∙ way.in-None.is)))
+    ]
+
+pub journal-world-impl-World-transient-check_bound-allowed {𝓁} : journal-world-impl-World-transient-check_bound-allowed-goal {𝓁}
+journal-world-impl-World-transient-check_bound-allowed known =
+    λ far.
+      let place = ap (place_by (is_fleeting known.args.address.now known.args.key.field-0)) (sym known.as_slice.ensures.value) in
+      let there =
+        place_there fleeting_name (known.args.address.now, known.args.key.field-0) _
+          (is_fleeting_yes known.args.address.now known.args.key.field-0) (is_fleeting_only known.args.address.now known.args.key.field-0)
+          known.fields_of-self.fleeting known.in-Some.field-0 (place ∙ sym known.seek_fleeting.ensures.value ∙ known.in-Some.is) in
+      absurd (grind only (at_bound known.fields_of-self.fleeting known.in-Some.field-0 there.1, known.deref.ensures.value, far))
+
+pub journal-account-impl-Account-settle-loop-at-preserved {𝓁} : journal-account-impl-Account-settle-loop-at-preserved-goal {𝓁}
+journal-account-impl-Account-settle-loop-at-preserved known =
+    mapped_next emptied_slot known.loop-at.at known.at.result known.args.self.old.slots known.loop-at.self-slots
+      known.borrow-deref_mut.new known.element-value.value known.loop-at.invariant
+      (grind only (known.element-value.is, known.deref_mut.ensures.before))
+      (grind only (known.end-value, known.end-slot, known.deref_mut.ensures.before, known.deref_mut.ensures.after)) known.at.is
+
+pub journal-account-impl-Account-settle-invariant_of-self-2 {𝓁} : journal-account-impl-Account-settle-invariant_of-self-2-goal {𝓁}
+journal-account-impl-Account-settle-invariant_of-self-2 known =
+    let all : known.loop-at.self-slots ≡ map emptied_slot known.args.self.old.slots =
+      mapped_done emptied_slot known.loop-at.at known.args.self.old.slots known.loop-at.self-slots known.loop-at.invariant
+        (omega only (known.loop-at-test.is, known.len.ensures.value)) in
+    record {
+      filed =
+        subst (Filed key_tag known.fields_of-self.places)
+          (sym (ap (map slot_name) (all ∙ ap (λ a. map emptied_slot a.slots) known.fields_of-self.is)
+            ∙ emptied_names known.fields_of-self.slots))
+          known.invariant_of-self.filed
+    }
+
+pub journal-account-impl-Account-settle-returns {𝓁} : journal-account-impl-Account-settle-returns-goal {𝓁}
+journal-account-impl-Account-settle-returns known =
+    let old = known.args.self.old in
+    let all : known.loop-at.self-slots ≡ map emptied_slot old.slots =
+      mapped_done emptied_slot known.loop-at.at old.slots known.loop-at.self-slots known.loop-at.invariant
+        (omega only (known.loop-at-test.is, known.len.ensures.value)) in
+    let gone : (old.destroyed || is_empty old.info) ≡ true =
+      elim known.not-then-not-destroyed.branch [
+        inl way ↦ grind only (way.if-not-destroyed.is, known.fields_of-self.is)
+        | inr way ↦ grind only (way.is_empty.ensures.value, way.if-not-is_empty.is, known.fields_of-self.is)
+      ] in
+    let wiped : known.if-is_some.self-storage_wiped ≡ (is_some old.db_info || old.storage_wiped) =
+      elim known.if-is_some.branch [
+        inl way ↦ grind only (way.self-storage_wiped-is, way.if-is_some.is, known.is_some.ensures.value, known.fields_of-self.is)
+        | inr way ↦ grind only (way.self-storage_wiped-is, way.if-is_some.is, known.is_some.ensures.value, known.fields_of-self.is)
+      ] in
+    let from_old = sym known.fields_of-self.is in
+    known.end-self
+      ∙ (λ i. record (emptied (from_old i)) { slots = all i; storage_wiped = wiped i })
+      ∙ ap (λ it. cond it (emptied old) (record old { touched = false; exists = true })) (sym gone)
+
+pub journal-account-impl-Account-find-returns-clause-only {𝓁} : journal-account-impl-Account-find-returns-clause-only-goal {𝓁}
+journal-account-impl-Account-find-returns-clause-only known place x there named =
+    let same : known.args.self.now.slots ≡ known.fields_of-self.slots = ap (λ w. w.slots) known.fields_of-self.is in
+    known.seek.ensures.value ∙ ap (place_by (is_slot known.args.key.field-0)) known.as_slice.ensures.value
+      ∙ sought slot_name known.args.key.field-0 _ (is_slot_yes known.args.key.field-0) (is_slot_only known.args.key.field-0) known.fields_of-self.slots place x
+        (ap (λ all. get_elem? all place) (sym same) ∙ there) (is_slot_yes known.args.key.field-0 x named) known.invariant_of-self.filed.apart
+
+pub journal-world-impl-World-find-returns-clause-only {𝓁} : journal-world-impl-World-find-returns-clause-only-goal {𝓁}
+journal-world-impl-World-find-returns-clause-only known place x there named =
+    let same : known.args.self.now.accounts ≡ known.fields_of-self.accounts = ap (λ w. w.accounts) known.fields_of-self.is in
+    known.seek_account.ensures.value ∙ ap (place_by (is_account known.args.address.now)) known.as_slice.ensures.value
+      ∙ sought (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now) (is_account_only known.args.address.now) known.fields_of-self.accounts place x
+        (ap (λ all. get_elem? all place) (sym same) ∙ there) (is_account_yes known.args.address.now x named) known.invariant_of-self.filed.0.apart
+
+pub journal-account-impl-Account-file-returns-in-Some-clause-held {𝓁} : journal-account-impl-Account-file-returns-in-Some-clause-held-goal {𝓁}
+journal-account-impl-Account-file-returns-in-Some-clause-held known =
+    subst (λ w. Names slot_name known.args.slot.key.field-0 w.slots known.in-Some.field-0) (sym (known.end-self ∙ known.fields_of-self.is))
+      (place_there slot_name known.args.slot.key.field-0 _ (is_slot_yes known.args.slot.key.field-0) (is_slot_only known.args.slot.key.field-0) known.fields_of-self.slots known.in-Some.field-0
+        (ap (place_by (is_slot known.args.slot.key.field-0)) (sym known.as_slice.ensures.value) ∙ sym known.seek.ensures.value ∙ known.in-Some.is))
+
+pub journal-account-impl-Account-file-returns-clause-held {𝓁} : journal-account-impl-Account-file-returns-clause-held-goal {𝓁}
+journal-account-impl-Account-file-returns-clause-held known =
+    subst (λ all. Names slot_name known.args.slot.key.field-0 all known.len-place.result) (sym known.push-2.ensures.value ∙ ap (λ w. w.slots) (sym known.end-self))
+      (known.args.slot, ap (get_elem? (known.fields_of-self.slots ++ [ known.args.slot ])) known.len-place.ensures.value ∙ last_there known.fields_of-self.slots known.args.slot,
+        refl)
+
+pub journal-world-impl-World-load_account-returns-in-Some-clause-held {𝓁} : journal-world-impl-World-load_account-returns-in-Some-clause-held-goal {𝓁}
+journal-world-impl-World-load_account-returns-in-Some-clause-held known =
+    subst (λ w. Names (λ a. a.address) known.args.address.now w.accounts known.in-Some.field-0) (sym (known.end-self ∙ known.fields_of-self.is))
+      (place_there (λ a. a.address) known.args.address.now _ (is_account_yes known.args.address.now) (is_account_only known.args.address.now) known.fields_of-self.accounts known.in-Some.field-0
+        (ap (place_by (is_account known.args.address.now)) (sym known.as_slice.ensures.value) ∙ sym known.seek_account.ensures.value ∙ known.in-Some.is))
+
+pub journal-world-impl-World-load_account-returns-clause-held {𝓁} : journal-world-impl-World-load_account-returns-clause-held-goal {𝓁}
+journal-world-impl-World-load_account-returns-clause-held known =
+    subst (λ all. Names (λ a. a.address) known.args.address.now all known.len-place.result) (sym known.push-2.ensures.value ∙ ap (λ w. w.accounts) (sym known.end-self))
+      (known.new.result, ap (get_elem? (known.fields_of-self.accounts ++ [ known.new.result ])) known.len-place.ensures.value ∙ last_there known.fields_of-self.accounts known.new.result,
+        ap (λ a. a.address) known.new.ensures.value)
+
+pub journal-world-impl-World-load_transient-returns-in-Some-clause-held {𝓁} : journal-world-impl-World-load_transient-returns-in-Some-clause-held-goal {𝓁}
+journal-world-impl-World-load_transient-returns-in-Some-clause-held known =
+    subst (λ w. Names fleeting_name (known.args.address.now, known.args.key.field-0) w.fleeting known.in-Some.field-0) (sym (known.end-self ∙ known.fields_of-self.is))
+      (place_there fleeting_name (known.args.address.now, known.args.key.field-0) _ (is_fleeting_yes known.args.address.now known.args.key.field-0) (is_fleeting_only known.args.address.now known.args.key.field-0) known.fields_of-self.fleeting known.in-Some.field-0
+        (ap (place_by (is_fleeting known.args.address.now known.args.key.field-0)) (sym known.as_slice.ensures.value) ∙ sym known.seek_fleeting.ensures.value ∙ known.in-Some.is))
+
+pub journal-world-impl-World-load_transient-returns-clause-held {𝓁} : journal-world-impl-World-load_transient-returns-clause-held-goal {𝓁}
+journal-world-impl-World-load_transient-returns-clause-held known =
+    subst (λ all. Names fleeting_name (known.args.address.now, known.args.key.field-0) all known.len-place.result) (sym known.push-2.ensures.value ∙ ap (λ w. w.fleeting) (sym known.end-self))
+      ((fresh_transient known.args.address.now known.args.key.field-0), ap (get_elem? (known.fields_of-self.fleeting ++ [ (fresh_transient known.args.address.now known.args.key.field-0) ])) known.len-place.ensures.value ∙ last_there known.fields_of-self.fleeting (fresh_transient known.args.address.now known.args.key.field-0),
+        refl)
+
+pub journal-world-impl-World-load_slot-returns-clause-held {𝓁} : journal-world-impl-World-load_slot-returns-clause-held-goal {𝓁}
+journal-world-impl-World-load_slot-returns-clause-held known a found =
+    let there : get_elem? known.borrow-deref_mut.new known.args.account ≡ Some known.borrow-file.new =
+      ap (λ xs. get_elem? xs known.args.account) (grind only (known.deref_mut.ensures.after, known.end-value))
+        ∙ set_there known.args.account known.deref_mut.result.old known.element-value.value known.borrow-file.new known.element-value.is
+    in
+    let same : a ≡ known.borrow-file.new =
+      some-injective _ _ (sym found ∙ ap (λ w. get_elem? w.accounts known.args.account) known.end-self ∙ there)
+    in
+    subst (λ it. Names slot_name known.args.key.field-0 it.slots known.file.result) (sym same) known.file.ensures.held
