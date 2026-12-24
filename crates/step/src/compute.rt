@@ -1,0 +1,311 @@
+#![dialect(Rust)]
+
+use u256::{slot, U256};
+
+use crate::stack::{peek, place, poke, poke_low};
+
+#[inline(always)]
+#[total]
+fn one_byte(amount: U256) -> bool
+    ensures { result ≡ true ↔ specs.value amount < 256 }
+{
+    (amount.0[0] >> 8) | amount.0[1] | amount.0[2] | amount.0[3] == 0
+}
+
+#[inline(always)]
+#[total]
+pub fn add(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x01 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.add(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn mul(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x02 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.mul(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn sub(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x03 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.sub(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn div(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x04 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.div(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn sdiv(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x05 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.sdiv(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn rem(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x06 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.rem(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn smod(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x07 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.smod(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn addmod(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x08 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    let modulus = peek(stack, sp, 3);
+    poke(stack, sp, 3, a.addmod(b, modulus));
+    sp.wrapping_sub(2)
+}
+
+#[inline(always)]
+#[total]
+pub fn mulmod(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x09 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    let modulus = peek(stack, sp, 3);
+    poke(stack, sp, 3, a.mulmod(b, modulus));
+    sp.wrapping_sub(2)
+}
+
+#[inline(always)]
+#[total]
+pub fn exp(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x0a stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke(stack, sp, 2, a.exp(b));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn signextend(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x0b stack.old sp stack.new result }
+{
+    let byte_index = peek(stack, sp, 1);
+    let value = peek(stack, sp, 2);
+    poke(stack, sp, 2, value.signextend(byte_index));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn lt(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x10 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke_low(stack, sp, 2, (a.lt(b)) as u64);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn gt(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x11 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke_low(stack, sp, 2, (b.lt(a)) as u64);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn slt(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x12 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke_low(stack, sp, 2, (a.slt(b)) as u64);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn sgt(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x13 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke_low(stack, sp, 2, (a.sgt(b)) as u64);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn eq(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x14 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    poke_low(stack, sp, 2, a.eq(b) as u64);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn iszero(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x15 stack.old sp stack.new result }
+{
+    let target = &mut stack[place(sp, 1)];
+    let zero = slot::is_zero(target);
+    slot::put_low(target, zero as u64);
+    sp
+}
+
+#[inline(always)]
+#[total]
+pub fn and(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x16 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    stack[place(sp, 2)] = a.and(b);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn or(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x17 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    stack[place(sp, 2)] = a.or(b);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn xor(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x18 stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    let b = peek(stack, sp, 2);
+    stack[place(sp, 2)] = a.xor(b);
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn not(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x19 stack.old sp stack.new result }
+{
+    let at = place(sp, 1);
+    stack[at] = stack[at].not();
+    sp
+}
+
+#[inline(always)]
+#[total]
+pub fn byte(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x1a stack.old sp stack.new result }
+{
+    let index = peek(stack, sp, 1);
+    let value = peek(stack, sp, 2);
+    poke(stack, sp, 2, value.byte(index));
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn shl(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x1b stack.old sp stack.new result }
+{
+    let amount = peek(stack, sp, 1);
+    let target = &mut stack[place(sp, 2)];
+    if one_byte(amount) {
+        slot::shl(target, amount.low_u64() as u8);
+    } else {
+        *target = U256([0, 0, 0, 0]);
+    }
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn shr(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x1c stack.old sp stack.new result }
+{
+    let amount = peek(stack, sp, 1);
+    let target = &mut stack[place(sp, 2)];
+    if one_byte(amount) {
+        slot::shr(target, amount.low_u64() as u8);
+    } else {
+        *target = U256([0, 0, 0, 0]);
+    }
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn sar(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x1d stack.old sp stack.new result }
+{
+    let amount = peek(stack, sp, 1);
+    let target = &mut stack[place(sp, 2)];
+    if one_byte(amount) {
+        slot::sar(target, amount.low_u64() as u8);
+    } else {
+        *target = target.sar_bits(256);
+    }
+    sp.wrapping_sub(1)
+}
+
+#[inline(always)]
+#[total]
+pub fn clz(stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.Computed 0x1e stack.old sp stack.new result }
+{
+    let a = peek(stack, sp, 1);
+    poke(stack, sp, 1, a.clz());
+    sp
+}

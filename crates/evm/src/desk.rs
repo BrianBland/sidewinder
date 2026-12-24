@@ -7,7 +7,7 @@ use crate::gas::{
     COLD_SLOAD, SSTORE_SENTRY, WARM_ACCESS, copy_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
 };
 use crate::host::{copy_padded, copy_padded_within, Frame};
-use crate::interpreter::{calldata_word, memory_region};
+use step::memory::{calldata_word, memory_region};
 use crate::journal::Journal;
 use crate::types::{word_to_address, Database, Env, Log};
 

@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+
+use u256::U256;
+
+#[inline]
+pub fn window(bytes: &[u8], at: usize) -> &[u8; 32]
+    ensures { result.now ≡ specs.read at 32 bytes.now }
+    panics_only_if { length bytes.now < at + 32 }
+{
+    match bytes[at..at + 32].first_chunk::<32>() {
+        Some(window) => window,
+        None => &[0u8; 32],
+    }
+}
+
+#[inline]
+pub fn load_be(code: &[u8], at: usize) -> u64
+    ensures { result ≡ specs.of_big_endian (specs.read at 8 code.now) }
+    panics_only_if { length code.now < at + 8 }
+{
+    let window = &code[at..at + 8];
+    u64::from_be_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]])
+}
+
+#[inline]
+pub fn push_low(code: &[u8], at: usize, count: usize) -> u64
+    ensures { 0 < count → count ≤ 8 → result ≡ specs.of_big_endian (specs.read at count code.now) }
+    panics_only_if { (length code.now < at + 8) ⊎ (8 < count) ⊎ (count ≡ 0) }
+{
+    load_be(code, at) >> (((8 - count) * 8) as u32)
+}
+
+#[inline]
+pub fn push_small(code: &[u8], at: usize, count: usize) -> U256
+    ensures { 0 < count → count ≤ 8 → specs.value result ≡ specs.of_big_endian (specs.read at count code.now) }
+    panics_only_if { (length code.now < at + 8) ⊎ (8 < count) ⊎ (count ≡ 0) }
+{
+    U256([push_low(code, at, count), 0, 0, 0])
+}
+
+#[inline]
+pub fn push_wide(code: &[u8], at: usize, count: usize) -> U256
+    ensures { count ≤ 32 → specs.value result ≡ specs.of_big_endian (specs.read at count code.now) }
+    panics_only_if { (length code.now < at + max count 8) ⊎ (32 < count) }
+{
+    let end = at + count;
+    let full = count / 8;
+    let partial = count % 8;
+    let mut limbs = [0u64; 4];
+    let mut limb: usize = 0;
+    while limb < full {
+        limbs[limb] = load_be(code, end - 8 * (limb + 1));
+        limb += 1;
+    }
+    if partial != 0 {
+        limbs[full] = load_be(code, at) >> (((8 - partial) * 8) as u32);
+    }
+    U256(limbs)
+}

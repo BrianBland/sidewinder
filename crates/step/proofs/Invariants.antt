@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.step.crate.given use code-push_wide-given
+from Rattle.step.specs.Memory use read
+from Rattle.u256.specs use number, of_big_endian
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub code-push_wide {𝓁} : code-push_wide-given {𝓁, _}
+code-push_wide = record {
+    loop-limb = λ now.
+      (now.limb ≤ now.full)
+      × (number now.limbs ≡ of_big_endian (read (now.end - 8 * now.limb) (8 * now.limb) now.code.now))
+      × ((i : ℕ) → now.limb ≤ i → get_or now.limbs i 0 ≡ 0)
+}

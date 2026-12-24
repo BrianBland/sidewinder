@@ -6,7 +6,9 @@ use crate::journal::{Checkpoint, Journal};
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::types::{Address, Bytecode, Database, HaltReason};
 
-pub const STACK_LIMIT: usize = 1024;
+pub use step::memory::{copy_padded, copy_padded_within};
+pub use step::stack::STACK_LIMIT;
+
 pub const STACK_ROOM: usize = STACK_LIMIT + 1;
 pub const CALL_DEPTH_LIMIT: usize = 1024;
 
@@ -94,47 +96,6 @@ pub enum Step {
     Call(CallRequest),
     Create(CreateRequest),
     Resume,
-}
-
-pub fn copy_padded(memory: &mut Vec<u8>, dest: usize, len: usize, source: &[u8], source_offset: U256) {
-    if len == 0 {
-        return;
-    }
-    let source_len = source.len();
-    let mut copied: usize = 0;
-    if source_offset.fits_u64() && source_offset.low_u64() < (source_len as u64) {
-        let start = source_offset.low_u64() as usize;
-        let available = source_len - start;
-        copied = if available < len { available } else { len };
-        memory[dest..dest + copied].copy_from_slice(&source[start..start + copied]);
-    }
-    if copied < len {
-        memory[dest + copied..dest + len].fill(0u8);
-    }
-}
-
-pub fn copy_padded_within(
-    memory: &mut Vec<u8>,
-    dest: usize,
-    len: usize,
-    source_base: usize,
-    source_len: usize,
-    source_offset: U256,
-) {
-    if len == 0 {
-        return;
-    }
-    let mut copied: usize = 0;
-    if source_offset.fits_u64() && source_offset.low_u64() < (source_len as u64) {
-        let start = source_offset.low_u64() as usize;
-        let available = source_len - start;
-        copied = if available < len { available } else { len };
-        let from = source_base + start;
-        memory.as_mut_slice().copy_within(from..from + copied, dest);
-    }
-    if copied < len {
-        memory[dest + copied..dest + len].fill(0u8);
-    }
 }
 
 pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(

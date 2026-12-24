@@ -1,0 +1,37 @@
+from Rattle.step.specs.Memory use active, read
+from Rattle.step.specs.Opcodes use adds, takes
+from Rattle.step.specs.States use Machine, compute, computes, dups, exchanged, memory_after, pc_after, plain, pushes_data, stack_after, surcharge, swaps, top
+from Rattle.u256.specs use of_big_endian
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, leb, refl, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr
+from native.List use drop
+from std.Path use ap, sym, ◌∙◌
+
+other : (op x : ℕ) → op ≢ x → eqb op x ≡ false
+other op x apart = grind only (apart)
+
+-- An opcode that names none of the five instructions with a price of their own.
+pub free : (op : ℕ) (mu : Machine) → op ≢ 0x0a → op ≢ 0x51 → op ≢ 0x52 → op ≢ 0x53 → op ≢ 0x5e
+    → (surcharge op mu ≡ 0) × (memory_after op mu ≡ mu.memory)
+free op mu exp mload mstore mstore8 mcopy =
+    ( grind only (other op 0x0a exp, other op 0x51 mload, other op 0x52 mstore, other op 0x53 mstore8, other op 0x5e mcopy)
+    , grind only (other op 0x51 mload, other op 0x52 mstore, other op 0x53 mstore8, other op 0x5e mcopy) )
+
+pub computing : (op : ℕ) → plain op ≡ true → op ≤ 0x1e → computes op ≡ true
+computing op known low = grind only (known, low)
+
+pub not_pushing : (op : ℕ) → op < 0x5f → pushes_data op ≡ false
+not_pushing op low = grind only (low)
+
+pub pushing : (op : ℕ) → 0x5f ≤ op → op ≤ 0x7f → (computes op ≡ false) × (pushes_data op ≡ true) × (adds op ≡ 1) × (takes op ≡ 0)
+pushing op low high =
+    (grind only (low, high), grind only (low, high), grind only (low, high), grind only (low, high))
+
+pub dupping : (op : ℕ) → 0x80 ≤ op → op ≤ 0x8f
+    → (computes op ≡ false) × (pushes_data op ≡ false) × (dups op ≡ true) × (takes op ≡ op - 0x7f) × (adds op ≡ takes op + 1)
+dupping op low high =
+    (grind only (low, high), grind only (low, high), grind only (low, high), grind only (low, high), grind only (low, high))
+
+pub swapping : (op : ℕ) → plain op ≡ true → 0x8f < op
+    → (computes op ≡ false) × (pushes_data op ≡ false) × (dups op ≡ false) × (swaps op ≡ true) × (takes op ≡ op - 0x8e)
+swapping op known low =
+    (grind only (low), grind only (low), grind only (low), grind only (known, low), grind only (known, low))

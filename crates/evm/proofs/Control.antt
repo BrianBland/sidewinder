@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Control ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, min
+from Rattle.evm.crate.needs use
+    control-enter-returns-goal, control-enter-returns-then-add-gt1024-goal, control-enter-returns-then-gas-cost-goal,
+    control-enter-returns-then-sp-truncating_cast-goal, control-land-returns-goal, control-land-returns-then-not-fits_u64-goal,
+    control-land-returns-then-shr-eq0-goal
+from Rattle.evm.specs.Instructions use Block, Destination, below, lit
+from Rattle.evm.specs.Lemmas.Runs use in-list
+from Rattle.u256.specs use value
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from RattleGenerated.Prelude use
+    List, Some, cond, false, inl, inr, length, ltb, refl, true, usize_bits, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, get_elem?-eq-get_or, get_or
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+held-at : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → get_or list i 0 ≡ x
+held-at list i found = grind only (get_elem?-eq-get_or list 0 (in-list list i found), found)
+
+-- Eleven bits of a word fit every machine's `usize`.
+roomy : (size : PointerSize) → 2 ^ 11 ≤ 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]
+roomy bits32 = omega
+roomy bits64 = omega
+
+eleven : (target : Target) (n : ℕ) → bit_and n 2047 % address_space target ≡ n % 2 ^ 11
+eleven target n =
+    let is = bit_and-two-pow-sub-one 11 n in
+    mod-eq_of_lt (omega (is, roomy target.pointer_size)) ∙ is
+
+pub control-enter-returns-then-gas-cost {𝓁} : control-enter-returns-then-gas-cost-goal {𝓁}
+control-enter-returns-then-gas-cost known code table start end block low cheap =
+    omega (known.if-gas-cost.is, known.cost.is, bit_and-two-pow-sub-one 40 known.args.word, block.gas, cheap)
+
+pub control-enter-returns-then-sp-truncating_cast {𝓁} : control-enter-returns-then-sp-truncating_cast-goal {𝓁}
+control-enter-returns-then-sp-truncating_cast known code table start end block low cheap enough =
+    omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40), (block.required known.args.sp low).0 enough)
+
+pub control-enter-returns-then-add-gt1024 {𝓁} : control-enter-returns-then-add-gt1024-goal {𝓁}
+control-enter-returns-then-add-gt1024 known code table start end block low cheap =
+    let enough = (block.required known.args.sp low).1 (omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40))) in
+    let over : 1024 < known.args.sp + known.args.word / 2 ^ 51 % 2 ^ 11
+          = omega (known.if-add-gt1024.is, eleven known.target (known.args.word / 2 ^ 51)) in
+    (enough, grind only ((block.growth known.args.sp enough).0, over))
+
+pub control-enter-returns {𝓁} : control-enter-returns-goal {𝓁}
+control-enter-returns known code table start end block low cheap =
+    let enough = (block.required known.args.sp low).1 (omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40))) in
+    (omega (known.if-gas-cost.is, known.cost.is, bit_and-two-pow-sub-one 40 known.args.word, block.gas, cheap), enough,
+     (block.growth known.args.sp enough).1 (omega (known.if-add-gt1024.is, eleven known.target (known.args.word / 2 ^ 51))))
+
+pub control-land-returns-then-not-fits_u64 {𝓁} : control-land-returns-then-not-fits_u64-goal {𝓁}
+control-land-returns-then-not-fits_u64 known is64 code table short so there =
+    let near = in-list code (value known.args.target) there.1 in
+    grind only (known.fits_u64.ensures.value, known.if-not-fits_u64.is, near, short)
+
+-- An operand below 2^64 is itself as an index of a machine of 64 bits.
+at-is : (target : Target) (v low at : ℕ) → address_space target ≡ 2 ^ 64 → ltb v (2 ^ 64) ≡ true → low ≡ v % 2 ^ 64
+    → at ≡ low % address_space target → at ≡ v
+at-is target v low at space fits low-is is = grind only (space, fits, low-is, is)
+
+pub control-land-returns-then-shr-eq0 {𝓁} : control-land-returns-then-shr-eq0-goal {𝓁}
+control-land-returns-then-shr-eq0 known is64 code table short so there =
+    let space : address_space known.target ≡ 2 ^ 64 = known.target-width ∙ ap (λ n. 2 ^ n) is64 in
+    let v = value known.args.target in
+    let same : known.at.result ≡ v = at-is known.target v known.low_u64.result known.at.result space
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.low_u64.ensures.value known.at.is in
+    let on = so.targets v there in
+    let (end, block, _) = so.block v on in
+    grind only (known.lookup-word.ensures.value, known.if-shr-eq0.is, same, on, block.target, held-at code v there.1)
+
+pub control-land-returns {𝓁} : control-land-returns-goal {𝓁}
+control-land-returns known is64 code table short so =
+    let space : address_space known.target ≡ 2 ^ 64 = known.target-width ∙ ap (λ n. 2 ^ n) is64 in
+    let v = value known.args.target in
+    let words = known.args.blocks.now.starts in
+    let same : known.at.result ≡ v = at-is known.target v known.low_u64.result known.at.result space
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.low_u64.ensures.value known.at.is in
+    let on : lit words known.at.result ≡ true = grind only (known.lookup-word.ensures.value, known.if-shr-eq0.is) in
+    let (end, block, _) = so.block known.at.result on in
+    let first : get_or code known.at.result 0 ≡ 0x5b = grind only (known.lookup-word.ensures.value, known.if-shr-eq0.is, on, block.target) in
+    let there : Destination code known.at.result
+          = (so.instruction known.at.result on, get_elem?-eq-get_or code 0 (so.inside known.at.result on) ∙ ap Some first) in
+    let word : known.lookup-word.result ≡ get_or known.args.blocks.now.blocks (below words known.at.result) 0
+          = grind only (known.lookup-word.ensures.value, on) in
+    (same, subst (λ p. Destination code p) same there, (end, subst (λ w. Block code table known.at.result end w) (sym word) block))

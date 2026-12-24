@@ -2,7 +2,7 @@ use u256::{Divisor, U256};
 
 use crate::analysis::{ends_block, Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::engine::{assemble, Entry};
-use crate::interpreter::push_wide;
+use step::code::{load_be, push_wide};
 use crate::opcode::OpInfo;
 
 pub const OP_PUSH0: u8 = 0x5f;
@@ -101,12 +101,6 @@ struct Token {
 struct Fixup {
     inst_idx: usize,
     target_rank: u32,
-}
-
-#[inline]
-fn load_be(code: &[u8], at: usize) -> u64 {
-    let window = &code[at..at + 8];
-    u64::from_be_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]])
 }
 
 #[inline]

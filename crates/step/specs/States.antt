@@ -1,0 +1,163 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, min, suc, zero
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Memory use Whole, active, priceless, read, touch_cost, touched, words, write
+from Rattle.step.specs.Opcodes use adds, among, between, takes
+from Rattle.u256.specs use
+    addmod, big_endian, byte, clz, mulmod, of_big_endian, quotient, remainder, sar, sdiv, signextend, slt, smod, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, leb, length, ltb, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from native.List use drop, get_or, set, take
+
+-- Yellow Paper 9.4.1: the machine state mu. The memory is the list of its active bytes, so mu_i is a thirty-second of its
+-- length; the stack is a list of numbers below 2^256, mu_s[0] first.
+pub record Machine : Type 0 where
+  pub gas : ℕ
+  pub pc : ℕ
+  pub memory : List ℕ
+  pub stack : List ℕ
+
+abbrev pub top : ℕ → List ℕ → ℕ
+top i s = get_or s i 0
+
+abbrev pub truth : Bool → ℕ
+truth b = cond b 1 0
+
+-- Appendix H.2, the 0s and the 10s, with EIP-145 and EIP-7939: the word that takes the place of the operands.
+abbrev pub compute : ℕ → List ℕ → ℕ
+compute op s =
+    let a = top 0 s in
+    let b = top 1 s in
+    let c = top 2 s in
+    cond (eqb op 0x01) ((a + b) % 2 ^ 256)                       -- ADD
+    (cond (eqb op 0x02) (a * b % 2 ^ 256)                        -- MUL
+    (cond (eqb op 0x03) ((a + 2 ^ 256 - b) % 2 ^ 256)            -- SUB
+    (cond (eqb op 0x04) (quotient a b)                           -- DIV
+    (cond (eqb op 0x05) (sdiv a b)                               -- SDIV
+    (cond (eqb op 0x06) (remainder a b)                          -- MOD
+    (cond (eqb op 0x07) (smod a b)                               -- SMOD
+    (cond (eqb op 0x08) (addmod a b c)                           -- ADDMOD
+    (cond (eqb op 0x09) (mulmod a b c)                           -- MULMOD
+    (cond (eqb op 0x0a) (a ^ b % 2 ^ 256)                        -- EXP
+    (cond (eqb op 0x0b) (signextend a b)                         -- SIGNEXTEND
+    (cond (eqb op 0x10) (truth (ltb a b))                        -- LT
+    (cond (eqb op 0x11) (truth (ltb b a))                        -- GT
+    (cond (eqb op 0x12) (truth (slt a b))                        -- SLT
+    (cond (eqb op 0x13) (truth (slt b a))                        -- SGT
+    (cond (eqb op 0x14) (truth (eqb a b))                        -- EQ
+    (cond (eqb op 0x15) (truth (eqb a 0))                        -- ISZERO
+    (cond (eqb op 0x16) (bit_and a b)                            -- AND
+    (cond (eqb op 0x17) (bit_or a b)                             -- OR
+    (cond (eqb op 0x18) (bit_xor a b)                            -- XOR
+    (cond (eqb op 0x19) (2 ^ 256 - 1 - a)                        -- NOT
+    (cond (eqb op 0x1a) (byte a b)                               -- BYTE
+    (cond (eqb op 0x1b) (b * 2 ^ a % 2 ^ 256)                    -- SHL
+    (cond (eqb op 0x1c) (b / 2 ^ a)                              -- SHR
+    (cond (eqb op 0x1d) (sar a b)                                -- SAR
+    (clz a)))))))))))))))))))))))))                              -- CLZ
+
+abbrev pub computes : ℕ → Bool
+computes op = between 0x01 0x0b op || between 0x10 0x1e op
+
+abbrev pub pushes_data : ℕ → Bool
+pushes_data op = between 0x5f 0x7f op
+
+abbrev pub dups : ℕ → Bool
+dups op = between 0x80 0x8f op
+
+abbrev pub swaps : ℕ → Bool
+swaps op = between 0x90 0x9f op
+
+-- SWAPn: mu_s'[0] = mu_s[n] and mu_s'[n] = mu_s[0].
+abbrev pub exchanged : ℕ → List ℕ → List ℕ
+exchanged n s = set (set s 0 (top n s)) n (top 0 s)
+
+-- mu_s'
+abbrev pub stack_after : (code : List ℕ) → ℕ → Machine → List ℕ
+stack_after code op mu =
+    let s = mu.stack in
+    cond (computes op) (compute op s ∷ drop (takes op) s)
+    (cond (pushes_data op) (of_big_endian (read (mu.pc + 1) (op - 0x5f) code) ∷ s)         -- PUSH0 to PUSH32
+    (cond (dups op) (top (op - 0x80) s ∷ s)                                                -- DUP1 to DUP16
+    (cond (swaps op) (exchanged (op - 0x90 + 1) s)                                         -- SWAP1 to SWAP16
+    (cond (eqb op 0x51) (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)    -- MLOAD
+    (cond (eqb op 0x58) (mu.pc ∷ s)                                                        -- PC
+    (cond (eqb op 0x59) (32 * active mu.memory ∷ s)                                        -- MSIZE
+    (drop (takes op) s)))))))                                                              -- POP, MSTORE, MSTORE8, MCOPY
+
+-- mu_m' and mu_i'
+abbrev pub memory_after : ℕ → Machine → List ℕ
+memory_after op mu =
+    let a = top 0 mu.stack in
+    let b = top 1 mu.stack in
+    let c = top 2 mu.stack in
+    let m = mu.memory in
+    cond (eqb op 0x51) (touched a 32 m)                                                    -- MLOAD
+    (cond (eqb op 0x52) (write a (big_endian 32 b) (touched a 32 m))                       -- MSTORE
+    (cond (eqb op 0x53) (write a [ b % 256 ] (touched a 1 m))                              -- MSTORE8
+    (cond (eqb op 0x5e) (let m' = touched (max a b) c m in write a (read b c m') m')       -- MCOPY, EIP-5656
+    m)))
+
+-- N, the place of the next instruction, for all but the jumps.
+abbrev pub pc_after : ℕ → ℕ → ℕ
+pc_after op pc = cond (pushes_data op) (pc + 1 + (op - 0x5f)) (pc + 1)
+
+-- What the instruction costs beside the price in the table: G_expbyte for each byte of the exponent, the new words of
+-- memory, G_copy for each word of what is copied.
+abbrev pub surcharge : ℕ → Machine → ℕ
+surcharge op mu =
+    let a = top 0 mu.stack in
+    let b = top 1 mu.stack in
+    let c = top 2 mu.stack in
+    cond (eqb op 0x0a) (50 * ((256 - clz b + 7) / 8))
+    (cond (among op [ 0x51, 0x52 ]) (touch_cost a 32 mu.memory)
+    (cond (eqb op 0x53) (touch_cost a 1 mu.memory)
+    (cond (eqb op 0x5e) (touch_cost (max a b) c mu.memory + 3 * words c)
+    0)))
+
+-- The instructions that `step` knows: those that touch the stack, the memory and the program counter alone, but for
+-- STOP, the jumps, JUMPDEST and GAS, behind which another block begins.
+abbrev pub plain : ℕ → Bool
+plain op = computes op || among op [ 0x50, 0x51, 0x52, 0x53, 0x58, 0x59, 0x5e ] || between 0x5f 0x9f op
+
+-- One step of the machine, the price in the table paid before; `None` is the exceptional halt for want of gas.
+abbrev pub stepped : (code : List ℕ) → ℕ → Machine → Option Machine
+stepped code op mu =
+    cond (leb (surcharge op mu) mu.gas)
+        (Some (record {
+            gas = mu.gas - surcharge op mu;
+            pc = pc_after op mu.pc;
+            memory = memory_after op mu;
+            stack = stack_after code op mu }))
+        None
+
+-- How the node holds a stack: the lowest item at place 0, `count` of them.
+abbrev pub no_word : U256
+no_word = record { field-0 = [ 0, 0, 0, 0 ] }
+
+abbrev pub items : List U256 → ℕ → List ℕ
+items slots zero = []
+items slots (suc n) = value (get_or slots n no_word) ∷ items slots n
+
+-- An instruction that computes finds its operands and leaves its result.
+abbrev pub Computed : (op : ℕ) (old : List U256) (sp : ℕ) (new : List U256) (left : ℕ) → Type 0
+Computed op old sp new left = takes op ≤ sp → sp ≤ 1024
+    → (left ≡ sp + 1 - takes op) × (items new left ≡ compute op (items old sp) ∷ drop (takes op) (items old sp))
+
+-- What a function that performs `op` may answer: the machine behind the step, with the memory of the frames below the base
+-- as it was; or that the gas does not suffice. See `Region` for the one difference, which no frame can pay for.
+abbrev pub Answers : (code : List ℕ) (op base : ℕ) (mu : Machine) (old new : List ℕ) → List U256 → Option (ℕ × ℕ × ℕ) → Type 0
+Answers code op base mu old new slots None =
+    (stepped code op mu ≡ None) ⊎ (priceless ≤ mu.gas + memory (active mu.memory))
+Answers code op base mu old new slots (Some (sp, pc, gas)) =
+    (stepped code op mu ≡ Some (record { gas = gas; pc = pc; memory = drop base new; stack = items slots sp }))
+    × (take base new ≡ take base old) × Whole (drop base new)
+
+abbrev pub Stepped :
+    (code : List ℕ) (op base gas pc : ℕ) (old new : List ℕ) (slots after : List U256) (sp : ℕ)
+    → Option (ℕ × ℕ × ℕ) → Type 0
+Stepped code op base gas pc old new slots after sp result =
+    takes op ≤ sp → sp ≤ 1024 → sp + adds op ≤ 1024 + takes op → base ≤ length old → Whole (drop base old) → 0 < pc
+    → Answers code op base (record { gas = gas; pc = pc - 1; memory = drop base old; stack = items slots sp })
+        old new after result

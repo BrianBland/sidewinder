@@ -1,0 +1,98 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.step.specs.States use compute, items, no_word, top
+from Rattle.step.specs.Opcodes use takes
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use drop, drop-nil, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from std.Path use ap, sym, ◌∙◌
+
+pub length-items : (slots : List U256) (n : ℕ) → length (items slots n) ≡ n
+length-items slots zero = refl
+length-items slots (suc n) = ap suc (length-items slots n)
+
+pub items-top : (slots : List U256) (k m n : ℕ) → n ≡ suc (k + m) → top k (items slots n) ≡ value (get_or slots m no_word)
+items-top slots zero m (suc n) is = let same : n ≡ m = omega in ap (λ i. value (get_or slots i no_word)) same
+items-top slots (suc k) m (suc n) is = items-top slots k m n omega
+items-top slots _ m zero is = absurd omega
+
+pub items-drop : (slots : List U256) (k n : ℕ) → drop k (items slots n) ≡ items slots (n - k)
+items-drop slots zero n = ap (items slots) omega
+items-drop slots (suc k) zero = ap (items slots) {x = 0} {y = 0 - suc k} omega
+items-drop slots (suc k) (suc n) = items-drop slots k n ∙ ap (items slots) omega
+
+pub items-kept : (slots : List U256) (i n : ℕ) (w : U256) → n ≤ i → items (set slots i w) n ≡ items slots n
+items-kept slots i zero w _ = refl
+items-kept slots i (suc n) w far =
+    let apart : i ≢ n = (λ same. absurd (omega (same, far))) in
+    ap (λ v. value v ∷ items (set slots i w) n) (get_or-set-ne slots i n w no_word apart)
+      ∙ ap (λ l. value (get_or slots n no_word) ∷ l) (items-kept slots i n w omega)
+
+pub items-put : (slots : List U256) (m : ℕ) (w : U256) → m < length slots → items (set slots m w) (suc m) ≡ value w ∷ items slots m
+items-put slots m w room =
+    ap (λ v. value v ∷ items (set slots m w) m) (get_or-set_same slots m w no_word room)
+      ∙ ap (λ l. value w ∷ l) (items-kept slots m m w omega)
+
+pub found : (slots : List U256) (d sp : ℕ) {x : U256} → 0 < d → d ≤ sp → sp ≤ 1024 → length slots ≡ 1024
+    → get_elem? slots (sp - d) ≡ Some x → top (d - 1) (items slots sp) ≡ value x
+found slots d sp {x} some deep full long is =
+    let there : get_elem? slots (sp - d) ≡ Some (get_or slots (sp - d) no_word) = get_elem?-eq-get_or slots no_word omega in
+    let same : get_or slots (sp - d) no_word ≡ x = cc (there, is) in
+    items-top slots (d - 1) (sp - d) sp omega ∙ ap value same
+
+pub leaves : (op t sp left : ℕ) (old new : List U256) (w : U256) → t ≡ takes op → 0 < t → t ≤ sp → sp ≤ 1024
+    → length old ≡ 1024 → left ≡ sp - (t - 1) → new ≡ set old (sp - t) w → value w ≡ compute op (items old sp)
+    → (left ≡ sp + 1 - takes op) × (items new left ≡ compute op (items old sp) ∷ drop (takes op) (items old sp))
+leaves op t sp left old new w is some deep full long ends put result =
+    let next : left ≡ suc (sp - t) = omega in
+    ( omega (is, ends)
+    , ap (λ l. items l left) put ∙ ap (items (set old (sp - t) w)) next ∙ items-put old (sp - t) w omega
+      ∙ ap (λ v. v ∷ items old (sp - t)) result
+      ∙ ap (λ l. compute op (items old sp) ∷ l) (sym (items-drop old t sp) ∙ ap (λ n. drop n (items old sp)) is) )
+
+pub unary : (op : ℕ) (f : ℕ → ℕ) → ((s : List ℕ) → compute op s ≡ f (top 0 s)) → 1 ≡ takes op
+    → (sp left : ℕ) (old new : List U256) (a w : U256) → 1 ≤ sp → sp ≤ 1024 → length old ≡ 1024 → left ≡ sp
+    → get_elem? old (sp - 1) ≡ Some a → new ≡ set old (sp - 1) w → value w ≡ f (value a)
+    → (left ≡ sp + 1 - takes op) × (items new left ≡ compute op (items old sp) ∷ drop (takes op) (items old sp))
+unary op f means one sp left old new a w deep full long ends first put result =
+    leaves op 1 sp left old new w one omega deep full long (omega ends) put
+      (result ∙ ap f (sym (found old 1 sp omega deep full long first)) ∙ sym (means (items old sp)))
+
+pub binary : (op : ℕ) (f : ℕ → ℕ → ℕ) → ((s : List ℕ) → compute op s ≡ f (top 0 s) (top 1 s)) → 2 ≡ takes op
+    → (sp left : ℕ) (old new : List U256) (a b w : U256) → 2 ≤ sp → sp ≤ 1024 → length old ≡ 1024 → left ≡ sp - 1
+    → get_elem? old (sp - 1) ≡ Some a → get_elem? old (sp - 2) ≡ Some b → new ≡ set old (sp - 2) w
+    → value w ≡ f (value a) (value b)
+    → (left ≡ sp + 1 - takes op) × (items new left ≡ compute op (items old sp) ∷ drop (takes op) (items old sp))
+binary op f means two sp left old new a b w deep full long ends first second put result =
+    leaves op 2 sp left old new w two omega deep full long ends put
+      (result ∙ ap (λ v. f v (value b)) (sym (found old 1 sp omega omega full long first))
+        ∙ ap (f (top 0 (items old sp))) (sym (found old 2 sp omega deep full long second)) ∙ sym (means (items old sp)))
+
+pub ternary : (op : ℕ) (f : ℕ → ℕ → ℕ → ℕ) → ((s : List ℕ) → compute op s ≡ f (top 0 s) (top 1 s) (top 2 s)) → 3 ≡ takes op
+    → (sp left : ℕ) (old new : List U256) (a b c w : U256) → 3 ≤ sp → sp ≤ 1024 → length old ≡ 1024 → left ≡ sp - 2
+    → get_elem? old (sp - 1) ≡ Some a → get_elem? old (sp - 2) ≡ Some b → get_elem? old (sp - 3) ≡ Some c
+    → new ≡ set old (sp - 3) w → value w ≡ f (value a) (value b) (value c)
+    → (left ≡ sp + 1 - takes op) × (items new left ≡ compute op (items old sp) ∷ drop (takes op) (items old sp))
+ternary op f means three sp left old new a b c w deep full long ends first second third put result =
+    leaves op 3 sp left old new w three omega deep full long ends put
+      (result ∙ ap (λ v. f v (value b) (value c)) (sym (found old 1 sp omega omega full long first))
+        ∙ ap (λ v. f (top 0 (items old sp)) v (value c)) (sym (found old 2 sp omega omega full long second))
+        ∙ ap (f (top 0 (items old sp)) (top 1 (items old sp))) (sym (found old 3 sp omega deep full long third))
+        ∙ sym (means (items old sp)))
+
+pub items-set : (slots : List U256) (k n : ℕ) (w : U256) → k < n → n ≤ length slots
+    → items (set slots (n - 1 - k) w) n ≡ set (items slots n) k (value w)
+items-set slots k zero w inside room = absurd omega
+items-set slots zero (suc n) w inside room =
+    ap (λ i. items (set slots i w) (suc n)) {x = suc n - 1 - 0} {y = n} omega ∙ items-put slots n w omega
+items-set slots (suc k) (suc n) w inside room =
+    let lower : n ≢ n - 1 - k = (λ same. absurd (omega (same, inside))) in
+    ap (λ i. items (set slots i w) (suc n)) {x = suc n - 1 - suc k} {y = n - 1 - k} omega
+      ∙ ap (λ v. value v ∷ items (set slots (n - 1 - k) w) n) (get_or-set-ne slots (n - 1 - k) n w no_word (λ same. lower (sym same)))
+      ∙ ap (λ l. value (get_or slots n no_word) ∷ l) (items-set slots k n w omega omega)
+
+pub replaced : (slots : List U256) (sp : ℕ) (w : U256) → 0 < sp → sp ≤ length slots
+    → items (set slots (sp - 1) w) sp ≡ value w ∷ drop 1 (items slots sp)
+replaced slots sp w some room =
+    let next : sp ≡ suc (sp - 1) = omega some in
+    ap (items (set slots (sp - 1) w)) next ∙ items-put slots (sp - 1) w omega ∙ ap (λ l. value w ∷ l) (sym (items-drop slots 1 sp))

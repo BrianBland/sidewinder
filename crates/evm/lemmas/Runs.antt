@@ -2,7 +2,7 @@ from Prim.Native.Nat use max, min, suc, zero
 from Rattle.evm.specs.Instructions use
     Analysed, Block, Destination, Enough, Instruction, Run, Straight, after, at_start, behind, below, ends, gas_of, highest, lit, moved, row, width
 from Rattle.evm.specs.Lemmas.Places use all-below, below-less, below-same
-from Rattle.evm.types use opcode-OpInfo as OpInfo
+from Rattle.step.types use opcode-OpInfo as OpInfo
 from RattleGenerated.Prelude use
     Bool, List, None, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
 from native.List use get_elem?, get_or, get_or-append, get_or-append_right, length-append

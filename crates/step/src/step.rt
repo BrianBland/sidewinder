@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+
+use gas::{copy_cost, exp_cost};
+use u256::{slot, U256};
+
+use crate::code::{push_low, window};
+use crate::compute::{
+    add, addmod, and, byte, clz, div, eq, exp, gt, iszero, lt, mul, mulmod, not, or, rem, sar, sdiv, sgt, shl, shr, signextend, slt,
+    smod, sub, xor,
+};
+use crate::memory::{memory_region, memory_word};
+use crate::stack::{peek, place, poke_low};
+
+#[inline(always)]
+fn compute(op: u8, stack: &mut [U256; 1024], sp: usize) -> usize
+    ensures { specs.computes op ≡ true → op ≢ 0x0a → specs.Computed op stack.old sp stack.new result }
+    total_if { ⊤ }
+    panics_only_if { specs.computes op ≡ false }
+{
+    match op {
+        0x01 => add(stack, sp),
+        0x02 => mul(stack, sp),
+        0x03 => sub(stack, sp),
+        0x04 => div(stack, sp),
+        0x05 => sdiv(stack, sp),
+        0x06 => rem(stack, sp),
+        0x07 => smod(stack, sp),
+        0x08 => addmod(stack, sp),
+        0x09 => mulmod(stack, sp),
+        0x0b => signextend(stack, sp),
+        0x10 => lt(stack, sp),
+        0x11 => gt(stack, sp),
+        0x12 => slt(stack, sp),
+        0x13 => sgt(stack, sp),
+        0x14 => eq(stack, sp),
+        0x15 => iszero(stack, sp),
+        0x16 => and(stack, sp),
+        0x17 => or(stack, sp),
+        0x18 => xor(stack, sp),
+        0x19 => not(stack, sp),
+        0x1a => byte(stack, sp),
+        0x1b => shl(stack, sp),
+        0x1c => shr(stack, sp),
+        0x1d => sar(stack, sp),
+        0x1e => clz(stack, sp),
+        _ => exp(stack, sp),
+    }
+}
+
+#[inline(always)]
+#[total]
+fn dup(stack: &mut [U256; 1024], sp: usize, depth: usize) -> usize
+    ensures {
+        0 < depth → depth ≤ sp → sp < 1024
+            → (result ≡ sp + 1)
+              × (specs.items stack.new result ≡ specs.top (depth - 1) (specs.items stack.old sp) ∷ specs.items stack.old sp)
+    }
+{
+    stack[place(sp, 0)] = stack[place(sp, depth)];
+    sp.wrapping_add(1)
+}
+
+#[inline(always)]
+#[total]
+fn swap(stack: &mut [U256; 1024], sp: usize, depth: usize) -> usize
+    ensures {
+        1 < depth → depth ≤ sp → sp ≤ 1024
+            → (result ≡ sp) × (specs.items stack.new result ≡ specs.exchanged (depth - 1) (specs.items stack.old sp))
+    }
+{
+    let upper = peek(stack, sp, 1);
+    let lower = peek(stack, sp, depth);
+    stack[place(sp, 1)] = lower;
+    stack[place(sp, depth)] = upper;
+    sp
+}
+
+#[inline(always)]
+fn mload(
+    stack: &mut [U256; 1024],
+    sp: usize,
+    pc: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x51 base gas pc memory.old memory.new stack.old stack.new sp result }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+{
+    let (start, left) = memory_word(memory, base, gas, peek(stack, sp, 1))?;
+    slot::put_be(&mut stack[place(sp, 1)], window(memory.as_slice(), start));
+    Some((sp, pc, left))
+}
+
+#[inline(always)]
+fn mstore(
+    stack: &mut [U256; 1024],
+    sp: usize,
+    pc: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x52 base gas pc memory.old memory.new stack.old stack.new sp result }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+{
+    let (start, left) = memory_word(memory, base, gas, peek(stack, sp, 1))?;
+    let mut bytes = [0u8; 32];
+    slot::get_be(&stack[place(sp, 2)], &mut bytes);
+    memory[start..start + 32].copy_from_slice(&bytes);
+    Some((sp.wrapping_sub(2), pc, left))
+}
+
+#[inline(always)]
+fn mstore8(
+    stack: &mut [U256; 1024],
+    sp: usize,
+    pc: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x53 base gas pc memory.old memory.new stack.old stack.new sp result }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+{
+    let value = peek(stack, sp, 2);
+    let (start, _, left) = memory_region(memory, base, gas, peek(stack, sp, 1), U256::ONE)?;
+    memory[start] = (value.low_u64() & 0xff) as u8;
+    Some((sp.wrapping_sub(2), pc, left))
+}
+
+#[inline(always)]
+fn mcopy(
+    stack: &mut [U256; 1024],
+    sp: usize,
+    pc: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x5e base gas pc memory.old memory.new stack.old stack.new sp result }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+{
+    let dest = peek(stack, sp, 1);
+    let source = peek(stack, sp, 2);
+    let len = peek(stack, sp, 3);
+    let farthest = if dest.gt(source) { dest } else { source };
+    let (_, count, mut left) = memory_region(memory, base, gas, farthest, len)?;
+    if count != 0 {
+        let cost = copy_cost(count as u64);
+        if left < cost {
+            return None;
+        }
+        left -= cost;
+        let from = base + (source.low_u64() as usize);
+        let to = base + (dest.low_u64() as usize);
+        memory.as_mut_slice().copy_within(from..from + count, to);
+    }
+    Some((sp.wrapping_sub(3), pc, left))
+}
+
+#[inline(always)]
+pub fn step(
+    op: u8,
+    code: &[u8],
+    stack: &mut [U256; 1024],
+    sp: usize,
+    pc: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures {
+        usize_bits ≡ 64 → specs.plain op ≡ true → pc + 32 ≤ length code.now
+            → specs.Stepped code.now op base gas pc memory.old memory.new stack.old stack.new sp result
+    }
+    panics_only_if {
+        (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (length code.now < pc + 32) ⊎ (specs.plain op ≡ false)
+            ⊎ (usize_bits ≢ 64)
+    }
+{
+    match op {
+        0x0a => {
+            let cost = exp_cost(peek(stack, sp, 2).bit_len());
+            if gas < cost {
+                return None;
+            }
+            Some((exp(stack, sp), pc, gas - cost))
+        }
+        0x01..=0x1e => Some((compute(op, stack, sp), pc, gas)),
+        0x50 => Some((sp.wrapping_sub(1), pc, gas)),
+        0x51 => mload(stack, sp, pc, memory, base, gas),
+        0x52 => mstore(stack, sp, pc, memory, base, gas),
+        0x53 => mstore8(stack, sp, pc, memory, base, gas),
+        0x58 => {
+            poke_low(stack, sp, 0, pc.wrapping_sub(1) as u64);
+            Some((sp.wrapping_add(1), pc, gas))
+        }
+        0x59 => {
+            poke_low(stack, sp, 0, (memory.len() - base) as u64);
+            Some((sp.wrapping_add(1), pc, gas))
+        }
+        0x5e => mcopy(stack, sp, pc, memory, base, gas),
+        0x5f => {
+            poke_low(stack, sp, 0, 0);
+            Some((sp.wrapping_add(1), pc, gas))
+        }
+        0x60 => {
+            poke_low(stack, sp, 0, code[pc] as u64);
+            Some((sp.wrapping_add(1), pc.wrapping_add(1), gas))
+        }
+        0x61..=0x67 => {
+            let count = (op - 0x5f) as usize;
+            poke_low(stack, sp, 0, push_low(code, pc, count));
+            Some((sp.wrapping_add(1), pc.wrapping_add(count), gas))
+        }
+        0x68..=0x7f => {
+            let count = (op - 0x5f) as usize;
+            slot::put_be_prefix(&mut stack[place(sp, 0)], window(code, pc), count);
+            Some((sp.wrapping_add(1), pc.wrapping_add(count), gas))
+        }
+        0x80..=0x8f => Some((dup(stack, sp, (op - 0x7f) as usize), pc, gas)),
+        _ => Some((swap(stack, sp, (op - 0x8e) as usize), pc, gas)),
+    }
+}

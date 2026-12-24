@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+use crate::U256;
+
+#[inline]
+#[total]
+pub fn put(slot: &mut U256, value: U256)
+    ensures { slot.new ≡ value }
+{
+    *slot = value;
+}
+
+#[inline]
+#[total]
+pub fn put_low(slot: &mut U256, value: u64)
+    ensures { specs.value slot.new ≡ value }
+{
+    *slot = U256([value, 0, 0, 0]);
+}
+
+#[inline]
+#[total]
+pub fn put_be(slot: &mut U256, bytes: &[u8; 32])
+    ensures { specs.value slot.new ≡ specs.of_big_endian bytes.now }
+{
+    *slot = U256::from_be_bytes(bytes);
+}
+
+#[inline]
+#[total]
+pub fn put_be_prefix(slot: &mut U256, window: &[u8; 32], count: usize)
+    ensures { specs.value slot.new ≡ specs.of_big_endian window.now / 2 ^ (8 * (32 - count)) }
+{
+    *slot = U256::from_be_window(window, count);
+}
+
+#[inline]
+#[total]
+pub fn get_be(slot: &U256, bytes: &mut [u8; 32])
+    ensures { specs.of_big_endian bytes.new ≡ specs.value slot.now }
+{
+    *bytes = slot.to_be_bytes();
+}
+
+#[inline]
+#[total]
+pub fn is_zero(slot: &U256) -> bool
+    ensures { result ≡ eqb (specs.value slot.now) 0 }
+{
+    slot.is_zero()
+}
+
+#[inline]
+#[total]
+pub fn shl(slot: &mut U256, bits: u8)
+    ensures { specs.value slot.new ≡ specs.value slot.old * 2 ^ bits % 2 ^ 256 }
+{
+    *slot = slot.shl_bits(bits as u32);
+}
+
+#[inline]
+#[total]
+pub fn shr(slot: &mut U256, bits: u8)
+    ensures { specs.value slot.new ≡ specs.value slot.old / 2 ^ bits }
+{
+    *slot = slot.shr_bits(bits as u32);
+}
+
+#[inline]
+#[total]
+pub fn sar(slot: &mut U256, bits: u8)
+    ensures { specs.value slot.new ≡ specs.sar bits (specs.value slot.old) }
+{
+    *slot = slot.sar_bits(bits as u32);
+}

@@ -9,6 +9,8 @@ from Rattle.evm.types use
     types-Log as Log
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+pub from Rattle.evm.specs.Control use Entered, Landed
+pub from Rattle.evm.specs.Instructions use gas_of
 pub from Rattle.gas.specs use same
 pub from Rattle.keyed.specs use address_tag, both_tag, key_tag
 from Rattle.keyed.specs use same_bytes, tags
@@ -23,6 +25,7 @@ from RattleGenerated.Prelude use
 from native.List use get_elem?
 from std.List use map, reverse
 
+pub mod Control
 pub mod Instructions
 pub mod Lemmas
 

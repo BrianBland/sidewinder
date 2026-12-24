@@ -1,5 +1,6 @@
 from Rattle.core.specs.Traits.Cmp use list_eq
-from Rattle.gas.types use spec-Spec as Spec
+from Rattle.gas.types use spec-Fork as Fork, spec-Spec as Spec
+pub from Rattle.gas.types use Cancun, Merge, Osaka, Prague, Shanghai
 from RattleGenerated.Prelude use ◌+ℤ◌, ◌-ℤ◌
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
@@ -69,3 +70,7 @@ pub record Brings (rules : Spec) (initcode delegation calldata_floor gas_cap : B
   pub delegation_is : rules.eip7702_delegation ≡ delegation
   pub floor_is : rules.eip7623_calldata_floor ≡ calldata_floor
   pub cap_is : rules.eip7825_tx_gas_cap ≡ gas_cap
+
+-- What decides which instructions there are: the fork, and whether CLZ (7939) is one.
+abbrev pub Instructs : Spec → Fork → Bool → Type 0
+Instructs rules fork clz = (rules.fork ≡ fork) × (rules.eip7939_clz ≡ clz)

@@ -65,7 +65,7 @@ flowchart TD
 | curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `aes`, `aesgcm`, `chacha20poly1305` |
 | codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
 | chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `l1rpc` (reads and checks L1 blocks, receipts and blobs), `derive` (L1 data to L2 blocks), `safehead` (safe and finalized heads from derived blocks) |
-| execution | `evm`, `gas` (prices), `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
+| execution | `evm`, `step` (the instructions that touch only stack, memory and code), `gas` (prices), `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `builder`, `poolsim` |
 | state | `page` (a page of the store as a sorted map), `record` (the bytes of accounts, small storages and the log's records), `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
@@ -85,7 +85,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 77 of the 85 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 78 of the 86 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet

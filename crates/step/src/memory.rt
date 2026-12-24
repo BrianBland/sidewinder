@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+use gas::{memory_expansion, MEMORY_LIMIT};
+use u256::U256;
+
+#[inline(never)]
+fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<u64>
+    ensures {
+        base ≤ length memory.old → end ≤ 2 ^ 34 → length memory.old < base + end → base + 32 * specs.words end < 2 ^ usize_bits
+            → specs.Grown base end gas memory.old memory.new result
+    }
+    panics_only_if { (length memory.old < base) ⊎ (2 ^ 34 < end) ⊎ (2 ^ usize_bits ≤ base + 32 * specs.words end) }
+{
+    let current = (memory.len() - base) as u64;
+    let (new_words, cost) = memory_expansion(current, end);
+    if gas < cost {
+        return None;
+    }
+    memory.resize(base + ((new_words * 32) as usize), 0u8);
+    Some(gas - cost)
+}
+
+#[inline(always)]
+pub fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)>
+    ensures {
+        usize_bits ≡ 64 → base ≤ length memory.old → specs.Whole (drop base memory.old)
+            → specs.Region base (specs.value offset) (specs.value len) gas memory.old memory.new result
+    }
+    panics_only_if { (length memory.old < base) ⊎ (usize_bits ≢ 64) }
+{
+    if len.is_zero() {
+        return Some((base, 0, gas));
+    }
+    if !len.fits_u64() || !offset.fits_u64() {
+        return None;
+    }
+    let offset_low = offset.low_u64();
+    let len_low = len.low_u64();
+    if offset_low > MEMORY_LIMIT || len_low > MEMORY_LIMIT {
+        return None;
+    }
+    let end = offset_low + len_low;
+    let mut left = gas;
+    if end > ((memory.len() - base) as u64) {
+        left = match grow_memory(memory, base, end, gas) {
+            Some(left) => left,
+            None => return None,
+        };
+    }
+    Some((base + (offset_low as usize), len_low as usize, left))
+}
+
+#[inline]
+pub fn memory_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)>
+    ensures {
+        usize_bits ≡ 64 → base ≤ length memory.old → specs.Whole (drop base memory.old)
+            → specs.Region base (specs.value offset) 32 gas memory.old memory.new (specs.with_length 32 result)
+    }
+    panics_only_if { (length memory.old < base) ⊎ (usize_bits ≢ 64) }
+{
+    if !offset.fits_u64() {
+        return None;
+    }
+    let offset_low = offset.low_u64();
+    if offset_low > MEMORY_LIMIT {
+        return None;
+    }
+    let end = offset_low + 32;
+    let mut left = gas;
+    if end > ((memory.len() - base) as u64) {
+        left = match grow_memory(memory, base, end, gas) {
+            Some(left) => left,
+            None => return None,
+        };
+    }
+    Some((base + (offset_low as usize), left))
+}
+
+#[inline]
+pub fn copy_padded(memory: &mut Vec<u8>, dest: usize, len: usize, source: &[u8], source_offset: U256)
+    ensures {
+        dest + len ≤ length memory.old
+            → memory.new ≡ specs.write dest (specs.read (specs.value source_offset) len source.now) memory.old
+    }
+    panics_only_if { length memory.old < dest + len }
+{
+    if len == 0 {
+        return;
+    }
+    let source_len = source.len();
+    let mut copied: usize = 0;
+    if source_offset.fits_u64() && source_offset.low_u64() < (source_len as u64) {
+        let start = source_offset.low_u64() as usize;
+        let available = source_len - start;
+        copied = if available < len { available } else { len };
+        memory[dest..dest + copied].copy_from_slice(&source[start..start + copied]);
+    }
+    if copied < len {
+        memory[dest + copied..dest + len].fill(0u8);
+    }
+}
+
+#[inline]
+pub fn copy_padded_within(
+    memory: &mut Vec<u8>,
+    dest: usize,
+    len: usize,
+    source_base: usize,
+    source_len: usize,
+    source_offset: U256,
+)
+    ensures {
+        dest + len ≤ length memory.old → source_base + source_len ≤ length memory.old
+            → memory.new
+                ≡ specs.write dest
+                    (specs.read (specs.value source_offset) len (take source_len (drop source_base memory.old))) memory.old
+    }
+    panics_only_if { (length memory.old < dest + len) ⊎ (length memory.old < source_base + source_len) }
+{
+    if len == 0 {
+        return;
+    }
+    let mut copied: usize = 0;
+    if source_offset.fits_u64() && source_offset.low_u64() < (source_len as u64) {
+        let start = source_offset.low_u64() as usize;
+        let available = source_len - start;
+        copied = if available < len { available } else { len };
+        let from = source_base + start;
+        memory.as_mut_slice().copy_within(from..from + copied, dest);
+    }
+    if copied < len {
+        memory[dest + copied..dest + len].fill(0u8);
+    }
+}
+
+#[inline]
+pub fn calldata_word(memory: &[u8], input_offset: usize, input_len: usize, index: U256) -> U256
+    ensures {
+        input_offset + input_len ≤ length memory.now
+            → specs.value result
+                ≡ specs.of_big_endian (specs.read (specs.value index) 32 (take input_len (drop input_offset memory.now)))
+    }
+    panics_only_if { length memory.now < input_offset + input_len }
+{
+    if !index.fits_u64() || index.low_u64() >= (input_len as u64) {
+        return U256::ZERO;
+    }
+    let offset = index.low_u64() as usize;
+    let available = input_len - offset;
+    let from = input_offset + offset;
+    if available >= 32 {
+        return U256::from_be_slice(&memory[from..from + 32]);
+    }
+    let mut word = [0u8; 32];
+    word[0..available].copy_from_slice(&memory[from..from + available]);
+    U256::from_be_bytes(&word)
+}

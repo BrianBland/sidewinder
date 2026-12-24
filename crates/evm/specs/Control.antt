@@ -1,0 +1,22 @@
+from Rattle.evm.specs.Instructions use Block, Destination, Enough, gas_of, highest
+from Rattle.evm.types use types-HaltReason as HaltReason
+from Rattle.evm.types.types-HaltReason use OutOfGas, StackOverflow, StackUnderflow
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- Yellow Paper 9.4.2, the exceptional halts, for a block at once. The node takes the price that the table gives for all
+-- instructions of a block when it enters it, and compares the stack once: the block is entered exactly when each of its
+-- instructions finds its gas and its items and none grows the stack beyond 1024. Which halt it is makes no difference to
+-- the state: all of them consume all gas.
+abbrev pub Entered : List OpInfo → List ℕ → (height gas : ℕ) → Result ℕ HaltReason → Type 0
+Entered table ops height gas (Ok left) = (left + gas_of table ops ≡ gas) × Enough table height ops × (highest table height ops ≤ 1024)
+Entered table ops height gas (Err OutOfGas) = gas < gas_of table ops
+Entered table ops height gas (Err StackUnderflow) = Enough table height ops → ⊥
+Entered table ops height gas (Err StackOverflow) = Enough table height ops × (1024 < highest table height ops)
+Entered table ops height gas (Err _) = ⊥
+
+-- JUMP goes on at its operand, if that is a destination of the code, with the block that starts there; anything else is
+-- the exceptional halt for a bad jump.
+abbrev pub Landed : List ℕ → List OpInfo → ℕ → Option (ℕ × ℕ) → Type 0
+Landed code table target None = Destination code target → ⊥
+Landed code table target (Some (at, word)) = (at ≡ target) × Destination code target × ((end : ℕ) × Block code table at end word)

@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Stacks ⦃this_target : ThisTarget⦄ where
+
+from Rattle.step.crate.needs use stack-place-returns-clause-is-goal
+from RattleGenerated.Prelude use bit_and, ◌%◌, ◌-◌, ◌^◌, ◌≡◌
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use ap, ◌∙◌
+
+pub stack-place-returns-clause-is {𝓁} : stack-place-returns-clause-is-goal {𝓁}
+stack-place-returns-clause-is known deep near =
+    let far : known.wrapping_sub.result ≡ known.args.sp - known.args.depth = known.wrapping_sub.ensures.exact deep in
+    bit_and-two-pow-sub-one 10 known.wrapping_sub.result ∙ omega (far, near)

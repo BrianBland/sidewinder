@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+
+use u256::U256;
+
+use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, REQUIRED_SHIFT};
+use crate::types::HaltReason;
+
+#[inline(always)]
+pub fn enter(word: u64, sp: usize, gas: u64) -> Result<u64, HaltReason>
+    ensures {
+        (code : List ℕ) → (table : _) → (start end : ℕ) → (block : specs.Block code table start end word)
+            → sp ≤ 1024 → specs.gas_of table block.ops < 2 ^ 40 → specs.Entered table block.ops sp gas result
+    }
+    total_if { ⊤ }
+    panics_only_if { 1024 < sp }
+{
+    let cost = word & GAS_MASK;
+    if gas < cost {
+        return Err(HaltReason::OutOfGas);
+    }
+    if sp < (((word >> REQUIRED_SHIFT) & HEIGHT_MASK) as usize) {
+        return Err(HaltReason::StackUnderflow);
+    }
+    if sp + (((word >> GROWTH_SHIFT) & HEIGHT_MASK) as usize) > 1024 {
+        return Err(HaltReason::StackOverflow);
+    }
+    Ok(gas - cost)
+}
+
+#[inline(always)]
+#[total]
+pub fn land(blocks: &Analysis, target: U256) -> Option<(usize, u64)>
+    ensures {
+        usize_bits ≡ 64 → (code : List ℕ) → (table : _) → length code < 2 ^ 64
+            → specs.Analysed code table blocks.now.starts blocks.now.blocks → specs.Landed code table (specs.value target) result
+    }
+{
+    if !target.fits_u64() {
+        return None;
+    }
+    let at = target.low_u64() as usize;
+    let word = blocks.lookup(at);
+    if word >> 63 == 0 {
+        return None;
+    }
+    Some((at, word))
+}

@@ -1,6 +1,7 @@
 mod analysis;
 mod auth;
 mod branch;
+mod control;
 mod database;
 mod db;
 mod desk;
@@ -19,7 +20,7 @@ mod interpreter;
 mod journal;
 mod kcache;
 mod machine;
-mod opcode;
+use step::opcode;
 mod precompile;
 mod program;
 mod runahead;

@@ -1,0 +1,131 @@
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from Rattle.gas.types use Cancun, Merge, Osaka, Prague, Shanghai, spec-Fork as Fork, spec-Spec as Spec
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+
+-- Yellow Paper, appendix H.2: for each instruction delta, the items it takes from the stack, and alpha, the items it
+-- puts there; appendix G and H.1: what it costs. An instruction that a later fork brought is named by its EIP.
+
+abbrev pub between : ℕ → ℕ → ℕ → Bool
+between low high op = leb low op && leb op high
+
+abbrev pub among : ℕ → List ℕ → Bool
+among _ [] = false
+among op (x ∷ rest) = eqb op x || among op rest
+
+-- The instructions of the Paris rules. Not among them is 0xfe, INVALID, which the paper lists without delta and alpha.
+abbrev pub in_paris : ℕ → Bool
+in_paris op =
+    between 0x00 0x0b op       -- 0s: stop and arithmetic
+    || between 0x10 0x1d op    -- 10s: comparison and bitwise logic
+    || eqb op 0x20             -- 20s: KECCAK256
+    || between 0x30 0x48 op    -- 30s and 40s: environment and block
+    || between 0x50 0x5b op    -- 50s: stack, memory, storage and flow
+    || between 0x60 0x9f op    -- 60s to 90s: PUSH1 to PUSH32, DUP1 to DUP16, SWAP1 to SWAP16
+    || between 0xa0 0xa4 op    -- a0s: LOG0 to LOG4
+    || between 0xf0 0xf5 op    -- f0s: CREATE, CALL, CALLCODE, RETURN, DELEGATECALL, CREATE2
+    || among op [ 0xfa, 0xfd, 0xff ]    -- STATICCALL, REVERT, SELFDESTRUCT
+
+-- Shanghai: PUSH0 (EIP-3855). Cancun: BLOBHASH (4844), BLOBBASEFEE (7516), TLOAD and TSTORE (1153), MCOPY (5656).
+-- Osaka: CLZ (7939).
+abbrev pub exists : (shanghai cancun clz : Bool) → ℕ → Bool
+exists shanghai cancun clz op =
+    in_paris op
+    || (shanghai && eqb op 0x5f)
+    || (cancun && among op [ 0x49, 0x4a, 0x5c, 0x5d, 0x5e ])
+    || (clz && eqb op 0x1e)
+
+-- delta. DUPn looks at n items, SWAPn at n + 1, and LOGn takes n topics with an offset and a size.
+abbrev pub takes : ℕ → ℕ
+takes op =
+    cond (between 0x80 0x8f op) (op - 0x80 + 1)
+    (cond (between 0x90 0x9f op) (op - 0x90 + 1 + 1)
+    (cond (between 0xa0 0xa4 op) (op - 0xa0 + 2)
+    (cond (among op [ 0xf1, 0xf2 ]) 7                         -- CALL, CALLCODE
+    (cond (among op [ 0xf4, 0xfa ]) 6                         -- DELEGATECALL, STATICCALL
+    (cond (among op [ 0x3c, 0xf5 ]) 4                         -- EXTCODECOPY, CREATE2
+    (cond (among op [ 0x08, 0x09, 0x37, 0x39, 0x3e, 0x5e, 0xf0 ]) 3
+        -- ADDMOD, MULMOD, CALLDATACOPY, CODECOPY, RETURNDATACOPY, MCOPY, CREATE
+    (cond (among op [ 0x15, 0x19, 0x1e, 0x31, 0x35, 0x3b, 0x3f, 0x40, 0x49, 0x50, 0x51, 0x54, 0x56, 0x5c, 0xff ]) 1
+        -- ISZERO, NOT, CLZ, BALANCE, CALLDATALOAD, EXTCODESIZE, EXTCODEHASH, BLOCKHASH, BLOBHASH, POP, MLOAD, SLOAD,
+        -- JUMP, TLOAD, SELFDESTRUCT
+    (cond (between 0x01 0x20 op || among op [ 0x52, 0x53, 0x55, 0x57, 0x5d, 0xf3, 0xfd ]) 2
+        -- the rest of the 0s, 10s and 20s, MSTORE, MSTORE8, SSTORE, JUMPI, TSTORE, RETURN, REVERT
+    0))))))))
+
+-- alpha. DUPn leaves one item more than it looked at, SWAPn as many.
+abbrev pub adds : ℕ → ℕ
+adds op =
+    cond (between 0x80 0x8f op) (takes op + 1)
+    (cond (between 0x90 0x9f op) (takes op)
+    (cond (between 0xa0 0xa4 op) 0
+    (cond (among op [ 0x00, 0x37, 0x39, 0x3c, 0x3e, 0x50, 0x52, 0x53, 0x55, 0x56, 0x57, 0x5b, 0x5d, 0x5e, 0xf3, 0xfd, 0xff ]) 0
+        -- STOP, the copies, POP, MSTORE, MSTORE8, SSTORE, JUMP, JUMPI, JUMPDEST, TSTORE, MCOPY, RETURN, REVERT,
+        -- SELFDESTRUCT
+    1)))
+
+-- The groups of H.1, and in each the instructions that later EIPs put there.
+abbrev pub W_base : List ℕ
+W_base = [ 0x30, 0x32, 0x33, 0x34, 0x36, 0x38, 0x3a, 0x3d, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4a, 0x50, 0x58, 0x59, 0x5a, 0x5f ]
+    -- ADDRESS, ORIGIN, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE, RETURNDATASIZE, COINBASE, TIMESTAMP, NUMBER,
+    -- PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, BLOBBASEFEE, POP, PC, MSIZE, GAS, PUSH0
+
+abbrev pub W_verylow : List ℕ
+W_verylow = [ 0x01, 0x03, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x35, 0x49, 0x51, 0x52, 0x53 ]
+    -- ADD, SUB, LT, GT, SLT, SGT, EQ, ISZERO, AND, OR, XOR, NOT, BYTE, SHL, SHR, SAR, CALLDATALOAD, BLOBHASH, MLOAD,
+    -- MSTORE, MSTORE8; and PUSH, DUP and SWAP
+
+abbrev pub W_low : List ℕ
+W_low = [ 0x02, 0x04, 0x05, 0x06, 0x07, 0x0b, 0x1e, 0x47 ]    -- MUL, DIV, SDIV, MOD, SMOD, SIGNEXTEND, CLZ, SELFBALANCE
+
+abbrev pub W_mid : List ℕ
+W_mid = [ 0x08, 0x09, 0x56 ]    -- ADDMOD, MULMOD, JUMP
+
+abbrev pub W_copy : List ℕ
+W_copy = [ 0x37, 0x39, 0x3e, 0x5e ]    -- CALLDATACOPY, CODECOPY, RETURNDATACOPY, MCOPY
+
+-- What an instruction costs whatever it works on. What depends on the operands or on the state is not in the table:
+-- memory, the bytes of an exponent, of a log and of what is copied or hashed, the words of initcode; all of the price of
+-- BALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH, SLOAD, SSTORE and the calls, which begins with whether a place is
+-- warm (EIP-2929); and what SELFDESTRUCT pays for a cold or a new heir. For those the table says 0, or the fixed part.
+abbrev pub costs : ℕ → ℕ
+costs op =
+    cond (between 0x60 0x9f op || among op W_verylow || among op W_copy) 3
+    (cond (among op W_base) 2
+    (cond (among op W_low) 5
+    (cond (among op W_mid) 8
+    (cond (eqb op 0x57) 10                                     -- G_high: JUMPI
+    (cond (eqb op 0x5b) 1                                      -- G_jumpdest
+    (cond (eqb op 0x0a) 10                                     -- G_exp
+    (cond (eqb op 0x20) 30                                     -- G_keccak256
+    (cond (eqb op 0x40) 20                                     -- G_blockhash
+    (cond (among op [ 0x5c, 0x5d ]) 100                        -- EIP-1153
+    (cond (between 0xa0 0xa4 op) (375 + (op - 0xa0) * 375)     -- G_log + n * G_logtopic
+    (cond (among op [ 0xf0, 0xf5 ]) 32000                      -- G_create
+    (cond (eqb op 0xff) 5000                                   -- G_selfdestruct
+    0))))))))))))
+
+abbrev pub nothing : OpInfo
+nothing = record { gas = 0; pops = 0; pushes = 0; valid = false }
+
+abbrev pub entry : (shanghai cancun clz : Bool) → ℕ → OpInfo
+entry shanghai cancun clz op =
+    cond (exists shanghai cancun clz op) (record { gas = costs op; pops = takes op; pushes = adds op; valid = true }) nothing
+
+-- Which of the forks that added instructions a rule set has. CLZ goes by its own switch.
+abbrev pub has_shanghai : Fork → Bool
+has_shanghai Merge = false
+has_shanghai Shanghai = true
+has_shanghai Cancun = true
+has_shanghai Prague = true
+has_shanghai Osaka = true
+
+abbrev pub has_cancun : Fork → Bool
+has_cancun Merge = false
+has_cancun Shanghai = false
+has_cancun Cancun = true
+has_cancun Prague = true
+has_cancun Osaka = true
+
+abbrev pub table_entry : Spec → ℕ → OpInfo
+table_entry rules op = entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz op

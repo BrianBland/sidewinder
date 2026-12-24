@@ -1,0 +1,95 @@
+from Prim.Native.Nat use max
+from Rattle.gas.specs use memory, rounded
+from Rattle.step.specs.Memory use Grown, Region, Whole, active, expansion, grown, priceless, touch_cost, touched, words
+from RattleGenerated.Prelude use
+    List, None, Some, [], cond, drop, eqb, inl, inr, length, min, refl, take, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use length-append, length-drop, length-replicate, replicate, take-append-drop
+from native.Nat use mul-le-mul
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub memory-mono : (a b : ℕ) → a ≤ b → memory a ≤ memory b
+memory-mono a b less =
+    let squares : a * a ≤ b * b = mul-le-mul less less in
+    omega (less, squares)
+
+pub words-is : (bytes count : ℕ) → rounded bytes count → count ≡ words bytes
+words-is bytes count about = omega about
+
+pub own-length : (base : ℕ) (old : List ℕ) → length (drop base old) ≡ length old - base
+own-length base old = length-drop base old
+
+pub apart : (base : ℕ) (old zeros : List ℕ) → old ++ zeros ≡ take base old ++ (drop base old ++ zeros)
+apart base old zeros = ap (λ l. l ++ zeros) (sym (take-append-drop base old)) ∙ append_assoc (take base old) (drop base old) zeros
+
+-- The touch of no bytes, and one that stays inside.
+pub inside : (offset size : ℕ) (m : List ℕ) → Whole m → (size ≡ 0) ⊎ (offset + size ≤ length m) → expansion (active m) offset size ≡ active m
+inside offset size m whole (inl none) = ap (λ n. cond (eqb n 0) (active m) (max (active m) (words (offset + n)))) none
+inside offset size m whole (inr fits) =
+    let less : words (offset + size) ≤ active m = omega (whole, fits) in
+    grind only (less)
+
+pub still : (offset size : ℕ) (m : List ℕ) → Whole m → (size ≡ 0) ⊎ (offset + size ≤ length m) → touched offset size m ≡ m
+unfolding replicate
+still offset size m whole way =
+    ap (λ n. grown n m) (inside offset size m whole way)
+      ∙ ap (λ n. m ++ replicate n 0) {x = 32 * active m - length m} {y = 0} (omega whole) ∙ append-nil m
+
+pub free : (offset size : ℕ) (m : List ℕ) → Whole m → (size ≡ 0) ⊎ (offset + size ≤ length m) → touch_cost offset size m ≡ 0
+free offset size m whole way = ap (λ n. memory n - memory (active m)) (inside offset size m whole way) ∙ omega
+
+pub outside : (offset size : ℕ) (m : List ℕ) → Whole m → length m < offset + size → 0 < size
+    → expansion (active m) offset size ≡ words (offset + size)
+outside offset size m whole over some =
+    let more : active m ≤ words (offset + size) = omega (whole, over) in
+    grind only (more, some)
+
+pub kept : (base offset size gas : ℕ) (old : List ℕ) (start long : ℕ) → base ≤ length old → Whole (drop base old)
+    → (size ≡ 0) ⊎ (offset + size ≤ length old - base) → long ≡ size → (0 < size → start ≡ base + offset) → (size ≡ 0 → start ≡ base)
+    → Region base offset size gas old old (Some (start, long, gas))
+kept base offset size gas old start long low whole way same at none =
+    let there : (size ≡ 0) ⊎ (offset + size ≤ length (drop base old)) =
+          elim way [ inl empty ↦ inl empty | inr fits ↦ inr (omega (fits, own-length base old)) ] in
+    ( same
+    , elim way [ inl empty ↦ omega (empty, none empty, same, low) | inr fits ↦ grind only (fits, at, none, same, low) ]
+    , at
+    , omega (free offset size (drop base old) whole there)
+    , sym (ap (λ l. take base old ++ l) (still offset size (drop base old) whole there) ∙ take-append-drop base old) )
+
+pub widened : (base offset size gas left : ℕ) (old new : List ℕ) (start long : ℕ) → base ≤ length old → Whole (drop base old)
+    → 0 < size → length old - base < offset + size → long ≡ size → start ≡ base + offset
+    → Grown base (offset + size) gas old new (Some left) → Region base offset size gas old new (Some (start, long, left))
+widened base offset size gas left old new start long low whole some over same at (paid, more) =
+    let own = own-length base old in
+    let reach : expansion (active (drop base old)) offset size ≡ words (offset + size) =
+          outside offset size (drop base old) whole (omega (own, over)) some in
+    let cost : touch_cost offset size (drop base old) ≡ memory (words (offset + size)) - memory ((length old - base) / 32) =
+          ap (λ n. memory n - memory (active (drop base old))) reach ∙ ap (λ n. memory (words (offset + size)) - memory (n / 32)) own in
+    let zeros : base + 32 * words (offset + size) - length old ≡ 32 * words (offset + size) - length (drop base old) = omega (own, low) in
+    ( same
+    , omega (ap length more, length-append old (replicate (base + 32 * words (offset + size) - length old) 0),
+             length-replicate {A = ℕ} (base + 32 * words (offset + size) - length old) 0, same, at)
+    , (λ _. at)
+    , ap (λ c. left + c) cost ∙ paid
+    , more ∙ ap (λ n. old ++ replicate n 0) zeros ∙ apart base old (replicate (32 * words (offset + size) - length (drop base old)) 0)
+        ∙ ap (λ n. take base old ++ (drop base old ++ replicate (32 * n - length (drop base old)) 0)) (sym reach) )
+
+pub refused : (base offset size gas : ℕ) (old new : List ℕ) → Whole (drop base old) → 0 < size → base ≤ length old
+    → length old - base < offset + size → Grown base (offset + size) gas old new None → Region base offset size gas old new None
+refused base offset size gas old new whole some low over (same, poor) =
+    let own = own-length base old in
+    let reach = outside offset size (drop base old) whole (omega (own, over)) some in
+    let cost : touch_cost offset size (drop base old) ≡ memory (words (offset + size)) - memory ((length old - base) / 32) =
+          ap (λ n. memory n - memory (active (drop base old))) reach ∙ ap (λ n. memory (words (offset + size)) - memory (n / 32)) own in
+    (same, inl (omega (cost, poor)))
+
+pub unpayable : (base offset size gas : ℕ) (old new : List ℕ) → new ≡ old → 0 < size → (2 ^ 32 < offset) ⊎ (2 ^ 32 < size)
+    → Region base offset size gas old new None
+unpayable base offset size gas old new same some far =
+    let s = active (drop base old) in
+    let wide : 2 ^ 27 ≤ words (offset + size) = omega (far, some) in
+    let more : words (offset + size) ≤ expansion s offset size = grind only (some) in
+    let price : priceless ≤ memory (expansion s offset size) = memory-mono (2 ^ 27) (expansion s offset size) (omega (wide, more)) in
+    ( same
+    , (let sides : (gas < memory (expansion s offset size) - memory s) ⊎ (memory (expansion s offset size) - memory s ≤ gas) = omega in
+       elim sides [ inl poor ↦ inl poor | inr rich ↦ inr (omega (price, rich)) ]) )

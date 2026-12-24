@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Analysis
+pub mod Control
 
 from Rattle.core.specs.Lemmas.Auto use with_lists
 from Rattle.evm.specs.Lemmas.Effects use

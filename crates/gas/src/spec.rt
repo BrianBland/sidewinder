@@ -28,6 +28,7 @@ impl Spec {
     #[total]
     pub fn merge() -> Spec
         ensures { specs.Brings result false false false false }
+        ensures instructions { specs.Instructs result specs.Merge false }
         ensures no_limit { result.max_initcode_size + 1 ≡ 2 ^ usize_bits }
     {
         let mut spec = Spec::shanghai();
@@ -41,6 +42,7 @@ impl Spec {
     #[total]
     pub fn shanghai() -> Spec
         ensures { specs.Brings result true false false false }
+        ensures instructions { specs.Instructs result specs.Shanghai false }
     {
         let mut spec = Spec::cancun();
         spec.fork = Fork::Shanghai;
@@ -51,6 +53,7 @@ impl Spec {
     #[total]
     pub fn cancun() -> Spec
         ensures { specs.Brings result true false false false }
+        ensures instructions { specs.Instructs result specs.Cancun false }
     {
         Spec {
             fork: Fork::Cancun,
@@ -70,6 +73,7 @@ impl Spec {
     #[total]
     pub fn prague() -> Spec
         ensures { specs.Brings result true true true false }
+        ensures instructions { specs.Instructs result specs.Prague false }
     {
         let mut spec = Spec::cancun();
         spec.fork = Fork::Prague;
@@ -81,6 +85,7 @@ impl Spec {
     #[total]
     pub fn osaka() -> Spec
         ensures { specs.Brings result true true true true }
+        ensures instructions { specs.Instructs result specs.Osaka true }
     {
         let mut spec = Spec::prague();
         spec.fork = Fork::Osaka;
@@ -92,6 +97,7 @@ impl Spec {
     #[total]
     pub fn base_current() -> Spec
         ensures { specs.Brings result true true true true }
+        ensures instructions { specs.Instructs result specs.Osaka true }
     {
         let mut spec = Spec::osaka();
         spec.eip7610_storage_collision = false;

@@ -32,8 +32,8 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 36 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
-| Unit tests: official vectors and vectors made by generators kept beside each crate | 85 crates | `python3 -I tools/rustc_check.py` |
-| Memory-safety proofs | 77 of 85 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 86 crates | `python3 -I tools/rustc_check.py` |
+| Memory-safety proofs | 78 of 86 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0).
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
@@ -58,7 +58,7 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 
 ## What "proved" means
 
-- Rattle's verifier proves memory safety for the portable build of 77 of the 85 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
+- Rattle's verifier proves memory safety for the portable build of 78 of the 86 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
 - Proofs about results have begun: Keccak-256, 256-bit arithmetic with its divisions, RLP, the root of a Merkle Patricia trie, the encodings of transactions, headers and receipts, which headers and which transactions are valid, which batches from L1 count, the pages of the state store, gas prices, base fee, L1 fee, what a transaction is charged and who gets it, where a jump may lead, the undoing of a reverted call, the change of state that a transaction leaves, and the fork schedule do what their specifications say. [docs/PROOFS.md](docs/PROOFS.md) lists exactly what. No theorem says yet that the EVM here is the EVM; that rests on the checks above.
 - The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 

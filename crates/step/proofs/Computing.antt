@@ -1,0 +1,273 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Computing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor
+from Rattle.step.crate.needs use
+    compute-add-returns-goal,
+    compute-mul-returns-goal,
+    compute-sub-returns-goal,
+    compute-div-returns-goal,
+    compute-sdiv-returns-goal,
+    compute-rem-returns-goal,
+    compute-smod-returns-goal,
+    compute-exp-returns-goal,
+    compute-signextend-returns-goal,
+    compute-and-returns-goal,
+    compute-or-returns-goal,
+    compute-xor-returns-goal,
+    compute-byte-returns-goal,
+    compute-lt-returns-goal,
+    compute-gt-returns-goal,
+    compute-slt-returns-goal,
+    compute-sgt-returns-goal,
+    compute-eq-returns-goal,
+    compute-addmod-returns-goal,
+    compute-mulmod-returns-goal,
+    compute-clz-returns-goal, compute-iszero-returns-goal, compute-not-returns-goal, compute-one_byte-returns-goal,
+    compute-sar-returns-goal, compute-shl-returns-goal, compute-shr-returns-goal
+from Rattle.step.specs.Lemmas.Slots use binary, ternary, unary
+from Rattle.step.specs.Lemmas.Words use number_below, one_byte, sar_out, shl_out, shr_out
+from Rattle.step.specs.States use truth
+from Rattle.u256.specs use addmod, byte, clz, mulmod, quotient, remainder, sar, sdiv, signextend, slt, smod, value
+from RattleGenerated.Prelude use eqb, inl, inr, ltb, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, set
+from std.Path use ap, sym, ◌∙◌
+
+pub compute-add-returns {𝓁} : compute-add-returns-goal {𝓁}
+compute-add-returns known deep full =
+    binary 0x01 (λ x y. (x + y) % 2 ^ 256) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.add.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.add.ensures.value
+
+pub compute-mul-returns {𝓁} : compute-mul-returns-goal {𝓁}
+compute-mul-returns known deep full =
+    binary 0x02 (λ x y. x * y % 2 ^ 256) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.mul.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.mul.ensures.value
+
+pub compute-sub-returns {𝓁} : compute-sub-returns-goal {𝓁}
+compute-sub-returns known deep full =
+    binary 0x03 (λ x y. (x + 2 ^ 256 - y) % 2 ^ 256) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.sub.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.sub.ensures.value
+
+pub compute-div-returns {𝓁} : compute-div-returns-goal {𝓁}
+compute-div-returns known deep full =
+    binary 0x04 (λ x y. quotient x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.div.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.div.ensures.value
+
+pub compute-sdiv-returns {𝓁} : compute-sdiv-returns-goal {𝓁}
+compute-sdiv-returns known deep full =
+    binary 0x05 (λ x y. sdiv x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.sdiv.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.sdiv.ensures.value
+
+pub compute-rem-returns {𝓁} : compute-rem-returns-goal {𝓁}
+compute-rem-returns known deep full =
+    binary 0x06 (λ x y. remainder x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.rem.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.rem.ensures.value
+
+pub compute-smod-returns {𝓁} : compute-smod-returns-goal {𝓁}
+compute-smod-returns known deep full =
+    binary 0x07 (λ x y. smod x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.smod.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.smod.ensures.value
+
+pub compute-exp-returns {𝓁} : compute-exp-returns-goal {𝓁}
+compute-exp-returns known deep full =
+    binary 0x0a (λ x y. x ^ y % 2 ^ 256) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.exp.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.exp.ensures.value
+
+pub compute-signextend-returns {𝓁} : compute-signextend-returns-goal {𝓁}
+compute-signextend-returns known deep full =
+    binary 0x0b (λ x y. signextend x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-byte_index.result known.peek-value.result known.signextend.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-byte_index.ensures.value omega omega) (known.peek-value.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.signextend.ensures.value
+
+pub compute-and-returns {𝓁} : compute-and-returns-goal {𝓁}
+compute-and-returns known deep full =
+    binary 0x16 (λ x y. bit_and x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.and-stack.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.and-stack.result) (known.place.ensures.is deep omega)) known.and-stack.ensures.value
+
+pub compute-or-returns {𝓁} : compute-or-returns-goal {𝓁}
+compute-or-returns known deep full =
+    binary 0x17 (λ x y. bit_or x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.or-stack.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.or-stack.result) (known.place.ensures.is deep omega)) known.or-stack.ensures.value
+
+pub compute-xor-returns {𝓁} : compute-xor-returns-goal {𝓁}
+compute-xor-returns known deep full =
+    binary 0x18 (λ x y. bit_xor x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.xor-stack.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.xor-stack.result) (known.place.ensures.is deep omega)) known.xor-stack.ensures.value
+
+pub compute-byte-returns {𝓁} : compute-byte-returns-goal {𝓁}
+compute-byte-returns known deep full =
+    binary 0x1a (λ x y. byte x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-index.result known.peek-value.result known.byte.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-index.ensures.value omega omega) (known.peek-value.ensures.value deep omega)
+      (known.poke.ensures.value deep omega) known.byte.ensures.value
+
+pub compute-lt-returns {𝓁} : compute-lt-returns-goal {𝓁}
+compute-lt-returns known deep full =
+    let (word, is, put) = known.poke_low.ensures.value deep omega in
+    binary 0x10 (λ x y. truth (ltb x y)) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result word deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      put (is ∙ ap truth known.lt.ensures.value)
+
+pub compute-gt-returns {𝓁} : compute-gt-returns-goal {𝓁}
+compute-gt-returns known deep full =
+    let (word, is, put) = known.poke_low.ensures.value deep omega in
+    binary 0x11 (λ x y. truth (ltb y x)) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result word deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      put (is ∙ ap truth known.lt.ensures.value)
+
+pub compute-slt-returns {𝓁} : compute-slt-returns-goal {𝓁}
+compute-slt-returns known deep full =
+    let (word, is, put) = known.poke_low.ensures.value deep omega in
+    binary 0x12 (λ x y. truth (slt x y)) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result word deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      put (is ∙ ap truth known.slt.ensures.value)
+
+pub compute-sgt-returns {𝓁} : compute-sgt-returns-goal {𝓁}
+compute-sgt-returns known deep full =
+    let (word, is, put) = known.poke_low.ensures.value deep omega in
+    binary 0x13 (λ x y. truth (slt y x)) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result word deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      put (is ∙ ap truth known.sgt.ensures.value)
+
+pub compute-eq-returns {𝓁} : compute-eq-returns-goal {𝓁}
+compute-eq-returns known deep full =
+    let (word, is, put) = known.poke_low.ensures.value deep omega in
+    binary 0x14 (λ x y. truth (eqb x y)) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result word deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value deep omega)
+      put (is ∙ ap truth known.eq.ensures.value)
+
+pub compute-addmod-returns {𝓁} : compute-addmod-returns-goal {𝓁}
+compute-addmod-returns known deep full =
+    ternary 0x08 addmod (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.peek-modulus.result known.addmod.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value omega omega)
+      (known.peek-modulus.ensures.value deep omega) (known.poke.ensures.value deep omega) known.addmod.ensures.value
+
+pub compute-mulmod-returns {𝓁} : compute-mulmod-returns-goal {𝓁}
+compute-mulmod-returns known deep full =
+    ternary 0x09 mulmod (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-a.result known.peek-b.result known.peek-modulus.result known.mulmod.result deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-a.ensures.value omega omega) (known.peek-b.ensures.value omega omega)
+      (known.peek-modulus.ensures.value deep omega) (known.poke.ensures.value deep omega) known.mulmod.ensures.value
+
+pub compute-clz-returns {𝓁} : compute-clz-returns-goal {𝓁}
+compute-clz-returns known deep full =
+    unary 0x1e clz (λ s. refl) refl known.args.sp known.args.sp known.args.stack.old known.args.stack.new
+      known.peek-a.result known.clz.result deep full known.ranges.stack-length
+      refl (known.peek-a.ensures.value deep omega) (known.poke.ensures.value deep omega) known.clz.ensures.value
+
+pub compute-not-returns {𝓁} : compute-not-returns-goal {𝓁}
+compute-not-returns known deep full =
+    let at = known.place-at.ensures.is deep omega in
+    unary 0x19 (λ x. 2 ^ 256 - 1 - x) (λ s. refl) refl known.args.sp known.args.sp known.args.stack.old known.args.stack.new
+      known.element-stack.value known.not-stack.result deep full known.ranges.stack-length refl
+      (ap (get_elem? known.args.stack.old) (sym at) ∙ known.element-stack.is)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.not-stack.result) at) known.not-stack.ensures.value
+
+pub compute-iszero-returns {𝓁} : compute-iszero-returns-goal {𝓁}
+compute-iszero-returns known deep full =
+    let at = known.place.ensures.is deep omega in
+    unary 0x15 (λ x. truth (eqb x 0)) (λ s. refl) refl known.args.sp known.args.sp known.args.stack.old known.args.stack.new
+      known.element-stack.value known.borrow-target.new deep full known.ranges.stack-length refl
+      (ap (get_elem? known.args.stack.old) (sym at) ∙ known.element-stack.is)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.borrow-target.new) at)
+      (known.put_low.ensures.value ∙ ap truth known.is_zero-zero.ensures.value)
+
+pub compute-one_byte-returns {𝓁} : compute-one_byte-returns-goal {𝓁}
+compute-one_byte-returns known =
+    let all = one_byte known.args.amount.field-0 known.element-amount-field-0.value known.element-amount-field-0-2.value
+          known.element-amount-field-0-3.value known.element-amount-field-0-4.value known.ranges.amount-field-0-length
+          known.element-amount-field-0.is known.element-amount-field-0-2.is known.element-amount-field-0-3.is
+          known.element-amount-field-0-4.is in
+    grind only (all.0, all.1)
+
+pub compute-shl-returns {𝓁} : compute-shl-returns-goal {𝓁}
+compute-shl-returns known deep full =
+    let at = known.place.ensures.is deep omega in
+    let amount = value known.peek-amount.result in
+    let v = value known.element-stack.value in
+    let small : v < 2 ^ 256 = number_below known.element-stack.value.field-0 known.ranges-target.target-field-0-length known.ranges-target.target-field-0-items in
+    let word : value known.borrow-target.new ≡ (λ (x y : ℕ). y * 2 ^ x % 2 ^ 256) amount v = elim known.if-one_byte.branch [
+          inl way ↦
+            let few : amount < 256 = known.one_byte.ensures.value.0 way.if-one_byte.is in
+            let bits : way.low_u64.result % 2 ^ 8 ≡ amount = omega (few, way.low_u64.ensures.value) in
+            way.shl.ensures.value ∙ ap (λ (n : ℕ). (λ (x y : ℕ). y * 2 ^ x % 2 ^ 256) n v) bits
+        | inr way ↦
+            let far : 256 ≤ amount = grind only (known.one_byte.ensures.value.1, way.if-one_byte.is) in
+            ap value way.end-target ∙ shl_out v amount far
+        ] in
+    binary 0x1b (λ x y. y * 2 ^ x % 2 ^ 256) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-amount.result known.element-stack.value known.borrow-target.new deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-amount.ensures.value omega omega)
+      (ap (get_elem? known.args.stack.old) (sym at) ∙ known.element-stack.is)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.borrow-target.new) at) word
+
+pub compute-shr-returns {𝓁} : compute-shr-returns-goal {𝓁}
+compute-shr-returns known deep full =
+    let at = known.place.ensures.is deep omega in
+    let amount = value known.peek-amount.result in
+    let v = value known.element-stack.value in
+    let small : v < 2 ^ 256 = number_below known.element-stack.value.field-0 known.ranges-target.target-field-0-length known.ranges-target.target-field-0-items in
+    let word : value known.borrow-target.new ≡ (λ (x y : ℕ). y / 2 ^ x) amount v = elim known.if-one_byte.branch [
+          inl way ↦
+            let few : amount < 256 = known.one_byte.ensures.value.0 way.if-one_byte.is in
+            let bits : way.low_u64.result % 2 ^ 8 ≡ amount = omega (few, way.low_u64.ensures.value) in
+            way.shr.ensures.value ∙ ap (λ (n : ℕ). (λ (x y : ℕ). y / 2 ^ x) n v) bits
+        | inr way ↦
+            let far : 256 ≤ amount = grind only (known.one_byte.ensures.value.1, way.if-one_byte.is) in
+            ap value way.end-target ∙ shr_out v amount small far
+        ] in
+    binary 0x1c (λ x y. y / 2 ^ x) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-amount.result known.element-stack.value known.borrow-target.new deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-amount.ensures.value omega omega)
+      (ap (get_elem? known.args.stack.old) (sym at) ∙ known.element-stack.is)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.borrow-target.new) at) word
+
+pub compute-sar-returns {𝓁} : compute-sar-returns-goal {𝓁}
+compute-sar-returns known deep full =
+    let at = known.place.ensures.is deep omega in
+    let amount = value known.peek-amount.result in
+    let v = value known.element-stack.value in
+    let small : v < 2 ^ 256 = number_below known.element-stack.value.field-0 known.ranges-target.target-field-0-length known.ranges-target.target-field-0-items in
+    let word : value known.borrow-target.new ≡ (λ (x y : ℕ). sar x y) amount v = elim known.if-one_byte.branch [
+          inl way ↦
+            let few : amount < 256 = known.one_byte.ensures.value.0 way.if-one_byte.is in
+            let bits : way.low_u64.result % 2 ^ 8 ≡ amount = omega (few, way.low_u64.ensures.value) in
+            way.sar.ensures.value ∙ ap (λ (n : ℕ). (λ (x y : ℕ). sar x y) n v) bits
+        | inr way ↦
+            let far : 256 ≤ amount = grind only (known.one_byte.ensures.value.1, way.if-one_byte.is) in
+            ap value way.end-target ∙ way.sar_bits-target.ensures.value ∙ sar_out v amount small far
+        ] in
+    binary 0x1d (λ x y. sar x y) (λ s. refl) refl known.args.sp known.wrapping_sub.result known.args.stack.old known.args.stack.new
+      known.peek-amount.result known.element-stack.value known.borrow-target.new deep full known.ranges.stack-length
+      (known.wrapping_sub.ensures.exact omega) (known.peek-amount.ensures.value omega omega)
+      (ap (get_elem? known.args.stack.old) (sym at) ∙ known.element-stack.is)
+      (known.end-stack ∙ ap (λ i. set known.args.stack.old i known.borrow-target.new) at) word

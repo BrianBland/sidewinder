@@ -1,0 +1,327 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Memories ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min
+from Rattle.core.specs.Sequences.Slice.Bound use end_index, first_index
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.gas.specs use memory
+from Rattle.step.crate.needs use
+    memory-calldata_word-returns-goal, memory-calldata_word-returns-then-available-ge32-goal,
+    memory-calldata_word-returns-then-low_u64-truncating_cast-goal, memory-copy_padded-returns-goal, memory-copy_padded-returns-then-len-eq0-goal,
+    memory-copy_padded_within-returns-goal, memory-copy_padded_within-returns-then-len-eq0-goal, memory-grow_memory-returns-goal,
+    memory-memory_region-returns-goal, memory-memory_region-returns-then-is_zero-goal,
+    memory-memory_region-returns-then-len_low-gt4294967296-goal, memory-memory_word-returns-goal,
+    memory-memory_word-returns-then-offset_low-gt4294967296-goal
+from Rattle.step.specs.Lemmas.Expansion use kept, refused, unpayable, widened, words-is
+from Rattle.step.specs.Lemmas.Reading use copied, glide, length-write, no-piece, no-read, length-read, picked, read-beyond, read-cut, read-inside, through, written, zeros-big
+from Rattle.step.specs.Memory use Grown, Region, Whole, read, with_length, words, write
+from Rattle.u256.specs use of_big_endian, value
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from RattleGenerated.Prelude use
+    List, None, Some, [], eqb, inl, inr, length, ltb, refl, true, false, usize_bits, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use mod-eq_of_lt
+from native.List use drop, drop-replicate, length-drop, length-replicate, length-take, replicate, take, take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+
+widest : (size : PointerSize) → 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ] ≤ 2 ^ 64
+widest bits32 = omega
+widest bits64 = omega
+
+wide : (target : Target) {n : ℕ} → n < address_space target → n < 2 ^ 64
+wide target small = omega (small, widest target.pointer_size)
+
+-- The low half of a word that is an index of something.
+index : (target : Target) (w low i n : ℕ) → low ≡ w % 2 ^ 64 → w < 2 ^ 64 → i ≡ low % address_space target → low < n → n < address_space target → i ≡ w
+index target w low i n cut small is less fits =
+    let whole : low ≡ w = omega (cut, small) in is ∙ mod-eq_of_lt (omega (less, fits)) ∙ whole
+
+pub memory-grow_memory-returns {𝓁} : memory-grow_memory-returns-goal {𝓁}
+memory-grow_memory-returns known low small over room =
+    let old = known.args.memory.old in let base = known.args.base in let e = known.args.end in
+    let len = known.len.ensures.value in
+    let w : known.memory_expansion-new_words.result.0 ≡ words e = words-is e known.memory_expansion-new_words.result.0 known.memory_expansion-new_words.ensures.length in
+    let was : known.current.result ≡ length old - base = omega (known.current.is, len) in
+    let price = known.memory_expansion-new_words.ensures.gas ∙ ap (λ n. min (2 ^ 64 - 1) (memory n - memory (known.current.result / 32))) w
+          ∙ ap (λ n. min (2 ^ 64 - 1) (memory (words e) - memory (n / 32))) was in
+    let cap : memory (words e) < 2 ^ 64 =
+          (let few : words e ≤ 2 ^ 29 + 1 = omega small in
+           omega (few, native.Nat.mul-le-mul few few)) in
+    let cost : known.memory_expansion-new_words.result.1 ≡ memory (words e) - memory ((length old - base) / 32) = omega (price, cap) in
+    let long : known.args.base + ((known.memory_expansion-new_words.result.0 * 32) % address_space known.target) ≡ base + 32 * words e =
+          (let fits : known.memory_expansion-new_words.result.0 * 32 < address_space known.target = omega (w, room, known.target-width) in
+           ap (λ n. base + n) (mod-eq_of_lt fits) ∙ omega w) in
+    let more : length old < base + 32 * words e = omega over in
+    let to = base + 32 * words e in
+    let (clones, all, whole) = known.resize.ensures.value in
+    let grown : known.args.memory.new ≡ take to old ++ replicate (to - length old) 0 =
+          whole ∙ ap (λ l. take (base + (known.memory_expansion-new_words.result.0 * 32) % address_space known.target) old ++ l) (equal_copies _ clones all)
+            ∙ ap (λ n. take n old ++ replicate (n - length old) 0) long in
+    ( omega (cost, known.if-gas-cost.is)
+    , grown ∙ ap (λ l. l ++ replicate (base + 32 * words e - length old) 0) (take_of_length-le old {i = base + 32 * words e} (omega more)) )
+
+-- A run of zeros laid over a part of a list, as the clauses of slicing and `fill` say it.
+filled : (at end : ℕ) (old part-old part-new now : List ℕ) → at ≤ end → end ≤ length old
+    → part-old ≡ drop at (take end old) → part-new ≡ replicate (length part-old) 0
+    → now ≡ (take at (take end old) ++ part-new) ++ drop end old
+    → now ≡ write at (replicate (end - at) 0) old
+filled at end old part-old part-new now order fits before zeros after =
+    let long : length part-old ≡ end - at = omega (ap length before, length-drop at (take end old), length-take end old, fits) in
+    after ∙ ap (λ p. (take at (take end old) ++ p) ++ drop end old) (zeros ∙ ap (λ n. replicate n 0) long)
+      ∙ written at end (replicate (end - at) 0) old (omega (length-replicate {A = ℕ} (end - at) 0, order))
+
+pub memory-copy_padded-returns-then-len-eq0 {𝓁} : memory-copy_padded-returns-then-len-eq0-goal {𝓁}
+memory-copy_padded-returns-then-len-eq0 known fits =
+    let old = known.args.memory.old in let from = value known.args.source_offset in let source = known.args.source.now in
+    known.end-memory
+      ∙ sym (ap (λ n. write known.args.dest (read from n source) old) known.if-len-eq0.is
+              ∙ ap (λ p. write known.args.dest p old) (no-read from source) ∙ no-piece known.args.dest old)
+
+pub memory-copy_padded_within-returns-then-len-eq0 {𝓁} : memory-copy_padded_within-returns-then-len-eq0-goal {𝓁}
+memory-copy_padded_within-returns-then-len-eq0 known fits inside =
+    let old = known.args.memory.old in let from = value known.args.source_offset in
+    let source = take known.args.source_len (drop known.args.source_base old) in
+    known.end-memory
+      ∙ sym (ap (λ n. write known.args.dest (read from n source) old) known.if-len-eq0.is
+              ∙ ap (λ p. write known.args.dest p old) (no-read from source) ∙ no-piece known.args.dest old)
+
+pub memory-calldata_word-returns-then-low_u64-truncating_cast {𝓁} : memory-calldata_word-returns-then-low_u64-truncating_cast-goal {𝓁}
+memory-calldata_word-returns-then-low_u64-truncating_cast known fits =
+    let i = value known.args.index in let m = known.args.memory.now in
+    let source = take known.args.input_len (drop known.args.input_offset m) in
+    let long : length source ≡ known.args.input_len =
+          omega (length-take known.args.input_len (drop known.args.input_offset m), length-drop known.args.input_offset m, fits) in
+    let far : known.args.input_len ≤ i = elim known.after-if-not-fits_u64-2.branch [
+          | inl way ↦ (let big : 2 ^ 64 ≤ i = grind only (known.fits_u64.ensures.value, way.if-not-fits_u64.is) in omega (big, wide known.target known.ranges.input_len))
+          | inr way ↦ omega (way.if-low_u64-truncating_cast.is, way.low_u64.ensures.value)
+        ] in
+    sym (ap of_big_endian (read-beyond i 32 source (omega (long, far))) ∙ zeros-big 32)
+
+pub memory-calldata_word-returns-then-available-ge32 {𝓁} : memory-calldata_word-returns-then-available-ge32-goal {𝓁}
+memory-calldata_word-returns-then-available-ge32 known fits =
+    let i = value known.args.index in let m = known.args.memory.now in let l = known.args.input_len in let b = known.args.input_offset in
+    let source = take l (drop b m) in
+    let long : length source ≡ l = omega (length-take l (drop b m), length-drop b m, fits) in
+    let small : i < 2 ^ 64 = grind only (known.fits_u64.ensures.value, known.if-not-fits_u64.is) in
+    let at : known.offset.result ≡ i = index known.target i known.low_u64-2.result known.offset.result l known.low_u64-2.ensures.value small known.offset.is
+          (omega (known.low_u64-2.ensures.value, known.low_u64.ensures.value, known.if-low_u64-truncating_cast.is)) known.ranges.input_len in
+    let start : known.from.result ≡ b + i = omega (known.from.is, at) in
+    let room : i + 32 ≤ l = omega (known.if-available-ge32.is, known.available.is, at) in
+    let part : known.checked_subslice.result.now ≡ read i 32 source =
+          known.checked_subslice.ensures.picks ∙ picked known.from.result 32 m known.checked_subslice.ensures.fits.1
+            ∙ ap (λ a. read a 32 m) start ∙ read-inside (b + i) 32 m (omega (fits, room))
+            ∙ sym (read-inside i 32 source (omega (long, room)) ∙ through 32 i l b m room) in
+    known.from_be_slice.ensures.value (omega (ap length part, length-read i 32 source)) ∙ ap of_big_endian part
+
+pub memory-calldata_word-returns {𝓁} : memory-calldata_word-returns-goal {𝓁}
+memory-calldata_word-returns known fits =
+    let i = value known.args.index in let m = known.args.memory.now in let l = known.args.input_len in let b = known.args.input_offset in
+    let source = take l (drop b m) in let c = known.available.result in
+    let long : length source ≡ l = omega (length-take l (drop b m), length-drop b m, fits) in
+    let small : i < 2 ^ 64 = grind only (known.fits_u64.ensures.value, known.if-not-fits_u64.is) in
+    let at : known.offset.result ≡ i = index known.target i known.low_u64-2.result known.offset.result l known.low_u64-2.ensures.value small known.offset.is
+          (omega (known.low_u64-2.ensures.value, known.low_u64.ensures.value, known.if-low_u64-truncating_cast.is)) known.ranges.input_len in
+    let start : known.from.result ≡ b + i = omega (known.from.is, at) in
+    let few = known.if-available-ge32.is in
+    let count : c ≡ l - i = omega (known.available.is, at) in
+    let part : known.checked_subslice-2.result.new ≡ take c (drop i source) =
+          known.copy_from_slice.ensures.value ∙ known.checked_subslice-3.ensures.picks ∙ picked known.from.result c m known.checked_subslice-3.ensures.fits.1
+            ∙ ap (λ a. read a c m) start ∙ read-inside (b + i) c m (omega (fits, count, known.if-low_u64-truncating_cast.is, known.low_u64.ensures.value, small))
+            ∙ sym (through c i l b m (omega (count, known.if-low_u64-truncating_cast.is, known.low_u64.ensures.value, small))) in
+    let whole : known.borrow-checked_subslice.new ≡ take c (drop i source) ++ replicate (32 - c) 0 =
+          known.checked_subslice-2.ensures.picks.1
+            ∙ ap (λ p. (take 0 (take c (replicate 32 0)) ++ p) ++ drop c (replicate 32 0)) part
+            ∙ ap (λ z. take c (drop i source) ++ z) (drop-replicate c 32 0) in
+    known.from_be_bytes.ensures.value ∙ ap of_big_endian (whole ∙ sym (read-cut i 32 c source (omega (long, count, few))))
+
+laid : (d c a : ℕ) (old source : List ℕ) → a + c ≤ length source
+    → (take d (take (d + c) old) ++ drop a (take (a + c) source)) ++ drop (d + c) old ≡ write d (take c (drop a source)) old
+laid d c a old source fits =
+    let piece : drop a (take (a + c) source) ≡ take c (drop a source) = picked a c source fits ∙ read-inside a c source fits in
+    ap (λ p. (take d (take (d + c) old) ++ p) ++ drop (d + c) old) piece
+      ∙ written d (d + c) (take c (drop a source)) old (omega (length-take c (drop a source), length-drop a source, fits))
+
+pub memory-copy_padded-returns {𝓁} : memory-copy_padded-returns-goal {𝓁}
+memory-copy_padded-returns known fits =
+    let old = known.args.memory.old in let i = value known.args.source_offset in let source = known.args.source.now in
+    let d = known.args.dest in let n = known.args.len in let c = known.after-if-fits_u64.copied in let mid = known.after-if-fits_u64.memory in
+    let slen = known.len-source_len.ensures.value in
+    let start : (c ≡ min (length source - i) n) × (mid ≡ write d (take c (drop i source)) old) =
+          elim known.after-if-fits_u64.branch [
+            | inl way ↦
+                let small : i < 2 ^ 64 = grind only (known.fits_u64.ensures.value, way.if-fits_u64.is) in
+                let at : way.start.result ≡ i = index known.target i way.low_u64-then-low_u64-truncating_cast.result way.start.result known.len-source_len.result
+                      way.low_u64-then-low_u64-truncating_cast.ensures.value small way.start.is
+                      (omega (way.low_u64-then-low_u64-truncating_cast.ensures.value, way.low_u64.ensures.value, way.if-low_u64-truncating_cast.is)) known.len-source_len.range in
+                let count : c ≡ min (length source - i) n = elim way.if-available-len.branch [
+                      | inl less ↦ omega (way.copied-is, less.value-is, less.if-available-len.is, way.available.is, at, slen)
+                      | inr more ↦ omega (way.copied-is, more.value-is, more.if-available-len.is, way.available.is, at, slen) ] in
+                ( count
+                , way.memory-is ∙ sym way.deref_mut.ensures.after ∙ way.checked_subslice.ensures.picks.1
+                    ∙ ap (λ o. (take d (take (d + way.if-available-len.value) o) ++ way.checked_subslice.result.new) ++ drop (d + way.if-available-len.value) o) way.deref_mut.ensures.before
+                    ∙ ap (λ p. (take d (take (d + way.if-available-len.value) old) ++ p) ++ drop (d + way.if-available-len.value) old) (way.copy_from_slice.ensures.value ∙ way.checked_subslice-then-low_u64-truncating_cast.ensures.picks)
+                    ∙ laid d way.if-available-len.value way.start.result old source (way.checked_subslice-then-low_u64-truncating_cast.ensures.fits.1) ∙ ap (λ k. write d (take k (drop way.start.result source)) old) (sym way.copied-is)
+                    ∙ ap (λ a. write d (take c (drop a source)) old) at )
+            | inr way ↦
+                let far : length source ≤ i = elim way.not-then-fits_u64.branch [
+                      | inl big ↦ (let high : 2 ^ 64 ≤ i = grind only (known.fits_u64.ensures.value, big.if-fits_u64.is) in omega (high, slen, wide known.target known.len-source_len.range))
+                      | inr past ↦ omega (past.if-low_u64-truncating_cast.is, past.low_u64.ensures.value, slen) ] in
+                (omega (way.copied-is, far), way.memory-is ∙ sym (ap (λ k. write d (take k (drop i source)) old) way.copied-is ∙ no-piece d old))
+          ] in
+    let room : d + n ≤ length mid = omega (fits, ap length start.1, length-write d (take c (drop i source)) old
+          (omega (length-take c (drop i source), start.0, fits))) in
+    let ends : (c < n → known.args.memory.new ≡ write (d + c) (replicate (n - c) 0) mid) × (n ≤ c → known.args.memory.new ≡ mid) =
+          elim known.if-copied-len.branch [
+            | inl way ↦
+                ( (λ less. filled (d + c) (d + n) mid way.checked_subslice-then-copied-len.result.old way.checked_subslice-then-copied-len.result.new
+                      known.args.memory.new (omega less) room (way.checked_subslice-then-copied-len.ensures.picks.0 ∙ ap (λ o. drop (d + c) (take (d + n) o)) way.deref_mut-then-copied-len.ensures.before)
+                      (equal_copies _ _ way.fill.ensures.value) (sym way.deref_mut-then-copied-len.ensures.after ∙ way.checked_subslice-then-copied-len.ensures.picks.1
+                          ∙ ap (λ o. (take (d + c) (take (d + n) o) ++ way.checked_subslice-then-copied-len.result.new) ++ drop (d + n) o) way.deref_mut-then-copied-len.ensures.before)
+                      ∙ ap (λ k. write (d + c) (replicate k 0) mid) {x = d + n - (d + c)} {y = n - c} omega)
+                , (λ all. absurd (omega (all, way.if-copied-len.is))) )
+            | inr way ↦ ((λ less. absurd (omega (less, way.if-copied-len.is))), (λ all. way.end-memory))
+          ] in
+    copied d i n c source old mid known.args.memory.new fits start.0 start.1 ends.0 ends.1
+
+pub memory-memory_region-returns-then-is_zero {𝓁} : memory-memory_region-returns-then-is_zero-goal {𝓁}
+memory-memory_region-returns-then-is_zero known is64 low whole =
+    let none : value known.args.len ≡ 0 = grind only (known.is_zero.ensures.value, known.if-is_zero.is) in
+    subst (λ m. Region known.args.base (value known.args.offset) (value known.args.len) known.args.gas known.args.memory.old m
+              (Some (known.args.base, 0, known.args.gas))) (sym known.end-memory)
+        (kept known.args.base (value known.args.offset) (value known.args.len) known.args.gas known.args.memory.old known.args.base 0 low whole
+            (inl none) (sym none) (λ some. absurd (omega (some, none))) (λ _. refl))
+
+pub memory-memory_region-returns-then-len_low-gt4294967296 {𝓁} : memory-memory_region-returns-then-len_low-gt4294967296-goal {𝓁}
+memory-memory_region-returns-then-len_low-gt4294967296 known is64 low whole =
+    let offset = value known.args.offset in let size = value known.args.len in
+    let some : 0 < size = grind only (known.is_zero.ensures.value, known.if-is_zero.is) in
+    let far : (2 ^ 32 < offset) ⊎ (2 ^ 32 < size) = elim known.after-if-offset_low-gt4294967296-2.branch [
+          | inl way ↦ inl (omega (way.if-offset_low-gt4294967296.is, known.low_u64-offset_low.ensures.value))
+          | inr way ↦ inr (omega (way.if-len_low-gt4294967296.is, known.low_u64-len_low.ensures.value))
+        ] in
+    unpayable known.args.base offset size known.args.gas known.args.memory.old known.args.memory.new known.end-memory some far
+
+pub memory-memory_region-returns {𝓁} : memory-memory_region-returns-goal {𝓁}
+memory-memory_region-returns known is64 low whole =
+    let offset = value known.args.offset in let size = value known.args.len in
+    let base = known.args.base in let gas = known.args.gas in let old = known.args.memory.old in let new = known.args.memory.new in
+    let some : 0 < size = grind only (known.is_zero.ensures.value, known.if-is_zero.is) in
+    let offset-small : offset < 2 ^ 64 = grind only (known.fits_u64-else-not-fits_u64.ensures.value, known.if-not-fits_u64-else-not-fits_u64.is) in
+    let size-small : size < 2 ^ 64 = grind only (known.fits_u64.ensures.value, known.if-not-fits_u64.is) in
+    let space : address_space known.target ≡ 2 ^ 64 = known.target-width ∙ ap (λ n. 2 ^ n) is64 in
+    let there : known.low_u64-offset_low.result ≡ offset = omega (known.low_u64-offset_low.ensures.value, offset-small) in
+    let many : known.low_u64-len_low.result ≡ size = omega (known.low_u64-len_low.ensures.value, size-small) in
+    let start : base + known.low_u64-offset_low.result % address_space known.target ≡ base + offset =
+          ap (λ n. base + n) (mod-eq_of_lt (omega (space, known.low_u64-offset_low.range)) ∙ there) in
+    let long : known.low_u64-len_low.result % address_space known.target ≡ size = mod-eq_of_lt (omega (space, known.low_u64-len_low.range)) ∙ many in
+    let ends : known.end.result ≡ offset + size = omega (known.end.is, there, many) in
+    elim known.if-end-truncating_cast.branch [
+      | inl way ↦
+          let over : length old < base + known.end.result = omega (way.if-end-truncating_cast.is, known.len.ensures.value, low) in
+          let few : known.end.result ≤ 2 ^ 34 = omega (known.end.is, known.if-offset_low-gt4294967296.is, known.if-len_low-gt4294967296.is) in
+          let room : base + 32 * words known.end.result < 2 ^ usize_bits =
+                omega (few, low, known.ranges.memory-facts.0, space, known.target-width) in
+          let paid : Grown base (offset + size) gas old new (Some known.if-end-truncating_cast.left) =
+                subst (λ e. Grown base e gas old new (Some known.if-end-truncating_cast.left)) ends
+                  (subst (Grown base known.end.result gas old new) (way.in-Some.is ∙ ap Some (sym way.left-is))
+                      (way.grow_memory.ensures.value low few over room)) in
+          widened base offset size gas known.if-end-truncating_cast.left old new
+              (base + known.low_u64-offset_low.result % address_space known.target) (known.low_u64-len_low.result % address_space known.target)
+              low whole some (omega (over, ends, low)) long start paid
+      | inr way ↦
+          subst (λ m. Region base offset size gas old m (Some (base + known.low_u64-offset_low.result % address_space known.target,
+                    known.low_u64-len_low.result % address_space known.target, known.if-end-truncating_cast.left))) (sym way.end-memory)
+            (subst (λ g. Region base offset size gas old old (Some (base + known.low_u64-offset_low.result % address_space known.target,
+                      known.low_u64-len_low.result % address_space known.target, g))) (sym way.left-is)
+                (kept base offset size gas old (base + known.low_u64-offset_low.result % address_space known.target)
+                    (known.low_u64-len_low.result % address_space known.target) low whole
+                    (inr (omega (way.if-end-truncating_cast.is, known.len.ensures.value, ends))) long (λ _. start)
+                    (λ none. absurd (omega (none, some)))))
+    ]
+
+pub memory-memory_word-returns-then-offset_low-gt4294967296 {𝓁} : memory-memory_word-returns-then-offset_low-gt4294967296-goal {𝓁}
+memory-memory_word-returns-then-offset_low-gt4294967296 known is64 low whole =
+    unpayable known.args.base (value known.args.offset) 32 known.args.gas known.args.memory.old known.args.memory.new known.end-memory omega
+        (inl (omega (known.if-offset_low-gt4294967296.is, known.low_u64-offset_low.ensures.value)))
+
+pub memory-memory_word-returns {𝓁} : memory-memory_word-returns-goal {𝓁}
+memory-memory_word-returns known is64 low whole =
+    let offset = value known.args.offset in
+    let base = known.args.base in let gas = known.args.gas in let old = known.args.memory.old in let new = known.args.memory.new in
+    let offset-small : offset < 2 ^ 64 = grind only (known.fits_u64.ensures.value, known.if-not-fits_u64.is) in
+    let space : address_space known.target ≡ 2 ^ 64 = known.target-width ∙ ap (λ n. 2 ^ n) is64 in
+    let there : known.low_u64-offset_low.result ≡ offset = omega (known.low_u64-offset_low.ensures.value, offset-small) in
+    let start : base + known.low_u64-offset_low.result % address_space known.target ≡ base + offset =
+          ap (λ n. base + n) (mod-eq_of_lt (omega (space, known.low_u64-offset_low.range)) ∙ there) in
+    let ends : known.end.result ≡ offset + 32 = omega (known.end.is, there) in
+    elim known.if-end-truncating_cast.branch [
+      | inl way ↦
+          let over : length old < base + known.end.result = omega (way.if-end-truncating_cast.is, known.len.ensures.value, low) in
+          let few : known.end.result ≤ 2 ^ 34 = omega (known.end.is, known.if-offset_low-gt4294967296.is) in
+          let room : base + 32 * words known.end.result < 2 ^ usize_bits =
+                omega (few, low, known.ranges.memory-facts.0, space, known.target-width) in
+          let paid : Grown base (offset + 32) gas old new (Some known.if-end-truncating_cast.left) =
+                subst (λ e. Grown base e gas old new (Some known.if-end-truncating_cast.left)) ends
+                  (subst (Grown base known.end.result gas old new) (way.in-Some.is ∙ ap Some (sym way.left-is))
+                      (way.grow_memory.ensures.value low few over room)) in
+          widened base offset 32 gas known.if-end-truncating_cast.left old new
+              (base + known.low_u64-offset_low.result % address_space known.target) 32 low whole omega (omega (over, ends, low)) refl start paid
+      | inr way ↦
+          subst (λ m. Region base offset 32 gas old m (Some (base + known.low_u64-offset_low.result % address_space known.target,
+                    32, known.if-end-truncating_cast.left))) (sym way.end-memory)
+            (subst (λ g. Region base offset 32 gas old old (Some (base + known.low_u64-offset_low.result % address_space known.target, 32, g))) (sym way.left-is)
+                (kept base offset 32 gas old (base + known.low_u64-offset_low.result % address_space known.target) 32 low whole
+                    (inr (omega (way.if-end-truncating_cast.is, known.len.ensures.value, ends))) refl (λ _. start) (λ none. absurd omega)))
+    ]
+
+pub memory-copy_padded_within-returns {𝓁} : memory-copy_padded_within-returns-goal {𝓁}
+memory-copy_padded_within-returns known fits inside =
+    let old = known.args.memory.old in let i = value known.args.source_offset in
+    let b = known.args.source_base in let l = known.args.source_len in let source = take l (drop b old) in
+    let d = known.args.dest in let n = known.args.len in let c = known.after-if-fits_u64.copied in let mid = known.after-if-fits_u64.memory in
+    let slen : length source ≡ l = omega (length-take l (drop b old), length-drop b old, inside) in
+    let start : (c ≡ min (length source - i) n) × (mid ≡ write d (take c (drop i source)) old) =
+          elim known.after-if-fits_u64.branch [
+            | inl way ↦
+                let small : i < 2 ^ 64 = grind only (known.fits_u64.ensures.value, way.if-fits_u64.is) in
+                let at : way.start.result ≡ i = index known.target i way.low_u64-then-low_u64-truncating_cast.result way.start.result l
+                      way.low_u64-then-low_u64-truncating_cast.ensures.value small way.start.is
+                      (omega (way.low_u64-then-low_u64-truncating_cast.ensures.value, way.low_u64.ensures.value, way.if-low_u64-truncating_cast.is)) known.ranges.source_len in
+                let count : c ≡ min (length source - i) n = elim way.if-available-len.branch [
+                      | inl less ↦ omega (way.copied-is, less.value-is, less.if-available-len.is, way.available.is, at, slen)
+                      | inr more ↦ omega (way.copied-is, more.value-is, more.if-available-len.is, way.available.is, at, slen) ] in
+                let v = way.if-available-len.value in let f = way.from.result in
+                let from : f ≡ b + i = omega (way.from.is, at) in
+                let same = way.as_mut_slice.ensures.before in
+                let moved = (let (first, last, starts, ends, _, _, (_, is)) = way.copy_within.ensures.value in
+                      glide way.as_mut_slice.result.old way.borrow.new (first_index first) (end_index (length way.as_mut_slice.result.old) last) f (f + v) d
+                          (ap first_index starts) (ap (end_index (length way.as_mut_slice.result.old)) ends) is) in
+                let piece : take v (drop f old) ≡ take v (drop i source) =
+                      ap (λ a. take v (drop a old)) from ∙ sym (through v i l b old (omega (way.copied-is, count, slen, way.if-low_u64-truncating_cast.is, way.low_u64.ensures.value, small))) in
+                let long : length (take v (drop i source)) ≡ v = omega (length-take v (drop i source), length-drop i source, count, way.copied-is) in
+                ( count
+                , way.memory-is ∙ way.as_mut_slice.ensures.after ∙ way.end-value ∙ moved
+                    ∙ ap (λ o. take d o ++ (take (f + v - f) (drop f o) ++ drop (d + (f + v - f)) o)) same
+                    ∙ ap (λ k. take d old ++ (take k (drop f old) ++ drop (d + k) old)) {x = f + v - f} {y = v} omega
+                    ∙ ap (λ p. take d old ++ (p ++ drop (d + v) old)) piece
+                    ∙ ap (λ k. take d old ++ (take v (drop i source) ++ drop (d + k) old)) (sym long)
+                    ∙ ap (λ k. write d (take k (drop i source)) old) (sym way.copied-is) )
+            | inr way ↦
+                let far : length source ≤ i = elim way.not-then-fits_u64.branch [
+                      | inl big ↦ (let high : 2 ^ 64 ≤ i = grind only (known.fits_u64.ensures.value, big.if-fits_u64.is) in omega (high, slen, wide known.target known.ranges.source_len))
+                      | inr past ↦ omega (past.if-low_u64-truncating_cast.is, past.low_u64.ensures.value, slen) ] in
+                (omega (way.copied-is, far), way.memory-is ∙ sym (ap (λ k. write d (take k (drop i source)) old) way.copied-is ∙ no-piece d old))
+          ] in
+    let room : d + n ≤ length mid = omega (fits, ap length start.1, length-write d (take c (drop i source)) old
+          (omega (length-take c (drop i source), start.0, fits))) in
+    let ends : (c < n → known.args.memory.new ≡ write (d + c) (replicate (n - c) 0) mid) × (n ≤ c → known.args.memory.new ≡ mid) =
+          elim known.if-copied-len.branch [
+            | inl way ↦
+                ( (λ less. filled (d + c) (d + n) mid way.checked_subslice.result.old way.checked_subslice.result.new
+                      known.args.memory.new (omega less) (omega (room, ap length way.deref_mut.ensures.before)) (way.checked_subslice.ensures.picks.0 ∙ ap (λ o. drop (d + c) (take (d + n) o)) way.deref_mut.ensures.before)
+                      (equal_copies _ _ way.fill.ensures.value) (sym way.deref_mut.ensures.after ∙ way.checked_subslice.ensures.picks.1
+                          ∙ ap (λ o. (take (d + c) (take (d + n) o) ++ way.checked_subslice.result.new) ++ drop (d + n) o) way.deref_mut.ensures.before)
+                      ∙ ap (λ k. write (d + c) (replicate k 0) mid) {x = d + n - (d + c)} {y = n - c} omega)
+                , (λ all. absurd (omega (all, way.if-copied-len.is))) )
+            | inr way ↦ ((λ less. absurd (omega (less, way.if-copied-len.is))), (λ all. way.end-memory))
+          ] in
+    copied d i n c source old mid known.args.memory.new fits start.0 start.1 ends.0 ends.1

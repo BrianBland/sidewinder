@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem?, set };
+
+use u256::{slot, U256};
+
+pub const STACK_LIMIT: usize = 1024;
+const STACK_MASK: usize = STACK_LIMIT - 1;
+
+#[inline(always)]
+#[total]
+pub fn place(sp: usize, depth: usize) -> usize
+    ensures inside { result < 1024 }
+    ensures is { depth ≤ sp → sp < depth + 1024 → result ≡ sp - depth }
+{
+    sp.wrapping_sub(depth) & STACK_MASK
+}
+
+#[inline]
+#[total]
+pub fn peek(stack: &[U256; 1024], sp: usize, depth: usize) -> U256
+    ensures { depth ≤ sp → sp < depth + 1024 → get_elem? stack.now (sp - depth) ≡ Some result }
+{
+    stack[place(sp, depth)]
+}
+
+#[inline]
+#[total]
+pub fn poke(stack: &mut [U256; 1024], sp: usize, depth: usize, value: U256)
+    ensures { depth ≤ sp → sp < depth + 1024 → stack.new ≡ set stack.old (sp - depth) value }
+{
+    slot::put(&mut stack[place(sp, depth)], value);
+}
+
+#[inline]
+#[total]
+pub fn poke_low(stack: &mut [U256; 1024], sp: usize, depth: usize, value: u64)
+    ensures {
+        depth ≤ sp → sp < depth + 1024
+            → (word : _) × (specs.value word ≡ value) × (stack.new ≡ set stack.old (sp - depth) word)
+    }
+{
+    slot::put_low(&mut stack[place(sp, depth)], value);
+}

@@ -1,0 +1,78 @@
+from Prim.Native.Nat use max, suc
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Lemmas.Reading use length-write
+from Rattle.step.specs.Memory use Region, Whole, active, expansion, grown, priceless, read, touch_cost, touched, write
+from Rattle.step.specs.States use Answers, Machine, items, memory_after, pc_after, stack_after, stepped, surcharge
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, inl, inr, leb, length, refl, true, false, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-take, drop_left, length-append, length-drop, length-replicate, length-take, replicate,
+    take, take-append_of_le, take-take, take_left
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A step whose price is paid, and one whose price is not.
+pub paid : (code : List ℕ) (op : ℕ) (mu : Machine) (left next : ℕ) (m s : List ℕ) → left + surcharge op mu ≡ mu.gas
+    → next ≡ pc_after op mu.pc → m ≡ memory_after op mu → s ≡ stack_after code op mu
+    → stepped code op mu ≡ Some (record { gas = left; pc = next; memory = m; stack = s })
+paid code op mu left next m s cost place filled stacked =
+    let enough : leb (surcharge op mu) mu.gas ≡ true =
+          (let less : surcharge op mu ≤ mu.gas = omega cost in grind only (less)) in
+    let rest : mu.gas - surcharge op mu ≡ left = omega cost in
+    ap (λ b. cond b (Some (record { gas = mu.gas - surcharge op mu; pc = pc_after op mu.pc; memory = memory_after op mu; stack = stack_after code op mu })) None) enough
+      ∙ ap (λ g. Some (record { gas = g; pc = pc_after op mu.pc; memory = memory_after op mu; stack = stack_after code op mu })) rest
+      ∙ ap (λ p. Some (record { gas = left; pc = p; memory = memory_after op mu; stack = stack_after code op mu })) (sym place)
+      ∙ ap (λ l. Some (record { gas = left; pc = next; memory = l; stack = stack_after code op mu })) (sym filled)
+      ∙ ap (λ l. Some (record { gas = left; pc = next; memory = m; stack = l })) (sym stacked)
+
+pub poor : (code : List ℕ) (op : ℕ) (mu : Machine) → mu.gas < surcharge op mu → stepped code op mu ≡ None
+poor code op mu less =
+    let short : leb (surcharge op mu) mu.gas ≡ false = grind only (less) in
+    ap (λ b. cond b (Some (record { gas = mu.gas - surcharge op mu; pc = pc_after op mu.pc; memory = memory_after op mu; stack = stack_after code op mu })) None) short
+
+-- What lies below the base stays, and above it is what was laid there.
+pub parted : (base : ℕ) (old new t : List ℕ) → base ≤ length old → new ≡ take base old ++ t
+    → (take base new ≡ take base old) × (drop base new ≡ t)
+parted base old new t low is =
+    let long : length (take base old) ≡ base = omega (length-take base old, low) in
+    ( ap (take base) is ∙ ap (λ k. take k (take base old ++ t)) (sym long) ∙ take_left (take base old) t
+    , ap (drop base) is ∙ ap (λ k. drop k (take base old ++ t)) (sym long) ∙ drop_left (take base old) t )
+
+pub above : (base at : ℕ) (p m : List ℕ) → base + at ≤ length m
+    → (take base (write (base + at) p m) ≡ take base m) × (drop base (write (base + at) p m) ≡ write at p (drop base m))
+above base at p m fits =
+    let long : length (take (base + at) m) ≡ base + at = omega (length-take (base + at) m, fits) in
+    let rest = p ++ drop (base + at + length p) m in
+    ( take-append_of_le base (take (base + at) m) rest (omega long) ∙ take-take base (base + at) m
+        ∙ ap (λ k. take k m) {x = Prim.Native.Nat.min base (base + at)} {y = base} omega
+    , drop-append_of_le base (take (base + at) m) rest (omega long)
+        ∙ ap (λ l. l ++ rest) (drop-take base (base + at) m ∙ ap (λ k. take k (drop base m)) {x = base + at - base} {y = at} omega)
+        ∙ ap (λ l. take at (drop base m) ++ (p ++ l))
+            (ap (λ k. drop k m) {x = base + at + length p} {y = base + (at + length p)} omega ∙ sym (drop-drop (at + length p) base m)) )
+
+pub touched-whole : (offset size : ℕ) (m : List ℕ) → Whole m → Whole (touched offset size m)
+touched-whole offset size m whole =
+    let e = expansion (active m) offset size in
+    let long : length (touched offset size m) ≡ length m + (32 * e - length m) =
+          length-append m (replicate (32 * e - length m) 0) ∙ ap (λ n. length m + n) (length-replicate {A = ℕ} (32 * e - length m) 0) in
+    omega (long, whole)
+
+pub refusal : (code : List ℕ) (op base offset size gas pc : ℕ) (old new : List ℕ) (slots after : List U256) (sp : ℕ)
+    → (touch_cost offset size (drop base old) ≤ surcharge op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }))
+    → Region base offset size gas old new None
+    → Answers code op base (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) old new after None
+refusal code op base offset size gas pc old new slots after sp price (_, inl less) =
+    inl (poor code op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) (omega (less, price)))
+refusal code op base offset size gas pc old new slots after sp price (_, inr far) = inr far
+
+pub laid-over : (base at : ℕ) (p old mid new t : List ℕ) → new ≡ write (base + at) p mid → mid ≡ take base old ++ t → base ≤ length old
+    → at + length p ≤ length t → Whole t
+    → (take base new ≡ take base old) × (drop base new ≡ write at p t) × Whole (drop base new)
+laid-over base at p old mid new t is parts low fits whole =
+    let (below, over) = parted base old mid t low parts in
+    let long : length mid ≡ base + length t =
+          ap length parts ∙ length-append (take base old) t ∙ ap (λ n. n + length t) (length-take base old ∙ omega low) in
+    let (under, upon) = above base at p mid (omega (long, fits)) in
+    let there : drop base new ≡ write at p t = ap (drop base) is ∙ upon ∙ ap (write at p) over in
+    ( ap (take base) is ∙ under ∙ below, there
+    , subst Whole (sym there) (subst (λ n. n ≡ 32 * (n / 32)) (sym (length-write at p t fits)) whole) )

@@ -1,4 +1,4 @@
-from Rattle.evm.types use opcode-OpInfo as OpInfo
+from Rattle.step.types use opcode-OpInfo as OpInfo
 from RattleGenerated.Prelude use
     Bool, List, None, Some, [], cond, eqb, false, leb, length, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌
 from native.Bits use test_bit

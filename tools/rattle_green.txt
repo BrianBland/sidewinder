@@ -74,6 +74,7 @@ snappy
 ssz
 stateroot
 staticfile
+step
 sys
 sysraw
 trie

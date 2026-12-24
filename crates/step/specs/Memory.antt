@@ -1,0 +1,62 @@
+from Prim.Native.Nat use max
+from Rattle.gas.specs use memory
+from RattleGenerated.Prelude use
+    List, None, Option, Some, cond, eqb, length, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop, replicate, take
+
+-- Yellow Paper 9.1 and appendix H.1. The memory of a frame is the list of its active bytes: 32 for each of the mu_i active
+-- words. Behind them every byte is zero.
+abbrev pub words : ℕ → ℕ
+words bytes = (bytes + 31) / 32
+
+abbrev pub active : List ℕ → ℕ
+active m = length m / 32
+
+abbrev pub Whole : List ℕ → Type 0
+Whole m = length m ≡ 32 * active m
+
+abbrev pub grown : ℕ → List ℕ → List ℕ
+grown count m = m ++ replicate (32 * count - length m) 0
+
+-- M(s, f, l), the memory expansion function: how many words are active after a touch of l bytes from f on.
+abbrev pub expansion : ℕ → ℕ → ℕ → ℕ
+expansion s f l = cond (eqb l 0) s (max s (words (f + l)))
+
+-- The memory after that touch, and what it costs: C_mem(mu_i') - C_mem(mu_i).
+abbrev pub touched : (offset size : ℕ) → List ℕ → List ℕ
+touched offset size m = grown (expansion (active m) offset size) m
+
+abbrev pub touch_cost : (offset size : ℕ) → List ℕ → ℕ
+touch_cost offset size m = memory (expansion (active m) offset size) - memory (active m)
+
+-- The l bytes from f on, zeros where the list has none: the paper's reading of memory, of call data and of code.
+abbrev pub read : (from size : ℕ) → List ℕ → List ℕ
+read from size bytes = take size (drop from bytes) ++ replicate (size - length (take size (drop from bytes))) 0
+
+abbrev pub write : (at : ℕ) → (piece bytes : List ℕ) → List ℕ
+write at piece bytes = take at bytes ++ (piece ++ drop (at + length piece) bytes)
+
+abbrev pub with_length : ℕ → Option (ℕ × ℕ) → Option (ℕ × ℕ × ℕ)
+with_length _ None = None
+with_length size (Some (start, left)) = Some (start, size, left)
+
+-- No frame can pay for 2^32 bytes: C_mem(2^27) = 2^45 + 3 * 2^27. The node refuses an offset or a size above 2^32 without
+-- computing its price. A frame whose gas, with what its memory has cost, is below that sees no difference.
+abbrev pub priceless : ℕ
+priceless = memory (2 ^ 27)
+
+abbrev pub Grown : (base end gas : ℕ) (old new : List ℕ) → Option ℕ → Type 0
+Grown base end gas old new None =
+    (new ≡ old) × (gas < memory (words end) - memory ((length old - base) / 32))
+Grown base end gas old new (Some left) =
+    (left + (memory (words end) - memory ((length old - base) / 32)) ≡ gas)
+    × (new ≡ old ++ replicate (base + 32 * words end - length old) 0)
+
+abbrev pub Region : (base offset size gas : ℕ) (old new : List ℕ) → Option (ℕ × ℕ × ℕ) → Type 0
+Region base offset size gas old new None =
+    (new ≡ old)
+    × ((gas < touch_cost offset size (drop base old)) ⊎ (priceless ≤ gas + memory (active (drop base old))))
+Region base offset size gas old new (Some (start, long, left)) =
+    (long ≡ size) × (start + long ≤ length new) × (0 < size → start ≡ base + offset)
+    × (left + touch_cost offset size (drop base old) ≡ gas)
+    × (new ≡ take base old ++ touched offset size (drop base old))

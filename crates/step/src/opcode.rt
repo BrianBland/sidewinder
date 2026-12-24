@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+use gas::{Fork, Spec};
+
+#[derive(Clone, Copy)]
+pub struct OpInfo {
+    pub gas: u16,
+    pub pops: u8,
+    pub pushes: u8,
+    pub valid: bool,
+}
+
+const ABSENT: OpInfo = OpInfo { gas: 0, pops: 0, pushes: 0, valid: false };
+
+const fn known(gas: u16, pops: u8, pushes: u8) -> OpInfo {
+    OpInfo { gas, pops, pushes, valid: true }
+}
+
+const fn info(op: u8) -> OpInfo {
+    match op {
+        0x00 => known(0, 0, 0),
+        0x01 | 0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => known(3, 2, 1),
+        0x02 | 0x04..=0x07 | 0x0b => known(5, 2, 1),
+        0x08 | 0x09 => known(8, 3, 1),
+        0x0a => known(10, 2, 1),
+        0x15 | 0x19 | 0x35 | 0x51 => known(3, 1, 1),
+        0x1e => known(5, 1, 1),
+        0x20 => known(30, 2, 1),
+        0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x46 | 0x48 | 0x58..=0x5a => known(2, 0, 1),
+        0x31 | 0x3b | 0x3f | 0x54 => known(0, 1, 1),
+        0x37 | 0x39 | 0x3e => known(3, 3, 0),
+        0x3c => known(0, 4, 0),
+        0x40 => known(20, 1, 1),
+        0x47 => known(5, 0, 1),
+        0x49 => known(3, 1, 1),
+        0x4a => known(2, 0, 1),
+        0x50 => known(2, 1, 0),
+        0x52 | 0x53 => known(3, 2, 0),
+        0x55 | 0xf3 | 0xfd => known(0, 2, 0),
+        0x56 => known(8, 1, 0),
+        0x57 => known(10, 2, 0),
+        0x5b => known(1, 0, 0),
+        0x5c => known(100, 1, 1),
+        0x5d => known(100, 2, 0),
+        0x5e => known(3, 3, 0),
+        0x5f => known(2, 0, 1),
+        0x60..=0x7f => known(3, 0, 1),
+        0x80..=0x8f => known(3, op - 0x7f, op - 0x7e),
+        0x90..=0x9f => known(3, op - 0x8e, op - 0x8e),
+        0xa0..=0xa4 => known(375 * (op as u16 - 0x9f), op - 0x9e, 0),
+        0xf0 => known(32000, 3, 1),
+        0xf1 | 0xf2 => known(0, 7, 1),
+        0xf4 | 0xfa => known(0, 6, 1),
+        0xf5 => known(32000, 4, 1),
+        0xff => known(5000, 1, 0),
+        _ => ABSENT,
+    }
+}
+
+const fn every() -> [OpInfo; 256] {
+    let mut table = [ABSENT; 256];
+    let mut op: usize = 0;
+    while op < 256 {
+        table[op] = info(op as u8);
+        op += 1;
+    }
+    table
+}
+
+const EVERY: [OpInfo; 256] = every();
+
+#[total]
+pub fn build_table(spec: &Spec) -> [OpInfo; 256]
+    ensures size { length result ≡ 256 }
+    ensures each { (op : ℕ) → op < 256 → get_elem? result op ≡ Some (specs.table_entry spec.now op) }
+{
+    let (shanghai, cancun) = match spec.fork {
+        Fork::Merge => (false, false),
+        Fork::Shanghai => (true, false),
+        Fork::Cancun | Fork::Prague | Fork::Osaka => (true, true),
+    };
+    let mut table = EVERY;
+    if !spec.eip7939_clz {
+        table[0x1e] = ABSENT;
+    }
+    if !shanghai {
+        table[0x5f] = ABSENT;
+    }
+    if !cancun {
+        table[0x49] = ABSENT;
+        table[0x4a] = ABSENT;
+        table[0x5c] = ABSENT;
+        table[0x5d] = ABSENT;
+        table[0x5e] = ABSENT;
+    }
+    table
+}

@@ -1,0 +1,52 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.u256.specs use number, sar
+from RattleGenerated.Prelude use
+    List, Some, [], bit_or, cond, inl, inr, length, ltb, not, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
+from native.Bits use bit_or-eq-zero_iff, two-pow-le-two-pow
+from native.List use get_elem?, lengths
+from native.Nat use div-eq_of_lt, mul-mod_left, mul_assoc, pow-add
+from std.Path use ap, sym, ◌∙◌
+
+pub number_below : (limbs : List ℕ) → length limbs ≡ 4
+    → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64) → number limbs < 2 ^ 256
+number_below (a ∷ b ∷ c ∷ d ∷ []) _ small =
+    omega (small 0 a refl, small 1 b refl, small 2 c refl, small 3 d refl)
+number_below [] size _ = absurd omega
+number_below (a ∷ []) size _ = absurd omega
+number_below (a ∷ b ∷ []) size _ = absurd omega
+number_below (a ∷ b ∷ c ∷ []) size _ = absurd omega
+number_below (a ∷ b ∷ c ∷ d ∷ e ∷ rest) size _ = absurd (omega (lengths))
+
+pub one_byte : (limbs : List ℕ) (a b c d : ℕ) → length limbs ≡ 4
+    → get_elem? limbs 0 ≡ Some a → get_elem? limbs 1 ≡ Some b → get_elem? limbs 2 ≡ Some c → get_elem? limbs 3 ≡ Some d
+    → (bit_or (bit_or (bit_or (a / 2 ^ 8) b) c) d ≡ 0) ↔ (number limbs < 256)
+one_byte (w ∷ x ∷ y ∷ z ∷ []) a b c d _ first second third fourth =
+    let outer = bit_or-eq-zero_iff (bit_or (bit_or (a / 2 ^ 8) b) c) d in
+    let middle = bit_or-eq-zero_iff (bit_or (a / 2 ^ 8) b) c in
+    let inner = bit_or-eq-zero_iff (a / 2 ^ 8) b in
+    ( (λ none. let one = outer.0 none in let two = middle.0 one.0 in let three = inner.0 two.0 in
+          grind only (first, second, third, fourth, one.1, two.1, three.0, three.1))
+    , (λ few.
+          let e1 : w ≡ a = cc first in let e2 : x ≡ b = cc second in let e3 : y ≡ c = cc third in let e4 : z ≡ d = cc fourth in
+          outer.1 (middle.1 (inner.1 (omega (few, e1, e2, e3, e4), omega (few, e1, e2, e3, e4)), omega (few, e1, e2, e3, e4)), omega (few, e1, e2, e3, e4))) )
+one_byte [] _ _ _ _ size _ _ _ _ = absurd omega
+one_byte (w ∷ []) _ _ _ _ size _ _ _ _ = absurd omega
+one_byte (w ∷ x ∷ []) _ _ _ _ size _ _ _ _ = absurd omega
+one_byte (w ∷ x ∷ y ∷ []) _ _ _ _ size _ _ _ _ = absurd omega
+one_byte (w ∷ x ∷ y ∷ z ∷ e ∷ rest) _ _ _ _ size _ _ _ _ = absurd (omega (lengths))
+
+pub shl_out : (v bits : ℕ) → 256 ≤ bits → 0 ≡ v * 2 ^ bits % 2 ^ 256
+shl_out v bits large =
+    let split : 2 ^ bits ≡ 2 ^ (bits - 256) * 2 ^ 256 =
+        ap (λ k. 2 ^ k) (let same : bits ≡ bits - 256 + 256 = omega in same) ∙ pow-add 2 (bits - 256) 256 in
+    sym (ap (λ p. v * p % 2 ^ 256) split
+        ∙ ap (λ p. p % 2 ^ 256) (sym (mul_assoc v (2 ^ (bits - 256)) (2 ^ 256)))
+        ∙ mul-mod_left (v * 2 ^ (bits - 256)) (2 ^ 256))
+
+pub shr_out : (v bits : ℕ) → v < 2 ^ 256 → 256 ≤ bits → 0 ≡ v / 2 ^ bits
+shr_out v bits small large = sym (div-eq_of_lt (omega (two-pow-le-two-pow 256 bits large)))
+
+pub sar_out : (v bits : ℕ) → v < 2 ^ 256 → 256 ≤ bits → sar 256 v ≡ sar bits v
+sar_out v bits small large =
+    rw (sym (shr_out v 256 small omega), sym (shr_out v bits small large),
+        sym (shr_out (2 ^ 256 - 1 - v) 256 omega omega), sym (shr_out (2 ^ 256 - 1 - v) bits omega large)) refl

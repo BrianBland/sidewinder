@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "step",
+    const_eval = True,
+    deps = ["@rattle//library/std", "//crates/gas", "//crates/u256"],
+)
+
+rattle_test(
+    name = "step_test",
+    size = "small",
+    crate = ":step",
+)

@@ -1,0 +1,299 @@
+from Prim.Native.Nat use min, suc, zero
+from Rattle.step.specs.Memory use read, write
+from Rattle.u256.specs use big_endian, number, of_big_endian
+from RattleGenerated.Prelude use
+    List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌%◌
+from native.Bits use two-pow-pos
+from native.List use
+    drop-append, drop-drop, drop-take, drop_left, drop_of_length-le, get_elem?, get_or, length-append, length-drop, length-replicate, length-take,
+    lengths, replicate, set, take-append, take-append-drop, take-take, take_left, take_of_length-le
+from native.Nat use add-mul-div_right, div-eq_of_lt, mul-le-mul_right, pow-add
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = (i x : ℕ) → get_elem? l i ≡ Some x → x < 256
+
+padded : ℕ → List ℕ → List ℕ
+padded n l = take n l ++ replicate (n - length (take n l)) 0
+
+padded-next : (n x : ℕ) (l : List ℕ) → padded (suc n) (x ∷ l) ≡ x ∷ padded n l
+unfolding padded
+padded-next n x l = ap (λ k. x ∷ (take n l ++ replicate k 0)) omega
+
+padded-none : (n : ℕ) → padded n [] ≡ replicate n 0
+unfolding padded
+padded-none zero = refl
+padded-none (suc n) = ap (λ k. replicate k 0) {x = suc n - 0} {y = suc n} omega
+
+length-padded : (n : ℕ) (l : List ℕ) → length (padded n l) ≡ n
+unfolding padded
+length-padded n l = omega (length-append (take n l) (replicate (n - length (take n l)) 0),
+    length-replicate {A = ℕ} (n - length (take n l)) 0, length-take n l)
+
+take-zeros : (k n : ℕ) → k ≤ n → take k (replicate {A = ℕ} n 0) ≡ replicate k 0
+unfolding replicate
+take-zeros zero n _ = refl
+take-zeros (suc k) zero less = absurd omega
+take-zeros (suc k) (suc n) less = ap (λ l. 0 ∷ l) (take-zeros k n omega)
+
+padded-less : (k n : ℕ) (l : List ℕ) → k ≤ n → take k (padded n l) ≡ padded k l
+padded-less zero n l _ = sym (length-none (padded 0 l) (length-padded 0 l))
+  where
+    length-none : (m : List ℕ) → length m ≡ 0 → m ≡ []
+    length-none [] _ = refl
+    length-none (x ∷ m) some = absurd omega
+padded-less (suc k) zero l less = absurd omega
+padded-less (suc k) (suc n) [] less = ap (take (suc k)) (padded-none (suc n)) ∙ take-zeros (suc k) (suc n) less ∙ sym (padded-none (suc k))
+padded-less (suc k) (suc n) (x ∷ l) less =
+    ap (take (suc k)) (padded-next n x l) ∙ ap (λ m. x ∷ m) (padded-less k n l omega) ∙ sym (padded-next k x l)
+
+zeros-both : (a b : ℕ) → replicate {A = ℕ} (a + b) 0 ≡ replicate a 0 ++ replicate b 0
+unfolding replicate
+zeros-both zero b = ap (λ n. replicate n 0) omega
+zeros-both (suc a) b = ap (λ n. replicate n 0) {x = suc a + b} {y = suc (a + b)} omega ∙ ap (λ l. 0 ∷ l) (zeros-both a b)
+
+padded-split : (a b : ℕ) (l : List ℕ) → padded (a + b) l ≡ padded a l ++ padded b (drop a l)
+padded-split zero b l = ap (λ n. padded n l) omega ∙ sym (ap (λ m. m ++ padded b l) (padded-empty l))
+  where
+    padded-empty : (l : List ℕ) → padded 0 l ≡ []
+    padded-empty l = none (padded 0 l) (length-padded 0 l)
+      where
+        none : (m : List ℕ) → length m ≡ 0 → m ≡ []
+        none [] _ = refl
+        none (x ∷ m) some = absurd omega
+padded-split (suc a) b [] =
+    padded-none (suc a + b) ∙ zeros-both (suc a) b ∙ sym (ap (λ l. l ++ padded b []) (padded-none (suc a)) ∙ ap (λ l. replicate (suc a) 0 ++ l) (padded-none b))
+padded-split (suc a) b (x ∷ l) =
+    ap (λ n. padded n (x ∷ l)) {x = suc a + b} {y = suc (a + b)} omega ∙ padded-next (a + b) x l ∙ ap (λ m. x ∷ m) (padded-split a b l)
+      ∙ sym (ap (λ m. m ++ padded b (drop a l)) (padded-next a x l))
+
+pub length-read : (at n : ℕ) (m : List ℕ) → length (read at n m) ≡ n
+unfolding padded
+length-read at n m = length-padded n (drop at m)
+
+pub read-less : (at k n : ℕ) (m : List ℕ) → k ≤ n → take k (read at n m) ≡ read at k m
+unfolding padded
+read-less at k n m = padded-less k n (drop at m)
+
+pub read-split : (at a b : ℕ) (m : List ℕ) → read at (a + b) m ≡ read at a m ++ read (at + a) b m
+unfolding padded
+read-split at a b m = padded-split a b (drop at m) ∙ ap (λ l. padded a (drop at m) ++ padded b l) (drop-drop a at m)
+
+pub read-inside : (at n : ℕ) (m : List ℕ) → at + n ≤ length m → read at n m ≡ take n (drop at m)
+unfolding replicate
+read-inside at n m fits =
+    ap (λ k. take n (drop at m) ++ replicate k 0) {x = n - length (take n (drop at m))} {y = 0}
+        (omega (length-take n (drop at m), length-drop at m, fits))
+      ∙ append-nil (take n (drop at m))
+
+pub picked : (at n : ℕ) (m : List ℕ) → at + n ≤ length m → drop at (take (at + n) m) ≡ read at n m
+picked at n m fits =
+    drop-take at (at + n) m ∙ ap (λ k. take k (drop at m)) {x = at + n - at} {y = n} omega ∙ sym (read-inside at n m fits)
+
+-- As many as there are, then zeros.
+pub read-cut : (at n c : ℕ) (m : List ℕ) → c ≡ min (length m - at) n → read at n m ≡ take c (drop at m) ++ replicate (n - c) 0
+read-cut at n c m is =
+    let long : length (take n (drop at m)) ≡ c = omega (length-take n (drop at m), length-drop at m, is) in
+    let shorter : take n (drop at m) ≡ take c (drop at m) =
+          sym (take_of_length-le (take n (drop at m)) (omega long)) ∙ take-take c n (drop at m)
+            ∙ ap (λ k. take k (drop at m)) {x = min c n} {y = c} (omega is) in
+    ap (λ l. l ++ replicate (n - length (take n (drop at m))) 0) shorter
+      ∙ ap (λ k. take c (drop at m) ++ replicate (n - k) 0) long
+
+pub read-beyond : (at n : ℕ) (m : List ℕ) → length m ≤ at → read at n m ≡ replicate n 0
+read-beyond at n m far = read-cut at n 0 m (omega far) ∙ ap (λ k. replicate k 0) {x = n - 0} {y = n} omega
+
+pub wide_is : (k : ℕ) → 256 ^ k ≡ 2 ^ (8 * k)
+wide_is zero = refl
+wide_is (suc k) =
+    let split : 8 * suc k ≡ 8 + 8 * k = omega in
+    let two : 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k) = ap (λ n. 2 ^ n) split ∙ pow-add 2 8 (8 * k) in
+    grind only (two, wide_is k, pow-add 256 1 k)
+
+pub big-append : (a b : List ℕ) → of_big_endian (a ++ b) ≡ of_big_endian a * 256 ^ length b + of_big_endian b
+big-append [] b = omega
+big-append (x ∷ a) b = grind (big-append a b, length-append a b, pow-add 256 (length a) (length b))
+
+bytes-tail : (x : ℕ) (l : List ℕ) → Bytes (x ∷ l) → Bytes l
+bytes-tail x l each i y at = each (suc i) y at
+
+pub big-below : (l : List ℕ) → Bytes l → of_big_endian l < 256 ^ length l
+big-below [] each = omega
+big-below (x ∷ l) each =
+    let rest = big-below l (bytes-tail x l each) in
+    let top : x < 256 = each 0 x refl in
+    let split : 256 ^ suc (length l) ≡ 256 * 256 ^ length l = grind (pow-add 256 1 (length l)) in
+    omega (rest, split, mul-le-mul_right (256 ^ length l) top)
+
+pub bytes-drop : (l : List ℕ) (k : ℕ) → Bytes l → Bytes (drop k l)
+bytes-drop l zero each = each
+bytes-drop [] (suc k) each = each
+bytes-drop (y ∷ l) (suc k) each = bytes-drop l k (bytes-tail y l each)
+
+bytes-zeros : (n : ℕ) → Bytes (replicate n 0)
+unfolding replicate
+bytes-zeros zero i x at = absurd grind
+bytes-zeros (suc n) zero x at = grind
+bytes-zeros (suc n) (suc i) x at = bytes-zeros n i x at
+
+bytes-padded : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (padded n l)
+bytes-padded zero l each i x at = absurd (none (padded 0 l) (length-padded 0 l) i at)
+  where
+    none : (m : List ℕ) → length m ≡ 0 → (i : ℕ) → get_elem? m i ≡ Some x → ⊥
+    none [] _ i at = grind
+    none (y ∷ m) some i at = omega
+bytes-padded (suc n) [] each i x at = bytes-zeros (suc n) i x (ap (λ l. get_elem? l i) (sym (padded-none (suc n))) ∙ at)
+bytes-padded (suc n) (y ∷ l) each zero x at = each 0 x (ap (λ m. get_elem? m 0) (sym (padded-next n y l)) ∙ at)
+bytes-padded (suc n) (y ∷ l) each (suc i) x at =
+    bytes-padded n l (bytes-tail y l each) i x (ap (λ m. get_elem? m (suc i)) (sym (padded-next n y l)) ∙ at)
+
+pub bytes-read : (at n : ℕ) (m : List ℕ) → Bytes m → Bytes (read at n m)
+unfolding padded
+bytes-read at n m each = bytes-padded n (drop at m) (bytes-drop m at each)
+
+pub cut-low : (a b p : ℕ) → b < p → (a * p + b) / p ≡ a
+cut-low a b p less =
+    let swap : a * p + b ≡ b + a * p = omega in
+    ap (λ n. n / p) swap ∙ add-mul-div_right b a (omega less) ∙ ap (λ n. n + a) (div-eq_of_lt less) ∙ omega
+
+-- The first k of n bytes, as a number: the number of all n without its low bytes.
+pub first-bytes : (at k n : ℕ) (m : List ℕ) → k ≤ n → Bytes m
+    → of_big_endian (read at n m) / 2 ^ (8 * (n - k)) ≡ of_big_endian (read at k m)
+first-bytes at k n m less each =
+    let whole : n ≡ k + (n - k) = omega in
+    let low = big-below (read (at + k) (n - k) m) (bytes-read (at + k) (n - k) m each) in
+    let long = length-read (at + k) (n - k) m in
+    let small : of_big_endian (read (at + k) (n - k) m) < 2 ^ (8 * (n - k)) =
+          grind only (low, ap (λ j. 256 ^ j) long, wide_is (n - k)) in
+    ap (λ j. of_big_endian (read at j m) / 2 ^ (8 * (n - k))) whole
+      ∙ ap (λ l. of_big_endian l / 2 ^ (8 * (n - k))) (read-split at k (n - k) m)
+      ∙ ap (λ j. j / 2 ^ (8 * (n - k))) (big-append (read at k m) (read (at + k) (n - k) m)
+          ∙ ap (λ j. of_big_endian (read at k m) * j + of_big_endian (read (at + k) (n - k) m)) (ap (λ j. 256 ^ j) long ∙ wide_is (n - k)))
+      ∙ cut-low (of_big_endian (read at k m)) (of_big_endian (read (at + k) (n - k) m)) (2 ^ (8 * (n - k))) small
+
+pub number-set : (limbs : List ℕ) (i v : ℕ) → i < length limbs → get_or limbs i 0 ≡ 0
+    → number (set limbs i v) ≡ v * 2 ^ (64 * i) + number limbs
+number-set [] i v inside _ = absurd omega
+number-set (x ∷ limbs) zero v _ none = omega none
+number-set (x ∷ limbs) (suc i) v inside none =
+    let next = number-set limbs i v (omega inside) none in
+    let power : 2 ^ (64 * suc i) ≡ 2 ^ 64 * 2 ^ (64 * i) = ap (λ n. 2 ^ n) {x = 64 * suc i} {y = 64 + 64 * i} omega ∙ pow-add 2 64 (64 * i) in
+    grind only (next, power)
+
+pub length-write : (at : ℕ) (piece bytes : List ℕ) → at + length piece ≤ length bytes → length (write at piece bytes) ≡ length bytes
+length-write at piece bytes fits =
+    omega (length-append (take at bytes) (piece ++ drop (at + length piece) bytes), length-append piece (drop (at + length piece) bytes),
+           length-take at bytes, length-drop (at + length piece) bytes, fits)
+
+-- What a write through a part of a slice leaves.
+pub written : (at end : ℕ) (piece bytes : List ℕ) → end ≡ at + length piece
+    → (take at (take end bytes) ++ piece) ++ drop end bytes ≡ write at piece bytes
+written at end piece bytes is =
+    append_assoc (take at (take end bytes)) piece (drop end bytes)
+      ∙ ap (λ l. l ++ (piece ++ drop end bytes)) (take-take at end bytes ∙ ap (λ k. take k bytes) {x = min at end} {y = at} (omega is))
+      ∙ ap (λ k. take at bytes ++ (piece ++ drop k bytes)) is
+
+pub write-twice : (at : ℕ) (p q bytes : List ℕ) → at + length p + length q ≤ length bytes
+    → write (at + length p) q (write at p bytes) ≡ write at (p ++ q) bytes
+write-twice at p q bytes fits =
+    let a = take at bytes in
+    let d = drop (at + length p) bytes in
+    let front : length (a ++ p) ≡ at + length p = omega (length-append a p, length-take at bytes, fits) in
+    let whole : write at p bytes ≡ (a ++ p) ++ d = sym (append_assoc a p d) in
+    let first : take (at + length p) (write at p bytes) ≡ a ++ p =
+          ap (take (at + length p)) whole ∙ ap (λ k. take k ((a ++ p) ++ d)) (sym front) ∙ take_left (a ++ p) d in
+    let last : drop (at + length p + length q) (write at p bytes) ≡ drop (at + length (p ++ q)) bytes =
+          ap (drop (at + length p + length q)) whole ∙ sym (drop-drop (length q) (at + length p) ((a ++ p) ++ d))
+            ∙ ap (drop (length q)) (ap (λ k. drop k ((a ++ p) ++ d)) (sym front) ∙ drop_left (a ++ p) d)
+            ∙ drop-drop (length q) (at + length p) bytes
+            ∙ ap (λ k. drop k bytes) {x = at + length p + length q} {y = at + length (p ++ q)} (omega (length-append p q)) in
+    ap (λ l. l ++ (q ++ drop (at + length p + length q) (write at p bytes))) first
+      ∙ ap (λ l. (a ++ p) ++ (q ++ l)) last
+      ∙ append_assoc a p (q ++ drop (at + length (p ++ q)) bytes)
+      ∙ ap (λ l. a ++ l) (sym (append_assoc p q (drop (at + length (p ++ q)) bytes)))
+
+-- A part of a part.
+pub through : (n o l b : ℕ) (m : List ℕ) → o + n ≤ l → take n (drop o (take l (drop b m))) ≡ take n (drop (b + o) m)
+through n o l b m fits =
+    ap (take n) (drop-take o l (drop b m)) ∙ take-take n (l - o) (drop o (drop b m))
+      ∙ ap (λ k. take k (drop o (drop b m))) {x = min n (l - o)} {y = n} omega ∙ ap (take n) (drop-drop o b m)
+
+pub front : (i : ℕ) (w : List ℕ) {a : ℕ} → get_elem? w i ≡ Some a → drop i w ≡ a ∷ drop (suc i) w
+front i [] at = absurd grind
+front zero (x ∷ w) {a} at = let same : x ≡ a = cc at in ap (λ y. y ∷ w) same
+front (suc i) (x ∷ w) at = front i w at
+
+pub zeros-big : (n : ℕ) → of_big_endian (replicate n 0) ≡ 0
+unfolding replicate
+zeros-big zero = refl
+zeros-big (suc n) = omega (zeros-big n)
+
+no-more : (p : List ℕ) → p ++ replicate {A = ℕ} 0 0 ≡ p
+unfolding replicate
+no-more p = append-nil p
+
+-- What is there is copied to the front of the destination, and the rest of it is filled with zeros.
+pub copied : (dest from len c : ℕ) (source old mid new : List ℕ) → dest + len ≤ length old → c ≡ min (length source - from) len
+    → mid ≡ write dest (take c (drop from source)) old
+    → (c < len → new ≡ write (dest + c) (replicate (len - c) 0) mid) → (len ≤ c → new ≡ mid)
+    → new ≡ write dest (read from len source) old
+copied dest from len c source old mid new fits is first more done =
+    let p = take c (drop from source) in
+    let long : length p ≡ c = omega (length-take c (drop from source), length-drop from source, is) in
+    let zeros = length-replicate {A = ℕ} (len - c) 0 in
+    let whole = read-cut from len c source is in
+    let sides : (c < len) ⊎ (len ≤ c) = omega in
+    elim sides [
+      | inl less ↦
+          more less ∙ ap (λ m. write (dest + c) (replicate (len - c) 0) m) first
+            ∙ ap (λ k. write (dest + k) (replicate (len - c) 0) (write dest p old)) (sym long)
+            ∙ write-twice dest p (replicate (len - c) 0) old (omega (long, zeros, fits, less))
+            ∙ ap (λ q. write dest q old) (sym whole)
+      | inr all ↦
+          done all ∙ first
+            ∙ ap (λ q. write dest q old) (sym (whole ∙ ap (λ k. p ++ replicate k 0) {x = len - c} {y = 0} (omega all) ∙ no-more p))
+    ]
+
+pub no-piece : (at : ℕ) (bytes : List ℕ) → write at [] bytes ≡ bytes
+no-piece at bytes = ap (λ k. take at bytes ++ drop k bytes) {x = at + 0} {y = at} omega ∙ take-append-drop at bytes
+
+pub no-read : (at : ℕ) (m : List ℕ) → read at 0 m ≡ []
+unfolding replicate
+no-read at m = refl
+
+big-low : (k c r : ℕ) → big_endian k (c * 2 ^ (8 * k) + r) ≡ big_endian k r
+big-low zero _ _ = refl
+big-low (suc k) c r = grind only (whole, top, big-low k (c * 256) r)
+  where
+    whole : c * 2 ^ (8 * suc k) + r ≡ c * 256 * 2 ^ (8 * k) + r
+    whole = let two : 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k) = ap (λ n. 2 ^ n) {x = 8 * suc k} {y = 8 + 8 * k} omega ∙ pow-add 2 8 (8 * k) in
+            ap (λ n. c * n + r) two ∙ grind_qf
+    top : (c * 256 * 2 ^ (8 * k) + r) / 2 ^ (8 * k) % 256 ≡ r / 2 ^ (8 * k) % 256
+    top = let quotient : (r + c * 256 * 2 ^ (8 * k)) / 2 ^ (8 * k) ≡ r / 2 ^ (8 * k) + c * 256 = add-mul-div_right r (c * 256) (two-pow-pos (8 * k)) in
+          grind (quotient)
+
+-- Bytes are the digits of the number that they are read as.
+pub bytes-back : (l : List ℕ) → Bytes l → big_endian (length l) (of_big_endian l) ≡ l
+bytes-back [] _ = refl
+bytes-back (x ∷ rest) each =
+    let tail = bytes-tail x rest each in
+    let low : of_big_endian rest < 2 ^ (8 * length rest) = grind only (big-below rest tail, wide_is (length rest)) in
+    let first : x < 256 = each 0 x refl in
+    let whole : x * 256 ^ length rest + of_big_endian rest ≡ x * 2 ^ (8 * length rest) + of_big_endian rest = ap (λ n. x * n + of_big_endian rest) (wide_is (length rest)) in
+    let top : (x * 2 ^ (8 * length rest) + of_big_endian rest) / 2 ^ (8 * length rest) ≡ x = cut-low x (of_big_endian rest) (2 ^ (8 * length rest)) low in
+    ap (big_endian (suc (length rest))) whole
+      ∙ ap (λ n. n % 256 ∷ big_endian (length rest) (x * 2 ^ (8 * length rest) + of_big_endian rest)) top
+      ∙ ap (λ n. n ∷ big_endian (length rest) (x * 2 ^ (8 * length rest) + of_big_endian rest)) {x = x % 256} {y = x} (omega first)
+      ∙ ap (λ l. x ∷ l) (big-low (length rest) x (of_big_endian rest) ∙ bytes-back rest tail)
+
+pub read-above : (base at n : ℕ) (m : List ℕ) → read (base + at) n m ≡ read at n (drop base m)
+read-above base at n m = ap (λ d. take n d ++ replicate (n - length (take n d)) 0) (sym (drop-drop at base m))
+
+-- What `copy_within` leaves, for the range as it was written.
+pub glide : (old new : List ℕ) (x y from to target : ℕ) → x ≡ from → y ≡ to
+    → new ≡ take target old ++ (take (y - x) (drop x old) ++ drop (target + (y - x)) old)
+    → new ≡ take target old ++ (take (to - from) (drop from old) ++ drop (target + (to - from)) old)
+glide old new x y from to target first last is =
+    is ∙ ap (λ n. take target old ++ (take (y - n) (drop n old) ++ drop (target + (y - n)) old)) first
+      ∙ ap (λ n. take target old ++ (take (n - from) (drop from old) ++ drop (target + (n - from)) old)) last

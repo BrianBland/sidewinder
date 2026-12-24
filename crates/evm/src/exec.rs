@@ -9,7 +9,7 @@ use crate::host::{
     access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step,
     STACK_LIMIT, STACK_ROOM,
 };
-use crate::interpreter::{calldata_word, memory_region, memory_word};
+use step::memory::{calldata_word, memory_region, memory_word};
 use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};

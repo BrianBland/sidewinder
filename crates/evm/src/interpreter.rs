@@ -2,8 +2,9 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use u256::{slot, U256};
 
-use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
+use crate::analysis::JUMPDEST_FLAG;
 use crate::branch::observe;
+use crate::control::{enter, land};
 use crate::desk::Desk;
 use crate::flight::{Flight, Script, Touch};
 use crate::gas::{
@@ -18,9 +19,13 @@ use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::engine::run_program;
 use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
+use step::code::{push_small, push_wide};
+use step::memory::{calldata_word, memory_region, memory_word};
+use step::stack::{peek, poke, poke_low};
+use step::step;
+
 use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec, Bytecode};
 
-const STACK_MASK: usize = 1023;
 #[cfg(not(eager))]
 const WARM_CALLS: u32 = 32;
 #[cfg(eager)]
@@ -51,35 +56,26 @@ macro_rules! region {
     }};
 }
 
-macro_rules! word_region {
-    ($gas:ident, $memory:ident, $base:expr, $offset:expr) => {{
-        match memory_word($memory, $base, $gas, $offset) {
-            Some((start, left)) => {
+macro_rules! plain {
+    ($op:expr, $code:ident, $stack:ident, $sp:ident, $pc:ident, $memory:ident, $base:ident, $gas:ident) => {
+        match step($op, $code, $stack, $sp, $pc, $memory, $base, $gas) {
+            Some((height, next, left)) => {
+                $sp = height;
+                $pc = next;
                 $gas = left;
-                start
             }
-            None => {
-                return Step::Halt(HaltReason::OutOfGas);
-            }
+            None => return Step::Halt(HaltReason::OutOfGas),
         }
-    }};
+    };
 }
 
 macro_rules! enter {
-    ($gas:ident, $sp:ident, $info:expr) => {{
-        let packed: u64 = $info;
-        let cost = packed & GAS_MASK;
-        if $gas < cost {
-            return Step::Halt(HaltReason::OutOfGas);
+    ($gas:ident, $sp:ident, $info:expr) => {
+        match enter($info, $sp, $gas) {
+            Ok(left) => $gas = left,
+            Err(reason) => return Step::Halt(reason),
         }
-        $gas -= cost;
-        if $sp < (((packed >> REQUIRED_SHIFT) & HEIGHT_MASK) as usize) {
-            return Step::Halt(HaltReason::StackUnderflow);
-        }
-        if $sp + (((packed >> GROWTH_SHIFT) & HEIGHT_MASK) as usize) > STACK_LIMIT {
-            return Step::Halt(HaltReason::StackOverflow);
-        }
-    }};
+    };
 }
 
 macro_rules! enter_at {
@@ -102,15 +98,9 @@ macro_rules! open {
 
 macro_rules! jump {
     ($compiled:ident, $opening:ident, $gas:ident, $sp:ident, $pc:ident, $blocks:ident, $target:expr) => {{
-        let target: U256 = $target;
-        if !target.fits_u64() {
+        let Some((destination, landed)) = land($blocks, $target) else {
             return Step::Halt(HaltReason::InvalidJump);
-        }
-        let destination = target.low_u64() as usize;
-        let landed: u64 = $blocks.lookup(destination);
-        if (landed & JUMPDEST_FLAG) == 0 {
-            return Step::Halt(HaltReason::InvalidJump);
-        }
+        };
         if $compiled {
             $pc = destination;
             $opening = true;
@@ -118,53 +108,6 @@ macro_rules! jump {
         }
         enter!($gas, $sp, landed);
         $pc = destination.wrapping_add(1);
-    }};
-}
-
-macro_rules! binary {
-    ($stack:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
-        let $a = peek($stack, $sp, 1);
-        let $b = peek($stack, $sp, 2);
-        poke($stack, $sp, 2, $value);
-        $sp = $sp.wrapping_sub(1);
-    }};
-}
-
-macro_rules! compare {
-    ($stack:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
-        let $a = peek($stack, $sp, 1);
-        let $b = peek($stack, $sp, 2);
-        poke_low($stack, $sp, 2, $value as u64);
-        $sp = $sp.wrapping_sub(1);
-    }};
-}
-
-macro_rules! blend {
-    ($stack:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
-        let $a = peek($stack, $sp, 1);
-        let $b = peek($stack, $sp, 2);
-        place!($stack, $sp, 2) = $value;
-        $sp = $sp.wrapping_sub(1);
-    }};
-}
-
-macro_rules! shift {
-    ($stack:ident, $sp:ident, $kernel:path, $beyond:expr) => {{
-        let amount = peek($stack, $sp, 1);
-        let target = &mut place!($stack, $sp, 2);
-        if (amount.0[0] >> 8) | amount.0[1] | amount.0[2] | amount.0[3] == 0 {
-            $kernel(target, amount.0[0] as u8);
-        } else {
-            *target = $beyond(*target);
-        }
-        $sp = $sp.wrapping_sub(1);
-    }};
-}
-
-macro_rules! unary {
-    ($stack:ident, $sp:ident, $a:ident, $value:expr) => {{
-        let $a = peek($stack, $sp, 1);
-        poke($stack, $sp, 1, $value);
     }};
 }
 
@@ -229,137 +172,6 @@ macro_rules! reach {
         };
         (account, access_held($journal, $precompiles, $natives, account, address), stalled)
     }};
-}
-
-#[inline]
-fn peek(stack: &[U256; 1024], sp: usize, depth: usize) -> U256 {
-    stack[sp.wrapping_sub(depth) & STACK_MASK]
-}
-
-#[inline]
-fn poke(stack: &mut [U256; 1024], sp: usize, depth: usize, value: U256) {
-    slot::put(&mut stack[sp.wrapping_sub(depth) & STACK_MASK], value);
-}
-
-#[inline]
-fn poke_low(stack: &mut [U256; 1024], sp: usize, depth: usize, value: u64) {
-    slot::put_low(&mut stack[sp.wrapping_sub(depth) & STACK_MASK], value);
-}
-
-#[inline]
-fn window(bytes: &[u8], at: usize) -> &[u8; 32] {
-    match bytes[at..at + 32].first_chunk::<32>() {
-        Some(window) => window,
-        None => &[0u8; 32],
-    }
-}
-
-macro_rules! place {
-    ($stack:ident, $sp:expr, $depth:expr) => {
-        $stack[$sp.wrapping_sub($depth) & STACK_MASK]
-    };
-}
-
-#[inline(never)]
-fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<u64> {
-    let current = (memory.len() - base) as u64;
-    let (new_words, cost) = memory_expansion(current, end);
-    if gas < cost {
-        return None;
-    }
-    memory.resize(base + ((new_words * 32) as usize), 0u8);
-    Some(gas - cost)
-}
-
-#[inline(always)]
-pub(crate) fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)> {
-    if len.is_zero() {
-        return Some((base, 0, gas));
-    }
-    if !len.fits_u64() || !offset.fits_u64() {
-        return None;
-    }
-    let offset_low = offset.low_u64();
-    let len_low = len.low_u64();
-    if offset_low > MEMORY_LIMIT || len_low > MEMORY_LIMIT {
-        return None;
-    }
-    let end = offset_low + len_low;
-    let mut left = gas;
-    if end > ((memory.len() - base) as u64) {
-        left = match grow_memory(memory, base, end, gas) {
-            Some(left) => left,
-            None => return None,
-        };
-    }
-    Some((base + (offset_low as usize), len_low as usize, left))
-}
-
-#[inline]
-pub(crate) fn memory_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)> {
-    if !offset.fits_u64() {
-        return None;
-    }
-    let offset_low = offset.low_u64();
-    if offset_low > MEMORY_LIMIT {
-        return None;
-    }
-    let end = offset_low + 32;
-    let mut left = gas;
-    if end > ((memory.len() - base) as u64) {
-        left = match grow_memory(memory, base, end, gas) {
-            Some(left) => left,
-            None => return None,
-        };
-    }
-    Some((base + (offset_low as usize), left))
-}
-
-#[inline]
-fn load_be(code: &[u8], at: usize) -> u64 {
-    let window = &code[at..at + 8];
-    u64::from_be_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]])
-}
-
-#[inline]
-fn push_low(code: &[u8], at: usize, count: usize) -> u64 {
-    load_be(code, at) >> (((8 - count) * 8) as u32)
-}
-
-#[inline]
-pub(crate) fn push_small(code: &[u8], at: usize, count: usize) -> U256 {
-    U256([push_low(code, at, count), 0, 0, 0])
-}
-
-pub(crate) fn push_wide(code: &[u8], at: usize, count: usize) -> U256 {
-    let end = at + count;
-    let full = count / 8;
-    let partial = count % 8;
-    let mut limbs = [0u64; 4];
-    let mut limb: usize = 0;
-    while limb < full {
-        limbs[limb] = load_be(code, end - 8 * (limb + 1));
-        limb += 1;
-    }
-    if partial != 0 {
-        limbs[full] = load_be(code, at) >> (((8 - partial) * 8) as u32);
-    }
-    U256(limbs)
-}
-
-pub(crate) fn calldata_word(memory: &[u8], input_offset: usize, input_len: usize, index: U256) -> U256 {
-    if !index.fits_u64() || index.low_u64() >= (input_len as u64) {
-        return U256::ZERO;
-    }
-    let offset = index.low_u64() as usize;
-    let available = input_len - offset;
-    let from = input_offset + offset;
-    if available >= 32 {
-        return U256::from_be_slice(&memory[from..from + 32]);
-    }
-    let mut word = [0u8; 32];
-    word[0..available].copy_from_slice(&memory[from..from + available]);
-    U256::from_be_bytes(&word)
 }
 
 #[cfg(all(test, not(feature = "rattle")))]
@@ -533,58 +345,46 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
         pc = pc.wrapping_add(1);
         match op {
             0x00 => leave!(frame, pc, sp, gas, Step::Stop),
-            0x01 => binary!(stack, sp, a, b, a.add(b)),
-            0x02 => binary!(stack, sp, a, b, a.mul(b)),
-            0x03 => binary!(stack, sp, a, b, a.sub(b)),
-            0x04 => binary!(stack, sp, a, b, a.div(b)),
-            0x05 => binary!(stack, sp, a, b, a.sdiv(b)),
-            0x06 => binary!(stack, sp, a, b, a.rem(b)),
-            0x07 => binary!(stack, sp, a, b, a.smod(b)),
-            0x08 => {
-                let a = peek(stack, sp, 1);
-                let b = peek(stack, sp, 2);
-                let modulus = peek(stack, sp, 3);
-                poke(stack, sp, 3, a.addmod(b, modulus));
-                sp = sp.wrapping_sub(2);
-            }
-            0x09 => {
-                let a = peek(stack, sp, 1);
-                let b = peek(stack, sp, 2);
-                let modulus = peek(stack, sp, 3);
-                poke(stack, sp, 3, a.mulmod(b, modulus));
-                sp = sp.wrapping_sub(2);
-            }
-            0x0a => {
-                let base = peek(stack, sp, 1);
-                let exponent = peek(stack, sp, 2);
-                charge!(gas, exp_cost(exponent.bit_len()));
-                poke(stack, sp, 2, base.exp(exponent));
-                sp = sp.wrapping_sub(1);
-            }
-            0x0b => binary!(stack, sp, byte_index, value, value.signextend(byte_index)),
-            0x10 => compare!(stack, sp, a, b, a.lt(b)),
-            0x11 => compare!(stack, sp, a, b, b.lt(a)),
-            0x12 => compare!(stack, sp, a, b, a.slt(b)),
-            0x13 => compare!(stack, sp, a, b, a.sgt(b)),
-            0x14 => compare!(stack, sp, a, b, a == b),
-            0x15 => {
-                let target = &mut place!(stack, sp, 1);
-                slot::put_low(target, slot::is_zero(target) as u64);
-            }
-            0x16 => blend!(stack, sp, a, b, a.and(b)),
-            0x17 => blend!(stack, sp, a, b, a.or(b)),
-            0x18 => blend!(stack, sp, a, b, a.xor(b)),
-            0x19 => place!(stack, sp, 1) = place!(stack, sp, 1).not(),
-            0x1a => binary!(stack, sp, index, value, value.byte(index)),
-            0x1b => shift!(stack, sp, slot::shl, |_| U256::ZERO),
-            0x1c => shift!(stack, sp, slot::shr, |_| U256::ZERO),
-            0x1d => shift!(stack, sp, slot::sar, |value: U256| value.sar_bits(256)),
-            0x1e => {
-                if !spec.eip7939_clz {
-                    return Step::Halt(HaltReason::InvalidOpcode);
-                }
-                unary!(stack, sp, a, a.clz());
-            }
+            0x1e if !spec.eip7939_clz => return Step::Halt(HaltReason::InvalidOpcode),
+            0x01 => plain!(0x01, code, stack, sp, pc, memory, memory_base, gas),
+            0x02 => plain!(0x02, code, stack, sp, pc, memory, memory_base, gas),
+            0x03 => plain!(0x03, code, stack, sp, pc, memory, memory_base, gas),
+            0x04 => plain!(0x04, code, stack, sp, pc, memory, memory_base, gas),
+            0x05 => plain!(0x05, code, stack, sp, pc, memory, memory_base, gas),
+            0x06 => plain!(0x06, code, stack, sp, pc, memory, memory_base, gas),
+            0x07 => plain!(0x07, code, stack, sp, pc, memory, memory_base, gas),
+            0x08 => plain!(0x08, code, stack, sp, pc, memory, memory_base, gas),
+            0x09 => plain!(0x09, code, stack, sp, pc, memory, memory_base, gas),
+            0x0a => plain!(0x0a, code, stack, sp, pc, memory, memory_base, gas),
+            0x0b => plain!(0x0b, code, stack, sp, pc, memory, memory_base, gas),
+            0x10 => plain!(0x10, code, stack, sp, pc, memory, memory_base, gas),
+            0x11 => plain!(0x11, code, stack, sp, pc, memory, memory_base, gas),
+            0x12 => plain!(0x12, code, stack, sp, pc, memory, memory_base, gas),
+            0x13 => plain!(0x13, code, stack, sp, pc, memory, memory_base, gas),
+            0x14 => plain!(0x14, code, stack, sp, pc, memory, memory_base, gas),
+            0x15 => plain!(0x15, code, stack, sp, pc, memory, memory_base, gas),
+            0x16 => plain!(0x16, code, stack, sp, pc, memory, memory_base, gas),
+            0x17 => plain!(0x17, code, stack, sp, pc, memory, memory_base, gas),
+            0x18 => plain!(0x18, code, stack, sp, pc, memory, memory_base, gas),
+            0x19 => plain!(0x19, code, stack, sp, pc, memory, memory_base, gas),
+            0x1a => plain!(0x1a, code, stack, sp, pc, memory, memory_base, gas),
+            0x1b => plain!(0x1b, code, stack, sp, pc, memory, memory_base, gas),
+            0x1c => plain!(0x1c, code, stack, sp, pc, memory, memory_base, gas),
+            0x1d => plain!(0x1d, code, stack, sp, pc, memory, memory_base, gas),
+            0x1e => plain!(0x1e, code, stack, sp, pc, memory, memory_base, gas),
+            0x50 => plain!(0x50, code, stack, sp, pc, memory, memory_base, gas),
+            0x51 => plain!(0x51, code, stack, sp, pc, memory, memory_base, gas),
+            0x52 => plain!(0x52, code, stack, sp, pc, memory, memory_base, gas),
+            0x53 => plain!(0x53, code, stack, sp, pc, memory, memory_base, gas),
+            0x58 => plain!(0x58, code, stack, sp, pc, memory, memory_base, gas),
+            0x59 => plain!(0x59, code, stack, sp, pc, memory, memory_base, gas),
+            0x5e => plain!(0x5e, code, stack, sp, pc, memory, memory_base, gas),
+            0x5f => plain!(0x5f, code, stack, sp, pc, memory, memory_base, gas),
+            0x60 => plain!(0x60, code, stack, sp, pc, memory, memory_base, gas),
+            0x61..=0x67 => plain!(op, code, stack, sp, pc, memory, memory_base, gas),
+            0x68..=0x7f => plain!(op, code, stack, sp, pc, memory, memory_base, gas),
+            0x80..=0x8f => plain!(op, code, stack, sp, pc, memory, memory_base, gas),
+            0x90..=0x9f => plain!(op, code, stack, sp, pc, memory, memory_base, gas),
             0x20 => {
                 let (start, len) = region!(gas, memory, memory_base, peek(stack, sp, 1), peek(stack, sp, 2));
                 charge!(gas, keccak_cost(len as u64));
@@ -729,27 +529,6 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                 journal.note_env(ENV_BLOB_BASEFEE);
                 push!(stack, sp, env.block.blob_basefee);
             }
-            0x50 => {
-                sp = sp.wrapping_sub(1);
-            }
-            0x51 => {
-                let start = word_region!(gas, memory, memory_base, peek(stack, sp, 1));
-                slot::put_be(&mut place!(stack, sp, 1), window(memory.as_slice(), start));
-            }
-            0x52 => {
-                let start = word_region!(gas, memory, memory_base, peek(stack, sp, 1));
-                match memory[start..start + 32].first_chunk_mut::<32>() {
-                    Some(bytes) => slot::get_be(&place!(stack, sp, 2), bytes),
-                    None => {}
-                }
-                sp = sp.wrapping_sub(2);
-            }
-            0x53 => {
-                let value = peek(stack, sp, 2);
-                let (start, _) = region!(gas, memory, memory_base, peek(stack, sp, 1), U256::ONE);
-                memory[start] = (value.low_u64() & 0xff) as u8;
-                sp = sp.wrapping_sub(2);
-            }
             0x54 => {
                 let key = peek(stack, sp, 1);
                 let mut stalled = false;
@@ -883,8 +662,6 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                     jump!(compiled, opening, gas, sp, pc, blocks, target);
                 }
             }
-            0x58 => push_low!(stack, sp, pc.wrapping_sub(1) as u64),
-            0x59 => push_low!(stack, sp, (memory.len() - memory_base) as u64),
             0x5a => {
                 push_low!(stack, sp, gas);
                 open!(compiled, opening, gas, sp, pc, blocks);
@@ -905,49 +682,6 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                 let value = peek(stack, sp, 2);
                 journal.tstore(&frame.address, key, value);
                 sp = sp.wrapping_sub(2);
-            }
-            0x5e => {
-                let dest = peek(stack, sp, 1);
-                let source = peek(stack, sp, 2);
-                let len = peek(stack, sp, 3);
-                let farthest = if dest.gt(source) { dest } else { source };
-                let _ = region!(gas, memory, memory_base, farthest, len);
-                if !len.is_zero() {
-                    let count = len.low_u64() as usize;
-                    charge!(gas, copy_cost(count as u64));
-                    let from = memory_base + (source.low_u64() as usize);
-                    let to = memory_base + (dest.low_u64() as usize);
-                    memory.as_mut_slice().copy_within(from..from + count, to);
-                }
-                sp = sp.wrapping_sub(3);
-            }
-            0x5f => push_low!(stack, sp, 0),
-            0x60 => {
-                push_low!(stack, sp, code[pc] as u64);
-                pc = pc.wrapping_add(1);
-            }
-            0x61..=0x67 => {
-                let count = (op - 0x5f) as usize;
-                push_low!(stack, sp, push_low(code, pc, count));
-                pc = pc.wrapping_add(count);
-            }
-            0x68..=0x7f => {
-                let count = (op - 0x5f) as usize;
-                slot::put_be_prefix(&mut place!(stack, sp, 0), window(code, pc), count);
-                sp = sp.wrapping_add(1);
-                pc = pc.wrapping_add(count);
-            }
-            0x80..=0x8f => {
-                let depth = (op - 0x7f) as usize;
-                place!(stack, sp, 0) = place!(stack, sp, depth);
-                sp = sp.wrapping_add(1);
-            }
-            0x90..=0x9f => {
-                let depth = (op - 0x8e) as usize;
-                let upper = peek(stack, sp, 1);
-                let lower = peek(stack, sp, depth);
-                place!(stack, sp, 1) = lower;
-                place!(stack, sp, depth) = upper;
             }
             0xa0..=0xa4 => {
                 if frame.is_static {

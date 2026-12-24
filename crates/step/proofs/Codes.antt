@@ -1,0 +1,129 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Codes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.step.crate.needs use
+    code-load_be-returns-goal, code-push_low-returns-goal, code-push_wide-loop-limb-init-goal, code-push_wide-loop-limb-preserved-goal,
+    code-push_wide-returns-goal, code-window-returns-goal
+from Rattle.step.specs.Lemmas.Reading use big-append, first-bytes, front, length-read, no-read, number-set, picked, read-less, read-split, wide_is
+from Rattle.step.specs.Memory use read
+from Rattle.u256.specs use number, of_big_endian
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length-set, set, take, take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub code-window-returns {𝓁} : code-window-returns-goal {𝓁}
+code-window-returns known =
+    let part = known.checked_subslice.result.now in
+    let whole : part ≡ read known.args.at 32 known.args.bytes.now =
+          known.checked_subslice.ensures.picks ∙ picked known.args.at 32 known.args.bytes.now known.checked_subslice.ensures.fits.1 in
+    let long : length part ≡ 32 = ap length whole ∙ length-read known.args.at 32 known.args.bytes.now in
+    elim known.match-first_chunk.branch [
+      | inl way ↦
+          let picks = subst (Gets (32 ≤ length part) (λ it. it.now ≡ take 32 part)) way.in-Some.is known.first_chunk.ensures.value in
+          ap (λ r. r.now) way.value-is ∙ picks.1 ∙ take_of_length-le part {i = 32} (omega long) ∙ whole
+      | inr way ↦ absurd (subst (Gets (32 ≤ length part) (λ it. it.now ≡ take 32 part)) way.in-None.is known.first_chunk.ensures.value (omega long))
+    ]
+
+pub code-load_be-returns {𝓁} : code-load_be-returns-goal {𝓁}
+code-load_be-returns known =
+    let w = known.checked_subslice-window.result.now in
+    let whole : w ≡ read known.args.at 8 known.args.code.now =
+          known.checked_subslice-window.ensures.picks ∙ picked known.args.at 8 known.args.code.now known.checked_subslice-window.ensures.fits.1 in
+    let long : length w ≡ 8 = ap length whole ∙ length-read known.args.at 8 known.args.code.now in
+    let spelled = front 0 w known.element-window.is
+          ∙ ap (λ l. known.element-window.value ∷ l) (front 1 w known.element-window-2.is
+          ∙ ap (λ l. known.element-window-2.value ∷ l) (front 2 w known.element-window-3.is
+          ∙ ap (λ l. known.element-window-3.value ∷ l) (front 3 w known.element-window-4.is
+          ∙ ap (λ l. known.element-window-4.value ∷ l) (front 4 w known.element-window-5.is
+          ∙ ap (λ l. known.element-window-5.value ∷ l) (front 5 w known.element-window-6.is
+          ∙ ap (λ l. known.element-window-6.value ∷ l) (front 6 w known.element-window-7.is
+          ∙ ap (λ l. known.element-window-7.value ∷ l) (front 7 w known.element-window-8.is
+          ∙ ap (λ l. known.element-window-8.value ∷ l) (drop_of_length-le w {i = 8} (omega long))))))))) in
+    known.from_be_bytes.ensures.value.0 ∙ ap of_big_endian (sym spelled ∙ whole)
+
+pub code-push_low-returns {𝓁} : code-push_low-returns-goal {𝓁}
+code-push_low-returns known some few =
+    ap (λ n. n / 2 ^ (((8 - known.args.count) * 8) % 2 ^ 32)) known.load_be.ensures.value
+      ∙ ap (λ k. of_big_endian (read known.args.at 8 known.args.code.now) / 2 ^ k) {x = ((8 - known.args.count) * 8) % 2 ^ 32} {y = 8 * (8 - known.args.count)} omega
+      ∙ first-bytes known.args.at known.args.count 8 known.args.code.now few known.ranges.code-items
+
+-- One more limb: eight bytes in front of those that are there.
+wider : (code limbs : List ℕ) (at end j v : ℕ) → at + (8 + 8 * j) ≡ end → j < length limbs
+    → number limbs ≡ of_big_endian (read (end - 8 * j) (8 * j) code) → get_or limbs j 0 ≡ 0 → v ≡ of_big_endian (read at 8 code)
+    → number (set limbs j v) ≡ of_big_endian (read at (8 + 8 * j) code)
+wider code limbs at end j v ends room low none is =
+    let here : end - 8 * j ≡ at + 8 = omega ends in
+    let power : 256 ^ length (read (at + 8) (8 * j) code) ≡ 2 ^ (64 * j) =
+          ap (λ n. 256 ^ n) (length-read (at + 8) (8 * j) code) ∙ wide_is (8 * j) ∙ ap (λ n. 2 ^ n) {x = 8 * (8 * j)} {y = 64 * j} omega in
+    let both : of_big_endian (read at (8 + 8 * j) code)
+              ≡ of_big_endian (read at 8 code) * 2 ^ (64 * j) + of_big_endian (read (at + 8) (8 * j) code) =
+          ap of_big_endian (read-split at 8 (8 * j) code) ∙ big-append (read at 8 code) (read (at + 8) (8 * j) code)
+            ∙ ap (λ p. of_big_endian (read at 8 code) * p + of_big_endian (read (at + 8) (8 * j) code)) power in
+    number-set limbs j v room none ∙ ap (λ x. x * 2 ^ (64 * j) + number limbs) is
+      ∙ ap (λ x. of_big_endian (read at 8 code) * 2 ^ (64 * j) + x) (low ∙ ap (λ p. of_big_endian (read p (8 * j) code)) here) ∙ sym both
+
+pub code-push_wide-loop-limb-preserved {𝓁} : code-push_wide-loop-limb-preserved-goal {𝓁}
+code-push_wide-loop-limb-preserved known =
+    let l = known.loop-limb.limbs in let j = known.loop-limb.limb in let e = known.end.result in
+    let (_, low, none) = known.loop-limb.invariant in
+    let long = known.ranges-loop-limb.limbs-length in
+    let room : j < length l = omega (long, known.check_bound.ensures.value) in
+    let below : 8 * (j + 1) ≤ e = omega (known.loop-limb-test.is, known.full.is, known.end.is) in
+    ( omega (known.loop-limb-test.is, known.full.is)
+    , wider known.args.code.now l (e - 8 * (j + 1)) e j known.load_be-limbs.result (omega below) room low (none j omega)
+          known.load_be-limbs.ensures.value
+        ∙ ap (λ n. of_big_endian (read (e - 8 * (j + 1)) n known.args.code.now)) {x = 8 + 8 * j} {y = 8 * (j + 1)} omega
+        ∙ ap (λ k. of_big_endian (read (e - 8 * k) (8 * k) known.args.code.now)) (sym known.limb.is)
+    , (λ i far. get_or-set-ne l j i known.load_be-limbs.result 0 (λ same. absurd (omega (same, far))) ∙ none i (omega far)) )
+
+pub code-push_wide-returns {𝓁} : code-push_wide-returns-goal {𝓁}
+code-push_wide-returns known few =
+    let code = known.args.code.now in let at = known.args.at in let l = known.loop-limb.limbs in
+    let j = known.loop-limb.limb in let e = known.end.result in let c = known.args.count in
+    let (most, low, none) = known.loop-limb.invariant in
+    let all : j ≡ c / 8 = omega (most, known.loop-limb-test.is, known.full.is) in
+    elim known.if-partial-ne0.branch [
+      | inr way ↦
+          let there : e - 8 * j ≡ at = omega (all, known.end.is, known.partial.is, way.if-partial-ne0.is) in
+          let long : 8 * j ≡ c = omega (all, known.partial.is, way.if-partial-ne0.is) in
+          ap number way.limbs-is ∙ low ∙ ap (λ p. of_big_endian (read p (8 * j) code)) there ∙ ap (λ n. of_big_endian (read at n code)) long
+      | inl way ↦
+          let p = known.partial.result in let f = known.full.result in
+          let v = way.load_be.result / 2 ^ (((8 - p) * 8) % 2 ^ 32) in
+          let same : f ≡ j = omega (all, known.full.is) in
+          let top : v ≡ of_big_endian (read at p code) =
+                ap (λ n. n / 2 ^ (((8 - p) * 8) % 2 ^ 32)) way.load_be.ensures.value
+                  ∙ ap (λ k. of_big_endian (read at 8 code) / 2 ^ k) {x = ((8 - p) * 8) % 2 ^ 32} {y = 8 * (8 - p)} omega
+                  ∙ first-bytes at p 8 code (omega known.partial.is) known.ranges.code-items in
+          let here : e - 8 * j ≡ at + p = omega (all, known.end.is, known.partial.is) in
+          let long : p + 8 * j ≡ c = omega (all, known.partial.is) in
+          let power : 256 ^ length (read (at + p) (8 * j) code) ≡ 2 ^ (64 * j) =
+                ap (λ n. 256 ^ n) (length-read (at + p) (8 * j) code) ∙ wide_is (8 * j) ∙ ap (λ n. 2 ^ n) {x = 8 * (8 * j)} {y = 64 * j} omega in
+          let both : of_big_endian (read at (p + 8 * j) code) ≡ of_big_endian (read at p code) * 2 ^ (64 * j) + of_big_endian (read (at + p) (8 * j) code) =
+                ap of_big_endian (read-split at p (8 * j) code) ∙ big-append (read at p code) (read (at + p) (8 * j) code)
+                  ∙ ap (λ q. of_big_endian (read at p code) * q + of_big_endian (read (at + p) (8 * j) code)) power in
+          let room : j < length l = omega (known.ranges-loop-limb.limbs-length, all, known.partial.is, way.if-partial-ne0.is, few) in
+          ap number (way.limbs-is ∙ ap (λ k. set l k v) same) ∙ number-set l j v room (none j omega)
+            ∙ ap (λ x. x * 2 ^ (64 * j) + number l) top
+            ∙ ap (λ x. of_big_endian (read at p code) * 2 ^ (64 * j) + x) (low ∙ ap (λ q. of_big_endian (read q (8 * j) code)) here)
+            ∙ sym both ∙ ap (λ n. of_big_endian (read at n code)) long
+    ]
+
+pub code-push_wide-loop-limb-init {𝓁} : code-push_wide-loop-limb-init-goal {𝓁}
+unfolding native.List.replicate
+code-push_wide-loop-limb-init known =
+    ( omega
+    , sym (ap of_big_endian (no-read (known.end.result - 8 * 0) known.args.code.now))
+    , (λ i _. nothing i) )
+  where
+    none : List ℕ
+    none = 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+    nothing : (i : ℕ) → get_or none i 0 ≡ 0
+    nothing zero = refl
+    nothing (suc zero) = refl
+    nothing (suc (suc zero)) = refl
+    nothing (suc (suc (suc zero))) = refl
+    nothing (suc (suc (suc (suc i)))) = refl

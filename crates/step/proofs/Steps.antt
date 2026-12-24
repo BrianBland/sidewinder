@@ -1,0 +1,170 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.step.crate.needs use step-step-returns-goal, step-step-returns-then-gas-cost-goal
+from Rattle.step.specs.Lemmas.Ranges use computing, dupping, free, not_pushing, pushing, swapping
+from Rattle.step.specs.Lemmas.Reading use first-bytes, front, no-read, read-inside
+from Rattle.step.specs.Lemmas.Slots use found, items-drop, items-put
+from Rattle.step.specs.Lemmas.Steps use paid, poor
+from Rattle.step.specs.Memory use Whole, active, read
+from Rattle.step.specs.Opcodes use adds, takes
+from Rattle.step.specs.States use
+    Answers, Machine, Stepped, compute, computes, exchanged, items, memory_after, pc_after, plain, pushes_data, stack_after, stepped, surcharge, top
+from Rattle.u256.specs use clz, of_big_endian, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], inl, inr, length, refl, true, false, usize_bits, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Nat use mod-eq_of_lt
+from native.List use drop, get_elem?, length-drop, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An instruction without a price of its own, which leaves the memory alone.
+calm : (code : List ℕ) (op base gas pc : ℕ) (old new : List ℕ) (slots after : List U256) (sp left next : ℕ)
+    → op ≢ 0x0a → op ≢ 0x51 → op ≢ 0x52 → op ≢ 0x53 → op ≢ 0x5e
+    → next ≡ pc_after op (pc - 1) → new ≡ old → Whole (drop base old)
+    → items after left ≡ stack_after code op (record { gas = gas; pc = pc - 1; memory = drop base old; stack = items slots sp })
+    → Answers code op base (record { gas = gas; pc = pc - 1; memory = drop base old; stack = items slots sp }) old new after (Some (left, next, gas))
+calm code op base gas pc old new slots after sp left next exp mload mstore mstore8 mcopy place same whole stack =
+    let mu : Machine = record { gas = gas; pc = pc - 1; memory = drop base old; stack = items slots sp } in
+    let (cost, keep) = free op mu exp mload mstore mstore8 mcopy in
+    ( paid code op mu gas next (drop base new) (items after left) (omega cost) place (ap (drop base) same ∙ sym keep) stack
+    , ap (take base) same
+    , subst Whole (sym (ap (drop base) same)) whole )
+
+-- One item more.
+pushed : (slots after : List U256) (sp left i : ℕ) (w : U256) → left ≡ sp + 1 → sp < length slots → i ≡ sp → after ≡ set slots i w
+    → items after left ≡ value w ∷ items slots sp
+pushed slots after sp left i w next room at is =
+    ap (items after) {x = left} {y = suc sp} (omega next) ∙ ap (λ l. items l (suc sp)) (is ∙ ap (λ i. set slots i w) at) ∙ items-put slots sp w room
+
+one-byte : (code : List ℕ) (at x : ℕ) → get_elem? code at ≡ Some x → at + 1 ≤ length code → x ≡ of_big_endian (read at 1 code)
+one-byte code at x is fits =
+    sym (ap of_big_endian (read-inside at 1 code fits ∙ ap (take 1) (front at code is)) ∙ omega)
+
+pub step-step-returns-then-gas-cost {𝓁} : step-step-returns-then-gas-cost-goal {𝓁}
+step-step-returns-then-gas-cost known is64 plain_op padded =
+    let a = known.args in
+    subst (λ op. Stepped a.code.now op a.base a.gas a.pc a.memory.old a.memory.new a.stack.old a.stack.new a.sp None) (sym known.in_10.is)
+      (λ deep full room low whole started.
+        let s = items a.stack.old a.sp in
+        let second : top 1 s ≡ value known.peek.result = found a.stack.old 2 a.sp omega deep full known.ranges.stack-length (known.peek.ensures.value deep omega) in
+        let bits : known.bit_len.result ≡ 256 - clz (top 1 s) = known.bit_len.ensures.value ∙ ap (λ n. 256 - clz n) (sym second) in
+        inl (poor a.code.now 0x0a (record { gas = a.gas; pc = a.pc - 1; memory = drop a.base a.memory.old; stack = s })
+          (omega (known.if-gas-cost.is, known.exp_cost-cost.ensures.value, bits))))
+
+pub step-step-returns {𝓁} : step-step-returns-goal {𝓁}
+step-step-returns known is64 plain_op padded =
+    let a = known.args in let code = a.code.now in let old = a.memory.old in let new = a.memory.new in let slots = a.stack.old in let after = a.stack.new in
+    let sp = a.sp in let pc = a.pc in let base = a.base in let gas = a.gas in let s = items slots sp in let m = drop base old in
+    let long = known.ranges.stack-length in
+    let out = known.after-match-op.value in
+    let carry : (op : ℕ) (r : Option (ℕ × ℕ × ℕ)) → a.op ≡ op → out ≡ r → Stepped code op base gas pc old new slots after sp r
+              → Stepped code a.op base gas pc old new slots after sp out =
+          λ op r same is holds. subst (λ n. Stepped code n base gas pc old new slots after sp out) (sym same)
+            (subst (Stepped code op base gas pc old new slots after sp) (sym is) holds) in
+    elim known.after-match-op.branch [
+      | inl way ↦ carry 0x0a (Some (way.exp.result, pc, gas - way.exp_cost-cost.result)) way.in_10.is way.value-is
+          (λ deep full room low whole started.
+            let mu : Machine = record { gas = gas; pc = pc - 1; memory = m; stack = s } in
+            let second : top 1 s ≡ value way.peek.result = found slots 2 sp omega deep full long (way.peek.ensures.value deep omega) in
+            let bits : way.bit_len.result ≡ 256 - clz (top 1 s) = way.bit_len.ensures.value ∙ ap (λ n. 256 - clz n) (sym second) in
+            ( paid code 0x0a mu (gas - way.exp_cost-cost.result) pc (drop base new) (items after way.exp.result)
+                (omega (way.if-gas-cost.is, way.exp_cost-cost.ensures.value, bits)) (omega started) (ap (drop base) way.end-memory)
+                (way.exp.ensures.value deep full).1
+            , ap (take base) way.end-memory, subst Whole (sym (ap (drop base) way.end-memory)) whole ))
+      | inr (inl way) ↦ carry 0x50 (Some (way.wrapping_sub.result, pc, gas)) way.in_80.is way.value-is
+          (λ deep full room low whole started.
+            calm code 0x50 base gas pc old new slots after sp way.wrapping_sub.result pc omega omega omega omega omega (omega started) way.end-memory whole
+              (ap (λ l. items l way.wrapping_sub.result) way.end-stack ∙ ap (items slots) (way.wrapping_sub.ensures.exact deep) ∙ sym (items-drop slots 1 sp)))
+      | inr (inr (inl way)) ↦ carry 0x51 way.mload.result way.in_81.is way.value-is (way.mload.ensures.value code is64)
+      | inr (inr (inr (inl way))) ↦ carry 0x52 way.mstore.result way.in_82.is way.value-is (way.mstore.ensures.value code is64)
+      | inr (inr (inr (inr (inl way)))) ↦ carry 0x53 way.mstore8.result way.in_83.is way.value-is (way.mstore8.ensures.value code is64)
+      | inr (inr (inr (inr (inr (inl way))))) ↦ carry 0x58 (Some (way.wrapping_add.result, pc, gas)) way.in_88.is way.value-is
+          (λ deep full room low whole started.
+            let (w, is, put) = way.poke_low.ensures.value omega omega in
+            calm code 0x58 base gas pc old new slots after sp way.wrapping_add.result pc omega omega omega omega omega (omega started) way.end-memory whole
+              (pushed slots after sp way.wrapping_add.result (sp - 0) w (way.wrapping_add.ensures.exact omega) (omega (long, room)) omega put
+                ∙ ap (λ v. v ∷ s) (is ∙ way.wrapping_sub-in_88.ensures.exact (omega started))))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ carry 0x59 (Some (way.wrapping_add-in_89.result, pc, gas)) way.in_89.is way.value-is
+          (λ deep full room low whole started.
+            let (w, is, put) = way.poke_low-in_89.ensures.value omega omega in
+            let bytes : value w ≡ 32 * active m = omega (is, way.len.ensures.value, whole, length-drop base old) in
+            calm code 0x59 base gas pc old new slots after sp way.wrapping_add-in_89.result pc omega omega omega omega omega (omega started) way.end-memory whole
+              (pushed slots after sp way.wrapping_add-in_89.result (sp - 0) w (way.wrapping_add-in_89.ensures.exact omega) (omega (long, room)) omega put
+                ∙ ap (λ v. v ∷ s) bytes))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ carry 0x5e way.mcopy.result way.in_94.is way.value-is (way.mcopy.ensures.value code is64)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ carry 0x5f (Some (way.wrapping_add-in_95.result, pc, gas)) way.in_95.is way.value-is
+          (λ deep full room low whole started.
+            let (w, is, put) = way.poke_low-in_95.ensures.value omega omega in
+            calm code 0x5f base gas pc old new slots after sp way.wrapping_add-in_95.result pc omega omega omega omega omega (omega started) way.end-memory whole
+              (pushed slots after sp way.wrapping_add-in_95.result (sp - 0) w (way.wrapping_add-in_95.ensures.exact omega) (omega (long, room)) omega put
+                ∙ ap (λ v. v ∷ s) (is ∙ sym (ap of_big_endian (no-read (pc - 1 + 1) code)))))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ carry 0x60 (Some (way.wrapping_add-in_96.result, way.wrapping_add-in_96-2.result, gas)) way.in_96.is way.value-is
+          (λ deep full room low whole started.
+            let (w, is, put) = way.poke_low-in_96.ensures.value omega omega in
+            let next : way.wrapping_add-in_96-2.result ≡ pc + 1 =
+                  (let fits : pc + 1 < 2 ^ usize_bits = omega (padded, known.ranges.code-length, known.target-width) in
+                   omega (mod-eq_of_lt fits, way.wrapping_add-in_96-2.ensures.value)) in
+            calm code 0x60 base gas pc old new slots after sp way.wrapping_add-in_96.result way.wrapping_add-in_96-2.result omega omega omega omega omega (omega (started, next)) way.end-memory whole
+              (pushed slots after sp way.wrapping_add-in_96.result (sp - 0) w (way.wrapping_add-in_96.ensures.exact omega) (omega (long, room)) omega put
+                ∙ ap (λ v. v ∷ s) (is ∙ one-byte code pc way.element-code.value way.element-code.is (omega padded)
+                    ∙ ap (λ i. of_big_endian (read i 1 code)) {x = pc} {y = pc - 1 + 1} (omega started))))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ carry a.op (Some (way.compute.result, pc, gas)) refl way.value-is
+          (λ deep full room low whole started.
+            let ten : a.op ≢ 0x0a = way.in_default.is.0 in let few = way.if-op-le30.is in
+            let does = computing a.op plain_op few in
+            let place : pc ≡ pc_after a.op (pc - 1) = grind only (not_pushing a.op (omega few), started) in
+            calm code a.op base gas pc old new slots after sp way.compute.result pc ten (omega few) (omega few) (omega few) (omega few) place way.end-memory whole
+              ((way.compute.ensures.value does ten deep full).1 ∙ grind only (does)))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ carry a.op (Some (way.wrapping_add-then-op-le103.result, way.wrapping_add-then-op-le103-2.result, gas)) refl way.value-is
+          (λ deep full room low whole started.
+            let above = way.if-op-ge97.is in let below = way.if-op-le103.is in
+            let (not_computing, does, one, none) = pushing a.op (omega above) (omega below) in
+            let (w, is, put) = way.poke_low-then-op-le103.ensures.value omega omega in
+            let fits : pc + way.count.result < 2 ^ usize_bits = omega (padded, known.ranges.code-length, known.target-width, way.count.is, below) in
+            let next : way.wrapping_add-then-op-le103-2.result ≡ pc + way.count.result = omega (mod-eq_of_lt fits, way.wrapping_add-then-op-le103-2.ensures.value) in
+            let word : value w ≡ of_big_endian (read (pc - 1 + 1) (a.op - 0x5f) code) =
+                  is ∙ way.push_low.ensures.value (omega (way.count.is, above)) (omega (way.count.is, below))
+                    ∙ ap (λ i. of_big_endian (read i way.count.result code)) {x = pc} {y = pc - 1 + 1} (omega started)
+                    ∙ ap (λ n. of_big_endian (read (pc - 1 + 1) n code)) way.count.is in
+            calm code a.op base gas pc old new slots after sp way.wrapping_add-then-op-le103.result way.wrapping_add-then-op-le103-2.result
+              (omega above) (omega above) (omega above) (omega above) (omega above) (grind only (does, next, way.count.is, started)) way.end-memory whole
+              (pushed slots after sp way.wrapping_add-then-op-le103.result (sp - 0) w (way.wrapping_add-then-op-le103.ensures.exact omega) (omega (long, room, one, none)) omega put
+                ∙ ap (λ v. v ∷ s) word ∙ grind only (not_computing, does)))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦ carry a.op (Some (way.wrapping_add-then-op-le127.result, way.wrapping_add-then-op-le127-2.result, gas)) refl way.value-is
+          (λ deep full room low whole started.
+            let above = way.if-op-ge104.is in let below = way.if-op-le127.is in
+            let (not_computing, does, one, none) = pushing a.op (omega above) (omega below) in
+            let fits : pc + way.count.result < 2 ^ usize_bits = omega (padded, known.ranges.code-length, known.target-width, way.count.is, below) in
+            let next : way.wrapping_add-then-op-le127-2.result ≡ pc + way.count.result = omega (mod-eq_of_lt fits, way.wrapping_add-then-op-le127-2.ensures.value) in
+            let w = way.borrow-put_be_prefix.new in
+            let word : value w ≡ of_big_endian (read (pc - 1 + 1) (a.op - 0x5f) code) =
+                  way.put_be_prefix.ensures.value ∙ ap (λ l. of_big_endian l / 2 ^ (8 * (32 - way.count.result))) way.window.ensures.value
+                    ∙ first-bytes pc way.count.result 32 code (omega (way.count.is, below)) known.ranges.code-items
+                    ∙ ap (λ i. of_big_endian (read i way.count.result code)) {x = pc} {y = pc - 1 + 1} (omega started)
+                    ∙ ap (λ n. of_big_endian (read (pc - 1 + 1) n code)) way.count.is in
+            calm code a.op base gas pc old new slots after sp way.wrapping_add-then-op-le127.result way.wrapping_add-then-op-le127-2.result
+              (omega above) (omega above) (omega above) (omega above) (omega above) (grind only (does, next, way.count.is, started)) way.end-memory whole
+              (pushed slots after sp way.wrapping_add-then-op-le127.result way.place.result w (way.wrapping_add-then-op-le127.ensures.exact omega) (omega (long, room, one, none))
+                  (way.place.ensures.is omega (omega (room, one, none)) ∙ omega) way.end-stack
+                ∙ ap (λ v. v ∷ s) word ∙ grind only (not_computing, does)))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦ carry a.op (Some (way.dup.result, pc, gas)) refl way.value-is
+          (λ deep full room low whole started.
+            let above = way.if-op-ge128.is in
+            let (not_computing, not_push, does, many, more) = dupping a.op above way.if-op-le143.is in
+            let place : pc ≡ pc_after a.op (pc - 1) = grind only (not_push, started) in
+            calm code a.op base gas pc old new slots after sp way.dup.result pc
+              (omega above) (omega above) (omega above) (omega above) (omega above) place way.end-memory whole
+              ((way.dup.ensures.value (omega above) (omega (deep, many)) (omega (room, more))).1
+                ∙ ap (λ i. top i s ∷ s) {x = a.op - 127 - 1} {y = a.op - 0x80} omega ∙ grind only (not_computing, not_push, does)))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way))))))))))))) ↦ carry a.op (Some (way.swap.result, pc, gas)) refl way.value-is
+          (λ deep full room low whole started.
+            let above : 0x8f < a.op = elim way.not-then-op-ge128.branch [ | inl low ↦ absurd (grind only (low, way.not-then-op-ge104, way.not-then-op-ge97, way.not-then-op-ge1, plain_op, way.in_default.is)) | inr high ↦ omega high.if-op-le143.is ] in
+            let (not_computing, not_push, not_dup, does, many) = swapping a.op plain_op above in
+            let place : pc ≡ pc_after a.op (pc - 1) = grind only (not_push, started) in
+            calm code a.op base gas pc old new slots after sp way.swap.result pc
+              (omega above) (omega above) (omega above) (omega above) (omega above) place way.end-memory whole
+              ((way.swap.ensures.value (omega above) (omega (deep, many)) full).1
+                ∙ ap (λ i. exchanged i s) {x = a.op - 142 - 1} {y = a.op - 0x90 + 1} (omega above) ∙ grind only (not_computing, not_push, not_dup, does)))
+    ]

@@ -162,10 +162,7 @@ mod kernels {
 mod kernels {
     use crate::U256;
 
-    #[inline]
-    pub fn put(slot: &mut U256, value: U256) {
-        *slot = value;
-    }
+    pub use crate::cell::{get_be, is_zero, put, put_be, put_be_prefix, put_low, sar, shl, shr};
 
     #[inline]
     pub fn put_address(address: &mut [u8; 20], value: &U256) {
@@ -175,46 +172,6 @@ mod kernels {
             address[index] = bytes[12 + index];
             index += 1;
         }
-    }
-
-    #[inline]
-    pub fn put_low(slot: &mut U256, value: u64) {
-        *slot = U256([value, 0, 0, 0]);
-    }
-
-    #[inline]
-    pub fn put_be(slot: &mut U256, bytes: &[u8; 32]) {
-        *slot = U256::from_be_bytes(bytes);
-    }
-
-    #[inline]
-    pub fn put_be_prefix(slot: &mut U256, window: &[u8; 32], count: usize) {
-        *slot = U256::from_be_window(window, count);
-    }
-
-    #[inline]
-    pub fn get_be(slot: &U256, bytes: &mut [u8; 32]) {
-        *bytes = slot.to_be_bytes();
-    }
-
-    #[inline]
-    pub fn is_zero(slot: &U256) -> bool {
-        slot.is_zero()
-    }
-
-    #[inline]
-    pub fn shl(slot: &mut U256, bits: u8) {
-        *slot = slot.shl_bits(bits as u32);
-    }
-
-    #[inline]
-    pub fn shr(slot: &mut U256, bits: u8) {
-        *slot = slot.shr_bits(bits as u32);
-    }
-
-    #[inline]
-    pub fn sar(slot: &mut U256, bits: u8) {
-        *slot = slot.sar_bits(bits as u32);
     }
 }
 

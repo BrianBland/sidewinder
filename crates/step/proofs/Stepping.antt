@@ -1,0 +1,277 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Stepping ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, max, suc
+from Rattle.gas.specs use memory
+from Rattle.step.crate.needs use
+    step-dup-returns-goal, step-mload-returns-goal, step-mload-returns-in_err-start-goal,
+
+    step-mstore-returns-goal, step-mstore-returns-in_err-start-goal, step-mstore8-returns-goal, step-mstore8-returns-in_err-start-goal,
+    step-mcopy-returns-goal, step-mcopy-returns-in_err-count-goal, step-mcopy-returns-then-left-cost-goal, step-swap-returns-goal
+from Rattle.step.specs.Lemmas.Reading use bytes-back, glide, length-read, no-piece, no-read, read-above, read-inside, written
+from Rattle.step.specs.Lemmas.Slots use found, items-drop, items-put, items-set, replaced
+from Rattle.step.specs.Lemmas.Steps use above, laid-over, paid, parted, poor, refusal, touched-whole
+from Rattle.step.specs.Memory use Region, Whole, active, priceless, read, touch_cost, touched, with_length, words, write
+from Rattle.step.specs.States use Answers, Machine, exchanged, items, no_word, stepped, surcharge, top
+from Rattle.u256.specs use big_endian, of_big_endian, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], inl, inr, length, refl, usize_bits, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Sequences.Slice.Bound use end_index, first_index
+from RattleLanguage.Target use address_space
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use mod-eq_of_lt
+from native.List use drop, drop-drop, length-append, length-take, set-eq-take-append-cons-drop, get_elem?, length-drop, length-set, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub step-dup-returns {𝓁} : step-dup-returns-goal {𝓁}
+step-dup-returns known some deep room =
+    let old = known.args.stack.old in let sp = known.args.sp in let d = known.args.depth in
+    let from : known.place.result ≡ sp - d = known.place.ensures.is deep omega in
+    let to : known.place-2.result ≡ sp = known.place-2.ensures.is omega omega ∙ omega in
+    let next : known.wrapping_add.result ≡ sp + 1 = known.wrapping_add.ensures.exact omega in
+    ( next
+    , ap (items known.args.stack.new) {x = known.wrapping_add.result} {y = suc sp} (omega next) ∙ ap (λ l. items l (suc sp)) (known.end-stack ∙ ap (λ i. set old i known.element-stack.value) to)
+        ∙ items-put old sp known.element-stack.value (omega (known.ranges.stack-length, room))
+        ∙ ap (λ v. v ∷ items old sp) (sym (found old d sp some deep (omega room) known.ranges.stack-length
+            (ap (get_elem? old) (sym from) ∙ known.element-stack.is))) )
+
+pub step-swap-returns {𝓁} : step-swap-returns-goal {𝓁}
+step-swap-returns known two deep full =
+    let old = known.args.stack.old in let sp = known.args.sp in let d = known.args.depth in
+    let low = known.peek-lower.result in let up = known.peek-upper.result in
+    let first : known.place.result ≡ sp - 1 - 0 = known.place.ensures.is omega omega ∙ omega in
+    let second : known.place-2.result ≡ sp - 1 - (d - 1) = known.place-2.ensures.is deep omega ∙ omega (two, deep) in
+    let long = known.ranges.stack-length in
+    ( refl
+    , ap (λ l. items l sp) (known.end-stack ∙ ap (λ i. set (set old i low) known.place-2.result up) first ∙ ap (λ i. set (set old (sp - 1 - 0) low) i up) second)
+        ∙ items-set (set old (sp - 1 - 0) low) (d - 1) sp up (omega (two, deep)) (omega (length-set old (sp - 1 - 0) low, long, full))
+        ∙ ap (λ l. set l (d - 1) (value up)) (items-set old 0 sp low (omega (two, deep)) (omega (long, full)))
+        ∙ ap (λ v. set (set (items old sp) 0 v) (d - 1) (value up))
+            (sym (found old d sp (omega two) deep full long (known.peek-lower.ensures.value deep omega)))
+        ∙ ap (λ v. set (set (items old sp) 0 (top (d - 1) (items old sp))) (d - 1) v)
+            (sym (found old 1 sp omega (omega (two, deep)) full long (known.peek-upper.ensures.value omega omega))) )
+
+pub step-mload-returns-in_err-start {𝓁} : step-mload-returns-in_err-start-goal {𝓁}
+step-mload-returns-in_err-start known code is64 deep full room low whole started =
+    let old = known.args.memory.old in let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in
+    let at = found slots 1 sp omega deep full known.ranges.stack-length (known.peek.ensures.value deep omega) in
+    let region = subst (λ r. Region base (value known.peek.result) 32 known.args.gas old known.borrow-memory_word.new (with_length 32 r)) known.in_err-start.is
+          (known.memory_word-start.ensures.value is64 low whole) in
+    refusal code 0x51 base (value known.peek.result) 32 known.args.gas (known.args.pc - 1) old known.args.memory.new slots known.args.stack.new sp
+        (omega (ap (λ o. touch_cost o 32 (drop base old)) at)) (subst (λ m. Region base (value known.peek.result) 32 known.args.gas old m None) (sym known.end-memory) region)
+
+pub step-mload-returns {𝓁} : step-mload-returns-goal {𝓁}
+step-mload-returns known code is64 deep full room low whole started =
+    let old = known.args.memory.old in let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in
+    let m = drop base old in let s = items slots sp in let a = top 0 s in let o = value known.peek.result in
+    let mid = known.borrow-memory_word.new in let start = known.in_ok-start.field-0.0 in
+    let at : a ≡ o = found slots 1 sp omega deep full known.ranges.stack-length (known.peek.ensures.value deep omega) in
+    let region : Region base o 32 known.args.gas old mid (with_length 32 (Some known.in_ok-start.field-0)) =
+          subst (λ r. Region base o 32 known.args.gas old mid (with_length 32 r)) known.in_ok-start.is
+            (known.memory_word-start.ensures.value is64 low whole) in
+    let (_, fits, there, cost, is) = region in
+    let (below, over) = parted base old mid (touched o 32 m) low is in
+    let place : known.place.result ≡ sp - 1 = known.place.ensures.is deep omega in
+    let word : value known.borrow-put_be.new ≡ of_big_endian (read a 32 (touched a 32 m)) =
+          known.put_be.ensures.value ∙ ap of_big_endian (known.window.ensures.value
+            ∙ ap (read start 32) known.as_slice.ensures.value ∙ ap (λ i. read i 32 mid) (there omega) ∙ read-above base o 32 mid
+            ∙ ap (read o 32) over ∙ ap (λ x. read x 32 (touched x 32 m)) (sym at)) in
+    let stack : items known.args.stack.new sp ≡ of_big_endian (read a 32 (touched a 32 m)) ∷ drop 1 s =
+          ap (λ l. items l sp) (known.end-stack ∙ ap (λ i. set slots i known.borrow-put_be.new) place)
+            ∙ replaced slots sp known.borrow-put_be.new deep (omega (known.ranges.stack-length, full)) ∙ ap (λ v. v ∷ drop 1 s) word in
+    ( paid code 0x51 (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s }) known.in_ok-start.field-0.1 known.args.pc
+        (drop base known.args.memory.new) (items known.args.stack.new sp)
+        (ap (λ x. known.in_ok-start.field-0.1 + touch_cost x 32 m) at ∙ cost) (omega started)
+        (ap (drop base) known.end-memory ∙ over ∙ ap (λ x. touched x 32 m) (sym at)) stack
+    , ap (take base) known.end-memory ∙ below
+    , subst Whole (sym (ap (drop base) known.end-memory ∙ over)) (touched-whole o 32 m whole) )
+
+refused_word : (code : List ℕ) (op base gas pc : ℕ) (old mid new : List ℕ) (slots after : List U256) (sp offset size : ℕ) (result : Option (ℕ × ℕ × ℕ))
+    → touch_cost offset size (drop base old) ≤ surcharge op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp })
+    → result ≡ None → new ≡ mid → Region base offset size gas old mid result
+    → Answers code op base (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) old new after None
+refused_word code op base gas pc old mid new slots after sp offset size result price none same region =
+    refusal code op base offset size gas pc old new slots after sp price
+      (subst (λ m. Region base offset size gas old m None) (sym same) (subst (Region base offset size gas old mid) none region))
+
+pub step-mstore-returns-in_err-start {𝓁} : step-mstore-returns-in_err-start-goal {𝓁}
+step-mstore-returns-in_err-start known code is64 deep full room low whole started =
+    let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in
+    let at = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek.ensures.value (omega deep) omega) in
+    refused_word code 0x52 base known.args.gas (known.args.pc - 1) known.args.memory.old known.borrow-memory_word.new known.args.memory.new slots
+        known.args.stack.new sp (value known.peek.result) 32 (with_length 32 known.memory_word-start.result)
+        (omega (ap (λ o. touch_cost o 32 (drop base known.args.memory.old)) at)) (ap (with_length 32) known.in_err-start.is) known.end-memory
+        (known.memory_word-start.ensures.value is64 low whole)
+
+pub step-mstore-returns {𝓁} : step-mstore-returns-goal {𝓁}
+step-mstore-returns known code is64 deep full room low whole started =
+    let old = known.args.memory.old in let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in
+    let m = drop base old in let s = items slots sp in let a = top 0 s in let b = top 1 s in let o = value known.peek.result in
+    let mid = known.borrow-memory_word.new in let start = known.in_ok-start.field-0.0 in let p = known.borrow-get_be.new in
+    let at : a ≡ o = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek.ensures.value (omega deep) omega) in
+    let region : Region base o 32 known.args.gas old mid (with_length 32 (Some known.in_ok-start.field-0)) =
+          subst (λ r. Region base o 32 known.args.gas old mid (with_length 32 r)) known.in_ok-start.is
+            (known.memory_word-start.ensures.value is64 low whole) in
+    let (_, fits, there, cost, is) = region in
+    let place : known.place.result ≡ sp - 2 = known.place.ensures.is deep omega in
+    let second : b ≡ value known.element-stack.value =
+          found slots 2 sp omega deep full known.ranges.stack-length (ap (get_elem? slots) (sym place) ∙ known.element-stack.is) in
+    let long = known.ranges-returned-bytes.bytes-length in
+    let bytes : p ≡ big_endian 32 b =
+          sym (bytes-back p known.ranges-returned-bytes.bytes-items) ∙ ap (λ n. big_endian n (of_big_endian p)) long
+            ∙ ap (big_endian 32) (known.get_be.ensures.value ∙ sym second) in
+    let laid : known.args.memory.new ≡ write (base + o) p mid =
+          sym known.deref_mut.ensures.after ∙ known.checked_subslice.ensures.picks.1
+            ∙ ap (λ x. (take start (take (start + 32) x) ++ known.checked_subslice.result.new) ++ drop (start + 32) x) known.deref_mut.ensures.before
+            ∙ ap (λ x. (take start (take (start + 32) mid) ++ x) ++ drop (start + 32) mid) known.copy_from_slice.ensures.value
+            ∙ written start (start + 32) p mid (omega long) ∙ ap (λ i. write i p mid) (there omega) in
+    let wide : length mid ≡ base + length (touched o 32 m) =
+          ap length is ∙ length-append (take base old) (touched o 32 m) ∙ ap (λ n. n + length (touched o 32 m)) (length-take base old ∙ omega low) in
+    let (below, over, all) = laid-over base o p old mid known.args.memory.new (touched o 32 m) laid is low
+          (omega (long, wide, fits, there omega)) (touched-whole o 32 m whole) in
+    let two : known.wrapping_sub.result ≡ sp - 2 = known.wrapping_sub.ensures.exact deep in
+    ( paid code 0x52 (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s }) known.in_ok-start.field-0.1 known.args.pc
+        (drop base known.args.memory.new) (items known.args.stack.new known.wrapping_sub.result)
+        (ap (λ x. known.in_ok-start.field-0.1 + touch_cost x 32 m) at ∙ cost) (omega started)
+        (over ∙ ap (λ x. write x p (touched x 32 m)) (sym at) ∙ ap (λ x. write a x (touched a 32 m)) bytes)
+        (ap (λ l. items l known.wrapping_sub.result) known.end-stack ∙ ap (items slots) two ∙ sym (items-drop slots 2 sp))
+    , below, all )
+
+pub step-mstore8-returns-in_err-start {𝓁} : step-mstore8-returns-in_err-start-goal {𝓁}
+step-mstore8-returns-in_err-start known code is64 deep full room low whole started =
+    let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in
+    let at = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek.ensures.value (omega deep) omega) in
+    refused_word code 0x53 base known.args.gas (known.args.pc - 1) known.args.memory.old known.borrow-memory_region.new known.args.memory.new slots
+        known.args.stack.new sp (value known.peek.result) 1 known.memory_region-start.result
+        (omega (ap (λ o. touch_cost o 1 (drop base known.args.memory.old)) at)) known.in_err-start.is known.end-memory
+        (known.memory_region-start.ensures.value is64 low whole)
+
+pub step-mstore8-returns {𝓁} : step-mstore8-returns-goal {𝓁}
+step-mstore8-returns known code is64 deep full room low whole started =
+    let old = known.args.memory.old in let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in
+    let m = drop base old in let s = items slots sp in let a = top 0 s in let b = top 1 s in let o = value known.peek.result in
+    let mid = known.borrow-memory_region.new in let start = known.in_ok-start.field-0.0 in
+    let at : a ≡ o = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek.ensures.value (omega deep) omega) in
+    let second : b ≡ value known.peek-value.result = found slots 2 sp omega deep full known.ranges.stack-length (known.peek-value.ensures.value deep omega) in
+    let region : Region base o 1 known.args.gas old mid (Some known.in_ok-start.field-0) =
+          subst (Region base o 1 known.args.gas old mid) known.in_ok-start.is (known.memory_region-start.ensures.value is64 low whole) in
+    let (one, fits, there, cost, is) = region in
+    let x : ℕ = bit_and known.low_u64.result 255 % 2 ^ 8 in
+    let low-byte : x ≡ b % 256 = ap (λ n. n % 2 ^ 8) (bit_and-two-pow-sub-one 8 known.low_u64.result) ∙ omega (known.low_u64.ensures.value, second) in
+    let laid : known.args.memory.new ≡ write (base + o) [ x ] mid =
+          sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l start x) known.deref_mut.ensures.before
+            ∙ set-eq-take-append-cons-drop mid start x (omega (one, fits))
+            ∙ ap (λ n. take start mid ++ (x ∷ drop n mid)) {x = suc start} {y = start + 1} omega ∙ ap (λ i. write i [ x ] mid) (there omega) in
+    let wide : length mid ≡ base + length (touched o 1 m) =
+          ap length is ∙ length-append (take base old) (touched o 1 m) ∙ ap (λ n. n + length (touched o 1 m)) (length-take base old ∙ omega low) in
+    let (below, over, all) = laid-over base o [ x ] old mid known.args.memory.new (touched o 1 m) laid is low
+          (omega (one, wide, fits, there omega)) (touched-whole o 1 m whole) in
+    let two : known.wrapping_sub.result ≡ sp - 2 = known.wrapping_sub.ensures.exact deep in
+    ( paid code 0x53 (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s }) known.in_ok-start.field-0.2 known.args.pc
+        (drop base known.args.memory.new) (items known.args.stack.new known.wrapping_sub.result)
+        (ap (λ x. known.in_ok-start.field-0.2 + touch_cost x 1 m) at ∙ cost) (omega started)
+        (over ∙ ap (λ i. write i [ x ] (touched i 1 m)) (sym at) ∙ ap (λ v. write a [ v ] (touched a 1 m)) low-byte)
+        (ap (λ l. items l known.wrapping_sub.result) known.end-stack ∙ ap (items slots) two ∙ sym (items-drop slots 2 sp))
+    , below, all )
+
+pub step-mcopy-returns-in_err-count {𝓁} : step-mcopy-returns-in_err-count-goal {𝓁}
+step-mcopy-returns-in_err-count known code is64 deep full room low whole started =
+    let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in let s = items slots sp in
+    let first = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek-dest.ensures.value (omega deep) omega) in
+    let second = found slots 2 sp omega (omega deep) full known.ranges.stack-length (known.peek-source.ensures.value (omega deep) omega) in
+    let third = found slots 3 sp omega deep full known.ranges.stack-length (known.peek-len.ensures.value deep omega) in
+    let far : max (top 0 s) (top 1 s) ≡ value known.if-gt.farthest = elim known.if-gt.branch [
+          | inl way ↦ grind only (known.gt.ensures.value, way.if-gt.is, way.farthest-is, first, second)
+          | inr way ↦ grind only (known.gt.ensures.value, way.if-gt.is, way.farthest-is, first, second) ] in
+    refused_word code 0x5e base known.args.gas (known.args.pc - 1) known.args.memory.old known.borrow-memory_region.new known.args.memory.new slots
+        known.args.stack.new sp (value known.if-gt.farthest) (value known.peek-len.result) known.memory_region-count.result
+        (omega (ap (λ o. touch_cost o (top 2 s) (drop base known.args.memory.old)) far, ap (λ n. touch_cost (value known.if-gt.farthest) n (drop base known.args.memory.old)) third))
+        known.in_err-count.is known.end-memory
+        (known.memory_region-count.ensures.value is64 low whole)
+
+pub step-mcopy-returns-then-left-cost {𝓁} : step-mcopy-returns-then-left-cost-goal {𝓁}
+step-mcopy-returns-then-left-cost known code is64 deep full room low whole started =
+    let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in let s = items slots sp in
+    let old = known.args.memory.old in let m = drop base old in let mid = known.borrow-memory_region.new in
+    let first = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek-dest.ensures.value (omega deep) omega) in
+    let second = found slots 2 sp omega (omega deep) full known.ranges.stack-length (known.peek-source.ensures.value (omega deep) omega) in
+    let third = found slots 3 sp omega deep full known.ranges.stack-length (known.peek-len.ensures.value deep omega) in
+    let far : max (top 0 s) (top 1 s) ≡ value known.if-gt.farthest = elim known.if-gt.branch [
+          | inl way ↦ grind only (known.gt.ensures.value, way.if-gt.is, way.farthest-is, first, second)
+          | inr way ↦ grind only (known.gt.ensures.value, way.if-gt.is, way.farthest-is, first, second) ] in
+    let f = value known.if-gt.farthest in let c = value known.peek-len.result in
+    let region : Region base f c known.args.gas old mid (Some known.in_ok-count.field-0) =
+          subst (Region base f c known.args.gas old mid) known.in_ok-count.is (known.memory_region-count.ensures.value is64 low whole) in
+    let (long, _, _, cost, _) = region in
+    let price : touch_cost (max (top 0 s) (top 1 s)) (top 2 s) m ≡ touch_cost f c m = ap (λ o. touch_cost o (top 2 s) m) far ∙ ap (λ n. touch_cost f n m) third in
+    inl (poor code 0x5e (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s })
+          (omega (price, cost, known.if-left-cost.is, known.copy_cost-cost.ensures.value, long, third)))
+
+pub step-mcopy-returns {𝓁} : step-mcopy-returns-goal {𝓁}
+step-mcopy-returns known code is64 deep full room low whole started =
+    let slots = known.args.stack.old in let sp = known.args.sp in let base = known.args.base in let s = items slots sp in
+    let old = known.args.memory.old in let m = drop base old in let mid = known.borrow-memory_region.new in let new = known.args.memory.new in
+    let first = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek-dest.ensures.value (omega deep) omega) in
+    let second = found slots 2 sp omega (omega deep) full known.ranges.stack-length (known.peek-source.ensures.value (omega deep) omega) in
+    let third = found slots 3 sp omega deep full known.ranges.stack-length (known.peek-len.ensures.value deep omega) in
+    let a = value known.peek-dest.result in let b = value known.peek-source.result in
+    let f = value known.if-gt.farthest in let c = value known.peek-len.result in
+    let most : f ≡ max a b = elim known.if-gt.branch [
+          | inl way ↦ grind only (known.gt.ensures.value, way.if-gt.is, way.farthest-is)
+          | inr way ↦ grind only (known.gt.ensures.value, way.if-gt.is, way.farthest-is) ] in
+    let far : max (top 0 s) (top 1 s) ≡ f = ap (λ n. max n (top 1 s)) first ∙ ap (max a) second ∙ sym most in
+    let region : Region base f c known.args.gas old mid (Some known.in_ok-count.field-0) =
+          subst (Region base f c known.args.gas old mid) known.in_ok-count.is (known.memory_region-count.ensures.value is64 low whole) in
+    let (long, fits, there, cost, is) = region in
+    let n = known.in_ok-count.field-0.1 in let t = touched f c m in
+    let price : touch_cost (max (top 0 s) (top 1 s)) (top 2 s) m ≡ touch_cost f c m = ap (λ o. touch_cost o (top 2 s) m) far ∙ ap (λ n. touch_cost f n m) third in
+    let same : touched (max (top 0 s) (top 1 s)) (top 2 s) m ≡ t = ap (λ o. touched o (top 2 s) m) far ∙ ap (λ n. touched f n m) third in
+    let after : write (top 0 s) (read (top 1 s) (top 2 s) (touched (max (top 0 s) (top 1 s)) (top 2 s) m)) (touched (max (top 0 s) (top 1 s)) (top 2 s) m) ≡ write a (read b c t) t =
+          ap (λ l. write (top 0 s) (read (top 1 s) (top 2 s) l) l) same ∙ ap (λ i. write i (read (top 1 s) (top 2 s) t) t) first
+            ∙ ap (λ i. write a (read i (top 2 s) t) t) second ∙ ap (λ i. write a (read b i t) t) third in
+    let three : known.wrapping_sub.result ≡ sp - 3 = known.wrapping_sub.ensures.exact deep in
+    let stack : items known.args.stack.new known.wrapping_sub.result ≡ drop 3 s =
+          ap (λ l. items l known.wrapping_sub.result) known.end-stack ∙ ap (items slots) three ∙ sym (items-drop slots 3 sp) in
+    let wide : length mid ≡ base + length t =
+          ap length is ∙ length-append (take base old) t ∙ ap (λ n. n + length t) (length-take base old ∙ omega low) in
+    let space : address_space known.target ≡ 2 ^ 64 = known.target-width ∙ ap (λ n. 2 ^ n) is64 in
+    let (left, below, over, all) : (known.if-count-ne0.left + touch_cost f c m + 3 * words c ≡ known.args.gas)
+                                  × (take base new ≡ take base old) × (drop base new ≡ write a (read b c t) t) × Whole (drop base new) = elim known.if-count-ne0.branch [
+          | inl way ↦
+              let some : 0 < c = omega (way.if-count-ne0.is, long) in
+              let inside : base + f + c ≤ length mid = omega (there some, fits, long) in
+              let near : (a ≤ f) × (b ≤ f) = omega most in
+              let small : length mid < 2 ^ 63 = omega (known.ranges-returned-memory.memory-facts.0, space) in
+              let to : way.to.result ≡ base + a =
+                    way.to.is ∙ ap (λ i. base + i) (mod-eq_of_lt (omega (space, way.low_u64-then-count-ne0.range)) ∙ omega (way.low_u64-then-count-ne0.ensures.value, near, inside, small)) in
+              let from : way.from.result ≡ base + b =
+                    way.from.is ∙ ap (λ i. base + i) (mod-eq_of_lt (omega (space, way.low_u64.range)) ∙ omega (way.low_u64.ensures.value, near, inside, small)) in
+              let moved = (let (first, last, starts, ends, _, _, (_, is)) = way.copy_within.ensures.value in
+                    glide way.as_mut_slice.result.old way.borrow.new (first_index first) (end_index (length way.as_mut_slice.result.old) last) way.from.result (way.from.result + n) way.to.result
+                        (ap first_index starts) (ap (end_index (length way.as_mut_slice.result.old)) ends) is) in
+              let piece : take c (drop (base + b) mid) ≡ read b c t =
+                    ap (take c) (sym (drop-drop b base mid) ∙ ap (drop b) (parted base old mid t low is).1) ∙ sym (read-inside b c t (omega (wide, inside, near))) in
+              let laid = laid-over base a (read b c t) old mid new t
+                  ( way.as_mut_slice.ensures.after ∙ way.end-value ∙ moved
+                    ∙ ap (λ o. take way.to.result o ++ (take (way.from.result + n - way.from.result) (drop way.from.result o) ++ drop (way.to.result + (way.from.result + n - way.from.result)) o)) way.as_mut_slice.ensures.before
+                    ∙ ap (λ k. take way.to.result mid ++ (take k (drop way.from.result mid) ++ drop (way.to.result + k) mid)) {x = way.from.result + n - way.from.result} {y = c} (omega long)
+                    ∙ ap (λ i. take i mid ++ (take c (drop way.from.result mid) ++ drop (i + c) mid)) to
+                    ∙ ap (λ i. take (base + a) mid ++ (take c (drop i mid) ++ drop (base + a + c) mid)) from
+                    ∙ ap (λ p. take (base + a) mid ++ (p ++ drop (base + a + c) mid)) piece
+                    ∙ ap (λ k. take (base + a) mid ++ (read b c t ++ drop (base + a + k) mid)) (sym (length-read b c t)) )
+                  is low (omega (length-read b c t, wide, inside, near)) (touched-whole f c m whole) in
+              (omega (way.left-is, way.left.is, way.if-left-cost.is, way.copy_cost-cost.ensures.value, long, cost), laid.0, laid.1, laid.2)
+          | inr way ↦
+              let none : c ≡ 0 = omega (way.if-count-ne0.is, long) in
+              let (below, over) = parted base old mid t low is in
+              let there = ap (drop base) way.end-memory ∙ over in
+              ( omega (way.left-is, none, cost)
+              , ap (take base) way.end-memory ∙ below
+              , there ∙ sym (ap (λ k. write a (read b k t) t) none ∙ ap (λ l. write a l t) (no-read b t) ∙ no-piece a t)
+              , subst Whole (sym there) (touched-whole f c m whole) )
+        ] in
+    ( paid code 0x5e (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s }) known.if-count-ne0.left known.args.pc
+        (drop base new) (items known.args.stack.new known.wrapping_sub.result)
+        (omega (price, third, left)) (omega started) (over ∙ sym after) stack
+    , below, all )

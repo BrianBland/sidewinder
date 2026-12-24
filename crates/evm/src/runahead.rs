@@ -10,7 +10,8 @@ use crate::gas::{
     sstore_cost, word_count,
 };
 use crate::host::{copy_padded, copy_padded_within, CallKind, Frame, CALL_DEPTH_LIMIT, STACK_LIMIT};
-use crate::interpreter::{calldata_word, memory_region, memory_word, push_small, push_wide};
+use step::code::{push_small, push_wide};
+use step::memory::{calldata_word, memory_region, memory_word};
 use crate::journal::{Checkpoint, Journal, Past, SstoreState, Undone};
 use crate::machine::{create2_address, create_address};
 use crate::opcode::OpInfo;
