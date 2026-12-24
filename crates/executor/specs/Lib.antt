@@ -13,6 +13,8 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, max, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
     ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 
+pub mod Applying
+pub from Rattle.executor.specs.Applying use *
 pub mod Holding
 pub from Rattle.executor.specs.Holding use *
 

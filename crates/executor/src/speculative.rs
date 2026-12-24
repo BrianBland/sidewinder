@@ -21,6 +21,10 @@ use evm::KECCAK_EMPTY;
 use l1fee::L1BlockInfo;
 use u256::U256;
 
+use crate::applying::code_at;
+use crate::applying::known_account;
+use crate::applying::known_slot;
+use crate::applying::opens;
 use crate::holding::account_read_holds;
 use crate::holding::guard_holds;
 use crate::receipt::bloom_of;
@@ -383,18 +387,6 @@ pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &
     true
 }
 
-fn known_account_base(reads: &ReadSet, address: &Address) -> Option<Option<AccountInfo>> {
-    let mut index: usize = 0;
-    while index < reads.accounts.len() {
-        let read = &reads.accounts[index];
-        if read.address == *address {
-            return if read.from_base { Some(read.info) } else { None };
-        }
-        index += 1;
-    }
-    None
-}
-
 pub(crate) fn apply_writes_commit<D: Database>(
     journal: &mut Journal<D>,
     writes: &[AccountWrite],
@@ -406,18 +398,13 @@ pub(crate) fn apply_writes_commit<D: Database>(
     while index < writes.len() {
         let write = &writes[index];
         let known_base = if same_base && journal.held_account(&write.address).is_none() {
-            known_account_base(reads, &write.address)
+            known_account(reads.accounts.as_slice(), &write.address)
         } else {
             None
         };
         let account = journal.load_account_commit(&write.address, known_base);
         journal.commit_touch(account);
-        let created = write.cleared
-            && match write.nonce {
-                Some(nonce) => nonce != 0,
-                None => false,
-            };
-        if created {
+        if opens(write) {
             journal.commit_created(account);
         }
         if let Some(balance) = write.balance {
@@ -430,21 +417,15 @@ pub(crate) fn apply_writes_commit<D: Database>(
             if code_hash == KECCAK_EMPTY {
                 journal.commit_clear_code(account);
             } else {
-                let mut at: usize = 0;
-                while at < codes.len() {
-                    if codes[at].0 == code_hash {
-                        journal.commit_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
-                        break;
-                    }
-                    at += 1;
+                if let Some(at) = code_at(codes, &code_hash) {
+                    journal.commit_code(account, code_hash, Rc::new(Bytecode::new(codes[at].1.as_slice())));
                 }
             }
         }
         let mut at: usize = 0;
         while at < write.storage.len() {
             let slot = &write.storage[at];
-            let slot_base = if same_base && slot.from_base { slot.start } else { None };
-            journal.commit_slot(account, slot.key, slot.value, slot_base);
+            journal.commit_slot(account, slot.key, slot.value, known_slot(slot, same_base));
             at += 1;
         }
         index += 1;
@@ -459,7 +440,7 @@ pub(crate) fn apply_credits_commit<D: Database>(
 ) {
     for (address, amount) in credits.iter() {
         let known_base = if same_base && journal.held_account(address).is_none() {
-            known_account_base(reads, address)
+            known_account(reads.accounts.as_slice(), address)
         } else {
             None
         };

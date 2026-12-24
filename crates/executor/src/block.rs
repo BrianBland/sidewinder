@@ -19,6 +19,7 @@ use precompiles::BasePrecompiles;
 use types::OrderedRoot;
 use u256::U256;
 
+use crate::applying::fits;
 use crate::lane::Lane;
 use crate::deployer::CREATE2_DEPLOYER_ADDRESS;
 use crate::deployer::CREATE2_DEPLOYER_CODE;
@@ -478,11 +479,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             Err(_) => return false,
         };
         let block_gas = self.context.block.gas_limit;
-        if speculation.gas_limit > block_gas - self.gas_used {
+        if !fits(speculation.gas_limit, block_gas, self.gas_used) {
             return false;
         }
         if self.context.fork.has(Feature::DaFootprint)
-            && outcome.da_footprint > block_gas.saturating_sub(self.da_footprint_used)
+            && !fits(outcome.da_footprint, block_gas, self.da_footprint_used)
         {
             return false;
         }

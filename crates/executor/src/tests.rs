@@ -862,3 +862,146 @@ fn a_fee_for_an_account_that_the_transaction_destroys_is_burned_on_every_path() 
         assert_eq!(serial, settled);
     }
 }
+
+#[derive(Clone, PartialEq, Debug)]
+struct Sheet {
+    balance: U256,
+    nonce: u64,
+    code: B256,
+    words: std::collections::BTreeMap<u64, U256>,
+}
+
+fn sheet_of(ledger: &std::collections::BTreeMap<Address, Sheet>, address: &Address) -> Sheet {
+    ledger.get(address).cloned().unwrap_or(Sheet { balance: U256::ZERO, nonce: 0, code: KECCAK_EMPTY, words: Default::default() })
+}
+
+#[test]
+fn a_settled_transaction_leaves_what_its_writes_say_in_a_plain_ledger() {
+    let codes: Vec<(B256, Vec<u8>)> = (1u8..4).map(|byte| (keccak::keccak256(&[byte]), vec![byte])).collect();
+    let mut births = 0;
+    let mut ends = 0;
+    for seed in 0..400u64 {
+        let mut dice = Dice(seed * 977 + 5);
+        let people: Vec<Address> = (0..5u8).map(|index| [index + 1; 20]).collect();
+        let mut db = InMemoryDb::new();
+        let mut ledger = std::collections::BTreeMap::new();
+        for address in people.iter().take(3) {
+            let nonce = dice.below(3);
+            let balance = U256::from_u64(1 + dice.below(50));
+            db.set_account(address, balance, nonce);
+            let mut sheet = Sheet { balance, nonce, code: KECCAK_EMPTY, words: Default::default() };
+            if dice.below(2) == 0 {
+                sheet.code = db.set_code(address, &codes[0].1);
+                for key in 0..3 {
+                    let value = U256::from_u64(1 + dice.below(9));
+                    db.set_storage(address, U256::from_u64(key), value);
+                    sheet.words.insert(key, value);
+                }
+            }
+            ledger.insert(*address, sheet);
+        }
+        let base = ledger.clone();
+        let mut journal = evm::Journal::new(db);
+        for _ in 0..12 {
+            let same_base = dice.below(2) == 0;
+            let mut reads = evm::ReadSet { accounts: Vec::new(), storage: Vec::new() };
+            let mut writes: Vec<crate::AccountWrite> = Vec::new();
+            let named: Vec<Address> = people.iter().filter(|_| dice.below(2) == 0).copied().collect();
+            for address in named.iter() {
+                let held = sheet_of(&ledger, address);
+                let info = base.get(address).map(|sheet| evm::AccountInfo { balance: sheet.balance, nonce: sheet.nonce, code_hash: sheet.code });
+                if dice.below(3) != 0 {
+                    reads.accounts.push(evm::AccountRead { address: *address, info, fields: 0, floor: U256::ZERO, from_base: dice.below(4) != 0 });
+                }
+                let mut write = crate::AccountWrite { address: *address, balance: None, nonce: None, code: None, cleared: false, storage: Vec::new() };
+                let alive = held.nonce != 0 || held.code != KECCAK_EMPTY;
+                match dice.below(6) {
+                    0 if alive => {
+                        write = crate::AccountWrite { balance: Some(U256::ZERO), nonce: Some(0), code: Some(KECCAK_EMPTY), cleared: true, ..write };
+                        ends += 1;
+                    }
+                    1 if !alive => {
+                        write = crate::AccountWrite { nonce: Some(1), code: Some(codes[1 + dice.below(2) as usize].0), cleared: true, ..write };
+                        births += 1;
+                    }
+                    2 => write.balance = Some(U256::from_u64(dice.below(40))),
+                    3 => write.nonce = Some(held.nonce + 1),
+                    _ => {}
+                }
+                let code = write.code.unwrap_or(held.code);
+                if code != KECCAK_EMPTY {
+                    for key in 0..4u64 {
+                        if dice.below(2) == 0 {
+                            let start = base.get(address).and_then(|sheet| sheet.words.get(&key).copied()).unwrap_or(U256::ZERO);
+                            let from_base = !write.cleared && dice.below(3) != 0;
+                            write.storage.push(crate::SlotWrite { key: U256::from_u64(key), value: U256::from_u64(dice.below(6)), start: Some(start), from_base });
+                        }
+                    }
+                }
+                writes.push(write);
+            }
+            let mut expected = ledger.clone();
+            for write in writes.iter() {
+                let mut sheet = sheet_of(&expected, &write.address);
+                if write.cleared {
+                    sheet.words.clear();
+                }
+                sheet.balance = write.balance.unwrap_or(sheet.balance);
+                sheet.nonce = write.nonce.unwrap_or(sheet.nonce);
+                sheet.code = write.code.unwrap_or(sheet.code);
+                for slot in write.storage.iter() {
+                    sheet.words.insert(slot.key.low_u64(), slot.value);
+                }
+                expected.insert(write.address, sheet);
+            }
+            let mut coded: Vec<Address> = people.iter().filter(|address| sheet_of(&expected, address).code != KECCAK_EMPTY).copied().collect();
+            coded.retain(|_| dice.below(2) == 0);
+            let mut deltas: Vec<crate::SlotDelta> = Vec::new();
+            for address in coded.iter() {
+                for key in 0..2 {
+                    let delta = U256::ZERO.sub(U256::from_u64(dice.below(3)));
+                    deltas.push(crate::SlotDelta { address: *address, key: U256::from_u64(key), delta });
+                    let mut sheet = sheet_of(&expected, address);
+                    let word = sheet.words.entry(key).or_insert(U256::ZERO);
+                    *word = word.add(delta);
+                    expected.insert(*address, sheet);
+                }
+            }
+            let mut credits: Vec<(Address, U256)> = Vec::new();
+            let ended = |address: &Address| writes.iter().any(|write| write.address == *address && write.cleared && write.nonce == Some(0));
+            let paid: Vec<Address> = people.iter().filter(|address| !ended(address) && dice.below(3) == 0).copied().collect();
+            for address in paid.iter() {
+                let amount = U256::from_u64(dice.below(7));
+                credits.push((*address, amount));
+                let mut sheet = sheet_of(&expected, address);
+                sheet.balance = sheet.balance.add(amount);
+                expected.insert(*address, sheet);
+            }
+            crate::speculative::apply_writes_commit(&mut journal, &writes, &reads, &codes, same_base);
+            crate::speculative::apply_deltas_commit(&mut journal, &deltas);
+            crate::speculative::apply_credits_commit(&mut journal, &credits, &reads, same_base);
+            journal.finish_commit();
+            expected.retain(|_, sheet| !(sheet.balance.is_zero() && sheet.nonce == 0 && sheet.code == KECCAK_EMPTY));
+            for address in people.iter() {
+                let sheet = expected.get(address);
+                let info = sheet.map(|sheet| evm::AccountInfo { balance: sheet.balance, nonce: sheet.nonce, code_hash: sheet.code });
+                let found = match journal.peek_account_info(address) {
+                    Some(found) => found,
+                    None => journal.db_basic(address),
+                };
+                assert_eq!(found, info, "seed {seed}");
+                for key in 0..4u64 {
+                    let word = sheet.and_then(|sheet| sheet.words.get(&key).copied()).unwrap_or(U256::ZERO);
+                    let account = journal.held_account(address);
+                    let found = match account.and_then(|account| journal.peek_slot(account, U256::from_u64(key))) {
+                        Some(found) => found,
+                        None => journal.db_storage(address, &U256::from_u64(key)),
+                    };
+                    assert_eq!(found, word, "seed {seed}");
+                }
+            }
+            ledger = expected;
+        }
+    }
+    assert!(births > 100 && ends > 100);
+}

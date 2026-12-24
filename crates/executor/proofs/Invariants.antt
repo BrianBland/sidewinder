@@ -1,9 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.executor.crate.given use holding-same_bytes-given
+from Rattle.executor.crate.given use applying-code_at-given, applying-known_account-given, holding-same_bytes-given
 from Rattle.executor.specs use eq_list
-from RattleGenerated.Prelude use cond, drop, false, length, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Some, cond, drop, false, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
 
 abbrev pub holding-same_bytes {𝓁} : (g : _) → holding-same_bytes-given {𝓁, _} g
 holding-same_bytes g = record {
@@ -11,4 +12,18 @@ holding-same_bytes g = record {
     (now.i ≤ length now.left.now)
     × (cond now.same (eq_list (drop now.i now.left.now) (drop now.i now.right.now)) false ≡ eq_list now.left.now now.right.now);
   loop-i-measure = λ now. length now.left - now.i;
+}
+
+abbrev pub applying-known_account {𝓁} : applying-known_account-given {𝓁, _}
+applying-known_account = record {
+  loop-index = λ now. now.index ≤ length now.reads.now;
+  loop-index-measure = λ now. length now.reads - now.index;
+}
+
+abbrev pub applying-code_at {𝓁} : applying-code_at-given {𝓁, _}
+applying-code_at = record {
+  loop-at = λ now.
+    (now.at ≤ length now.codes.now)
+    × ((i : ℕ) (it : _) → i < now.at → get_elem? now.codes.now i ≡ Some it → it.0 ≢ now.code_hash.now);
+  loop-at-measure = λ now. length now.codes - now.at;
 }

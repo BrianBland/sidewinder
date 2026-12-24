@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+
+use evm::AccountInfo;
+use evm::AccountRead;
+use evm::Address;
+use evm::B256;
+use u256::U256;
+
+use crate::holding::same_bytes;
+use crate::speculative::AccountWrite;
+use crate::speculative::SlotWrite;
+
+ghost { from native.List use get_elem? };
+
+#[total]
+#[inline]
+pub(crate) fn known_account(reads: &[AccountRead], address: &Address) -> Option<Option<AccountInfo>>
+    ensures {
+        (base : specs.Base) → specs.BaseTrue base reads.now
+          → (b : _) → result ≡ Some b → base address.now ≡ b
+    }
+{
+    let mut index = 0usize;
+    while index < reads.len() {
+        let read = &reads[index];
+        if read.address[19] == address[19] && same_bytes(&read.address, address) {
+            return if read.from_base { Some(read.info) } else { None };
+        }
+        index += 1;
+    }
+    None
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn known_slot(slot: &SlotWrite, same_base: bool) -> Option<U256>
+    ensures shared { (b : _) → result ≡ Some b → (same_base ≡ true) × (slot.now.from_base ≡ true) × (slot.now.start ≡ Some b) }
+{
+    if same_base && slot.from_base { slot.start } else { None }
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn opens(write: &AccountWrite) -> bool
+    ensures { result ≡ specs.born write.now }
+{
+    write.cleared
+        && match write.nonce {
+            Some(nonce) => nonce != 0,
+            None => false,
+        }
+}
+
+#[total]
+#[inline]
+pub(crate) fn code_at(codes: &[(B256, Vec<u8>)], code_hash: &B256) -> Option<usize>
+    ensures found { (i : ℕ) → result ≡ Some i → (it : _) → get_elem? codes.now i ≡ Some it → it.0 ≡ code_hash.now }
+    ensures within { (i : ℕ) → result ≡ Some i → i < length codes.now }
+    ensures missing { result ≡ None → (i : ℕ) (it : _) → get_elem? codes.now i ≡ Some it → it.0 ≢ code_hash.now }
+{
+    let mut at = 0usize;
+    while at < codes.len() {
+        if same_bytes(&codes[at].0, code_hash) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn fits(wanted: u64, limit: u64, used: u64) -> bool
+    ensures { used ≤ limit → result ≡ leb (used + wanted) limit }
+    ensures full { limit < used → result ≡ eqb wanted 0 }
+{
+    wanted <= limit.saturating_sub(used)
+}

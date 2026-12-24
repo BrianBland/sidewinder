@@ -3,6 +3,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.executor.crate.needs use
+    applying-known_account-returns-then-same_bytes-goal,
     fees-settle_fees-returns-clause-components-goal,
     fees-settle_fees-returns-clause-conservation-goal
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
@@ -10,6 +11,7 @@ from Rattle.executor.specs use eq_list_same, eq_list_sound
 from Rattle.u256.specs use number, value
 from RattleGenerated.Prelude use List, Some, [], inl, inr, length, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
 from native.List use get_elem?, lengths
+from std.Path use ap
 from std.List use append-nil, append_assoc
 
 pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, drop_next, eq_list_same, eq_list_sound)
@@ -75,3 +77,15 @@ fees-settle_fees-returns-clause-conservation known hle hgu hbound =
         known.match-times_gas-3.branch,
         known.if-charge_operator-2.branch
     )
+
+pub applying-known_account-returns-then-same_bytes {𝓁} : applying-known_account-returns-then-same_bytes-goal {𝓁}
+applying-known_account-returns-then-same_bytes known base told b got =
+    let read = known.element-reads.value in
+    let same : read.address ≡ known.args.address.now = eq_list_sound read.address known.args.address.now (grind) in
+    elim known.if-from_base.branch [
+        inl way ↦
+          let says = told known.loop-index.index read known.element-reads.is way.if-from_base.is in
+          let moved = ap (λ (it : List ℕ). base it) same in
+          grind only (says, moved, way.value-is, got)
+      | inr way ↦ absurd (grind only (way.value-is, got))
+      ]

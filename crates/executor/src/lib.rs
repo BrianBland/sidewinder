@@ -1,6 +1,7 @@
 mod block;
 mod deployer;
 mod fees;
+mod applying;
 mod holding;
 mod lane;
 mod receipt;
@@ -24,7 +25,7 @@ pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPL
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
 pub use roll::{Prepared, Roll, Senders};
 pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
-pub use holding::account_read_holds;
+pub use holding::{account_read_holds, blank};
 pub use speculative::{
     apply_deltas, apply_writes, capture_writes, fold_symbols, guards_hold, reads_hold, speculate, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
 };

@@ -1,0 +1,16 @@
+from Rattle.evm.types use journal-AccountRead as AccountRead, types-AccountInfo as AccountInfo
+from Rattle.executor.types use speculative-AccountWrite as AccountWrite
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, eqb, false, not, true, ℕ, ◌&&◌, ◌≡◌
+from native.List use get_elem?
+
+abbrev pub Base : Type 0
+Base = List ℕ → Option AccountInfo
+
+-- A read marked as answered by the base says what the base holds.
+abbrev pub BaseTrue : Base → List AccountRead → Type 0
+BaseTrue base reads =
+  (i : ℕ) (r : AccountRead) → get_elem? reads i ≡ Some r → r.from_base ≡ true → base r.address ≡ r.info
+
+-- A contract opens with a nonce above zero over cleared storage: EIP-161, EIP-7610.
+abbrev pub born : AccountWrite → Bool
+born w = w.cleared && elim w.nonce [ None ↦ false | Some n ↦ not (eqb n 0) ]

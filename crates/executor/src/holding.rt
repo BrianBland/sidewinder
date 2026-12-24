@@ -26,7 +26,7 @@ pub(crate) fn same_bytes<const N: usize>(left: &[u8; N], right: &[u8; N]) -> boo
 
 #[total]
 #[inline(always)]
-fn blank(info: &AccountInfo) -> bool
+pub fn blank(info: &AccountInfo) -> bool
     ensures { result ≡ specs.blank info.now }
 {
     info.nonce == 0 && info.balance.is_zero() && same_bytes(&info.code_hash, &KECCAK_EMPTY)
