@@ -1,0 +1,842 @@
+#![dialect(Rust)]
+use crate::deps;
+use crate::deps::U256;
+use crate::error::Error;
+use crate::reader::FixedItem;
+use crate::reader::fixed_list_header;
+use crate::reader::fixed_u64;
+use crate::reader::Reader;
+use crate::reader::Span;
+
+pub const EIP2930_TX_TYPE: u8 = 0x01;
+pub const EIP1559_TX_TYPE: u8 = 0x02;
+pub const EIP4844_TX_TYPE: u8 = 0x03;
+pub const EIP7702_TX_TYPE: u8 = 0x04;
+pub const BASE_TX_TYPE: u8 = 0x79;
+pub const DEPOSIT_TX_TYPE: u8 = 0x7e;
+const AUTHORIZATION_MAGIC: u8 = 0x05;
+const PACKED_HASH_LEN: usize = 33;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TxType {
+    Legacy,
+    Eip2930,
+    Eip1559,
+    Eip4844,
+    Eip7702,
+    Deposit,
+}
+
+impl TxType {
+    #[total]
+    pub fn type_byte(self) -> u8
+        ensures { specs.kind_of self ≢ specs.legacy → [ result ] ≡ specs.type_byte (specs.kind_of self) }
+    {
+        match self {
+            TxType::Legacy => 0,
+            TxType::Eip2930 => EIP2930_TX_TYPE,
+            TxType::Eip1559 => EIP1559_TX_TYPE,
+            TxType::Eip4844 => EIP4844_TX_TYPE,
+            TxType::Eip7702 => EIP7702_TX_TYPE,
+            TxType::Deposit => DEPOSIT_TX_TYPE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Signature {
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+    pub recovery_id: u8,
+}
+
+pub struct Transaction<'a> {
+    pub raw: &'a [u8],
+    pub tx_type: TxType,
+    pub chain_id: Option<u64>,
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub to: Option<[u8; 20]>,
+    pub value: U256,
+    pub input: Span,
+    pub max_fee_per_gas: U256,
+    pub max_priority_fee_per_gas: U256,
+    pub access_list: Span,
+    pub access_list_addresses: usize,
+    pub access_list_storage_keys: usize,
+    pub max_fee_per_blob_gas: U256,
+    pub blob_versioned_hashes: Span,
+    pub blob_versioned_hash_count: usize,
+    pub authorization_list: Span,
+    pub authorization_count: usize,
+    pub signed_fields: Span,
+    pub signature: Signature,
+    pub source_hash: [u8; 32],
+    pub from: [u8; 20],
+    pub mint: u128,
+    pub is_system_tx: bool,
+}
+
+pub struct AccessListEntry<'a> {
+    pub address: [u8; 20],
+    pub packed_storage_keys: &'a [u8],
+}
+
+impl<'a> AccessListEntry<'a> {
+    #[total]
+    pub fn storage_key_count(&self) -> usize
+        ensures { (keys : List (List ℕ)) → specs.All specs.IsHash keys → self.now.packed_storage_keys.now ≡ specs.joined (specs.strings keys) → result ≡ length keys }
+    {
+        self.packed_storage_keys.len() / PACKED_HASH_LEN
+    }
+
+    pub fn storage_key(&self, index: usize) -> [u8; 32]
+        ensures { (keys : List (List ℕ)) → specs.All specs.IsHash keys → self.now.packed_storage_keys.now ≡ specs.joined (specs.strings keys) → specs.get_elem? keys index ≡ Some result }
+        total_if { ⊤ }
+        panics_only_if { length self.now.packed_storage_keys.now < 33 * (index + 1) }
+    {
+        unpack_hash(self.packed_storage_keys, index)
+    }
+}
+
+pub struct AccessListCursor<'a> {
+    entries: Reader<'a>,
+    raw: &'a [u8],
+}
+
+impl<'a> AccessListCursor<'a> {
+    pub fn next(&mut self) -> Option<AccessListEntry<'a>>
+        ensures yields { (raw : List ℕ) (entry : specs.Entry) (more : List specs.Entry) → self.old.raw.now ≡ raw → specs.Ahead specs.entry_item specs.IsEntry raw self.old.entries (entry ∷ more) → (it : _) × (result ≡ Some it) × (it.address ≡ entry.address) × (it.packed_storage_keys.now ≡ specs.joined (specs.strings entry.keys)) × specs.Ahead specs.entry_item specs.IsEntry raw self.new.entries more }
+        ensures ends { (raw : List ℕ) → specs.Ahead specs.entry_item specs.IsEntry raw self.old.entries [] → result ≡ None }
+        ensures keeps { self.new.raw.now ≡ self.old.raw.now }
+        total_if { ⊤ }
+        panics_only_if { self.old.raw.now ≢ self.old.entries.input }
+    {
+        if self.entries.is_done() {
+            return None;
+        }
+        let mut entry = match self.entries.list() {
+            Ok(entry) => entry,
+            Err(_) => {
+                return None;
+            }
+        };
+        let address = match entry.address() {
+            Ok(address) => address,
+            Err(_) => {
+                return None;
+            }
+        };
+        let keys = match entry.list() {
+            Ok(keys) => keys,
+            Err(_) => {
+                return None;
+            }
+        };
+        let span = keys.remaining();
+        Some(AccessListEntry { address: address, packed_storage_keys: span.of(self.raw) })
+    }
+}
+
+pub struct Authorization {
+    pub chain_id: U256,
+    pub address: [u8; 20],
+    pub nonce: u64,
+    pub y_parity: u8,
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+    pub signed_fields: Span,
+}
+
+pub struct AuthorizationCursor<'a> {
+    entries: Reader<'a>,
+}
+
+#[inline(always)]
+#[total]
+fn read_authorization<'a>(entries: &mut Reader<'a>) -> Result<Authorization, Error>
+    ensures sound { (it : _) → result ≡ Ok it → (delegation : specs.Delegation) × specs.IsDelegation delegation × specs.Took (specs.rlp (specs.delegation_item delegation)) entries.old entries.new × specs.ShowsDelegation entries.old.input it delegation }
+    ensures complete { (delegation : specs.Delegation) (more : List ℕ) → specs.IsDelegation delegation → specs.rest entries.old ≡ specs.rlp (specs.delegation_item delegation) ++ more → (it : _) × (result ≡ Ok it) × specs.ShowsDelegation entries.old.input it delegation × (specs.rest entries.new ≡ more) }
+{
+    let mut fields = entries.list()?;
+    let start = fields.position();
+    let chain_id = fields.word()?;
+    let address = fields.address()?;
+    let nonce = fields.u64()?;
+    let signed_end = fields.position();
+    let y_parity = fields.u8()?;
+    let r = fields.word_bytes()?;
+    let s = fields.word_bytes()?;
+    fields.finish()?;
+    Ok(Authorization {
+        chain_id: chain_id,
+        address: address,
+        nonce: nonce,
+        y_parity: y_parity,
+        r: r,
+        s: s,
+        signed_fields: Span { offset: start, len: signed_end - start },
+    })
+}
+
+impl<'a> AuthorizationCursor<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<Authorization>
+        ensures yields { (raw : List ℕ) (delegation : specs.Delegation) (more : List specs.Delegation) → specs.Ahead specs.delegation_item specs.IsDelegation raw self.old.entries (delegation ∷ more) → (it : _) × (result ≡ Some it) × specs.ShowsDelegation raw it delegation × specs.Ahead specs.delegation_item specs.IsDelegation raw self.new.entries more }
+        ensures ends { (raw : List ℕ) → specs.Ahead specs.delegation_item specs.IsDelegation raw self.old.entries [] → result ≡ None }
+    {
+        if self.entries.is_done() {
+            return None;
+        }
+        match read_authorization(&mut self.entries) {
+            Ok(authorization) => Some(authorization),
+            Err(_) => None,
+        }
+    }
+}
+
+fn unpack_hash(packed: &[u8], index: usize) -> [u8; 32]
+    ensures { (result ≡ take 32 (drop (33 * index + 1) packed.now)) × (33 * (index + 1) ≤ length packed.now) }
+    total_if { ⊤ }
+    panics_only_if { length packed.now < 33 * (index + 1) }
+{
+    let start = index * PACKED_HASH_LEN + 1;
+    let mut hash = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        hash[i] = packed[start + i];
+        i += 1;
+    }
+    hash
+}
+
+#[total]
+fn blank<'a>(raw: &'a [u8], tx_type: TxType) -> Transaction<'a>
+    ensures {
+        result ≡ record { raw = raw; tx_type = tx_type; chain_id = None; nonce = 0; gas_limit = 0; to = None; value = specs.zero_word;
+        input = specs.no_span; max_fee_per_gas = specs.zero_word; max_priority_fee_per_gas = specs.zero_word;
+        access_list = specs.no_span; access_list_addresses = 0; access_list_storage_keys = 0;
+        max_fee_per_blob_gas = specs.zero_word; blob_versioned_hashes = specs.no_span; blob_versioned_hash_count = 0;
+        authorization_list = specs.no_span; authorization_count = 0; signed_fields = specs.no_span;
+        signature = record { r = specs.replicate 32 0; s = specs.replicate 32 0; recovery_id = 0 }; source_hash = specs.replicate 32 0;
+        from = specs.replicate 20 0; mint = 0; is_system_tx = false; }
+    }
+{
+    Transaction {
+        raw: raw,
+        tx_type: tx_type,
+        chain_id: None,
+        nonce: 0,
+        gas_limit: 0,
+        to: None,
+        value: deps::zero_word(),
+        input: Span::empty(),
+        max_fee_per_gas: deps::zero_word(),
+        max_priority_fee_per_gas: deps::zero_word(),
+        access_list: Span::empty(),
+        access_list_addresses: 0,
+        access_list_storage_keys: 0,
+        max_fee_per_blob_gas: deps::zero_word(),
+        blob_versioned_hashes: Span::empty(),
+        blob_versioned_hash_count: 0,
+        authorization_list: Span::empty(),
+        authorization_count: 0,
+        signed_fields: Span::empty(),
+        signature: Signature { r: [0u8; 32], s: [0u8; 32], recovery_id: 0 },
+        source_hash: [0u8; 32],
+        from: [0u8; 20],
+        mint: 0,
+        is_system_tx: false,
+    }
+}
+
+#[total]
+fn read_hash_list<'a>(reader: &mut Reader<'a>) -> Result<(Span, usize), Error>
+    ensures sound { (span : _) (count : ℕ) → result ≡ Ok (span, count) → (hashes : List (List ℕ)) × specs.All specs.IsHash hashes × specs.Took (specs.rlp (specs.list (specs.strings hashes))) reader.old reader.new × specs.Covers reader.old.input span (specs.joined (specs.strings hashes)) × (count ≡ length hashes) }
+    ensures complete { (hashes : List (List ℕ)) (more : List ℕ) → specs.All specs.IsHash hashes → specs.rest reader.old ≡ specs.rlp (specs.list (specs.strings hashes)) ++ more → (out : _) × (result ≡ Ok out) × (specs.rest reader.new ≡ more) }
+{
+    let mut hashes = reader.list()?;
+    let span = hashes.remaining();
+    let mut count: usize = 0;
+    while !hashes.is_done() {
+        hashes.hash()?;
+        count += 1;
+    }
+    Ok((span, count))
+}
+
+#[total]
+fn read_entry<'a>(entries: &mut Reader<'a>) -> Result<usize, Error>
+    ensures sound { (count : ℕ) → result ≡ Ok count → (entry : specs.Entry) × specs.IsEntry entry × specs.Took (specs.rlp (specs.entry_item entry)) entries.old entries.new × (count ≡ length entry.keys) }
+    ensures complete { (entry : specs.Entry) (more : List ℕ) → specs.IsEntry entry → specs.rest entries.old ≡ specs.rlp (specs.entry_item entry) ++ more → (count : ℕ) × (result ≡ Ok count) × (specs.rest entries.new ≡ more) }
+{
+    let mut entry = entries.list()?;
+    entry.address()?;
+    let (_, keys) = read_hash_list(&mut entry)?;
+    entry.finish()?;
+    Ok(keys)
+}
+
+#[total]
+fn read_access_list<'a>(reader: &mut Reader<'a>) -> Result<(Span, usize, usize), Error>
+    ensures sound { (span : _) (addresses keys : ℕ) → result ≡ Ok (span, addresses, keys) → (entries : List specs.Entry) × specs.All specs.IsEntry entries × specs.Took (specs.rlp (specs.list (specs.each specs.entry_item entries))) reader.old reader.new × specs.Covers reader.old.input span (specs.joined (specs.each specs.entry_item entries)) × (addresses ≡ length entries) × (keys ≡ specs.key_count entries) }
+    ensures complete { (entries : List specs.Entry) (more : List ℕ) → specs.All specs.IsEntry entries → specs.rest reader.old ≡ specs.rlp (specs.list (specs.each specs.entry_item entries)) ++ more → (out : _) × (result ≡ Ok out) × (specs.rest reader.new ≡ more) }
+{
+    let mut entries = reader.list()?;
+    let span = entries.remaining();
+    let mut addresses: usize = 0;
+    let mut storage_keys: usize = 0;
+    while !entries.is_done() {
+        storage_keys += read_entry(&mut entries)?;
+        addresses += 1;
+    }
+    Ok((span, addresses, storage_keys))
+}
+
+#[total]
+fn read_authorization_list<'a>(reader: &mut Reader<'a>) -> Result<(Span, usize), Error>
+    ensures sound { (span : _) (count : ℕ) → result ≡ Ok (span, count) → (delegations : List specs.Delegation) × specs.All specs.IsDelegation delegations × specs.Took (specs.rlp (specs.list (specs.each specs.delegation_item delegations))) reader.old reader.new × specs.Covers reader.old.input span (specs.joined (specs.each specs.delegation_item delegations)) × (count ≡ length delegations) }
+    ensures complete { (delegations : List specs.Delegation) (more : List ℕ) → specs.All specs.IsDelegation delegations → specs.rest reader.old ≡ specs.rlp (specs.list (specs.each specs.delegation_item delegations)) ++ more → (out : _) × (result ≡ Ok out) × (specs.rest reader.new ≡ more) }
+{
+    let mut entries = reader.list()?;
+    let span = entries.remaining();
+    let mut count: usize = 0;
+    while !entries.is_done() {
+        read_authorization(&mut entries)?;
+        count += 1;
+    }
+    Ok((span, count))
+}
+
+#[total]
+fn read_fees<'a>(fields: &mut Reader<'a>, tx_type: TxType) -> Result<(U256, U256), Error>
+    ensures sound { (tip price : _) → result ≡ Ok (tip, price) → specs.IsFees (specs.kind_of tx_type) (specs.value tip) (specs.value price) × specs.Took (specs.joined (specs.all (specs.fees (specs.kind_of tx_type) (specs.value tip) (specs.value price)))) fields.old fields.new }
+    ensures complete { (tip price : ℕ) (more : List ℕ) → specs.IsFees (specs.kind_of tx_type) tip price → specs.rest fields.old ≡ specs.joined (specs.all (specs.fees (specs.kind_of tx_type) tip price)) ++ more → (out : _) × (result ≡ Ok out) × (specs.rest fields.new ≡ more) }
+{
+    match tx_type {
+        TxType::Eip2930 => {
+            let price = fields.word()?;
+            return Ok((price, price));
+        }
+        _ => {}
+    }
+    let tip = fields.word()?;
+    let price = fields.word()?;
+    Ok((tip, price))
+}
+
+struct Extras {
+    blob_price: U256,
+    hashes: Span,
+    hash_count: usize,
+    authorizations: Span,
+    authorization_count: usize,
+}
+
+#[total]
+fn read_extras<'a>(fields: &mut Reader<'a>, tx_type: TxType) -> Result<Extras, Error>
+    ensures sound { (extras : _) → fields.old.at ≤ fields.old.end → fields.old.at ≤ length fields.old.input → result ≡ Ok extras → (blob_price : ℕ) × (hashes : List (List ℕ)) × (delegations : List specs.Delegation) × specs.AreExtras (specs.kind_of tx_type) blob_price hashes delegations × specs.Took (specs.joined (specs.all (specs.extras (specs.kind_of tx_type) blob_price hashes delegations))) fields.old fields.new × specs.ShowsExtras fields.old.input extras blob_price hashes delegations }
+    ensures complete { (blob_price : ℕ) (hashes : List (List ℕ)) (delegations : List specs.Delegation) (more : List ℕ) → specs.AreExtras (specs.kind_of tx_type) blob_price hashes delegations → specs.rest fields.old ≡ specs.joined (specs.all (specs.extras (specs.kind_of tx_type) blob_price hashes delegations)) ++ more → (out : _) × (result ≡ Ok out) × (specs.rest fields.new ≡ more) }
+{
+    let mut extras = Extras {
+        blob_price: deps::zero_word(),
+        hashes: Span::empty(),
+        hash_count: 0,
+        authorizations: Span::empty(),
+        authorization_count: 0,
+    };
+    match tx_type {
+        TxType::Eip4844 => {
+            extras.blob_price = fields.word()?;
+            let (span, count) = read_hash_list(fields)?;
+            extras.hashes = span;
+            extras.hash_count = count;
+        }
+        TxType::Eip7702 => {
+            let (span, count) = read_authorization_list(fields)?;
+            extras.authorizations = span;
+            extras.authorization_count = count;
+        }
+        _ => {}
+    }
+    Ok(extras)
+}
+
+#[total]
+fn read_signature<'a>(fields: &mut Reader<'a>) -> Result<Signature, Error>
+    ensures sound { (it : _) → result ≡ Ok it → (odd : Bool) × (r s : ℕ) × (r < 2 ^ 256) × (s < 2 ^ 256) × (it ≡ record { r = specs.big_endian 32 r; s = specs.big_endian 32 s; recovery_id = cond odd 1 0 }) × specs.Took (specs.joined (specs.all [ specs.bit odd, specs.num r, specs.num s ])) fields.old fields.new }
+    ensures complete { (odd : Bool) (r s : ℕ) (more : List ℕ) → r < 2 ^ 256 → s < 2 ^ 256 → specs.rest fields.old ≡ specs.joined (specs.all [ specs.bit odd, specs.num r, specs.num s ]) ++ more → (it : _) × (result ≡ Ok it) × (specs.rest fields.new ≡ more) }
+{
+    let odd = fields.flag()?;
+    let r = fields.word_bytes()?;
+    let s = fields.word_bytes()?;
+    Ok(Signature { r: r, s: s, recovery_id: if odd { 1 } else { 0 } })
+}
+
+#[total]
+pub fn open_fields<'a>(raw: &'a [u8], at: usize) -> Result<Reader<'a>, Error>
+    ensures sound { (fields : specs.View) → result ≡ Ok fields → (drop at raw.now ≡ specs.sequence (specs.rest fields)) × (fields.input ≡ raw.now) × specs.Kept fields }
+    ensures complete { (payload : List ℕ) → drop at raw.now ≡ specs.sequence payload → (fields : specs.View) × (result ≡ Ok fields) × (specs.rest fields ≡ payload) }
+{
+    let mut outer = Reader::new(raw, at, raw.len());
+    let fields = outer.list()?;
+    if !outer.is_done() {
+        return Err(Error::TrailingBytes);
+    }
+    Ok(fields)
+}
+
+#[total]
+pub fn nonce_of(raw: &[u8]) -> Option<u64>
+    ensures shown { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → t.kind ≢ specs.deposit → result ≡ Some t.nonce }
+    ensures deposit { (t : specs.Transaction) → raw.now ≡ specs.wire t → t.kind ≡ specs.deposit → result ≡ None }
+{
+    if raw.len() == 0 || raw[0] == DEPOSIT_TX_TYPE {
+        return None;
+    }
+    if raw[0] >= 0x80 {
+        return match open_fields(raw, 0) {
+            Ok(mut fields) => fields.u64().ok(),
+            Err(_) => None,
+        };
+    }
+    match open_fields(raw, 1) {
+        Ok(mut fields) => match fields.u64() {
+            Ok(_) => fields.u64().ok(),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+#[total]
+pub fn gas_limit_of(raw: &[u8]) -> Option<u64>
+    ensures shown { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → t.kind ≢ specs.deposit → t.kind ≢ specs.blob → result ≡ Some t.gas }
+    ensures without { (t : specs.Transaction) → raw.now ≡ specs.wire t → (t.kind ≡ specs.deposit) ⊎ (t.kind ≡ specs.blob) → result ≡ None }
+{
+    match after_gas_limit(raw) {
+        Some((_, gas_limit)) => Some(gas_limit),
+        None => None,
+    }
+}
+
+#[total]
+pub fn purpose_of(raw: &[u8]) -> Option<([u8; 20], [u8; 4])>
+    ensures shown { (t : specs.Transaction) (to : List ℕ) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → t.kind ≢ specs.deposit → t.kind ≢ specs.blob → t.to ≡ Some to → result ≡ Some (to, take 4 (t.input ++ [ 0, 0, 0, 0 ])) }
+{
+    let (mut fields, _) = after_gas_limit(raw)?;
+    let to = match fields.optional_address() {
+        Ok(Some(to)) => to,
+        _ => {
+            return None;
+        }
+    };
+    fields.word().ok()?;
+    let input = fields.string().ok()?.of(raw);
+    if input.len() >= 4 {
+        return Some((to, [input[0], input[1], input[2], input[3]]));
+    }
+    let mut selector = [0u8; 4];
+    let mut i: usize = 0;
+    while i < 4 && i < input.len() {
+        selector[i] = input[i];
+        i += 1;
+    }
+    Some((to, selector))
+}
+
+#[total]
+fn after_gas_limit<'a>(raw: &'a [u8]) -> Option<(Reader<'a>, u64)>
+    ensures shown { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → t.kind ≢ specs.deposit → t.kind ≢ specs.blob → (fields : specs.View) × (more : List ℕ) × (result ≡ Some (fields, t.gas)) × (specs.rest fields ≡ specs.string (specs.destination t.to) ++ (specs.number t.value ++ (specs.string t.input ++ more))) }
+    ensures without { (t : specs.Transaction) → raw.now ≡ specs.wire t → (t.kind ≡ specs.deposit) ⊎ (t.kind ≡ specs.blob) → result ≡ None }
+    ensures inside { (fields : specs.View) (gas : ℕ) → result ≡ Some (fields, gas) → (fields.input ≡ raw.now) }
+{
+    if raw.len() == 0 {
+        return None;
+    }
+    if raw[0] >= 0xc0 {
+        let mut fields = open_fields(raw, 0).ok()?;
+        let gas_limit = behind_fees(&mut fields, TxType::Eip2930)?;
+        return Some((fields, gas_limit));
+    }
+    let fees = match raw[0] {
+        1 => TxType::Eip2930,
+        2 => TxType::Eip1559,
+        4 => TxType::Eip7702,
+        _ => {
+            return None;
+        }
+    };
+    let mut fields = open_fields(raw, 1).ok()?;
+    fields.u64().ok()?;
+    let gas_limit = behind_fees(&mut fields, fees)?;
+    Some((fields, gas_limit))
+}
+
+#[inline(always)]
+#[total]
+fn behind_fees<'a>(fields: &mut Reader<'a>, fees: TxType) -> Option<u64>
+    ensures shown { (nonce tip price gas : ℕ) (more : List ℕ) → nonce < 2 ^ 64 → specs.IsFees (specs.kind_of fees) tip price → gas < 2 ^ 64 → specs.rest fields.old ≡ specs.number nonce ++ (specs.joined (specs.all (specs.fees (specs.kind_of fees) tip price)) ++ (specs.number gas ++ more)) → (result ≡ Some gas) × (specs.rest fields.new ≡ more) }
+    ensures inside { (gas : ℕ) → result ≡ Some gas → fields.new.input ≡ fields.old.input }
+{
+    fields.u64().ok()?;
+    fields.word().ok()?;
+    match fees {
+        TxType::Eip2930 => {}
+        _ => {
+            fields.word().ok()?;
+        }
+    }
+    fields.u64().ok()
+}
+
+#[total]
+fn decode_legacy<'a>(raw: &'a [u8]) -> Result<Transaction<'a>, Error>
+    ensures sound { (tx : _) → result ≡ Ok tx → (t : specs.Transaction) × (t.kind ≡ specs.legacy) × specs.Formed t × specs.Held t × (raw.now ≡ specs.wire t) × specs.Shows tx t }
+    ensures complete { (t : specs.Transaction) → t.kind ≡ specs.legacy → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → (tx : _) × (result ≡ Ok tx) }
+{
+    let mut fields = open_fields(raw, 0)?;
+    let mut tx = blank(raw, TxType::Legacy);
+    let start = fields.position();
+    tx.nonce = fields.u64()?;
+    let gas_price = fields.word()?;
+    tx.max_fee_per_gas = gas_price;
+    tx.max_priority_fee_per_gas = gas_price;
+    tx.gas_limit = fields.u64()?;
+    tx.to = fields.optional_address()?;
+    tx.value = fields.word()?;
+    tx.input = fields.string()?;
+    tx.signed_fields = Span { offset: start, len: fields.position() - start };
+    let v = fields.u64()?;
+    let r = fields.word_bytes()?;
+    let s = fields.word_bytes()?;
+    fields.finish()?;
+    if v == 27 || v == 28 {
+        tx.signature = Signature { r: r, s: s, recovery_id: (v - 27) as u8 };
+        return Ok(tx);
+    }
+    if v < 35 {
+        return Err(Error::InvalidSignatureV);
+    }
+    let shifted = v - 35;
+    tx.chain_id = Some(shifted / 2);
+    tx.signature = Signature { r: r, s: s, recovery_id: (shifted % 2) as u8 };
+    Ok(tx)
+}
+
+#[total]
+fn decode_typed<'a>(raw: &'a [u8], tx_type: TxType) -> Result<Transaction<'a>, Error>
+    requires typed { (specs.kind_of tx_type ≢ specs.legacy) × (specs.kind_of tx_type ≢ specs.deposit) }
+    requires first { take 1 raw.now ≡ specs.type_byte (specs.kind_of tx_type) }
+    ensures sound { (tx : _) → result ≡ Ok tx → (t : specs.Transaction) × (t.kind ≡ specs.kind_of tx_type) × specs.Formed t × specs.Held t × (raw.now ≡ specs.wire t) × specs.Shows tx t }
+    ensures complete { (t : specs.Transaction) → t.kind ≡ specs.kind_of tx_type → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → (tx : _) × (result ≡ Ok tx) }
+{
+    let mut fields = open_fields(raw, 1)?;
+    let start = fields.position();
+    let chain_id = fields.u64()?;
+    let nonce = fields.u64()?;
+    let (tip, price) = read_fees(&mut fields, tx_type)?;
+    let gas_limit = fields.u64()?;
+    let to = fields.optional_address()?;
+    if to.is_none() {
+        match tx_type {
+            TxType::Eip4844 | TxType::Eip7702 => {
+                return Err(Error::MissingDestination);
+            }
+            _ => {}
+        }
+    }
+    let value = fields.word()?;
+    let input = fields.string()?;
+    let (access_list, addresses, storage_keys) = read_access_list(&mut fields)?;
+    let extras = read_extras(&mut fields, tx_type)?;
+    let signed_fields = Span { offset: start, len: fields.position() - start };
+    let signature = read_signature(&mut fields)?;
+    fields.finish()?;
+    let mut tx = blank(raw, tx_type);
+    tx.chain_id = Some(chain_id);
+    tx.nonce = nonce;
+    tx.max_priority_fee_per_gas = tip;
+    tx.max_fee_per_gas = price;
+    tx.gas_limit = gas_limit;
+    tx.to = to;
+    tx.value = value;
+    tx.input = input;
+    tx.access_list = access_list;
+    tx.access_list_addresses = addresses;
+    tx.access_list_storage_keys = storage_keys;
+    tx.max_fee_per_blob_gas = extras.blob_price;
+    tx.blob_versioned_hashes = extras.hashes;
+    tx.blob_versioned_hash_count = extras.hash_count;
+    tx.authorization_list = extras.authorizations;
+    tx.authorization_count = extras.authorization_count;
+    tx.signed_fields = signed_fields;
+    tx.signature = signature;
+    Ok(tx)
+}
+
+#[total]
+fn decode_deposit<'a>(raw: &'a [u8]) -> Result<Transaction<'a>, Error>
+    requires { take 1 raw.now ≡ specs.type_byte specs.deposit }
+    ensures sound { (tx : _) → result ≡ Ok tx → (t : specs.Transaction) × (t.kind ≡ specs.deposit) × specs.Formed t × specs.Held t × (raw.now ≡ specs.wire t) × specs.Shows tx t }
+    ensures complete { (t : specs.Transaction) → t.kind ≡ specs.deposit → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → (tx : _) × (result ≡ Ok tx) }
+{
+    let mut fields = open_fields(raw, 1)?;
+    let mut tx = blank(raw, TxType::Deposit);
+    tx.source_hash = fields.hash()?;
+    tx.from = fields.address()?;
+    tx.to = fields.optional_address()?;
+    tx.mint = fields.u128()?;
+    tx.value = fields.word()?;
+    tx.gas_limit = fields.u64()?;
+    tx.is_system_tx = fields.flag()?;
+    tx.input = fields.string()?;
+    fields.finish()?;
+    Ok(tx)
+}
+
+#[total]
+pub fn decode<'a>(raw: &'a [u8]) -> Result<Transaction<'a>, Error>
+    ensures sound { (tx : _) → result ≡ Ok tx → (t : specs.Transaction) × specs.Formed t × specs.Held t × (raw.now ≡ specs.wire t) × specs.Shows tx t }
+    ensures complete { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → (tx : _) × (result ≡ Ok tx) }
+{
+    if raw.len() == 0 {
+        return Err(Error::Empty);
+    }
+    let first = raw[0];
+    if first >= 0xc0 {
+        return decode_legacy(raw);
+    }
+    if first == EIP2930_TX_TYPE {
+        return decode_typed(raw, TxType::Eip2930);
+    }
+    if first == EIP1559_TX_TYPE {
+        return decode_typed(raw, TxType::Eip1559);
+    }
+    if first == EIP4844_TX_TYPE {
+        return decode_typed(raw, TxType::Eip4844);
+    }
+    if first == EIP7702_TX_TYPE {
+        return decode_typed(raw, TxType::Eip7702);
+    }
+    if first == DEPOSIT_TX_TYPE {
+        return decode_deposit(raw);
+    }
+    if first == BASE_TX_TYPE {
+        return Err(Error::BaseTransactionUnsupported);
+    }
+    Err(Error::UnknownTransactionType)
+}
+
+#[total]
+pub fn validate_canonical(raw: &[u8]) -> Result<(), Error>
+    ensures sound { result ≡ Ok tt → (t : specs.Transaction) × specs.Formed t × specs.Held t × (raw.now ≡ specs.wire t) }
+    ensures complete { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → result ≡ Ok tt }
+{
+    match decode(raw) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn tx_hash(raw: &[u8]) -> [u8; 32] {
+    deps::keccak256(raw)
+}
+
+struct Message<'a> {
+    prefix: Option<u8>,
+    header: FixedItem,
+    fields: &'a [u8],
+    chain: Option<FixedItem>,
+}
+
+impl<'a> Message<'a> {
+    fn hash(&self) -> [u8; 32] {
+        let mut hasher = deps::Hasher::new();
+        if let Some(prefix) = self.prefix {
+            hasher.update([prefix].as_slice());
+        }
+        hasher.update(self.header.as_slice());
+        hasher.update(self.fields);
+        if let Some(chain) = &self.chain {
+            hasher.update(chain.as_slice());
+            hasher.update([0x80u8, 0x80u8].as_slice());
+        }
+        hasher.finalize()
+    }
+}
+
+impl<'a> Transaction<'a> {
+    pub fn hash(&self) -> [u8; 32] {
+        deps::keccak256(self.raw)
+    }
+
+    pub fn input(&self) -> &'a [u8]
+        ensures { (t : specs.Transaction) → specs.Shows self.now t → result.now ≡ t.input }
+        total_if { ⊤ }
+        panics_only_if { length self.now.raw.now < self.now.input.offset + self.now.input.len }
+    {
+        self.input.of(self.raw)
+    }
+
+    #[total]
+    pub fn is_deposit(&self) -> bool
+        ensures yes { result ≡ true → specs.kind_of self.now.tx_type ≡ specs.deposit }
+        ensures no { result ≡ false → specs.kind_of self.now.tx_type ≢ specs.deposit }
+    {
+        match self.tx_type {
+            TxType::Deposit => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    pub fn is_create(&self) -> bool
+        ensures yes { result ≡ true → self.now.to ≡ None }
+        ensures no { result ≡ false → self.now.to ≢ None }
+    {
+        self.to.is_none()
+    }
+
+    #[total]
+    pub fn check_permitted_in_base_block(&self) -> Result<(), Error>
+        ensures permits { result ≡ Ok tt → specs.kind_of self.now.tx_type ≢ specs.blob }
+        ensures refuses { (e : types.error-Error) → result ≡ Err e → specs.kind_of self.now.tx_type ≡ specs.blob }
+    {
+        match self.tx_type {
+            TxType::Eip4844 => Err(Error::BlobTransactionNotAllowed),
+            _ => Ok(()),
+        }
+    }
+
+    #[total]
+    pub fn signature(&self) -> Option<Signature>
+        ensures some { specs.kind_of self.now.tx_type ≢ specs.deposit → result ≡ Some self.now.signature }
+        ensures none { specs.kind_of self.now.tx_type ≡ specs.deposit → result ≡ None }
+    {
+        if self.is_deposit() {
+            return None;
+        }
+        Some(self.signature)
+    }
+
+    fn message(&self) -> Option<Message<'a>>
+        ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → specs.message it ≡ specs.signed t }
+        ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
+        total_if { ⊤ }
+        panics_only_if { length self.now.raw.now < self.now.signed_fields.offset + self.now.signed_fields.len }
+    {
+        let prefix = match self.tx_type {
+            TxType::Deposit => {
+                return None;
+            }
+            TxType::Legacy => None,
+            _ => Some(self.tx_type.type_byte()),
+        };
+        let fields = self.signed_fields.of(self.raw);
+        if prefix.is_none() {
+            if let Some(chain_id) = self.chain_id {
+                let chain = fixed_u64(chain_id);
+                let header = fixed_list_header(fields.len() + chain.len + 2);
+                return Some(Message { prefix: None, header: header, fields: fields, chain: Some(chain) });
+            }
+        }
+        Some(Message { prefix: prefix, header: fixed_list_header(fields.len()), fields: fields, chain: None })
+    }
+
+    pub fn signing_hash(&self) -> Option<[u8; 32]> {
+        match self.message() {
+            None => None,
+            Some(message) => Some(message.hash()),
+        }
+    }
+
+    pub fn access_list(&self) -> AccessListCursor<'a>
+        ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → specs.Ahead specs.entry_item specs.IsEntry self.now.raw.now result.entries t.entries }
+        ensures keeps { (result.raw.now ≡ self.now.raw.now) × (result.entries.input ≡ self.now.raw.now) }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ self.now.access_list.offset + self.now.access_list.len }
+    {
+        AccessListCursor {
+            entries: Reader::new(self.raw, self.access_list.offset, self.access_list.end()),
+            raw: self.raw,
+        }
+    }
+
+    pub fn blob_versioned_hash(&self, index: usize) -> Option<[u8; 32]>
+        ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → result ≡ specs.get_elem? t.hashes index }
+        total_if { ⊤ }
+        panics_only_if { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → ⊥ }
+    {
+        if index >= self.blob_versioned_hash_count {
+            return None;
+        }
+        Some(unpack_hash(self.blob_versioned_hashes.of(self.raw), index))
+    }
+
+    pub fn authorizations(&self) -> AuthorizationCursor<'a>
+        ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → specs.Ahead specs.delegation_item specs.IsDelegation self.now.raw.now result.entries t.delegations }
+        total_if { ⊤ }
+        panics_only_if { 2 ^ usize_bits ≤ self.now.authorization_list.offset + self.now.authorization_list.len }
+    {
+        AuthorizationCursor {
+            entries: Reader::new(
+                self.raw,
+                self.authorization_list.offset,
+                self.authorization_list.end(),
+            ),
+        }
+    }
+
+    fn authorization_message(&self, authorization: &Authorization) -> Message<'a>
+        ensures { (delegation : specs.Delegation) → specs.ShowsDelegation self.now.raw.now authorization.now delegation → specs.message result ≡ specs.delegation_signed delegation }
+        total_if { ⊤ }
+        panics_only_if { length self.now.raw.now < authorization.now.signed_fields.offset + authorization.now.signed_fields.len }
+    {
+        let fields = authorization.signed_fields.of(self.raw);
+        Message { prefix: Some(AUTHORIZATION_MAGIC), header: fixed_list_header(fields.len()), fields: fields, chain: None }
+    }
+
+    pub fn authorization_signing_hash(&self, authorization: &Authorization) -> [u8; 32] {
+        self.authorization_message(authorization).hash()
+    }
+
+    #[total]
+    pub fn uses_fee_market(&self) -> bool
+        ensures yes { result ≡ true → (specs.kind_of self.now.tx_type ≡ specs.fee_market) ⊎ (specs.kind_of self.now.tx_type ≡ specs.blob) ⊎ (specs.kind_of self.now.tx_type ≡ specs.set_code) }
+        ensures no { result ≡ false → (specs.kind_of self.now.tx_type ≡ specs.legacy) ⊎ (specs.kind_of self.now.tx_type ≡ specs.access_list) ⊎ (specs.kind_of self.now.tx_type ≡ specs.deposit) }
+    {
+        match self.tx_type {
+            TxType::Eip1559 => true,
+            TxType::Eip4844 => true,
+            TxType::Eip7702 => true,
+            _ => false,
+        }
+    }
+
+    #[total]
+    pub fn effective_gas_price(&self, base_fee: U256) -> Option<U256>
+        ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → specs.amount result ≡ specs.paid t.kind t.price t.tip (specs.value base_fee) }
+    {
+        if self.is_deposit() {
+            return Some(deps::zero_word());
+        }
+        let max_fee = self.max_fee_per_gas;
+        if deps::word_less_than(max_fee, base_fee) {
+            return None;
+        }
+        if !self.uses_fee_market() {
+            return Some(max_fee);
+        }
+        match deps::word_checked_add(base_fee, self.max_priority_fee_per_gas) {
+            None => Some(max_fee),
+            Some(sum) => {
+                if deps::word_less_than(max_fee, sum) {
+                    Some(max_fee)
+                } else {
+                    Some(sum)
+                }
+            }
+        }
+    }
+}

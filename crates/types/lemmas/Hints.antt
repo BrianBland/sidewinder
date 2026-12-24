@@ -1,0 +1,64 @@
+from Rattle.rlp.specs use joined, sequence, string
+from Rattle.types.specs use
+    IsFees, Kind, Transaction, access_list, all, blob, body, deposit, destination, fee_market, fees, legacy, number, set_code, signature, type_byte, v_of
+from RattleGenerated.Prelude use List, [], inl, inr, refl, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use append-nil
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+-- The first byte of a transaction tells its type.
+pub first-byte : (k : Kind) (payload : List ℕ) (x : ℕ) → get_elem? (type_byte k ++ sequence payload) 0 ≡ some x
+    → ((k ≡ legacy) × 192 ≤ x) ⊎ ((k ≢ legacy) × (type_byte k ≡ [ x ]) × x < 192)
+first-byte legacy payload x here = inl (refl, large payload x here)
+  where
+    large : (payload : List ℕ) (x : ℕ) → get_elem? (sequence payload) 0 ≡ some x → 192 ≤ x
+    large payload x here = grind
+first-byte access_list payload x here = inr (grind, grind only here, grind)
+first-byte fee_market payload x here = inr (grind, grind only here, grind)
+first-byte blob payload x here = inr (grind, grind only here, grind)
+first-byte set_code payload x here = inr (grind, grind only here, grind)
+first-byte deposit payload x here = inr (grind, grind only here, grind)
+
+pub high-first : (k : Kind) (payload raw : List ℕ) (x : ℕ) → raw ≡ type_byte k ++ sequence payload → get_elem? raw 0 ≡ some x → 192 ≤ x → k ≡ legacy
+high-first k payload raw x is here high =
+    elim (first-byte k payload x (ap (λ r. get_elem? r 0) (sym is) ∙ here)) [ inl old ↦ old.0 | inr new ↦ absurd (omega (new.2, high)) ]
+
+pub low-first : (k : Kind) (payload raw : List ℕ) (x : ℕ) → raw ≡ type_byte k ++ sequence payload → get_elem? raw 0 ≡ some x → x < 192
+    → (k ≢ legacy) × (type_byte k ≡ [ x ])
+low-first k payload raw x is here low =
+    elim (first-byte k payload x (ap (λ r. get_elem? r 0) (sym is) ∙ here)) [ inl old ↦ absurd (omega (old.1, low)) | inr new ↦ (new.0, new.1) ]
+
+pub kind-one : (k : Kind) (x : ℕ) → k ≢ legacy → type_byte k ≡ [ x ] → x ≡ 1 → k ≡ access_list
+kind-one legacy x typed is one = absurd (typed refl)
+kind-one access_list x typed is one = refl
+kind-one fee_market x typed is one = absurd (grind only (is, one))
+kind-one blob x typed is one = absurd (grind only (is, one))
+kind-one set_code x typed is one = absurd (grind only (is, one))
+kind-one deposit x typed is one = absurd (grind only (is, one))
+
+pub kind-two : (k : Kind) (x : ℕ) → k ≢ legacy → type_byte k ≡ [ x ] → x ≡ 2 → k ≡ fee_market
+kind-two legacy x typed is one = absurd (typed refl)
+kind-two access_list x typed is one = absurd (grind only (is, one))
+kind-two fee_market x typed is one = refl
+kind-two blob x typed is one = absurd (grind only (is, one))
+kind-two set_code x typed is one = absurd (grind only (is, one))
+kind-two deposit x typed is one = absurd (grind only (is, one))
+
+pub kind-four : (k : Kind) (x : ℕ) → k ≢ legacy → type_byte k ≡ [ x ] → x ≡ 4 → k ≡ set_code
+kind-four legacy x typed is one = absurd (typed refl)
+kind-four access_list x typed is one = absurd (grind only (is, one))
+kind-four fee_market x typed is one = absurd (grind only (is, one))
+kind-four blob x typed is one = absurd (grind only (is, one))
+kind-four set_code x typed is one = refl
+kind-four deposit x typed is one = absurd (grind only (is, one))
+
+abbrev pub legacy_tail : Transaction → List ℕ
+legacy_tail t = joined (all (signature legacy t))
+
+pub legacy-pieces : (t : Transaction) → joined (all (body legacy t ++ signature legacy t))
+    ≡ number t.nonce ++ (joined (all (fees access_list t.tip t.price)) ++ (number t.gas
+        ++ (string (destination t.to) ++ (number t.value ++ (string t.input ++ legacy_tail t)))))
+legacy-pieces t =
+    ap (λ x. number t.nonce ++ (x ++ (number t.gas ++ (string (destination t.to) ++ (number t.value ++ (string t.input ++ legacy_tail t))))))
+        (sym (append-nil (number t.price)))

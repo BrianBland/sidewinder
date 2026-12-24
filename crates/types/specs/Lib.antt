@@ -1,0 +1,201 @@
+from Prim.Native.Nat use suc, zero
+pub from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+pub from Rattle.rlp.specs use
+    Heads, Item, Items, NoFrameAt, byte_count, bytes, cons, frame, header, joined, list, nil, no_leading_zero, rlp, scalar, sequence,
+    string, trimmed
+pub from Rattle.types.specs.Transactions use
+    All, AreExtras, Delegation, Entry, Formed, HasChain, HasDestination, Held, IsDelegation,
+    IsDestination, IsEntry, IsFees, IsHash, Kind, Transaction, access_list, all, bit, blob, body, chain_id, delegation_body, delegation_item,
+    delegation_signed, deposit, destination, each, entry_item, extras, fee_market, fees, legacy, num, set_code,
+    signature, signed, strings, type_byte, v_of, wire
+pub from Rattle.types.specs.Blocks use
+    Header, InOrder, IsHeader, Log, Receipt, Sized, Within, all_lit, behind_logs, bloom_bits, chosen, lit, further, header_wire, later_fields, log_item, receipt_fields,
+    receipt_wire, type_prefix
+pub from Rattle.u256.specs use value
+pub from native.List use get_elem?, replicate
+from Rattle.u256.types use U256
+from Rattle.types.types use
+    header-Header, reader-FixedItem, receipt-Log, receipt-Receipt, reader-Span, transaction-Authorization, transaction-Extras, transaction-Message, transaction-Transaction, transaction-TxType
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, length, ltb, take, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+pub mod Blocks
+pub mod Lemmas
+pub mod Transactions
+
+-- Where a reader stands: it may read the bytes of `input` from `at` up to `end`.
+pub record View : Type 0 where
+  pub input : List ℕ
+  pub at : ℕ
+  pub end : ℕ
+
+abbrev pub rest : View → List ℕ
+rest view = drop view.at (take view.end view.input)
+
+-- The bytes that a span names, and that it lies inside them.
+abbrev pub part : List ℕ → reader-Span → List ℕ
+part input span = drop span.offset (take (span.offset + span.len) input)
+
+pub record Covers (input : List ℕ) (span : reader-Span) (bytes : List ℕ) : Type 0 where
+  pub inside : span.offset + span.len ≤ length input
+  pub same : part input span ≡ bytes
+
+-- A reader took `taken` off the front of what it had left.
+pub record Took (taken : List ℕ) (old new : View) : Type 0 where
+  pub before : rest old ≡ taken ++ rest new
+  pub input : new.input ≡ old.input
+  pub end : new.end ≡ old.end
+  pub at : new.at ≡ old.at + length taken
+  pub inside : new.at ≤ new.end
+  pub held : new.at ≤ length new.input
+
+-- The same for a string whose content is left in place, at `span`.
+pub record Found (span : reader-Span) (content : List ℕ) (old new : View) : Type 0 where
+  pub took : Took (string content) old new
+  pub same : part new.input span ≡ content
+  pub ends : span.offset + span.len ≡ new.at
+
+-- The same for a list, whose content is then read by `inner`.
+pub record Opened (inner old new : View) : Type 0 where
+  pub took : Took (sequence (rest inner)) old new
+  pub input : inner.input ≡ old.input
+  pub end : inner.end ≡ new.at
+  pub inside : inner.at ≤ inner.end
+
+abbrev pub number : ℕ → List ℕ
+number n = string (scalar n)
+
+abbrev pub flag : Bool → List ℕ
+flag b = number (cond b 1 0)
+
+-- A reader that is still inside of its input.
+abbrev pub Kept : View → Type 0
+Kept view = (view.at ≤ view.end) × (view.end ≤ length view.input)
+
+abbrev pub kind_of : transaction-TxType → Kind
+kind_of transaction-TxType.Legacy = legacy
+kind_of transaction-TxType.Eip2930 = access_list
+kind_of transaction-TxType.Eip1559 = fee_market
+kind_of transaction-TxType.Eip4844 = blob
+kind_of transaction-TxType.Eip7702 = set_code
+kind_of transaction-TxType.Deposit = deposit
+
+abbrev pub key_count : List Entry → ℕ
+key_count [] = 0
+key_count (x ∷ rest) = length x.keys + key_count rest
+
+-- What a decoded transaction holds, field by field. Lists stay in the raw bytes, where a span names them.
+pub record Shows (tx : transaction-Transaction) (t : Transaction) : Type 0 where
+  pub raw : tx.raw.now ≡ wire t
+  pub kind : kind_of tx.tx_type ≡ t.kind
+  pub chain : tx.chain_id ≡ t.chain
+  pub nonce : tx.nonce ≡ t.nonce
+  pub gas : tx.gas_limit ≡ t.gas
+  pub to : tx.to ≡ t.to
+  pub amount : value tx.value ≡ t.value
+  pub input : Covers tx.raw.now tx.input t.input
+  pub price : value tx.max_fee_per_gas ≡ t.price
+  pub tip : value tx.max_priority_fee_per_gas ≡ t.tip
+  pub entries : Covers tx.raw.now tx.access_list (joined (each entry_item t.entries))
+  pub addresses : tx.access_list_addresses ≡ length t.entries
+  pub storage_keys : tx.access_list_storage_keys ≡ key_count t.entries
+  pub blob_price : value tx.max_fee_per_blob_gas ≡ t.blob_price
+  pub hashes : Covers tx.raw.now tx.blob_versioned_hashes (joined (strings t.hashes))
+  pub hash_count : tx.blob_versioned_hash_count ≡ length t.hashes
+  pub delegations : Covers tx.raw.now tx.authorization_list (joined (each delegation_item t.delegations))
+  pub delegation_count : tx.authorization_count ≡ length t.delegations
+  pub signed_part : t.kind ≢ deposit → Covers tx.raw.now tx.signed_fields (joined (all (body t.kind t)))
+  pub r : tx.signature.r ≡ big_endian 32 t.r
+  pub s : tx.signature.s ≡ big_endian 32 t.s
+  pub parity : tx.signature.recovery_id ≡ cond t.odd 1 0
+  pub source : tx.source_hash ≡ t.source
+  pub from_address : tx.from ≡ t.from_address
+  pub mint : tx.mint ≡ t.mint
+  pub system : tx.is_system_tx ≡ t.system
+
+-- What a transaction pays for one unit of gas over a block's base fee, if it is allowed in the block: EIP-1559, where
+-- the first two types have their gas price as both fees. A deposit pays nothing.
+abbrev pub paid : Kind → (price tip base : ℕ) → Option ℕ
+paid deposit _ _ _ = Some 0
+paid _ price tip base = cond (ltb price base) None (Some (cond (ltb price (base + tip)) price (base + tip)))
+
+abbrev pub amount : Option U256 → Option ℕ
+amount None = None
+amount (Some word) = Some (value word)
+
+-- One of the later fields of a header, which may be missing.
+abbrev pub later : {X : Type 0} → (X → Item) → Option X → List ℕ
+later _ None = []
+later item (Some x) = rlp (item x)
+
+abbrev pub header_of : header-Header → Header
+header_of h = record {
+  parent_hash = h.parent_hash; ommers_hash = h.ommers_hash; beneficiary = h.beneficiary; state_root = h.state_root;
+  transactions_root = h.transactions_root; receipts_root = h.receipts_root; logs_bloom = h.logs_bloom;
+  difficulty = value h.difficulty; number = h.number; gas_limit = h.gas_limit; gas_used = h.gas_used; timestamp = h.timestamp;
+  extra_data = h.extra_data.now; mix_hash = h.mix_hash; nonce = h.nonce; base_fee = amount h.base_fee;
+  withdrawals_root = h.withdrawals_root; blob_gas_used = h.blob_gas_used; excess_blob_gas = h.excess_blob_gas;
+  beacon_root = h.parent_beacon_block_root; requests_hash = h.requests_hash;
+}
+
+abbrev pub log_of : receipt-Log → Log
+log_of it = record { address = it.address; topics = it.topics.now; payload = it.«data».now }
+
+abbrev pub logs_of : List receipt-Log → List Log
+logs_of [] = []
+logs_of (x ∷ rest) = log_of x ∷ logs_of rest
+
+abbrev pub receipt_of : receipt-Receipt → List ℕ → Receipt
+receipt_of it bloom = record {
+  type_byte = it.type_byte; success = it.success; gas_used = it.cumulative_gas_used; bloom = bloom; logs = logs_of it.logs.now;
+  deposit_nonce = it.deposit_nonce; version = it.deposit_receipt_version;
+}
+
+-- Logs that were encoded before: nothing for no logs, or the whole list.
+abbrev pub EncodedLogs : List ℕ → List Log → Type 0
+EncodedLogs encoded logs = ((encoded ≡ []) × (logs ≡ [])) ⊎ (encoded ≡ rlp (list (each log_item logs)))
+
+-- The elements that a cursor over the list in `raw` has still to give.
+pub record Ahead {X : Type 0} (item : X → Item) (Is : X → Type 0) (raw : List ℕ) (view : View) (xs : List X) : Type 0 where
+  pub input : view.input ≡ raw
+  pub kept : Kept view
+  pub good : All Is xs
+  pub left : rest view ≡ joined (each item xs)
+
+-- An item that is held in an array, and the pieces in which the bytes to be signed go to the hash function.
+abbrev pub shown : reader-FixedItem → List ℕ
+shown it = take it.len it.bytes
+
+abbrev pub lead : Option ℕ → List ℕ
+lead None = []
+lead (Some byte) = [ byte ]
+
+abbrev pub behind : Option reader-FixedItem → List ℕ
+behind None = []
+behind (Some chain) = shown chain ++ [ 128, 128 ]
+
+abbrev pub message : transaction-Message → List ℕ
+message it = lead it.prefix ++ (shown it.header ++ (it.fields.now ++ behind it.chain))
+
+pub record ShowsDelegation (input : List ℕ) (it : transaction-Authorization) (d : Delegation) : Type 0 where
+  pub chain : value it.chain_id ≡ d.chain
+  pub address : it.address ≡ d.address
+  pub nonce : it.nonce ≡ d.nonce
+  pub parity : it.y_parity ≡ d.parity
+  pub r : it.r ≡ big_endian 32 d.r
+  pub s : it.s ≡ big_endian 32 d.s
+  pub signed_part : Covers input it.signed_fields (joined (all (delegation_body d)))
+
+pub record ShowsExtras (input : List ℕ) (it : transaction-Extras) (price : ℕ) (hash_list : List (List ℕ))
+    (delegation_list : List Delegation) : Type 0 where
+  pub blob_price : value it.blob_price ≡ price
+  pub hashes : Covers input it.hashes (joined (strings hash_list))
+  pub hash_count : it.hash_count ≡ length hash_list
+  pub delegations : Covers input it.authorizations (joined (each delegation_item delegation_list))
+  pub delegation_count : it.authorization_count ≡ length delegation_list
+
+abbrev pub zero_word : U256
+zero_word = record { field-0 = [ 0, 0, 0, 0 ] }
+
+abbrev pub no_span : reader-Span
+no_span = record { offset = 0; len = 0 }

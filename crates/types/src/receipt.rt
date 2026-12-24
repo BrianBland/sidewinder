@@ -1,3 +1,4 @@
+#![dialect(Rust)]
 use crate::deps;
 
 pub struct Log<'a> {
@@ -23,7 +24,10 @@ pub fn bloom_bits(member: &[u8]) -> [u16; 3] {
     bits_of(&deps::keccak256(member))
 }
 
-pub fn bloom_has(bloom: &[u8; 256], bits: &[u16; 3]) -> bool {
+#[total]
+pub fn bloom_has(bloom: &[u8; 256], bits: &[u16; 3]) -> bool
+    ensures { result ≡ specs.all_lit bloom.now bits.now }
+{
     let mut index: usize = 0;
     while index < 3 {
         let bit = bits[index] as usize & 2047;
@@ -35,7 +39,10 @@ pub fn bloom_has(bloom: &[u8; 256], bits: &[u16; 3]) -> bool {
     true
 }
 
-fn bits_of(digest: &[u8; 32]) -> [u16; 3] {
+#[total]
+fn bits_of(digest: &[u8; 32]) -> [u16; 3]
+    ensures { result ≡ specs.bloom_bits digest.now }
+{
     let mut bits = [0u16; 3];
     let mut pair: usize = 0;
     while pair < 3 {
@@ -45,7 +52,10 @@ fn bits_of(digest: &[u8; 32]) -> [u16; 3] {
     bits
 }
 
-fn bloom_set(bloom: &mut [u8; 256], digest: &[u8; 32]) {
+#[total]
+fn bloom_set(bloom: &mut [u8; 256], digest: &[u8; 32])
+    ensures { (b : ℕ) → b < 2048 → specs.lit bloom.new b ≡ specs.lit bloom.old b || specs.chosen (specs.bloom_bits digest.now) b }
+{
     let bits = bits_of(digest);
     let mut index: usize = 0;
     while index < 3 {
@@ -91,7 +101,10 @@ pub fn logs_bloom<'a>(logs: &[Log<'a>]) -> [u8; 256] {
     bloom
 }
 
-pub fn bloom_union(into: &mut [u8; 256], other: &[u8; 256]) {
+#[total]
+pub fn bloom_union(into: &mut [u8; 256], other: &[u8; 256])
+    ensures { (b : ℕ) → b < 2048 → specs.lit into.new b ≡ specs.lit into.old b || specs.lit other.now b }
+{
     let mut i: usize = 0;
     while i < 256 {
         into[i] |= other[i];
@@ -99,7 +112,10 @@ pub fn bloom_union(into: &mut [u8; 256], other: &[u8; 256]) {
     }
 }
 
-pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>) {
+#[total]
+pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.rlp (specs.log_item (specs.log_of log.now)) }
+{
     let mut topics: Vec<u8> = Vec::new();
     let mut i: usize = 0;
     while i < log.topics.len() {
@@ -115,20 +131,69 @@ pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>) {
 
 const NO_LOGS: usize = 256;
 
-pub fn encode_logs_list<'a>(logs: &[Log<'a>], out: &mut Vec<u8>) {
+#[inline(always)]
+#[total]
+fn put_type(out: &mut Vec<u8>, type_byte: u8)
+    ensures { out.new ≡ out.old ++ specs.type_prefix type_byte }
+{
+    if type_byte != 0 {
+        out.push(type_byte);
+    }
+}
+
+#[inline(always)]
+#[total]
+fn behind_logs_len(nonce: Option<u64>, version: Option<u64>) -> usize
+    ensures { result ≡ length (specs.joined (specs.all (specs.behind_logs nonce version))) }
+    ensures most { result ≤ 18 }
+{
+    match version {
+        None => 0,
+        Some(version) => match nonce {
+            None => deps::u64_len(version),
+            Some(nonce) => deps::u64_len(nonce) + deps::u64_len(version),
+        },
+    }
+}
+
+#[inline(always)]
+#[total]
+fn put_behind_logs(out: &mut Vec<u8>, nonce: Option<u64>, version: Option<u64>)
+    ensures { out.new ≡ out.old ++ specs.joined (specs.all (specs.behind_logs nonce version)) }
+{
+    if let Some(version) = version {
+        if let Some(nonce) = nonce {
+            deps::put_u64(out, nonce);
+        }
+        deps::put_u64(out, version);
+    }
+}
+
+#[total]
+fn encode_logs<'a>(logs: &[Log<'a>], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.joined (specs.each specs.log_item (specs.logs_of logs.now)) }
+{
+    let mut i: usize = 0;
+    while i < logs.len() {
+        encode_log(&logs[i], out);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn encode_logs_list<'a>(logs: &[Log<'a>], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.rlp (specs.list (specs.each specs.log_item (specs.logs_of logs.now))) }
+{
     if logs.is_empty() {
         out.push(0xc0);
         return;
     }
     let mut items: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < logs.len() {
-        encode_log(&logs[i], &mut items);
-        i += 1;
-    }
+    encode_logs(logs, &mut items);
     deps::put_list(out, items.as_slice());
 }
 
+#[total]
 pub fn encode_receipt_with_encoded_logs(
     type_byte: u8,
     success: bool,
@@ -138,45 +203,36 @@ pub fn encode_receipt_with_encoded_logs(
     deposit_nonce: Option<u64>,
     deposit_receipt_version: Option<u64>,
     out: &mut Vec<u8>,
-) {
+)
+    ensures { (logs : List specs.Log) → specs.EncodedLogs encoded_logs.now logs → out.new ≡ out.old ++ specs.receipt_wire (record { type_byte = type_byte; success = success; gas_used = cumulative_gas_used; bloom = bloom.now; logs = logs; deposit_nonce = deposit_nonce; version = deposit_receipt_version }) }
+{
     let logs_len = if encoded_logs.is_empty() { 1 } else { encoded_logs.len() };
-    let mut payload_len = 1 + deps::u64_len(cumulative_gas_used) + 3 + NO_LOGS + logs_len;
-    if let Some(version) = deposit_receipt_version {
-        if let Some(nonce) = deposit_nonce {
-            payload_len += deps::u64_len(nonce);
-        }
-        payload_len += deps::u64_len(version);
-    }
-    if type_byte != 0 {
-        out.push(type_byte);
-    }
+    let deposit_len = behind_logs_len(deposit_nonce, deposit_receipt_version);
+    let payload_len = 1 + deps::u64_len(cumulative_gas_used) + 3 + NO_LOGS + logs_len + deposit_len;
+    put_type(out, type_byte);
     deps::put_list_header(out, payload_len);
     out.push(if success { 1 } else { 0x80 });
     deps::put_u64(out, cumulative_gas_used);
-    out.extend_from_slice(&[0xb9, 1, 0]);
-    out.extend_from_slice(bloom.as_slice());
+    deps::append(out, &[0xb9, 1, 0]);
+    deps::append(out, bloom.as_slice());
     if encoded_logs.is_empty() {
         out.push(0xc0);
     } else {
-        out.extend_from_slice(encoded_logs);
+        deps::append(out, encoded_logs);
     }
-    if let Some(version) = deposit_receipt_version {
-        if let Some(nonce) = deposit_nonce {
-            deps::put_u64(out, nonce);
-        }
-        deps::put_u64(out, version);
-    }
+    put_behind_logs(out, deposit_nonce, deposit_receipt_version);
 }
 
-pub fn encode_transfer_receipt(type_byte: u8, cumulative_gas_used: u64, out: &mut Vec<u8>) {
-    if type_byte != 0 {
-        out.push(type_byte);
-    }
+#[total]
+pub fn encode_transfer_receipt(type_byte: u8, cumulative_gas_used: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.receipt_wire (record { type_byte = type_byte; success = true; gas_used = cumulative_gas_used; bloom = specs.replicate 256 0; logs = []; deposit_nonce = None; version = None }) }
+{
+    put_type(out, type_byte);
     deps::put_list_header(out, 1 + deps::u64_len(cumulative_gas_used) + 3 + NO_LOGS + 1);
     out.push(1);
     deps::put_u64(out, cumulative_gas_used);
-    out.extend_from_slice(&[0xb9, 1, 0]);
-    out.extend_from_slice(&[0u8; NO_LOGS]);
+    deps::append(out, &[0xb9, 1, 0]);
+    deps::append(out, &[0u8; NO_LOGS]);
     out.push(0xc0);
 }
 
@@ -185,34 +241,20 @@ impl<'a> Receipt<'a> {
         logs_bloom(self.logs)
     }
 
-    pub fn encode_for_root_with_bloom(&self, bloom: &[u8; 256], out: &mut Vec<u8>) {
+    #[total]
+    pub fn encode_for_root_with_bloom(&self, bloom: &[u8; 256], out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ specs.receipt_wire (specs.receipt_of self.now bloom.now) }
+    {
         let mut logs: Vec<u8> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.logs.len() {
-            encode_log(&self.logs[i], &mut logs);
-            i += 1;
-        }
+        encode_logs(self.logs, &mut logs);
         let mut payload: Vec<u8> = Vec::new();
         let status: u64 = if self.success { 1 } else { 0 };
         deps::put_u64(&mut payload, status);
         deps::put_u64(&mut payload, self.cumulative_gas_used);
         deps::put_bytes(&mut payload, bloom.as_slice());
         deps::put_list(&mut payload, logs.as_slice());
-        match self.deposit_receipt_version {
-            None => {}
-            Some(version) => {
-                match self.deposit_nonce {
-                    None => {}
-                    Some(nonce) => {
-                        deps::put_u64(&mut payload, nonce);
-                    }
-                }
-                deps::put_u64(&mut payload, version);
-            }
-        }
-        if self.type_byte != 0 {
-            out.push(self.type_byte);
-        }
+        put_behind_logs(&mut payload, self.deposit_nonce, self.deposit_receipt_version);
+        put_type(out, self.type_byte);
         deps::put_list(out, payload.as_slice());
     }
 

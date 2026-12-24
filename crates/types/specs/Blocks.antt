@@ -1,0 +1,145 @@
+from Rattle.rlp.specs use Item, bytes, joined, list, rlp, scalar
+from Prim.Native.Nat use suc, zero
+from native.Bits use test_bit
+from native.List use get_or
+from Rattle.types.specs.Transactions use all, bit, each, num, strings
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ◌&&◌, ◌||◌, ◌%◌, ◌-◌, ◌/◌, ◌*◌, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- Yellow Paper 4.4: the header of a block. The last six fields came later and a block has them from some fork on:
+-- EIP-1559 (base_fee), EIP-4895 (withdrawals_root), EIP-4844 (blob_gas_used, excess_blob_gas), EIP-4788
+-- (beacon_root), EIP-7685 (requests_hash).
+pub record Header : Type 0 where
+  pub parent_hash : List ℕ
+  pub ommers_hash : List ℕ
+  pub beneficiary : List ℕ
+  pub state_root : List ℕ
+  pub transactions_root : List ℕ
+  pub receipts_root : List ℕ
+  pub logs_bloom : List ℕ
+  pub difficulty : ℕ
+  pub number : ℕ
+  pub gas_limit : ℕ
+  pub gas_used : ℕ
+  pub timestamp : ℕ
+  pub extra_data : List ℕ
+  pub mix_hash : List ℕ
+  pub nonce : List ℕ
+  pub base_fee : Option ℕ
+  pub withdrawals_root : Option (List ℕ)
+  pub blob_gas_used : Option ℕ
+  pub excess_blob_gas : Option ℕ
+  pub beacon_root : Option (List ℕ)
+  pub requests_hash : Option (List ℕ)
+
+-- YP (45): the fields in their order.
+abbrev pub first_fields : Header → List Item
+first_fields h =
+    [ bytes h.parent_hash, bytes h.ommers_hash, bytes h.beneficiary, bytes h.state_root, bytes h.transactions_root,
+      bytes h.receipts_root, bytes h.logs_bloom, num h.difficulty, num h.number, num h.gas_limit, num h.gas_used,
+      num h.timestamp, bytes h.extra_data, bytes h.mix_hash, bytes h.nonce ]
+
+-- The later fields up to the first one that is missing: a list has no way to leave one out and go on.
+abbrev pub further : {X : Type 0} → (X → Item) → Option X → List Item → List Item
+further _ None _ = []
+further item (Some x) rest = item x ∷ rest
+
+abbrev pub later_fields : Header → List Item
+later_fields h =
+    further num h.base_fee (further bytes h.withdrawals_root (further num h.blob_gas_used (further num h.excess_blob_gas
+        (further bytes h.beacon_root (further bytes h.requests_hash [])))))
+
+abbrev pub header_wire : Header → List ℕ
+header_wire h = rlp (list (all (first_fields h ++ later_fields h)))
+
+-- A later field stands only behind the one before it, so nothing is lost in the bytes.
+pub record InOrder (h : Header) : Type 0 where
+  pub withdrawals_root : h.base_fee ≡ None → h.withdrawals_root ≡ None
+  pub blob_gas_used : h.withdrawals_root ≡ None → h.blob_gas_used ≡ None
+  pub excess_blob_gas : h.blob_gas_used ≡ None → h.excess_blob_gas ≡ None
+  pub beacon_root : h.excess_blob_gas ≡ None → h.beacon_root ≡ None
+  pub requests_hash : h.beacon_root ≡ None → h.requests_hash ≡ None
+
+abbrev pub Within : ℕ → Option ℕ → Type 0
+Within _ None = ⊤
+Within limit (Some n) = n < limit
+
+abbrev pub Sized : ℕ → Option (List ℕ) → Type 0
+Sized _ None = ⊤
+Sized size (Some x) = length x ≡ size
+
+-- The sizes of the Yellow Paper, and 256 bits for difficulty and base fee. The node holds the other numbers in 64 bits.
+pub record IsHeader (h : Header) : Type 0 where
+  pub parent_hash : length h.parent_hash ≡ 32
+  pub ommers_hash : length h.ommers_hash ≡ 32
+  pub beneficiary : length h.beneficiary ≡ 20
+  pub state_root : length h.state_root ≡ 32
+  pub transactions_root : length h.transactions_root ≡ 32
+  pub receipts_root : length h.receipts_root ≡ 32
+  pub logs_bloom : length h.logs_bloom ≡ 256
+  pub difficulty : h.difficulty < 2 ^ 256
+  pub number : h.number < 2 ^ 64
+  pub gas_limit : h.gas_limit < 2 ^ 64
+  pub gas_used : h.gas_used < 2 ^ 64
+  pub timestamp : h.timestamp < 2 ^ 64
+  pub mix_hash : length h.mix_hash ≡ 32
+  pub nonce : length h.nonce ≡ 8
+  pub base_fee : Within (2 ^ 256) h.base_fee
+  pub withdrawals_root : Sized 32 h.withdrawals_root
+  pub blob_gas_used : Within (2 ^ 64) h.blob_gas_used
+  pub excess_blob_gas : Within (2 ^ 64) h.excess_blob_gas
+  pub beacon_root : Sized 32 h.beacon_root
+  pub requests_hash : Sized 32 h.requests_hash
+
+-- Yellow Paper 4.4.1: a log `(address, topics, data)`.
+pub record Log : Type 0 where
+  pub address : List ℕ
+  pub topics : List (List ℕ)
+  pub payload : List ℕ
+
+abbrev pub log_item : Log → Item
+log_item it = list (all [ bytes it.address, list (strings it.topics), bytes it.payload ])
+
+-- Yellow Paper 4.4.1 with the status of EIP-658 and the type byte of EIP-2718. The deposit specification of the OP Stack
+-- puts the nonce of the depositor and a version behind the logs, from the Canyon fork on; before it neither is there.
+pub record Receipt : Type 0 where
+  pub type_byte : ℕ
+  pub success : Bool
+  pub gas_used : ℕ
+  pub bloom : List ℕ
+  pub logs : List Log
+  pub deposit_nonce : Option ℕ
+  pub version : Option ℕ
+
+abbrev pub behind_logs : (nonce version : Option ℕ) → List Item
+behind_logs _ None = []
+behind_logs None (Some version) = [ num version ]
+behind_logs (Some nonce) (Some version) = [ num nonce, num version ]
+
+abbrev pub receipt_fields : Receipt → List Item
+receipt_fields r = [ bit r.success, num r.gas_used, bytes r.bloom, list (each log_item r.logs) ] ++ behind_logs r.deposit_nonce r.version
+
+abbrev pub type_prefix : ℕ → List ℕ
+type_prefix zero = []
+type_prefix (suc n) = [ suc n ]
+
+abbrev pub receipt_wire : Receipt → List ℕ
+receipt_wire r = type_prefix r.type_byte ++ rlp (list (all (receipt_fields r)))
+
+-- Yellow Paper 4.4.1, `M3:2048`: a bloom filter is a number of 2048 bits, held as 256 bytes with the highest first. A
+-- member sets three bits: the low 11 bits of each of the first three pairs of bytes of its hash.
+abbrev pub lit : List ℕ → ℕ → Bool
+lit bloom b = test_bit (get_or bloom (255 - b / 8) 0) (b % 8)
+
+abbrev pub bloom_bits : List ℕ → List ℕ
+bloom_bits digest =
+    [ (get_or digest 0 0 * 256 + get_or digest 1 0) % 2048, (get_or digest 2 0 * 256 + get_or digest 3 0) % 2048,
+      (get_or digest 4 0 * 256 + get_or digest 5 0) % 2048 ]
+
+abbrev pub chosen : List ℕ → ℕ → Bool
+chosen [] _ = false
+chosen (x ∷ rest) b = eqb x b || chosen rest b
+
+abbrev pub all_lit : List ℕ → List ℕ → Bool
+all_lit _ [] = true
+all_lit bloom (x ∷ rest) = lit bloom (x % 2048) && all_lit bloom rest

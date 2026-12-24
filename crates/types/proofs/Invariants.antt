@@ -1,0 +1,126 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs.Lemmas.Scalars use Copying
+from Rattle.types.crate.given use
+    reader-fixed_with_prefix-given, transaction-unpack_hash-given, transaction-purpose_of-given,
+    receipt-bits_of-given, receipt-bloom_has-given, receipt-bloom_set-given, receipt-bloom_union-given, receipt-encode_log-given,
+    receipt-encode_logs-given,
+    transaction-read_access_list-given, transaction-read_authorization_list-given, transaction-read_hash_list-given,
+    reader-impl-Reader-a-address_at-given, reader-impl-Reader-a-hash-given, reader-impl-Reader-a-u128-given,
+    reader-impl-Reader-a-u64-given, reader-impl-Reader-a-word_bytes-given
+from Rattle.rlp.specs use bytes
+from Rattle.types.specs use Delegation, Entry, IsDelegation, IsEntry, IsHash, delegation_item, entry_item, key_count, part
+from Rattle.types.specs.Lemmas.Signing use written
+from Rattle.types.specs use all_lit, bloom_bits, chosen, each, joined, lit, log_item, logs_of, strings
+from Rattle.types.specs.Lemmas.Filled use Joining, filled
+from Rattle.types.specs.Lemmas.Walks use Walk
+from RattleGenerated.Prelude use List, drop, length, take, true, ◌||◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ℕ
+
+abbrev pub reader-impl-Reader-a-u64 {𝓁} : reader-impl-Reader-a-u64-given {𝓁, _}
+reader-impl-Reader-a-u64 = record {
+  loop-i = λ now. (now.i ≤ now.span.len) × (now.value ≡ of_big_endian (take now.i (part now.self.old.input now.span)));
+  loop-i-measure = λ now. now.span.len - now.i;
+}
+
+abbrev pub reader-impl-Reader-a-u128 {𝓁} : reader-impl-Reader-a-u128-given {𝓁, _}
+reader-impl-Reader-a-u128 = record {
+  loop-i = λ now. (now.i ≤ now.span.len) × (now.value ≡ of_big_endian (take now.i (part now.self.old.input now.span)));
+  loop-i-measure = λ now. now.span.len - now.i;
+}
+
+abbrev pub reader-impl-Reader-a-word_bytes {𝓁} : reader-impl-Reader-a-word_bytes-given {𝓁, _}
+reader-impl-Reader-a-word_bytes = record {
+  loop-i = λ now. (now.i ≤ now.span.len) × Copying (part now.self.old.input now.span) now.shift now.i 32 now.word;
+  loop-i-measure = λ now. now.span.len - now.i;
+}
+
+abbrev pub reader-impl-Reader-a-address_at {𝓁} : reader-impl-Reader-a-address_at-given {𝓁, _}
+reader-impl-Reader-a-address_at = record {
+  loop-i = λ now. (now.i ≤ 20) × Copying (part now.self.now.input now.span) 0 now.i 20 now.address;
+  loop-i-measure = λ now. 20 - now.i;
+}
+
+abbrev pub reader-impl-Reader-a-hash {𝓁} : reader-impl-Reader-a-hash-given {𝓁, _}
+reader-impl-Reader-a-hash = record {
+  loop-i = λ now. (now.i ≤ 32) × Copying (part now.self.old.input now.span) 0 now.i 32 now.hash;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub transaction-read_hash_list {𝓁} : transaction-read_hash_list-given {𝓁, _}
+transaction-read_hash_list = record {
+  loop-hashes = λ now. (done : List (List ℕ)) × Walk bytes IsHash now.hashes-initial now.hashes done × (now.count ≡ length done);
+  loop-hashes-measure = λ now. now.hashes.end - now.hashes.at;
+}
+
+abbrev pub transaction-read_authorization_list {𝓁} : transaction-read_authorization_list-given {𝓁, _}
+transaction-read_authorization_list = record {
+  loop-entries = λ now. (done : List (Delegation)) × Walk delegation_item IsDelegation now.entries-initial now.entries done × (now.count ≡ length done);
+  loop-entries-measure = λ now. now.entries.end - now.entries.at;
+}
+
+abbrev pub transaction-read_access_list {𝓁} : transaction-read_access_list-given {𝓁, _}
+transaction-read_access_list = record {
+  loop-entries = λ now. (done : List (Entry)) × Walk entry_item IsEntry now.entries-initial now.entries done × (now.addresses ≡ length done) × (now.storage_keys ≡ key_count done) × (now.storage_keys ≤ now.entries.at);
+  loop-entries-measure = λ now. now.entries.end - now.entries.at;
+}
+
+abbrev pub reader-fixed_with_prefix {𝓁} : reader-fixed_with_prefix-given {𝓁, _}
+reader-fixed_with_prefix = record {
+  loop-i = λ now. (now.i ≤ now.count) × (now.be ≡ big_endian 8 now.value)
+      × Copying (written now.first now.value now.count) 0 (1 + now.i) 9 now.bytes;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub transaction-unpack_hash {𝓁} : transaction-unpack_hash-given {𝓁, _}
+transaction-unpack_hash = record {
+  loop-i = λ now. (now.i ≤ 32) × ((now.i ≡ 0) ⊎ (now.start + now.i ≤ length now.packed.now))
+      × Copying (drop now.start now.packed.now) 0 now.i 32 now.hash;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub transaction-purpose_of {𝓁} : transaction-purpose_of-given {𝓁, _}
+transaction-purpose_of = record {
+  loop-i = λ now. (now.i ≤ 4) × (now.i ≤ length now.input.now) × (now.selector ≡ filled now.input.now now.i 4);
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub receipt-bits_of {𝓁} : receipt-bits_of-given {𝓁, _}
+receipt-bits_of = record {
+  loop-pair = λ now. (now.pair ≤ 3) × (now.bits ≡ filled (bloom_bits now.digest.now) now.pair 3);
+  loop-pair-measure = λ now. 3 - now.pair;
+}
+
+abbrev pub receipt-bloom_has {𝓁} : receipt-bloom_has-given {𝓁, _}
+receipt-bloom_has = record {
+  loop-index = λ now. (now.index ≤ 3) × (all_lit now.bloom.now (take now.index now.bits.now) ≡ true);
+  loop-index-measure = λ now. 3 - now.index;
+}
+
+abbrev pub receipt-bloom_set {𝓁} : receipt-bloom_set-given {𝓁, _}
+receipt-bloom_set = record {
+  loop-index = λ now. (now.index ≤ 3) × (length now.bloom.old ≡ 256)
+      × ((b : ℕ) → b < 2048 → lit now.bloom.old b ≡ (lit now.args.bloom.old b || chosen (take now.index now.bits) b));
+  loop-index-measure = λ now. 3 - now.index;
+}
+
+abbrev pub receipt-bloom_union {𝓁} : receipt-bloom_union-given {𝓁, _}
+receipt-bloom_union = record {
+  loop-i = λ now. (now.i ≤ 256) × Joining now.args.into.old now.other.now now.i now.into.old;
+  loop-i-measure = λ now. 256 - now.i;
+}
+
+abbrev pub receipt-encode_log {𝓁} : receipt-encode_log-given {𝓁, _}
+receipt-encode_log = record {
+  loop-i = λ now. (now.i ≤ length now.log.now.topics.now)
+      × (now.topics ≡ joined (strings (take now.i now.log.now.topics.now)));
+  loop-i-measure = λ now. length now.log.topics.now - now.i;
+}
+
+abbrev pub receipt-encode_logs {𝓁} : receipt-encode_logs-given {𝓁, _}
+receipt-encode_logs = record {
+  loop-i = λ now. (now.i ≤ length now.logs.now)
+      × (now.out.old ≡ now.args.out.old ++ joined (each log_item (logs_of (take now.i now.logs.now))));
+  loop-i-measure = λ now. length now.logs - now.i;
+}

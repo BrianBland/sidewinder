@@ -1,0 +1,138 @@
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.rlp.specs use Item, byte_count, bytes, header, joined, list, nil, rlp, scalar, sequence, string
+from Rattle.rlp.specs.Lemmas.Digits use length-big_endian, length-scalar
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-tail, scalar-zero, string-scalar_large, string-scalar_small
+from Rattle.rlp.specs.Lemmas.Scalars use Copying
+from Rattle.types.specs use
+    All, Delegation, IsHash, Kind, Transaction, all, body, chain_id, delegation_body, delegation_signed, deposit, legacy, num, number, signed, strings, type_byte
+from Rattle.types.specs.Transactions use replay
+from Rattle.types.specs.Lemmas.Walks use fields-append
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌⊎◌, ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌≢◌
+
+from native.List use get_elem?, length-append, length-drop, replicate, set, take_left, take_of_length-le
+from std.List use append-nil
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub hash-string : (x : List ℕ) → length x ≡ 32 → string x ≡ 160 ∷ x
+hash-string x size = grind
+
+pub drop-past : (s : List ℕ) (k : ℕ) (t : List ℕ) → drop (length s + k) (s ++ t) ≡ drop k t
+drop-past [] k t = ap (λ n. drop n t) omega
+drop-past (x ∷ s) k t =
+    let one : length (x ∷ s) + k ≡ suc (length s + k) = omega in
+    ap (λ n. drop n (x ∷ (s ++ t))) one ∙ drop-past s k t
+
+pub hashes-size : (xs : List (List ℕ)) → All IsHash xs → length (joined (strings xs)) ≡ 33 * length xs
+hashes-size [] _ = refl
+hashes-size (x ∷ xs) good =
+    let rest : length (joined (strings xs)) ≡ 33 * length xs = hashes-size xs good.1 in
+    omega (length-append (string x) (joined (strings xs)), ap length (hash-string x good.0), good.0, rest)
+
+pub hashes-at : (xs : List (List ℕ)) (i : ℕ) → All IsHash xs → i < length xs
+    → get_elem? xs i ≡ some (take 32 (drop (33 * i + 1) (joined (strings xs))))
+hashes-at [] i _ inside = absurd (omega inside)
+hashes-at (x ∷ xs) zero good _ =
+    ap some (sym (ap (λ y. take 32 (drop 1 (y ++ joined (strings xs)))) (hash-string x good.0)
+        ∙ (ap (λ k. take k (x ++ joined (strings xs))) (sym good.0) ∙ take_left x (joined (strings xs)))))
+hashes-at (x ∷ xs) (suc i) good inside =
+    let far : 33 * suc i + 1 ≡ length (string x) + (33 * i + 1) = omega (ap length (hash-string x good.0), good.0) in
+    hashes-at xs i good.1 omega
+    ∙ ap (λ y. some (take 32 y)) (sym (ap (λ k. drop k (string x ++ joined (strings xs))) far
+        ∙ drop-past (string x) (33 * i + 1) (joined (strings xs))))
+
+pub number-nought : number 0 ≡ [ 128 ]
+number-nought = ap string scalar-zero
+
+-- The parts that make up the signed bytes.
+pub signed-plain : (t : Transaction) (kind : Kind) → t.kind ≡ kind → replay kind t.chain ≡ []
+    → signed t ≡ type_byte kind ++ sequence (joined (all (body kind t)))
+signed-plain t kind same none =
+    ap (λ k. type_byte k ++ rlp (list (all (body k t ++ replay k t.chain)))) same
+    ∙ ap (λ x. type_byte kind ++ rlp (list (all x))) (ap (λ r. body kind t ++ r) none ∙ append-nil (body kind t))
+
+pub signed-replay : (t : Transaction) (id : ℕ) → t.kind ≡ legacy → t.chain ≡ Some id
+    → signed t ≡ sequence (joined (all (body legacy t)) ++ (number id ++ [ 128, 128 ]))
+signed-replay t id same chain =
+    ap (λ k. type_byte k ++ rlp (list (all (body k t ++ replay k t.chain)))) same
+    ∙ (ap (λ c. rlp (list (all (body legacy t ++ replay legacy c)))) chain
+    ∙ ap sequence (fields-append (body legacy t) [ num id, num 0, num 0 ]
+        ∙ ap (λ x. joined (all (body legacy t)) ++ (number id ++ x))
+            (ap (λ z. z ++ (z ++ [])) number-nought)))
+
+pub no-replay : (kind : Kind) (chain : Option ℕ) → (kind ≢ legacy) ⊎ (chain ≡ None) → replay kind chain ≡ []
+no-replay legacy None _ = refl
+no-replay legacy (Some _) (inl other) = absurd (other refl)
+no-replay legacy (Some _) (inr is) = absurd (grind only is)
+no-replay _ _ _ = refl
+
+-- An item written into an array: its first byte, then the last `count` of the eight bytes of a number.
+abbrev pub written : (first value count : ℕ) → List ℕ
+written first value count = first ∷ drop (8 - count) (big_endian 8 value)
+
+pub written-size : (first value count : ℕ) → count ≤ 8 → length (written first value count) ≡ 1 + count
+written-size first value count few =
+    omega (length-drop (8 - count) (big_endian 8 value), length-big_endian 8 value)
+
+pub written-start : (first value count : ℕ) → Copying (written first value count) 0 (1 + 0) 9 (set (replicate 9 0) 0 first)
+unfolding replicate
+written-start first value count = record { size = refl; front = refl }
+
+pub get-past : (xs : List ℕ) (k i : ℕ) → get_elem? (drop k xs) i ≡ get_elem? xs (k + i)
+get-past xs zero i = let same : i ≡ 0 + i = omega in ap (get_elem? xs) same
+get-past [] (suc k) i = refl
+get-past (x ∷ xs) (suc k) i =
+    let one : suc (k + i) ≡ suc k + i = omega in
+    get-past xs k i ∙ ap (get_elem? (x ∷ xs)) one
+
+pub written-at : (first value count i : ℕ) {x : ℕ} → get_elem? (big_endian 8 value) (8 - count + i) ≡ some x
+    → get_elem? (written first value count) (1 + i) ≡ some x
+written-at first value count i here =
+    let one : 1 + i ≡ suc i = omega in
+    ap (get_elem? (written first value count)) one ∙ (get-past (big_endian 8 value) (8 - count) i ∙ here)
+
+pub written-done : (p word : List ℕ) (n : ℕ) → length p ≡ n → Copying p 0 n 9 word → take n word ≡ p
+unfolding replicate
+written-done p word n size now =
+    let same : n ≡ 0 + n = omega in
+    ap (λ k. take k word) same ∙ now.front ∙ take_of_length-le p (omega size)
+
+pub no-tail : (first count : ℕ) → count ≡ 0 → written first 0 count ≡ [ first ]
+no-tail first count none = ap (λ k. written first 0 k) none
+
+pub short-header : (first n : ℕ) → n < 56 → first ≡ 192 + n → written first 0 0 ≡ header 192 n
+short-header first n few is = ap (λ x. [ x ]) is ∙ sym (short n few)
+  where
+    short : (n : ℕ) → n < 56 → header 192 n ≡ [ 192 + n ]
+    short n few = grind
+
+pub long-header : (first n count : ℕ) → 56 ≤ n → n < 2 ^ 64 → count ≡ byte_count n → first ≡ 247 + count
+    → written first n count ≡ header 192 n
+long-header first n count many small is front =
+    ap (λ k. first ∷ drop (8 - k) (big_endian 8 n)) is
+    ∙ (ap (λ x. first ∷ x) (scalar-tail n small)
+    ∙ (ap (λ x. x ∷ scalar n) (omega (front, is, length-scalar n)) ∙ sym (long n many)))
+  where
+    long : (n : ℕ) → 56 ≤ n → header 192 n ≡ (247 + length (scalar n)) ∷ scalar n
+    long n many = grind
+
+pub small-number : (n : ℕ) → n ≢ 0 → n < 128 → written n 0 0 ≡ number n
+small-number n not few = sym (string-scalar_small n (omega not) few)
+
+pub large-number : (first n count : ℕ) → 128 ≤ n → n < 2 ^ 64 → count ≡ byte_count n → first ≡ 128 + count
+    → written first n count ≡ number n
+large-number first n count many small is front =
+    ap (λ k. first ∷ drop (8 - k) (big_endian 8 n)) is
+    ∙ (ap (λ x. first ∷ x) (scalar-tail n small)
+    ∙ (ap (λ x. x ∷ scalar n) (front ∙ ap (λ k. 128 + k) is) ∙ sym (string-scalar_large n many small)))
+
+pub message-replay : (h f c body id : List ℕ) (n : ℕ) → h ≡ header 192 n → f ≡ body → c ≡ id → n ≡ length f + length id + 2
+    → h ++ (f ++ (c ++ [ 128, 128 ])) ≡ sequence (body ++ (id ++ [ 128, 128 ]))
+message-replay h f c body id n front is chain size =
+    let whole : n ≡ length (body ++ (id ++ [ 128, 128 ]))
+          = omega (size, ap length is, length-append body (id ++ [ 128, 128 ]), length-append id [ 128, 128 ]) in
+    ap (λ x. x ++ (f ++ (c ++ [ 128, 128 ]))) (front ∙ ap (header 192) whole)
+    ∙ (ap (λ x. header 192 (length (body ++ (id ++ [ 128, 128 ]))) ++ (x ++ (c ++ [ 128, 128 ]))) is
+    ∙ ap (λ x. header 192 (length (body ++ (id ++ [ 128, 128 ]))) ++ (body ++ (x ++ [ 128, 128 ]))) chain)

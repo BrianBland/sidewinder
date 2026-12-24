@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+use crate::error::Error;
+
+pub use u256::U256;
+
+pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
+    keccak::keccak256(bytes)
+}
+
+pub fn keccak256_many(inputs: &[&[u8]], out: &mut [[u8; 32]]) {
+    keccak::keccak256_many(inputs, out)
+}
+
+pub struct Hasher {
+    inner: keccak::Keccak256,
+}
+
+impl Hasher {
+    pub fn new() -> Hasher {
+        Hasher { inner: keccak::Keccak256::new() }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.inner.finalize()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub list: bool,
+    pub payload_offset: usize,
+    pub payload_len: usize,
+}
+
+#[total]
+pub fn item_at(input: &[u8], at: usize) -> Result<Item, Error>
+    ensures sound { (item : types.deps-Item) → result ≡ Ok item → specs.Heads input.now at item.list item.payload_offset item.payload_len }
+    ensures refuses { (e : types.error-Error) → result ≡ Err e → specs.NoFrameAt input.now at }
+{
+    match rlp::decode_header(input, at) {
+        Ok(header) => Ok(Item {
+            list: header.list,
+            payload_offset: header.payload_offset,
+            payload_len: header.payload_len,
+        }),
+        Err(_) => Err(Error::MalformedRlp),
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    out.extend_from_slice(bytes);
+}
+
+#[total]
+pub fn put_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ specs.string bytes.now }
+{
+    rlp::encode_bytes(out, bytes);
+}
+
+#[total]
+pub fn bytes_len(bytes: &[u8]) -> usize
+    ensures { result ≡ length (specs.string bytes.now) }
+{
+    rlp::encoded_len_bytes(bytes)
+}
+
+#[total]
+pub fn u64_len(value: u64) -> usize
+    ensures { result ≡ length (specs.number value) }
+    ensures most { result ≤ 9 }
+{
+    rlp::encoded_len_u64(value)
+}
+
+#[total]
+pub fn put_u64(out: &mut Vec<u8>, value: u64)
+    ensures { out.new ≡ out.old ++ specs.number value }
+{
+    rlp::encode_u64(out, value);
+}
+
+#[total]
+pub fn put_be_trimmed(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ specs.string (specs.trimmed bytes.now) }
+{
+    rlp::encode_be_trimmed(out, bytes);
+}
+
+#[total]
+pub fn put_list_header(out: &mut Vec<u8>, payload_len: usize)
+    ensures { out.new ≡ out.old ++ specs.header 192 payload_len }
+{
+    rlp::encode_list_header(out, payload_len);
+}
+
+#[total]
+pub fn put_list(out: &mut Vec<u8>, payload: &[u8])
+    ensures { out.new ≡ out.old ++ specs.sequence payload.now }
+{
+    put_list_header(out, payload.len());
+    out.extend_from_slice(payload);
+}
+
+#[total]
+pub fn put_word(out: &mut Vec<u8>, word: U256)
+    ensures { out.new ≡ out.old ++ specs.number (specs.value word) }
+{
+    let bytes = word_to_be(word);
+    put_be_trimmed(out, bytes.as_slice());
+}
+
+#[total]
+pub fn word_from_be(bytes: &[u8; 32]) -> U256
+    ensures { specs.value result ≡ specs.of_big_endian bytes.now }
+{
+    U256::from_be_bytes(bytes)
+}
+
+#[total]
+pub fn word_to_be(word: U256) -> [u8; 32]
+    ensures { specs.of_big_endian result ≡ specs.value word }
+{
+    U256::to_be_bytes(word)
+}
+
+#[total]
+pub fn zero_word() -> U256
+    ensures { result ≡ specs.zero_word }
+{
+    U256([0u64; 4])
+}
+
+#[total]
+pub fn word_less_than(left: U256, right: U256) -> bool
+    ensures { result ≡ ltb (specs.value left) (specs.value right) }
+{
+    U256::lt(left, right)
+}
+
+#[total]
+pub fn word_checked_add(left: U256, right: U256) -> Option<U256>
+    ensures fits { (sum : _) → result ≡ Some sum → specs.value sum ≡ specs.value left + specs.value right }
+    ensures wraps { result ≡ None → 2 ^ 256 ≤ specs.value left + specs.value right }
+{
+    let (sum, overflowed) = U256::overflowing_add(left, right);
+    if overflowed {
+        None
+    } else {
+        Some(sum)
+    }
+}

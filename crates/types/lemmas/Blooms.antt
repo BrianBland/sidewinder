@@ -1,0 +1,50 @@
+from Prim.Native.Nat use bit_or, suc, zero, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.types.specs use chosen, lit
+from RattleGenerated.Prelude use
+    Bool, List, [], eqb, false, inl, inr, length, refl, take, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit, test_bit-bit_or, test_bit-two-pow
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length-set, set
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub or-false : (b : Bool) → (b || false) ≡ b
+or-false true = refl
+or-false false = refl
+
+pub or-assoc : (a b c : Bool) → ((a || b) || c) ≡ (a || (b || c))
+or-assoc true _ _ = refl
+or-assoc false _ _ = refl
+
+pub chosen-append : (xs : List ℕ) (x b : ℕ) → chosen (xs ++ [ x ]) b ≡ (chosen xs b || eqb x b)
+chosen-append [] x b = or-false (eqb x b)
+chosen-append (y ∷ xs) x b = ap (λ z. eqb y b || z) (chosen-append xs x b) ∙ sym (or-assoc (eqb y b) (chosen xs b) (eqb x b))
+
+-- One bit is set in one byte.
+pub set-lit : (bloom : List ℕ) (bit b new : ℕ) → length bloom ≡ 256 → bit < 2048 → b < 2048
+    → new ≡ bit_or (get_or bloom (255 - bit / 8) 0) (2 ^ (bit % 8))
+    → lit (set bloom (255 - bit / 8) new) b ≡ (lit bloom b || eqb bit b)
+set-lit bloom bit b new size small few is = elim (same-byte (255 - bit / 8) (255 - b / 8)) [
+    inl one ↦
+        ap (λ k. test_bit (get_or (set bloom (255 - bit / 8) new) k 0) (b % 8)) (sym one)
+        ∙ (ap (λ x. test_bit x (b % 8)) (get_or-set_same bloom (255 - bit / 8) new 0 (omega size) ∙ is)
+        ∙ (test_bit-bit_or (get_or bloom (255 - bit / 8) 0) (2 ^ (bit % 8)) (b % 8)
+        ∙ (ap (λ x. test_bit (get_or bloom (255 - bit / 8) 0) (b % 8) || x)
+                (test_bit-two-pow (bit % 8) (b % 8) ∙ same-bit bit b small few one)
+            ∙ ap (λ k. test_bit (get_or bloom k 0) (b % 8) || eqb bit b) one)))
+  | inr other ↦
+        ap (λ x. test_bit x (b % 8)) (get_or-set-ne bloom (255 - bit / 8) (255 - b / 8) new 0 other)
+        ∙ (sym (or-false (lit bloom b)) ∙ ap (λ x. lit bloom b || x) (sym (apart bit b (λ is. other (ap (λ k. 255 - k / 8) is)))))
+]
+  where
+    same-byte : (i j : ℕ) → (i ≡ j) ⊎ (i ≢ j)
+    same-byte i j = omega
+    apart : (x y : ℕ) → x ≢ y → eqb x y ≡ false
+    apart x y differs = grind
+    same-bit : (x y : ℕ) → x < 2048 → y < 2048 → 255 - x / 8 ≡ 255 - y / 8 → eqb (y % 8) (x % 8) ≡ eqb x y
+    same-bit x y one two byte = elim (same-byte x y) [
+        inl is ↦ yes (y % 8) (x % 8) (ap (λ k. k % 8) (sym is)) ∙ sym (yes x y is)
+      | inr differs ↦ apart (y % 8) (x % 8) (λ is. differs (omega (is, byte, one, two))) ∙ sym (apart x y differs)
+    ]
+      where
+        yes : (x y : ℕ) → x ≡ y → eqb x y ≡ true
+        yes x y is = grind

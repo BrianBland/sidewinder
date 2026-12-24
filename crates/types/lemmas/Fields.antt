@@ -1,0 +1,245 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rlp.specs use Item, bytes, joined, list, rlp, sequence, string
+from Rattle.types.specs use
+    All, AreExtras, Covers, Delegation, Found, HasChain, HasDestination, IsDelegation, IsFees, IsHash, Kind, Took, Transaction, View,
+    access_list, all, bit, blob, body, chain_id, deposit, destination, each, entry_item, extras, fee_market, fees, kind_of, legacy, num,
+    number, part, rest, set_code, signature, type_byte, v_of
+from Rattle.types.specs.Transactions use Suits, chain_mark
+from Rattle.types.specs.Lemmas.Reader use outside, part-is, span_of
+from Rattle.types.specs.Lemmas.Walks use fields-append
+from Rattle.types.types use reader-Span, transaction-TxType
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use replicate, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Option use none, some
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub covers-taken : {front : List ℕ} {old new : View} (span : reader-Span) → Took front old new
+    → span ≡ span_of old.at (new.at - old.at) → Covers old.input span front
+covers-taken {front} {old} {new} span step is =
+    subst (λ x. Covers old.input x front) (sym is) (record {
+      inside = omega (step.at, step.held, ap length step.input);
+      same = part-is old.input old.at (new.at - old.at)
+          ∙ (ap (λ n. take n (drop old.at old.input)) size
+          ∙ (ap (take (length front)) (outside old front (rest new) step.before)
+          ∙ take_left front (rest new ++ drop (old.end - old.at) (drop old.at old.input))));
+    })
+  where
+    size : new.at - old.at ≡ length front
+    size = omega step.at
+
+pub found-covers : {x : List ℕ} {old new : View} {span : reader-Span} → Found span x old new → Covers old.input span x
+found-covers {x} {old} {new} {span} it = record {
+  inside = omega (it.ends, it.took.held, ap length it.took.input);
+  same = ap (λ input. part input span) (sym it.took.input) ∙ it.same;
+}
+
+pub no-bytes-cover : (input : List ℕ) (span : reader-Span) → span ≡ span_of 0 0 → Covers input span []
+no-bytes-cover input span is = subst (λ x. Covers input x []) (sym is) (record { inside = omega; same = refl })
+
+abbrev pub mids : Transaction → List Item
+mids t = [ num t.gas, bytes (destination t.to), num t.value, bytes t.input, list (each entry_item t.entries) ]
+
+both-shape : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit
+    → body kind t ++ signature kind t
+        ≡ num (chain_id t.chain) ∷ num t.nonce ∷ (fees kind t.tip t.price ++ (mids t ++ (extras kind t.blob_price t.hashes t.delegations ++ signature kind t)))
+both-shape legacy t one _ = absurd (one refl)
+both-shape deposit t _ two = absurd (two refl)
+both-shape access_list t _ _ = refl
+both-shape fee_market t _ _ = refl
+both-shape blob t _ _ = refl
+both-shape set_code t _ _ = refl
+
+body-shape : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit
+    → body kind t
+        ≡ num (chain_id t.chain) ∷ num t.nonce ∷ (fees kind t.tip t.price ++ (mids t ++ extras kind t.blob_price t.hashes t.delegations))
+body-shape legacy t one _ = absurd (one refl)
+body-shape deposit t _ two = absurd (two refl)
+body-shape access_list t _ _ = refl
+body-shape fee_market t _ _ = refl
+body-shape blob t _ _ = refl
+body-shape set_code t _ _ = refl
+
+abbrev pub mid_bytes : Transaction → List ℕ → List ℕ
+mid_bytes t more =
+    number t.gas ++ (string (destination t.to) ++ (number t.value ++ (string t.input ++ (rlp (list (each entry_item t.entries)) ++ more))))
+
+-- The content of the outer list of the four typed kinds, in the pieces that the reader takes.
+pub typed-cut : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit
+    → joined (all (body kind t ++ signature kind t))
+        ≡ number (chain_id t.chain) ++ (number t.nonce ++ (joined (all (fees kind t.tip t.price))
+            ++ mid_bytes t (joined (all (extras kind t.blob_price t.hashes t.delegations)) ++ (joined (all (signature kind t)) ++ []))))
+typed-cut kind t one two =
+    ap (λ it. joined (all it)) (both-shape kind t one two)
+    ∙ ap (λ it. number (chain_id t.chain) ++ (number t.nonce ++ it))
+        (fields-append (fees kind t.tip t.price) (mids t ++ (extras kind t.blob_price t.hashes t.delegations ++ signature kind t))
+        ∙ ap (λ it. joined (all (fees kind t.tip t.price)) ++ mid_bytes t it)
+            (fields-append (extras kind t.blob_price t.hashes t.delegations) (signature kind t)
+            ∙ ap (λ it. joined (all (extras kind t.blob_price t.hashes t.delegations)) ++ it) (sym (append-nil (joined (all (signature kind t)))))))
+
+pub body-cut : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit
+    → joined (all (body kind t))
+        ≡ number (chain_id t.chain) ++ (number t.nonce ++ (joined (all (fees kind t.tip t.price))
+            ++ mid_bytes t (joined (all (extras kind t.blob_price t.hashes t.delegations)))))
+body-cut kind t one two =
+    ap (λ it. joined (all it)) (body-shape kind t one two)
+    ∙ ap (λ it. number (chain_id t.chain) ++ (number t.nonce ++ it))
+        (fields-append (fees kind t.tip t.price) (mids t ++ extras kind t.blob_price t.hashes t.delegations))
+
+pub typed-signature : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit → signature kind t ≡ [ bit t.odd, num t.r, num t.s ]
+typed-signature legacy t one _ = absurd (one refl)
+typed-signature deposit t _ two = absurd (two refl)
+typed-signature access_list t _ _ = refl
+typed-signature fee_market t _ _ = refl
+typed-signature blob t _ _ = refl
+typed-signature set_code t _ _ = refl
+
+-- The byte of a type and the list behind it.
+pub after-byte : (kind : Kind) (raw content : List ℕ) → kind ≢ legacy → raw ≡ type_byte kind ++ content → drop 1 raw ≡ content
+after-byte legacy raw content one _ = absurd (one refl)
+after-byte access_list raw content _ is = ap (drop 1) is
+after-byte fee_market raw content _ is = ap (drop 1) is
+after-byte blob raw content _ is = ap (drop 1) is
+after-byte set_code raw content _ is = ap (drop 1) is
+after-byte deposit raw content _ is = ap (drop 1) is
+
+pub behind-byte : (kind : Kind) (raw content : List ℕ) → take 1 raw ≡ type_byte kind → drop 1 raw ≡ content → raw ≡ type_byte kind ++ content
+behind-byte kind raw content first behind =
+    sym (take-append-drop 1 raw) ∙ (ap (λ it. it ++ drop 1 raw) first ∙ ap (λ it. type_byte kind ++ it) behind)
+
+pub suits-fees : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit → Suits kind t → t.tip < 2 ^ 256 → t.price < 2 ^ 256
+    → IsFees kind t.tip t.price
+suits-fees legacy t one _ _ _ _ = absurd (one refl)
+suits-fees deposit t _ two _ _ _ = absurd (two refl)
+suits-fees access_list t _ _ it a b = record { tip_fits = a; price_fits = b; one = λ _. it.1 }
+suits-fees fee_market t _ _ it a b = record { tip_fits = a; price_fits = b; one = λ is. absurd (grind only is) }
+suits-fees blob t _ _ it a b = record { tip_fits = a; price_fits = b; one = λ is. absurd (grind only is) }
+suits-fees set_code t _ _ it a b = record { tip_fits = a; price_fits = b; one = λ is. absurd (grind only is) }
+
+pub suits-extras : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit → Suits kind t → t.blob_price < 2 ^ 256
+    → All IsHash t.hashes → All IsDelegation t.delegations → AreExtras kind t.blob_price t.hashes t.delegations
+suits-extras legacy t one _ _ _ _ _ = absurd (one refl)
+suits-extras deposit t _ two _ _ _ _ = absurd (two refl)
+suits-extras access_list t _ _ it a b c = record {
+  blob_price_fits = a; are_hashes = b; are_delegations = c; no_blobs = λ _. it.2; no_delegations = λ _. it.3 }
+suits-extras fee_market t _ _ it a b c = record {
+  blob_price_fits = a; are_hashes = b; are_delegations = c; no_blobs = λ _. it.1; no_delegations = λ _. it.2 }
+suits-extras blob t _ _ it a b c = record {
+  blob_price_fits = a; are_hashes = b; are_delegations = c; no_blobs = λ other. absurd (other refl); no_delegations = λ _. it.2 }
+suits-extras set_code t _ _ it a b c = record {
+  blob_price_fits = a; are_hashes = b; are_delegations = c; no_blobs = λ _. it.2; no_delegations = λ other. absurd (other refl) }
+
+pub typed-suits : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit → HasChain t.chain → IsFees kind t.tip t.price
+    → AreExtras kind t.blob_price t.hashes t.delegations → ((kind ≡ blob) ⊎ (kind ≡ set_code) → HasDestination t.to)
+    → t.source ≡ replicate 32 0 → t.from_address ≡ replicate 20 0 → t.mint ≡ 0 → t.system ≡ false → Suits kind t
+typed-suits legacy t one _ _ _ _ _ _ _ _ _ = absurd (one refl)
+typed-suits deposit t _ two _ _ _ _ _ _ _ _ = absurd (two refl)
+typed-suits access_list t _ _ chain paid extra _ a b c d =
+    let none : (t.blob_price ≡ 0) × (t.hashes ≡ []) = extra.no_blobs (λ is. grind only is) in
+    (chain, paid.one refl, none, extra.no_delegations (λ is. grind only is), (a, b, c, d))
+typed-suits fee_market t _ _ chain paid extra _ a b c d =
+    let none : (t.blob_price ≡ 0) × (t.hashes ≡ []) = extra.no_blobs (λ is. grind only is) in
+    (chain, none, extra.no_delegations (λ is. grind only is), (a, b, c, d))
+typed-suits blob t _ _ chain paid extra to a b c d =
+    (chain, to (inl refl), extra.no_delegations (λ is. grind only is), (a, b, c, d))
+typed-suits set_code t _ _ chain paid extra to a b c d =
+    let none : (t.blob_price ≡ 0) × (t.hashes ≡ []) = extra.no_blobs (λ is. grind only is) in
+    (chain, to (inr refl), none, (a, b, c, d))
+
+pub needs-destination : (kind : Kind) (t : Transaction) → (kind ≡ blob) ⊎ (kind ≡ set_code) → Suits kind t → HasDestination t.to
+needs-destination blob t _ it = it.1
+needs-destination set_code t _ it = it.1
+needs-destination legacy t is _ = absurd (elim is [ inl a ↦ grind only a | inr b ↦ grind only b ])
+needs-destination access_list t is _ = absurd (elim is [ inl a ↦ grind only a | inr b ↦ grind only b ])
+needs-destination fee_market t is _ = absurd (elim is [ inl a ↦ grind only a | inr b ↦ grind only b ])
+needs-destination deposit t is _ = absurd (elim is [ inl a ↦ grind only a | inr b ↦ grind only b ])
+
+pub typed-chain : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit → Suits kind t → HasChain t.chain
+typed-chain legacy t one _ _ = absurd (one refl)
+typed-chain deposit t _ two _ = absurd (two refl)
+typed-chain access_list t _ _ it = it.0
+typed-chain fee_market t _ _ it = it.0
+typed-chain blob t _ _ it = it.0
+typed-chain set_code t _ _ it = it.0
+
+pub typed-mark : (kind : Kind) (chain : Option ℕ) (odd : Bool) → kind ≢ legacy → chain_mark kind chain odd ≡ chain_id chain
+typed-mark legacy chain odd one = absurd (one refl)
+typed-mark access_list _ _ _ = refl
+typed-mark fee_market _ _ _ = refl
+typed-mark blob _ _ _ = refl
+typed-mark set_code _ _ _ = refl
+typed-mark deposit _ _ _ = refl
+
+pub v-new : (w : ℕ) → (w + 35 ≡ v_of (Some (w / 2)) (eqb (w % 2) 1)) × (w % 2 ≡ cond (eqb (w % 2) 1) 1 0)
+v-new w = by_rest (w % 2) refl
+  where
+    by_rest : (m : ℕ) → m ≡ w % 2 → (w + 35 ≡ v_of (Some (w / 2)) (eqb m 1)) × (m ≡ cond (eqb m 1) 1 0)
+    by_rest zero is = (omega is, refl)
+    by_rest (suc zero) is = (omega is, refl)
+    by_rest (suc (suc m)) is = absurd (omega is)
+
+pub v-good : (chain : Option ℕ) (odd : Bool) → (v_of chain odd ≡ 27) ⊎ (v_of chain odd ≡ 28) ⊎ (35 ≤ v_of chain odd)
+v-good None true = inr (inl refl)
+v-good None false = inl refl
+v-good (Some id) odd = inr (inr omega)
+
+abbrev pub NoExtras : Kind → Type 0
+NoExtras kind = (p : ℕ) (h : List (List ℕ)) (d : List Delegation) → extras kind p h d ≡ []
+
+pub plain-kind : (ty : transaction-TxType)
+    → (ty ≡ transaction-TxType.Legacy) ⊎ (ty ≡ transaction-TxType.Eip2930) ⊎ (ty ≡ transaction-TxType.Eip1559) ⊎ (ty ≡ transaction-TxType.Deposit)
+    → NoExtras (kind_of ty) × (kind_of ty ≢ blob) × (kind_of ty ≢ set_code)
+plain-kind transaction-TxType.Legacy _ = (λ _ _ _. refl, (λ is. grind only is), (λ is. grind only is))
+plain-kind transaction-TxType.Eip2930 _ = (λ _ _ _. refl, (λ is. grind only is), (λ is. grind only is))
+plain-kind transaction-TxType.Eip1559 _ = (λ _ _ _. refl, (λ is. grind only is), (λ is. grind only is))
+plain-kind transaction-TxType.Deposit _ = (λ _ _ _. refl, (λ is. grind only is), (λ is. grind only is))
+plain-kind transaction-TxType.Eip4844 is = absurd (grind only is)
+plain-kind transaction-TxType.Eip7702 is = absurd (grind only is)
+
+pub nothing-taken : (view : View) → view.at ≤ view.end → view.at ≤ length view.input → Took [] view view
+nothing-taken view within held = record {
+  before = refl; input = refl; end = refl; at = omega; inside = within; held = held }
+
+pub carried : {a raw x : List ℕ} {span : reader-Span} → a ≡ raw → Covers a span x → Covers raw span x
+carried {x = x} {span = span} is it = subst (λ y. Covers y span x) is it
+
+-- `typed-cut` with the signature written out.
+pub typed-pieces : (kind : Kind) (t : Transaction) → kind ≢ legacy → kind ≢ deposit
+    → joined (all (body kind t ++ signature kind t))
+        ≡ number (chain_id t.chain) ++ (number t.nonce ++ (joined (all (fees kind t.tip t.price))
+            ++ mid_bytes t (joined (all (extras kind t.blob_price t.hashes t.delegations)) ++ (joined (all [ bit t.odd, num t.r, num t.s ]) ++ []))))
+typed-pieces kind t one two =
+    typed-cut kind t one two
+    ∙ ap (λ it. number (chain_id t.chain) ++ (number t.nonce ++ (joined (all (fees kind t.tip t.price))
+            ++ mid_bytes t (joined (all (extras kind t.blob_price t.hashes t.delegations)) ++ (joined (all it) ++ [])))))
+        (typed-signature kind t one two)
+
+pub chain-back : (chain : Option ℕ) → HasChain chain → chain ≡ Some (chain_id chain)
+chain-back None it = absurd it
+chain-back (Some _) _ = refl
+
+pub no-destination : (to : Option (List ℕ)) → elim to [ some _ ↦ false | none ↦ true ] ≡ true → HasDestination to → ⊥
+no-destination None _ it = it
+no-destination (Some _) is _ = absurd (grind only is)
+
+pub has-destination : (to : Option (List ℕ)) → elim to [ some _ ↦ false | none ↦ true ] ≡ false → HasDestination to
+has-destination None is = absurd (grind only is)
+has-destination (Some _) _ = tt
+
+pub old-mark : (v : ℕ) → (v ≡ 27) ⊎ (v ≡ 28) → (v ≡ v_of None (eqb v 28)) × ((v - 27) % 2 ^ 8 ≡ cond (eqb v 28) 1 0)
+old-mark v (inl is) = subst (λ n. (n ≡ v_of None (eqb n 28)) × ((n - 27) % 2 ^ 8 ≡ cond (eqb n 28) 1 0)) (sym is) (refl, refl)
+old-mark v (inr is) = subst (λ n. (n ≡ v_of None (eqb n 28)) × ((n - 27) % 2 ^ 8 ≡ cond (eqb n 28) 1 0)) (sym is) (refl, refl)
+
+pub new-mark : (v w : ℕ) → 35 ≤ v → w ≡ v - 35
+    → (v ≡ v_of (Some (w / 2)) (eqb (w % 2) 1)) × ((w % 2) % 2 ^ 8 ≡ cond (eqb (w % 2) 1) 1 0)
+new-mark v w high is =
+    let whole : (w + 35 ≡ v_of (Some (w / 2)) (eqb (w % 2) 1)) × (w % 2 ≡ cond (eqb (w % 2) 1) 1 0) = v-new w in
+    let small : (w % 2) % 2 ^ 8 ≡ w % 2 = omega in
+    (omega (high, is, whole.0), small ∙ whole.1)
+
+pub known-mark : (chain : Option ℕ) (odd : Bool) (v : ℕ) → v ≡ v_of chain odd → v ≢ 27 → v ≢ 28 → v < 35 → ⊥
+known-mark chain odd v is one two low = elim (v-good chain odd) [
+    inl a ↦ one (is ∙ a)
+  | inr (inl b) ↦ two (is ∙ b)
+  | inr (inr c) ↦ omega (is, c, low) ]

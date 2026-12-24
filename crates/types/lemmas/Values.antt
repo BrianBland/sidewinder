@@ -1,0 +1,171 @@
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use all_bytes, no_leading_zero, scalar, string, trimmed
+from Rattle.rlp.specs.Lemmas.Answers use bytes-drop, bytes-take
+from Rattle.rlp.specs.Lemmas.Decoding use of-next
+from Rattle.rlp.specs.Lemmas.Digits use below, byte_count-most, length-scalar, scalar_back, scalar_is
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-zero
+from Rattle.rlp.specs.Lemmas.Lists use at_dropped, taken_next
+from Rattle.rlp.specs.Lemmas.Scalars use Copying, copying-done, copying-next, empty-scalar, word-value
+from Rattle.rlp.specs.Lemmas.Unique use scalar-same
+from Rattle.types.specs use Found, Took, View, number, part, rest
+from Rattle.types.specs.Lemmas.Reader use part-is, span_of
+from Rattle.types.types use reader-Span
+from RattleGenerated.Prelude use Bool, List, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use mul-two-pow-bit_or, two-pow-le-two-pow
+from native.List use get_elem?, length-drop, length-take, replicate, set, take_of_length-le
+from native.Nat use mod-eq_of_lt, pow-add, zero-add
+from std.Option use some, some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub part-bytes : (input : List ℕ) (span : reader-Span) → all_bytes input → all_bytes (part input span)
+part-bytes input span each = bytes-drop span.offset (take (span.offset + span.len) input) (bytes-take (span.offset + span.len) input each)
+
+pub part-size : (input : List ℕ) (span : reader-Span) → span.offset + span.len ≤ length input → length (part input span) ≡ span.len
+part-size input span inside =
+    omega (length-drop span.offset (take (span.offset + span.len) input), length-take (span.offset + span.len) input, inside)
+
+pub kept : (n i : ℕ) (xs : List ℕ) {x : ℕ} → i < n → get_elem? xs i ≡ some x → get_elem? (take n xs) i ≡ some x
+kept zero i xs less _ = absurd (omega less)
+kept (suc n) i [] _ here = here
+kept (suc n) zero (y ∷ xs) _ here = here
+kept (suc n) (suc i) (y ∷ xs) less here = kept n i xs (omega less) here
+
+pub in-part : (input : List ℕ) (span : reader-Span) (i : ℕ) {x : ℕ} → i < span.len
+    → get_elem? input (span.offset + i) ≡ some x → get_elem? (part input span) i ≡ some x
+in-part input span i {x} less here =
+    subst (λ it. get_elem? it i ≡ some x) (sym (part-is input span.offset span.len))
+        (kept span.len i (drop span.offset input) less (at_dropped input span.offset i here))
+
+most-taken : (i : ℕ) (t : List ℕ) → length (take i t) ≤ i
+most-taken i t = omega (length-take i t)
+
+-- One more digit goes into a number of `width` bits that still has room for it.
+pub push : (width : ℕ) (t : List ℕ) (i j x v : ℕ) → all_bytes t → 8 * i + 8 ≤ width → j ≡ i + 1 → get_elem? t i ≡ some x
+    → x < 2 ^ 8 → v ≡ of_big_endian (take i t) → bit_or ((v * 2 ^ 8) % 2 ^ width) x ≡ of_big_endian (take j t)
+push width t i j x v each few next here small now =
+    let step : suc i ≡ j = omega next in
+    let bound : of_big_endian (take i t) < 2 ^ (8 * i)
+          = omega (below (take i t) (bytes-take i t each), two-pow-le-two-pow (8 * length (take i t)) (8 * i) (omega (most-taken i t))) in
+    let room : of_big_endian (take i t) * 2 ^ 8 < 2 ^ width
+          = omega (bound, pow-add 2 (8 * i) 8, two-pow-le-two-pow (8 * i + 8) width few) in
+    ap (λ n. bit_or ((n * 2 ^ 8) % 2 ^ width) x) now
+    ∙ (ap (λ n. bit_or n x) (mod-eq_of_lt room)
+    ∙ (mul-two-pow-bit_or 8 (of_big_endian (take i t)) x small
+    ∙ (sym (of-next (take i t) x)
+    ∙ ap of_big_endian (sym (taken_next t i here) ∙ ap (λ k. take k t) step))))
+
+pub all-taken : (input : List ℕ) (span : reader-Span) (i v : ℕ) → span.offset + span.len ≤ length input → span.len ≤ i
+    → v ≡ of_big_endian (take i (part input span)) → v ≡ of_big_endian (part input span)
+all-taken input span i v inside all now =
+    now ∙ ap of_big_endian (take_of_length-le (part input span) (omega (part-size input span inside, all)))
+
+pub narrow : (width : ℕ) (input : List ℕ) (span : reader-Span) → all_bytes input → span.offset + span.len ≤ length input
+    → 8 * span.len ≤ width → of_big_endian (part input span) < 2 ^ width
+narrow width input span each inside few =
+    omega (below (part input span) (part-bytes input span each), part-size input span inside,
+        two-pow-le-two-pow (8 * length (part input span)) width (omega (part-size input span inside, few)))
+
+pub counted : (taken : List ℕ) (n : ℕ) {old new : View} → all_bytes taken → no_leading_zero taken → n ≡ of_big_endian taken
+    → Took (string taken) old new → Took (number n) old new
+counted taken n {old} {new} each shortest is step =
+    subst (λ it. Took (string it) old new) (sym (scalar_back taken each shortest) ∙ ap scalar (sym is)) step
+
+pub only-number : (taken : List ℕ) (n m : ℕ) → m ≡ of_big_endian taken → taken ≡ scalar n → m ≡ n
+only-number taken n m is same = is ∙ (ap of_big_endian same ∙ (scalar_is n).value)
+
+pub copy-next : (p : List ℕ) (pad i j width x at : ℕ) (word : List ℕ) → pad + i < width → j ≡ i + 1 → at ≡ pad + i
+    → get_elem? p i ≡ some x → Copying p pad i width word → Copying p pad j width (set word at x)
+copy-next p pad i j width x at word inside next here found now =
+    subst (λ k. Copying p pad k width (set word at x)) (sym next)
+        (subst (λ k. Copying p pad (i + 1) width (set word k x)) (sym here) (copying-next p pad i width x word inside found now))
+
+pub whole-copy : (p word : List ℕ) (i width : ℕ) → width ≤ i → i ≤ width → length p ≡ width → Copying p 0 i width word → word ≡ p
+unfolding replicate
+whole-copy p word i width all most size now = copying-done p 0 i width word (omega (all, most, size)) (omega size) now
+
+pub whole-word : (p word : List ℕ) (pad i : ℕ) → all_bytes p → length p ≤ i → i ≤ length p → pad + length p ≡ 32
+    → Copying p pad i 32 word → word ≡ big_endian 32 (of_big_endian p)
+whole-word p word pad i each all most size now =
+    copying-done p pad i 32 word (omega (all, most)) size now ∙ word-value p 32 pad each size
+
+pub nothing-is : (span : reader-Span) (input : List ℕ) → span.len ≡ 0 → span.offset + span.len ≤ length input → part input span ≡ []
+nothing-is span input none inside = by_size (part input span) (part-size input span inside ∙ none)
+  where
+    by_size : (it : List ℕ) → length it ≡ 0 → it ≡ []
+    by_size [] _ = refl
+    by_size (_ ∷ _) size = absurd (omega size)
+
+pub one-is : (span : reader-Span) (input : List ℕ) (x : ℕ) → span.len ≡ 1 → span.offset + span.len ≤ length input
+    → get_elem? input span.offset ≡ some x → part input span ≡ x ∷ []
+one-is span input x one inside here =
+    let same : span.offset ≡ span.offset + 0 = omega in
+    by_size (part input span) (part-size input span inside ∙ one)
+    (in-part input span 0 (omega one) (subst (λ k. get_elem? input k ≡ some x) same here))
+  where
+    by_size : (it : List ℕ) → length it ≡ 1 → get_elem? it 0 ≡ some x → it ≡ x ∷ []
+    by_size (y ∷ []) _ found = grind
+    by_size [] size _ = absurd (omega size)
+    by_size (_ ∷ _ ∷ _) size _ = absurd (omega size)
+
+-- A span that a reader found, and what the input is made of: enough to know the bytes it names.
+pub moved-part : {old mid : View} {span : reader-Span} {x : List ℕ} → Found span x old mid
+    → (part mid.input span ≡ x) × (span.offset + span.len ≤ length mid.input) × (part old.input span ≡ x)
+moved-part {old} {mid} {span} found =
+    (found.same, omega (found.ends, found.took.held), ap (λ it. part it span) (sym found.took.input) ∙ found.same)
+
+pub number-found : (width i v : ℕ) (old mid new : View) (span : reader-Span) → new ≡ mid → all_bytes mid.input
+    → Found span (part old.input span) old mid → no_leading_zero (part old.input span) → 8 * span.len ≤ width → span.len ≤ i
+    → v ≡ of_big_endian (take i (part mid.input span)) → (v < 2 ^ width) × Took (number v) old new
+number-found width i v old mid new span end each found shortest few all now =
+    let at : (part mid.input span ≡ part old.input span) × (span.offset + span.len ≤ length mid.input) × (part old.input span ≡ part old.input span)
+          = moved-part found in
+    let is : v ≡ of_big_endian (part mid.input span) = all-taken mid.input span i v at.1 all now in
+    (subst (λ n. n < 2 ^ width) (sym is) (narrow width mid.input span each at.1 few),
+    subst (λ it. Took (number v) old it) (sym end)
+        (counted (part old.input span) v (subst all_bytes at.0 (part-bytes mid.input span each)) shortest (is ∙ ap of_big_endian at.0) found.took))
+
+pub number-only : (i v n : ℕ) (old mid : View) (span : reader-Span) → Found span (scalar n) old mid → span.len ≤ i
+    → v ≡ of_big_endian (take i (part mid.input span)) → v ≡ n
+number-only i v n old mid span found all now =
+    all-taken mid.input span i v (moved-part found).1 all now ∙ (ap of_big_endian found.same ∙ (scalar_is n).value)
+
+pub scalar-few : (n k : ℕ) → n < 2 ^ (8 * k) → length (scalar n) ≤ k
+scalar-few n k small = omega (length-scalar n, byte_count-most n k small)
+
+pub first-in : (input : List ℕ) (span : reader-Span) {x : ℕ} → span.len ≢ 0 → get_elem? input span.offset ≡ some x
+    → get_elem? (part input span) 0 ≡ some x
+first-in input span {x} full here =
+    let same : span.offset ≡ span.offset + 0 = omega in
+    in-part input span 0 (omega full) (subst (λ k. get_elem? input k ≡ some x) same here)
+
+pub starts-zero : (p : List ℕ) → get_elem? p 0 ≡ some 0 → no_leading_zero p → ⊥
+starts-zero [] here _ = absurd grind
+starts-zero (y ∷ p) here shortest = shortest (some_inj.0 here)
+
+pub scalar-one : scalar 1 ≡ 1 ∷ []
+scalar-one = scalar_back (1 ∷ []) (omega, tt) (omega)
+
+pub flag-is : (b c : Bool) → scalar (cond b 1 0) ≡ scalar (cond c 1 0) → c ≡ b
+flag-is true true _ = refl
+flag-is false false _ = refl
+flag-is true false same = absurd (omega (scalar-same 1 0 same))
+flag-is false true same = absurd (omega (scalar-same 0 1 same))
+
+pub trimmed-scalar : (digits : List ℕ) (n : ℕ) → all_bytes digits → of_big_endian digits ≡ n → trimmed digits ≡ scalar n
+trimmed-scalar [] n _ is = sym scalar-zero ∙ ap scalar is
+trimmed-scalar (zero ∷ t) n each is = trimmed-scalar t n each.1 (grind only is)
+trimmed-scalar (suc x ∷ t) n each is =
+    let some-digit : eqb (suc x) 0 ≡ false = grind in
+    ap (λ b. cond b (trimmed t) (suc x ∷ t)) some-digit
+    ∙ (sym (scalar_back (suc x ∷ t) each omega) ∙ ap scalar is)
+
+pub not-a-flag : (b : Bool) (input : List ℕ) (span : reader-Span) → span.offset + span.len ≤ length input
+    → part input span ≡ scalar (cond b 1 0) → span.len ≢ 0
+    → (span.len ≢ 1) ⊎ ((x : ℕ) × (get_elem? input span.offset ≡ some x) × (x ≢ 1)) → ⊥
+not-a-flag false input span inside is full _ =
+    full (sym (part-size input span inside) ∙ ap length (is ∙ scalar-zero))
+not-a-flag true input span inside is full (inl other) =
+    other (sym (part-size input span inside) ∙ ap length (is ∙ scalar-one))
+not-a-flag true input span inside is full (inr (x, here, other)) =
+    other (some_inj.0 (sym (first-in input span full here) ∙ ap (λ it. get_elem? it 0) (is ∙ scalar-one)))

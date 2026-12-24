@@ -1,7 +1,9 @@
+#![dialect(Rust)]
 use crate::deps;
 use crate::deps::U256;
 use crate::error::Error;
 use crate::reader::Reader;
+use crate::transaction::open_fields;
 
 pub struct Header<'a> {
     pub parent_hash: [u8; 32],
@@ -28,7 +30,10 @@ pub struct Header<'a> {
 }
 
 impl<'a> Header<'a> {
-    pub fn optional_field_count(&self) -> usize {
+    #[total]
+    pub fn optional_field_count(&self) -> usize
+        ensures { result ≡ length (specs.later_fields (specs.header_of self.now)) }
+    {
         if self.base_fee.is_none() {
             return 0;
         }
@@ -50,7 +55,11 @@ impl<'a> Header<'a> {
         6
     }
 
-    pub fn optional_fields_form_prefix(&self) -> bool {
+    #[total]
+    pub fn optional_fields_form_prefix(&self) -> bool
+        ensures yes { result ≡ true → specs.InOrder (specs.header_of self.now) }
+        ensures no { result ≡ false → specs.InOrder (specs.header_of self.now) → ⊥ }
+    {
         let mut present: usize = 0;
         if self.base_fee.is_some() {
             present += 1;
@@ -73,7 +82,10 @@ impl<'a> Header<'a> {
         present == self.optional_field_count()
     }
 
-    fn encode_optional_fields(&self, payload: &mut Vec<u8>) {
+    #[total]
+    fn encode_optional_fields(&self, payload: &mut Vec<u8>)
+        ensures { payload.new ≡ payload.old ++ specs.joined (specs.all (specs.later_fields (specs.header_of self.now))) }
+    {
         match self.base_fee {
             None => {
                 return;
@@ -124,7 +136,10 @@ impl<'a> Header<'a> {
         }
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    #[total]
+    pub fn encode(&self, out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ specs.header_wire (specs.header_of self.now) }
+    {
         let mut payload: Vec<u8> = Vec::with_capacity(640);
         deps::put_bytes(&mut payload, self.parent_hash.as_slice());
         deps::put_bytes(&mut payload, self.ommers_hash.as_slice());
@@ -152,7 +167,48 @@ impl<'a> Header<'a> {
     }
 }
 
-fn fixed_span<const N: usize>(raw: &[u8], reader: &mut Reader) -> Result<[u8; N], Error> {
+#[inline(always)]
+#[total]
+fn later_word<'a>(fields: &mut Reader<'a>) -> Result<Option<U256>, Error>
+    ensures sound { (it : _) → specs.Kept fields.old → result ≡ Ok it → specs.Within (2 ^ 256) (specs.amount it) × specs.Took (specs.later specs.num (specs.amount it)) fields.old fields.new × (specs.amount it ≡ None → specs.rest fields.new ≡ []) }
+    ensures complete { (it : Option ℕ) (more : List ℕ) → specs.Within (2 ^ 256) it → (it ≡ None → more ≡ []) → specs.Kept fields.old → specs.rest fields.old ≡ specs.later specs.num it ++ more → (out : _) × (result ≡ Ok out) × (specs.amount out ≡ it) × (specs.rest fields.new ≡ more) }
+{
+    if fields.is_done() {
+        return Ok(None);
+    }
+    Ok(Some(fields.word()?))
+}
+
+#[inline(always)]
+#[total]
+fn later_u64<'a>(fields: &mut Reader<'a>) -> Result<Option<u64>, Error>
+    ensures sound { (it : Option ℕ) → specs.Kept fields.old → result ≡ Ok it → specs.Within (2 ^ 64) it × specs.Took (specs.later specs.num it) fields.old fields.new × (it ≡ None → specs.rest fields.new ≡ []) }
+    ensures complete { (it : Option ℕ) (more : List ℕ) → specs.Within (2 ^ 64) it → (it ≡ None → more ≡ []) → specs.Kept fields.old → specs.rest fields.old ≡ specs.later specs.num it ++ more → (result ≡ Ok it) × (specs.rest fields.new ≡ more) }
+{
+    if fields.is_done() {
+        return Ok(None);
+    }
+    Ok(Some(fields.u64()?))
+}
+
+#[inline(always)]
+#[total]
+fn later_hash<'a>(fields: &mut Reader<'a>) -> Result<Option<[u8; 32]>, Error>
+    ensures sound { (it : Option (List ℕ)) → specs.Kept fields.old → result ≡ Ok it → specs.Sized 32 it × specs.Took (specs.later specs.bytes it) fields.old fields.new × (it ≡ None → specs.rest fields.new ≡ []) }
+    ensures complete { (it : Option (List ℕ)) (more : List ℕ) → specs.Sized 32 it → (it ≡ None → more ≡ []) → specs.Kept fields.old → specs.rest fields.old ≡ specs.later specs.bytes it ++ more → (result ≡ Ok it) × (specs.rest fields.new ≡ more) }
+{
+    if fields.is_done() {
+        return Ok(None);
+    }
+    Ok(Some(fields.hash()?))
+}
+
+#[total]
+fn fixed_span<'a, const N: usize>(raw: &'a [u8], reader: &mut Reader<'a>) -> Result<[u8; N], Error>
+    requires { raw.now ≡ reader.old.input }
+    ensures sound { (it : List ℕ) → result ≡ Ok it → (length it ≡ N) × specs.Took (specs.string it) reader.old reader.new }
+    ensures complete { (it more : List ℕ) → length it ≡ N → specs.rest reader.old ≡ specs.string it ++ more → (result ≡ Ok it) × (specs.rest reader.new ≡ more) }
+{
     let span = reader.string()?;
     if span.len != N {
         return Err(Error::WrongLength);
@@ -162,10 +218,12 @@ fn fixed_span<const N: usize>(raw: &[u8], reader: &mut Reader) -> Result<[u8; N]
     Ok(out)
 }
 
-pub fn decode_header<'a>(raw: &'a [u8]) -> Result<Header<'a>, Error> {
-    let mut outer = Reader::new(raw, 0, raw.len());
-    let mut fields = outer.list()?;
-    outer.finish()?;
+#[total]
+pub fn decode_header<'a>(raw: &'a [u8]) -> Result<Header<'a>, Error>
+    ensures sound { (h : _) → result ≡ Ok h → specs.IsHeader (specs.header_of h) × specs.InOrder (specs.header_of h) × (raw.now ≡ specs.header_wire (specs.header_of h)) }
+    ensures complete { (t : specs.Header) → specs.IsHeader t → specs.InOrder t → raw.now ≡ specs.header_wire t → (h : _) × (result ≡ Ok h) }
+{
+    let mut fields = open_fields(raw, 0)?;
     let parent_hash = fields.hash()?;
     let ommers_hash = fields.hash()?;
     let beneficiary = fields.address()?;
@@ -178,15 +236,16 @@ pub fn decode_header<'a>(raw: &'a [u8]) -> Result<Header<'a>, Error> {
     let gas_limit = fields.u64()?;
     let gas_used = fields.u64()?;
     let timestamp = fields.u64()?;
-    let extra_data = fields.string()?.of(raw);
+    let extra = fields.string()?;
+    let extra_data = extra.of(raw);
     let mix_hash = fields.hash()?;
     let nonce = fixed_span::<8>(raw, &mut fields)?;
-    let base_fee = if fields.is_done() { None } else { Some(fields.word()?) };
-    let withdrawals_root = if fields.is_done() { None } else { Some(fields.hash()?) };
-    let blob_gas_used = if fields.is_done() { None } else { Some(fields.u64()?) };
-    let excess_blob_gas = if fields.is_done() { None } else { Some(fields.u64()?) };
-    let parent_beacon_block_root = if fields.is_done() { None } else { Some(fields.hash()?) };
-    let requests_hash = if fields.is_done() { None } else { Some(fields.hash()?) };
+    let base_fee = later_word(&mut fields)?;
+    let withdrawals_root = later_hash(&mut fields)?;
+    let blob_gas_used = later_u64(&mut fields)?;
+    let excess_blob_gas = later_u64(&mut fields)?;
+    let parent_beacon_block_root = later_hash(&mut fields)?;
+    let requests_hash = later_hash(&mut fields)?;
     fields.finish()?;
     Ok(Header {
         parent_hash,

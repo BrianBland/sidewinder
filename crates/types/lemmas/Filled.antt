@@ -1,0 +1,176 @@
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.rlp.specs use scalar, string
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-most
+from Rattle.types.specs use all_lit, bloom_bits, chosen, lit, number
+from Rattle.types.specs.Lemmas.Blooms use chosen-append, or-assoc, set-lit
+from Rattle.types.specs.Lemmas.Receipts use next-taken
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use
+    bit_and-one, test_bit, test_bit-bit_or, test_bit-div-two-pow, mul-two-pow-bit_or, bit_and-two-pow-sub-one
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length-set, replicate, set, take-append, take-append_of_le, take_of_length-le
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.List use append-nil, append_assoc
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An array of `width` numbers whose first `i` are those of `xs`, and the rest nought.
+abbrev pub filled : (xs : List ℕ) (i width : ℕ) → List ℕ
+filled xs i width = take i xs ++ replicate (width - i) 0
+
+pub filled-next : (xs : List ℕ) (i j width : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → j ≡ i + 1 → i < width
+    → set (filled xs i width) i x ≡ filled xs j width
+unfolding replicate
+filled-next [] i j width here next room = absurd (grind only here)
+filled-next (y ∷ xs) i j zero here next room = absurd (omega room)
+filled-next (y ∷ xs) zero j (suc width) {x} here next room =
+    let same : y ≡ x = grind only here in
+    let one : 1 ≡ j = omega next in
+    let all : suc width - 0 ≡ suc width = omega in
+    let less : width ≡ suc width - 1 = omega in
+    ap (λ k. set (replicate k 0) 0 x) all ∙ (ap (λ z. z ∷ replicate width 0) (sym same)
+        ∙ (ap (λ k. y ∷ replicate k 0) less ∙ ap (λ k. filled (y ∷ xs) k (suc width)) one))
+filled-next (y ∷ xs) (suc i) j (suc width) {x} here next room =
+    let one : suc (i + 1) ≡ j = omega next in
+    let less : suc width - suc i ≡ width - i = omega in
+    let least : width - (i + 1) ≡ suc width - suc (i + 1) = omega in
+    ap (λ k. y ∷ set (take i xs ++ replicate k 0) i x) less
+    ∙ (ap (λ r. y ∷ r) (filled-next xs i (i + 1) width here refl (omega room))
+    ∙ ap (λ k. y ∷ (take (i + 1) xs ++ replicate k 0)) least) ∙ ap (λ k. filled (y ∷ xs) k (suc width)) one
+
+pub all-filled : (xs : List ℕ) (i : ℕ) → length xs ≤ i → i ≤ length xs → filled xs i (length xs) ≡ xs
+unfolding replicate
+all-filled xs i most least =
+    let none : length xs - i ≡ 0 = omega most in
+    ap (λ k. take i xs ++ replicate k 0) none ∙ (append-nil (take i xs) ∙ take_of_length-le xs most)
+
+pub four-filled : (xs : List ℕ) (i : ℕ) → i ≤ 4 → i ≤ length xs → (4 ≤ i) ⊎ (length xs ≤ i) → filled xs i 4 ≡ take 4 (xs ++ [ 0, 0, 0, 0 ])
+unfolding replicate
+four-filled xs i few inside (inl all) =
+    let four : i ≡ 4 = omega (few, all) in
+    ap (λ k. filled xs k 4) four ∙ (append-nil (take 4 xs) ∙ sym (take-append_of_le 4 xs [ 0, 0, 0, 0 ] (omega (all, inside))))
+four-filled xs i few inside (inr all) =
+    let is : i ≡ length xs = omega (all, inside) in
+    ap (λ k. filled xs k 4) is
+    ∙ (ap (λ y. y ++ replicate {A = ℕ} (4 - length xs) 0) (take_of_length-le xs {i = length xs} omega ∙ sym (take_of_length-le xs {i = 4} (omega (few, is))))
+    ∙ (ap (λ y. take 4 xs ++ y) (noughts (4 - length xs) omega) ∙ sym (take-append 4 xs [ 0, 0, 0, 0 ])))
+  where
+    noughts : (k : ℕ) → k ≤ 4 → replicate {A = ℕ} k 0 ≡ take k [ 0, 0, 0, 0 ]
+    noughts zero _ = refl
+    noughts (suc zero) _ = refl
+    noughts (suc (suc zero)) _ = refl
+    noughts (suc (suc (suc zero))) _ = refl
+    noughts (suc (suc (suc (suc zero)))) _ = refl
+    noughts (suc (suc (suc (suc (suc k))))) most = absurd (omega most)
+
+pub lit-next : (bloom : List ℕ) (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x
+    → all_lit bloom (take i xs) ≡ true → lit bloom (x % 2048) ≡ true → all_lit bloom (take (suc i) xs) ≡ true
+lit-next bloom [] i here before now = absurd (grind only here)
+lit-next bloom (y ∷ xs) zero here before now = grind only (here, now)
+lit-next bloom (y ∷ xs) (suc i) here before now = grind only (lit-next bloom xs i here (grind only before) now, before)
+
+pub lit-stop : (bloom : List ℕ) (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x
+    → lit bloom (x % 2048) ≡ false → all_lit bloom xs ≡ false
+lit-stop bloom [] i here now = absurd (grind only here)
+lit-stop bloom (y ∷ xs) zero here now = grind only (here, now)
+lit-stop bloom (y ∷ xs) (suc i) here now = grind only (lit-stop bloom xs i here now)
+
+pub chosen-next : (xs : List ℕ) (i j b : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → j ≡ i + 1
+    → chosen (take j xs) b ≡ (chosen (take i xs) b || eqb x b)
+chosen-next xs i j b {x} here next =
+    let one : j ≡ suc i = omega next in
+    ap (λ k. chosen (take k xs) b) one ∙ (ap (λ ys. chosen ys b) (next-taken xs i here) ∙ chosen-append (take i xs) x b)
+
+pub set-next : (old bloom xs : List ℕ) (i j x new b : ℕ) → length bloom ≡ 256 → get_elem? xs i ≡ some x → x < 2048 → j ≡ i + 1
+    → new ≡ bit_or (get_or bloom (255 - x / 8) 0) (2 ^ (x % 8)) → b < 2048
+    → lit bloom b ≡ (lit old b || chosen (take i xs) b)
+    → lit (set bloom (255 - x / 8) new) b ≡ (lit old b || chosen (take j xs) b)
+set-next old bloom xs i j x new b size here small next is few before =
+    set-lit bloom x b new size small few is
+    ∙ (ap (λ c. c || eqb x b) before
+    ∙ (or-assoc (lit old b) (chosen (take i xs) b) (eqb x b) ∙ ap (λ c. lit old b || c) (sym (chosen-next xs i j b here next))))
+
+-- Two blooms joined byte by byte, as far as byte `i`.
+pub record Joining (old other : List ℕ) (i : ℕ) (now : List ℕ) : Type 0 where
+  pub size : length now ≡ 256
+  pub done : (j : ℕ) → j < i → get_or now j 0 ≡ bit_or (get_or old j 0) (get_or other j 0)
+  pub left : (j : ℕ) → i ≤ j → get_or now j 0 ≡ get_or old j 0
+
+pub joining-next : (old other now : List ℕ) (i k x : ℕ) → i < 256 → k ≡ i + 1 → x ≡ bit_or (get_or now i 0) (get_or other i 0)
+    → Joining old other i now → Joining old other k (set now i x)
+joining-next old other now i k x room next is so = record {
+  size = length-set now i x ∙ so.size;
+  done = λ j before. elim (split j i) [
+      inl one ↦ ap (λ n. get_or (set now i x) n 0) one ∙ (get_or-set_same now i x 0 (omega (room, so.size))
+          ∙ (is ∙ (ap (λ y. bit_or y (get_or other i 0)) (so.left i omega)
+          ∙ ap (λ n. bit_or (get_or old n 0) (get_or other n 0)) (sym one))))
+    | inr differs ↦ get_or-set-ne now i j x 0 (λ same. differs (sym same)) ∙ so.done j (omega (before, next, differs)) ];
+  left = λ j after. get_or-set-ne now i j x 0 (λ same. absurd (omega (same, after, next))) ∙ so.left j (omega (after, next));
+}
+  where
+    split : (j i : ℕ) → (j ≡ i) ⊎ (j ≢ i)
+    split j i = omega
+
+pub joined-lit : (old other now : List ℕ) (i b : ℕ) → 256 ≤ i → Joining old other i now → lit now b ≡ (lit old b || lit other b)
+joined-lit old other now i b all so =
+    ap (λ x. test_bit x (b % 8)) (so.done (255 - b / 8) (omega all))
+    ∙ test_bit-bit_or (get_or old (255 - b / 8) 0) (get_or other (255 - b / 8) 0) (b % 8)
+
+pub number-few : (n : ℕ) → n < 2 ^ 64 → length (number n) ≤ 9
+number-few n small = short (scalar n) (scalar-most n small)
+  where
+    short : (x : List ℕ) → length x ≤ 8 → length (string x) ≤ 9
+    short x few = grind
+
+pub get_or-found : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+get_or-found [] i here = absurd (grind only here)
+get_or-found (y ∷ xs) zero here = grind only here
+get_or-found (y ∷ xs) (suc i) here = get_or-found xs i here
+
+pub bit_and-low : (x : ℕ) → bit_and x 2047 ≡ x % 2048
+bit_and-low x = bit_and-two-pow-sub-one 11 x
+
+pub off : (x k j : ℕ) → j ≡ k → bit_and (x / 2 ^ j) 1 ≡ 0 → test_bit x k ≡ false
+off x k j same none = grind (bit_and-one (x / 2 ^ j), test_bit-div-two-pow j x 0)
+
+pub on : (x k j : ℕ) → j ≡ k → bit_and (x / 2 ^ j) 1 ≢ 0 → test_bit x k ≡ true
+on x k j same some-bit = grind (bit_and-one (x / 2 ^ j), test_bit-div-two-pow j x 0)
+
+pub one-bit : (k : ℕ) → k < 8 → 1 * 2 ^ (k % 2 ^ 32) % 2 ^ 8 ≡ 2 ^ k
+one-bit k few = cases k few
+  where
+    cases : (k : ℕ) → k < 8 → 1 * 2 ^ (k % 2 ^ 32) % 2 ^ 8 ≡ 2 ^ k
+    cases zero _ = refl
+    cases (suc zero) _ = refl
+    cases (suc (suc zero)) _ = refl
+    cases (suc (suc (suc zero))) _ = refl
+    cases (suc (suc (suc (suc zero)))) _ = refl
+    cases (suc (suc (suc (suc (suc zero))))) _ = refl
+    cases (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+    cases (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+    cases (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) far = absurd (omega far)
+
+pair-bits : (high low : ℕ) → high < 256 → low < 256 → bit_and (bit_or (high * 2 ^ 8 % 2 ^ 16) low) 2047 ≡ (high * 256 + low) % 2048
+pair-bits high low one two =
+    let small : high * 2 ^ 8 % 2 ^ 16 ≡ high * 2 ^ 8 = mod-eq_of_lt (omega one) in
+    ap (λ x. bit_and (bit_or x low) 2047) small ∙ (bit_and-low (bit_or (high * 2 ^ 8) low) ∙ ap (λ x. x % 2048) (mul-two-pow-bit_or 8 high low two))
+
+pub bloom-bit : (digest : List ℕ) (i : ℕ) {high low : ℕ} → i < 3 → get_elem? digest (i * 2) ≡ some high → get_elem? digest (i * 2 + 1) ≡ some low
+    → high < 256 → low < 256 → get_elem? (bloom_bits digest) i ≡ some (bit_and (bit_or (high * 2 ^ 8 % 2 ^ 16) low) 2047)
+bloom-bit digest i {high} {low} few one two h l =
+    let is : (get_or digest (i * 2) 0 * 256 + get_or digest (i * 2 + 1) 0) % 2048 ≡ bit_and (bit_or (high * 2 ^ 8 % 2 ^ 16) low) 2047
+          = ap (λ x. (x * 256 + get_or digest (i * 2 + 1) 0) % 2048) (get_or-found digest (i * 2) one)
+            ∙ (ap (λ x. (high * 256 + x) % 2048) (get_or-found digest (i * 2 + 1) two) ∙ sym (pair-bits high low h l)) in
+    at i few ∙ ap some is
+  where
+    at : (i : ℕ) → i < 3 → get_elem? (bloom_bits digest) i ≡ some ((get_or digest (i * 2) 0 * 256 + get_or digest (i * 2 + 1) 0) % 2048)
+    at zero _ = refl
+    at (suc zero) _ = refl
+    at (suc (suc zero)) _ = refl
+    at (suc (suc (suc i))) far = absurd (omega far)
+
+pub bloom-bits-small : (digest : List ℕ) (i : ℕ) {x : ℕ} → get_elem? (bloom_bits digest) i ≡ some x → x < 2048
+bloom-bits-small digest zero here = subst (λ n. n < 2048) (grind only here) (mod-lt (get_or digest 0 0 * 256 + get_or digest 1 0) omega)
+bloom-bits-small digest (suc zero) here = subst (λ n. n < 2048) (grind only here) (mod-lt (get_or digest 2 0 * 256 + get_or digest 3 0) omega)
+bloom-bits-small digest (suc (suc zero)) here = subst (λ n. n < 2048) (grind only here) (mod-lt (get_or digest 4 0 * 256 + get_or digest 5 0) omega)
+bloom-bits-small digest (suc (suc (suc i))) here = absurd (grind only here)

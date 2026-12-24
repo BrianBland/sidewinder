@@ -1,0 +1,104 @@
+from Rattle.rlp.specs use Item, bytes, joined, rlp, sequence, string
+from Rattle.types.specs use Header, InOrder, all, further, header_wire, later, later_fields, num, number
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, length, refl, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
+from native.List use length-append
+from std.Path use ap, sym, ◌∙◌
+
+pub some-bytes : (item : Item) → rlp item ≢ []
+some-bytes (Item.bytes x) none = short x none
+  where
+    short : (x : List ℕ) → string x ≡ [] → ⊥
+    short x none = grind
+some-bytes (Item.list xs) none = absurd (grind only none)
+
+pub nothing-later : {X : Type 0} (item : X → Item) (it : Option X) (more : List ℕ) → later item it ++ more ≡ [] → it ≡ None
+nothing-later _ None _ _ = refl
+nothing-later item (Some x) more none =
+    absurd (some-bytes (item x) (empty (rlp (item x)) more none))
+  where
+    empty : (a b : List ℕ) → a ++ b ≡ [] → a ≡ []
+    empty [] _ _ = refl
+    empty (_ ∷ _) _ same = absurd (grind only same)
+
+pub further-cut : {X : Type 0} (item : X → Item) (it : Option X) (fields : List Item) (more : List ℕ)
+    → joined (all fields) ≡ more → (it ≡ None → more ≡ []) → joined (all (further item it fields)) ≡ later item it ++ more
+further-cut item None fields more same none = sym (none refl)
+further-cut item (Some x) fields more same none = ap (λ y. rlp (item x) ++ y) same
+
+both-none : (a b : List ℕ) → a ≡ [] → b ≡ [] → a ++ b ≡ []
+both-none a b one two = ap (λ x. x ++ b) one ∙ two
+
+-- The bytes of the later fields in the pieces in which they are read, and that nothing follows a missing one.
+abbrev pub tail_5 : Header → List ℕ
+tail_5 h = later bytes h.requests_hash ++ []
+abbrev pub tail_4 : Header → List ℕ
+tail_4 h = later bytes h.beacon_root ++ tail_5 h
+abbrev pub tail_3 : Header → List ℕ
+tail_3 h = later num h.excess_blob_gas ++ tail_4 h
+abbrev pub tail_2 : Header → List ℕ
+tail_2 h = later num h.blob_gas_used ++ tail_3 h
+abbrev pub tail_1 : Header → List ℕ
+tail_1 h = later bytes h.withdrawals_root ++ tail_2 h
+abbrev pub tail_0 : Header → List ℕ
+tail_0 h = later num h.base_fee ++ tail_1 h
+
+pub record Ends (h : Header) : Type 0 where
+  pub base_fee : h.base_fee ≡ None → tail_1 h ≡ []
+  pub withdrawals_root : h.withdrawals_root ≡ None → tail_2 h ≡ []
+  pub blob_gas_used : h.blob_gas_used ≡ None → tail_3 h ≡ []
+  pub excess_blob_gas : h.excess_blob_gas ≡ None → tail_4 h ≡ []
+  pub beacon_root : h.beacon_root ≡ None → tail_5 h ≡ []
+
+pub order-ends : (h : Header) → InOrder h → Ends h
+order-ends h order =
+    let five : h.beacon_root ≡ None → tail_5 h ≡ [] = λ none.
+          both-none (later bytes h.requests_hash) [] (ap (later bytes) (order.requests_hash none)) refl in
+    let four : h.excess_blob_gas ≡ None → tail_4 h ≡ [] = λ none.
+          let next : h.beacon_root ≡ None = order.beacon_root none in
+          both-none (later bytes h.beacon_root) (tail_5 h) (ap (later bytes) next) (five next) in
+    let three : h.blob_gas_used ≡ None → tail_3 h ≡ [] = λ none.
+          let next : h.excess_blob_gas ≡ None = order.excess_blob_gas none in
+          both-none (later num h.excess_blob_gas) (tail_4 h) (ap (later num) next) (four next) in
+    let two : h.withdrawals_root ≡ None → tail_2 h ≡ [] = λ none.
+          let next : h.blob_gas_used ≡ None = order.blob_gas_used none in
+          both-none (later num h.blob_gas_used) (tail_3 h) (ap (later num) next) (three next) in
+    record {
+      base_fee = λ none.
+          let next : h.withdrawals_root ≡ None = order.withdrawals_root none in
+          both-none (later bytes h.withdrawals_root) (tail_2 h) (ap (later bytes) next) (two next);
+      withdrawals_root = two; blob_gas_used = three; excess_blob_gas = four; beacon_root = five;
+    }
+
+pub ends-order : (h : Header) → Ends h → InOrder h
+ends-order h ends = record {
+  withdrawals_root = λ none. nothing-later bytes h.withdrawals_root (tail_2 h) (ends.base_fee none);
+  blob_gas_used = λ none. nothing-later num h.blob_gas_used (tail_3 h) (ends.withdrawals_root none);
+  excess_blob_gas = λ none. nothing-later num h.excess_blob_gas (tail_4 h) (ends.blob_gas_used none);
+  beacon_root = λ none. nothing-later bytes h.beacon_root (tail_5 h) (ends.excess_blob_gas none);
+  requests_hash = λ none. nothing-later bytes h.requests_hash [] (ends.beacon_root none);
+}
+
+pub later-bytes : (h : Header) → Ends h → joined (all (later_fields h)) ≡ tail_0 h
+later-bytes h ends =
+    further-cut num h.base_fee _ (tail_1 h)
+        (further-cut bytes h.withdrawals_root _ (tail_2 h)
+            (further-cut num h.blob_gas_used _ (tail_3 h)
+                (further-cut num h.excess_blob_gas _ (tail_4 h)
+                    (further-cut bytes h.beacon_root _ (tail_5 h)
+                        (further-cut bytes h.requests_hash [] [] refl (λ _. refl))
+                        ends.beacon_root)
+                    ends.excess_blob_gas)
+                ends.blob_gas_used)
+            ends.withdrawals_root)
+        ends.base_fee
+
+abbrev pub header_front : Header → List ℕ → List ℕ
+header_front h x =
+    string h.parent_hash ++ (string h.ommers_hash ++ (string h.beneficiary ++ (string h.state_root
+    ++ (string h.transactions_root ++ (string h.receipts_root ++ (string h.logs_bloom ++ (number h.difficulty
+    ++ (number h.number ++ (number h.gas_limit ++ (number h.gas_used ++ (number h.timestamp ++ (string h.extra_data
+    ++ (string h.mix_hash ++ (string h.nonce ++ x))))))))))))))
+
+pub header-cut : (h : Header) → Ends h → header_wire h ≡ sequence (header_front h (tail_0 h))
+header-cut h ends = ap (λ x. sequence (header_front h x)) (later-bytes h ends)

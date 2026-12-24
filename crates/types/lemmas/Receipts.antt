@@ -1,0 +1,78 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.rlp.specs use Item, bytes, header, joined, list, rlp, scalar, sequence, string
+from Rattle.types.specs use EncodedLogs, Log, all, behind_logs, bit, each, log_item, log_of, logs_of, num, number, strings
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-zero, string-scalar_small
+from Rattle.types.specs.Lemmas.Walks use each-append
+from Rattle.types.types use receipt-Log
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?, length-append, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub bloom-string : (bloom : List ℕ) → length bloom ≡ 256 → string bloom ≡ 185 ∷ (1 ∷ (0 ∷ bloom))
+unfolding scalar
+bloom-string bloom size = grind
+
+pub next-taken : {X : Type 0} (xs : List X) (i : ℕ) {x : X} → get_elem? xs i ≡ some x → take (suc i) xs ≡ take i xs ++ [ x ]
+next-taken [] i here = absurd (grind only here)
+next-taken (y ∷ xs) zero here = grind only here
+next-taken (y ∷ xs) (suc i) here = ap (λ r. y ∷ r) (next-taken xs i here)
+
+pub logs_of-append : (xs ys : List receipt-Log) → logs_of (xs ++ ys) ≡ logs_of xs ++ logs_of ys
+logs_of-append [] ys = refl
+logs_of-append (x ∷ xs) ys = ap (λ r. log_of x ∷ r) (logs_of-append xs ys)
+
+pub next-each : {X : Type 0} (item : X → Item) (xs : List X) (i j : ℕ) {x : X} (front new old : List ℕ) → get_elem? xs i ≡ some x
+    → j ≡ i + 1 → old ≡ front ++ joined (each item (take i xs)) → new ≡ old ++ rlp (item x)
+    → new ≡ front ++ joined (each item (take j xs))
+next-each item xs i j {x} front new old here next before step =
+    let one : suc i ≡ j = omega next in
+    step ∙ (ap (λ o. o ++ rlp (item x)) before
+    ∙ (append_assoc front (joined (each item (take i xs))) (rlp (item x))
+    ∙ ap (λ r. front ++ r) (ap (λ r. joined (each item (take i xs)) ++ r) (sym (append-nil (rlp (item x))))
+        ∙ (sym (each-append item (take i xs) [ x ])
+        ∙ ap (λ r. joined (each item r)) (sym (next-taken xs i here) ∙ ap (λ k. take k xs) one)))))
+
+pub next-log : (xs : List receipt-Log) (i j : ℕ) {x : receipt-Log} (front new old : List ℕ) → get_elem? xs i ≡ some x
+    → j ≡ i + 1 → old ≡ front ++ joined (each log_item (logs_of (take i xs))) → new ≡ old ++ rlp (log_item (log_of x))
+    → new ≡ front ++ joined (each log_item (logs_of (take j xs)))
+next-log xs i j {x} front new old here next before step =
+    let one : suc i ≡ j = omega next in
+    step ∙ (ap (λ o. o ++ rlp (log_item (log_of x))) before
+    ∙ (append_assoc front (joined (each log_item (logs_of (take i xs)))) (rlp (log_item (log_of x)))
+    ∙ ap (λ r. front ++ r) (ap (λ r. joined (each log_item (logs_of (take i xs))) ++ r) (sym (append-nil (rlp (log_item (log_of x)))))
+        ∙ (sym (each-append log_item (logs_of (take i xs)) (logs_of [ x ]))
+        ∙ ap (λ r. joined (each log_item r)) (sym (logs_of-append (take i xs) [ x ])
+            ∙ ap logs_of (sym (next-taken xs i here) ∙ ap (λ k. take k xs) one))))))
+
+pub log-bytes : (p0 p1 p2 p3 topics address packed content : List ℕ) → p0 ≡ [] → p1 ≡ p0 ++ string address → p2 ≡ p1 ++ sequence topics
+    → p3 ≡ p2 ++ string content → topics ≡ packed → p3 ≡ string address ++ (sequence packed ++ (string content ++ []))
+log-bytes p0 p1 p2 p3 topics address packed content none one two three same =
+    three ∙ (ap (λ x. x ++ string content) (two ∙ (ap (λ x. x ++ sequence topics) (one ∙ ap (λ x. x ++ string address) none) ∙ ap (λ x. string address ++ sequence x) same))
+    ∙ (append_assoc (string address) (sequence packed) (string content)
+    ∙ ap (λ x. string address ++ (sequence packed ++ x)) (sym (append-nil (string content)))))
+
+pub success-byte : (b : Bool) (x : ℕ) → x ≡ cond b 1 128 → [ x ] ≡ number (cond b 1 0)
+success-byte true x is = ap (λ y. [ y ]) is ∙ sym (string-scalar_small 1 omega omega)
+success-byte false x is = ap (λ y. [ y ]) is ∙ sym (ap string scalar-zero)
+
+-- The pieces of a receipt in the order in which they are written, and their size.
+pub receipt-done : (o0 o1 o2 o3 o4 o5 o6 o7 o8 t g bloom l d : List ℕ) (ok : Bool) (s n : ℕ)
+    → o1 ≡ o0 ++ t → o2 ≡ o1 ++ header 192 n → o3 ≡ o2 ++ [ s ] → o4 ≡ o3 ++ g → o5 ≡ o4 ++ [ 185, 1, 0 ] → o6 ≡ o5 ++ bloom
+    → o7 ≡ o6 ++ l → o8 ≡ o7 ++ d → s ≡ cond ok 1 128 → length bloom ≡ 256 → n ≡ 1 + length g + 3 + 256 + length l + length d
+    → o8 ≡ o0 ++ (t ++ sequence (number (cond ok 1 0) ++ (g ++ (string bloom ++ (l ++ d)))))
+receipt-done o0 o1 o2 o3 o4 o5 o6 o7 o8 t g bloom l d ok s n e1 e2 e3 e4 e5 e6 e7 e8 good size count =
+    let payload : List ℕ = [ s ] ++ (g ++ ([ 185, 1, 0 ] ++ (bloom ++ (l ++ d)))) in
+    let flat : o8 ≡ o0 ++ (t ++ (header 192 n ++ payload))
+          = simp (e8, e7, e6, e5, e4, e3, e2, e1, append_assoc) refl in
+    let long : n ≡ length payload
+          = omega (count, size, length-append g ([ 185, 1, 0 ] ++ (bloom ++ (l ++ d))), length-append bloom (l ++ d), length-append l d) in
+    let same : payload ≡ number (cond ok 1 0) ++ (g ++ (string bloom ++ (l ++ d)))
+          = ap (λ x. x ++ (g ++ ([ 185, 1, 0 ] ++ (bloom ++ (l ++ d))))) (success-byte ok s good)
+            ∙ ap (λ x. number (cond ok 1 0) ++ (g ++ (x ++ (l ++ d)))) (sym (bloom-string bloom size)) in
+    flat ∙ (ap (λ k. o0 ++ (t ++ (header 192 k ++ payload))) long ∙ ap (λ p. o0 ++ (t ++ sequence p)) same)
+
+pub sequence-some : (x : List ℕ) → length (sequence x) ≢ 0
+sequence-some x none = absurd (grind only (none, length-append (header 192 (length x)) x))

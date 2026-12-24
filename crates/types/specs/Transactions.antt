@@ -1,0 +1,239 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.rlp.specs use Item, Items, bytes, cons, joined, list, nil, rlp, scalar
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, length, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use replicate
+
+-- The types of EIP-2718, by the documents that define them: Yellow Paper 4.3 (no type byte), EIP-2930, EIP-1559,
+-- EIP-4844, EIP-7702 and the deposit of the OP Stack specification.
+pub data Kind : Type 0 where
+  legacy access_list fee_market blob set_code deposit : Kind
+
+abbrev pub type_byte : Kind → List ℕ
+type_byte legacy = []
+type_byte access_list = [ 1 ]
+type_byte fee_market = [ 2 ]
+type_byte blob = [ 3 ]
+type_byte set_code = [ 4 ]
+type_byte deposit = [ 126 ]
+
+-- EIP-2930: `[address, [storage_key, ...]]`.
+pub record Entry : Type 0 where
+  pub address : List ℕ
+  pub keys : List (List ℕ)
+
+-- EIP-7702: `[chain_id, address, nonce, y_parity, r, s]`.
+pub record Delegation : Type 0 where
+  pub chain : ℕ
+  pub address : List ℕ
+  pub nonce : ℕ
+  pub parity : ℕ
+  pub r : ℕ
+  pub s : ℕ
+
+-- The fields of all types together. `price` is the gas price of the first two types and `max_fee_per_gas` of the
+-- others. A field that a type does not have is zero or empty, see `Suits`.
+pub record Transaction : Type 0 where
+  pub kind : Kind
+  pub chain : Option ℕ
+  pub nonce : ℕ
+  pub tip : ℕ
+  pub price : ℕ
+  pub gas : ℕ
+  pub to : Option (List ℕ)
+  pub value : ℕ
+  pub input : List ℕ
+  pub entries : List Entry
+  pub blob_price : ℕ
+  pub hashes : List (List ℕ)
+  pub delegations : List Delegation
+  pub odd : Bool
+  pub r : ℕ
+  pub s : ℕ
+  pub source : List ℕ
+  pub from_address : List ℕ
+  pub mint : ℕ
+  pub system : Bool
+
+abbrev pub num : ℕ → Item
+num n = bytes (scalar n)
+
+abbrev pub bit : Bool → Item
+bit b = num (cond b 1 0)
+
+-- Yellow Paper 4.3: the 160-bit address of the recipient, or the empty string for a contract creation.
+abbrev pub destination : Option (List ℕ) → List ℕ
+destination None = []
+destination (Some address) = address
+
+abbrev pub all : List Item → Items
+all [] = nil
+all (x ∷ rest) = cons x (all rest)
+
+abbrev pub each : {X : Type 0} → (X → Item) → List X → Items
+each _ [] = nil
+each item (x ∷ rest) = cons (item x) (each item rest)
+
+abbrev pub strings : List (List ℕ) → Items
+strings = each bytes
+
+abbrev pub entry_item : Entry → Item
+entry_item it = list (all [ bytes it.address, list (strings it.keys) ])
+
+abbrev pub delegation_body : Delegation → List Item
+delegation_body it = [ num it.chain, bytes it.address, num it.nonce ]
+
+abbrev pub delegation_item : Delegation → Item
+delegation_item it = list (all [ num it.chain, bytes it.address, num it.nonce, num it.parity, num it.r, num it.s ])
+
+abbrev pub chain_id : Option ℕ → ℕ
+chain_id None = 0
+chain_id (Some id) = id
+
+-- The fields of each type before its signature, in the order of its document.
+abbrev pub body : Kind → Transaction → List Item
+body legacy t = [ num t.nonce, num t.price, num t.gas, bytes (destination t.to), num t.value, bytes t.input ]
+body access_list t =
+    [ num (chain_id t.chain), num t.nonce, num t.price, num t.gas, bytes (destination t.to), num t.value, bytes t.input,
+      list (each entry_item t.entries) ]
+body fee_market t =
+    [ num (chain_id t.chain), num t.nonce, num t.tip, num t.price, num t.gas, bytes (destination t.to), num t.value,
+      bytes t.input, list (each entry_item t.entries) ]
+body blob t =
+    [ num (chain_id t.chain), num t.nonce, num t.tip, num t.price, num t.gas, bytes (destination t.to), num t.value,
+      bytes t.input, list (each entry_item t.entries), num t.blob_price, list (strings t.hashes) ]
+body set_code t =
+    [ num (chain_id t.chain), num t.nonce, num t.tip, num t.price, num t.gas, bytes (destination t.to), num t.value,
+      bytes t.input, list (each entry_item t.entries), list (each delegation_item t.delegations) ]
+body deposit t =
+    [ bytes t.source, bytes t.from_address, bytes (destination t.to), num t.mint, num t.value, num t.gas, bit t.system,
+      bytes t.input ]
+
+-- Yellow Paper 4.3 and EIP-155: `v` is 27 or 28, or with a chain id 35 or 36 more than twice the id.
+abbrev pub v_of : Option ℕ → Bool → ℕ
+v_of None odd = 27 + cond odd 1 0
+v_of (Some id) odd = 2 * id + 35 + cond odd 1 0
+
+abbrev pub signature : Kind → Transaction → List Item
+signature legacy t = [ num (v_of t.chain t.odd), num t.r, num t.s ]
+signature access_list t = [ bit t.odd, num t.r, num t.s ]
+signature fee_market t = [ bit t.odd, num t.r, num t.s ]
+signature blob t = [ bit t.odd, num t.r, num t.s ]
+signature set_code t = [ bit t.odd, num t.r, num t.s ]
+signature deposit t = []
+
+-- The bytes of a transaction in a block.
+abbrev pub wire : Transaction → List ℕ
+wire t = type_byte t.kind ++ rlp (list (all (body t.kind t ++ signature t.kind t)))
+
+-- EIP-155: a legacy transaction for one chain is signed with `chain_id, 0, 0` behind its fields.
+abbrev pub replay : Kind → Option ℕ → List Item
+replay legacy (Some id) = [ num id, num 0, num 0 ]
+replay _ _ = []
+
+-- The bytes whose hash the sender signs; a deposit has no signature.
+abbrev pub signed : Transaction → List ℕ
+signed t = type_byte t.kind ++ rlp (list (all (body t.kind t ++ replay t.kind t.chain)))
+
+-- EIP-7702: the bytes whose hash an authority signs, `0x05 || rlp([chain_id, address, nonce])`.
+abbrev pub delegation_signed : Delegation → List ℕ
+delegation_signed it = 5 ∷ rlp (list (all (delegation_body it)))
+
+abbrev pub IsDestination : Option (List ℕ) → Type 0
+IsDestination None = ⊤
+IsDestination (Some address) = length address ≡ 20
+
+abbrev pub All : {X : Type 0} → (X → Type 0) → List X → Type 0
+All _ [] = ⊤
+All Is (x ∷ rest) = Is x × All Is rest
+
+abbrev pub IsHash : List ℕ → Type 0
+IsHash x = length x ≡ 32
+
+abbrev pub IsEntry : Entry → Type 0
+IsEntry it = (length it.address ≡ 20) × All IsHash it.keys
+
+-- The bounds that EIP-7702 puts on a tuple.
+pub record IsDelegation (it : Delegation) : Type 0 where
+  pub chain : it.chain < 2 ^ 256
+  pub address : length it.address ≡ 20
+  pub nonce : it.nonce < 2 ^ 64
+  pub parity : it.parity < 2 ^ 8
+  pub r : it.r < 2 ^ 256
+  pub s : it.s < 2 ^ 256
+
+abbrev pub HasChain : Option ℕ → Type 0
+HasChain None = ⊥
+HasChain (Some _) = ⊤
+
+abbrev pub HasDestination : Option (List ℕ) → Type 0
+HasDestination None = ⊥
+HasDestination (Some _) = ⊤
+
+abbrev pub NoBlobs : Transaction → Type 0
+NoBlobs t = (t.blob_price ≡ 0) × (t.hashes ≡ [])
+
+abbrev pub NoDeposit : Transaction → Type 0
+NoDeposit t = (t.source ≡ replicate 32 0) × (t.from_address ≡ replicate 20 0) × (t.mint ≡ 0) × (t.system ≡ false)
+
+-- What a type demands, and which fields it does not have. EIP-1559 reads the gas price of the first two types as both
+-- its fees; EIP-4844 and EIP-7702 do not allow a contract creation.
+abbrev pub Suits : Kind → Transaction → Type 0
+Suits legacy t = (t.tip ≡ t.price) × (t.entries ≡ []) × NoBlobs t × (t.delegations ≡ []) × NoDeposit t
+Suits access_list t = HasChain t.chain × (t.tip ≡ t.price) × NoBlobs t × (t.delegations ≡ []) × NoDeposit t
+Suits fee_market t = HasChain t.chain × NoBlobs t × (t.delegations ≡ []) × NoDeposit t
+Suits blob t = HasChain t.chain × HasDestination t.to × (t.delegations ≡ []) × NoDeposit t
+Suits set_code t = HasChain t.chain × HasDestination t.to × NoBlobs t × NoDeposit t
+Suits deposit t =
+    (t.chain ≡ None) × (t.nonce ≡ 0) × (t.tip ≡ 0) × (t.price ≡ 0) × (t.entries ≡ []) × NoBlobs t × (t.delegations ≡ [])
+    × (t.odd ≡ false) × (t.r ≡ 0) × (t.s ≡ 0)
+
+-- What the documents allow: 256-bit amounts, a nonce below 2^64 (EIP-2681), addresses of 20 and hashes of 32 bytes.
+pub record Formed (t : Transaction) : Type 0 where
+  pub suits : Suits t.kind t
+  pub nonce : t.nonce < 2 ^ 64
+  pub tip : t.tip < 2 ^ 256
+  pub price : t.price < 2 ^ 256
+  pub to : IsDestination t.to
+  pub value : t.value < 2 ^ 256
+  pub entries : All IsEntry t.entries
+  pub blob_price : t.blob_price < 2 ^ 256
+  pub hashes : All IsHash t.hashes
+  pub delegations : All IsDelegation t.delegations
+  pub r : t.r < 2 ^ 256
+  pub s : t.s < 2 ^ 256
+  pub source : length t.source ≡ 32
+  pub from_address : length t.from_address ≡ 20
+
+-- What this node holds in fewer bits than the documents allow: the gas limit and the chain id in 64, and with it `v` of
+-- a legacy transaction; the minted amount of a deposit in 128.
+abbrev pub chain_mark : Kind → Option ℕ → Bool → ℕ
+chain_mark legacy chain odd = v_of chain odd
+chain_mark _ chain _ = chain_id chain
+
+pub record Held (t : Transaction) : Type 0 where
+  pub gas : t.gas < 2 ^ 64
+  pub chain : chain_mark t.kind t.chain t.odd < 2 ^ 64
+  pub mint : t.mint < 2 ^ 128
+
+-- `body` of the four typed kinds, cut where the reader branches on the type.
+abbrev pub fees : Kind → (tip price : ℕ) → List Item
+fees access_list _ price = [ num price ]
+fees _ tip price = [ num tip, num price ]
+
+pub record IsFees (kind : Kind) (tip price : ℕ) : Type 0 where
+  pub tip_fits : tip < 2 ^ 256
+  pub price_fits : price < 2 ^ 256
+  pub one : kind ≡ access_list → tip ≡ price
+
+abbrev pub extras : Kind → ℕ → List (List ℕ) → List Delegation → List Item
+extras blob blob_price hashes _ = [ num blob_price, list (strings hashes) ]
+extras set_code _ _ delegations = [ list (each delegation_item delegations) ]
+extras _ _ _ _ = []
+
+pub record AreExtras (kind : Kind) (blob_price : ℕ) (hashes : List (List ℕ)) (delegations : List Delegation) : Type 0 where
+  pub blob_price_fits : blob_price < 2 ^ 256
+  pub are_hashes : All IsHash hashes
+  pub are_delegations : All IsDelegation delegations
+  pub no_blobs : kind ≢ blob → (blob_price ≡ 0) × (hashes ≡ [])
+  pub no_delegations : kind ≢ set_code → delegations ≡ []

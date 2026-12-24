@@ -1,0 +1,95 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rlp.specs use Heads, NoFrameAt, frame, no_leading_zero, scalar, sequence, string
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.rlp.specs.Lemmas.Frames use frame-some
+from Rattle.rlp.specs.Lemmas.Unique use cut, frame-unique
+from Rattle.types.specs use Covers, Found, Opened, Took, View, number, part, rest
+from Rattle.types.types use reader-Span
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, false, leb, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use
+    drop-take, drop_of_length-le, length-append, length-drop, length-take, length-take_of_le, take-append, take-append-drop, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub span_of : (offset len : ℕ) → reader-Span
+span_of offset len = record { offset = offset; len = len }
+
+pub part-is : (input : List ℕ) (o n : ℕ) → drop o (take (o + n) input) ≡ take n (drop o input)
+part-is input o n =
+    let size : o + n - o ≡ n = omega in
+    drop-take o (o + n) input ∙ ap (λ k. take k (drop o input)) size
+
+pub rest-size : (view : View) → length (rest view) ≤ length view.input
+rest-size view = omega (length-drop view.at (take view.end view.input), length-take view.end view.input)
+
+pub rest-end : (view : View) → length (rest view) ≤ view.end - view.at
+rest-end view = omega (length-drop view.at (take view.end view.input), length-take view.end view.input)
+
+pub ended : (view : View) → view.end ≤ view.at → rest view ≡ []
+ended view over = drop_of_length-le (take view.end view.input) (omega (length-take view.end view.input, over))
+
+pub nothing-left : (view : View) (l : Bool) (p more : List ℕ) → view.end ≤ view.at → rest view ≡ frame l p ++ more → ⊥
+nothing-left view l p more over same =
+    omega (ap length (sym (ended view over) ∙ same), length-append (frame l p) more, frame-some l p)
+
+-- What stands at the reader's place in the whole input, when the reader sees `front` there.
+pub outside : (view : View) (front more : List ℕ) → rest view ≡ front ++ more
+    → drop view.at view.input ≡ front ++ (more ++ drop (view.end - view.at) (drop view.at view.input))
+outside view front more same =
+    sym (take-append-drop (view.end - view.at) (drop view.at view.input))
+    ∙ (ap (λ it. it ++ drop (view.end - view.at) (drop view.at view.input))
+        (sym (drop-take view.at view.end view.input) ∙ same)
+    ∙ append_assoc front more (drop (view.end - view.at) (drop view.at view.input)))
+
+pub not-there : (view : View) (l : Bool) (p more : List ℕ) → NoFrameAt view.input view.at → rest view ≡ frame l p ++ more → ⊥
+not-there view l p more never same = never l p _ (outside view (frame l p) more same)
+
+pub took : (input : List ℕ) (at end e o n : ℕ) (l : Bool) → Heads input at l o n → e ≡ o + n → e ≤ end
+    → Took (frame l (part input (span_of o n))) (record { input = input; at = at; end = end }) (record { input = input; at = e; end = end })
+took input at end e o n l heads is fits =
+    let same : part input (span_of o n) ≡ take n (drop o input) = part-is input o n in
+    let size : e ≡ at + length (frame l (take n (drop o input))) = is ∙ heads.ends in
+    let left : end - at - length (frame l (take n (drop o input))) ≡ end - e = omega (size, fits) in
+    record {
+      before = (drop-take at end input
+          ∙ (ap (take (end - at)) heads.begins
+          ∙ (take-append (end - at) (frame l (take n (drop o input))) (drop (o + n) input)
+          ∙ (ap (λ it. it ++ take (end - at - length (frame l (take n (drop o input)))) (drop (o + n) input))
+                (take_of_length-le (frame l (take n (drop o input))) (omega (size, fits)))
+          ∙ (ap (λ it. frame l it ++ take (end - at - length (frame l (take n (drop o input)))) (drop (o + n) input)) (sym same)
+          ∙ ap (λ it. frame l (part input (span_of o n)) ++ it)
+                (ap (λ k. take k (drop (o + n) input)) left
+                ∙ (ap (λ k. take (end - e) (drop k input)) (sym is) ∙ sym (drop-take e end input))))))));
+      input = refl;
+      end = refl;
+      at = size ∙ ap (λ it. at + length (frame l it)) (sym same);
+      inside = fits;
+      held = omega (is, heads.inside);
+    }
+
+pub matched : (old new : View) (l m : Bool) (p q more : List ℕ) → length old.input < 2 ^ 64
+    → Took (frame l p) old new → rest old ≡ frame m q ++ more → (l ≡ m) × (p ≡ q) × (rest new ≡ more)
+matched old new l m p q more small step same =
+    frame-unique l m p q (rest new) more
+        (omega (small, rest-size old, inner l p (rest new) step.before))
+        (omega (small, rest-size old, inner m q more same)) (sym step.before ∙ same)
+  where
+    inner : (k : Bool) (x after : List ℕ) → rest old ≡ frame k x ++ after → length x ≤ length (rest old)
+    inner k x after is = omega (ap length is, length-append (frame k x) after, payload-inside k x)
+
+pub too-far : (view : View) (e o n : ℕ) (l m : Bool) (q more : List ℕ) → length view.input < 2 ^ 64
+    → Heads view.input view.at l o n → e ≡ o + n → view.end < e → rest view ≡ frame m q ++ more → ⊥
+too-far view e o n l m q more small heads is over same =
+    let there : drop view.at view.input ≡ frame m q ++ (more ++ drop (view.end - view.at) (drop view.at view.input))
+          = outside view (frame m q) more same in
+    let one : (l ≡ m) × (take n (drop o view.input) ≡ q)
+            × (drop (o + n) view.input ≡ more ++ drop (view.end - view.at) (drop view.at view.input))
+          = frame-unique l m (take n (drop o view.input)) q (drop (o + n) view.input)
+              (more ++ drop (view.end - view.at) (drop view.at view.input))
+              (omega (small, length-take n (drop o view.input), length-drop o view.input))
+              (omega (small, rest-size view, ap length same, length-append (frame m q) more, payload-inside m q))
+              (sym heads.begins ∙ there) in
+    let size : length (frame l (take n (drop o view.input))) ≡ length (frame m q)
+          = ap (λ k. length (frame k (take n (drop o view.input)))) one.0 ∙ ap (λ p. length (frame m p)) one.1 in
+    omega (size, heads.ends, is, over, rest-end view, ap length same, length-append (frame m q) more, frame-some m q)

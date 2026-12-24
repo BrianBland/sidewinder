@@ -1,0 +1,147 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rlp.specs use Item, Items, bytes, cons, joined, list, nil, rlp, sequence
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.rlp.specs.Lemmas.Unique use rlp-some
+from Rattle.types.specs use
+    All, Covers, Entry, Kept, Opened, Took, View, all, each, entry_item, key_count, part, rest, strings
+from Rattle.types.specs.Lemmas.Reader use ended, rest-end, span_of
+from Rattle.types.types use reader-Span
+from RattleGenerated.Prelude use Bool, List, [], drop, false, leb, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use length-append, length-drop, length-take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub open-kept : {inner old new : View} → Opened inner old new → Kept inner
+open-kept {inner} {old} {new} it =
+    (it.inside, omega (it.end, it.took.held, ap length it.took.input, ap length it.input))
+
+pub took-kept : {taken : List ℕ} {old new : View} → Kept old → Took taken old new → Kept new
+took-kept kept it = (it.inside, omega (it.end, kept.1, ap length it.input))
+
+pub kept-size : (view : View) → Kept view → length (rest view) ≡ view.end - view.at
+kept-size view kept = omega (length-drop view.at (take view.end view.input), length-take view.end view.input, kept.1)
+
+pub nothing-more : (view : View) → Kept view → rest view ≡ [] → view.at ≡ view.end
+nothing-more view kept none = omega (kept-size view kept, ap length none, kept.0)
+
+pub remaining-covers : {inner old new : View} (span : reader-Span) → Opened inner old new
+    → span ≡ span_of inner.at (inner.end - inner.at) → Covers old.input span (rest inner)
+remaining-covers {inner} {old} {new} span it is =
+    subst (λ x. Covers old.input x (rest inner)) (sym is)
+        (subst (λ x. Covers x (span_of inner.at (inner.end - inner.at)) (rest inner)) it.input (record {
+          inside = omega (open-kept it);
+          same = ap (λ n. drop inner.at (take n inner.input)) whole;
+        }))
+  where
+    whole : inner.at + (inner.end - inner.at) ≡ inner.end
+    whole = omega it.inside
+
+pub took-both : {a b : List ℕ} {x y z : View} → Took a x y → Took b y z → Took (a ++ b) x z
+took-both {a} {b} {x} {y} {z} one two = record {
+  before = one.before ∙ (ap (λ it. a ++ it) two.before ∙ sym (append_assoc a b (rest z)));
+  input = two.input ∙ one.input;
+  end = two.end ∙ one.end;
+  at = omega (two.at, one.at, length-append a b);
+  inside = two.inside;
+  held = two.held;
+}
+
+pub each-append : {X : Type 0} (item : X → Item) (xs ys : List X)
+    → joined (each item (xs ++ ys)) ≡ joined (each item xs) ++ joined (each item ys)
+each-append item [] ys = refl
+each-append item (x ∷ xs) ys =
+    ap (λ it. rlp (item x) ++ it) (each-append item xs ys)
+    ∙ sym (append_assoc (rlp (item x)) (joined (each item xs)) (joined (each item ys)))
+
+pub all-append : {X : Type 0} (Is : X → Type 0) (xs ys : List X) → All Is xs → All Is ys → All Is (xs ++ ys)
+all-append Is [] ys _ right = right
+all-append Is (x ∷ xs) ys left right = (left.0, all-append Is xs ys left.1 right)
+
+pub fields-append : (xs ys : List Item) → joined (all (xs ++ ys)) ≡ joined (all xs) ++ joined (all ys)
+fields-append [] ys = refl
+fields-append (x ∷ xs) ys =
+    ap (λ it. rlp x ++ it) (fields-append xs ys) ∙ sym (append_assoc (rlp x) (joined (all xs)) (joined (all ys)))
+
+-- A reader has walked from `start` to `now` over the items of `done`. `left` says that a list whose items are all good
+-- has good items ahead at every step.
+pub record Walk {X : Type 0} (item : X → Item) (Is : X → Type 0) (start now : View) (done : List X) : Type 0 where
+  pub input : now.input ≡ start.input
+  pub end : now.end ≡ start.end
+  pub kept : Kept now
+  pub good : All Is done
+  pub before : rest start ≡ joined (each item done) ++ rest now
+  pub few : length done ≤ now.at
+  pub left : (xs : List X) → All Is xs → rest start ≡ joined (each item xs)
+      → (ys : List X) × All Is ys × (rest now ≡ joined (each item ys))
+
+pub walk-init : {X : Type 0} (item : X → Item) (Is : X → Type 0) (start : View) → Kept start → Walk item Is start start []
+walk-init item Is start kept = record {
+  input = refl;
+  end = refl;
+  kept = kept;
+  good = tt;
+  before = refl;
+  few = omega;
+  left = λ xs good is. (xs, good, is);
+}
+
+pub walk-ahead : {X : Type 0} {item : X → Item} {Is : X → Type 0} {start now : View} {done : List X}
+    → Walk item Is start now done → now.at < now.end → (xs : List X) → All Is xs → rest start ≡ joined (each item xs)
+    → (y : X) × (ys : List X) × Is y × All Is ys × (rest now ≡ rlp (item y) ++ joined (each item ys))
+walk-ahead {X} {item} {Is} {start} {now} it more xs good is = by_left (it.left xs good is)
+  where
+    by_left : ((ys : List X) × All Is ys × (rest now ≡ joined (each item ys)))
+        → (y : X) × (ys : List X) × Is y × All Is ys × (rest now ≡ rlp (item y) ++ joined (each item ys))
+    by_left ([], _, none) = absurd (omega (nothing-more now it.kept none, more))
+    by_left (y ∷ ys, all-good, same) = (y, ys, all-good.0, all-good.1, same)
+
+pub walk-next : {X : Type 0} {item : X → Item} {Is : X → Type 0} {start now next : View} {done : List X} (x : X)
+    → Walk item Is start now done → now.at < now.end → Is x → Took (rlp (item x)) now next
+    → ((y : X) (more : List ℕ) → Is y → rest now ≡ rlp (item y) ++ more → rest next ≡ more)
+    → Walk item Is start next (done ++ [ x ])
+walk-next {X} {item} {Is} {start} {now} {next} {done} x it more good step follows = record {
+  input = step.input ∙ it.input;
+  end = step.end ∙ it.end;
+  kept = (step.inside, omega (step.end, it.kept.1, ap length step.input));
+  good = all-append Is done [ x ] it.good (good, tt);
+  before = it.before
+      ∙ (ap (λ m. joined (each item done) ++ m) step.before
+      ∙ (sym (append_assoc (joined (each item done)) (rlp (item x)) (rest next))
+      ∙ ap (λ m. m ++ rest next) (ap (λ m. joined (each item done) ++ m) (sym (append-nil (rlp (item x))))
+          ∙ sym (each-append item done [ x ]))));
+  few = omega (it.few, step.at, rlp-some (item x), length-append done [ x ]);
+  left = λ xs all-good is.
+      let ahead : (y : X) × (ys : List X) × Is y × All Is ys × (rest now ≡ rlp (item y) ++ joined (each item ys))
+            = walk-ahead it more xs all-good is in
+      (ahead.1, ahead.3, follows ahead.0 (joined (each item ahead.1)) ahead.2 ahead.4);
+}
+
+pub walk-done : {X : Type 0} {item : X → Item} {Is : X → Type 0} {start now : View} {done : List X}
+    → Walk item Is start now done → now.end ≤ now.at → rest start ≡ joined (each item done)
+walk-done {X} {item} {Is} {start} {now} {done} it over =
+    it.before ∙ (ap (λ m. joined (each item done) ++ m) (ended now over) ∙ append-nil (joined (each item done)))
+
+pub not-over : (now : View) (over : Bool) → over ≡ leb now.end now.at → over ≡ false → now.at < now.end
+not-over now over is none = grind only (is, none)
+
+pub over-now : (now : View) (over : Bool) → over ≡ leb now.end now.at → over ≡ true → now.end ≤ now.at
+over-now now over is all = grind only (is, all)
+
+pub each-long : {X : Type 0} (item : X → Item) (xs : List X) → length xs ≤ length (joined (each item xs))
+each-long item [] = omega
+each-long item (x ∷ xs) = omega (rlp-some (item x), length-append (rlp (item x)) (joined (each item xs)), each-long item xs)
+
+pub key_count-append : (xs : List Entry) (x : Entry) → key_count (xs ++ [ x ]) ≡ key_count xs + length x.keys
+key_count-append [] x = omega
+key_count-append (y ∷ xs) x = omega (key_count-append xs x)
+
+pub keys-inside : (x : Entry) → length x.keys ≤ length (rlp (entry_item x))
+keys-inside x = omega (
+    each-long bytes x.keys,
+    payload-inside true (joined (strings x.keys)),
+    length-append (rlp (list (strings x.keys))) [],
+    length-append (rlp (bytes x.address)) (rlp (list (strings x.keys)) ++ []),
+    payload-inside true (joined (all [ bytes x.address, list (strings x.keys) ])))
+
+pub content-same : {payload front : List ℕ} {old new : View} → payload ≡ front → Took (sequence payload) old new → Took (sequence front) old new
+content-same {old = old} {new = new} is step = subst (λ it. Took (sequence it) old new) is step
