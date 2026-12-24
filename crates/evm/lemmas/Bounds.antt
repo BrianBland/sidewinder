@@ -1,0 +1,40 @@
+from Rattle.evm.specs use Account, CountedSlot, HasSlot, World, adjust, counts, step, touch, warm_slot
+from Rattle.evm.specs.Lemmas.Filing use named_at
+from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
+from RattleGenerated.Prelude use List, Some, ℕ, length, refl, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+kept_slot : (i j : ℕ) (f : Account → Account) (w v : World)
+    → ((x : Account) → length (f x).slots ≡ length x.slots)
+    → v.accounts ≡ adjust i f w.accounts
+    → HasSlot i j w
+    → HasSlot i j v
+kept_slot i j f w v same is (a , found , below) =
+    (f a, ap (λ xs. get_elem? xs i) is ∙ at_adjust i f w.accounts a found, subst (λ n. j < n) (sym (same a)) below)
+
+pub slot_after_warming : (i j : ℕ) (w v : World) → v ≡ step (warm_slot i j) w → HasSlot i j w → HasSlot i j v
+slot_after_warming i j w v is = kept_slot i j _ w v (λ x. adjust_length j _ x.slots) (ap (λ it. it.accounts) is)
+
+pub slot_after_touching : (i j : ℕ) (w v : World) → v ≡ step (touch i) w → HasSlot i j w → HasSlot i j v
+slot_after_touching i j w v is = kept_slot i j _ w v (λ _. refl) (ap (λ it. it.accounts) is)
+
+pub past_slots : (i j : ℕ) (xs : List Account) (x : Account)
+    → get_elem? xs i ≡ Some x
+    → length x.slots ≤ j
+    → CountedSlot i j (counts xs)
+    → ⊥
+past_slots i j xs x found far (n , counted , below) =
+    let same : n ≡ length x.slots =
+      some-injective _ _ (sym counted ∙ named_at (λ a. length a.slots) i xs x found) in
+    omega only (same, far, below)
+
+pub past_held : (i j : ℕ) (w : World) (x : Account)
+    → get_elem? w.accounts i ≡ Some x
+    → length x.slots ≤ j
+    → HasSlot i j w
+    → ⊥
+past_held i j w x found far (a , there , below) =
+    let same : length a.slots ≡ length x.slots = ap (λ it. length it.slots) (some-injective _ _ (sym there ∙ found)) in
+    omega only (same, far, below)

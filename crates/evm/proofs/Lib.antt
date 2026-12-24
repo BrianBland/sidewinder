@@ -19,6 +19,7 @@ from Rattle.evm.crate.needs use
     journal-world-impl-World-load_account-invariant_of-self-goal,
     journal-world-impl-World-load_account-returns-clause-held-goal,
     journal-world-impl-World-load_account-returns-in-Some-clause-held-goal,
+    journal-world-impl-World-load_slot-invariant_of-self-goal,
     journal-world-impl-World-load_slot-returns-clause-held-goal,
     journal-world-impl-World-load_slot-returns-clause-room-goal,
     journal-world-impl-World-load_slot-returns-clause-step-goal,
@@ -29,20 +30,25 @@ from Rattle.evm.crate.needs use
     journal-world-impl-World-open_contract-create-allowed-goal,
     journal-world-impl-World-open_contract-set_nonce-allowed-goal,
     journal-world-impl-World-revert-loop-self-preserved-goal, journal-world-impl-World-revert-returns-goal,
-    journal-world-impl-World-sload-returns-clause-seen-goal, journal-world-impl-World-sstore-returns-clause-seen-goal,
-    journal-world-impl-World-sstore-returns-clause-step-goal,
-    journal-world-impl-World-transient-check_bound-allowed-goal, journal-world-impl-World-transient-returns-goal,
-    journal-world-seek_account-loop-places-init-goal, journal-world-seek_account-loop-places-preserved-goal,
-    journal-world-seek_account-loop-places-smaller-goal, journal-world-seek_account-returns-goal,
-    journal-world-seek_account-returns-then-same_address-goal, journal-world-seek_fleeting-loop-places-init-goal,
-    journal-world-seek_fleeting-loop-places-preserved-goal, journal-world-seek_fleeting-loop-places-smaller-goal,
-    journal-world-seek_fleeting-returns-goal, journal-world-seek_fleeting-returns-then-same_word-goal,
-    journal-world-unstamp-invariant_of-item-goal, journal-world-unstamp-loop-at-preserved-goal,
-    journal-world-unstamp-returns-goal
+    journal-world-impl-World-revert-take_back-allowed-goal, journal-world-impl-World-revert-take_back-ends-goal,
+    journal-world-impl-World-sload-check_bound-2-allowed-goal, journal-world-impl-World-sload-returns-clause-seen-goal,
+    journal-world-impl-World-sstore-check_bound-2-allowed-goal,
+    journal-world-impl-World-sstore-returns-clause-seen-goal, journal-world-impl-World-sstore-returns-clause-step-goal,
+    journal-world-impl-World-sstore-store-allowed-goal, journal-world-impl-World-transient-check_bound-allowed-goal,
+    journal-world-impl-World-transient-returns-goal, journal-world-seek_account-loop-places-init-goal,
+    journal-world-seek_account-loop-places-preserved-goal, journal-world-seek_account-loop-places-smaller-goal,
+    journal-world-seek_account-returns-goal, journal-world-seek_account-returns-then-same_address-goal,
+    journal-world-seek_fleeting-loop-places-init-goal, journal-world-seek_fleeting-loop-places-preserved-goal,
+    journal-world-seek_fleeting-loop-places-smaller-goal, journal-world-seek_fleeting-returns-goal,
+    journal-world-seek_fleeting-returns-then-same_word-goal,
+    journal-world-take_back-check_bound-in-SlotWarmed-2-allowed-goal,
+    journal-world-take_back-check_bound-in-Storage-2-allowed-goal, journal-world-unstamp-invariant_of-item-goal,
+    journal-world-unstamp-loop-at-preserved-goal, journal-world-unstamp-returns-goal
 from Rattle.evm.specs use
-    Filed, Names, World, address_tag, both_tag, cooled, emptied, emptied_slot, find_by, fleeting_name, fresh_transient,
-    is_account, is_empty, is_fleeting, is_slot, is_some, key_tag, or_else, place_by, slot_name, step, touch, u32,
-    undone, unstamped
+    Filed, HasSlot, Names, Undoable, Within, World, address_tag, both_tag, cooled, counts, emptied, emptied_slot,
+    find_by, fleeting_name, fresh_transient, is_account, is_empty, is_fleeting, is_slot, is_some, key_tag, or_else,
+    place_by, slot_name, step, touch, u32, undone, unstamped
+from Rattle.evm.specs.Lemmas.Bounds use past_held, past_slots, slot_after_touching, slot_after_warming
 from Rattle.evm.specs.Lemmas.Composites use
     compared, mapped_done, mapped_next, seen_warmed, stored_run, warmed_original, warmed_present
 from Rattle.evm.specs.Lemmas.Filing use
@@ -56,14 +62,19 @@ from Rattle.evm.specs.Lemmas.Grown use adjust_at, adjust_length, changed_none
 from Rattle.evm.specs.Lemmas.Reverting use popped, revert_done
 from Rattle.evm.specs.Lemmas.Steps use same_words
 from RattleGenerated.Prelude use
-    None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ◌++◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
-from Rattle.evm.types use journal-Fleeting as Fleeting
+    None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ◌++◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.evm.specs.Lemmas.Undoable use
+    filed_more, popped_within, same_counts, undoable_account_warmed, undoable_balance, undoable_code, undoable_created,
+    undoable_destroyed, undoable_load, undoable_more, undoable_nonce, undoable_none, undoable_set, undoable_slot_warmed,
+    undoable_storage, undoable_touched, undoable_transient, undone_undoable
+from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot
 from std.Option use some-injective
-from native.List use get_elem?, length-map
+from native.List use get_elem?, length-append, length-map, length-set, set
 from std.List use append-nil, map
 from std.Path use ap, subst, sym, ◌∙◌
 
-pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil, changed_none, same_accounts, same_slots, same_fleeting)
+pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil, changed_none, same_accounts, same_slots, same_fleeting, length-set,
+    length-append, at_bound, length-map, adjust_length, same_counts, undoable_account_warmed, undoable_balance, undoable_code, undoable_created, undoable_destroyed, undoable_load, undoable_more, undoable_none, undoable_nonce, undoable_slot_warmed, undoable_storage, undoable_touched, undoable_transient)
 
 pub journal-world-impl-World-open_contract-create-allowed {𝓁} : journal-world-impl-World-open_contract-create-allowed-goal {𝓁}
 journal-world-impl-World-open_contract-create-allowed known = grind (adjust_length)
@@ -278,7 +289,11 @@ journal-world-impl-World-load_account-invariant_of-self known =
             (known.push.ensures.tags ∙ ap (λ t. tags known.fields_of-self.places ++ [ t ])
               (known.tag_of_address-tag.ensures.value ∙ ap (λ k. address_tag k known.args.address.now) known.keys.ensures.value)) known.push.ensures.keys
             known.push.ensures.room,
-          known.invariant_of-self.filed.1)
+          known.invariant_of-self.filed.1);
+      undoable =
+        subst (λ all. Undoable known.fields_of-self.undo (counts all) (length known.fields_of-self.fleeting)) (sym known.push-2.ensures.value)
+          (undoable_load known.fields_of-self.undo known.fields_of-self.accounts known.new.result (length known.fields_of-self.fleeting)
+            known.invariant_of-self.undoable)
     }
 
 pub journal-world-impl-World-load_transient-invariant_of-self {𝓁} : journal-world-impl-World-load_transient-invariant_of-self-goal {𝓁}
@@ -292,7 +307,11 @@ journal-world-impl-World-load_transient-invariant_of-self known =
             known.fields_of-self.fleeting known.borrow-push-2.new _ known.invariant_of-self.filed.1 known.push-2.ensures.value refl
             (sym known.in-None.is ∙ known.seek_fleeting.ensures.value ∙ ap (place_by (is_fleeting known.args.address.now known.args.key.field-0)) known.as_slice.ensures.value)
             (known.push.ensures.tags ∙ ap (λ t. tags known.fields_of-self.passing ++ [ t ])
-              (known.tag_of_both-tag.ensures.value ∙ ap (λ k. both_tag k known.args.address.now known.args.key.field-0) known.keys.ensures.value)) known.push.ensures.keys known.push.ensures.room)
+              (known.tag_of_both-tag.ensures.value ∙ ap (λ k. both_tag k known.args.address.now known.args.key.field-0) known.keys.ensures.value)) known.push.ensures.keys known.push.ensures.room);
+      undoable =
+        undoable_more known.fields_of-self.undo (counts known.fields_of-self.accounts) (length known.fields_of-self.fleeting)
+          (length known.borrow-push-2.new) known.invariant_of-self.undoable
+          (grind only (ap length known.push-2.ensures.value, length-append known.fields_of-self.fleeting [ fresh_transient known.args.address.now known.args.key.field-0 ]))
     }
 
 pub journal-account-impl-Account-cut-returns-then-len-count {𝓁} : journal-account-impl-Account-cut-returns-then-len-count-goal {𝓁}
@@ -337,7 +356,9 @@ journal-world-impl-World-next_tx-invariant_of-self-2 known =
             (sym (ap (map (λ a. a.address)) known.unstamp.ensures.value ∙ unstamped_names known.fields_of-self.accounts))
             known.invariant_of-self.filed.0,
           subst (λ s. Filed (λ keys name. both_tag keys name.0 name.1) known.borrow-clear-3.new (map fleeting_name s))
-            (sym known.clear-2.ensures.empties) (filed_none (λ keys name. both_tag keys name.0 name.1) known.borrow-clear-3.new known.clear-3.ensures.tags))
+            (sym known.clear-2.ensures.empties) (filed_none (λ keys name. both_tag keys name.0 name.1) known.borrow-clear-3.new known.clear-3.ensures.tags));
+      undoable = subst (λ all. Undoable all (counts known.borrow-unstamp.new) (length known.borrow-clear-2.new)) (sym known.clear.ensures.empties)
+        (undoable_none (counts known.borrow-unstamp.new) (length known.borrow-clear-2.new))
     }
 
 pub journal-world-unstamp-invariant_of-item {𝓁} : journal-world-unstamp-invariant_of-item-goal {𝓁}
@@ -398,7 +419,11 @@ journal-world-impl-World-revert-loop-self-preserved known =
         (popped undos logs w after entry known.borrow-pop.new known.pop.ensures.rest (sym way.in-Some.is ∙ known.pop.ensures.last)
             (grind only (known.loop-self-test.is, known.len.ensures.value)) back
           ∙ known.loop-self.invariant.0,
-          names.0 ∙ known.loop-self.invariant.1, names.1 ∙ known.loop-self.invariant.2)
+          names.0 ∙ known.loop-self.invariant.1, names.1 ∙ known.loop-self.invariant.2,
+          undone_undoable entry before after known.borrow-pop.new back
+            (popped_within known.loop-self.self-undo known.borrow-pop.new entry (counts w.accounts) (length w.fleeting)
+              known.pop.ensures.rest (sym way.in-Some.is ∙ known.pop.ensures.last)
+              (grind only (known.loop-self-test.is, known.len.ensures.value)) known.loop-self.invariant.3).1)
       | inr way ↦ absurd (grind only (known.loop-self-test.is, known.len.ensures.value, known.pop.ensures.some way.in-None.is))
     ]
 
@@ -548,3 +573,82 @@ journal-world-impl-World-load_slot-returns-clause-held known a found =
       some-injective _ _ (sym found ∙ ap (λ w. get_elem? w.accounts known.args.account) known.end-self ∙ there)
     in
     subst (λ it. Names slot_name known.args.key.field-0 it.slots known.file.result) (sym same) known.file.ensures.held
+
+pub journal-world-impl-World-revert-take_back-ends {𝓁} : journal-world-impl-World-revert-take_back-ends-goal {𝓁}
+journal-world-impl-World-revert-take_back-ends known _ =
+    (popped_within known.loop-self.self-undo known.borrow-pop.new known.in-Some.field-0 (counts known.loop-self.self-accounts)
+      (length known.loop-self.self-fleeting) known.pop.ensures.rest (sym known.in-Some.is ∙ known.pop.ensures.last)
+      (grind only (known.loop-self-test.is, known.len.ensures.value)) known.loop-self.invariant.3).0
+
+pub journal-world-impl-World-revert-take_back-allowed {𝓁} : journal-world-impl-World-revert-take_back-allowed-goal {𝓁}
+journal-world-impl-World-revert-take_back-allowed known outside =
+    absurd (outside (popped_within known.loop-self.self-undo known.borrow-pop.new known.in-Some.field-0 (counts known.loop-self.self-accounts)
+      (length known.loop-self.self-fleeting) known.pop.ensures.rest (sym known.in-Some.is ∙ known.pop.ensures.last)
+      (grind only (known.loop-self-test.is, known.len.ensures.value)) known.loop-self.invariant.3).0)
+
+pub journal-world-impl-World-load_slot-invariant_of-self {𝓁} : journal-world-impl-World-load_slot-invariant_of-self-goal {𝓁}
+journal-world-impl-World-load_slot-invariant_of-self known =
+    let slot : Slot = record {
+      accessed_tx = 0; tag = 0; key = known.args.key; present = known.args.value; original = known.args.value;
+      db_value = known.args.value; from_base = known.args.from_base
+    } in
+    let set_to : known.borrow-deref_mut.new ≡ set known.fields_of-self.accounts known.args.account known.borrow-file.new =
+      grind only (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value) in
+    let held : get_elem? known.fields_of-self.accounts known.args.account ≡ Some known.element-value.value =
+      grind only (known.deref_mut.ensures.before, known.element-value.is) in
+    record {
+      filed =
+        (subst (Filed address_tag known.fields_of-self.places)
+          (sym (ap (map (λ a. a.address)) set_to
+            ∙ same_accounts known.args.account known.fields_of-self.accounts known.element-value.value known.borrow-file.new held
+                (ap (λ a. a.address) known.file.ensures.slots)))
+          known.invariant_of-self.filed.0,
+          known.invariant_of-self.filed.1);
+      undoable =
+        subst (λ all. Undoable known.fields_of-self.undo (counts all) (length known.fields_of-self.fleeting)) (sym set_to)
+          (undoable_set known.fields_of-self.undo known.args.account known.fields_of-self.accounts known.element-value.value
+            known.borrow-file.new (length known.fields_of-self.fleeting) known.invariant_of-self.undoable held
+            (subst (λ a. length known.element-value.value.slots ≤ length a.slots) (sym known.file.ensures.slots)
+              (filed_more slot known.element-value.value)))
+    }
+
+pub journal-world-impl-World-sload-check_bound-2-allowed {𝓁} : journal-world-impl-World-sload-check_bound-2-allowed-goal {𝓁}
+journal-world-impl-World-sload-check_bound-2-allowed known far held =
+    past_held known.args.account known.args.slot known.borrow-warm_slot.new known.element-value.value
+      (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) (grind (known.deref-2.ensures.value, known.fields_of-value.is))
+      (slot_after_warming known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new
+        known.warm_slot-cold.ensures.step held)
+
+pub journal-world-impl-World-sstore-check_bound-2-allowed {𝓁} : journal-world-impl-World-sstore-check_bound-2-allowed-goal {𝓁}
+journal-world-impl-World-sstore-check_bound-2-allowed known far held =
+    past_held known.args.account known.args.slot known.borrow-warm_slot.new known.element-value.value
+      (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is)) (grind (known.deref-2.ensures.value, known.fields_of-value.is))
+      (slot_after_warming known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new
+        known.warm_slot-cold.ensures.step held)
+
+pub journal-world-impl-World-sstore-store-allowed {𝓁} : journal-world-impl-World-sstore-store-allowed-goal {𝓁}
+journal-world-impl-World-sstore-store-allowed known outside held =
+    let warm = slot_after_warming known.args.account known.args.slot known.args.self.old known.borrow-warm_slot.new
+      known.warm_slot-cold.ensures.step held in
+    outside
+      (elim known.if-not-same_word.branch [
+          inl way ↦
+            subst (HasSlot known.args.account known.args.slot) (sym way.self-is)
+              (slot_after_touching known.args.account known.args.slot known.borrow-warm_slot.new way.borrow-touch.new
+                way.touch.ensures.step warm)
+          | inr way ↦ subst (HasSlot known.args.account known.args.slot) (sym way.self-is) warm
+        ])
+
+pub journal-world-take_back-check_bound-in-SlotWarmed-2-allowed {𝓁} : journal-world-take_back-check_bound-in-SlotWarmed-2-allowed-goal {𝓁}
+journal-world-take_back-check_bound-in-SlotWarmed-2-allowed known far held =
+    past_slots known.in-SlotWarmed.account known.in-SlotWarmed.slot known.args.accounts.old known.element-value.value
+      (grind only (known.element-value.is, known.deref_mut-in-SlotWarmed.ensures.before))
+      (grind (known.deref_mut-in-SlotWarmed-2.ensures.before, known.fields_of-item.is))
+      (subst (λ e. Within e (counts known.args.accounts.old) (length known.args.fleeting.old)) known.in-SlotWarmed.is held)
+
+pub journal-world-take_back-check_bound-in-Storage-2-allowed {𝓁} : journal-world-take_back-check_bound-in-Storage-2-allowed-goal {𝓁}
+journal-world-take_back-check_bound-in-Storage-2-allowed known far held =
+    past_slots known.in-Storage.account known.in-Storage.slot known.args.accounts.old known.element-value.value
+      (grind only (known.element-value.is, known.deref_mut-in-Storage.ensures.before))
+      (grind (known.deref_mut-in-Storage-2.ensures.before, known.fields_of-holder.is))
+      (subst (λ e. Within e (counts known.args.accounts.old) (length known.args.fleeting.old)) known.in-Storage.is held)

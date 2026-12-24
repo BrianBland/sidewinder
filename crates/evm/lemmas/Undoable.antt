@@ -1,0 +1,281 @@
+from Prim.Native.Nat use min, suc, zero
+from Rattle.evm.specs use
+    Account, AllWithin, Counted, CountedSlot, Undoable, Within, World, added, adjust, counts, is_slot, place_by, shrunk,
+    slot_name, u32, undone, with_filed
+from Rattle.evm.specs.Lemmas.Filing use named_at, named_push, renamed
+from Rattle.evm.specs.Lemmas.Grown use Grown, adjust_length, grown_at, grown_push, grown_refl
+from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
+from Rattle.evm.types use journal-Slot as Slot, journal-Undo as Undo, types-Bytecode as Bytecode
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, ℕ, [], false, length, refl, take, true, ⊤, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, length-append, length-take, set
+from std.List use reverse, reverse_aux
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Below : List ℕ → List ℕ → Type 0
+Below less more = Grown (λ n m. n ≤ m) (λ _. ⊤) less more
+
+shrink_below : (f : ℕ → ℕ) → ((n m : ℕ) → n ≤ m → f n ≤ f m)
+    → (i : ℕ) (less more : List ℕ)
+    → Below less more
+    → Below (adjust i f less) (adjust i f more)
+shrink_below _ _ _ [] [] _ = tt
+shrink_below f mono zero [] (_ ∷ more) below = (tt, below.1)
+shrink_below f mono (suc i) [] (_ ∷ more) below = (tt, shrink_below f mono i [] more below.1)
+shrink_below _ _ _ (_ ∷ _) [] below = absurd below
+shrink_below f mono zero (n ∷ _) (m ∷ _) below = (mono n m below.0, below.1)
+shrink_below f mono (suc i) (_ ∷ less) (_ ∷ more) below = (below.0, shrink_below f mono i less more below.1)
+
+pub shrunk_below : (entry : Undo) (less more : List ℕ) → Below less more → Below (shrunk entry less) (shrunk entry more)
+shrunk_below (AccountWarmed _) _ _ below = below
+shrunk_below (SlotWarmed _ _) _ _ below = below
+shrunk_below (Balance _ _) _ _ below = below
+shrunk_below (Nonce _ _) _ _ below = below
+shrunk_below (Code _ _) _ _ below = below
+shrunk_below (Storage _ _ _ _) _ _ below = below
+shrunk_below (Transient _ _) _ _ below = below
+shrunk_below (Touched _) _ _ below = below
+shrunk_below (Created i _ true count) _ _ below = below
+shrunk_below (Created i _ false count) less more below =
+    shrink_below (λ n. min count n) (λ n m le. grind) i less more below
+shrunk_below (Destroyed _) _ _ below = below
+
+counted_below : (i : ℕ) (less more : List ℕ) → Below less more → Counted i less → Counted i more
+counted_below i less more below held =
+    let there = grown_at (λ n m. n ≤ m) (λ _. ⊤) i less more held.0 below held.1 in (there.0, there.1)
+
+slot_below : (i j : ℕ) (less more : List ℕ) → Below less more → CountedSlot i j less → CountedSlot i j more
+slot_below i j less more below held =
+    let there = grown_at (λ n m. n ≤ m) (λ _. ⊤) i less more held.0 below held.1 in
+    (there.0, there.1, omega only (there.2, held.2))
+
+within_below : (entry : Undo) (less more : List ℕ) (few many : ℕ)
+    → Below less more
+    → few ≤ many
+    → Within entry less few
+    → Within entry more many
+within_below (AccountWarmed i) less more _ _ below _ held = counted_below i less more below held
+within_below (SlotWarmed i j) less more _ _ below _ held = slot_below i j less more below held
+within_below (Balance i _) less more _ _ below _ held = counted_below i less more below held
+within_below (Nonce i _) less more _ _ below _ held = counted_below i less more below held
+within_below (Code i _) less more _ _ below _ held = counted_below i less more below held
+within_below (Storage i j _ _) less more _ _ below _ held = slot_below i j less more below held
+within_below (Transient p _) _ _ few many _ le held = omega only (le, held)
+within_below (Touched i) less more _ _ below _ held = counted_below i less more below held
+within_below (Created i _ _ _) less more _ _ below _ held = counted_below i less more below held
+within_below (Destroyed i) less more _ _ below _ held = counted_below i less more below held
+
+all_below : (undo : List Undo) (less more : List ℕ) (few many : ℕ)
+    → Below less more
+    → few ≤ many
+    → AllWithin undo less few
+    → AllWithin undo more many
+all_below [] _ _ _ _ _ _ _ = tt
+all_below (entry ∷ older) less more few many below le all =
+    (within_below entry less more few many below le all.0,
+      all_below older (shrunk entry less) (shrunk entry more) few many (shrunk_below entry less more below) le all.1)
+
+reversed_push : {A : Type 0} (xs : List A) (x : A) (rest : List A)
+    → reverse_aux (xs ++ [ x ]) rest ≡ x ∷ reverse_aux xs rest
+reversed_push [] _ _ = refl
+reversed_push (y ∷ xs) x rest = reversed_push xs x (y ∷ rest)
+
+pub undoable_none : (sizes : List ℕ) (fleeting : ℕ) → Undoable [] sizes fleeting
+unfolding Undoable
+undoable_none _ _ = tt
+
+pub undoable_push : (undo : List Undo) (entry : Undo) (sizes : List ℕ) (fleeting : ℕ)
+    → Undoable undo sizes fleeting
+    → Within entry sizes fleeting
+    → shrunk entry sizes ≡ sizes
+    → Undoable (undo ++ [ entry ]) sizes fleeting
+unfolding Undoable
+undoable_push undo entry sizes fleeting all here same =
+    subst (λ it. AllWithin it sizes fleeting) (sym (reversed_push undo entry []))
+      (here, subst (λ it. AllWithin (reverse undo) it fleeting) (sym same) all)
+
+pub undoable_last : (undo : List Undo) (entry : Undo) (sizes : List ℕ) (fleeting : ℕ)
+    → Undoable (undo ++ [ entry ]) sizes fleeting
+    → Within entry sizes fleeting × Undoable undo (shrunk entry sizes) fleeting
+unfolding Undoable
+undoable_last undo entry sizes fleeting all =
+    subst (λ it. AllWithin it sizes fleeting) (reversed_push undo entry []) all
+
+pub undoable_grown : (undo : List Undo) (less more : List ℕ) (few many : ℕ)
+    → Undoable undo less few
+    → Below less more
+    → few ≤ many
+    → Undoable undo more many
+unfolding Undoable
+undoable_grown undo less more few many all below le = all_below (reverse undo) less more few many below le all
+
+below_self : (sizes : List ℕ) → Below sizes sizes
+below_self = grown_refl (λ n m. n ≤ m) (λ _. ⊤) (λ n. omega)
+
+below_set : (i : ℕ) (xs : List Account) (x y : Account)
+    → get_elem? xs i ≡ Some x
+    → length x.slots ≤ length y.slots
+    → Below (counts xs) (counts (set xs i y))
+below_set _ [] _ _ found _ = absurd (grind only found)
+below_set zero (z ∷ xs) x y found le =
+    (subst (λ it. length it.slots ≤ length y.slots) (sym (some-injective _ _ found)) le, below_self (counts xs))
+below_set (suc i) (z ∷ xs) x y found le = (omega, below_set i xs x y found le)
+
+pub undoable_set : (undo : List Undo) (i : ℕ) (xs : List Account) (x y : Account) (fleeting : ℕ)
+    → Undoable undo (counts xs) fleeting
+    → get_elem? xs i ≡ Some x
+    → length x.slots ≤ length y.slots
+    → Undoable undo (counts (set xs i y)) fleeting
+undoable_set undo i xs x y fleeting all found le =
+    undoable_grown undo (counts xs) (counts (set xs i y)) fleeting fleeting all (below_set i xs x y found le) omega
+
+pub undoable_load : (undo : List Undo) (xs : List Account) (x : Account) (fleeting : ℕ)
+    → Undoable undo (counts xs) fleeting
+    → Undoable undo (counts (xs ++ [ x ])) fleeting
+undoable_load undo xs x fleeting all =
+    undoable_grown undo (counts xs) (counts (xs ++ [ x ])) fleeting fleeting all
+      (subst (λ it. Below (counts xs) it) (sym (named_push (λ a. length a.slots) xs x))
+        (grown_push (λ n m. n ≤ m) (λ _. ⊤) (counts xs) (counts xs) (length x.slots) (below_self (counts xs)) tt))
+      omega
+
+pub undoable_more : (undo : List Undo) (sizes : List ℕ) (few many : ℕ)
+    → Undoable undo sizes few
+    → few ≤ many
+    → Undoable undo sizes many
+undoable_more undo sizes few many all le = undoable_grown undo sizes sizes few many all (below_self sizes) le
+
+pub same_counts : (i : ℕ) (xs : List Account) (x y : Account)
+    → get_elem? xs i ≡ Some x
+    → length y.slots ≡ length x.slots
+    → counts (set xs i y) ≡ counts xs
+same_counts = renamed (λ a. length a.slots)
+
+counted : (i : ℕ) (xs : List Account) (x : Account) → get_elem? xs i ≡ Some x → get_elem? (counts xs) i ≡ Some (length x.slots)
+counted = named_at (λ a. length a.slots)
+
+adjust_itself : (i : ℕ) (f : ℕ → ℕ) (xs : List ℕ) (n : ℕ) → get_elem? xs i ≡ Some n → f n ≡ n → adjust i f xs ≡ xs
+adjust_itself _ _ [] _ _ _ = refl
+adjust_itself zero f (m ∷ xs) n found same =
+    ap (λ it. it ∷ xs) (ap f (some-injective _ _ found) ∙ same ∙ sym (some-injective _ _ found))
+adjust_itself (suc i) f (m ∷ xs) n found same = ap (λ rest. m ∷ rest) (adjust_itself i f xs n found same)
+
+mod _ (undo : List Undo) (xs : List Account) (fleeting i : ℕ) (x : Account)
+    (all : Undoable undo (counts xs) fleeting) (found : get_elem? xs i ≡ Some x) (small : i < 2 ^ 32) where
+  here : Counted (u32 i) (counts xs)
+  here = subst (λ k. Counted k (counts xs)) (let same : i ≡ u32 i = grind in same) (length x.slots, counted i xs x found)
+
+  there : (j : ℕ) → j < length x.slots → length x.slots ≤ 2 ^ 32 → CountedSlot (u32 i) (u32 j) (counts xs)
+  there j below room =
+      subst (λ k. CountedSlot (u32 i) k (counts xs)) (let same : j ≡ u32 j = grind in same)
+        (subst (λ k. CountedSlot k j (counts xs)) (let same : i ≡ u32 i = grind in same) (length x.slots, counted i xs x found, below))
+
+  pub undoable_account_warmed : Undoable (undo ++ [ AccountWarmed (u32 i) ]) (counts xs) fleeting
+  undoable_account_warmed = undoable_push undo _ (counts xs) fleeting all here refl
+
+  pub undoable_balance : (v : U256) → Undoable (undo ++ [ Balance (u32 i) v ]) (counts xs) fleeting
+  undoable_balance _ = undoable_push undo _ (counts xs) fleeting all here refl
+
+  pub undoable_nonce : (n : ℕ) → Undoable (undo ++ [ Nonce (u32 i) n ]) (counts xs) fleeting
+  undoable_nonce _ = undoable_push undo _ (counts xs) fleeting all here refl
+
+  pub undoable_code : (before : List ℕ × Option Bytecode) → Undoable (undo ++ [ Code (u32 i) before ]) (counts xs) fleeting
+  undoable_code _ = undoable_push undo _ (counts xs) fleeting all here refl
+
+  pub undoable_touched : Undoable (undo ++ [ Touched (u32 i) ]) (counts xs) fleeting
+  undoable_touched = undoable_push undo _ (counts xs) fleeting all here refl
+
+  pub undoable_destroyed : Undoable (undo ++ [ Destroyed (u32 i) ]) (counts xs) fleeting
+  undoable_destroyed = undoable_push undo _ (counts xs) fleeting all here refl
+
+  pub undoable_created : (tx : ℕ) (cleared : Bool) → Undoable (undo ++ [ Created (u32 i) tx cleared (length x.slots) ]) (counts xs) fleeting
+  undoable_created tx true = undoable_push undo _ (counts xs) fleeting all here refl
+  undoable_created tx false =
+      undoable_push undo _ (counts xs) fleeting all here
+        (adjust_itself (u32 i) (λ n. min (length x.slots) n) (counts xs) (length x.slots)
+          (ap (get_elem? (counts xs)) (let same : u32 i ≡ i = grind in same) ∙ counted i xs x found) (grind))
+
+  pub undoable_slot_warmed : (j : ℕ) → j < length x.slots → length x.slots ≤ 2 ^ 32
+      → Undoable (undo ++ [ SlotWarmed (u32 i) (u32 j) ]) (counts xs) fleeting
+  undoable_slot_warmed j below room = undoable_push undo _ (counts xs) fleeting all (there j below room) refl
+
+  pub undoable_storage : (j tag : ℕ) (v : U256) → j < length x.slots → length x.slots ≤ 2 ^ 32
+      → Undoable (undo ++ [ Storage (u32 i) (u32 j) tag v ]) (counts xs) fleeting
+  undoable_storage j tag v below room = undoable_push undo _ (counts xs) fleeting all (there j below room) refl
+
+pub undoable_transient : (undo : List Undo) (sizes : List ℕ) (fleeting p : ℕ) (v : U256)
+    → Undoable undo sizes fleeting
+    → p < fleeting
+    → p < 2 ^ 32
+    → Undoable (undo ++ [ Transient (u32 p) v ]) sizes fleeting
+undoable_transient undo sizes fleeting p v all below small =
+    undoable_push undo _ sizes fleeting all (let far : u32 p < fleeting = grind in far) refl
+
+kept_counts : (i : ℕ) (f : Account → Account) (xs : List Account)
+    → ((x : Account) → length (f x).slots ≡ length x.slots)
+    → counts (adjust i f xs) ≡ counts xs
+kept_counts _ _ [] _ = refl
+kept_counts zero _ (x ∷ xs) same = ap (λ it. it ∷ counts xs) (same x)
+kept_counts (suc i) f (x ∷ xs) same = ap (λ rest. length x.slots ∷ rest) (kept_counts i f xs same)
+
+cut_counts : (i tx count : ℕ) (xs : List Account)
+    → counts (adjust i (λ a. record a { created_tx = tx; storage_cleared = false; slots = take count a.slots }) xs)
+        ≡ adjust i (λ n. min count n) (counts xs)
+cut_counts _ _ _ [] = refl
+cut_counts zero _ count (x ∷ xs) = ap (λ it. it ∷ counts xs) (length-take count x.slots)
+cut_counts (suc i) tx count (x ∷ xs) = ap (λ rest. length x.slots ∷ rest) (cut_counts i tx count xs)
+
+pub undone_counts : (entry : Undo) (w : World) → counts (undone entry w).accounts ≡ shrunk entry (counts w.accounts)
+undone_counts (AccountWarmed i) w = kept_counts i _ w.accounts (λ _. refl)
+undone_counts (SlotWarmed i j) w = kept_counts i _ w.accounts (λ x. adjust_length j _ x.slots)
+undone_counts (Balance i _) w = kept_counts i _ w.accounts (λ _. refl)
+undone_counts (Nonce i _) w = kept_counts i _ w.accounts (λ _. refl)
+undone_counts (Code i _) w = kept_counts i _ w.accounts (λ _. refl)
+undone_counts (Storage i j _ _) w = kept_counts i _ w.accounts (λ x. adjust_length j _ x.slots)
+undone_counts (Transient _ _) _ = refl
+undone_counts (Touched i) w = kept_counts i _ w.accounts (λ _. refl)
+undone_counts (Created i _ true _) w = kept_counts i _ w.accounts (λ _. refl)
+undone_counts (Created i tx false count) w = cut_counts i tx count w.accounts
+undone_counts (Destroyed i) w = kept_counts i _ w.accounts (λ _. refl)
+
+pub undone_fleeting : (entry : Undo) (w : World) → length (undone entry w).fleeting ≡ length w.fleeting
+undone_fleeting (AccountWarmed _) _ = refl
+undone_fleeting (SlotWarmed _ _) _ = refl
+undone_fleeting (Balance _ _) _ = refl
+undone_fleeting (Nonce _ _) _ = refl
+undone_fleeting (Code _ _) _ = refl
+undone_fleeting (Storage _ _ _ _) _ = refl
+undone_fleeting (Transient p _) w = adjust_length p _ w.fleeting
+undone_fleeting (Touched _) _ = refl
+undone_fleeting (Created _ _ _ _) _ = refl
+undone_fleeting (Destroyed _) _ = refl
+
+pub popped_within : (undo rest : List Undo) (entry : Undo) (sizes : List ℕ) (fleeting : ℕ)
+    → rest ≡ take (length undo - 1) undo
+    → Some entry ≡ get_elem? undo (length undo - 1)
+    → 0 < length undo
+    → Undoable undo sizes fleeting
+    → Within entry sizes fleeting × Undoable rest (shrunk entry sizes) fleeting
+popped_within undo rest entry sizes fleeting shorter last some all =
+    undoable_last rest entry sizes fleeting
+      (subst (λ it. Undoable it sizes fleeting)
+        (with_last undo (length undo - 1) (omega only (some)) (sym last) ∙ ap (λ it. it ++ [ entry ]) (sym shorter)) all)
+
+pub undone_undoable : (entry : Undo) (w after : World) (rest : List Undo)
+    → after ≡ undone entry w
+    → Undoable rest (shrunk entry (counts w.accounts)) (length w.fleeting)
+    → Undoable rest (counts after.accounts) (length after.fleeting)
+undone_undoable entry w after rest is all =
+    subst (λ it. Undoable rest (counts it.accounts) (length it.fleeting)) (sym is)
+      (subst (λ n. Undoable rest (counts (undone entry w).accounts) n) (sym (undone_fleeting entry w))
+        (subst (λ it. Undoable rest it (length w.fleeting)) (sym (undone_counts entry w)) all))
+
+pub filed_more : (slot : Slot) (a : Account) → length a.slots ≤ length (with_filed slot a).slots
+filed_more slot a = go (place_by (is_slot (slot_name slot)) a.slots)
+  where
+    go : (place : Option ℕ) → length a.slots ≤ length (added place slot a.slots)
+    go None = grind (length-append)
+    go (Some _) = omega

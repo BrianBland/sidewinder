@@ -5,7 +5,7 @@ from Rattle.evm.crate.given use
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
     journal-world-cool-given, journal-world-impl-World-revert-given, journal-world-seek_account-given,
     journal-world-seek_fleeting-given, journal-world-unstamp-given
-from Rattle.evm.specs use cooled, emptied_slot, fleeting_name, key_tag, revert, slot_name, unstamped
+from Rattle.evm.specs use Undoable, cooled, counts, emptied_slot, fleeting_name, key_tag, revert, slot_name, unstamped
 from Rattle.evm.specs.Lemmas.Filing use Left
 from Rattle.evm.specs.Lemmas.Grown use changed_to
 from Rattle.keyed.specs use left, tags
@@ -19,6 +19,8 @@ journal-world-impl-World-revert = record {
           ≡ revert now.checkpoint.undo_len now.checkpoint.logs_len now.args.self.old)
       × (map (λ a. a.address) now.fields_of-self.accounts ≡ map (λ a. a.address) now.args.self.old.accounts)
       × (map fleeting_name now.fields_of-self.fleeting ≡ map fleeting_name now.args.self.old.fleeting)
+      × Undoable now.fields_of-self.undo (counts now.fields_of-self.accounts) (length now.fields_of-self.fleeting);
+    loop-self-measure = λ now. length now.fields_of-self.undo
 }
 
 abbrev pub journal-world-cool {𝓁} : journal-world-cool-given {𝓁, _}

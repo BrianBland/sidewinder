@@ -20,6 +20,7 @@ pub(super) struct World {
     places: Places,
     passing: Places,
     ghost filed: { specs.FiledAccounts places accounts × specs.FiledFleeting passing fleeting },
+    ghost undoable: { specs.Undoable undo (specs.counts accounts) (length fleeting) },
 }
 
 impl Model for World {
@@ -150,6 +151,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn touch(&mut self, account: usize)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.touch account) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -163,6 +165,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn set_balance(&mut self, account: usize, balance: U256)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.set_balance account balance) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -177,6 +180,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn set_nonce(&mut self, account: usize, nonce: u64)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.set_nonce account nonce) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -191,6 +195,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn set_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.set_code account code_hash code) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -204,6 +209,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn warm_account(&mut self, account: usize) -> bool
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.warm_account account) self.old }
         ensures cold { (a : _) → get_elem? self.old.accounts account ≡ Some a → result ≡ not (eqb a.warm_tx self.old.tx) }
@@ -220,6 +226,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn warm_slot(&mut self, account: usize, slot: usize) -> bool
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.step (specs.warm_slot account slot) self.old }
         ensures cold {
             (s : _) → specs.slot_at_place account slot self.old ≡ Some s → result ≡ not (eqb s.accessed_tx (specs.u32 self.old.tx))
@@ -240,6 +248,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn store(&mut self, account: usize, slot: usize, value: U256, tag: u32)
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.step (specs.store account slot value tag) self.old }
         ensures allowed { specs.HasSlot account slot self.old }
     {
@@ -256,6 +266,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn store_transient(&mut self, position: usize, value: U256)
+        total_if { ⊤ }
         panics_only_if { length self.old.fleeting ≤ position }
         ensures step { self.new ≡ specs.step (specs.store_transient position value) self.old }
         ensures allowed { position < length self.old.fleeting }
@@ -270,6 +281,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn create(&mut self, account: usize)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.create account) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -287,6 +299,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn destroy(&mut self, account: usize)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.destroy account) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -331,6 +344,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn load_code(&mut self, account: usize, code: Rc<Bytecode>)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.load_code account code) self.old }
     {
@@ -392,6 +406,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn set_tag(&mut self, account: usize, slot: usize, tag: u32)
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.step (specs.set_tag account slot tag) self.old }
         ensures allowed { specs.HasSlot account slot self.old }
     {
@@ -401,6 +417,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn sload(&mut self, account: usize, slot: usize) -> (U256, bool)
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.step (specs.warm_slot account slot) self.old }
         ensures seen {
             (s : _) → specs.slot_at_place account slot self.old ≡ Some s
@@ -414,6 +432,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn sstore(&mut self, account: usize, slot: usize, value: U256, tag: u32) -> SstoreState
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step {
             self.new ≡ specs.run (specs.sstore account slot value tag (specs.unchanged account slot value self.old)) self.old
         }
@@ -436,6 +456,7 @@ impl World {
     }
 
     pub(super) fn open_contract(&mut self, account: usize)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures { self.new ≡ specs.run (specs.open_contract account) self.old }
     {
@@ -446,6 +467,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn transfer(&mut self, from: usize, to: usize, left: U256, gained: U256)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ from ⊎ length self.old.accounts ≤ to }
         ensures { self.new ≡ specs.run (specs.transfer from to left gained) self.old }
     {
         self.touch(from);
@@ -455,6 +478,8 @@ impl World {
     }
 
     pub(super) fn selfdestruct(&mut self, account: usize, heir: usize, gained: U256, always: bool)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ account ⊎ length self.old.accounts ≤ heir }
         ensures {
             self.new
               ≡ specs.run (specs.selfdestruct account heir gained (always || specs.created_now account self.old)) self.old
@@ -481,6 +506,7 @@ impl World {
         Checkpoint { undo_len: self.undo.len(), logs_len: self.logs.len() }
     }
 
+    #[total]
     pub(super) fn revert(&mut self, checkpoint: Checkpoint)
         ensures { self.new ≡ specs.revert checkpoint.undo_len checkpoint.logs_len self.old }
     {
@@ -505,14 +531,16 @@ impl World {
     #[inline(always)]
     #[total]
     pub(super) fn forget_accounts(&mut self)
-        ensures { self.new ≡ record self.old { accounts = [] } }
+        ensures { self.new ≡ record self.old { accounts = []; undo = [] } }
     {
+        self.undo.clear();
         self.accounts.clear();
         self.places.clear();
     }
 
     #[inline(always)]
     pub(super) fn mark(&mut self, account: usize) -> bool
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (λ a. record a { touched = true }) self.old }
         ensures fresh { (a : _) → get_elem? self.old.accounts account ≡ Some a → result ≡ not a.touched }
@@ -525,6 +553,7 @@ impl World {
     }
 
     pub(super) fn renew(&mut self, account: usize)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.renewed self.old.tx) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -537,6 +566,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn put_balance(&mut self, account: usize, balance: U256)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.with_balance balance) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -546,6 +576,7 @@ impl World {
 
     #[inline(always)]
     pub(super) fn put_nonce(&mut self, account: usize, nonce: u64)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.with_nonce nonce) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -554,6 +585,7 @@ impl World {
     }
 
     pub(super) fn put_code(&mut self, account: usize, code_hash: B256, code: Rc<Bytecode>)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.with_code code_hash (Some code)) self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -565,6 +597,8 @@ impl World {
 
     #[inline(always)]
     pub(super) fn put_slot(&mut self, account: usize, slot: usize, present: U256)
+        total_if { ⊤ }
+        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.written account slot present self.old }
         ensures allowed { specs.HasSlot account slot self.old }
     {
@@ -584,6 +618,7 @@ impl World {
     }
 
     pub(super) fn settle(&mut self, account: usize)
+        total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account specs.settled self.old }
         ensures allowed { specs.HasAccount account self.old }
@@ -613,6 +648,8 @@ impl World {
 }
 
 fn take_back(accounts: &mut Vec<Account>, fleeting: &mut Vec<Fleeting>, entry: Undo)
+    total_if { specs.Within entry (specs.counts accounts.old) (length fleeting.old) }
+    panics_only_if { specs.Within entry (specs.counts accounts.old) (length fleeting.old) → ⊥ }
     ensures {
         (w : _) → w.accounts ≡ accounts.old → w.fleeting ≡ fleeting.old
           → specs.undone entry w ≡ record w { accounts = accounts.new; fleeting = fleeting.new }

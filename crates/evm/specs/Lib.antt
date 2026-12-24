@@ -1,4 +1,4 @@
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use min, suc, zero
 from Rattle.evm.types use
     journal-Fleeting as Fleeting, journal-Slot as Slot, journal-Undo as Undo, types-AccountInfo as AccountInfo,
     types-Bytecode as Bytecode, types-Log as Log
@@ -13,7 +13,7 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, ℕ, [], cond, drop, eqb, false, length, ltb, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌,
     ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
-from std.List use map
+from std.List use map, reverse
 
 pub mod Lemmas
 
@@ -306,6 +306,38 @@ emptied a = record a {
 
 abbrev pub settled : Account → Account
 settled a = cond (a.destroyed || is_empty a.info) (emptied a) (record a { touched = false; exists = true })
+
+abbrev pub counts : List Account → List ℕ
+counts accounts = map (λ a. length a.slots) accounts
+
+abbrev pub shrunk : Undo → List ℕ → List ℕ
+shrunk (Created i _ cleared count) sizes = cond cleared sizes (adjust i (λ n. min count n) sizes)
+shrunk _ sizes = sizes
+
+abbrev pub Counted : ℕ → List ℕ → Type 0
+Counted i sizes = (n : ℕ) × (get_elem? sizes i ≡ Some n)
+
+abbrev pub CountedSlot : ℕ → ℕ → List ℕ → Type 0
+CountedSlot i j sizes = (n : ℕ) × (get_elem? sizes i ≡ Some n) × (j < n)
+
+abbrev pub Within : Undo → List ℕ → ℕ → Type 0
+Within (AccountWarmed i) sizes _ = Counted i sizes
+Within (SlotWarmed i j) sizes _ = CountedSlot i j sizes
+Within (Balance i _) sizes _ = Counted i sizes
+Within (Nonce i _) sizes _ = Counted i sizes
+Within (Code i _) sizes _ = Counted i sizes
+Within (Storage i j _ _) sizes _ = CountedSlot i j sizes
+Within (Transient p _) _ fleeting = p < fleeting
+Within (Touched i) sizes _ = Counted i sizes
+Within (Created i _ _ _) sizes _ = Counted i sizes
+Within (Destroyed i) sizes _ = Counted i sizes
+
+abbrev pub AllWithin : (newest_first : List Undo) → List ℕ → ℕ → Type 0
+AllWithin [] _ _ = ⊤
+AllWithin (entry ∷ older) sizes fleeting = Within entry sizes fleeting × AllWithin older (shrunk entry sizes) fleeting
+
+unfoldable pub Undoable : List Undo → List ℕ → ℕ → Type 0
+Undoable undo sizes fleeting = AllWithin (reverse undo) sizes fleeting
 
 abbrev pub cooled : Slot → Slot
 cooled s = record s { accessed_tx = 0 }
