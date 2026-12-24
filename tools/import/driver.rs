@@ -84,29 +84,11 @@ unsafe extern "C" {
     fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
 }
 
-fn reserve(board: &Board, fd: i32, from_page: u64, to_page: u64) -> bool {
-    if to_page <= from_page {
-        return true;
-    }
-    let status = unsafe { fallocate(fd, 0, (from_page * 4096) as i64, ((to_page - from_page) * 4096) as i64) };
+fn reserve(board: &Board, fd: i32, segment: &Segment) {
+    let status = unsafe { fallocate(fd, 0, (segment.base * 4096) as i64, (segment.buckets() * 4096) as i64) };
     if status != 0 {
-        board.say(&format!("WARNING fallocate pages {}..{} failed: {}", from_page, to_page, std::io::Error::last_os_error()));
+        board.say(&format!("WARNING fallocate pages {}+{} failed: {}", segment.base, segment.buckets(), std::io::Error::last_os_error()));
     }
-    status == 0
-}
-
-fn reserve_ahead(board: &Board, fd: i32, arena: &Arena, mut frontier: u64, lead_pages: u64, done: &AtomicBool) {
-    while !done.load(Ordering::SeqCst) {
-        let wanted = arena.end() + lead_pages;
-        if wanted >= frontier + lead_pages / 4 {
-            if !reserve(board, fd, frontier, wanted) {
-                return;
-            }
-            frontier = wanted;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    board.say(&format!("reserved pages up to {} (arena end {})", frontier, arena.end()));
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1163,7 +1145,6 @@ fn main() {
     let mut presize = 4u64 << 40;
     let mut shards = SHARD_COUNT;
     let mut code_readers = 8usize;
-    let mut lead_pages = 4u64 << 20;
     let mut code_limit = u64::MAX;
     let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_nanos() as u64).unwrap_or(1);
     let args: Vec<String> = std::env::args().collect();
@@ -1189,7 +1170,6 @@ fn main() {
             "--account-bits" => account_bits = value.parse().expect("account bits"),
             "--small-bits" => small_bits = value.parse().expect("small bits"),
             "--presize" => presize = value.parse().expect("presize"),
-            "--lead-pages" => lead_pages = value.parse().expect("lead pages"),
             "--code-readers" => code_readers = value.parse().expect("code readers"),
             "--code-limit" => code_limit = value.parse().expect("code limit"),
             "--shards" => shards = value.parse().expect("shards"),
@@ -1240,15 +1220,12 @@ fn main() {
         let fd = open_pages(prefix, true).expect("pages file");
         sys::file::ftruncate(fd, presize).expect("presize pages file");
         let arena = Arena::new(plan.dynamic_base());
-        let reserve_began = Instant::now();
-        let reserved = plan.dynamic_base() + lead_pages;
-        let state_done = AtomicBool::new(!reserve(&board, fd, 0, reserved));
-        board.say(&format!("reserved {} pages in {:.1}s", reserved, reserve_began.elapsed().as_secs_f64()));
+        reserve(&board, fd, &plan.accounts());
+        reserve(&board, fd, &plan.small());
         let sink = Sink { plan, arena: &arena, fd, window_pages, chunk_pages, done: Mutex::new(Vec::new()) };
         let mut codes: Result<(u64, u64, u64), String> = Err(String::from("not run"));
         std::thread::scope(|scope| {
             scope.spawn(|| board.monitor("import", total_entries));
-            scope.spawn(|| reserve_ahead(&board, fd, &arena, reserved, lead_pages, &state_done));
             let code_thread = scope.spawn(|| import_codes(&board, &source, prefix, code_readers, code_limit));
             let mut handles = Vec::new();
             let mut spawned = 0;
@@ -1259,7 +1236,6 @@ fn main() {
             for handle in handles {
                 handle.join().expect("worker");
             }
-            state_done.store(true, Ordering::SeqCst);
             let wall = board.started.elapsed().as_secs_f64();
             let done = board.accounts_done.load(Ordering::Relaxed) + board.slots_done.load(Ordering::Relaxed);
             board.say(&format!("import state pass: wall {:.1}s entries {} throughput {:.0} entries/s", wall, done, done as f64 / wall));
