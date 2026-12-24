@@ -5040,7 +5040,7 @@ fn first_slots_of_a_stride_read_their_pages_together() {
     let earlier = held.clone();
     for round in 0..3 {
         changes.clear();
-        for index in (round * 7..held.len()).step_by(40) {
+        for index in (round * 7..held.len()).step_by(120) {
             held[index] = rng.word();
             changes.set_slot(&address(index), &slot, held[index]);
         }
@@ -5055,6 +5055,8 @@ fn first_slots_of_a_stride_read_their_pages_together() {
         assert_eq!(store.storage(&address(index), &slot).unwrap(), *value);
     }
     store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(&path, config).unwrap();
     let before = store.stats();
     for _ in 0..3 {
         store.unwind().unwrap();

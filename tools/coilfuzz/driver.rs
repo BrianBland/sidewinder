@@ -454,7 +454,9 @@ fn run(options: &Options) -> u64 {
         };
         reads.accounts.push((rng.account(&mut names), None));
         for account in touched.iter() {
-            reads.slots.push((*account, rng.slot(&mut names), U256::ZERO));
+            let place = (*account, rng.slot(&mut names));
+            let held = before_slots.get(&place).copied().unwrap_or(slots.get(&place).copied());
+            reads.slots.push((place.0, place.1, held.unwrap_or(U256::ZERO)));
         }
         if !reads.agree(&mut store, &names, options.hands > 0 && rng.below(2) == 0, block) {
             failures += 1;
