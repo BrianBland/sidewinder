@@ -159,7 +159,8 @@ impl Scheduler {
 
     #[total]
     pub fn stalled(&self) -> bool
-        ensures { result ≡ true → (self.now.active ≡ 0) × (self.now.count ≤ self.now.execution_index) × (self.now.count ≤ self.now.validation_index) }
+        ensures done { result ≡ true → (self.now.active ≡ 0) × (self.now.count ≤ self.now.execution_index) × (self.now.count ≤ self.now.validation_index) }
+        ensures exact { result ≡ (eqb self.now.active 0 && not self.now.halted && not self.now.resting && not (ltb self.now.execution_index self.now.count || ltb self.now.validation_index (min self.now.execution_index self.now.count))) }
     {
         self.active == 0 && !self.halted && !self.resting && !self.more()
     }
@@ -182,7 +183,11 @@ impl Scheduler {
 
     #[total]
     pub fn staffed(&self) -> bool
-        ensures { result ≡ true → (self.now.halted ≡ false) × (self.now.resting ≡ false) }
+        ensures {
+            result ≡ (not self.now.halted && not self.now.resting
+              && (ltb 0 self.now.active || (ltb self.now.execution_index self.now.count || ltb self.now.validation_index (min self.now.execution_index self.now.count))
+                || ltb 0 self.now.kept || ltb 0 self.now.owed))
+        }
     {
         !self.halted && !self.resting && (self.active > 0 || self.more() || self.kept > 0 || self.owed > 0)
     }

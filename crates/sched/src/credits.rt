@@ -26,6 +26,7 @@ pub struct Credits {
     promoted: bool,
 }
 
+#[total]
 fn new_chunk(base: u32) -> Chunk
     ensures base { result.base ≡ base }
     ensures sound { base % 64 ≡ 0 → specs.Sound_chunk result }
@@ -42,6 +43,7 @@ fn new_chunk(base: u32) -> Chunk
     Chunk { base, present: 0, estimate: 0, rounds, values, sum: U256::ZERO }
 }
 
+#[total]
 fn span_mask(from: u32, to: u32) -> u64
     ensures { (k : ℕ) → k < 64 → test_bit result k ≡ (leb from k && ltb k to) }
 {
@@ -58,6 +60,7 @@ impl Credits {
         Credits { small: Timeline::new(), chunks: Vec::new(), promoted: false }
     }
 
+    #[total]
     fn find(&self, base: u32) -> Result<usize, usize>
         ensures found { specs.Rising 0 self.now.chunks → (p : ℕ) → result ≡ Ok p → specs.Found_chunk self.now.chunks base p }
         ensures between { specs.Rising 0 self.now.chunks → (p : ℕ) → result ≡ Err p → specs.Between_chunks self.now.chunks base p }
@@ -172,6 +175,7 @@ impl Credits {
     pub fn sweep(&mut self, tx: u32, round: u32) -> bool
         ensures packed { specs.Packed self.old → specs.Packed self.new }
         ensures paid { specs.Packed self.old → (t : ℕ) → specs.paid_by self.new t ≡ cond (result && eqb t tx) 0 (specs.paid_by self.old t) }
+        ensures stale { result ≡ true → self.old.promoted ≡ true → specs.Packed self.old → specs.Of_another_round self.old.chunks tx round }
     {
         if !self.promoted {
             return self.small.sweep(tx, round);
@@ -193,6 +197,8 @@ impl Credits {
 
     pub fn range(&self, from: u32, to: u32) -> Credited
         ensures sum { specs.Packed self.now → specs.value result.sum ≡ specs.sum_from (specs.paid_by self.now) from (to - from) }
+        total_if { ⊤ }
+        panics_only_if { ¬ (specs.Packed self.now) }
     {
         let mut credited = Credited { sum: U256::ZERO, any: false, estimate: None };
         if from >= to {

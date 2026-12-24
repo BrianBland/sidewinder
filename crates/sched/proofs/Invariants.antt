@@ -124,6 +124,7 @@ checking-check_reads g = record {
 abbrev pub credits-new_chunk {𝓁} : credits-new_chunk-given {𝓁, _}
 credits-new_chunk = record {
   loop-index = λ now. (now.index ≤ 64) × (length now.rounds ≡ now.index) × (length now.values ≡ now.index);
+  loop-index-measure = λ now. 64 - now.index;
 }
 
 abbrev pub credits-impl-Credits-find {𝓁} : credits-impl-Credits-find-given {𝓁, _}
@@ -132,6 +133,7 @@ credits-impl-Credits-find = record {
     (now.low ≤ now.high) × (now.high ≤ length now.self.now.chunks)
     × (Rising 0 now.self.now.chunks → (i : ℕ) (c : Chunk) → i < now.low → get_elem? now.self.now.chunks i ≡ Some c → c.base < now.base)
     × (Rising 0 now.self.now.chunks → (i : ℕ) (c : Chunk) → now.high ≤ i → get_elem? now.self.now.chunks i ≡ Some c → now.base ≤ c.base);
+  loop-low-measure = λ now. now.high - now.low;
 }
 
 abbrev pub credits-impl-Credits-promote {𝓁} : credits-impl-Credits-promote-given {𝓁, _}
@@ -152,4 +154,6 @@ credits-impl-Credits-range = record {
     (now.bits < 2 ^ 64)
     × (Rising 0 now.self.now.chunks → (sum_mod (value now.credited.sum) (sum_from (held_in now.bits now.chunk.now.values) 0 64)
         ≡ sum_from (paid_to (take (now.position + 1) now.self.now.chunks)) now.from (now.to - now.from)) × (value now.credited.sum < 2 ^ 256));
+  loop-position-measure = λ now. length now.self.chunks - now.position;
+  loop-bits-measure = λ now. now.bits;
 }

@@ -3,7 +3,7 @@ from Rattle.sched.types use credits-Chunk as Chunk
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≢◌
 from native.Bits use test_bit
 from native.List use get_elem?
 
@@ -49,6 +49,11 @@ Repaid tx amount before after = (t : ℕ) → after t ≡ cond (eqb t tx) amount
 
 abbrev pub Found_chunk : List Chunk → ℕ → ℕ → Type 0
 Found_chunk l base p = (c : Chunk) × (get_elem? l p ≡ Some c) × (c.base ≡ base)
+
+-- The amount that the chunks hold for a transaction was put there by another round.
+abbrev pub Of_another_round : List Chunk → (tx round : ℕ) → Type 0
+Of_another_round l tx round =
+    (p : ℕ) × (c : Chunk) × (r : ℕ) × (get_elem? l p ≡ Some c) × (c.base ≡ tx - tx % 64) × (get_elem? c.rounds (tx % 64) ≡ Some r) × (r ≢ round)
 
 abbrev pub Between_chunks : List Chunk → ℕ → ℕ → Type 0
 Between_chunks l base p =

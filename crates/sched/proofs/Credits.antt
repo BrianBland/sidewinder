@@ -19,6 +19,10 @@ from Rattle.sched.crate.needs use
     credits-impl-Credits-mark-returns-then-present-ne0-clause-same-goal,
     credits-impl-Credits-mark-returns-clause-packed-goal,
     credits-impl-Credits-put-returns-clause-paid-goal,
+    credits-span_mask-sub-high-allowed-goal,
+    credits-span_mask-sub-low-allowed-goal,
+    credits-impl-Credits-range-check_bound-else-present-present-allowed-goal,
+    credits-impl-Credits-range-add-allowed-goal,
     credits-impl-Credits-mark-returns-clause-same-goal,
     credits-impl-Credits-sweep-returns-clause-packed-goal,
     credits-impl-Credits-sweep-returns-clause-paid-goal,
@@ -37,14 +41,14 @@ from Rattle.sched.specs.Lemmas.CreditBits use bit_out
 from Rattle.sched.specs.Lemmas.CreditChunks use amount_found, apart, insert_paid, insert_rising, rising_at, rising_between, set_rising
 from Rattle.sched.specs.Lemmas.CreditMoves use same_chunk, set_same, window_first, window_last, window_more
 from Rattle.sched.specs.Lemmas.CreditSmall use amount_placed, amount_told, total_window
-from Rattle.sched.specs.Lemmas.CreditSteps use at_bound, emptied_chunk, low_bits, no_amounts, put_in, split, taken_more, window_bits, word_small, written_chunk
+from Rattle.sched.specs.Lemmas.CreditSteps use at_bound, emptied_chunk, low_bits, no_amounts, one_bit, put_in, split, taken_more, window_bits, word_small, written_chunk
 from Rattle.sched.specs.Lemmas.Credits use chunk_window, sum_small
 from Rattle.sched.types use credits-Chunk as Chunk, timeline-Entry as Entry
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
     [], List, Some, bit_and, cond, drop, eqb, false, inl, inr, leb, length, ltb, take, true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
-from native.Bits use test_bit, test_bit-bit_and
+from native.Bits use test_bit, test_bit-bit_and, two-pow-pos
 from native.List use get_elem?, length-set, set, take_of_length-le
 from std.Option use some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌
@@ -596,3 +600,29 @@ credits-impl-Credits-put-returns-clause-paid known packed t =
         ∙ ap (λ l. or_entry 0 (of t l)) (known.insert-changed.ensures.placed sorted)
         ∙ amount_placed 0 _ held t sorted
         ∙ ap (λ b. cond (eqb t known.args.tx) (value known.args.value) (cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t held)))) (sym plain)
+
+pub credits-span_mask-sub-high-allowed {𝓁} : credits-span_mask-sub-high-allowed-goal {𝓁}
+credits-span_mask-sub-high-allowed known small = absurd (omega (small, one_bit known.args.to known.if-to-ge64.is, two-pow-pos known.args.to))
+
+pub credits-span_mask-sub-low-allowed {𝓁} : credits-span_mask-sub-low-allowed-goal {𝓁}
+credits-span_mask-sub-low-allowed known small = absurd (omega (small, one_bit known.args.from known.if-from-ge64.is, two-pow-pos known.args.from))
+
+pub credits-impl-Credits-range-check_bound-else-present-present-allowed {𝓁} : credits-impl-Credits-range-check_bound-else-present-present-allowed-goal {𝓁}
+credits-impl-Credits-range-check_bound-else-present-present-allowed known out packed =
+    let one = known.trailing_zeros.ensures.value.below_one (omega (known.loop-bits-test.is)) in
+    omega (out, one.0, known.index.is, ap length known.deref-else-present-present.ensures.value, (sound (packed.1 known.if-not-promoted.is)).values)
+  where
+    sound : Rising 0 known.args.self.now.chunks → Sound_chunk known.element-value-2.value
+    sound up = (rising_at 0 known.args.self.now.chunks known.loop-position.position known.element-value-2.value up
+      (ap (λ l. get_elem? l known.loop-position.position) (sym known.deref-then-base-to.ensures.value) ∙ known.element-value-2.is)).1
+
+
+pub credits-impl-Credits-range-add-allowed {𝓁} : credits-impl-Credits-range-add-allowed-goal {𝓁}
+credits-impl-Credits-range-add-allowed known over packed =
+    omega (over, (sound (packed.1 known.if-not-promoted.is)).start,
+      known.deref-then-base-to.range-items-base known.loop-position.position known.element-value-2.value known.element-value-2.is)
+  where
+    sound : Rising 0 known.args.self.now.chunks → Sound_chunk known.element-value-2.value
+    sound up = (rising_at 0 known.args.self.now.chunks known.loop-position.position known.element-value-2.value up
+      (ap (λ l. get_elem? l known.loop-position.position) (sym known.deref-then-base-to.ensures.value) ∙ known.element-value-2.is)).1
+
