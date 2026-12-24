@@ -4,9 +4,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero
 from Rattle.u256.crate.given use
     arith-impl-U256-exp-given, bits-impl-U256-leading_zeros-given, bits-impl-U256-lt-given,
-    shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
+    div-by_limb-given, shift-impl-U256-shl_bits-given, shift-impl-U256-shr_bits-given, signed-impl-U256-signextend-given
+from Rattle.u256.crate.proofs.Short use Short
 from Rattle.u256.crate.proofs.Words use Blank, Extended, Filled
-from Rattle.u256.specs use clz, number, value, wide
+from Rattle.u256.specs use Prepared, clz, number, value, wide
+from native.List use get_elem?
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -52,4 +54,15 @@ signed-impl-U256-signextend = record {
   loop-index = λ now. (now.index ≤ 4)
       × Extended now.limbs now.self.field-0 now.place now.top now.fill now.index;
   loop-index-measure = λ now. 4 - now.index;
+}
+
+abbrev pub div-by_limb {𝓁} : (generics : _) → div-by_limb-given {𝓁, _} generics
+div-by_limb generics = record {
+  loop-index = λ now. (1 ≤ now.index) × (now.index ≤ generics.N)
+      × (get_elem? now.numerator.now (now.index - 1) ≡ Some now.held)
+      × (Prepared (value now.divisor.now.value) (value now.divisor.now.scaled) now.divisor.now.inverse
+              now.divisor.now.shift
+          → 0 < value now.divisor.now.value → value now.divisor.now.value < 2 ^ 64
+          → Short now.numerator.now now.quotient now.index now.held now.rest now.scaled now.shift);
+  loop-index-measure = λ now. now.index;
 }

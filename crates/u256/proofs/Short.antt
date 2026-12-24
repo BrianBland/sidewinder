@@ -1,0 +1,122 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same
+from Rattle.u256.crate.proofs.Limbs use step, stop
+from Rattle.u256.crate.proofs.Newton use floor_unique
+from Rattle.u256.crate.proofs.Scale use halves, joined, shifted
+from Rattle.u256.specs use Prepared, number, reciprocal
+from RattleGenerated.Prelude use
+    List, Some, [], bit_and, bit_or, drop, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.List use drop-set_of_lt, get_elem?, lengths, set
+from native.Nat use mod-add-div, mul-le-mul_left, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Short : (numerator quotient : List ℕ) (index held rest scaled shift : ℕ) → Type 0
+Short numerator quotient index held rest scaled shift =
+    (rest < scaled)
+    × (number (drop index quotient) * scaled + rest
+        ≡ number (drop index numerator) * 2 ^ shift + held / 2 ^ (64 - shift))
+
+pub low_limb : (limbs : List ℕ) (first : ℕ) → length limbs ≡ 4 → get_elem? limbs 0 ≡ Some first
+    → number limbs < 2 ^ 64 → first ≡ number limbs
+low_limb (a ∷ b ∷ c ∷ d ∷ []) first size here under =
+    let same : a ≡ first = grind in
+    omega (same, under)
+low_limb [] _ size _ _ = absurd omega
+low_limb (a ∷ []) _ size _ _ = absurd omega
+low_limb (a ∷ b ∷ []) _ size _ _ = absurd omega
+low_limb (a ∷ b ∷ c ∷ []) _ size _ _ = absurd omega
+low_limb (a ∷ b ∷ c ∷ d ∷ e ∷ rest) _ size _ _ = absurd (omega (lengths))
+
+pub short_ready : (limbs : List ℕ) (size inverse raw s first : ℕ) → length limbs ≡ 4
+    → get_elem? limbs 0 ≡ Some first → s ≡ bit_and raw 63 → Prepared size (number limbs) inverse raw
+    → 0 < size → size < 2 ^ 64
+    → (s < 64) × (first ≡ size * 2 ^ s) × (2 ^ 63 ≤ first) × (inverse ≡ reciprocal first)
+short_ready limbs size inverse raw s first four here sis ready some small =
+    let normal = ready.2 some small in
+    let limb = low_limb limbs first four here normal.1 in
+    let same : s ≡ raw = omega (sis ∙ bit_and-two-pow-sub-one 6 raw, ready.0) in
+    (omega (same, ready.0), limb ∙ ready.1 ∙ ap (λ k. size * 2 ^ k) (sym same), omega (limb, normal.0),
+     normal.2 ∙ ap (λ n. reciprocal n) (sym limb))
+
+pub upper_small : (y s : ℕ) → y < 2 ^ 64 → s < 64 → y / 2 ^ (64 - s) < 2 ^ s
+upper_small y s ys small =
+    let whole = halves s small in
+    let other = mod-add-div y (2 ^ (64 - s)) in
+    let sides : (y / 2 ^ (64 - s) < 2 ^ s) ⊎ (2 ^ s ≤ y / 2 ^ (64 - s)) = omega in
+    elim sides [
+      | inl fine ↦ fine
+      | inr big ↦ absurd (omega (mul-le-mul_left (2 ^ (64 - s)) big, other, whole, ys))
+    ]
+
+pub short_init : (numerator quotient : List ℕ) (count size held rest scaled shift : ℕ)
+    → length numerator ≡ count → length quotient ≡ count → held < 2 ^ 64 → shift < 64
+    → rest ≡ held / 2 ^ (64 - shift) → scaled ≡ size * 2 ^ shift → 0 < size
+    → Short numerator quotient count held rest scaled shift
+short_init numerator quotient count size held rest scaled shift ln lq helds small restis scaledis some =
+    let dq = ap number (stop quotient count lq) in
+    let dn = ap number (stop numerator count ln) in
+    let fits = upper_small held shift helds small in
+    let grow = mul-le-mul_right (2 ^ shift) some in
+    (omega (fits, grow, scaledis, restis),
+     omega (ap (λ c. c * scaled) dq, ap (λ c. c * 2 ^ shift) dn, restis))
+
+pub short_next : (numerator quotient : List ℕ) (k j held rest scaled shift next up lower digit left : ℕ)
+    → k ≡ suc j → j < length quotient → get_elem? numerator j ≡ Some held → next < 2 ^ 64 → shift < 64
+    → Short numerator quotient k held rest scaled shift
+    → up ≡ next / 2 ^ (64 - shift) → lower ≡ bit_or (held * 2 ^ shift % 2 ^ 64) up
+    → (digit * scaled + left ≡ rest * 2 ^ 64 + lower) × (left < scaled)
+    → Short numerator (set quotient j digit) j next left scaled shift
+short_next numerator quotient k j held rest scaled shift next up lower digit left kis bound heldis nexts small
+    short upis loweris division =
+    let old = subst (λ i. Short numerator quotient i held rest scaled shift) kis short in
+    let tail = drop-set_of_lt (suc j) quotient j digit omega in
+    let qd = step (set quotient j digit) j digit (drop (suc j) quotient) (at_set_same quotient j digit bound)
+        tail in
+    let nd = step numerator j held (drop (suc j) numerator) heldis refl in
+    let qn = ap number qd in
+    let nn = ap number nd in
+    let both = joined held next shift nexts small in
+    let lower2 = loweris ∙ ap (λ u. bit_or (held * 2 ^ shift % 2 ^ 64) u) upis in
+    (division.1,
+     omega (ap (λ c. c * scaled) qn, ap (λ c. c * 2 ^ shift) nn, old.1, both, lower2, division.0))
+
+pub short_last : (numerator quotient : List ℕ) (k held rest scaled shift size digit left : ℕ)
+    → k ≡ 1 → 0 < length quotient → get_elem? numerator 0 ≡ Some held → shift < 64 → 0 < size
+    → scaled ≡ size * 2 ^ shift → Short numerator quotient k held rest scaled shift
+    → (digit * scaled + left ≡ rest * 2 ^ 64 + held * 2 ^ shift % 2 ^ 64) × (left < scaled)
+    → (number (set quotient 0 digit) * size + left / 2 ^ shift ≡ number numerator)
+        × (left / 2 ^ shift < size)
+short_last numerator quotient k held rest scaled shift size digit left kis bound heldis small some scaledis
+    short division =
+    let old = subst (λ i. Short numerator quotient i held rest scaled shift) kis short in
+    let qd = step (set quotient 0 digit) 0 digit (drop 1 quotient) (at_set_same quotient 0 digit bound)
+        (drop-set_of_lt 1 quotient 0 digit omega) in
+    let nd = step numerator 0 held (drop 1 numerator) heldis refl in
+    let qn = ap number qd in
+    let nn = ap number nd in
+    let moved = shifted held shift small in
+    let power = two-pow-pos shift in
+    let full : number (set quotient 0 digit) * scaled + left ≡ number numerator * 2 ^ shift =
+        omega (ap (λ c. c * scaled) qn, ap (λ c. c * 2 ^ shift) nn, old.1, moved, division.0) in
+    let spread = ap (λ c. number (set quotient 0 digit) * c) scaledis in
+    let total = number numerator in
+    let taken = number (set quotient 0 digit) * size in
+    let sides : (taken ≤ total) ⊎ (total + 1 ≤ taken) = omega in
+    let under : taken ≤ total = elim sides [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_right (2 ^ shift) more, full, spread, power))
+    ] in
+    let w = total - taken in
+    let sum : w + taken ≡ total = omega under in
+    let scaled_sum = ap (λ c. c * 2 ^ shift) sum in
+    let floor = floor_unique left (2 ^ shift) w power (omega (scaled_sum, full, spread))
+        (omega (scaled_sum, full, spread, power)) in
+    let halves : (w < size) ⊎ (size ≤ w) = omega in
+    let bound : w < size = elim halves [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_right (2 ^ shift) more, scaled_sum, full, spread, scaledis,
+          division.1))
+    ] in
+    (omega (floor, sum), omega (floor, bound))

@@ -60,7 +60,16 @@ impl Divisor {
 }
 
 #[inline(always)]
-fn by_limb<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], u64) {
+#[total]
+fn by_limb<const N: usize>(numerator: &[u64; N], divisor: &Divisor) -> ([u64; N], u64)
+    ensures {
+        specs.Prepared (specs.value divisor.now.value) (specs.value divisor.now.scaled) divisor.now.inverse
+            divisor.now.shift
+        → 0 < specs.value divisor.now.value → specs.value divisor.now.value < 2 ^ 64
+        → (specs.number result.0 * specs.value divisor.now.value + result.1 ≡ specs.number numerator.now)
+          × (result.1 < specs.value divisor.now.value)
+    }
+{
     let mut quotient = [0u64; N];
     if N == 0 {
         return (quotient, 0);

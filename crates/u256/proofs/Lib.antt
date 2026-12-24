@@ -14,6 +14,7 @@ pub mod Powers
 pub mod Products
 pub mod Recip
 pub mod Scale
+pub mod Short
 pub mod Shifts
 pub mod Signs
 pub mod Words
@@ -40,10 +41,12 @@ from Rattle.u256.crate.needs use
     signed-impl-U256-signextend-loop-index-init-goal, signed-impl-U256-signextend-loop-index-preserved-goal,
     signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal,
     reciprocal-divide_three-returns-goal, reciprocal-divide_two-returns-goal, reciprocal-of_limb-returns-goal,
-    reciprocal-of_pair-returns-goal, div-impl-Divisor-new-returns-goal
+    reciprocal-of_pair-returns-goal, div-impl-Divisor-new-returns-goal,
+    div-by_limb-loop-index-init-goal, div-by_limb-loop-index-preserved-goal, div-by_limb-returns-goal
 from Rattle.u256.crate.proofs.Newton use newton_one, newton_three, newton_two
 from Rattle.u256.crate.proofs.Pairs use carried, pair_first, pair_second, uncarried
 from Rattle.u256.crate.proofs.Scale use limb_at, pair_at, positive, prepare
+from Rattle.u256.crate.proofs.Short use short_init, short_last, short_next, short_ready
 from Rattle.u256.crate.proofs.Recip use three_adjust, three_estimate, two_adjust, two_estimate
 from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
 from Rattle.u256.crate.proofs.Shifts use
@@ -883,3 +886,50 @@ div-impl-Divisor-new-returns known =
                 ])
             ])
         ]))
+
+pub div-by_limb-loop-index-init {𝓁} : div-by_limb-loop-index-init-goal {𝓁}
+div-by_limb-loop-index-init generics known =
+    (known.sub.passed, omega, known.element-numerator.is, λ ready some small.
+        let r = short_ready known.args.divisor.now.scaled.field-0 _ _ _ known.shift.result
+            known.element-divisor-scaled-field-0.value known.ranges.divisor-scaled-field-0-length
+            known.element-divisor-scaled-field-0.is known.shift.is ready some small in
+        let size : length (replicate generics.N 0) ≡ generics.N = omega (lengths) in
+        short_init known.args.numerator.now (replicate generics.N 0) generics.N _
+            known.element-numerator.value known.above-rest.result known.element-divisor-scaled-field-0.value
+            known.shift.result known.ranges.numerator-length size known.ranges-held.held r.0
+            known.above-rest.ensures.value r.1 some)
+
+pub div-by_limb-loop-index-preserved {𝓁} : div-by_limb-loop-index-preserved-goal {𝓁}
+div-by_limb-loop-index-preserved generics known =
+    let inv = known.loop-index.invariant in
+    let same : known.loop-index.index - 1 ≡ known.index.result = omega known.index.is in
+    (known.sub-2.passed, omega (inv.1, known.index.is), known.element-numerator-2.is, λ ready some small.
+        let r = short_ready known.args.divisor.now.scaled.field-0 _ _ _ known.shift.result
+            known.element-divisor-scaled-field-0.value known.ranges.divisor-scaled-field-0-length
+            known.element-divisor-scaled-field-0.is known.shift.is ready some small in
+        let short = inv.3 ready some small in
+        short_next known.args.numerator.now known.loop-index.quotient known.loop-index.index
+            known.index.result known.loop-index.held known.loop-index.rest
+            known.element-divisor-scaled-field-0.value known.shift.result known.element-numerator-2.value
+            known.above.result _ known.divide_two-quotient.result.0 known.divide_two-quotient.result.1
+            (omega (known.index.is, known.loop-index-test.is))
+            (omega (known.index.is, inv.1, known.ranges-loop-index.quotient-length, known.loop-index-test.is))
+            (subst (λ i. get_elem? known.args.numerator.now i ≡ Some known.loop-index.held) same inv.2)
+            known.ranges-next.next r.0 short known.above.ensures.value refl
+            (known.divide_two-quotient.ensures.value r.2 short.0 r.3))
+
+pub div-by_limb-returns {𝓁} : div-by_limb-returns-goal {𝓁}
+div-by_limb-returns generics known = λ ready some small.
+    let inv = known.loop-index.invariant in
+    let one : known.loop-index.index ≡ 1 = omega (inv.0, known.loop-index-test.is) in
+    let first : known.loop-index.index - 1 ≡ 0 = omega one in
+    let r = short_ready known.args.divisor.now.scaled.field-0 _ _ _ known.shift.result
+        known.element-divisor-scaled-field-0.value known.ranges.divisor-scaled-field-0-length
+        known.element-divisor-scaled-field-0.is known.shift.is ready some small in
+    let short = inv.3 ready some small in
+    short_last known.args.numerator.now known.loop-index.quotient known.loop-index.index
+        known.loop-index.held known.loop-index.rest known.element-divisor-scaled-field-0.value
+        known.shift.result _ known.divide_two-quotient-2.result.0 known.divide_two-quotient-2.result.1 one
+        (omega (inv.0, inv.1, known.ranges-loop-index.quotient-length))
+        (subst (λ i. get_elem? known.args.numerator.now i ≡ Some known.loop-index.held) first inv.2)
+        r.0 some r.1 short (known.divide_two-quotient-2.ensures.value r.2 short.0 r.3)
