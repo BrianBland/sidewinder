@@ -24,9 +24,12 @@ impl Beside {
         Beside { loan: Loan::new(), stirred: AtomicU64::new(0), done: AtomicBool::new(false) }
     }
 
-    pub fn work_out(&self, roots: &mut RootState, changes: &mut ChangeSet, number: u64, ring: &dyn Fn()) -> Result<[u8; 32], rootd::Error> {
+    pub fn work_out(&self, roots: &mut RootState, changes: &mut ChangeSet, number: u64, ring: &dyn Fn(), list: impl FnOnce(&mut ChangeSet)) -> Result<[u8; 32], rootd::Error> {
         let _leaving = Leaving(&self.done);
-        roots.apply(&mut LentLeaves::new(&self.loan, ring), changes, number)
+        list(changes);
+        let mut leaves = LentLeaves::new(&self.loan, ring);
+        leaves.summon(changes).map_err(rootd::Error::Store)?;
+        roots.apply(&mut leaves, changes, number)
     }
 
     pub fn done(&self) -> bool {

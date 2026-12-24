@@ -5,13 +5,13 @@ use chainspec::ChainConfig;
 use evm::{Address, Database, NativeSet, StateDiff};
 use executor::{block_context, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, Changes, PendingReceipts, Speculation};
 
-use crate::engine::Sequence;
+use crate::climbers::Climbers;
+use crate::engine::{Board, Sequence, Serve};
 use crate::{Crew, OwnedNatives, Parked, Report, Server, Settler, Source};
 
 pub const STRIDE_TRANSACTIONS: usize = 2048;
 
 pub struct Stride<D> {
-    pub blocks: Vec<StateDiff>,
     pub db: D,
     pub report: Report,
 }
@@ -32,15 +32,15 @@ struct Follower<'a, D, N, F> {
     left: usize,
     gas: u64,
     reruns: u32,
-    done: Vec<StateDiff>,
+    done: usize,
     failure: Option<BlockError>,
 }
 
-impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingReceipts)> Follower<'_, D, N, F> {
+impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, StateDiff, PendingReceipts)> Follower<'_, D, N, F> {
     fn enter(&mut self) {
-        let Some(block) = self.blocks.get(self.done.len()) else { return };
+        let Some(block) = self.blocks.get(self.done) else { return };
         let Some(db) = self.db.take() else { return };
-        match BlockExecutor::new(self.config, db, &self.natives[self.done.len()], block, l1_info_from_first_transaction(block.transactions)) {
+        match BlockExecutor::new(self.config, db, &self.natives[self.done], block, l1_info_from_first_transaction(block.transactions)) {
             Ok(mut executor) => {
                 executor.defer_receipts();
                 self.left = block.transactions.len();
@@ -55,9 +55,9 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingRecei
             let Some(executor) = self.open.take() else { return };
             self.gas += executor.gas_used();
             let (diff, receipts, mut db) = executor.finish_deferred();
-            (self.carry)(&mut db, self.done.len(), &diff, receipts);
+            (self.carry)(&mut db, self.done, diff, receipts);
             self.db = Some(db);
-            self.done.push(diff);
+            self.done += 1;
             self.enter();
         }
     }
@@ -68,7 +68,7 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingRecei
     }
 }
 
-impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingReceipts)> Settler for Follower<'_, D, N, F> {
+impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, StateDiff, PendingReceipts)> Settler for Follower<'_, D, N, F> {
     fn gas(&self) -> u64 {
         self.gas + self.open.as_ref().map_or(0, BlockExecutor::gas_used)
     }
@@ -102,12 +102,71 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, &StateDiff, PendingRecei
                 Some(changes)
             }
             Err(error) => {
-                let transaction_index = self.blocks[self.done.len()].transactions.len() - self.left;
+                let transaction_index = self.blocks[self.done].transactions.len() - self.left;
                 self.failure = Some(BlockError { transaction_index, error });
                 self.open = None;
                 None
             }
         }
+    }
+}
+
+pub struct Plan<N> {
+    sequence: Sequence<OwnedNatives<N>>,
+    bodies: Arc<Vec<Vec<u8>>>,
+    senders: Vec<Address>,
+    board: Board,
+}
+
+impl<N: Clone> Plan<N> {
+    pub fn new(config: &ChainConfig, blocks: &[BlockInput], natives: &[N]) -> Result<Plan<N>, StrideError> {
+        if blocks.is_empty() || natives.len() != blocks.len() {
+            return Err(StrideError::Shape);
+        }
+        let mut sequence = Sequence { blocks: Vec::with_capacity(blocks.len()), indices: Vec::new() };
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let mut senders = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if block.transactions.len() > STRIDE_TRANSACTIONS - bodies.len() {
+                return Err(StrideError::Shape);
+            }
+            if index > 0 && blocks[index - 1].number.checked_add(1) != Some(block.number) {
+                return Err(StrideError::Shape);
+            }
+            let context = block_context(config, block, l1_info_from_first_transaction(block.transactions))
+                .map_err(|error| StrideError::Block { index, error: BlockError { transaction_index: 0, error } })?;
+            sequence.blocks.push((context, OwnedNatives { natives: natives[index].clone() }));
+            for (position, raw) in block.transactions.iter().enumerate() {
+                sequence.indices.push(index);
+                bodies.push(raw.to_vec());
+                senders.push(block.senders.get(position).ok_or(StrideError::Shape)?);
+            }
+        }
+        let board = Board::new(
+            &[],
+            &[],
+            Some(senders.as_slice()),
+            &|index| types::nonce_of(bodies[index].as_slice()),
+            &|index| crate::purpose_of(bodies[index].as_slice()),
+            &|_| false,
+            bodies.len(),
+            &blocks[0].coinbase,
+            Vec::new(),
+            0,
+            Climbers::new(),
+        );
+        Ok(Plan { sequence, bodies: Arc::new(bodies), senders, board: board.hold_workers() })
+    }
+
+    fn suits(&self, blocks: &[BlockInput]) -> bool {
+        let numbers = self.sequence.blocks.iter().map(|(context, _)| context.block.number);
+        let mut counts = vec![0; blocks.len()];
+        for index in &self.sequence.indices {
+            if let Some(count) = counts.get_mut(*index) {
+                *count += 1;
+            }
+        }
+        numbers.eq(blocks.iter().map(|block| block.number)) && counts.iter().zip(blocks).all(|(count, block)| *count == block.transactions.len())
     }
 }
 
@@ -117,42 +176,23 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
     source: &RefCell<S>,
     blocks: &[BlockInput],
     natives: &[N],
+    plan: Plan<N>,
     workers: usize,
     db: D,
-    carry: impl FnMut(&mut D, usize, &StateDiff, PendingReceipts),
+    carry: impl FnMut(&mut D, usize, StateDiff, PendingReceipts),
 ) -> Result<Stride<D>, StrideError> {
-    if blocks.is_empty() || natives.len() != blocks.len() {
+    if !plan.suits(blocks) {
         return Err(StrideError::Shape);
     }
+    let Plan { sequence, bodies, senders, mut board } = plan;
     let parked = crew.base();
-    let mut sequence = Sequence { blocks: Vec::new(), indices: Vec::new() };
-    let mut bodies = Vec::new();
-    let mut senders = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        if block.transactions.len() > STRIDE_TRANSACTIONS - bodies.len() {
-            return Err(StrideError::Shape);
-        }
-        if index > 0 {
-            let parent = blocks[index - 1].number;
-            if parent.checked_add(1) != Some(block.number) {
-                return Err(StrideError::Shape);
-            }
-            parked.put_hash(parent, block.parent_hash);
-        }
-        let context = block_context(config, block, l1_info_from_first_transaction(block.transactions))
-            .map_err(|error| StrideError::Block { index, error: BlockError { transaction_index: 0, error } })?;
-        sequence.blocks.push((context, OwnedNatives { natives: natives[index].clone() }));
-        for (position, raw) in block.transactions.iter().enumerate() {
-            sequence.indices.push(index);
-            bodies.push(raw.to_vec());
-            senders.push(block.senders.get(position).ok_or(StrideError::Shape)?);
-        }
+    for pair in blocks.windows(2) {
+        parked.put_hash(pair[0].number, pair[1].parent_hash);
     }
-    let (context, lanes) = sequence.blocks[0].clone();
+    let Some((context, lanes)) = sequence.blocks.first().cloned() else { return Err(StrideError::Shape) };
     for block in blocks {
         parked.expect(source, block.transactions, block.senders);
     }
-    let bodies = Arc::new(bodies);
     let mut follower = Follower {
         config,
         blocks,
@@ -164,14 +204,14 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
         left: 0,
         gas: 0,
         reruns: 0,
-        done: Vec::with_capacity(blocks.len()),
+        done: 0,
         failure: None,
     };
     follower.enter();
     follower.turn();
     let mut server = Server { parked, source };
-    let (speculations, mut report) =
-        crew.schedule(&context, lanes, Some(sequence), &[], &[], &bodies, Some(senders.as_slice()), Vec::new(), 0, workers, &mut server, Some(&mut follower));
+    board.teach(server.climbers());
+    let (speculations, mut report) = crew.schedule(&context, lanes, Some(sequence), board, &bodies, workers, &mut server, Some(&mut follower));
     let first = report.settled as usize;
     for (tx, speculation) in speculations.into_iter().enumerate().skip(first) {
         if follower.open.is_none() {
@@ -185,7 +225,7 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
     report.fallbacks = follower.reruns;
     parked.recall(&mut *source.borrow_mut());
     match (follower.failure, follower.db) {
-        (None, Some(db)) => Ok(Stride { blocks: follower.done, db, report }),
-        (failure, _) => Err(failure.map_or(StrideError::Shape, |error| StrideError::Block { index: follower.done.len(), error })),
+        (None, Some(db)) => Ok(Stride { db, report }),
+        (failure, _) => Err(failure.map_or(StrideError::Shape, |error| StrideError::Block { index: follower.done, error })),
     }
 }

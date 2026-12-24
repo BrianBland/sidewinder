@@ -117,6 +117,10 @@ pub fn block_input<'a>(header: &ExecHeader, transactions: &'a [&'a [u8]], sender
     }
 }
 
+pub fn proves(header: &ExecHeader, output: &BlockOutput) -> bool {
+    output.gas_used == header.gas_used && output.receipts_root == header.receipts_root && output.logs_bloom == header.logs_bloom && output.blob_gas_used == header.blob_gas_used
+}
+
 pub fn report_of(header: &ExecHeader, count: usize, output: &BlockOutput) -> BlockReport {
     let mut receipts: Vec<ReceiptSummary> = Vec::new();
     let mut index = 0usize;

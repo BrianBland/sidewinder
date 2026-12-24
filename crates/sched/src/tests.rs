@@ -3563,19 +3563,20 @@ fn strides_across_isthmus_match_both_single_block_executors() {
             let source = RefCell::new(JitterSource::new(&stage.state, 1 + next(1024) as u64));
             let mut sealed = Vec::new();
             let below = Layered { base: crew.base().settled(&source), over: VectorState::default(), wiped: HashSet::default() };
-            let result = crate::execute_stride(&chain, &crew, &source, &blocks, &natives, workers, below, |db, index, diff, receipts| {
+            let Ok(plan) = crate::Plan::new(&chain, &blocks, &natives) else { panic!("plan {run}") };
+            let result = crate::execute_stride(&chain, &crew, &source, &blocks, &natives, plan, workers, below, |db, index, diff, receipts| {
                 assert_eq!(index, sealed.len());
-                sealed.push(receipts);
-                db.over.put(diff);
+                db.over.put(&diff);
                 db.wiped.extend(&diff.destroyed);
                 db.wiped.extend(diff.accounts.iter().filter(|account| account.storage_wiped).map(|account| account.address));
                 if let Some(next) = blocks.get(index + 1) {
                     db.over.hashes.insert(blocks[index].number, next.parent_hash);
                 }
+                sealed.push((diff, receipts));
             });
             let Ok(stride) = result else { panic!("stride {run}") };
             assert_eq!(sealed.len(), blocks.len());
-            (stride.blocks.into_iter().zip(sealed).collect::<Vec<_>>(), stride.report)
+            (sealed, stride.report)
         };
         assert_eq!(done.len(), blocks.len());
         made += report.settled as usize;

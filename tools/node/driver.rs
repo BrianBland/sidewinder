@@ -13,6 +13,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod aides;
 mod berth;
 mod engine;
 mod guide;
@@ -2275,7 +2276,7 @@ fn coil_check(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         metrics::WRONG_BLOCKS.add(1);
         return Ok((report, None));
     }
-    let matched = coil_match(run, chain, natives, header, hash, body, senders, &diff, run.parallel > 0, entered, None, &[])?;
+    let matched = coil_match(run, chain, natives, header, hash, body, senders, &aides::Diff::Ready(&diff), run.parallel > 0, entered, None, &[])?;
     Ok((report, Some((diff, matched))))
 }
 
@@ -2341,12 +2342,12 @@ struct Matched {
     prebuilt: bool,
 }
 
-fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<Rooted>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
+fn coil_commit(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &aides::Diff, parallel_used: bool, entered: u64, sealed: Option<Rooted>, earlier: &[stride::Checked]) -> Result<Option<evm::StateDiff>, Stop> {
     let matched = coil_match(run, chain, natives, header, hash, body, senders, diff, parallel_used, entered, sealed, earlier)?;
     coil_store(run, header, hash, matched, earlier)
 }
 
-fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &evm::StateDiff, parallel_used: bool, entered: u64, sealed: Option<Rooted>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
+fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, header: &ExecHeader, hash: &B256, body: node::Body, senders: Senders, diff: &aides::Diff, parallel_used: bool, entered: u64, sealed: Option<Rooted>, earlier: &[stride::Checked]) -> Result<Matched, Stop> {
     let prebuilt = sealed.is_some();
     if !prebuilt {
         run.roots.ready();
@@ -2357,7 +2358,7 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
             Some((prior, root, None))
         }
         other => {
-            follow::changes_from_diff(diff, &mut run.changes);
+            follow::changes_from_diff(diff.get(), &mut run.changes);
             match other {
                 Some(Rooted::Places { prior, root, places }) => Some((prior, root, Some(places))),
                 _ => None,
@@ -2386,7 +2387,7 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     let sealed = match sealed {
         Some((prior, root, places)) if places.as_ref().is_none_or(|places| follow::adopt_storage_roots(&mut run.changes, places)) => Some((prior, root)),
         Some((prior, _, _)) => {
-            roots_revert(run, diff, first.number - 1, &prior)?;
+            roots_revert(run, diff.get(), first.number - 1, &prior)?;
             None
         }
         None => None,
@@ -2401,10 +2402,10 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
     let mut corrected: Option<evm::StateDiff> = None;
     if let Ok(root) = applied {
         if root != header.state_root {
-            roots_revert(run, &diff, first.number - 1, &prior)?;
+            roots_revert(run, diff.get(), first.number - 1, &prior)?;
             if parallel_used {
                 let (serial_report, serial_diff) = coil_serial(run, chain, natives, header, body, senders)?;
-                let parallel_lines = diff_lines(&diff);
+                let parallel_lines = diff_lines(diff.get());
                 let serial_lines = diff_lines(&serial_diff);
                 for line in serial_lines.iter().filter(|line| !parallel_lines.contains(line)) {
                     println!("D\t{}\tserial\t{}", header.number, line);
@@ -2439,7 +2440,7 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         }
     }
     if wrong_withdrawals {
-        roots_revert(run, corrected.as_ref().unwrap_or(diff), first.number - 1, &prior)?;
+        roots_revert(run, corrected.as_ref().unwrap_or(diff.get()), first.number - 1, &prior)?;
         return Err(wrong("the header's withdrawals root is not the message passer's storage root".to_string()));
     }
     let nanos = now_ns() - began;

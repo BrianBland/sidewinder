@@ -154,6 +154,55 @@ impl<'a> LentLeaves<'a> {
         LentLeaves { loan, ring, asked: keyed::HashSet::default() }
     }
 
+    pub fn summon(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
+        changes.seal();
+        let accounts = changes.accounts.len();
+        let mut left: Vec<usize> = (0..accounts + changes.slots.len()).collect();
+        while !left.is_empty() {
+            let mut pages: Vec<u64> = Vec::new();
+            let read = self.with(|lens| {
+                let reader = lens.reader();
+                let mut holder: Option<([u8; 32], Locator)> = None;
+                pages.clear();
+                let mut corrupt = false;
+                let mut after = left.clone();
+                after.retain(|index| {
+                    let found = if *index < accounts {
+                        reader.account(&changes.accounts[*index].key).map(|_| ())
+                    } else {
+                        let change = &changes.slots[*index - accounts];
+                        let locator = match holder {
+                            Some((key, locator)) if key == change.account_key => Ok(locator),
+                            _ => reader.account(&change.account_key).map(|found| found.map_or(Locator::none(), |(_, locator)| locator)),
+                        };
+                        locator.and_then(|locator| {
+                            holder = Some((change.account_key, locator));
+                            reader.slot(&locator, &change.account_key, &change.slot_key).map(|_| ())
+                        })
+                    };
+                    match found {
+                        Ok(()) => false,
+                        Err(Miss::Need(page)) => {
+                            pages.push(page);
+                            true
+                        }
+                        Err(Miss::Corrupt) => {
+                            corrupt = true;
+                            false
+                        }
+                    }
+                });
+                if corrupt { Err(Error::Corrupt(CORRUPT_SEGMENT)) } else { Ok(after) }
+            })?;
+            left = read?;
+            if !left.is_empty() {
+                self.ask(pages.as_slice());
+                self.await_landing(&|asked| pages.iter().all(|page| !asked.contains(page)))?;
+            }
+        }
+        Ok(())
+    }
+
     fn with<T>(&self, mut work: impl FnMut(&Lens) -> T) -> Result<T, Error> {
         let mut spins = 0u32;
         loop {

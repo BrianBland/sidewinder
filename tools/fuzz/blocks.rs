@@ -368,19 +368,21 @@ fn check_stride(scene: &Scene, workers: usize, salt: u8) {
     let crew = sched::Crew::new(parked);
     let source = RefCell::new(Delayed { state: &scene.state, clock: 0, due: HashMap::default(), salt });
     let below = node::Overlay::new(follow::Beneath(crew.base().settled(&source)));
-    let mut receipts = Vec::new();
-    let stride = sched::execute_stride(config, &crew, &source, &blocks, &natives, workers, below, |overlay, index, diff, pending| {
-        receipts.push(pending);
-        overlay.apply(diff);
-        overlay.set_block_hash(blocks[index].number, &blocks[1].parent_hash);
+    let mut done = Vec::new();
+    let stride = sched::Plan::new(config, &blocks, &natives).and_then(|plan| {
+        sched::execute_stride(config, &crew, &source, &blocks, &natives, plan, workers, below, |overlay, index, diff, pending| {
+            overlay.apply(&diff);
+            overlay.set_block_hash(blocks[index].number, &blocks[1].parent_hash);
+            done.push((diff, pending));
+        })
     });
     let mut state = scene.state.clone();
-    let (done, refused) = match stride {
-        Ok(stride) => (stride.blocks, None),
-        Err(sched::StrideError::Block { index, error }) => (Vec::new(), Some((index, error.transaction_index, error.error))),
+    let refused = match stride {
+        Ok(_) => None,
+        Err(sched::StrideError::Block { index, error }) => Some((index, error.transaction_index, error.error)),
         Err(sched::StrideError::Shape) => panic!("a stride of two blocks was refused"),
     };
-    let mut done = done.into_iter().zip(receipts);
+    let mut done = if refused.is_some() { Vec::new() } else { done }.into_iter();
     for (index, (block, native)) in blocks.iter().zip(&natives).enumerate() {
         let expected = match executor::execute_block(config, sched::ReaderDb::new(&state), native, block) {
             Ok((expected, _)) => expected,

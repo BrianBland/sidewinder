@@ -27,7 +27,7 @@ pub use state::CodeCache;
 pub use state::Overlay;
 pub use sync::block_input;
 pub use sync::execute;
-pub use sync::report_of;
+pub use sync::{proves, report_of};
 pub use sync::process_block;
 pub use sync::transactions_of;
 pub use sync::Body;

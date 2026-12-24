@@ -783,6 +783,11 @@ impl Board {
         }
     }
 
+    pub(crate) fn teach(&mut self, climbers: Climbers) {
+        self.memory.expect(&climbers);
+        self.climbers = Mutex::new(climbers);
+    }
+
     pub(crate) fn hold_workers(mut self) -> Board {
         locked(&self.scheduler).hold();
         self.held = true;

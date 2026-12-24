@@ -1145,7 +1145,7 @@ impl<'r> Engine<'r> {
             Checked::Built(state, sealed) => {
                 let natives = crate::natives_for(self.chain, block.header.timestamp);
                 let sealed = Some(crate::Rooted::Places { prior: sealed.prior, root: sealed.root, places: sealed.places });
-                ("sealed", crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, node::Body::Listed(&[]), executor::Senders::Unknown, state.diff(), false, landing, sealed, &[]))
+                ("sealed", crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, node::Body::Listed(&[]), executor::Senders::Unknown, &crate::aides::Diff::Ready(&state.diff()), false, landing, sealed, &[]))
             }
             Checked::Executed(matched) => ("executed", crate::coil_store(self.run, &block.header, &block.hash, matched, &[])),
         };

@@ -38,6 +38,7 @@ struct Desk<S, L> {
     round: Option<Arc<Round<S, L>>>,
     want: usize,
     alive: Vec<bool>,
+    spent: Vec<Arc<Round<S, L>>>,
     closed: bool,
 }
 
@@ -83,6 +84,12 @@ fn next_round<S, L>(inner: &Inner<S, L>, index: usize, seen: &mut u64) -> Option
         if desk.closed {
             return None;
         }
+        if let Some(round) = desk.spent.pop() {
+            drop(desk);
+            drop(round);
+            desk = locked(&inner.desk);
+            continue;
+        }
         if desk.epoch != *seen {
             *seen = desk.epoch;
             if index < desk.want {
@@ -121,7 +128,7 @@ fn serve_rounds<S: StateReader, L: Lanes>(inner: Arc<Inner<S, L>>, index: usize,
 impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> Crew<S, L> {
     pub fn new(base: Arc<S>) -> Crew<S, L> {
         let inner = Inner {
-            desk: Mutex::new(Desk { epoch: 0, round: None, want: 0, alive: Vec::new(), closed: false }),
+            desk: Mutex::new(Desk { epoch: 0, round: None, want: 0, alive: Vec::new(), spent: Vec::new(), closed: false }),
             start: Condvar::new(),
             spawned: AtomicU64::new(0),
         };
@@ -173,7 +180,24 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         serve: &mut V,
         settler: Option<&mut dyn Settler>,
     ) -> (Vec<Option<Speculation>>, Report) {
-        self.schedule(context, lanes, None, overlay, overlay_codes, bodies, senders, known, deadline, workers, serve, settler)
+        if bodies.is_empty() {
+            return (Vec::new(), Report::empty());
+        }
+        let climbers = serve.climbers();
+        let board = Board::new(
+            overlay,
+            overlay_codes,
+            senders,
+            &|index| types::nonce_of(bodies[index].as_slice()),
+            &|index| crate::purpose_of(bodies[index].as_slice()),
+            &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)),
+            bodies.len(),
+            &context.block.coinbase,
+            known,
+            deadline,
+            climbers,
+        );
+        self.schedule(context, lanes, None, board, bodies, workers, serve, settler)
     }
 
     pub(crate) fn schedule<V: Serve>(
@@ -181,12 +205,8 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         context: &BlockContext,
         lanes: L,
         sequence: Option<Sequence<L>>,
-        overlay: &[AccountWrite],
-        overlay_codes: &[(B256, Vec<u8>)],
+        board: Board,
         bodies: &Arc<Vec<Vec<u8>>>,
-        senders: Option<&[Address]>,
-        known: Vec<Option<Speculation>>,
-        deadline: u64,
         workers: usize,
         serve: &mut V,
         settler: Option<&mut dyn Settler>,
@@ -195,19 +215,14 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
         let mut report = Report::empty();
         report.transactions = count as u32;
         let mut speculations: Vec<Option<Speculation>> = Vec::new();
-        if count == 0 {
-            return (speculations, report);
-        }
         let mut threads = if workers < 1 { 1 } else { workers };
         if threads > count {
             threads = count;
         }
         report.workers = threads as u32;
-        let climbers = serve.climbers();
-        let board = Board::new(overlay, overlay_codes, senders, &|index| types::nonce_of(bodies[index].as_slice()), &|index| crate::purpose_of(bodies[index].as_slice()), &|index| settler.as_ref().is_some_and(|settler| settler.keeps(index)), count, &context.block.coinbase, known, deadline, climbers);
         let round = Arc::new(Round {
             context: context.clone(),
-            board: if sequence.is_some() && settler.is_some() { board.hold_workers() } else { board },
+            board,
             sequence,
             base: self.base.clone(),
             lanes,
@@ -231,6 +246,7 @@ impl<S: StateReader + Send + Sync + 'static, L: Lanes + Send + Sync + 'static> C
             panic!("crew worker panicked");
         }
         round.board.harvest(&mut report, &mut speculations);
+        locked(&self.inner.desk).spent.push(round);
         (speculations, report)
     }
 }

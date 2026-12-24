@@ -33,5 +33,5 @@ pub use scheduler::{Scheduler, Status, Task};
 pub use shared::{Check, Conflict, Memory, View};
 pub use solo::Habit;
 pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
-pub use stride::{execute_stride, Stride, StrideError, STRIDE_TRANSACTIONS};
+pub use stride::{execute_stride, Plan, Stride, StrideError, STRIDE_TRANSACTIONS};
 pub use versions::{Entry, Landed, Versions};
