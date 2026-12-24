@@ -59,6 +59,17 @@ python3 -I tools/siege/run.py --strides wrong_credit stride_stop killed_often ki
 
 Replay generates reference headers by serial execution and individual commits over the recorded state, then runs the same bodies from the same starting state in strides. It checks each receipt root, every computed stride root, and scans the final accounts, slots and code. Siege plants a wrong deposit credit and requires the single-block retry to stop at the offending block.
 
+## The heap (`granary`)
+
+The driver built by rustc brings its own allocator. With libc's, 14% of the workers' time during a sync went into `malloc` and `free`: threads waited for each other's arenas, and what one thread frees was allocated by another most of the time.
+
+- 44 size classes up to 64 KiB, four to each doubling, so at most a fifth of a block is unused. Every thread keeps a list of free blocks for each class; taking and giving a block are a few instructions without an atomic one.
+- Blocks change hands in batches of up to 32 KiB. A thread with a full list and a full spare batch puts the spare one into the depot of that class; a thread that runs dry takes a whole batch from there. A lock is held for the exchange of one pointer.
+- New blocks are cut from chunks of 16 MiB on 2 MiB boundaries, which the kernel can back with huge pages. Memory of the classes stays with the process and is used again; blocks above 64 KiB go to libc.
+- The lists of a thread that ends are passed on whole to the next one that starts.
+
+Measured on 20,480 mainnet blocks from April 2024, workers executing in strides: 11.9 Ggas/s with the allocator of glibc, 14.6 with this one, and 2 GB less memory at the peak.
+
 ## One command (`./sidewinder`, `tools/node/launch.py`)
 [QUICKSTART.md](QUICKSTART.md) is the page for someone running it for the first time; this section is what the launcher does.
 - `./sidewinder run --datadir DIR [--network base-mainnet|base-sepolia]`: builds the driver under `target/node` (`--work`), unpacks `fixtures/<network>/genesis.json.gz` into DIR after checking its SHA-256 (the driver then checks that the genesis block hashes to the chain's), and runs genesis mode with `--follow`, no time or block limit, `--graceful`, and sizes taken from the machine (`launch.sizing`): `--parallel` cores/4 within 2..8, `--pool-gb` RAM/4 up to 16, `--value-mb`, `--sieve-mb`, `--jit 16 --jit-mb`. With the 512 MB code cache these never take more than half of RAM, and a cgroup limit counts as RAM. `--arena-gb` is what these and the rest (look-ahead, waiting blocks, RPC; `rest_mb`) leave, up to 48: with 32 cores, 13 at 32 GB of RAM, 24 at 48, 35 at 64. A flag on the command line overrides its default and every `run.py` flag passes through. `--until N` syncs to N and stops instead of following.

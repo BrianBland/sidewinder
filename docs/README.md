@@ -34,7 +34,7 @@ A map. Most of these were written by and for the agents that build sidewinder, s
 | Document | What it answers |
 |---|---|
 | [FUZZING.md](FUZZING.md) | The fuzzer, its targets, and the planted bugs it had to find |
-| [UNPROVED.md](UNPROVED.md) | The seven crates that are not proved, each with its reason and the way out |
+| [UNPROVED.md](UNPROVED.md) | The eight crates that are not proved, each with its reason and the way out |
 | [MEASURED.md](MEASURED.md) | Older measurements of our own code, moved out of the status page |
 
 ## Working on it
