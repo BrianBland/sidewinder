@@ -7,17 +7,11 @@ from Rattle.executor.types use
     fees-VaultCredit as VaultCredit
 from Rattle.l1fee.specs use is_exempt, operator_fee_charge_spec, operator_fee_refund_spec, operator_fee_spec
 from Rattle.l1fee.types use info-L1BlockInfo as L1BlockInfo
+pub from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, max, min, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
     ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
-
-abbrev pub limbs_val : List ℕ → ℕ
-limbs_val [] = 0
-limbs_val (x ∷ xs) = x + limbs_val xs * 2 ^ 64
-
-abbrev pub u256_val : U256 → ℕ
-u256_val w = limbs_val w.field-0
 
 abbrev pub eq_bytes : List ℕ → List ℕ → Bool
 eq_bytes [] [] = true
@@ -35,22 +29,22 @@ OPERATOR_VAULT_BYTES = [ 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 
 abbrev pub vault_delta : List ℕ → List ℕ → FeeCredits → ℕ
 vault_delta a coinbase fees =
-  cond (eq_bytes a coinbase) (u256_val fees.tip) 0
-  + cond (eq_bytes a L1_VAULT_BYTES) (u256_val fees.l1) 0
-  + cond (eq_bytes a BASE_VAULT_BYTES) (u256_val fees.base) 0
-  + cond (eq_bytes a OPERATOR_VAULT_BYTES) (u256_val fees.operator) 0
+  cond (eq_bytes a coinbase) (value fees.tip) 0
+  + cond (eq_bytes a L1_VAULT_BYTES) (value fees.l1) 0
+  + cond (eq_bytes a BASE_VAULT_BYTES) (value fees.base) 0
+  + cond (eq_bytes a OPERATOR_VAULT_BYTES) (value fees.operator) 0
 
 abbrev pub fees_total : FeeCredits → ℕ
 fees_total fees =
-  u256_val fees.tip + u256_val fees.l1 + u256_val fees.base + u256_val fees.operator
+  value fees.tip + value fees.l1 + value fees.base + value fees.operator
 
 abbrev pub credits_sum : List VaultCredit → ℕ
 credits_sum [] = 0
-credits_sum (c ∷ cs) = u256_val c.amount + credits_sum cs
+credits_sum (c ∷ cs) = value c.amount + credits_sum cs
 
 abbrev pub credits_delta : List ℕ → List VaultCredit → ℕ
 credits_delta _ [] = 0
-credits_delta a (c ∷ cs) = cond (eq_bytes a c.recipient) (u256_val c.amount) 0 + credits_delta a cs
+credits_delta a (c ∷ cs) = cond (eq_bytes a c.recipient) (value c.amount) 0 + credits_delta a cs
 
 abbrev pub vault_credits_ok : List VaultCredit → List ℕ → FeeCredits → Type 0
 vault_credits_ok cs coinbase fees =
@@ -67,17 +61,13 @@ max_tx_cost l1 op max_fee gas_limit val =
 
 abbrev pub opt_u256_exact : Option U256 → ℕ → Type 0
 opt_u256_exact None n = 2 ^ 256 ≤ n
-opt_u256_exact (Some w) n = u256_val w ≡ n
-
-abbrev pub opt_u256_sub : Option U256 → ℕ → ℕ → Type 0
-opt_u256_sub None a b = a < b
-opt_u256_sub (Some w) a b = (b ≤ a) × (u256_val w ≡ a - b)
+opt_u256_exact (Some w) n = value w ≡ n
 
 abbrev pub opt_required_ok : Option RequiredCharge → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 opt_required_ok None l1 op mf gl v = 2 ^ 256 ≤ max_tx_cost l1 op mf gl v
 opt_required_ok (Some c) l1 op mf gl v =
-  (u256_val c.additional_cost ≡ l1 + op)
-  × (u256_val c.required ≡ max_tx_cost l1 op mf gl v)
+  (value c.additional_cost ≡ l1 + op)
+  × (value c.required ≡ max_tx_cost l1 op mf gl v)
 
 abbrev pub upfront_within_required : Option U256 → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 upfront_within_required res add gp mf gl v =
@@ -85,7 +75,7 @@ upfront_within_required res add gp mf gl v =
   → add + mf * gl + v < 2 ^ 256
   → elim res [
       None ↦ ⊥
-    | Some d ↦ (u256_val d ≡ add + gp * gl) × (u256_val d + v ≤ add + mf * gl + v)
+    | Some d ↦ (value d ≡ add + gp * gl) × (value d + v ≤ add + mf * gl + v)
     ]
 
 abbrev pub settle_gas_spec : ℕ → ℕ → ℕ → ℕ → ℕ
@@ -100,21 +90,21 @@ op_charge_nat info raw gas fork =
 
 abbrev pub settle_components_ok : Settlement → L1BlockInfo → Fork → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 settle_components_ok res info fork raw l1 base_fee gas_price gas_limit gas_used =
-  (u256_val res.reimbursement
+  (value res.reimbursement
     ≡ gas_price * (gas_limit - gas_used)
       + cond (fork_has fork OperatorFee && not (is_exempt raw))
           (operator_fee_refund_spec info gas_limit gas_used fork)
           0)
-  × (u256_val res.fees.tip ≡ (gas_price - base_fee) * gas_used)
-  × (u256_val res.fees.base ≡ base_fee * gas_used)
-  × (u256_val res.fees.l1 ≡ l1)
-  × (u256_val res.fees.operator ≡ op_charge_nat info raw gas_used fork)
+  × (value res.fees.tip ≡ (gas_price - base_fee) * gas_used)
+  × (value res.fees.base ≡ base_fee * gas_used)
+  × (value res.fees.l1 ≡ l1)
+  × (value res.fees.operator ≡ op_charge_nat info raw gas_used fork)
 
 abbrev pub settle_conservation_ok : Settlement → L1BlockInfo → Fork → List ℕ → ℕ → ℕ → ℕ → Type 0
 settle_conservation_ok res info fork raw l1 gas_price gas_limit =
-  u256_val res.reimbursement
-    + u256_val res.fees.tip
-    + u256_val res.fees.base
-    + u256_val res.fees.l1
-    + u256_val res.fees.operator
+  value res.reimbursement
+    + value res.fees.tip
+    + value res.fees.base
+    + value res.fees.l1
+    + value res.fees.operator
     ≡ l1 + op_charge_nat info raw gas_limit fork + gas_price * gas_limit
