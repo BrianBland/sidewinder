@@ -1,0 +1,63 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.record.types use account-AccountValue as AccountValue, account-Locator as Locator
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, length, take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+pub from Rattle.page.specs use digits, little, number, span, splice
+pub from Rattle.rlp.specs use scalar, trimmed
+
+-- A 256-bit word as a number. In the store a word is its bytes from the highest one that isn't zero on: the
+-- scalar of the Yellow Paper, appendix B.
+abbrev pub word : U256 → ℕ
+word it = value it
+
+abbrev pub Account : Type 0
+Account = (nonce : ℕ) × (balance : ℕ) × (code : List ℕ) × List ℕ
+
+abbrev pub account : AccountValue → Account
+account it = (it.nonce, word it.balance, it.code_hash, it.storage_root)
+
+abbrev pub IsAccount : Account → Type 0
+IsAccount (nonce, balance, code, root) =
+    (nonce < 2 ^ 64) × (balance < 2 ^ 256) × (length code ≡ 32) × (length root ≡ 32)
+
+-- Yellow Paper, 4.1: KEC(()) and KEC(RLP(())).
+abbrev pub empty_code : List ℕ
+empty_code = big_endian 32 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+
+abbrev pub empty_root : List ℕ
+empty_root = big_endian 32 0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421
+
+abbrev pub given : Bool → List ℕ → List ℕ
+given true bytes = bytes
+given false _ = []
+
+-- Where an extent is: base page, bits and count of slots.
+abbrev pub extent : Locator → List ℕ
+extent it = digits 5 it.base ++ (it.bits ∷ digits 5 it.count)
+
+-- docs/STORE.md, "account value": the bytes of an account whose head says whether a code hash and a storage root follow.
+abbrev pub account_form : Bool → Bool → Account → Locator → List ℕ
+account_form code root (nonce, balance, code_hash, storage_root) it =
+    (cond code 1 0 + cond root 2 0 + 4 * it.kind + 16 * length (scalar nonce))
+        ∷ length (scalar balance)
+        ∷ (scalar nonce ++ (scalar balance ++ (given code code_hash ++ (given root storage_root ++ given (eqb it.kind 2) (extent it)))))
+
+-- A hash that is missing is the one of no code, or of no storage.
+abbrev pub Stands : Bool → List ℕ → List ℕ → Type 0
+Stands true _ _ = ⊤
+Stands false hash empty = hash ≡ empty
+
+abbrev pub IsLocator : Locator → Type 0
+IsLocator it = ((it.kind < 2) × (it.bits ≡ 0) × (it.base ≡ 0) × (it.count ≡ 0))
+    ⊎ ((it.kind ≡ 2) × (it.bits ≤ 40) × (it.base < 2 ^ 40) × (it.count < 2 ^ 40))
+
+-- What is written: a hash is left out when it is the empty one.
+abbrev pub IsWritten : Bool → List ℕ → List ℕ → Type 0
+IsWritten true hash empty = (hash ≡ empty) → ⊥
+IsWritten false hash empty = hash ≡ empty
+
+abbrev pub same_place : Locator → Locator → Bool
+same_place it from = eqb it.base from.base && eqb it.bits from.bits

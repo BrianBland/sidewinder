@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use List, [], drop, length, min, refl, take, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌, ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.page.specs use digits, span
+from native.List use drop-drop, drop-take, get_elem?, length-drop, length-take, take-add, take-take
+from std.Option use some
+from std.Path use ap, ◌∙◌
+
+pub span-add : (b : List ℕ) (at m n : ℕ) → span b at (m + n) ≡ span b at m ++ span b (at + m) n
+unfolding span
+span-add b at m n = take-add m n (drop at b) ∙ ap (λ l. take m (drop at b) ++ take n l) (drop-drop m at b)
+
+pub span-next : (b : List ℕ) (at x n : ℕ) → get_elem? b at ≡ some x → span b at (suc n) ≡ x ∷ span b (at + 1) n
+unfolding span
+span-next b at x n here =
+    let next : suc at ≡ at + 1 = omega in
+    ap (take (suc n)) (drop_at b at here) ∙ ap (λ i. x ∷ take n (drop i b)) next
+
+pub between : (b : List ℕ) (from many end : ℕ) → end ≡ from + many → drop from (take end b) ≡ span b from many
+unfolding span
+between b from many end is =
+    let same : end - from ≡ many = omega in
+    drop-take from end b ∙ ap (λ n. take n (drop from b)) same
+
+pub length-span : (b : List ℕ) (at n : ℕ) → at + n ≤ length b → length (span b at n) ≡ n
+unfolding span
+length-span b at n fits = grind (length-take, length-drop)
+
+pub span-whole : (b : List ℕ) (at n : ℕ) → span (span b at n) 0 n ≡ span b at n
+unfolding span
+span-whole b at n = let same : min n n ≡ n = omega in take-take n n (drop at b) ∙ ap (λ k. take k (drop at b)) same
+
+-- Five bytes, read as a number of eight that ends in zeros.
+pub five : (p : List ℕ) (r : ℕ) → length p ≡ 5 → ((i x : ℕ) → get_elem? p i ≡ some x → x < 256)
+    → r ≡ of_little_endian (p ++ (0 ∷ 0 ∷ 0 ∷ [])) → (p ≡ digits 5 r) × (r < 2 ^ 40)
+five (a ∷ b ∷ c ∷ d ∷ e ∷ []) r _ small is =
+    let a_small = small 0 a refl in let b_small = small 1 b refl in let c_small = small 2 c refl in
+    let d_small = small 3 d refl in let e_small = small 4 e refl in
+    let value : r ≡ a + 256 * (b + 256 * (c + 256 * (d + 256 * e))) = omega is in
+    (grind, omega)
+five [] r size _ _ = absurd omega
+five (a ∷ []) r size _ _ = absurd omega
+five (a ∷ b ∷ []) r size _ _ = absurd omega
+five (a ∷ b ∷ c ∷ []) r size _ _ = absurd omega
+five (a ∷ b ∷ c ∷ d ∷ []) r size _ _ = absurd omega
+five (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ p) r size _ _ = absurd omega

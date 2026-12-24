@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from Rattle.page.specs use little, number, span
+from Rattle.record.crate.proofs.Extents use length-span
+from Rattle.record.crate.proofs.Pieces use cover
+from Rattle.record.crate.proofs.Scalars use each
+from Rattle.rlp.specs use all_bytes
+from native.List use drop_of_length-le, get_elem?
+from std.Option use some, some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+all-drop : (n : ℕ) (l : List ℕ) → all_bytes l → all_bytes (drop n l)
+all-drop zero l all = all
+all-drop (suc n) [] all = tt
+all-drop (suc n) (x ∷ l) all = all-drop n l all.1
+
+all-take : (n : ℕ) (l : List ℕ) → all_bytes l → all_bytes (take n l)
+all-take zero l all = tt
+all-take (suc n) [] all = tt
+all-take (suc n) (x ∷ l) all = (all.0, all-take n l all.1)
+
+pub all-span : (l : List ℕ) (at n : ℕ) → all_bytes l → all_bytes (span l at n)
+unfolding span
+all-span l at n all = all-take n (drop at l) (all-drop at l all)
+
+pub little-only : (l r : List ℕ) → length l ≡ length r → all_bytes l → all_bytes r → little l ≡ little r → l ≡ r
+little-only [] [] _ _ _ _ = refl
+little-only [] (y ∷ r) size _ _ _ = absurd omega
+little-only (x ∷ l) [] size _ _ _ = absurd omega
+little-only (x ∷ l) (y ∷ r) size alls allr is =
+    let one = alls.0 in let two = allr.0 in
+    let first : x ≡ y = omega (is, one, two) in
+    let rest : little l ≡ little r = omega (is, one, two) in
+    let sizes : length l ≡ length r = omega size in
+    ap (λ a. a ∷ l) first ∙ ap (λ t. y ∷ t) (little-only l r sizes alls.1 allr.1 rest)
+
+abbrev pub Small : List ℕ → Type 0
+Small l = (i x : ℕ) → get_elem? l i ≡ some x → x < 256
+
+pub small-span : (l : List ℕ) (at n : ℕ) → Small l → Small (span l at n)
+small-span l at n small = each-back (span l at n) (all-span l at n (each l small))
+  where
+    each-back : (l : List ℕ) → all_bytes l → Small l
+    each-back [] all i x here = absurd (let no : ⊥ = grind only here in no)
+    each-back (y ∷ l) all zero x here = subst (λ y. y < 256) (some_inj.0 here) all.0
+    each-back (y ∷ l) all (suc i) x here = each-back l all.1 i x here
+
+word-only : (l r : List ℕ) (at : ℕ) → length l ≡ 32 → length r ≡ 32 → at + 8 ≤ 32 → all_bytes l → all_bytes r
+    → number l at 8 ≡ number r at 8 → span l at 8 ≡ span r at 8
+unfolding number
+word-only l r at one two fits alls allr is =
+    little-only (span l at 8) (span r at 8)
+      (length-span l at 8 (omega (one, fits)) ∙ sym (length-span r at 8 (omega (two, fits))))
+      (all-span l at 8 alls) (all-span r at 8 allr) is
+
+four : (l : List ℕ) → length l ≡ 32 → l ≡ span l 0 8 ++ (span l 8 8 ++ (span l 16 8 ++ (span l 24 8 ++ [])))
+four l size =
+    let past : length l ≤ 24 + 8 = omega size in
+    cover l 0 8 ∙ ap (λ t. span l 0 8 ++ t) (cover l 8 8 ∙ ap (λ t. span l 8 8 ++ t) (cover l 16 8
+      ∙ ap (λ t. span l 16 8 ++ t) (cover l 24 8 ∙ ap (λ t. span l 24 8 ++ t) (drop_of_length-le l past))))
+
+-- Four equal words are 32 equal bytes.
+pub same-words : (l r : List ℕ) → length l ≡ 32 → length r ≡ 32 → Small l → Small r
+    → number l 0 8 ≡ number r 0 8 → number l 8 8 ≡ number r 8 8 → number l 16 8 ≡ number r 16 8 → number l 24 8 ≡ number r 24 8
+    → l ≡ r
+same-words l r one two smalls smallr a b c d =
+    let alls = each l smalls in let allr = each r smallr in
+    four l one ∙ ap (λ t. t ++ (span l 8 8 ++ (span l 16 8 ++ (span l 24 8 ++ [])))) (word-only l r 0 one two omega alls allr a)
+      ∙ ap (λ t. span r 0 8 ++ (t ++ (span l 16 8 ++ (span l 24 8 ++ [])))) (word-only l r 8 one two omega alls allr b)
+      ∙ ap (λ t. span r 0 8 ++ (span r 8 8 ++ (t ++ (span l 24 8 ++ [])))) (word-only l r 16 one two omega alls allr c)
+      ∙ ap (λ t. span r 0 8 ++ (span r 8 8 ++ (span r 16 8 ++ (t ++ [])))) (word-only l r 24 one two omega alls allr d)
+      ∙ sym (four r two)

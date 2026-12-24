@@ -1,0 +1,48 @@
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌*◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.page.specs use little, number, span
+from native.List use drop, drop_left, get_elem?, length, length-append, length-take, take, take-take, take_left
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub number-four : (b : List ℕ) (at x y z w : ℕ) → get_elem? b at ≡ some x → get_elem? b (at + 1) ≡ some y
+    → get_elem? b (at + 2) ≡ some z → get_elem? b (at + 3) ≡ some w
+    → number b at 4 ≡ x + 256 * (y + 256 * (z + 256 * (w + 0)))
+unfolding number span
+number-four b at x y z w one two three four =
+    let row : drop at b ≡ x ∷ y ∷ z ∷ w ∷ drop (at + 4) b =
+          grind only (drop_at b at one, drop_at b (at + 1) two, drop_at b (at + 2) three, drop_at b (at + 3) four) in
+    ap (λ l. little (take 4 l)) row ∙ omega
+
+pub number-eight : (b : List ℕ) (at x0 x1 x2 x3 x4 x5 x6 x7 : ℕ) → get_elem? b at ≡ some x0 → get_elem? b (at + 1) ≡ some x1
+    → get_elem? b (at + 2) ≡ some x2 → get_elem? b (at + 3) ≡ some x3 → get_elem? b (at + 4) ≡ some x4 → get_elem? b (at + 5) ≡ some x5
+    → get_elem? b (at + 6) ≡ some x6 → get_elem? b (at + 7) ≡ some x7
+    → number b at 8 ≡ x0 + 256 * (x1 + 256 * (x2 + 256 * (x3 + 256 * (x4 + 256 * (x5 + 256 * (x6 + 256 * (x7 + 0)))))))
+unfolding number span
+number-eight b at x0 x1 x2 x3 x4 x5 x6 x7 e0 e1 e2 e3 e4 e5 e6 e7 =
+    let front : drop at b ≡ x0 ∷ x1 ∷ x2 ∷ x3 ∷ drop (at + 4) b =
+          grind only (drop_at b at e0, drop_at b (at + 1) e1, drop_at b (at + 2) e2, drop_at b (at + 3) e3) in
+    let back : drop (at + 4) b ≡ x4 ∷ x5 ∷ x6 ∷ x7 ∷ drop (at + 8) b =
+          grind only (drop_at b (at + 4) e4, drop_at b (at + 5) e5, drop_at b (at + 6) e6, drop_at b (at + 7) e7) in
+    ap (λ l. little (take 8 l)) (front ∙ ap (λ l. x0 ∷ x1 ∷ x2 ∷ x3 ∷ l) back)
+
+-- What a copy of `piece` between `at` and `end` leaves before its end, and from there on.
+laid : (b piece : List ℕ) (at end : ℕ) → end ≡ at + length piece → end ≤ length b → length (take at (take end b) ++ piece) ≡ end
+laid b piece at end is fits = grind (length-append, length-take)
+
+pub laid-front : (b piece : List ℕ) (at end : ℕ) → end ≡ at + length piece → end ≤ length b
+    → take end ((take at (take end b) ++ piece) ++ drop end b) ≡ take at b ++ piece
+laid-front b piece at end is fits =
+    let size = laid b piece at end is fits in
+    let less : min at end ≡ at = omega in
+    ap (λ n. take n ((take at (take end b) ++ piece) ++ drop end b)) (sym size)
+      ∙ take_left (take at (take end b) ++ piece) (drop end b)
+      ∙ ap (λ l. l ++ piece) (take-take at end b ∙ ap (λ n. take n b) less)
+
+pub laid-back : (b piece : List ℕ) (at end : ℕ) → end ≡ at + length piece → end ≤ length b
+    → drop end ((take at (take end b) ++ piece) ++ drop end b) ≡ drop end b
+laid-back b piece at end is fits =
+    let size = laid b piece at end is fits in
+    ap (λ n. drop n ((take at (take end b) ++ piece) ++ drop end b)) (sym size)
+      ∙ drop_left (take at (take end b) ++ piece) (drop end b)

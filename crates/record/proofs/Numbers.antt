@@ -1,0 +1,111 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Numbers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.record.crate.needs use
+    number-append-returns-clause-rest-goal, number-append-returns-goal, number-get_u32-returns-goal,
+    number-read_u64-returns-goal, word-decode_word-returns-clause-complete-goal,
+    word-decode_word-returns-clause-sound-goal, word-decode_word-returns-then-bytes-eq0-clause-complete-goal,
+    word-encode_word-returns-clause-size-goal, word-encode_word-returns-goal,
+    word-trimmed_start-loop-start-preserved-goal, word-trimmed_start-returns-goal
+from Rattle.record.crate.proofs.Bytes use laid-back, laid-front, number-eight, number-four
+from Rattle.record.crate.proofs.Scalars use each, read_word, trim-done, trim-end, trim-next, whole_digits
+from Rattle.record.specs use word
+from Rattle.rlp.specs use all_bytes, scalar, trimmed
+from Rattle.rlp.specs.Lemmas.Digits use scalar_is
+from Rattle.rlp.specs.Lemmas.Scalars use no-zero-first, not-wide, value-only
+from native.List use drop, get_elem?, length, length-take_of_le, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub number-get_u32-returns {𝓁} : number-get_u32-returns-goal {𝓁}
+number-get_u32-returns known =
+    known.from_le_bytes.ensures.value.0
+      ∙ sym (number-four known.args.bytes.now known.args.at _ _ _ _ known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is known.element-bytes-4.is)
+
+
+pub number-read_u64-returns {𝓁} : number-read_u64-returns-goal {𝓁}
+number-read_u64-returns known =
+    known.from_le_bytes.ensures.value.0
+      ∙ sym (number-eight known.args.bytes.now known.args.at _ _ _ _ _ _ _ _ known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is
+          known.element-bytes-4.is known.element-bytes-5.is known.element-bytes-6.is known.element-bytes-7.is known.element-bytes-8.is)
+
+pub number-append-returns {𝓁} : number-append-returns-goal {𝓁}
+number-append-returns known =
+    let out = known.args.out.old in let piece = known.args.piece.now in let end = known.end.result in
+    let is : end ≡ known.args.at + length piece = omega (known.end.is, known.len.ensures.value) in
+    let fits : end ≤ length out = known.checked_subslice.ensures.fits.1 in
+    let laid : known.args.out.new ≡ (take known.args.at (take end out) ++ piece) ++ drop end out =
+          known.end-out ∙ known.checked_subslice.ensures.picks.1
+            ∙ ap (λ l. (take known.args.at (take end out) ++ l) ++ drop end out) known.copy_from_slice.ensures.value in
+    ap (take end) laid ∙ laid-front out piece known.args.at end is fits
+
+pub number-append-returns-clause-rest {𝓁} : number-append-returns-clause-rest-goal {𝓁}
+number-append-returns-clause-rest known =
+    let out = known.args.out.old in let piece = known.args.piece.now in let end = known.end.result in
+    let is : end ≡ known.args.at + length piece = omega (known.end.is, known.len.ensures.value) in
+    let fits : end ≤ length out = known.checked_subslice.ensures.fits.1 in
+    let laid : known.args.out.new ≡ (take known.args.at (take end out) ++ piece) ++ drop end out =
+          known.end-out ∙ known.checked_subslice.ensures.picks.1
+            ∙ ap (λ l. (take known.args.at (take end out) ++ l) ++ drop end out) known.copy_from_slice.ensures.value in
+    ap (drop end) laid ∙ laid-back out piece known.args.at end is fits
+
+
+pub word-trimmed_start-loop-start-preserved {𝓁} : word-trimmed_start-loop-start-preserved-goal {𝓁}
+word-trimmed_start-loop-start-preserved known =
+    let b = known.args.bytes.now in let i = known.loop-start.start in
+    (omega (known.start.is, known.check_bound.ensures.value),
+     ap (λ n. trimmed (drop n b)) known.start.is ∙ trim-next b i (known.element-bytes.is ∙ ap some known.if-bytes-eq0.is)
+       ∙ known.loop-start.invariant.1)
+
+pub word-trimmed_start-returns {𝓁} : word-trimmed_start-returns-goal {𝓁}
+word-trimmed_start-returns known =
+    let b = known.args.bytes.now in let i = known.loop-start.start in
+    elim known.not-then-start-len.branch [
+      | inl way ↦ trim-end b i (omega (way.if-start-len.is, known.len.ensures.value)) ∙ known.loop-start.invariant.1
+      | inr way ↦ trim-done b i way.element-bytes.value way.element-bytes.is way.if-bytes-eq0.is ∙ known.loop-start.invariant.1
+    ]
+
+pub word-encode_word-returns {𝓁} : word-encode_word-returns-goal {𝓁}
+word-encode_word-returns known =
+    let b = known.to_be_bytes-bytes.result in let at = known.trimmed_start-start.result in
+    let end : known.args.out.new ≡ known.borrow.new = known.as_mut_slice.ensures.after ∙ known.end-value in
+    ap (take known.append.result) end ∙ known.append.ensures.value
+      ∙ whole_digits 32 b known.checked_subslice.result.now at known.to_be_bytes-bytes.range-length known.to_be_bytes-bytes.range-items known.checked_subslice.ensures.picks
+          (ap (drop at) (sym known.as_slice.ensures.value) ∙ known.trimmed_start-start.ensures.value ∙ ap trimmed known.as_slice.ensures.value)
+      ∙ ap scalar known.to_be_bytes-bytes.ensures.value
+
+pub word-encode_word-returns-clause-size {𝓁} : word-encode_word-returns-clause-size-goal {𝓁}
+word-encode_word-returns-clause-size known =
+    let long = known.append.ensures.end in
+    sym (length-take_of_le known.append.result known.borrow.new (omega (long.1, known.borrow.length)))
+      ∙ ap (λ l. length (take known.append.result l)) (sym (known.as_mut_slice.ensures.after ∙ known.end-value))
+      ∙ ap length (word-encode_word-returns known)
+
+pub word-decode_word-returns-then-bytes-eq0-clause-complete {𝓁} : word-decode_word-returns-then-bytes-eq0-clause-complete-goal {𝓁}
+word-decode_word-returns-then-bytes-eq0-clause-complete known n small same =
+    let b = known.args.bytes.now in
+    absurd (elim known.after-if-len-gt32-2.branch [
+      | inl way ↦ not-wide b n 32 (omega (way.if-len-gt32.is, known.len.ensures.value)) small same
+      | inr way ↦ no-zero-first b n (way.element-bytes.is ∙ ap some way.if-bytes-eq0.is) same
+    ])
+
+pub word-decode_word-returns-clause-sound {𝓁} : word-decode_word-returns-clause-sound-goal {𝓁}
+word-decode_word-returns-clause-sound known value got =
+    let b = known.args.bytes.now in let v = known.from_be_slice.result in
+    let first : (length b ≡ 0) ⊎ ((x : ℕ) × (get_elem? b 0 ≡ some x) × (x ≢ 0)) = elim known.not-then-len-gt0.branch [
+      | inl way ↦ inl (omega (way.if-len-gt0.is, known.len-else-len-gt32.ensures.value))
+      | inr way ↦ inr (way.element-bytes.value, way.element-bytes.is, way.if-bytes-eq0.is)
+    ] in
+    let fits : length b ≤ 32 = omega (known.if-len-gt32.is, known.len.ensures.value) in
+    read_word b (word v) (each b known.ranges.bytes-items) first (known.from_be_slice.ensures.value fits)
+      ∙ ap (λ it. scalar (word it)) (some_inj.0 got)
+
+pub word-decode_word-returns-clause-complete {𝓁} : word-decode_word-returns-clause-complete-goal {𝓁}
+word-decode_word-returns-clause-complete known n small same =
+    (known.from_be_slice.result, refl,
+     known.from_be_slice.ensures.value (omega (known.if-len-gt32.is, known.len.ensures.value))
+       ∙ value-only known.args.bytes.now n same)

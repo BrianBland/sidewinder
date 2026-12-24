@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.record.crate.given use word-trimmed_start-given
+from Rattle.record.specs use trimmed
+from RattleGenerated.Prelude use drop, length, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub word-trimmed_start {𝓁} : word-trimmed_start-given {𝓁, _}
+word-trimmed_start = record {
+  loop-start = λ now. (now.start ≤ length now.bytes.now)
+      × (trimmed (drop now.start now.bytes.now) ≡ trimmed now.bytes.now);
+  loop-start-measure = λ now. length now.bytes - now.start;
+}

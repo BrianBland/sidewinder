@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use List, [], drop, refl, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.rlp.specs use all_bytes, scalar, trimmed, IsBigEndian
+from Rattle.rlp.specs.Lemmas.Digits use scalar_back, scalar_only
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-zero
+from Rattle.rlp.specs.Lemmas.Scalars use first-nonzero
+from native.List use drop_of_length-le, get_elem?, length, take, take_of_length-le
+from std.Option use some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub each : (l : List ℕ) → ((i x : ℕ) → get_elem? l i ≡ some x → x < 256) → all_bytes l
+each [] _ = tt
+each (x ∷ l) all = (all 0 x refl, each l (λ i y at. all (suc i) y at))
+
+-- Without its leading zeros a list of bytes is the scalar of its value.
+pub trimmed-scalar : (l : List ℕ) → all_bytes l → trimmed l ≡ scalar (of_big_endian l)
+trimmed-scalar l all = scalar_only (of_big_endian l) (trimmed l) (is l all)
+  where
+    is : (l : List ℕ) → all_bytes l → IsBigEndian (of_big_endian l) (trimmed l)
+    is [] _ = record { value = refl; digit = tt; shortest = tt }
+    is (zero ∷ l) all = let rest = is l all.1 in
+        record { value = rest.value ∙ omega; digit = rest.digit; shortest = rest.shortest }
+    is (suc x ∷ l) all =
+        let same : suc x ∷ l ≡ trimmed (suc x ∷ l) = grind in
+        subst (IsBigEndian (of_big_endian (suc x ∷ l))) same (record { value = refl; digit = all; shortest = λ none. absurd omega })
+
+pub trim-next : (l : List ℕ) (i : ℕ) → get_elem? l i ≡ some 0 → trimmed (drop (i + 1) l) ≡ trimmed (drop i l)
+trim-next l i at = grind only (drop_at l i at)
+
+pub trim-done : (l : List ℕ) (i x : ℕ) → get_elem? l i ≡ some x → x ≢ 0 → drop i l ≡ trimmed (drop i l)
+trim-done l i x at some_there = grind only (drop_at l i at, some_there)
+
+pub trim-end : (l : List ℕ) (i : ℕ) → length l ≤ i → drop i l ≡ trimmed (drop i l)
+trim-end l i past = grind only (drop_of_length-le l past)
+
+all_of : (width : ℕ) (l : List ℕ) → length l ≡ width → take width l ≡ l
+all_of width l size = let fits : length l ≤ width = omega size in take_of_length-le l fits
+
+pub whole_digits : (width : ℕ) (l piece : List ℕ) (at : ℕ) → length l ≡ width → ((i x : ℕ) → get_elem? l i ≡ some x → x < 256)
+    → piece ≡ drop at (take width l) → drop at l ≡ trimmed l → piece ≡ scalar (of_big_endian l)
+whole_digits width l piece at size all is trim =
+    is ∙ ap (drop at) (all_of width l size) ∙ trim ∙ trimmed-scalar l (each l all)
+
+-- Bytes that start with one that isn't zero, or none at all, are the scalar of their value.
+pub read_word : (b : List ℕ) (v : ℕ) → all_bytes b → (length b ≡ 0) ⊎ ((x : ℕ) × (get_elem? b 0 ≡ some x) × (x ≢ 0))
+    → v ≡ of_big_endian b → b ≡ scalar v
+read_word [] v _ _ is = sym (ap scalar is ∙ scalar-zero)
+read_word (y ∷ b) v all (inl none) is = absurd omega
+read_word (y ∷ b) v all (inr (x, here, nonzero)) is =
+    sym (ap scalar is ∙ scalar_back (y ∷ b) all (first-nonzero (y ∷ b) x here nonzero))

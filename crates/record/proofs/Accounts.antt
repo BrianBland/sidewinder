@@ -1,0 +1,423 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Accounts ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, of_little_endian
+from Rattle.page.specs use digits, number, span
+from Rattle.record.crate.needs use
+    account-append_given-returns-goal, account-decode_account-returns-clause-complete-goal,
+    account-decode_account-returns-clause-sound-goal,
+    account-decode_account-returns-then-bits-gt40-clause-complete-goal,
+    account-decode_account-returns-then-bytes-eq0-clause-complete-goal,
+    account-decode_account-returns-then-kind-gt2-clause-complete-goal,
+    account-encode_account-returns-clause-rest-goal, account-encode_account-returns-goal, account-head-returns-goal,
+    account-read_extent-returns-clause-small-goal, account-read_extent-returns-goal, account-same-returns-goal
+from Rattle.record.crate.proofs.Extents use between, five, length-span, span-add, span-next, span-whole
+from Rattle.record.crate.proofs.Forms use flagged, formed, kept
+from Rattle.record.crate.proofs.Heads use flags, unflag
+from Rattle.record.crate.proofs.Pieces use drop-more
+from Rattle.record.crate.proofs.Reads use
+    Placed, agreed, first-of, placed-extent, placed-fine, placed-kind, placed-same, reads, rejoin, shortest, stands-chosen
+from Rattle.record.crate.proofs.Same use Small, same-words, small-span
+from Rattle.record.crate.proofs.Scalars use whole_digits
+from Rattle.record.specs use Account, IsAccount, IsLocator, Stands, account, account_form, empty_code, empty_root, extent, given, word
+from Rattle.record.types use account-AccountValue as AccountValue, account-Locator as Locator
+from Rattle.rlp.specs use scalar, trimmed
+from Rattle.rlp.specs.Lemmas.Digits use value-big_endian
+from Rattle.rlp.specs.Lemmas.Scalars use no-zero-first, value-only
+from Rattle.u256.specs use number as limbs
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use Bool, cond, eqb, false, true
+from native.List use drop, get_elem?, length, length-drop, length-take, take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+other : (l r : List ℕ) (at a b : ℕ) → a ≡ number l at 8 → b ≡ number r at 8 → a ≢ b → l ≡ r → ⊥
+other l r at a b one two differ same = differ (one ∙ ap (λ b. number b at 8) same ∙ sym two)
+
+pub account-same-returns {𝓁} : account-same-returns-goal {𝓁}
+account-same-returns known =
+    let l = known.args.left.now in let r = known.args.right.now in
+    elim known.after-if-read_u64-read_u64.branch [
+      | inl way ↦ inl (way.value-is, same-words l r known.ranges.left-length known.ranges.right-length known.ranges.left-items known.ranges.right-items
+          (sym known.read_u64.ensures.value ∙ way.if-read_u64-read_u64.is ∙ known.read_u64-2.ensures.value)
+          (sym way.read_u64-then-read_u64-read_u64.ensures.value ∙ way.if-read_u64-read_u64-then-read_u64-read_u64.is ∙ way.read_u64-then-read_u64-read_u64-2.ensures.value)
+          (sym way.read_u64-then-read_u64-read_u64-3.ensures.value ∙ way.if-read_u64-read_u64-then-read_u64-read_u64-2.is ∙ way.read_u64-then-read_u64-read_u64-4.ensures.value)
+          (sym way.read_u64-then-read_u64-read_u64-5.ensures.value ∙ way.if-read_u64-read_u64-then-read_u64-read_u64-3.is ∙ way.read_u64-then-read_u64-read_u64-6.ensures.value))
+      | inr way ↦ inr (way.value-is, elim way.not-then-read_u64-read_u64.branch [
+          | inl it ↦ other l r 0 _ _ known.read_u64.ensures.value known.read_u64-2.ensures.value it.if-read_u64-read_u64.is
+          | inr (inl it) ↦ other l r 8 _ _ it.read_u64-then-read_u64-read_u64.ensures.value it.read_u64-then-read_u64-read_u64-2.ensures.value it.if-read_u64-read_u64-then-read_u64-read_u64.is
+          | inr (inr (inl it)) ↦ other l r 16 _ _ it.read_u64-then-read_u64-read_u64-3.ensures.value it.read_u64-then-read_u64-read_u64-4.ensures.value it.if-read_u64-read_u64-then-read_u64-read_u64-2.is
+          | inr (inr (inr it)) ↦ other l r 24 _ _ it.read_u64-then-read_u64-read_u64-5.ensures.value it.read_u64-then-read_u64-read_u64-6.ensures.value it.if-read_u64-read_u64-then-read_u64-read_u64-3.is
+        ])
+    ]
+
+pub account-head-returns {𝓁} : account-head-returns-goal {𝓁}
+account-head-returns known few small =
+    let one = known.head.result in let two = known.if-code.head in let three = known.if-root.head in
+    flags known.args.code known.args.root known.args.nonce_len known.args.kind one two three few small known.head.is
+      (elim known.if-code.branch [
+        | inl way ↦ way.head-is ∙ way.head-2.is ∙ ap (λ c. cond c (bit_or one 1) one) (sym way.if-code.is)
+        | inr way ↦ way.head-is ∙ ap (λ c. cond c (bit_or one 1) one) (sym way.if-code.is)
+      ])
+      (elim known.if-root.branch [
+        | inl way ↦ way.head-is ∙ way.head-2.is ∙ ap (λ c. cond c (bit_or two 2) two) (sym way.if-root.is)
+        | inr way ↦ way.head-is ∙ ap (λ c. cond c (bit_or two 2) two) (sym way.if-root.is)
+      ])
+
+pub account-append_given-returns {𝓁} : account-append_given-returns-goal {𝓁}
+account-append_given-returns known =
+    let out = known.args.out.old in let piece = known.args.piece.now in let at = known.args.at in
+    elim known.if-given.branch [
+      | inl way ↦ ap (λ n. take n known.args.out.new) way.value-is ∙ ap (take way.append.result) (known.end-out ∙ way.out-is)
+          ∙ way.append.ensures.value ∙ ap (λ l. take at out ++ l) way.as_slice.ensures.value
+          ∙ ap (λ g. take at out ++ given g piece) (sym way.if-given.is)
+      | inr way ↦ ap (λ n. take n known.args.out.new) way.value-is ∙ ap (take at) (known.end-out ∙ way.out-is)
+          ∙ sym (append-nil (take at out)) ∙ ap (λ g. take at out ++ given g piece) (sym way.if-given.is)
+    ]
+
+-- A hash that was given is read, one that wasn't is the empty one.
+read-hash : (b hash empty : List ℕ) (g : Bool) (at end : ℕ) → end ≡ at + 32
+    → ((g ≡ true) × (hash ≡ span (drop at (take end b)) 0 32)) ⊎ ((g ≡ false) × (hash ≡ empty)) → hash ≡ cond g (span b at 32) empty
+read-hash b hash empty g at end end_is (inl (set_so, is)) =
+    is ∙ ap (λ l. span l 0 32) (between b at 32 end end_is) ∙ span-whole b at 32 ∙ ap (λ g. cond g (span b at 32) empty) (sym set_so)
+read-hash b hash empty g at end end_is (inr (clear, is)) = is ∙ ap (λ g. cond g (span b at 32) empty) (sym clear)
+
+part-five : (b new p q : List ℕ) (at r : ℕ) → Small b → at + 5 ≤ length b → new ≡ p ++ (0 ∷ 0 ∷ 0 ∷ []) → p ≡ q
+    → q ≡ span b at 5 → r ≡ of_little_endian new → (span b at 5 ≡ digits 5 r) × (r < 2 ^ 40)
+part-five b new p q at r small fits is copied picks value =
+    five (span b at 5) r (length-span b at 5 fits) (small-span b at 5 small)
+      (value ∙ ap of_little_endian (is ∙ ap (λ l. l ++ (0 ∷ 0 ∷ 0 ∷ [])) (copied ∙ picks)))
+
+pub account-read_extent-returns-clause-small {𝓁} : account-read_extent-returns-clause-small-goal {𝓁}
+unfolding native.List.replicate
+account-read_extent-returns-clause-small known =
+    let b = known.args.bytes.now in let at = known.args.at in
+    let fits : at + 11 ≤ length b = known.checked_subslice-4.ensures.fits.1 in
+    let base = part-five b _ _ _ at known.from_le_bytes.result known.ranges.bytes-items (omega fits) known.checked_subslice.ensures.picks.1
+          known.copy_from_slice.ensures.value (known.checked_subslice-2.ensures.picks ∙ between b at 5 (at + 5) refl)
+          known.from_le_bytes.ensures.value.0 in
+    let slots = part-five b _ _ _ (at + 6) known.from_le_bytes-2.result known.ranges.bytes-items (omega fits) known.checked_subslice-3.ensures.picks.1
+          known.copy_from_slice-2.ensures.value (known.checked_subslice-4.ensures.picks ∙ between b (at + 6) 5 (at + 11) omega)
+          known.from_le_bytes-2.ensures.value.0 in
+    (base.1, slots.1)
+
+pub account-read_extent-returns {𝓁} : account-read_extent-returns-goal {𝓁}
+unfolding native.List.replicate
+account-read_extent-returns known =
+    let b = known.args.bytes.now in let at = known.args.at in let x = known.element-bytes.value in
+    let fits : at + 11 ≤ length b = known.checked_subslice-4.ensures.fits.1 in
+    let base = part-five b _ _ _ at known.from_le_bytes.result known.ranges.bytes-items (omega fits) known.checked_subslice.ensures.picks.1
+          known.copy_from_slice.ensures.value (known.checked_subslice-2.ensures.picks ∙ between b at 5 (at + 5) refl)
+          known.from_le_bytes.ensures.value.0 in
+    let slots = part-five b _ _ _ (at + 6) known.from_le_bytes-2.result known.ranges.bytes-items (omega fits) known.checked_subslice-3.ensures.picks.1
+          known.copy_from_slice-2.ensures.value (known.checked_subslice-4.ensures.picks ∙ between b (at + 6) 5 (at + 11) omega)
+          known.from_le_bytes-2.ensures.value.0 in
+    let next : at + 5 + 1 ≡ at + 6 = omega in
+    (refl, span-add b at 5 6 ∙ ap (λ l. l ++ span b (at + 5) 6) base.0
+      ∙ ap (λ l. digits 5 known.from_le_bytes.result ++ l)
+          (span-next b (at + 5) x 5 known.element-bytes.is ∙ ap (λ n. x ∷ span b n 5) next ∙ ap (λ l. x ∷ l) slots.0))
+
+cut-length : (l p : List ℕ) (s w : ℕ) → length l ≡ w → s ≤ w → p ≡ drop s (take w l) → length p ≡ w - s
+cut-length l p s w size fits is = ap length is ∙ (let long : length (drop s (take w l)) ≡ w - s = grind (length-drop, length-take) in long)
+
+not-two : (k : ℕ) → k ≢ 2 → eqb k 2 ≡ false
+not-two k other = grind
+
+pub account-encode_account-returns {𝓁} : account-encode_account-returns-goal {𝓁}
+account-encode_account-returns known small =
+    let o = known.args.out.old in let value = known.args.value.now in let it = known.args.locator.now in
+    let s1 = known.trimmed_start-nonce_start.result in let s2 = known.trimmed_start-balance_start.result in
+    let raw1 = known.to_be_bytes-nonce.result in let raw2 = known.to_be_bytes-balance.result in
+    let p1 = known.checked_subslice.result.now in let p2 = known.checked_subslice-2.result.now in
+    let code = known.has_code.result in let root = known.has_root.result in
+    let nonce : p1 ≡ scalar value.nonce =
+          whole_digits 8 raw1 p1 s1 known.to_be_bytes-nonce.range-length known.to_be_bytes-nonce.range-items known.checked_subslice.ensures.picks
+              (ap (drop s1) (sym known.as_slice.ensures.value) ∙ known.trimmed_start-nonce_start.ensures.value ∙ ap trimmed known.as_slice.ensures.value)
+            ∙ ap scalar (ap of_big_endian known.to_be_bytes-nonce.ensures.value ∙ value-big_endian 8 value.nonce known.ranges.value-nonce) in
+    let balance : p2 ≡ scalar (word value.balance) =
+          whole_digits 32 raw2 p2 s2 known.to_be_bytes-balance.range-length known.to_be_bytes-balance.range-items known.checked_subslice-2.ensures.picks
+              (ap (drop s2) (sym known.as_slice-2.ensures.value) ∙ known.trimmed_start-balance_start.ensures.value ∙ ap trimmed known.as_slice-2.ensures.value)
+            ∙ ap scalar known.to_be_bytes-balance.ensures.value in
+    let size1 : 8 - s1 ≡ length (scalar value.nonce) =
+          sym (cut-length raw1 p1 s1 8 known.to_be_bytes-nonce.range-length known.sub.passed known.checked_subslice.ensures.picks) ∙ ap length nonce in
+    let size2 : 32 - s2 ≡ length (scalar (word value.balance)) =
+          sym (cut-length raw2 p2 s2 32 known.to_be_bytes-balance.range-length known.sub-2.passed known.checked_subslice-2.ensures.picks) ∙ ap length balance in
+    let few : 8 - s1 ≤ 8 = omega in
+    let whole : (32 - s2) % 2 ^ 8 ≡ 32 - s2 = omega in
+    let long : 2 ≤ length o = omega known.ranges.out-length in
+    let last : take known.if-kind-eq2.at known.args.out.new ≡ take known.append_given-at-2.result known.borrow-4.new ++ given (eqb it.kind 2) (extent it) =
+          elim known.if-kind-eq2.branch [
+            | inl way ↦ ap (λ n. take n known.args.out.new) way.at-is
+                ∙ ap (take way.append_extent-at.result) (way.as_mut_slice-then-kind-eq2.ensures.after ∙ way.end-value-5)
+                ∙ way.append_extent-at.ensures.value
+                ∙ ap (λ l. take known.append_given-at-2.result l ++ extent it) (way.as_mut_slice-then-kind-eq2.ensures.before ∙ known.as_mut_slice-4.ensures.after ∙ known.end-value-4)
+                ∙ ap (λ k. take known.append_given-at-2.result known.borrow-4.new ++ given (eqb k 2) (extent it)) (sym way.if-kind-eq2.is)
+            | inr way ↦ ap (λ n. take n known.args.out.new) way.at-is
+                ∙ ap (take known.append_given-at-2.result) (way.end-out ∙ known.as_mut_slice-4.ensures.after ∙ known.end-value-4)
+                ∙ sym (append-nil _) ∙ ap (λ g. take known.append_given-at-2.result known.borrow-4.new ++ given g (extent it)) (sym (not-two it.kind way.if-kind-eq2.is))
+          ] in
+    (code, root,
+     flagged known.same.result code value.code_hash _ known.has_code.is known.same.ensures.value,
+     flagged known.same-2.result root value.storage_root _ known.has_root.is known.same-2.ensures.value,
+     formed o known.borrow.new known.borrow-2.new known.borrow-3.new known.borrow-4.new known.args.out.new known.head-out.result ((32 - s2) % 2 ^ 8)
+         known.append-at.result known.append-at-2.result known.append_given-at.result known.append_given-at-2.result known.if-kind-eq2.at
+         p1 p2 (given code value.code_hash) (given root value.storage_root) (given (eqb it.kind 2) (extent it)) long
+         (known.append-at.ensures.value ∙ ap (λ l. take 2 l ++ p1) known.as_mut_slice.ensures.before)
+         (known.append-at-2.ensures.value ∙ ap (λ l. take known.append-at.result l ++ p2) (known.as_mut_slice-2.ensures.before ∙ known.as_mut_slice.ensures.after ∙ known.end-value))
+         (known.append_given-at.ensures.value ∙ ap (λ l. take known.append-at-2.result l ++ given code value.code_hash) (known.as_mut_slice-3.ensures.before ∙ known.as_mut_slice-2.ensures.after ∙ known.end-value-2))
+         (known.append_given-at-2.ensures.value ∙ ap (λ l. take known.append_given-at.result l ++ given root value.storage_root) (known.as_mut_slice-4.ensures.before ∙ known.as_mut_slice-3.ensures.after ∙ known.end-value-3))
+         last
+       ∙ rejoin (known.head-out.ensures.value few small ∙ ap (λ n. cond code 1 0 + cond root 2 0 + 4 * it.kind + 16 * n) size1) (whole ∙ size2) nonce balance
+           (refl {a = given code value.code_hash}) (refl {a = given root value.storage_root}) (refl {a = given (eqb it.kind 2) (extent it)}))
+
+pub account-encode_account-returns-clause-rest {𝓁} : account-encode_account-returns-clause-rest-goal {𝓁}
+account-encode_account-returns-clause-rest known =
+    let o = known.args.out.old in
+    let a1 = known.append-at.result in let a2 = known.append-at-2.result in
+    let a3 = known.append_given-at.result in let a4 = known.append_given-at-2.result in
+    let b4 = known.borrow-4.new in
+    let whole : drop a4 b4 ≡ drop a4 o =
+          kept o known.borrow.new known.borrow-2.new known.borrow-3.new b4 known.head-out.result _ a1 a2 a3 a4
+              (omega known.append-at.ensures.end.0) (omega known.append-at-2.ensures.end.0)
+              (omega known.append_given-at.ensures.end.0) (omega known.append_given-at-2.ensures.end.0)
+              (known.append-at.ensures.rest ∙ ap (drop a1) known.as_mut_slice.ensures.before)
+              (known.append-at-2.ensures.rest ∙ ap (drop a2) (known.as_mut_slice-2.ensures.before ∙ known.as_mut_slice.ensures.after ∙ known.end-value))
+              (known.append_given-at.ensures.rest ∙ ap (drop a3) (known.as_mut_slice-3.ensures.before ∙ known.as_mut_slice-2.ensures.after ∙ known.end-value-2))
+              (known.append_given-at-2.ensures.rest ∙ ap (drop a4) (known.as_mut_slice-4.ensures.before ∙ known.as_mut_slice-3.ensures.after ∙ known.end-value-3)) in
+    elim known.if-kind-eq2.branch [
+      | inl way ↦
+          let end = way.append_extent-at.result in
+          ap (λ n. drop n known.args.out.new) way.at-is ∙ ap (drop end) (way.as_mut_slice-then-kind-eq2.ensures.after ∙ way.end-value-5)
+            ∙ way.append_extent-at.ensures.rest ∙ ap (drop end) (way.as_mut_slice-then-kind-eq2.ensures.before ∙ known.as_mut_slice-4.ensures.after ∙ known.end-value-4)
+            ∙ drop-more b4 o a4 end (omega way.append_extent-at.ensures.end.0) whole
+            ∙ ap (λ n. drop n o) (sym way.at-is)
+      | inr way ↦
+          ap (λ n. drop n known.args.out.new) way.at-is ∙ ap (drop a4) (way.end-out ∙ known.as_mut_slice-4.ensures.after ∙ known.end-value-4)
+            ∙ whole ∙ ap (λ n. drop n o) (sym way.at-is)
+    ]
+
+fits-take : (n : ℕ) (l : List ℕ) → length l ≤ n → take n l ≡ l
+fits-take n l fits = take_of_length-le l fits
+
+value-fits : (it : U256) → length it.field-0 ≡ 4 → ((i x : ℕ) → get_elem? it.field-0 i ≡ some x → x < 2 ^ 64) → word it < 2 ^ 256
+value-fits it size each = by_limbs it.field-0 size each
+  where
+    by_limbs : (l : List ℕ) → length l ≡ 4 → ((i x : ℕ) → get_elem? l i ≡ some x → x < 2 ^ 64) → limbs l < 2 ^ 256
+    by_limbs [] size _ = absurd omega
+    by_limbs (a ∷ []) size _ = absurd omega
+    by_limbs (a ∷ b ∷ []) size _ = absurd omega
+    by_limbs (a ∷ b ∷ c ∷ []) size _ = absurd omega
+    by_limbs (a ∷ b ∷ c ∷ d ∷ []) size each = omega (each 0 a refl, each 1 b refl, each 2 c refl, each 3 d refl)
+    by_limbs (a ∷ b ∷ c ∷ d ∷ e ∷ l) size _ = absurd omega
+
+joined : (g : Bool) (r a w x : ℕ) → (g ≡ true × r ≡ a + w) ⊎ (g ≡ false × r ≡ a) → r ≡ a + cond g w 0
+joined g r a w x (inl (set_so, is)) = is ∙ ap (λ g. a + cond g w 0) (sym set_so)
+joined g r a w x (inr (clear, is)) = is ∙ (let none : a ≡ a + 0 = omega in none) ∙ ap (λ g. a + cond g w 0) (sym clear)
+
+same_locator : (x y : Locator) → (x.kind ≡ y.kind) × (x.bits ≡ y.bits) × (x.base ≡ y.base) × (x.count ≡ y.count) → x ≡ y
+same_locator x y (a, b, c, d) = grind only (a, b, c, d)
+
+same_account : {a a2 b b2 : ℕ} {c c2 d d2 : List ℕ} → a ≡ a2 → b ≡ b2 → c ≡ c2 → d ≡ d2 → ◌≡◌ {A = Account} (a, b, c, d) (a2, b2, c2, d2)
+same_account a b c d = grind only (a, b, c, d)
+
+bits-most : (it : Locator) → IsLocator it → it.bits ≤ 40
+bits-most it (inl less) = omega less.1
+bits-most it (inr more) = more.1
+
+place : (r e c n l : ℕ) (cw rw : ℕ) → c ≡ 2 + n + l → r ≡ c + cw → e ≡ r + rw → (r ≡ 2 + n + l + cw) × (e ≡ 2 + n + l + cw + rw)
+place r e c n l cw rw one two three = (omega (one, two), omega (one, two, three))
+
+pub account-decode_account-returns-then-kind-gt2-clause-complete {𝓁} : account-decode_account-returns-then-kind-gt2-clause-complete-goal {𝓁}
+account-decode_account-returns-then-kind-gt2-clause-complete known account at code root fine placed code_stands root_stands is =
+    let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
+    let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
+    let c = known.has_code.result in let r = known.has_root.result in
+    let it = agreed b h m n l k c r account at code root known.element-bytes.is known.element-bytes-2.is known.nonce_len.is known.kind.is known.has_code.is
+          known.has_root.is known.balance_len.is fine placed code_stands root_stands is in
+    absurd (elim known.after-if-nonce_len-gt8-2.branch [
+      | inl way ↦ elim way.after-if-nonce_len-gt8-3.branch [
+          | inl way ↦ omega (it.few, way.if-nonce_len-gt8.is)
+          | inr way ↦ omega (it.narrow, way.if-balance_len-gt32.is)
+        ]
+      | inr way ↦ omega (it.small, way.if-kind-gt2.is)
+    ])
+
+pub account-decode_account-returns-then-bytes-eq0-clause-complete {𝓁} : account-decode_account-returns-then-bytes-eq0-clause-complete-goal {𝓁}
+account-decode_account-returns-then-bytes-eq0-clause-complete known account at code root fine placed code_stands root_stands is =
+    let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
+    let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
+    let c = known.has_code.result in let r = known.has_root.result in
+    let it = agreed b h m n l k c r account at code root known.element-bytes.is known.element-bytes-2.is known.nonce_len.is known.kind.is known.has_code.is
+          known.has_root.is known.balance_len.is fine placed code_stands root_stands is in
+    let root_is : known.if-has_code.root_at ≡ known.code_at.result + cond c 32 0 = joined c _ _ 32 0 (elim known.if-has_code.branch [
+      | inl way ↦ inl (way.if-has_code.is, way.root_at-is ∙ way.root_at.is)
+      | inr way ↦ inr (way.if-has_code.is, way.root_at-is)
+    ]) in
+    let extent_is : known.if-has_root.extent_at ≡ known.if-has_code.root_at + cond r 32 0 = joined r _ _ 32 0 (elim known.if-has_root.branch [
+      | inl way ↦ inl (way.if-has_root.is, way.extent_at-is ∙ way.extent_at.is)
+      | inr way ↦ inr (way.if-has_root.is, way.extent_at-is)
+    ]) in
+    let end_is : known.if-kind-eq2.end ≡ known.if-has_root.extent_at + cond (eqb k 2) 11 0 = joined (eqb k 2) _ _ 11 0 (elim known.if-kind-eq2.branch [
+      | inl way ↦ inl (ap (λ k. eqb k 2) way.if-kind-eq2.is, way.end-is ∙ way.end.is)
+      | inr way ↦ inr (not-two k way.if-kind-eq2.is, way.end-is)
+    ]) in
+    let places = place _ _ known.code_at.result n l (cond c 32 0) (cond r 32 0) (omega (known.code_at.is, known.balance_at.is)) root_is extent_is in
+    let whole : known.len-2.result ≡ known.if-kind-eq2.end = known.len-2.ensures.value ∙ it.size ∙ ap (λ e. e + cond (eqb k 2) 11 0) (sym places.1) ∙ sym end_is in
+    absurd (elim known.after-if-len-end-2.branch [
+      | inl way ↦ elim way.after-if-len-end-3.branch [
+          | inl way ↦ way.if-len-end.is whole
+          | inr way ↦ no-zero-first (span b 2 n) account.0 (first-of b 2 n 0 way.if-nonce_len-gt0.is (way.element-bytes-3.is ∙ ap some way.if-bytes-eq0.is)) it.nonce
+        ]
+      | inr way ↦ no-zero-first (span b (2 + n) l) account.1
+          (first-of b (2 + n) l 0 way.if-balance_len-gt0.is (ap (get_elem? b) (sym known.balance_at.is) ∙ way.element-bytes-3.is ∙ ap some way.if-bytes-eq0-then-balance_len-gt0.is)) it.balance
+    ])
+
+pub account-decode_account-returns-then-bits-gt40-clause-complete {𝓁} : account-decode_account-returns-then-bits-gt40-clause-complete-goal {𝓁}
+account-decode_account-returns-then-bits-gt40-clause-complete known account at code root fine placed code_stands root_stands is =
+    let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
+    let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
+    let c = known.has_code.result in let r = known.has_root.result in
+    let it = agreed b h m n l k c r account at code root known.element-bytes.is known.element-bytes-2.is known.nonce_len.is known.kind.is known.has_code.is
+          known.has_root.is known.balance_len.is fine placed code_stands root_stands is in
+    let root_is : known.if-has_code.root_at ≡ known.code_at.result + cond c 32 0 = joined c _ _ 32 0 (elim known.if-has_code.branch [
+      | inl way ↦ inl (way.if-has_code.is, way.root_at-is ∙ way.root_at.is)
+      | inr way ↦ inr (way.if-has_code.is, way.root_at-is)
+    ]) in
+    let extent_is : known.if-has_root.extent_at ≡ known.if-has_code.root_at + cond r 32 0 = joined r _ _ 32 0 (elim known.if-has_root.branch [
+      | inl way ↦ inl (way.if-has_root.is, way.extent_at-is ∙ way.extent_at.is)
+      | inr way ↦ inr (way.if-has_root.is, way.extent_at-is)
+    ]) in
+    let end_is : known.if-kind-eq2.end ≡ known.if-has_root.extent_at + cond (eqb k 2) 11 0 = joined (eqb k 2) _ _ 11 0 (elim known.if-kind-eq2.branch [
+      | inl way ↦ inl (ap (λ k. eqb k 2) way.if-kind-eq2.is, way.end-is ∙ way.end.is)
+      | inr way ↦ inr (not-two k way.if-kind-eq2.is, way.end-is)
+    ]) in
+    let places = place _ _ known.code_at.result n l (cond c 32 0) (cond r 32 0) (omega (known.code_at.is, known.balance_at.is)) root_is extent_is in
+    let found : Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k known.if-kind-eq2-2.locator = elim known.if-kind-eq2-2.branch [
+      | inl way ↦ subst (Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k) (sym way.locator-is) (inl (way.if-kind-eq2-2.is, way.read_extent-locator.ensures.value.0,
+          ap (λ p. span b p 11) (sym places.1) ∙ way.read_extent-locator.ensures.value.1, way.read_extent-locator.ensures.small.0, way.read_extent-locator.ensures.small.1))
+      | inr way ↦ subst (Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k) (sym way.locator-is) (inr (way.if-kind-eq2-2.is, refl, refl, refl, refl))
+    ] in
+    let same = placed-same b _ k at _ found placed it.kind it.extent in
+    absurd (omega (known.if-bits-gt40.is, same.1, bits-most at placed))
+
+pub account-decode_account-returns-clause-complete {𝓁} : account-decode_account-returns-clause-complete-goal {𝓁}
+account-decode_account-returns-clause-complete known account at code root fine placed code_stands root_stands is =
+    let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
+    let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
+    let c = known.has_code.result in let r = known.has_root.result in
+    let it = agreed b h m n l k c r account at code root known.element-bytes.is known.element-bytes-2.is known.nonce_len.is known.kind.is known.has_code.is
+          known.has_root.is known.balance_len.is fine placed code_stands root_stands is in
+    let root_is : known.if-has_code.root_at ≡ known.code_at.result + cond c 32 0 = joined c _ _ 32 0 (elim known.if-has_code.branch [
+      | inl way ↦ inl (way.if-has_code.is, way.root_at-is ∙ way.root_at.is)
+      | inr way ↦ inr (way.if-has_code.is, way.root_at-is)
+    ]) in
+    let extent_is : known.if-has_root.extent_at ≡ known.if-has_code.root_at + cond r 32 0 = joined r _ _ 32 0 (elim known.if-has_root.branch [
+      | inl way ↦ inl (way.if-has_root.is, way.extent_at-is ∙ way.extent_at.is)
+      | inr way ↦ inr (way.if-has_root.is, way.extent_at-is)
+    ]) in
+    let end_is : known.if-kind-eq2.end ≡ known.if-has_root.extent_at + cond (eqb k 2) 11 0 = joined (eqb k 2) _ _ 11 0 (elim known.if-kind-eq2.branch [
+      | inl way ↦ inl (ap (λ k. eqb k 2) way.if-kind-eq2.is, way.end-is ∙ way.end.is)
+      | inr way ↦ inr (not-two k way.if-kind-eq2.is, way.end-is)
+    ]) in
+    let places = place _ _ known.code_at.result n l (cond c 32 0) (cond r 32 0) (omega (known.code_at.is, known.balance_at.is)) root_is extent_is in
+    let found : Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k known.if-kind-eq2-2.locator = elim known.if-kind-eq2-2.branch [
+      | inl way ↦ subst (Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k) (sym way.locator-is) (inl (way.if-kind-eq2-2.is, way.read_extent-locator.ensures.value.0,
+          ap (λ p. span b p 11) (sym places.1) ∙ way.read_extent-locator.ensures.value.1, way.read_extent-locator.ensures.small.0, way.read_extent-locator.ensures.small.1))
+      | inr way ↦ subst (Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k) (sym way.locator-is) (inr (way.if-kind-eq2-2.is, refl, refl, refl, refl))
+    ] in
+    let part1 : known.checked_subslice.result.now ≡ span b 2 n = known.checked_subslice.ensures.picks ∙ between b 2 n known.balance_at.result known.balance_at.is in
+    let part2 : known.checked_subslice-2.result.now ≡ span b (2 + n) l =
+          known.checked_subslice-2.ensures.picks ∙ between b known.balance_at.result l known.code_at.result known.code_at.is ∙ ap (λ p. span b p l) known.balance_at.is in
+    let size : length b ≡ 2 + n + l + cond c 32 0 + cond r 32 0 + cond (eqb k 2) 11 0 =
+          sym known.len-2.ensures.value ∙ known.if-len-end.is ∙ end_is ∙ ap (λ e. e + cond (eqb k 2) 11 0) places.1 in
+    let long1 = length-span b 2 n (omega size) in let long2 = length-span b (2 + n) l (omega size) in
+    let value1 : known.short_be.result ≡ of_big_endian (span b 2 n) =
+          known.short_be.ensures.value ∙ ap (λ p. of_big_endian (take 8 p)) part1 ∙ ap of_big_endian (fits-take 8 (span b 2 n) (omega (long1, known.if-nonce_len-gt8.is))) in
+    let value2 : word known.from_be_slice.result ≡ of_big_endian (span b (2 + n) l) =
+          known.from_be_slice.ensures.value (omega (ap length part2, long2, known.if-balance_len-gt32.is)) ∙ ap of_big_endian part2 in
+    let code_is : known.if-has_code-2.value-code_hash ≡ cond c (span b (2 + n + l) 32) empty_code =
+          read-hash b _ empty_code c known.code_at.result _ refl (elim known.if-has_code-2.branch [
+            | inl way ↦ inl (way.if-has_code-2.is, way.value-code_hash-is ∙ way.key32-code_hash.ensures.value ∙ ap (λ l. span l 0 32) way.checked_subslice-then-has_code.ensures.picks)
+            | inr way ↦ inr (way.if-has_code-2.is, way.value-code_hash-is)
+          ]) ∙ ap (λ p. cond c (span b p 32) empty_code) (known.code_at.is ∙ ap (λ p. p + l) known.balance_at.is) in
+    let hash_is : known.if-has_root-2.value-storage_root ≡ cond r (span b (2 + n + l + cond c 32 0) 32) empty_root =
+          read-hash b _ empty_root r known.if-has_code.root_at _ refl (elim known.if-has_root-2.branch [
+            | inl way ↦ inl (way.if-has_root-2.is, way.value-storage_root-is ∙ way.key32-storage_root.ensures.value ∙ ap (λ l. span l 0 32) way.checked_subslice-then-has_root.ensures.picks)
+            | inr way ↦ inr (way.if-has_root-2.is, way.value-storage_root-is)
+          ]) ∙ ap (λ p. cond r (span b p 32) empty_root) places.0 in
+    let same = same_locator _ _ (placed-same b _ k at _ found placed it.kind it.extent) in
+    let value : AccountValue =
+          record { nonce = known.short_be.result; balance = known.from_be_slice.result; code_hash = known.if-has_code-2.value-code_hash; storage_root = known.if-has_root-2.value-storage_root } in
+    (value, ap (λ l. some (value, l)) same,
+     same_account (value1 ∙ value-only _ account.0 it.nonce) (value2 ∙ value-only _ account.1 it.balance) (code_is ∙ it.code) (hash_is ∙ it.root))
+
+pub account-decode_account-returns-clause-sound {𝓁} : account-decode_account-returns-clause-sound-goal {𝓁}
+account-decode_account-returns-clause-sound known value at got =
+    let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
+    let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
+    let c = known.has_code.result in let r = known.has_root.result in
+    let root_is : known.if-has_code.root_at ≡ known.code_at.result + cond c 32 0 = joined c _ _ 32 0 (elim known.if-has_code.branch [
+      | inl way ↦ inl (way.if-has_code.is, way.root_at-is ∙ way.root_at.is)
+      | inr way ↦ inr (way.if-has_code.is, way.root_at-is)
+    ]) in
+    let extent_is : known.if-has_root.extent_at ≡ known.if-has_code.root_at + cond r 32 0 = joined r _ _ 32 0 (elim known.if-has_root.branch [
+      | inl way ↦ inl (way.if-has_root.is, way.extent_at-is ∙ way.extent_at.is)
+      | inr way ↦ inr (way.if-has_root.is, way.extent_at-is)
+    ]) in
+    let end_is : known.if-kind-eq2.end ≡ known.if-has_root.extent_at + cond (eqb k 2) 11 0 = joined (eqb k 2) _ _ 11 0 (elim known.if-kind-eq2.branch [
+      | inl way ↦ inl (ap (λ k. eqb k 2) way.if-kind-eq2.is, way.end-is ∙ way.end.is)
+      | inr way ↦ inr (not-two k way.if-kind-eq2.is, way.end-is)
+    ]) in
+    let places = place _ _ known.code_at.result n l (cond c 32 0) (cond r 32 0) (omega (known.code_at.is, known.balance_at.is)) root_is extent_is in
+    let found : Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k known.if-kind-eq2-2.locator = elim known.if-kind-eq2-2.branch [
+      | inl way ↦ subst (Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k) (sym way.locator-is) (inl (way.if-kind-eq2-2.is, way.read_extent-locator.ensures.value.0,
+          ap (λ p. span b p 11) (sym places.1) ∙ way.read_extent-locator.ensures.value.1, way.read_extent-locator.ensures.small.0, way.read_extent-locator.ensures.small.1))
+      | inr way ↦ subst (Placed b (2 + n + l + cond c 32 0 + cond r 32 0) k) (sym way.locator-is) (inr (way.if-kind-eq2-2.is, refl, refl, refl, refl))
+    ] in
+    let part1 : known.checked_subslice.result.now ≡ span b 2 n = known.checked_subslice.ensures.picks ∙ between b 2 n known.balance_at.result known.balance_at.is in
+    let part2 : known.checked_subslice-2.result.now ≡ span b (2 + n) l =
+          known.checked_subslice-2.ensures.picks ∙ between b known.balance_at.result l known.code_at.result known.code_at.is ∙ ap (λ p. span b p l) known.balance_at.is in
+    let size : length b ≡ 2 + n + l + cond c 32 0 + cond r 32 0 + cond (eqb k 2) 11 0 =
+          sym known.len-2.ensures.value ∙ known.if-len-end.is ∙ end_is ∙ ap (λ e. e + cond (eqb k 2) 11 0) places.1 in
+    let long1 = length-span b 2 n (omega size) in let long2 = length-span b (2 + n) l (omega size) in
+    let value1 : known.short_be.result ≡ of_big_endian (span b 2 n) =
+          known.short_be.ensures.value ∙ ap (λ p. of_big_endian (take 8 p)) part1 ∙ ap of_big_endian (fits-take 8 (span b 2 n) (omega (long1, known.if-nonce_len-gt8.is))) in
+    let value2 : word known.from_be_slice.result ≡ of_big_endian (span b (2 + n) l) =
+          known.from_be_slice.ensures.value (omega (ap length part2, long2, known.if-balance_len-gt32.is)) ∙ ap of_big_endian part2 in
+    let code_is : known.if-has_code-2.value-code_hash ≡ cond c (span b (2 + n + l) 32) empty_code =
+          read-hash b _ empty_code c known.code_at.result _ refl (elim known.if-has_code-2.branch [
+            | inl way ↦ inl (way.if-has_code-2.is, way.value-code_hash-is ∙ way.key32-code_hash.ensures.value ∙ ap (λ l. span l 0 32) way.checked_subslice-then-has_code.ensures.picks)
+            | inr way ↦ inr (way.if-has_code-2.is, way.value-code_hash-is)
+          ]) ∙ ap (λ p. cond c (span b p 32) empty_code) (known.code_at.is ∙ ap (λ p. p + l) known.balance_at.is) in
+    let hash_is : known.if-has_root-2.value-storage_root ≡ cond r (span b (2 + n + l + cond c 32 0) 32) empty_root =
+          read-hash b _ empty_root r known.if-has_code.root_at _ refl (elim known.if-has_root-2.branch [
+            | inl way ↦ inl (way.if-has_root-2.is, way.value-storage_root-is ∙ way.key32-storage_root.ensures.value ∙ ap (λ l. span l 0 32) way.checked_subslice-then-has_root.ensures.picks)
+            | inr way ↦ inr (way.if-has_root-2.is, way.value-storage_root-is)
+          ]) ∙ ap (λ p. cond r (span b p 32) empty_root) places.0 in
+    let loc = known.if-kind-eq2-2.locator in
+    let nonce : span b 2 n ≡ scalar known.short_be.result =
+          shortest b 2 n _ known.ranges.bytes-items (omega size) (elim known.not-then-nonce_len-gt0.branch [
+            | inl way ↦ inl way.if-nonce_len-gt0.is
+            | inr way ↦ inr (_, way.if-nonce_len-gt0.is, way.element-bytes-3.is, way.if-bytes-eq0.is)
+          ]) value1 in
+    let balance : span b (2 + n) l ≡ scalar (word known.from_be_slice.result) =
+          shortest b (2 + n) l _ known.ranges.bytes-items (omega size) (elim known.not-then-balance_len-gt0.branch [
+            | inl way ↦ inl way.if-balance_len-gt0.is
+            | inr way ↦ inr (_, way.if-balance_len-gt0.is, ap (get_elem? b) (sym known.balance_at.is) ∙ way.element-bytes-3.is, way.if-bytes-eq0-then-balance_len-gt0.is)
+          ]) value2 in
+    let wide : word known.from_be_slice.result < 2 ^ 256 = value-fits known.from_be_slice.result known.from_be_slice.range-field-0-length known.from_be_slice.range-field-0-items in
+    let form : b ≡ account_form c r (known.short_be.result, word known.from_be_slice.result, known.if-has_code-2.value-code_hash, known.if-has_root-2.value-storage_root) loc =
+          reads b h m n l k _ _ c r empty_code empty_root loc known.element-bytes.is known.element-bytes-2.is
+              (unflag h c r k n known.has_code.is known.has_root.is known.kind.is known.nonce_len.is) known.balance_len.is size nonce balance
+              (placed-kind b _ k loc found) (placed-extent b _ k loc found)
+            ∙ ap (λ x. account_form c r (known.short_be.result, word known.from_be_slice.result, x, cond r (span b (2 + n + l + cond c 32 0) 32) empty_root) loc) (sym code_is)
+            ∙ ap (λ x. account_form c r (known.short_be.result, word known.from_be_slice.result, known.if-has_code-2.value-code_hash, x) loc) (sym hash_is) in
+    subst (λ p. IsAccount (account p.0) × IsLocator p.1 × (code : _) × (root : _) × Stands code p.0.code_hash empty_code
+            × Stands root p.0.storage_root empty_root × (b ≡ account_form code root (account p.0) p.1)) (some_inj.0 got)
+      ((known.short_be.range, wide, known.ranges-if-has_code-2.value-code_hash-length, known.ranges-if-has_root-2.value-storage_root-length),
+       placed-fine b _ k loc found known.if-kind-gt2.is known.if-bits-gt40.is, c, r,
+       subst (λ x. Stands c x empty_code) (sym code_is) (stands-chosen c _ _),
+       subst (λ x. Stands r x empty_root) (sym hash_is) (stands-chosen r _ _), form)

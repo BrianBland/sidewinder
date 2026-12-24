@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.page.specs use span
+from native.List use drop-drop, drop_left, drop_of_length-le, get_elem?, length-append, set, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub take-two : (o : List ℕ) (h m : ℕ) → 2 ≤ length o → take 2 (set (set o 0 h) 1 m) ≡ h ∷ m ∷ []
+take-two [] h m long = absurd omega
+take-two (x ∷ []) h m long = absurd omega
+take-two (x ∷ y ∷ o) h m long = refl
+
+pub drop-two : (o : List ℕ) (h m at : ℕ) → 2 ≤ at → drop at (set (set o 0 h) 1 m) ≡ drop at o
+drop-two [] h m at far = refl
+drop-two (x ∷ []) h m (suc (suc at)) far = refl
+drop-two (x ∷ y ∷ o) h m (suc (suc at)) far = refl
+drop-two (x ∷ o) h m (suc zero) far = absurd omega
+drop-two (x ∷ o) h m zero far = absurd omega
+
+pub drop-more : (l r : List ℕ) (at end : ℕ) → at ≤ end → drop at l ≡ drop at r → drop end l ≡ drop end r
+drop-more l r at end far same =
+    let split : at + (end - at) ≡ end = omega in
+    ap (λ n. drop n l) (sym split) ∙ sym (drop-drop (end - at) at l) ∙ ap (drop (end - at)) same
+      ∙ drop-drop (end - at) at r ∙ ap (λ n. drop n r) split
+
+pub cover : (b : List ℕ) (at n : ℕ) → drop at b ≡ span b at n ++ drop (at + n) b
+unfolding span
+cover b at n = sym (take-append-drop n (drop at b)) ∙ ap (λ l. take n (drop at b) ++ l) (drop-drop n at b)
+
+pub pieces : (b : List ℕ) (h m n l c r e : ℕ) → get_elem? b 0 ≡ some h → get_elem? b 1 ≡ some m
+    → length b ≡ 2 + n + l + c + r + e
+    → b ≡ h ∷ m ∷ (span b 2 n ++ (span b (2 + n) l ++ (span b (2 + n + l) c ++ (span b (2 + n + l + c) r ++ span b (2 + n + l + c + r) e))))
+pieces b h m n l c r e first second size =
+    let last : drop (2 + n + l + c + r) b ≡ span b (2 + n + l + c + r) e =
+          cover b (2 + n + l + c + r) e ∙ ap (λ x. span b (2 + n + l + c + r) e ++ x) (drop_of_length-le b (omega size)) ∙ append-nil _ in
+    drop_at b 0 first ∙ ap (λ x. h ∷ x) (drop_at b 1 second) ∙ ap (λ x. h ∷ m ∷ x)
+      (cover b 2 n ∙ ap (λ x. span b 2 n ++ x) (cover b (2 + n) l ∙ ap (λ x. span b (2 + n) l ++ x)
+        (cover b (2 + n + l) c ∙ ap (λ x. span b (2 + n + l) c ++ x) (cover b (2 + n + l + c) r
+          ∙ ap (λ x. span b (2 + n + l + c) r ++ x) last))))
+
+pub part : (b before p rest : List ℕ) (at n : ℕ) → b ≡ before ++ (p ++ rest) → at ≡ length before → n ≡ length p
+    → span b at n ≡ p
+unfolding span
+part b before p rest at n is at_is n_is =
+    ap (λ x. take n (drop at x)) is ∙ ap (λ i. take n (drop i (before ++ (p ++ rest)))) at_is
+      ∙ ap (take n) (drop_left before (p ++ rest)) ∙ ap (λ i. take i (p ++ rest)) n_is ∙ take_left p rest

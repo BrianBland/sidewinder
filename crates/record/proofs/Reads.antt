@@ -1,0 +1,207 @@
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ⊤, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Prim.Native.Nat use bit_and
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, at_take
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.page.specs use span
+from Rattle.record.specs use Account, IsAccount, IsLocator, Stands, account_form, empty_code, empty_root, extent, given
+from Rattle.record.types use account-Locator as Locator
+from Rattle.record.crate.proofs.Extents use length-span
+from Rattle.record.crate.proofs.Heads use taken
+from Rattle.record.crate.proofs.Pieces use part, pieces
+from Rattle.record.crate.proofs.Same use Small, all-span
+from Rattle.record.crate.proofs.Scalars use each, read_word
+from Rattle.rlp.specs use scalar
+from Rattle.rlp.specs.Lemmas.Digits use byte_count-most, length-scalar
+from native.List use drop, get_elem?, length-append
+from std.List use append-nil, append_assoc
+from std.Option use some, some_inj
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub spans : (b : List ℕ) (h m : ℕ) (n l c r e : List ℕ) (ln ll lc lr le : ℕ) → b ≡ h ∷ m ∷ (n ++ (l ++ (c ++ (r ++ e))))
+    → ln ≡ length n → ll ≡ length l → lc ≡ length c → lr ≡ length r → le ≡ length e
+    → (span b 2 ln ≡ n) × (span b (2 + ln) ll ≡ l) × (span b (2 + ln + ll) lc ≡ c) × (span b (2 + ln + ll + lc) lr ≡ r)
+        × (span b (2 + ln + ll + lc + lr) le ≡ e)
+spans b h m n l c r e ln ll lc lr le is n_is l_is c_is r_is e_is =
+    let two = is in
+    let three = is ∙ ap (λ t. h ∷ m ∷ t) (sym (append_assoc n l (c ++ (r ++ e)))) in
+    let four = three ∙ ap (λ t. h ∷ m ∷ t) (sym (append_assoc (n ++ l) c (r ++ e))) in
+    let five = four ∙ ap (λ t. h ∷ m ∷ t) (sym (append_assoc ((n ++ l) ++ c) r e)) in
+    let last = five ∙ ap (λ t. h ∷ m ∷ ((((n ++ l) ++ c) ++ r) ++ t)) (sym (append-nil e)) in
+    let s1 : 2 + ln ≡ length (h ∷ m ∷ n) = omega n_is in
+    let s2 : 2 + ln + ll ≡ length (h ∷ m ∷ (n ++ l)) = omega (n_is, l_is, length-append n l) in
+    let s3 : 2 + ln + ll + lc ≡ length (h ∷ m ∷ ((n ++ l) ++ c)) = omega (n_is, l_is, c_is, length-append n l, length-append (n ++ l) c) in
+    let s4 : 2 + ln + ll + lc + lr ≡ length (h ∷ m ∷ (((n ++ l) ++ c) ++ r)) =
+          omega (n_is, l_is, c_is, r_is, length-append n l, length-append (n ++ l) c, length-append ((n ++ l) ++ c) r) in
+    (part b (h ∷ m ∷ []) n _ 2 ln is refl n_is, part b (h ∷ m ∷ n) l _ _ ll is s1 l_is, part b (h ∷ m ∷ (n ++ l)) c _ _ lc three s2 c_is,
+     part b (h ∷ m ∷ ((n ++ l) ++ c)) r _ _ lr four s3 r_is, part b (h ∷ m ∷ (((n ++ l) ++ c) ++ r)) e [] _ le last s4 e_is)
+
+given-length : (g : Bool) (hash : List ℕ) → length hash ≡ 32 → cond g 32 0 ≡ length (given g hash)
+given-length true hash size = sym size
+given-length false hash size = refl
+
+given-extent : (g : Bool) (it : Locator) → cond g 11 0 ≡ length (given g (extent it))
+given-extent true it = refl
+given-extent false it = refl
+
+-- A hash as it is read: its bytes, or the empty one.
+chosen : (g : Bool) (b hash empty : List ℕ) (at : ℕ) → Stands g hash empty → span b at (cond g 32 0) ≡ given g hash
+    → cond g (span b at 32) empty ≡ hash
+chosen true b hash empty at _ is = is
+chosen false b hash empty at same _ = sym same
+
+kind-most : (it : Locator) → IsLocator it → it.kind ≤ 2
+kind-most it (inl less) = omega less.0
+kind-most it (inr more) = omega more.0
+
+-- What the reader has found out when it reads the bytes of an account.
+pub record Agreed (b : List ℕ) (empty_code empty_root : List ℕ) (n l k : ℕ) (c r : Bool) (it : Account) (at : Locator) : Type 0 where
+  pub few : n ≤ 8
+  pub narrow : l ≤ 32
+  pub kind : k ≡ at.kind
+  pub small : k ≤ 2
+  pub size : length b ≡ 2 + n + l + cond c 32 0 + cond r 32 0 + cond (eqb k 2) 11 0
+  pub nonce : span b 2 n ≡ scalar it.0
+  pub balance : span b (2 + n) l ≡ scalar it.1
+  pub code : cond c (span b (2 + n + l) 32) empty_code ≡ it.2
+  pub root : cond r (span b (2 + n + l + cond c 32 0) 32) empty_root ≡ it.3
+  pub extent : k ≡ 2 → span b (2 + n + l + cond c 32 0 + cond r 32 0) 11 ≡ extent at
+
+form-size : (h m : ℕ) (n l c r e : List ℕ) → length (h ∷ m ∷ (n ++ (l ++ (c ++ (r ++ e))))) ≡ 2 + length n + length l + length c + length r + length e
+form-size h m n l c r e = grind (length-append)
+
+pub agreed : (b : List ℕ) (h m n l k : ℕ) (c r : Bool) (it : Account) (at : Locator) (code root : Bool)
+    → get_elem? b 0 ≡ some h → get_elem? b 1 ≡ some m → n ≡ h / 2 ^ 4 → k ≡ bit_and (h / 2 ^ 2) 3
+    → c ≡ not (eqb (bit_and h 1) 0) → r ≡ not (eqb (bit_and (h / 2 ^ 1) 1) 0) → l ≡ m
+    → IsAccount it → IsLocator at → Stands code it.2 empty_code → Stands root it.3 empty_root → b ≡ account_form code root it at
+    → Agreed b empty_code empty_root n l k c r it at
+agreed b h m n l k c r (nonce, balance, chash, rhash) at code root first second n_is k_is c_is r_is l_is fine placed code_stands root_stands is =
+    let top = cond code 1 0 + cond root 2 0 + 4 * at.kind + 16 * length (scalar nonce) in
+    let h_is : h ≡ top = some_inj.0 (sym first ∙ ap (λ l. get_elem? l 0) is) in
+    let m_is : m ≡ length (scalar balance) = some_inj.0 (sym second ∙ ap (λ l. get_elem? l 1) is) in
+    let under : at.kind < 4 = omega (kind-most at placed) in
+    let bits = taken h code root at.kind (length (scalar nonce)) under h_is in
+    let same_c : c ≡ code = c_is ∙ bits.0 in
+    let same_r : r ≡ root = r_is ∙ bits.1 in
+    let same_k : k ≡ at.kind = k_is ∙ bits.2 in
+    let same_n : n ≡ length (scalar nonce) = n_is ∙ bits.3 in
+    let same_l : l ≡ length (scalar balance) = l_is ∙ m_is in
+    let lc : cond c 32 0 ≡ length (given code chash) = ap (λ g. cond g 32 0) same_c ∙ given-length code chash fine.2 in
+    let lr : cond r 32 0 ≡ length (given root rhash) = ap (λ g. cond g 32 0) same_r ∙ given-length root rhash fine.3 in
+    let le : cond (eqb k 2) 11 0 ≡ length (given (eqb at.kind 2) (extent at)) =
+          ap (λ k. cond (eqb k 2) 11 0) same_k ∙ given-extent (eqb at.kind 2) at in
+    let found = spans b top (length (scalar balance)) (scalar nonce) (scalar balance) (given code chash) (given root rhash) (given (eqb at.kind 2) (extent at))
+          n l (cond c 32 0) (cond r 32 0) (cond (eqb k 2) 11 0) is same_n same_l lc lr le in
+    let size1 = byte_count-most nonce 8 fine.0 in let size2 = byte_count-most balance 32 fine.1 in
+    record {
+      few = omega (same_n, length-scalar nonce, size1);
+      narrow = omega (same_l, length-scalar balance, size2);
+      kind = same_k;
+      small = omega (same_k, kind-most at placed);
+      size = ap length is ∙ form-size top (length (scalar balance)) (scalar nonce) (scalar balance) (given code chash) (given root rhash) (given (eqb at.kind 2) (extent at))
+        ∙ omega (same_n, same_l, lc, lr, le);
+      nonce = found.0;
+      balance = found.1;
+      code = chosen c b chash empty_code _ (subst (λ g. Stands g chash empty_code) (sym same_c) code_stands) (found.2 ∙ ap (λ g. given g chash) (sym same_c));
+      root = chosen r b rhash empty_root _ (subst (λ g. Stands g rhash empty_root) (sym same_r) root_stands) (found.3 ∙ ap (λ g. given g rhash) (sym same_r));
+      extent = λ two.
+        let yes : eqb k 2 ≡ true = grind only two in
+        let yes_at : eqb at.kind 2 ≡ true = ap (λ k. eqb k 2) (sym same_k) ∙ yes in
+        ap (λ g. span b (2 + n + l + cond c 32 0 + cond r 32 0) (cond g 11 0)) (sym yes) ∙ found.4 ∙ ap (λ g. given g (extent at)) yes_at
+    }
+
+-- An extent is written in one way.
+pub extent-only : (one two : Locator) → one.base < 2 ^ 40 → two.base < 2 ^ 40 → one.count < 2 ^ 40 → two.count < 2 ^ 40
+    → extent one ≡ extent two → (one.bits ≡ two.bits) × (one.base ≡ two.base) × (one.count ≡ two.count)
+extent-only one two b1 b2 c1 c2 same =
+    let at : (i : ℕ) → get_elem? (extent one) i ≡ get_elem? (extent two) i = λ i. ap (λ l. get_elem? l i) same in
+    let e0 : one.base % 256 ≡ two.base % 256 = some_inj.0 (at 0) in
+    let e1 : one.base / 256 % 256 ≡ two.base / 256 % 256 = some_inj.0 (at 1) in
+    let e2 : one.base / 256 / 256 % 256 ≡ two.base / 256 / 256 % 256 = some_inj.0 (at 2) in
+    let e3 : one.base / 256 / 256 / 256 % 256 ≡ two.base / 256 / 256 / 256 % 256 = some_inj.0 (at 3) in
+    let e4 : one.base / 256 / 256 / 256 / 256 % 256 ≡ two.base / 256 / 256 / 256 / 256 % 256 = some_inj.0 (at 4) in
+    let e5 : one.bits ≡ two.bits = some_inj.0 (at 5) in
+    let f0 : one.count % 256 ≡ two.count % 256 = some_inj.0 (at 6) in
+    let f1 : one.count / 256 % 256 ≡ two.count / 256 % 256 = some_inj.0 (at 7) in
+    let f2 : one.count / 256 / 256 % 256 ≡ two.count / 256 / 256 % 256 = some_inj.0 (at 8) in
+    let f3 : one.count / 256 / 256 / 256 % 256 ≡ two.count / 256 / 256 / 256 % 256 = some_inj.0 (at 9) in
+    let f4 : one.count / 256 / 256 / 256 / 256 % 256 ≡ two.count / 256 / 256 / 256 / 256 % 256 = some_inj.0 (at 10) in
+    (e5, omega (b1, b2, e0, e1, e2, e3, e4), omega (c1, c2, f0, f1, f2, f3, f4))
+
+given-span : (g : Bool) (b empty : List ℕ) (at : ℕ) → span b at (cond g 32 0) ≡ given g (cond g (span b at 32) empty)
+unfolding span
+given-span true b empty at = refl
+given-span false b empty at = refl
+
+pub stands-chosen : (g : Bool) (hash empty : List ℕ) → Stands g (cond g hash empty) empty
+stands-chosen true hash empty = tt
+stands-chosen false hash empty = refl
+
+pub chosen-length : (g : Bool) (b empty : List ℕ) (at : ℕ) → at + cond g 32 0 ≤ length b → length empty ≡ 32 → length (cond g (span b at 32) empty) ≡ 32
+chosen-length true b empty at fits size = length-span b at 32 fits
+chosen-length false b empty at fits size = size
+
+extent-span : (g : Bool) (b : List ℕ) (at : ℕ) (it : Locator) → ((g ≡ true) → span b at 11 ≡ extent it) → span b at (cond g 11 0) ≡ given g (extent it)
+unfolding span
+extent-span true b at it is = is refl
+extent-span false b at it is = refl
+
+pub rejoin : {h h2 m m2 : ℕ} {n n2 l l2 c c2 r r2 e e2 : List ℕ} → h ≡ h2 → m ≡ m2 → n ≡ n2 → l ≡ l2 → c ≡ c2 → r ≡ r2 → e ≡ e2
+    → h ∷ m ∷ (n ++ (l ++ (c ++ (r ++ e)))) ≡ h2 ∷ m2 ∷ (n2 ++ (l2 ++ (c2 ++ (r2 ++ e2))))
+rejoin a b c d e f g = grind only (a, b, c, d, e, f, g)
+
+-- Bytes with these pieces are the form of the account that is read.
+pub reads : (b : List ℕ) (h m n l k nonce balance : ℕ) (c r : Bool) (empty_code empty_root : List ℕ) (at : Locator)
+    → get_elem? b 0 ≡ some h → get_elem? b 1 ≡ some m → h ≡ cond c 1 0 + cond r 2 0 + 4 * k + 16 * n → l ≡ m
+    → length b ≡ 2 + n + l + cond c 32 0 + cond r 32 0 + cond (eqb k 2) 11 0
+    → span b 2 n ≡ scalar nonce → span b (2 + n) l ≡ scalar balance → at.kind ≡ k
+    → (k ≡ 2 → span b (2 + n + l + cond c 32 0 + cond r 32 0) 11 ≡ extent at)
+    → b ≡ account_form c r (nonce, balance, cond c (span b (2 + n + l) 32) empty_code, cond r (span b (2 + n + l + cond c 32 0) 32) empty_root) at
+reads b h m n l k nonce balance c r empty_code empty_root at first second h_is l_is size p1 p2 k_is p5 =
+    let ln : n ≡ length (scalar nonce) = sym (length-span b 2 n (omega size)) ∙ ap length p1 in
+    let ll : l ≡ length (scalar balance) = sym (length-span b (2 + n) l (omega size)) ∙ ap length p2 in
+    let last = extent-span (eqb k 2) b (2 + n + l + cond c 32 0 + cond r 32 0) at (λ yes. p5 (let two : k ≡ 2 = grind only yes in two)) in
+    pieces b h m n l (cond c 32 0) (cond r 32 0) (cond (eqb k 2) 11 0) first second size
+      ∙ rejoin (h_is ∙ ap (λ n. cond c 1 0 + cond r 2 0 + 4 * k + 16 * n) ln ∙ ap (λ k. cond c 1 0 + cond r 2 0 + 4 * k + 16 * length (scalar nonce)) (sym k_is))
+          (sym l_is ∙ ll) p1 p2 (given-span c b empty_code (2 + n + l)) (given-span r b empty_root (2 + n + l + cond c 32 0))
+          (last ∙ ap (λ k. given (eqb k 2) (extent at)) (sym k_is))
+
+pub first-of : (b : List ℕ) (at n x : ℕ) → 0 < n → get_elem? b at ≡ some x → get_elem? (span b at n) 0 ≡ some x
+unfolding span
+first-of b at n x some_there here = at_take (drop at b) n 0 some_there ∙ at_drop b at ∙ here
+
+-- A piece that is the shortest form of its value.
+pub shortest : (b : List ℕ) (at n v : ℕ) → Small b → at + n ≤ length b
+    → (n ≤ 0) ⊎ ((x : ℕ) × (0 < n) × (get_elem? b at ≡ some x) × (x ≢ 0)) → v ≡ of_big_endian (span b at n) → span b at n ≡ scalar v
+shortest b at n v small fits first is =
+    let size = length-span b at n fits in
+    read_word (span b at n) v (all-span b at n (each b small)) (elim first [
+      | inl none ↦ inl (omega (none, size))
+      | inr (x, some_there, here, other) ↦ inr (x, first-of b at n x some_there here, other)
+    ]) is
+
+-- What the reader makes of the place of the slots.
+abbrev pub Placed : List ℕ → (at k : ℕ) → Locator → Type 0
+Placed b at k it = ((k ≡ 2) × (it.kind ≡ 2) × (span b at 11 ≡ extent it) × (it.base < 2 ^ 40) × (it.count < 2 ^ 40))
+    ⊎ ((k ≢ 2) × (it.kind ≡ k) × (it.bits ≡ 0) × (it.base ≡ 0) × (it.count ≡ 0))
+
+pub placed-kind : (b : List ℕ) (at k : ℕ) (it : Locator) → Placed b at k it → it.kind ≡ k
+placed-kind b at k it (inl (two, kind, _, _, _)) = kind ∙ sym two
+placed-kind b at k it (inr (_, kind, _, _, _)) = kind
+
+pub placed-extent : (b : List ℕ) (at k : ℕ) (it : Locator) → Placed b at k it → k ≡ 2 → span b at 11 ≡ extent it
+placed-extent b at k it (inl (_, _, same, _, _)) _ = same
+placed-extent b at k it (inr (other, _, _, _, _)) two = absurd (other two)
+
+pub placed-fine : (b : List ℕ) (at k : ℕ) (it : Locator) → Placed b at k it → k ≤ 2 → it.bits ≤ 40 → IsLocator it
+placed-fine b at k it (inl (_, kind, _, base, count)) _ bits = inr (kind, bits, base, count)
+placed-fine b at k it (inr (other, kind, bits, base, count)) small _ =
+    inl ((let less : it.kind < 2 = omega (other, kind, small) in less), bits, base, count)
+
+pub placed-same : (b : List ℕ) (at k : ℕ) (it found : Locator) → Placed b at k found → IsLocator it → k ≡ it.kind
+    → (k ≡ 2 → span b at 11 ≡ extent it) → (found.kind ≡ it.kind) × (found.bits ≡ it.bits) × (found.base ≡ it.base) × (found.count ≡ it.count)
+placed-same b at k it found (inl (two, kind, same, base, count)) (inl (less, _, _, _)) k_is _ = absurd omega
+placed-same b at k it found (inl (two, kind, same, base, count)) (inr (_, _, base2, count2)) k_is is =
+    let all = extent-only found it base base2 count count2 (sym same ∙ is two) in (kind ∙ sym two ∙ k_is, all.0, all.1, all.2)
+placed-same b at k it found (inr (other, kind, bits, base, count)) (inl (_, bits2, base2, count2)) k_is _ =
+    (kind ∙ k_is, bits ∙ sym bits2, base ∙ sym base2, count ∙ sym count2)
+placed-same b at k it found (inr (other, _, _, _, _)) (inr (two, _, _, _)) k_is _ = absurd (other (k_is ∙ two))

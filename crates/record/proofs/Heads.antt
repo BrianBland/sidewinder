@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, true, not, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one, bit_or_assoc, mul-two-pow-bit_or
+from std.Path use ap, ◌∙◌
+
+-- The first byte of an account: two flags, the kind in two bits, the length of the nonce above them.
+pub flags : (code root : Bool) (n k one two three : ℕ) → n ≤ 8 → k < 4
+    → one ≡ bit_or (n % 2 ^ 8 * 2 ^ 4 % 2 ^ 8) (k * 2 ^ 2 % 2 ^ 8)
+    → two ≡ cond code (bit_or one 1) one → three ≡ cond root (bit_or two 2) two
+    → three ≡ cond code 1 0 + cond root 2 0 + 4 * k + 16 * n
+flags code root n k one two three few small one_is two_is three_is =
+    let left : n % 2 ^ 8 * 2 ^ 4 % 2 ^ 8 ≡ n * 2 ^ 4 = omega in
+    let right : k * 2 ^ 2 % 2 ^ 8 ≡ 4 * k = omega in
+    let low : 4 * k < 2 ^ 4 = omega in
+    let base : one ≡ (4 * n + k) * 2 ^ 2 =
+          one_is ∙ ap (λ x. bit_or x (k * 2 ^ 2 % 2 ^ 8)) left ∙ ap (bit_or (n * 2 ^ 4)) right
+            ∙ mul-two-pow-bit_or 4 n (4 * k) low ∙ omega in
+    by_flags code root base two_is three_is
+  where
+    y : ℕ
+    y = 4 * n + k
+    by_flags : (code root : Bool) → one ≡ y * 2 ^ 2 → two ≡ cond code (bit_or one 1) one
+        → three ≡ cond root (bit_or two 2) two → three ≡ cond code 1 0 + cond root 2 0 + 4 * k + 16 * n
+    by_flags false false base two_is three_is = omega (base, two_is, three_is)
+    by_flags true false base two_is three_is =
+        omega (three_is, two_is ∙ ap (λ x. bit_or x 1) base ∙ mul-two-pow-bit_or 2 y 1 omega)
+    by_flags false true base two_is three_is =
+        omega (three_is ∙ ap (λ x. bit_or x 2) (two_is ∙ base) ∙ mul-two-pow-bit_or 2 y 2 omega)
+    by_flags true true base two_is three_is =
+        omega (three_is ∙ ap (λ x. bit_or x 2) (two_is ∙ ap (λ x. bit_or x 1) base) ∙ bit_or_assoc (y * 2 ^ 2) 1 2
+          ∙ mul-two-pow-bit_or 2 y 3 omega)
+
+pub unflag : (h : ℕ) (code root : Bool) (k n : ℕ) → code ≡ not (eqb (bit_and h 1) 0)
+    → root ≡ not (eqb (bit_and (h / 2 ^ 1) 1) 0) → k ≡ bit_and (h / 2 ^ 2) 3 → n ≡ h / 2 ^ 4
+    → h ≡ cond code 1 0 + cond root 2 0 + 4 * k + 16 * n
+unflag h code root k n c r k_is n_is =
+    let one : bit_and h 1 ≡ h % 2 = bit_and-two-pow-sub-one 1 h in
+    let two : bit_and (h / 2 ^ 1) 1 ≡ h / 2 % 2 = bit_and-two-pow-sub-one 1 (h / 2) in
+    let three : bit_and (h / 2 ^ 2) 3 ≡ h / 4 % 4 = bit_and-two-pow-sub-one 2 (h / 4) in
+    let low : cond code 1 0 ≡ h % 2 = grind (c, one) in
+    let mid : cond root 2 0 ≡ h / 2 % 2 * 2 = grind (r, two) in
+    omega (low, mid, k_is ∙ three, n_is)
+
+by_zero : (x : ℕ) → x ≡ 0 → not (eqb x 0) ≡ false
+by_zero x is = grind
+by_one : (x : ℕ) → x ≡ 1 → not (eqb x 0) ≡ true
+by_one x is = grind
+
+-- The same the other way: what the reader takes from a first byte that was put together.
+pub taken : (h : ℕ) (code root : Bool) (k n : ℕ) → k < 4 → h ≡ cond code 1 0 + cond root 2 0 + 4 * k + 16 * n
+    → (not (eqb (bit_and h 1) 0) ≡ code) × (not (eqb (bit_and (h / 2 ^ 1) 1) 0) ≡ root)
+        × (bit_and (h / 2 ^ 2) 3 ≡ k) × (h / 2 ^ 4 ≡ n)
+taken h code root k n small is =
+    let one : bit_and h 1 ≡ h % 2 = bit_and-two-pow-sub-one 1 h in
+    let two : bit_and (h / 2 ^ 1) 1 ≡ h / 2 % 2 = bit_and-two-pow-sub-one 1 (h / 2) in
+    let three : bit_and (h / 2 ^ 2) 3 ≡ h / 4 % 4 = bit_and-two-pow-sub-one 2 (h / 4) in
+    by_flags code root is one two three
+  where
+    by_flags : (code root : Bool) → h ≡ cond code 1 0 + cond root 2 0 + 4 * k + 16 * n → bit_and h 1 ≡ h % 2
+        → bit_and (h / 2 ^ 1) 1 ≡ h / 2 % 2 → bit_and (h / 2 ^ 2) 3 ≡ h / 4 % 4
+        → (not (eqb (bit_and h 1) 0) ≡ code) × (not (eqb (bit_and (h / 2 ^ 1) 1) 0) ≡ root)
+            × (bit_and (h / 2 ^ 2) 3 ≡ k) × (h / 2 ^ 4 ≡ n)
+    by_flags false false is one two three = (by_zero _ omega, by_zero _ omega, omega, omega)
+    by_flags true false is one two three = (by_one _ omega, by_zero _ omega, omega, omega)
+    by_flags false true is one two three = (by_zero _ omega, by_one _ omega, omega, omega)
+    by_flags true true is one two three = (by_one _ omega, by_one _ omega, omega, omega)

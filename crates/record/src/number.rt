@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+use page::bytes::write;
+
+pub fn get_u32(bytes: &[u8], at: usize) -> u32
+    ensures fits { at + 4 ≤ length bytes.now }
+    ensures value { result ≡ specs.number bytes.now at 4 }
+    total_if { ⊤ }
+    panics_only_if { length bytes.now < at + 4 }
+{
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[inline(always)]
+pub fn read_u64(bytes: &[u8], at: usize) -> u64
+    ensures { result ≡ specs.number bytes.now at 8 }
+    total_if { ⊤ }
+    panics_only_if { length bytes.now < at + 8 }
+{
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+pub fn put_u32(bytes: &mut [u8], at: usize, value: u32)
+    ensures fits { at + 4 ≤ length bytes.old }
+    ensures value { bytes.new ≡ specs.splice bytes.old at (specs.digits 4 value) }
+    total_if { ⊤ }
+    panics_only_if { length bytes.old < at + 4 }
+{
+    write(bytes, at, value.to_le_bytes().as_slice());
+}
+
+#[total]
+pub fn push_u32(out: &mut Vec<u8>, value: u32)
+    ensures { out.new ≡ out.old ++ specs.digits 4 value }
+{
+    let encoded = value.to_le_bytes();
+    out.extend_from_slice(encoded.as_slice());
+}
+
+#[total]
+pub fn push_u64(out: &mut Vec<u8>, value: u64)
+    ensures { out.new ≡ out.old ++ specs.digits 8 value }
+{
+    let encoded = value.to_le_bytes();
+    out.extend_from_slice(encoded.as_slice());
+}
+
+pub fn append(out: &mut [u8], at: usize, piece: &[u8]) -> usize
+    ensures end { (result ≡ at + length piece.now) × (result ≤ length out.old) }
+    ensures value { take result out.new ≡ take at out.old ++ piece.now }
+    ensures rest { drop result out.new ≡ drop result out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < at + length piece.now }
+{
+    let end = at + piece.len();
+    out[at..end].copy_from_slice(piece);
+    end
+}

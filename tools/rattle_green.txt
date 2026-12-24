@@ -58,6 +58,7 @@ payload
 poolsim
 precompiles
 protobuf
+record
 ripemd160
 rlp
 rlpx

@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use Bool, List, drop, false, inl, inr, length, not, take, true, ℕ, ◌≤◌, ◌∷◌, ◌++◌, ◌≡◌, ◌⊎◌
+from Rattle.record.specs use IsWritten
+from Rattle.record.crate.proofs.Pieces use drop-more, drop-two, take-two
+from native.List use set
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- Six pieces, laid one after the other.
+pub formed : (o b1 b2 b3 b4 b5 : List ℕ) (h m a1 a2 a3 a4 a5 : ℕ) (n l c r e : List ℕ) → 2 ≤ length o
+    → take a1 b1 ≡ take 2 (set (set o 0 h) 1 m) ++ n → take a2 b2 ≡ take a1 b1 ++ l → take a3 b3 ≡ take a2 b2 ++ c
+    → take a4 b4 ≡ take a3 b3 ++ r → take a5 b5 ≡ take a4 b4 ++ e
+    → take a5 b5 ≡ h ∷ m ∷ (n ++ (l ++ (c ++ (r ++ e))))
+formed o b1 b2 b3 b4 b5 h m a1 a2 a3 a4 a5 n l c r e long one two three four five =
+    let t1 = one ∙ ap (λ t. t ++ n) (take-two o h m long) in
+    let t2 = two ∙ ap (λ t. t ++ l) t1 in
+    let t3 = three ∙ ap (λ t. t ++ c) t2 in
+    let t4 = four ∙ ap (λ t. t ++ r) t3 in
+    five ∙ ap (λ t. t ++ e) t4 ∙ ap (λ t. h ∷ m ∷ t)
+      (append_assoc ((n ++ l) ++ c) r e ∙ append_assoc (n ++ l) c (r ++ e) ∙ append_assoc n l (c ++ (r ++ e)))
+
+pub kept : (o b1 b2 b3 b4 : List ℕ) (h m a1 a2 a3 a4 : ℕ) → 2 ≤ a1 → a1 ≤ a2 → a2 ≤ a3 → a3 ≤ a4
+    → drop a1 b1 ≡ drop a1 (set (set o 0 h) 1 m) → drop a2 b2 ≡ drop a2 b1 → drop a3 b3 ≡ drop a3 b2 → drop a4 b4 ≡ drop a4 b3
+    → drop a4 b4 ≡ drop a4 o
+kept o b1 b2 b3 b4 h m a1 a2 a3 a4 l1 l2 l3 l4 one two three four =
+    let d1 = one ∙ drop-two o h m a1 l1 in
+    let d2 = two ∙ drop-more b1 o a1 a2 l2 d1 in
+    let d3 = three ∙ drop-more b2 o a2 a3 l3 d2 in
+    four ∙ drop-more b3 o a3 a4 l4 d3
+
+clash : {A : Type 0} → false ≡ true → A
+clash wrong = absurd (let no : ⊥ = grind only wrong in no)
+
+pub flagged : (s c : Bool) (hash empty : List ℕ) → c ≡ not s
+    → ((s ≡ true) × (hash ≡ empty)) ⊎ ((s ≡ false) × ((hash ≡ empty) → ⊥)) → IsWritten c hash empty
+flagged false false hash empty is _ = clash is
+flagged true true hash empty is _ = clash (sym is)
+flagged true false hash empty _ (inl (_, same)) = same
+flagged true false hash empty _ (inr (wrong, _)) = clash (sym wrong)
+flagged false true hash empty _ (inl (wrong, _)) = clash wrong
+flagged false true hash empty _ (inr (_, other)) = other

@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+use crate::number::{append, read_u64};
+use crate::word::trimmed_start;
+use page::bytes::key32;
+use u256::{U256, short_be};
+
+pub const ACCOUNT_MAX: usize = 117;
+pub const LOCATOR_NONE: u8 = 0;
+pub const LOCATOR_SMALL: u8 = 1;
+pub const LOCATOR_EXTENT: u8 = 2;
+
+pub const EMPTY_CODE_HASH: [u8; 32] = [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+];
+pub const EMPTY_STORAGE_ROOT: [u8; 32] = [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccountValue {
+    pub nonce: u64,
+    pub balance: U256,
+    pub code_hash: [u8; 32],
+    pub storage_root: [u8; 32],
+}
+
+impl AccountValue {
+    #[total]
+    pub fn empty() -> AccountValue
+        ensures { specs.account result ≡ (0, 0, specs.empty_code, specs.empty_root) }
+    {
+        AccountValue { nonce: 0, balance: U256::ZERO, code_hash: EMPTY_CODE_HASH, storage_root: EMPTY_STORAGE_ROOT }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Locator {
+    pub kind: u8,
+    pub bits: u8,
+    pub base: u64,
+    pub count: u64,
+}
+
+impl Locator {
+    #[total]
+    pub fn none() -> Locator
+        ensures { (specs.IsLocator result) × (result.kind ≡ 0) }
+    {
+        Locator { kind: LOCATOR_NONE, bits: 0, base: 0, count: 0 }
+    }
+
+    #[total]
+    pub fn moved(&self, from: &Locator) -> bool
+        ensures { result ≡ not (eqb self.now.kind from.now.kind) || (eqb self.now.kind 2 && not (specs.same_place self.now from.now)) }
+    {
+        self.kind != from.kind || (self.kind == LOCATOR_EXTENT && (self.base != from.base || self.bits != from.bits))
+    }
+}
+
+#[total]
+fn same(left: &[u8; 32], right: &[u8; 32]) -> bool
+    ensures { (result ≡ true × left.now ≡ right.now) ⊎ (result ≡ false × (left.now ≡ right.now → ⊥)) }
+{
+    read_u64(left, 0) == read_u64(right, 0)
+        && read_u64(left, 8) == read_u64(right, 8)
+        && read_u64(left, 16) == read_u64(right, 16)
+        && read_u64(left, 24) == read_u64(right, 24)
+}
+
+#[total]
+fn head(nonce_len: usize, kind: u8, code: bool, root: bool) -> u8
+    ensures { nonce_len ≤ 8 → kind < 4 → result ≡ cond code 1 0 + cond root 2 0 + 4 * kind + 16 * nonce_len }
+{
+    let mut head = (nonce_len as u8) << 4 | kind << 2;
+    if code {
+        head |= 1;
+    }
+    if root {
+        head |= 2;
+    }
+    head
+}
+
+fn append_given(out: &mut [u8], at: usize, given: bool, piece: &[u8; 32]) -> usize
+    ensures end { (result ≡ at + length (specs.given given piece.now)) × (at ≤ length out.old → result ≤ length out.old) }
+    ensures value { take result out.new ≡ take at out.old ++ specs.given given piece.now }
+    ensures rest { drop result out.new ≡ drop result out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < at + length (specs.given given piece.now) }
+{
+    if given { append(out, at, piece.as_slice()) } else { at }
+}
+
+fn append_extent(out: &mut [u8], at: usize, locator: &Locator) -> usize
+    ensures end { (result ≡ at + 11) × (result ≤ length out.old) }
+    ensures value { take result out.new ≡ take at out.old ++ specs.extent locator.now }
+    ensures rest { drop result out.new ≡ drop result out.old }
+    total_if { ⊤ }
+    panics_only_if { length out.old < at + 11 }
+{
+    let mut extent = [0u8; 11];
+    extent[0..5].copy_from_slice(&locator.base.to_le_bytes()[0..5]);
+    extent[5] = locator.bits;
+    extent[6..11].copy_from_slice(&locator.count.to_le_bytes()[0..5]);
+    append(out, at, extent.as_slice())
+}
+
+pub fn encode_account(value: &AccountValue, locator: &Locator, out: &mut [u8; ACCOUNT_MAX]) -> usize
+    ensures value {
+        locator.now.kind < 4 → (code : _) × (root : _)
+            × (specs.IsWritten code value.now.code_hash specs.empty_code) × (specs.IsWritten root value.now.storage_root specs.empty_root)
+            × (take result out.new ≡ specs.account_form code root (specs.account value.now) locator.now)
+    }
+    ensures rest { drop result out.new ≡ drop result out.old }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let nonce = value.nonce.to_be_bytes();
+    let nonce_start = trimmed_start(nonce.as_slice());
+    let balance = value.balance.to_be_bytes();
+    let balance_start = trimmed_start(balance.as_slice());
+    let has_code = !same(&value.code_hash, &EMPTY_CODE_HASH);
+    let has_root = !same(&value.storage_root, &EMPTY_STORAGE_ROOT);
+    out[0] = head(8 - nonce_start, locator.kind, has_code, has_root);
+    out[1] = (32 - balance_start) as u8;
+    let mut at = append(out.as_mut_slice(), 2, &nonce[nonce_start..8]);
+    at = append(out.as_mut_slice(), at, &balance[balance_start..32]);
+    at = append_given(out.as_mut_slice(), at, has_code, &value.code_hash);
+    at = append_given(out.as_mut_slice(), at, has_root, &value.storage_root);
+    if locator.kind == LOCATOR_EXTENT {
+        at = append_extent(out.as_mut_slice(), at, locator);
+    }
+    at
+}
+
+fn read_extent(bytes: &[u8], at: usize) -> Locator
+    ensures value { (result.kind ≡ 2) × (specs.span bytes.now at 11 ≡ specs.extent result) }
+    ensures small { (result.base < 2 ^ 40) × (result.count < 2 ^ 40) }
+    total_if { ⊤ }
+    panics_only_if { length bytes.now < at + 11 }
+{
+    let mut base = [0u8; 8];
+    base[0..5].copy_from_slice(&bytes[at..at + 5]);
+    let mut count = [0u8; 8];
+    count[0..5].copy_from_slice(&bytes[at + 6..at + 11]);
+    Locator { kind: LOCATOR_EXTENT, bits: bytes[at + 5], base: u64::from_le_bytes(base), count: u64::from_le_bytes(count) }
+}
+
+pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)>
+    ensures sound {
+        (it : _) (at : _) → result ≡ Some (it, at) → specs.IsAccount (specs.account it) × specs.IsLocator at × (code : _) × (root : _)
+            × (specs.Stands code it.code_hash specs.empty_code) × (specs.Stands root it.storage_root specs.empty_root)
+            × (bytes.now ≡ specs.account_form code root (specs.account it) at)
+    }
+    ensures complete {
+        (it : specs.Account) (at : _) (code : _) (root : _) → specs.IsAccount it → specs.IsLocator at
+        → specs.Stands code it.2 specs.empty_code → specs.Stands root it.3 specs.empty_root
+        → bytes.now ≡ specs.account_form code root it at
+        → (found : _) × (result ≡ Some (found, at)) × (specs.account found ≡ it)
+    }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    if bytes.len() < 2 {
+        return None;
+    }
+    let head = bytes[0];
+    let nonce_len = (head >> 4) as usize;
+    let kind = (head >> 2) & 3;
+    let has_code = head & 1 != 0;
+    let has_root = (head >> 1) & 1 != 0;
+    let balance_len = bytes[1] as usize;
+    if nonce_len > 8 || balance_len > 32 || kind > LOCATOR_EXTENT {
+        return None;
+    }
+    let balance_at = 2 + nonce_len;
+    let code_at = balance_at + balance_len;
+    let root_at = if has_code { code_at + 32 } else { code_at };
+    let extent_at = if has_root { root_at + 32 } else { root_at };
+    let end = if kind == LOCATOR_EXTENT { extent_at + 11 } else { extent_at };
+    if bytes.len() != end || (nonce_len > 0 && bytes[2] == 0) || (balance_len > 0 && bytes[balance_at] == 0) {
+        return None;
+    }
+    let locator =
+        if kind == LOCATOR_EXTENT { read_extent(bytes, extent_at) } else { Locator { kind, bits: 0, base: 0, count: 0 } };
+    if locator.bits > 40 {
+        return None;
+    }
+    let mut value = AccountValue {
+        nonce: short_be(&bytes[2..balance_at]),
+        balance: U256::from_be_slice(&bytes[balance_at..code_at]),
+        code_hash: EMPTY_CODE_HASH,
+        storage_root: EMPTY_STORAGE_ROOT,
+    };
+    if has_code {
+        value.code_hash = key32(&bytes[code_at..code_at + 32]);
+    }
+    if has_root {
+        value.storage_root = key32(&bytes[root_at..root_at + 32]);
+    }
+    Some((value, locator))
+}

@@ -1,0 +1,38 @@
+#![dialect(Rust)]
+
+use crate::number::append;
+use u256::U256;
+
+#[total]
+pub fn trimmed_start(bytes: &[u8]) -> usize
+    ensures inside { result ≤ length bytes.now }
+    ensures value { drop result bytes.now ≡ specs.trimmed bytes.now }
+{
+    let mut start = 0usize;
+    while start < bytes.len() && bytes[start] == 0 {
+        start += 1;
+    }
+    start
+}
+
+#[total]
+pub fn encode_word(value: U256, out: &mut [u8; 32]) -> usize
+    ensures size { result ≡ length (specs.scalar (specs.word value)) }
+    ensures value { take result out.new ≡ specs.scalar (specs.word value) }
+    ensures rest { drop result out.new ≡ drop result out.old }
+{
+    let bytes = value.to_be_bytes();
+    let start = trimmed_start(bytes.as_slice());
+    append(out.as_mut_slice(), 0, &bytes[start..32])
+}
+
+#[total]
+pub fn decode_word(bytes: &[u8]) -> Option<U256>
+    ensures sound { (value : _) → result ≡ Some value → bytes.now ≡ specs.scalar (specs.word value) }
+    ensures complete { (n : ℕ) → n < 2 ^ 256 → bytes.now ≡ specs.scalar n → (value : _) × (result ≡ Some value) × (specs.word value ≡ n) }
+{
+    if bytes.len() > 32 || (bytes.len() > 0 && bytes[0] == 0) {
+        return None;
+    }
+    Some(U256::from_be_slice(bytes))
+}
