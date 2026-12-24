@@ -2280,16 +2280,53 @@ fn coil_check(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
 }
 
 const HASHES_KEPT: u64 = 1100;
+const HASHES_SEEN: u64 = 256;
 
 fn remember(run: &mut CoilRun, header: &ExecHeader, hash: B256) {
     run.hashes.insert(header.number, hash);
     run.stamps.insert(header.number, header.timestamp);
-    let keep = (header.number + 1).saturating_sub(HASHES_KEPT).min(run.saved_whole);
-    while run.hashes_from < keep {
-        run.hashes.remove(&run.hashes_from);
-        run.stamps.remove(&run.hashes_from);
-        run.hashes_from += 1;
+    forget_hashes(&mut run.hashes, &mut run.stamps, &mut run.hashes_from, header.number, run.saved_whole);
+}
+
+fn forget_hashes(hashes: &mut HashMap<u64, B256>, stamps: &mut HashMap<u64, u64>, from: &mut u64, head: u64, saved: u64) {
+    let keep = (head + 1).saturating_sub(HASHES_KEPT).min((saved + 1).saturating_sub(HASHES_SEEN));
+    while *from < keep {
+        hashes.remove(from);
+        stamps.remove(from);
+        *from += 1;
     }
+}
+
+fn hashes_missing(hashes: &HashMap<u64, B256>, head: u64) -> Option<(u64, u64)> {
+    let missing = |number: &u64| !hashes.contains_key(number);
+    let mut seen = (head + 1).saturating_sub(HASHES_SEEN)..=head;
+    let first = seen.find(missing)?;
+    Some((first, seen.rfind(missing).unwrap_or(first)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_node_that_falls_back_to_its_last_complete_save_knows_the_hashes_a_contract_can_ask_for() {
+    let (mut hashes, mut stamps, mut from) = (HashMap::default(), HashMap::default(), 0);
+    hashes.insert(0, [0; 32]);
+    let (mut saved, mut saving) = (0, 0);
+    for head in 1..30_000u64 {
+        hashes.insert(head, [1; 32]);
+        stamps.insert(head, head);
+        forget_hashes(&mut hashes, &mut stamps, &mut from, head, saved);
+        assert_eq!(hashes_missing(&hashes, head), None);
+        assert_eq!(hashes_missing(&hashes, saved), None);
+        if head % 7_000 == 0 {
+            (saved, saving) = (saving, head);
+        }
+    }
+    assert_eq!(hashes.len() as u64, 30_000 - from);
+    assert_eq!(stamps.len(), hashes.len());
+    assert!(from > 20_000);
+    hashes.remove(&29_900);
+    hashes.remove(&29_950);
+    assert_eq!(hashes_missing(&hashes, 29_999), Some((29_900, 29_950)));
+    assert_eq!(hashes_missing(&hashes, 29_920), Some((29_900, 29_900)));
 }
 
 enum Rooted {
@@ -3560,6 +3597,9 @@ fn main() {
         run.stamps.insert(anchor_number, config.head_timestamp);
         metrics::head(anchor_number, Some(config.head_timestamp));
         run.hashes.insert(anchor_number, anchor_hash);
+        if let Some((first, last)) = hashes_missing(&run.hashes, anchor_number) {
+            println!("I\thashes_missing\t{}..{}\ta contract that asks for the hash of one of these blocks stops the node", first, last);
+        }
         run.hashes_from = run.hashes.keys().copied().min().unwrap_or(anchor_number);
         run.rewind_crash = rewind_crash;
         Some(run)
