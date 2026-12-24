@@ -50,6 +50,7 @@ pub trait StateReader {
     fn block_hash(&self, number: u64) -> Option<B256>;
     fn leave(&self) {}
     fn executed(&self) {}
+    fn waited(&self, _raw: &[u8], _nanos: u64) {}
     fn expired(&self) -> bool {
         false
     }

@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use chainspec::ChainConfig;
 use evm::{Address, Database, NativeSet, StateDiff};
-use executor::{block_context, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, Changes, PendingReceipts, Speculation};
+use executor::{block_context, BlockContext, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, Changes, PendingReceipts, Speculation};
 
 use crate::climbers::Climbers;
 use crate::engine::{Board, Sequence, Serve};
+use crate::outrider::Ride;
 use crate::{Crew, OwnedNatives, Parked, Report, Server, Settler, Source};
 
 pub const STRIDE_TRANSACTIONS: usize = 2048;
@@ -162,6 +163,20 @@ impl<N: Clone> Plan<N> {
     pub fn foresee(&mut self, parked: &Parked, blocks: &[BlockInput]) {
         parked.foresee(blocks);
         self.foreseen = true;
+    }
+
+    pub fn rides(&self, parked: &Parked) -> Vec<Ride<N>> {
+        parked.habits.ask();
+        let mut rides: Vec<Ride<N>> = Vec::new();
+        for (at, _) in self.bodies.iter().enumerate().filter(|(_, raw)| parked.habits.waits(raw)) {
+            let index = self.sequence.indices[at];
+            let block = match rides.last() {
+                Some(last) if self.sequence.indices[last.at] == index => Arc::clone(&last.block),
+                _ => Arc::new(self.sequence.blocks[index].clone()),
+            };
+            rides.push(Ride { block, bodies: Arc::clone(&self.bodies), at, sender: self.senders[at] });
+        }
+        rides
     }
 
     fn suits(&self, blocks: &[BlockInput]) -> bool {

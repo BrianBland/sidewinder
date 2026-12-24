@@ -708,6 +708,96 @@ fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
     }
 }
 
+fn rides_of(parked: &Parked, vector: &BlockVector, slow: bool) -> (Vec<Vec<u8>>, Vec<crate::Ride<Activated>>) {
+    let raws = raw_transactions(vector);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
+    for raw in transactions.iter().filter(|_| slow) {
+        parked.habits.learn(raw, 1_000_000);
+    }
+    let input = BlockInput { senders: Senders::Known(senders.as_slice()), ..block_input(vector, transactions.as_slice()) };
+    let Ok(plan) = crate::Plan::new(&chainspec::BASE_MAINNET, &[input], &[Activated(false)]) else { panic!("plan of {}", vector.number) };
+    let rides = plan.rides(parked);
+    (raws, rides)
+}
+
+fn ridden(parked: &Parked, state: &VectorState, rides: Vec<crate::Ride<Activated>>, head: u64) -> HashSet<Vec<u8>> {
+    let source = RefCell::new(LaggingSource { state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+    let head = AtomicU64::new(head);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut rides = rides.into_iter();
+            crate::ride_out(parked, &head, || rides.next());
+            parked.leave();
+        });
+        parked.serve(&source, 1, &mut |_| false);
+    });
+    source.into_inner().landed
+}
+
+#[test]
+fn an_outrider_asks_for_what_the_transactions_that_wait_will_read() {
+    let mut whole = 0;
+    let mut missed = 0;
+    for vector in BLOCKS {
+        let state = shared_state(vector);
+        let parked = Parked::new();
+        assert!(rides_of(&parked, vector, false).1.is_empty());
+        let (raws, rides) = rides_of(&parked, vector, true);
+        assert!(rides.len() > raws.len() / 2);
+        let count = rides.len() as u64;
+        let foreseen = ridden(&parked, &state, rides, vector.number - 1);
+        assert_eq!(parked.rides().0, count);
+        assert!(parked.rides().1 > 0);
+        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+        let input = block_input(vector, transactions.as_slice());
+        let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        let natives = NoNatives;
+        let lanes = SharedNatives { natives: &natives };
+        let Ok(_) = execute_block_served(&chainspec::BASE_MAINNET, &Parked::new(), &source, &natives, &lanes, &input, 1, 0) else { panic!("block {}", vector.number) };
+        let read = source.into_inner().landed;
+        whole += read.len();
+        missed += read.iter().filter(|key| !foreseen.contains(*key)).count();
+    }
+    assert!(whole > 500 && missed * 7 < whole, "{missed} of {whole}");
+}
+
+#[test]
+fn an_outrider_that_comes_too_late_asks_for_nothing() {
+    let vector = &BLOCKS[0];
+    let parked = Parked::new();
+    let (_, rides) = rides_of(&parked, vector, true);
+    assert!(!rides.is_empty());
+    assert!(ridden(&parked, &shared_state(vector), rides, vector.number).is_empty());
+    assert_eq!(parked.rides(), (0, 0));
+}
+
+#[test]
+fn only_calls_that_wait_for_long_are_ridden_and_a_call_that_stops_waiting_is_let_go() {
+    let parked = Parked::new();
+    let to: Address = [0xaa; 20];
+    let fee = U256::from_u64(1);
+    let call = |to: &Address, data: &[u8]| call_tx(0, fee, to, U256::ZERO, 100_000, data);
+    let slow = call(&to, &[1, 2, 3, 4, 9, 9]);
+    let same = call(&to, &[1, 2, 3, 4, 7]);
+    let other = call(&to, &[1, 2, 3, 5, 9, 9]);
+    let elsewhere = call(&[0xab; 20], &[1, 2, 3, 4, 9, 9]);
+    for _ in 0..4 {
+        StateReader::waited(&parked, &slow, 300_000);
+    }
+    assert!(!parked.habits.waits(&slow));
+    parked.habits.ask();
+    StateReader::waited(&parked, &slow, 300_000);
+    assert!(!parked.habits.waits(&slow));
+    StateReader::waited(&parked, &slow, 300_000);
+    assert!(parked.habits.waits(&slow) && parked.habits.waits(&same));
+    assert!(!parked.habits.waits(&other) && !parked.habits.waits(&elsewhere));
+    for _ in 0..4 {
+        parked.habits.learn(&slow, 0);
+    }
+    assert!(!parked.habits.waits(&slow));
+}
+
 struct DrySource<'a> {
     inner: LaggingSource<'a>,
     zeros: bool,

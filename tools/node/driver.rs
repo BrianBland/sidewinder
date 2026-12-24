@@ -480,6 +480,7 @@ struct CoilRun {
     parked: std::sync::Arc<sched::Parked>,
     crew: sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>,
     warm_head: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    outriders: usize,
     warm_jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
     warm_sent: u64,
     lookahead: u64,
@@ -886,6 +887,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
         parked: parked.clone(),
         crew: sched::Crew::new(parked),
         warm_head: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        outriders: 0,
         warm_jobs: None,
         warm_sent: 0,
         lookahead: 0,
@@ -1822,6 +1824,7 @@ fn print_run_stats(run: &CoilRun) {
     let ahead = run.parked.ahead_stats();
     println!("F\trunahead\truns={} work={} guesses={} ended={} posted={} used={} cold_posted={} cold_used={}", ahead.runs, ahead.work, ahead.guesses, ahead.ended, ahead.posted, ahead.used, ahead.cold_posted, ahead.cold_used);
     println!("F\tprobe\trounds={} passes={} misses={} ms={}", run.probe_rounds, run.probe_passes, run.probe_misses, run.probe_nanos / 1_000_000);
+    println!("F\toutriders\tthreads={} rides={} waited_ms={}", run.outriders, run.parked.rides().0, run.parked.rides().1 / 1_000_000);
     println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
     println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={} fills={} collapses={} refused={} grow_ms={} grow_longest_ms={} grows={} growing={} tops_mb={} arena_mb={} merged_mb={} small_mb={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes, rs.fills, rs.collapses, rs.refused, rs.grow_nanos / 1_000_000, rs.grow_longest_nanos / 1_000_000, rs.grows, rs.growing, run.roots.arena_used() >> 20, run.roots.arena_limit() >> 20, run.roots.merged_pages().0 * 2, run.roots.merged_pages().1 * 2);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
@@ -3169,6 +3172,7 @@ fn main() {
     let mut root_lanes: usize = 8;
     let mut root_hints: u64 = 1;
     let mut scouts: u64 = 1;
+    let mut outriders: Option<usize> = None;
     let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
@@ -3296,6 +3300,7 @@ fn main() {
             "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
             "--root-hints" => root_hints = value().parse().expect("root hints"),
             "--scouts" => scouts = value().parse().expect("scouts"),
+            "--outriders" => outriders = Some(value().parse().expect("outriders")),
             "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,
@@ -3594,6 +3599,7 @@ fn main() {
         }
         run.root_hints = root_hints;
         run.scouts = scouts;
+        run.outriders = outriders.unwrap_or(parallel.div_ceil(2));
         run.window_slots = stride_slots.max(1);
         run.prewarm = prewarm;
         run.prewarm_rounds = prewarm_rounds;

@@ -3,7 +3,7 @@ use evm::{AccountDiff, StateDiff};
 use executor::PendingReceipts;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::Scope;
@@ -305,7 +305,7 @@ fn aide<'scope>(scope: &'scope Scope<'scope, '_>, name: &str, work: impl FnOnce(
 }
 
 impl<'a> Aides<'a> {
-    pub fn start<'scope>(scope: &'scope Scope<'scope, 'a>, chain: &'a chainspec::ChainConfig, inputs: &'a [Input<'a>], bench: &'a Bench, Tasks(tasks): Tasks, parked: Arc<sched::Parked>) -> Aides<'a> {
+    pub fn start<'scope>(scope: &'scope Scope<'scope, 'a>, chain: &'a chainspec::ChainConfig, inputs: &'a [Input<'a>], bench: &'a Bench, Tasks(tasks): Tasks, parked: Arc<sched::Parked>, outriders: usize, head: Arc<AtomicU64>) -> Aides<'a> {
         for _ in 0..SEALERS {
             aide(scope, "seal", move || bench.serve(inputs));
         }
@@ -314,10 +314,22 @@ impl<'a> Aides<'a> {
         aide(scope, "layer", move || keep_layer(noted, shown));
         let (drafts, drawn) = std::sync::mpsc::channel::<Draft<'a>>();
         let (planned, groups) = std::sync::mpsc::channel();
+        let (rides, saddled) = std::sync::mpsc::channel();
+        let saddled = Arc::new(Mutex::new(saddled));
+        for _ in 0..outriders {
+            let (parked, head, saddled) = (Arc::clone(&parked), Arc::clone(&head), Arc::clone(&saddled));
+            aide(scope, "outrider", move || sched::ride_out(&parked, &head, || saddled.lock().ok()?.recv().ok()));
+        }
         aide(scope, "plan", move || {
             let mut ahead = None;
             for draft in drawn {
-                if planned.send(plan(chain, ahead, inputs, draft)).is_err() {
+                let group = plan(chain, ahead, inputs, draft);
+                if let (Some(parked), Ok(group)) = (ahead, group.as_ref()) {
+                    if outriders > 0 {
+                        group.plan.rides(parked).into_iter().for_each(|ride| drop(rides.send(ride)));
+                    }
+                }
+                if planned.send(group).is_err() {
                     return;
                 }
                 ahead = Some(&*parked);
@@ -440,7 +452,7 @@ mod tests {
         std::thread::scope(|scope| {
             let (bench, tasks) = Bench::new(0);
             let (bench, inputs) = (Box::leak(Box::new(bench)), Vec::leak(Vec::new()));
-            let aides = Aides::start(scope, &chainspec::BASE_MAINNET, inputs, bench, tasks, Arc::new(sched::Parked::new()));
+            let aides = Aides::start(scope, &chainspec::BASE_MAINNET, inputs, bench, tasks, Arc::new(sched::Parked::new()), 2, Arc::new(AtomicU64::new(0)));
             let mut number = 0;
             let mut below: Option<Arc<Writes>> = None;
             for groups in [1usize, 2, 5, 3] {

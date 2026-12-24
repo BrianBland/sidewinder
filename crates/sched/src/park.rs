@@ -28,6 +28,7 @@ use u256::U256;
 
 use crate::climbers::Climbers;
 use crate::engine::Serve;
+use crate::outrider::Habits;
 use crate::scouts::Mission;
 use crate::shared::locked;
 use crate::shared::shard_of;
@@ -397,6 +398,9 @@ pub struct Parked {
     hints_used: AtomicU64,
     cold_hints_posted: AtomicU64,
     cold_hints_used: AtomicU64,
+    pub(crate) habits: Habits,
+    rides: AtomicU64,
+    ride_nanos: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -551,7 +555,19 @@ impl Parked {
             hints_used: AtomicU64::new(0),
             cold_hints_posted: AtomicU64::new(0),
             cold_hints_used: AtomicU64::new(0),
+            habits: Habits::new(),
+            rides: AtomicU64::new(0),
+            ride_nanos: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn rode(&self, waited: u64) {
+        self.rides.fetch_add(1, Ordering::Relaxed);
+        self.ride_nanos.fetch_add(waited, Ordering::Relaxed);
+    }
+
+    pub fn rides(&self) -> (u64, u64) {
+        (self.rides.load(Ordering::Relaxed), self.ride_nanos.load(Ordering::Relaxed))
     }
 
     pub fn stats(&self) -> ParkStats {
@@ -969,7 +985,7 @@ impl Parked {
         None
     }
 
-    fn resident(&self, key: &Key, wait: &mut Wait) -> Option<Value> {
+    pub(crate) fn resident(&self, key: &Key, wait: &mut Wait) -> Option<Value> {
         if !self.lending.load(Ordering::Acquire) {
             return None;
         }
@@ -988,7 +1004,7 @@ impl Parked {
         read_lens(&*loan.lens, shard, key)
     }
 
-    fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
+    pub(crate) fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
         if stale.is_none() && matches!(key, Key::Account(_) | Key::Slot(_, _)) {
             if let Some(value) = self.resident(&key, wait) {
                 return Some(value);
@@ -1517,6 +1533,10 @@ impl StateReader for Parked {
         }
     }
 
+    fn waited(&self, raw: &[u8], nanos: u64) {
+        self.habits.learn_unridden(raw, nanos);
+    }
+
     fn executed(&self) {
         fence(Ordering::SeqCst);
         if self.resting.load(Ordering::Relaxed) {
@@ -1542,7 +1562,7 @@ impl StateReader for Parked {
     }
 }
 
-const AMPLE: U256 = U256([0, 0, 1, 0]);
+pub(crate) const AMPLE: U256 = U256([0, 0, 1, 0]);
 
 pub struct Warm<'a> {
     parked: &'a Parked,

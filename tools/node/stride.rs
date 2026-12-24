@@ -363,10 +363,13 @@ pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Inpu
     let (bench, tasks) = Bench::new(inputs.len());
     let parked = Arc::clone(&run.parked);
     std::thread::scope(|scope| {
-        let aides = Aides::start(scope, chain, inputs, &bench, tasks, parked);
+        run.warm_head.store(inputs.first().map_or(0, |input| input.header.number.saturating_sub(1)), std::sync::atomic::Ordering::Release);
+        let aides = Aides::start(scope, chain, inputs, &bench, tasks, parked, run.outriders, Arc::clone(&run.warm_head));
         run.quarters = if run.split_caches { berth::Quarters::taken(run.parallel) } else { None };
         let out = advance(run, chain, inputs, &aides, prepare, committed);
         run.quarters = None;
+        run.warm_head.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        run.parked.wake();
         out
     })
 }

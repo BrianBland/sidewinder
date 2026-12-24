@@ -285,6 +285,9 @@ fn execute<'a, S: StateReader, L: Lanes>(
         );
         view = returned;
         view.recall_scouts();
+        if view.wait.nanos > 0 {
+            shared.base.waited(shared.transactions[tx as usize], view.wait.nanos);
+        }
         let spent = sys::time::monotonic_nanos() - began;
         let _ = shared.board.exec_nanos.fetch_add(spent, Ordering::Relaxed);
         if spent > shared.board.record.load(Ordering::Relaxed) {
