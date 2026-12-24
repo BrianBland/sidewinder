@@ -9,7 +9,7 @@ pub from Rattle.types.specs.Transactions use
     delegation_signed, deposit, destination, each, entry_item, extras, fee_market, fees, legacy, num, set_code,
     signature, signed, strings, type_byte, v_of, wire
 pub from Rattle.types.specs.Blocks use
-    Header, InOrder, IsHeader, Log, Receipt, Sized, Within, all_lit, behind_logs, bloom_bits, chosen, lit, further, header_wire, later_fields, log_item, receipt_fields,
+    Header, InOrder, IsHeader, Log, Receipt, Sized, Within, all_lit, behind_logs, bloom_bits, chosen, lit, further, header_wire, later_fields, log_item, log_parts, receipt_fields,
     receipt_wire, type_prefix
 pub from Rattle.u256.specs use value
 pub from native.List use get_elem?, replicate

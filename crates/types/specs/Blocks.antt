@@ -1,4 +1,4 @@
-from Rattle.rlp.specs use Item, bytes, joined, list, rlp, scalar
+from Rattle.rlp.specs use Item, Items, bytes, joined, list, rlp, scalar
 from Prim.Native.Nat use suc, zero
 from native.Bits use test_bit
 from native.List use get_or
@@ -97,8 +97,11 @@ pub record Log : Type 0 where
   pub topics : List (List ℕ)
   pub payload : List ℕ
 
+abbrev pub log_parts : Log → Items
+log_parts it = all [ bytes it.address, list (strings it.topics), bytes it.payload ]
+
 abbrev pub log_item : Log → Item
-log_item it = list (all [ bytes it.address, list (strings it.topics), bytes it.payload ])
+log_item it = list (log_parts it)
 
 -- Yellow Paper 4.4.1 with the status of EIP-658 and the type byte of EIP-2718. The deposit specification of the OP Stack
 -- puts the nonce of the depositor and a version behind the logs, from the Canyon fork on; before it neither is there.

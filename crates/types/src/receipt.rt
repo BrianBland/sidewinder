@@ -112,8 +112,60 @@ pub fn bloom_union(into: &mut [u8; 256], other: &[u8; 256])
     }
 }
 
+const MOST_IN_ONE_PASS: usize = 1 << 32;
+
+const TOPIC_LEN: usize = 33;
+
+const LONGEST_HEADER: usize = 9;
+
+#[total]
+fn log_len<'a>(log: &Log<'a>) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → (n ≡ length (specs.joined (specs.log_parts (specs.log_of log.now)))) × (n ≤ 2 ^ 40) }
+{
+    if log.topics.len() > MOST_IN_ONE_PASS || log.data.len() > MOST_IN_ONE_PASS {
+        return None;
+    }
+    Some(deps::bytes_len(log.address.as_slice()) + deps::list_len(TOPIC_LEN * log.topics.len()) + deps::bytes_len(log.data))
+}
+
+#[total]
+fn logs_len<'a>(logs: &[Log<'a>]) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → (n ≡ length (specs.joined (specs.each specs.log_item (specs.logs_of logs.now)))) × (n ≤ 2 ^ 41) }
+{
+    let mut payload: usize = 0;
+    let mut i: usize = 0;
+    while i < logs.len() {
+        if payload > MOST_IN_ONE_PASS {
+            return None;
+        }
+        payload += deps::list_len(log_len(&logs[i])?);
+        i += 1;
+    }
+    Some(payload)
+}
+
 #[total]
 pub fn encode_log<'a>(log: &Log<'a>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.rlp (specs.log_item (specs.log_of log.now)) }
+{
+    match log_len(log) {
+        None => encode_log_in_parts(log, out),
+        Some(payload_len) => {
+            deps::put_list_header(out, payload_len);
+            deps::put_bytes(out, log.address.as_slice());
+            deps::put_list_header(out, TOPIC_LEN * log.topics.len());
+            let mut i: usize = 0;
+            while i < log.topics.len() {
+                deps::put_bytes(out, log.topics[i].as_slice());
+                i += 1;
+            }
+            deps::put_bytes(out, log.data);
+        }
+    }
+}
+
+#[total]
+fn encode_log_in_parts<'a>(log: &Log<'a>, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.rlp (specs.log_item (specs.log_of log.now)) }
 {
     let mut topics: Vec<u8> = Vec::new();
@@ -188,9 +240,18 @@ pub fn encode_logs_list<'a>(logs: &[Log<'a>], out: &mut Vec<u8>)
         out.push(0xc0);
         return;
     }
-    let mut items: Vec<u8> = Vec::new();
-    encode_logs(logs, &mut items);
-    deps::put_list(out, items.as_slice());
+    match logs_len(logs) {
+        None => {
+            let mut items: Vec<u8> = Vec::new();
+            encode_logs(logs, &mut items);
+            deps::put_list(out, items.as_slice());
+        }
+        Some(payload_len) => {
+            out.reserve(payload_len.saturating_add(LONGEST_HEADER));
+            deps::put_list_header(out, payload_len);
+            encode_logs(logs, out);
+        }
+    }
 }
 
 #[total]

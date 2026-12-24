@@ -152,6 +152,18 @@ from Rattle.types.crate.needs use
     receipt-bloom_union-returns-goal,
     receipt-encode_logs-loop-i-preserved-goal,
     receipt-encode_logs-returns-goal,
+    receipt-encode_log_in_parts-loop-i-preserved-goal,
+    receipt-encode_log_in_parts-returns-goal,
+    receipt-log_len-list_len-allowed-goal,
+    receipt-log_len-add-allowed-goal,
+    receipt-log_len-add-2-allowed-goal,
+    receipt-log_len-returns-goal,
+    receipt-logs_len-list_len-allowed-goal,
+    receipt-logs_len-add-payload-allowed-goal,
+    receipt-logs_len-loop-i-preserved-goal,
+    receipt-logs_len-returns-goal,
+    receipt-encode_log-mul-allowed-goal,
+    receipt-encode_log-loop-i-init-goal,
     receipt-encode_log-loop-i-preserved-goal,
     receipt-encode_log-returns-goal,
     receipt-encode_receipt_with_encoded_logs-returns-goal,
@@ -176,11 +188,11 @@ from Rattle.types.specs.Lemmas.Fields use
 from Rattle.types.specs.Lemmas.Reader use ended, matched, not-there, span_of, too-far, took
 from Rattle.types.specs use
     Header, InOrder, IsHeader, Sized, Within, amount, header_of, header_wire, later, message, shown, signed
-from Rattle.types.specs use behind_logs, type_prefix, all_lit, bloom_bits, lit, log_item, logs_of
+from Rattle.types.specs use behind_logs, type_prefix, all_lit, bloom_bits, lit, log_item, log_of, log_parts, logs_of
 from Rattle.types.specs.Lemmas.Filled use
     bit_and-low, bloom-bit, bloom-bits-small, filled-next, four-filled, get_or-found, joined-lit, joining-next, lit-next, lit-stop,
     number-few, off, on, one-bit, set-next
-from Rattle.types.specs.Lemmas.Receipts use log-bytes, next-each, next-log, receipt-done, sequence-some
+from Rattle.types.specs.Lemmas.Receipts use header-few, log-bytes, log-closed, log-opened, next-size, opened, parts-size, string-few, topics-size, next-each, next-log, receipt-done, sequence-some
 from Rattle.types.specs.Lemmas.Hints use high-first, kind-four, kind-one, kind-two, legacy-pieces, legacy_tail, low-first
 from Rattle.types.specs.Lemmas.Headers use Ends, ends-order, header-cut, header_front, order-ends, tail_0
 from Rattle.types.specs.Lemmas.Signing use
@@ -4098,14 +4110,14 @@ pub receipt-encode_logs-returns {𝓁} : receipt-encode_logs-returns-goal {𝓁}
 receipt-encode_logs-returns known =
     known.end-out ∙ (known.loop-i.invariant.1 ∙ ap (λ l. known.args.out.old ++ joined (each log_item (logs_of l))) (take_of_length-le known.args.logs.now (omega (known.loop-i-test.is, known.len.ensures.value))))
 
-pub receipt-encode_log-loop-i-preserved {𝓁} : receipt-encode_log-loop-i-preserved-goal {𝓁}
-receipt-encode_log-loop-i-preserved known =
+pub receipt-encode_log_in_parts-loop-i-preserved {𝓁} : receipt-encode_log_in_parts-loop-i-preserved-goal {𝓁}
+receipt-encode_log_in_parts-loop-i-preserved known =
     (omega (known.i.is, known.loop-i-test.is),
     next-each bytes known.args.log.now.topics.now known.loop-i.i known.i.result [] known.borrow-put_bytes.new known.loop-i.topics known.element-log-topics.is known.i.is known.loop-i.invariant.1
         (known.put_bytes.ensures.value ∙ ap (λ x. known.loop-i.topics ++ string x) known.as_slice.ensures.value))
 
-pub receipt-encode_log-returns {𝓁} : receipt-encode_log-returns-goal {𝓁}
-receipt-encode_log-returns known =
+pub receipt-encode_log_in_parts-returns {𝓁} : receipt-encode_log_in_parts-returns-goal {𝓁}
+receipt-encode_log_in_parts-returns known =
     let packed : known.loop-i.topics ≡ joined (strings known.args.log.now.topics.now)
           = known.loop-i.invariant.1 ∙ ap (λ l. joined (strings l)) (take_of_length-le known.args.log.now.topics.now (omega (known.loop-i-test.is, known.len.ensures.value))) in
     known.put_list-2.ensures.value ∙ ap (λ p. known.args.out.old ++ sequence p) (known.as_slice-4.ensures.value
@@ -4114,6 +4126,101 @@ receipt-encode_log-returns known =
             (known.put_bytes-2.ensures.value ∙ ap (λ x. known.new-payload.result ++ string x) known.as_slice-2.ensures.value)
             (known.put_list.ensures.value ∙ ap (λ x. known.borrow-put_bytes-2.new ++ sequence x) known.as_slice-3.ensures.value)
             known.put_bytes-3.ensures.value packed)
+
+pub receipt-log_len-list_len-allowed {𝓁} : receipt-log_len-list_len-allowed-goal {𝓁}
+receipt-log_len-list_len-allowed known =
+    let few : length (header 192 (33 * known.len-2.result)) ≤ 9 = header-few 192 (33 * known.len-2.result) (omega (known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is)) in
+    λ over. absurd (omega (over, known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is, few))
+
+pub receipt-log_len-add-allowed {𝓁} : receipt-log_len-add-allowed-goal {𝓁}
+receipt-log_len-add-allowed known =
+    let few : length (header 192 (33 * known.len-2.result)) ≤ 9 = header-few 192 (33 * known.len-2.result) (omega (known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is)) in
+    let address : known.bytes_len.result ≤ 29
+          = omega (known.bytes_len.ensures.value ∙ ap (λ x. length (string x)) known.as_slice.ensures.value, string-few known.args.log.now.address (omega known.ranges.log-address-length), known.ranges.log-address-length) in
+    λ over. absurd (omega (over, known.list_len.ensures.value, address, known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is, few))
+
+pub receipt-log_len-add-2-allowed {𝓁} : receipt-log_len-add-2-allowed-goal {𝓁}
+receipt-log_len-add-2-allowed known =
+    let few : length (header 192 (33 * known.len-2.result)) ≤ 9 = header-few 192 (33 * known.len-2.result) (omega (known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is)) in
+    let address : known.bytes_len.result ≤ 29
+          = omega (known.bytes_len.ensures.value ∙ ap (λ x. length (string x)) known.as_slice.ensures.value, string-few known.args.log.now.address (omega known.ranges.log-address-length), known.ranges.log-address-length) in
+    let content : known.bytes_len-2.result ≤ 9 + 2 ^ 32
+          = omega (known.bytes_len-2.ensures.value, string-few known.args.log.now.data.now (omega (known.len-else-len-gt4294967296.ensures.value, known.if-len-gt4294967296-else-len-gt4294967296.is)), known.len-else-len-gt4294967296.ensures.value, known.if-len-gt4294967296-else-len-gt4294967296.is) in
+    λ over. absurd (omega (over, known.list_len.ensures.value, address, content, known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is, few))
+
+pub receipt-log_len-returns {𝓁} : receipt-log_len-returns-goal {𝓁}
+receipt-log_len-returns known =
+    let few : length (header 192 (33 * known.len-2.result)) ≤ 9 = header-few 192 (33 * known.len-2.result) (omega (known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is)) in
+    let address : known.bytes_len.result ≤ 29
+          = omega (known.bytes_len.ensures.value ∙ ap (λ x. length (string x)) known.as_slice.ensures.value, string-few known.args.log.now.address (omega known.ranges.log-address-length), known.ranges.log-address-length) in
+    let content : known.bytes_len-2.result ≤ 9 + 2 ^ 32
+          = omega (known.bytes_len-2.ensures.value, string-few known.args.log.now.data.now (omega (known.len-else-len-gt4294967296.ensures.value, known.if-len-gt4294967296-else-len-gt4294967296.is)), known.len-else-len-gt4294967296.ensures.value, known.if-len-gt4294967296-else-len-gt4294967296.is) in
+    let count : known.len-2.result ≡ length known.args.log.now.topics.now = known.len-2.ensures.value in
+    let size : length (joined (log_parts (log_of known.args.log.now))) ≡ length (string known.args.log.now.address) + (length (header 192 (33 * length known.args.log.now.topics.now)) + 33 * length known.args.log.now.topics.now) + length (string known.args.log.now.data.now)
+          = parts-size (log_of known.args.log.now) (33 * length known.args.log.now.topics.now) (topics-size known.args.log.now.topics.now known.ranges.log-topics-items-length) in
+    let list : known.list_len.result ≡ length (header 192 (33 * length known.args.log.now.topics.now)) + 33 * length known.args.log.now.topics.now
+          = known.list_len.ensures.value ∙ ap (λ k. length (header 192 (33 * k)) + 33 * k) count in
+    let first : known.bytes_len.result ≡ length (string known.args.log.now.address) = known.bytes_len.ensures.value ∙ ap (λ x. length (string x)) known.as_slice.ensures.value in
+    λ n same.
+        let sum : known.bytes_len.result + known.list_len.result + known.bytes_len-2.result ≡ n = grind only same in
+        (omega (sum, size, list, first, known.bytes_len-2.ensures.value), omega (sum, address, content, known.list_len.ensures.value, known.len-2.ensures.value, known.len.ensures.value, known.if-len-gt4294967296.is, few))
+
+pub receipt-logs_len-list_len-allowed {𝓁} : receipt-logs_len-list_len-allowed-goal {𝓁}
+receipt-logs_len-list_len-allowed known =
+    let known-size : (known.in_ok-log_len.field-0 ≡ length (joined (log_parts (log_of known.element-logs.value)))) × (known.in_ok-log_len.field-0 ≤ 2 ^ 40) = known.log_len.ensures.value known.in_ok-log_len.field-0 known.in_ok-log_len.is in
+    let few : length (header 192 known.in_ok-log_len.field-0) ≤ 9 = header-few 192 known.in_ok-log_len.field-0 (omega known-size.1) in
+    λ over. absurd (omega (over, few, known-size.1))
+
+pub receipt-logs_len-add-payload-allowed {𝓁} : receipt-logs_len-add-payload-allowed-goal {𝓁}
+receipt-logs_len-add-payload-allowed known =
+    let known-size : (known.in_ok-log_len.field-0 ≡ length (joined (log_parts (log_of known.element-logs.value)))) × (known.in_ok-log_len.field-0 ≤ 2 ^ 40) = known.log_len.ensures.value known.in_ok-log_len.field-0 known.in_ok-log_len.is in
+    let few : length (header 192 known.in_ok-log_len.field-0) ≤ 9 = header-few 192 known.in_ok-log_len.field-0 (omega known-size.1) in
+    λ over. absurd (omega (over, few, known-size.1, known.list_len.ensures.value, known.if-payload-gt4294967296.is))
+
+pub receipt-logs_len-loop-i-preserved {𝓁} : receipt-logs_len-loop-i-preserved-goal {𝓁}
+receipt-logs_len-loop-i-preserved known =
+    let known-size : (known.in_ok-log_len.field-0 ≡ length (joined (log_parts (log_of known.element-logs.value)))) × (known.in_ok-log_len.field-0 ≤ 2 ^ 40) = known.log_len.ensures.value known.in_ok-log_len.field-0 known.in_ok-log_len.is in
+    let few : length (header 192 known.in_ok-log_len.field-0) ≤ 9 = header-few 192 known.in_ok-log_len.field-0 (omega known-size.1) in
+    (omega (known.i.is, known.loop-i-test.is),
+    omega (known.payload.is, few, known-size.1, known.list_len.ensures.value, known.if-payload-gt4294967296.is),
+    omega (known.payload.is, known.list_len.ensures.value, known.loop-i.invariant.2, next-size known.args.logs.now known.loop-i.i known.i.result known.in_ok-log_len.field-0 known.element-logs.is known.i.is known-size.0))
+
+pub receipt-logs_len-returns {𝓁} : receipt-logs_len-returns-goal {𝓁}
+receipt-logs_len-returns known =
+    λ n same.
+        let sum : known.loop-i.payload ≡ n = grind only same in
+        (sym sum ∙ (known.loop-i.invariant.2 ∙ ap (λ l. length (joined (each log_item (logs_of l)))) (take_of_length-le known.args.logs.now (omega (known.loop-i-test.is, known.len.ensures.value)))),
+        omega (sum, known.loop-i.invariant.1))
+
+pub receipt-encode_log-mul-allowed {𝓁} : receipt-encode_log-mul-allowed-goal {𝓁}
+receipt-encode_log-mul-allowed known =
+    let known-size : (known.in-Some.field-0 ≡ length (joined (log_parts (log_of known.args.log.now)))) × (known.in-Some.field-0 ≤ 2 ^ 40) = known.log_len.ensures.value known.in-Some.field-0 known.in-Some.is in
+    let size : length (joined (log_parts (log_of known.args.log.now))) ≡ length (string known.args.log.now.address) + (length (header 192 (33 * length known.args.log.now.topics.now)) + 33 * length known.args.log.now.topics.now) + length (string known.args.log.now.data.now)
+          = parts-size (log_of known.args.log.now) (33 * length known.args.log.now.topics.now) (topics-size known.args.log.now.topics.now known.ranges.log-topics-items-length) in
+    λ over. absurd (omega (over, size, known-size.0, known-size.1, known.len.ensures.value))
+
+pub receipt-encode_log-loop-i-init {𝓁} : receipt-encode_log-loop-i-init-goal {𝓁}
+receipt-encode_log-loop-i-init known =
+    let known-size : (known.in-Some.field-0 ≡ length (joined (log_parts (log_of known.args.log.now)))) × (known.in-Some.field-0 ≤ 2 ^ 40) = known.log_len.ensures.value known.in-Some.field-0 known.in-Some.is in
+    (omega, log-opened (log_of known.args.log.now) known.args.out.old known.borrow-put_list_header.new known.borrow-put_bytes.new known.borrow-put_list_header-in-Some.new known.in-Some.field-0 known-size.0
+        known.put_list_header.ensures.value
+        (known.put_bytes.ensures.value ∙ ap (λ x. known.borrow-put_list_header.new ++ string x) known.as_slice.ensures.value)
+        (known.put_list_header-in-Some.ensures.value ∙ ap (λ k. known.borrow-put_bytes.new ++ header 192 (33 * k)) known.len.ensures.value)
+        ∙ sym (append-nil (known.args.out.old ++ opened (log_of known.args.log.now))))
+
+pub receipt-encode_log-loop-i-preserved {𝓁} : receipt-encode_log-loop-i-preserved-goal {𝓁}
+receipt-encode_log-loop-i-preserved known =
+    (omega (known.i.is, known.loop-i-test.is),
+    next-each bytes known.args.log.now.topics.now known.loop-i.i known.i.result (known.args.out.old ++ opened (log_of known.args.log.now)) known.borrow-put_bytes-in-Some.new known.loop-i.out known.element-log-topics.is known.i.is known.loop-i.invariant.1
+        (known.put_bytes-in-Some.ensures.value ∙ ap (λ x. known.loop-i.out ++ string x) known.as_slice-in-Some.ensures.value))
+
+pub receipt-encode_log-returns {𝓁} : receipt-encode_log-returns-goal {𝓁}
+receipt-encode_log-returns known =
+    elim known.match-log_len.branch [
+      inl a ↦ a.encode_log_in_parts.ensures.value
+    | inr b ↦ log-closed (log_of known.args.log.now) known.args.out.old b.loop-i.out known.args.out.new (topics-size known.args.log.now.topics.now known.ranges.log-topics-items-length)
+        (b.loop-i.invariant.1 ∙ ap (λ l. (known.args.out.old ++ opened (log_of known.args.log.now)) ++ joined (strings l)) (take_of_length-le known.args.log.now.topics.now (omega (b.loop-i-test.is, b.len-in-Some.ensures.value))))
+        b.put_bytes-in-Some-2.ensures.value ]
 
 pub receipt-encode_receipt_with_encoded_logs-returns {𝓁} : receipt-encode_receipt_with_encoded_logs-returns-goal {𝓁}
 receipt-encode_receipt_with_encoded_logs-returns known =

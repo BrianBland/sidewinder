@@ -6,6 +6,7 @@ from Rattle.rlp.specs.Lemmas.Scalars use Copying
 from Rattle.types.crate.given use
     reader-fixed_with_prefix-given, transaction-unpack_hash-given, transaction-purpose_of-given,
     receipt-bits_of-given, receipt-bloom_has-given, receipt-bloom_set-given, receipt-bloom_union-given, receipt-encode_log-given,
+    receipt-encode_log_in_parts-given, receipt-logs_len-given,
     receipt-encode_logs-given,
     transaction-read_access_list-given, transaction-read_authorization_list-given, transaction-read_hash_list-given,
     reader-impl-Reader-a-address_at-given, reader-impl-Reader-a-hash-given, reader-impl-Reader-a-u128-given,
@@ -13,10 +14,11 @@ from Rattle.types.crate.given use
 from Rattle.rlp.specs use bytes
 from Rattle.types.specs use Delegation, Entry, IsDelegation, IsEntry, IsHash, delegation_item, entry_item, key_count, part
 from Rattle.types.specs.Lemmas.Signing use written
-from Rattle.types.specs use all_lit, bloom_bits, chosen, each, joined, lit, log_item, logs_of, strings
+from Rattle.types.specs use all_lit, bloom_bits, chosen, each, joined, lit, log_item, log_of, logs_of, strings
 from Rattle.types.specs.Lemmas.Filled use Joining, filled
+from Rattle.types.specs.Lemmas.Receipts use opened
 from Rattle.types.specs.Lemmas.Walks use Walk
-from RattleGenerated.Prelude use List, drop, length, take, true, ◌||◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ℕ
+from RattleGenerated.Prelude use List, drop, length, take, true, ◌||◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌^◌, ℕ
 
 abbrev pub reader-impl-Reader-a-u64 {𝓁} : reader-impl-Reader-a-u64-given {𝓁, _}
 reader-impl-Reader-a-u64 = record {
@@ -111,11 +113,25 @@ receipt-bloom_union = record {
   loop-i-measure = λ now. 256 - now.i;
 }
 
-abbrev pub receipt-encode_log {𝓁} : receipt-encode_log-given {𝓁, _}
-receipt-encode_log = record {
+abbrev pub receipt-encode_log_in_parts {𝓁} : receipt-encode_log_in_parts-given {𝓁, _}
+receipt-encode_log_in_parts = record {
   loop-i = λ now. (now.i ≤ length now.log.now.topics.now)
       × (now.topics ≡ joined (strings (take now.i now.log.now.topics.now)));
   loop-i-measure = λ now. length now.log.topics.now - now.i;
+}
+
+abbrev pub receipt-encode_log {𝓁} : receipt-encode_log-given {𝓁, _}
+receipt-encode_log = record {
+  loop-i = λ now. (now.i ≤ length now.log.now.topics.now)
+      × (now.out.old ≡ (now.args.out.old ++ opened (log_of now.log.now)) ++ joined (strings (take now.i now.log.now.topics.now)));
+  loop-i-measure = λ now. length now.log.topics.now - now.i;
+}
+
+abbrev pub receipt-logs_len {𝓁} : receipt-logs_len-given {𝓁, _}
+receipt-logs_len = record {
+  loop-i = λ now. (now.i ≤ length now.logs.now) × (now.payload ≤ 2 ^ 41)
+      × (now.payload ≡ length (joined (each log_item (logs_of (take now.i now.logs.now)))));
+  loop-i-measure = λ now. length now.logs - now.i;
 }
 
 abbrev pub receipt-encode_logs {𝓁} : receipt-encode_logs-given {𝓁, _}

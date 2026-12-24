@@ -1,11 +1,11 @@
-from Prim.Native.Nat use suc, zero
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌^◌
 from Rattle.rlp.specs use Item, bytes, header, joined, list, rlp, scalar, sequence, string
-from Rattle.types.specs use EncodedLogs, Log, all, behind_logs, bit, each, log_item, log_of, logs_of, num, number, strings
-from Rattle.rlp.specs.Lemmas.Encoding use scalar-zero, string-scalar_small
+from Rattle.types.specs use EncodedLogs, Log, all, behind_logs, bit, each, log_item, log_of, log_parts, logs_of, num, number, strings
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-most, scalar-zero, string-scalar_small
 from Rattle.types.specs.Lemmas.Walks use each-append
 from Rattle.types.types use receipt-Log
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
 from native.List use get_elem?, length-append, take_of_length-le
 from std.List use append-nil, append_assoc
 from std.Option use some
@@ -76,3 +76,71 @@ receipt-done o0 o1 o2 o3 o4 o5 o6 o7 o8 t g bloom l d ok s n e1 e2 e3 e4 e5 e6 e
 
 pub sequence-some : (x : List ℕ) → length (sequence x) ≢ 0
 sequence-some x none = absurd (grind only (none, length-append (header 192 (length x)) x))
+
+-- The size of a log, from the sizes of its parts.
+pub header-few : (base n : ℕ) → n < 2 ^ 64 → length (header base n) ≤ 9
+header-few base n small = few (scalar-most n small)
+  where
+    few : length (scalar n) ≤ 8 → length (header base n) ≤ 9
+    few most = grind
+
+pub string-few : (x : List ℕ) → length x < 2 ^ 64 → length (string x) ≤ 9 + length x
+string-few x small = few (header-few 128 (length x) small)
+  where
+    few : length (header 128 (length x)) ≤ 9 → length (string x) ≤ 9 + length x
+    few most = grind (length-append (header 128 (length x)) x)
+
+pub string-topic : (x : List ℕ) → length x ≡ 32 → length (string x) ≡ 33
+string-topic x size = grind
+
+pub topics-size : (xs : List (List ℕ)) → ((i : ℕ) (x : List ℕ) → get_elem? xs i ≡ some x → length x ≡ 32)
+    → length (joined (strings xs)) ≡ 33 * length xs
+topics-size [] every = refl
+topics-size (x ∷ xs) every =
+    let rest : length (joined (strings xs)) ≡ 33 * length xs = topics-size xs (λ i y here. every (suc i) y here) in
+    let one : length (string x) ≡ 33 = string-topic x (every 0 x refl) in
+    length-append (string x) (joined (strings xs)) ∙ omega (rest, one)
+
+pub parts-size : (it : Log) (packed : ℕ) → length (joined (strings it.topics)) ≡ packed
+    → length (joined (log_parts it)) ≡ length (string it.address) + (length (header 192 packed) + packed) + length (string it.payload)
+parts-size it packed size =
+    let topics : List ℕ = joined (strings it.topics) in
+    let whole : length (joined (log_parts it)) ≡ length (string it.address) + (length (header 192 (length topics)) + length topics + length (string it.payload))
+          = omega (length-append (string it.address) (sequence topics ++ (string it.payload ++ [])),
+                length-append (sequence topics) (string it.payload ++ []),
+                length-append (header 192 (length topics)) topics,
+                length-append (string it.payload) []) in
+    whole ∙ (ap (λ k. length (string it.address) + (length (header 192 k) + k + length (string it.payload))) size ∙ omega)
+
+pub next-size : (xs : List receipt-Log) (i j n : ℕ) {x : receipt-Log} → get_elem? xs i ≡ some x → j ≡ i + 1
+    → n ≡ length (joined (log_parts (log_of x)))
+    → length (joined (each log_item (logs_of (take j xs)))) ≡ length (joined (each log_item (logs_of (take i xs)))) + (length (header 192 n) + n)
+next-size xs i j n {x} here next size =
+    let before : List ℕ = joined (each log_item (logs_of (take i xs))) in
+    let parts : List ℕ = joined (log_parts (log_of x)) in
+    let grown : before ++ sequence parts ≡ joined (each log_item (logs_of (take j xs)))
+          = next-log xs i j [] (before ++ sequence parts) before here next refl refl in
+    ap length (sym grown) ∙ (length-append before (sequence parts)
+    ∙ (ap (λ k. length before + k) (length-append (header 192 (length parts)) parts)
+    ∙ ap (λ k. length before + (length (header 192 k) + k)) (sym size)))
+
+-- What stands before the topics of a log that is written in one pass.
+pub opened : Log → List ℕ
+opened it = header 192 (length (joined (log_parts it))) ++ (string it.address ++ header 192 (33 * length it.topics))
+
+pub log-opened : (it : Log) (o0 o1 o2 o3 : List ℕ) (n : ℕ) → n ≡ length (joined (log_parts it))
+    → o1 ≡ o0 ++ header 192 n → o2 ≡ o1 ++ string it.address → o3 ≡ o2 ++ header 192 (33 * length it.topics) → o3 ≡ o0 ++ opened it
+unfolding opened
+log-opened it o0 o1 o2 o3 n size one two three =
+    three ∙ (ap (λ o. o ++ header 192 (33 * length it.topics)) (two ∙ ap (λ o. o ++ string it.address) (one ∙ ap (λ k. o0 ++ header 192 k) size))
+    ∙ simp (append_assoc) refl)
+
+pub log-closed : (it : Log) (o0 o4 o5 : List ℕ) → length (joined (strings it.topics)) ≡ 33 * length it.topics
+    → o4 ≡ (o0 ++ opened it) ++ joined (strings it.topics) → o5 ≡ o4 ++ string it.payload → o5 ≡ o0 ++ rlp (log_item it)
+unfolding opened
+log-closed it o0 o4 o5 size topics last =
+    let packed : List ℕ = joined (strings it.topics) in
+    let flat : o5 ≡ o0 ++ (header 192 (length (joined (log_parts it))) ++ (string it.address ++ ((header 192 (33 * length it.topics) ++ packed) ++ string it.payload)))
+          = last ∙ (ap (λ o. o ++ string it.payload) topics ∙ simp (append_assoc) refl) in
+    flat ∙ ap (λ r. o0 ++ (header 192 (length (joined (log_parts it))) ++ (string it.address ++ r)))
+        (ap (λ k. (header 192 k ++ packed) ++ string it.payload) (sym size) ∙ ap (λ r. sequence packed ++ r) (sym (append-nil (string it.payload))))

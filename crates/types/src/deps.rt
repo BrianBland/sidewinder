@@ -102,6 +102,14 @@ pub fn put_list_header(out: &mut Vec<u8>, payload_len: usize)
     rlp::encode_list_header(out, payload_len);
 }
 
+pub fn list_len(payload_len: usize) -> usize
+    ensures { result ≡ length (specs.header 192 payload_len) + payload_len }
+    total_if { ⊤ }
+    panics_only_if { 2 ^ usize_bits ≤ length (specs.header 192 payload_len) + payload_len }
+{
+    rlp::encoded_len_list(payload_len)
+}
+
 #[total]
 pub fn put_list(out: &mut Vec<u8>, payload: &[u8])
     ensures { out.new ≡ out.old ++ specs.sequence payload.now }
