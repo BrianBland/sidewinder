@@ -44,6 +44,11 @@ def write_tools(names):
     return out
 
 
+def tested(tool):
+    d = os.path.join(tools_dir, tool.removeprefix("tool_"))
+    return any("#[test]" in open(os.path.join(d, name)).read() for name in os.listdir(d) if name.endswith(".rs"))
+
+
 def main():
     selected = sys.argv[1:] or rust_crates()
     names = rust_crates()
@@ -77,6 +82,9 @@ def main():
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
     failed = []
+    for tool in filter(tested, tools):
+        if subprocess.run(["cargo", "test", "-q", "-p", tool], cwd=work, env=env).returncode != 0:
+            failed.append(tool)
     if tools and subprocess.run(["cargo", "check", "-q", "--bins"], cwd=work, env=env).returncode != 0:
         failed.append("tools")
     cpu = os.environ.get("SW_TARGET_CPU", "native")

@@ -342,7 +342,7 @@ const MOST_COMPLAINTS: u64 = 20;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coil::{AccountValue, BlockInfo, ChangeSet, Store};
+    use coil::{AccountValue, BlockInfo, ChangeSet, Leaves, Store};
     use std::collections::BTreeMap;
 
     type World = BTreeMap<u8, (u64, BTreeMap<u8, u64>)>;
@@ -596,7 +596,8 @@ mod tests {
                 assert!(asking.join().unwrap());
                 copy_of(&kept, &copy);
                 let (reopened, _) = open(&table, &copy);
-                assert_eq!(reopened.chart().runs(), past.chart().runs());
+                assert_eq!(reopened.chart().number(), number);
+                assert_eq!(reopened.chart().oldest(), past.chart().oldest());
                 table.check(&reopened, true);
             }
             let (number, hash, _) = table.head();
