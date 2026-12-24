@@ -19,6 +19,7 @@ use evm::FrozenCode;
 use evm::Vision;
 use evm::B256;
 use evm::KECCAK_EMPTY;
+use executor::BlockInput;
 use executor::Senders;
 use u256::U256;
 
@@ -32,6 +33,8 @@ use crate::state::Wait;
 
 const PARK_SHARDS: usize = 64;
 const LOAN_STRIPES: usize = 8;
+const IMAGE_SHARDS: usize = 16;
+const IMAGE_BYTES: usize = 512 << 20;
 const WORKER_SPIN: u32 = 1 << 12;
 const ASK_AGAIN_NANOS: u64 = 1_000_000_000;
 const SERVE_SPIN: u32 = 1 << 12;
@@ -39,6 +42,7 @@ const SETTLE_SPIN: u32 = 1 << 5;
 const SETTLE_SLICE: usize = 8;
 const AHEAD_SPIN: u32 = 1 << 9;
 pub(crate) const HINT_CREDIT: i64 = 2048;
+const KEYS_EACH: usize = 4;
 const FOLLOW_LIMIT: u32 = 4;
 const HINT_SLICE: usize = 4;
 
@@ -341,7 +345,7 @@ pub struct Parked {
     posted: AtomicU64,
     naps: AtomicU64,
     repeats: AtomicU64,
-    images: Mutex<Images>,
+    images: Vec<Mutex<Images>>,
     reads: AtomicU64,
     parks: AtomicU64,
     probing: AtomicBool,
@@ -441,6 +445,25 @@ fn fetch<S: Source>(source: &mut S, key: &Key) -> Fetch<Value> {
     }
 }
 
+fn named_keys(transactions: &[&[u8]], senders: Senders, mut each: impl FnMut(Key)) {
+    for (index, raw) in transactions.iter().enumerate() {
+        if let Some(sender) = senders.get(index) {
+            each(Key::Account(sender));
+        }
+        let Ok(tx) = types::decode(raw) else { continue };
+        if let Some(to) = tx.to {
+            each(Key::Account(to));
+        }
+        let mut listed = tx.access_list();
+        while let Some(entry) = listed.next() {
+            each(Key::Account(entry.address));
+            for slot in 0..entry.storage_key_count() {
+                each(Key::Slot(entry.address, U256::from_be_bytes(&entry.storage_key(slot)).0));
+            }
+        }
+    }
+}
+
 impl Parked {
     pub fn new() -> Parked {
         let mut shards: Vec<Mutex<Cells>> = Vec::with_capacity(PARK_SHARDS);
@@ -468,7 +491,7 @@ impl Parked {
             posted: AtomicU64::new(0),
             naps: AtomicU64::new(0),
             repeats: AtomicU64::new(0),
-            images: Mutex::new(Images { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget: 512 << 20 }),
+            images: (0..IMAGE_SHARDS).map(|_| Mutex::new(Images { young: HashMap::default(), old: HashMap::default(), young_bytes: 0, budget: IMAGE_BYTES / IMAGE_SHARDS })).collect(),
             reads: AtomicU64::new(0),
             parks: AtomicU64::new(0),
             probing: AtomicBool::new(false),
@@ -662,7 +685,7 @@ impl Parked {
     fn follow_up(&self, value: &Value) -> Option<Key> {
         match value {
             Value::Account(Some(Some(info))) if info.code_hash != KECCAK_EMPTY => {
-                match locked(&self.images).peek(&info.code_hash) {
+                match locked(self.images_of(&info.code_hash)).peek(&info.code_hash) {
                     Some(image) => image.delegation_target().map(Key::Account),
                     None => Some(Key::Code(info.code_hash)),
                 }
@@ -673,7 +696,13 @@ impl Parked {
     }
 
     fn foretell(&self, value: &Value) {
-        let mut next = self.follow_up(value);
+        if let Some(key) = self.follow_up(value) {
+            self.pursue(key);
+        }
+    }
+
+    fn pursue(&self, key: Key) {
+        let mut next = Some(key);
         let mut hops: u32 = 0;
         while let Some(key) = next {
             next = None;
@@ -704,36 +733,23 @@ impl Parked {
         }
     }
 
+    pub(crate) fn foresee(&self, blocks: &[BlockInput]) {
+        if !self.ahead() {
+            return;
+        }
+        let transactions: usize = blocks.iter().map(|block| block.transactions.len()).sum();
+        self.hint_credit.store(HINT_CREDIT + (transactions * KEYS_EACH) as i64, Ordering::Relaxed);
+        for block in blocks {
+            named_keys(block.transactions, block.senders, |key| self.pursue(key));
+        }
+    }
+
     pub fn expect<S: Source>(&self, source: &RefCell<S>, transactions: &[&[u8]], senders: Senders) {
         if !self.ahead() {
             return;
         }
         let mut source = source.borrow_mut();
-        let mut index: usize = 0;
-        while index < transactions.len() {
-            if let Some(sender) = senders.get(index) {
-                self.request(&mut *source, Key::Account(sender));
-            }
-            match types::decode(transactions[index]) {
-                Ok(tx) => {
-                    match tx.to {
-                        Some(to) => self.request(&mut *source, Key::Account(to)),
-                        None => {}
-                    }
-                    let mut listed = tx.access_list();
-                    while let Some(entry) = listed.next() {
-                        self.request(&mut *source, Key::Account(entry.address));
-                        let mut slot: usize = 0;
-                        while slot < entry.storage_key_count() {
-                            self.request(&mut *source, Key::Slot(entry.address, U256::from_be_bytes(&entry.storage_key(slot)).0));
-                            slot += 1;
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-            index += 1;
-        }
+        named_keys(transactions, senders, |key| self.request(&mut *source, key));
         let _ = source.progress(false);
     }
 
@@ -852,12 +868,15 @@ impl Parked {
     }
 
     pub fn images(&self) -> usize {
-        let images = locked(&self.images);
-        images.young.len() + images.old.len()
+        self.images.iter().map(|images| locked(images)).map(|images| images.young.len() + images.old.len()).sum()
+    }
+
+    fn images_of(&self, code_hash: &B256) -> &Mutex<Images> {
+        &self.images[code_hash[0] as usize % IMAGE_SHARDS]
     }
 
     fn image_of(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
-        let found = locked(&self.images).get(code_hash);
+        let found = locked(self.images_of(code_hash)).get(code_hash);
         if found.is_some() {
             self.thaws.fetch_add(1, Ordering::Relaxed);
         }
@@ -865,7 +884,7 @@ impl Parked {
     }
 
     fn publish_image(&self, code_hash: &B256, image: FrozenCode) {
-        locked(&self.images).put(code_hash, Arc::new(image));
+        locked(self.images_of(code_hash)).put(code_hash, Arc::new(image));
     }
 
     pub fn wake(&self) {

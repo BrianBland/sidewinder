@@ -203,7 +203,7 @@ pub fn blocks_of<'b>(inputs: &[Input], transactions: &'b [Vec<&'b [u8]>], sender
     inputs.iter().zip(transactions).zip(senders).map(|((input, transactions), senders)| node::block_input(&input.header, transactions, Senders::Known(senders))).collect()
 }
 
-fn plan<'a>(chain: &chainspec::ChainConfig, inputs: &[Input<'a>], draft: Draft<'a>) -> Result<Group<'a>, Stop> {
+fn plan<'a>(chain: &chainspec::ChainConfig, parked: Option<&sched::Parked>, inputs: &[Input<'a>], draft: Draft<'a>) -> Result<Group<'a>, Stop> {
     let Draft { at, transactions, senders: known } = draft;
     let inputs = &inputs[at..at + transactions.len()];
     let mut senders = Vec::with_capacity(known.len());
@@ -214,7 +214,11 @@ fn plan<'a>(chain: &chainspec::ChainConfig, inputs: &[Input<'a>], draft: Draft<'
         });
     }
     let natives: Vec<Natives> = inputs.iter().map(|input| natives_for(chain, input.header.timestamp)).collect();
-    let plan = sched::Plan::new(chain, &blocks_of(inputs, &transactions, &senders), &natives).map_err(|error| refused(error, inputs))?;
+    let blocks = blocks_of(inputs, &transactions, &senders);
+    let mut plan = sched::Plan::new(chain, &blocks, &natives).map_err(|error| refused(error, inputs))?;
+    if let Some(parked) = parked {
+        plan.foresee(parked, &blocks);
+    }
     Ok(Group { at, transactions, senders, natives, plan })
 }
 
@@ -301,7 +305,7 @@ fn aide<'scope>(scope: &'scope Scope<'scope, '_>, name: &str, work: impl FnOnce(
 }
 
 impl<'a> Aides<'a> {
-    pub fn start<'scope>(scope: &'scope Scope<'scope, 'a>, chain: &'a chainspec::ChainConfig, inputs: &'a [Input<'a>], bench: &'a Bench, Tasks(tasks): Tasks) -> Aides<'a> {
+    pub fn start<'scope>(scope: &'scope Scope<'scope, 'a>, chain: &'a chainspec::ChainConfig, inputs: &'a [Input<'a>], bench: &'a Bench, Tasks(tasks): Tasks, parked: Arc<sched::Parked>) -> Aides<'a> {
         for _ in 0..SEALERS {
             aide(scope, "seal", move || bench.serve(inputs));
         }
@@ -311,10 +315,12 @@ impl<'a> Aides<'a> {
         let (drafts, drawn) = std::sync::mpsc::channel::<Draft<'a>>();
         let (planned, groups) = std::sync::mpsc::channel();
         aide(scope, "plan", move || {
+            let mut ahead = None;
             for draft in drawn {
-                if planned.send(plan(chain, inputs, draft)).is_err() {
+                if planned.send(plan(chain, ahead, inputs, draft)).is_err() {
                     return;
                 }
+                ahead = Some(&*parked);
             }
         });
         Aides { inputs, bench, tasks, notes, fronts, drafts, groups, drafted: Cell::new(None), handed: Cell::new(0) }
@@ -434,7 +440,7 @@ mod tests {
         std::thread::scope(|scope| {
             let (bench, tasks) = Bench::new(0);
             let (bench, inputs) = (Box::leak(Box::new(bench)), Vec::leak(Vec::new()));
-            let aides = Aides::start(scope, &chainspec::BASE_MAINNET, inputs, bench, tasks);
+            let aides = Aides::start(scope, &chainspec::BASE_MAINNET, inputs, bench, tasks, Arc::new(sched::Parked::new()));
             let mut number = 0;
             let mut below: Option<Arc<Writes>> = None;
             for groups in [1usize, 2, 5, 3] {

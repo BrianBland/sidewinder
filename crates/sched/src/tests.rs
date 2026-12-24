@@ -3563,7 +3563,12 @@ fn strides_across_isthmus_match_both_single_block_executors() {
             let source = RefCell::new(JitterSource::new(&stage.state, 1 + next(1024) as u64));
             let mut sealed = Vec::new();
             let below = Layered { base: crew.base().settled(&source), over: VectorState::default(), wiped: HashSet::default() };
-            let Ok(plan) = crate::Plan::new(&chain, &blocks, &natives) else { panic!("plan {run}") };
+            let Ok(mut plan) = crate::Plan::new(&chain, &blocks, &natives) else { panic!("plan {run}") };
+            if run % 2 == 1 {
+                let before = crew.base().ahead_stats().posted;
+                plan.foresee(crew.base(), &blocks);
+                assert_eq!(crew.base().ahead_stats().posted > before, run % 3 != 0);
+            }
             let result = crate::execute_stride(&chain, &crew, &source, &blocks, &natives, plan, workers, below, |db, index, diff, receipts| {
                 assert_eq!(index, sealed.len());
                 db.over.put(&diff);

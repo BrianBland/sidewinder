@@ -135,6 +135,7 @@ pub(crate) struct Board {
     rounds: AtomicU32,
     landed: AtomicU32,
     exec_nanos: AtomicU64,
+    record: AtomicU64,
     longest: Mutex<(u64, u64, u32)>,
     climbers: Mutex<Climbers>,
     conflicts: Mutex<Vec<Conflict>>,
@@ -267,10 +268,11 @@ fn execute<'a, S: StateReader, L: Lanes>(
         view = returned;
         let spent = sys::time::monotonic_nanos() - began;
         let _ = shared.board.exec_nanos.fetch_add(spent, Ordering::Relaxed);
-        {
+        if spent > shared.board.record.load(Ordering::Relaxed) {
             let mut longest = locked(&shared.board.longest);
             if spent > longest.0 {
                 *longest = (spent, view.wait.nanos, view.wait.stops);
+                shared.board.record.store(spent, Ordering::Relaxed);
             }
         }
         let _ = shared.board.executions.fetch_add(1, Ordering::Relaxed);
@@ -776,6 +778,7 @@ impl Board {
             rounds: AtomicU32::new(0),
             landed: AtomicU32::new(0),
             exec_nanos: AtomicU64::new(0),
+            record: AtomicU64::new(0),
             longest: Mutex::new((0, 0, 0)),
             conflicts: Mutex::new(Vec::new()),
             climbers: Mutex::new(climbers),

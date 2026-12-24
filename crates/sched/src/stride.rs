@@ -116,6 +116,7 @@ pub struct Plan<N> {
     bodies: Arc<Vec<Vec<u8>>>,
     senders: Vec<Address>,
     board: Board,
+    foreseen: bool,
 }
 
 impl<N: Clone> Plan<N> {
@@ -155,7 +156,12 @@ impl<N: Clone> Plan<N> {
             0,
             Climbers::new(),
         );
-        Ok(Plan { sequence, bodies: Arc::new(bodies), senders, board: board.hold_workers() })
+        Ok(Plan { sequence, bodies: Arc::new(bodies), senders, board: board.hold_workers(), foreseen: false })
+    }
+
+    pub fn foresee(&mut self, parked: &Parked, blocks: &[BlockInput]) {
+        parked.foresee(blocks);
+        self.foreseen = true;
     }
 
     fn suits(&self, blocks: &[BlockInput]) -> bool {
@@ -184,14 +190,16 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
     if !plan.suits(blocks) {
         return Err(StrideError::Shape);
     }
-    let Plan { sequence, bodies, senders, mut board } = plan;
+    let Plan { sequence, bodies, senders, mut board, foreseen } = plan;
     let parked = crew.base();
     for pair in blocks.windows(2) {
         parked.put_hash(pair[0].number, pair[1].parent_hash);
     }
     let Some((context, lanes)) = sequence.blocks.first().cloned() else { return Err(StrideError::Shape) };
-    for block in blocks {
-        parked.expect(source, block.transactions, block.senders);
+    if !foreseen {
+        for block in blocks {
+            parked.expect(source, block.transactions, block.senders);
+        }
     }
     let mut follower = Follower {
         config,

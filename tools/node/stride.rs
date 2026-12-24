@@ -359,7 +359,8 @@ fn settle(run: &mut CoilRun, chain: &chainspec::ChainConfig, window: Window, wor
 
 pub fn execute(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun) -> bool) -> (Vec<Checked>, Option<Stop>) {
     let (bench, tasks) = Bench::new(inputs.len());
-    std::thread::scope(|scope| advance(run, chain, inputs, &Aides::start(scope, chain, inputs, &bench, tasks), prepare, committed))
+    let parked = Arc::clone(&run.parked);
+    std::thread::scope(|scope| advance(run, chain, inputs, &Aides::start(scope, chain, inputs, &bench, tasks, parked), prepare, committed))
 }
 
 fn advance(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], aides: &Aides, prepare: &mut Prepare, committed: &mut dyn FnMut(&mut CoilRun) -> bool) -> (Vec<Checked>, Option<Stop>) {
