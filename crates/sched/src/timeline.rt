@@ -160,6 +160,7 @@ impl Timeline {
     pub fn insert(&mut self, entry: Entry) -> bool
         ensures placed { specs.Ordered self.old.entries → self.new.entries ≡ specs.placed entry self.old.entries }
         ensures ordered { specs.Ordered self.old.entries → specs.Ordered self.new.entries }
+        ensures silent { result ≡ false → specs.amounts self.new.entries ≡ specs.amounts self.old.entries }
     {
         let tx = entry.tx;
         let position = self.lower_bound(tx);
@@ -188,6 +189,7 @@ impl Timeline {
     #[total]
     pub fn sweep(&mut self, tx: u32, round: u32) -> bool
         ensures ordered { specs.Ordered self.old.entries → specs.Ordered self.new.entries }
+        ensures silent { result ≡ false → self.new.entries ≡ self.old.entries }
         ensures left {
             specs.Ordered self.old.entries → (t : ℕ)
               → specs.or_entry 0 (specs.of t self.new.entries) ≡ cond (result && eqb t tx) 0 (specs.or_entry 0 (specs.of t self.old.entries))

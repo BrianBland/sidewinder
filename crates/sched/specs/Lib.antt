@@ -12,8 +12,13 @@ pub mod Scheduling
 pub mod Working
 pub mod Checking
 pub mod Crediting
+pub mod Filing
+pub mod Naming
 pub from Rattle.sched.specs.Checking use *
 pub from Rattle.sched.specs.Crediting use *
+pub from Rattle.sched.specs.Filing use *
+pub from Rattle.sched.specs.Naming use *
+pub from Rattle.sched.specs.Working use among, has, meets
 
 abbrev pub plus : ℕ → ℕ → ℕ
 plus a b = (a + b) % 2 ^ 256
@@ -62,6 +67,11 @@ swept t round (x ∷ rest) = cond (eqb x.tx t && not (eqb x.round round)) rest (
 abbrev pub told : List Entry → List (ℕ × Bool × U256)
 told [] = []
 told (e ∷ rest) = (e.tx, e.delta, e.value) ∷ told rest
+
+-- All that a later transaction can find in a list: who wrote, whether it set or added, and how much.
+abbrev pub amounts : List Entry → List (ℕ × Bool × ℕ)
+amounts [] = []
+amounts (e ∷ rest) = (e.tx, e.delta, value e.value) ∷ amounts rest
 
 abbrev pub total : List Entry → ℕ
 total [] = 0

@@ -9,13 +9,16 @@ pub from Rattle.evm.specs use now_info, now_word
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_and, refl, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
+    not, Bool, List, None, Option, Some, [], bit_and, refl, cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
 from native.List use get_elem?
 
 abbrev pub eq_list : List ℕ → List ℕ → Bool
 eq_list [] [] = true
 eq_list (x ∷ xs) (y ∷ ys) = eqb x y && eq_list xs ys
 eq_list _ _ = false
+
+abbrev pub has_code : AccountInfo → Bool
+has_code info = not (eq_list info.code_hash empty_info.code_hash)
 
 abbrev pub blank : AccountInfo → Bool
 blank info = eqb info.nonce 0 && eqb (value info.balance) 0 && eq_list info.code_hash empty_info.code_hash

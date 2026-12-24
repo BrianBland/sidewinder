@@ -1,0 +1,72 @@
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-StorageRead as StorageRead
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
+from Rattle.sched.specs.Naming use Named, field_key, watched
+from Rattle.sched.specs.Working use has
+from RattleGenerated.Prelude use Bool, List, Option, Some, [], bit_and, eqb, false, inl, inr, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What the first n reads, or the first n guards, have put among the keys.
+abbrev pub Field_named : Named → List ℕ → AccountRead → ℕ → Type 0
+Field_named it keys r field = bit_and (watched r) field ≢ 0 → has (field_key (it.by_account r.address) field) keys ≡ true
+
+abbrev pub Accounts_named : Named → List AccountRead → ℕ → List ℕ → Type 0
+Accounts_named it reads n keys =
+    (i : ℕ) (r : AccountRead) → i < n → get_elem? reads i ≡ Some r → Field_named it keys r 1 × Field_named it keys r 2 × Field_named it keys r 4
+
+abbrev pub Slot_named : Named → List ℕ → List ℕ → List ℕ → Type 0
+Slot_named it keys a key = (has (it.by_slot a key) keys ≡ true) × (has (field_key (it.by_account a) 8) keys ≡ true)
+
+abbrev pub Slots_named : Named → List StorageRead → ℕ → List ℕ → Type 0
+Slots_named it reads n keys = (i : ℕ) (r : StorageRead) → i < n → get_elem? reads i ≡ Some r → Slot_named it keys r.address r.slot.field-0
+
+abbrev pub Guards_named : Named → List SlotGuard → ℕ → List ℕ → Type 0
+Guards_named it guards n keys = (i : ℕ) (g : SlotGuard) → i < n → get_elem? guards i ≡ Some g → Slot_named it keys g.address g.key.field-0
+
+abbrev pub Last_named : Named → Option (List ℕ) → List ℕ → Type 0
+Last_named it last keys = (a : List ℕ) → last ≡ Some a → has (field_key (it.by_account a) 8) keys ≡ true
+
+abbrev pub Kept : List ℕ → List ℕ → Type 0
+Kept old new = (k : ℕ) → has k old ≡ true → has k new ≡ true
+
+pub has_left : (k x : ℕ) (l : List ℕ) → has k l ≡ true → has k (l ++ [ x ]) ≡ true
+has_left _ _ [] bad = absurd (grind only bad)
+has_left k x (y ∷ l) is = go (eqb k y) refl (has_left k x l)
+  where
+    go : (b : Bool) → eqb k y ≡ b → (has k l ≡ true → has k (l ++ [ x ]) ≡ true) → has k ((y ∷ l) ++ [ x ]) ≡ true
+    go true e _ = ap (λ b. b || has k (l ++ [ x ])) e
+    go false e deep = ap (λ b. b || has k (l ++ [ x ])) e ∙ deep (sym (ap (λ b. b || has k l) e) ∙ is)
+
+pub has_right : (k : ℕ) (l : List ℕ) → has k (l ++ [ k ]) ≡ true
+has_right k [] = ap (λ b. b || false) (self k)
+  where
+    self : (k : ℕ) → eqb k k ≡ true
+    self k = grind
+has_right k (y ∷ l) = ap (λ b. eqb k y || b) (has_right k l) ∙ or_true (eqb k y)
+  where
+    or_true : (b : Bool) → b || true ≡ true
+    or_true true = refl
+    or_true false = refl
+
+pub accounts_kept : (it : Named) (reads : List AccountRead) (n : ℕ) (old new : List ℕ) → Kept old new → Accounts_named it reads n old → Accounts_named it reads n new
+accounts_kept it reads n old new kept was i r less at =
+    let (one, two, four) = was i r less at in (λ f. kept _ (one f), λ f. kept _ (two f), λ f. kept _ (four f))
+
+pub slots_kept : (it : Named) (reads : List StorageRead) (n : ℕ) (old new : List ℕ) → Kept old new → Slots_named it reads n old → Slots_named it reads n new
+slots_kept it reads n old new kept was i r less at = let (one, two) = was i r less at in (kept _ one, kept _ two)
+
+pub guards_kept : (it : Named) (guards : List SlotGuard) (n : ℕ) (old new : List ℕ) → Kept old new → Guards_named it guards n old → Guards_named it guards n new
+guards_kept it guards n old new kept was i r less at = let (one, two) = was i r less at in (kept _ one, kept _ two)
+
+-- One more: it is the new one, or an older one.
+pub one_further : {A : Type 0} (l : List A) (P : A → Type 0) (n next : ℕ) (now : A) → next ≡ n + 1 → get_elem? l n ≡ Some now → P now
+    → ((i : ℕ) (x : A) → i < n → get_elem? l i ≡ Some x → P x) → (i : ℕ) (x : A) → i < next → get_elem? l i ≡ Some x → P x
+one_further l P n next now next_is here it older i x less at = go (eqb i n) refl
+  where
+    go : (b : Bool) → eqb i n ≡ b → P x
+    go true e = subst P (some-injective _ _ (sym here ∙ sym (ap (get_elem? l) (the_same e)) ∙ at)) it
+      where
+        the_same : eqb i n ≡ true → i ≡ n
+        the_same e = grind only e
+    go false e = older i x (grind only (e, less, next_is)) at

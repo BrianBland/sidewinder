@@ -1,0 +1,158 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Filing use any_spotted, cut, filed_in, filter_at, hits, marks_of, noted_in, notes_in, spots, thin, with_note, word_of
+from Rattle.sched.specs.Working use among, has, meets
+from Rattle.sched.types use pages-Pages as Pages, pages-Span as Span
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-bit_or_self, bit_and_assoc, bit_and_comm, bit_or_comm
+from native.List use drop, drop-append_of_le, drop-length, get_elem?, get_or, get_or-set-ne, get_or-set_same, length-set, set, take, take-append_of_le, take-length
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+yes_eqb : (a b : ℕ) → a ≡ b → eqb a b ≡ true
+yes_eqb a b is = grind
+
+or_right : (b : Bool) → b || true ≡ true
+or_right true = refl
+or_right false = refl
+
+-- The bits that are in a word stay there when others are added.
+stay : (w b m : ℕ) → bit_and w m ≡ m → bit_and (bit_or w b) m ≡ m
+stay w b m is =
+    ap (λ x. bit_and (bit_or w b) x) (sym is) ∙ sym (inner w b m) ∙ is
+  where
+    inner : (w b m : ℕ) → bit_and w m ≡ bit_and (bit_or w b) (bit_and w m)
+    inner w b m =
+        ap (λ x. bit_and x m) (sym (bit_and-bit_or_self w b) ∙ bit_and_comm w (bit_or w b)) ∙ bit_and_assoc (bit_or w b) w m
+
+pub new_word : (words : List ℕ) (at bits i : ℕ) → at < length words
+    → get_or (set words at (bit_or (get_or words at 0) bits)) i 0 ≡ cond (eqb i at) (bit_or (get_or words at 0) bits) (get_or words i 0)
+new_word words at bits i within = go (eqb i at) refl
+  where
+    v : ℕ
+    v = bit_or (get_or words at 0) bits
+    go : (hit : Bool) → eqb i at ≡ hit → get_or (set words at v) i 0 ≡ cond hit v (get_or words i 0)
+    go true e = let is : i ≡ at = grind only e in ap (λ i. get_or (set words at v) i 0) is ∙ get_or-set_same words at v 0 within
+    go false e = get_or-set-ne words at i v 0 (grind only e)
+
+pub spot_stays : (words : List ℕ) (at bits key : ℕ) → at < length words → spots words key ≡ true
+    → spots (set words at (bit_or (get_or words at 0) bits)) key ≡ true
+spot_stays words at bits key within was =
+    yes_eqb _ _ (ap (λ n. bit_and (get_or (set words at (bit_or (get_or words at 0) bits)) (bit_and (word_of key) (n - 1)) 0) (marks_of key)) (the_length words at (bit_or (get_or words at 0) bits))
+      ∙ ap (λ w. bit_and w (marks_of key)) (new_word words at bits i within) ∙ go (eqb i at) refl)
+  where
+    i : ℕ
+    i = bit_and (word_of key) (length words - 1)
+    held : bit_and (get_or words i 0) (marks_of key) ≡ marks_of key
+    held = grind only was
+    the_length : (l : List ℕ) (at v : ℕ) → length (set l at v) ≡ length l
+    the_length l at v = length-set l at v
+    go : (hit : Bool) → eqb i at ≡ hit → bit_and (cond hit (bit_or (get_or words at 0) bits) (get_or words i 0)) (marks_of key) ≡ marks_of key
+    go false _ = held
+    go true e =
+        let is : i ≡ at = grind only e in
+        stay (get_or words at 0) bits (marks_of key) (subst (λ i. bit_and (get_or words i 0) (marks_of key) ≡ marks_of key) is held)
+
+pub spot_new : (words : List ℕ) (key : ℕ) → bit_and (word_of key) (length words - 1) < length words
+    → spots (set words (bit_and (word_of key) (length words - 1)) (bit_or (get_or words (bit_and (word_of key) (length words - 1)) 0) (marks_of key))) key ≡ true
+spot_new words key within =
+    yes_eqb _ _ (ap (λ n. bit_and (get_or (set words i v) (bit_and (word_of key) (n - 1)) 0) (marks_of key)) (the_length words i v)
+      ∙ ap (λ w. bit_and w (marks_of key)) (new_word words i (marks_of key) i within ∙ ap (λ b. cond b v (get_or words i 0)) (yes_eqb i i refl)) ∙ own (get_or words i 0) (marks_of key))
+  where
+    i : ℕ
+    i = bit_and (word_of key) (length words - 1)
+    v : ℕ
+    v = bit_or (get_or words i 0) (marks_of key)
+    the_length : (l : List ℕ) (at v : ℕ) → length (set l at v) ≡ length l
+    the_length l at v = length-set l at v
+    own : (w m : ℕ) → bit_and (bit_or w m) m ≡ m
+    own w m = bit_and_comm (bit_or w m) m ∙ ap (bit_and m) (bit_or_comm w m) ∙ bit_and-bit_or_self m w
+
+pub has_found : (k : ℕ) (keys : List ℕ) → has k keys ≡ true → (i : ℕ) × (get_elem? keys i ≡ Some k)
+has_found _ [] bad = absurd (grind only bad)
+has_found k (x ∷ rest) is = go (eqb k x) refl (has_found k rest)
+  where
+    go : (b : Bool) → eqb k x ≡ b → (has k rest ≡ true → (i : ℕ) × (get_elem? rest i ≡ Some k)) → (i : ℕ) × (get_elem? (x ∷ rest) i ≡ Some k)
+    go true e _ = (zero, ap Some (sym (the_same e)))
+      where
+        the_same : eqb k x ≡ true → k ≡ x
+        the_same e = grind only e
+    go false e deep = let (i, at) = deep (sym (ap (λ b. b || has k rest) e) ∙ is) in (suc i, at)
+
+pub meets_found : (reads touched : List ℕ) → meets reads touched ≡ true
+    → (i : ℕ) × (j : ℕ) × (k : ℕ) × (get_elem? reads i ≡ Some k) × (get_elem? touched j ≡ Some k)
+meets_found [] _ bad = absurd (grind only bad)
+meets_found (k ∷ rest) touched is = go (has k touched) refl (meets_found rest touched)
+  where
+    go : (b : Bool) → has k touched ≡ b
+        → (meets rest touched ≡ true → (i : ℕ) × (j : ℕ) × (k_ : ℕ) × (get_elem? rest i ≡ Some k_) × (get_elem? touched j ≡ Some k_))
+        → (i : ℕ) × (j : ℕ) × (k_ : ℕ) × (get_elem? (k ∷ rest) i ≡ Some k_) × (get_elem? touched j ≡ Some k_)
+    go true e _ = let (j, at) = has_found k touched e in (zero, j, k, refl, at)
+    go false e deep =
+        let (i, j, k_, one, two) = deep (sym (ap (λ b. b || meets rest touched) e) ∙ is) in
+        (suc i, j, k_, one, two)
+
+pub spotted_at : (words keys : List ℕ) (i k : ℕ) → get_elem? keys i ≡ Some k → spots words k ≡ true → any_spotted words keys ≡ true
+spotted_at _ [] _ _ bad _ = absurd (grind only bad)
+spotted_at words (x ∷ rest) zero k at is =
+    ap (λ b. b || any_spotted words rest) (ap (spots words) (the_same x k at) ∙ is)
+  where
+    the_same : (x k : ℕ) → get_elem? (x ∷ rest) zero ≡ Some k → x ≡ k
+    the_same x k at = grind only at
+spotted_at words (x ∷ rest) (suc i) k at is =
+    ap (λ b. spots words x || b) (spotted_at words rest i k at is) ∙ or_right (spots words x)
+
+pub none_spotted : (words keys : List ℕ) → ((i k : ℕ) → get_elem? keys i ≡ Some k → spots words k ≡ false) → any_spotted words keys ≡ false
+none_spotted _ [] _ = refl
+none_spotted words (x ∷ rest) none =
+    ap (λ b. b || any_spotted words rest) (none zero x refl) ∙ none_spotted words rest (λ i k at. none (suc i) k at)
+
+pub hits_some : (words keys : List ℕ) → length words ≢ 0 → hits words keys ≡ any_spotted words keys
+hits_some [] _ none = absurd (none refl)
+hits_some (_ ∷ _) _ _ = refl
+
+pub hits_none : (words keys : List ℕ) → length words ≡ 0 → hits words keys ≡ false
+hits_none [] _ _ = refl
+hits_none (_ ∷ _) _ bad = absurd (omega only bad)
+
+pub filter_made : (words keys touched : List ℕ) → ((i k : ℕ) → get_elem? keys i ≡ Some k → (spots words k ≡ true) × (length words ≢ 0))
+    → meets keys touched ≡ true → hits words touched ≡ true
+filter_made words keys touched all is =
+    let (i, j, k, one, two) = meets_found keys touched is in
+    hits_some words touched (all i k one).1 ∙ spotted_at words touched j k two (all i k one).0
+
+pub among_end : (r x : ℕ) (l : List ℕ) → among r (l ++ [ x ]) → among r l ⊎ (r ≡ x)
+among_end _ _ [] (inl is) = inr is
+among_end _ _ [] (inr none) = absurd none
+among_end _ _ (_ ∷ _) (inl is) = inl (inl is)
+among_end r x (_ ∷ l) (inr more) = elim (among_end r x l more) [ inl it ↦ inl (inr it) | inr is ↦ inr is ]
+
+pub among_kept : (r x : ℕ) (l : List ℕ) → among r l → among r (l ++ [ x ])
+among_kept _ _ [] none = absurd none
+among_kept _ _ (_ ∷ _) (inl is) = inl is
+among_kept r x (_ ∷ l) (inr more) = inr (among_kept r x l more)
+
+pub among_new : (x : ℕ) (l : List ℕ) → among x (l ++ [ x ])
+among_new _ [] = inl refl
+among_new x (_ ∷ l) = inr (among_new x l)
+
+-- What is cut from a list stays the same when the list grows at its end.
+pub cut_grown : (all more : List ℕ) (s : Span) → s.to ≤ length all → cut (all ++ more) s ≡ cut all s
+cut_grown all more s within = ap (drop s.from) (take-append_of_le s.to all more within)
+
+pub cut_new : (all more : List ℕ) (s : Span) → s.from ≡ length all → s.to ≡ length (all ++ more) → cut (all ++ more) s ≡ more
+cut_new all more s from to =
+    ap (λ n. drop s.from (take n (all ++ more))) to ∙ ap (drop s.from) (take-length (all ++ more))
+      ∙ ap (λ n. drop n (all ++ more)) from ∙ drop-append_of_le (length all) all more omega ∙ ap (λ l. l ++ more) (drop-length all)
+
+pub noted_grown : (keys more : List ℕ) (notes : List (ℕ × Span)) → ((i : ℕ) (n : ℕ × Span) → get_elem? notes i ≡ Some n → n.1.to ≤ length keys)
+    → noted_in (keys ++ more) notes ≡ noted_in keys notes
+noted_grown _ _ [] _ = refl
+noted_grown keys more (n ∷ later) within =
+    ap (λ l. l ++ [ (n.0, cut (keys ++ more) n.1) ]) (noted_grown keys more later (λ i x at. within (suc i) x at))
+      ∙ ap (λ c. noted_in keys later ++ [ (n.0, c) ]) (cut_grown keys more n.1 (within zero n refl))
+
+pub noted_more : (keys : List ℕ) (notes : List (ℕ × Span)) (n : ℕ × Span) → noted_in keys (notes ++ [ n ]) ≡ (n.0, cut keys n.1) ∷ noted_in keys notes
+noted_more _ [] _ = refl
+noted_more keys (x ∷ later) n = ap (λ l. l ++ [ (x.0, cut keys x.1) ]) (noted_more keys later n)

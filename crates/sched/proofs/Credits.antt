@@ -11,14 +11,14 @@ from Rattle.sched.crate.needs use
     credits-impl-Credits-chunk_for-returns-clause-found-goal,
     credits-impl-Credits-chunk_for-returns-clause-same-goal,
     credits-impl-Credits-place-returns-clause-rising-goal,
-    credits-impl-Credits-place-returns-clause-paid-goal,
+    credits-impl-Credits-place-returns-clause-paid-goal, credits-impl-Credits-place-returns-clause-silent-goal,
     credits-impl-Credits-promote-loop-position-preserved-goal,
     credits-impl-Credits-promote-returns-clause-same-goal,
     credits-impl-Credits-mark-returns-then-not-promoted-clause-same-goal,
     credits-impl-Credits-mark-returns-then-present-ne0-clause-packed-goal,
     credits-impl-Credits-mark-returns-then-present-ne0-clause-same-goal,
     credits-impl-Credits-mark-returns-clause-packed-goal,
-    credits-impl-Credits-put-returns-clause-paid-goal,
+    credits-impl-Credits-put-returns-clause-paid-goal, credits-impl-Credits-put-returns-clause-silent-goal,
     credits-span_mask-sub-high-allowed-goal,
     credits-span_mask-sub-low-allowed-goal,
     credits-impl-Credits-range-check_bound-else-present-present-allowed-goal,
@@ -38,10 +38,11 @@ from Prim.Native.Nat use bit_or, suc
 from Rattle.sched.specs use Ordered, Packed, before, of, or_entry, paid_by, since, total
 from Rattle.sched.specs.Crediting use Repaid, Rising, Sound_chunk, amount_at, held_in, paid_in, paid_to, sum_from, sum_mod
 from Rattle.sched.specs.Lemmas.CreditBits use bit_out
+from Rattle.sched.specs.Lemmas.Timeline use same_amounts
 from Rattle.sched.specs.Lemmas.CreditChunks use amount_found, apart, insert_paid, insert_rising, rising_at, rising_between, set_rising
 from Rattle.sched.specs.Lemmas.CreditMoves use same_chunk, set_same, window_first, window_last, window_more
 from Rattle.sched.specs.Lemmas.CreditSmall use amount_placed, amount_told, total_window
-from Rattle.sched.specs.Lemmas.CreditSteps use at_bound, emptied_chunk, low_bits, no_amounts, one_bit, put_in, split, taken_more, window_bits, word_small, written_chunk
+from Rattle.sched.specs.Lemmas.CreditSteps use held_there, at_bound, emptied_chunk, low_bits, no_amounts, one_bit, put_in, split, taken_more, window_bits, word_small, written_chunk
 from Rattle.sched.specs.Lemmas.Credits use chunk_window, sum_small
 from Rattle.sched.types use credits-Chunk as Chunk, timeline-Entry as Entry
 from Rattle.u256.specs use value
@@ -263,6 +264,21 @@ credits-impl-Credits-place-returns-clause-paid known up t =
                 (inr (grind_qf (known.present.is, way.if-present.is), way.chunk-sum-is))
                 known.add-sum.ensures.value known.borrow-chunk.new new_
         ]
+
+pub credits-impl-Credits-place-returns-clause-silent {𝓁} : credits-impl-Credits-place-returns-clause-silent-goal {𝓁}
+credits-impl-Credits-place-returns-clause-silent known up kept = elim known.after-if-not-present.branch [ inl way ↦ absurd (grind only (sym kept ∙ way.changed-is)) | inr way ↦
+        let there : get_elem? known.borrow-chunk_for.new.chunks known.chunk_for-position.result ≡ Some known.element-value.value =
+          ap (λ l. get_elem? l known.chunk_for-position.result) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+        let found = known.chunk_for-position.ensures.found up in
+        let base = ap (λ c. c.base) (some-injective _ _ (sym there ∙ found.1)) ∙ found.2 in
+        sym (known.chunk_for-position.ensures.same up known.args.tx)
+          ∙ held_there known.borrow-chunk_for.new.chunks known.chunk_for-position.result known.args.tx known.bit.result known.element-value.value way.element-value-2.value
+              (known.chunk_for-position.ensures.rising up) there base known.bit.is (λ none. absurd (grind_qf (none, known.present.is, way.if-not-present.is)))
+              (ap (get_elem? known.element-value.value.values) (sym known.index.is) ∙ ap (λ l. get_elem? l known.index.result) (sym way.deref.ensures.value) ∙ way.element-value-2.is)
+          ∙ alike (value way.element-value-2.value) (value known.args.value) (sym way.eq.ensures.value ∙ way.if-not-eq.is) ]
+  where
+    alike : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+    alike a b is = grind only is
 
 pub credits-impl-Credits-promote-loop-position-preserved {𝓁} : credits-impl-Credits-promote-loop-position-preserved-goal {𝓁}
 credits-impl-Credits-promote-loop-position-preserved known =
@@ -604,6 +620,21 @@ credits-impl-Credits-put-returns-clause-paid known packed t =
         ∙ ap (λ l. or_entry 0 (of t l)) (known.insert-changed.ensures.placed sorted)
         ∙ amount_placed 0 _ held t sorted
         ∙ ap (λ b. cond (eqb t known.args.tx) (value known.args.value) (cond b (paid_to known.args.self.old.chunks t) (or_entry 0 (of t held)))) (sym plain)
+
+pub credits-impl-Credits-put-returns-clause-silent {𝓁} : credits-impl-Credits-put-returns-clause-silent-goal {𝓁}
+credits-impl-Credits-put-returns-clause-silent known packed kept t =
+    elim known.if-len-gt32.branch [
+        inl way ↦ way.promote.ensures.same (λ _. ((packed.0 plain).0, now), λ yes_. absurd (grind only (sym yes_ ∙ plain))) plain t ∙ told
+      | inr way ↦ ap (λ s. paid_by s t) way.end-self ∙ told
+    ]
+  where
+    plain : known.args.self.old.promoted ≡ false
+    plain = known.if-promoted.is
+    now : Ordered known.borrow-insert.new.entries
+    now = known.insert-changed.ensures.ordered (packed.0 plain).1
+    told : cond known.args.self.old.promoted (paid_to known.args.self.old.chunks t) (or_entry 0 (of t known.borrow-insert.new.entries)) ≡ paid_by known.args.self.old t
+    told = ap (cond known.args.self.old.promoted (paid_to known.args.self.old.chunks t))
+      (same_amounts t known.borrow-insert.new.entries known.args.self.old.small.entries (known.insert-changed.ensures.silent kept))
 
 pub credits-span_mask-sub-high-allowed {𝓁} : credits-span_mask-sub-high-allowed-goal {𝓁}
 credits-span_mask-sub-high-allowed known small = absurd (omega (small, one_bit known.args.to known.if-to-ge64.is, two-pow-pos known.args.to))

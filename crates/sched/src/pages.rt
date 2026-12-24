@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+const BITS_PER_READ: usize = 32;
+
+pub struct Reads {
+    pub(crate) words: Vec<u64>,
+}
+
+#[total]
+#[inline(always)]
+fn place(key: u64) -> (usize, u64)
+    ensures { (result.0 ≡ specs.word_of key) × (result.1 ≡ specs.marks_of key) }
+{
+    ((key >> 32) as usize, (1 << (key & 63)) | (1 << ((key >> 6) & 63)) | (1 << ((key >> 12) & 63)))
+}
+
+impl Reads {
+    pub fn of(keys: &[u64]) -> Reads
+        ensures { (touched : List ℕ) → specs.meets keys.now touched ≡ true → specs.hits result.words touched ≡ true }
+    {
+        let count = (keys.len() * BITS_PER_READ).div_ceil(64).next_power_of_two();
+        let mut words = vec![0u64; count];
+        let mut index = 0usize;
+        while index < keys.len() {
+            let (word, bits) = place(keys[index]);
+            words[word & (count - 1)] |= bits;
+            index += 1;
+        }
+        Reads { words }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn holds(words: &[u64], key: u64) -> bool
+    ensures { result ≡ specs.spots words.now key }
+{
+    let (word, bits) = place(key);
+    words[word & (words.len() - 1)] & bits == bits
+}
+
+fn holds_any(words: &[u64], keys: &[u64]) -> bool
+    ensures { result ≡ specs.hits words.now keys.now }
+{
+    if words.len() == 0 {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < keys.len() {
+        if holds(words, keys[index]) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    from: usize,
+    to: usize,
+}
+
+pub struct Pages {
+    reads: Vec<Span>,
+    top: usize,
+    words: Vec<u64>,
+    notes: Vec<(u32, Span)>,
+    keys: Vec<u64>,
+}
+
+impl Pages {
+    pub fn new(count: usize) -> Pages
+        ensures sound { count ≤ 2 ^ 32 → specs.Sound_pages result count }
+        ensures none { ((r : ℕ) → specs.filed_in result r ≡ []) × result.notes ≡ [] }
+    {
+        Pages { reads: vec![Span { from: 0, to: 0 }; count], top: 0, words: Vec::new(), notes: Vec::new(), keys: Vec::new() }
+    }
+
+    #[inline(always)]
+    pub fn noted(&self) -> usize
+        ensures { result ≡ length self.now.notes }
+    {
+        self.notes.len()
+    }
+
+    pub fn note(&mut self, tx: u32, touched: &[u64])
+        ensures sound { (count : ℕ) → specs.Sound_pages self.old count → specs.Sound_pages self.new count }
+        ensures reads { (r : ℕ) → specs.filed_in self.new r ≡ specs.filed_in self.old r }
+        ensures noted { (count : ℕ) → specs.Sound_pages self.old count → specs.notes_in self.new ≡ specs.with_note tx touched.now (specs.notes_in self.old) }
+    {
+        if touched.len() != 0 {
+            let from = self.keys.len();
+            self.keys.extend_from_slice(touched);
+            self.notes.push((tx, Span { from, to: self.keys.len() }));
+        }
+    }
+
+    fn overtaken(&self, tx: u32, since: u32, reads: &Reads) -> bool
+        ensures { specs.Overtakes self.now tx since reads.now.words → result ≡ true }
+    {
+        let mut index = since as usize;
+        while index < self.notes.len() {
+            let (earlier, span) = self.notes[index];
+            if earlier < tx && holds_any(&reads.words, &self.keys[span.from..span.to]) {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    pub fn file(&mut self, tx: u32, since: u32, reads: &Reads, touched: &[u64]) -> bool
+        ensures overtaken { specs.Overtakes self.old tx since reads.now.words → result ≡ true }
+        ensures sound { (count : ℕ) → specs.Sound_pages self.old count → tx < count → specs.Sound_pages self.new count }
+        ensures reads {
+            (count : ℕ) → specs.Sound_pages self.old count → tx < count
+              → (r : ℕ) → specs.filed_in self.new r ≡ cond (eqb r tx) reads.now.words (specs.filed_in self.old r)
+        }
+        ensures noted {
+            (count : ℕ) → specs.Sound_pages self.old count → tx < count
+              → specs.notes_in self.new ≡ specs.with_note tx touched.now (specs.notes_in self.old)
+        }
+    {
+        let overtaken = self.overtaken(tx, since, reads);
+        let from = self.words.len();
+        self.words.extend_from_slice(&reads.words);
+        let to = self.words.len();
+        self.reads[tx as usize] = Span { from, to };
+        if self.top < tx as usize + 1 {
+            self.top = tx as usize + 1;
+        }
+        self.note(tx, touched);
+        overtaken
+    }
+
+    pub fn readers(&self, tx: u32, touched: &[u64], doubtful: &mut Vec<u32>)
+        ensures named {
+            (count : ℕ) → specs.Sound_pages self.now count → (r : ℕ) → tx < r → r < count
+              → specs.hits (specs.filed_in self.now r) touched.now ≡ true → specs.among r doubtful.new
+        }
+        ensures later {
+            (count : ℕ) → specs.Sound_pages self.now count → (r : ℕ) → specs.among r doubtful.new → specs.among r doubtful.old ⊎ ((tx < r) × (r < count))
+        }
+    {
+        if touched.len() == 0 {
+            return;
+        }
+        let mut reader = tx as usize + 1;
+        while reader < self.top {
+            let span = self.reads[reader];
+            if holds_any(&self.words[span.from..span.to], touched) {
+                doubtful.push(reader as u32);
+            }
+            reader += 1;
+        }
+    }
+}

@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sched.crate.given use
-    checking-check_reads-given, credits-impl-Credits-find-given, credits-impl-Credits-promote-given, credits-impl-Credits-range-given, credits-new_chunk-given,
+    naming-keys_read-given, pages-holds_any-given, pages-impl-Pages-overtaken-given, pages-impl-Pages-readers-given, pages-impl-Reads-of-given, checking-check_reads-given, credits-impl-Credits-find-given, credits-impl-Credits-promote-given, credits-impl-Credits-range-given, credits-new_chunk-given,
     scheduler-impl-Scheduler-new-given, scheduler-impl-Scheduler-resume_after-given,
     scheduler-impl-Scheduler-settle_kept-given, scheduler-impl-Scheduler-next_task-given,
     scheduler-impl-Scheduler-doubt_all-given, scheduler-impl-Scheduler-resume-given,
@@ -16,9 +16,13 @@ from Rattle.sched.specs.Scheduling use
     Fit, Resting, Skipped, Tame, all_below, doubt_all, doubt_span, moved_to, rested, resume, settle_span, wake_all
 from Rattle.sched.types.scheduler-Status use Ready
 from Rattle.sched.specs use Ordered, before, plus, settle, since, total
-from Rattle.sched.types use timeline-Entry as Entry
+from Rattle.sched.types use pages-Span as Span, timeline-Entry as Entry
+from Rattle.sched.specs.Lemmas.Naming use Accounts_named, Guards_named, Last_named, Slots_named
+from Rattle.sched.specs.Naming use Named
+from Rattle.sched.specs.Filing use cut, filed_in, hits, spots
+from Rattle.sched.specs.Working use among
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use [], Some, false, length, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use [], Some, false, true, ◌≢◌, ◌⊎◌, length, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from native.List use drop, get_elem?, get_or, replicate
 
 abbrev pub timeline-impl-Timeline-lower_bound {𝓁} : timeline-impl-Timeline-lower_bound-given {𝓁, _}
@@ -157,4 +161,41 @@ credits-impl-Credits-range = record {
         ≡ sum_from (paid_to (take (now.position + 1) now.self.now.chunks)) now.from (now.to - now.from)) × (value now.credited.sum < 2 ^ 256));
   loop-position-measure = λ now. length now.self.chunks - now.position;
   loop-bits-measure = λ now. now.bits;
+}
+
+abbrev pub pages-impl-Reads-of {𝓁} : pages-impl-Reads-of-given {𝓁, _}
+pages-impl-Reads-of = record {
+  loop-index = λ now.
+    (length now.words ≡ now.count)
+    × ((i k : ℕ) → i < now.index → get_elem? now.keys.now i ≡ Some k → (spots now.words k ≡ true) × (length now.words ≢ 0));
+}
+
+abbrev pub pages-holds_any {𝓁} : pages-holds_any-given {𝓁, _}
+pages-holds_any = record { loop-index = λ now. (i k : ℕ) → i < now.index → get_elem? now.keys.now i ≡ Some k → spots now.words.now k ≡ false; }
+
+abbrev pub pages-impl-Pages-overtaken {𝓁} : pages-impl-Pages-overtaken-given {𝓁, _}
+pages-impl-Pages-overtaken = record {
+  loop-index = λ now.
+    (i : ℕ) (n : ℕ × Span) → now.since ≤ i → i < now.index → get_elem? now.self.now.notes i ≡ Some n → n.0 < now.tx
+      → hits now.reads.now.words (cut now.self.now.keys n.1) ≡ false;
+}
+
+abbrev pub pages-impl-Pages-readers {𝓁} : pages-impl-Pages-readers-given {𝓁, _}
+pages-impl-Pages-readers = record {
+  loop-reader = λ now.
+    (now.tx < now.reader)
+    × (now.self.now.top ≤ 2 ^ 32 → (r : ℕ) → now.tx < r → r < now.reader → hits (filed_in now.self.now r) now.touched.now ≡ true → r < now.self.now.top → among r now.doubtful.old)
+    × (now.self.now.top ≤ 2 ^ 32 → (r : ℕ) → among r now.doubtful.old → among r now.args.doubtful.old ⊎ ((now.tx < r) × (r < now.self.now.top)));
+}
+
+abbrev pub naming-keys_read {𝓁} : (g : _) → naming-keys_read-given {𝓁, _} g
+naming-keys_read g = record {
+  loop-index = λ now. (it : Named) → g.H-Hashes.named now.args.hashes.now ≡ Some it → Accounts_named it now.args.reads.now.accounts now.index now.keys;
+  loop-next = λ now. (it : Named) → g.H-Hashes.named now.args.hashes.now ≡ Some it
+      → Accounts_named it now.args.reads.now.accounts (length now.args.reads.now.accounts) now.keys × Slots_named it now.args.reads.now.storage now.next now.keys
+        × Last_named it now.last now.keys;
+  loop-at = λ now. (it : Named) → g.H-Hashes.named now.args.hashes.now ≡ Some it
+      → Accounts_named it now.args.reads.now.accounts (length now.args.reads.now.accounts) now.keys
+        × Slots_named it now.args.reads.now.storage (length now.args.reads.now.storage) now.keys
+        × Guards_named it now.args.guards.now now.at now.keys × Last_named it now.last now.keys;
 }

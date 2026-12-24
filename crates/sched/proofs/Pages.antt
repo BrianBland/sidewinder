@@ -1,0 +1,349 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Pages ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.sched.crate.needs use
+    pages-holds_any-returns-goal, pages-holds_any-returns-then-holds-goal, pages-impl-Pages-file-returns-clause-noted-goal,
+    pages-impl-Pages-file-returns-clause-reads-goal, pages-impl-Pages-file-returns-clause-sound-goal, pages-impl-Pages-note-returns-clause-noted-goal,
+    pages-impl-Pages-note-returns-clause-sound-goal, pages-impl-Pages-overtaken-returns-goal, pages-impl-Pages-overtaken-loop-index-preserved-goal, pages-impl-Pages-readers-loop-reader-init-goal,
+    pages-impl-Pages-readers-loop-reader-preserved-goal, pages-impl-Pages-readers-returns-clause-named-goal, pages-impl-Pages-readers-returns-clause-later-goal,
+    pages-impl-Reads-of-loop-index-preserved-goal, pages-impl-Reads-of-returns-goal, pages-place-returns-goal
+from Rattle.sched.specs.Filing use Sound_pages, any_spotted, cut, filed_in, filter_at, hits, marks_of, noted_in, notes_in, spots, with_note, word_of
+from Rattle.sched.specs.Lemmas.Filing use
+    among_end, among_kept, among_new, cut_grown, cut_new, filter_made, hits_none, hits_some, none_spotted, noted_grown, noted_more, spot_new, spot_stays, spotted_at
+from Rattle.sched.specs.Working use among
+from Rattle.sched.types use pages-Pages as Pages, pages-Span as Span
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, inl, inr, leb, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, two-pow-lt-two-pow
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from native.Nat use mod-eq_of_lt
+from native.List use drop, get_elem?, get_or, length-append, length-set, set, take
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+wrote : {old given new : List ℕ} → Appends Equal old given new → new ≡ old ++ given
+wrote is = equal_appends is
+
+in_reach : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → i < length xs
+in_reach [] _ _ bad = absurd (grind only bad)
+in_reach (_ ∷ _) zero _ _ = omega
+in_reach (_ ∷ xs) (suc i) x at = omega (in_reach xs i x at)
+
+is_or : (words : List ℕ) (i x : ℕ) → get_elem? words i ≡ Some x → get_or words i 0 ≡ x
+is_or [] _ _ bad = absurd (grind only bad)
+is_or (_ ∷ _) zero _ at = some-injective _ _ at
+is_or (_ ∷ words) (suc i) x at = is_or words i x at
+
+set_get : {A : Type 0} (l : List A) (at : ℕ) (v : A) (i : ℕ) → at < length l → get_elem? (set l at v) i ≡ cond (eqb i at) (Some v) (get_elem? l i)
+set_get [] _ _ _ bad = absurd (omega only bad)
+set_get (_ ∷ _) zero _ zero _ = refl
+set_get (_ ∷ l) zero v (suc i) _ = ap (λ b. cond b (Some v) (get_elem? l i)) (the_no i)
+  where
+    the_no : (i : ℕ) → false ≡ eqb (suc i) 0
+    the_no i = grind
+set_get (x ∷ _) (suc at) v zero _ = ap (λ b. cond b (Some v) (Some x)) (the_no at)
+  where
+    the_no : (i : ℕ) → false ≡ eqb 0 (suc i)
+    the_no i = grind
+set_get (_ ∷ l) (suc at) v (suc i) less = set_get l at v i (omega only less) ∙ ap (λ b. cond b (Some v) (get_elem? l i)) (the_same i at)
+  where
+    the_same : (i at : ℕ) → eqb i at ≡ eqb (suc i) (suc at)
+    the_same i at = grind
+
+end_get : {A : Type 0} (l : List A) (v : A) (i : ℕ) (x : A) → get_elem? (l ++ [ v ]) i ≡ Some x → (get_elem? l i ≡ Some x) ⊎ (x ≡ v)
+end_get [] _ zero _ at = inr (sym (some-injective _ _ at))
+end_get [] _ (suc _) _ bad = absurd (grind only bad)
+end_get (_ ∷ _) _ zero _ at = inl at
+end_get (_ ∷ l) v (suc i) x at = end_get l v i x at
+
+roomy : (size : PointerSize) → 2 ^ 32 ≤ 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]
+roomy bits32 = omega
+roomy bits64 = omega
+
+fits : (target : Target) (key : ℕ) → key < 2 ^ 64 → key / 2 ^ 32 % address_space target ≡ word_of key
+fits target key small = mod-eq_of_lt (omega (small, roomy target.pointer_size))
+
+pub pages-place-returns {𝓁} : pages-place-returns-goal {𝓁}
+pages-place-returns known = (fits known.target known.args.key known.ranges.key, ap2 bit_or (ap2 bit_or (one known.args.key known.shl.passed) (one (known.args.key / 2 ^ 6) known.shl-2.passed)) (one (known.args.key / 2 ^ 12) known.shl-3.passed))
+  where
+    ap2 : (f : ℕ → ℕ → ℕ) {a b c d : ℕ} → a ≡ b → c ≡ d → f a c ≡ f b d
+    ap2 f {a} {b} {c} {d} one two = ap (λ x. f x c) one ∙ ap (f b) two
+    small : (n : ℕ) → n < 64 → 1 * 2 ^ n % 2 ^ 64 ≡ 2 ^ n
+    small n less = let low = two-pow-lt-two-pow n 64 less in omega (low)
+    one : (key : ℕ) → bit_and key 63 < 64 → 1 * 2 ^ bit_and key 63 % 2 ^ 64 ≡ 2 ^ (key % 64)
+    one key less = small (bit_and key 63) less ∙ ap (λ n. 2 ^ n) (bit_and-two-pow-sub-one 6 key)
+
+pub pages-impl-Reads-of-loop-index-preserved {𝓁} : pages-impl-Reads-of-loop-index-preserved-goal {𝓁}
+pages-impl-Reads-of-loop-index-preserved known =
+    (ap length now_is ∙ length-set words at v ∙ size, λ i k less there. elim (split i k less there) [
+        inl it ↦ (ap (λ l. spots l k) now_is ∙ spot_stays words at bits k within (known.loop-index.invariant.1 i k it there).0, some)
+        | inr is ↦ (ap (λ l. spots l k) now_is ∙ subst (λ k. spots (set words at v) k ≡ true) (sym is) fresh, some)
+      ])
+  where
+    words : List ℕ
+    words = known.loop-index.words
+    key : ℕ
+    key = known.element-keys.value
+    bits : ℕ
+    bits = marks_of key
+    size : length words ≡ known.next_power_of_two-count.result
+    size = known.loop-index.invariant.0
+    at : ℕ
+    at = bit_and (word_of key) (length words - 1)
+    v : ℕ
+    v = bit_or (get_or words at 0) bits
+    at_is : bit_and known.place-word.result.0 (known.next_power_of_two-count.result - 1) ≡ at
+    at_is = ap (λ w. bit_and w (known.next_power_of_two-count.result - 1)) known.place-word.ensures.value.0 ∙ ap (λ n. bit_and (word_of key) (n - 1)) (sym size)
+    value_is : get_or words at 0 ≡ known.element-value.value
+    value_is = is_or words at known.element-value.value
+      (ap (λ l. get_elem? l at) (sym known.deref_mut.ensures.before) ∙ ap (get_elem? known.deref_mut.result.old) (sym at_is) ∙ known.element-value.is)
+    now_is : known.borrow-deref_mut.new ≡ set words at v
+    now_is = sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l (bit_and known.place-word.result.0 (known.next_power_of_two-count.result - 1)) (bit_or known.element-value.value known.place-word.result.1)) known.deref_mut.ensures.before
+      ∙ ap (λ i. set words i (bit_or known.element-value.value known.place-word.result.1)) at_is
+      ∙ ap (λ m. set words at (bit_or known.element-value.value m)) known.place-word.ensures.value.1 ∙ ap (λ x. set words at (bit_or x bits)) (sym value_is)
+    within : at < length words
+    within = subst (λ i. i < length words) at_is (omega (known.check_bound-2.ensures.value, ap length known.deref_mut.ensures.before))
+    some : length known.borrow-deref_mut.new ≢ 0
+    some none = omega (none, ap length now_is, length-set words at v, within)
+    fresh : spots (set words at v) key ≡ true
+    fresh = spot_new words key within
+    split : (i k : ℕ) → i < known.index.result → get_elem? known.args.keys.now i ≡ Some k → (i < known.loop-index.index) ⊎ (k ≡ key)
+    split i k less there = go (eqb i known.loop-index.index) refl
+      where
+        go : (b : Bool) → eqb i known.loop-index.index ≡ b → (i < known.loop-index.index) ⊎ (k ≡ key)
+        go true e = inr (some-injective _ _ (sym there ∙ ap (get_elem? known.args.keys.now) (the_same e) ∙ known.element-keys.is))
+          where
+            the_same : eqb i known.loop-index.index ≡ true → i ≡ known.loop-index.index
+            the_same e = grind only e
+        go false e = inl (grind only (e, less, known.index.is))
+
+pub pages-impl-Reads-of-returns {𝓁} : pages-impl-Reads-of-returns-goal {𝓁}
+pages-impl-Reads-of-returns known touched =
+    filter_made known.loop-index.words known.args.keys.now touched (λ i k there.
+      known.loop-index.invariant.1 i k (omega (in_reach known.args.keys.now i k there, known.loop-index-test.is, known.len-2.ensures.value)) there)
+
+pub pages-holds_any-returns-then-holds {𝓁} : pages-holds_any-returns-then-holds-goal {𝓁}
+pages-holds_any-returns-then-holds known =
+    sym (hits_some known.args.words.now known.args.keys.now (λ none. known.if-len-eq0.is (known.len.ensures.value ∙ none))
+      ∙ spotted_at known.args.words.now known.args.keys.now known.loop-index.index known.element-keys.value known.element-keys.is (sym known.holds.ensures.value ∙ known.if-holds.is))
+
+pub pages-holds_any-returns {𝓁} : pages-holds_any-returns-goal {𝓁}
+pages-holds_any-returns known =
+    sym (hits_some known.args.words.now known.args.keys.now (λ none. known.if-len-eq0.is (known.len.ensures.value ∙ none))
+      ∙ none_spotted known.args.words.now known.args.keys.now (λ i k there.
+          known.loop-index.invariant i k (omega (in_reach known.args.keys.now i k there, known.loop-index-test.is, known.len-2.ensures.value)) there))
+
+-- To note keys that are there.
+noted : (p : Pages) (tx from to : ℕ) (touched keys : List ℕ) (notes : List (ℕ × Span)) (count : ℕ)
+    → keys ≡ p.keys ++ touched → from ≡ length p.keys → to ≡ length keys → notes ≡ p.notes ++ [ (tx, record { from = from; to = to }) ] → Sound_pages p count
+    → Sound_pages (record p { notes = notes; keys = keys }) count × (noted_in keys notes ≡ (tx, touched) ∷ notes_in p)
+noted p tx from to touched keys notes count keys_is from_is to_is notes_is sound =
+    (record {
+        size = sound.size; small = sound.small; top = sound.top; high = sound.high; reads = sound.reads;
+        notes = λ i n there. elim (end_get p.notes (tx, record { from = from; to = to }) i n (ap (λ l. get_elem? l i) (sym notes_is) ∙ there)) [
+            inl old ↦ omega (sound.notes i n old, ap length keys_is, length-append p.keys touched)
+            | inr is ↦ subst (λ n. n.1.to ≤ length keys) (sym is) (omega to_is)
+          ]
+      },
+      ap (noted_in keys) notes_is ∙ noted_more keys p.notes (tx, record { from = from; to = to })
+        ∙ ap (λ c. (tx, c) ∷ noted_in keys p.notes) (ap (λ k. cut k (record { from = from; to = to })) keys_is ∙ cut_new p.keys touched (record { from = from; to = to }) from_is (to_is ∙ ap length keys_is))
+        ∙ ap (λ k. (tx, touched) ∷ noted_in k p.notes) keys_is ∙ ap (λ l. (tx, touched) ∷ l) (noted_grown p.keys touched p.notes sound.notes))
+
+some_noted : (tx : ℕ) (touched : List ℕ) (notes : List (ℕ × List ℕ)) → ¬ (length touched ≡ 0) → with_note tx touched notes ≡ (tx, touched) ∷ notes
+some_noted _ [] _ none = absurd (none refl)
+some_noted _ (_ ∷ _) _ _ = refl
+
+none_noted : (tx : ℕ) (touched : List ℕ) (notes : List (ℕ × List ℕ)) → length touched ≡ 0 → with_note tx touched notes ≡ notes
+none_noted _ [] _ _ = refl
+none_noted _ (_ ∷ _) _ bad = absurd (omega only bad)
+
+pub pages-impl-Pages-note-returns-clause-sound {𝓁} : pages-impl-Pages-note-returns-clause-sound-goal {𝓁}
+pages-impl-Pages-note-returns-clause-sound known count sound =
+    subst (λ p. Sound_pages p count) (sym known.end-self) (elim known.if-len-ne0.branch [
+        inl way ↦
+          (noted known.args.self.old known.args.tx way.len-from.result way.len-then-len-ne0.result known.args.touched.now known.if-len-ne0.self-keys known.if-len-ne0.self-notes count
+            (way.self-keys-is ∙ wrote way.extend_from_slice.ensures.value) way.len-from.ensures.value (way.len-then-len-ne0.ensures.value ∙ ap length (sym way.self-keys-is))
+            (way.self-notes-is ∙ way.push.ensures.value) sound).0
+        | inr way ↦
+          subst (λ n. Sound_pages (record known.args.self.old { notes = n; keys = known.if-len-ne0.self-keys }) count) (sym way.self-notes-is)
+            (subst (λ k. Sound_pages (record known.args.self.old { keys = k }) count) (sym way.self-keys-is) sound)
+      ])
+
+pub pages-impl-Pages-note-returns-clause-noted {𝓁} : pages-impl-Pages-note-returns-clause-noted-goal {𝓁}
+pages-impl-Pages-note-returns-clause-noted known count sound =
+    ap notes_in known.end-self ∙ elim known.if-len-ne0.branch [
+        inl way ↦
+          (noted known.args.self.old known.args.tx way.len-from.result way.len-then-len-ne0.result known.args.touched.now known.if-len-ne0.self-keys known.if-len-ne0.self-notes count
+            (way.self-keys-is ∙ wrote way.extend_from_slice.ensures.value) way.len-from.ensures.value (way.len-then-len-ne0.ensures.value ∙ ap length (sym way.self-keys-is))
+            (way.self-notes-is ∙ way.push.ensures.value) sound).1
+            ∙ sym (some_noted known.args.tx known.args.touched.now (notes_in known.args.self.old) (λ none. way.if-len-ne0.is (known.len.ensures.value ∙ none)))
+        | inr way ↦
+          ap (noted_in known.if-len-ne0.self-keys) way.self-notes-is ∙ ap (λ k. noted_in k known.args.self.old.notes) way.self-keys-is
+            ∙ sym (none_noted known.args.tx known.args.touched.now (notes_in known.args.self.old) (sym known.len.ensures.value ∙ way.if-len-ne0.is))
+      ]
+
+pub pages-impl-Pages-overtaken-loop-index-preserved {𝓁} : pages-impl-Pages-overtaken-loop-index-preserved-goal {𝓁}
+pages-impl-Pages-overtaken-loop-index-preserved known i n since less there early = go (eqb i known.loop-index.index) refl
+  where
+    now : ℕ × Span
+    now = known.element-value.value
+    here : get_elem? known.args.self.now.notes known.loop-index.index ≡ Some now
+    here = ap (λ l. get_elem? l known.loop-index.index) (sym known.deref.ensures.value) ∙ known.element-value.is
+    missed : now.0 < known.args.tx → hits known.args.reads.now.words (cut known.args.self.now.keys now.1) ≡ false
+    missed early = elim known.not-then-earlier-tx.branch [
+        inl way ↦ absurd (omega (way.if-earlier-tx.is, early))
+        | inr way ↦
+          ap (λ w. hits w (cut known.args.self.now.keys now.1)) (sym way.deref-then-earlier-tx.ensures.value)
+            ∙ ap (hits way.deref-then-earlier-tx.result.now) (ap (λ k. cut k now.1) (sym way.deref-then-earlier-tx-2.ensures.value) ∙ sym way.checked_subslice.ensures.picks)
+            ∙ sym way.holds_any.ensures.value ∙ way.if-holds_any.is
+      ]
+    go : (b : Bool) → eqb i known.loop-index.index ≡ b → hits known.args.reads.now.words (cut known.args.self.now.keys n.1) ≡ false
+    go true e =
+        let is : n ≡ now = some-injective _ _ (sym there ∙ ap (get_elem? known.args.self.now.notes) (the_same e) ∙ here) in
+        ap (λ n. hits known.args.reads.now.words (cut known.args.self.now.keys n.1)) is ∙ missed (subst (λ n. n.0 < known.args.tx) is early)
+      where
+        the_same : eqb i known.loop-index.index ≡ true → i ≡ known.loop-index.index
+        the_same e = grind only e
+    go false e = known.loop-index.invariant i n since (grind only (e, less, known.index-2.is)) there early
+
+pub pages-impl-Pages-overtaken-returns {𝓁} : pages-impl-Pages-overtaken-returns-goal {𝓁}
+pages-impl-Pages-overtaken-returns known (i, n, since, there, early, hit) =
+    let less : i < known.loop-index.index = omega (in_reach known.args.self.now.notes i n there, known.loop-index-test.is, known.len.ensures.value) in
+    absurd (grind only (sym hit ∙ known.loop-index.invariant i n since less there early))
+
+pub pages-impl-Pages-readers-loop-reader-init {𝓁} : pages-impl-Pages-readers-loop-reader-init-goal {𝓁}
+pages-impl-Pages-readers-loop-reader-init known =
+    (omega (known.reader.is), λ _ r after less _ _. absurd (omega (after, less, known.reader.is)), λ _ r at. inl at)
+
+pub pages-impl-Pages-readers-loop-reader-preserved {𝓁} : pages-impl-Pages-readers-loop-reader-preserved-goal {𝓁}
+pages-impl-Pages-readers-loop-reader-preserved known =
+    (omega (known.reader-2.is, known.loop-reader.invariant.0),
+      λ small r after less hit under. elim known.if-holds_any.branch [
+          inl way ↦ subst (among r) (sym (way.doubtful-is ∙ way.push.ensures.value)) (elim (split r less) [
+              inl it ↦ among_kept r (reader % 2 ^ 32) known.loop-reader.doubtful (known.loop-reader.invariant.1 small r after it hit under)
+              | inr is ↦ subst (λ x. among x (known.loop-reader.doubtful ++ [ reader % 2 ^ 32 ])) (fits small ∙ sym is) (among_new (reader % 2 ^ 32) known.loop-reader.doubtful)
+            ])
+          | inr way ↦ subst (among r) (sym way.doubtful-is) (elim (split r less) [
+              inl it ↦ known.loop-reader.invariant.1 small r after it hit under
+              | inr is ↦ absurd (grind only (sym (sym (ap (λ r. hits (filed_in p r) known.args.touched.now) is) ∙ hit) ∙ filter_is ∙ sym known.holds_any.ensures.value ∙ way.if-holds_any.is))
+            ])
+        ],
+      λ small r at. elim known.if-holds_any.branch [
+          inl way ↦ elim (among_end r (reader % 2 ^ 32) known.loop-reader.doubtful (subst (among r) (way.doubtful-is ∙ way.push.ensures.value) at)) [
+              inl it ↦ known.loop-reader.invariant.2 small r it
+              | inr is ↦ inr (omega (is, fits small, known.loop-reader.invariant.0), omega (is, fits small, known.loop-reader-test.is))
+            ]
+          | inr way ↦ known.loop-reader.invariant.2 small r (subst (among r) way.doubtful-is at)
+        ])
+  where
+    p : Pages
+    p = known.args.self.now
+    reader : ℕ
+    reader = known.loop-reader.reader
+    fits : p.top ≤ 2 ^ 32 → reader % 2 ^ 32 ≡ reader
+    fits small = omega (small, known.loop-reader-test.is)
+    filter_is : hits (filed_in p reader) known.args.touched.now ≡ hits known.checked_subslice.result.now known.args.touched.now
+    filter_is =
+      ap (λ s. hits (filter_at p.words s) known.args.touched.now) (ap (λ l. get_elem? l reader) (sym known.deref.ensures.value) ∙ known.element-value.is)
+        ∙ ap (λ w. hits w known.args.touched.now) (ap (λ l. cut l known.element-value.value) (sym known.deref-2.ensures.value) ∙ sym known.checked_subslice.ensures.picks)
+    split : (r : ℕ) → r < known.reader-2.result → (r < reader) ⊎ (r ≡ reader)
+    split r less = go (eqb r reader) refl
+      where
+        go : (b : Bool) → eqb r reader ≡ b → (r < reader) ⊎ (r ≡ reader)
+        go true e = inr (grind only e)
+        go false e = inl (grind only (e, less, known.reader-2.is))
+
+pub pages-impl-Pages-readers-returns-clause-named {𝓁} : pages-impl-Pages-readers-returns-clause-named-goal {𝓁}
+pages-impl-Pages-readers-returns-clause-named known count sound r after _ hit =
+    subst (among r) (sym known.end-doubtful) (known.loop-reader.invariant.1 (omega (sound.top, sound.small)) r after (omega (under, known.loop-reader-test.is)) hit under)
+  where
+    under : r < known.args.self.now.top
+    under = go (leb known.args.self.now.top r) refl
+      where
+        go : (b : Bool) → leb known.args.self.now.top r ≡ b → r < known.args.self.now.top
+        go true e = absurd (grind only (sym hit ∙ ap (λ w. hits w known.args.touched.now) (sound.high r (the_low e))))
+          where
+            the_low : leb known.args.self.now.top r ≡ true → known.args.self.now.top ≤ r
+            the_low e = grind only e
+        go false e = grind only e
+
+pub pages-impl-Pages-readers-returns-clause-later {𝓁} : pages-impl-Pages-readers-returns-clause-later-goal {𝓁}
+pages-impl-Pages-readers-returns-clause-later known count sound r at =
+    elim (known.loop-reader.invariant.2 (omega (sound.top, sound.small)) r (subst (among r) known.end-doubtful at)) [
+        inl it ↦ inl it
+        | inr it ↦ inr (it.0, omega (it.1, sound.top))
+      ]
+
+-- The pages after the filter is filed, before the note.
+filed : (p : Pages) (tx from to top : ℕ) (filter words : List ℕ) (spans : List Span) (count : ℕ)
+    → words ≡ p.words ++ filter → from ≡ length p.words → to ≡ length words → spans ≡ set p.reads tx (record { from = from; to = to })
+    → (top ≡ tx + 1) × (p.top < tx + 1) ⊎ (top ≡ p.top) × (tx + 1 ≤ p.top) → Sound_pages p count → tx < count
+    → Sound_pages (record p { reads = spans; top = top; words = words }) count
+      × ((r : ℕ) → filter_at words (get_elem? spans r) ≡ cond (eqb r tx) filter (filed_in p r))
+filed p tx from to top filter words spans count words_is from_is to_is spans_is top_is sound less =
+    (record {
+        size = ap length spans_is ∙ length-set p.reads tx new ∙ sound.size; small = sound.small;
+        top = elim top_is [ inl it ↦ omega (it.0, less) | inr it ↦ omega (it.0, sound.top) ];
+        high = λ r past. now r ∙ ap (λ b. cond b filter (filed_in p r)) (other r past) ∙ sound.high r (elim top_is [ inl it ↦ omega (it.0, it.1, past) | inr it ↦ omega (it.0, past) ]);
+        reads = λ r s there. go r s there (eqb r tx) refl;
+        notes = sound.notes
+      }, now)
+  where
+    new : Span
+    new = record { from = from; to = to }
+    grown : length words ≡ length p.words + length filter
+    grown = ap length words_is ∙ length-append p.words filter
+    at : (r : ℕ) → get_elem? spans r ≡ cond (eqb r tx) (Some new) (get_elem? p.reads r)
+    at r = ap (λ l. get_elem? l r) spans_is ∙ set_get p.reads tx new r (omega (less, sound.size))
+    other : (r : ℕ) → top ≤ r → eqb r tx ≡ false
+    other r past = the_other (elim top_is [ inl it ↦ omega (it.0, past) | inr it ↦ omega (it.0, it.1, past) ])
+      where
+        the_other : tx < r → eqb r tx ≡ false
+        the_other over = grind only over
+    keep : (s : Option Span) → ((x : Span) → s ≡ Some x → x.to ≤ length p.words) → filter_at words s ≡ filter_at p.words s
+    keep None _ = refl
+    keep (Some x) fits = ap (λ w. cut w x) words_is ∙ cut_grown p.words filter x (fits x refl)
+    now : (r : ℕ) → filter_at words (get_elem? spans r) ≡ cond (eqb r tx) filter (filed_in p r)
+    now r = ap (filter_at words) (at r) ∙ one (eqb r tx)
+      where
+        one : (b : Bool) → filter_at words (cond b (Some new) (get_elem? p.reads r)) ≡ cond b filter (filed_in p r)
+        one true = ap (λ w. cut w new) words_is ∙ cut_new p.words filter new from_is (to_is ∙ ap length words_is)
+        one false = keep (get_elem? p.reads r) (sound.reads r)
+    go : (r : ℕ) (s : Span) → get_elem? spans r ≡ Some s → (b : Bool) → eqb r tx ≡ b → s.to ≤ length words
+    go r s there true e = subst (λ s. s.to ≤ length words) (some-injective _ _ (sym (at r ∙ ap (λ b. cond b (Some new) (get_elem? p.reads r)) e) ∙ there)) (omega to_is)
+    go r s there false e =
+        omega (sound.reads r s (sym (at r ∙ ap (λ b. cond b (Some new) (get_elem? p.reads r)) e) ∙ there), grown)
+
+pub pages-impl-Pages-file-returns-clause-sound {𝓁} : pages-impl-Pages-file-returns-clause-sound-goal {𝓁}
+pages-impl-Pages-file-returns-clause-sound known count sound less = known.note.ensures.sound count step.0
+  where
+    step : Sound_pages (record known.args.self.old { reads = known.borrow-deref_mut.new; top = known.if-top-add.self-top; words = known.borrow-extend_from_slice.new }) count
+      × ((r : ℕ) → filter_at known.borrow-extend_from_slice.new (get_elem? known.borrow-deref_mut.new r) ≡ cond (eqb r known.args.tx) known.args.reads.now.words (filed_in known.args.self.old r))
+    step = filed known.args.self.old known.args.tx known.len-from.result known.len-to.result known.if-top-add.self-top known.args.reads.now.words known.borrow-extend_from_slice.new known.borrow-deref_mut.new count
+      (wrote known.extend_from_slice.ensures.value ∙ ap (λ l. known.args.self.old.words ++ l) known.deref.ensures.value) known.len-from.ensures.value known.len-to.ensures.value
+      (sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l known.args.tx (record { from = known.len-from.result; to = known.len-to.result })) known.deref_mut.ensures.before)
+      (elim known.if-top-add.branch [ inl way ↦ inl (way.self-top-is, way.if-top-add.is) | inr way ↦ inr (way.self-top-is, way.if-top-add.is) ]) sound less
+
+pub pages-impl-Pages-file-returns-clause-reads {𝓁} : pages-impl-Pages-file-returns-clause-reads-goal {𝓁}
+pages-impl-Pages-file-returns-clause-reads known count sound less r = known.note.ensures.reads r ∙ step.1 r
+  where
+    step : Sound_pages (record known.args.self.old { reads = known.borrow-deref_mut.new; top = known.if-top-add.self-top; words = known.borrow-extend_from_slice.new }) count
+      × ((r : ℕ) → filter_at known.borrow-extend_from_slice.new (get_elem? known.borrow-deref_mut.new r) ≡ cond (eqb r known.args.tx) known.args.reads.now.words (filed_in known.args.self.old r))
+    step = filed known.args.self.old known.args.tx known.len-from.result known.len-to.result known.if-top-add.self-top known.args.reads.now.words known.borrow-extend_from_slice.new known.borrow-deref_mut.new count
+      (wrote known.extend_from_slice.ensures.value ∙ ap (λ l. known.args.self.old.words ++ l) known.deref.ensures.value) known.len-from.ensures.value known.len-to.ensures.value
+      (sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l known.args.tx (record { from = known.len-from.result; to = known.len-to.result })) known.deref_mut.ensures.before)
+      (elim known.if-top-add.branch [ inl way ↦ inl (way.self-top-is, way.if-top-add.is) | inr way ↦ inr (way.self-top-is, way.if-top-add.is) ]) sound less
+
+pub pages-impl-Pages-file-returns-clause-noted {𝓁} : pages-impl-Pages-file-returns-clause-noted-goal {𝓁}
+pages-impl-Pages-file-returns-clause-noted known count sound less = known.note.ensures.noted count step.0
+  where
+    step : Sound_pages (record known.args.self.old { reads = known.borrow-deref_mut.new; top = known.if-top-add.self-top; words = known.borrow-extend_from_slice.new }) count
+      × ((r : ℕ) → filter_at known.borrow-extend_from_slice.new (get_elem? known.borrow-deref_mut.new r) ≡ cond (eqb r known.args.tx) known.args.reads.now.words (filed_in known.args.self.old r))
+    step = filed known.args.self.old known.args.tx known.len-from.result known.len-to.result known.if-top-add.self-top known.args.reads.now.words known.borrow-extend_from_slice.new known.borrow-deref_mut.new count
+      (wrote known.extend_from_slice.ensures.value ∙ ap (λ l. known.args.self.old.words ++ l) known.deref.ensures.value) known.len-from.ensures.value known.len-to.ensures.value
+      (sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l known.args.tx (record { from = known.len-from.result; to = known.len-to.result })) known.deref_mut.ensures.before)
+      (elim known.if-top-add.branch [ inl way ↦ inl (way.self-top-is, way.if-top-add.is) | inr way ↦ inr (way.self-top-is, way.if-top-add.is) ]) sound less

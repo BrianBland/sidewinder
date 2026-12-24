@@ -1,12 +1,13 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, take_next
-from Rattle.sched.specs use From, Ordered, before, latest, placed, plus, settle, since, swept, told, written
+from Rattle.sched.specs use From, Ordered, amounts, of, or_entry, before, latest, placed, plus, settle, since, swept, told, written
 from Rattle.sched.types use timeline-Entry as Entry
 from Rattle.u256.specs use value
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, not, refl, take, true, ℕ, ◌%◌, ◌&&◌,
     ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use elements, get_elem?, lengths, set
+from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub at_least : (t : ℕ) (es : List Entry) (i : ℕ) (e : Entry) → From t es → get_elem? es i ≡ Some e → t + i ≤ e.tx
@@ -188,6 +189,30 @@ set_told (z ∷ es) zero x y at a b c =
 set_told (z ∷ es) (suc i) x y at a b c =
     let rest : told (set es i y) ≡ told es = set_told es i x y (grind only at) a b c in
     grind only rest
+
+pub set_amounts : (es : List Entry) (i : ℕ) (x y : Entry)
+    → get_elem? es i ≡ Some x → y.tx ≡ x.tx → y.delta ≡ x.delta → value y.value ≡ value x.value → amounts (set es i y) ≡ amounts es
+set_amounts [] _ _ _ bad _ _ _ = absurd (grind only bad)
+set_amounts (_ ∷ es) zero x y at a b c =
+    ap (λ t. (t, y.delta, value y.value) ∷ amounts es) a ∙ ap (λ d. (x.tx, d, value y.value) ∷ amounts es) b ∙ ap (λ v. (x.tx, x.delta, v) ∷ amounts es) c
+      ∙ ap (λ e. (e.tx, e.delta, value e.value) ∷ amounts es) (sym (some-injective _ _ at))
+set_amounts (z ∷ es) (suc i) x y at a b c = ap (λ l. (z.tx, z.delta, value z.value) ∷ l) (set_amounts es i x y at a b c)
+
+amount_in : ℕ → List (ℕ × Bool × ℕ) → ℕ
+amount_in _ [] = 0
+amount_in t (e ∷ rest) = cond (eqb e.0 t) e.2 (amount_in t rest)
+
+amount_is : (t : ℕ) (es : List Entry) → or_entry 0 (of t es) ≡ amount_in t (amounts es)
+unfolding amount_in
+amount_is _ [] = refl
+amount_is t (e ∷ es) = go (eqb e.tx t) (amount_is t es)
+  where
+    go : (b : Bool) → or_entry 0 (of t es) ≡ amount_in t (amounts es) → or_entry 0 (cond b (Some e) (of t es)) ≡ cond b (value e.value) (amount_in t (amounts es))
+    go true _ = refl
+    go false more = more
+
+pub same_amounts : (t : ℕ) (one two : List Entry) → amounts one ≡ amounts two → or_entry 0 (of t one) ≡ or_entry 0 (of t two)
+same_amounts t one two is = amount_is t one ∙ ap (amount_in t) is ∙ sym (amount_is t two)
 
 pub swept_same : (t round : ℕ) (es : List Entry)
     → ((i : ℕ) (e : Entry) → get_elem? es i ≡ Some e → e.tx ≡ t → e.round ≡ round) → swept t round es ≡ es

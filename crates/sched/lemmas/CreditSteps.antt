@@ -4,7 +4,7 @@ from Rattle.sched.specs use From, of, or_entry
 from Rattle.sched.specs.Crediting use Repaid, Rising, Sound_chunk, amount_at, held_in, paid_to, sum_from, sum_mod
 from Rattle.sched.specs.Lemmas.CreditBits use held_after, held_without
 from Rattle.sched.specs.Lemmas.CreditChunks use amount_found, rising_at, set_rising
-from Rattle.sched.specs.Lemmas.CreditMoves use placed_sum, repaid_chunk, swept_sum
+from Rattle.sched.specs.Lemmas.CreditMoves use paid_here, placed_sum, repaid_chunk, swept_sum
 from Rattle.sched.specs.Lemmas.Credits use sum_none
 from Rattle.sched.types use credits-Chunk as Chunk, timeline-Entry as Entry
 from Rattle.u256.specs use number, value
@@ -159,3 +159,17 @@ put_in (_ ∷ rest) (suc p) x h = put_in rest p x (omega h)
 
 pub split : (i m : ℕ) → (i < m) ⊎ ((i ≡ m) ⊎ (m < i))
 split i m = omega
+
+-- What a chunk that has the transaction's bit says it paid.
+pub held_there : (l : List Chunk) (p tx b : ℕ) (c : Chunk) (held_ : U256) → Rising 0 l → get_elem? l p ≡ Some c → c.base ≡ tx - tx % 64
+    → b ≡ 1 * 2 ^ (tx % 64) % 2 ^ 64 → bit_and c.present b ≢ 0 → get_elem? c.values (tx % 64) ≡ Some held_ → paid_to l tx ≡ value held_
+held_there l p tx b c held_ up found base bit on there =
+    paid_here l p c tx up found inside ∙ ap (λ i. cond i (held_in c.present c.values (tx - c.base)) 0) inside
+      ∙ ap (held_in c.present c.values) place ∙ ap (λ i. cond i (amount_at c.values z) 0) (bit_on c.present z b (bit ∙ one_bit z omega) on) ∙ amount_found c.values z held_ there
+  where
+    z : ℕ
+    z = tx % 64
+    place : tx - c.base ≡ z
+    place = omega (base)
+    inside : (leb c.base tx && ltb tx (c.base + 64)) ≡ true
+    inside = grind (base)

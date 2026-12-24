@@ -36,13 +36,14 @@ use u256::slot::whole;
 use u256::U256;
 
 use crate::checking::check_reads;
-use crate::checking::{blocking, witness};
+use crate::checking::blocking;
 use crate::checking::AccountResolution;
 use crate::checking::Check;
 use crate::checking::SlotResolution;
 use crate::checking::Standing;
 use crate::engine::Board;
 use crate::ledger::Reads;
+use crate::naming::{field_key, key_of, keys_read, Hashes};
 use crate::scouts::Mission;
 use crate::view::compose;
 use crate::memory::location_address;
@@ -64,10 +65,6 @@ const WRITTEN_WORDS: usize = 1024;
 
 fn slot_shard_of(hash: u64) -> usize {
     (hash >> 32) as usize % SLOT_SHARD_COUNT
-}
-
-fn field_key(hash: u64, field: u8) -> u64 {
-    hash ^ (field as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -126,6 +123,18 @@ fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     match lock.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+impl Hashes for Keyed {
+    #[inline(always)]
+    fn account(&self, address: &Address) -> u64 {
+        self.hash_one(address)
+    }
+
+    #[inline(always)]
+    fn slot(&self, address: &Address, key: &U256) -> u64 {
+        self.hash_one((address, &key.0))
     }
 }
 
@@ -199,13 +208,7 @@ impl Memory {
     }
 
     fn key_of(&self, location: &Location) -> u64 {
-        match location {
-            Location::Slot(address, key) => self.slot_key(address, key),
-            Location::Balance(address) | Location::Credit(address) => field_key(self.hashes.hash_one(address), FIELD_BALANCE),
-            Location::Nonce(address) => field_key(self.hashes.hash_one(address), FIELD_NONCE),
-            Location::Code(address) => field_key(self.hashes.hash_one(address), FIELD_CODE),
-            Location::Cleared(address) => self.clear_key(address),
-        }
+        key_of(&self.hashes, location)
     }
 
     fn clear_key(&self, address: &Address) -> u64 {
@@ -213,21 +216,7 @@ impl Memory {
     }
 
     pub fn reads_of(&self, reads: &ReadSet, guards: &[SlotGuard]) -> Reads {
-        let mut keys: Vec<u64> = Vec::with_capacity(reads.storage.len() + guards.len() + 3 * reads.accounts.len());
-        for read in reads.accounts.iter() {
-            let fields = watched(read);
-            let hash = self.hashes.hash_one(&read.address);
-            keys.extend([FIELD_BALANCE, FIELD_NONCE, FIELD_CODE].iter().filter(|field| (fields & **field) != 0).map(|field| field_key(hash, *field)));
-        }
-        let mut last: Option<Address> = None;
-        for (address, key) in reads.storage.iter().map(|read| (&read.address, &read.slot)).chain(guards.iter().map(|guard| (&guard.address, &guard.key))) {
-            if last != Some(*address) {
-                last = Some(*address);
-                keys.push(self.clear_key(address));
-            }
-            keys.push(self.slot_key(address, key));
-        }
-        Reads::of(&keys)
+        Reads::of(&keys_read(&self.hashes, reads, guards))
     }
 
     fn slot_shard(&self, hash: u64) -> RwLockWriteGuard<'_, SlotShard> {
@@ -444,10 +433,6 @@ impl<S: StateReader> Standing for Present<'_, S> {
     fn slot(&mut self, address: &Address, key: &U256) -> SlotResolution {
         self.memory.resolve_slot(self.base, address, key, self.tx, &mut self.wait)
     }
-}
-
-fn watched(read: &AccountRead) -> u8 {
-    if (read.fields & FIELD_LIVE) != 0 { read.fields | witness(read, &read.info) } else { read.fields }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

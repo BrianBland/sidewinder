@@ -104,6 +104,7 @@ impl Credits {
         ensures promoted { self.new.promoted ≡ self.old.promoted }
         ensures rising { specs.Rising 0 self.old.chunks → specs.Rising 0 self.new.chunks }
         ensures paid { specs.Rising 0 self.old.chunks → specs.Repaid tx (specs.value value) (specs.paid_to self.old.chunks) (specs.paid_to self.new.chunks) }
+        ensures silent { specs.Rising 0 self.old.chunks → result ≡ false → specs.paid_to self.old.chunks tx ≡ specs.value value }
     {
         let position = self.chunk_for(tx);
         let chunk = &mut self.chunks[position];
@@ -143,6 +144,7 @@ impl Credits {
     pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool
         ensures packed { specs.Packed self.old → specs.Packed self.new }
         ensures paid { specs.Packed self.old → specs.Repaid tx (specs.value value) (specs.paid_by self.old) (specs.paid_by self.new) }
+        ensures silent { specs.Packed self.old → result ≡ false → (t : ℕ) → specs.paid_by self.new t ≡ specs.paid_by self.old t }
     {
         if self.promoted {
             return self.place(tx, round, value, false);

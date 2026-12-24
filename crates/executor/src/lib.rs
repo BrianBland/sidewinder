@@ -34,8 +34,8 @@ pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPL
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
 pub use roll::{Prepared, Roll, Senders};
 pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
-pub use folding::fold_symbols;
-pub use holding::{account_read_holds, blank, guard_holds, guards_hold, reads_hold};
+pub use folding::{fold_symbols, same_address};
+pub use holding::{account_read_holds, blank, guard_holds, guards_hold, has_code, reads_hold};
 pub use speculative::{
     capture_writes, scout, speculate, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
 };

@@ -11,6 +11,7 @@ use evm::FIELD_LIVE;
 use evm::FIELD_NONCE;
 use executor::account_read_holds;
 use executor::guard_holds;
+use executor::has_code;
 use executor::SlotGuard;
 use u256::U256;
 
@@ -81,10 +82,11 @@ fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields:
 }
 
 pub(crate) fn witness(read: &AccountRead, info: &Option<AccountInfo>) -> u8
-    ensures { result ≡ 7 ⊎ result ≡ 4 ⊎ result ≡ 2 }
+    ensures exact { result ≡ specs.witness_of read.now info.now }
+    ensures one { result ≡ 7 ⊎ result ≡ 4 ⊎ result ≡ 2 }
 {
     match info {
-        Some(info) if read.floor.is_zero() && info.has_code() => FIELD_CODE,
+        Some(info) if read.floor.is_zero() && has_code(info) => FIELD_CODE,
         Some(info) if read.floor.is_zero() && info.nonce != 0 => FIELD_NONCE,
         _ => FIELD_ALL,
     }

@@ -1,0 +1,52 @@
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-StorageRead as StorageRead, types-AccountInfo as AccountInfo
+from Rattle.executor.specs use has_code
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
+from Rattle.sched.types use memory-Location as Location
+from Rattle.sched.types.memory-Location use Balance, Cleared, Code, Credit, Nonce, Slot
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, not, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌^◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+
+-- The keys under which the ledger knows places. Two places may have one key: then a run is checked once too often.
+pub record Named : Type 0 where
+  pub by_account : List ℕ → ℕ
+  pub by_slot : List ℕ → List ℕ → ℕ
+
+abbrev pub field_key : ℕ → ℕ → ℕ
+field_key hash field = bit_xor hash (field * 0x9e3779b97f4a7c15 % 2 ^ 64)
+
+abbrev pub key_of : Named → Location → ℕ
+key_of it (Slot a key) = it.by_slot a key.field-0
+key_of it (Balance a) = field_key (it.by_account a) 1
+key_of it (Credit a) = field_key (it.by_account a) 1
+key_of it (Nonce a) = field_key (it.by_account a) 2
+key_of it (Code a) = field_key (it.by_account a) 4
+key_of it (Cleared a) = field_key (it.by_account a) 8
+
+-- A run that asked only whether an account is empty (EIP-161) depends on the code if there is some, else on the nonce if
+-- it is not zero, else on all three fields.
+abbrev pub witness_of : AccountRead → Option AccountInfo → ℕ
+witness_of _ None = 7
+witness_of r (Some info) = cond (eqb (value r.floor) 0 && has_code info) 4 (cond (eqb (value r.floor) 0 && not (eqb info.nonce 0)) 2 7)
+
+abbrev pub watched : AccountRead → ℕ
+watched r = cond (eqb (bit_and r.fields 8) 0) r.fields (bit_or r.fields (witness_of r r.info))
+
+abbrev pub Watched_at : ReadSet → List ℕ → ℕ → Type 0
+Watched_at reads a field =
+    (i : ℕ) × (r : AccountRead) × (get_elem? reads.accounts i ≡ Some r) × (r.address ≡ a) × (bit_and (watched r) field ≢ 0)
+
+-- The run has a read or a guard at this place. A slot stands also for the question whether the storage was cleared. Not
+-- among them: a balance that the run only found high enough.
+abbrev pub Read_at : ReadSet → List SlotGuard → Location → Type 0
+Read_at reads guards (Slot a key) =
+    ((i : ℕ) × (r : StorageRead) × (get_elem? reads.storage i ≡ Some r) × (r.address ≡ a) × (r.slot ≡ key))
+      ⊎ ((i : ℕ) × (g : SlotGuard) × (get_elem? guards i ≡ Some g) × (g.address ≡ a) × (g.key ≡ key))
+Read_at reads guards (Cleared a) =
+    ((i : ℕ) × (r : StorageRead) × (get_elem? reads.storage i ≡ Some r) × (r.address ≡ a))
+      ⊎ ((i : ℕ) × (g : SlotGuard) × (get_elem? guards i ≡ Some g) × (g.address ≡ a))
+Read_at reads _ (Balance a) = Watched_at reads a 1
+Read_at reads _ (Credit a) = Watched_at reads a 1
+Read_at reads _ (Nonce a) = Watched_at reads a 2
+Read_at reads _ (Code a) = Watched_at reads a 4

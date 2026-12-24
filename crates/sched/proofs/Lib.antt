@@ -4,6 +4,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Checks
 pub mod Cell
 pub mod Credits
+pub mod Naming
+pub mod Pages
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
@@ -25,7 +27,7 @@ from Rattle.sched.crate.needs use
     timeline-impl-Timeline-below-returns-goal, timeline-impl-Timeline-insert-returns-clause-ordered-goal,
     timeline-impl-Timeline-insert-returns-clause-placed-goal,
     timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered-goal,
-    timeline-impl-Timeline-insert-returns-then-tx-tx-clause-placed-goal,
+    timeline-impl-Timeline-insert-returns-then-tx-tx-clause-placed-goal, timeline-impl-Timeline-insert-returns-then-tx-tx-clause-silent-goal,
     timeline-impl-Timeline-lower_bound-loop-low-init-goal, timeline-impl-Timeline-lower_bound-loop-low-preserved-goal,
     timeline-impl-Timeline-lower_bound-returns-clause-splits-goal,
     timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered-goal,
@@ -37,10 +39,10 @@ from Rattle.sched.crate.needs use
     timeline-impl-Timeline-sweep-returns-then-round-round-clause-swept-goal, view-view_of-returns-clause-balance-goal
 from Prim.Native.Nat use suc
 from Rattle.sched.specs.Lemmas.CreditSmall use amount_swept
-from Rattle.sched.specs use of, or_entry, before, plus, settle, since, swept
+from Rattle.sched.specs use amounts, of, or_entry, before, plus, settle, since, swept
 from Rattle.sched.specs.Lemmas.Timeline use
     before_take, high_side, in_order, latest_take, low_side, placed_from, placed_insert, placed_set, plus_first,
-    plus_none, plus_shift, set_from, set_told, settle_small, since_none, swept_at, swept_from, swept_same, window_step
+    plus_none, plus_shift, set_amounts, set_from, set_told, settle_small, since_none, swept_at, swept_from, swept_same, window_step
 from Rattle.sched.specs.Lemmas.Desk use
     active_doubt_all, active_resume, checking_doubt_all, checking_resume, count_doubt_all, count_resume, all_below_first,
     fit_doubt_all, kept_resume, room_wake, got, set_at, set_got, snoc_same, tame_taken, wake_is, tame_doubt_all, tame_ran, tame_resume, tame_settled, tame_settle_kept
@@ -49,7 +51,7 @@ from Rattle.sched.specs.Scheduling use
 from Rattle.sched.types.scheduler-Status use Executed, Ready, Settled
 from Rattle.sched.specs.Lemmas.View use balance_split, paid_step, since_early
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use [], Some, inl, inr, refl, take, true, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, [], Some, eqb, false, inl, inr, refl, take, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use elements, lengths
 from std.List use append-nil, append_assoc
 from std.Option use some-injective
@@ -107,6 +109,22 @@ timeline-impl-Timeline-insert-returns-then-tx-tx-clause-ordered known sorted =
     let made = set_from 0 known.args.self.old.entries known.lower_bound-position.result known.element-value-3.value
         known.args.entry sorted (grind) (grind) in
     grind (made)
+
+pub timeline-impl-Timeline-insert-returns-then-tx-tx-clause-silent {𝓁} : timeline-impl-Timeline-insert-returns-then-tx-tx-clause-silent-goal {𝓁}
+timeline-impl-Timeline-insert-returns-then-tx-tx-clause-silent known kept = elim known.after-if-delta-delta.branch [
+      inl way ↦ absurd (grind only (sym kept ∙ way.value-is))
+      | inr way ↦
+        let same_one : known.element-value-2.value ≡ known.element-value-3.value = grind in
+        let entries_are : known.args.self.new.entries ≡ set known.args.self.old.entries known.lower_bound-position.result known.args.entry = grind in
+        let deltas : known.args.entry.delta ≡ known.element-value-2.value.delta = grind only (way.if-delta-delta.is) in
+        ap amounts entries_are
+          ∙ set_amounts known.args.self.old.entries known.lower_bound-position.result known.element-value-3.value known.args.entry (grind) (grind)
+              (deltas ∙ ap (λ e. e.delta) same_one)
+              (sym (eqb_same (value known.element-value-2.value.value) (value known.args.entry.value) (sym way.eq.ensures.value ∙ way.if-not-eq.is)) ∙ ap (λ e. value e.value) same_one)
+    ]
+  where
+    eqb_same : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+    eqb_same a b is = grind only is
 
 pub timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered {𝓁} :
     timeline-impl-Timeline-mark-returns-then-tx-tx-clause-ordered-goal {𝓁}

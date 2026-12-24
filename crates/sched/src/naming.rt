@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+use evm::AccountRead;
+use evm::Address;
+use evm::ReadSet;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_LIVE;
+use evm::FIELD_NONCE;
+use executor::same_address;
+use executor::SlotGuard;
+use u256::U256;
+
+use crate::checking::witness;
+use crate::memory::Location;
+
+pub(crate) trait Hashes {
+    ghost named: { Self → Option specs.Named } = { λ _. None };
+
+    fn account(&self, address: &Address) -> u64
+        ensures { (it : specs.Named) → named self.now ≡ Some it → result ≡ it.by_account address.now };
+    fn slot(&self, address: &Address, key: &U256) -> u64
+        ensures { (it : specs.Named) → named self.now ≡ Some it → result ≡ it.by_slot address.now key.now.field-0 };
+}
+
+#[total]
+#[inline(always)]
+pub(crate) fn field_key(hash: u64, field: u8) -> u64
+    ensures { result ≡ specs.field_key hash field }
+{
+    hash ^ (field as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline(always)]
+pub(crate) fn watched(read: &AccountRead) -> u8
+    ensures { result ≡ specs.watched read.now }
+{
+    if (read.fields & FIELD_LIVE) != 0 { read.fields | witness(read, &read.info) } else { read.fields }
+}
+
+#[inline]
+pub(crate) fn key_of<H: Hashes>(hashes: &H, location: &Location) -> u64
+    ensures { (it : specs.Named) → H-Hashes.named hashes.now ≡ Some it → result ≡ specs.key_of it location.now }
+{
+    match location {
+        Location::Slot(address, key) => hashes.slot(address, key),
+        Location::Balance(address) => field_key(hashes.account(address), FIELD_BALANCE),
+        Location::Credit(address) => field_key(hashes.account(address), FIELD_BALANCE),
+        Location::Nonce(address) => field_key(hashes.account(address), FIELD_NONCE),
+        Location::Code(address) => field_key(hashes.account(address), FIELD_CODE),
+        Location::Cleared(address) => field_key(hashes.account(address), FIELD_LIVE),
+    }
+}
+
+#[inline(always)]
+fn name_field(keys: &mut Vec<u64>, hash: u64, fields: u8, field: u8)
+    ensures kept { (k : ℕ) → specs.has k keys.old ≡ true → specs.has k keys.new ≡ true }
+    ensures named { bit_and fields field ≢ 0 → specs.has (specs.field_key hash field) keys.new ≡ true }
+{
+    if (fields & field) != 0 {
+        keys.push(field_key(hash, field));
+    }
+}
+
+#[inline(always)]
+fn name_slot<H: Hashes>(hashes: &H, keys: &mut Vec<u64>, last: Option<Address>, address: &Address, key: &U256) -> Option<Address>
+    ensures last { result ≡ Some address.now }
+    ensures kept { (k : ℕ) → specs.has k keys.old ≡ true → specs.has k keys.new ≡ true }
+    ensures slot {
+        (it : specs.Named) → H-Hashes.named hashes.now ≡ Some it → specs.has (it.by_slot address.now key.now.field-0) keys.new ≡ true
+    }
+    ensures cleared {
+        (it : specs.Named) → H-Hashes.named hashes.now ≡ Some it
+          → ((a : List ℕ) → last ≡ Some a → specs.has (specs.field_key (it.by_account a) 8) keys.old ≡ true)
+          → specs.has (specs.field_key (it.by_account address.now) 8) keys.new ≡ true
+    }
+{
+    let known = match &last {
+        Some(before) => same_address(before, address),
+        None => false,
+    };
+    if !known {
+        keys.push(field_key(hashes.account(address), FIELD_LIVE));
+    }
+    keys.push(hashes.slot(address, key));
+    Some(*address)
+}
+
+pub(crate) fn keys_read<H: Hashes>(hashes: &H, reads: &ReadSet, guards: &[SlotGuard]) -> Vec<u64>
+    ensures {
+        (it : specs.Named) → H-Hashes.named hashes.now ≡ Some it
+          → (place : types.memory-Location) → specs.Read_at reads.now guards.now place → specs.has (specs.key_of it place) result ≡ true
+    }
+{
+    let mut keys: Vec<u64> = Vec::with_capacity(reads.storage.len() + guards.len() + 3 * reads.accounts.len());
+    let mut index = 0usize;
+    while index < reads.accounts.len() {
+        let read = &reads.accounts[index];
+        let fields = watched(read);
+        let hash = hashes.account(&read.address);
+        name_field(&mut keys, hash, fields, FIELD_BALANCE);
+        name_field(&mut keys, hash, fields, FIELD_NONCE);
+        name_field(&mut keys, hash, fields, FIELD_CODE);
+        index += 1;
+    }
+    let mut last: Option<Address> = None;
+    let mut next = 0usize;
+    while next < reads.storage.len() {
+        let read = &reads.storage[next];
+        last = name_slot(hashes, &mut keys, last, &read.address, &read.slot);
+        next += 1;
+    }
+    let mut at = 0usize;
+    while at < guards.len() {
+        let guard = &guards[at];
+        last = name_slot(hashes, &mut keys, last, &guard.address, &guard.key);
+        at += 1;
+    }
+    keys
+}

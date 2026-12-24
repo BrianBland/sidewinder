@@ -1,0 +1,91 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Naming ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.types use journal-AccountRead as AccountRead
+from Rattle.evm.specs.Lemmas.Filing use same_lists
+from Rattle.sched.crate.needs use
+    naming-keys_read-returns-goal, naming-name_field-returns-clause-kept-goal, naming-name_field-returns-clause-named-goal, naming-name_slot-returns-clause-cleared-goal,
+    naming-name_slot-returns-clause-kept-goal, naming-name_slot-returns-clause-slot-goal
+from Rattle.sched.specs.Lemmas.Naming use Accounts_named, Field_named, Guards_named, Last_named, Slot_named, Slots_named, has_left, has_right
+from Rattle.sched.specs.Naming use Named, Read_at, Watched_at, field_key, key_of, watched
+from Rattle.sched.specs.Working use has
+from Rattle.executor.types use speculative-SlotGuard as SlotGuard
+from Rattle.sched.types use memory-Location as Location
+from Rattle.sched.types.memory-Location use Balance, Cleared, Code, Credit, Nonce, Slot
+from RattleGenerated.Prelude use List, Some, [], bit_and, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+in_reach : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → i < length xs
+in_reach [] _ _ bad = absurd (grind only bad)
+in_reach (_ ∷ _) zero _ _ = omega
+in_reach (_ ∷ xs) (suc i) x at = omega (in_reach xs i x at)
+
+pub naming-name_field-returns-clause-kept {𝓁} : naming-name_field-returns-clause-kept-goal {𝓁}
+naming-name_field-returns-clause-kept known k was = elim known.if-fields-ne0.branch [
+      inl way ↦ ap (has k) way.push.ensures.value ∙ has_left k way.field_key.result known.args.keys.old was
+      | inr way ↦ ap (has k) way.end-keys ∙ was
+    ]
+
+pub naming-name_field-returns-clause-named {𝓁} : naming-name_field-returns-clause-named-goal {𝓁}
+naming-name_field-returns-clause-named known asked = elim known.if-fields-ne0.branch [
+      inl way ↦ ap (λ x. has x known.args.keys.new) (sym way.field_key.ensures.value) ∙ ap (has way.field_key.result) way.push.ensures.value ∙ has_right way.field_key.result known.args.keys.old
+      | inr way ↦ absurd (asked way.if-fields-ne0.is)
+    ]
+
+pub naming-name_slot-returns-clause-kept {𝓁} : naming-name_slot-returns-clause-kept-goal {𝓁}
+naming-name_slot-returns-clause-kept generics known k was =
+    ap (has k) known.push-2.ensures.value ∙ has_left k known.slot.result known.if-not-known.keys (elim known.if-not-known.branch [
+        inl way ↦ ap (has k) (way.keys-is ∙ way.push.ensures.value) ∙ has_left k way.field_key.result known.args.keys.old was
+        | inr way ↦ ap (has k) way.keys-is ∙ was
+      ])
+
+pub naming-name_slot-returns-clause-slot {𝓁} : naming-name_slot-returns-clause-slot-goal {𝓁}
+naming-name_slot-returns-clause-slot generics known it named =
+    ap (λ x. has x known.args.keys.new) (sym (known.slot.ensures.value it named)) ∙ ap (has known.slot.result) known.push-2.ensures.value ∙ has_right known.slot.result known.if-not-known.keys
+
+pub naming-name_slot-returns-clause-cleared {𝓁} : naming-name_slot-returns-clause-cleared-goal {𝓁}
+naming-name_slot-returns-clause-cleared generics known it named before =
+    ap (has (field_key (it.by_account known.args.address.now) 8)) known.push-2.ensures.value
+      ∙ has_left (field_key (it.by_account known.args.address.now) 8) known.slot.result known.if-not-known.keys (elim known.if-not-known.branch [
+        inl way ↦
+          ap (λ x. has x known.if-not-known.keys) (sym (way.field_key.ensures.value ∙ ap (λ h. field_key h 8) (way.account.ensures.value it named)))
+            ∙ ap (has way.field_key.result) (way.keys-is ∙ way.push.ensures.value) ∙ has_right way.field_key.result known.args.keys.old
+        | inr way ↦
+          ap (has (field_key (it.by_account known.args.address.now) 8)) way.keys-is ∙ elim known.match-last.branch [
+            inl some ↦
+              ap (λ a. has (field_key (it.by_account a) 8) known.args.keys.old)
+                (sym (same_lists some.in-Some.field-0 known.args.address.now (sym some.same_address-known.ensures.value ∙ sym some.known-is ∙ way.if-not-known.is)))
+                ∙ before some.in-Some.field-0 some.in-Some.is
+            | inr none ↦ absurd (grind only (sym none.known-is ∙ way.if-not-known.is))
+          ]
+      ])
+
+pub naming-keys_read-returns {𝓁} : naming-keys_read-returns-goal {𝓁}
+naming-keys_read-returns generics known it named place = go place
+  where
+    keys : List ℕ
+    keys = known.loop-at.keys
+    end : Accounts_named it known.args.reads.now.accounts (length known.args.reads.now.accounts) keys
+      × Slots_named it known.args.reads.now.storage (length known.args.reads.now.storage) keys × Guards_named it known.args.guards.now known.loop-at.at keys
+      × Last_named it known.loop-at.last keys
+    end = known.loop-at.invariant it named
+    guard : (i : ℕ) (g : SlotGuard) → get_elem? known.args.guards.now i ≡ Some g → Slot_named it keys g.address g.key.field-0
+    guard i g at = end.2 i g (omega (in_reach known.args.guards.now i g at, known.loop-at-test.is, known.len-6.ensures.value)) at
+    account : (a : List ℕ) (field : ℕ) → ((r : AccountRead) (i : ℕ) → get_elem? known.args.reads.now.accounts i ≡ Some r → Field_named it keys r field)
+        → Watched_at known.args.reads.now a field → has (field_key (it.by_account a) field) keys ≡ true
+    account a field all (i, r, at, who, asked) = subst (λ a. has (field_key (it.by_account a) field) keys ≡ true) who (all r i at asked)
+    go : (place : Location) → Read_at known.args.reads.now known.args.guards.now place → has (key_of it place) keys ≡ true
+    go (Slot a key) (inl (i, r, at, who, which)) =
+        subst (λ k. has (it.by_slot a k.field-0) keys ≡ true) which (subst (λ a. has (it.by_slot a r.slot.field-0) keys ≡ true) who
+          (end.1 i r (in_reach known.args.reads.now.storage i r at) at).0)
+    go (Slot a key) (inr (i, g, at, who, which)) =
+        subst (λ k. has (it.by_slot a k.field-0) keys ≡ true) which (subst (λ a. has (it.by_slot a g.key.field-0) keys ≡ true) who (guard i g at).0)
+    go (Cleared a) (inl (i, r, at, who)) =
+        subst (λ a. has (field_key (it.by_account a) 8) keys ≡ true) who (end.1 i r (in_reach known.args.reads.now.storage i r at) at).1
+    go (Cleared a) (inr (i, g, at, who)) = subst (λ a. has (field_key (it.by_account a) 8) keys ≡ true) who (guard i g at).1
+    go (Balance a) it_ = account a 1 (λ r i at. (end.0 i r (in_reach known.args.reads.now.accounts i r at) at).0) it_
+    go (Credit a) it_ = account a 1 (λ r i at. (end.0 i r (in_reach known.args.reads.now.accounts i r at) at).0) it_
+    go (Nonce a) it_ = account a 2 (λ r i at. (end.0 i r (in_reach known.args.reads.now.accounts i r at) at).1) it_
+    go (Code a) it_ = account a 4 (λ r i at. (end.0 i r (in_reach known.args.reads.now.accounts i r at) at).2) it_

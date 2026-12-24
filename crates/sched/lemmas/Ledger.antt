@@ -1,0 +1,203 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Filing use Holds_ledger, Overtakes, Sound_pages, cut, filed_in, hits, noted_in, notes_in, thin, with_note
+from Rattle.sched.specs.Working use Move, Names, World, after, among, has, late, meets, note
+from Rattle.sched.specs.Naming use Named, key_of
+from Rattle.sched.specs.Working.Move use Files
+from Rattle.sched.types use memory-Location as Location, pages-Pages as Pages, pages-Span as Span
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `Working.May` asks of the ledger is what the pages give: the readers that are named, and whether a run was overtaken.
+
+pub readers_named : (p : Pages) (w : World) (t : ℕ) (keys new : List ℕ) → Holds_ledger p w
+    → ((count : ℕ) → Sound_pages p count → (r : ℕ) → t < r → r < count → hits (filed_in p r) keys ≡ true → among r new)
+    → ((count : ℕ) → Sound_pages p count → (r : ℕ) → among r new → among r [] ⊎ ((t < r) × (r < count)))
+    → Names w t keys new
+readers_named p w t keys new holds named later =
+    (λ r at. elim (later w.desk.count holds.sound r at) [ inl none ↦ absurd none | inr it ↦ it ],
+      λ r i after_ under is met. named w.desk.count holds.sound r after_ under (holds.filed r i is keys met))
+
+-- An element of a list by its place from the end.
+abbrev from_end : {A : Type 0} → List A → ℕ → Option A
+from_end [] _ = None
+from_end (x ∷ older) j = cond (eqb j (length older)) (Some x) (from_end older j)
+
+end_less : {A : Type 0} (l : List A) (j : ℕ) (x : A) → from_end l j ≡ Some x → j < length l
+end_less [] _ _ bad = absurd (grind only bad)
+end_less (y ∷ older) j x at = go (eqb j (length older)) refl (end_less older j x)
+  where
+    go : (b : Bool) → eqb j (length older) ≡ b → (from_end older j ≡ Some x → j < length older) → j < length (y ∷ older)
+    go true e _ = grind only e
+    go false e deep = let less = deep (sym (ap (λ b. cond b (Some y) (from_end older j)) e) ∙ at) in omega only less
+
+more_length : {A : Type 0} (l : List A) (x : A) → length (l ++ [ x ]) ≡ suc (length l)
+more_length [] _ = refl
+more_length (_ ∷ l) x = ap suc (more_length l x)
+
+end_first : {A : Type 0} (l : List A) (x : A) → from_end (l ++ [ x ]) zero ≡ Some x
+end_first [] _ = refl
+end_first (y ∷ l) x = ap (λ n. cond (eqb zero n) (Some y) (from_end (l ++ [ x ]) zero)) (more_length l x) ∙ no (length l) ∙ end_first l x
+  where
+    no : (n : ℕ) → cond (eqb zero (suc n)) (Some y) (from_end (l ++ [ x ]) zero) ≡ from_end (l ++ [ x ]) zero
+    no n = ap (λ b. cond b (Some y) (from_end (l ++ [ x ]) zero)) (apart n)
+      where
+        apart : (n : ℕ) → eqb zero (suc n) ≡ false
+        apart n = grind
+
+end_next : {A : Type 0} (l : List A) (x : A) (j : ℕ) → from_end (l ++ [ x ]) (suc j) ≡ from_end l j
+end_next [] x j = ap (λ b. cond b (Some x) None) (apart j)
+  where
+    apart : (j : ℕ) → eqb (suc j) zero ≡ false
+    apart j = grind
+end_next (y ∷ l) x j =
+    ap (λ n. cond (eqb (suc j) n) (Some y) (from_end (l ++ [ x ]) (suc j))) (more_length l x) ∙ ap (cond (eqb (suc j) (suc (length l))) (Some y)) (end_next l x j)
+      ∙ ap (λ b. cond b (Some y) (from_end l j)) (both j (length l))
+  where
+    both : (a b : ℕ) → eqb (suc a) (suc b) ≡ eqb a b
+    both a b = grind
+
+noted_at : (keys : List ℕ) (spans : List (ℕ × Span)) (j : ℕ) (n : ℕ × List ℕ) → from_end (noted_in keys spans) j ≡ Some n
+    → (it : ℕ × Span) × (get_elem? spans j ≡ Some it) × (it.0 ≡ n.0) × (cut keys it.1 ≡ n.1)
+noted_at _ [] _ _ bad = absurd (grind only bad)
+noted_at keys (x ∷ rest) zero n at =
+    let is = some-injective _ _ (sym (end_first (noted_in keys rest) (x.0, cut keys x.1)) ∙ at) in
+    (x, refl, ap (λ n. n.0) is, ap (λ n. n.1) is)
+noted_at keys (x ∷ rest) (suc j) n at = noted_at keys rest j n (sym (end_next (noted_in keys rest) (x.0, cut keys x.1) j) ∙ at)
+
+noted_length : (keys : List ℕ) (spans : List (ℕ × Span)) → length (noted_in keys spans) ≡ length spans
+noted_length _ [] = refl
+noted_length keys (x ∷ rest) = more_length (noted_in keys rest) (x.0, cut keys x.1) ∙ ap suc (noted_length keys rest)
+
+late_none : (mark t : ℕ) (reads : List ℕ) (notes : List (ℕ × List ℕ)) → length notes ≤ mark → late mark t reads notes ≡ false
+late_none _ _ _ [] _ = refl
+late_none mark t reads (n ∷ older) short =
+    ap (λ b. (b && (ltb n.0 t && meets reads n.1)) || late mark t reads older) (under (length older) (omega only short)) ∙ late_none mark t reads older (omega only short)
+  where
+    under : (k : ℕ) → k < mark → leb mark k ≡ false
+    under k less = grind only less
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ is = (refl, is)
+both_true false _ bad = absurd (grind only bad)
+
+meets_none : (reads : List ℕ) → meets reads [] ≡ false
+meets_none [] = refl
+meets_none (_ ∷ rest) = meets_none rest
+
+thin_grows : (n : ℕ × List ℕ) (older : List (ℕ × List ℕ)) → length older ≤ length (with_note n.0 n.1 older)
+thin_grows (_, []) _ = omega
+thin_grows (_, _ ∷ _) _ = omega
+
+late_found : (since t : ℕ) (reads : List ℕ) (more from : List (ℕ × List ℕ)) → since ≤ length (thin from) → late (length from) t reads (more ++ from) ≡ true
+    → (since ≤ length (thin (more ++ from)))
+      × ((j : ℕ) × (n : ℕ × List ℕ) × (since ≤ j) × (from_end (thin (more ++ from)) j ≡ Some n) × (n.0 < t) × (meets reads n.1 ≡ true))
+late_found since t reads [] from old is = absurd (grind only (sym is ∙ late_none (length from) t reads from omega))
+late_found since t reads (x ∷ more) from old is =
+    go (leb (length from) (length (more ++ from)) && (ltb x.0 t && meets reads x.1)) refl (grown more) (late_found since t reads more from old)
+  where
+    grown : (more : List (ℕ × List ℕ)) → since ≤ length (thin (more ++ from))
+    grown [] = old
+    grown (y ∷ more) = let deep = grown more in let step = thin_grows y (thin (more ++ from)) in omega only (deep, step)
+    Found : List (ℕ × List ℕ) → Type 0
+    Found notes = (j : ℕ) × (n : ℕ × List ℕ) × (since ≤ j) × (from_end notes j ≡ Some n) × (n.0 < t) × (meets reads n.1 ≡ true)
+    own : (x : ℕ × List ℕ) (older : List (ℕ × List ℕ)) → since ≤ length older → x.0 < t → meets reads x.1 ≡ true → Found (with_note x.0 x.1 older)
+    own (a, []) _ _ _ bad = absurd (grind only (sym bad ∙ meets_none reads))
+    own (a, k ∷ ks) older past early met = (length older, (a, k ∷ ks), past, ap (λ b. cond b (Some (a, k ∷ ks)) (from_end older (length older))) (the_same (length older)), early, met)
+      where
+        the_same : (n : ℕ) → eqb n n ≡ true
+        the_same n = grind
+    keep : (x : ℕ × List ℕ) (older : List (ℕ × List ℕ)) → Found older → Found (with_note x.0 x.1 older)
+    keep (_, []) _ it = it
+    keep (a, k ∷ ks) older (j, n, past, at, early, met) =
+        (j, n, past, ap (λ b. cond b (Some (a, k ∷ ks)) (from_end older j)) (apart j (length older) (end_less older j n at)) ∙ at, early, met)
+      where
+        apart : (a b : ℕ) → a < b → eqb a b ≡ false
+        apart a b less = grind only less
+    go : (b : Bool) → leb (length from) (length (more ++ from)) && (ltb x.0 t && meets reads x.1) ≡ b
+        → since ≤ length (thin (more ++ from))
+        → (late (length from) t reads (more ++ from) ≡ true → (since ≤ length (thin (more ++ from))) × Found (thin (more ++ from)))
+        → (since ≤ length (thin ((x ∷ more) ++ from))) × Found (thin ((x ∷ more) ++ from))
+    go true e past _ =
+        let one = both_true (leb (length from) (length (more ++ from))) (ltb x.0 t && meets reads x.1) e in
+        let two = both_true (ltb x.0 t) (meets reads x.1) one.1 in
+        (grown (x ∷ more), own x (thin (more ++ from)) past (grind only two.0) two.1)
+    go false e past deep =
+        (grown (x ∷ more), keep x (thin (more ++ from)) (deep (sym (ap (λ b. b || late (length from) t reads (more ++ from)) e) ∙ is)).1)
+
+-- A run that began when the notes were `from`, and read how many the pages held then or a moment before, is told of every
+-- change that `late` speaks of.
+pub overtaken_told : (p : Pages) (w : World) (t since : ℕ) (reads words : List ℕ) (more from : List (ℕ × List ℕ)) → Holds_ledger p w
+    → ((keys : List ℕ) → meets reads keys ≡ true → hits words keys ≡ true) → w.notes ≡ more ++ from → since ≤ length (thin from)
+    → late (length from) t reads w.notes ≡ true → Overtakes p t since words
+overtaken_told p w t since reads words more from holds made notes old is =
+    let (j, n, past, at, early, met) = (late_found since t reads more from old (sym (ap (late (length from) t reads) notes) ∙ is)).1 in
+    let (it, there, who, what) = noted_at p.keys p.notes j n (ap (λ l. from_end l j) (holds.notes ∙ ap thin notes) ∙ at) in
+    (j, it, past, there, subst (λ k. k < t) (sym who) early, ap (hits words) what ∙ made n.1 met)
+
+pub count_told : (p : Pages) (w : World) → Holds_ledger p w → length p.notes ≡ length (thin w.notes)
+count_told p w holds = sym (noted_length p.keys p.notes) ∙ ap length holds.notes
+
+-- The pages go on holding what the machine says.
+pub still_noted : (p new : Pages) (w : World) (t : ℕ) (keys : List ℕ) → Holds_ledger p w → Sound_pages new w.desk.count
+    → ((r : ℕ) → filed_in new r ≡ filed_in p r) → notes_in new ≡ with_note t keys (notes_in p) → Holds_ledger new (note t keys w)
+still_noted p new w t keys holds sound same noted = record {
+    sound = sound;
+    filed = λ r i is touched met. ap (λ f. hits f touched) (same r) ∙ holds.filed r i is touched met;
+    notes = noted ∙ ap (with_note t keys) holds.notes
+  }
+
+pub still_filed : (p new : Pages) (w : World) (worker t i born mark : ℕ) (pend words : List ℕ) (overtaken : Bool) (readers : List ℕ) → Holds_ledger p w
+    → ((keys : List ℕ) → meets (w.seen t i) keys ≡ true → hits words keys ≡ true) → Sound_pages new w.desk.count
+    → ((r : ℕ) → filed_in new r ≡ cond (eqb r t) words (filed_in p r)) → notes_in new ≡ with_note t pend (notes_in p)
+    → Holds_ledger new (after w (Files worker t i born mark pend overtaken readers))
+still_filed p new w worker t i born mark pend words overtaken readers holds made sound now noted = record {
+    sound = sound;
+    filed = λ r k is touched met. ap (λ f. hits f touched) (now r) ∙ go r k touched met (eqb r t) refl is;
+    notes = noted ∙ ap (with_note t pend) holds.notes
+  }
+  where
+    go : (r k : ℕ) (touched : List ℕ) → meets (w.seen r k) touched ≡ true → (b : Bool) → eqb r t ≡ b → cond (eqb r t) (Some i) (w.filed r) ≡ Some k
+        → hits (cond b words (filed_in p r)) touched ≡ true
+    go r k touched met true e is =
+        let run : i ≡ k = some-injective _ _ (sym (ap (λ b. cond b (Some i) (w.filed r)) e) ∙ is) in
+        let who : r ≡ t = grind only e in
+        made touched (ap (λ r. meets (w.seen r i) touched) (sym who) ∙ ap (λ i. meets (w.seen r i) touched) run ∙ met)
+    go r k touched met false e is = holds.filed r k (sym (ap (λ b. cond b (Some i) (w.filed r)) e) ∙ is) touched met
+
+-- No other move touches the ledger.
+pub still_held : (p : Pages) (w new : World) → Holds_ledger p w → new.desk.count ≡ w.desk.count → new.filed ≡ w.filed → new.seen ≡ w.seen → new.notes ≡ w.notes
+    → Holds_ledger p new
+still_held p w new holds count filed seen notes = record {
+    sound = subst (Sound_pages p) (sym count) holds.sound;
+    filed = λ r i is keys met. holds.filed r i (sym (ap (λ f. f r) filed) ∙ is) keys (sym (ap (λ f. meets (f r i) keys) seen) ∙ met);
+    notes = holds.notes ∙ ap thin (sym notes)
+  }
+
+has_split : (k x : ℕ) (rest : List ℕ) → has k (x ∷ rest) ≡ true → (k ≡ x) ⊎ (has k rest ≡ true)
+has_split k x rest is = go (eqb k x) refl
+  where
+    go : (b : Bool) → eqb k x ≡ b → (k ≡ x) ⊎ (has k rest ≡ true)
+    go true e = inl (the_same e)
+      where
+        the_same : eqb k x ≡ true → k ≡ x
+        the_same e = grind only e
+    go false e = inr (sym (ap (λ b. b || has k rest) e) ∙ is)
+
+-- A run that read a place meets every change of that place, whatever the keys are.
+pub place_met : (it : Named) (place : Location) (read touched : List ℕ) → has (key_of it place) read ≡ true → has (key_of it place) touched ≡ true
+    → meets read touched ≡ true
+place_met it place read touched = go (key_of it place) read
+  where
+    or_true : (b : Bool) → b || true ≡ true
+    or_true true = refl
+    or_true false = refl
+    go : (k : ℕ) (read : List ℕ) → has k read ≡ true → has k touched ≡ true → meets read touched ≡ true
+    go _ [] bad _ = absurd (grind only bad)
+    go k (x ∷ rest) one two = pick (has_split k x rest one) (λ deep. go k rest deep two)
+      where
+        pick : (k ≡ x) ⊎ (has k rest ≡ true) → (has k rest ≡ true → meets rest touched ≡ true) → meets (x ∷ rest) touched ≡ true
+        pick (inl is) _ = ap (λ b. b || meets rest touched) (sym (ap (λ k. has k touched) is) ∙ two)
+        pick (inr more) deep = ap (λ b. has x touched || b) (deep more) ∙ or_true (has x touched)

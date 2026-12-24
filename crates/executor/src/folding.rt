@@ -19,7 +19,7 @@ ghost { from std.List use map };
 
 #[total]
 #[inline(always)]
-fn same_address(left: &Address, right: &Address) -> bool
+pub fn same_address(left: &Address, right: &Address) -> bool
     ensures { result ≡ specs.same left.now right.now }
 {
     left[19] == right[19] && same_bytes(left, right)

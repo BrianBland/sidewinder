@@ -1,0 +1,73 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.sched.specs.Working use World, meets
+from Rattle.sched.types use pages-Pages as Pages, pages-Span as Span
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, length, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop, get_elem?, get_or, take
+
+-- What the ledger keeps. A filter of the reads of a run is a list of words: a key has one word of it and three bits
+-- there. A filter may say yes to a key that it never got, but must not say no to one that it got.
+abbrev pub word_of : ℕ → ℕ
+word_of key = key / 2 ^ 32
+
+abbrev pub marks_of : ℕ → ℕ
+marks_of key = bit_or (bit_or (2 ^ (key % 64)) (2 ^ (key / 2 ^ 6 % 64))) (2 ^ (key / 2 ^ 12 % 64))
+
+abbrev pub spots : List ℕ → ℕ → Bool
+spots words key = eqb (bit_and (get_or words (bit_and (word_of key) (length words - 1)) 0) (marks_of key)) (marks_of key)
+
+abbrev pub any_spotted : List ℕ → List ℕ → Bool
+any_spotted _ [] = false
+any_spotted words (k ∷ rest) = spots words k || any_spotted words rest
+
+abbrev pub hits : List ℕ → List ℕ → Bool
+hits [] _ = false
+hits (w ∷ more) keys = any_spotted (w ∷ more) keys
+
+abbrev pub cut : List ℕ → Span → List ℕ
+cut all s = drop s.from (take s.to all)
+
+-- The filter that is kept for a transaction, empty if there is none.
+abbrev pub filter_at : List ℕ → Option Span → List ℕ
+filter_at _ None = []
+filter_at words (Some s) = cut words s
+
+abbrev pub filed_in : Pages → ℕ → List ℕ
+filed_in p r = filter_at p.words (get_elem? p.reads r)
+
+-- What was noted, the latest first: a transaction, and the keys at which it changed what later ones read.
+abbrev pub noted_in : List ℕ → List (ℕ × Span) → List (ℕ × List ℕ)
+noted_in _ [] = []
+noted_in keys (n ∷ later) = noted_in keys later ++ [ (n.0, cut keys n.1) ]
+
+abbrev pub notes_in : Pages → List (ℕ × List ℕ)
+notes_in p = noted_in p.keys p.notes
+
+-- A change of nothing is not noted.
+abbrev pub with_note : ℕ → List ℕ → List (ℕ × List ℕ) → List (ℕ × List ℕ)
+with_note _ [] notes = notes
+with_note t (k ∷ keys) notes = (t, k ∷ keys) ∷ notes
+
+abbrev pub thin : List (ℕ × List ℕ) → List (ℕ × List ℕ)
+thin [] = []
+thin (n ∷ older) = with_note n.0 n.1 (thin older)
+
+pub record Sound_pages (p : Pages) (count : ℕ) : Type 0 where
+  pub size : length p.reads ≡ count
+  pub small : count ≤ 2 ^ 32
+  pub top : p.top ≤ count
+  pub high : (r : ℕ) → p.top ≤ r → filed_in p r ≡ []
+  pub reads : (r : ℕ) (s : Span) → get_elem? p.reads r ≡ Some s → s.to ≤ length p.words
+  pub notes : (i : ℕ) (n : ℕ × Span) → get_elem? p.notes i ≡ Some n → n.1.to ≤ length p.keys
+
+-- An earlier transaction noted, after the first `since` notes, a change at a key of these reads.
+abbrev pub Overtakes : Pages → ℕ → ℕ → List ℕ → Type 0
+Overtakes p tx since words =
+    (i : ℕ) × (n : ℕ × Span) × (since ≤ i) × (get_elem? p.notes i ≡ Some n) × (n.0 < tx) × (hits words (cut p.keys n.1) ≡ true)
+
+-- The pages hold what the machine of `Working` says of the ledger: a filter of the reads of each run that is filed there,
+-- and every note that names a key.
+pub record Holds_ledger (p : Pages) (w : World) : Type 0 where
+  pub sound : Sound_pages p w.desk.count
+  pub filed : (r i : ℕ) → w.filed r ≡ Some i → (keys : List ℕ) → meets (w.seen r i) keys ≡ true → hits (filed_in p r) keys ≡ true
+  pub notes : notes_in p ≡ thin w.notes
