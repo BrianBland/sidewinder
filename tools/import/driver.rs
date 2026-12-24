@@ -29,6 +29,7 @@ struct Job {
     remaining: AtomicUsize,
     slots: AtomicU64,
     zero_slots: AtomicU64,
+    bytes: AtomicU64,
     failed: AtomicBool,
 }
 
@@ -170,6 +171,7 @@ impl Board {
             remaining: AtomicUsize::new(SHARD_COUNT),
             slots: AtomicU64::new(0),
             zero_slots: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             failed: AtomicBool::new(false),
         });
         let mut queue = self.queue.lock().unwrap();
@@ -298,9 +300,9 @@ fn pick(board: &Board) -> (Option<Subtask>, Option<usize>, bool) {
 
 fn import_part(source: &Source, task: &Subtask, importer: &mut Importer, parts: &mut Cursor, hasher: &mut StorageHasher) -> Result<(NodeRef, u64, u64), String> {
     let extent = task.job.extent;
-    let shift = (extent.bits - 8) as u32;
-    let shard = task.shard as u64;
-    importer.begin_part(&extent, shard << shift, (shard + 1) << shift).map_err(text("begin part"))?;
+    let first = coil::segment::bucket_of(extent.size, &shard_start(task.shard));
+    let end = if task.shard == 255 { extent.buckets() } else { coil::segment::bucket_of(extent.size, &shard_start(task.shard + 1)) };
+    importer.begin_part(&extent, first, end).map_err(text("begin part"))?;
     hasher.begin();
     let start = shard_start(task.shard);
     let mut more = parts.seek_dup(&task.job.address, &start).map_err(text("seek dup"))?;
@@ -316,10 +318,11 @@ fn import_part(source: &Source, task: &Subtask, importer: &mut Importer, parts: 
         importer.slot(&entry.slot, &entry.value).map_err(text("write slot"))?;
         more = parts.next_dup().map_err(text("next dup"))?;
     }
-    let written = importer.finish_part().map_err(text("finish part"))?;
+    let (written, bytes) = importer.finish_part().map_err(text("finish part"))?;
     if written != hasher.slots {
         return Err(format!("part wrote {} hashed {}", written, hasher.slots));
     }
+    task.job.bytes.fetch_add(bytes, Ordering::SeqCst);
     let _ = source;
     Ok((hasher.subtrie().map_err(text("subtrie"))?, hasher.slots, hasher.zero_slots))
 }
@@ -332,10 +335,10 @@ fn import_large(
     importer: &mut Importer,
     parts: &mut Cursor,
     hasher: &mut StorageHasher,
-) -> Result<([u8; 32], u64, u64, Segment), String> {
+) -> Result<([u8; 32], u64, u64, Locator), String> {
     let began = Instant::now();
-    let extent = importer.allocate_extent(duplicates);
-    if extent.bits < 8 {
+    let extent = importer.allocate_extent(duplicates * import::SLOT_MEAN_BYTES);
+    if coil::segment::depth(extent.size) < 8 {
         return Err(String::from("large extent below 256 buckets"));
     }
     let job = board.spread(address, extent);
@@ -352,7 +355,7 @@ fn import_large(
     if slots + zero_slots != duplicates || slots == 0 {
         return Err(format!("large storage {} slots {} zero {} dup_count {}", hex(&address), slots, zero_slots, duplicates));
     }
-    Ok((root, slots, zero_slots, extent))
+    Ok((root, slots, zero_slots, Locator::extent(&extent, job.bytes.load(Ordering::SeqCst))))
 }
 
 fn import_shard(
@@ -417,11 +420,10 @@ fn import_shard(
             counts.storage_tries += 1;
             if duplicates >= board.large_threshold {
                 more_storages = storages.next_key().map_err(text("next storage"))?;
-                let (root, slots, zero_slots, extent) = import_large(board, source, address, duplicates, importer, parts, hasher)?;
+                let (root, slots, zero_slots, locator) = import_large(board, source, address, duplicates, importer, parts, hasher)?;
                 value.storage_root = root;
                 counts.slots += slots;
                 counts.zero_slots += zero_slots;
-                let locator = Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count: slots };
                 importer.account_located(&address, &value, &locator).map_err(text("write large account"))?;
             } else {
                 importer.begin_storage(duplicates).map_err(text("begin storage"))?;
@@ -780,15 +782,15 @@ fn sample_plan(board: &Board, source: &Source, sample_bits: u32) -> Result<Plan,
     let scale = 1u64 << sample_bits;
     let plan = Plan::sized(account_bytes * scale, small_bytes * scale, 8);
     board.say(&format!(
-        "sample 1/{}: accounts {} small tries {} extents {} -> estimated account bytes {} small bytes {} plan account_bits {} small_bits {}",
+        "sample 1/{}: accounts {} small tries {} extents {} -> estimated account bytes {} small bytes {} plan account pages {} small pages {}",
         scale,
         seen,
         small,
         extents,
         account_bytes * scale,
         small_bytes * scale,
-        plan.account_bits,
-        plan.small_bits
+        plan.accounts().buckets(),
+        plan.small().buckets()
     ));
     Ok(plan)
 }
@@ -829,7 +831,7 @@ fn verify_part(store: &mut Store, task: &Subtask, hasher: &mut StorageHasher) ->
 
 fn verify_large(board: &Board, address: [u8; 32], store: &mut Store, hasher: &mut StorageHasher) -> Result<([u8; 32], u64), String> {
     let began = Instant::now();
-    let job = board.spread(address, Segment { base: 0, bits: 0, kind: 0 });
+    let job = board.spread(address, Segment::new(0, 0, 0));
     while job.remaining.load(Ordering::SeqCst) != 0 {
         match board.pop_subtask() {
             Some(task) => {
@@ -1227,7 +1229,7 @@ fn main() {
     if do_import {
         let board = Board::new(open_log(), all_shards.clone(), large_threshold, shards);
         let plan = if account_bits != 0 && small_bits != 0 {
-            Plan::new(account_bits, small_bits, 8).expect("plan")
+            Plan::new(import::pages_size(account_bits), import::pages_size(small_bits), 8).expect("plan")
         } else {
             sample_plan(&board, &source, sample_bits).expect("sample")
         };

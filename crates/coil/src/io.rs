@@ -26,6 +26,7 @@ pub enum Error {
     Exists,
     Lent,
     Unsettled,
+    OldStoreSyncOrImportAgain,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,6 +48,7 @@ pub struct Stats {
     pub overflow_pages: u64,
     pub spills: u64,
     pub rebuilds: u64,
+    pub front_steps: u64,
     pub wal_records: u64,
     pub wal_bytes: u64,
     pub wal_syncs: u64,
@@ -89,6 +91,7 @@ impl Stats {
             overflow_pages: 0,
             spills: 0,
             rebuilds: 0,
+            front_steps: 0,
             wal_records: 0,
             wal_bytes: 0,
             wal_syncs: 0,

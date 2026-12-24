@@ -3,7 +3,7 @@ use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare
 use crate::store::blob_find;
 use crate::page;
 use crate::pool::Index;
-use crate::segment::Segment;
+use crate::segment::{Layout, Segment, fraction, first_head, head, skip};
 use crate::store::blob_entry;
 use u256::U256;
 
@@ -30,28 +30,29 @@ impl<'a> StoreRead<'a> {
         StoreRead { pool, accounts, small }
     }
 
-    fn page(&self, segment: &Segment, id: u64) -> Result<&'a [u8], Miss> {
+    fn page(&self, kind: u8, skipped: usize, id: u64) -> Result<&'a [u8], Miss> {
         let bytes = match self.pool.page(id) {
             Some(bytes) => bytes,
             None => return Err(Miss::Need(id)),
         };
         near(bytes);
-        if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
+        if page::kind(bytes) != kind || page::skip(bytes) != skipped {
             return Err(Miss::Corrupt);
         }
         Ok(bytes)
     }
 
     fn find(&self, segment: &Segment, key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
-        let suffix = &key[segment.skip()..32];
-        let mut id = segment.page_of(key);
+        let (mut id, size) = segment.home(key);
+        let skipped = skip(size);
+        let suffix = &key[skipped..32];
         loop {
-            let bytes = self.page(segment, id)?;
+            let bytes = self.page(segment.kind, skipped, id)?;
             if beyond(bytes, suffix) {
                 id = page::next(bytes);
                 continue;
             }
-            let (found, index) = page::search_near(bytes, suffix, segment.fraction(key));
+            let (found, index) = page::search_near(bytes, suffix, fraction(size, head(key)));
             return Ok(if found { Some(page::value_at(bytes, index)) } else { None });
         }
     }
@@ -68,15 +69,11 @@ impl<'a> StoreRead<'a> {
                     let page = self.small.page_of(account_key);
                     return Ok((page, page + 1));
                 }
-                Some((_, Locator { kind: LOCATOR_EXTENT, base, bits, .. })) => Segment { base, bits, kind: page::KIND_SLOT },
+                Some((_, locator)) if locator.kind == LOCATOR_EXTENT => locator.segment(),
                 _ => return Ok((0, 0)),
             },
         };
-        let (first, last) = (target.bucket(start), target.last_bucket(end));
-        if last < first {
-            return Ok((0, 0));
-        }
-        Ok((target.base + first, target.base + first + (last - first + 1).min(limit)))
+        Ok(target.span(start, end, limit))
     }
 
     pub fn account(&self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Miss> {
@@ -114,7 +111,7 @@ impl<'a> StoreRead<'a> {
         if locator.kind != LOCATOR_EXTENT {
             return Ok(U256::ZERO);
         }
-        let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        let segment = locator.segment();
         match self.find(&segment, slot_key)? {
             Some(bytes) => match decode_word(bytes) {
                 Some(word) => Ok(word),
@@ -169,7 +166,7 @@ impl<'a> StoreRead<'a> {
         if locator.kind != LOCATOR_EXTENT {
             return Ok(());
         }
-        let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        let segment = locator.segment();
         self.scan_segment(&segment, start, end, |key, bytes, index| match page::word_at(bytes, index) {
             Some(word) => Ok(visit(key, word)),
             None => Err(Miss::Corrupt),
@@ -185,26 +182,39 @@ impl<'a> StoreRead<'a> {
     }
 
     fn scan_segment<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        let first = segment.bucket(start);
-        let last = segment.last_bucket(end);
-        let skip = segment.skip();
+        let halves = segment.halves(start, end);
+        if let Some((layout, from, to)) = halves.old {
+            if !self.scan_layout(&layout, &from, to.as_ref(), &mut visit)? {
+                return Ok(());
+            }
+        }
+        if let Some((layout, from, to)) = halves.new {
+            self.scan_layout(&layout, &from, to.as_ref(), &mut visit)?;
+        }
+        Ok(())
+    }
+
+    fn scan_layout<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, layout: &Layout, start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut F) -> Result<bool, Miss> {
+        let first = layout.bucket(start);
+        let last = layout.last_bucket(end);
+        let skipped = layout.skip();
         let mut bucket = first;
         while bucket <= last {
-            let head = if skip > 0 { bucket << (64 - segment.bits as u32) } else { 0 };
-            let bound = end.filter(|end| segment.bucket(end) == bucket);
-            let mut id = segment.base + bucket;
+            let head = if skipped > 0 { first_head(layout.size, bucket) } else { 0 };
+            let bound = end.filter(|end| layout.bucket(end) == bucket);
+            let mut id = layout.base + bucket;
             loop {
-                let bytes = self.page(segment, id)?;
+                let bytes = self.page(layout.kind, skipped, id)?;
                 let count = page::count(bytes);
-                let from = if bucket == first { page::search(bytes, &start[skip..32]).1 } else { 0 };
-                let to = bound.map_or(count, |end| page::search(bytes, &end[skip..32]).1);
+                let from = if bucket == first { page::search(bytes, &start[skipped..32]).1 } else { 0 };
+                let to = bound.map_or(count, |end| page::search(bytes, &end[skipped..32]).1);
                 for index in from..to {
                     if !visit(&page::whole_key(bytes, index, head), bytes, index)? {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 if to < count {
-                    return Ok(());
+                    break;
                 }
                 id = page::next(bytes);
                 if id == 0 {
@@ -213,6 +223,6 @@ impl<'a> StoreRead<'a> {
             }
             bucket += 1;
         }
-        Ok(())
+        Ok(true)
     }
 }

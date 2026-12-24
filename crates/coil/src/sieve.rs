@@ -14,7 +14,7 @@ const FRESH_WINDOW: u32 = 4096;
 const STRAYS_ALLOWED: u32 = 256;
 const PAGES_PER_MISS: usize = 4;
 const PAGES_REPLACING: usize = 64;
-const IMAGE_MAGIC: u64 = 0x4547_414d_4945_5653;
+const IMAGE_MAGIC: u64 = 0x3247_414d_4945_5653;
 const IMAGE_FIXED: usize = 64;
 const IMAGE_ENTRY: usize = 48;
 const IMAGE_LANES: usize = 8;
@@ -135,7 +135,7 @@ impl Sower {
 
     pub(crate) fn page(&mut self, segment: &Segment, bucket: u64, bytes: &[u8]) {
         for entry in 0..page::count(bytes) {
-            self.sow(&segment::full_key(segment, bucket, page::key_at(bytes, entry)));
+            self.sow(&segment::full_key(segment.size, bucket, page::key_at(bytes, entry)));
         }
     }
 
@@ -214,7 +214,7 @@ impl Batch {
 pub struct Build {
     pub account: [u8; 32],
     pub base: u64,
-    pub bits: u8,
+    pub size: u8,
     pub bucket: u64,
     pub overflow: Vec<(u64, u64)>,
     pub filter: Filter,
@@ -253,6 +253,7 @@ pub struct Sieve {
     pub answering: bool,
     used: usize,
     filters: Filters,
+    riding: Filters,
     pub building: Option<Build>,
     pub(crate) pending: Option<([u8; 32], Vec<[u8; 32]>)>,
     heat: HashMap<[u8; 32], u32>,
@@ -271,6 +272,7 @@ impl Sieve {
             answering: true,
             used: 0,
             filters: HashMap::default(),
+            riding: HashMap::default(),
             building: None,
             pending: None,
             heat: HashMap::default(),
@@ -310,6 +312,9 @@ impl Sieve {
             }
             filter.insert(slot);
         }
+        if let Some(filter) = self.riding.get_mut(account) {
+            filter.insert(slot);
+        }
         if let Some((target, inserts)) = self.pending.as_mut() {
             if target == account {
                 inserts.push(*slot);
@@ -331,7 +336,32 @@ impl Sieve {
         self.cancel(account);
     }
 
+    pub fn ride(&mut self, account: &[u8; 32], filter: Option<Filter>) {
+        self.riding.remove(account);
+        if let Some(filter) = filter {
+            self.cancel(account);
+            self.riding.insert(*account, filter);
+        }
+    }
+
+    pub fn riding(&mut self, account: &[u8; 32]) -> Option<&mut Filter> {
+        self.riding.get_mut(account)
+    }
+
+    pub fn arrive(&mut self, account: &[u8; 32]) {
+        if let Some(filter) = self.riding.remove(account) {
+            if self.fits(account, filter.bytes()) {
+                self.install(Build { account: *account, base: 0, size: 0, bucket: 0, overflow: Vec::new(), filter });
+            } else if let Some(old) = self.filters.remove(account) {
+                self.used -= old.bytes();
+                self.oversized.clear();
+                self.stats.dropped += 1;
+            }
+        }
+    }
+
     fn cancel(&mut self, account: &[u8; 32]) {
+        self.riding.remove(account);
         if let Some(build) = &self.building {
             if build.account == *account {
                 self.building = None;
@@ -428,7 +458,7 @@ impl Sieve {
 
     pub fn replace(&mut self, account: &[u8; 32], filter: Filter) {
         self.cancel(account);
-        self.install(Build { account: *account, base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter });
+        self.install(Build { account: *account, base: 0, size: 0, bucket: 0, overflow: Vec::new(), filter });
     }
 
     pub fn fits(&self, account: &[u8; 32], bytes: usize) -> bool {
@@ -569,7 +599,7 @@ fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[
         put_u64(&mut index_bytes[last..], 32, build.filter.blocks | BEGUN);
         let mut trailer = [0u8; IMAGE_BEGUN];
         put_u64(&mut trailer, 0, build.base);
-        put_u64(&mut trailer, 8, build.bits as u64);
+        put_u64(&mut trailer, 8, build.size as u64);
         put_u64(&mut trailer, 16, build.reached());
         index_bytes.extend_from_slice(trailer.as_slice());
     }
@@ -704,7 +734,7 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
     if unfinished {
         if let Some((account, filter)) = filters.pop() {
             let trailer = &index_bytes[listed..];
-            begun = Some(Build { account, base: get_u64(trailer, 0), bits: get_u64(trailer, 8) as u8, bucket: get_u64(trailer, 16), overflow: Vec::new(), filter });
+            begun = Some(Build { account, base: get_u64(trailer, 0), size: get_u64(trailer, 8) as u8, bucket: get_u64(trailer, 16), overflow: Vec::new(), filter });
         }
     }
     Ok(Some(SieveImage { lsn: get_u64(&fixed, 8), head, filters, begun }))

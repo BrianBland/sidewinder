@@ -18,7 +18,7 @@ use crate::io::{
 use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, KIND_APPLY, KIND_UNWIND, Reader};
-use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill};
+use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill, Sweep};
 use crate::sieve::{ACCOUNTS, Batch, Build, Filter, Sieve, SieveImage, SieveStats, Sower};
 use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot as ReadSnapshot, StagedPages};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
@@ -32,17 +32,21 @@ use ::record::blob::{blob_push, blob_search};
 pub(crate) use ::record::blob::{SlotIter, blob_entry, merge_blob};
 
 pub const SMALL_MAX_SLOTS: usize = 64;
-pub const SMALL_MAX_BYTES: usize = 2048;
-pub const DEMOTE_SLOTS: u64 = 16;
-pub const EXTENT_GROW_SLOTS: u64 = 64;
-pub const EXTENT_SHRINK_SLOTS: u64 = 12;
-pub const EXTENT_TARGET_SLOTS: u64 = 40;
+pub const SMALL_MAX_BYTES: usize = 1536;
+pub const DEMOTE_BYTES: u64 = 720;
+pub const FILL_TARGET: u64 = 2949;
+pub const FILL_GROW: u64 = 3072;
+pub const FILL_SHRINK: u64 = 1024;
+pub const SMALL_FILL_TARGET: u64 = 1966;
+pub const SMALL_FILL_GROW: u64 = 2048;
+pub const STEP_BYTES: u64 = 128;
+pub const POOLED_PAGES: u64 = 1024;
 const ACCOUNT_LEAST_BYTES: u64 = 48;
-const POOLED_BITS: u8 = 12;
+const SLOT_LEAST_BYTES: u64 = 40;
 const POOLED_SHARE: u64 = 64;
-pub const GLOBAL_GROW_BYTES: u64 = 2600;
-pub const GLOBAL_TARGET_BYTES: u64 = 1500;
-pub const MAX_BITS: u8 = 40;
+const HURRY: u64 = 16;
+const AHEAD: u64 = 32;
+pub const MAX_BITS: u8 = 32;
 pub const SCRATCH_PAGES: usize = 257;
 pub const MAX_STRIDE: u64 = 4096;
 pub const FAULT_NONE: u8 = 0;
@@ -51,11 +55,16 @@ pub const FAULT_IN_PLACE: u8 = 2;
 pub const FAULT_META: u8 = 3;
 pub const FAULT_JOURNAL: u8 = 4;
 
-const META_MAGIC: u64 = 0x3141_5445_4d4c_4f43;
+pub const META_MAGIC: u64 = 0x3241_5445_4d4c_4f43;
+const META_BEFORE: u64 = 0x3141_5445_4d4c_4f43;
 const COVER_MAGIC: u64 = 0x5245_564f_434c_4f43;
 const COVER_FIXED: usize = 40;
 const JOURNAL_MAGIC: u64 = 0x314c_4e4a_4c49_4f43;
-const META_FIXED: usize = 160;
+const META_FIXED: usize = 224;
+const META_ACCOUNTS: usize = 96;
+const META_SMALL: usize = 152;
+const META_CODE: usize = 208;
+const META_WAL: usize = 216;
 const JOURNAL_FIXED: usize = 48;
 pub(crate) const ZERO_KEY: [u8; 32] = [0u8; 32];
 const PIECES_EACH: usize = 4;
@@ -252,6 +261,9 @@ pub struct Store {
     touches: Option<Vec<([u8; 32], Option<[u8; 32]>)>>,
     relaid: Option<Vec<[u8; 32]>>,
     relaid_segments: u64,
+    account_mark: u64,
+    small_mark: u64,
+    sweep: Sweep,
     scrub: crate::scrub::ScrubCursor,
     open_nanos: [u64; 4],
     checkpoint_hook: Option<CheckpointHook>,
@@ -595,6 +607,79 @@ fn has_meta(prefix: &[u8]) -> Result<bool, Error> {
     }
 }
 
+fn current(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() >= 8 && get_u64(bytes, 0) == META_BEFORE { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
+}
+
+pub fn put_segment(out: &mut Vec<u8>, segment: &Segment, bytes: u64) {
+    push_u64(out, segment.base);
+    push_u64(out, segment.size as u64);
+    push_u64(out, bytes);
+    push_u64(out, segment.room as u64);
+    push_u64(out, segment.front);
+    push_u64(out, segment.from_base);
+    push_u64(out, segment.from_size as u64 | (segment.from_room as u64) << 8);
+}
+
+fn get_segment(bytes: &[u8], at: usize, kind: u8) -> Option<(Segment, u64)> {
+    let from = get_u64(bytes, at + 48);
+    let segment = Segment {
+        base: get_u64(bytes, at),
+        front: get_u64(bytes, at + 32),
+        from_base: get_u64(bytes, at + 40),
+        size: get_u64(bytes, at + 8) as u8,
+        kind,
+        room: get_u64(bytes, at + 24) as u8,
+        from_size: from as u8,
+        from_room: (from >> 8) as u8,
+    };
+    let sound = segment.base != 0
+        && get_u64(bytes, at + 8) <= segment::LARGEST as u64
+        && get_u64(bytes, at + 24) <= MAX_BITS as u64
+        && segment.buckets() <= 1u64 << segment.room
+        && segment.front <= segment.buckets()
+        && from >> 16 == 0
+        && (segment.front == 0) == (segment.from_base == 0)
+        && segment.from_size <= segment::LARGEST
+        && segment.from_room <= MAX_BITS
+        && (segment.front == 0 || segment::pages(segment.from_size) <= 1u64 << segment.from_room);
+    if sound { Some((segment, get_u64(bytes, at + 16))) } else { None }
+}
+
+pub fn grow_bytes(pages: u64) -> u64 {
+    match pages {
+        1 => 3650,
+        2 | 3 => 3277 * pages,
+        _ => FILL_GROW * pages,
+    }
+}
+
+fn target_bytes(pages: u64) -> u64 {
+    match pages {
+        1 => 3500,
+        2 | 3 => 3150 * pages,
+        _ => FILL_TARGET * pages,
+    }
+}
+
+pub fn ideal_size(bytes: u64) -> u8 {
+    let mut size = segment::fitting(bytes / 3500);
+    while size < segment::LARGEST - 1 && bytes > target_bytes(segment::pages(size)) {
+        size += 1;
+    }
+    size
+}
+
+pub fn global_size(bytes: u64, target: u64, least: u8) -> u8 {
+    let size = segment::fitting(bytes.div_ceil(target));
+    if size < least { least } else { size }
+}
+
+pub fn room_for(size: u8, spare: u8) -> u8 {
+    let order = segment::order(size);
+    if segment::pages(size) > POOLED_PAGES && order + spare <= MAX_BITS { order + spare } else { order }
+}
+
 fn meta_blob(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 24 || get_u64(bytes, 0) != META_MAGIC {
         return None;
@@ -773,6 +858,7 @@ fn read_meta(fd: i32) -> Result<(bool, Option<Vec<u8>>), Error> {
         return Ok((true, None));
     }
     let len = get_u64(head.as_slice(), 8) as usize;
+    current(&head[0..got.min(24)])?;
     if got != 24 || get_u64(head.as_slice(), 0) != META_MAGIC || len < META_FIXED || len > 1 << 34 {
         return Ok((false, None));
     }
@@ -862,16 +948,9 @@ fn roomy(count: u64) -> u64 {
     count + count / 8 + 64
 }
 
-pub(crate) fn misshapen(extent: &Segment, count: u64) -> bool {
-    count <= DEMOTE_SLOTS || count > EXTENT_GROW_SLOTS * extent.buckets() || (extent.bits > 0 && count < EXTENT_SHRINK_SLOTS * extent.buckets())
-}
-
-fn ideal_bits(count: u64) -> u8 {
-    let mut bits = 0u8;
-    while bits < MAX_BITS && count > EXTENT_TARGET_SLOTS << bits {
-        bits += 1;
-    }
-    bits
+pub(crate) fn misshapen(extent: &Segment, bytes: u64) -> bool {
+    let pages = extent.buckets();
+    bytes <= DEMOTE_BYTES || !extent.settled() || bytes > grow_bytes(pages) || (pages > 1 && bytes < FILL_SHRINK * pages)
 }
 
 impl Store {
@@ -897,8 +976,9 @@ impl Store {
             Some(bytes) => bytes,
             None => return Err(Error::Missing),
         };
+        current(source.as_slice())?;
         let blob = need(meta_blob(source.as_slice()), CORRUPT_META)?;
-        let code_len = get_u64(blob.as_slice(), 144);
+        let code_len = get_u64(blob.as_slice(), META_CODE);
         let fd = need(open_read(prefix, b".code".as_slice(), false)?, CORRUPT_CODE)?;
         let result = crate::code::index_file(fd, code_len, path(prefix, b".cidx".as_slice()).as_slice());
         let _ = sys::file::close(fd);
@@ -910,6 +990,7 @@ impl Store {
             Some(bytes) => bytes,
             None => return Err(Error::Missing),
         };
+        current(source.as_slice())?;
         let blob = need(meta_blob(source.as_slice()), CORRUPT_BASE)?;
         match read_whole(prefix, b".base".as_slice())? {
             Some(pinned) if pinned == source => {}
@@ -931,7 +1012,7 @@ impl Store {
             }
         }
         if !has_meta(prefix)? {
-            let mut seq = get_u64(blob.as_slice(), 152);
+            let mut seq = get_u64(blob.as_slice(), META_WAL);
             while copy_segment(base, prefix, seq)? {
                 seq += 1;
             }
@@ -956,7 +1037,7 @@ impl Store {
                 return Err(error);
             }
         };
-        let layer = Layer { prefix: base.to_vec(), pages, code, page_count: size / PAGE_SIZE as u64, code_len: get_u64(blob.as_slice(), 144) };
+        let layer = Layer { prefix: base.to_vec(), pages, code, page_count: size / PAGE_SIZE as u64, code_len: get_u64(blob.as_slice(), META_CODE) };
         Store::open_with(prefix, config, Some(layer))
     }
 
@@ -998,8 +1079,11 @@ impl Store {
             return Err(Error::Corrupt(CORRUPT_BASE));
         }
         let mut alloc = Allocator::new();
-        let mut accounts = Segment { base: 0, bits: config.account_bits, kind: page::KIND_ACCOUNT };
-        let mut small = Segment { base: 0, bits: config.small_bits, kind: page::KIND_SMALL };
+        if config.account_bits > MAX_BITS || config.small_bits > MAX_BITS {
+            return Err(Error::TooLarge);
+        }
+        let mut accounts = Segment::new(0, segment::fitting(1u64 << config.account_bits), page::KIND_ACCOUNT);
+        let mut small = Segment::new(0, segment::fitting(1u64 << config.small_bits), page::KIND_SMALL);
         let mut head = BlockInfo { number: 0, hash: ZERO_KEY, parent_hash: ZERO_KEY };
         let mut account_bytes = 0u64;
         let mut small_bytes = 0u64;
@@ -1020,24 +1104,14 @@ impl Store {
                 head.number = get_u64(bytes, 24);
                 head.hash = key32(&bytes[32..64]);
                 head.parent_hash = key32(&bytes[64..96]);
-                accounts.base = get_u64(bytes, 96);
-                accounts.bits = get_u64(bytes, 104) as u8;
-                account_bytes = get_u64(bytes, 112);
-                small.base = get_u64(bytes, 120);
-                small.bits = get_u64(bytes, 128) as u8;
-                small_bytes = get_u64(bytes, 136);
-                code_len = get_u64(bytes, 144);
-                wal_first = get_u64(bytes, 152);
+                (accounts, account_bytes) = need(get_segment(bytes, META_ACCOUNTS, page::KIND_ACCOUNT), CORRUPT_META)?;
+                (small, small_bytes) = need(get_segment(bytes, META_SMALL, page::KIND_SMALL), CORRUPT_META)?;
+                code_len = get_u64(bytes, META_CODE);
+                wal_first = get_u64(bytes, META_WAL);
                 alloc = need(Allocator::decode(&bytes[META_FIXED..bytes.len()]), CORRUPT_META)?;
-                if accounts.bits > MAX_BITS || small.bits > MAX_BITS || accounts.base == 0 || small.base == 0 {
-                    return Err(Error::Corrupt(CORRUPT_META));
-                }
                 wal = Wal::open(prefix, wal_first, config.wal_segment_bytes)?;
             }
             None => {
-                if accounts.bits > MAX_BITS || small.bits > MAX_BITS {
-                    return Err(Error::TooLarge);
-                }
                 io(sys::file::ftruncate(files.pages, 0))?;
                 wal = Wal::create(prefix, 1, config.wal_segment_bytes)?;
                 let mut stale = 2u64;
@@ -1132,14 +1206,17 @@ impl Store {
             touches: None,
             relaid: None,
             relaid_segments: 0,
+            account_mark: account_bytes,
+            small_mark: small_bytes,
+            sweep: Sweep::new(),
             scrub: crate::scrub::ScrubCursor::new(),
             open_nanos: [code_done - opened_files, pool_done - code_done, layer_done - pool_done, 0],
             checkpoint_hook: None,
         };
         store.undo.resize(if config.undo_blocks == 0 { 1 } else { config.undo_blocks }, UndoEntry { stride: false, seq: 0, offset: 0 });
         if fresh {
-            store.accounts = store.format(page::KIND_ACCOUNT, config.account_bits)?;
-            store.small = store.format(page::KIND_SMALL, config.small_bits)?;
+            store.accounts = store.format(page::KIND_ACCOUNT, accounts.size)?;
+            store.small = store.format(page::KIND_SMALL, small.size)?;
             store.checkpoint_inner(FAULT_NONE)?;
         } else {
             store.replay()?;
@@ -1453,6 +1530,13 @@ impl Store {
         }
     }
 
+    pub fn extent_hashed(&mut self, key: &[u8; 32]) -> Result<Option<(Segment, u64)>, Error> {
+        Ok(match self.read_account(key)? {
+            Some((_, locator)) if locator.kind == LOCATOR_EXTENT => Some((locator.segment(), locator.bytes)),
+            _ => None,
+        })
+    }
+
     fn read_account(&mut self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Error> {
         let accounts = self.accounts;
         match segment::find(&mut self.pool, &accounts, key)? {
@@ -1523,7 +1607,7 @@ impl Store {
                 None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
             };
         }
-        let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        let extent = locator.segment();
         match segment::find(&mut self.pool, &extent, slot_key)? {
             Some((frame, index)) => need(decode_word(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT),
             None => Ok(U256::ZERO),
@@ -1559,7 +1643,7 @@ impl Store {
                 }
             }
         } else if locator.kind == LOCATOR_EXTENT {
-            let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+            let extent = locator.segment();
             self.overflow.clear();
             segment::scan(&mut self.pool, &extent, start, end, &mut self.overflow, visit)?;
         }
@@ -1748,7 +1832,7 @@ impl Store {
             return Ok(Sought::Held(U256::ZERO));
         }
         let packed = locator.kind == LOCATOR_SMALL;
-        let (target, key) = if packed { (self.small, account_key) } else { (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, slot_key) };
+        let (target, key) = if packed { (self.small, account_key) } else { (locator.segment(), slot_key) };
         let found = match segment::probe(&mut self.pool, &target, key)? {
             Probe::Need(page) => return Ok(Sought::Away(page)),
             Probe::Absent if packed => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
@@ -1777,7 +1861,7 @@ impl Store {
         let (target, key) = if locator.kind == LOCATOR_SMALL {
             (self.small, item.account_key)
         } else {
-            (Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }, item.slot_key)
+            (locator.segment(), item.slot_key)
         };
         match segment::probe(&mut self.pool, &target, &key)? {
             Probe::Need(id) => Ok(Some(id)),
@@ -1978,7 +2062,7 @@ impl Store {
                     self.prefetch_slot(&change.account_key, &change.slot_key)?;
                     continue;
                 }
-                Some(Locator { kind: LOCATOR_EXTENT, bits, base, .. }) => (Segment { base, bits, kind: page::KIND_SLOT }, change.slot_key),
+                Some(locator) if locator.kind == LOCATOR_EXTENT => (locator.segment(), change.slot_key),
                 Some(Locator { kind: LOCATOR_SMALL, .. }) if asked != change.account_key => {
                     asked = change.account_key;
                     (self.small, change.account_key)
@@ -2029,15 +2113,10 @@ impl Store {
                 if locator.kind != LOCATOR_EXTENT {
                     return Ok((0, 0));
                 }
-                Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT }
+                locator.segment()
             }
         };
-        let first = target.bucket(start);
-        let last = target.last_bucket(end);
-        if last < first {
-            return Ok((0, 0));
-        }
-        Ok((target.base + first, target.base + first + (last - first + 1).min(limit)))
+        Ok(target.span(start, end, limit))
     }
 
     pub fn prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<u64, Error> {
@@ -2212,9 +2291,9 @@ impl Store {
         Ok((starts, expanded))
     }
 
-    fn format(&mut self, kind: u8, bits: u8) -> Result<Segment, Error> {
+    fn format(&mut self, kind: u8, size: u8) -> Result<Segment, Error> {
         let scratch = unsafe { self.scratch.as_mut_slice() };
-        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), kind, bits, 0, scratch.len());
+        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), kind, size, room_for(size, 2), 0, scratch.len());
         let finished = writer.finish(scratch);
         self.absorb(&writer)?;
         let fresh = finished?;
@@ -2276,27 +2355,46 @@ impl Store {
         }
         self.overflow.clear();
         self.pool.discard_range(old.base, old.buckets())?;
-        self.alloc.free(old.base, old.bits);
+        self.alloc.free(old.base, old.room);
+        if !old.settled() {
+            let before = old.older();
+            self.pool.discard_range(before.base, before.buckets())?;
+            if before.base != old.base {
+                self.alloc.free(before.base, old.from_room);
+            }
+        }
         Ok(())
     }
 
-    fn pooled(&self, bits: u8) -> bool {
-        bits <= POOLED_BITS && (1u64 << bits) * POOLED_SHARE <= self.pool.frames() as u64
+    fn clear(&mut self, old: Segment) -> Result<(), Error> {
+        self.overflow.clear();
+        if !old.settled() {
+            segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |_, _| true)?;
+        }
+        self.release(old)
     }
 
-    fn lay(&mut self, bits: u8, lsn: u64) -> Result<Segment, Error> {
+    fn pooled(&self, size: u8) -> bool {
+        let pages = segment::pages(size);
+        pages <= POOLED_PAGES && pages * POOLED_SHARE <= self.pool.frames() as u64
+    }
+
+    fn lay(&mut self, count: u64, lsn: u64) -> Result<(Segment, u64), Error> {
+        let size = ideal_size(self.merged.len() as u64 + 3 * count);
+        let room = room_for(size, 1);
         let mut at = 0usize;
-        if self.pooled(bits) {
-            let mut builder = ExtentBuilder::begin(&mut self.alloc, page::KIND_SLOT, bits, lsn);
+        if self.pooled(size) {
+            let mut builder = ExtentBuilder::begin(&mut self.alloc, page::KIND_SLOT, size, room, lsn);
             while at < self.merged.len() {
                 let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
                 builder.push(&mut self.pool, &mut self.alloc, &key32(key), value)?;
                 at = next;
             }
-            return builder.finish(&mut self.pool);
+            let bytes = builder.entry_bytes;
+            return Ok((builder.finish(&mut self.pool)?, bytes));
         }
         let scratch = unsafe { self.scratch.as_mut_slice() };
-        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), page::KIND_SLOT, bits, lsn, scratch.len());
+        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), page::KIND_SLOT, size, room, lsn, scratch.len());
         while at < self.merged.len() {
             let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
             if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
@@ -2311,72 +2409,34 @@ impl Store {
         self.pool.stats.direct_writes += writer.written_pages;
         self.pool.stats.overflow_pages += writer.overflow_pages;
         self.pages_unsynced = true;
-        Ok(extent)
+        Ok((extent, writer.entry_bytes))
     }
 
-    fn relay(&mut self, account_key: &[u8; 32], count: u64, old: Segment, bits: u8, lsn: u64) -> Result<Segment, Error> {
-        let mut sower = self.sower(account_key, count);
-        let fresh = if self.pooled(bits) {
-            self.merged.clear();
-            self.overflow.clear();
+    fn relay(&mut self, account_key: &[u8; 32], bytes: u64, old: Segment, lsn: u64) -> Result<(Segment, u64), Error> {
+        let mut sower = self.sower(account_key, bytes / SLOT_LEAST_BYTES);
+        self.merged.clear();
+        self.overflow.clear();
+        let mut count = 0u64;
+        {
             let merged = &mut self.merged;
             let sower = &mut sower;
+            let count = &mut count;
             segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
                 if let Some(sower) = sower.as_mut() {
                     sower.sow(key);
                 }
                 blob_push(merged, key.as_slice(), value);
+                *count += 1;
                 true
             })?;
-            let fresh = self.lay(bits, lsn)?;
-            self.pool.stats.rebuilds += 1;
-            self.release(old)?;
-            fresh
-        } else {
-            self.rebuild(old, bits, lsn, &mut sower)?.0
-        };
+        }
+        let fresh = self.lay(count, lsn)?;
+        self.pool.stats.rebuilds += 1;
+        self.release(old)?;
         if let Some(sower) = sower {
             self.sieve.replace(account_key, sower.finish());
         }
         Ok(fresh)
-    }
-
-    fn rebuild(&mut self, old: Segment, bits: u8, lsn: u64, sower: &mut Option<Sower>) -> Result<(Segment, u64), Error> {
-        let scratch = unsafe { self.scratch.as_mut_slice() };
-        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), old.kind, bits, lsn, scratch.len());
-        self.overflow.clear();
-        let mut failure: Option<Error> = None;
-        {
-            let allocator = &mut self.alloc;
-            let writer = &mut writer;
-            let failure = &mut failure;
-            let scratch = &mut *scratch;
-            segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
-                if let Some(sower) = sower.as_mut() {
-                    sower.sow(key);
-                }
-                match writer.push(allocator, scratch, key, value) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        *failure = Some(error);
-                        false
-                    }
-                }
-            })?;
-        }
-        if let Some(error) = failure {
-            self.absorb(&writer)?;
-            return Err(error);
-        }
-        let finished = writer.finish(scratch);
-        self.absorb(&writer)?;
-        let fresh = finished?;
-        self.pool.stats.rebuilds += 1;
-        self.pool.stats.direct_writes += writer.written_pages;
-        self.pool.stats.overflow_pages += writer.overflow_pages;
-        self.pages_unsynced = true;
-        self.release(old)?;
-        Ok((fresh, writer.entry_bytes))
     }
 
     fn small_store(&mut self, account_key: &[u8; 32], lsn: u64) -> Result<(), Error> {
@@ -2402,27 +2462,68 @@ impl Store {
         Ok(())
     }
 
-    fn change_slot(&mut self, account_key: &[u8; 32], extent: &Segment, slot_key: &[u8; 32], new: &[u8], count: &mut u64, lsn: u64) -> Result<(), Error> {
+    fn change_slot(&mut self, account_key: &[u8; 32], extent: &Segment, slot_key: &[u8; 32], new: &[u8], bytes: &mut u64, lsn: u64) -> Result<(), Error> {
         if new.is_empty() {
-            *count -= segment::delete(&mut self.pool, &mut self.alloc, extent, slot_key, lsn)?.is_some() as u64;
+            if let Some(removed) = segment::delete(&mut self.pool, &mut self.alloc, extent, slot_key, lsn)? {
+                *bytes = bytes.wrapping_sub(removed as u64);
+            }
         } else {
-            let fresh = !segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, extent, slot_key, new, lsn)?.existed;
-            *count += fresh as u64;
-            self.sieve.insert(account_key, slot_key, fresh);
+            let result = segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, extent, slot_key, new, lsn)?;
+            *bytes = bytes.wrapping_add(result.added as u64).wrapping_sub(result.removed as u64);
+            self.sieve.insert(account_key, slot_key, !result.existed);
         }
         Ok(())
     }
 
-    fn shape(&mut self, account_key: &[u8; 32], extent: Segment, count: u64, lsn: u64) -> Result<Locator, Error> {
-        if !misshapen(&extent, count) {
-            return Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count });
+    fn sweep(&mut self, owner: Option<&[u8; 32]>, segment: &mut Segment, bytes: &mut u64, grown: u64, lsn: u64) -> Result<(), Error> {
+        let mut steps = 1 + grown / STEP_BYTES;
+        if *bytes > FILL_GROW * segment.buckets() {
+            steps *= HURRY;
         }
-        if count == 0 {
-            self.overflow.clear();
-            self.release(extent)?;
+        let mut done = 0u64;
+        while steps > 0 && !segment.settled() {
+            if done % AHEAD == 0 {
+                self.summon(segment, if steps < AHEAD { steps } else { AHEAD });
+            }
+            let step = segment::advance(&mut self.pool, &mut self.alloc, &mut self.sweep, segment, lsn)?;
+            *bytes = bytes.wrapping_sub(step.shorter as u64);
+            steps -= 1;
+            done += 1;
+            let Some(owner) = owner else { continue };
+            if let Some(filter) = self.sieve.riding(owner) {
+                self.sweep.each(segment, |key| filter.insert(key));
+            }
+            if step.done {
+                self.sieve.arrive(owner);
+            }
+        }
+        self.summon(segment, if done < AHEAD { done } else { AHEAD });
+        Ok(())
+    }
+
+    fn summon(&mut self, segment: &Segment, steps: u64) {
+        let (first, count) = segment.coming(steps);
+        let mut id = first;
+        while id < first + count && self.pool.prefetch(id).is_ok() {
+            id += 1;
+        }
+    }
+
+    fn widen(&mut self, owner: &[u8; 32], segment: &mut Segment, size: u8, spare: u8, keys: u64) {
+        segment.grow(&mut self.alloc, size, room_for(size, spare));
+        let filter = if self.sieve.wants(owner) && self.sieve.fits(owner, Filter::bytes_for(roomy(keys))) { Some(Filter::with_capacity(roomy(keys))) } else { None };
+        self.sieve.ride(owner, filter);
+    }
+
+    fn shape(&mut self, account_key: &[u8; 32], mut extent: Segment, mut bytes: u64, before: u64, lsn: u64) -> Result<Locator, Error> {
+        if !misshapen(&extent, bytes) {
+            return Ok(Locator::extent(&extent, bytes));
+        }
+        if bytes == 0 {
+            self.clear(extent)?;
             return Ok(Locator::none());
         }
-        if count <= DEMOTE_SLOTS {
+        if bytes <= DEMOTE_BYTES {
             self.merged.clear();
             self.overflow.clear();
             let merged = &mut self.merged;
@@ -2432,22 +2533,33 @@ impl Store {
             })?;
             self.small_store(account_key, lsn)?;
             self.release(extent)?;
-            return Ok(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 });
+            return Ok(Locator::small());
         }
-        let bits = ideal_bits(count);
-        let extent = if bits != extent.bits { self.relay(account_key, count, extent, bits, lsn)? } else { extent };
-        Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count })
+        if extent.settled() {
+            let size = ideal_size(bytes);
+            if size == extent.size {
+                return Ok(Locator::extent(&extent, bytes));
+            }
+            if self.pooled(size) && self.pooled(extent.size) {
+                let (fresh, bytes) = self.relay(account_key, bytes, extent, lsn)?;
+                return Ok(Locator::extent(&fresh, bytes));
+            }
+            self.widen(account_key, &mut extent, size, 1, bytes / SLOT_LEAST_BYTES);
+        }
+        let grown = bytes.saturating_sub(before);
+        self.sweep(Some(account_key), &mut extent, &mut bytes, grown, lsn)?;
+        Ok(Locator::extent(&extent, bytes))
     }
 
     fn apply_slots(&mut self, account_key: &[u8; 32], locator: Locator, slots: SlotIter, lsn: u64) -> Result<Locator, Error> {
         if locator.kind == LOCATOR_EXTENT {
-            let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
-            let mut count = locator.count;
+            let extent = locator.segment();
+            let mut bytes = locator.bytes;
             let mut iter = slots;
             while let Some((slot_key, new)) = iter.next() {
-                self.change_slot(account_key, &extent, &key32(slot_key), new, &mut count, lsn)?;
+                self.change_slot(account_key, &extent, &key32(slot_key), new, &mut bytes, lsn)?;
             }
-            return self.shape(account_key, extent, count, lsn);
+            return self.shape(account_key, extent, bytes, locator.bytes, lsn);
         }
         self.blob.clear();
         if locator.kind == LOCATOR_SMALL {
@@ -2468,22 +2580,22 @@ impl Store {
         }
         if count <= SMALL_MAX_SLOTS && self.merged.len() <= SMALL_MAX_BYTES {
             self.small_store(account_key, lsn)?;
-            return Ok(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 });
+            return Ok(Locator::small());
         }
-        let extent = self.lay(ideal_bits(count as u64), lsn)?;
+        let (extent, bytes) = self.lay(count as u64, lsn)?;
         if locator.kind == LOCATOR_SMALL {
             self.small_drop(account_key, lsn)?;
         }
-        Ok(Locator { kind: LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count: count as u64 })
+        Ok(Locator::extent(&extent, bytes))
     }
 
-    fn apply_rest(&mut self, account_key: &[u8; 32], extent: Segment, mut count: u64, rest: &[usize], record: &[u8], lsn: u64) -> Result<Locator, Error> {
+    fn apply_rest(&mut self, account_key: &[u8; 32], extent: Segment, mut bytes: u64, before: u64, rest: &[usize], record: &[u8], lsn: u64) -> Result<Locator, Error> {
         for at in rest {
             let mut slot = SlotIter { reader: Reader::new(record, *at), left: 1, failed: false };
             let (slot_key, new) = need(slot.next(), CORRUPT_RECORD)?;
-            self.change_slot(account_key, &extent, &key32(slot_key), new, &mut count, lsn)?;
+            self.change_slot(account_key, &extent, &key32(slot_key), new, &mut bytes, lsn)?;
         }
-        self.shape(account_key, extent, count, lsn)
+        self.shape(account_key, extent, bytes, before, lsn)
     }
 
     fn apply_section(&mut self, record: &[u8], reader: &mut Reader, progress: Progress, lsn: u64) -> Result<(), Error> {
@@ -2513,10 +2625,7 @@ impl Store {
         }
         let locator = match progress {
             Progress::Located(locator) => locator,
-            Progress::Slots { count, rest } => {
-                let extent = Segment { base: old_locator.base, bits: old_locator.bits, kind: page::KIND_SLOT };
-                self.apply_rest(&key, extent, count, rest.as_slice(), record, lsn)?
-            }
+            Progress::Slots { bytes, rest } => self.apply_rest(&key, old_locator.segment(), bytes, old_locator.bytes, rest.as_slice(), record, lsn)?,
             Progress::Whole if count > 0 => self.apply_slots(&key, old_locator, section.slots, lsn)?,
             Progress::Whole => old_locator,
         };
@@ -2552,16 +2661,15 @@ impl Store {
         Ok(())
     }
 
-    fn sieved_locator(&mut self, account: &[u8; 32]) -> Result<(Locator, u8), Error> {
+    fn sieved_locator(&mut self, account: &[u8; 32]) -> Result<(Locator, u8, u64), Error> {
         if *account == ACCOUNTS {
-            let count = self.account_bytes / ACCOUNT_LEAST_BYTES;
-            return Ok((Locator { kind: LOCATOR_EXTENT, bits: self.accounts.bits, base: self.accounts.base, count }, self.accounts.kind));
+            return Ok((Locator::extent(&self.accounts, self.account_bytes), self.accounts.kind, self.account_bytes / ACCOUNT_LEAST_BYTES));
         }
         let locator = match self.read_account(account)? {
             Some((_, locator)) => locator,
             None => Locator::none(),
         };
-        Ok((locator, page::KIND_SLOT))
+        Ok((locator, page::KIND_SLOT, locator.bytes / SLOT_LEAST_BYTES))
     }
 
     fn sower(&self, account: &[u8; 32], count: u64) -> Option<Sower> {
@@ -2572,31 +2680,29 @@ impl Store {
         if self.sieve.fits(account, Filter::bytes_for(keys)) { Some(Sower::new(Filter::with_capacity(keys))) } else { None }
     }
 
+    fn tend(&mut self, owner: Option<&[u8; 32]>, mut segment: Segment, mut bytes: u64, mark: u64, grow: u64, target: u64, lsn: u64) -> Result<(Segment, u64), Error> {
+        if segment.settled() && bytes > grow * segment.buckets() && segment.size < segment::LARGEST {
+            let size = global_size(bytes, target, segment.size + 1);
+            match owner {
+                Some(owner) => self.widen(owner, &mut segment, size, 2, bytes / ACCOUNT_LEAST_BYTES),
+                None => segment.grow(&mut self.alloc, size, room_for(size, 2)),
+            }
+        }
+        if !segment.settled() {
+            let grown = bytes.saturating_sub(mark);
+            self.sweep(owner, &mut segment, &mut bytes, grown, lsn)?;
+            if segment.settled() {
+                self.relaid_segments += 1;
+            }
+        }
+        Ok((segment, bytes))
+    }
+
     fn maintain(&mut self, lsn: u64) -> Result<(), Error> {
-        if self.account_bytes > self.accounts.buckets() * GLOBAL_GROW_BYTES && self.accounts.bits < MAX_BITS {
-            let mut bits = self.accounts.bits;
-            while bits < MAX_BITS && self.account_bytes > GLOBAL_TARGET_BYTES << bits {
-                bits += 1;
-            }
-            let mut sower = self.sower(&ACCOUNTS, self.account_bytes / ACCOUNT_LEAST_BYTES);
-            let (fresh, bytes) = self.rebuild(self.accounts, bits, lsn, &mut sower)?;
-            if let Some(sower) = sower {
-                self.sieve.replace(&ACCOUNTS, sower.finish());
-            }
-            self.relaid_segments += 1;
-            self.accounts = fresh;
-            self.account_bytes = bytes;
-        }
-        if self.small_bytes > self.small.buckets() * GLOBAL_GROW_BYTES && self.small.bits < MAX_BITS {
-            let mut bits = self.small.bits;
-            while bits < MAX_BITS && self.small_bytes > GLOBAL_TARGET_BYTES << bits {
-                bits += 1;
-            }
-            let (fresh, bytes) = self.rebuild(self.small, bits, lsn, &mut None)?;
-            self.relaid_segments += 1;
-            self.small = fresh;
-            self.small_bytes = bytes;
-        }
+        (self.accounts, self.account_bytes) = self.tend(Some(&ACCOUNTS), self.accounts, self.account_bytes, self.account_mark, FILL_GROW, FILL_TARGET, lsn)?;
+        self.account_mark = self.account_bytes;
+        (self.small, self.small_bytes) = self.tend(None, self.small, self.small_bytes, self.small_mark, SMALL_FILL_GROW, SMALL_FILL_TARGET, lsn)?;
+        self.small_mark = self.small_bytes;
         Ok(())
     }
 
@@ -2637,13 +2743,13 @@ impl Store {
             Some((_, locator)) if locator.kind == LOCATOR_EXTENT && !section.deletes() => locator,
             _ => return Ok(Progress::Whole),
         };
-        let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        let extent = locator.segment();
         let mut runs: Vec<(Reader, u32)> = Vec::new();
         let (mut iter, mut last) = (section.slots, u64::MAX);
         loop {
             let reader = iter.reader;
             let bucket = match iter.next() {
-                Some((key, _)) => extent.bucket(&key32(key)),
+                Some((key, _)) => extent.page_of(&key32(key)),
                 None => break,
             };
             match runs.last_mut() {
@@ -2657,14 +2763,14 @@ impl Store {
             let (mut tally, mut count, mut rest) = (Tally::new(), 1u64 << 63, Vec::new());
             editor.extent(&mut tally, &section.key, &extent, &mut count, &mut rest, &mut SlotIter { reader, left, failed: false }).map(|()| (tally, count, rest))
         });
-        let (mut count, mut left) = (locator.count, Vec::new());
+        let (mut count, mut left) = (locator.bytes, Vec::new());
         for run in edited {
             let (tally, moved, rest) = run?;
             self.gather_in(&tally);
             count = count.wrapping_add(moved ^ 1 << 63);
             left.extend_from_slice(rest.as_slice());
         }
-        let shaped = self.apply_rest(&section.key, extent, count, left.as_slice(), record, lsn)?;
+        let shaped = self.apply_rest(&section.key, extent, count, locator.bytes, left.as_slice(), record, lsn)?;
         if shaped.kind != LOCATOR_EXTENT {
             self.sieve.drop_account(&section.key);
         }
@@ -2672,12 +2778,12 @@ impl Store {
     }
 
     fn runs_of(&self, record: &[u8], orders: Vec<Order>, least: usize) -> Vec<Vec<Order>> {
-        let coarse = Segment { bits: self.accounts.bits.min(self.small.bits), ..self.accounts };
         let mut runs: Vec<Vec<Order>> = Vec::new();
-        let (mut last, mut began) = (u64::MAX, 0usize);
+        let (mut last, mut began) = ((u64::MAX, u64::MAX), 0usize);
         for order in orders {
-            let bucket = coarse.bucket(&key32(&record[order.start..order.start + 32]));
-            if runs.is_empty() || (order.start - began >= least.max(self.grain * SLOT_BYTES) && bucket != last) {
+            let key = key32(&record[order.start..order.start + 32]);
+            let bucket = (self.accounts.page_of(&key), self.small.page_of(&key));
+            if runs.is_empty() || (order.start - began >= least.max(self.grain * SLOT_BYTES) && bucket.0 != last.0 && bucket.1 != last.1) {
                 runs.push(Vec::new());
                 began = order.start;
             }
@@ -3062,12 +3168,8 @@ impl Store {
         push_u64(out, self.head.number);
         out.extend_from_slice(self.head.hash.as_slice());
         out.extend_from_slice(self.head.parent_hash.as_slice());
-        push_u64(out, self.accounts.base);
-        push_u64(out, self.accounts.bits as u64);
-        push_u64(out, self.account_bytes);
-        push_u64(out, self.small.base);
-        push_u64(out, self.small.bits as u64);
-        push_u64(out, self.small_bytes);
+        put_segment(out, &self.accounts, self.account_bytes);
+        put_segment(out, &self.small, self.small_bytes);
         push_u64(out, self.code.len());
         push_u64(out, wal_first);
         if released {
@@ -3409,8 +3511,13 @@ impl Store {
             Some(build) => build.account,
             None => return Ok(0),
         };
-        let (locator, kind) = self.sieved_locator(&account)?;
+        let (locator, kind, _) = self.sieved_locator(&account)?;
         if locator.kind != LOCATOR_EXTENT {
+            self.sieve.building = None;
+            self.sieve.forget(&account);
+            return Ok(0);
+        }
+        if locator.front != 0 {
             self.sieve.building = None;
             self.sieve.forget(&account);
             return Ok(0);
@@ -3421,14 +3528,14 @@ impl Store {
             Some(build) => build,
             None => return Ok(0),
         };
-        if build.base != locator.base || build.bits != locator.bits || (backfill && completed == 0 && !build.overflow.is_empty()) {
+        if build.base != locator.base || build.size != locator.size || (backfill && completed == 0 && !build.overflow.is_empty()) {
             build.base = locator.base;
-            build.bits = locator.bits;
+            build.size = locator.size;
             build.bucket = 0;
             build.overflow.clear();
             self.sieve.stats.restarts += 1;
         }
-        let segment = Segment { base: build.base, bits: build.bits, kind };
+        let segment = Segment::within(build.base, build.size, locator.room, kind);
         let buckets = segment.buckets();
         let mut sower = Sower::new(build.filter);
         let mut done = 0usize;
@@ -3498,18 +3605,22 @@ impl Store {
                 Some(account) => account,
                 None => return Ok(false),
             };
-            let (locator, _) = self.sieved_locator(&account)?;
+            let (locator, _, count) = self.sieved_locator(&account)?;
             if locator.kind != LOCATOR_EXTENT {
                 self.sieve.forget(&account);
                 continue;
             }
-            let keys = roomy(locator.count);
+            if locator.front != 0 {
+                self.sieve.forget(&account);
+                continue;
+            }
+            let keys = roomy(count);
             if !self.sieve.fits(&account, Filter::bytes_for(keys)) {
                 self.sieve.refuse(&account);
                 continue;
             }
             let filter = Filter::with_capacity(keys);
-            self.sieve.building = Some(Build { account, base: locator.base, bits: locator.bits, bucket: 0, overflow: Vec::new(), filter });
+            self.sieve.building = Some(Build { account, base: locator.base, size: locator.size, bucket: 0, overflow: Vec::new(), filter });
             return Ok(true);
         }
         Ok(false)

@@ -13,9 +13,9 @@ use crate::io::{Error, io, path, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR};
 
 pub const WAYS: usize = 8;
-const IMAGE_MAGIC: u64 = 0x5345_554c_4156_4c43;
+const IMAGE_MAGIC: u64 = 0x3245_554c_4156_4c43;
 const IMAGE_FIXED: usize = 80;
-const ACCOUNT_RECORD: usize = 176;
+const ACCOUNT_RECORD: usize = 192;
 const SLOT_RECORD: usize = 84;
 const CHUNK_RECORDS: usize = 1 << 15;
 const HAS_VALUE: u8 = 1;
@@ -306,9 +306,12 @@ fn encode_account_record(address: &[u8; 20], account: &HotAccount, out: &mut [u8
     if let Some(locator) = &account.locator {
         out[52] |= HAS_LOCATOR;
         out[53] = locator.kind;
-        out[54] = locator.bits;
+        out[54] = locator.size;
+        out[55] = locator.room;
         put_u64(out, 160, locator.base);
-        put_u64(out, 168, locator.count);
+        put_u64(out, 168, locator.bytes);
+        put_u64(out, 176, locator.front);
+        put_u64(out, 184, locator.from_base | (locator.from_size as u64) << 48 | (locator.from_room as u64) << 56);
     }
 }
 
@@ -319,7 +322,18 @@ fn decode_account_record(bytes: &[u8]) -> ([u8; 20], HotAccount) {
         code_hash: key32(&bytes[96..128]),
         storage_root: key32(&bytes[128..160]),
     };
-    let locator = Locator { kind: bytes[53], bits: bytes[54], base: get_u64(bytes, 160), count: get_u64(bytes, 168) };
+    let from = get_u64(bytes, 184);
+    let locator = Locator {
+        kind: bytes[53],
+        size: bytes[54],
+        room: bytes[55],
+        from_size: (from >> 48) as u8,
+        from_room: (from >> 56) as u8,
+        base: get_u64(bytes, 160),
+        bytes: get_u64(bytes, 168),
+        front: get_u64(bytes, 176),
+        from_base: from & 0xffff_ffff_ffff,
+    };
     let account = HotAccount {
         key: key32(&bytes[20..52]),
         value: if bytes[52] & HAS_VALUE != 0 { Some(value) } else { None },

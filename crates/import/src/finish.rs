@@ -4,11 +4,11 @@ use coil::alloc::Allocator;
 use coil::code::CodeStore;
 use coil::codec::{checksum, push_u64};
 use coil::io::{io, path, write_all};
+use coil::store::{META_MAGIC, put_segment};
 use coil::wal::{self, Wal};
 use coil::{BlockInfo, PAGE_SIZE};
 use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR, O_TRUNC};
 
-const META_MAGIC: u64 = 0x3141_5445_4d4c_4f43;
 const CHECKPOINT_SEQ: u64 = 1;
 const WAL_FIRST: u64 = 1;
 
@@ -125,12 +125,8 @@ pub fn finalize(
     push_u64(&mut blob, head.number);
     blob.extend_from_slice(head.hash.as_slice());
     blob.extend_from_slice(head.parent_hash.as_slice());
-    push_u64(&mut blob, accounts.base);
-    push_u64(&mut blob, accounts.bits as u64);
-    push_u64(&mut blob, account_bytes);
-    push_u64(&mut blob, small.base);
-    push_u64(&mut blob, small.bits as u64);
-    push_u64(&mut blob, small_bytes);
+    put_segment(&mut blob, &accounts, account_bytes);
+    put_segment(&mut blob, &small, small_bytes);
     push_u64(&mut blob, code_len);
     push_u64(&mut blob, WAL_FIRST);
     allocator_for(next_page, spare).encode(&mut blob);

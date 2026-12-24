@@ -2,7 +2,8 @@ use crate::codec::{compare, decode_account, decode_word, EMPTY_STORAGE_ROOT, LOC
 use crate::io::Error;
 use crate::page;
 use crate::pool::Pool;
-use crate::segment::{self, Segment};
+use crate::segment::{self, Layout, Segment};
+use crate::store::ZERO_KEY;
 use crate::store::blob_entry;
 use u256::U256;
 
@@ -116,10 +117,10 @@ impl<'a> Reader<'a> {
 
     fn entries<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(
         &mut self,
-        segment: &Segment,
+        segment: &Layout,
         first_bucket: u64,
         last_bucket: u64,
-        mut take: F,
+        take: &mut F,
     ) -> Result<(), Error> {
         let mut bucket = first_bucket;
         while bucket <= last_bucket {
@@ -130,11 +131,11 @@ impl<'a> Reader<'a> {
             while index < count {
                 let mut next = {
                     let bytes = &self.scratch[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
-                    visit_page(segment, bucket + index as u64, bytes, &mut take)?
+                    visit_page(segment, bucket + index as u64, bytes, take)?
                 };
                 while next != 0 {
                     let at = self.chained(next)?;
-                    next = visit_page(segment, bucket + index as u64, &self.scratch[at..at + PAGE_SIZE], &mut take)?;
+                    next = visit_page(segment, bucket + index as u64, &self.scratch[at..at + PAGE_SIZE], take)?;
                 }
                 index += 1;
             }
@@ -142,25 +143,46 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
+
+    fn gather<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(&mut self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut take: F) -> Result<(), Error> {
+        let halves = segment.halves(start, end);
+        for half in [halves.old, halves.new] {
+            if let Some((layout, from, to)) = half {
+                let (first, last) = (layout.bucket(&from), layout.last_bucket(to.as_ref()));
+                if last < first {
+                    continue;
+                }
+                self.entries(&layout, first, last, &mut |key: &[u8; 32], bytes: &[u8]| {
+                    if compare(key.as_slice(), from.as_slice()) >= 0 && to.as_ref().map_or(true, |to| compare(key.as_slice(), to.as_slice()) < 0) {
+                        take(key, bytes)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
-fn visit_page<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(segment: &Segment, bucket: u64, bytes: &[u8], take: &mut F) -> Result<u64, Error> {
+fn visit_page<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(segment: &Layout, bucket: u64, bytes: &[u8], take: &mut F) -> Result<u64, Error> {
     if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
         return Err(Error::Corrupt(CORRUPT_SCRUB));
     }
     let count = page::count(bytes);
     let mut entry = 0usize;
     while entry < count {
-        let key = segment::full_key(segment, bucket, page::key_at(bytes, entry));
+        let key = segment::full_key(segment.size, bucket, page::key_at(bytes, entry));
         take(&key, page::value_at(bytes, entry))?;
         entry += 1;
     }
     Ok(page::next(bytes))
 }
 
-fn extent_slots(reader: &mut Reader, extent: &Segment, first: u64, last: u64, out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
+fn extent_slots(reader: &mut Reader, extent: &Segment, first: u64, stop: u64, out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
     out.clear();
-    reader.entries(extent, first, last, |key, bytes| match decode_word(bytes) {
+    let start = if first == 0 { ZERO_KEY } else { segment::head_key(segment::first_head(extent.size, first)) };
+    let end = if stop >= extent.buckets() { None } else { Some(segment::head_key(segment::first_head(extent.size, stop))) };
+    reader.gather(extent, &start, end.as_ref(), |key, bytes| match decode_word(bytes) {
         Some(value) => {
             out.push((*key, value));
             Ok(())
@@ -190,7 +212,7 @@ fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
     let room = if max_pages == 0 { 1 } else { max_pages };
     let stop = if buckets - big.next_bucket < room { buckets } else { big.next_bucket + room };
     let mut slots = Vec::new();
-    extent_slots(reader, &big.extent, big.next_bucket, stop - 1, &mut slots)?;
+    extent_slots(reader, &big.extent, big.next_bucket, stop, &mut slots)?;
     big.next_bucket = stop;
     result.slots += slots.len() as u64;
     if stop == buckets {
@@ -241,27 +263,22 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
         result.pages = reader.pages;
         return Ok(result);
     }
-    let finer = if accounts.bits > small.bits { accounts.bits } else { small.bits };
-    let span: u128 = 1u128 << (64 - finer as u32);
+    let finer = if accounts.buckets() > small.buckets() { accounts.buckets() } else { small.buckets() };
+    let span: u128 = (1u128 << 64) / finer as u128;
     let units = if max_pages > 4 { (max_pages / 4) as u128 } else { 1 };
     let low = cursor.next;
     let start: u128 = (head(&low) as u128 / span) * span;
     let stop: u128 = if start + units * span > 1u128 << 64 { 1u128 << 64 } else { start + units * span };
-    let last_head = (stop - 1) as u64;
+    let end = if stop == 1u128 << 64 { None } else { Some(segment::head_key(stop as u64)) };
     let mut found: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     let mut blobs: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     let mut reader = Reader { pool, scratch, pages: 0 };
-    let bucket_of = |segment: &Segment, value: u64| if segment.bits == 0 { 0 } else { value >> (64 - segment.bits as u32) };
-    reader.entries(&accounts, bucket_of(&accounts, head(&low)), bucket_of(&accounts, last_head), |key, bytes| {
-        if compare(key.as_slice(), low.as_slice()) >= 0 && head(key) <= last_head {
-            found.push((*key, bytes.to_vec()));
-        }
+    reader.gather(&accounts, &low, end.as_ref(), |key, bytes| {
+        found.push((*key, bytes.to_vec()));
         Ok(())
     })?;
-    reader.entries(&small, bucket_of(&small, head(&low)), bucket_of(&small, last_head), |key, bytes| {
-        if compare(key.as_slice(), low.as_slice()) >= 0 && head(key) <= last_head {
-            blobs.push((*key, bytes.to_vec()));
-        }
+    reader.gather(&small, &low, end.as_ref(), |key, bytes| {
+        blobs.push((*key, bytes.to_vec()));
         Ok(())
     })?;
     let mut slots: Vec<([u8; 32], U256)> = Vec::new();
@@ -299,14 +316,14 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
                 None => slots.clear(),
             }
         } else if locator.kind == LOCATOR_EXTENT {
-            let extent = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+            let extent = locator.segment();
             if extent.buckets() > extent_cap {
                 cursor.big = Some(BigScan { key: *key, root: value.storage_root, dirty: false, extent, next_bucket: 0 });
                 result.big_started += 1;
                 resume = Some(*key);
                 break;
             }
-            extent_slots(&mut reader, &extent, 0, extent.buckets() - 1, &mut slots)?;
+            extent_slots(&mut reader, &extent, 0, extent.buckets(), &mut slots)?;
         } else {
             slots.clear();
         }

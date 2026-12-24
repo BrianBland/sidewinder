@@ -1,6 +1,6 @@
 use crate::changes::ChangeSet;
 use crate::codec::{
-    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator,
+    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, Locator,
     PAGE_SIZE, checksum, decode_account, decode_word, encode_account, encode_word, put_u64,
 };
 use crate::frontier::{Frontier, TAG_HASH};
@@ -368,23 +368,42 @@ fn account_encoding_round_trips_and_rejects_truncation() {
             value.nonce = 0xffff_ffff_ffff_ffff;
             value.balance = U256::MAX;
         }
-        let locator = match round % 3 {
-            0 => Locator { kind: LOCATOR_NONE, bits: 0, base: 0, count: 0 },
-            1 => Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 },
-            _ => Locator {
-                kind: LOCATOR_EXTENT,
-                bits: rng.below(41) as u8,
-                base: rng.next() >> 24,
-                count: rng.next() >> 24,
-            },
+        let locator = match round % 4 {
+            0 => Locator::none(),
+            1 => Locator::small(),
+            kind => {
+                let size = rng.below(239) as u8;
+                let room = (crate::segment::order(size) + rng.below(3) as u8).min(32);
+                let mut segment = Segment::within(1 + (rng.next() >> 33), size, room, page::KIND_SLOT);
+                if kind == 3 {
+                    segment.front = 1 + rng.below(segment.buckets());
+                    segment.from_base = 1 + (rng.next() >> 33);
+                    segment.from_size = rng.below(size as u64 + 1) as u8;
+                    segment.from_room = crate::segment::order(segment.from_size);
+                }
+                Locator::extent(&segment, rng.next() >> 24)
+            }
         };
         let mut bytes = [0u8; ACCOUNT_MAX];
         let len = encode_account(&value, &locator, &mut bytes);
         assert_eq!(decode_account(&bytes[0..len]), Some((value, locator)));
+        assert_eq!(locator.kind == LOCATOR_EXTENT, locator.segment().base != 0);
+        assert!(locator.kind != LOCATOR_NONE || locator == Locator::none());
+        let settled = Locator { front: 0, from_base: 0, from_size: 0, from_room: 0, ..locator };
         let mut cut = 0;
         while cut < len {
-            assert!(decode_account(&bytes[0..cut]).is_none());
+            if locator.front != 0 && cut + crate::codec::GROWING == len {
+                assert_eq!(decode_account(&bytes[0..cut]), Some((value, settled)));
+            } else {
+                assert!(decode_account(&bytes[0..cut]).is_none());
+            }
             cut += 1;
+        }
+        if locator.kind == LOCATOR_EXTENT {
+            let mut wrong = bytes;
+            let at = len - if locator.front != 0 { crate::codec::GROWING } else { 0 } - 7;
+            wrong[at] = 240;
+            assert!(decode_account(&wrong[0..len]).is_none());
         }
         let word = rng.word();
         let mut trimmed = [0u8; 32];
@@ -968,6 +987,8 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     }
     store.commit(&block_info(1), &mut changes).unwrap();
     store.checkpoint().unwrap();
+    let (extent, _) = store.extent_hashed(&holder).unwrap().unwrap();
+    assert!(extent.settled() && extent.buckets() >= 8 && extent.buckets() <= 12);
     assert_eq!(store.account_buckets(), 256);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
@@ -982,14 +1003,14 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     let stats = store.stats();
     assert_eq!(stats.page_misses, buckets.len() as u64);
     assert_eq!(stats.page_hits, 200 - buckets.len() as u64);
-    let mut extent_buckets: BTreeSet<u8> = BTreeSet::new();
+    let mut extent_buckets: BTreeSet<u64> = BTreeSet::new();
     for at in 0..120 {
         let before = store.stats().page_reads;
         assert_eq!(store.storage_hashed(&holder, &slot_keys[at]).unwrap(), words[at]);
         let cost = store.stats().page_reads - before;
-        assert_eq!(cost, if extent_buckets.insert(slot_keys[at][0] >> 4) { 1 } else { 0 });
+        assert_eq!(cost, if extent_buckets.insert(extent.bucket(&slot_keys[at])) { 1 } else { 0 });
     }
-    assert_eq!(extent_buckets.len(), 16);
+    assert_eq!(extent_buckets.len() as u64, extent.buckets());
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     store.reset_stats();
@@ -1026,7 +1047,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     assert_eq!(got[130], U256::ZERO);
     assert_eq!(got[131], U256::ZERO);
     assert_eq!(store.stats().page_misses, 0);
-    assert!(store.stats().page_prefetches >= 17);
+    assert!(store.stats().page_prefetches >= extent.buckets() + 1);
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -1630,7 +1651,7 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     remove_files(prefix.as_slice());
     let mut rng = Rng(0x51e7e);
     let mut config = small_config();
-    config.pool_pages = 1024;
+    config.pool_pages = 512;
     config.hot_slot_sets = 1;
     config.sieve_bytes = 6000;
     config.sieve_heat = 1;
@@ -2924,7 +2945,7 @@ fn overlapped_searches_find_what_a_single_search_finds() {
     let mut alloc = crate::alloc::Allocator::new();
     let _ = alloc.alloc(0);
     let mut rng = Rng(1012);
-    let segment = Segment { base: alloc.alloc(3), bits: 3, kind: crate::page::KIND_SLOT };
+    let segment = Segment::new(alloc.alloc(3), 7, crate::page::KIND_SLOT);
     for bucket in 0..6u64 {
         let frame = pool.create(segment.base + bucket).unwrap();
         crate::page::init(pool.raw_mut(frame), segment.kind, segment.skip(), segment.base + bucket);
@@ -3184,7 +3205,7 @@ fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
     assert_eq!(sieve.hottest(), Some(account(2)));
     sieve.forget(&account(2));
     assert_eq!(sieve.hottest(), Some(account(3)));
-    sieve.install(Build { account: account(3), base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(64) });
+    sieve.install(Build { account: account(3), base: 0, size: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(64) });
     sieve.warm(&account(3));
     assert_eq!(sieve.hottest(), Some(account(1)));
     sieve.forget(&account(1));
@@ -3209,7 +3230,7 @@ fn a_filter_over_the_budget_is_refused_once_until_room_is_made() {
     }
     let mut sieve = Sieve::new(4096, 2);
     let (built, large) = ([1u8; 32], [2u8; 32]);
-    let filter = |keys| Build { account: built, base: 0, bits: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(keys) };
+    let filter = |keys| Build { account: built, base: 0, size: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(keys) };
     let busy = |sieve: &mut Sieve| {
         for _ in 0..10 {
             sieve.warm(&large);
@@ -3349,7 +3370,7 @@ fn prewarm_from_a_saved_manifest_serves_the_hot_set_without_misses() {
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let address = [0x33u8; 20];
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    let writes: Vec<(u64, u64)> = (0..3000u64).map(|index| (index * 5, index + 7)).collect();
+    let writes: Vec<(u64, u64)> = (0..6000u64).map(|index| (index * 5 / 2, index + 7)).collect();
     sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
@@ -4173,8 +4194,8 @@ fn log_record(rng: &mut Rng, lsn: u64) -> Vec<u8> {
 #[test]
 fn a_range_ending_at_a_page_boundary_leaves_the_next_page_alone() {
     let mut rng = Rng(0xe4d);
-    for bits in 0..=20u8 {
-        let segment = Segment { base: 7, bits, kind: page::KIND_SLOT };
+    for bits in 0..=150u8 {
+        let segment = Segment::new(7, bits, page::KIND_SLOT).layout();
         assert_eq!(segment.last_bucket(None), segment.buckets() - 1);
         for round in 0..200u64 {
             let mut end = rng.bytes32();
@@ -4706,9 +4727,9 @@ fn a_lent_pool_loads_into_spare_pages_and_stops_when_they_run_out() {
     let mut rng = Rng(0x1e47);
     let config = small_config();
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let mut town = Town::new(&mut rng, &[(1, 9_000)]);
+    let mut town = Town::new(&mut rng, &[(1, 27_000)]);
     let mut changes = ChangeSet::new();
-    let slots: Vec<u64> = (0..9_000).collect();
+    let slots: Vec<u64> = (0..27_000).collect();
     town.write(&mut rng, &mut changes, 0, slots.as_slice());
     store.commit(&block_info(1), &mut changes).unwrap();
     store.checkpoint().unwrap();
@@ -5242,7 +5263,7 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
             assert_eq!(stats.filters, 0);
         } else {
             assert_eq!(stats.filters, 1);
-            assert!(stats.pages > stats.worker_pages);
+            assert!(stats.pages >= stats.worker_pages && stats.worker_pages >= 32);
         }
         sieve_check(&mut store, &address, &model, 7000);
         if !wipe {
@@ -5328,10 +5349,11 @@ fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
 #[test]
 fn whole_keys_and_words_read_like_their_bytes() {
     let mut rng = Rng(0x3a9e_0001);
-    for skip in 0..6usize {
-        let segment = Segment { base: 0, bits: (8 * skip) as u8, kind: page::KIND_SLOT };
-        let bucket = if skip == 0 { 0 } else { rng.next() >> (64 - 8 * skip) };
-        let head = if skip == 0 { 0 } else { bucket << (64 - 8 * skip) };
+    for skip in 0..4usize {
+        let size = if skip == 0 { rng.below(15) as u8 } else { (15 + 8 * (8 * skip - 1) + rng.below(8) as usize) as u8 };
+        assert_eq!(crate::segment::skip(size), skip);
+        let bucket = rng.below(crate::segment::pages(size));
+        let head = if skip == 0 { 0 } else { crate::segment::first_head(size, bucket) };
         let mut bytes = vec![0u8; PAGE_SIZE];
         page::init(&mut bytes, page::KIND_SLOT, skip, 9);
         for length in 0..33usize {
@@ -5341,7 +5363,7 @@ fn whole_keys_and_words_read_like_their_bytes() {
             assert!(page::insert(&mut bytes, length, &suffix[skip..], &value[..length]));
         }
         for index in 0..page::count(&bytes) {
-            assert_eq!(page::whole_key(&bytes, index, head), crate::segment::full_key(&segment, bucket, page::key_at(&bytes, index)));
+            assert_eq!(page::whole_key(&bytes, index, head), crate::segment::full_key(size, bucket, page::key_at(&bytes, index)));
             let value = page::value_at(&bytes, index);
             assert_eq!(page::word_at(&bytes, index), crate::codec::decode_word(value));
             assert_eq!(page::word_at(&bytes, index).is_none(), value.first() == Some(&0));

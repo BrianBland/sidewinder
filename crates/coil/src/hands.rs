@@ -356,7 +356,7 @@ impl<'a> Section<'a> {
 
 pub(crate) enum Progress {
     Whole,
-    Slots { count: u64, rest: Vec<usize> },
+    Slots { bytes: u64, rest: Vec<usize> },
     Located(Locator),
 }
 
@@ -391,7 +391,7 @@ impl Tally {
 
 pub(crate) enum Edited {
     Put { fresh: bool, grown: i64 },
-    Removed,
+    Removed(usize),
     Absent,
     Left,
 }
@@ -409,8 +409,9 @@ pub(crate) struct Editor<'a> {
 
 impl<'a> Editor<'a> {
     fn edit(&self, tally: &mut Tally, segment: &Segment, key: &[u8; 32], value: Option<&[u8]>) -> Result<Edited, Error> {
-        let suffix = &key[segment.skip()..32];
-        let mut id = segment.page_of(key);
+        let (mut id, size) = segment.home(key);
+        let skipped = crate::segment::skip(size);
+        let suffix = &key[skipped..32];
         let mut first = true;
         loop {
             let frame = match self.index.settled(id) {
@@ -423,7 +424,7 @@ impl<'a> Editor<'a> {
                 }
             };
             let bytes = unsafe { self.index.own(frame) };
-            if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
+            if page::kind(bytes) != segment.kind || page::skip(bytes) != skipped {
                 return Err(Error::Corrupt(CORRUPT_SEGMENT));
             }
             if crate::view::beyond(bytes, suffix) {
@@ -431,13 +432,14 @@ impl<'a> Editor<'a> {
                 first = false;
                 continue;
             }
-            let (found, at) = page::search_near(bytes, suffix, segment.fraction(key));
+            let (found, at) = page::search_near(bytes, suffix, crate::segment::fraction(size, crate::segment::head(key)));
             let edited = match value {
                 None if !found => return Ok(Edited::Absent),
                 None if page::count(bytes) == 1 && (!first || page::next(bytes) != 0) => return Ok(Edited::Left),
                 None => {
+                    let removed = page::entry_bytes(bytes, at);
                     page::remove(bytes, at);
-                    Edited::Removed
+                    Edited::Removed(removed)
                 }
                 Some(value) => {
                     let removed = if found { page::entry_bytes(bytes, at) } else { 0 };
@@ -456,7 +458,7 @@ impl<'a> Editor<'a> {
         }
     }
 
-    pub fn extent(&self, tally: &mut Tally, account: &[u8; 32], extent: &Segment, count: &mut u64, rest: &mut Vec<usize>, slots: &mut SlotIter<'a>) -> Result<(), Error> {
+    pub fn extent(&self, tally: &mut Tally, account: &[u8; 32], extent: &Segment, bytes: &mut u64, rest: &mut Vec<usize>, slots: &mut SlotIter<'a>) -> Result<(), Error> {
         let sown = self.sieve.follows(account);
         loop {
             let at = slots.reader.at();
@@ -466,13 +468,13 @@ impl<'a> Editor<'a> {
             };
             let key = key32(key);
             match self.edit(tally, extent, &key, if new.is_empty() { None } else { Some(new) })? {
-                Edited::Put { fresh, .. } => {
-                    *count += fresh as u64;
+                Edited::Put { fresh, grown } => {
+                    *bytes = bytes.wrapping_add_signed(grown);
                     if sown {
                         tally.sown.push(Sown { account: *account, key, fresh });
                     }
                 }
-                Edited::Removed => *count -= 1,
+                Edited::Removed(removed) => *bytes = bytes.wrapping_sub(removed as u64),
                 Edited::Absent => {}
                 Edited::Left => rest.push(at),
             }
@@ -482,10 +484,10 @@ impl<'a> Editor<'a> {
 
     fn slots(&self, tally: &mut Tally, account: &[u8; 32], old: Locator, slots: &mut SlotIter<'a>) -> Result<Progress, Error> {
         if old.kind == LOCATOR_EXTENT {
-            let extent = Segment { base: old.base, bits: old.bits, kind: page::KIND_SLOT };
-            let (mut count, mut rest) = (old.count, Vec::new());
-            self.extent(tally, account, &extent, &mut count, &mut rest, slots)?;
-            return Ok(if rest.is_empty() && !misshapen(&extent, count) { Progress::Located(Locator { count, ..old }) } else { Progress::Slots { count, rest } });
+            let extent = old.segment();
+            let (mut bytes, mut rest) = (old.bytes, Vec::new());
+            self.extent(tally, account, &extent, &mut bytes, &mut rest, slots)?;
+            return Ok(if rest.is_empty() && !misshapen(&extent, bytes) { Progress::Located(Locator { bytes, ..old }) } else { Progress::Slots { bytes, rest } });
         }
         let blob = if old.kind == LOCATOR_SMALL {
             match self.read.small(account) {
@@ -510,7 +512,7 @@ impl<'a> Editor<'a> {
             Some(count) if count > 0 && count <= SMALL_MAX_SLOTS && merged.len() <= SMALL_MAX_BYTES => match self.edit(tally, &self.small, account, Some(merged.as_slice()))? {
                 Edited::Put { grown, .. } => {
                     tally.small_bytes += grown;
-                    Progress::Located(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 })
+                    Progress::Located(Locator::small())
                 }
                 _ => Progress::Whole,
             },

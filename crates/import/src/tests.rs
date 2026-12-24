@@ -1,4 +1,4 @@
-use crate::{Arena, CodeSink, Error, Importer, Plan, Totals, bits_for_bytes, extent_bits, finalize, open_pages};
+use crate::{Arena, CodeSink, Error, Importer, Plan, SLOT_MEAN_BYTES, Totals, extent_size, finalize, open_pages, pages_size};
 use coil::wal;
 use coil::{AccountValue, BlockInfo, ChangeSet, Config, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, Store};
 use std::collections::BTreeMap;
@@ -151,20 +151,26 @@ fn storage_of(model: &Model, key: &[u8; 32]) -> Vec<([u8; 32], U256)> {
     out
 }
 
-fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots: &[([u8; 32], U256)]) -> u64 {
+fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots: &[([u8; 32], U256)]) -> (u64, u64) {
     let parts = 4u64;
-    let per_part = extent.buckets() / parts;
-    let mut total = 0u64;
+    assert!(coil::segment::depth(extent.size) >= 2);
+    let edge = |part: u64| {
+        let mut key = [0u8; 32];
+        key[0] = (part << 6) as u8;
+        if part == parts { extent.buckets() } else { coil::segment::bucket_of(extent.size, &key) }
+    };
+    let mut total = (0u64, 0u64);
     let mut part = 0u64;
     while part < parts {
         let worker = &mut importers[(part % 2) as usize];
-        worker.begin_part(extent, part * per_part, (part + 1) * per_part).unwrap();
+        worker.begin_part(extent, edge(part), edge(part + 1)).unwrap();
         for (slot, value) in slots {
             if (slot[0] >> 6) as u64 == part {
                 worker.slot(slot, &value.to_be_bytes()).unwrap();
             }
         }
-        total += worker.finish_part().unwrap();
+        let (entries, bytes) = worker.finish_part().unwrap();
+        total = (total.0 + entries, total.1 + bytes);
         part += 1;
     }
     total
@@ -193,10 +199,10 @@ fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool
             }
             let slots = storage_of(model, key);
             if *key == model.large {
-                let extent = importers[owner].allocate_extent(slots.len() as u64);
-                let count = feed_parts(importers.as_mut_slice(), &extent, slots.as_slice());
+                let extent = importers[owner].allocate_extent(slots.len() as u64 * SLOT_MEAN_BYTES);
+                let (count, bytes) = feed_parts(importers.as_mut_slice(), &extent, slots.as_slice());
                 assert_eq!(count, slots.len() as u64);
-                let locator = coil::codec::Locator { kind: coil::codec::LOCATOR_EXTENT, bits: extent.bits, base: extent.base, count };
+                let locator = coil::codec::Locator::extent(&extent, bytes);
                 importers[owner].account_located(key, value, &locator).unwrap();
                 continue;
             }
@@ -386,7 +392,7 @@ fn head() -> BlockInfo {
 #[test]
 fn bulk_import_equals_changeset_path() {
     let mut model = model(0x1234_5678, 640);
-    let plan = Plan::new(3, 2, 2).unwrap();
+    let plan = Plan::new(26, 24, 2).unwrap();
     let bulk_prefix = prefix(1);
     let reference_prefix = prefix(2);
     let totals = bulk(bulk_prefix.as_slice(), &model, &plan, &head(), false);
@@ -397,10 +403,11 @@ fn bulk_import_equals_changeset_path() {
     let mut normal = reference(reference_prefix.as_slice(), &model, &head());
     assert_eq!(imported.head(), head());
     assert_eq!(imported.head(), normal.head());
-    assert_eq!(imported.account_buckets(), 8);
-    assert_eq!(imported.small_buckets(), 4);
-    assert_eq!(imported.allocated_pages(), 12 + totals.extent_pages + totals.overflow_pages);
-    assert_eq!(imported.allocated_pages(), totals.written_pages);
+    assert_eq!(imported.account_buckets(), 44);
+    assert_eq!(imported.small_buckets(), 36);
+    assert_eq!(imported.allocated_pages(), 128 + totals.reserved_pages + totals.overflow_pages);
+    assert_eq!(totals.written_pages, 80 + totals.extent_pages + totals.overflow_pages);
+    assert!(totals.extent_bytes * 100 > totals.extent_pages * 4096 * 45 && totals.extent_bytes * 100 < totals.extent_pages * 4096 * 80);
     let wanted = expect(&model);
     let got = dump(&mut imported);
     assert!(got == wanted);
@@ -437,7 +444,7 @@ fn bulk_import_equals_changeset_path() {
 #[test]
 fn zero_slots_are_dropped_and_wal_replays_after_import() {
     let mut model = model(0xfeed_beef, 200);
-    let plan = Plan::new(2, 1, 0).unwrap();
+    let plan = Plan::new(3, 1, 0).unwrap();
     let bulk_prefix = prefix(3);
     let totals = bulk(bulk_prefix.as_slice(), &model, &plan, &head(), true);
     assert_eq!(totals.slots, model.slots.len() as u64);
@@ -461,7 +468,7 @@ fn zero_slots_are_dropped_and_wal_replays_after_import() {
 
 #[test]
 fn rejects_unsorted_and_foreign_input() {
-    let plan = Plan::new(2, 2, 1).unwrap();
+    let plan = Plan::new(pages_size(4), 17, 1).unwrap();
     let test_prefix = prefix(4);
     remove_files(test_prefix.as_slice());
     let fd = open_pages(test_prefix.as_slice(), true).unwrap();
@@ -485,12 +492,14 @@ fn rejects_unsorted_and_foreign_input() {
     importer.slot(&high, &high).unwrap();
     assert_eq!(importer.slot(&low, &high), Err(Error::Order));
     assert_eq!(importer.finish_shard(), Err(Error::State));
-    assert_eq!(Plan::new(4, 2, 3), None);
-    assert_eq!(extent_bits(40), 0);
-    assert_eq!(extent_bits(41), 1);
-    assert_eq!(extent_bits(81), 2);
-    assert_eq!(bits_for_bytes(1500), 0);
-    assert_eq!(bits_for_bytes(1501), 1);
+    assert_eq!(Plan::new(pages_size(5), pages_size(4), 2), None);
+    assert_eq!(Plan::new(pages_size(5), pages_size(5), 2).map(|plan| (plan.account_range(1), plan.small_range(3))), Some(((8, 16), (24, 32))));
+    assert_eq!(Plan::new(26, 24, 2).map(|plan| (plan.account_range(1), plan.small_range(3), plan.dynamic_base())), Some(((11, 22), (27, 36), 129)));
+    assert_eq!(extent_size(71), 0);
+    assert_eq!(extent_size(72), 1);
+    assert_eq!(extent_size(129), 2);
+    assert_eq!(Plan::sized(2949 * 1000, 1966 * 100, 0), Plan { account_size: 63, small_size: 36, shard_bits: 0 });
+    assert_eq!(Plan::sized(1, 1, 3), Plan { account_size: 31, small_size: 31, shard_bits: 3 });
     drop(importer);
     sys::file::close(fd).unwrap();
     remove_files(test_prefix.as_slice());

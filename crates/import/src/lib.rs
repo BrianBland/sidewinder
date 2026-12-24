@@ -10,7 +10,7 @@ mod tests;
 pub use crate::arena::{Arena, Chunk};
 pub use crate::finish::{CodeSink, allocator_for, finalize, open_pages};
 pub use crate::importer::{Importer, Totals};
-pub use crate::plan::{Plan, bits_for_bytes, extent_bits};
+pub use crate::plan::{Plan, SLOT_MEAN_BYTES, extent_size, pages_size};
 pub use crate::writer::RangeWriter;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

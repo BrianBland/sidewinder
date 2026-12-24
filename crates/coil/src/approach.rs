@@ -56,12 +56,13 @@ pub fn approach(pool: &Pool, wants: &[(Segment, [u8; 32])], places: &mut [Place;
     let mut open = 0u32;
     for (index, (segment, key)) in wants[..count].iter().enumerate() {
         places[index] = Place::Away;
-        let frame = match pool.standing(segment.page_of(key)) {
+        let (id, size) = segment.home(key);
+        let frame = match pool.standing(id) {
             Some(frame) => frame,
             None => continue,
         };
         let bytes = pool.page(frame);
-        if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
+        if page::kind(bytes) != segment.kind || page::skip(bytes) != crate::segment::skip(size) {
             continue;
         }
         let high = page::count(bytes);
@@ -85,8 +86,8 @@ pub fn approach(pool: &Pool, wants: &[(Segment, [u8; 32])], places: &mut [Place;
                 continue;
             }
             let middle = (walk.low + walk.high) / 2;
-            let (segment, key) = &wants[index];
-            let order = compare(page::key_at(bytes, middle), &key[segment.skip()..32]);
+            let (_, key) = &wants[index];
+            let order = compare(page::key_at(bytes, middle), &key[page::skip(bytes)..32]);
             if order == 0 {
                 places[index] = Place::Found(walk.frame, middle);
                 open &= !(1 << index);

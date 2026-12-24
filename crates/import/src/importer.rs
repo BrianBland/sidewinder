@@ -1,12 +1,12 @@
 use crate::arena::{Arena, Chunk};
-use crate::plan::{Plan, extent_bits};
+use crate::plan::{Plan, SLOT_MEAN_BYTES};
 use crate::writer::RangeWriter;
 use crate::{Error, from_coil};
-use coil::codec::{ACCOUNT_MAX, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare, encode_account};
+use coil::codec::{ACCOUNT_MAX, LOCATOR_SMALL, Locator, compare, encode_account};
 use coil::io::io;
 use coil::page::KIND_SLOT;
 use coil::segment::Segment;
-use coil::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS};
+use coil::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS, ideal_size, room_for};
 use coil::{AccountValue, PAGE_SIZE};
 use sysraw::{HugeArena, PageBacking};
 
@@ -23,10 +23,12 @@ pub struct Totals {
     pub small_tries: u64,
     pub extents: u64,
     pub extent_pages: u64,
+    pub reserved_pages: u64,
     pub overflow_pages: u64,
     pub written_pages: u64,
     pub account_bytes: u64,
     pub small_bytes: u64,
+    pub extent_bytes: u64,
 }
 
 impl Totals {
@@ -38,10 +40,12 @@ impl Totals {
             small_tries: 0,
             extents: 0,
             extent_pages: 0,
+            reserved_pages: 0,
             overflow_pages: 0,
             written_pages: 0,
             account_bytes: 0,
             small_bytes: 0,
+            extent_bytes: 0,
         }
     }
 
@@ -52,10 +56,12 @@ impl Totals {
         self.small_tries += other.small_tries;
         self.extents += other.extents;
         self.extent_pages += other.extent_pages;
+        self.reserved_pages += other.reserved_pages;
         self.overflow_pages += other.overflow_pages;
         self.written_pages += other.written_pages;
         self.account_bytes += other.account_bytes;
         self.small_bytes += other.small_bytes;
+        self.extent_bytes += other.extent_bytes;
     }
 }
 
@@ -74,6 +80,7 @@ pub struct Importer<'a> {
     shard_open: bool,
     storage: u8,
     hint: u64,
+    hint_bytes: u64,
     storage_zeros: u64,
     blob: Vec<u8>,
     blob_slots: usize,
@@ -109,10 +116,11 @@ impl<'a> Importer<'a> {
             extent_scratch,
             accounts: RangeWriter::begin(plan.accounts(), 0, 0, lsn, len),
             small: RangeWriter::begin(plan.small(), 0, 0, lsn, len),
-            extent: RangeWriter::begin(Segment { base: 0, bits: 0, kind: KIND_SLOT }, 0, 0, lsn, len),
+            extent: RangeWriter::begin(Segment::new(0, 0, KIND_SLOT), 0, 0, lsn, len),
             shard_open: false,
             storage: STORAGE_NONE,
             hint: 0,
+            hint_bytes: 0,
             storage_zeros: 0,
             blob: Vec::new(),
             blob_slots: 0,
@@ -158,16 +166,24 @@ impl<'a> Importer<'a> {
         }
         self.storage = STORAGE_BUFFER;
         self.hint = expected_slots;
+        self.hint_bytes = 0;
         self.storage_zeros = 0;
         self.blob.clear();
         self.blob_slots = 0;
         Ok(())
     }
 
-    fn open_extent(&mut self, bits: u8) {
-        let base = self.chunk.take(self.arena, 1u64 << bits);
-        let segment = Segment { base, bits, kind: KIND_SLOT };
-        self.extent = RangeWriter::begin(segment, 0, 1u64 << bits, self.lsn, self.window_len());
+    pub fn begin_storage_sized(&mut self, expected_bytes: u64) -> Result<(), Error> {
+        self.begin_storage(0)?;
+        self.hint_bytes = expected_bytes;
+        Ok(())
+    }
+
+    fn open_extent(&mut self, size: u8) {
+        let room = room_for(size, 1);
+        let base = self.chunk.take(self.arena, 1u64 << room);
+        let segment = Segment::within(base, size, room, KIND_SLOT);
+        self.extent = RangeWriter::begin(segment, 0, segment.buckets(), self.lsn, self.window_len());
     }
 
     fn promote(&mut self) -> Result<(), Error> {
@@ -175,7 +191,8 @@ impl<'a> Importer<'a> {
         if self.hint > self.storage_zeros && self.hint - self.storage_zeros > expected {
             expected = self.hint - self.storage_zeros;
         }
-        self.open_extent(extent_bits(expected));
+        let bytes = (expected * SLOT_MEAN_BYTES).max(self.hint_bytes).max(self.blob.len() as u64 + 3 * self.blob_slots as u64);
+        self.open_extent(ideal_size(bytes));
         let scratch = unsafe { self.extent_scratch.as_mut_slice() };
         let mut key = [0u8; 32];
         let mut at = 0usize;
@@ -220,12 +237,13 @@ impl<'a> Importer<'a> {
         self.extent.push(self.fd, scratch, &mut self.chunk, self.arena, slot_key, word)
     }
 
-    fn close_extent(&mut self) -> Result<u64, Error> {
+    fn close_extent(&mut self) -> Result<(u64, u64), Error> {
         self.extent.finish(self.fd, unsafe { self.extent_scratch.as_mut_slice() })?;
         self.totals.slots += self.extent.entries;
         self.totals.written_pages += self.extent.written_pages;
         self.totals.overflow_pages += self.extent.overflow_pages;
-        Ok(self.extent.entries)
+        self.totals.extent_bytes += self.extent.entry_bytes;
+        Ok((self.extent.entries, self.extent.entry_bytes))
     }
 
     pub fn account(&mut self, key: &[u8; 32], value: &AccountValue) -> Result<(), Error> {
@@ -241,10 +259,11 @@ impl<'a> Importer<'a> {
             locator.kind = LOCATOR_SMALL;
         } else if self.storage == STORAGE_EXTENT {
             let segment = self.extent.segment();
-            let count = self.close_extent()?;
+            let (_, bytes) = self.close_extent()?;
             self.totals.extents += 1;
             self.totals.extent_pages += segment.buckets();
-            locator = Locator { kind: LOCATOR_EXTENT, bits: segment.bits, base: segment.base, count };
+            self.totals.reserved_pages += 1u64 << segment.room;
+            locator = Locator::extent(&segment, bytes);
         }
         self.storage = STORAGE_NONE;
         self.account_located(key, value, &locator)
@@ -262,12 +281,15 @@ impl<'a> Importer<'a> {
         Ok(())
     }
 
-    pub fn allocate_extent(&mut self, slots: u64) -> Segment {
-        let bits = extent_bits(slots);
-        let base = self.chunk.take(self.arena, 1u64 << bits);
+    pub fn allocate_extent(&mut self, bytes: u64) -> Segment {
+        let size = ideal_size(bytes);
+        let room = room_for(size, 1);
+        let base = self.chunk.take(self.arena, 1u64 << room);
+        let segment = Segment::within(base, size, room, KIND_SLOT);
         self.totals.extents += 1;
-        self.totals.extent_pages += 1u64 << bits;
-        Segment { base, bits, kind: KIND_SLOT }
+        self.totals.extent_pages += segment.buckets();
+        self.totals.reserved_pages += 1u64 << segment.room;
+        segment
     }
 
     pub fn begin_part(&mut self, extent: &Segment, first: u64, end: u64) -> Result<(), Error> {
@@ -280,7 +302,7 @@ impl<'a> Importer<'a> {
         Ok(())
     }
 
-    pub fn finish_part(&mut self) -> Result<u64, Error> {
+    pub fn finish_part(&mut self) -> Result<(u64, u64), Error> {
         if self.storage != STORAGE_PART {
             return Err(Error::State);
         }

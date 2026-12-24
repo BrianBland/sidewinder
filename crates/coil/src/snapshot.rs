@@ -5,7 +5,7 @@ use crate::code::CodeStore;
 use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, key32};
 use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_SEGMENT, Error, io, path, read_full};
 use crate::page;
-use crate::segment::{Segment, full_key};
+use crate::segment::{Layout, Segment, fraction, full_key, head, skip};
 use crate::store::{blob_entry, blob_find};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_RDONLY};
 use u256::U256;
@@ -170,7 +170,7 @@ impl Snapshot {
         guard.get(hash, out)
     }
 
-    fn load_page(&self, state: &CheckpointState, segment: &Segment, id: u64, buf: &mut [u8; PAGE_SIZE]) -> Result<bool, Error> {
+    fn load_page(&self, state: &CheckpointState, kind: u8, skipped: usize, id: u64, buf: &mut [u8; PAGE_SIZE]) -> Result<bool, Error> {
         let slot = match &state.staged {
             Some(staged) => staged.slot_of(id),
             None => None,
@@ -191,15 +191,16 @@ impl Snapshot {
         if page::lsn(buf.as_slice()) > state.lsn {
             return Ok(false);
         }
-        if page::kind(buf.as_slice()) != segment.kind || page::skip(buf.as_slice()) != segment.skip() {
+        if page::kind(buf.as_slice()) != kind || page::skip(buf.as_slice()) != skipped {
             return Ok(false);
         }
         Ok(true)
     }
 
     fn find(&self, state: &CheckpointState, segment: &Segment, key: &[u8; 32], out: &mut Vec<u8>) -> Result<Glance<bool>, Error> {
-        let suffix = &key[segment.skip()..32];
-        let mut id = segment.page_of(key);
+        let (mut id, size) = segment.home(key);
+        let skipped = skip(size);
+        let suffix = &key[skipped..32];
         let mut buf = [0u8; PAGE_SIZE];
         let mut hops: usize = 0;
         loop {
@@ -207,7 +208,7 @@ impl Snapshot {
                 return Ok(Glance::Superseded);
             }
             hops += 1;
-            if !self.load_page(state, segment, id, &mut buf)? {
+            if !self.load_page(state, segment.kind, skipped, id, &mut buf)? {
                 return Ok(Glance::Superseded);
             }
             let bytes = buf.as_slice();
@@ -215,7 +216,7 @@ impl Snapshot {
                 id = page::next(bytes);
                 continue;
             }
-            let (found, index) = page::search_near(bytes, suffix, segment.fraction(key));
+            let (found, index) = page::search_near(bytes, suffix, fraction(size, head(key)));
             if found {
                 out.clear();
                 out.extend_from_slice(page::value_at(bytes, index));
@@ -226,24 +227,42 @@ impl Snapshot {
     }
 
     fn scan<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Error>>(&self, state: &CheckpointState, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<Glance<()>, Error> {
-        let first = segment.bucket(start);
-        let last = segment.last_bucket(end);
+        let halves = segment.halves(start, end);
+        for half in [halves.old, halves.new] {
+            if let Some((layout, from, to)) = half {
+                match self.scan_layout(state, &layout, &from, to.as_ref(), &mut visit)? {
+                    Glance::Ready(true) => {}
+                    Glance::Ready(false) => return Ok(Glance::Ready(())),
+                    Glance::Superseded => return Ok(Glance::Superseded),
+                }
+            }
+        }
+        Ok(Glance::Ready(()))
+    }
+
+    fn scan_layout<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Error>>(&self, state: &CheckpointState, layout: &Layout, start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut F) -> Result<Glance<bool>, Error> {
+        let first = layout.bucket(start);
+        let last = layout.last_bucket(end);
+        let skipped = layout.skip();
         let mut buf = [0u8; PAGE_SIZE];
         let mut bucket = first;
         while bucket <= last {
-            let mut id = segment.base + bucket;
+            let mut id = layout.base + bucket;
             let mut hops: usize = 0;
-            while id != 0 {
-                if hops > LONGEST_CHAIN || !self.load_page(state, segment, id, &mut buf)? {
+            'chain: while id != 0 {
+                if hops > LONGEST_CHAIN || !self.load_page(state, layout.kind, skipped, id, &mut buf)? {
                     return Ok(Glance::Superseded);
                 }
                 hops += 1;
                 let bytes = buf.as_slice();
-                let mut index = if bucket == first { page::search(bytes, &start[segment.skip()..32]).1 } else { 0 };
+                let mut index = if bucket == first { page::search(bytes, &start[skipped..32]).1 } else { 0 };
                 while index < page::count(bytes) {
-                    let key = full_key(segment, bucket, page::key_at(bytes, index));
-                    if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) || !visit(&key, page::value_at(bytes, index))? {
-                        return Ok(Glance::Ready(()));
+                    let key = full_key(layout.size, bucket, page::key_at(bytes, index));
+                    if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) {
+                        break 'chain;
+                    }
+                    if !visit(&key, page::value_at(bytes, index))? {
+                        return Ok(Glance::Ready(false));
                     }
                     index += 1;
                 }
@@ -251,7 +270,7 @@ impl Snapshot {
             }
             bucket += 1;
         }
-        Ok(Glance::Ready(()))
+        Ok(Glance::Ready(true))
     }
 
     pub fn accounts_between(&self, state: &CheckpointState, start: &[u8; 32], end: Option<&[u8; 32]>, most: usize) -> Result<Glance<Vec<([u8; 32], AccountValue)>>, Error> {
@@ -305,7 +324,7 @@ impl Snapshot {
                 }
             }
             if locator.kind == LOCATOR_EXTENT {
-                let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+                let segment = locator.segment();
                 let done = self.scan(state, &segment, start, end.as_ref(), |key, bytes| {
                     slots.push((*key, word(bytes)?));
                     Ok(slots.len() <= most)
@@ -373,7 +392,7 @@ impl Snapshot {
         if locator.kind != LOCATOR_EXTENT {
             return Ok(Glance::Ready(U256::ZERO));
         }
-        let segment = Segment { base: locator.base, bits: locator.bits, kind: page::KIND_SLOT };
+        let segment = locator.segment();
         match self.find(state, &segment, slot_key, &mut raw)? {
             Glance::Superseded => Ok(Glance::Superseded),
             Glance::Ready(false) => Ok(Glance::Ready(U256::ZERO)),
