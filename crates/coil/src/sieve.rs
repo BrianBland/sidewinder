@@ -301,6 +301,7 @@ impl Sieve {
 
     pub fn follows(&self, account: &[u8; 32]) -> bool {
         self.filters.contains_key(account)
+            || self.riding.contains_key(account)
             || self.pending.as_ref().is_some_and(|(target, _)| target == account)
             || self.building.as_ref().is_some_and(|build| build.account == *account)
     }
