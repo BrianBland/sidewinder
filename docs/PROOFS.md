@@ -2,7 +2,7 @@
 
 Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## Memory safety: proved, for 76 of 83 crates
+## Memory safety: proved, for 77 of 84 crates
 - `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour in the portable build, whatever input it is given. Eight of the proved crates also hold code for one processor family that the verifier never reads (see the last section). One of them is `evm`.
 - That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; fuzzing (`tools/fuzz`) is what checks this.
 - Seven crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`, `forge`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store, the state-root engine and the part of the JIT that runs compiled code, so the proofs do not cover how state is stored, nor anything the JIT's machine code does.
@@ -10,7 +10,7 @@ Two different claims, with two different toolchains. Do not merge them when quot
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
 ## Functional correctness: begun
-A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 318 of 7,526 functions have a contract.
+A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 380 of 7,543 functions have a contract.
 
 | code | proved | against | not covered |
 |---|---|---|---|
@@ -23,6 +23,8 @@ A contract beside a function (`ensures`, in files that end in `.rt`) says what t
 | `hex` | two lowercase digits for each byte; accepts exactly pairs of digits after an optional `0x`, and gives back what was encoded | base 16 | the three functions for quantities; which error is given |
 | `page`: a page of the state store | is a sorted map: search finds the key or its place, insert, replace and remove change that key and no other, and are refused exactly when there is no room | docs/STORE.md | a page whose entries are not laid out as the format says: `verify` does not look at that, and reading such a page may stop the process |
 | `page`: checksums | are the two of the format; `verify` accepts exactly the pages with a right header and sum, and a sealed page is one | docs/STORE.md | how well a checksum finds damage |
+| `record`: accounts and small storages | what was written is read back, and only the forms that docs/STORE.md names are accepted; a small storage is a sorted map: a lookup finds the slot, a merge gives the map with the changes in it, a zero takes a slot away | docs/STORE.md; Yellow Paper, 4.1 and appendix B | a small storage that is damaged: reading it ends without a panic, nothing more |
+| `record`: the write-ahead log | a finished record is accepted and gives back its sections, a changed one is refused when its sum differs; the inverse of a record, applied after it, gives every account and slot it names its old value and touches no other | docs/STORE.md | that the store applies a record as this says; how well a checksum finds damage |
 | `gas`: prices that the EVM computes | intrinsic and floor gas, memory, SSTORE with its refund, copies, KECCAK256, LOG, EXP, CREATE, the 63/64 rule and the stipend, for every input; over a transaction without reverts, the net refund of one slot is at most 2,000 gas more than what its writes cost above warm ones | Yellow Paper; EIP-150, 2028, 2200, 2929, 2930, 3529, 3860, 7623, 7702 | fixed prices of opcodes; which slots and accounts are warm; the interpreters around these functions; the prices the JIT puts into its code |
 | `chainspec`: base fee, `extraData` | the next base fee with Holocene's and Jovian's parameters, the footprint and the minimum; exact below 2^64, above it the low 64 bits | EIP-1559, OP Stack specification | |
 | `chainspec`: forks | their order, what each brings, from which timestamp, which one holds at a time and which EVM rules it runs | the table in the specification, which is written by hand | |
@@ -32,7 +34,7 @@ A contract beside a function (`ensures`, in files that end in `.rt`) says what t
 | `l1fee`: L1 attributes | each field comes from its offset; any other selector or length is refused | OP Stack specification | |
 | `executor`: fees of a transaction | the most it can cost, refused exactly when that does not fit in 256 bits; what is taken before it runs, never more than that; gas used after refund and floor; what goes back and what goes to the block's producer and the three vaults, which together is what was taken | EIP-1559, 3529, 7623; OP Stack specification | that the account's balance changes by these amounts, which is up to the journal |
 
-The contracts were tried before they were trusted: 217 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
+The contracts were tried before they were trusted: 342 wrong lines were planted in this code, and the proofs refused every one. Most of these contracts also say when the function may panic, which for nearly all of them is never.
 
 Everything else rests on tests against outside references (docs/ARCHITECTURE.md, Correctness). No theorem says yet that the interpreter follows the EVM specification, that keccak is keccak, or that parallel execution equals serial execution.
 

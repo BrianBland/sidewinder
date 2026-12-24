@@ -2815,6 +2815,9 @@ impl Store {
         let began = sys::time::monotonic_nanos();
         let hands = if skipped == 0 { 1 } else { self.hands };
         let (starts, expanded) = self.build_record(hands, block, changes, out)?;
+        if out.len() > record::RECORD_HEADER + record::MAX_BODY {
+            return Err(Error::TooLarge);
+        }
         let lsn = self.lsn + 1;
         record::set_skipped(out.as_mut_slice(), skipped);
         record::finish(out, KIND_APPLY, lsn);
