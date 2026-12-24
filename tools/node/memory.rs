@@ -4,6 +4,9 @@ const REST: u64 = 512 * MB;
 const EACH_BLOCK_AHEAD: u64 = 48 * MB;
 const LEAST_IDLE: u64 = 64 * MB;
 const MOST_IDLE: u64 = 512 * MB;
+const LEAST_QUEUE: u64 = 128 * MB;
+const MOST_QUEUE: u64 = 512 * MB;
+const MOST_MARGIN: u64 = 4096 * MB;
 
 pub struct Wants {
     pub pool: u64,
@@ -15,7 +18,7 @@ pub struct Wants {
     pub code: u64,
     pub jit: u64,
     pub memo: u64,
-    pub waiting: u64,
+    pub fetches: bool,
     pub rpc: u64,
     pub blocks_ahead: u64,
     pub may_use: u64,
@@ -40,6 +43,14 @@ pub fn available() -> u64 {
     }
 }
 
+fn have(may_use: u64) -> u64 {
+    if may_use == 0 { available() } else { may_use }
+}
+
+pub fn queue(may_use: u64) -> u64 {
+    (have(may_use) / 64).clamp(LEAST_QUEUE, MOST_QUEUE)
+}
+
 pub struct Plan {
     pub line: String,
     pub arena: u64,
@@ -47,7 +58,7 @@ pub struct Plan {
 }
 
 pub fn check(wants: &Wants) -> Result<Plan, String> {
-    let have = if wants.may_use == 0 { available() } else { wants.may_use };
+    let have = have(wants.may_use);
     let idle = (have / 32).clamp(LEAST_IDLE, MOST_IDLE);
     let others = [
         ("pool", wants.pool, "--pool-gb"),
@@ -57,9 +68,10 @@ pub fn check(wants: &Wants) -> Result<Plan, String> {
         ("jit", wants.jit, "--jit-mb"),
         ("trie_memo", wants.memo, "--root-memo-mb"),
         ("code", wants.code, "code cache"),
-        ("waiting_blocks", wants.waiting, "waiting blocks"),
+        ("waiting_blocks", if wants.fetches { 3 * queue(have) } else { 0 }, "waiting blocks"),
         ("rpc", wants.rpc, "--rpc-history-mb"),
         ("idle_heap", idle, "idle heap"),
+        ("margin", (have / 16).min(MOST_MARGIN), "margin"),
         ("rest", REST + wants.blocks_ahead.saturating_mul(EACH_BLOCK_AHEAD), "rest"),
     ];
     let spent = others.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));

@@ -102,7 +102,6 @@ fn report_engine() {
 const WARM_PAGES: usize = 1 << 23;
 const FAR_GOSSIP: u64 = 4096;
 const STOP_SIGNALS: [u32; 2] = [sysraw::signal::SIGINT, sysraw::signal::SIGTERM];
-const PENDING_BYTES: usize = 512 << 20;
 const INDEPENDENT: usize = 3;
 const PUBLIC_PATIENCE_MS: u64 = 30_000;
 const CODE_CACHE: usize = 512 << 20;
@@ -3567,7 +3566,7 @@ fn main() {
             code: CODE_CACHE as u64,
             jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
             memo: (memo_mb as u64) << 20,
-            waiting: if engine_port == 0 { 2 * PENDING_BYTES as u64 } else { 0 },
+            fetches: engine_port == 0,
             rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             may_use: memory_mb << 20,
@@ -3831,6 +3830,8 @@ fn main() {
         println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], svc.port());
         svc
     });
+    let queue = memory::queue(memory_mb << 20) as usize;
+    config.sched.buffer_bytes = queue;
     let mut net = Node::new(config).expect("node");
     for text in &bootnodes {
         if let Some(contact) = discv5::Contact::from_enode(text.as_bytes()) {
@@ -4068,8 +4069,8 @@ fn main() {
         if !settled && first_ready_at.is_some_and(|at| statuses >= 3 || now - at > first_word_s.min(3) * 1_000_000_000) {
             settled = true;
         }
-        net.set_emit_ceiling(next_number + if pending.fetched_bytes() > PENDING_BYTES { 0 } else { fetch_ahead });
-        pending.shed(PENDING_BYTES, next_number.max(guide.last()), &mut recovery);
+        net.set_emit_ceiling(next_number + if pending.fetched_bytes() > queue { 0 } else { fetch_ahead });
+        pending.shed(queue, next_number.max(guide.last()), &mut recovery);
         for block in std::mem::replace(&mut arrived, Vec::new()).into_iter().chain(net.take_blocks()) {
             fetched += 1;
             let parent_hash = match node::parse_header(block.header.as_slice()) {
@@ -4212,7 +4213,7 @@ fn main() {
                             !halt::asked()
                         };
                         let taken: usize = inputs.iter().map(|input| input.body.len()).sum();
-                        let room = (PENDING_BYTES + taken).saturating_sub(pending.fetched_bytes());
+                        let room = (queue + taken).saturating_sub(pending.fetched_bytes());
                         net.set_emit_ceiling(last + 1 + if room == 0 { 0 } else { fetch_ahead });
                         let finished = std::sync::atomic::AtomicBool::new(false);
                         let (checked, stop) = std::thread::scope(|scope| {

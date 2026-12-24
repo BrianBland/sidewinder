@@ -2596,6 +2596,45 @@ fn cell_key(rng: &mut Rng, base: &[u8; 32], shared: usize) -> [u8; 32] {
 }
 
 #[test]
+fn cells_hashed_a_window_at_a_time_get_the_nodes_they_get_alone() {
+    let mut rng = Rng(0xce11_0002);
+    let mut alone = CellHasher::new();
+    let mut refs: Vec<crate::cell::CellRef> = Vec::new();
+    for window in [1usize, 40, 1000] {
+        let mut hasher = CellHasher::new();
+        hasher.window = window;
+        let mut depths: Vec<usize> = Vec::new();
+        let mut cells: Vec<Vec<Leaf<U256>>> = Vec::new();
+        while cells.len() < 60 {
+            let (depth, base) = (rng.below(4) as usize, rng.bytes32());
+            let keys: BTreeSet<[u8; 32]> = (0..rng.below(30)).map(|_| cell_key(&mut rng, &base, depth)).collect();
+            cells.push(keys.iter().map(|key| Leaf::fresh(*key, rng.word())).collect());
+            depths.push(depth);
+        }
+        for round in 0..3 {
+            let mut copies: Vec<Vec<Leaf<U256>>> = cells.iter().map(|cell| cell.to_vec()).collect();
+            hasher.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut refs);
+            assert!(refs.len() == cells.len());
+            for (at, copy) in copies.iter_mut().enumerate() {
+                let mut own: Vec<crate::cell::CellRef> = Vec::new();
+                alone.hash_cells(std::slice::from_mut(copy), &depths[at..at + 1], &mut own);
+                assert!(same_ref(&own[0].node, &refs[at].node) && own[0].branch == refs[at].branch, "window {} round {} cell {}", window, round, at);
+                for (mine, other) in cells[at].iter().zip(copy.iter()) {
+                    assert!(mine.clean && other.clean && same_ref(&mine.node, &other.node) && same_ref(&mine.split, &other.split));
+                }
+            }
+            for cell in cells.iter_mut() {
+                for at in 0..cell.len() {
+                    if rng.below(8) == 0 {
+                        cell[at] = Leaf::fresh(cell[at].key, rng.word());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
     let mut rng = Rng(0xce11_0001);
     let mut fold = Fold::new();

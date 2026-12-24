@@ -8,6 +8,7 @@ const KIND_BRANCH: u8 = 1;
 const KIND_EXTENSION: u8 = 2;
 const HASH_LANES: usize = 64;
 const LEVELS: usize = 130;
+const WINDOW_LEAVES: usize = 1 << 14;
 
 #[derive(Clone, Copy)]
 pub enum Child {
@@ -44,6 +45,7 @@ pub struct CellHasher {
     roots: Vec<(Child, bool)>,
     dirty: Vec<u32>,
     pending: Vec<u32>,
+    pub window: usize,
     pub leaves_hashed: u64,
     pub nodes_hashed: u64,
 }
@@ -71,6 +73,7 @@ impl CellHasher {
             roots: Vec::new(),
             dirty: Vec::new(),
             pending: Vec::new(),
+            window: WINDOW_LEAVES,
             leaves_hashed: 0,
             nodes_hashed: 0,
         }
@@ -246,6 +249,21 @@ impl CellHasher {
     }
 
     pub fn hash_cells<V: LeafValue>(&mut self, cells: &mut [Vec<Leaf<V>>], depths: &[usize], out: &mut Vec<CellRef>) {
+        out.clear();
+        let mut low = 0usize;
+        while low < cells.len() {
+            let mut high = low;
+            let mut leaves = 0usize;
+            while high < cells.len() && leaves < self.window {
+                leaves += cells[high].len() + 1;
+                high += 1;
+            }
+            self.hash_window(&mut cells[low..high], &depths[low..high], out);
+            low = high;
+        }
+    }
+
+    fn hash_window<V: LeafValue>(&mut self, cells: &mut [Vec<Leaf<V>>], depths: &[usize], out: &mut Vec<CellRef>) {
         self.reset();
         let mut cell = 0usize;
         while cell < cells.len() {
@@ -294,7 +312,6 @@ impl CellHasher {
             }
             index += 1;
         }
-        out.clear();
         cell = 0;
         while cell < cells.len() {
             let (root, branch) = self.roots[cell];
