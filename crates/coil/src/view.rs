@@ -1,10 +1,10 @@
 use crate::approach::near;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, key32};
+use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, inline_blob, key32};
 use crate::store::blob_find;
 use crate::page;
 use crate::pool::Index;
 use crate::segment::{Layout, Segment, fraction, first_head, head, skip};
-use crate::store::blob_entry;
+use crate::store::coded_entry;
 use u256::U256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +69,10 @@ impl<'a> StoreRead<'a> {
                     let page = self.small.page_of(account_key);
                     return Ok((page, page + 1));
                 }
+                Some((_, Locator { kind: LOCATOR_INLINE, .. })) => {
+                    let page = self.accounts.page_of(account_key);
+                    return Ok((page, page + 1));
+                }
                 Some((_, locator)) if locator.kind == LOCATOR_EXTENT => locator.segment(),
                 _ => return Ok((0, 0)),
             },
@@ -87,18 +91,18 @@ impl<'a> StoreRead<'a> {
         }
     }
 
-    pub(crate) fn small(&self, account_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
-        let small = self.small;
-        self.find(&small, account_key)
+    pub(crate) fn packed(&self, kind: u8, account_key: &[u8; 32]) -> Result<&'a [u8], Miss> {
+        let home = if kind == LOCATOR_INLINE { self.accounts } else { self.small };
+        let found = match self.find(&home, account_key)? {
+            Some(bytes) if kind == LOCATOR_INLINE => inline_blob(bytes),
+            found => found,
+        };
+        found.ok_or(Miss::Corrupt)
     }
 
     pub fn slot(&self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
-        if locator.kind == LOCATOR_SMALL {
-            let small = self.small;
-            let blob = match self.find(&small, account_key)? {
-                Some(blob) => blob,
-                None => return Err(Miss::Corrupt),
-            };
+        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+            let blob = self.packed(locator.kind, account_key)?;
             return match blob_find(blob, slot_key) {
                 Ok(Some(value)) => match decode_word(value) {
                     Some(word) => Ok(word),
@@ -132,15 +136,11 @@ impl<'a> StoreRead<'a> {
             Some((_, locator)) => locator,
             None => return Ok(()),
         };
-        if locator.kind == LOCATOR_SMALL {
-            let small = self.small;
-            let blob = match self.find(&small, account_key)? {
-                Some(blob) => blob,
-                None => return Err(Miss::Corrupt),
-            };
+        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+            let blob = self.packed(locator.kind, account_key)?;
             let mut at = 0usize;
             while at < blob.len() {
-                let (key, value, next) = match blob_entry(blob, at) {
+                let (_, key, value, next) = match coded_entry(blob, at) {
                     Some(entry) => entry,
                     None => return Err(Miss::Corrupt),
                 };

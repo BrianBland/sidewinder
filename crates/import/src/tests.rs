@@ -135,7 +135,10 @@ fn model(seed: u64, total: usize) -> Model {
         let mut slot = 0u64;
         while slot < count {
             let len = if wide { 32 } else { 1 + rng.below(32) as usize };
-            out.slots.insert((key, rng.bytes32()), rng.word(len));
+            let random = rng.bytes32();
+            let common = slot % 2 == 0 && slot < 40;
+            let slot_key = if common { *coil::store::code_key(((index as u64 * 13 + slot * 7) % 254) as u8).unwrap() } else { random };
+            out.slots.insert((key, slot_key), rng.word(len));
             slot += 1;
         }
         index += 1;
@@ -398,9 +401,16 @@ fn bulk_import_equals_changeset_path() {
     let totals = bulk(bulk_prefix.as_slice(), &model, &plan, &head(), false);
     assert_eq!(totals.accounts, model.accounts.len() as u64);
     assert_eq!(totals.slots, model.slots.len() as u64);
-    assert!(totals.overflow_pages > 0 && totals.small_tries > 0 && totals.extents > 0);
+    assert!(totals.overflow_pages > 0 && totals.small_tries > 0 && totals.extents > 0 && totals.inline_tries > 0);
     let mut imported = Store::open(bulk_prefix.as_slice(), config()).unwrap();
     let mut normal = reference(reference_prefix.as_slice(), &model, &head());
+    let mut homes = [0u64; 4];
+    for key in model.accounts.keys() {
+        let home = imported.storage_home(key).unwrap();
+        assert_eq!(home, normal.storage_home(key).unwrap());
+        homes[home as usize] += 1;
+    }
+    assert_eq!((homes[3], homes[1], homes[2]), (totals.inline_tries, totals.small_tries, totals.extents));
     assert_eq!(imported.head(), head());
     assert_eq!(imported.head(), normal.head());
     assert_eq!(imported.account_buckets(), 44);
@@ -498,7 +508,7 @@ fn rejects_unsorted_and_foreign_input() {
     assert_eq!(extent_size(71), 0);
     assert_eq!(extent_size(72), 1);
     assert_eq!(extent_size(129), 2);
-    assert_eq!(Plan::sized(2949 * 1000, 1966 * 100, 0), Plan { account_size: 63, small_size: 36, shard_bits: 0 });
+    assert_eq!(Plan::sized(2949 * 1000, 2376 * 100, 0), Plan { account_size: 63, small_size: 36, shard_bits: 0 });
     assert_eq!(Plan::sized(1, 1, 3), Plan { account_size: 31, small_size: 31, shard_bits: 3 });
     drop(importer);
     sys::file::close(fd).unwrap();

@@ -5,12 +5,14 @@ use ::record::account as wire;
 pub use ::page::bytes::{compare, get_u16, get_u64, key32, put_u16, put_u64};
 pub use ::page::leaf::PAGE_SIZE;
 pub use ::page::sum::{checksum, wide_sum};
-pub use ::record::account::{AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL};
+pub use ::record::account::{AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL};
 pub use ::record::number::{get_u32, push_u32, push_u64, put_u32};
 pub use ::record::word::{decode_word, encode_word};
 
 pub const GROWING: usize = 10;
 pub const ACCOUNT_MAX: usize = wire::ACCOUNT_MAX + GROWING;
+pub const INLINE_MAX: usize = 224;
+pub const ENTRY_MAX: usize = ACCOUNT_MAX + INLINE_MAX;
 pub const MAX_BYTES: u64 = (1 << 40) - 1;
 const PAGE_MASK: u64 = 0xffff_ffff;
 
@@ -34,6 +36,10 @@ impl Locator {
 
     pub const fn small() -> Locator {
         Locator { kind: LOCATOR_SMALL, size: 0, room: 0, from_size: 0, from_room: 0, base: 0, bytes: 0, front: 0, from_base: 0 }
+    }
+
+    pub const fn inline() -> Locator {
+        Locator { kind: LOCATOR_INLINE, size: 0, room: 0, from_size: 0, from_room: 0, base: 0, bytes: 0, front: 0, from_base: 0 }
     }
 
     pub fn extent(segment: &Segment, bytes: u64) -> Locator {
@@ -108,10 +114,48 @@ pub fn encode_account(value: &AccountValue, locator: &Locator, out: &mut [u8; AC
     len + GROWING
 }
 
+pub fn encode_entry(value: &AccountValue, locator: &Locator, blob: &[u8], out: &mut [u8; ENTRY_MAX]) -> usize {
+    let (account, rest) = out.split_at_mut(ACCOUNT_MAX);
+    let len = match account.first_chunk_mut::<ACCOUNT_MAX>() {
+        Some(account) => encode_account(value, locator, account),
+        None => 0,
+    };
+    if locator.kind != LOCATOR_INLINE {
+        return len;
+    }
+    let end = len + blob.len();
+    if end <= ACCOUNT_MAX {
+        account[len..end].copy_from_slice(blob);
+    } else if len < ACCOUNT_MAX {
+        let here = ACCOUNT_MAX - len;
+        account[len..ACCOUNT_MAX].copy_from_slice(&blob[0..here]);
+        rest[0..blob.len() - here].copy_from_slice(&blob[here..]);
+    } else {
+        rest[0..blob.len()].copy_from_slice(blob);
+    }
+    end
+}
+
+pub fn inline_blob(bytes: &[u8]) -> Option<&[u8]> {
+    let len = proved_len(bytes)?;
+    if (bytes[0] >> 2) & 3 != LOCATOR_INLINE || bytes.len() <= len || bytes.len() > len + INLINE_MAX {
+        return None;
+    }
+    Some(&bytes[len..])
+}
+
+pub fn packed_blob(kind: u8, bytes: &[u8]) -> Option<&[u8]> {
+    if kind == LOCATOR_INLINE { inline_blob(bytes) } else { Some(bytes) }
+}
+
 pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)> {
     let len = proved_len(bytes)?;
-    let growing = bytes.len() == len + GROWING;
-    let (value, plain) = wire::decode_account(if growing { &bytes[0..len] } else { bytes })?;
+    let inline = (bytes[0] >> 2) & 3 == LOCATOR_INLINE;
+    let growing = !inline && bytes.len() == len + GROWING;
+    if inline && (bytes.len() <= len || bytes.len() > len + INLINE_MAX) {
+        return None;
+    }
+    let (value, plain) = wire::decode_account(if growing || inline { &bytes[0..len] } else { bytes })?;
     let mut locator = Locator::none();
     locator.kind = plain.kind;
     if plain.kind != LOCATOR_EXTENT {

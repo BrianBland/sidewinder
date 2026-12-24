@@ -1,6 +1,6 @@
-use coil::codec::{encode_account, Locator, ACCOUNT_MAX, LOCATOR_EXTENT, LOCATOR_SMALL};
+use coil::codec::{encode_account, Locator, ACCOUNT_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_SMALL};
 use coil::segment::Segment;
-use coil::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS};
+use coil::store::{blob_home, coded_len, SMALL_MAX_SLOTS};
 use coil::{AccountValue, BlockInfo, Config, Store, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT};
 use import::{finalize, open_pages, Arena, CodeSink, Importer, Plan, Totals};
 use mdbx::cursor::open_table;
@@ -704,6 +704,7 @@ fn sample_plan(board: &Board, source: &Source, sample_bits: u32) -> Result<Plan,
     let mut small_bytes = 0u64;
     let mut seen = 0u64;
     let mut small = 0u64;
+    let mut inline = 0u64;
     let mut extents = 0u64;
     let mut encoded = [0u8; ACCOUNT_MAX];
     while more {
@@ -740,7 +741,7 @@ fn sample_plan(board: &Board, source: &Source, sample_bits: u32) -> Result<Plan,
                         len -= 1;
                     }
                     if len > 0 {
-                        blob += 33 + len;
+                        blob += coded_len(&entry.slot, len);
                         slots += 1;
                     }
                     if !storages.next_dup().map_err(text("sample next"))? {
@@ -748,13 +749,15 @@ fn sample_plan(board: &Board, source: &Source, sample_bits: u32) -> Result<Plan,
                     }
                 }
             }
-            if duplicates as usize > SMALL_MAX_SLOTS || blob > SMALL_MAX_BYTES {
-                locator.kind = LOCATOR_EXTENT;
+            locator.kind = if duplicates as usize > SMALL_MAX_SLOTS { LOCATOR_EXTENT } else { blob_home(slots, blob) };
+            if locator.kind == LOCATOR_EXTENT {
                 extents += 1;
-            } else if slots > 0 {
-                locator.kind = LOCATOR_SMALL;
+            } else if locator.kind == LOCATOR_SMALL {
                 small_bytes += (32 - 3 + 4 + blob) as u64;
                 small += 1;
+            } else if locator.kind == LOCATOR_INLINE {
+                account_bytes += blob as u64;
+                inline += 1;
             }
         }
         account_bytes += (32 - 3 + 4 + encode_account(&value, &locator, &mut encoded)) as u64;
@@ -764,9 +767,10 @@ fn sample_plan(board: &Board, source: &Source, sample_bits: u32) -> Result<Plan,
     let scale = 1u64 << sample_bits;
     let plan = Plan::sized(account_bytes * scale, small_bytes * scale, 8);
     board.say(&format!(
-        "sample 1/{}: accounts {} small tries {} extents {} -> estimated account bytes {} small bytes {} plan account pages {} small pages {}",
+        "sample 1/{}: accounts {} inline tries {} small tries {} extents {} -> estimated account bytes {} small bytes {} plan account pages {} small pages {}",
         scale,
         seen,
+        inline,
         small,
         extents,
         account_bytes * scale,
@@ -1255,10 +1259,11 @@ fn main() {
         board.say(&format!("stability: hashed tables unchanged {} bytecodes unchanged {} hashing checkpoints at block {}", tables, code_table, hashing));
         let spare_pages: u64 = spare.iter().map(|range| range.1).sum();
         board.say(&format!(
-            "written: accounts {} slots {} zero_slots {} small_tries {} extents {} extent_pages {} overflow_pages {} written_pages {} account_bytes {} small_bytes {} next_page {} spare_ranges {} spare_pages {}",
+            "written: accounts {} slots {} zero_slots {} inline_tries {} small_tries {} extents {} extent_pages {} overflow_pages {} written_pages {} account_bytes {} small_bytes {} next_page {} spare_ranges {} spare_pages {}",
             totals.accounts,
             totals.slots,
             totals.zero_slots,
+            totals.inline_tries,
             totals.small_tries,
             totals.extents,
             totals.extent_pages,

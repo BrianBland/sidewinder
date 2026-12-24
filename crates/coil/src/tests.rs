@@ -1,7 +1,7 @@
 use crate::changes::ChangeSet;
 use crate::codec::{
-    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, Locator,
-    PAGE_SIZE, checksum, decode_account, decode_word, encode_account, encode_word, put_u64,
+    ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL,
+    Locator, PAGE_SIZE, checksum, decode_account, decode_word, encode_account, encode_entry, encode_word, inline_blob, put_u64,
 };
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::hot::HotAccount;
@@ -2902,11 +2902,12 @@ fn a_commit_finds_every_page_it_changes_once_they_were_asked_for() {
     let mut changes = ChangeSet::new();
     for (index, account) in accounts.iter().enumerate() {
         changes.set_account_hashed(account, &value);
-        for _ in 0..if index % 6 == 0 { 150 } else { 5 } {
+        for _ in 0..if index % 6 == 0 { 150 } else { 8 } {
             changes.set_slot_hashed(account, &rng.bytes32(), U256::ONE);
         }
     }
     store.commit(&block_info(1), &mut changes).unwrap();
+    assert!(accounts.iter().enumerate().all(|(index, account)| store.storage_home(account).unwrap() == if index % 6 == 0 { LOCATOR_EXTENT } else { LOCATOR_SMALL }));
     store.checkpoint().unwrap();
     drop(store);
     for (number, warm) in [(2, false), (3, true)] {
@@ -5034,8 +5035,8 @@ fn first_slots_of_a_stride_read_their_pages_together() {
     for (index, value) in held.iter().enumerate() {
         assert_eq!(store.storage(&address(index), &slot).unwrap(), *value);
     }
-    assert!(read > 2000, "only {} pages were not in memory", read);
-    assert!(alone * 20 < read, "{} of {} pages read alone", alone, read);
+    assert!(read > 1500, "only {} pages were not in memory", read);
+    assert!(alone * 8 < read, "{} of {} pages read alone", alone, read);
     let earlier = held.clone();
     for round in 0..3 {
         changes.clear();
@@ -6070,33 +6071,313 @@ fn a_store_opened_again_lays_its_segments_as_one_that_stayed_open() {
 }
 
 #[test]
-fn a_store_of_the_format_before_is_refused_whole_and_as_a_base() {
-    let before = fresh_prefix();
-    let top = fresh_prefix();
-    remove_files(before.as_slice());
-    remove_files(top.as_slice());
-    let name = |prefix: &[u8], suffix: &str| format!("{}{}", std::str::from_utf8(prefix).unwrap(), suffix);
-    let mut meta = Vec::new();
-    meta.extend_from_slice(0x3141_5445_4d4c_4f43u64.to_le_bytes().as_slice());
-    meta.resize(24 + 160, 0);
-    std::fs::write(name(&before, ".meta"), &meta).unwrap();
-    assert!(matches!(Store::open(before.as_slice(), small_config()), Err(Error::OldStoreSyncOrImportAgain)));
-    assert!(matches!(Store::open_overlay(before.as_slice(), top.as_slice(), small_config()), Err(Error::OldStoreSyncOrImportAgain)));
-    assert!(matches!(Store::index_code(before.as_slice()), Err(Error::OldStoreSyncOrImportAgain)));
-    assert!(matches!(Store::create(before.as_slice(), small_config()), Err(Error::Exists)));
-    assert_eq!(std::fs::read(name(&before, ".meta")).unwrap(), meta);
-    for suffix in [".pages", ".dwb", ".journal", ".code", ".cidx"] {
-        assert!(std::fs::metadata(name(&before, suffix)).is_err(), "{}", suffix);
+fn a_store_of_a_format_before_is_refused_whole_and_as_a_base() {
+    for magic in [0x3141_5445_4d4c_4f43u64, 0x3241_5445_4d4c_4f43] {
+        let before = fresh_prefix();
+        let top = fresh_prefix();
+        remove_files(before.as_slice());
+        remove_files(top.as_slice());
+        let name = |prefix: &[u8], suffix: &str| format!("{}{}", std::str::from_utf8(prefix).unwrap(), suffix);
+        let mut meta = Vec::new();
+        meta.extend_from_slice(magic.to_le_bytes().as_slice());
+        meta.resize(24 + 160, 0);
+        std::fs::write(name(&before, ".meta"), &meta).unwrap();
+        assert!(matches!(Store::open(before.as_slice(), small_config()), Err(Error::OldStoreSyncOrImportAgain)));
+        assert!(matches!(Store::open_overlay(before.as_slice(), top.as_slice(), small_config()), Err(Error::OldStoreSyncOrImportAgain)));
+        assert!(matches!(Store::index_code(before.as_slice()), Err(Error::OldStoreSyncOrImportAgain)));
+        assert!(matches!(Store::create(before.as_slice(), small_config()), Err(Error::Exists)));
+        assert_eq!(std::fs::read(name(&before, ".meta")).unwrap(), meta);
+        for suffix in [".pages", ".dwb", ".journal", ".code", ".cidx"] {
+            assert!(std::fs::metadata(name(&before, suffix)).is_err(), "{}", suffix);
+        }
+        for suffix in [".meta", ".pages", ".dwb", ".journal", ".code", ".base", ".cover"] {
+            assert!(std::fs::metadata(name(&top, suffix)).is_err(), "{}", suffix);
+        }
+        let mut store = Store::create(top.as_slice(), small_config()).unwrap();
+        store.checkpoint().unwrap();
+        drop(store);
+        drop(Store::open(top.as_slice(), small_config()).unwrap());
+        remove_files(before.as_slice());
+        remove_files(top.as_slice());
     }
-    for suffix in [".meta", ".pages", ".dwb", ".journal", ".code", ".base", ".cover"] {
-        assert!(std::fs::metadata(name(&top, suffix)).is_err(), "{}", suffix);
+}
+
+#[test]
+fn an_account_carries_a_small_storage_behind_its_record() {
+    let mut rng = Rng(0x1a1e);
+    for round in 0..2000 {
+        let value = random_account(&mut rng, round % 5 == 0);
+        let blob: Vec<u8> = (0..1 + rng.below(INLINE_MAX as u64)).map(|_| rng.next() as u8).collect();
+        let mut bytes = [0x5au8; ENTRY_MAX];
+        let len = encode_entry(&value, &Locator::inline(), blob.as_slice(), &mut bytes);
+        let mut alone = [0u8; ACCOUNT_MAX];
+        let own = encode_account(&value, &Locator::none(), &mut alone);
+        assert!(len == own + blob.len() && bytes[1..own] == alone[1..own] && bytes[0] == alone[0] | LOCATOR_INLINE << 2);
+        assert!(bytes[len..].iter().all(|byte| *byte == 0x5a));
+        assert_eq!(decode_account(&bytes[0..len]), Some((value, Locator::inline())));
+        assert_eq!(inline_blob(&bytes[0..len]), Some(blob.as_slice()));
+        assert!(decode_account(&bytes[0..own]).is_none() && inline_blob(&bytes[0..own]).is_none());
+        assert!(inline_blob(&alone[0..own]).is_none());
+        let mut long = bytes[0..own].to_vec();
+        long.resize(own + INLINE_MAX + 1, 7);
+        assert!(decode_account(long.as_slice()).is_none() && inline_blob(long.as_slice()).is_none());
+        assert_eq!(encode_entry(&value, &Locator::small(), blob.as_slice(), &mut bytes), own);
     }
-    let mut store = Store::create(top.as_slice(), small_config()).unwrap();
-    store.checkpoint().unwrap();
-    drop(store);
-    drop(Store::open(top.as_slice(), small_config()).unwrap());
-    remove_files(before.as_slice());
-    remove_files(top.as_slice());
+}
+
+const HOME_SLOTS: [usize; 4] = [0, 3, 9, 80];
+const HOME_KINDS: [u8; 4] = [LOCATOR_NONE, LOCATOR_INLINE, LOCATOR_SMALL, LOCATOR_EXTENT];
+
+fn home_slot(index: usize) -> [u8; 32] {
+    let mut slot = [0u8; 32];
+    let number = if index % 3 == 1 { 1000 + index as u64 } else { index as u64 };
+    slot[24..32].copy_from_slice(&number.to_be_bytes());
+    slot
+}
+
+fn home_address(index: usize) -> [u8; 20] {
+    let mut address = [0x71u8; 20];
+    address[19] = index as u8;
+    address
+}
+
+fn home_change(changes: &mut ChangeSet, model: &mut Model, rng: &mut Rng, index: usize, from: usize, to: usize, touch: bool) {
+    let address = home_address(index);
+    let key = keccak::keccak256_20(&address);
+    if touch {
+        let value = random_account(rng, true);
+        changes.set_account(&address, &value);
+        model.accounts.insert(key, value);
+    }
+    for slot in 0..HOME_SLOTS[from].max(HOME_SLOTS[to]) {
+        let hashed = keccak::keccak256_32(&home_slot(slot));
+        if slot < HOME_SLOTS[to] {
+            let mut bytes = rng.bytes32();
+            bytes[0] |= 0x80;
+            let word = U256::from_be_bytes(&bytes);
+            changes.set_slot(&address, &home_slot(slot), word);
+            model.slots.insert((key, hashed), word);
+        } else {
+            changes.set_slot(&address, &home_slot(slot), U256::ZERO);
+            model.slots.remove(&(key, hashed));
+        }
+    }
+}
+
+fn homes_hold(store: &mut Store, model: &Model, homes: &[usize]) {
+    for (index, home) in homes.iter().enumerate() {
+        let address = home_address(index);
+        let key = keccak::keccak256_20(&address);
+        assert_eq!(store.storage_home(&key).unwrap(), HOME_KINDS[*home], "the home of account {}", index);
+        assert_eq!(read_account(store, &key), model.accounts.get(&key).copied());
+        assert_eq!(store.account(&address).unwrap(), model.accounts.get(&key).copied());
+        let (_, want) = model_storage(model, &key);
+        assert_eq!(want.len(), HOME_SLOTS[*home]);
+        assert_eq!(read_slots(store, &key, &ZERO, None).0, want);
+        let mut scanned: Vec<([u8; 32], U256)> = Vec::new();
+        store
+            .scan_storage(&key, &ZERO, None, |slot, value| {
+                scanned.push((*slot, value));
+                true
+            })
+            .unwrap();
+        assert_eq!(scanned, want);
+        if want.len() > 2 {
+            let (low, high) = (want[1].0, want[want.len() - 1].0);
+            assert_eq!(read_slots(store, &key, &low, Some(&high)).0, want[1..want.len() - 1]);
+        }
+        for slot in 0..HOME_SLOTS[3] + 4 {
+            let hashed = keccak::keccak256_32(&home_slot(slot));
+            let word = model.slots.get(&(key, hashed)).copied().unwrap_or(U256::ZERO);
+            assert_eq!(store.storage_hashed(&key, &hashed).unwrap(), word);
+            assert_eq!(store.storage(&address, &home_slot(slot)).unwrap(), word);
+            let reader = store.reader();
+            let locator = reader.account(&key).unwrap().map_or(Locator::none(), |found| found.1);
+            assert_eq!(reader.slot(&locator, &key, &hashed), Ok(word));
+        }
+    }
+    let (seen, total) = scrub_pass(store, model, 64, 1 << 20);
+    assert_eq!(total.orphans, 0);
+    assert!(homes.iter().enumerate().all(|(index, home)| *home == 0 || seen.contains(&keccak::keccak256_20(&home_address(index)))));
+}
+
+fn home_commit(store: &mut Store, hands: usize, number: &mut u64, changes: &mut ChangeSet) {
+    if hands > 1 {
+        *number += 2;
+        let block = BlockInfo { parent_hash: store.head().hash, ..block_info(*number) };
+        store.commit_stride(&block, changes).unwrap();
+    } else {
+        *number += 1;
+        store.commit(&block_info(*number), changes).unwrap();
+    }
+}
+
+fn run_moves(first_tag: u32, hands: usize) {
+    for from in 0..4 {
+        for to in 0..4 {
+            let path = prefix(first_tag + (from * 4 + to) as u32);
+            remove_files(path.as_slice());
+            let mut config = small_config();
+            config.account_bits = 0;
+            let mut store = Store::create(path.as_slice(), config).unwrap();
+            if hands > 1 {
+                store.share_strides(hands, 1);
+            }
+            let mut rng = Rng(0x40e5 + (from * 4 + to) as u64);
+            let mut model = empty_model();
+            let mut changes = ChangeSet::new();
+            let mut homes = vec![from, 1, 2, 3, 0, 1, 2];
+            let mut number = 0u64;
+            for (index, home) in homes.clone().iter().enumerate() {
+                home_change(&mut changes, &mut model, &mut rng, index, 0, *home, true);
+            }
+            home_commit(&mut store, hands, &mut number, &mut changes);
+            homes_hold(&mut store, &model, homes.as_slice());
+            if (from + to) % 2 == 0 {
+                store.checkpoint().unwrap();
+            }
+            let before = (model.clone(), number);
+            let touch = (from + 2 * to) % 3 != 0;
+            for round in 0..2 {
+                changes.clear();
+                home_change(&mut changes, &mut model, &mut rng, 0, from, to, touch);
+                home_change(&mut changes, &mut model, &mut rng, 4, 0, 0, true);
+                homes[0] = to;
+                home_commit(&mut store, hands, &mut number, &mut changes);
+                homes_hold(&mut store, &model, homes.as_slice());
+                if round == 0 {
+                    store.unwind().unwrap();
+                    (model, number) = before.clone();
+                    homes[0] = from;
+                    homes_hold(&mut store, &model, homes.as_slice());
+                }
+            }
+            drop(store);
+            let mut store = Store::open(path.as_slice(), config).unwrap();
+            homes_hold(&mut store, &model, homes.as_slice());
+            store.checkpoint().unwrap();
+            store.unwind().unwrap();
+            homes[0] = from;
+            homes_hold(&mut store, &before.0, homes.as_slice());
+            drop(store);
+            let mut store = Store::open(path.as_slice(), config).unwrap();
+            homes_hold(&mut store, &before.0, homes.as_slice());
+            drop(store);
+            remove_files(path.as_slice());
+        }
+    }
+}
+
+#[test]
+fn a_storage_moves_between_its_four_homes_and_back_through_rewinds_and_restarts() {
+    run_moves(7100, 1);
+}
+
+#[test]
+fn four_hands_move_a_storage_between_its_homes_as_one_does() {
+    run_moves(7200, 4);
+}
+
+#[test]
+fn a_move_between_homes_survives_a_crash_at_every_write_of_its_checkpoint_and_a_cut_log() {
+    let mut tag = 7300u32;
+    for from in 0..4 {
+        for to in 0..4 {
+            for fault in [FAULT_NONE, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+                tag += 1;
+                let path = prefix(tag);
+                remove_files(path.as_slice());
+                let mut config = small_config();
+                config.account_bits = 0;
+                let mut store = Store::create(path.as_slice(), config).unwrap();
+                let mut rng = Rng(tag as u64);
+                let mut model = empty_model();
+                let mut changes = ChangeSet::new();
+                let mut homes = vec![from, 3, 2, 1, from, to];
+                for (index, home) in homes.clone().iter().enumerate() {
+                    home_change(&mut changes, &mut model, &mut rng, index, 0, *home, true);
+                }
+                store.commit(&block_info(1), &mut changes).unwrap();
+                store.checkpoint().unwrap();
+                let before = model.clone();
+                changes.clear();
+                home_change(&mut changes, &mut model, &mut rng, 0, from, to, fault % 2 == 0);
+                home_change(&mut changes, &mut model, &mut rng, 4, from, to, true);
+                home_change(&mut changes, &mut model, &mut rng, 5, to, from, true);
+                store.commit(&block_info(2), &mut changes).unwrap();
+                (homes[0], homes[4], homes[5]) = (to, to, from);
+                if fault == FAULT_NONE {
+                    let (seq, offset) = store.wal_position();
+                    drop(store);
+                    truncate_segment(path.as_slice(), seq, offset - 9);
+                    let mut store = Store::open(path.as_slice(), config).unwrap();
+                    assert_eq!(store.lsn(), 1);
+                    (homes[0], homes[4], homes[5]) = (from, from, to);
+                    homes_hold(&mut store, &before, homes.as_slice());
+                } else {
+                    assert_eq!(store.checkpoint_interrupted(fault), Err(Error::Injected));
+                    drop(store);
+                    let mut store = Store::open(path.as_slice(), config).unwrap();
+                    assert_eq!(store.lsn(), 2);
+                    homes_hold(&mut store, &model, homes.as_slice());
+                    store.unwind().unwrap();
+                    (homes[0], homes[4], homes[5]) = (from, from, to);
+                    homes_hold(&mut store, &before, homes.as_slice());
+                }
+                remove_files(path.as_slice());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_storage_that_outgrows_its_account_has_the_page_of_its_next_home_asked_for() {
+    for (tag, added, home) in [(7401u32, 1usize, LOCATOR_INLINE), (7402, 2, LOCATOR_SMALL)] {
+        let path = prefix(tag);
+        remove_files(path.as_slice());
+        let mut rng = Rng(tag as u64);
+        let mut config = small_config();
+        config.account_bits = 4;
+        config.small_bits = 6;
+        config.pool_pages = 512;
+        let mut store = Store::create(path.as_slice(), config).unwrap();
+        let accounts: Vec<[u8; 32]> = (0..24).map(|_| rng.bytes32()).collect();
+        let mut changes = ChangeSet::new();
+        for account in accounts.iter() {
+            changes.set_account_hashed(account, &random_account(&mut rng, true));
+            for _ in 0..5 {
+                changes.set_slot_hashed(account, &rng.bytes32(), U256::ONE);
+            }
+        }
+        store.commit(&block_info(1), &mut changes).unwrap();
+        assert!(accounts.iter().all(|account| store.storage_home(account).unwrap() == LOCATOR_INLINE));
+        store.checkpoint().unwrap();
+        drop(store);
+        let mut store = Store::open(path.as_slice(), config).unwrap();
+        let (account_pages, small_pages) = store.global_segments();
+        let mut wanted: BTreeSet<u64> = accounts.iter().map(|account| account_pages.page_of(account)).collect();
+        if home == LOCATOR_SMALL {
+            wanted.extend(accounts.iter().map(|account| small_pages.page_of(account)));
+        }
+        changes.clear();
+        for account in accounts.iter() {
+            changes.set_account_hashed(account, &random_account(&mut rng, true));
+            for _ in 0..added {
+                changes.set_slot_hashed(account, &rng.bytes32(), U256::ONE);
+            }
+        }
+        let cold = store.stats();
+        store.prefetch_changes(&mut changes).unwrap();
+        while store.prefetch_poll(true).unwrap() > 0 {}
+        let before = store.stats();
+        assert_eq!(before.page_reads - cold.page_reads, wanted.len() as u64);
+        store.commit(&block_info(2), &mut changes).unwrap();
+        let after = store.stats();
+        assert_eq!((after.page_misses, after.page_waits, after.page_reads), (before.page_misses, before.page_waits, before.page_reads));
+        assert!(accounts.iter().all(|account| store.storage_home(account).unwrap() == home));
+        drop(store);
+        remove_files(path.as_slice());
+    }
 }
 
 #[test]

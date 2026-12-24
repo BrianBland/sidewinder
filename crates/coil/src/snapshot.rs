@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::code::CodeStore;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, key32};
+use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
 use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_SEGMENT, Error, io, path, read_full};
 use crate::page;
 use crate::segment::{Layout, Segment, fraction, full_key, head, skip};
-use crate::store::{blob_entry, blob_find};
+use crate::store::{blob_find, coded_entry};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_RDONLY};
 use u256::U256;
 
@@ -303,8 +303,8 @@ impl Snapshot {
             None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
         };
         let mut blob: Vec<u8> = Vec::new();
-        if locator.kind == LOCATOR_SMALL {
-            match self.find(state, &state.small, account_key, &mut blob)? {
+        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+            match self.packed(state, locator.kind, account_key, &mut blob)? {
                 Glance::Superseded => return Ok(Glance::Superseded),
                 Glance::Ready(true) => {}
                 Glance::Ready(false) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
@@ -314,7 +314,7 @@ impl Snapshot {
             let mut slots: Vec<([u8; 32], U256)> = Vec::new();
             let mut at = 0usize;
             while at < blob.len() {
-                let (key, value, next) = match blob_entry(blob.as_slice(), at) {
+                let (_, key, value, next) = match coded_entry(blob.as_slice(), at) {
                     Some(entry) => entry,
                     None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
                 };
@@ -339,6 +339,19 @@ impl Snapshot {
             out.push(slots);
         }
         Ok(Glance::Ready(out))
+    }
+
+    fn packed(&self, state: &CheckpointState, kind: u8, account_key: &[u8; 32], blob: &mut Vec<u8>) -> Result<Glance<bool>, Error> {
+        let home = if kind == LOCATOR_INLINE { &state.accounts } else { &state.small };
+        let found = self.find(state, home, account_key, blob)?;
+        if kind == LOCATOR_INLINE && found == Glance::Ready(true) {
+            let from = match inline_blob(blob.as_slice()) {
+                Some(inner) => blob.len() - inner.len(),
+                None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            };
+            blob.drain(0..from);
+        }
+        Ok(found)
     }
 
     pub fn account_located(&self, state: &CheckpointState, key: &[u8; 32]) -> Result<Glance<Option<(AccountValue, Locator)>>, Error> {
@@ -375,8 +388,8 @@ impl Snapshot {
             Glance::Ready(None) => return Ok(Glance::Ready(U256::ZERO)),
         };
         let mut raw = Vec::new();
-        if locator.kind == LOCATOR_SMALL {
-            match self.find(state, &state.small, account_key, &mut raw)? {
+        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+            match self.packed(state, locator.kind, account_key, &mut raw)? {
                 Glance::Superseded => return Ok(Glance::Superseded),
                 Glance::Ready(false) => return Ok(Glance::Ready(U256::ZERO)),
                 Glance::Ready(true) => match blob_find(raw.as_slice(), slot_key) {

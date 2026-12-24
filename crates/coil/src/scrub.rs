@@ -1,10 +1,10 @@
-use crate::codec::{compare, decode_account, decode_word, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, PAGE_SIZE};
+use crate::codec::{compare, decode_account, decode_word, inline_blob, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, PAGE_SIZE};
 use crate::io::Error;
 use crate::page;
 use crate::pool::Pool;
 use crate::segment::{self, Layout, Segment};
 use crate::store::ZERO_KEY;
-use crate::store::blob_entry;
+use crate::store::{blob_entry, unpack};
 use u256::U256;
 
 pub const CORRUPT_SCRUB: u32 = 0x5c;
@@ -226,8 +226,13 @@ fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
     Ok(())
 }
 
-fn blob_slots(blob: &[u8], out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
+fn blob_slots(coded: &[u8], out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
     out.clear();
+    let mut plain = Vec::new();
+    if unpack(coded, &mut plain).is_none() {
+        return Err(Error::Corrupt(CORRUPT_SCRUB));
+    }
+    let blob = plain.as_slice();
     let mut at = 0usize;
     while at < blob.len() {
         let (key, value, next) = match blob_entry(blob, at) {
@@ -240,6 +245,9 @@ fn blob_slots(blob: &[u8], out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error>
         };
         let mut slot = [0u8; 32];
         slot.copy_from_slice(key);
+        if out.last().is_some_and(|last| last.0 >= slot) {
+            return Err(Error::Corrupt(CORRUPT_SCRUB));
+        }
         out.push((slot, word));
         at = next;
     }
@@ -314,6 +322,11 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
             match blob {
                 Some(blob) => blob_slots(blob, &mut slots)?,
                 None => slots.clear(),
+            }
+        } else if locator.kind == LOCATOR_INLINE {
+            match inline_blob(bytes.as_slice()) {
+                Some(blob) => blob_slots(blob, &mut slots)?,
+                None => return Err(Error::Corrupt(CORRUPT_SCRUB)),
             }
         } else if locator.kind == LOCATOR_EXTENT {
             let extent = locator.segment();

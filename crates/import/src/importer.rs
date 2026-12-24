@@ -2,11 +2,11 @@ use crate::arena::{Arena, Chunk};
 use crate::plan::{Plan, SLOT_MEAN_BYTES};
 use crate::writer::RangeWriter;
 use crate::{Error, from_coil};
-use coil::codec::{ACCOUNT_MAX, LOCATOR_SMALL, Locator, compare, encode_account};
+use coil::codec::{ENTRY_MAX, LOCATOR_INLINE, LOCATOR_SMALL, Locator, compare, encode_entry};
 use coil::io::io;
 use coil::page::KIND_SLOT;
 use coil::segment::Segment;
-use coil::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS, ideal_size, room_for};
+use coil::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS, blob_home, coded_len, coded_push, ideal_size, room_for};
 use coil::{AccountValue, PAGE_SIZE};
 use sysraw::{HugeArena, PageBacking};
 
@@ -21,6 +21,8 @@ pub struct Totals {
     pub slots: u64,
     pub zero_slots: u64,
     pub small_tries: u64,
+    pub inline_tries: u64,
+    pub inline_bytes: u64,
     pub extents: u64,
     pub extent_pages: u64,
     pub reserved_pages: u64,
@@ -38,6 +40,8 @@ impl Totals {
             slots: 0,
             zero_slots: 0,
             small_tries: 0,
+            inline_tries: 0,
+            inline_bytes: 0,
             extents: 0,
             extent_pages: 0,
             reserved_pages: 0,
@@ -54,6 +58,8 @@ impl Totals {
         self.slots += other.slots;
         self.zero_slots += other.zero_slots;
         self.small_tries += other.small_tries;
+        self.inline_tries += other.inline_tries;
+        self.inline_bytes += other.inline_bytes;
         self.extents += other.extents;
         self.extent_pages += other.extent_pages;
         self.reserved_pages += other.reserved_pages;
@@ -83,6 +89,7 @@ pub struct Importer<'a> {
     hint_bytes: u64,
     storage_zeros: u64,
     blob: Vec<u8>,
+    coded: Vec<u8>,
     blob_slots: usize,
     last_slot: [u8; 32],
     pub totals: Totals,
@@ -123,6 +130,7 @@ impl<'a> Importer<'a> {
             hint_bytes: 0,
             storage_zeros: 0,
             blob: Vec::new(),
+            coded: Vec::new(),
             blob_slots: 0,
             last_slot: [0u8; 32],
             totals: Totals::new(),
@@ -169,6 +177,7 @@ impl<'a> Importer<'a> {
         self.hint_bytes = 0;
         self.storage_zeros = 0;
         self.blob.clear();
+        self.coded.clear();
         self.blob_slots = 0;
         Ok(())
     }
@@ -204,6 +213,7 @@ impl<'a> Importer<'a> {
             at += 33 + len;
         }
         self.blob.clear();
+        self.coded.clear();
         self.blob_slots = 0;
         self.storage = STORAGE_EXTENT;
         Ok(())
@@ -220,7 +230,7 @@ impl<'a> Importer<'a> {
             return Ok(());
         }
         if self.storage == STORAGE_BUFFER {
-            if self.blob_slots < SMALL_MAX_SLOTS && self.blob.len() + 33 + word.len() <= SMALL_MAX_BYTES {
+            if self.blob_slots < SMALL_MAX_SLOTS && self.coded.len() + coded_len(slot_key, word.len()) <= SMALL_MAX_BYTES {
                 if self.blob_slots > 0 && compare(self.last_slot.as_slice(), slot_key.as_slice()) >= 0 {
                     return Err(Error::Order);
                 }
@@ -228,6 +238,7 @@ impl<'a> Importer<'a> {
                 self.blob.extend_from_slice(slot_key.as_slice());
                 self.blob.push(word.len() as u8);
                 self.blob.extend_from_slice(word);
+                coded_push(&mut self.coded, slot_key.as_slice(), word);
                 self.blob_slots += 1;
                 return Ok(());
             }
@@ -252,11 +263,17 @@ impl<'a> Importer<'a> {
         }
         let mut locator = Locator::none();
         if self.storage == STORAGE_BUFFER && self.blob_slots > 0 {
-            let scratch = unsafe { self.small_scratch.as_mut_slice() };
-            self.small.push(self.fd, scratch, &mut self.chunk, self.arena, key, self.blob.as_slice())?;
-            self.totals.small_tries += 1;
             self.totals.slots += self.blob_slots as u64;
-            locator.kind = LOCATOR_SMALL;
+            if blob_home(self.blob_slots, self.coded.len()) == LOCATOR_INLINE {
+                self.totals.inline_tries += 1;
+                self.totals.inline_bytes += self.coded.len() as u64;
+                locator.kind = LOCATOR_INLINE;
+            } else {
+                let scratch = unsafe { self.small_scratch.as_mut_slice() };
+                self.small.push(self.fd, scratch, &mut self.chunk, self.arena, key, self.coded.as_slice())?;
+                self.totals.small_tries += 1;
+                locator.kind = LOCATOR_SMALL;
+            }
         } else if self.storage == STORAGE_EXTENT {
             let segment = self.extent.segment();
             let (_, bytes) = self.close_extent()?;
@@ -270,11 +287,12 @@ impl<'a> Importer<'a> {
     }
 
     pub fn account_located(&mut self, key: &[u8; 32], value: &AccountValue, locator: &Locator) -> Result<(), Error> {
-        if !self.shard_open || self.storage != STORAGE_NONE {
+        if !self.shard_open || self.storage != STORAGE_NONE || (locator.kind == LOCATOR_INLINE && self.coded.is_empty()) {
             return Err(Error::State);
         }
-        let mut encoded = [0u8; ACCOUNT_MAX];
-        let len = encode_account(value, locator, &mut encoded);
+        let mut encoded = [0u8; ENTRY_MAX];
+        let len = encode_entry(value, locator, self.coded.as_slice(), &mut encoded);
+        self.coded.clear();
         let scratch = unsafe { self.account_scratch.as_mut_slice() };
         self.accounts.push(self.fd, scratch, &mut self.chunk, self.arena, key, &encoded[0..len])?;
         self.totals.accounts += 1;

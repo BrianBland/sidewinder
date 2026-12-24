@@ -2,7 +2,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::changes::{AccountChange, SlotChange};
-use crate::codec::{ACCOUNT_MAX, AccountValue, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, decode_account, encode_account, encode_word, key32, push_u32, put_u32};
+use crate::codec::{
+    ACCOUNT_MAX, AccountValue, ENTRY_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, decode_account, encode_account,
+    encode_entry, encode_word, key32, push_u32, put_u32,
+};
 use crate::hot::HotCache;
 use crate::io::{CORRUPT_RECORD, CORRUPT_SEGMENT, Error};
 use crate::page;
@@ -10,7 +13,7 @@ use crate::pool::Index;
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, Reader};
 use crate::segment::Segment;
 use crate::sieve::{ACCOUNTS, Sieve};
-use crate::store::{SMALL_MAX_BYTES, SMALL_MAX_SLOTS, SlotIter, ZERO_KEY, merge_blob, misshapen};
+use crate::store::{SlotIter, ZERO_KEY, blob_home, merge_blob, misshapen, pack, unpack};
 use crate::view::{Miss, StoreRead};
 
 pub(crate) fn share<I: Send, T: Send>(hands: usize, items: Vec<I>, work: impl Fn(I) -> T + Sync) -> Vec<T> {
@@ -376,6 +379,7 @@ pub(crate) fn starts_of(bytes: &[u8]) -> Option<Vec<usize>> {
 
 pub(crate) enum Progress {
     Whole,
+    Packed,
     Slots { extent: Segment, bytes: u64, rest: Vec<usize> },
     Located(Locator),
 }
@@ -400,12 +404,14 @@ pub(crate) struct Tally {
     pub relaid: Vec<[u8; 32]>,
     pub account_bytes: i64,
     pub small_bytes: i64,
+    blob: Vec<u8>,
     merged: Vec<u8>,
+    coded: Vec<u8>,
 }
 
 impl Tally {
     pub fn new() -> Tally {
-        Tally { frames: Vec::new(), left: Vec::new(), away: Vec::new(), sown: Vec::new(), relaid: Vec::new(), account_bytes: 0, small_bytes: 0, merged: Vec::new() }
+        Tally { frames: Vec::new(), left: Vec::new(), away: Vec::new(), sown: Vec::new(), relaid: Vec::new(), account_bytes: 0, small_bytes: 0, blob: Vec::new(), merged: Vec::new(), coded: Vec::new() }
     }
 }
 
@@ -502,44 +508,59 @@ impl<'a> Editor<'a> {
         if slots.failed { Err(Error::Corrupt(CORRUPT_RECORD)) } else { Ok(()) }
     }
 
-    fn slots(&self, tally: &mut Tally, account: &[u8; 32], old: Locator, slots: &mut SlotIter<'a>) -> Result<Progress, Error> {
+    fn slots(&self, tally: &mut Tally, account: &[u8; 32], old: Locator, slots: &mut SlotIter<'a>) -> Result<(Progress, bool), Error> {
         if old.kind == LOCATOR_EXTENT {
             let extent = old.segment();
             let (mut bytes, mut rest) = (old.bytes, Vec::new());
             self.extent(tally, account, &extent, &mut bytes, &mut rest, slots)?;
-            return Ok(if rest.is_empty() && !misshapen(&extent, bytes) { Progress::Located(Locator { bytes, ..old }) } else { Progress::Slots { extent, bytes, rest } });
+            return Ok((if rest.is_empty() && !misshapen(&extent, bytes) { Progress::Located(Locator { bytes, ..old }) } else { Progress::Slots { extent, bytes, rest } }, false));
         }
-        let blob = if old.kind == LOCATOR_SMALL {
-            match self.read.small(account) {
-                Ok(Some(blob)) => blob,
-                Ok(None) | Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+        tally.blob.clear();
+        if old.kind != LOCATOR_NONE {
+            let coded = match self.read.packed(old.kind, account) {
+                Ok(coded) => coded,
+                Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
                 Err(Miss::Need(page)) => {
                     tally.away.push(page);
-                    return Ok(Progress::Whole);
+                    return Ok((Progress::Whole, false));
                 }
+            };
+            if unpack(coded, &mut tally.blob).is_none() {
+                return Err(Error::Corrupt(CORRUPT_SEGMENT));
             }
-        } else {
-            &[]
-        };
-        let mut merged = std::mem::take(&mut tally.merged);
-        let count = merge_blob(blob, slots, &mut merged);
+        }
+        let count = merge_blob(tally.blob.as_slice(), slots, &mut tally.merged);
         if slots.failed {
             return Err(Error::Corrupt(CORRUPT_RECORD));
         }
-        let progress = match count {
+        let count = match count {
+            Some(count) => count,
             None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            Some(0) if old.kind == LOCATOR_NONE => Progress::Located(old),
-            Some(count) if count > 0 && count <= SMALL_MAX_SLOTS && merged.len() <= SMALL_MAX_BYTES => match self.edit(tally, &self.small, account, Some(merged.as_slice()))? {
-                Edited::Put { grown, .. } => {
-                    tally.small_bytes += grown;
-                    Progress::Located(Locator::small())
-                }
-                _ => Progress::Whole,
-            },
-            Some(_) => Progress::Whole,
         };
-        tally.merged = merged;
-        Ok(progress)
+        if count == 0 {
+            return Ok((if old.kind == LOCATOR_NONE { Progress::Located(old) } else { Progress::Whole }, false));
+        }
+        tally.coded.clear();
+        if pack(tally.merged.as_slice(), &mut tally.coded).is_none() {
+            return Err(Error::Corrupt(CORRUPT_SEGMENT));
+        }
+        let home = blob_home(count, tally.coded.len());
+        if home == LOCATOR_INLINE && old.kind != LOCATOR_SMALL {
+            return Ok((Progress::Located(Locator::inline()), true));
+        }
+        if home != LOCATOR_SMALL || old.kind == LOCATOR_INLINE {
+            return Ok((Progress::Whole, false));
+        }
+        let coded = std::mem::take(&mut tally.coded);
+        let edited = self.edit(tally, &self.small, account, Some(coded.as_slice()));
+        tally.coded = coded;
+        Ok(match edited? {
+            Edited::Put { grown, .. } => {
+                tally.small_bytes += grown;
+                (Progress::Located(Locator::small()), false)
+            }
+            _ => (Progress::Whole, false),
+        })
     }
 
     pub fn section(&self, tally: &mut Tally, order: Order) -> Result<(), Error> {
@@ -567,10 +588,10 @@ impl<'a> Editor<'a> {
                 None => return Err(Error::Corrupt(CORRUPT_RECORD)),
             };
         }
-        let progress = match order.progress {
-            Progress::Whole if section.slots.left == 0 => Progress::Located(old),
+        let (progress, fresh) = match order.progress {
+            Progress::Whole if section.slots.left == 0 => (Progress::Located(old), false),
             Progress::Whole => self.slots(tally, &section.key, old, &mut section.slots)?,
-            progress => progress,
+            progress => (progress, false),
         };
         let locator = match progress {
             Progress::Located(locator) => locator,
@@ -579,10 +600,21 @@ impl<'a> Editor<'a> {
                 return Ok(());
             }
         };
-        if current != Some((value, locator)) {
-            let mut encoded = [0u8; ACCOUNT_MAX];
-            let len = encode_account(&value, &locator, &mut encoded);
-            match self.edit(tally, &self.accounts, &section.key, Some(&encoded[0..len]))? {
+        if fresh || current != Some((value, locator)) {
+            let coded = std::mem::take(&mut tally.coded);
+            let blob = if fresh || locator.kind != LOCATOR_INLINE {
+                coded.as_slice()
+            } else {
+                match self.read.packed(LOCATOR_INLINE, &section.key) {
+                    Ok(blob) => blob,
+                    Err(_) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+                }
+            };
+            let mut encoded = [0u8; ENTRY_MAX];
+            let len = encode_entry(&value, &locator, blob, &mut encoded);
+            let edited = self.edit(tally, &self.accounts, &section.key, Some(&encoded[0..len]));
+            tally.coded = coded;
+            match edited? {
                 Edited::Put { fresh, grown } => {
                     tally.account_bytes += grown;
                     if self.sieve.follows(&ACCOUNTS) {
@@ -590,7 +622,7 @@ impl<'a> Editor<'a> {
                     }
                 }
                 _ => {
-                    tally.left.push(Order { start: order.start, progress: Progress::Located(locator) });
+                    tally.left.push(Order { start: order.start, progress: if fresh { Progress::Whole } else { Progress::Located(locator) } });
                     return Ok(());
                 }
             }

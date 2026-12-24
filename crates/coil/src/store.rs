@@ -3,9 +3,9 @@ use crate::approach::{GROUP, Place, approach};
 use crate::changes::ChangeSet;
 use crate::code::{CodeStore, IndexUpdate};
 use crate::codec::{
-    ACCOUNT_MAX, AccountValue, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, checksum, compare,
+    AccountValue, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, checksum, compare,
     wide_sum,
-    decode_account, decode_word, encode_account, encode_word, get_u64, key32, push_u32, push_u64, put_u32, put_u64,
+    decode_account, decode_word, encode_entry, encode_word, get_u64, inline_blob, key32, packed_blob, push_u32, push_u64, put_u32, put_u64,
 };
 use crate::hands::{Cut, Editor, Halt, Order, Piece, Progress, Scribe, Section, Tally, cut_at, goes_on, join, share, starts_of};
 use crate::hot::{HotAccount, HotCache};
@@ -28,8 +28,10 @@ use uring::{Config as RingConfig, Ring, Sqe};
 use sysraw::{HugeArena, PageBacking};
 use u256::U256;
 
-use ::record::blob::{blob_push, blob_search};
+use ::record::blob::blob_push;
 pub(crate) use ::record::blob::{SlotIter, blob_entry, merge_blob};
+pub use ::record::coded::{code_key, coded_len, coded_push, key_code};
+pub(crate) use ::record::coded::{coded_entry, coded_search, pack, unpack};
 
 pub const SMALL_MAX_SLOTS: usize = 64;
 pub const SMALL_MAX_BYTES: usize = 1536;
@@ -37,8 +39,8 @@ pub const DEMOTE_BYTES: u64 = 720;
 pub const FILL_TARGET: u64 = 2949;
 pub const FILL_GROW: u64 = 3072;
 pub const FILL_SHRINK: u64 = 1024;
-pub const SMALL_FILL_TARGET: u64 = 1966;
-pub const SMALL_FILL_GROW: u64 = 2048;
+pub const SMALL_FILL_TARGET: u64 = 2376;
+pub const SMALL_FILL_GROW: u64 = 2458;
 pub const STEP_BYTES: u64 = 128;
 pub const POOLED_PAGES: u64 = 1024;
 const ACCOUNT_LEAST_BYTES: u64 = 48;
@@ -60,8 +62,8 @@ pub const FAULT_IN_PLACE: u8 = 2;
 pub const FAULT_META: u8 = 3;
 pub const FAULT_JOURNAL: u8 = 4;
 
-pub const META_MAGIC: u64 = 0x3241_5445_4d4c_4f43;
-const META_BEFORE: u64 = 0x3141_5445_4d4c_4f43;
+pub const META_MAGIC: u64 = 0x3341_5445_4d4c_4f43;
+const META_BEFORE: [u64; 2] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43];
 const COVER_MAGIC: u64 = 0x5245_564f_434c_4f43;
 const COVER_FIXED: usize = 40;
 const JOURNAL_MAGIC: u64 = 0x314c_4e4a_4c49_4f43;
@@ -173,6 +175,7 @@ struct Pending {
     slot_key: [u8; 32],
     slot: bool,
     tries: u8,
+    grow: u16,
 }
 
 struct Files {
@@ -240,6 +243,8 @@ pub struct Store {
     other: Vec<u8>,
     blob: Vec<u8>,
     merged: Vec<u8>,
+    coded: Vec<u8>,
+    fresh: bool,
     overflow: Vec<u64>,
     dirty_list: Vec<u32>,
     journal_head: Vec<u8>,
@@ -629,7 +634,7 @@ fn has_meta(prefix: &[u8]) -> Result<bool, Error> {
 }
 
 fn current(bytes: &[u8]) -> Result<(), Error> {
-    if bytes.len() >= 8 && get_u64(bytes, 0) == META_BEFORE { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
+    if bytes.len() >= 8 && META_BEFORE.contains(&get_u64(bytes, 0)) { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
 }
 
 pub fn put_segment(out: &mut Vec<u8>, segment: &Segment, bytes: u64) {
@@ -961,8 +966,20 @@ fn redo_images(table: &[u8], images: i32, pages: i32, scratch: &mut [u8]) -> Res
     Ok(true)
 }
 
+pub fn blob_home(count: usize, coded: usize) -> u8 {
+    if count == 0 {
+        LOCATOR_NONE
+    } else if coded <= INLINE_MAX {
+        LOCATOR_INLINE
+    } else if count <= SMALL_MAX_SLOTS && coded <= SMALL_MAX_BYTES {
+        LOCATOR_SMALL
+    } else {
+        LOCATOR_EXTENT
+    }
+}
+
 pub(crate) fn blob_find<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Error> {
-    need(blob_search(blob, slot_key), CORRUPT_SEGMENT)
+    need(coded_search(blob, slot_key), CORRUPT_SEGMENT)
 }
 
 fn roomy(count: u64) -> u64 {
@@ -1202,6 +1219,8 @@ impl Store {
             other: Vec::new(),
             blob: Vec::new(),
             merged: Vec::new(),
+            coded: Vec::new(),
+            fresh: false,
             overflow: Vec::new(),
             dirty_list: Vec::new(),
             journal_head: Vec::new(),
@@ -1622,11 +1641,16 @@ impl Store {
         if locator.kind == LOCATOR_NONE {
             return Ok(U256::ZERO);
         }
-        if locator.kind == LOCATOR_SMALL {
-            let small = self.small;
-            return match segment::find(&mut self.pool, &small, account_key)? {
+        if locator.kind != LOCATOR_EXTENT {
+            let home = self.home(locator.kind);
+            if locator.kind == LOCATOR_INLINE {
+                self.pool.stats.inline_slot_reads += 1;
+            } else {
+                self.pool.stats.small_slot_reads += 1;
+            }
+            return match segment::find(&mut self.pool, &home, account_key)? {
                 Some((frame, index)) => {
-                    let blob = page::value_at(self.pool.page(frame), index);
+                    let blob = need(packed_blob(locator.kind, page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?;
                     match blob_find(blob, slot_key)? {
                         Some(value) => need(decode_word(value), CORRUPT_SEGMENT),
                         None => Ok(U256::ZERO),
@@ -1636,10 +1660,15 @@ impl Store {
             };
         }
         let extent = locator.segment();
+        self.pool.stats.extent_slot_reads += 1;
         match segment::find(&mut self.pool, &extent, slot_key)? {
             Some((frame, index)) => need(decode_word(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT),
             None => Ok(U256::ZERO),
         }
+    }
+
+    fn home(&self, kind: u8) -> Segment {
+        if kind == LOCATOR_INLINE { self.accounts } else { self.small }
     }
 
     fn for_each_slot<F: FnMut(&[u8; 32], &[u8]) -> bool>(
@@ -1650,13 +1679,13 @@ impl Store {
         end: Option<&[u8; 32]>,
         mut visit: F,
     ) -> Result<(), Error> {
-        if locator.kind == LOCATOR_SMALL {
-            let small = self.small;
-            let (frame, index) = need(segment::find(&mut self.pool, &small, account_key)?, CORRUPT_SEGMENT)?;
-            let blob = page::value_at(self.pool.page(frame), index);
+        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+            let home = self.home(locator.kind);
+            let (frame, index) = need(segment::find(&mut self.pool, &home, account_key)?, CORRUPT_SEGMENT)?;
+            let blob = need(packed_blob(locator.kind, page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?;
             let mut at = 0usize;
             while at < blob.len() {
-                let (key, value, next) = need(blob_entry(blob, at), CORRUPT_SEGMENT)?;
+                let (_, key, value, next) = need(coded_entry(blob, at), CORRUPT_SEGMENT)?;
                 at = next;
                 if compare(key, start.as_slice()) < 0 {
                     continue;
@@ -1676,6 +1705,10 @@ impl Store {
             segment::scan(&mut self.pool, &extent, start, end, &mut self.overflow, visit)?;
         }
         Ok(())
+    }
+
+    pub fn storage_home(&mut self, key: &[u8; 32]) -> Result<u8, Error> {
+        Ok(self.read_account(key)?.map_or(LOCATOR_NONE, |(_, locator)| locator.kind))
     }
 
     pub fn account_hashed(&mut self, key: &[u8; 32]) -> Result<Option<AccountValue>, Error> {
@@ -1859,15 +1892,15 @@ impl Store {
         if locator.kind == LOCATOR_NONE {
             return Ok(Sought::Held(U256::ZERO));
         }
-        let packed = locator.kind == LOCATOR_SMALL;
-        let (target, key) = if packed { (self.small, account_key) } else { (locator.segment(), slot_key) };
+        let packed = locator.kind != LOCATOR_EXTENT;
+        let (target, key) = if packed { (self.home(locator.kind), account_key) } else { (locator.segment(), slot_key) };
         let found = match segment::probe(&mut self.pool, &target, key)? {
             Probe::Need(page) => return Ok(Sought::Away(page)),
             Probe::Absent if packed => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
             Probe::Absent => None,
             Probe::Found(frame, index) => {
                 let bytes = page::value_at(self.pool.page(frame), index);
-                if packed { blob_find(bytes, slot_key)? } else { Some(bytes) }
+                if packed { blob_find(need(packed_blob(locator.kind, bytes), CORRUPT_SEGMENT)?, slot_key)? } else { Some(bytes) }
             }
         };
         let value = match found {
@@ -1881,12 +1914,16 @@ impl Store {
         let locator = match self.seek_account(&item.account_key)? {
             Sought::Away(page) => return Ok(Some(page)),
             Sought::Held(Some((_, locator))) if item.slot => locator,
+            Sought::Held(None) if item.slot => Locator::none(),
             Sought::Held(_) => return Ok(None),
         };
-        if locator.kind == LOCATOR_NONE {
-            return Ok(None);
+        if locator.kind == LOCATOR_NONE || locator.kind == LOCATOR_INLINE {
+            let room = if item.grow == 0 || locator.kind == LOCATOR_NONE { INLINE_MAX } else { INLINE_MAX - self.inline_len(&item.account_key)? };
+            if item.grow as usize <= room {
+                return Ok(None);
+            }
         }
-        let (target, key) = if locator.kind == LOCATOR_SMALL {
+        let (target, key) = if locator.kind != LOCATOR_EXTENT {
             (self.small, item.account_key)
         } else {
             (locator.segment(), item.slot_key)
@@ -1907,7 +1944,7 @@ impl Store {
         if !follow {
             return Ok(());
         }
-        self.pending.push(Pending { account_key: item.account_key, slot_key: item.slot_key, slot: item.slot, tries: 1 });
+        self.pending.push(Pending { account_key: item.account_key, slot_key: item.slot_key, slot: item.slot, tries: 1, grow: item.grow });
         Ok(())
     }
 
@@ -1977,7 +2014,7 @@ impl Store {
         let (value, locator) = match self.seek_account(&key)? {
             Sought::Away(page) => {
                 self.warm_sieve(&ACCOUNTS);
-                self.defer(Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0 }, page, follow)?;
+                self.defer(Pending { account_key: key, slot_key: ZERO_KEY, slot: false, tries: 0, grow: 0 }, page, follow)?;
                 return Ok(None);
             }
             Sought::Held(Some((value, locator))) => (Some(value), locator),
@@ -2006,7 +2043,7 @@ impl Store {
         match self.seek_slot(locator, &account_key, &slot_key)? {
             Sought::Away(page) => {
                 self.warm_sieve(&account_key);
-                self.defer(Pending { account_key, slot_key, slot: true, tries: 0 }, page, follow)?;
+                self.defer(Pending { account_key, slot_key, slot: true, tries: 0, grow: 0 }, page, follow)?;
                 Ok(None)
             }
             Sought::Held(value) => {
@@ -2047,11 +2084,11 @@ impl Store {
     }
 
     pub fn prefetch_account(&mut self, key: &[u8; 32]) -> Result<(), Error> {
-        self.enqueue(Pending { account_key: *key, slot_key: ZERO_KEY, slot: false, tries: 0 })
+        self.enqueue(Pending { account_key: *key, slot_key: ZERO_KEY, slot: false, tries: 0, grow: 0 })
     }
 
     pub fn prefetch_slot(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<(), Error> {
-        self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0 })
+        self.enqueue(Pending { account_key: *account_key, slot_key: *slot_key, slot: true, tries: 0, grow: 0 })
     }
 
     pub fn prefetch_changes(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
@@ -2062,13 +2099,22 @@ impl Store {
         let mut wants: Vec<(Segment, [u8; 32])> = Vec::with_capacity(GROUP);
         let mut askers: Vec<Pending> = Vec::with_capacity(GROUP);
         let mut locators: Vec<Option<Locator>> = Vec::with_capacity(accounts.len());
+        let mut rooms: Vec<usize> = Vec::with_capacity(accounts.len());
         for group in accounts.chunks(GROUP) {
             wants.clear();
             wants.extend(group.iter().map(|change| (self.accounts, change.key)));
             approach(&self.pool, wants.as_slice(), &mut places);
             for (change, place) in group.iter().zip(places.iter()) {
+                rooms.push(INLINE_MAX);
                 locators.push(match place {
-                    Place::Found(frame, index) => Some(need(decode_account(page::value_at(self.pool.page(*frame), *index)), CORRUPT_SEGMENT)?.1),
+                    Place::Found(frame, index) => {
+                        let bytes = page::value_at(self.pool.page(*frame), *index);
+                        let locator = need(decode_account(bytes), CORRUPT_SEGMENT)?.1;
+                        if locator.kind == LOCATOR_INLINE {
+                            rooms[locators.len()] = INLINE_MAX - need(inline_blob(bytes), CORRUPT_SEGMENT)?.len();
+                        }
+                        Some(locator)
+                    }
                     Place::Absent => Some(Locator::none()),
                     Place::Away => {
                         self.prefetch_account(&change.key)?;
@@ -2080,14 +2126,22 @@ impl Store {
         wants.clear();
         let mut at = 0usize;
         let mut asked = [0u8; 32];
-        for change in changes.slots.iter() {
+        let mut word = [0u8; 32];
+        let mut grow = 0usize;
+        let slots = changes.slots.as_slice();
+        for (index, change) in slots.iter().enumerate() {
+            let first = index == 0 || slots[index - 1].account_key != change.account_key;
+            if first {
+                grow = slots[index..].iter().take_while(|other| other.account_key == change.account_key).map(|other| coded_len(&other.slot_key, encode_word(other.value, &mut word))).sum();
+            }
             while at < accounts.len() && compare(accounts[at].key.as_slice(), change.account_key.as_slice()) < 0 {
                 at += 1;
             }
             let locator = if at < accounts.len() && accounts[at].key == change.account_key { locators[at] } else { None };
             let (segment, key) = match locator {
                 None => {
-                    self.prefetch_slot(&change.account_key, &change.slot_key)?;
+                    let grow = if first { grow.min(u16::MAX as usize) as u16 } else { 0 };
+                    self.enqueue(Pending { account_key: change.account_key, slot_key: change.slot_key, slot: true, tries: 0, grow })?;
                     continue;
                 }
                 Some(locator) if locator.kind == LOCATOR_EXTENT => (locator.segment(), change.slot_key),
@@ -2095,10 +2149,11 @@ impl Store {
                     asked = change.account_key;
                     (self.small, change.account_key)
                 }
+                Some(locator) if locator.kind != LOCATOR_SMALL && first && grow > rooms[at] => (self.small, change.account_key),
                 Some(_) => continue,
             };
             wants.push((segment, key));
-            askers.push(Pending { account_key: change.account_key, slot_key: change.slot_key, slot: true, tries: 0 });
+            askers.push(Pending { account_key: change.account_key, slot_key: change.slot_key, slot: true, tries: 0, grow: 0 });
             if wants.len() == GROUP {
                 self.ask(&mut wants, &mut askers, &mut places)?;
             }
@@ -2134,8 +2189,8 @@ impl Store {
                     Some((_, locator)) => locator,
                     None => return Ok((0, 0)),
                 };
-                if locator.kind == LOCATOR_SMALL {
-                    let page = self.small.page_of(account_key);
+                if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+                    let page = self.home(locator.kind).page_of(account_key);
                     return Ok((page, page + 1));
                 }
                 if locator.kind != LOCATOR_EXTENT {
@@ -2475,10 +2530,54 @@ impl Store {
             &mut self.spill,
             &small,
             account_key,
-            self.merged.as_slice(),
+            self.coded.as_slice(),
             lsn,
         )?;
         self.small_bytes = self.small_bytes + result.added as u64 - result.removed as u64;
+        Ok(())
+    }
+
+    fn old_blob(&mut self, locator: &Locator, account_key: &[u8; 32]) -> Result<(), Error> {
+        self.blob.clear();
+        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
+            let home = self.home(locator.kind);
+            let (frame, index) = need(segment::find(&mut self.pool, &home, account_key)?, CORRUPT_SEGMENT)?;
+            let coded = need(packed_blob(locator.kind, page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?;
+            need(unpack(coded, &mut self.blob), CORRUPT_SEGMENT)?;
+        }
+        Ok(())
+    }
+
+    fn settle_blob(&mut self, account_key: &[u8; 32], was: u8, count: usize, lsn: u64) -> Result<Option<Locator>, Error> {
+        self.coded.clear();
+        need(pack(self.merged.as_slice(), &mut self.coded), CORRUPT_SEGMENT)?;
+        let home = blob_home(count, self.coded.len());
+        if home == LOCATOR_INLINE {
+            if was == LOCATOR_SMALL {
+                self.small_drop(account_key, lsn)?;
+            }
+            self.fresh = true;
+            return Ok(Some(Locator::inline()));
+        }
+        if home == LOCATOR_SMALL {
+            self.small_store(account_key, lsn)?;
+            return Ok(Some(Locator::small()));
+        }
+        Ok(None)
+    }
+
+    fn inline_len(&mut self, account_key: &[u8; 32]) -> Result<usize, Error> {
+        let accounts = self.accounts;
+        let (frame, index) = need(segment::find(&mut self.pool, &accounts, account_key)?, CORRUPT_SEGMENT)?;
+        Ok(need(inline_blob(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?.len())
+    }
+
+    fn keep_blob(&mut self, account_key: &[u8; 32]) -> Result<(), Error> {
+        let accounts = self.accounts;
+        let (frame, index) = need(segment::find(&mut self.pool, &accounts, account_key)?, CORRUPT_SEGMENT)?;
+        let blob = need(inline_blob(page::value_at(self.pool.page(frame), index)), CORRUPT_SEGMENT)?;
+        self.coded.clear();
+        self.coded.extend_from_slice(blob);
         Ok(())
     }
 
@@ -2586,13 +2685,16 @@ impl Store {
             self.merged.clear();
             self.overflow.clear();
             let merged = &mut self.merged;
+            let mut count = 0usize;
             segment::scan(&mut self.pool, &extent, &ZERO_KEY, None, &mut self.overflow, |key, value| {
                 blob_push(merged, key.as_slice(), value);
+                count += 1;
                 true
             })?;
-            self.small_store(account_key, lsn)?;
-            self.release(extent)?;
-            return Ok(Locator::small());
+            if let Some(home) = self.settle_blob(account_key, LOCATOR_EXTENT, count, lsn)? {
+                self.release(extent)?;
+                return Ok(home);
+            }
         }
         if extent.settled() {
             let size = ideal_size(bytes);
@@ -2627,12 +2729,7 @@ impl Store {
             }
             return self.shape(account_key, extent, bytes, locator.bytes, lsn);
         }
-        self.blob.clear();
-        if locator.kind == LOCATOR_SMALL {
-            let small = self.small;
-            let (frame, index) = need(segment::find(&mut self.pool, &small, account_key)?, CORRUPT_SEGMENT)?;
-            self.blob.extend_from_slice(page::value_at(self.pool.page(frame), index));
-        }
+        self.old_blob(&locator, account_key)?;
         let mut iter = slots;
         let count = need(merge_blob(self.blob.as_slice(), &mut iter, &mut self.merged), CORRUPT_SEGMENT)?;
         if iter.failed {
@@ -2644,9 +2741,8 @@ impl Store {
             }
             return Ok(Locator::none());
         }
-        if count <= SMALL_MAX_SLOTS && self.merged.len() <= SMALL_MAX_BYTES {
-            self.small_store(account_key, lsn)?;
-            return Ok(Locator::small());
+        if let Some(home) = self.settle_blob(account_key, locator.kind, count, lsn)? {
+            return Ok(home);
         }
         let (extent, bytes) = self.lay(count as u64, lsn)?;
         if locator.kind == LOCATOR_SMALL {
@@ -2689,7 +2785,9 @@ impl Store {
                 }
             }
         }
+        self.fresh = matches!(progress, Progress::Packed);
         let locator = match progress {
+            Progress::Packed => Locator::inline(),
             Progress::Located(locator) => locator,
             Progress::Slots { bytes, rest, .. } => self.apply_rest(&key, old_locator.segment(), bytes, old_locator.bytes, rest.as_slice(), record, lsn)?,
             Progress::Whole if count > 0 => self.apply_slots(&key, old_locator, section.slots, lsn)?,
@@ -2714,12 +2812,15 @@ impl Store {
             return Ok(());
         }
         if let Some((old_value, _)) = current {
-            if old_value == value && locator == old_locator {
+            if old_value == value && locator == old_locator && !self.fresh {
                 return Ok(());
             }
         }
-        let mut encoded = [0u8; ACCOUNT_MAX];
-        let len = encode_account(&value, &locator, &mut encoded);
+        if locator.kind == LOCATOR_INLINE && !self.fresh {
+            self.keep_blob(&key)?;
+        }
+        let mut encoded = [0u8; ENTRY_MAX];
+        let len = encode_entry(&value, &locator, self.coded.as_slice(), &mut encoded);
         let result =
             segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &accounts, &key, &encoded[0..len], lsn)?;
         self.account_bytes = self.account_bytes + result.added as u64 - result.removed as u64;
@@ -2807,11 +2908,11 @@ impl Store {
         Editor { index: self.pool.sole(), read: self.reader(), sieve: &self.sieve, accounts: self.accounts, small: self.small, record, lsn }
     }
 
-    fn apply_wide(&mut self, record: &[u8], start: usize, lsn: u64) -> Result<Progress, Error> {
+    fn apply_wide(&mut self, record: &[u8], start: usize, lsn: u64) -> Result<Option<Progress>, Error> {
         let section = need(Section::read(&mut Reader::new(record, start)), CORRUPT_RECORD)?;
         let locator = match self.read_account(&section.key)? {
             Some((_, locator)) if locator.kind == LOCATOR_EXTENT && !section.deletes() => locator,
-            _ => return Ok(Progress::Whole),
+            _ => return Ok(Some(Progress::Whole)),
         };
         let extent = locator.segment();
         let mut runs: Vec<(Reader, u32)> = Vec::new();
@@ -2840,11 +2941,16 @@ impl Store {
             count = count.wrapping_add(moved ^ 1 << 63);
             left.extend_from_slice(rest.as_slice());
         }
+        self.fresh = false;
         let shaped = self.apply_rest(&section.key, extent, count, locator.bytes, left.as_slice(), record, lsn)?;
         if shaped.kind != LOCATOR_EXTENT {
             self.sieve.drop_account(&section.key);
         }
-        Ok(Progress::Located(shaped))
+        if shaped.kind == LOCATOR_INLINE {
+            self.apply_section(record, &mut Reader::new(record, start), Progress::Packed, lsn)?;
+            return Ok(None);
+        }
+        Ok(Some(Progress::Located(shaped)))
     }
 
     fn runs_of(&self, record: &[u8], orders: Vec<Order>, least: usize) -> Vec<Vec<Order>> {
@@ -2889,7 +2995,10 @@ impl Store {
             self.scrub.touched(&key32(&record[*start..*start + 32]));
             let next = starts.get(index + 1).map_or(record.len(), |next| *next);
             let wide = next - start >= WIDE_GRAINS * self.grain * SLOT_BYTES;
-            orders.push(Order { start: *start, progress: if wide { self.apply_wide(record, *start, lsn)? } else { Progress::Whole } });
+            let progress = if wide { self.apply_wide(record, *start, lsn)? } else { Some(Progress::Whole) };
+            if let Some(progress) = progress {
+                orders.push(Order { start: *start, progress });
+            }
         }
         let mut left: Vec<Order> = Vec::new();
         for round in 0..FETCHES + 1 {

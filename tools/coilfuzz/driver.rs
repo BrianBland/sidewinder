@@ -43,7 +43,14 @@ impl Rng {
     }
 
     fn slot(&mut self, names: &mut Names) -> [u8; 32] {
-        let name = self.key();
+        let mut name = self.key();
+        if self.below(2) == 0 {
+            name = U256::from_u64(self.below(40)).to_be_bytes();
+            if self.below(3) == 0 {
+                name = keccak::keccak256_32(&name);
+                name[31] = name[31].wrapping_add(self.below(8) as u8);
+            }
+        }
         let key = keccak::keccak256_32(&name);
         names.insert(key, name);
         key
@@ -224,6 +231,12 @@ fn check(store: &mut Store, accounts: &Accounts, slots: &Slots, which: &[[u8; 32
         })
         .unwrap();
         let want = slots_of(slots, account);
+        let coded: usize = want.iter().map(|(key, value)| coil::store::coded_len(key, 32 - value.to_be_bytes().iter().take_while(|byte| **byte == 0).count())).sum();
+        let (home, least) = (store.storage_home(account).unwrap(), coil::store::blob_home(want.len(), coded));
+        if home != least && (home != coil::codec::LOCATOR_EXTENT || want.is_empty()) {
+            println!("{} account {:02x?} with {} slots in {} coded bytes has home {}", tag, &account[..4], want.len(), coded, home);
+            ok = false;
+        }
         if seen != want {
             let missing = want.iter().filter(|entry| !seen.contains(entry)).count();
             let extra = seen.iter().filter(|entry| !want.contains(entry)).count();
