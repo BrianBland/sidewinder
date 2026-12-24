@@ -8,6 +8,8 @@ pub mod Digits
 pub mod Extends
 pub mod Limbs
 pub mod Logs
+pub mod Newton
+pub mod Pairs
 pub mod Powers
 pub mod Products
 pub mod Recip
@@ -36,7 +38,10 @@ from Rattle.u256.crate.needs use
     signed-impl-U256-is_negative-returns-goal, signed-impl-U256-negated_if-returns-goal,
     signed-impl-U256-signextend-loop-index-init-goal, signed-impl-U256-signextend-loop-index-preserved-goal,
     signed-impl-U256-signextend-returns-goal, signed-impl-U256-signextend-returns-then-byte_index-ge31-goal,
-    reciprocal-divide_three-returns-goal, reciprocal-divide_two-returns-goal
+    reciprocal-divide_three-returns-goal, reciprocal-divide_two-returns-goal, reciprocal-of_limb-returns-goal,
+    reciprocal-of_pair-returns-goal
+from Rattle.u256.crate.proofs.Newton use newton_one, newton_three, newton_two
+from Rattle.u256.crate.proofs.Pairs use carried, pair_first, pair_second, uncarried
 from Rattle.u256.crate.proofs.Recip use three_adjust, three_estimate, two_adjust, two_estimate
 from Rattle.u256.crate.proofs.Extends use extend_whole, extended_next, extended_start
 from Rattle.u256.crate.proofs.Shifts use
@@ -50,6 +55,8 @@ from Rattle.u256.crate.proofs.Limbs use at_get, limbs4, limbs8, step, stop
 from Rattle.u256.crate.proofs.Powers use exp_keep, exp_square, exp_take, exp_whole, pow_none, pow_one
 from Rattle.u256.crate.proofs.Logs use clz_top, log2_shifted
 from Rattle.u256.crate.proofs.Products use full_product, low_product
+from Rattle.u256.crate.contracts use reciprocal-SEEDS-value
+from native.Bool use eq_of_all_below
 from Rattle.u256.specs use byte, clz, number, reciprocal_wide, sar, signed_as, value, wide
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -58,7 +65,8 @@ from RattleGenerated.Prelude use
 from native.List use
     elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
 from Rattle.core.specs.Numbers.Bits use of_big_endian
-from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff, mul-two-pow-bit_or, two-pow-le-two-pow
 from native.Nat use div-eq_of_lt, div-le_self, mod-eq_of_lt
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -690,3 +698,122 @@ reciprocal-divide_three-returns known = λ normal under exact.
     let spread = ap (λ whole. known.if-rest-divisor.digit * whole) wide in
     (omega (fin.0, fin.1, last, spread, wide),
      omega (fin.1, last, wide))
+
+seeds_are {𝓁} : (index : ℕ) → index < 256 → get_or (reciprocal-SEEDS-value {𝓁}) index 0 ≡ 523520 / (index + 256)
+seeds_are = eq_of_all_below 256 _ _ refl
+
+pub reciprocal-of_limb-returns {𝓁} : reciprocal-of_limb-returns-goal {𝓁}
+reciprocal-of_limb-returns known = λ normal.
+    let d = known.args.divisor in
+    let d9 = d / 2 ^ 55 in
+    let masked = bit_and-two-pow-sub-one 8 d9 in
+    let inner : bit_and d9 255 ≡ d9 - 256 = omega (masked, normal, known.ranges.divisor) in
+    let spot = mod-eq_of_lt (omega (inner, wide_enough, known.target-width)) ∙ inner in
+    let found = at_get (reciprocal-SEEDS-value {𝓁}) (bit_and d9 255 % address_space known.target)
+        known.element-value.value known.element-value.is in
+    let entry = seeds_are {𝓁} (d9 - 256) (omega (normal, known.ranges.divisor)) in
+    let back : d9 - 256 + 256 ≡ d9 = omega normal in
+    let seeded = known.seed.is ∙ sym found ∙ ap (λ index. get_or (reciprocal-SEEDS-value {𝓁}) index 0) spot ∙ entry
+        ∙ ap (λ count. 523520 / count) back in
+    let one = newton_one d d9 known.forty.result known.seed.result known.wrapping_mul.result
+        known.wrapping_mul-2.result known.wrapping_sub.result known.wrapping_sub-first.result normal
+        known.ranges.divisor refl known.forty.is seeded known.wrapping_mul.ensures.value
+        known.wrapping_mul-2.ensures.value known.wrapping_sub.ensures.value
+        known.wrapping_sub-first.ensures.value in
+    let two = newton_two known.forty.result known.wrapping_sub-first.result one.0
+        known.wrapping_mul-3.result known.wrapping_sub-2.result known.wrapping_mul-4.result
+        known.wrapping_add-second.result (omega (known.forty.is, normal))
+        (omega (known.forty.is, known.ranges.divisor)) one.1 one.2 one.3 known.wrapping_mul-3.ensures.value
+        known.wrapping_sub-2.ensures.value known.wrapping_mul-4.ensures.value
+        known.wrapping_add-second.ensures.value in
+    newton_three d known.forty.result known.wrapping_add-second.result two.0 known.odd.result
+        known.half.result known.wrapping_sub-3.result
+        (bit_and (known.wrapping_add-second.result / 2) known.wrapping_sub-3.result)
+        known.wrapping_mul-5.result known.wrapping_sub-error.result known.high.result
+        known.wrapping_add-third.result known.carrying_mul-carried.result.0
+        known.carrying_mul-carried.result.1 known.wrapping_sub-4.result known.wrapping_sub-5.result normal
+        known.ranges.divisor known.forty.is two.1 two.2 two.3
+        (known.odd.is ∙ bit_and-two-pow-sub-one 1 d) known.half.is known.wrapping_sub-3.ensures.value refl
+        known.wrapping_mul-5.ensures.value known.wrapping_sub-error.ensures.value known.high.ensures.value
+        known.wrapping_add-third.ensures.value known.carrying_mul-carried.ensures.value
+        known.carrying_mul-carried.range-field-0 known.wrapping_sub-4.ensures.value
+        known.wrapping_sub-5.ensures.value
+
+pub reciprocal-of_pair-returns {𝓁} : reciprocal-of_pair-returns-goal {𝓁}
+reciprocal-of_pair-returns known = λ normal.
+    let d1 = known.args.upper in
+    let d0 = known.args.lower in
+    let v = known.of_limb-inverse.result in
+    let m = known.wrapping_mul.result in
+    let r0 = known.overflowing_add-rest.result.0 in
+    let v1 = known.if-over.inverse in
+    let p = known.if-over.rest in
+    let t0 = known.carrying_mul-low.result.0 in
+    let t1 = known.carrying_mul-low.result.1 in
+    let s = known.overflowing_add-rest-2.result.0 in
+    let first = pair_first d1 d0 v m r0 v1 p normal known.ranges.upper known.ranges.lower
+        known.of_limb-inverse.range (known.of_limb-inverse.ensures.value normal)
+        known.wrapping_mul.ensures.value known.overflowing_add-rest.ensures.value
+        (elim known.if-over.branch [
+          | inl way ↦
+              let over = carried known.overflowing_add-rest.result.1 (m + d0)
+                  known.overflowing_add-rest.ensures.overflow way.if-over.is in
+              let a1 : way.wrapping_sub-inverse.result ≡ (v + 2 ^ 64 - 1) % 2 ^ 64 =
+                  way.wrapping_sub-inverse.ensures.value in
+              let c1 : way.wrapping_sub-rest-then-over.result
+                  ≡ (way.if-rest-upper.rest + 2 ^ 64 - d1) % 2 ^ 64 =
+                  way.wrapping_sub-rest-then-over.ensures.value in
+              inr (elim way.if-rest-upper.branch [
+                | inl deep ↦
+                    let a2 : deep.wrapping_sub-inverse-then-rest-upper.result
+                        ≡ (way.wrapping_sub-inverse.result + 2 ^ 64 - 1) % 2 ^ 64 =
+                        deep.wrapping_sub-inverse-then-rest-upper.ensures.value in
+                    let b1 : deep.wrapping_sub-rest.result ≡ (r0 + 2 ^ 64 - d1) % 2 ^ 64 =
+                        deep.wrapping_sub-rest.ensures.value in
+                    inl (over, deep.if-rest-upper.is, omega (a1, a2, deep.inverse-is, way.inverse-is),
+                         way.rest-is ∙ c1 ∙ ap (λ rest. (rest + 2 ^ 64 - d1) % 2 ^ 64) (deep.rest-is ∙ b1))
+                | inr deep ↦
+                    inr (over, deep.if-rest-upper.is, way.inverse-is ∙ deep.inverse-is ∙ a1,
+                         way.rest-is ∙ c1 ∙ ap (λ rest. (rest + 2 ^ 64 - d1) % 2 ^ 64) deep.rest-is)
+              ])
+          | inr way ↦
+              inl (uncarried known.overflowing_add-rest.result.1 (m + d0)
+                  known.overflowing_add-rest.ensures.overflow way.if-over.is, way.inverse-is, way.rest-is)
+        ]) in
+    pair_second d1 d0 v1 p t1 t0 s known.if-over-2.inverse normal known.ranges.upper known.ranges.lower
+        known.ranges-if-over.inverse first.0 first.1 first.2 known.carrying_mul-low.ensures.value
+        known.carrying_mul-low.range-field-0 known.carrying_mul-low.range-field-1
+        known.overflowing_add-rest-2.ensures.value
+        (elim known.if-over-2.branch [
+          | inl way ↦
+              let over = carried known.overflowing_add-rest-2.result.1 (p + t1)
+                  known.overflowing_add-rest-2.ensures.overflow way.if-over-2.is in
+              let a1 : way.wrapping_sub-inverse-then-over.result ≡ (v1 + 2 ^ 64 - 1) % 2 ^ 64 =
+                  way.wrapping_sub-inverse-then-over.ensures.value in
+              inr (elim way.after-if-rest-upper.branch [
+                | inl deep ↦
+                    let a2 : deep.wrapping_sub-inverse-then-low-lower.result
+                        ≡ (way.wrapping_sub-inverse-then-over.result + 2 ^ 64 - 1) % 2 ^ 64 =
+                        deep.wrapping_sub-inverse-then-low-lower.ensures.value in
+                    let most : d1 * 2 ^ 64 + d0 ≤ s * 2 ^ 64 + t0 =
+                        elim deep.after-if-rest-upper-then-over.branch [
+                          | inl far ↦ omega (far.if-rest-upper-then-over.is, known.ranges.lower)
+                          | inr near ↦ omega (near.if-rest-upper-else-rest-upper.is, near.if-low-lower.is)
+                        ] in
+                    inl (over, most, omega (a1, a2, deep.inverse-is, way.inverse-is))
+                | inr deep ↦
+                    let less : s * 2 ^ 64 + t0 < d1 * 2 ^ 64 + d0 = elim deep.not-then-rest-upper.branch [
+                      | inl far ↦
+                          let sides : (s ≡ d1) ⊎ (s < d1) = omega deep.if-rest-upper-then-over.is in
+                          elim sides [
+                            | inl same ↦ absurd (far.if-rest-upper-else-rest-upper.is same)
+                            | inr below ↦ omega (below, known.carrying_mul-low.range-field-0)
+                          ]
+                      | inr near ↦ omega (near.if-rest-upper-else-rest-upper.is, near.if-low-lower.is)
+                    ] in
+                    inr (over, less, way.inverse-is ∙ deep.inverse-is ∙ a1)
+              ])
+          | inr way ↦
+              inl (uncarried known.overflowing_add-rest-2.result.1 (p + t1)
+                  known.overflowing_add-rest-2.ensures.overflow way.if-over-2.is, way.inverse-is)
+        ])

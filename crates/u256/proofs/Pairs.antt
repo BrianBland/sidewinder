@@ -1,0 +1,117 @@
+from RattleGenerated.Prelude use
+    Bool, false, inl, inr, leb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.u256.crate.proofs.Newton use floor_unique
+from Rattle.u256.crate.proofs.Recip use recip_law
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub carried : (flag : Bool) (sum : ℕ) → flag ≡ leb (2 ^ 64) sum → flag ≡ true → 2 ^ 64 ≤ sum
+carried flag sum is on =
+    let side : 2 ^ 64 ≤ sum = grind in
+    side
+
+pub uncarried : (flag : Bool) (sum : ℕ) → flag ≡ leb (2 ^ 64) sum → flag ≡ false → sum < 2 ^ 64
+uncarried flag sum is off =
+    let side : sum < 2 ^ 64 = grind in
+    side
+
+pub pair_first : (d1 d0 v m r0 v1 p : ℕ) → 2 ^ 63 ≤ d1 → d1 < 2 ^ 64 → d0 < 2 ^ 64 → v < 2 ^ 64
+    → v ≡ (2 ^ 128 - 1) / d1 - 2 ^ 64 → m ≡ d1 * v % 2 ^ 64 → r0 ≡ (m + d0) % 2 ^ 64
+    → ((m + d0 < 2 ^ 64) × (v1 ≡ v) × (p ≡ r0))
+        ⊎ (((2 ^ 64 ≤ m + d0) × (d1 ≤ r0) × (v1 ≡ (v + 2 ^ 65 - 2) % 2 ^ 64)
+            × (p ≡ ((r0 + 2 ^ 64 - d1) % 2 ^ 64 + 2 ^ 64 - d1) % 2 ^ 64))
+          ⊎ ((2 ^ 64 ≤ m + d0) × (r0 < d1) × (v1 ≡ (v + 2 ^ 64 - 1) % 2 ^ 64)
+            × (p ≡ (r0 + 2 ^ 64 - d1) % 2 ^ 64)))
+    → ((2 ^ 64 + v1) * d1 + d0 + 2 ^ 64 ≡ 2 ^ 128 + p) × (p < 2 ^ 64) × (2 ^ 64 ≤ p + d1)
+pair_first d1 d0 v m r0 v1 p dl dh d0s vs vis mis ris ways =
+    let law = recip_law d1 v dl dh vis in
+    let rem = law.0 in
+    let small : rem < d1 = law.1 in
+    let whole : rem + d1 * v + 2 ^ 64 * d1 + 1 ≡ 2 ^ 128 = law.2 in
+    let low : m + rem + 1 ≡ 2 ^ 64 = omega (mis, whole, small, dl, dh) in
+    let sides : (v ≡ 0) ⊎ ((v ≡ 1) ⊎ (2 ≤ v)) = omega in
+    elim ways [
+      | inl none ↦
+          let same = ap (λ count. count * d1) none.1 in
+          (omega (same, none.0, none.2, ris, low, whole), omega (none.0, none.2, ris),
+           omega (none.0, none.2, ris, low, small))
+      | inr some ↦ elim some [
+          | inl twice ↦ elim sides [
+              | inl zero ↦ absurd (omega (ap (λ count. d1 * count) zero, whole, small, dh))
+              | inr rest ↦ elim rest [
+                  | inl one ↦ absurd (omega (ap (λ count. d1 * count) one, whole, small, dh, low, ris,
+                      twice.0, twice.1, d0s))
+                  | inr many ↦
+                      let step : v1 + 2 ≡ v = omega (twice.2, many, vs) in
+                      let product = ap (λ count. count * d1) step in
+                      let is : p + 2 * d1 ≡ r0 + 2 ^ 64 = omega (twice.1, twice.3, ris, dl, dh, d0s) in
+                      (omega (product, is, ris, twice.0, low, whole, d0s), omega (is, ris, twice.0, dl),
+                       omega (is, twice.1))
+                ]
+            ]
+          | inr once ↦ elim sides [
+              | inl zero ↦ absurd (omega (ap (λ count. d1 * count) zero, whole, small, dh))
+              | inr rest ↦
+                  let more : 1 ≤ v = elim rest [
+                    | inl one ↦ omega one
+                    | inr many ↦ omega many
+                  ] in
+                  let step : v1 + 1 ≡ v = omega (once.2, more, vs) in
+                  let product = ap (λ count. count * d1) step in
+                  let is : p + d1 ≡ r0 + 2 ^ 64 = omega (once.1, once.3, dh) in
+                  (omega (product, is, ris, once.0, low, whole, d0s), omega (is, once.1),
+                   omega (is, ris, once.0))
+            ]
+        ]
+    ]
+
+pub pair_second : (d1 d0 v1 p t1 t0 s res : ℕ) → 2 ^ 63 ≤ d1 → d1 < 2 ^ 64 → d0 < 2 ^ 64 → v1 < 2 ^ 64
+    → (2 ^ 64 + v1) * d1 + d0 + 2 ^ 64 ≡ 2 ^ 128 + p → p < 2 ^ 64 → 2 ^ 64 ≤ p + d1
+    → t0 + t1 * 2 ^ 64 ≡ v1 * d0 + 0 → t0 < 2 ^ 64 → t1 < 2 ^ 64 → s ≡ (p + t1) % 2 ^ 64
+    → ((p + t1 < 2 ^ 64) × (res ≡ v1))
+        ⊎ (((2 ^ 64 ≤ p + t1) × (d1 * 2 ^ 64 + d0 ≤ s * 2 ^ 64 + t0) × (res ≡ (v1 + 2 ^ 65 - 2) % 2 ^ 64))
+          ⊎ ((2 ^ 64 ≤ p + t1) × (s * 2 ^ 64 + t0 < d1 * 2 ^ 64 + d0) × (res ≡ (v1 + 2 ^ 64 - 1) % 2 ^ 64)))
+    → res ≡ (2 ^ 192 - 1) / (d1 * 2 ^ 64 + d0) - 2 ^ 64
+pair_second d1 d0 v1 p t1 t0 s res dl dh d0s v1s first ps pd mul t0s t1s sis ways =
+    let sides : (v1 ≡ 0) ⊎ ((v1 ≡ 1) ⊎ (2 ≤ v1)) = omega in
+    elim ways [
+      | inl none ↦
+          let upper = ap (λ count. count * d1) none.1 in
+          let lower = ap (λ count. count * d0) none.1 in
+          let floor = floor_unique (2 ^ 192 - 1) (d1 * 2 ^ 64 + d0) (res + 2 ^ 64) omega
+              (omega (upper, lower, first, mul, none.0, ps, t0s, t1s, dl, dh, d0s, pd))
+              (omega (upper, lower, first, mul, none.0, ps, t0s, t1s, dl, dh, d0s, pd)) in
+          omega floor
+      | inr some ↦ elim some [
+          | inl twice ↦ elim sides [
+              | inl zero ↦ absurd (omega (ap (λ count. count * d0) zero, mul, twice.0, ps, t0s, t1s))
+              | inr rest ↦ elim rest [
+                  | inl one ↦ absurd (omega (ap (λ count. count * d0) one, mul, twice.0, ps, t0s, t1s, d0s))
+                  | inr many ↦
+                      let step : res + 2 ≡ v1 = omega (twice.2, many, v1s) in
+                      let upper = ap (λ count. count * d1) step in
+                      let lower = ap (λ count. count * d0) step in
+                      let is : s + 2 ^ 64 ≡ p + t1 = omega (sis, twice.0, ps, t1s) in
+                      let floor = floor_unique (2 ^ 192 - 1) (d1 * 2 ^ 64 + d0) (res + 2 ^ 64) omega
+                          (omega (upper, lower, first, mul, is, twice.1, ps, t0s, t1s, dl, dh, d0s, pd))
+                          (omega (upper, lower, first, mul, is, twice.1, ps, t0s, t1s, dl, dh, d0s, pd)) in
+                      omega floor
+                ]
+            ]
+          | inr once ↦ elim sides [
+              | inl zero ↦ absurd (omega (ap (λ count. count * d0) zero, mul, once.0, ps, t0s, t1s))
+              | inr rest ↦
+                  let more : 1 ≤ v1 = elim rest [
+                    | inl one ↦ omega one
+                    | inr many ↦ omega many
+                  ] in
+                  let step : res + 1 ≡ v1 = omega (once.2, more, v1s) in
+                  let upper = ap (λ count. count * d1) step in
+                  let lower = ap (λ count. count * d0) step in
+                  let is : s + 2 ^ 64 ≡ p + t1 = omega (sis, once.0, ps, t1s) in
+                  let floor = floor_unique (2 ^ 192 - 1) (d1 * 2 ^ 64 + d0) (res + 2 ^ 64) omega
+                      (omega (upper, lower, first, mul, is, once.1, ps, t0s, t1s, dl, dh, d0s, pd))
+                      (omega (upper, lower, first, mul, is, once.1, ps, t0s, t1s, dl, dh, d0s, pd)) in
+                  omega floor
+            ]
+        ]
+    ]

@@ -12,12 +12,18 @@ const fn seeds() -> [u16; 256] {
 const SEEDS: [u16; 256] = seeds();
 
 #[inline(always)]
-fn high(left: u64, right: u64) -> u64 {
+#[total]
+fn high(left: u64, right: u64) -> u64
+    ensures { result ≡ left * right / 2 ^ 64 }
+{
     (((left as u128) * (right as u128)) >> 64) as u64
 }
 
 #[inline(always)]
-pub(crate) fn of_limb(divisor: u64) -> u64 {
+#[total]
+pub(crate) fn of_limb(divisor: u64) -> u64
+    ensures { 2 ^ 63 ≤ divisor → result ≡ specs.reciprocal divisor }
+{
     let odd = divisor & 1;
     let forty = (divisor >> 24) + 1;
     let half = (divisor >> 1) + odd;
@@ -31,7 +37,10 @@ pub(crate) fn of_limb(divisor: u64) -> u64 {
 }
 
 #[inline(always)]
-pub(crate) fn of_pair(upper: u64, lower: u64) -> u64 {
+#[total]
+pub(crate) fn of_pair(upper: u64, lower: u64) -> u64
+    ensures { 2 ^ 63 ≤ upper → result ≡ specs.reciprocal_wide (upper * 2 ^ 64 + lower) }
+{
     let mut inverse = of_limb(upper);
     let (mut rest, over) = upper.wrapping_mul(inverse).overflowing_add(lower);
     if over {

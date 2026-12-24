@@ -1,0 +1,229 @@
+from RattleGenerated.Prelude use
+    bit_and, inl, inr, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero
+from native.Nat use div-add-mod, mod-add-div, mod-lt, mul-le-mul, mul-le-mul_left, mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub floor_unique : (n d w : ℕ) → 0 < d → w * d ≤ n → n < (w + 1) * d → w ≡ n / d
+floor_unique n d w pos low high =
+    let split = mod-add-div n d in
+    let small : n % d < d = mod-lt n pos in
+    let sides : (w < n / d) ⊎ ((w ≡ n / d) ⊎ (n / d < w)) = omega in
+    elim sides [
+      | inl less ↦
+          let next : w + 1 ≤ n / d = omega in
+          absurd (omega (split, small, low, high, mul-le-mul_left d next))
+      | inr rest ↦ elim rest [
+          | inl same ↦ same
+          | inr more ↦
+              let next : n / d + 1 ≤ w = omega in
+              absurd (omega (split, small, low, high, mul-le-mul_left d next))
+        ]
+    ]
+
+pub newton_one : (d d9 y v0 m1 m2 sub v1 : ℕ) → 2 ^ 63 ≤ d → d < 2 ^ 64 → d9 ≡ d / 2 ^ 55 → y ≡ d / 2 ^ 24 + 1
+    → v0 ≡ 523520 / d9 → m1 ≡ v0 * v0 % 2 ^ 64 → m2 ≡ m1 * y % 2 ^ 64
+    → sub ≡ (v0 * 2 ^ 11 % 2 ^ 64 + 2 ^ 64 - m2 / 2 ^ 40) % 2 ^ 64 → v1 ≡ (sub + 2 ^ 64 - 1) % 2 ^ 64
+    → (e1 : ℕ) × (v1 * y + e1 ≡ 2 ^ 60) × (1 ≤ e1) × (e1 ≤ 2 ^ 22 * 1638400 + y)
+newton_one d d9 y v0 m1 m2 sub v1 dl dh d9is yis v0is c1 c2 c3 c4 =
+    let low9 : 256 ≤ d9 = omega in
+    let high9 : d9 ≤ 511 = omega in
+    let split = mod-add-div 523520 d9 in
+    let rem : 523520 % d9 < d9 = mod-lt 523520 omega in
+    let whole = ap (λ count. d9 * count) v0is in
+    let p1 = mul-le-mul_right v0 low9 in
+    let p2 = mul-le-mul_right (v0 + 1) high9 in
+    let big : 1024 ≤ v0 = omega (split, rem, whole, p2) in
+    let small : v0 ≤ 2045 = omega (split, rem, whole, p1) in
+    let ylow : 2 ^ 31 * d9 + 1 ≤ y = omega in
+    let yhigh : y ≤ 2 ^ 31 * d9 + 2 ^ 31 = omega in
+    let ymost : y ≤ 2 ^ 40 = omega in
+    let t1 = mul-le-mul_left v0 ylow in
+    let t2 = mul-le-mul_left v0 yhigh in
+    let sq = mul-le-mul small small in
+    let sy = mul-le-mul_left (v0 * v0) ymost in
+    let vv = mul-le-mul_left v0 small in
+    let one : m1 ≡ v0 * v0 = omega (c1, sq) in
+    let lift = ap (λ count. count * y) one in
+    let two : m2 ≡ v0 * v0 * y = omega (c2, lift, sq, sy) in
+    let first : v1 + m2 / 2 ^ 40 + 1 ≡ 2 ^ 11 * v0 = omega (c3, c4, two, sy, vv, big, small) in
+    let cut = div-add-mod m2 (2 ^ 40) in
+    let fy = ap (λ count. count * y) cut in
+    let my = ap (λ count. count * y) two in
+    let vy = ap (λ count. count * y) first in
+    let most : m2 % 2 ^ 40 ≤ 2 ^ 40 - 1 = omega in
+    let ry = mul-le-mul_right y most in
+    let sides : (v0 * y ≤ 2 ^ 50) ⊎ (2 ^ 50 < v0 * y) = omega in
+    elim sides [
+      | inl under ↦
+          let a = 2 ^ 50 - v0 * y in
+          let asum : a + v0 * y ≡ 2 ^ 50 = omega in
+          let abound : a ≤ 2 ^ 31 * 1280 = omega (asum, t1, split, rem, whole, high9, small, big) in
+          let aa = mul-le-mul abound abound in
+          let s1 = ap (λ count. count * count) asum in
+          let s2 = ap (λ count. a * count) asum in
+          let fits : v1 * y ≤ 2 ^ 60 = omega (fy, my, vy, s1, s2, ry, asum) in
+          (2 ^ 60 - v1 * y, omega fits, omega (fy, my, vy, s1, s2, ry, asum, fits),
+           omega (fy, my, vy, s1, s2, aa, asum, fits))
+      | inr over ↦
+          let a = v0 * y - 2 ^ 50 in
+          let asum : 2 ^ 50 + a ≡ v0 * y = omega in
+          let abound : a ≤ 2 ^ 31 * 1280 = omega (asum, t2, split, rem, whole, high9, small, big) in
+          let aa = mul-le-mul abound abound in
+          let s1 = ap (λ count. count * count) asum in
+          let fits : v1 * y ≤ 2 ^ 60 = omega (fy, my, vy, s1, ry, asum) in
+          (2 ^ 60 - v1 * y, omega fits, omega (fy, my, vy, s1, ry, asum, fits),
+           omega (fy, my, vy, s1, aa, asum, fits))
+    ]
+
+pub newton_two : (y v1 e1 m3 sub m4 v2 : ℕ) → 2 ^ 39 < y → y ≤ 2 ^ 40 → v1 * y + e1 ≡ 2 ^ 60 → 1 ≤ e1
+    → e1 ≤ 2 ^ 22 * 1638400 + y → m3 ≡ v1 * y % 2 ^ 64 → sub ≡ (2 ^ 60 + 2 ^ 64 - m3) % 2 ^ 64
+    → m4 ≡ v1 * sub % 2 ^ 64 → v2 ≡ (v1 * 2 ^ 13 % 2 ^ 64 + m4 / 2 ^ 47) % 2 ^ 64
+    → (e2 : ℕ) × (v2 * y + e2 ≡ 2 ^ 73)
+        × (2 ^ 47 * e2 ≤ (2 ^ 22 * 1638400 + 2 ^ 40) * (2 ^ 22 * 1638400 + y) + 2 ^ 47 * y) × (1 ≤ v2)
+newton_two y v1 e1 m3 sub m4 v2 ylow yhigh sum pos bound c1 c2 c3 c4 =
+    let sides : (v1 < 2 ^ 21) ⊎ (2 ^ 21 ≤ v1) = omega in
+    let few : v1 < 2 ^ 21 = elim sides [
+      | inl fine ↦ fine
+      | inr big ↦ absurd (omega (mul-le-mul_right y big, sum, ylow))
+    ] in
+    let parts : (v1 ≡ 0) ⊎ (1 ≤ v1) = omega in
+    let some : 1 ≤ v1 = elim parts [
+      | inl none ↦ absurd (omega (ap (λ count. count * y) none, sum, bound, yhigh))
+      | inr fine ↦ fine
+    ] in
+    let three : m3 ≡ v1 * y = omega (c1, sum) in
+    let same : sub ≡ e1 = omega (c2, three, sum) in
+    let v1most : v1 ≤ 2 ^ 21 - 1 = omega in
+    let e1most : e1 ≤ 2 ^ 43 - 1 = omega in
+    let cap = mul-le-mul v1most e1most in
+    let lift = ap (λ count. v1 * count) same in
+    let four : m4 ≡ v1 * e1 = omega (c3, lift, cap) in
+    let second : v2 ≡ v1 * 2 ^ 13 + m4 / 2 ^ 47 = omega (c4, four, cap, few) in
+    let cut = div-add-mod m4 (2 ^ 47) in
+    let hy = ap (λ count. count * y) cut in
+    let gy = ap (λ count. count * y) four in
+    let se = ap (λ count. count * e1) sum in
+    let vy = ap (λ count. count * y) second in
+    let most : m4 % 2 ^ 47 ≤ 2 ^ 47 - 1 = omega in
+    let ry = mul-le-mul_right y most in
+    let e1cap : e1 ≤ 2 ^ 22 * 1638400 + 2 ^ 40 = omega in
+    let ee = mul-le-mul_right e1 e1cap in
+    let fits : v2 * y ≤ 2 ^ 73 = omega (hy, gy, se, vy, sum) in
+    (2 ^ 73 - v2 * y, omega fits, omega (hy, gy, se, vy, ry, ee, sum, fits, bound), omega (second, some))
+
+newton_last : (d y v2 e2 err c hp v3 low carried s4 result : ℕ) → 2 ^ 63 ≤ d → d < 2 ^ 64
+    → y ≡ d / 2 ^ 24 + 1 → v2 < 2 ^ 34
+    → 2 ^ 47 * e2 ≤ (2 ^ 22 * 1638400 + 2 ^ 40) * (2 ^ 22 * 1638400 + y) + 2 ^ 47 * y
+    → 2 * err + c + v2 * d ≡ 2 ^ 97 → c ≤ 1 → 1 ≤ 2 * err + c → 2 * err + c ≤ 2 ^ 24 * e2 + 2 ^ 24 * v2
+    → hp ≡ v2 * err / 2 ^ 64 → v3 ≡ (v2 * 2 ^ 31 % 2 ^ 64 + hp / 2) % 2 ^ 64
+    → low + carried * 2 ^ 64 ≡ v3 * d + d → low < 2 ^ 64 → s4 ≡ (v3 + 2 ^ 64 - carried) % 2 ^ 64
+    → result ≡ (s4 + 2 ^ 64 - d) % 2 ^ 64 → result ≡ (2 ^ 128 - 1) / d - 2 ^ 64
+newton_last d y v2 e2 err c hp v3 low carried s4 result dl dh yis v2small e2bound law cmost some span hpis c1 c2
+    lowsmall c3 c4 =
+    let k = hp / 2 in
+    let rho = 2 ^ 64 * (hp % 2) + v2 * err % 2 ^ 64 in
+    let cut1 = div-add-mod (v2 * err) (2 ^ 64) in
+    let cut2 = div-add-mod hp 2 in
+    let total : 2 ^ 65 * k + rho ≡ v2 * err = omega (cut1, cut2, hpis) in
+    let rhomost : rho ≤ 2 ^ 65 - 1 = omega in
+    let td = ap (λ count. count * d) total in
+    let rd = mul-le-mul_right d rhomost in
+    let le = ap (λ count. count * err) law in
+    let ce = mul-le-mul_right err cmost in
+    let reach : 2 ^ 24 * err ≤ (2 ^ 22 * 1638400 + 2 ^ 40) * (2 ^ 22 * 1638400) + 2 ^ 81
+        + (2 ^ 22 * 1638400 + 2 ^ 40 + 2 ^ 47) * y = omega (span, e2bound, v2small) in
+    let square = mul-le-mul reach reach in
+    let p = y - 2 ^ 39 in
+    let q = 2 ^ 40 - y in
+    let psum : y ≡ p + 2 ^ 39 = omega in
+    let qsum : q + p ≡ 2 ^ 39 = omega in
+    let pq = ap (λ count. p * count) qsum in
+    let yy = ap (λ count. count * count) psum in
+    let dlow : 2 ^ 24 * y ≤ d + 2 ^ 24 = omega in
+    let parts : (err ≡ 0) ⊎ (1 ≤ err) = omega in
+    let positive : 1 ≤ 2 ^ 96 * c + 2 * (err * err) = elim parts [
+      | inl none ↦ omega (none, some, cmost)
+      | inr fine ↦ omega (mul-le-mul_left err fine)
+    ] in
+    let under : (2 ^ 31 * v2 + k) * d + 1 ≤ 2 ^ 128 = omega (td, le, law, positive, ce) in
+    let over : 2 ^ 128 < (2 ^ 31 * v2 + k) * d + 2 * d =
+        omega (td, rd, le, law, ce, square, pq, yy, psum, dlow) in
+    let sides : (2 ^ 31 * v2 + k < 2 ^ 64) ⊎ (2 ^ 64 ≤ 2 ^ 31 * v2 + k) = omega in
+    let big : 2 ^ 64 ≤ 2 ^ 31 * v2 + k = elim sides [
+      | inl less ↦
+          let next : 2 ^ 31 * v2 + k + 2 ≤ 2 ^ 64 + 1 = omega in
+          absurd (omega (mul-le-mul_right d next, over))
+      | inr fine ↦ fine
+    ] in
+    let halves : (2 ^ 31 * v2 + k < 2 ^ 65) ⊎ (2 ^ 65 ≤ 2 ^ 31 * v2 + k) = omega in
+    let small : 2 ^ 31 * v2 + k < 2 ^ 65 = elim halves [
+      | inl fine ↦ fine
+      | inr more ↦ absurd (omega (mul-le-mul_right d more, under))
+    ] in
+    let third : v3 + 2 ^ 64 ≡ 2 ^ 31 * v2 + k = omega (c1, big, small) in
+    let vd = ap (λ count. count * d) third in
+    let cases : (2 ^ 128 ≤ (2 ^ 31 * v2 + k) * d + d) ⊎ ((2 ^ 31 * v2 + k) * d + d < 2 ^ 128) = omega in
+    elim cases [
+      | inl exact ↦
+          let is : result ≡ v3 = omega (vd, c2, c3, c4, lowsmall, under, exact) in
+          let floor = floor_unique (2 ^ 128 - 1) d (v3 + 2 ^ 64) omega (omega (vd, under))
+              (omega (vd, exact)) in
+          omega (is, floor)
+      | inr short ↦
+          let next : 2 ^ 31 * v2 + k + 1 < 2 ^ 65 = elim (let both : (2 ^ 31 * v2 + k + 1 < 2 ^ 65)
+              ⊎ (2 ^ 65 ≤ 2 ^ 31 * v2 + k + 1) = omega in both) [
+            | inl fine ↦ fine
+            | inr more ↦ absurd (omega (mul-le-mul_right d more, short))
+          ] in
+          let is : result ≡ v3 + 1 = omega (vd, c2, c3, c4, lowsmall, over, short, third, next) in
+          let floor = floor_unique (2 ^ 128 - 1) d (v3 + 2 ^ 64 + 1) omega (omega (vd, short))
+              (omega (vd, over)) in
+          omega (is, floor)
+    ]
+
+pub newton_three : (d y v2 e2 odd half mask band m5 err hp v3 low carried s4 result : ℕ)
+    → 2 ^ 63 ≤ d → d < 2 ^ 64 → y ≡ d / 2 ^ 24 + 1 → v2 * y + e2 ≡ 2 ^ 73
+    → 2 ^ 47 * e2 ≤ (2 ^ 22 * 1638400 + 2 ^ 40) * (2 ^ 22 * 1638400 + y) + 2 ^ 47 * y → 1 ≤ v2
+    → odd ≡ d % 2 → half ≡ d / 2 + odd → mask ≡ (0 + 2 ^ 64 - odd) % 2 ^ 64
+    → band ≡ bit_and (v2 / 2) mask → m5 ≡ v2 * half % 2 ^ 64 → err ≡ (band + 2 ^ 64 - m5) % 2 ^ 64
+    → hp ≡ v2 * err / 2 ^ 64 → v3 ≡ (v2 * 2 ^ 31 % 2 ^ 64 + hp / 2) % 2 ^ 64
+    → low + carried * 2 ^ 64 ≡ v3 * d + d → low < 2 ^ 64 → s4 ≡ (v3 + 2 ^ 64 - carried) % 2 ^ 64
+    → result ≡ (s4 + 2 ^ 64 - d) % 2 ^ 64 → result ≡ (2 ^ 128 - 1) / d - 2 ^ 64
+newton_three d y v2 e2 odd half mask band m5 err hp v3 low carried s4 result dl dh yis sum e2bound some oddis
+    halfis maskis bandis c5 c6 hpis c1 c2 lowsmall c3 c4 =
+    let gap = 2 ^ 24 * y - d in
+    let gsum : gap + d ≡ 2 ^ 24 * y = omega in
+    let gmost : gap ≤ 2 ^ 24 = omega in
+    let gsome : 1 ≤ gap = omega in
+    let ylow : 2 ^ 39 < y = omega in
+    let sides : (v2 < 2 ^ 34) ⊎ (2 ^ 34 ≤ v2) = omega in
+    let v2small : v2 < 2 ^ 34 = elim sides [
+      | inl fine ↦ fine
+      | inr big ↦ absurd (omega (mul-le-mul_right y big, sum, ylow))
+    ] in
+    let vd = ap (λ count. v2 * count) gsum in
+    let vg = mul-le-mul_left v2 gmost in
+    let vs = mul-le-mul_left v2 gsome in
+    let sy = ap (λ count. 2 ^ 24 * count) sum in
+    let bit : (odd ≡ 0) ⊎ (odd ≡ 1) = omega in
+    elim bit [
+      | inl even ↦
+          let none : mask ≡ 0 = omega in
+          let zero : band ≡ 0 = bandis ∙ ap (λ ones. bit_and (v2 / 2) ones) none ∙ bit_and-zero (v2 / 2) in
+          let twice : d ≡ half + half = omega in
+          let vh = ap (λ count. v2 * count) twice in
+          let is : 2 * err + 0 + v2 * d ≡ 2 ^ 97 = omega (vd, vg, vs, sy, vh, c5, c6, zero, e2bound, v2small) in
+          newton_last d y v2 e2 err 0 hp v3 low carried s4 result dl dh yis v2small e2bound is omega
+              (omega (is, vd, vs, sy, some)) (omega (is, vd, vg, sy)) hpis c1 c2 lowsmall c3 c4
+      | inr uneven ↦
+          let all : mask ≡ 2 ^ 64 - 1 = omega in
+          let kept : band ≡ v2 / 2 = bandis ∙ ap (λ ones. bit_and (v2 / 2) ones) all
+              ∙ bit_and-two-pow-sub-one 64 (v2 / 2) ∙ (let fits : v2 / 2 % 2 ^ 64 ≡ v2 / 2 = omega in fits) in
+          let twice : d + 1 ≡ half + half = omega in
+          let vh = ap (λ count. v2 * count) twice in
+          let is : 2 * err + v2 % 2 + v2 * d ≡ 2 ^ 97 =
+              omega (vd, vg, vs, sy, vh, c5, c6, kept, e2bound, v2small) in
+          newton_last d y v2 e2 err (v2 % 2) hp v3 low carried s4 result dl dh yis v2small e2bound is omega
+              (omega (is, vd, vs, sy, some)) (omega (is, vd, vg, sy)) hpis c1 c2 lowsmall c3 c4
+    ]
