@@ -4966,6 +4966,60 @@ fn refreshed_by_four(slot_sets: usize, span: u64) {
 }
 
 #[test]
+fn first_slots_of_a_stride_read_their_pages_together() {
+    let path = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.ring_entries = 256;
+    let mut store = Store::create(&path, config).unwrap();
+    store.share_strides(4, 16);
+    let mut rng = Rng(0xf37c);
+    let address = |index: usize| -> [u8; 20] {
+        let mut address = [0x3au8; 20];
+        address[0..8].copy_from_slice(&(index as u64).to_le_bytes());
+        address
+    };
+    let slot = sieve_slot(3);
+    let mut held = vec![U256::ZERO; 24_000];
+    let mut changes = ChangeSet::new();
+    for first in (0..held.len()).step_by(300) {
+        changes.clear();
+        for index in first..first + 300 {
+            changes.set_account(&address(index), &random_account(&mut rng, true));
+            if index % 6 != 0 {
+                held[index] = rng.word();
+                changes.set_slot(&address(index), &slot, held[index]);
+            }
+        }
+        let end = stride_after(&store, 5);
+        store.commit_stride(&end, &mut changes).unwrap();
+        store.checkpoint().unwrap();
+    }
+    let (mut read, mut alone) = (0, 0);
+    for round in 0..20 {
+        changes.clear();
+        for index in (round * 6..held.len()).step_by(120) {
+            held[index] = rng.word();
+            changes.set_slot(&address(index), &slot, held[index]);
+        }
+        let end = stride_after(&store, 5);
+        let before = store.stats();
+        store.commit_stride(&end, &mut changes).unwrap();
+        let after = store.stats();
+        read += after.page_reads - before.page_reads;
+        alone += after.page_misses - before.page_misses;
+        store.checkpoint().unwrap();
+    }
+    for (index, value) in held.iter().enumerate() {
+        assert_eq!(store.storage(&address(index), &slot).unwrap(), *value);
+    }
+    assert!(read > 2000, "only {} pages were not in memory", read);
+    assert!(alone * 20 < read, "{} of {} pages read alone", alone, read);
+    drop(store);
+    remove_files(&path);
+}
+
+#[test]
 fn slots_and_accounts_written_by_four_threads_pass_the_filters() {
     let path = fresh_prefix();
     let mut rng = Rng(0x51e7);

@@ -8,6 +8,7 @@ use crate::approach::{GROUP, touch};
 use crate::changes::SlotChange;
 use crate::codec::{AccountValue, Locator, get_u64, key32, put_u64, wide_sum};
 use crate::hands::share;
+use crate::lens::Find;
 use crate::io::{Error, io, path, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR};
 
@@ -451,6 +452,19 @@ impl HotCache {
             }
             for change in slots {
                 values.put(slot_hash(keyed, &change.address, &change.slot), &(change.address, change.slot), change.value);
+            }
+        });
+    }
+
+    pub(crate) fn put_finds(&mut self, hands: usize, finds: &[Find]) {
+        let keyed = &self.keyed;
+        let parts: Vec<_> = self.accounts.parts(hands).into_iter().zip(self.slots.parts(hands)).collect();
+        share(hands, parts, |(mut held, mut values)| {
+            for find in finds {
+                match find {
+                    Find::Account { address, account } => held.put(account_hash(keyed, address), address, *account),
+                    Find::Slot { address, slot, value, .. } => values.put(slot_hash(keyed, address, slot), &(*address, *slot), *value),
+                }
             }
         });
     }

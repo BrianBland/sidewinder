@@ -61,6 +61,7 @@ pub(crate) const ZERO_KEY: [u8; 32] = [0u8; 32];
 const PIECES_EACH: usize = 4;
 const GRAIN: usize = 1024;
 const WIDE_GRAINS: usize = 4;
+const FETCHES: usize = 3;
 const SLOT_BYTES: usize = 48;
 const SPARE_FRAMES: usize = 2048;
 const LEAST_SPARES: usize = 16;
@@ -1384,12 +1385,7 @@ impl Store {
     }
 
     fn settle_late(&mut self) {
-        for find in self.late.iter() {
-            match find {
-                Find::Account { address, account } => self.hot.put_account(address, *account),
-                Find::Slot { address, slot, value, .. } => self.hot.put_slot(address, slot, *value),
-            }
-        }
+        self.hot.put_finds(if self.late.len() < self.grain { 1 } else { self.hands }, self.late.as_slice());
         self.late.clear();
     }
 
@@ -2196,11 +2192,10 @@ impl Store {
             if halts.is_empty() {
                 break;
             }
+            let mut away = Vec::with_capacity(halts.len());
             for halt in halts {
                 match halt {
-                    Halt::Need(page) => {
-                        self.pool.fetch(page)?;
-                    }
+                    Halt::Need(page) => away.push(page),
                     Halt::Span(account) => {
                         self.prefetch_range(Some(&account), &ZERO_KEY, None, u64::MAX)?;
                         while self.pool.reads_inflight() > 0 {
@@ -2210,6 +2205,7 @@ impl Store {
                     Halt::Failed(error) => return Err(error),
                 }
             }
+            self.fetch_all(&mut away)?;
         }
         let (starts, expanded) = join(pieces, out);
         record::set_counts(out, codes, starts.len() as u32);
@@ -2675,42 +2671,73 @@ impl Store {
         Ok(Progress::Located(shaped))
     }
 
+    fn runs_of(&self, record: &[u8], orders: Vec<Order>, least: usize) -> Vec<Vec<Order>> {
+        let coarse = Segment { bits: self.accounts.bits.min(self.small.bits), ..self.accounts };
+        let mut runs: Vec<Vec<Order>> = Vec::new();
+        let (mut last, mut began) = (u64::MAX, 0usize);
+        for order in orders {
+            let bucket = coarse.bucket(&key32(&record[order.start..order.start + 32]));
+            if runs.is_empty() || (order.start - began >= least.max(self.grain * SLOT_BYTES) && bucket != last) {
+                runs.push(Vec::new());
+                began = order.start;
+            }
+            if let Some(run) = runs.last_mut() {
+                run.push(order);
+            }
+            last = bucket;
+        }
+        runs
+    }
+
+    fn fetch_all(&mut self, pages: &mut Vec<u64>) -> Result<(), Error> {
+        pages.sort_unstable();
+        pages.dedup();
+        for page in pages.iter() {
+            match self.pool.prefetch(*page) {
+                Err(Error::PoolFull) => break,
+                started => started?,
+            }
+        }
+        for page in pages.iter() {
+            let _ = self.pool.fetch(*page)?;
+        }
+        Ok(())
+    }
+
     fn apply_shared(&mut self, record: &[u8], starts: &[usize], lsn: u64) -> Result<(), Error> {
         let from = self.apply_codes(record)?;
         let end = starts.last().map_or(from, |last| *last);
         let least = (end - from) / (self.hands * PIECES_EACH);
-        let coarse = Segment { bits: self.accounts.bits.min(self.small.bits), ..self.accounts };
-        let mut runs: Vec<Vec<Order>> = Vec::new();
-        let (mut last, mut began) = (u64::MAX, 0usize);
+        let mut orders: Vec<Order> = Vec::with_capacity(starts.len());
         for (index, start) in starts.iter().enumerate() {
-            let key = key32(&record[*start..*start + 32]);
-            self.scrub.touched(&key);
+            self.scrub.touched(&key32(&record[*start..*start + 32]));
             let next = starts.get(index + 1).map_or(record.len(), |next| *next);
             let wide = next - start >= WIDE_GRAINS * self.grain * SLOT_BYTES;
-            let progress = if wide { self.apply_wide(record, *start, lsn)? } else { Progress::Whole };
-            let bucket = coarse.bucket(&key);
-            if runs.is_empty() || (start - began >= least.max(self.grain * SLOT_BYTES) && bucket != last) {
-                runs.push(Vec::new());
-                began = *start;
-            }
-            if let Some(run) = runs.last_mut() {
-                run.push(Order { start: *start, progress });
-            }
-            last = bucket;
+            orders.push(Order { start: *start, progress: if wide { self.apply_wide(record, *start, lsn)? } else { Progress::Whole } });
         }
-        let editor = self.editor(record, lsn);
-        let edited = share(self.hands, runs, |orders| {
-            let mut tally = Tally::new();
-            for order in orders {
-                editor.section(&mut tally, order)?;
+        let mut left: Vec<Order> = Vec::new();
+        for round in 0..FETCHES + 1 {
+            let runs = self.runs_of(record, orders, least);
+            let editor = self.editor(record, lsn);
+            let edited = share(self.hands, runs, |orders| {
+                let mut tally = Tally::new();
+                for order in orders {
+                    editor.section(&mut tally, order)?;
+                }
+                Ok(tally)
+            });
+            let mut away: Vec<u64> = Vec::new();
+            for tally in edited {
+                let mut tally: Tally = tally?;
+                self.gather_in(&tally);
+                left.append(&mut tally.left);
+                away.append(&mut tally.away);
             }
-            Ok(tally)
-        });
-        let mut left = Vec::new();
-        for tally in edited {
-            let mut tally: Tally = tally?;
-            self.gather_in(&tally);
-            left.append(&mut tally.left);
+            if away.is_empty() || round == FETCHES {
+                break;
+            }
+            self.fetch_all(&mut away)?;
+            (orders, left) = left.into_iter().partition(|order| matches!(order.progress, Progress::Whole));
         }
         for order in left {
             self.apply_section(record, &mut Reader::new(record, order.start), order.progress, lsn)?;

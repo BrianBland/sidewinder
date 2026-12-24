@@ -375,6 +375,7 @@ pub(crate) struct Sown {
 pub(crate) struct Tally {
     pub frames: Vec<u32>,
     pub left: Vec<Order>,
+    pub away: Vec<u64>,
     pub sown: Vec<Sown>,
     pub relaid: Vec<[u8; 32]>,
     pub account_bytes: i64,
@@ -384,7 +385,7 @@ pub(crate) struct Tally {
 
 impl Tally {
     pub fn new() -> Tally {
-        Tally { frames: Vec::new(), left: Vec::new(), sown: Vec::new(), relaid: Vec::new(), account_bytes: 0, small_bytes: 0, merged: Vec::new() }
+        Tally { frames: Vec::new(), left: Vec::new(), away: Vec::new(), sown: Vec::new(), relaid: Vec::new(), account_bytes: 0, small_bytes: 0, merged: Vec::new() }
     }
 }
 
@@ -407,14 +408,19 @@ pub(crate) struct Editor<'a> {
 }
 
 impl<'a> Editor<'a> {
-    fn edit(&self, frames: &mut Vec<u32>, segment: &Segment, key: &[u8; 32], value: Option<&[u8]>) -> Result<Edited, Error> {
+    fn edit(&self, tally: &mut Tally, segment: &Segment, key: &[u8; 32], value: Option<&[u8]>) -> Result<Edited, Error> {
         let suffix = &key[segment.skip()..32];
         let mut id = segment.page_of(key);
         let mut first = true;
         loop {
             let frame = match self.index.settled(id) {
                 Some(frame) => frame,
-                None => return Ok(Edited::Left),
+                None => {
+                    if !self.read.holds(id) {
+                        tally.away.push(id);
+                    }
+                    return Ok(Edited::Left);
+                }
             };
             let bytes = unsafe { self.index.own(frame) };
             if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
@@ -443,8 +449,8 @@ impl<'a> Editor<'a> {
                 }
             };
             page::set_lsn(bytes, self.lsn);
-            if frames.last() != Some(&(frame as u32)) {
-                frames.push(frame as u32);
+            if tally.frames.last() != Some(&(frame as u32)) {
+                tally.frames.push(frame as u32);
             }
             return Ok(edited);
         }
@@ -459,7 +465,7 @@ impl<'a> Editor<'a> {
                 None => break,
             };
             let key = key32(key);
-            match self.edit(&mut tally.frames, extent, &key, if new.is_empty() { None } else { Some(new) })? {
+            match self.edit(tally, extent, &key, if new.is_empty() { None } else { Some(new) })? {
                 Edited::Put { fresh, .. } => {
                     *count += fresh as u64;
                     if sown {
@@ -485,7 +491,10 @@ impl<'a> Editor<'a> {
             match self.read.small(account) {
                 Ok(Some(blob)) => blob,
                 Ok(None) | Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-                Err(Miss::Need(_)) => return Ok(Progress::Whole),
+                Err(Miss::Need(page)) => {
+                    tally.away.push(page);
+                    return Ok(Progress::Whole);
+                }
             }
         } else {
             &[]
@@ -498,7 +507,7 @@ impl<'a> Editor<'a> {
         let progress = match count {
             None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
             Some(0) if old.kind == LOCATOR_NONE => Progress::Located(old),
-            Some(count) if count > 0 && count <= SMALL_MAX_SLOTS && merged.len() <= SMALL_MAX_BYTES => match self.edit(&mut tally.frames, &self.small, account, Some(merged.as_slice()))? {
+            Some(count) if count > 0 && count <= SMALL_MAX_SLOTS && merged.len() <= SMALL_MAX_BYTES => match self.edit(tally, &self.small, account, Some(merged.as_slice()))? {
                 Edited::Put { grown, .. } => {
                     tally.small_bytes += grown;
                     Progress::Located(Locator { kind: LOCATOR_SMALL, bits: 0, base: 0, count: 0 })
@@ -518,7 +527,8 @@ impl<'a> Editor<'a> {
         };
         let current = match self.read.account(&section.key) {
             Ok(current) => current,
-            Err(Miss::Need(_)) => {
+            Err(Miss::Need(page)) => {
+                tally.away.push(page);
                 tally.left.push(order);
                 return Ok(());
             }
@@ -550,7 +560,7 @@ impl<'a> Editor<'a> {
         if current != Some((value, locator)) {
             let mut encoded = [0u8; ACCOUNT_MAX];
             let len = encode_account(&value, &locator, &mut encoded);
-            match self.edit(&mut tally.frames, &self.accounts, &section.key, Some(&encoded[0..len]))? {
+            match self.edit(tally, &self.accounts, &section.key, Some(&encoded[0..len]))? {
                 Edited::Put { fresh, grown } => {
                     tally.account_bytes += grown;
                     if self.sieve.follows(&ACCOUNTS) {
