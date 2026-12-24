@@ -1,0 +1,83 @@
+-- What a proof of a key shows. Yellow Paper, appendix D: the trie of J is a function of J alone, so the nodes on the
+-- way from its root along a key say which value J holds for that key, unless a byte string that was shown has the
+-- hash of one of those nodes and is not that node.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from Rattle.trie.specs.Paths use common_prefix, is_nibbles
+from Rattle.rlp.specs use sequence, string
+from Rattle.trie.specs.Nodes use branch, extension, leaf
+from Rattle.trie.specs.Trie use Pair, trie_root
+from Rattle.trie.specs.Root use near, node
+
+abbrev pub same_key : List ℕ → List ℕ → Bool
+same_key [] [] = true
+same_key [] (y ∷ ys) = false
+same_key (x ∷ xs) [] = false
+same_key (x ∷ xs) (y ∷ ys) = eqb x y && same_key xs ys
+
+-- The value that J holds for a key: I1 of the pair with I0 = key, and () if there is none.
+abbrev pub held : (key : List ℕ) → List Pair → List ℕ
+held key [] = []
+held key (pair ∷ rest) = cond (same_key key pair.0) pair.1 (held key rest)
+
+-- TRIE(J) for every J: the node of no pair is the empty byte string, whose RLP is the one byte 128.
+abbrev pub root_of : (H : List ℕ → List ℕ) → List Pair → List ℕ
+root_of H [] = H (128 ∷ [])
+root_of H (pair ∷ rest) = trie_root H (pair ∷ rest)
+
+-- Every pair of M shares at least d nibbles with the key.
+abbrev pub close : (key : List ℕ) (d : ℕ) → List Pair → Bool
+close key d [] = true
+close key d (pair ∷ rest) = leb d (common_prefix key pair.0) && close key d rest
+
+-- H gives 32 bytes.
+abbrev pub Sized : (H : List ℕ → List ℕ) → Type 0
+Sized H = (x : List ℕ) → length (H x) ≡ 32
+
+-- One item of a list: whether it is a list itself, and its payload. Appendix B.
+abbrev pub Framed : Type 0
+Framed = Bool × List ℕ
+
+abbrev pub frame : Framed → List ℕ
+frame f = cond f.0 (sequence f.1) (string f.1)
+
+abbrev pub frames : List Framed → List ℕ
+frames [] = []
+frames (f ∷ rest) = frame f ++ frames rest
+
+-- A node in parts: its kind (0 a leaf, 1 an extension, otherwise a branch), its path, its value, and the items that
+-- stand for its children (one for an extension, sixteen for a branch).
+abbrev pub Shape : Type 0
+Shape = ℕ × List ℕ × List ℕ × List Framed
+
+-- c(J, i) of appendix D for a node given in parts.
+abbrev pub shape_bytes : Shape → List ℕ
+shape_bytes sh =
+  cond (eqb sh.0 0) (leaf sh.1 sh.2)
+    (cond (eqb sh.0 1) (extension sh.1 (frame (get_or sh.3 0 (false, [])))) (branch (frames sh.3) sh.2))
+
+-- A walk along `key` stands on `raw` after `at` nibbles: `raw` is the node of the pairs that share those nibbles
+-- with the key, and there are some.
+abbrev pub On : (H : List ℕ → List ℕ) (J : List Pair) (key : List ℕ) (at : ℕ) (raw : List ℕ) → Type 0
+On H J key at raw = (raw ≡ node H (near key at J) at) × (near key at J ≢ []) × (at ≤ length key)
+
+-- What the walk knows of the bytes it reads next: the trie is empty and the bytes are the empty string's encoding,
+-- or the walk stands on them.
+abbrev pub Standing : (H : List ℕ → List ℕ) (J : List Pair) (key : List ℕ) (at : ℕ) (raw : List ℕ) → Type 0
+Standing H J key at raw = ((J ≡ []) × (raw ≡ 128 ∷ [])) ⊎ On H J key at raw
+
+-- The same of a hash that the next bytes must have.
+abbrev pub Due : (H : List ℕ → List ℕ) (J : List Pair) (key : List ℕ) (at : ℕ) (hash : List ℕ) → Type 0
+Due H J key at hash = (raw : List ℕ) × (hash ≡ H raw) × Standing H J key at raw
+
+-- The bytes x are not what a walk along `key` reads in the trie of J, and have the hash of what it reads somewhere
+-- on its way: these two inputs of H collide.
+abbrev pub Clash : (H : List ℕ → List ℕ) (J : List Pair) (key : List ℕ) (x : List ℕ) → Type 0
+Clash H J key x = (at : ℕ) × (y : List ℕ) × Standing H J key at y × (x ≢ y) × (H x ≡ H y)
+
+-- Every key of J is a sequence of nibbles.
+abbrev pub nibble_keys : List Pair → Bool
+nibble_keys [] = true
+nibble_keys (pair ∷ rest) = is_nibbles pair.0 && nibble_keys rest

@@ -1,0 +1,77 @@
+-- Facts about c(J, i) that hold for every list of pairs. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use elements, get_elem?, get_or, get_or-eq_default, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Nodes use branch, extension, leaf, no_reference, reference
+from Rattle.trie.specs.Paths use common_prefix
+from Rattle.trie.specs.Trie use Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
+
+pub cond_same : {A : Type 0} (b : Bool) (a a' e e' : A) → (b ≡ true → a ≡ a') → (b ≡ false → e ≡ e')
+    → cond b a e ≡ cond b a' e'
+cond_same true a a' e e' first _ = first refl
+cond_same false a a' e e' _ second = second refl
+
+pub sixteen_same : (u w : ℕ → List ℕ) → ((x : ℕ) → x < 16 → u x ≡ w x) → sixteen u ≡ sixteen w
+sixteen_same u w same =
+  cc (same 0 omega, same 1 omega, same 2 omega, same 3 omega, same 4 omega, same 5 omega, same 6 omega,
+    same 7 omega, same 8 omega, same 9 omega, same 10 omega, same 11 omega, same 12 omega, same 13 omega,
+    same 14 omega, same 15 omega)
+
+pub c_nil : (H : List ℕ → List ℕ) (f i : ℕ) → c H f [] i ≡ []
+c_nil H zero i = refl
+c_nil H (suc f) i = refl
+
+pub n_of_cases : (H : List ℕ → List ℕ) (sub : List Pair) (a b : List ℕ) → ((sub ≡ []) ⊎ (a ≡ b))
+    → n_of H sub a ≡ n_of H sub b
+n_of_cases H [] a b _ = refl
+n_of_cases H (p ∷ r) a b (inl none) = absurd (cc none)
+n_of_cases H (p ∷ r) a b (inr same) = ap (reference H) same
+
+pub common_prefix_le : (a b : List ℕ) → common_prefix a b ≤ length a
+common_prefix_le [] b = omega
+common_prefix_le (x ∷ xs) [] = omega
+common_prefix_le (x ∷ xs) (y ∷ ys) = grind (common_prefix_le xs ys)
+
+pub shared_with_le : (key : List ℕ) (J : List Pair) → shared_with key J ≤ length key
+shared_with_le key [] = omega
+shared_with_le key (pair ∷ rest) = grind (shared_with_le key rest, common_prefix_le key pair.0)
+
+pub longest_under : (d x : ℕ) (M : List Pair) → longest (under d x M) ≤ longest M
+longest_under d x [] = omega
+longest_under d x (pair ∷ rest) = grind (longest_under d x rest)
+
+pub under_long : (d x : ℕ) (M : List Pair) → x < 16 → (under d x M ≡ []) ⊎ (d < longest (under d x M))
+under_long d x [] small = inl refl
+under_long d x (pair ∷ rest) small =
+  elim (under_long d x rest small) [
+    inl none ↦ grind (get_or-eq_default pair.0 16 {n = d})
+  | inr long ↦ grind
+  ]
+
+pub c_fuel : (H : List ℕ → List ℕ) (f g : ℕ) (M : List Pair) (d : ℕ)
+    → 2 * (longest M - d) + 1 ≤ f → 2 * (longest M - d) + 1 ≤ g → c H f M d ≡ c H g M d
+c_fuel H zero g M d enough _ = absurd (omega enough)
+c_fuel H (suc f) zero M d _ enough = absurd (omega enough)
+c_fuel H (suc f) (suc g) [] d _ _ = refl
+c_fuel H (suc f) (suc g) (pair ∷ []) d _ _ = refl
+c_fuel H (suc f) (suc g) (pair ∷ next ∷ rest) d ef eg =
+  let M : List Pair = pair ∷ next ∷ rest in
+  let j = shared_with pair.0 (next ∷ rest) in
+  let short : j ≤ longest M = grind (shared_with_le pair.0 (next ∷ rest)) in
+  cond_same (ltb d j) _ _ _ _
+    (λ below. let lt : d < j = grind in
+      ap (λ node. extension (take (j - d) (drop d pair.0)) (reference H node))
+        (c_fuel H f g M j (omega (ef, lt, short)) (omega (eg, lt, short))))
+    (λ _. ap (λ kids. branch kids (value_at d M))
+      (sixteen_same _ _ (λ x small.
+        n_of_cases H (under d x M) _ _
+          (elim (under_long d x M small) [
+            inl none ↦ inl none
+          | inr long ↦ inr (c_fuel H f g (under d x M) (suc d)
+              (omega (ef, long, longest_under d x M)) (omega (eg, long, longest_under d x M)))
+          ]))))

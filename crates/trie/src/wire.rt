@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+ghost { from std.List use map };
+
+use keccak::keccak256;
+use keccak::keccak256_batch;
+
+#[total]
+#[inline(always)]
+pub fn list_header(out: &mut Vec<u8>, payload: usize)
+    ensures { out.new ≡ out.old ++ specs.rlp.header 192 payload }
+{
+    rlp::encode_list_header(out, payload)
+}
+
+#[total]
+#[inline(always)]
+pub fn bytes(out: &mut Vec<u8>, value: &[u8])
+    ensures { out.new ≡ out.old ++ specs.rlp.string value.now }
+{
+    rlp::encode_bytes(out, value)
+}
+
+#[total]
+#[inline(always)]
+pub fn bytes_len(value: &[u8]) -> usize
+    ensures { result ≡ length (specs.rlp.string value.now) }
+    ensures bounded { result ≤ length value.now + 9 }
+{
+    rlp::encoded_len_bytes(value)
+}
+
+#[total]
+#[inline(always)]
+pub fn index(out: &mut Vec<u8>, value: u64)
+    ensures { out.new ≡ out.old ++ specs.rlp.string (specs.rlp.scalar value) }
+{
+    rlp::encode_u64(out, value)
+}
+
+#[total]
+#[inline(always)]
+pub fn hash(input: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.keccak input.now }
+{
+    keccak256(input)
+}
+
+#[total]
+#[inline(always)]
+pub fn same_hash(left: &[u8; 32], right: &[u8; 32]) -> bool
+    ensures same { result ≡ true → left.now ≡ right.now }
+    ensures differ { result ≡ false → left.now ≢ right.now }
+{
+    let mut gathered = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        gathered |= left[i] ^ right[i];
+        i += 1;
+    }
+    gathered == 0
+}
+
+#[inline(always)]
+pub fn hash_batch(inputs: &[&[u8]], out: &mut [[u8; 32]])
+    total_if { length inputs.now ≡ length out.old }
+    panics_only_if { ¬ (length inputs.now ≡ length out.old) }
+    ensures { length inputs.now ≡ length out.old → out.new ≡ map (λ input. specs.keccak input.now) inputs.now }
+{
+    keccak256_batch(inputs, out)
+}
+
+#[total]
+#[inline(always)]
+pub fn decode_exact<'a>(input: &'a [u8]) -> Result<rlp::Rlp<'a>, rlp::Error>
+    ensures list {
+        (y : List ℕ) → input.now ≡ specs.rlp.sequence y
+        → (item : _) × (result ≡ Ok item) × (item.list ≡ true) × (item.payload ≡ y)
+    }
+    ensures sound { (item : _) → result ≡ Ok item → item.list ≡ true → input.now ≡ specs.rlp.sequence item.payload }
+{
+    rlp::decode_exact(input)
+}
+
+#[total]
+#[inline(always)]
+pub fn items<'a>(item: &rlp::Rlp<'a>) -> Result<rlp::ListCursor<'a>, rlp::Error>
+    ensures opens {
+        item.now.list ≡ true
+        → (cursor : _) × (result ≡ Ok cursor) × (cursor.payload ≡ item.now.payload) × (cursor.at ≡ 0)
+    }
+    ensures refuses { item.now.list ≡ false → (cursor : _) → result ≡ Ok cursor → ⊥ }
+{
+    item.items()
+}
+
+#[total]
+#[inline(always)]
+pub fn next<'a>(cursor: &mut rlp::ListCursor<'a>) -> Option<Result<rlp::Rlp<'a>, rlp::Error>>
+    ensures keeps { cursor.new.payload ≡ cursor.old.payload }
+    ensures ends { length cursor.old.payload ≤ cursor.old.at → result ≡ None }
+    ensures string {
+        (x rest : List ℕ) → length cursor.old.payload < 2 ^ 64
+        → drop cursor.old.at cursor.old.payload ≡ specs.rlp.string x ++ rest
+        → (item : _) × (result ≡ Some (Ok item)) × (item.list ≡ false) × (item.payload ≡ x)
+          × (cursor.new.at ≡ cursor.old.at + length (specs.rlp.string x))
+    }
+    ensures list {
+        (y rest : List ℕ) → length cursor.old.payload < 2 ^ 64
+        → drop cursor.old.at cursor.old.payload ≡ specs.rlp.sequence y ++ rest
+        → (item : _) × (result ≡ Some (Ok item)) × (item.list ≡ true) × (item.payload ≡ y)
+          × (cursor.new.at ≡ cursor.old.at + length (specs.rlp.sequence y))
+    }
+{
+    cursor.next()
+}
+
+#[total]
+#[inline(always)]
+pub fn as_bytes<'a>(item: &rlp::Rlp<'a>) -> Result<&'a [u8], rlp::Error>
+    ensures string { item.now.list ≡ false → (bytes : _) × (result ≡ Ok bytes) × (bytes.now ≡ item.now.payload) }
+    ensures refuses { item.now.list ≡ true → (bytes : _) → result ≡ Ok bytes → ⊥ }
+{
+    item.as_bytes()
+}
+
+#[total]
+#[inline(always)]
+pub fn is_list<'a>(item: &rlp::Rlp<'a>) -> bool
+    ensures { result ≡ item.now.list }
+{
+    item.is_list()
+}
+
+#[total]
+#[inline(always)]
+pub fn raw<'a>(item: &rlp::Rlp<'a>) -> &'a [u8]
+    ensures { result.now ≡ specs.rlp.encoded item.now }
+{
+    item.raw()
+}
+
+#[total]
+#[inline(always)]
+pub fn payload<'a>(item: &rlp::Rlp<'a>) -> &'a [u8]
+    ensures { result.now ≡ item.now.payload }
+{
+    item.payload()
+}

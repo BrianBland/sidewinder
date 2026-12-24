@@ -1,0 +1,139 @@
+-- Nodes in parts: the items of a node's payload, and that HP names one path. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Paths use flag, hp, hp_odd, is_nibbles, pairs
+from Rattle.rlp.specs use sequence, string
+from Rattle.trie.specs.Nodes use branch, extension, leaf
+from Rattle.trie.specs.Lookup use Framed, Shape, frame, frames, shape_bytes
+
+pairs_one : (x y : List ℕ) → is_nibbles x ≡ true → is_nibbles y ≡ true → length x % 2 ≡ 0 → length y % 2 ≡ 0
+    → pairs x ≡ pairs y → x ≡ y
+pairs_one [] [] nx ny ex ey same = refl
+pairs_one [] (c ∷ []) nx ny ex ey same = absurd (grind only ey)
+pairs_one [] (c ∷ d ∷ s) nx ny ex ey same = absurd (grind only same)
+pairs_one (a ∷ []) y nx ny ex ey same = absurd (grind only ex)
+pairs_one (a ∷ b ∷ r) [] nx ny ex ey same = absurd (grind only same)
+pairs_one (a ∷ b ∷ r) (c ∷ []) nx ny ex ey same = absurd (grind only ey)
+pairs_one (a ∷ b ∷ r) (c ∷ d ∷ s) nx ny ex ey same =
+  let rest = pairs_one r s (grind only nx) (grind only ny) (grind (ex)) (grind (ey)) (grind only same) in
+  let head : 16 * a + b ≡ 16 * c + d = grind only same in
+  let small : (a < 16) × (b < 16) × (c < 16) × (d < 16) = (grind only nx, grind only nx, grind only ny, grind only ny) in
+  let first : a ≡ c = omega (head, small.0, small.1, small.2, small.3) in
+  let second : b ≡ d = omega (head, small.0, small.1, small.2, small.3) in
+  grind only (rest, first, second)
+
+flag_one : (t u : Bool) → flag t ≡ flag u → t ≡ u
+flag_one true true same = refl
+flag_one true false same = absurd (grind only same)
+flag_one false true same = absurd (grind only same)
+flag_one false false same = refl
+
+flag_even : (t : Bool) → (flag t % 2 ≡ 0) × (flag t ≤ 2)
+flag_even true = (refl, omega)
+flag_even false = (refl, omega)
+
+hp_even : (x : List ℕ) (t : Bool) → length x % 2 ≡ 0 → hp x t ≡ (16 * flag t) ∷ pairs x
+hp_even x t even = grind (even)
+
+hp_odd_is : (x : List ℕ) (t : Bool) → length x % 2 ≡ 1 → hp x t ≡ hp_odd x t
+hp_odd_is x t odd = grind (odd)
+
+odd_one : (x y : List ℕ) (t u : Bool) → is_nibbles x ≡ true → is_nibbles y ≡ true → length x % 2 ≡ 1
+    → length y % 2 ≡ 1 → hp_odd x t ≡ hp_odd y u → (x ≡ y) × (t ≡ u)
+odd_one [] y t u nx ny ox oy same = absurd (grind only ox)
+odd_one (a ∷ r) [] t u nx ny ox oy same = absurd (grind only oy)
+odd_one (a ∷ r) (c ∷ s) t u nx ny ox oy same =
+  let head : 16 * (flag t + 1) + a ≡ 16 * (flag u + 1) + c = grind only same in
+  let small : (a < 16) × (c < 16) = (grind only nx, grind only ny) in
+  let flags : flag t ≡ flag u = omega (head, small.0, small.1) in
+  let first : a ≡ c = omega (head, small.0, small.1) in
+  let rest = pairs_one r s (grind only nx) (grind only ny) (grind (ox)) (grind (oy)) (grind only same) in
+  (grind only (rest, first), flag_one t u flags)
+
+mixed : (x y : List ℕ) (t u : Bool) → is_nibbles y ≡ true → length y % 2 ≡ 1
+    → (16 * flag t) ∷ pairs x ≡ hp_odd y u → ⊥
+mixed x [] t u ny oy same = grind only oy
+mixed x (c ∷ s) t u ny oy same =
+  let head : 16 * flag t ≡ 16 * (flag u + 1) + c = grind only same in
+  let small : c < 16 = grind only ny in
+  omega (head, small, (flag_even t).0, (flag_even u).0)
+
+-- HP(x, t) of appendix C names x and t.
+pub hp_one : (x y : List ℕ) (t u : Bool) → is_nibbles x ≡ true → is_nibbles y ≡ true → hp x t ≡ hp y u
+    → (x ≡ y) × (t ≡ u)
+hp_one x y t u nx ny same =
+  let px : (length x % 2 ≡ 0) ⊎ (length x % 2 ≡ 1) = omega in
+  let py : (length y % 2 ≡ 0) ⊎ (length y % 2 ≡ 1) = omega in
+  elim px [
+    inl ex ↦
+      elim py [
+        inl ey ↦
+          let both : (16 * flag t) ∷ pairs x ≡ (16 * flag u) ∷ pairs y
+            = sym (hp_even x t ex) ∙ same ∙ hp_even y u ey in
+          let flags : flag t ≡ flag u = grind only both in
+          (pairs_one x y nx ny ex ey (grind only both), flag_one t u flags)
+      | inr oy ↦ absurd (mixed x y t u ny oy (sym (hp_even x t ex) ∙ same ∙ hp_odd_is y u oy))
+      ]
+  | inr ox ↦
+      elim py [
+        inl ey ↦ absurd (mixed y x u t nx ox (sym (hp_even y u ey) ∙ sym same ∙ hp_odd_is x t ox))
+      | inr oy ↦ odd_one x y t u nx ny ox oy (sym (hp_odd_is x t ox) ∙ same ∙ hp_odd_is y u oy)
+      ]
+  ]
+
+pub frames_append : (a b : List Framed) → frames (a ++ b) ≡ frames a ++ frames b
+frames_append [] b = refl
+frames_append (f ∷ rest) b =
+  ap (λ t. frame f ++ t) (frames_append rest b) ∙ sym (append_assoc (frame f) (frames rest) (frames b))
+
+drop_past : (a b : List ℕ) (m : ℕ) → drop (length a + m) (a ++ b) ≡ drop m b
+drop_past [] b m =
+  let same : length {A = ℕ} [] + m ≡ m = omega in
+  ap (λ n. drop n b) same
+drop_past (x ∷ xs) b m =
+  let same : length (x ∷ xs) + m ≡ suc (length xs + m) = grind in
+  ap (λ n. drop n (x ∷ (xs ++ b))) same ∙ drop_past xs b m
+
+-- What is left of a payload after its first n items begins with the next item.
+pub frames_drop : (fs : List Framed) (n : ℕ) → n < length fs
+    → drop (length (frames (take n fs))) (frames fs)
+      ≡ frame (get_or fs n (false, [])) ++ frames (drop (suc n) fs)
+frames_drop [] n inside = absurd (grind only inside)
+frames_drop (f ∷ rest) zero inside = refl
+frames_drop (f ∷ rest) (suc n) inside =
+  let size : length (frame f ++ frames (take n rest)) ≡ length (frame f) + length (frames (take n rest))
+    = grind (lengths) in
+  ap (λ k. drop k (frame f ++ frames rest)) size
+    ∙ drop_past (frame f) (frames rest) (length (frames (take n rest)))
+    ∙ frames_drop rest n (grind only inside)
+
+pub frames_next : (fs : List Framed) (n : ℕ) → n < length fs
+    → length (frames (take (suc n) fs))
+      ≡ length (frames (take n fs)) + length (frame (get_or fs n (false, [])))
+frames_next [] n inside = absurd (grind only inside)
+frames_next (f ∷ rest) zero inside = grind (lengths)
+frames_next (f ∷ rest) (suc n) inside = grind (frames_next rest n (grind only inside), lengths)
+
+-- The items of a node's payload.
+abbrev pub shape_frames : Shape → List Framed
+shape_frames sh =
+  cond (eqb sh.0 0) ((false, hp sh.1 true) ∷ (false, sh.2) ∷ [])
+    (cond (eqb sh.0 1) ((false, hp sh.1 false) ∷ get_or sh.3 0 (false, []) ∷ []) (sh.3 ++ ((false, sh.2) ∷ [])))
+
+pub shape_listed : (sh : Shape) → shape_bytes sh ≡ sequence (frames (shape_frames sh))
+shape_listed sh =
+  let tri : (sh.0 ≡ 0) ⊎ (sh.0 ≢ 0) = grind in
+  elim tri [
+    inl none ↦ grind (none, append-nil (string sh.2))
+  | inr some ↦
+      let two : (sh.0 ≡ 1) ⊎ (sh.0 ≢ 1) = grind in
+      elim two [
+        inl one ↦ grind (one, append-nil (frame (get_or sh.3 0 (false, []))))
+      | inr more ↦ grind (some, more, frames_append sh.3 ((false, sh.2) ∷ []), append-nil (string sh.2))
+      ]
+  ]

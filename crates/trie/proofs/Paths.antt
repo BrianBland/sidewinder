@@ -1,0 +1,165 @@
+-- Facts about the path specs, by induction on lists. They cite no goal.
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not, written_next
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or
+from Rattle.trie.specs.Paths use common_prefix, compare, flag, hp, hp_odd, is_nibbles, low, pairs, starts, unpack
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub starts_is : (path prefix : List ℕ)
+    → starts path prefix ≡ (leb (length prefix) (length path) && eqb (common_prefix path prefix) (length prefix))
+starts_is [] [] = grind
+starts_is (x ∷ xs) [] = grind
+starts_is [] (p ∷ ps) = grind
+starts_is (x ∷ xs) (p ∷ ps) = grind (starts_is xs ps)
+
+pub common_prefix_self : (xs : List ℕ) → common_prefix xs xs ≡ length xs
+common_prefix_self [] = refl
+common_prefix_self (x ∷ xs) = grind (common_prefix_self xs)
+
+pub common_prefix_whole : (xs ys : List ℕ) → length xs ≡ length ys → common_prefix xs ys ≡ length xs → xs ≡ ys
+common_prefix_whole [] [] _ _ = refl
+common_prefix_whole (x ∷ xs) [] same _ = absurd (grind)
+common_prefix_whole [] (y ∷ ys) same _ = absurd (grind)
+common_prefix_whole (x ∷ xs) (y ∷ ys) same whole =
+  let heads : x ≡ y = grind in
+  let tails : xs ≡ ys = common_prefix_whole xs ys (grind) (grind) in
+  grind
+
+pub compare_differs : (l r : List ℕ) (a b : ℕ)
+    → get_elem? l (common_prefix l r) ≡ Some a → get_elem? r (common_prefix l r) ≡ Some b
+    → compare l r ≡ cond (ltb a b) Less Greater
+compare_differs [] r a b at_l _ = absurd (grind)
+compare_differs (x ∷ xs) [] a b _ at_r = absurd (grind)
+compare_differs (x ∷ xs) (y ∷ ys) a b at_l at_r =
+  elim (same_or_not x y) [
+    inl same ↦
+      let at_l' : get_elem? xs (common_prefix xs ys) ≡ Some a = grind in
+      let at_r' : get_elem? ys (common_prefix xs ys) ≡ Some b = grind in
+      grind (compare_differs xs ys a b at_l' at_r')
+  | inr differ ↦ grind
+  ]
+
+pub compare_prefix : (l r : List ℕ) → (length l ≤ common_prefix l r) ⊎ (length r ≤ common_prefix l r)
+    → compare l r ≡ cond (ltb (length l) (length r)) Less (cond (ltb (length r) (length l)) Greater Equal)
+compare_prefix [] [] _ = grind
+compare_prefix [] (y ∷ ys) _ = grind
+compare_prefix (x ∷ xs) [] _ = grind
+compare_prefix (x ∷ xs) (y ∷ ys) short =
+  elim (same_or_not x y) [
+    inl same ↦
+      let short' : (length xs ≤ common_prefix xs ys) ⊎ (length ys ≤ common_prefix xs ys) = grind in
+      grind (compare_prefix xs ys short')
+  | inr differ ↦ absurd (grind)
+  ]
+
+pub length_low : (x : List ℕ) → length (low x) ≡ length x
+length_low [] = refl
+length_low (x ∷ xs) = grind (length_low xs)
+
+pub length_pairs : (x : List ℕ) → length (pairs x) ≡ length x / 2
+length_pairs [] = refl
+length_pairs (a ∷ []) = refl
+length_pairs (a ∷ b ∷ rest) = grind (length_pairs rest)
+
+pub length_hp : (x : List ℕ) (t : Bool) → length (hp x t) ≡ length x / 2 + 1
+length_hp [] t = refl
+length_hp (a ∷ rest) t = grind (length_pairs (a ∷ rest), length_pairs rest)
+
+pub hp_even_start : (path : List ℕ) (t : Bool) → length path % 2 ≡ 0
+    → hp (low path) t ≡ (16 * flag t) ∷ pairs (low path)
+hp_even_start path t even = grind (length_low path)
+
+pub hp_odd_start : (path : List ℕ) (t : Bool) (x : ℕ) → length path % 2 ≡ 1 → get_elem? path 0 ≡ Some x
+    → hp (low path) t ≡ (16 * (flag t + 1) + x % 16) ∷ pairs (low (drop 1 path))
+hp_odd_start [] t x odd _ = absurd (grind)
+hp_odd_start (a ∷ rest) t x odd first = grind (length_low rest)
+
+pub mask : (n : ℕ) → bit_and n 15 ≡ n % 16
+mask n = bit_and-two-pow-sub-one 4 n
+
+pub first_odd : (f x : ℕ) (t : Bool) → f ≡ cond t 32 0
+    → bit_or (bit_or f 16) (bit_and x 15) ≡ 16 * (flag t + 1) + x % 16
+first_odd f x true is = grind (mask x, mul-two-pow-bit_or 4 3 (x % 16))
+first_odd f x false is = grind (mask x, mul-two-pow-bit_or 4 1 (x % 16))
+
+pub pair_byte : (a b : ℕ)
+    → bit_or (((bit_and a 15) * (2 ^ 4)) % (2 ^ 8)) (bit_and b 15) ≡ 16 * (a % 16) + b % 16
+pair_byte a b = grind (mask a, mask b, mul-two-pow-bit_or 4 (a % 16) (b % 16))
+
+pub pairs_next : (path : List ℕ) (i a b : ℕ) → get_elem? path i ≡ Some a → get_elem? path (i + 1) ≡ Some b
+    → pairs (low (drop i path)) ≡ (16 * (a % 16) + b % 16) ∷ pairs (low (drop (i + 1 + 1) path))
+pairs_next path i a b at_a at_b = grind (drop_next path i at_a, drop_next path (i + 1) at_b)
+
+pub is_nibbles_append : (xs ys : List ℕ) → is_nibbles (xs ++ ys) ≡ (is_nibbles xs && is_nibbles ys)
+is_nibbles_append [] ys = refl
+is_nibbles_append (x ∷ xs) ys = grind (is_nibbles_append xs ys)
+
+pub is_nibbles_low : (xs : List ℕ) → is_nibbles (low xs) ≡ true
+is_nibbles_low [] = refl
+is_nibbles_low (x ∷ xs) = grind (is_nibbles_low xs)
+
+pub low_append : (xs ys : List ℕ) → low (xs ++ ys) ≡ low xs ++ low ys
+low_append [] ys = refl
+low_append (x ∷ xs) ys = grind (low_append xs ys)
+
+pub unpack_append : (xs ys : List ℕ) → unpack (xs ++ ys) ≡ unpack xs ++ unpack ys
+unpack_append [] ys = refl
+unpack_append (x ∷ xs) ys = grind (unpack_append xs ys)
+
+pub not_nibbles : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → 15 < x → is_nibbles xs ≡ false
+not_nibbles [] i x at _ = absurd (grind)
+not_nibbles (y ∷ ys) zero x at large = grind
+not_nibbles (y ∷ ys) (suc i) x at large = grind (not_nibbles ys i x at large)
+
+pub written_two : (ns : List ℕ) (i a b : ℕ) → 2 * i + 1 < length ns
+    → take (2 * (i + 1)) (set (set ns (2 * i) a) (2 * i + 1) b) ≡ take (2 * i) ns ++ [ a, b ]
+written_two ns i a b fits =
+  let one = written_next ns (2 * i) a (omega fits) in
+  let two = written_next (set ns (2 * i) a) (2 * i + 1) b (grind (lengths)) in
+  grind (one, two, append_assoc)
+
+pub pairs_two : (x : List ℕ) (a b : ℕ) → length x % 2 ≡ 0 → pairs (x ++ [ a, b ]) ≡ pairs x ++ [ 16 * a + b ]
+pairs_two [] a b _ = refl
+pairs_two (c ∷ []) a b even = absurd (grind)
+pairs_two (c ∷ d ∷ rest) a b even = grind (pairs_two rest a b (grind))
+
+pub hp_two : (x : List ℕ) (t : Bool) (a b : ℕ) → hp (x ++ [ a, b ]) t ≡ hp x t ++ [ 16 * a + b ]
+hp_two [] t a b = grind
+hp_two (c ∷ rest) t a b =
+  let cases : (length rest % 2 ≡ 0) ⊎ (length rest % 2 ≡ 1) = omega in
+  elim cases [
+    inl even ↦ grind (pairs_two rest a b even, lengths)
+  | inr odd ↦ grind (pairs_two (c ∷ rest) a b (grind), lengths)
+  ]
+
+pub hp_shape : (enc x : List ℕ) (t : Bool) (e : ℕ) → is_nibbles x ≡ true → enc ≡ hp x t
+    → get_elem? enc 0 ≡ Some e
+    → (e / 16 ≡ flag t + length x % 2) × (length x % 2 ≡ 0 → e % 16 ≡ 0)
+      × (length x ≡ 2 * (length enc - 1) + length x % 2)
+hp_shape enc [] t e small same first = (grind, grind, grind)
+hp_shape enc (a ∷ rest) t e small same first =
+  let long = length_hp (a ∷ rest) t in
+  let cases : (length rest % 2 ≡ 0) ⊎ (length rest % 2 ≡ 1) = omega in
+  elim cases [
+    inl even ↦ (grind, grind, grind)
+  | inr odd ↦ (grind, grind, grind)
+  ]
+
+pub flag_bits : (f : ℕ) → f ≤ 3 → (bit_and f 1 ≡ f % 2) × (bit_and f 2 ≡ 2 * (f / 2))
+flag_bits zero _ = (refl, refl)
+flag_bits (suc zero) _ = (refl, refl)
+flag_bits (suc (suc zero)) _ = (refl, refl)
+flag_bits (suc (suc (suc zero))) _ = (refl, refl)
+flag_bits (suc (suc (suc (suc n)))) small = absurd (omega small)

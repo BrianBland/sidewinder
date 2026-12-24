@@ -1,0 +1,85 @@
+-- What the decoders of `rlp` read, said the way `decode_node` uses it: if the bytes at a place begin with the
+-- encoding of an item, the item read there is that one. From the contracts of `rlp` and its lemma that a frame
+-- is read in one way only. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_or, bit_xor, drop, false, inl, inr, length, refl, take,
+    true, ℕ, ◌++◌, ◌+◌,
+    ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop_of_length-le, get_elem?, length-append, length-drop, lengths
+from native.Bits use bit_xor-eq-zero_iff, le-bit_or_left, le-bit_or_right, zero-bit_or
+from Rattle.rlp.specs.Lemmas.Lists use taken_next
+from Rattle.rlp.specs.Lemmas.Unique use cut
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.rlp.specs use Framed, IsFrameAt, encoded, frame, header, scalar, sequence, string
+from Rattle.rlp.specs.Lemmas.Frames use frame-some, nothing-reads, size-count
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+
+pub result_cases : {A B : Type 0} (r : Result A B) → ((a : A) × (r ≡ Ok a)) ⊎ ((b : B) × (r ≡ Err b))
+result_cases (Ok a) = inl (a, refl)
+result_cases (Err b) = inr (b, refl)
+
+pub option_cases : {A : Type 0} (o : Option A) → (o ≡ None) ⊎ ((a : A) × (o ≡ Some a))
+option_cases None = inl refl
+option_cases (Some a) = inr (a, refl)
+
+-- A payload is no longer than its frame.
+pub frame_holds : (l : Bool) (p : List ℕ) → length p ≤ length (frame l p)
+frame_holds true p = omega (length-append (header 192 (length p)) p)
+frame_holds false p = grind (length-append (header 128 (length p)) p)
+
+-- The item read at a place is the one whose encoding begins there.
+pub frame_read : (payload : List ℕ) (at end : ℕ) (item : Framed) (l : Bool) (x rest : List ℕ)
+    → length payload < 2 ^ 64 → IsFrameAt payload at item end → drop at payload ≡ frame l x ++ rest
+    → (item.list ≡ l) × (item.payload ≡ x) × (end ≡ at + length (frame l x))
+frame_read payload at end item l x rest small found begins =
+  let left : length (drop at payload) ≤ length payload = omega (length-drop at payload) in
+  let mine : length (frame item.list item.payload) ≤ length (drop at payload) =
+    omega (ap (λ s. length s) found.begins, length-append (frame item.list item.payload) (drop end payload)) in
+  let theirs : length (frame l x) ≤ length (drop at payload) =
+    omega (ap (λ s. length s) begins, length-append (frame l x) rest) in
+  let one = frame-unique item.list l item.payload x (drop end payload) rest
+              (omega (frame_holds item.list item.payload, mine, left, small))
+              (omega (frame_holds l x, theirs, left, small)) (sym found.begins ∙ begins) in
+  (one.0, one.1,
+   found.ends ∙ ap (λ s. at + length s) (ap (λ b. frame b item.payload) one.0 ∙ ap (λ p. frame l p) one.1))
+
+-- Past the end of the payload no item begins.
+pub frame_none : (payload : List ℕ) (at : ℕ) (l : Bool) (x rest : List ℕ) → length payload ≤ at
+    → drop at payload ≡ frame l x ++ rest → ⊥
+frame_none payload at l x rest over begins =
+  nothing-reads l x rest (sym (drop_of_length-le payload over) ∙ begins)
+
+-- A byte string's encoding is at most nine bytes longer than the string.
+pub string_bounded : (x : List ℕ) → length x < 2 ^ 64 → length (string x) ≤ length x + 9
+string_bounded x small =
+  let tri : (length x < 56) ⊎ (56 ≤ length x) = grind in
+  elim tri [
+    inl short ↦ grind (short, length-append (header 128 (length x)) x)
+  | inr long ↦ grind (long, (size-count (length x) long small).1, length-append (header 128 (length x)) x)
+  ]
+
+-- The payload of a list is shorter than the list's encoding.
+pub payload_small : (enc payload : List ℕ) (bound : ℕ) → enc ≡ sequence payload → length enc < bound
+    → length payload < bound
+payload_small enc payload bound is small =
+  omega (ap (λ s. length s) is, length-append (header 192 (length payload)) payload, small)
+
+-- One step of comparing two byte strings by gathering the bits in which they differ.
+pub same_step : (l r : List ℕ) (i d x y : ℕ) → length l ≡ length r → get_elem? l i ≡ Some x
+    → get_elem? r i ≡ Some y → (d ≡ 0 → take i l ≡ take i r) × (take i l ≡ take i r → d ≡ 0)
+    → (bit_or d (bit_xor x y) ≡ 0 → take (suc i) l ≡ take (suc i) r)
+      × (take (suc i) l ≡ take (suc i) r → bit_or d (bit_xor x y) ≡ 0)
+same_step l r i d x y size at_l at_r so_far =
+  let next_l : take (suc i) l ≡ take i l ++ [ x ] = taken_next l i at_l in
+  let next_r : take (suc i) r ≡ take i r ++ [ y ] = taken_next r i at_r in
+  (λ none.
+     let zero_d : d ≡ 0 = omega (none, le-bit_or_left d (bit_xor x y)) in
+     let zero_x : bit_xor x y ≡ 0 = omega (none, le-bit_or_right d (bit_xor x y)) in
+     let same : x ≡ y = (bit_xor-eq-zero_iff x y).0 zero_x in
+     next_l ∙ ap (λ t. t ++ [ x ]) (so_far.0 zero_d) ∙ ap (λ b. take i r ++ [ b ]) same ∙ sym next_r,
+   λ same.
+     let parts = cut (take i l) (take i r) [ x ] [ y ] (grind (lengths, size)) (sym next_l ∙ same ∙ next_r) in
+     let same_x : x ≡ y = grind only (parts.1) in
+     let zero_x : bit_xor x y ≡ 0 = (bit_xor-eq-zero_iff x y).1 same_x in
+     ap (λ a. bit_or a (bit_xor x y)) (so_far.1 parts.0) ∙ ap (λ b. bit_or 0 b) zero_x ∙ zero-bit_or 0)

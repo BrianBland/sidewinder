@@ -1,0 +1,375 @@
+#![dialect(Rust)]
+use crate::nibbles::hex_prefix_decode;
+use crate::nibbles::hex_prefix_encode;
+use crate::nibbles::hex_prefix_len;
+use crate::nibbles::Nibbles;
+use crate::wire;
+use crate::Error;
+use std::marker::Model;
+
+ghost { from native.List use get_or };
+
+#[derive(Clone, Copy)]
+pub struct NodeRef {
+    len: u8,
+    bytes: [u8; 32],
+    ghost fits: { len ≤ 32 },
+}
+
+impl Model for NodeRef {
+    ghost Value = { List ℕ };
+    ghost NodeRef = { λ len bytes. take len bytes };
+}
+
+impl NodeRef {
+    #[total]
+    pub fn empty() -> NodeRef
+        ensures { result ≡ [] }
+    {
+        NodeRef { len: 0, bytes: [0u8; 32] }
+    }
+
+    #[total]
+    pub fn hash(hash: &[u8; 32]) -> NodeRef
+        ensures { result ≡ hash.now }
+    {
+        NodeRef { len: 32, bytes: *hash }
+    }
+
+    #[total]
+    pub fn of_node(encoded: &[u8]) -> NodeRef
+        ensures { result ≡ specs.stored_for specs.keccak encoded.now }
+        ensures refers { 0 < length encoded.now → specs.embedded result ≡ specs.reference specs.keccak encoded.now }
+    {
+        if encoded.len() >= 32 {
+            return NodeRef { len: 32, bytes: wire::hash(encoded) };
+        }
+        let mut bytes = [0u8; 32];
+        let mut i: usize = 0;
+        while i < encoded.len() {
+            bytes[i] = encoded[i];
+            i += 1;
+        }
+        NodeRef { len: encoded.len() as u8, bytes }
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.len == 0
+    }
+
+    #[total]
+    pub fn is_hash(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 32 }
+    {
+        self.len == 32
+    }
+
+    #[total]
+    pub fn as_hash(&self) -> Option<[u8; 32]>
+        ensures { result ≡ cond (eqb (length self.now) 32) (Some self.now) None }
+    {
+        if self.len == 32 {
+            Some(self.bytes)
+        } else {
+            None
+        }
+    }
+
+    #[total]
+    pub fn inline_node(&self) -> &[u8]
+        ensures { result.now ≡ cond (eqb (length self.now) 32) [] self.now }
+    {
+        if self.len == 32 {
+            return &self.bytes[..0];
+        }
+        &self.bytes[..self.len as usize]
+    }
+
+    #[total]
+    pub fn encoded_len(&self) -> usize
+        ensures { result ≡ length (specs.embedded self.now) }
+        ensures valid { length self.now ≤ 32 }
+    {
+        if self.len == 0 {
+            1
+        } else if self.len == 32 {
+            33
+        } else {
+            self.len as usize
+        }
+    }
+
+    #[total]
+    pub fn encode(&self, out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ specs.embedded self.now }
+    {
+        if self.len == 0 {
+            out.push(0x80);
+        } else if self.len == 32 {
+            out.push(0xa0);
+            out.extend_from_slice(&self.bytes);
+        } else {
+            out.extend_from_slice(&self.bytes[..self.len as usize]);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ChildRef<'a> {
+    Empty,
+    Hash([u8; 32]),
+    Inline(&'a [u8]),
+}
+
+impl<'a> ChildRef<'a> {
+    pub fn to_node_ref(&self) -> NodeRef {
+        match self {
+            ChildRef::Empty => NodeRef::empty(),
+            ChildRef::Hash(hash) => NodeRef::hash(hash),
+            ChildRef::Inline(raw) => NodeRef::of_node(raw),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Node<'a> {
+    Leaf { path: Nibbles, value: &'a [u8] },
+    Extension { path: Nibbles, child: ChildRef<'a> },
+    Branch { children: [ChildRef<'a>; 16], value: &'a [u8] },
+}
+
+fn encode_path(out: &mut Vec<u8>, path: &[u8], leaf: bool)
+    total_if { length path.now < 254 }
+    panics_only_if { 254 ≤ length path.now }
+    ensures { length path.now < 110 → out.new ≡ out.old ++ specs.rlp.string (specs.hp (specs.low path.now) leaf) }
+{
+    let len = hex_prefix_len(path.len());
+    if len > 1 {
+        out.push(0x80 + (len as u8));
+    }
+    hex_prefix_encode(out, path, leaf);
+}
+
+#[total]
+fn encoded_path_len(path: &[u8]) -> usize
+    ensures {
+        (t : Bool) → length path.now < 110
+        → result ≡ length (specs.rlp.string (specs.hp (specs.low path.now) t))
+    }
+    ensures bounded { result ≤ length path.now + 2 }
+{
+    let len = hex_prefix_len(path.len());
+    if len > 1 {
+        len + 1
+    } else {
+        1
+    }
+}
+
+pub fn encode_leaf(out: &mut Vec<u8>, path: &[u8], value: &[u8])
+    total_if { length path.now < 254 }
+    panics_only_if { 254 ≤ length path.now }
+    ensures { length path.now < 110 → out.new ≡ out.old ++ specs.leaf (specs.low path.now) value.now }
+{
+    let payload = encoded_path_len(path) + wire::bytes_len(value);
+    wire::list_header(out, payload);
+    encode_path(out, path, true);
+    wire::bytes(out, value);
+}
+
+pub fn encode_extension(out: &mut Vec<u8>, path: &[u8], child: &NodeRef)
+    total_if { length path.now < 254 }
+    panics_only_if { 254 ≤ length path.now }
+    ensures {
+        length path.now < 110
+        → out.new ≡ out.old ++ specs.extension (specs.low path.now) (specs.embedded child.now)
+    }
+{
+    let payload = encoded_path_len(path) + child.encoded_len();
+    wire::list_header(out, payload);
+    encode_path(out, path, false);
+    child.encode(out);
+}
+
+#[total]
+pub fn encode_branch(out: &mut Vec<u8>, children: &[NodeRef; 16], value: &[u8])
+    ensures { out.new ≡ out.old ++ specs.branch (specs.all_embedded children.now) value.now }
+{
+    let mut payload = wire::bytes_len(value);
+    let mut i: usize = 0;
+    while i < 16 {
+        payload += children[i].encoded_len();
+        i += 1;
+    }
+    wire::list_header(out, payload);
+    i = 0;
+    while i < 16 {
+        children[i].encode(out);
+        i += 1;
+    }
+    wire::bytes(out, value);
+}
+
+pub fn encode_node(out: &mut Vec<u8>, node: &Node) {
+    match node {
+        Node::Leaf { path, value } => encode_leaf(out, path.as_slice(), value),
+        Node::Extension { path, child } => encode_extension(out, path.as_slice(), &child.to_node_ref()),
+        Node::Branch { children, value } => {
+            let mut refs = [NodeRef::empty(); 16];
+            let mut i: usize = 0;
+            while i < 16 {
+                refs[i] = children[i].to_node_ref();
+                i += 1;
+            }
+            encode_branch(out, &refs, value);
+        }
+    }
+}
+
+#[total]
+fn lift<T>(outcome: Result<T, rlp::Error>) -> Result<T, Error>
+    ensures kept { (value : _) → outcome ≡ Ok value → result ≡ Ok value }
+    ensures back { (value : _) → result ≡ Ok value → outcome ≡ Ok value }
+{
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}
+
+#[total]
+fn decode_child<'a>(item: &rlp::Rlp<'a>) -> Result<ChildRef<'a>, Error>
+    ensures empty {
+        item.now.list ≡ false → length item.now.payload ≡ 0 → result ≡ Ok types.node-ChildRef.Empty
+    }
+    ensures hash {
+        item.now.list ≡ false → 0 < length item.now.payload → (child : _) → result ≡ Ok child
+        → child ≡ types.node-ChildRef.Hash item.now.payload
+    }
+    ensures inline {
+        item.now.list ≡ true → (child : _) → result ≡ Ok child
+        → (raw : _) × (child ≡ types.node-ChildRef.Inline raw) × (raw.now ≡ specs.rlp.encoded item.now)
+    }
+{
+    if wire::is_list(item) {
+        let raw = wire::raw(item);
+        if raw.len() >= 32 {
+            return Err(Error::InvalidChild);
+        }
+        return Ok(ChildRef::Inline(raw));
+    }
+    let payload = wire::payload(item);
+    if payload.len() == 0 {
+        return Ok(ChildRef::Empty);
+    }
+    if payload.len() != 32 {
+        return Err(Error::InvalidChild);
+    }
+    let mut hash = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        hash[i] = payload[i];
+        i += 1;
+    }
+    Ok(ChildRef::Hash(hash))
+}
+
+#[total]
+pub fn decode_node<'a>(encoded: &'a [u8]) -> Result<Node<'a>, Error>
+    ensures listed { (node : _) → result ≡ Ok node → (y : List ℕ) × (encoded.now ≡ specs.rlp.sequence y) }
+    ensures forward { (path : _) (child : _) → result ≡ Ok (types.node-Node.Extension path child) → 0 < length path }
+    ensures leaf {
+        (fs : List specs.Framed) → encoded.now ≡ specs.rlp.sequence (specs.frames fs)
+        → (path : _) (value : _) → result ≡ Ok (types.node-Node.Leaf path value)
+        → (length fs ≡ 2) × (specs.is_nibbles path ≡ true)
+          × (get_or fs 0 (false, []) ≡ (false, specs.hp path true))
+          × (get_or fs 1 (false, []) ≡ (false, value.now))
+    }
+    ensures extension {
+        (fs : List specs.Framed) → encoded.now ≡ specs.rlp.sequence (specs.frames fs)
+        → (path : _) (child : _) → result ≡ Ok (types.node-Node.Extension path child)
+        → (length fs ≡ 2) × (specs.is_nibbles path ≡ true)
+          × (get_or fs 0 (false, []) ≡ (false, specs.hp path false))
+          × ((get_or fs 1 (false, [])).0 ≡ false → length (get_or fs 1 (false, [])).1 ≡ 0
+             → child ≡ types.node-ChildRef.Empty)
+          × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1
+             → child ≡ types.node-ChildRef.Hash (get_or fs 1 (false, [])).1)
+          × ((get_or fs 1 (false, [])).0 ≡ true
+             → (raw : _) × (child ≡ types.node-ChildRef.Inline raw)
+               × (raw.now ≡ specs.frame (get_or fs 1 (false, []))))
+    }
+    ensures branch {
+        (fs : List specs.Framed) → encoded.now ≡ specs.rlp.sequence (specs.frames fs)
+        → (children : _) (value : _) → result ≡ Ok (types.node-Node.Branch children value)
+        → (length fs ≡ 17) × (get_or fs 16 (false, []) ≡ (false, value.now))
+          × ((j : ℕ) → j < 16
+             → ((get_or fs j (false, [])).0 ≡ false → length (get_or fs j (false, [])).1 ≡ 0
+                → get_or children j types.node-ChildRef.Empty ≡ types.node-ChildRef.Empty)
+               × ((get_or fs j (false, [])).0 ≡ false → 0 < length (get_or fs j (false, [])).1
+                  → get_or children j types.node-ChildRef.Empty
+                    ≡ types.node-ChildRef.Hash (get_or fs j (false, [])).1)
+               × ((get_or fs j (false, [])).0 ≡ true
+                  → (raw : _) × (get_or children j types.node-ChildRef.Empty ≡ types.node-ChildRef.Inline raw)
+                    × (raw.now ≡ specs.frame (get_or fs j (false, [])))))
+    }
+{
+    let top = lift(wire::decode_exact(encoded))?;
+    let mut cursor = lift(wire::items(&top))?;
+    let mut items = [top; 17];
+    let mut count: usize = 0;
+    loop {
+        match wire::next(&mut cursor) {
+            None => {
+                break;
+            }
+            Some(Err(error)) => {
+                return Err(Error::Rlp(error));
+            }
+            Some(Ok(item)) => {
+                if count == 17 {
+                    return Err(Error::InvalidNode);
+                }
+                items[count] = item;
+                count += 1;
+            }
+        }
+    }
+    if count == 2 {
+        let packed = lift(wire::as_bytes(&items[0]))?;
+        let (path, leaf) = match hex_prefix_decode(packed) {
+            Some(decoded) => decoded,
+            None => {
+                return Err(Error::InvalidPath);
+            }
+        };
+        if leaf {
+            let value = lift(wire::as_bytes(&items[1]))?;
+            if value.len() == 0 {
+                return Err(Error::EmptyValue);
+            }
+            return Ok(Node::Leaf { path, value });
+        }
+        if path.is_empty() {
+            return Err(Error::InvalidPath);
+        }
+        let child = decode_child(&items[1])?;
+        if let ChildRef::Empty = child {
+            return Err(Error::InvalidChild);
+        }
+        return Ok(Node::Extension { path, child });
+    }
+    if count != 17 {
+        return Err(Error::InvalidNode);
+    }
+    let mut children = [ChildRef::Empty; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        children[i] = decode_child(&items[i])?;
+        i += 1;
+    }
+    let value = lift(wire::as_bytes(&items[16]))?;
+    Ok(Node::Branch { children, value })
+}

@@ -1,0 +1,53 @@
+-- The root of a trie whose keys are the positions of a list. Yellow Paper, section 4.3.2 (the transactions root
+-- and the receipts root of a block header): the pair of the item at position k is p(k, v) = (RLP(k), v), and the
+-- root is TRIE of these pairs. Appendix B gives RLP(k) for a number k, appendix D turns the key into nibbles.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, leb, length, ltb, min, take, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+from Rattle.trie.specs.Paths use unpack
+from Rattle.rlp.specs use scalar, string
+from Rattle.trie.specs.Trie use Pair
+from Rattle.trie.specs.Builder use Building, Ready
+from Rattle.trie.specs.Root use Holds, before
+
+-- RLP(k) as nibbles.
+abbrev pub index_key : ℕ → List ℕ
+index_key k = unpack (string (scalar k))
+
+-- (RLP(k), v), (RLP(k + 1), v'), .. for the items v, v', ... An empty item has no pair: a trie holds no empty value.
+abbrev pub indexed : (k : ℕ) → List (List ℕ) → List Pair
+indexed k [] = []
+indexed k (item ∷ rest) =
+  cond (eqb (length item) 0) (indexed (suc k) rest) ((index_key k, item) ∷ indexed (suc k) rest)
+
+-- The pairs of all items with their keys ascending: RLP(1) .. RLP(127) are the bytes 1 .. 127, RLP(0) is the byte
+-- 128, and every longer one begins with a byte above 128.
+abbrev pub by_key : List (List ℕ) → List Pair
+by_key items = indexed 1 (take 127 (drop 1 items)) ++ indexed 0 (take 1 items) ++ indexed 128 (drop 128 items)
+
+-- The position that comes p-th in that order, when `low` is the smaller of 128 and the number of items.
+abbrev pub visit : (low p : ℕ) → ℕ
+visit low p = cond (ltb (suc p) low) (suc p) (cond (eqb (suc p) low) 0 p)
+
+-- The pair of the item at position k, if it has one.
+abbrev pub pick : ℕ → List (List ℕ) → List Pair
+pick k items = indexed k (get_or items k [] ∷ [])
+
+-- The pairs of the first p positions of that order.
+abbrev pub taken : (p : ℕ) → List (List ℕ) → List Pair
+taken zero items = []
+taken (suc p) items = taken p items ++ pick (visit (min (length items) 128) p) items
+
+-- What the builder of `ordered_trie_root_with` holds after q rounds of its loop: the pairs taken so far, and a last
+-- key that is before the key of every position still to come.
+abbrev pub Going : (H : List ℕ → List ℕ) (items : List (List ℕ)) (q : ℕ) (b : Building) → Type 0
+Going H items q b =
+  (q ≤ length items) × Ready b × Holds H (taken q items) b
+  × ((later : ℕ) → q ≤ later → later < length items → b.has_leaf ≡ true
+     → before b.key (index_key (visit (min (length items) 128) later)) ≡ true)
+
+-- I is the pair of a position: (RLP(k), v) for the item v at position k, when v is not empty.
+abbrev pub Listed : List (List ℕ) → Pair → Type 0
+Listed items I =
+  (k : ℕ) × (k < length items) × (I ≡ (index_key k, get_or items k [])) × (0 < length (get_or items k []))

@@ -1,0 +1,2919 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.trie.crate.needs use
+    hash_builder-impl-HashBuilder-push_frame-returns-goal, hash_builder-impl-HashBuilder-flush-returns-then-count-eq0-goal,
+    hash_builder-impl-HashBuilder-flush-loop-i-2-preserved-goal, hash_builder-impl-HashBuilder-flush-returns-goal,
+    hash_builder-impl-HashBuilder-emit-returns-then-len-lt32-goal, hash_builder-impl-HashBuilder-emit-flush-ends-goal,
+    hash_builder-impl-HashBuilder-emit-returns-goal, hash_builder-impl-HashBuilder-attach_leaf-at-ends-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-returns-then-len-eq0-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-emit-ends-goal, hash_builder-impl-HashBuilder-attach_leaf-returns-goal,
+    hash_builder-impl-HashBuilder-pop_branch-returns-goal, hash_builder-impl-HashBuilder-link_branch-emit-ends-goal,
+    hash_builder-impl-HashBuilder-link_branch-returns-goal, proof-impl-ProofNodes-insert-invariant_of-self-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-close_to-ends-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-returns-goal,
+    hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-goal,
+    hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2-goal,
+    hash_builder-impl-HashBuilder-finish_node-link_branch-ends-goal,
+    hash_builder-impl-HashBuilder-finish_node-loop-self-preserved-goal,
+    hash_builder-impl-HashBuilder-finish_node-loop-self-smaller-goal,
+    hash_builder-impl-HashBuilder-close_to-returns-then-shared-len-goal,
+    hash_builder-impl-HashBuilder-close_to-attach_leaf-ends-goal,
+    hash_builder-impl-HashBuilder-close_to-loop-self-init-goal,
+    hash_builder-impl-HashBuilder-close_to-link_branch-ends-goal,
+    hash_builder-impl-HashBuilder-close_to-loop-self-preserved-goal,
+    hash_builder-impl-HashBuilder-close_to-loop-self-smaller-goal,
+    hash_builder-impl-HashBuilder-close_to-returns-goal,
+    hash_builder-impl-HashBuilder-flush-add-allowed-goal,
+    hash_builder-impl-HashBuilder-flush-checked_subslice-inputs-allowed-goal,
+    hash_builder-impl-HashBuilder-flush-hash_batch-allowed-goal,
+    hash_builder-impl-HashBuilder-flush-check_bound-4-allowed-goal,
+    hash_builder-impl-HashBuilder-flush-check_bound-6-allowed-goal,
+    hash_builder-impl-HashBuilder-emit-flush-allowed-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-at-allowed-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-add-allowed-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-checked_subslice-allowed-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-emit-allowed-goal,
+    hash_builder-impl-HashBuilder-link_branch-emit-allowed-goal,
+    hash_builder-impl-HashBuilder-close_to-attach_leaf-allowed-goal,
+    hash_builder-impl-HashBuilder-close_to-link_branch-allowed-goal,
+    hash_builder-impl-HashBuilder-finish_node-link_branch-allowed-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-close_to-allowed-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-check_bound-allowed-goal,
+    proof-impl-ProofNodes-node-add-allowed-goal, proof-impl-ProofNodes-node-checked_subslice-allowed-goal,
+    hash_builder-impl-HashBuilder-push_frame-returns-clause-fresh-goal,
+    hash_builder-impl-HashBuilder-flush-loop-i-preserved-goal,
+    hash_builder-impl-HashBuilder-flush-loop-i-2-init-goal,
+    hash_builder-impl-HashBuilder-flush-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-emit-returns-then-len-lt32-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-emit-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-take_reference-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-attach_leaf-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-pop_branch-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-link_branch-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-close_to-returns-then-shared-len-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-close_to-returns-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2-clause-tracks-goal,
+    hash_builder-impl-HashBuilder-finish_node-loop-self-init-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-returns-clause-tracks-goal,
+    node-impl-NodeRef-encode-returns-goal, proof-impl-ProofNodes-proof_for-node-allowed-goal, node-encode_path-add-allowed-goal, node-encoded_path_len-add-allowed-goal,
+    node-encoded_path_len-returns-clause-bounded-goal, node-encode_branch-loop-i-preserved-goal,
+    node-encode_branch-loop-i-2-preserved-goal, node-encode_branch-returns-goal,
+    nibbles-hex_prefix_decode-loop-i-init-goal, nibbles-hex_prefix_decode-loop-i-preserved-goal,
+    nibbles-joined-returns-clause-fits-goal, nibbles-joined-returns-clause-otherwise-goal,
+    nibbles-impl-Nibbles-extend-returns-clause-state-goal, nibbles-impl-Nibbles-from_key-loop-i-preserved-goal,
+    nibbles-impl-Nibbles-from_key-returns-goal, nibbles-impl-Nibbles-from_nibbles-returns-goal,
+    nibbles-hex_prefix_encode-loop-i-init-goal, nibbles-hex_prefix_encode-loop-i-preserved-goal
+from Rattle.trie.specs.Paths use common_prefix, compare, flag, hp, hp_odd, is_nibbles, low, pairs, starts, unpack
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop-take, drop_of_length-le, take-length, take_of_length-le
+from Rattle.trie.specs.Nodes use embedded, extension, leaf, reference
+from Rattle.trie.crate.proofs.Root use
+    adds_as, is_nibbles_drop, is_nibbles_take, low_same, popped_branch, put_rebuilt, put_to, some_extension, some_leaf
+from Rattle.trie.crate.proofs.Root use
+    attach_shut, drop_after, held_push, relink_shut, relink_shut_fresh, rising, shut_end, shut_root, top_short,
+    top_under
+from Rattle.trie.crate.proofs.Root use holds_first, holds_next
+from Rattle.trie.crate.proofs.Prefix use before_of_cp
+from Rattle.trie.specs.Root use before
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.trie.specs.Builder use Building, Closable, Closing, Kept, Linkable, Moved, Open, Placed, Popped, Pushed, Queued, Ready, Sound, depths, ends
+from Rattle.trie.specs.Stack use below, capped, ladder
+from Rattle.trie.crate.proofs.Builder use
+    depth_at, depths_grown, depths_kept, depths_swapped, moved_after, popped, queue_grown, queued_at, relinked, Closed, close_step, closed, closing_start, common_prefix_le_right, finish_step, leaf_added, leaf_first, lowered, opening, under_none,
+    under_top, valued, sound_again, sound_longer, top_below, steps_at, steps_put, steps_set, steps_take, take_at,
+    take_set_before, take_set_next
+from Rattle.trie.crate.proofs.Stack use
+    below_append, below_at, below_more, below_take, capped_append, capped_at, capped_more, capped_take, ladder_at,
+    ladder_below, ladder_higher, ladder_lower, ladder_push, ladder_step, ladder_take, ladder_tighten, capped_insert,
+    map_at, map_insert
+from Rattle.trie.crate.proofs.Trie use common_prefix_le
+from Rattle.trie.specs.Root use
+    Adds, Alike, Drops, Flushing, Grown, Held, Holds, Hung, Low, Put, RealAll, RealBut, Shut, blank, bound, depth_of, floor, kid,
+    kin, near, node, opened, ordered, queue_ok, queued, settle, vacant
+from Rattle.trie.crate.proofs.Root use
+    alike_put, alike_refl, alike_same, alike_trans, drop_one_more, flush_end, flush_start, flush_step, grown_attach,
+    grown_first, grown_next, grown_push, grown_push_end, grown_relink, grown_relink_fresh, low_fill, low_next,
+    low_pop, low_push, low_snoc, low_vacant, pushed_fresh, put_alike, put_as, put_inline, put_queued,
+    queue_ok_keep, queue_ok_pop, queue_ok_set, queue_ok_snoc, real_all_but, real_all_keep, real_keep, real_push,
+    root_leaf, root_top, settle_beyond, settle_idle, take_one_more, get_or_at, hashed_ref, queue_ok_at, mask_set
+from Rattle.trie.crate.proofs.Builder use map_snoc
+from Rattle.trie.specs.Nodes use keccak
+from Rattle.trie.crate.proofs.Nodes use all_embedded_append, embedded_hash, embedded_short, length_embedded, string_hp
+from Rattle.trie.crate.proofs.Paths use
+    common_prefix_self, common_prefix_whole, compare_differs, compare_prefix, first_odd, hp_even_start, hp_odd_start,
+    is_nibbles_append, is_nibbles_low, length_hp, low_append, mask, not_nibbles, pair_byte, pairs_next,
+    length_low, starts_is, unpack_append, written_two, flag_bits, hp_shape, hp_two, pairs_two
+from Rattle.trie.crate.needs use
+    ordered-ordered_trie_root_with-loop-position-init-goal, ordered-ordered_trie_root_with-loop-position-preserved-goal,
+    ordered-ordered_trie_root_with-returns-then-is_err-goal,
+    ordered-ordered_trie_root_with-returns-then-is_err-clause-root-goal,
+    ordered-ordered_trie_root_with-returns-then-is_err-clause-blank-goal,
+    ordered-ordered_trie_root_with-returns-clause-root-goal, ordered-ordered_trie_root_with-returns-clause-blank-goal,
+    ordered-ordered_trie_root_with-returns-then-is_err-clause-set-goal,
+    ordered-ordered_trie_root_with-returns-clause-set-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-returns-then-shared-len-clause-accepts-goal,
+    hash_builder-impl-HashBuilder-add_leaf_path-returns-then-next-previous-clause-accepts-goal
+from Rattle.trie.crate.proofs.Prefix use before_step
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from Rattle.rlp.specs use scalar, string
+from Rattle.trie.specs.Ordered use Going, by_key, index_key, taken, visit
+from Rattle.trie.crate.proofs.Order use
+    at_mapped, before_short, going_add, going_end, going_order, going_skip, going_start, holds_none, key_ready,
+    length_mapped
+
+from Rattle.trie.crate.needs use
+    node-decode_node-loop-cursor-preserved-goal, node-decode_node-returns-then-leaf-clause-listed-goal,
+    node-decode_node-returns-then-count-eq2-clause-listed-goal, node-decode_node-returns-clause-listed-goal,
+    node-decode_node-returns-then-leaf-clause-leaf-goal, node-decode_node-returns-then-count-eq2-clause-extension-goal,
+    node-decode_node-loop-i-preserved-goal, node-decode_node-returns-clause-branch-goal
+from Rattle.trie.types use node-ChildRef
+from Rattle.trie.specs.Lookup use Framed, frame, frames
+from Rattle.rlp.specs use sequence
+from Rattle.trie.crate.proofs.Reads use encoded_is, framed_is, frames_all, frames_done, frames_step, get_found, upto_set
+
+from Rattle.trie.crate.needs use
+    proof-verify_proof-returns-then-same_hash-clause-absent-goal,
+    proof-verify_proof-loop-used-init-goal,
+    proof-verify_proof-loop-raw-init-goal,
+    proof-verify_proof-returns-then-same_path-clause-present-goal,
+    proof-verify_proof-returns-in-Leaf-clause-absent-goal,
+    proof-verify_proof-returns-then-not-starts_with-clause-absent-goal,
+    proof-verify_proof-returns-then-len-eq0-2-clause-absent-goal,
+    proof-verify_proof-returns-then-at-len-clause-present-goal,
+    proof-verify_proof-check_bound-in-Branch-2-allowed-goal,
+    proof-verify_proof-returns-in-Empty-clause-absent-goal,
+    proof-verify_proof-loop-raw-preserved-goal,
+    proof-verify_proof-loop-used-preserved-goal
+from Rattle.trie.specs.Lookup use Clash, Due, On, Sized, Standing, held, nibble_keys, root_of
+from Rattle.trie.specs.Trie use Pair
+from Rattle.trie.crate.proofs.Walk use
+    Onward, due_step, empty_proof, on_frames, read_branch, read_ext, read_leaf, standing_listed, start_due,
+    walk_frames
+from Rattle.trie.crate.proofs.Reads use empty_of, false_or_true, starts_fits, zero_or_more
+from Rattle.trie.crate.proofs.Root use nibble_at
+
+from Rattle.trie.crate.needs use
+    wire-decode_exact-returns-clause-list-goal,
+    wire-next-returns-clause-ends-goal,
+    wire-next-returns-clause-string-goal,
+    wire-next-returns-clause-list-goal,
+    wire-as_bytes-returns-clause-string-goal,
+    wire-bytes_len-returns-clause-bounded-goal,
+    wire-same_hash-loop-i-preserved-goal
+use Rattle.rlp.specs as rlp
+from Rattle.trie.crate.proofs.Positions use set_root
+from Rattle.trie.crate.proofs.Hash use blank_hash, keccak_sized
+from Rattle.trie.specs.Trie use empty_root
+from Rattle.trie.crate.proofs.Wire use
+    frame_none, frame_read, option_cases, payload_small, result_cases, same_step, string_bounded
+
+pub mod Paths
+pub mod Nodes
+pub mod Trie
+pub mod Stack
+pub mod Builder
+pub mod Prefix
+pub mod Order
+pub mod Root
+pub mod Shapes
+pub mod Walk
+pub mod Reads
+pub mod Wire
+pub mod Hash
+pub mod Sets
+pub mod Positions
+
+pub ruleset default_tactic = (auto, with_elements, drop_next, drop_of_length-le, append_assoc, append-nil, starts_is, common_prefix_self, common_prefix_whole,
+    compare_differs, compare_prefix, length_hp, is_nibbles_append, is_nibbles_low, low_append, unpack_append,
+    not_nibbles, written_next, take_next, mask, all_embedded_append, length_embedded, length_low, take-length)
+
+pub nibbles-hex_prefix_encode-loop-i-init {𝓁} : nibbles-hex_prefix_encode-loop-i-init-goal {𝓁}
+nibbles-hex_prefix_encode-loop-i-init known =
+  let flag_is : known.if-leaf.flag ≡ cond known.args.leaf 32 0 =
+    elim known.if-leaf.branch [ inl f ↦ grind only (f.if-leaf.is, f.flag-is) | inr f ↦ grind only (f.if-leaf.is, f.flag-is) ] in
+  let len_is = known.len.ensures.value in
+  elim known.if-rem-eq1.branch [
+    inl way ↦
+      let first = first_odd known.if-leaf.flag way.element-path.value known.args.leaf flag_is in
+      let odd : length known.args.path.now % 2 ≡ 1 = omega (len_is, way.if-rem-eq1.is) in
+      let start = hp_odd_start known.args.path.now known.args.leaf way.element-path.value odd way.element-path.is in
+      let bound = at_bound known.args.path.now 0 way.element-path.is in
+      (omega (way.i-is, bound), omega (way.i-is, odd, bound),
+       grind only (way.i-is, way.out-is, way.push.ensures.value, first, start, append_assoc))
+  | inr way ↦
+      let even : length known.args.path.now % 2 ≡ 0 = omega (len_is, way.if-rem-eq1.is) in
+      let start = hp_even_start known.args.path.now known.args.leaf even in
+      (omega (way.i-is), omega (way.i-is, even),
+       grind only (way.i-is, way.out-is, way.push-else-rem-eq1.ensures.value, flag_is, start, append_assoc))
+  ]
+
+pub nibbles-hex_prefix_encode-loop-i-preserved {𝓁} : nibbles-hex_prefix_encode-loop-i-preserved-goal {𝓁}
+nibbles-hex_prefix_encode-loop-i-preserved known =
+  let a = known.element-path.value in
+  let b = known.element-path-2.value in
+  let step = pairs_next known.args.path.now known.loop-i.i a b known.element-path.is known.element-path-2.is in
+  let byte = pair_byte a b in
+  let bound = at_bound known.args.path.now (known.loop-i.i + 1) known.element-path-2.is in
+  (omega (known.i.is, bound), omega (known.i.is, bound, known.loop-i.invariant.1),
+   grind only (known.i.is, known.push-2.ensures.value, known.loop-i.invariant.2, step, byte, append_assoc))
+
+pub nibbles-impl-Nibbles-from_key-loop-i-preserved {𝓁} : nibbles-impl-Nibbles-from_key-loop-i-preserved-goal {𝓁}
+nibbles-impl-Nibbles-from_key-loop-i-preserved known =
+  let k = known.element-key.value in
+  let ns = known.loop-i.out-nibbles in
+  let i = known.loop-i.i in
+  let inv = known.loop-i.invariant in
+  let bound = at_bound known.args.key.now i known.element-key.is in
+  let fits : 2 * i + 1 < length ns =
+    omega (inv.1, bound, known.len.ensures.value, known.if-mul-gt64.is) in
+  let two = written_two ns i (k / (2 ^ 4)) (bit_and k 15) fits in
+  let next = take_next known.args.key.now i known.element-key.is in
+  let un = unpack_append (take i known.args.key.now) [ k ] in
+  let both = is_nibbles_append (take (2 * i) ns) [ k / (2 ^ 4), bit_and k 15 ] in
+  (omega (known.i.is, bound), grind only (inv.1, lengths),
+   grind only (known.i.is, two, next, un, inv.2, mask k),
+   grind only (known.i.is, two, inv.3, both, mask k, known.ranges-key.value))
+
+pub nibbles-impl-Nibbles-from_key-returns {𝓁} : nibbles-impl-Nibbles-from_key-returns-goal {𝓁}
+nibbles-impl-Nibbles-from_key-returns known =
+  let inv = known.loop-i.invariant in
+  let key = known.args.key.now in
+  let done : known.loop-i.i ≡ length key = omega (inv.0, known.loop-i-test.is, known.len-2.ensures.value) in
+  grind only (done, inv.2, take-length key, known.len-3.ensures.value, known.len.ensures.value, known.if-mul-gt64.is)
+
+pub nibbles-impl-Nibbles-from_nibbles-returns {𝓁} : nibbles-impl-Nibbles-from_nibbles-returns-goal {𝓁}
+nibbles-impl-Nibbles-from_nibbles-returns known =
+  let inv = known.loop-i.invariant in
+  let path = known.args.path.now in
+  let done : known.loop-i.i ≡ length path = omega (inv.0, known.loop-i-test.is, known.len-2.ensures.value) in
+  grind only (done, inv.2, inv.3, take-length path, known.len-3.ensures.value, known.len.ensures.value,
+    known.if-len-gt64.is)
+
+pub nibbles-impl-Nibbles-extend-returns-clause-state {𝓁} : nibbles-impl-Nibbles-extend-returns-clause-state-goal {𝓁}
+nibbles-impl-Nibbles-extend-returns-clause-state known =
+  let inv = known.loop-i.invariant in
+  let path = known.args.path.now in
+  let done : known.loop-i.i ≡ length path = omega (inv.0, known.loop-i-test.is, known.len-2-2.ensures.value) in
+  grind only (done, inv.3, take-length path, known.len-3.ensures.value, known.len-2.ensures.value,
+    known.if-len-sub.is, known.end-self, known.invariant_of-self.fits, known.len.is)
+
+pub nibbles-joined-returns-clause-fits {𝓁} : nibbles-joined-returns-clause-fits-goal {𝓁}
+nibbles-joined-returns-clause-fits known fits =
+  grind only (known.new-out.ensures.value, known.extend.ensures.value, known.extend.ensures.state,
+    known.extend-2.ensures.value, known.extend-2.ensures.state, length_low known.args.head.now, fits, lengths)
+
+pub nibbles-joined-returns-clause-otherwise {𝓁} : nibbles-joined-returns-clause-otherwise-goal {𝓁}
+nibbles-joined-returns-clause-otherwise known long =
+  grind only (known.new-out.ensures.value, known.extend.ensures.value, known.extend.ensures.state,
+    known.extend-2.ensures.value, known.extend-2.ensures.state, length_low known.args.head.now, long, lengths)
+
+pub nibbles-hex_prefix_decode-loop-i-init {𝓁} : nibbles-hex_prefix_decode-loop-i-init-goal {𝓁}
+nibbles-hex_prefix_decode-loop-i-init known =
+  let e = known.element-encoded.value in
+  let enc = known.args.encoded.now in
+  let f = known.flag.result in
+  let bits = flag_bits f known.if-flag-gt3.is in
+  let bound = at_bound enc 0 known.element-encoded.is in
+  let split = drop_next enc 0 known.element-encoded.is in
+  let m = mask e in
+  let count_is = known.count.is in
+  let len_is = known.len-2.ensures.value in
+  elim known.if-odd-2.branch [
+    inl way ↦
+      let oddv : known.if-odd.value ≡ 1 =
+        elim known.if-odd.branch [
+          inl o ↦ o.value-is
+        | inr o ↦ absurd (grind only (o.if-odd.is, way.if-odd-2.is))
+        ] in
+      let out_is : known.if-odd-2.out ≡ [ e % 16 ] =
+        grind only (way.out-is, way.push.ensures.value, way.push.ensures.state, known.new-out.ensures.value, m) in
+      let parity : f % 2 ≡ 1 = grind only (way.if-odd-2.is, known.odd.is, bits.0) in
+      (omega, omega bound, grind only (out_is, oddv, count_is, len_is, bound), known.if-count-gt64.is,
+       grind only (out_is),
+       grind only (out_is, split, known.leaf.is, bits.1, parity, known.flag.is, known.if-flag-gt3.is))
+  | inr way ↦
+      let oddv : known.if-odd.value ≡ 0 =
+        elim known.if-odd.branch [
+          inl o ↦ absurd (grind only (o.if-odd.is, way.if-odd-2.is))
+        | inr o ↦ o.value-is
+        ] in
+      let out_is : known.if-odd-2.out ≡ [] = grind only (way.out-is, known.new-out.ensures.value) in
+      let parity : f % 2 ≡ 0 = grind only (way.if-odd-2.is, known.odd.is, bits.0, known.if-flag-gt3.is) in
+      (omega, omega bound, grind only (out_is, oddv, count_is, len_is, bound), known.if-count-gt64.is,
+       grind only (out_is),
+       grind only (out_is, split, known.leaf.is, bits.1, parity, known.flag.is, known.if-flag-gt3.is,
+         way.if-encoded-ne0.is, m))
+  ]
+
+pub nibbles-hex_prefix_decode-loop-i-preserved {𝓁} : nibbles-hex_prefix_decode-loop-i-preserved-goal {𝓁}
+nibbles-hex_prefix_decode-loop-i-preserved known =
+  let enc = known.args.encoded.now in
+  let b = known.element-encoded-2.value in
+  let i = known.loop-i.i in
+  let inv = known.loop-i.invariant in
+  let out = known.loop-i.out in
+  let two = hp_two out known.leaf.result (b / (2 ^ 4)) (bit_and b 15) in
+  let next = drop_next enc i known.element-encoded-2.is in
+  let m = mask b in
+  let small = known.ranges-encoded-2.value in
+  let bound = at_bound enc i known.element-encoded-2.is in
+  let both = is_nibbles_append out [ b / (2 ^ 4), bit_and b 15 ] in
+  let out_is : known.borrow-push-3.new ≡ out ++ [ b / (2 ^ 4), bit_and b 15 ] =
+    grind only (known.push-2.ensures.value, known.push-2.ensures.state, known.push-3.ensures.value,
+      known.push-3.ensures.state, inv.2, inv.3, bound, m, small, lengths, append_assoc) in
+  (omega (known.i.is), omega (known.i.is, bound), grind only (out_is, known.i.is, inv.2, bound, lengths), inv.3,
+   grind only (out_is, both, inv.4, m, small), grind only (out_is, two, next, inv.5, known.i.is, m, append_assoc))
+
+pub node-impl-NodeRef-encode-returns {𝓁} : node-impl-NodeRef-encode-returns-goal {𝓁}
+node-impl-NodeRef-encode-returns known =
+  let me = known.fields_of-self.is in
+  let fits = known.invariant_of-self.fits in
+  let bytes = known.fields_of-self.bytes in
+  let full = known.ranges-fields_of-self.self-bytes-length in
+  elim known.if-len-eq0.branch [
+    inl a ↦ grind (me, fits, full, a.if-len-eq0.is, a.push.ensures.value)
+  | inr a ↦ elim a.if-len-eq32.branch [
+      inl b ↦
+        let app = equal_appends b.extend_from_slice.ensures.value in
+        grind only (me, full, b.if-len-eq32.is, b.push-then-len-eq32.ensures.value, app, take-length bytes,
+          embedded_hash bytes full, append_assoc)
+    | inr b ↦
+        let app = equal_appends b.extend_from_slice-else-len-eq32.ensures.value in
+        let stored = take known.fields_of-self.len bytes in
+        let size : length stored ≡ known.fields_of-self.len = grind only (lengths, fits, full) in
+        let short = embedded_short stored (omega (size, a.if-len-eq0.is)) (omega (size, fits, b.if-len-eq32.is)) in
+        grind only (me, b.checked_subslice.ensures.picks, app, short)
+    ]
+  ]
+
+pub node-encode_path-add-allowed {𝓁} : node-encode_path-add-allowed-goal {𝓁}
+node-encode_path-add-allowed known over =
+  let path = known.args.path.now in
+  let size = known.hex_prefix_len-len.ensures.value path known.args.leaf (sym known.len.ensures.value) in
+  grind only (size, length_hp path known.args.leaf, over)
+
+pub node-encoded_path_len-add-allowed {𝓁} : node-encoded_path_len-add-allowed-goal {𝓁}
+node-encoded_path_len-add-allowed known over =
+  let path = known.args.path.now in
+  let size = known.hex_prefix_len-len.ensures.value path true (sym known.len.ensures.value) in
+  grind (size, length_hp path true, over, known.ranges.path-length, known.target-width)
+
+pub node-encoded_path_len-returns-clause-bounded {𝓁} : node-encoded_path_len-returns-clause-bounded-goal {𝓁}
+node-encoded_path_len-returns-clause-bounded known =
+  let path = known.args.path.now in
+  let size = known.hex_prefix_len-len.ensures.value path true (sym known.len.ensures.value) in
+  let long = length_hp path true in
+  elim known.if-len-gt1.branch [
+    inl way ↦ omega (size, long, way.value-is)
+  | inr way ↦ omega (way.value-is)
+  ]
+
+pub node-encode_branch-loop-i-preserved {𝓁} : node-encode_branch-loop-i-preserved-goal {𝓁}
+node-encode_branch-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let x = known.element-children.value in
+  let cs = known.args.children.now in
+  let next = take_next cs known.loop-i.i known.element-children.is in
+  let split = all_embedded_append (take known.loop-i.i cs) [ x ] in
+  let small = length_embedded x known.encoded_len.ensures.valid in
+  (omega (known.i.is, known.loop-i-test.is),
+   grind only (known.i.is, known.payload.is, inv.1, known.encoded_len.ensures.value, next, split, lengths, append-nil),
+   omega (known.i.is, known.payload.is, inv.2, known.encoded_len.ensures.value, small))
+
+pub node-encode_branch-loop-i-2-preserved {𝓁} : node-encode_branch-loop-i-2-preserved-goal {𝓁}
+node-encode_branch-loop-i-2-preserved known =
+  let inv = known.loop-i-2.invariant in
+  let x = known.element-children.value in
+  let cs = known.args.children.now in
+  let next = take_next cs known.loop-i-2.i known.element-children.is in
+  let split = all_embedded_append (take known.loop-i-2.i cs) [ x ] in
+  (omega (known.i.is, known.loop-i-2-test.is),
+   grind only (known.i.is, inv.1, known.encode.ensures.value, next, split, append_assoc, append-nil))
+
+pub node-encode_branch-returns {𝓁} : node-encode_branch-returns-goal {𝓁}
+node-encode_branch-returns known =
+  let inv = known.loop-i.invariant in
+  let inv2 = known.loop-i-2.invariant in
+  let cs = known.args.children.now in
+  let all : take known.loop-i.i cs ≡ cs =
+    grind only (take-length cs, inv.0, known.loop-i-test.is, known.ranges.children-length) in
+  let all2 : take known.loop-i-2.i cs ≡ cs =
+    grind only (take-length cs, inv2.0, known.loop-i-2-test.is, known.ranges.children-length) in
+  grind only (all, all2, inv.1, inv2.1, known.bytes.ensures.value, lengths, append_assoc)
+
+pub hash_builder-impl-HashBuilder-push_frame-returns {𝓁} : hash_builder-impl-HashBuilder-push_frame-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-push_frame-returns known =
+  let fs = known.fields_of-self.frames in
+  let n = known.fields_of-self.«open» in
+  let was = known.fields_of-self.is in
+  let now = known.end-self in
+  let opened = known.invariant_of-self.opened in
+  let len_is = known.len.ensures.value in
+  elim known.if-open-len.branch [
+    inl way ↦
+      let full : n ≡ length fs = grind only (way.if-open-len.is, len_is) in
+      let ds = depths_grown fs way.borrow-push.new _ n full way.push.ensures.value in
+      grind (was, now, way.self-frames-is, way.push.ensures.value, ds, lengths)
+  | inr way ↦
+      let inside : n < length fs = omega (way.if-open-len.is, len_is, opened) in
+      let before : way.deref_mut.result.old ≡ fs = way.deref_mut.ensures.before in
+      let after : way.deref_mut.result.new ≡ way.borrow-deref_mut.new = way.deref_mut.ensures.after in
+      let swapped : way.borrow-deref_mut.new ≡ set fs n way.borrow-frame.new = grind only (before, after, way.end-value) in
+      let ds = depths_swapped fs way.borrow-deref_mut.new way.borrow-frame.new n inside swapped in
+      grind (was, now, way.self-frames-is, swapped, way.end-frame, ds, lengths)
+  ]
+
+pub hash_builder-impl-HashBuilder-flush-returns-then-count-eq0 {𝓁} : hash_builder-impl-HashBuilder-flush-returns-then-count-eq0-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-returns-then-count-eq0 known sound =
+  grind (known.end-self, known.fields_of-self.is, known.if-count-eq0.is, sound)
+
+pub hash_builder-impl-HashBuilder-flush-loop-i-2-preserved {𝓁} : hash_builder-impl-HashBuilder-flush-loop-i-2-preserved-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-loop-i-2-preserved known =
+  let inv = known.loop-i-2.invariant in
+  let before : known.deref_mut.result.old ≡ known.loop-i-2.self-frames = known.deref_mut.ensures.before in
+  let after : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let same : known.borrow-frame.new.depth ≡ known.element-value.value.depth =
+    grind (known.end-frame, known.fields_of-frame.is) in
+  let kept = steps_put known.deref_mut.result.old known.deref_mut.result.new known.fields_of-item.frame
+    known.borrow-frame.new known.element-value.value known.element-value.is known.end-value-2 same in
+  (grind only (before, after, kept.1, inv.0), grind only (before, after, kept.0, inv.1),
+   λ sound ok.
+     let old = known.args.self.old in
+     let was = known.fields_of-self.is in
+     let pend = known.fields_of-self.pending in
+     let count = known.fields_of-self.pending_len in
+     let buf = known.fields_of-self.buf in
+     let i = known.loop-i-2.i in
+     let item = known.element-self-pending.value in
+     let fs = known.loop-i-2.self-frames in
+     let f = known.element-value.value in
+     let g = known.borrow-frame.new in
+     let h = known.element-hashes.value in
+     let test = known.loop-i-2-test.is in
+     let queue_is : old.queue ≡ take count pend = grind (was) in
+     let found = take_at pend count i item test known.element-self-pending.is in
+     let in_queue : get_elem? old.queue i ≡ Some item = grind only (queue_is, found) in
+     let at = queued_at old pend count i item queue_is test known.element-self-pending.is sound in
+     let facts = queue_ok_at old.frames old.live old.queue i item ok in_queue in
+     let exit : known.loop-i.i ≡ count = omega (known.loop-i.invariant.0, known.loop-i-test.is) in
+     let outs : known.borrow.new ≡ map (λ q. keccak (queued buf q)) (take count pend) =
+       grind (known.hash_batch.ensures.value, known.checked_subslice.ensures.picks,
+         known.checked_subslice-2.ensures.picks, known.loop-i.invariant.1, exit, lengths,
+         known.ranges-loop-i.inputs-length, known.invariant_of-self.batch) in
+     let mapped = map_at (λ q. keccak (queued buf q)) (take count pend) i item found in
+     let lent = known.checked_subslice-2.ensures.picks in
+     let whole : known.borrow-checked_subslice.new ≡ known.borrow.new ++ drop count (replicate 16 (replicate 32 0)) =
+       grind only (lent.1, known.end-value) in
+     let full : length known.borrow.new ≡ count =
+       grind (known.borrow.length, lent.0, lengths, known.invariant_of-self.batch) in
+     let front = at_front known.borrow.new (drop count (replicate 16 (replicate 32 0))) i (omega (full, test)) in
+     let got : get_elem? known.borrow.new i ≡ Some h = grind only (whole, front, known.element-hashes.is) in
+     let h_is : h ≡ keccak (queued buf item) = grind only (outs, mapped, got) in
+     let hashed = hashed_ref keccak old.buf item known.hash-children.result
+       (grind (known.hash-children.ensures.value, known.ranges-hashes.value-length))
+       (grind (h_is, known.hash-children.ensures.value, was)) facts.0 (grind (at.2)) in
+     let step = flush_step keccak old fs known.borrow-deref_mut.new (drop (suc i) old.queue) item f g
+       known.hash-children.result
+       (subst (λ r. Flushing keccak old fs r) (drop_one_more old.queue i item in_queue) (inv.2 sound ok))
+       (get_or_at fs item.frame f blank (grind (known.element-value.is, before, known.fields_of-item.is)))
+       (grind (known.check_bound-4.ensures.value, before, known.fields_of-item.is))
+       (grind (known.fields_of-frame.is, known.ranges-fields_of-frame.frame-children-length,
+         known.check_bound-6.ensures.value, known.fields_of-item.is))
+       (grind (before, after, known.end-value-2, known.fields_of-item.is))
+       (grind (known.end-frame, known.fields_of-frame.is)) (grind (known.end-frame, known.fields_of-frame.is))
+       (grind (known.end-frame, known.fields_of-frame.is, known.fields_of-item.is)) hashed in
+     let next : suc i ≡ known.i.result = omega (known.i.is) in
+     subst (λ k. Flushing keccak old known.borrow-deref_mut.new (drop k old.queue)) next step)
+
+pub hash_builder-impl-HashBuilder-flush-returns {𝓁} : hash_builder-impl-HashBuilder-flush-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-returns known sound =
+  let inv = known.loop-i-2.invariant in
+  let ds = depths_kept known.loop-i-2.self-frames known.fields_of-self.frames known.fields_of-self.«open» inv.1 in
+  grind (known.end-self, known.fields_of-self.is, known.clear.ensures.empties, inv.0, ds, sound)
+
+pub hash_builder-impl-HashBuilder-emit-returns-then-len-lt32 {𝓁} : hash_builder-impl-HashBuilder-emit-returns-then-len-lt32-goal {𝓁}
+hash_builder-impl-HashBuilder-emit-returns-then-len-lt32 known placed =
+  let fs = known.fields_of-self.frames in
+  let before : known.deref_mut.result.old ≡ fs = known.deref_mut.ensures.before in
+  let after : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let kept = steps_put known.deref_mut.result.old known.deref_mut.result.new known.args.frame _
+    known.element-value.value known.element-value.is known.end-value (grind (known.fields_of-value.is)) in
+  let ds = depths_kept known.borrow-deref_mut.new fs known.fields_of-self.«open» (grind only (kept.0, before, after)) in
+  grind (known.end-self, known.fields_of-self.is, known.truncate.ensures.keeps, known.len.ensures.value,
+    known.sub-len.passed, kept.1, before, after, ds, placed, lengths)
+
+pub hash_builder-impl-HashBuilder-emit-flush-ends {𝓁} : hash_builder-impl-HashBuilder-emit-flush-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-emit-flush-ends known placed =
+  let fs = known.fields_of-self.frames in
+  let was = known.fields_of-self.is in
+  let pl = known.fields_of-self.pending_len in
+  let e : Queued = record {
+    frame = known.args.frame; nibble = known.args.nibble; start = known.args.start; len = known.len-2.result } in
+  let mid : Building = record {
+    frames = known.borrow-deref_mut-2.new; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.fields_of-self.shallowest; buf = known.fields_of-self.buf;
+    queue = take (pl + 1) (set known.fields_of-self.pending pl e); targets = length known.fields_of-self.targets } in
+  let before : known.deref_mut-2.result.old ≡ fs = known.deref_mut-2.ensures.before in
+  let after : known.deref_mut-2.result.new ≡ known.borrow-deref_mut-2.new = known.deref_mut-2.ensures.after in
+  let kept = steps_put known.deref_mut-2.result.old known.deref_mut-2.result.new known.args.frame _
+    known.element-value.value known.element-value.is known.end-value (grind (known.fields_of-value-2.is)) in
+  let ds = depths_kept known.borrow-deref_mut-2.new fs known.fields_of-self.«open» (grind only (kept.0, before, after)) in
+  let room : pl < length known.fields_of-self.pending =
+    omega (known.check_bound-2.ensures.value, known.ranges-fields_of-self.self-pending-length) in
+  let grown = take_set_next known.fields_of-self.pending pl e room in
+  let same : Kept known.args.self.old mid = grind (was) in
+  let live : mid.live ≡ known.args.self.old.live = grind (was) in
+  let steps : depths mid ≡ depths known.args.self.old = grind (was, ds) in
+  let sound : Sound mid =
+    queue_grown known.args.self.old mid e placed.0 same live (grind (was, kept.1, before, after)) steps
+      (grind (was)) (grind (was, grown)) (grind (was, placed)) placed.4
+      (grind (was, known.len-2.is, known.len.ensures.value, known.sub-len.passed)) in
+  sound
+
+pub hash_builder-impl-HashBuilder-emit-returns {𝓁} : hash_builder-impl-HashBuilder-emit-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-emit-returns known placed =
+  let fs = known.fields_of-self.frames in
+  let was = known.fields_of-self.is in
+  let pl = known.fields_of-self.pending_len in
+  let e : Queued = record {
+    frame = known.args.frame; nibble = known.args.nibble; start = known.args.start; len = known.len-2.result } in
+  let mid : Building = record {
+    frames = known.borrow-deref_mut-2.new; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.fields_of-self.shallowest; buf = known.fields_of-self.buf;
+    queue = take (pl + 1) (set known.fields_of-self.pending pl e); targets = length known.fields_of-self.targets } in
+  let before : known.deref_mut-2.result.old ≡ fs = known.deref_mut-2.ensures.before in
+  let after : known.deref_mut-2.result.new ≡ known.borrow-deref_mut-2.new = known.deref_mut-2.ensures.after in
+  let kept = steps_put known.deref_mut-2.result.old known.deref_mut-2.result.new known.args.frame _
+    known.element-value.value known.element-value.is known.end-value (grind (known.fields_of-value-2.is)) in
+  let ds = depths_kept known.borrow-deref_mut-2.new fs known.fields_of-self.«open» (grind only (kept.0, before, after)) in
+  let room : pl < length known.fields_of-self.pending =
+    omega (known.check_bound-2.ensures.value, known.ranges-fields_of-self.self-pending-length) in
+  let grown = take_set_next known.fields_of-self.pending pl e room in
+  let same : Kept known.args.self.old mid = grind (was) in
+  let live : mid.live ≡ known.args.self.old.live = grind (was) in
+  let steps : depths mid ≡ depths known.args.self.old = grind (was, ds) in
+  let sound : Sound mid =
+    queue_grown known.args.self.old mid e placed.0 same live (grind (was, kept.1, before, after)) steps
+      (grind (was)) (grind (was, grown)) (grind (was, placed)) placed.4
+      (grind (was, known.len-2.is, known.len.ensures.value, known.sub-len.passed)) in
+  elim known.if-pending_len-eq16.branch [
+    inl way ↦
+      let flushed = way.flush.ensures.value sound in
+      let moved = moved_after known.args.self.old mid way.borrow-flush.new same live steps flushed.0 in
+      grind only (moved, way.self-is, known.end-self)
+  | inr way ↦
+      let short : length mid.queue < 16 =
+        grind (known.check_bound-2.ensures.value, way.if-pending_len-eq16.is, grown, lengths) in
+      grind (sound, short, same, live, steps, way.self-is, known.end-self)
+  ]
+
+pub hash_builder-impl-HashBuilder-attach_leaf-at-ends {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-at-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-at-ends known pre =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let seen : known.deref.result.now ≡ known.fields_of-self.frames = known.deref.ensures.value in
+  let found : get_elem? old.frames known.frame.result ≡ Some known.element-value.value =
+    grind (was, seen, known.element-value.is) in
+  let top = top_below old known.frame.result known.element-value.value
+    (grind (was, known.frame.is, known.sub-frame.passed)) found (pre.0).2 in
+  grind (top, known.fields_of-value.is, was)
+
+pub hash_builder-impl-HashBuilder-attach_leaf-returns-then-len-eq0 {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-returns-then-len-eq0-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-returns-then-len-eq0 known ready some =
+  let fs = known.fields_of-self.frames in
+  let before : known.deref_mut.result.old ≡ fs = known.deref_mut.ensures.before in
+  let after : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let kept = steps_put known.deref_mut.result.old known.deref_mut.result.new known.frame.result _
+    known.element-value-2.value known.element-value-2.is known.end-value (grind (known.fields_of-value-2.is)) in
+  let ds = depths_kept known.borrow-deref_mut.new fs known.fields_of-self.«open» (grind only (kept.0, before, after)) in
+  grind (known.end-self, known.fields_of-self.is, kept.1, before, after, ds, ready, lengths)
+
+pub hash_builder-impl-HashBuilder-attach_leaf-emit-ends {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-emit-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-emit-ends known pre =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let ready = pre.0 in
+  let mid : Building = record {
+    frames = known.fields_of-self.frames; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.fields_of-self.shallowest; buf = known.borrow-encode_leaf.new;
+    queue = take known.fields_of-self.pending_len known.fields_of-self.pending;
+    targets = length known.fields_of-self.targets } in
+  let mid_is : known.if-sub-ge32.self ≡ mid =
+    elim known.if-sub-ge32.branch [
+      inl way ↦ grind only (way.self-is, way.retain.ensures.value)
+    | inr way ↦ way.self-is
+    ] in
+  let same : Kept old mid = grind (was) in
+  let live : mid.live ≡ old.live = grind (was) in
+  let steps : depths mid ≡ depths old = grind (was) in
+  let sound : Sound mid =
+    sound_longer old mid ready.0 same live (grind (was)) (grind (was))
+      (grind (was, known.len-start.ensures.value, known.len-2.ensures.value, known.sub.passed)) in
+  let placed : Placed known.len-start.result known.frame.result known.nibble.result mid =
+    (sound, grind (known.len-start.ensures.value, known.len-2.ensures.value, known.sub.passed),
+     grind (was, ready, known.len-start.ensures.value),
+     grind (known.frame.is, known.sub-frame.passed, known.invariant_of-self.opened),
+     grind (known.at-2.ensures.nibble, known.nibble.is), grind (was, ready)) in
+  grind only (placed, mid_is)
+
+pub hash_builder-impl-HashBuilder-attach_leaf-returns {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-returns known ready some =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let mid : Building = record {
+    frames = known.fields_of-self.frames; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.fields_of-self.shallowest; buf = known.borrow-encode_leaf.new;
+    queue = take known.fields_of-self.pending_len known.fields_of-self.pending;
+    targets = length known.fields_of-self.targets } in
+  let mid_is : known.if-sub-ge32.self ≡ mid =
+    elim known.if-sub-ge32.branch [
+      inl way ↦ grind only (way.self-is, way.retain.ensures.value)
+    | inr way ↦ way.self-is
+    ] in
+  let same : Kept old mid = grind (was) in
+  let live : mid.live ≡ old.live = grind (was) in
+  let steps : depths mid ≡ depths old = grind (was) in
+  let sound : Sound mid =
+    sound_longer old mid ready.0 same live (grind (was)) (grind (was))
+      (grind (was, known.len-start.ensures.value, known.len-2.ensures.value, known.sub.passed)) in
+  let placed : Placed known.len-start.result known.frame.result known.nibble.result mid =
+    (sound, grind (known.len-start.ensures.value, known.len-2.ensures.value, known.sub.passed),
+     grind (was, ready, known.len-start.ensures.value),
+     grind (known.frame.is, known.sub-frame.passed, known.invariant_of-self.opened),
+     grind (known.at-2.ensures.nibble, known.nibble.is), grind (was, ready)) in
+  let moved = known.emit.ensures.value (grind only (placed, mid_is)) in
+  let after = moved_after old mid known.borrow-emit.new same live steps (grind only (moved, mid_is)) in
+  grind only (after, known.end-self)
+
+pub hash_builder-impl-HashBuilder-pop_branch-returns {𝓁} : hash_builder-impl-HashBuilder-pop_branch-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-pop_branch-returns known sound some =
+  let old = known.args.self.old in
+  let mid = known.if-pending-ne0.self in
+  let was = known.fields_of-self.is in
+  let mid_is = known.fields_of-self-2.is in
+  let step : Sound mid × Kept old mid × (mid.live ≡ old.live) × (depths mid ≡ depths old)
+      × (length mid.queue ≤ length old.queue) =
+    elim known.if-pending-ne0.branch [
+      inl way ↦ let flushed = way.flush.ensures.value sound in grind (flushed, way.self-is)
+    | inr way ↦ grind (sound, way.self-is)
+    ] in
+  let f = known.element-value-2.value in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top : get_elem? mid.frames (mid.live - 1) ≡ Some f =
+    grind (mid_is, seen, known.element-value-2.is, known.index.is, step.2, was) in
+  let done = popped old mid known.args.self.new f known.len-start.result step.0 step.1 step.2 step.3 step.4
+    (grind (step.2, some)) top (grind (known.end-self, mid_is)) (grind (known.end-self, mid_is))
+    (grind (known.end-self, mid_is)) (grind (known.end-self, mid_is))
+    (grind (known.len-start.ensures.value, mid_is))
+    (grind (known.end-self, mid_is, known.encode_branch.ensures.value, lengths)) in
+  grind (done, known.fields_of-frame.is)
+
+pub hash_builder-impl-HashBuilder-link_branch-emit-ends {𝓁} : hash_builder-impl-HashBuilder-link_branch-emit-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-link_branch-emit-ends known linkable =
+  let old = known.args.self.old in
+  let start = known.args.start in
+  let first = known.if-sub-ge32.self in
+  let mid = known.if-depth-add.self in
+  let first_is : first ≡ old =
+    elim known.if-sub-ge32.branch [
+      inl way ↦ grind only (way.self-is, way.retain.ensures.value)
+    | inr way ↦ way.self-is
+    ] in
+  let rel : Kept old mid × (mid.frames ≡ old.frames) × (mid.live ≡ old.live) × (mid.queue ≡ old.queue)
+      × (start ≤ length mid.buf) =
+    elim known.if-depth-add.branch [
+      inl way ↦
+        let taken = way.take_reference-child.ensures.value (grind only (first_is, linkable.1)) in
+        let last_is : way.if-sub-ge32-then-depth-add.self ≡ record {
+            frames = way.fields_of-self-2.frames; live = way.fields_of-self-2.«open»; key = way.fields_of-self-2.key;
+            value = way.fields_of-self-2.value; hint = way.fields_of-self-2.hint;
+            has_leaf = way.fields_of-self-2.has_leaf; shallowest = way.fields_of-self-2.shallowest;
+            buf = way.borrow-encode_extension.new;
+            queue = take way.fields_of-self-2.pending_len way.fields_of-self-2.pending;
+            targets = length way.fields_of-self-2.targets } =
+          elim way.if-sub-ge32-then-depth-add.branch [
+            inl deep ↦ grind only (deep.self-is, deep.retain-then-sub-ge32.ensures.value)
+          | inr deep ↦ deep.self-is
+          ] in
+        grind (first_is, taken, way.fields_of-self-2.is, last_is, way.self-is, way.sub-then-depth-add.passed,
+          way.len-then-depth-add.ensures.value)
+    | inr way ↦ grind (first_is, way.self-is, linkable.1)
+    ] in
+  let sound = relinked old mid start linkable.0 linkable.2 rel.0 rel.1 rel.2 rel.3 rel.4 in
+  let placed : Placed start known.args.parent known.nibble.result mid =
+    (sound, rel.4, grind (linkable.2, rel.3), grind (linkable.3, rel.1),
+     grind (known.at.ensures.nibble, known.nibble.is), grind (linkable.6, rel.3)) in
+  placed
+
+pub hash_builder-impl-HashBuilder-link_branch-returns {𝓁} : hash_builder-impl-HashBuilder-link_branch-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-link_branch-returns known linkable =
+  let old = known.args.self.old in
+  let start = known.args.start in
+  let first = known.if-sub-ge32.self in
+  let mid = known.if-depth-add.self in
+  let first_is : first ≡ old =
+    elim known.if-sub-ge32.branch [
+      inl way ↦ grind only (way.self-is, way.retain.ensures.value)
+    | inr way ↦ way.self-is
+    ] in
+  let rel : Kept old mid × (mid.frames ≡ old.frames) × (mid.live ≡ old.live) × (mid.queue ≡ old.queue)
+      × (start ≤ length mid.buf) =
+    elim known.if-depth-add.branch [
+      inl way ↦
+        let taken = way.take_reference-child.ensures.value (grind only (first_is, linkable.1)) in
+        let last_is : way.if-sub-ge32-then-depth-add.self ≡ record {
+            frames = way.fields_of-self-2.frames; live = way.fields_of-self-2.«open»; key = way.fields_of-self-2.key;
+            value = way.fields_of-self-2.value; hint = way.fields_of-self-2.hint;
+            has_leaf = way.fields_of-self-2.has_leaf; shallowest = way.fields_of-self-2.shallowest;
+            buf = way.borrow-encode_extension.new;
+            queue = take way.fields_of-self-2.pending_len way.fields_of-self-2.pending;
+            targets = length way.fields_of-self-2.targets } =
+          elim way.if-sub-ge32-then-depth-add.branch [
+            inl deep ↦ grind only (deep.self-is, deep.retain-then-sub-ge32.ensures.value)
+          | inr deep ↦ deep.self-is
+          ] in
+        grind (first_is, taken, way.fields_of-self-2.is, last_is, way.self-is, way.sub-then-depth-add.passed,
+          way.len-then-depth-add.ensures.value)
+    | inr way ↦ grind (first_is, way.self-is, linkable.1)
+    ] in
+  let sound = relinked old mid start linkable.0 linkable.2 rel.0 rel.1 rel.2 rel.3 rel.4 in
+  let placed : Placed start known.args.parent known.nibble.result mid =
+    (sound, rel.4, grind (linkable.2, rel.3), grind (linkable.3, rel.1),
+     grind (known.at.ensures.nibble, known.nibble.is), grind (linkable.6, rel.3)) in
+  let moved = known.emit.ensures.value placed in
+  let after = moved_after old mid known.borrow-emit.new rel.0 rel.2 (grind only (rel.1, rel.2)) moved in
+  grind only (after, known.end-self)
+
+pub hash_builder-impl-HashBuilder-close_to-returns-then-shared-len {𝓁} : hash_builder-impl-HashBuilder-close_to-returns-then-shared-len-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-returns-then-shared-len known closable =
+  let old = known.args.self.old in
+  let p = known.borrow-push_frame.new in
+  let p_is = known.fields_of-self-2.is in
+  let before : known.deref_mut.result.old ≡ known.fields_of-self-2.frames = known.deref_mut.ensures.before in
+  let after : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let kept = steps_put known.deref_mut.result.old known.deref_mut.result.new (known.fields_of-self-2.«open» - 1)
+    known.borrow-frame.new known.element-value.value known.element-value.is known.end-value
+    (grind (known.end-frame, known.fields_of-frame.is)) in
+  let ds = depths_kept known.borrow-deref_mut.new known.fields_of-self-2.frames known.fields_of-self-2.«open»
+    (grind only (kept.0, before, after)) in
+  let whole : known.args.shared ≡ length old.key =
+    grind (known.if-shared-len.is, known.len.ensures.value, known.fields_of-self.is) in
+  valued old p known.args.self.new known.args.shared closable whole known.push_frame.ensures.value
+    (grind (known.end-self, p_is)) (grind (known.end-self, p_is)) (grind (known.end-self, p_is, kept.1, before, after))
+    (grind (known.end-self, p_is, ds)) (grind (known.end-self, p_is)) (grind (known.end-self, p_is))
+
+pub hash_builder-impl-HashBuilder-close_to-attach_leaf-ends {𝓁} : hash_builder-impl-HashBuilder-close_to-attach_leaf-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-attach_leaf-ends known closable =
+  let old = known.args.self.old in
+  let was = known.fields_of-self.is in
+  let shared = known.args.shared in
+  let x = known.after-if-open-eq0.self in
+  let differs : shared ≢ length old.key = grind (known.if-shared-len.is, known.len.ensures.value, was) in
+  let way : (Pushed shared old x × (below shared (depths old) ≡ true)) ⊎ ((x ≡ old) × (1 ≤ old.live)) =
+    elim known.after-if-open-eq0.branch [
+      inl made ↦
+        let under : below shared (depths old) ≡ true =
+          elim made.after-if-open-eq0-2.branch [
+            inl none ↦ under_none old shared (grind (none.if-open-eq0.is, was))
+          | inr some ↦
+              let seen : some.deref.result.now ≡ known.fields_of-self.frames = some.deref.ensures.value in
+              under_top old shared some.element-value.value (closable.0).0 (grind (some.if-open-eq0.is, was))
+                (grind (some.element-value.is, seen, was)) (grind (some.if-depth-shared.is, some.fields_of-value.is))
+          ] in
+        inl (grind only (made.push_frame-then-depth-shared.ensures.value, made.self-is), under)
+    | inr kept ↦ inr (kept.self-is, grind (kept.if-open-eq0.is, was))
+    ] in
+  let opened = opening old x shared closable differs way in
+  (opened.0, opened.1)
+
+pub hash_builder-impl-HashBuilder-close_to-loop-self-init {𝓁} : hash_builder-impl-HashBuilder-close_to-loop-self-init-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-loop-self-init known closable =
+  let old = known.args.self.old in
+  let was = known.fields_of-self.is in
+  let shared = known.args.shared in
+  let x = known.after-if-open-eq0.self in
+  let differs : shared ≢ length old.key = grind (known.if-shared-len.is, known.len.ensures.value, was) in
+  let way : (Pushed shared old x × (below shared (depths old) ≡ true)) ⊎ ((x ≡ old) × (1 ≤ old.live)) =
+    elim known.after-if-open-eq0.branch [
+      inl made ↦
+        let under : below shared (depths old) ≡ true =
+          elim made.after-if-open-eq0-2.branch [
+            inl none ↦ under_none old shared (grind (none.if-open-eq0.is, was))
+          | inr some ↦
+              let seen : some.deref.result.now ≡ known.fields_of-self.frames = some.deref.ensures.value in
+              under_top old shared some.element-value.value (closable.0).0 (grind (some.if-open-eq0.is, was))
+                (grind (some.element-value.is, seen, was)) (grind (some.if-depth-shared.is, some.fields_of-value.is))
+          ] in
+        inl (grind only (made.push_frame-then-depth-shared.ensures.value, made.self-is), under)
+    | inr kept ↦ inr (kept.self-is, grind (kept.if-open-eq0.is, was))
+    ] in
+  let began = opening old x shared closable differs way in
+  let a = known.borrow-attach_leaf.new in
+  let moved = known.attach_leaf.ensures.value began.0 began.1 in
+  (closing_start old x a began.0 began.1 began.2 moved,
+   λ A held.
+     let trio : Grown keccak A x false × RealBut A x shared × Low x false × (shared ≤ depth_of x (x.live - 1)) =
+       elim known.after-if-open-eq0.branch [
+         inl made ↦
+           let under : below shared (depths old) ≡ true =
+             elim made.after-if-open-eq0-2.branch [
+               inl none ↦ under_none old shared (grind (none.if-open-eq0.is, was))
+             | inr some ↦
+                 let seen : some.deref.result.now ≡ known.fields_of-self.frames = some.deref.ensures.value in
+                 under_top old shared some.element-value.value (closable.0).0 (grind (some.if-open-eq0.is, was))
+                   (grind (some.element-value.is, seen, was))
+                   (grind (some.if-depth-shared.is, some.fields_of-value.is))
+             ] in
+           let pushed : Pushed shared old x =
+             grind only (made.push_frame-then-depth-shared.ensures.value, made.self-is) in
+           let fresh =
+             subst (λ b. (get_or b.frames old.live blank ≡ opened shared [])
+                 × ((j : ℕ) → j < old.live → get_or b.frames j blank ≡ get_or old.frames j blank))
+               (sym made.self-is) made.push_frame-then-depth-shared.ensures.fresh in
+           let three = held_push keccak A old x shared held.0 (real_all_but A old shared held.1) held.2
+             (top_under old shared ((closable.0).0).0 under) (omega (closable.2, differs))
+             pushed.1 pushed.3 pushed.4 (pushed.0).0 (pushed.0).1 (pushed.0).3 (pushed.0).2 fresh.1 fresh.0 in
+           (three.0, three.1, three.2, grind (fresh.0, pushed.1))
+       | inr kept ↦
+           let same : old ≡ x = sym kept.self-is in
+           let seen : kept.deref.result.now ≡ known.fields_of-self.frames = kept.deref.ensures.value in
+           let top_d : depth_of old (old.live - 1) ≡ kept.fields_of-value.depth =
+             grind (get_or_at old.frames (old.live - 1) kept.element-value.value blank
+               (grind (kept.element-value.is, seen, was)), kept.fields_of-value.is) in
+           subst (λ b. Grown keccak A b false × RealBut A b shared × Low b false
+               × (shared ≤ depth_of b (b.live - 1))) same
+             (held.0, real_all_but A old shared held.1, held.2, omega (top_d, kept.if-depth-shared.is))
+       ] in
+     let short = top_short x (length x.key) ((began.0).0).0 (began.0).2 began.1 in
+     let res = attach_shut keccak A x a shared trio.0 trio.1 trio.2 began.1 short
+       (known.attach_leaf.ensures.tracks began.0 began.1) moved.2 moved.3 in
+     (res.0, omega (res.1, trio.3)))
+
+pub hash_builder-impl-HashBuilder-close_to-link_branch-ends {𝓁} : hash_builder-impl-HashBuilder-close_to-link_branch-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-link_branch-ends known closable =
+  let old = known.args.self.old in
+  let shared = known.args.shared in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant closable).0 in
+  let l_is = known.fields_of-self-2.is in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top = known.element-value.value in
+  let top_at : get_elem? l.frames (l.live - 1) ≡ Some top = grind (known.element-value.is, seen, l_is) in
+  let deeper : shared < top.depth = grind (known.loop-self-test.is, known.fields_of-value.is) in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let p_is = known.fields_of-self-3.is in
+  let y = known.after-if-open-eq0-3.self in
+  let way : (Pushed shared p y × (below shared (depths p) ≡ true)) ⊎ ((y ≡ p) × (1 ≤ p.live)) =
+    elim known.after-if-open-eq0-3.branch [
+      inl made ↦
+        let under : below shared (depths p) ≡ true =
+          elim made.after-if-open-eq0-4.branch [
+            inl none ↦ under_none p shared (grind (none.if-open-eq0-2.is, p_is))
+          | inr some ↦
+              let seen_p : some.deref-else-open-eq0.result.now ≡ known.fields_of-self-3.frames =
+                some.deref-else-open-eq0.ensures.value in
+              under_top p shared some.element-value-2.value popped.0 (grind (some.if-open-eq0-2.is, p_is))
+                (grind (some.element-value-2.is, seen_p, p_is))
+                (grind (some.if-depth-shared-else-open-eq0.is, some.fields_of-value-2.is))
+          ] in
+        inl (grind only (made.push_frame-then-depth-shared-2.ensures.value, made.self-is), under)
+    | inr kept ↦ inr (kept.self-is, grind (kept.if-open-eq0-2.is, p_is))
+    ] in
+  let f = known.element-value-2.value in
+  let y_is = known.fields_of-self-4.is in
+  let seen_y : known.deref-3.result.now ≡ known.fields_of-self-4.frames = known.deref-3.ensures.value in
+  let last : get_elem? y.frames (y.live - 1) ≡ Some f = grind (known.element-value-2.is, seen_y, y_is, known.parent.is) in
+  let step = close_step old l p y shared (known.pop_branch-start.result).0 (known.pop_branch-start.result).1 top f
+    closing.2 closable.1 closable.3 closable.2 closing.0 closing.1 closing.3 closing.4 top_at deeper popped way last in
+  let linkable : Linkable (known.pop_branch-start.result).0 (known.pop_branch-start.result).1 known.parent.result
+      known.fields_of-value-2.depth y =
+    grind (step.0, known.parent.is, y_is, known.fields_of-value-2.is) in
+  linkable
+
+pub hash_builder-impl-HashBuilder-close_to-loop-self-preserved {𝓁} : hash_builder-impl-HashBuilder-close_to-loop-self-preserved-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-loop-self-preserved known closable =
+  let old = known.args.self.old in
+  let shared = known.args.shared in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant closable).0 in
+  let l_is = known.fields_of-self-2.is in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top = known.element-value.value in
+  let top_at : get_elem? l.frames (l.live - 1) ≡ Some top = grind (known.element-value.is, seen, l_is) in
+  let deeper : shared < top.depth = grind (known.loop-self-test.is, known.fields_of-value.is) in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let p_is = known.fields_of-self-3.is in
+  let y = known.after-if-open-eq0-3.self in
+  let way : (Pushed shared p y × (below shared (depths p) ≡ true)) ⊎ ((y ≡ p) × (1 ≤ p.live)) =
+    elim known.after-if-open-eq0-3.branch [
+      inl made ↦
+        let under : below shared (depths p) ≡ true =
+          elim made.after-if-open-eq0-4.branch [
+            inl none ↦ under_none p shared (grind (none.if-open-eq0-2.is, p_is))
+          | inr some ↦
+              let seen_p : some.deref-else-open-eq0.result.now ≡ known.fields_of-self-3.frames =
+                some.deref-else-open-eq0.ensures.value in
+              under_top p shared some.element-value-2.value popped.0 (grind (some.if-open-eq0-2.is, p_is))
+                (grind (some.element-value-2.is, seen_p, p_is))
+                (grind (some.if-depth-shared-else-open-eq0.is, some.fields_of-value-2.is))
+          ] in
+        inl (grind only (made.push_frame-then-depth-shared-2.ensures.value, made.self-is), under)
+    | inr kept ↦ inr (kept.self-is, grind (kept.if-open-eq0-2.is, p_is))
+    ] in
+  let f = known.element-value-2.value in
+  let y_is = known.fields_of-self-4.is in
+  let seen_y : known.deref-3.result.now ≡ known.fields_of-self-4.frames = known.deref-3.ensures.value in
+  let last : get_elem? y.frames (y.live - 1) ≡ Some f = grind (known.element-value-2.is, seen_y, y_is, known.parent.is) in
+  let step = close_step old l p y shared (known.pop_branch-start.result).0 (known.pop_branch-start.result).1 top f
+    closing.2 closable.1 closable.3 closable.2 closing.0 closing.1 closing.3 closing.4 top_at deeper popped way last in
+  let linkable : Linkable (known.pop_branch-start.result).0 (known.pop_branch-start.result).1 known.parent.result
+      known.fields_of-value-2.depth y =
+    grind (step.0, known.parent.is, y_is, known.fields_of-value-2.is) in
+  let n = known.borrow-link_branch.new in
+  let moved = known.link_branch.ensures.value linkable in
+  let start = (known.pop_branch-start.result).0 in
+  let depth = (known.pop_branch-start.result).1 in
+  let parent = known.parent.result in
+  let pd = known.fields_of-value-2.depth in
+  ((step.1 n moved).0,
+   λ A held.
+     let extra = (known.loop-self.invariant closable).1 A held in
+     let shut = extra.0 in
+     let top_d : depth_of l (l.live - 1) ≡ top.depth =
+       ap (λ g. g.depth) (get_or_at l.frames (l.live - 1) top blank top_at) in
+     let short = top_short l (length l.key) (closing.0).0 closing.4 closing.3 in
+     let taken = known.pop_branch-start.ensures.tracks closing.0 closing.3 (shut.0).3 in
+     let link = known.link_branch.ensures.tracks linkable in
+     let parent_is : parent ≡ y.live - 1 = grind (known.parent.is, y_is) in
+     let pd_is : pd ≡ depth_of y parent =
+       grind (get_or_at y.frames (y.live - 1) f blank last, known.fields_of-value-2.is, parent_is) in
+     elim known.after-if-open-eq0-3.branch [
+       inl made ↦
+         let under : below shared (depths p) ≡ true =
+           elim made.after-if-open-eq0-4.branch [
+             inl none ↦ under_none p shared (grind (none.if-open-eq0-2.is, p_is))
+           | inr some ↦
+               let seen_p : some.deref-else-open-eq0.result.now ≡ known.fields_of-self-3.frames =
+                 some.deref-else-open-eq0.ensures.value in
+               under_top p shared some.element-value-2.value popped.0 (grind (some.if-open-eq0-2.is, p_is))
+                 (grind (some.element-value-2.is, seen_p, p_is))
+                 (grind (some.if-depth-shared-else-open-eq0.is, some.fields_of-value-2.is))
+           ] in
+         let pushed : Pushed shared p y =
+           grind only (made.push_frame-then-depth-shared-2.ensures.value, made.self-is) in
+         let fresh =
+           subst (λ b. (get_or b.frames p.live blank ≡ opened shared [])
+               × ((j : ℕ) → j < p.live → get_or b.frames j blank ≡ get_or p.frames j blank))
+             (sym made.self-is) made.push_frame-then-depth-shared-2.ensures.fresh in
+         let res = relink_shut_fresh keccak A l p y n shared start depth parent pd shut closing.3
+           (omega (top_d, deeper)) short taken popped.2 popped.1 (top_under p shared (popped.0).0 under)
+           pushed.0 pushed.1 pushed.3 pushed.4 fresh parent_is pd_is link moved.2 moved.3 in
+         (res.0, omega (res.1))
+     | inr kept ↦
+         let seen_p : kept.deref-else-open-eq0.result.now ≡ known.fields_of-self-3.frames =
+           kept.deref-else-open-eq0.ensures.value in
+         let top_p : depth_of p (p.live - 1) ≡ kept.fields_of-value-2.depth =
+           grind (get_or_at p.frames (p.live - 1) kept.element-value-2.value blank
+             (grind (kept.element-value-2.is, seen_p, p_is)), kept.fields_of-value-2.is) in
+         let some_p : 1 ≤ p.live = grind (kept.if-open-eq0-2.is, p_is) in
+         let res = relink_shut keccak A l p y n shared start depth parent pd shut (omega (some_p, popped.2))
+           (rising l l.shallowest (length l.key) (closing.0).4 (closing.0).0) (omega (top_d, deeper)) short taken
+           popped.2 popped.1 kept.self-is parent_is pd_is link moved.2 moved.3 in
+         (res.0, omega (res.1, top_p, kept.if-depth-shared-else-open-eq0.is))
+     ])
+
+pub hash_builder-impl-HashBuilder-close_to-loop-self-smaller {𝓁} : hash_builder-impl-HashBuilder-close_to-loop-self-smaller-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-loop-self-smaller known closable =
+  let old = known.args.self.old in
+  let shared = known.args.shared in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant closable).0 in
+  let l_is = known.fields_of-self-2.is in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top = known.element-value.value in
+  let top_at : get_elem? l.frames (l.live - 1) ≡ Some top = grind (known.element-value.is, seen, l_is) in
+  let deeper : shared < top.depth = grind (known.loop-self-test.is, known.fields_of-value.is) in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let p_is = known.fields_of-self-3.is in
+  let y = known.after-if-open-eq0-3.self in
+  let way : (Pushed shared p y × (below shared (depths p) ≡ true)) ⊎ ((y ≡ p) × (1 ≤ p.live)) =
+    elim known.after-if-open-eq0-3.branch [
+      inl made ↦
+        let under : below shared (depths p) ≡ true =
+          elim made.after-if-open-eq0-4.branch [
+            inl none ↦ under_none p shared (grind (none.if-open-eq0-2.is, p_is))
+          | inr some ↦
+              let seen_p : some.deref-else-open-eq0.result.now ≡ known.fields_of-self-3.frames =
+                some.deref-else-open-eq0.ensures.value in
+              under_top p shared some.element-value-2.value popped.0 (grind (some.if-open-eq0-2.is, p_is))
+                (grind (some.element-value-2.is, seen_p, p_is))
+                (grind (some.if-depth-shared-else-open-eq0.is, some.fields_of-value-2.is))
+          ] in
+        inl (grind only (made.push_frame-then-depth-shared-2.ensures.value, made.self-is), under)
+    | inr kept ↦ inr (kept.self-is, grind (kept.if-open-eq0-2.is, p_is))
+    ] in
+  let f = known.element-value-2.value in
+  let y_is = known.fields_of-self-4.is in
+  let seen_y : known.deref-3.result.now ≡ known.fields_of-self-4.frames = known.deref-3.ensures.value in
+  let last : get_elem? y.frames (y.live - 1) ≡ Some f = grind (known.element-value-2.is, seen_y, y_is, known.parent.is) in
+  let step = close_step old l p y shared (known.pop_branch-start.result).0 (known.pop_branch-start.result).1 top f
+    closing.2 closable.1 closable.3 closable.2 closing.0 closing.1 closing.3 closing.4 top_at deeper popped way last in
+  let linkable : Linkable (known.pop_branch-start.result).0 (known.pop_branch-start.result).1 known.parent.result
+      known.fields_of-value-2.depth y =
+    grind (step.0, known.parent.is, y_is, known.fields_of-value-2.is) in
+  (step.1 known.borrow-link_branch.new (known.link_branch.ensures.value linkable)).1
+
+pub hash_builder-impl-HashBuilder-close_to-returns {𝓁} : hash_builder-impl-HashBuilder-close_to-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-returns known closable =
+  let old = known.args.self.old in
+  let shared = known.args.shared in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant closable).0 in
+  let l_is = known.fields_of-self-2.is in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top = known.element-value.value in
+  let top_at : get_elem? l.frames (l.live - 1) ≡ Some top = grind (known.element-value.is, seen, l_is) in
+  let done = closed old l shared top closable closing top_at (grind (known.loop-self-test.is, known.fields_of-value.is)) in
+  grind only (done, known.end-self)
+
+pub hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0 {𝓁} : hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0 known ready =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let short : length known.checked_subslice.result.now < 110 =
+    grind (known.checked_subslice.ensures.picks, known.as_slice.ensures.value, known.as_slice.ensures.valid, lengths) in
+  let grown = known.encode_leaf.ensures.value short in
+  let longer : length old.buf ≤ length new.buf = grind (grown, known.end-self, was, lengths) in
+  let sound = sound_longer old new ready.0 (grind (known.end-self, was)) (grind (known.end-self, was))
+    (grind (known.end-self, was)) (grind (known.end-self, was)) longer in
+  (sound, grind (known.end-self, was),
+   λ start is.
+     (grind (is, known.len-start.ensures.value, longer, was),
+      grind (known.if-base_depth-shallowest.is, ready.0, known.end-self, was)))
+
+pub hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2 {𝓁} : hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2 known ready =
+  let old = known.args.self.old in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant ready).0 in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let start = (known.pop_branch-start.result).0 in
+  let depth = (known.pop_branch-start.result).1 in
+  let new = known.args.self.new in
+  let kept_p : Kept old p = grind (closing.2, popped.1) in
+  let base : known.args.base_depth ≤ length p.key =
+    grind (known.if-base_depth-shallowest.is, ready.0, known.fields_of-self.is, kept_p) in
+  let rel : Sound new × Kept p new × (start ≤ length new.buf) =
+    elim known.if-depth-base_depth.branch [
+      inl way ↦
+        let first_is : way.if-sub-ge32.self ≡ p =
+          elim way.if-sub-ge32.branch [
+            inl deep ↦ grind only (deep.self-is, deep.retain.ensures.value)
+          | inr deep ↦ deep.self-is
+          ] in
+        let taken = way.take_reference-child.ensures.value (grind only (first_is, popped.5)) in
+        let short : length way.checked_subslice-then-depth-base_depth.result.now < 110 =
+          grind (way.checked_subslice-then-depth-base_depth.ensures.picks,
+            way.as_slice-then-depth-base_depth.ensures.value, way.as_slice-then-depth-base_depth.ensures.valid,
+            lengths) in
+        let grown = way.encode_extension.ensures.value short in
+        let t_is = way.fields_of-self-3.is in
+        let inside : start ≤ length new.buf =
+          grind (known.end-self, way.self-is, grown, t_is, taken, first_is, popped.5, lengths) in
+        let kept : Kept p new = grind (known.end-self, way.self-is, t_is, taken, first_is) in
+        (relinked p new start popped.0 popped.6 kept (grind (known.end-self, way.self-is, t_is, taken, first_is))
+           (grind (known.end-self, way.self-is, t_is, taken, first_is))
+           (grind (known.end-self, way.self-is, t_is, taken, first_is)) inside, kept, inside)
+    | inr way ↦ grind (known.end-self, way.self-is, popped)
+    ] in
+  (rel.0, grind (kept_p, rel.1), λ at is. (grind (is, rel.2), grind (base, rel.1)))
+
+pub hash_builder-impl-HashBuilder-finish_node-link_branch-ends {𝓁} : hash_builder-impl-HashBuilder-finish_node-link_branch-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-link_branch-ends known ready =
+  let old = known.args.self.old in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant ready).0 in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let start = (known.pop_branch-start.result).0 in
+  let depth = (known.pop_branch-start.result).1 in
+  let p_is = known.fields_of-self-2.is in
+  let seen : known.deref.result.now ≡ known.fields_of-self-2.frames = known.deref.ensures.value in
+  let f = known.element-value.value in
+  let some : 1 ≤ p.live = grind (known.if-open-eq0-2.is, p_is) in
+  let last : get_elem? p.frames (p.live - 1) ≡ Some f = grind (known.element-value.is, seen, p_is, known.parent.is) in
+  let step = finish_step old l p start depth f closing.2 closing.0 closing.1 closing.3 closing.4 popped some last in
+  let linkable : Linkable start depth known.parent.result known.fields_of-value.depth p =
+    grind (step.0, known.parent.is, p_is, known.fields_of-value.is) in
+  linkable
+
+pub hash_builder-impl-HashBuilder-finish_node-loop-self-preserved {𝓁} : hash_builder-impl-HashBuilder-finish_node-loop-self-preserved-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-loop-self-preserved known ready =
+  let old = known.args.self.old in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant ready).0 in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let start = (known.pop_branch-start.result).0 in
+  let depth = (known.pop_branch-start.result).1 in
+  let p_is = known.fields_of-self-2.is in
+  let seen : known.deref.result.now ≡ known.fields_of-self-2.frames = known.deref.ensures.value in
+  let f = known.element-value.value in
+  let some : 1 ≤ p.live = grind (known.if-open-eq0-2.is, p_is) in
+  let last : get_elem? p.frames (p.live - 1) ≡ Some f = grind (known.element-value.is, seen, p_is, known.parent.is) in
+  let step = finish_step old l p start depth f closing.2 closing.0 closing.1 closing.3 closing.4 popped some last in
+  let linkable : Linkable start depth known.parent.result known.fields_of-value.depth p =
+    grind (step.0, known.parent.is, p_is, known.fields_of-value.is) in
+  let n = known.borrow-link_branch.new in
+  let moved = known.link_branch.ensures.value linkable in
+  ((step.1 n moved).0,
+   λ A held.
+     let shut = (known.loop-self.invariant ready).1 A held in
+     let short = top_short l (length l.key) (closing.0).0 closing.4 closing.3 in
+     let len : length l.key ≡ length old.key = ap (λ k. length k) (closing.2).0 in
+     let taken = known.pop_branch-start.ensures.tracks closing.0 closing.3 (shut.0).3 in
+     let parent_is : known.parent.result ≡ p.live - 1 = grind (known.parent.is, p_is) in
+     let pd_is : known.fields_of-value.depth ≡ depth_of p known.parent.result =
+       grind (get_or_at p.frames (p.live - 1) f blank last, known.fields_of-value.is, parent_is) in
+     let res = relink_shut keccak A l p p n (suc (length old.key)) start depth known.parent.result
+       known.fields_of-value.depth shut (omega (some, popped.2))
+       (rising l l.shallowest (length l.key) (closing.0).4 (closing.0).0) (omega (short, len)) short taken popped.2
+       popped.1 refl parent_is pd_is (known.link_branch.ensures.tracks linkable) moved.2 moved.3 in
+     res.0)
+
+pub hash_builder-impl-HashBuilder-finish_node-loop-self-smaller {𝓁} : hash_builder-impl-HashBuilder-finish_node-loop-self-smaller-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-loop-self-smaller known ready =
+  let old = known.args.self.old in
+  let l = known.loop-self.self in
+  let closing = (known.loop-self.invariant ready).0 in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let start = (known.pop_branch-start.result).0 in
+  let depth = (known.pop_branch-start.result).1 in
+  let p_is = known.fields_of-self-2.is in
+  let seen : known.deref.result.now ≡ known.fields_of-self-2.frames = known.deref.ensures.value in
+  let f = known.element-value.value in
+  let some : 1 ≤ p.live = grind (known.if-open-eq0-2.is, p_is) in
+  let last : get_elem? p.frames (p.live - 1) ≡ Some f = grind (known.element-value.is, seen, p_is, known.parent.is) in
+  let step = finish_step old l p start depth f closing.2 closing.0 closing.1 closing.3 closing.4 popped some last in
+  let linkable : Linkable start depth known.parent.result known.fields_of-value.depth p =
+    grind (step.0, known.parent.is, p_is, known.fields_of-value.is) in
+  (step.1 known.borrow-link_branch.new (known.link_branch.ensures.value linkable)).1
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-close_to-ends {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-close_to-ends-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-close_to-ends known ready =
+  let old = known.args.self.old in
+  let was = known.fields_of-self.is in
+  let shared = known.common_prefix_len-shared.result in
+  let prev : known.as_slice-previous.result.now ≡ old.key = grind (known.as_slice-previous.ensures.value, was) in
+  let inside : shared ≤ length old.key =
+    grind (known.common_prefix_len-shared.ensures.value, prev,
+      common_prefix_le known.as_slice-previous.result.now known.as_slice-next.result.now) in
+  let m : Building = record {
+    frames = known.fields_of-self.frames; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.if-shared-shallowest.self-shallowest; buf = known.fields_of-self.buf;
+    queue = take known.fields_of-self.pending_len known.fields_of-self.pending;
+    targets = length known.fields_of-self.targets } in
+  let low : (m.shallowest ≤ old.shallowest) × (m.shallowest ≤ shared) =
+    elim known.if-shared-shallowest.branch [
+      inl w ↦ grind (w.self-shallowest-is, w.if-shared-shallowest.is, was)
+    | inr w ↦ grind (w.self-shallowest-is, w.if-shared-shallowest.is, was)
+    ] in
+  let closable = lowered old m shared ready (grind (known.if-has_leaf.is, was)) inside (grind (was)) (grind (was))
+    (grind (was)) (grind (was)) (grind (was)) (grind (was)) low.0 low.1 in
+  closable
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-returns {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-returns-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-returns known ready =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let x = known.if-has_leaf.self in
+  let x_is = known.if-has_leaf.self-is_built in
+  let next : known.as_slice-next.result.now ≡ known.args.path.now = known.as_slice-next.ensures.value in
+  elim known.if-has_leaf.branch [
+    inl way ↦
+      let shared = way.common_prefix_len-shared.result in
+      let prev : way.as_slice-previous.result.now ≡ old.key = grind (way.as_slice-previous.ensures.value, was) in
+      let inside : shared ≤ length old.key =
+        grind (way.common_prefix_len-shared.ensures.value, prev,
+          common_prefix_le way.as_slice-previous.result.now known.as_slice-next.result.now) in
+      let m : Building = record {
+        frames = known.fields_of-self.frames; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+        value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+        shallowest = way.if-shared-shallowest.self-shallowest; buf = known.fields_of-self.buf;
+        queue = take known.fields_of-self.pending_len known.fields_of-self.pending;
+        targets = length known.fields_of-self.targets } in
+      let low : (m.shallowest ≤ old.shallowest) × (m.shallowest ≤ shared) =
+        elim way.if-shared-shallowest.branch [
+          inl w ↦ grind (w.self-shallowest-is, w.if-shared-shallowest.is, was)
+        | inr w ↦ grind (w.self-shallowest-is, w.if-shared-shallowest.is, was)
+        ] in
+      let closable = lowered old m shared ready (grind (way.if-has_leaf.is, was)) inside (grind (was)) (grind (was))
+        (grind (was)) (grind (was)) (grind (was)) (grind (was)) low.0 low.1 in
+      let closed = way.close_to.ensures.value closable in
+      let less : shared < length new.key =
+        grind (way.if-shared-len.is, way.len-then-has_leaf.ensures.value, way.common_prefix_len-shared.ensures.value,
+          next, common_prefix_le_right way.as_slice-previous.result.now known.as_slice-next.result.now,
+          known.end-self) in
+      leaf_added x new m.shallowest shared (grind only (closed, way.self-is)) (grind only (closed, way.self-is))
+        (grind only (closed, way.self-is)) (grind (closed, way.self-is)) low.1 less (grind (known.end-self, x_is))
+        (grind (known.end-self, x_is)) (grind (known.end-self, x_is)) (grind (known.end-self, x_is))
+        (grind (known.end-self, x_is)) (grind (known.end-self))
+  | inr way ↦
+      leaf_first old new ready (grind (way.if-has_leaf.is, was)) (grind (known.end-self, x_is, way.self-is, was))
+        (grind (known.end-self, x_is, way.self-is, was))
+        (grind (known.end-self, x_is, way.self-is, way.len-shallowest.ensures.value, next))
+        (grind (known.end-self, x_is, way.self-is, was)) (grind (known.end-self, x_is, way.self-is, was))
+  ]
+
+pub proof-impl-ProofNodes-insert-invariant_of-self {𝓁} : proof-impl-ProofNodes-insert-invariant_of-self-goal {𝓁}
+proof-impl-ProofNodes-insert-invariant_of-self known =
+  let spans = known.args.self.old.spans in
+  let low = known.loop-low.low in
+  let grown = equal_appends known.extend_from_slice.ensures.value in
+  let mapped = map_insert spans (λ span. span.0 + span.1) low (known.len-start.result, known.len.result) in
+  let fits = capped_insert (length known.args.self.old.bytes) (length known.borrow-extend_from_slice.new)
+    (map (λ span. span.0 + span.1) spans) low (known.len-start.result + known.len.result)
+    (grind (grown, lengths)) (grind (grown, lengths, known.len-start.ensures.value, known.len.ensures.value))
+    known.ranges.self-invariant.inside in
+  record {
+    paired = grind (known.insert.ensures.value, known.insert-2.ensures.value, known.ranges.self-invariant.paired, lengths);
+    inside = grind only (known.insert-2.ensures.value, mapped, fits)
+  }
+
+pub proof-impl-ProofNodes-proof_for-node-allowed {𝓁} : proof-impl-ProofNodes-proof_for-node-allowed-goal {𝓁}
+proof-impl-ProofNodes-proof_for-node-allowed known over =
+  grind (over, known.loop-i-test.is, known.len.ensures.value)
+
+pub hash_builder-impl-HashBuilder-flush-add-allowed {𝓁} : hash_builder-impl-HashBuilder-flush-add-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-add-allowed known over sound =
+  let at = queued_at known.args.self.old known.fields_of-self.pending known.fields_of-self.pending_len known.loop-i.i
+    known.element-self-pending.value (grind (known.fields_of-self.is)) known.loop-i-test.is known.element-self-pending.is sound in
+  grind (at.2, over, known.fields_of-item.is, known.fields_of-self.is, known.deref.ensures.value, known.deref.range-length)
+
+pub hash_builder-impl-HashBuilder-flush-checked_subslice-inputs-allowed {𝓁} : hash_builder-impl-HashBuilder-flush-checked_subslice-inputs-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-checked_subslice-inputs-allowed known lift bad sound =
+  let at = queued_at known.args.self.old known.fields_of-self.pending known.fields_of-self.pending_len known.loop-i.i
+    known.element-self-pending.value (grind (known.fields_of-self.is)) known.loop-i-test.is known.element-self-pending.is sound in
+  elim bad [
+    inl nofit ↦ grind (nofit, at.2, known.fields_of-item.is, known.fields_of-self.is, known.deref.ensures.value)
+  | inr panic ↦ lift panic sound
+  ]
+
+pub hash_builder-impl-HashBuilder-flush-hash_batch-allowed {𝓁} : hash_builder-impl-HashBuilder-flush-hash_batch-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-hash_batch-allowed known bad sound =
+  grind (bad, known.checked_subslice.ensures.picks, known.checked_subslice-2.ensures.picks, known.ranges-loop-i.inputs-length,
+    known.invariant_of-self.batch, lengths)
+
+pub hash_builder-impl-HashBuilder-flush-check_bound-4-allowed {𝓁} : hash_builder-impl-HashBuilder-flush-check_bound-4-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-check_bound-4-allowed known over sound =
+  let at = queued_at known.args.self.old known.fields_of-self.pending known.fields_of-self.pending_len known.loop-i-2.i
+    known.element-self-pending.value (grind (known.fields_of-self.is)) known.loop-i-2-test.is known.element-self-pending.is sound in
+  let before : known.deref_mut.result.old ≡ known.loop-i-2.self-frames = known.deref_mut.ensures.before in
+  grind (at.0, over, before, known.loop-i-2.invariant.0, known.fields_of-item.is, known.fields_of-self.is)
+
+pub hash_builder-impl-HashBuilder-flush-check_bound-6-allowed {𝓁} : hash_builder-impl-HashBuilder-flush-check_bound-6-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-check_bound-6-allowed known over sound =
+  let at = queued_at known.args.self.old known.fields_of-self.pending known.fields_of-self.pending_len known.loop-i-2.i
+    known.element-self-pending.value (grind (known.fields_of-self.is)) known.loop-i-2-test.is known.element-self-pending.is sound in
+  grind (at.1, over, known.fields_of-item.is)
+
+pub hash_builder-impl-HashBuilder-emit-flush-allowed {𝓁} : hash_builder-impl-HashBuilder-emit-flush-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-emit-flush-allowed known bad pre = bad (hash_builder-impl-HashBuilder-emit-flush-ends known pre)
+
+pub hash_builder-impl-HashBuilder-attach_leaf-at-allowed {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-at-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-at-allowed known over pre =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let seen : known.deref.result.now ≡ known.fields_of-self.frames = known.deref.ensures.value in
+  let found : get_elem? old.frames known.frame.result ≡ Some known.element-value.value =
+    grind (was, seen, known.element-value.is) in
+  let top = top_below old known.frame.result known.element-value.value
+    (grind (was, known.frame.is, known.sub-frame.passed)) found (pre.0).2 in
+  grind (top, known.fields_of-value.is, was, over)
+
+pub hash_builder-impl-HashBuilder-attach_leaf-add-allowed {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-add-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-add-allowed known over pre =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let seen : known.deref.result.now ≡ known.fields_of-self.frames = known.deref.ensures.value in
+  let found : get_elem? old.frames known.frame.result ≡ Some known.element-value.value =
+    grind (was, seen, known.element-value.is) in
+  let top = top_below old known.frame.result known.element-value.value
+    (grind (was, known.frame.is, known.sub-frame.passed)) found (pre.0).2 in
+  grind (top, known.fields_of-value.is, was, over, known.as_slice.ensures.value, known.as_slice.range-length)
+
+pub hash_builder-impl-HashBuilder-attach_leaf-checked_subslice-allowed {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-checked_subslice-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-checked_subslice-allowed known lift bad pre =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let seen : known.deref.result.now ≡ known.fields_of-self.frames = known.deref.ensures.value in
+  let found : get_elem? old.frames known.frame.result ≡ Some known.element-value.value =
+    grind (was, seen, known.element-value.is) in
+  let top = top_below old known.frame.result known.element-value.value
+    (grind (was, known.frame.is, known.sub-frame.passed)) found (pre.0).2 in
+  elim bad [
+    inl nofit ↦ grind (nofit, top, known.fields_of-value.is, was, known.as_slice.ensures.value)
+  | inr panic ↦ lift panic pre
+  ]
+
+pub hash_builder-impl-HashBuilder-attach_leaf-emit-allowed {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-emit-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-emit-allowed known bad pre = bad (hash_builder-impl-HashBuilder-attach_leaf-emit-ends known pre)
+
+pub hash_builder-impl-HashBuilder-link_branch-emit-allowed {𝓁} : hash_builder-impl-HashBuilder-link_branch-emit-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-link_branch-emit-allowed known bad pre = bad (hash_builder-impl-HashBuilder-link_branch-emit-ends known pre)
+
+pub hash_builder-impl-HashBuilder-close_to-attach_leaf-allowed {𝓁} : hash_builder-impl-HashBuilder-close_to-attach_leaf-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-attach_leaf-allowed known bad pre = bad (hash_builder-impl-HashBuilder-close_to-attach_leaf-ends known pre)
+
+pub hash_builder-impl-HashBuilder-close_to-link_branch-allowed {𝓁} : hash_builder-impl-HashBuilder-close_to-link_branch-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-link_branch-allowed known bad pre = bad (hash_builder-impl-HashBuilder-close_to-link_branch-ends known pre)
+
+pub hash_builder-impl-HashBuilder-finish_node-link_branch-allowed {𝓁} : hash_builder-impl-HashBuilder-finish_node-link_branch-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-link_branch-allowed known bad pre = bad (hash_builder-impl-HashBuilder-finish_node-link_branch-ends known pre)
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-close_to-allowed {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-close_to-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-close_to-allowed known bad pre = bad (hash_builder-impl-HashBuilder-add_leaf_path-close_to-ends known pre)
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-check_bound-allowed {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-check_bound-allowed-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-check_bound-allowed known over ready =
+  grind (over, known.if-shared-len.is, known.len-then-has_leaf.ensures.value, known.common_prefix_len-shared.ensures.value,
+    common_prefix_le_right known.as_slice-previous.result.now known.as_slice-next.result.now)
+
+pub proof-impl-ProofNodes-node-add-allowed {𝓁} : proof-impl-ProofNodes-node-add-allowed-goal {𝓁}
+proof-impl-ProofNodes-node-add-allowed known over =
+  let spans = known.args.self.now.spans in
+  let found : get_elem? spans known.args.index ≡ Some known.element-value.value =
+    grind (known.deref.ensures.value, known.element-value.is) in
+  let at = map_at (λ span. span.0 + span.1) spans known.args.index known.element-value.value found in
+  let fits = capped_at (length known.args.self.now.bytes) known.args.index (map (λ span. span.0 + span.1) spans)
+    (known.element-value.value.0 + known.element-value.value.1) known.ranges.self-invariant.inside at in
+  grind (fits, over, known.deref-2.ensures.value, known.deref-2.range-length)
+
+pub proof-impl-ProofNodes-node-checked_subslice-allowed {𝓁} : proof-impl-ProofNodes-node-checked_subslice-allowed-goal {𝓁}
+proof-impl-ProofNodes-node-checked_subslice-allowed known lift bad =
+  let spans = known.args.self.now.spans in
+  let found : get_elem? spans known.args.index ≡ Some known.element-value.value =
+    grind (known.deref.ensures.value, known.element-value.is) in
+  let at = map_at (λ span. span.0 + span.1) spans known.args.index known.element-value.value found in
+  let fits = capped_at (length known.args.self.now.bytes) known.args.index (map (λ span. span.0 + span.1) spans)
+    (known.element-value.value.0 + known.element-value.value.1) known.ranges.self-invariant.inside at in
+  elim bad [
+    inl nofit ↦ grind (nofit, fits, known.deref-2.ensures.value)
+  | inr panic ↦ lift panic
+  ]
+
+pub hash_builder-impl-HashBuilder-push_frame-returns-clause-fresh {𝓁} : hash_builder-impl-HashBuilder-push_frame-returns-clause-fresh-goal {𝓁}
+hash_builder-impl-HashBuilder-push_frame-returns-clause-fresh known =
+  let fs = known.fields_of-self.frames in
+  let n = known.fields_of-self.«open» in
+  let was = known.fields_of-self.is in
+  let now = known.end-self in
+  let len_is = known.len.ensures.value in
+  elim known.if-open-len.branch [
+    inl way ↦
+      let full : n ≡ length fs = grind only (way.if-open-len.is, len_is) in
+      let g : Open = record {
+        depth = known.args.depth; mask = 0; children = replicate 16 way.empty.result; value = way.new.result } in
+      let both = pushed_fresh fs way.borrow-push.new n g (inl (way.push.ensures.value, full)) in
+      (grind (was, now, way.self-frames-is, both.0, way.empty.ensures.value, way.new.ensures.value),
+       λ j inside. grind (was, now, way.self-frames-is, both.1 j (grind (inside, was))))
+  | inr way ↦
+      let inside : n < length fs = omega (way.if-open-len.is, len_is, known.invariant_of-self.opened) in
+      let before : way.deref_mut.result.old ≡ fs = way.deref_mut.ensures.before in
+      let after : way.deref_mut.result.new ≡ way.borrow-deref_mut.new = way.deref_mut.ensures.after in
+      let swapped : way.borrow-deref_mut.new ≡ set fs n way.borrow-frame.new =
+        grind only (before, after, way.end-value) in
+      let both = pushed_fresh fs way.borrow-deref_mut.new n way.borrow-frame.new (inr (swapped, inside)) in
+      (grind (was, now, way.self-frames-is, both.0, way.end-frame, way.empty-else-open-len.ensures.value,
+         way.clear.ensures.empties),
+       λ j inside_j. grind (was, now, way.self-frames-is, both.1 j (grind (inside_j, was))))
+  ]
+
+pub hash_builder-impl-HashBuilder-flush-loop-i-preserved {𝓁} : hash_builder-impl-HashBuilder-flush-loop-i-preserved-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let item = known.element-self-pending.value in
+  let buf = known.fields_of-self.buf in
+  let pend = known.fields_of-self.pending in
+  let i = known.loop-i.i in
+  let v = known.checked_subslice-inputs.result in
+  let s = known.fields_of-item.start in
+  let n = known.fields_of-item.len in
+  let sub : (s + n) - s ≡ n = omega in
+  let cut : drop s (take (s + n) buf) ≡ take n (drop s buf) =
+    subst (λ k. drop s (take (s + n) buf) ≡ take k (drop s buf)) sub (drop-take s (s + n) buf) in
+  let piece : v.now ≡ queued buf item =
+    grind (known.checked_subslice-inputs.ensures.picks, known.deref.ensures.value, known.fields_of-item.is, cut) in
+  let grown = take_set_next known.loop-i.inputs i v
+    (omega (known.ranges-loop-i.inputs-length, known.check_bound-2.ensures.value)) in
+  let more = take_one_more pend i item known.element-self-pending.is in
+  let left = map_snoc (λ input. keccak input.now) (take i known.loop-i.inputs) v in
+  let right = map_snoc (λ q. keccak (queued buf q)) (take i pend) item in
+  (omega (known.loop-i-test.is, known.i.is), grind (inv.1, grown, more, left, right, piece, known.i.is))
+
+pub hash_builder-impl-HashBuilder-flush-loop-i-2-init {𝓁} : hash_builder-impl-HashBuilder-flush-loop-i-2-init-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-loop-i-2-init known =
+  let old = known.args.self.old in
+  let frames_is : old.frames ≡ known.fields_of-self.frames = grind (known.fields_of-self.is) in
+  (refl, refl, λ sound ok. subst (λ fs. Flushing keccak old fs old.queue) frames_is (flush_start keccak old))
+
+pub hash_builder-impl-HashBuilder-flush-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-flush-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-flush-returns-clause-tracks known sound ok =
+  let inv = known.loop-i-2.invariant in
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let empty : drop known.loop-i-2.i old.queue ≡ [] =
+    grind (known.loop-i-2-test.is, was, lengths, drop_of_length-le) in
+  let frames_is : known.loop-i-2.self-frames ≡ new.frames = grind (known.end-self) in
+  let done = subst (λ r. Flushing keccak old known.loop-i-2.self-frames r) empty (inv.2 sound ok) in
+  flush_end keccak old new (subst (λ fs. Flushing keccak old fs []) frames_is done) (grind (known.end-self))
+
+pub hash_builder-impl-HashBuilder-emit-returns-then-len-lt32-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-emit-returns-then-len-lt32-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-emit-returns-then-len-lt32-clause-tracks known placed inside live ok free =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let now = known.end-self in
+  let fs = known.fields_of-self.frames in
+  let f = known.element-value.value in
+  let c = known.of_node-children.result in
+  let g : Open = record {
+    depth = known.fields_of-value.depth; mask = known.fields_of-value.pending;
+    children = set known.fields_of-value.children known.args.nibble c; value = known.fields_of-value.value } in
+  let before : known.deref_mut.result.old ≡ fs = known.deref_mut.ensures.before in
+  let after : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let piece : known.checked_subslice.result.now ≡ drop known.args.start old.buf =
+    grind (known.checked_subslice.ensures.picks, known.deref.ensures.value, was) in
+  let refers : embedded c ≡ reference keccak (drop known.args.start old.buf) =
+    grind (known.of_node-children.ensures.refers, piece, inside, lengths) in
+  let at = get_or_at old.frames known.args.frame f blank (grind (known.element-value.is, before, was)) in
+  let sets : new.frames ≡ set old.frames known.args.frame g = grind (now, was, before, after, known.end-value) in
+  let put = put_inline keccak old new known.args.frame known.args.nibble known.args.start f g c at placed.3
+    (grind (known.fields_of-value.is, known.ranges-fields_of-value.value-children-length,
+      known.check_bound-then-len-lt32.ensures.value))
+    sets (grind (known.fields_of-value.is)) (grind (known.fields_of-value.is)) (grind (known.fields_of-value.is))
+    (grind (now, was)) (grind (now, was, known.truncate.ensures.keeps)) placed.2 free in
+  let mask_same : (get_or old.frames known.args.frame blank).mask ≡ g.mask = grind (at, known.fields_of-value.is) in
+  let kept = queue_ok_set old.frames old.live old.queue known.args.frame g ok
+    (λ some. subst (λ m. m ≢ 0) mask_same some) in
+  (subst (λ e. Put keccak known.args.frame known.args.nibble e old new) refers put,
+   grind (kept, sets, now, was),
+   λ bounds ord under. grind (ord, now, was))
+
+pub hash_builder-impl-HashBuilder-emit-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-emit-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-emit-returns-clause-tracks known placed inside live ok free =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let fs = known.fields_of-self.frames in
+  let was = known.fields_of-self.is in
+  let pl = known.fields_of-self.pending_len in
+  let x = known.args.nibble in
+  let e : Queued = record {
+    frame = known.args.frame; nibble = known.args.nibble; start = known.args.start; len = known.len-2.result } in
+  let mid : Building = record {
+    frames = known.borrow-deref_mut-2.new; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.fields_of-self.shallowest; buf = known.fields_of-self.buf;
+    queue = take (pl + 1) (set known.fields_of-self.pending pl e); targets = length known.fields_of-self.targets } in
+  let f = known.element-value.value in
+  let g : Open = record {
+    depth = known.fields_of-value-2.depth;
+    mask = bit_or known.fields_of-value.pending ((1 * (2 ^ (x % (2 ^ 32)))) % (2 ^ 16));
+    children = known.fields_of-value-2.children; value = known.fields_of-value-2.value } in
+  let before : known.deref_mut-2.result.old ≡ fs = known.deref_mut-2.ensures.before in
+  let after : known.deref_mut-2.result.new ≡ known.borrow-deref_mut-2.new = known.deref_mut-2.ensures.after in
+  let kept = steps_put known.deref_mut-2.result.old known.deref_mut-2.result.new known.args.frame _
+    known.element-value.value known.element-value.is known.end-value (grind (known.fields_of-value-2.is)) in
+  let ds = depths_kept known.borrow-deref_mut-2.new fs known.fields_of-self.«open» (grind only (kept.0, before, after)) in
+  let room : pl < length known.fields_of-self.pending =
+    omega (known.check_bound-2.ensures.value, known.ranges-fields_of-self.self-pending-length) in
+  let grown = take_set_next known.fields_of-self.pending pl e room in
+  let same : Kept old mid = grind (was) in
+  let live_same : mid.live ≡ old.live = grind (was) in
+  let steps : depths mid ≡ depths old = grind (was, ds) in
+  let sound : Sound mid =
+    queue_grown old mid e placed.0 same live_same (grind (was, kept.1, before, after)) steps
+      (grind (was)) (grind (was, grown)) (grind (was, placed)) placed.4
+      (grind (was, known.len-2.is, known.len.ensures.value, known.sub-len.passed)) in
+  let at = get_or_at old.frames known.args.frame f blank (grind (known.element-value.is, before, was)) in
+  let sets : mid.frames ≡ set old.frames known.args.frame g = grind (was, before, after, known.end-value) in
+  let queue_is : mid.queue ≡ old.queue ++ (e ∷ []) = grind (was, grown) in
+  let put = put_queued keccak old mid known.args.frame x e f g at placed.3 sets
+    (grind (known.fields_of-value-2.is)) (grind (known.fields_of-value-2.is)) (grind (known.fields_of-value-2.is))
+    queue_is refl refl (grind (was)) in
+  let rest : length (drop known.args.start old.buf) ≡ e.len =
+    grind (was, known.len-2.is, known.len.ensures.value, lengths) in
+  let bytes : queued old.buf e ≡ drop known.args.start old.buf =
+    subst (λ k. take k (drop known.args.start old.buf) ≡ drop known.args.start old.buf) rest
+      (take-length (drop known.args.start old.buf)) in
+  let put_mid = subst (λ node. Put keccak known.args.frame x (reference keccak node) old mid) bytes put in
+  let marked : g.mask ≢ 0 = mask_set known.fields_of-value.pending x placed.4 in
+  let ok_set = queue_ok_set old.frames old.live old.queue known.args.frame g ok (λ some. marked) in
+  let ok_mid : queue_ok mid.frames mid.live mid.queue ≡ true =
+    grind (queue_ok_snoc (set old.frames known.args.frame g) old.live old.queue e ok_set
+      (grind (known.if-len-lt32.is)) live (grind (marked, placed.3, elements, lengths)), sets, queue_is, live_same) in
+  let adds_mid : Adds known.args.frame x old.queue mid.queue =
+    λ bounds ord under. subst (λ qs. ordered bounds qs ≡ true) (sym queue_is) (low_snoc bounds old.queue e ord under) in
+  elim known.if-pending_len-eq16.branch [
+    inl way ↦
+      let flushed = way.flush.ensures.value sound in
+      let alike = way.flush.ensures.tracks sound ok_mid in
+      let end : way.borrow-flush.new ≡ new = sym (known.end-self ∙ way.self-is) in
+      let b = way.borrow-flush.new in
+      subst (λ b. Put keccak known.args.frame x (reference keccak (drop known.args.start old.buf)) old b
+          × (queue_ok b.frames b.live b.queue ≡ true) × Adds known.args.frame x old.queue b.queue) end
+        (put_alike keccak known.args.frame x (reference keccak (drop known.args.start old.buf)) old mid b put_mid alike,
+         grind (flushed.1), λ bounds ord under. grind (flushed.1))
+  | inr way ↦
+      let end : mid ≡ new = sym (known.end-self ∙ way.self-is) in
+      subst (λ b. Put keccak known.args.frame x (reference keccak (drop known.args.start old.buf)) old b
+          × (queue_ok b.frames b.live b.queue ≡ true) × Adds known.args.frame x old.queue b.queue) end
+        (put_mid, ok_mid, adds_mid)
+  ]
+
+pub hash_builder-impl-HashBuilder-take_reference-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-take_reference-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-take_reference-returns-clause-tracks known fits capped_at =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let now = known.end-self in
+  let s = known.args.start in
+  let cut : take s (take s old.buf) ≡ take s old.buf = take_of_length-le (take s old.buf) (grind (lengths)) in
+  let piece : known.checked_subslice.result.now ≡ drop s old.buf =
+    grind (known.checked_subslice.ensures.picks, known.deref.ensures.value, was) in
+  (alike_same keccak old new s (grind (now, was)) (grind (now, was)) capped_at
+     (grind (now, was, known.truncate.ensures.keeps, cut)),
+   λ inside. grind (known.of_node-reference.ensures.refers, piece, inside, lengths))
+
+pub hash_builder-impl-HashBuilder-attach_leaf-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-attach_leaf-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-attach_leaf-returns-clause-tracks known ready some none ok free =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let mid : Building = record {
+    frames = known.fields_of-self.frames; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+    value = known.fields_of-self.value; hint = known.fields_of-self.hint; has_leaf = known.fields_of-self.has_leaf;
+    shallowest = known.fields_of-self.shallowest; buf = known.borrow-encode_leaf.new;
+    queue = take known.fields_of-self.pending_len known.fields_of-self.pending;
+    targets = length known.fields_of-self.targets } in
+  let mid_is : known.if-sub-ge32.self ≡ mid =
+    elim known.if-sub-ge32.branch [
+      inl way ↦ grind only (way.self-is, way.retain.ensures.value)
+    | inr way ↦ way.self-is
+    ] in
+  let same : Kept old mid = grind (was) in
+  let live : mid.live ≡ old.live = grind (was) in
+  let sound : Sound mid =
+    sound_longer old mid ready.0 same live (grind (was)) (grind (was))
+      (grind (was, known.len-start.ensures.value, known.len-2.ensures.value, known.sub.passed)) in
+  let placed : Placed known.len-start.result known.frame.result known.nibble.result mid =
+    (sound, grind (known.len-start.ensures.value, known.len-2.ensures.value, known.sub.passed),
+     grind (was, ready, known.len-start.ensures.value),
+     grind (known.frame.is, known.sub-frame.passed, known.invariant_of-self.opened),
+     grind (known.at-2.ensures.nibble, known.nibble.is), grind (was, ready)) in
+  let s = known.len-start.result in
+  let fr = known.frame.result in
+  let x = known.nibble.result in
+  let out_b = known.borrow-emit.new in
+  let d = known.fields_of-value.depth in
+  let f = known.element-value.value in
+  let seen : known.deref.result.now ≡ known.fields_of-self.frames = known.deref.ensures.value in
+  let found : get_elem? old.frames fr ≡ Some f = grind (was, seen, known.element-value.is) in
+  let top_is : fr ≡ old.live - 1 = grind (was, known.frame.is) in
+  let d_is : d ≡ depth_of old (old.live - 1) =
+    grind (get_or_at old.frames fr f blank found, top_is, known.fields_of-value.is) in
+  let key_is : known.if-sub-ge32.self-key ≡ known.fields_of-self.key =
+    ap (λ b. b.key) (sym known.if-sub-ge32.self-is_built ∙ mid_is) in
+  let at_x : get_elem? old.key d ≡ Some x = grind (known.at-2.ensures.value, key_is, known.nibble.is, was) in
+  let x_is : x ≡ get_or old.key (depth_of old (old.live - 1)) 16 =
+    grind only (get_or_at old.key d x 16 at_x, d_is) in
+  let valid = known.as_slice.ensures.valid in
+  let path_is : known.checked_subslice.result.now ≡ drop (d + 1) old.key =
+    grind (known.checked_subslice.ensures.picks, known.as_slice.ensures.value, was) in
+  let short : length known.checked_subslice.result.now < 110 = grind (path_is, valid.0, lengths, was) in
+  let nib = is_nibbles_drop old.key (d + 1) (grind (valid.1, was)) in
+  let next : d + 1 ≡ suc (depth_of old (old.live - 1)) = omega (d_is) in
+  let node = leaf (drop (suc (depth_of old (old.live - 1))) old.key) old.value in
+  let leaf_is : mid.buf ≡ old.buf ++ node =
+    grind (known.encode_leaf.ensures.value short, path_is, low_same (drop (d + 1) old.key) nib,
+      known.as_slice-2.ensures.value, was, next) in
+  let s_is : s ≡ length old.buf = grind (known.len-start.ensures.value, was) in
+  let all : length old.buf ≤ s = omega (s_is) in
+  let whole : take s old.buf ≡ old.buf = take_of_length-le old.buf all in
+  let buf_is : mid.buf ≡ take s old.buf ++ node = grind only (leaf_is, whole) in
+  let inside : s < length mid.buf =
+    grind (leaf_is, s_is, lengths, some_leaf (drop (suc (depth_of old (old.live - 1))) old.key) old.value) in
+  let emit_mid =
+    subst (λ b. Placed s fr x b → s < length b.buf → fr < b.live → queue_ok b.frames b.live b.queue ≡ true
+        → vacant b.queue fr x ≡ true
+        → Put keccak fr x (reference keccak (drop s b.buf)) b out_b
+          × (queue_ok out_b.frames out_b.live out_b.queue ≡ true) × Adds fr x b.queue out_b.queue)
+      mid_is known.emit.ensures.tracks in
+  let q_is : mid.queue ≡ old.queue = sym (ap (λ b. b.queue) was) in
+  let fs_is : mid.frames ≡ old.frames = sym (ap (λ b. b.frames) was) in
+  let out = emit_mid placed inside (grind (known.frame.is, known.sub-frame.passed)) (grind (ok, was))
+    (grind (free, was, top_is, x_is)) in
+  let put = put_rebuilt keccak old mid out_b s fr x node fs_is q_is (grind ((ready.0).3, s_is)) (omega (s_is))
+    buf_is out.0 in
+  let end : out_b ≡ new = sym known.end-self in
+  (put_to keccak fr (old.live - 1) x (get_or old.key (depth_of old (old.live - 1)) 16) (reference keccak node)
+     (reference keccak node) old out_b new put top_is x_is refl end,
+   grind (out.1, end),
+   adds_as fr (old.live - 1) x (get_or old.key (depth_of old (old.live - 1)) 16) mid.queue old.queue out_b.queue
+     new.queue out.2 top_is x_is q_is (ap (λ b. b.queue) end),
+   grind (x_is, known.at-2.ensures.nibble, known.nibble.is))
+
+pub hash_builder-impl-HashBuilder-pop_branch-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-pop_branch-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-pop_branch-returns-clause-tracks known sound some ok =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let mid = known.if-pending-ne0.self in
+  let was = known.fields_of-self.is in
+  let mid_is = known.fields_of-self-2.is in
+  let f0 = known.element-value.value in
+  let seen0 : known.deref.result.now ≡ known.fields_of-self.frames = known.deref.ensures.value in
+  let top0 : get_or old.frames (old.live - 1) blank ≡ f0 =
+    get_or_at old.frames (old.live - 1) f0 blank (grind (was, seen0, known.element-value.is, known.index.is)) in
+  let way : ((mid.queue ≡ []) × Alike keccak old mid × (mid.live ≡ old.live))
+      ⊎ ((mid ≡ old) × ((get_or old.frames (old.live - 1) blank).mask ≡ 0)) =
+    elim known.if-pending-ne0.branch [
+      inl way ↦
+        let flushed = way.flush.ensures.value sound in
+        let alike = way.flush.ensures.tracks sound ok in
+        inl (subst (λ b. (b.queue ≡ []) × Alike keccak old b × (b.live ≡ old.live)) (sym way.self-is)
+          (flushed.1, alike, (flushed.0).3))
+    | inr way ↦ inr (way.self-is, grind (top0, known.fields_of-value.is, way.if-pending-ne0.is))
+    ] in
+  let live : mid.live ≡ old.live = elim way [ inl a ↦ a.2 | inr b ↦ ap (λ s. s.live) b.0 ] in
+  let f = known.element-value-2.value in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top : get_or mid.frames (mid.live - 1) blank ≡ f =
+    get_or_at mid.frames (mid.live - 1) f blank
+      (grind (mid_is, seen, known.element-value-2.is, known.index.is, live, was)) in
+  let done = popped_branch keccak old mid new f ok sound.3 some way top
+    (grind (known.fields_of-frame.is, known.ranges-fields_of-frame.frame-children-length))
+    (grind (known.end-self, mid_is)) (grind (known.end-self, mid_is))
+    (grind (known.end-self, mid_is, known.sub-open.passed))
+    (grind (known.end-self, mid_is, known.encode_branch.ensures.value, known.as_slice.ensures.value,
+      known.fields_of-frame.is)) in
+  let s_is : known.len-start.result ≡ length mid.buf = grind (known.len-start.ensures.value, mid_is) in
+  (done.0, done.1, grind only (done.2, s_is), done.3, grind (done.4, known.fields_of-frame.is),
+   grind only (done.5, s_is))
+
+pub hash_builder-impl-HashBuilder-link_branch-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-link_branch-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-link_branch-returns-clause-tracks known linkable inside live ok free =
+  let old = known.args.self.old in
+  let start = known.args.start in
+  let first = known.if-sub-ge32.self in
+  let mid = known.if-depth-add.self in
+  let first_is : first ≡ old =
+    elim known.if-sub-ge32.branch [
+      inl way ↦ grind only (way.self-is, way.retain.ensures.value)
+    | inr way ↦ way.self-is
+    ] in
+  let rel : Kept old mid × (mid.frames ≡ old.frames) × (mid.live ≡ old.live) × (mid.queue ≡ old.queue)
+      × (start ≤ length mid.buf) =
+    elim known.if-depth-add.branch [
+      inl way ↦
+        let taken = way.take_reference-child.ensures.value (grind only (first_is, linkable.1)) in
+        let last_is : way.if-sub-ge32-then-depth-add.self ≡ record {
+            frames = way.fields_of-self-2.frames; live = way.fields_of-self-2.«open»; key = way.fields_of-self-2.key;
+            value = way.fields_of-self-2.value; hint = way.fields_of-self-2.hint;
+            has_leaf = way.fields_of-self-2.has_leaf; shallowest = way.fields_of-self-2.shallowest;
+            buf = way.borrow-encode_extension.new;
+            queue = take way.fields_of-self-2.pending_len way.fields_of-self-2.pending;
+            targets = length way.fields_of-self-2.targets } =
+          elim way.if-sub-ge32-then-depth-add.branch [
+            inl deep ↦ grind only (deep.self-is, deep.retain-then-sub-ge32.ensures.value)
+          | inr deep ↦ deep.self-is
+          ] in
+        grind (first_is, taken, way.fields_of-self-2.is, last_is, way.self-is, way.sub-then-depth-add.passed,
+          way.len-then-depth-add.ensures.value)
+    | inr way ↦ grind (first_is, way.self-is, linkable.1)
+    ] in
+  let sound = relinked old mid start linkable.0 linkable.2 rel.0 rel.1 rel.2 rel.3 rel.4 in
+  let placed : Placed start known.args.parent known.nibble.result mid =
+    (sound, rel.4, grind (linkable.2, rel.3), grind (linkable.3, rel.1),
+     grind (known.at.ensures.nibble, known.nibble.is), grind (linkable.6, rel.3)) in
+  let new = known.args.self.new in
+  let pd = known.args.parent_depth in
+  let depth = known.args.depth in
+  let parent = known.args.parent in
+  let x = known.nibble.result in
+  let out_b = known.borrow-emit.new in
+  let key_is : known.if-depth-add.self-key ≡ old.key =
+    ap (λ b. b.key) (sym known.if-depth-add.self-is_built) ∙ (rel.0).0 in
+  let at_x : get_elem? old.key pd ≡ Some x = grind (known.at.ensures.value, key_is, known.nibble.is) in
+  let x_is : x ≡ get_or old.key pd 16 = sym (get_or_at old.key pd x 16 at_x) in
+  let raw = drop start old.buf in
+  let ext = extension (take (depth - suc pd) (drop (suc pd) old.key)) (reference keccak raw) in
+  let both : (start < length mid.buf)
+      × (Put keccak parent x (reference keccak (drop start mid.buf)) mid out_b
+         → Put keccak parent x (reference keccak (cond (ltb (suc pd) depth) ext raw)) old out_b) =
+    elim known.if-depth-add.branch [
+      inl way ↦
+        let taken = way.take_reference-child.ensures.value (grind only (first_is, linkable.1)) in
+        let tracked = way.take_reference-child.ensures.tracks (grind only (first_is, linkable.1))
+          (grind only (first_is, linkable.2)) in
+        let child : embedded way.take_reference-child.result ≡ reference keccak raw =
+          grind only (tracked.1 (grind only (first_is, inside)), first_is) in
+        let last_is : way.if-sub-ge32-then-depth-add.self ≡ record {
+            frames = way.fields_of-self-2.frames; live = way.fields_of-self-2.«open»; key = way.fields_of-self-2.key;
+            value = way.fields_of-self-2.value; hint = way.fields_of-self-2.hint;
+            has_leaf = way.fields_of-self-2.has_leaf; shallowest = way.fields_of-self-2.shallowest;
+            buf = way.borrow-encode_extension.new;
+            queue = take way.fields_of-self-2.pending_len way.fields_of-self-2.pending;
+            targets = length way.fields_of-self-2.targets } =
+          elim way.if-sub-ge32-then-depth-add.branch [
+            inl deep ↦ grind only (deep.self-is, deep.retain-then-sub-ge32.ensures.value)
+          | inr deep ↦ deep.self-is
+          ] in
+        let t_is = way.fields_of-self-2.is in
+        let valid = way.as_slice.ensures.valid in
+        let key2 : way.fields_of-self-2.key ≡ old.key = grind (taken.0, t_is, first_is) in
+        let path = way.checked_subslice.result.now in
+        let path_is : path ≡ drop (pd + 1) (take depth old.key) =
+          grind (way.checked_subslice.ensures.picks, way.as_slice.ensures.value, key2) in
+        let cut : drop (pd + 1) (take depth old.key) ≡ take (depth - (pd + 1)) (drop (pd + 1) old.key) =
+          drop-take (pd + 1) depth old.key in
+        let next : pd + 1 ≡ suc pd = omega in
+        let path_to : path ≡ take (depth - suc pd) (drop (suc pd) old.key) = grind only (path_is, cut, next) in
+        let nib : is_nibbles (take (depth - suc pd) (drop (suc pd) old.key)) ≡ true =
+          is_nibbles_take (drop (suc pd) old.key) (depth - suc pd)
+            (is_nibbles_drop old.key (suc pd) (grind (valid.1, key2))) in
+        let short : length path < 110 = grind (path_to, valid.0, key2, lengths) in
+        let ext_is : way.borrow-encode_extension.new ≡ way.fields_of-self-2.buf ++ ext =
+          grind (way.encode_extension.ensures.value short, path_to,
+            low_same (take (depth - suc pd) (drop (suc pd) old.key)) nib, child) in
+        let buf2 : way.fields_of-self-2.buf ≡ take start old.buf = grind (taken.1, t_is, first_is) in
+        let mid_buf : mid.buf ≡ take start old.buf ++ ext = grind (way.self-is, last_is, ext_is, buf2) in
+        let is_ext : cond (ltb (suc pd) depth) ext raw ≡ ext = grind (way.if-depth-add.is) in
+        (grind (mid_buf, lengths, linkable.1,
+           some_extension (take (depth - suc pd) (drop (suc pd) old.key)) (reference keccak raw)),
+         λ put. subst (λ node. Put keccak parent x (reference keccak node) old out_b) (sym is_ext)
+           (put_rebuilt keccak old mid out_b start parent x ext rel.1 rel.3 linkable.2 linkable.1 mid_buf put))
+    | inr way ↦
+        let same : mid ≡ old = grind only (way.self-is, first_is) in
+        let is_raw : cond (ltb (suc pd) depth) ext raw ≡ raw = grind (way.if-depth-add.is) in
+        (grind (same, inside),
+         λ put. subst (λ node. Put keccak parent x (reference keccak node) old out_b) (sym is_raw)
+           (subst (λ b. Put keccak parent x (reference keccak (drop start b.buf)) b out_b) same put))
+    ] in
+  let out = known.emit.ensures.tracks placed both.0 (grind (live, rel.2)) (grind (ok, rel.1, rel.2, rel.3))
+    (grind (free, rel.3, x_is)) in
+  let end : out_b ≡ new = sym known.end-self in
+  let e = reference keccak (cond (ltb (suc pd) depth) ext raw) in
+  (put_to keccak parent parent x (get_or old.key pd 16) e e old out_b new (both.1 out.0) refl x_is refl end,
+   grind (out.1, end),
+   adds_as parent parent x (get_or old.key pd 16) mid.queue old.queue out_b.queue new.queue out.2 refl x_is rel.3
+     (ap (λ b. b.queue) end),
+   grind (x_is, known.at.ensures.nibble, known.nibble.is))
+
+pub hash_builder-impl-HashBuilder-close_to-returns-then-shared-len-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-close_to-returns-then-shared-len-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-returns-then-shared-len-clause-tracks known A closable held =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let shared = known.args.shared in
+  let p = known.borrow-push_frame.new in
+  let p_is = known.fields_of-self-2.is in
+  let before : known.deref_mut.result.old ≡ known.fields_of-self-2.frames = known.deref_mut.ensures.before in
+  let after : known.deref_mut.result.new ≡ known.borrow-deref_mut.new = known.deref_mut.ensures.after in
+  let whole : shared ≡ length old.key =
+    grind (known.if-shared-len.is, known.len.ensures.value, known.fields_of-self.is) in
+  let pushed = known.push_frame.ensures.value in
+  let fresh = known.push_frame.ensures.fresh in
+  let n = old.live in
+  let top_p : known.fields_of-self-2.«open» - 1 ≡ n = grind (pushed.1, p_is) in
+  let g = known.borrow-frame.new in
+  let sets : new.frames ≡ set p.frames n g =
+    grind (known.end-self, p_is, before, after, known.end-value, top_p) in
+  let f = known.element-value.value in
+  let f_is : f ≡ opened shared [] =
+    grind only (get_or_at p.frames n f blank (grind (known.element-value.is, before, p_is, top_p)), fresh.0) in
+  let app = equal_appends known.extend_from_slice.ensures.value in
+  let g_is : g ≡ record { depth = length old.key; mask = 0; children = replicate 16 []; value = old.value } =
+    grind (known.end-frame, known.fields_of-frame.is, f_is, app, known.as_slice.ensures.value, p_is, pushed.0,
+      whole) in
+  let inside : n < length p.frames = omega (pushed.1, pushed.6) in
+  let both = pushed_fresh p.frames new.frames n g (inr (sets, inside)) in
+  let ready = closable.0 in
+  let beneath = top_under old (length old.key) (ready.0).0 ready.2 in
+  let shut = shut_end keccak A old new held.0 held.1 held.2 beneath (grind (known.end-self, p_is, pushed.1))
+    (grind (known.end-self, p_is, pushed.3)) (grind (known.end-self, p_is, pushed.4))
+    (grind (known.end-self, p_is, pushed.0)) (grind (known.end-self, p_is, pushed.0))
+    (grind (known.end-self, p_is, pushed.0)) (grind (known.end-self, p_is, pushed.0))
+    (λ j small. both.1 j small ∙ fresh.1 j small) (both.0 ∙ g_is) in
+  (subst (λ d. Shut keccak A new d) (sym whole) shut, grind (known.end-self, p_is, pushed.1),
+   grind (both.0, g_is, whole, known.end-self, p_is, pushed.1))
+
+pub hash_builder-impl-HashBuilder-close_to-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-close_to-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-close_to-returns-clause-tracks known A closable held =
+  let shared = known.args.shared in
+  let l = known.loop-self.self in
+  let inv = known.loop-self.invariant closable in
+  let closing = inv.0 in
+  let extra = inv.1 A held in
+  let l_is = known.fields_of-self-2.is in
+  let seen : known.deref-2.result.now ≡ known.fields_of-self-2.frames = known.deref-2.ensures.value in
+  let top = known.element-value.value in
+  let top_at : get_elem? l.frames (l.live - 1) ≡ Some top = grind (known.element-value.is, seen, l_is) in
+  let top_d : depth_of l (l.live - 1) ≡ top.depth =
+    ap (λ g. g.depth) (get_or_at l.frames (l.live - 1) top blank top_at) in
+  let at_most : top.depth ≤ shared = grind (known.loop-self-test.is, known.fields_of-value.is) in
+  subst (λ b. Shut keccak A b shared × (1 ≤ b.live) × (depth_of b (b.live - 1) ≡ shared)) (sym known.end-self)
+    (extra.0, closing.3, omega (extra.1, top_d, at_most))
+
+pub hash_builder-impl-HashBuilder-finish_node-loop-self-init {𝓁} : hash_builder-impl-HashBuilder-finish_node-loop-self-init-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-loop-self-init known ready =
+  let old = known.args.self.old in
+  let was = known.fields_of-self.is in
+  let a = known.borrow-attach_leaf.new in
+  let some : 1 ≤ old.live = grind (known.if-open-eq0.is, was) in
+  let moved = known.attach_leaf.ensures.value ready some in
+  (closing_start old old a ready some (refl, refl, refl, refl, refl, refl) moved,
+   λ A held.
+     let short = top_short old (length old.key) (ready.0).0 ready.2 some in
+     let res = attach_shut keccak A old a (suc (length old.key)) held.0
+       (real_all_but A old (suc (length old.key)) held.1) held.2 some short
+       (known.attach_leaf.ensures.tracks ready some) moved.2 moved.3 in
+     res.0)
+
+pub hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-clause-tracks known A ready base held start is =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let s = known.len-start.result in
+  let s_is : start ≡ s = grind (is) in
+  let valid = known.as_slice.ensures.valid in
+  let path_is : known.checked_subslice.result.now ≡ old.key =
+    grind (known.checked_subslice.ensures.picks, known.as_slice.ensures.value, was, base) in
+  let short : length known.checked_subslice.result.now < 110 = grind (path_is, valid.0, was) in
+  let nib : is_nibbles old.key ≡ true = grind (valid.1, was) in
+  let node_is = leaf (drop 0 old.key) old.value in
+  let leaf_is : new.buf ≡ old.buf ++ node_is =
+    grind (known.encode_leaf.ensures.value short, path_is, low_same old.key nib,
+      known.as_slice-then-open-eq0.ensures.value, was, known.end-self) in
+  let none : old.live ≡ 0 = grind (known.if-open-eq0.is, was) in
+  let root = root_leaf keccak A old held.0 none in
+  let back = drop_after old.buf node_is s (grind (known.len-start.ensures.value, was)) in
+  grind only (leaf_is, back, root, s_is)
+
+pub hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-finish_node-returns-then-open-eq0-2-clause-tracks known A ready base held at is =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let l = known.loop-self.self in
+  let inv = known.loop-self.invariant ready in
+  let closing = inv.0 in
+  let shut = inv.1 A held in
+  let p = known.borrow-pop_branch.new in
+  let popped = known.pop_branch-start.ensures.value closing.0 closing.3 in
+  let taken = known.pop_branch-start.ensures.tracks closing.0 closing.3 (shut.0).3 in
+  let start = (known.pop_branch-start.result).0 in
+  let depth = (known.pop_branch-start.result).1 in
+  let at_is : at ≡ start = grind (is) in
+  let one : l.live ≡ 1 = grind (known.if-open-eq0-2.is, known.fields_of-self-2.is, popped.2) in
+  let zero_top : l.live - 1 ≡ 0 = omega (one) in
+  let short = subst (λ i. depth_of l i < length l.key) zero_top
+    (top_short l (length l.key) (closing.0).0 closing.4 closing.3) in
+  let len : length l.key ≡ length old.key = ap (λ k. length k) (closing.2).0 in
+  let way : ((0 < depth) × (drop start new.buf ≡ extension (take depth (drop 0 l.key)) (reference keccak (drop start p.buf))))
+      ⊎ ((depth ≡ 0) × (drop start new.buf ≡ drop start p.buf)) =
+    elim known.if-depth-base_depth.branch [
+      inl way ↦
+        let first_is : way.if-sub-ge32.self ≡ p =
+          elim way.if-sub-ge32.branch [
+            inl deep ↦ grind only (deep.self-is, deep.retain.ensures.value)
+          | inr deep ↦ deep.self-is
+          ] in
+        let taken_ref = way.take_reference-child.ensures.value (grind only (first_is, popped.5)) in
+        let tracked = way.take_reference-child.ensures.tracks (grind only (first_is, popped.5))
+          (grind only (first_is, popped.6)) in
+        let child : embedded way.take_reference-child.result ≡ reference keccak (drop start p.buf) =
+          grind only (tracked.1 (grind only (first_is, taken.5)), first_is) in
+        let t_is = way.fields_of-self-3.is in
+        let valid = way.as_slice-then-depth-base_depth.ensures.valid in
+        let key3 : way.fields_of-self-3.key ≡ l.key = grind (taken_ref.0, t_is, first_is, popped.1) in
+        let path = way.checked_subslice-then-depth-base_depth.result.now in
+        let path_to : path ≡ take depth l.key =
+          grind (way.checked_subslice-then-depth-base_depth.ensures.picks,
+            way.as_slice-then-depth-base_depth.ensures.value, key3, base) in
+        let nib : is_nibbles (take depth l.key) ≡ true = is_nibbles_take l.key depth (grind (valid.1, key3)) in
+        let short_path : length path < 110 = grind (path_to, valid.0, key3, lengths) in
+        let ext = extension (take depth l.key) (reference keccak (drop start p.buf)) in
+        let ext_is : way.borrow-encode_extension.new ≡ way.fields_of-self-3.buf ++ ext =
+          grind (way.encode_extension.ensures.value short_path, path_to, low_same (take depth l.key) nib, child) in
+        let buf3 : way.fields_of-self-3.buf ≡ take start p.buf = grind (taken_ref.1, t_is, first_is) in
+        let new_buf : new.buf ≡ take start p.buf ++ ext = grind (known.end-self, way.self-is, ext_is, buf3) in
+        let size : start ≡ length (take start p.buf) = grind (lengths, popped.5) in
+        inl (grind (way.if-depth-base_depth.is, base),
+             grind only (new_buf, drop_after (take start p.buf) ext start size))
+    | inr way ↦ inr (grind (way.if-depth-base_depth.is, base), grind (known.end-self, way.self-is))
+    ] in
+  let root = shut_root keccak A l (suc (length old.key)) depth (drop start p.buf) (drop start new.buf) shut one
+    (omega (short, len)) short taken.2 taken.4 way in
+  grind only (root, (closing.2).0, (closing.2).1, at_is)
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-returns-clause-tracks {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-returns-clause-tracks-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-returns-clause-tracks known J ready holds done is =
+  let old = known.args.self.old in
+  let new = known.args.self.new in
+  let was = known.fields_of-self.is in
+  let x = known.if-has_leaf.self in
+  let x_is = known.if-has_leaf.self-is_built in
+  let N = known.args.path.now in
+  let W = known.args.value.now in
+  let Q = known.as_slice-next.result.now in
+  let next : Q ≡ N = known.as_slice-next.ensures.value in
+  let app = equal_appends known.extend_from_slice.ensures.value in
+  let value_n : new.value ≡ W = grind (known.end-self, app, known.clear.ensures.empties) in
+  let key_n : new.key ≡ N = grind (known.end-self) in
+  let has_n : new.has_leaf ≡ true = grind (known.end-self) in
+  let hint_n : new.hint ≡ None = grind (known.end-self) in
+  let frames_n : new.frames ≡ x.frames = grind (known.end-self, x_is) in
+  let live_n : new.live ≡ x.live = grind (known.end-self, x_is) in
+  let buf_n : new.buf ≡ x.buf = grind (known.end-self, x_is) in
+  let queue_n : new.queue ≡ x.queue = grind (known.end-self, x_is) in
+  elim known.if-has_leaf.branch [
+    inl way ↦
+      elim holds [
+        inl empty ↦ absurd (grind (empty.1, way.if-has_leaf.is, was))
+      | inr some ↦
+          let A = some.0 in
+          let shared = way.common_prefix_len-shared.result in
+          let P = way.as_slice-previous.result.now in
+          let cp_is : shared ≡ common_prefix P Q = way.common_prefix_len-shared.ensures.value in
+          let prev : P ≡ old.key = grind (way.as_slice-previous.ensures.value, was) in
+          let inside : shared ≤ length old.key = grind (cp_is, prev, common_prefix_le P Q) in
+          let m : Building = record {
+            frames = known.fields_of-self.frames; live = known.fields_of-self.«open»; key = known.fields_of-self.key;
+            value = known.fields_of-self.value; hint = known.fields_of-self.hint;
+            has_leaf = known.fields_of-self.has_leaf; shallowest = way.if-shared-shallowest.self-shallowest;
+            buf = known.fields_of-self.buf; queue = take known.fields_of-self.pending_len known.fields_of-self.pending;
+            targets = length known.fields_of-self.targets } in
+          let lower : (m.shallowest ≤ old.shallowest) × (m.shallowest ≤ shared) =
+            elim way.if-shared-shallowest.branch [
+              inl w ↦ grind (w.self-shallowest-is, w.if-shared-shallowest.is, was)
+            | inr w ↦ grind (w.self-shallowest-is, w.if-shared-shallowest.is, was)
+            ] in
+          let closable = lowered old m shared ready (grind (way.if-has_leaf.is, was)) inside (grind (was))
+            (grind (was)) (grind (was)) (grind (was)) (grind (was)) (grind (was)) lower.0 lower.1 in
+          let c = way.borrow-close_to.new in
+          let closed = way.close_to.ensures.value closable in
+          let held_m : Held keccak A m = subst (λ b. Held keccak A b) was some.2 in
+          let shut = way.close_to.ensures.tracks A closable held_m in
+          let key_c : c.key ≡ old.key = grind ((closed.2).0, was) in
+          let value_c : c.value ≡ old.value = grind ((closed.2).1, was) in
+          let order_pq : before P Q ≡ true =
+            before_of_cp P Q (grind (cp_is, way.if-shared-len.is, way.len-then-has_leaf.ensures.value))
+              (λ lt.
+                elim way.not-then-shared-len.branch [
+                  inl w ↦
+                    absurd (omega (lt, w.if-shared-len-then-has_leaf.is, way.len-then-has_leaf-2.ensures.value,
+                      cp_is))
+                | inr w ↦
+                    let first = get_or_at P shared w.element-previous.value 16 w.element-previous.is in
+                    let second = get_or_at Q shared w.element-next.value 16 w.element-next.is in
+                    grind (first, second, w.if-next-previous.is, cp_is)
+                ]) in
+          let cp : common_prefix c.key N ≡ shared = grind only (cp_is, prev, next, key_c) in
+          let order : before c.key N ≡ true = grind only (order_pq, prev, next, key_c) in
+          let less : shared < length N =
+            grind (way.if-shared-len.is, way.len-then-has_leaf.ensures.value, cp_is, next,
+              common_prefix_le_right P Q) in
+          holds_next keccak J A old c new N W shared m.shallowest shared some.1 key_c value_c shut.0 shut.1 shut.2
+            (closed.0).0 closed.3 cp order less (grind only (frames_n, way.self-is)) (grind only (live_n, way.self-is))
+            (grind only (buf_n, way.self-is)) (grind only (queue_n, way.self-is)) key_n value_n has_n hint_n
+      ]
+  | inr way ↦
+      elim holds [
+        inl empty ↦
+          let none : old.live ≡ 0 = (ready.0).5 (grind (way.if-has_leaf.is, was)) in
+          let first = holds_first keccak new N W has_n hint_n (grind (live_n, way.self-is, was, none))
+            (grind (queue_n, way.self-is, was, empty.2)) key_n value_n in
+          subst (λ M. Holds keccak (M ++ ((N, W) ∷ [])) new) (sym empty.0) first
+      | inr some ↦ absurd (grind (((some.2).0).0, way.if-has_leaf.is, was))
+      ]
+  ]
+
+widest : (size : PointerSize) → 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ] ≤ 2 ^ 64
+widest bits32 = omega
+widest bits64 = omega
+
+wide : (target : Target) (n : ℕ) → n < address_space target → n < 2 ^ 64
+wide target n small = omega (small, widest target.pointer_size)
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-returns-then-shared-len-clause-accepts {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-returns-then-shared-len-clause-accepts-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-returns-then-shared-len-clause-accepts known ready some order =
+  let was = known.fields_of-self.is in
+  let prev : known.as_slice-previous.result.now ≡ known.args.self.old.key = grind (known.as_slice-previous.ensures.value, was) in
+  let short = before_short known.args.self.old.key known.args.path.now (order (grind (was, known.if-has_leaf.is))) in
+  absurd (grind (short, prev, known.common_prefix_len-shared.ensures.value, known.as_slice-next.ensures.value, known.len.ensures.value, known.if-shared-len.is))
+
+pub ordered-ordered_trie_root_with-loop-position-init {𝓁} : ordered-ordered_trie_root_with-loop-position-init-goal {𝓁}
+ordered-ordered_trie_root_with-loop-position-init known =
+  going_start keccak (map (λ item. item.now) known.args.items.now) known.borrow-reset.new known.reset.ensures.value
+    known.reset.ensures.empty
+
+pub hash_builder-impl-HashBuilder-add_leaf_path-returns-then-next-previous-clause-accepts {𝓁} : hash_builder-impl-HashBuilder-add_leaf_path-returns-then-next-previous-clause-accepts-goal {𝓁}
+hash_builder-impl-HashBuilder-add_leaf_path-returns-then-next-previous-clause-accepts known ready some order =
+  let was = known.fields_of-self.is in
+  let old = known.args.self.old in
+  let prev : known.as_slice-previous.result.now ≡ old.key = grind (known.as_slice-previous.ensures.value, was) in
+  let next = known.as_slice-next.ensures.value in
+  let shared : known.common_prefix_len-shared.result ≡ common_prefix old.key known.args.path.now =
+    grind (known.common_prefix_len-shared.ensures.value, prev, next) in
+  let step = before_step old.key known.args.path.now (order (grind (was, known.if-has_leaf.is)))
+    (grind (shared, prev, known.len-then-has_leaf-2.ensures.value, known.if-shared-len-then-has_leaf.is)) in
+  let at = known.common_prefix_len-shared.result in
+  let moved : get_or known.as_slice-previous.result.now at 16 < get_or known.as_slice-next.result.now at 16 =
+    grind only (step, shared, prev, next) in
+  let one = get_elem?-eq-get_or known.as_slice-previous.result.now 16 known.check_bound-then-shared-len.ensures.value in
+  let other = get_elem?-eq-get_or known.as_slice-next.result.now 16 known.check_bound.ensures.value in
+  absurd (grind only (moved, one, other, known.element-next.is, known.element-previous.is, known.if-next-previous.is))
+
+pub ordered-ordered_trie_root_with-returns-then-is_err-clause-root {𝓁} : ordered-ordered_trie_root_with-returns-then-is_err-clause-root-goal {𝓁}
+ordered-ordered_trie_root_with-returns-then-is_err-clause-root known some =
+  let raw = known.args.items.now in
+  let items = map (λ item. item.now) raw in
+  let p = known.loop-position.position in
+  let index = known.if-add-low_end.index in
+  let old = known.loop-position.builder in
+  let going = known.loop-position.invariant in
+  let same : length items ≡ length raw = length_mapped _ (λ item. item.now) raw in
+  let count : known.len-count.result ≡ length raw = known.len-count.ensures.value in
+  let low_is : known.if-count-lt128.low_end ≡ min (length items) 128 =
+    elim known.if-count-lt128.branch [
+      inl w ↦ grind (w.if-count-lt128.is, w.low_end-is, count, same)
+    | inr w ↦ grind (w.if-count-lt128.is, w.low_end-is, count, same)
+    ] in
+  let index_is : index ≡ visit (min (length items) 128) p =
+    elim known.if-add-low_end.branch [
+      inl w ↦ grind (w.if-add-low_end.is, w.index.is, w.index-is, low_is)
+    | inr w ↦
+        elim w.if-add-low_end-else-add-low_end.branch [
+          inl v ↦ grind (w.if-add-low_end.is, v.if-add-low_end-else-add-low_end.is, v.index-is, w.index-is, low_is)
+        | inr v ↦ grind (w.if-add-low_end.is, v.if-add-low_end-else-add-low_end.is, v.index-is, w.index-is, low_is)
+        ]
+    ] in
+  let inside : p < length items = omega (known.loop-position-test.is, count, same) in
+  let fits : index < 2 ^ 64 = wide known.target index known.ranges-if-add-low_end.index in
+  let key_now : known.as_slice.result.now ≡ [] ++ string (scalar index) =
+    grind only (known.as_slice.ensures.value, known.index.ensures.value, known.clear.ensures.empties) in
+  let ready = key_ready known.as_slice.result.now index fits key_now in
+  let full : 0 < length known.element-items.value.now = omega (known.if-len-ne0.is, known.len.ensures.value) in
+  let order : old.has_leaf ≡ true → before old.key (unpack known.as_slice.result.now) ≡ true =
+    λ has. subst (λ k. before old.key k ≡ true) (sym ready.1)
+      (going_order keccak items p index old going inside index_is has) in
+  let ok = known.add_leaf.ensures.accepts going.1 ready.0 full order in
+  absurd (grind (ok.1, known.is_err.ensures.value, known.if-is_err.is))
+
+pub ordered-ordered_trie_root_with-loop-position-preserved {𝓁} : ordered-ordered_trie_root_with-loop-position-preserved-goal {𝓁}
+ordered-ordered_trie_root_with-loop-position-preserved known =
+  let raw = known.args.items.now in
+  let items = map (λ item. item.now) raw in
+  let p = known.loop-position.position in
+  let index = known.if-add-low_end.index in
+  let old = known.loop-position.builder in
+  let going = known.loop-position.invariant in
+  let same : length items ≡ length raw = length_mapped _ (λ item. item.now) raw in
+  let count : known.len-count.result ≡ length raw = known.len-count.ensures.value in
+  let low_is : known.if-count-lt128.low_end ≡ min (length items) 128 =
+    elim known.if-count-lt128.branch [
+      inl w ↦ grind (w.if-count-lt128.is, w.low_end-is, count, same)
+    | inr w ↦ grind (w.if-count-lt128.is, w.low_end-is, count, same)
+    ] in
+  let index_is : index ≡ visit (min (length items) 128) p =
+    elim known.if-add-low_end.branch [
+      inl w ↦ grind (w.if-add-low_end.is, w.index.is, w.index-is, low_is)
+    | inr w ↦
+        elim w.if-add-low_end-else-add-low_end.branch [
+          inl v ↦ grind (w.if-add-low_end.is, v.if-add-low_end-else-add-low_end.is, v.index-is, w.index-is, low_is)
+        | inr v ↦ grind (w.if-add-low_end.is, v.if-add-low_end-else-add-low_end.is, v.index-is, w.index-is, low_is)
+        ]
+    ] in
+  let inside : p < length items = omega (known.loop-position-test.is, count, same) in
+  let fits : index < 2 ^ 64 = wide known.target index known.ranges-if-add-low_end.index in
+  let all_fit : length items < 2 ^ 64 = omega (same, wide known.target (length raw) known.ranges.items-length) in
+  let item = known.element-items.value.now in
+  let item_is : get_or items index [] ≡ item =
+    at_mapped _ (λ item. item.now) raw index known.element-items.value known.element-items.is in
+  let next : known.position.result ≡ suc p = omega (known.position.is) in
+  let after : Going keccak items (suc p) known.if-len-ne0.builder =
+    elim known.if-len-ne0.branch [
+      inl w ↦
+        let key_now : w.as_slice.result.now ≡ [] ++ string (scalar index) =
+          grind only (w.as_slice.ensures.value, w.index.ensures.value, w.clear.ensures.empties) in
+        let ready = key_ready w.as_slice.result.now index fits key_now in
+        let full : 0 < length item = omega (w.if-len-ne0.is, known.len.ensures.value) in
+        let order : old.has_leaf ≡ true → before old.key (unpack w.as_slice.result.now) ≡ true =
+          λ has. subst (λ k. before old.key k ≡ true) (sym ready.1)
+            (going_order keccak items p index old going inside index_is has) in
+        let ok = w.add_leaf.ensures.accepts going.1 ready.0 full order in
+        let held = w.add_leaf.ensures.tracks (taken p items) going.1 going.2 ok.0 ok.1 in
+        let last = w.add_leaf.ensures.last ok.0 ok.1 in
+        let held_key : Holds keccak (taken p items ++ ((index_key index, item) ∷ [])) w.borrow-add_leaf.new =
+          subst (λ k. Holds keccak (taken p items ++ ((k, item) ∷ [])) w.borrow-add_leaf.new) ready.1 held in
+        let done : Going keccak items (suc p) w.borrow-add_leaf.new =
+          going_add keccak items p index w.borrow-add_leaf.new item inside all_fit index_is item_is full
+            (w.add_leaf.ensures.value going.1) held_key (last.1 ∙ ready.1) in
+        subst (λ b. Going keccak items (suc p) b) (sym w.builder-is) done
+    | inr w ↦
+        let none : length (get_or items index []) ≡ 0 = grind (item_is, w.if-len-ne0.is, known.len.ensures.value) in
+        subst (λ b. Going keccak items (suc p) b) (sym w.builder-is)
+          (going_skip keccak items p index old going inside index_is none)
+    ] in
+  subst (λ q. Going keccak items q known.if-len-ne0.builder) (sym next) after
+
+pub ordered-ordered_trie_root_with-returns-clause-root {𝓁} : ordered-ordered_trie_root_with-returns-clause-root-goal {𝓁}
+ordered-ordered_trie_root_with-returns-clause-root known some =
+  let raw = known.args.items.now in
+  let items = map (λ item. item.now) raw in
+  let going = known.loop-position.invariant in
+  let same : length items ≡ length raw = length_mapped _ (λ item. item.now) raw in
+  let done : length items ≤ known.loop-position.position =
+    omega (known.loop-position-test.is, known.len-count.ensures.value, same) in
+  let holds = going_end keccak items known.loop-position.position known.loop-position.builder going done in
+  known.root.ensures.tracks (by_key items) going.1 holds some
+
+pub ordered-ordered_trie_root_with-returns-clause-blank {𝓁} : ordered-ordered_trie_root_with-returns-clause-blank-goal {𝓁}
+ordered-ordered_trie_root_with-returns-clause-blank known none =
+  let raw = known.args.items.now in
+  let items = map (λ item. item.now) raw in
+  let old = known.loop-position.builder in
+  let going = known.loop-position.invariant in
+  let same : length items ≡ length raw = length_mapped _ (λ item. item.now) raw in
+  let done : length items ≤ known.loop-position.position =
+    omega (known.loop-position-test.is, known.len-count.ensures.value, same) in
+  let holds = going_end keccak items known.loop-position.position old going done in
+  let empty : Holds keccak [] old = subst (λ J. Holds keccak J old) none holds in
+  known.root.ensures.blank going.1 (holds_none keccak old empty)
+
+pub node-decode_node-loop-cursor-preserved {𝓁} : node-decode_node-loop-cursor-preserved-goal {𝓁}
+node-decode_node-loop-cursor-preserved known =
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let item = known.in-Ok.field-0 in
+  let inv = known.loop-cursor.invariant in
+  let got : known.next.result ≡ Some (Ok item) = grind only (known.in-Some.is, known.in-Ok.is) in
+  let fits : length known.args.encoded.now < 2 ^ 64 =
+    wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)) in
+  let next_is : known.count.result ≡ suc n = omega (known.count.is) in
+  let room : n < length items = omega (inv.0, known.if-count-eq17.is, inv.1) in
+  (omega (inv.0, known.if-count-eq17.is, known.count.is),
+   grind (lengths, inv.1),
+   λ fs enc.
+     let ih = inv.2 fs enc in
+     let small : length old.payload < 2 ^ 64 =
+       subst (λ p. length p < 2 ^ 64) (sym ih.0) (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc fits) in
+     let tri : (n < length fs) ⊎ (length fs ≤ n) = grind in
+     elim tri [
+       inl inside ↦
+         let f = get_or fs n (false, []) in
+         let step = frames_step fs n old.at old.payload ih.0 ih.2 inside in
+         let kind : (f.0 ≡ false) ⊎ (f.0 ≡ true) = grind in
+         let read : (item.list ≡ f.0) × (item.payload ≡ f.1)
+                    × (known.borrow-next.new.at ≡ old.at + length (frame f)) =
+           elim kind [
+             inl plain ↦
+               let r = known.next.ensures.string f.1 (frames (drop (suc n) fs)) small (step.0 plain) in
+               let same : r.0 ≡ item = grind only (r.1, got) in
+               let fr : frame f ≡ string f.1 = grind (plain) in
+               subst (λ it. (it.list ≡ f.0) × (it.payload ≡ f.1)
+                            × (known.borrow-next.new.at ≡ old.at + length (frame f))) same
+                 (r.2 ∙ sym plain, r.3, r.4 ∙ ap (λ x. old.at + length x) (sym fr))
+           | inr nested ↦
+               let r = known.next.ensures.list f.1 (frames (drop (suc n) fs)) small (step.1 nested) in
+               let same : r.0 ≡ item = grind only (r.1, got) in
+               let fr : frame f ≡ sequence f.1 = grind (nested) in
+               subst (λ it. (it.list ≡ f.0) × (it.payload ≡ f.1)
+                            × (known.borrow-next.new.at ≡ old.at + length (frame f))) same
+                 (r.2 ∙ sym nested, r.3, r.4 ∙ ap (λ x. old.at + length x) (sym fr))
+           ] in
+         (known.next.ensures.keeps ∙ ih.0,
+          omega (inside, next_is),
+          subst (λ c. known.borrow-next.new.at ≡ length (frames (take c fs))) (sym next_is) (read.2 ∙ step.2),
+          subst (λ c. (j : ℕ) → j < c → ((get_or (set items n item) j top).list ≡ (get_or fs j (false, [])).0) × ((get_or (set items n item) j top).payload ≡ (get_or fs j (false, [])).1)) (sym next_is)
+            (upto_set _ (λ j x. (x.list ≡ (get_or fs j (false, [])).0) × (x.payload ≡ (get_or fs j (false, [])).1)) items top item n room ih.3 (read.0, read.1)))
+     | inr over ↦
+         let none = known.next.ensures.ends (frames_done fs n old.at old.payload ih.0 ih.2 over) in
+         absurd (grind only (none, got))
+     ])
+
+pub node-decode_node-returns-then-leaf-clause-listed {𝓁} : node-decode_node-returns-then-leaf-clause-listed-goal {𝓁}
+node-decode_node-returns-then-leaf-clause-listed known = λ node is.
+  let top = known.in_ok-top.field-0 in
+  let ok : known.decode_exact.result ≡ Ok top = known.lift-top.ensures.back top known.in_ok-top.is in
+  let kind : (top.list ≡ true) ⊎ (top.list ≡ false) = grind in
+  elim kind [
+    inl nested ↦ (top.payload, known.decode_exact.ensures.sound top ok nested)
+  | inr plain ↦
+      absurd (known.items.ensures.refuses plain known.in_ok-cursor.field-0
+                (known.lift-cursor.ensures.back known.in_ok-cursor.field-0 known.in_ok-cursor.is))
+  ]
+
+pub node-decode_node-returns-then-count-eq2-clause-listed {𝓁} : node-decode_node-returns-then-count-eq2-clause-listed-goal {𝓁}
+node-decode_node-returns-then-count-eq2-clause-listed known = λ node is.
+  let top = known.in_ok-top.field-0 in
+  let ok : known.decode_exact.result ≡ Ok top = known.lift-top.ensures.back top known.in_ok-top.is in
+  let kind : (top.list ≡ true) ⊎ (top.list ≡ false) = grind in
+  elim kind [
+    inl nested ↦ (top.payload, known.decode_exact.ensures.sound top ok nested)
+  | inr plain ↦
+      absurd (known.items.ensures.refuses plain known.in_ok-cursor.field-0
+                (known.lift-cursor.ensures.back known.in_ok-cursor.field-0 known.in_ok-cursor.is))
+  ]
+
+pub node-decode_node-returns-clause-listed {𝓁} : node-decode_node-returns-clause-listed-goal {𝓁}
+node-decode_node-returns-clause-listed known = λ node is.
+  let top = known.in_ok-top.field-0 in
+  let ok : known.decode_exact.result ≡ Ok top = known.lift-top.ensures.back top known.in_ok-top.is in
+  let kind : (top.list ≡ true) ⊎ (top.list ≡ false) = grind in
+  elim kind [
+    inl nested ↦ (top.payload, known.decode_exact.ensures.sound top ok nested)
+  | inr plain ↦
+      absurd (known.items.ensures.refuses plain known.in_ok-cursor.field-0
+                (known.lift-cursor.ensures.back known.in_ok-cursor.field-0 known.in_ok-cursor.is))
+  ]
+
+pub node-decode_node-returns-then-leaf-clause-leaf {𝓁} : node-decode_node-returns-then-leaf-clause-leaf-goal {𝓁}
+node-decode_node-returns-then-leaf-clause-leaf known = λ fs enc path value is.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let packed = known.in_ok-packed.field-0 in
+  let out = known.in_ok-value.field-0 in
+  let i0 = known.element-items.value in
+  let i1 = known.element-items-2.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let at1 : get_or items 1 top ≡ i1 = get_found _ items 1 i1 top known.element-items-2.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let r1 = subst (λ it. (it.list ≡ (get_or fs 1 (false, [])).0) × (it.payload ≡ (get_or fs 1 (false, [])).1)) at1 (ih.3 1 (omega (known.if-count-eq2.is))) in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let ok1 : known.as_bytes-then-leaf.result ≡ Ok out = known.lift-value.ensures.back out known.in_ok-value.is in
+  let b0 : (i0.list ≡ false) × (packed.now ≡ i0.payload) =
+    let kind : (i0.list ≡ false) ⊎ (i0.list ≡ true) = grind in
+    elim kind [
+      inl plain ↦ let r = known.as_bytes.ensures.string plain in (plain, grind only (r.1, ok0, r.2))
+    | inr nested ↦ absurd (known.as_bytes.ensures.refuses nested packed ok0)
+    ] in
+  let b1 : (i1.list ≡ false) × (out.now ≡ i1.payload) =
+    let kind : (i1.list ≡ false) ⊎ (i1.list ≡ true) = grind in
+    elim kind [
+      inl plain ↦ let r = known.as_bytes-then-leaf.ensures.string plain in (plain, grind only (r.1, ok1, r.2))
+    | inr nested ↦ absurd (known.as_bytes-then-leaf.ensures.refuses nested out ok1)
+    ] in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let same_path : path ≡ decoded.0 = grind only (is) in
+  let same_value : value ≡ out = grind only (is) in
+  subst (λ p. (length fs ≡ 2) × (is_nibbles p ≡ true) × (get_or fs 0 (false, []) ≡ (false, hp p true))
+              × (get_or fs 1 (false, []) ≡ (false, value.now))) (sym same_path)
+    (subst (λ v. (length fs ≡ 2) × (is_nibbles decoded.0 ≡ true)
+                 × (get_or fs 0 (false, []) ≡ (false, hp decoded.0 true))
+                 × (get_or fs 1 (false, []) ≡ (false, v.now))) (sym same_value)
+       (omega (all, known.if-count-eq2.is), hex.2,
+        framed_is (get_or fs 0 (false, [])) false (hp decoded.0 true) (sym r0.0 ∙ b0.0)
+          (sym r0.1 ∙ sym b0.1 ∙ hex.0 ∙ ap (λ t. hp decoded.0 t) known.if-leaf.is),
+        framed_is (get_or fs 1 (false, [])) false out.now (sym r1.0 ∙ b1.0) (sym r1.1 ∙ sym b1.1)))
+
+pub node-decode_node-returns-then-count-eq2-clause-extension {𝓁} : node-decode_node-returns-then-count-eq2-clause-extension-goal {𝓁}
+node-decode_node-returns-then-count-eq2-clause-extension known = λ fs enc path child is.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let decoded = known.in-Some-hex_prefix_decode.field-0 in
+  let packed = known.in_ok-packed.field-0 in
+  let ck = known.in_ok-child.field-0 in
+  let i0 = known.element-items.value in
+  let i1 = known.element-items-2.value in
+  let at0 : get_or items 0 top ≡ i0 = get_found _ items 0 i0 top known.element-items.is in
+  let at1 : get_or items 1 top ≡ i1 = get_found _ items 1 i1 top known.element-items-2.is in
+  let r0 = subst (λ it. (it.list ≡ (get_or fs 0 (false, [])).0) × (it.payload ≡ (get_or fs 0 (false, [])).1)) at0 (ih.3 0 (omega (known.if-count-eq2.is))) in
+  let r1 = subst (λ it. (it.list ≡ (get_or fs 1 (false, [])).0) × (it.payload ≡ (get_or fs 1 (false, [])).1)) at1 (ih.3 1 (omega (known.if-count-eq2.is))) in
+  let ok0 : known.as_bytes.result ≡ Ok packed = known.lift-packed.ensures.back packed known.in_ok-packed.is in
+  let b0 : (i0.list ≡ false) × (packed.now ≡ i0.payload) =
+    let kind : (i0.list ≡ false) ⊎ (i0.list ≡ true) = grind in
+    elim kind [
+      inl plain ↦ let r = known.as_bytes.ensures.string plain in (plain, grind only (r.1, ok0, r.2))
+    | inr nested ↦ absurd (known.as_bytes.ensures.refuses nested packed ok0)
+    ] in
+  let hex = known.hex_prefix_decode.ensures.accepted decoded.0 decoded.1 known.in-Some-hex_prefix_decode.is in
+  let same_path : path ≡ decoded.0 = grind only (is) in
+  let same_child : child ≡ ck = grind only (is) in
+  let first : get_or fs 0 (false, []) ≡ (false, hp decoded.0 false) =
+    framed_is (get_or fs 0 (false, [])) false (hp decoded.0 false) (sym r0.0 ∙ b0.0)
+      (sym r0.1 ∙ sym b0.1 ∙ hex.0 ∙ ap (λ t. hp decoded.0 t) known.if-leaf.is) in
+  (omega (all, known.if-count-eq2.is),
+   subst (λ p. is_nibbles p ≡ true) (sym same_path) hex.2,
+   subst (λ p. get_or fs 0 (false, []) ≡ (false, hp p false)) (sym same_path) first,
+   λ plain none.
+       same_child ∙ grind only (known.decode_child-child.ensures.empty (r1.0 ∙ plain) (ap (λ l. length l) r1.1 ∙ none), known.in_ok-child.is),
+     λ plain some.
+       same_child ∙ subst (λ h. ck ≡ node-ChildRef.Hash h) r1.1
+         (known.decode_child-child.ensures.hash (r1.0 ∙ plain) (subst (λ l. 0 < length l) (sym r1.1) some) ck known.in_ok-child.is),
+     λ nested. let r = known.decode_child-child.ensures.inline (r1.0 ∙ nested) ck known.in_ok-child.is in (r.0, same_child ∙ r.1, r.2 ∙ encoded_is i1 (get_or fs 1 (false, [])) r1.0 r1.1))
+
+pub node-decode_node-loop-i-preserved {𝓁} : node-decode_node-loop-i-preserved-goal {𝓁}
+node-decode_node-loop-i-preserved known =
+  let top = known.in_ok-top.field-0 in
+  let items = known.loop-cursor.items in
+  let kids = known.loop-i.children in
+  let i = known.loop-i.i in
+  let ck = known.in_ok-children.field-0 in
+  let it = known.element-items.value in
+  let inv = known.loop-i.invariant in
+  let next_is : known.i.result ≡ suc i = omega (known.i.is) in
+  let room : i < length kids = omega (known.loop-i-test.is, inv.1) in
+  let at_i : get_or items i top ≡ it = get_found _ items i it top known.element-items.is in
+  (omega (known.loop-i-test.is, known.i.is),
+   grind (lengths, inv.1),
+   λ fs enc.
+     let ih = known.loop-cursor.invariant.2 fs enc in
+     let ri = subst (λ it. (it.list ≡ (get_or fs i (false, [])).0) × (it.payload ≡ (get_or fs i (false, [])).1)) at_i (ih.3 i (omega (known.loop-i-test.is, known.if-count-ne17.is))) in
+     subst (λ c. (j : ℕ) → j < c → (((get_or fs j (false, [])).0 ≡ false → length (get_or fs j (false, [])).1 ≡ 0 → (get_or (set kids i ck) j node-ChildRef.Empty) ≡ node-ChildRef.Empty) × ((get_or fs j (false, [])).0 ≡ false → 0 < length (get_or fs j (false, [])).1 → (get_or (set kids i ck) j node-ChildRef.Empty) ≡ node-ChildRef.Hash (get_or fs j (false, [])).1) × ((get_or fs j (false, [])).0 ≡ true → (raw : _) × ((get_or (set kids i ck) j node-ChildRef.Empty) ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs j (false, [])))))) (sym next_is)
+       (upto_set _ (λ j x. (((get_or fs j (false, [])).0 ≡ false → length (get_or fs j (false, [])).1 ≡ 0 → x ≡ node-ChildRef.Empty) × ((get_or fs j (false, [])).0 ≡ false → 0 < length (get_or fs j (false, [])).1 → x ≡ node-ChildRef.Hash (get_or fs j (false, [])).1) × ((get_or fs j (false, [])).0 ≡ true → (raw : _) × (x ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs j (false, [])))))) kids node-ChildRef.Empty ck i room (inv.2 fs enc)
+          (λ plain none.
+       grind only (known.decode_child-children.ensures.empty (ri.0 ∙ plain) (ap (λ l. length l) ri.1 ∙ none), known.in_ok-children.is),
+     λ plain some.
+       subst (λ h. ck ≡ node-ChildRef.Hash h) ri.1
+         (known.decode_child-children.ensures.hash (ri.0 ∙ plain) (subst (λ l. 0 < length l) (sym ri.1) some) ck known.in_ok-children.is),
+     λ nested. let r = known.decode_child-children.ensures.inline (ri.0 ∙ nested) ck known.in_ok-children.is in (r.0, r.1, r.2 ∙ encoded_is it (get_or fs i (false, [])) ri.0 ri.1))))
+
+pub node-decode_node-returns-clause-branch {𝓁} : node-decode_node-returns-clause-branch-goal {𝓁}
+node-decode_node-returns-clause-branch known = λ fs enc children value is.
+  let top = known.in_ok-top.field-0 in
+  let n = known.loop-cursor.count in
+  let items = known.loop-cursor.items in
+  let old = known.loop-cursor.cursor in
+  let ih = known.loop-cursor.invariant.2 fs enc in
+  let small : length old.payload < 2 ^ 64 =
+    subst (λ p. length p < 2 ^ 64) (sym ih.0)
+      (payload_small known.args.encoded.now (frames fs) (2 ^ 64) enc
+         (wide known.target (length known.args.encoded.now) (omega (known.ranges.encoded-length)))) in
+  let all : n ≡ length fs =
+    frames_all fs n old.at old.payload ih.0 ih.2 ih.1
+      (λ x rest eq. let r = known.next.ensures.string x rest small eq in absurd (grind only (r.1, known.in-None.is)))
+      (λ y rest eq. let r = known.next.ensures.list y rest small eq in absurd (grind only (r.1, known.in-None.is))) in
+  let out = known.in_ok-value-2.field-0 in
+  let i16 = known.element-items.value in
+  let at16 : get_or items 16 top ≡ i16 = get_found _ items 16 i16 top known.element-items.is in
+  let r16 = subst (λ it. (it.list ≡ (get_or fs 16 (false, [])).0) × (it.payload ≡ (get_or fs 16 (false, [])).1)) at16 (ih.3 16 (omega (known.if-count-ne17.is))) in
+  let ok16 : known.as_bytes-2.result ≡ Ok out = known.lift-value-2.ensures.back out known.in_ok-value-2.is in
+  let b16 : (i16.list ≡ false) × (out.now ≡ i16.payload) =
+    let kind : (i16.list ≡ false) ⊎ (i16.list ≡ true) = grind in
+    elim kind [
+      inl plain ↦ let r = known.as_bytes-2.ensures.string plain in (plain, grind only (r.1, ok16, r.2))
+    | inr nested ↦ absurd (known.as_bytes-2.ensures.refuses nested out ok16)
+    ] in
+  let same_kids : children ≡ known.loop-i.children = grind only (is) in
+  let same_value : value ≡ out = grind only (is) in
+  (omega (all, known.if-count-ne17.is),
+   subst (λ v. get_or fs 16 (false, []) ≡ (false, v.now)) (sym same_value)
+     (framed_is (get_or fs 16 (false, [])) false out.now (sym r16.0 ∙ b16.0) (sym r16.1 ∙ sym b16.1)),
+   subst (λ ks. (j : ℕ) → j < 16 → (((get_or fs j (false, [])).0 ≡ false → length (get_or fs j (false, [])).1 ≡ 0 → (get_or ks j node-ChildRef.Empty) ≡ node-ChildRef.Empty) × ((get_or fs j (false, [])).0 ≡ false → 0 < length (get_or fs j (false, [])).1 → (get_or ks j node-ChildRef.Empty) ≡ node-ChildRef.Hash (get_or fs j (false, [])).1) × ((get_or fs j (false, [])).0 ≡ true → (raw : _) × ((get_or ks j node-ChildRef.Empty) ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs j (false, [])))))) (sym same_kids)
+     (λ j small. known.loop-i.invariant.2 fs enc j (omega (small, known.loop-i-test.is))))
+
+pub proof-verify_proof-returns-then-same_hash-clause-absent {𝓁} : proof-verify_proof-returns-then-same_hash-clause-absent-goal {𝓁}
+proof-verify_proof-returns-then-same_hash-clause-absent known = λ J root_is all is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  elim (empty_proof keccak J (unpack known.args.key.now) known.args.root.now _ root_is blank
+          (known.same_hash.ensures.same known.if-same_hash.is)) [
+    inl clash ↦ inl clash
+  | inr none ↦ inr (inr none)
+  ]
+
+pub proof-verify_proof-loop-used-init {𝓁} : proof-verify_proof-loop-used-init-goal {𝓁}
+proof-verify_proof-loop-used-init known =
+  (omega, omega,
+   λ J root_is all sized. inr (start_due keccak J (unpack known.args.key.now) known.args.root.now root_is))
+
+pub proof-verify_proof-loop-raw-init {𝓁} : proof-verify_proof-loop-raw-init-goal {𝓁}
+proof-verify_proof-loop-raw-init known =
+  (known.loop-used.invariant.1,
+   λ J root_is all sized.
+     let same : known.hash.result ≡ known.loop-used.expected =
+       known.same_hash-2.ensures.same known.if-not-same_hash.is in
+     elim (known.loop-used.invariant.2 J root_is all sized) [
+       inl clash ↦ inl clash
+     | inr due ↦
+         elim (due_step keccak J (unpack known.args.key.now) known.loop-used.at known.loop-used.expected
+                 known.element-proof.value.now due (sym known.hash.ensures.value ∙ same)) [
+           inl clash ↦ inl (known.loop-used.used, known.element-proof.value, known.element-proof.is, clash)
+         | inr standing ↦ inr standing
+         ]
+     ])
+
+pub proof-verify_proof-returns-then-same_path-clause-present {𝓁} : proof-verify_proof-returns-then-same_path-clause-present-goal {𝓁}
+proof-verify_proof-returns-then-same_path-clause-present known = λ J root_is all value is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+  elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+    inl clash ↦ inl clash
+  | inr on ↦
+      let fs = walk_frames keccak J k at in
+      let enc = on_frames keccak J k at raw on in
+      let node_is = subst (λ n. known.decode_node.result ≡ Ok n) known.in-Leaf.is known.in_ok-decode_node.is in
+      let lf = known.decode_node.ensures.leaf fs enc known.in-Leaf.path known.in-Leaf.value node_is in
+      let rd = read_leaf keccak J k at raw on all known.in-Leaf.path known.in-Leaf.value.now lf.1 lf.0 lf.2 lf.3 in
+      let sub : known.checked_subslice.result.now ≡ drop at k = grind (known.checked_subslice.ensures.picks, path_is) in
+      let same : known.in-Leaf.path ≡ drop at k =
+        sym known.as_slice.ensures.value ∙ known.same_path.ensures.same known.if-same_path.is ∙ sub in
+      let out : value ≡ known.in-Leaf.value = grind only (known.finish.ensures.value (Some value) is) in
+      inr (rd.0 same ∙ ap (λ v. v.now) (sym out))
+  ]
+
+pub proof-verify_proof-returns-in-Leaf-clause-absent {𝓁} : proof-verify_proof-returns-in-Leaf-clause-absent-goal {𝓁}
+proof-verify_proof-returns-in-Leaf-clause-absent known = λ J root_is all is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+  inr (elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+    inl clash ↦ inl clash
+  | inr on ↦
+      let fs = walk_frames keccak J k at in
+      let enc = on_frames keccak J k at raw on in
+      let node_is = subst (λ n. known.decode_node.result ≡ Ok n) known.in-Leaf.is known.in_ok-decode_node.is in
+      let lf = known.decode_node.ensures.leaf fs enc known.in-Leaf.path known.in-Leaf.value node_is in
+      let rd = read_leaf keccak J k at raw on all known.in-Leaf.path known.in-Leaf.value.now lf.1 lf.0 lf.2 lf.3 in
+      let sub : known.checked_subslice.result.now ≡ drop at k = grind (known.checked_subslice.ensures.picks, path_is) in
+      inr (rd.1 (λ eq. known.same_path.ensures.differ known.if-same_path.is
+                         (known.as_slice.ensures.value ∙ eq ∙ sym sub)))
+  ])
+
+pub proof-verify_proof-returns-then-not-starts_with-clause-absent {𝓁} : proof-verify_proof-returns-then-not-starts_with-clause-absent-goal {𝓁}
+proof-verify_proof-returns-then-not-starts_with-clause-absent known = λ J root_is all is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+  inr (elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+    inl clash ↦ inl clash
+  | inr on ↦
+      let fs = walk_frames keccak J k at in
+      let enc = on_frames keccak J k at raw on in
+      let node_is = subst (λ n. known.decode_node.result ≡ Ok n) known.in-Extension.is known.in_ok-decode_node.is in
+      let ex = known.decode_node.ensures.extension fs enc known.in-Extension.path known.in-Extension.child node_is in
+      let rd = read_ext keccak J k at raw on all sized known.in-Extension.path ex.1 ex.0 ex.2 in
+      let sub : known.checked_subslice-in-Extension.result.now ≡ drop at k = grind (known.checked_subslice-in-Extension.ensures.picks, path_is) in
+      let st : known.starts_with.result ≡ starts (drop at k) known.in-Extension.path =
+        known.starts_with.ensures.value ∙ ap (λ a. starts a known.as_slice-in-Extension.result.now) sub
+          ∙ ap (λ b. starts (drop at k) b) known.as_slice-in-Extension.ensures.value in
+      inr (rd.0 (sym st ∙ known.if-not-starts_with.is))
+  ])
+
+pub proof-verify_proof-returns-then-len-eq0-2-clause-absent {𝓁} : proof-verify_proof-returns-then-len-eq0-2-clause-absent-goal {𝓁}
+proof-verify_proof-returns-then-len-eq0-2-clause-absent known = λ J root_is all is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+  inr (elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+    inl clash ↦ inl clash
+  | inr on ↦
+      let fs = walk_frames keccak J k at in
+      let enc = on_frames keccak J k at raw on in
+      let node_is = subst (λ n. known.decode_node.result ≡ Ok n) known.in-Branch.is known.in_ok-decode_node.is in
+      let br = known.decode_node.ensures.branch fs enc known.in-Branch.children known.in-Branch.value node_is in
+      let rd = read_branch keccak J k at raw on all sized nk known.in-Branch.value.now br.0 br.1 in
+      let end : at ≡ length k = known.if-at-len.is ∙ known.len-in-Branch.ensures.value ∙ ap (λ l. length l) path_is in
+      inr (rd.0 end ∙ empty_of known.in-Branch.value.now
+                        (sym known.len-then-at-len.ensures.value ∙ known.if-len-eq0-then-at-len.is))
+  ])
+
+pub proof-verify_proof-returns-then-at-len-clause-present {𝓁} : proof-verify_proof-returns-then-at-len-clause-present-goal {𝓁}
+proof-verify_proof-returns-then-at-len-clause-present known = λ J root_is all value is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+  elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+    inl clash ↦ inl clash
+  | inr on ↦
+      let fs = walk_frames keccak J k at in
+      let enc = on_frames keccak J k at raw on in
+      let node_is = subst (λ n. known.decode_node.result ≡ Ok n) known.in-Branch.is known.in_ok-decode_node.is in
+      let br = known.decode_node.ensures.branch fs enc known.in-Branch.children known.in-Branch.value node_is in
+      let rd = read_branch keccak J k at raw on all sized nk known.in-Branch.value.now br.0 br.1 in
+      let end : at ≡ length k = known.if-at-len.is ∙ known.len-in-Branch.ensures.value ∙ ap (λ l. length l) path_is in
+      let out : value ≡ known.in-Branch.value = grind only (known.finish-then-at-len.ensures.value (Some value) is) in
+      inr (rd.0 end ∙ ap (λ v. v.now) (sym out))
+  ]
+
+pub proof-verify_proof-check_bound-in-Branch-2-allowed {𝓁} : proof-verify_proof-check_bound-in-Branch-2-allowed-goal {𝓁}
+proof-verify_proof-check_bound-in-Branch-2-allowed known = λ over.
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let inside : at < length k = omega (known.check_bound-in-Branch.ensures.value, ap (λ l. length l) path_is) in
+  let found : get_or k at 16 ≡ known.element-path.value =
+    get_found _ k at known.element-path.value 16
+      (subst (λ p. get_elem? p at ≡ Some known.element-path.value) path_is known.element-path.is) in
+  absurd (omega (over, nibble_at k at nk inside, found))
+
+pub proof-verify_proof-returns-in-Empty-clause-absent {𝓁} : proof-verify_proof-returns-in-Empty-clause-absent-goal {𝓁}
+proof-verify_proof-returns-in-Empty-clause-absent known = λ J root_is all is.
+  let sized : Sized keccak = keccak_sized in
+  let blank : keccak (128 ∷ []) ≡ empty_root = blank_hash in
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+  inr (elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+    inl clash ↦ inl clash
+  | inr on ↦
+      let fs = walk_frames keccak J k at in
+      let enc = on_frames keccak J k at raw on in
+      let m = known.match-decode_node.at in
+      let kid = known.match-decode_node.child in
+      let step : (c : Framed) × Onward keccak J k m c × (c.0 ≡ false → length c.1 ≡ 0 → kid ≡ node-ChildRef.Empty) × (c.0 ≡ false → 0 < length c.1 → kid ≡ node-ChildRef.Hash c.1) × (c.0 ≡ true → (raw : _) × (kid ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame c)) =
+        elim known.match-decode_node.branch [
+          inl w ↦
+          let node_is = subst (λ n. known.decode_node.result ≡ Ok n) w.in-Extension.is known.in_ok-decode_node.is in
+          let ex = known.decode_node.ensures.extension fs enc w.in-Extension.path w.in-Extension.child node_is in
+          let rd = read_ext keccak J k at raw on all sized w.in-Extension.path ex.1 ex.0 ex.2 in
+          let sub : w.checked_subslice-in-Extension.result.now ≡ drop at k = grind (w.checked_subslice-in-Extension.ensures.picks, path_is) in
+          let st : w.starts_with.result ≡ starts (drop at k) w.in-Extension.path =
+            w.starts_with.ensures.value ∙ ap (λ a. starts a w.as_slice-in-Extension.result.now) sub
+              ∙ ap (λ b. starts (drop at k) b) w.as_slice-in-Extension.ensures.value in
+            let go = rd.1 (sym st ∙ w.if-not-starts_with.is) in
+            let m_is : m ≡ at + length w.in-Extension.path = omega (w.at-is, w.at.is, w.len-in-Extension.ensures.value) in
+            let t = subst (λ x. ((get_or fs 1 (false, [])).0 ≡ false → length (get_or fs 1 (false, [])).1 ≡ 0 → x ≡ node-ChildRef.Empty) × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1 → x ≡ node-ChildRef.Hash (get_or fs 1 (false, [])).1) × ((get_or fs 1 (false, [])).0 ≡ true → (raw : _) × (x ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs 1 (false, []))))) (sym w.child-is) (ex.3, ex.4, ex.5) in
+            ((get_or fs 1 (false, [])), subst (λ a. Onward keccak J k a (get_or fs 1 (false, []))) (sym m_is) go.1, t.0, t.1, t.2)
+        | inr w ↦
+          let node_is = subst (λ n. known.decode_node.result ≡ Ok n) w.in-Branch.is known.in_ok-decode_node.is in
+          let br = known.decode_node.ensures.branch fs enc w.in-Branch.children w.in-Branch.value node_is in
+          let rd = read_branch keccak J k at raw on all sized nk w.in-Branch.value.now br.0 br.1 in
+            let inside : at < length k = omega (w.check_bound-in-Branch.ensures.value, ap (λ l. length l) path_is) in
+            let x = get_or k at 16 in
+            let found : x ≡ w.element-path.value =
+              get_found _ k at w.element-path.value 16
+                (subst (λ p. get_elem? p at ≡ Some w.element-path.value) path_is w.element-path.is) in
+            let small : x < 16 = nibble_at k at nk inside in
+            let m_is : m ≡ suc at = omega (w.at-is, w.at.is) in
+            let got : get_or w.in-Branch.children x node-ChildRef.Empty ≡ kid =
+              get_found _ w.in-Branch.children x w.element-children.value node-ChildRef.Empty
+                (subst (λ i. get_elem? w.in-Branch.children i ≡ Some w.element-children.value) (sym found)
+                   w.element-children.is)
+                ∙ sym w.child-is in
+            let t = subst (λ c. ((get_or fs x (false, [])).0 ≡ false → length (get_or fs x (false, [])).1 ≡ 0 → c ≡ node-ChildRef.Empty) × ((get_or fs x (false, [])).0 ≡ false → 0 < length (get_or fs x (false, [])).1 → c ≡ node-ChildRef.Hash (get_or fs x (false, [])).1) × ((get_or fs x (false, [])).0 ≡ true → (raw : _) × (c ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs x (false, []))))) got (br.2 x small) in
+            ((get_or fs x (false, [])), subst (λ a. Onward keccak J k a (get_or fs x (false, []))) (sym m_is) (rd.1 inside), t.0, t.1, t.2)
+        ] in
+      let c = step.0 in
+      let shape : (c.0 ≡ false) ⊎ (c.0 ≡ true) = false_or_true c.0 in
+      let size : (length c.1 ≡ 0) ⊎ (0 < length c.1) = zero_or_more (length c.1) in
+      elim shape [
+        inl plain ↦
+          elim size [
+            inl none ↦ inr (step.1.0 plain none)
+          | inr some ↦ absurd (grind only (step.3 plain some, known.in-Empty.is))
+          ]
+      | inr nested ↦ let r = step.4 nested in absurd (grind only (r.1, known.in-Empty.is))
+      ]
+  ])
+
+pub proof-verify_proof-loop-raw-preserved {𝓁} : proof-verify_proof-loop-raw-preserved-goal {𝓁}
+proof-verify_proof-loop-raw-preserved known =
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let m = known.match-decode_node.at in
+  let bound : m ≤ length known.as_slice-path.result.now =
+    elim known.match-decode_node.branch [
+      inl w ↦
+        let sub : w.checked_subslice-in-Extension.result.now ≡ drop at known.as_slice-path.result.now =
+          grind (w.checked_subslice-in-Extension.ensures.picks) in
+        let follows : starts (drop at known.as_slice-path.result.now) w.in-Extension.path ≡ true =
+          sym (ap (λ b. starts (drop at known.as_slice-path.result.now) b) w.as_slice-in-Extension.ensures.value)
+            ∙ sym (ap (λ a. starts a w.as_slice-in-Extension.result.now) sub)
+            ∙ sym w.starts_with.ensures.value ∙ w.if-not-starts_with.is in
+        omega (starts_fits known.as_slice-path.result.now w.in-Extension.path at known.loop-raw.invariant.0 follows,
+               w.at-is, w.at.is, w.len-in-Extension.ensures.value)
+    | inr w ↦ omega (w.at-is, w.at.is, w.check_bound-in-Branch.ensures.value)
+    ] in
+  (bound,
+   λ J root_is all sized.
+     let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+     elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+       inl clash ↦ inl clash
+     | inr on ↦
+         let fs = walk_frames keccak J k at in
+         let enc = on_frames keccak J k at raw on in
+         let m = known.match-decode_node.at in
+         let kid = known.match-decode_node.child in
+         let step : (c : Framed) × Onward keccak J k m c × (c.0 ≡ false → length c.1 ≡ 0 → kid ≡ node-ChildRef.Empty) × (c.0 ≡ false → 0 < length c.1 → kid ≡ node-ChildRef.Hash c.1) × (c.0 ≡ true → (raw : _) × (kid ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame c)) =
+           elim known.match-decode_node.branch [
+             inl w ↦
+             let node_is = subst (λ n. known.decode_node.result ≡ Ok n) w.in-Extension.is known.in_ok-decode_node.is in
+             let ex = known.decode_node.ensures.extension fs enc w.in-Extension.path w.in-Extension.child node_is in
+             let rd = read_ext keccak J k at raw on all sized w.in-Extension.path ex.1 ex.0 ex.2 in
+             let sub : w.checked_subslice-in-Extension.result.now ≡ drop at k = grind (w.checked_subslice-in-Extension.ensures.picks, path_is) in
+             let st : w.starts_with.result ≡ starts (drop at k) w.in-Extension.path =
+               w.starts_with.ensures.value ∙ ap (λ a. starts a w.as_slice-in-Extension.result.now) sub
+                 ∙ ap (λ b. starts (drop at k) b) w.as_slice-in-Extension.ensures.value in
+               let go = rd.1 (sym st ∙ w.if-not-starts_with.is) in
+               let m_is : m ≡ at + length w.in-Extension.path = omega (w.at-is, w.at.is, w.len-in-Extension.ensures.value) in
+               let t = subst (λ x. ((get_or fs 1 (false, [])).0 ≡ false → length (get_or fs 1 (false, [])).1 ≡ 0 → x ≡ node-ChildRef.Empty) × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1 → x ≡ node-ChildRef.Hash (get_or fs 1 (false, [])).1) × ((get_or fs 1 (false, [])).0 ≡ true → (raw : _) × (x ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs 1 (false, []))))) (sym w.child-is) (ex.3, ex.4, ex.5) in
+               ((get_or fs 1 (false, [])), subst (λ a. Onward keccak J k a (get_or fs 1 (false, []))) (sym m_is) go.1, t.0, t.1, t.2)
+           | inr w ↦
+             let node_is = subst (λ n. known.decode_node.result ≡ Ok n) w.in-Branch.is known.in_ok-decode_node.is in
+             let br = known.decode_node.ensures.branch fs enc w.in-Branch.children w.in-Branch.value node_is in
+             let rd = read_branch keccak J k at raw on all sized nk w.in-Branch.value.now br.0 br.1 in
+               let inside : at < length k = omega (w.check_bound-in-Branch.ensures.value, ap (λ l. length l) path_is) in
+               let x = get_or k at 16 in
+               let found : x ≡ w.element-path.value =
+                 get_found _ k at w.element-path.value 16
+                   (subst (λ p. get_elem? p at ≡ Some w.element-path.value) path_is w.element-path.is) in
+               let small : x < 16 = nibble_at k at nk inside in
+               let m_is : m ≡ suc at = omega (w.at-is, w.at.is) in
+               let got : get_or w.in-Branch.children x node-ChildRef.Empty ≡ kid =
+                 get_found _ w.in-Branch.children x w.element-children.value node-ChildRef.Empty
+                   (subst (λ i. get_elem? w.in-Branch.children i ≡ Some w.element-children.value) (sym found)
+                      w.element-children.is)
+                   ∙ sym w.child-is in
+               let t = subst (λ c. ((get_or fs x (false, [])).0 ≡ false → length (get_or fs x (false, [])).1 ≡ 0 → c ≡ node-ChildRef.Empty) × ((get_or fs x (false, [])).0 ≡ false → 0 < length (get_or fs x (false, [])).1 → c ≡ node-ChildRef.Hash (get_or fs x (false, [])).1) × ((get_or fs x (false, [])).0 ≡ true → (raw : _) × (c ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs x (false, []))))) got (br.2 x small) in
+               ((get_or fs x (false, [])), subst (λ a. Onward keccak J k a (get_or fs x (false, []))) (sym m_is) (rd.1 inside), t.0, t.1, t.2)
+           ] in
+         let c = step.0 in
+         let shape : (c.0 ≡ false) ⊎ (c.0 ≡ true) = false_or_true c.0 in
+         let size : (length c.1 ≡ 0) ⊎ (0 < length c.1) = zero_or_more (length c.1) in
+         elim shape [
+           inl plain ↦
+             elim size [
+               inl none ↦ absurd (grind only (step.2 plain none, known.in-Inline.is))
+             | inr some ↦ absurd (grind only (step.3 plain some, known.in-Inline.is))
+             ]
+         | inr nested ↦
+             let r = step.4 nested in
+             let same : r.0 ≡ known.in-Inline.field-0 = grind only (r.1, known.in-Inline.is) in
+             inr (inr (subst (λ b. On keccak J k m b) (sym r.2 ∙ ap (λ s. s.now) same) (step.1.2 nested)))
+         ]
+     ])
+
+pub proof-verify_proof-loop-used-preserved {𝓁} : proof-verify_proof-loop-used-preserved-goal {𝓁}
+proof-verify_proof-loop-used-preserved known =
+  let k = unpack known.args.key.now in
+  let full_is : known.in-Some.field-0 ≡ k = grind (known.from_key.ensures.value, known.in-Some.is) in
+  let path_is : known.as_slice-path.result.now ≡ k = known.as_slice-path.ensures.value ∙ full_is in
+  let nk : is_nibbles k ≡ true = subst (λ p. is_nibbles p ≡ true) full_is known.as_slice-path.ensures.valid.1 in
+  let at = known.loop-raw.at in
+  let raw = known.loop-raw.raw.now in
+  let m = known.match-decode_node.at in
+  let bound : m ≤ length known.as_slice-path.result.now =
+    elim known.match-decode_node.branch [
+      inl w ↦
+        let sub : w.checked_subslice-in-Extension.result.now ≡ drop at known.as_slice-path.result.now =
+          grind (w.checked_subslice-in-Extension.ensures.picks) in
+        let follows : starts (drop at known.as_slice-path.result.now) w.in-Extension.path ≡ true =
+          sym (ap (λ b. starts (drop at known.as_slice-path.result.now) b) w.as_slice-in-Extension.ensures.value)
+            ∙ sym (ap (λ a. starts a w.as_slice-in-Extension.result.now) sub)
+            ∙ sym w.starts_with.ensures.value ∙ w.if-not-starts_with.is in
+        omega (starts_fits known.as_slice-path.result.now w.in-Extension.path at known.loop-raw.invariant.0 follows,
+               w.at-is, w.at.is, w.len-in-Extension.ensures.value)
+    | inr w ↦ omega (w.at-is, w.at.is, w.check_bound-in-Branch.ensures.value)
+    ] in
+  (omega (known.used.is, known.check_bound.ensures.value),
+   bound,
+   λ J root_is all sized.
+     let listed = known.decode_node.ensures.listed known.in_ok-decode_node.field-0 known.in_ok-decode_node.is in
+     elim (standing_listed keccak J k at raw listed.0 (known.loop-raw.invariant.1 J root_is all sized) listed.1) [
+       inl clash ↦ inl clash
+     | inr on ↦
+         let fs = walk_frames keccak J k at in
+         let enc = on_frames keccak J k at raw on in
+         let m = known.match-decode_node.at in
+         let kid = known.match-decode_node.child in
+         let step : (c : Framed) × Onward keccak J k m c × (c.0 ≡ false → length c.1 ≡ 0 → kid ≡ node-ChildRef.Empty) × (c.0 ≡ false → 0 < length c.1 → kid ≡ node-ChildRef.Hash c.1) × (c.0 ≡ true → (raw : _) × (kid ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame c)) =
+           elim known.match-decode_node.branch [
+             inl w ↦
+             let node_is = subst (λ n. known.decode_node.result ≡ Ok n) w.in-Extension.is known.in_ok-decode_node.is in
+             let ex = known.decode_node.ensures.extension fs enc w.in-Extension.path w.in-Extension.child node_is in
+             let rd = read_ext keccak J k at raw on all sized w.in-Extension.path ex.1 ex.0 ex.2 in
+             let sub : w.checked_subslice-in-Extension.result.now ≡ drop at k = grind (w.checked_subslice-in-Extension.ensures.picks, path_is) in
+             let st : w.starts_with.result ≡ starts (drop at k) w.in-Extension.path =
+               w.starts_with.ensures.value ∙ ap (λ a. starts a w.as_slice-in-Extension.result.now) sub
+                 ∙ ap (λ b. starts (drop at k) b) w.as_slice-in-Extension.ensures.value in
+               let go = rd.1 (sym st ∙ w.if-not-starts_with.is) in
+               let m_is : m ≡ at + length w.in-Extension.path = omega (w.at-is, w.at.is, w.len-in-Extension.ensures.value) in
+               let t = subst (λ x. ((get_or fs 1 (false, [])).0 ≡ false → length (get_or fs 1 (false, [])).1 ≡ 0 → x ≡ node-ChildRef.Empty) × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1 → x ≡ node-ChildRef.Hash (get_or fs 1 (false, [])).1) × ((get_or fs 1 (false, [])).0 ≡ true → (raw : _) × (x ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs 1 (false, []))))) (sym w.child-is) (ex.3, ex.4, ex.5) in
+               ((get_or fs 1 (false, [])), subst (λ a. Onward keccak J k a (get_or fs 1 (false, []))) (sym m_is) go.1, t.0, t.1, t.2)
+           | inr w ↦
+             let node_is = subst (λ n. known.decode_node.result ≡ Ok n) w.in-Branch.is known.in_ok-decode_node.is in
+             let br = known.decode_node.ensures.branch fs enc w.in-Branch.children w.in-Branch.value node_is in
+             let rd = read_branch keccak J k at raw on all sized nk w.in-Branch.value.now br.0 br.1 in
+               let inside : at < length k = omega (w.check_bound-in-Branch.ensures.value, ap (λ l. length l) path_is) in
+               let x = get_or k at 16 in
+               let found : x ≡ w.element-path.value =
+                 get_found _ k at w.element-path.value 16
+                   (subst (λ p. get_elem? p at ≡ Some w.element-path.value) path_is w.element-path.is) in
+               let small : x < 16 = nibble_at k at nk inside in
+               let m_is : m ≡ suc at = omega (w.at-is, w.at.is) in
+               let got : get_or w.in-Branch.children x node-ChildRef.Empty ≡ kid =
+                 get_found _ w.in-Branch.children x w.element-children.value node-ChildRef.Empty
+                   (subst (λ i. get_elem? w.in-Branch.children i ≡ Some w.element-children.value) (sym found)
+                      w.element-children.is)
+                   ∙ sym w.child-is in
+               let t = subst (λ c. ((get_or fs x (false, [])).0 ≡ false → length (get_or fs x (false, [])).1 ≡ 0 → c ≡ node-ChildRef.Empty) × ((get_or fs x (false, [])).0 ≡ false → 0 < length (get_or fs x (false, [])).1 → c ≡ node-ChildRef.Hash (get_or fs x (false, [])).1) × ((get_or fs x (false, [])).0 ≡ true → (raw : _) × (c ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs x (false, []))))) got (br.2 x small) in
+               ((get_or fs x (false, [])), subst (λ a. Onward keccak J k a (get_or fs x (false, []))) (sym m_is) (rd.1 inside), t.0, t.1, t.2)
+           ] in
+         let c = step.0 in
+         let shape : (c.0 ≡ false) ⊎ (c.0 ≡ true) = false_or_true c.0 in
+         let size : (length c.1 ≡ 0) ⊎ (0 < length c.1) = zero_or_more (length c.1) in
+         elim shape [
+           inl plain ↦
+             elim size [
+               inl none ↦ absurd (grind only (step.2 plain none, known.in-Hash.is))
+             | inr some ↦
+                 let same : c.1 ≡ known.in-Hash.field-0 = grind only (step.3 plain some, known.in-Hash.is) in
+                 inr (subst (λ h. Due keccak J k m h) same (step.1.1 plain some))
+             ]
+         | inr nested ↦ let r = step.4 nested in absurd (grind only (r.1, known.in-Hash.is))
+         ]
+     ])
+
+pub wire-decode_exact-returns-clause-list {𝓁} : wire-decode_exact-returns-clause-list-goal {𝓁}
+wire-decode_exact-returns-clause-list known = λ y is.
+  let item : rlp.Framed = record { list = true; payload = y } in
+  (item, known.decode_exact.ensures.complete item is, refl, refl)
+
+pub wire-next-returns-clause-ends {𝓁} : wire-next-returns-clause-ends-goal {𝓁}
+wire-next-returns-clause-ends known = λ over.
+  elim (option_cases known.next.result) [
+    inl none ↦ none
+  | inr some ↦
+      elim (result_cases some.0) [
+        inl ok ↦ absurd (omega (over, (known.next.ensures.yields ok.0 (some.1 ∙ ap (λ r. Some r) ok.1)).0))
+      | inr bad ↦ absurd (omega (over, (known.next.ensures.refuses bad.0 (some.1 ∙ ap (λ r. Some r) bad.1)).0))
+      ]
+  ]
+
+pub wire-next-returns-clause-string {𝓁} : wire-next-returns-clause-string-goal {𝓁}
+wire-next-returns-clause-string known = λ x rest small begins.
+  let old = known.args.cursor.old in
+  elim (option_cases known.next.result) [
+    inl none ↦ absurd (frame_none old.payload old.at false x rest (known.next.ensures.ends none).0 begins)
+  | inr some ↦
+      elim (result_cases some.0) [
+        inl ok ↦
+          let is = some.1 ∙ ap (λ r. Some r) ok.1 in
+          let read = frame_read old.payload old.at known.args.cursor.new.at ok.0 false x rest small
+                       (known.next.ensures.yields ok.0 is).1 begins in
+          (ok.0, is, read.0, read.1, read.2)
+      | inr bad ↦
+          absurd ((known.next.ensures.refuses bad.0 (some.1 ∙ ap (λ r. Some r) bad.1)).2 false x rest begins)
+      ]
+  ]
+
+pub wire-next-returns-clause-list {𝓁} : wire-next-returns-clause-list-goal {𝓁}
+wire-next-returns-clause-list known = λ y rest small begins.
+  let old = known.args.cursor.old in
+  elim (option_cases known.next.result) [
+    inl none ↦ absurd (frame_none old.payload old.at true y rest (known.next.ensures.ends none).0 begins)
+  | inr some ↦
+      elim (result_cases some.0) [
+        inl ok ↦
+          let is = some.1 ∙ ap (λ r. Some r) ok.1 in
+          let read = frame_read old.payload old.at known.args.cursor.new.at ok.0 true y rest small
+                       (known.next.ensures.yields ok.0 is).1 begins in
+          (ok.0, is, read.0, read.1, read.2)
+      | inr bad ↦
+          absurd ((known.next.ensures.refuses bad.0 (some.1 ∙ ap (λ r. Some r) bad.1)).2 true y rest begins)
+      ]
+  ]
+
+pub wire-as_bytes-returns-clause-string {𝓁} : wire-as_bytes-returns-clause-string-goal {𝓁}
+wire-as_bytes-returns-clause-string known = λ plain.
+  elim (result_cases known.as_bytes.result) [
+    inl ok ↦ (ok.0, ok.1, sym (known.as_bytes.ensures.sound ok.0 ok.1).1)
+  | inr bad ↦ absurd (grind only (known.as_bytes.ensures.refuses bad.0 bad.1, plain))
+  ]
+
+pub wire-bytes_len-returns-clause-bounded {𝓁} : wire-bytes_len-returns-clause-bounded-goal {𝓁}
+wire-bytes_len-returns-clause-bounded known =
+  omega (known.encoded_len_bytes.ensures.value,
+         string_bounded known.args.value.now
+           (wide known.target (length known.args.value.now) (omega (known.ranges.value-length))))
+
+pub wire-same_hash-loop-i-preserved {𝓁} : wire-same_hash-loop-i-preserved-goal {𝓁}
+wire-same_hash-loop-i-preserved known =
+  let l = known.args.left.now in
+  let r = known.args.right.now in
+  let i = known.loop-i.i in
+  let step = same_step l r i known.loop-i.gathered known.element-left.value known.element-right.value
+               (known.ranges.left-length ∙ sym known.ranges.right-length) known.element-left.is
+               known.element-right.is (known.loop-i.invariant.1, known.loop-i.invariant.2) in
+  let next : known.i.result ≡ suc i = omega (known.i.is) in
+  subst (λ n. (n ≤ 32) × (known.gathered.result ≡ 0 → take n l ≡ take n r)
+              × (take n l ≡ take n r → known.gathered.result ≡ 0)) (sym next)
+    (subst (λ g. (suc i ≤ 32) × (g ≡ 0 → take (suc i) l ≡ take (suc i) r)
+                 × (take (suc i) l ≡ take (suc i) r → g ≡ 0)) (sym known.gathered.is)
+       (omega (known.loop-i-test.is), step.0, step.1))
+
+pub ordered-ordered_trie_root_with-returns-then-is_err-clause-set {𝓁} : ordered-ordered_trie_root_with-returns-then-is_err-clause-set-goal {𝓁}
+ordered-ordered_trie_root_with-returns-then-is_err-clause-set known = λ J apart into back.
+  let raw = known.args.items.now in
+  let items = map (λ item. item.now) raw in
+  let same : length items ≡ length raw = length_mapped _ (λ item. item.now) raw in
+  let all_fit : length items < 2 ^ 64 = omega (same, wide known.target (length raw) known.ranges.items-length) in
+  let r = set_root keccak items J all_fit apart into back in
+  (λ some. ordered-ordered_trie_root_with-returns-then-is_err-clause-root known (r.0 some) ∙ r.2, λ none. grind)
+
+pub ordered-ordered_trie_root_with-returns-clause-set {𝓁} : ordered-ordered_trie_root_with-returns-clause-set-goal {𝓁}
+ordered-ordered_trie_root_with-returns-clause-set known = λ J apart into back.
+  let raw = known.args.items.now in
+  let items = map (λ item. item.now) raw in
+  let same : length items ≡ length raw = length_mapped _ (λ item. item.now) raw in
+  let all_fit : length items < 2 ^ 64 = omega (same, wide known.target (length raw) known.ranges.items-length) in
+  let r = set_root keccak items J all_fit apart into back in
+  (λ some. ordered-ordered_trie_root_with-returns-clause-root known (r.0 some) ∙ r.2,
+   λ none. ordered-ordered_trie_root_with-returns-clause-blank known (r.1 none))

@@ -1,0 +1,80 @@
+-- The root of a Merkle Patricia trie. Yellow Paper, appendix D: TRIE(J), c(J, i) and n(J, i).
+-- A pair I is (I0, I1): a key as nibbles and a value as bytes. J is a list of pairs with distinct keys; its order
+-- plays no part (proofs/Sets.antt). H stands for Keccak-256 and nothing is assumed of it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use elements, get_elem?, get_or, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Nodes use branch, extension, leaf, no_reference, reference
+from Rattle.trie.specs.Paths use common_prefix
+
+abbrev pub Pair : Type 0
+Pair = List ℕ × List ℕ
+
+-- { I ∈ J : I0[i] = x }
+abbrev pub under : (i x : ℕ) → List Pair → List Pair
+under i x [] = []
+under i x (pair ∷ rest) = cond (eqb (get_or pair.0 i 16) x) (pair ∷ under i x rest) (under i x rest)
+
+-- v: I1 of the pair whose key ends at i, and () if there is none.
+abbrev pub value_at : ℕ → List Pair → List ℕ
+value_at i [] = []
+value_at i (pair ∷ rest) = cond (eqb (length pair.0) i) pair.1 (value_at i rest)
+
+-- The length of the longest prefix that `key` shares with every key of J.
+abbrev pub shared_with : List ℕ → List Pair → ℕ
+shared_with key [] = length key
+shared_with key (pair ∷ rest) = min (common_prefix key pair.0) (shared_with key rest)
+
+-- n(J, i), given c(J, i): () for the empty set, and otherwise the node or its hash.
+abbrev pub n_of : (H : List ℕ → List ℕ) → List Pair → List ℕ → List ℕ
+n_of H [] node = no_reference
+n_of H (pair ∷ rest) node = reference H node
+
+-- u(0), .., u(15), one after another.
+abbrev pub sixteen : (ℕ → List ℕ) → List ℕ
+sixteen u = u 0 ++ u 1 ++ u 2 ++ u 3 ++ u 4 ++ u 5 ++ u 6 ++ u 7 ++ u 8 ++ u 9 ++ u 10 ++ u 11 ++ u 12 ++ u 13
+  ++ u 14 ++ u 15
+
+-- c(J, i). The paper's recursion always moves i forward, and `fuel` bounds its depth so that it is a definition
+-- here; `trie_root` gives it more than it can use.
+abbrev pub c : (H : List ℕ → List ℕ) → (fuel : ℕ) → List Pair → ℕ → List ℕ
+c H zero J i = []
+c H (suc fuel) [] i = []
+c H (suc fuel) (pair ∷ []) i = leaf (drop i pair.0) pair.1
+c H (suc fuel) (pair ∷ next ∷ rest) i =
+  cond (ltb i (shared_with pair.0 (next ∷ rest)))
+    (extension (take (shared_with pair.0 (next ∷ rest) - i) (drop i pair.0))
+      (reference H (c H fuel (pair ∷ next ∷ rest) (shared_with pair.0 (next ∷ rest)))))
+    (branch
+      (sixteen (λ x. n_of H (under i x (pair ∷ next ∷ rest)) (c H fuel (under i x (pair ∷ next ∷ rest)) (suc i))))
+      (value_at i (pair ∷ next ∷ rest)))
+
+abbrev pub longest : List Pair → ℕ
+longest [] = 0
+longest (pair ∷ rest) = max (length pair.0) (longest rest)
+
+-- TRIE(J) = KEC(c(J, 0)), for a J that is not empty.
+abbrev pub trie_root : (H : List ℕ → List ℕ) → List Pair → List ℕ
+trie_root H J = H (c H (2 * longest J + 2) J 0)
+
+-- The root of the trie with no pair. The paper's TRIE is KEC(RLP(c(J, 0))) and the empty byte string stands for the
+-- node of no pair, so this is KEC of the one byte 128. Nothing is assumed of H here, so it is given as its 32 bytes.
+abbrev pub empty_root : List ℕ
+empty_root =
+  86 ∷ 232 ∷ 31 ∷ 23 ∷ 27 ∷ 204 ∷ 85 ∷ 166 ∷ 255 ∷ 131 ∷ 69 ∷ 230 ∷ 146 ∷ 192 ∷ 248 ∷ 110 ∷ 91 ∷ 72 ∷ 224 ∷ 27 ∷ 153
+  ∷ 108 ∷ 173 ∷ 192 ∷ 1 ∷ 98 ∷ 47 ∷ 181 ∷ 227 ∷ 99 ∷ 180 ∷ 33 ∷ []
+
+-- I ∈ J.
+abbrev pub Mem : Pair → List Pair → Type 0
+Mem I [] = ⊥
+Mem I (pair ∷ rest) = (I ≡ pair) ⊎ Mem I rest
+
+-- No two pairs of J have the same key.
+abbrev pub Apart : List Pair → Type 0
+Apart [] = ⊤
+Apart (pair ∷ rest) = ((I : Pair) → Mem I rest → I.0 ≢ pair.0) × Apart rest

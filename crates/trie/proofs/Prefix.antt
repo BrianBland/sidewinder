@@ -1,0 +1,305 @@
+-- Facts about shared prefixes of keys and about the pairs that share one. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use elements, get_elem?, get_or, get_or-eq_default, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Nodes use branch, extension, leaf, no_reference, reference
+from Rattle.trie.specs.Paths use common_prefix
+from Rattle.trie.specs.Trie use Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
+from Rattle.trie.specs.Root use all_before, before, kin, near, node
+from Rattle.trie.crate.proofs.Trie use
+    c_fuel, common_prefix_le, longest_under, n_of_cases, shared_with_le, sixteen_same, under_long
+
+pub cp_sym : (a b : List ℕ) → common_prefix a b ≡ common_prefix b a
+cp_sym [] [] = refl
+cp_sym [] (y ∷ ys) = refl
+cp_sym (x ∷ xs) [] = refl
+cp_sym (x ∷ xs) (y ∷ ys) = grind (cp_sym xs ys)
+
+pub cp_self : (a : List ℕ) → common_prefix a a ≡ length a
+cp_self [] = refl
+cp_self (x ∷ xs) = grind (cp_self xs)
+
+pub cp_tri : (a b e : List ℕ) → min (common_prefix a b) (common_prefix b e) ≤ common_prefix a e
+cp_tri [] b e = grind
+cp_tri (x ∷ xs) [] e = grind
+cp_tri (x ∷ xs) (y ∷ ys) [] = grind
+cp_tri (x ∷ xs) (y ∷ ys) (z ∷ zs) = grind (cp_tri xs ys zs)
+
+pub cp_get : (a b : List ℕ) (s : ℕ) → s < common_prefix a b → get_or b s 16 ≡ get_or a s 16
+cp_get [] b s inside = absurd (grind only inside)
+cp_get (x ∷ xs) [] s inside = absurd (grind only inside)
+cp_get (x ∷ xs) (y ∷ ys) zero inside = grind
+cp_get (x ∷ xs) (y ∷ ys) (suc s) inside = grind (cp_get xs ys s)
+
+pub cp_step : (a b : List ℕ) (d : ℕ) → get_or a d 16 < 16
+    → leb (suc d) (common_prefix a b) ≡ (leb d (common_prefix a b) && eqb (get_or b d 16) (get_or a d 16))
+cp_step [] b d small = absurd (grind only small)
+cp_step (x ∷ xs) [] zero small = grind
+cp_step (x ∷ xs) [] (suc d) small = grind
+cp_step (x ∷ xs) (y ∷ ys) zero small = grind
+cp_step (x ∷ xs) (y ∷ ys) (suc d) small = grind (cp_step xs ys d)
+
+pub shared_swap : (a b : List ℕ) (M : List Pair) → min (common_prefix a b) (shared_with b M) ≤ shared_with a M
+shared_swap a b [] = grind (common_prefix_le a b)
+shared_swap a b (pair ∷ rest) = grind (shared_swap a b rest, cp_tri a b pair.0)
+
+pub shared_append : (a : List ℕ) (A B : List Pair)
+    → shared_with a (A ++ B) ≡ min (shared_with a A) (shared_with a B)
+shared_append a [] B = grind (shared_with_le a B)
+shared_append a (pair ∷ rest) B = grind (shared_append a rest B)
+
+pub near_append : (K : List ℕ) (d : ℕ) (A B : List Pair) → near K d (A ++ B) ≡ near K d A ++ near K d B
+near_append K d [] B = refl
+near_append K d (pair ∷ rest) B = grind (near_append K d rest B)
+
+pub near_switch : (K N : List ℕ) (d : ℕ) (J : List Pair) → d ≤ common_prefix K N → near N d J ≡ near K d J
+near_switch K N d [] close = refl
+near_switch K N d (pair ∷ rest) close =
+  grind (near_switch K N d rest close, cp_tri K N pair.0, cp_tri N K pair.0, cp_sym K N)
+
+pub near_zero : (K : List ℕ) (J : List Pair) → near K 0 J ≡ J
+near_zero K [] = refl
+near_zero K (pair ∷ rest) = grind (near_zero K rest)
+
+pub near_shorter : (K : List ℕ) (a b : ℕ) (J : List Pair) → a ≤ b → length (near K b J) ≤ length (near K a J)
+near_shorter K a b [] le = grind
+near_shorter K a b (pair ∷ rest) le = grind (near_shorter K a b rest le)
+
+pub near_squeeze : (K : List ℕ) (a s d : ℕ) (J : List Pair) → a ≤ s → s ≤ d → near K a J ≡ near K d J
+    → near K s J ≡ near K d J
+near_squeeze K a s d [] low high same = refl
+near_squeeze K a s d (pair ∷ rest) low high same =
+  grind (same, near_squeeze K a s d rest low high, near_shorter K a d rest (omega (low, high)), lengths)
+
+pub near_none : (K : List ℕ) (a b : ℕ) (J : List Pair) → a ≤ b → near K a J ≡ [] → near K b J ≡ []
+near_none K a b J le none = grind (near_shorter K a b J le, none, lengths)
+
+pub under_append : (d x : ℕ) (A B : List Pair) → under d x (A ++ B) ≡ under d x A ++ under d x B
+under_append d x [] B = refl
+under_append d x (pair ∷ rest) B = grind (under_append d x rest B)
+
+pub under_near_same : (K : List ℕ) (d : ℕ) (J : List Pair) → get_or K d 16 < 16
+    → under d (get_or K d 16) (near K d J) ≡ near K (suc d) J
+under_near_same K d [] small = refl
+under_near_same K d (pair ∷ rest) small = grind (under_near_same K d rest small, cp_step K pair.0 d small)
+
+pub under_near_other : (K : List ℕ) (s d x : ℕ) (J : List Pair) → s < d → x ≢ get_or K s 16
+    → under s x (near K d J) ≡ []
+under_near_other K s d x [] lower other = refl
+under_near_other K s d x (pair ∷ rest) lower other =
+  grind (under_near_other K s d x rest lower other, cp_get K pair.0 s, other)
+
+pub value_near_none : (K : List ℕ) (s d : ℕ) (J : List Pair) → s < d → value_at s (near K d J) ≡ []
+value_near_none K s d [] lower = refl
+value_near_none K s d (pair ∷ rest) lower =
+  grind (value_near_none K s d rest lower, cp_sym K pair.0, common_prefix_le pair.0 K)
+
+pub value_snoc : (d : ℕ) (A : List Pair) (N V : List ℕ) → length N ≢ d
+    → value_at d (A ++ ((N, V) ∷ [])) ≡ value_at d A
+value_snoc d [] N V other = grind
+value_snoc d (pair ∷ rest) N V other = grind (value_snoc d rest N V other)
+
+pub before_cp : (a b e : List ℕ) → before a b ≡ true → before b e ≡ true
+    → (common_prefix e a ≡ min (common_prefix b a) (common_prefix b e)) × (before a e ≡ true)
+before_cp [] [] e first second = absurd (grind only first)
+before_cp [] (y ∷ ys) [] first second = absurd (grind only second)
+before_cp [] (y ∷ ys) (z ∷ zs) first second = (grind, grind)
+before_cp (x ∷ xs) [] e first second = absurd (grind only first)
+before_cp (x ∷ xs) (y ∷ ys) [] first second = absurd (grind only second)
+before_cp (x ∷ xs) (y ∷ ys) (z ∷ zs) first second =
+  (grind (first, second, before_cp xs ys zs), grind (first, second, before_cp xs ys zs))
+
+pub before_of_cp : (a b : List ℕ) → common_prefix a b ≢ length b
+    → (common_prefix a b < length a → get_or a (common_prefix a b) 16 ≤ get_or b (common_prefix a b) 16)
+    → before a b ≡ true
+before_of_cp [] [] other order = absurd (grind only other)
+before_of_cp [] (y ∷ ys) other order = refl
+before_of_cp (x ∷ xs) [] other order = absurd (grind only other)
+before_of_cp (x ∷ xs) (y ∷ ys) other order =
+  let cases : (x ≡ y) ⊎ (x ≢ y) = grind in
+  elim cases [
+    inl same ↦
+      let rest = before_of_cp xs ys (grind (other, same)) (λ inside. grind (order, same, inside)) in
+      grind (rest, same)
+  | inr differ ↦ grind (order, differ)
+  ]
+
+pub all_before_near : (A : List Pair) (K N : List ℕ) (s : ℕ) → all_before A K ≡ true → before K N ≡ true
+    → common_prefix K N ≡ s → near N (suc s) A ≡ []
+all_before_near [] K N s all next is = refl
+all_before_near (pair ∷ rest) K N s all next is =
+  let split = before_cp pair.0 K N (grind only all) next in
+  grind (all_before_near rest K N s (grind only all) next is, split.0, is)
+
+pub all_before_next : (A : List Pair) (K N V : List ℕ) → all_before A K ≡ true → before K N ≡ true
+    → all_before (A ++ ((K, V) ∷ [])) N ≡ true
+all_before_next [] K N V all next = grind (next)
+all_before_next (pair ∷ rest) K N V all next =
+  let split = before_cp pair.0 K N (grind only all) next in
+  grind (all_before_next rest K N V (grind only all) next, split.1)
+
+pub n_of_snoc : (H : List ℕ → List ℕ) (A : List Pair) (p : Pair) (bytes : List ℕ)
+    → n_of H (A ++ (p ∷ [])) bytes ≡ reference H bytes
+n_of_snoc H [] p bytes = refl
+n_of_snoc H (q ∷ rest) p bytes = refl
+
+pub node_fuel : (H : List ℕ → List ℕ) (M : List Pair) (i f : ℕ) → 2 * (longest M - i) + 1 ≤ f
+    → node H M i ≡ c H f M i
+node_fuel H M i f enough = c_fuel H (2 * longest M + 2) f M i omega enough
+
+pub node_leaf : (H : List ℕ → List ℕ) (K V : List ℕ) (i : ℕ) → node H ((K, V) ∷ []) i ≡ leaf (drop i K) V
+node_leaf H K V i = node_fuel H ((K, V) ∷ []) i (suc (2 * length K)) grind
+
+pub kids_node : (H : List ℕ → List ℕ) (f : ℕ) (M : List Pair) (d : ℕ) → 2 * (longest M - suc d) + 1 ≤ f
+    → sixteen (λ x. n_of H (under d x M) (c H f (under d x M) (suc d)))
+      ≡ sixteen (λ x. n_of H (under d x M) (node H (under d x M) (suc d)))
+kids_node H f M d enough =
+  sixteen_same _ _ (λ x small.
+    n_of_cases H (under d x M) _ _
+      (elim (under_long d x M small) [
+        inl none ↦ inl none
+      | inr long ↦ inr (sym (node_fuel H (under d x M) (suc d) f (omega (enough, longest_under d x M))))
+      ]))
+
+pub node_branch_cons : (H : List ℕ → List ℕ) (p q : Pair) (rest : List Pair) (d : ℕ)
+    → shared_with p.0 (q ∷ rest) ≤ d
+    → node H (p ∷ q ∷ rest) d
+      ≡ branch (sixteen (λ x. n_of H (under d x (p ∷ q ∷ rest)) (node H (under d x (p ∷ q ∷ rest)) (suc d))))
+          (value_at d (p ∷ q ∷ rest))
+node_branch_cons H p q rest d low =
+  let M : List Pair = p ∷ q ∷ rest in
+  let f = 2 * longest M in
+  let unfolded : node H M d ≡ c H (suc (suc f)) M d = node_fuel H M d (suc (suc f)) omega in
+  let step : c H (suc (suc f)) M d
+      ≡ branch (sixteen (λ x. n_of H (under d x M) (c H (suc f) (under d x M) (suc d)))) (value_at d M) =
+    grind (low) in
+  let kids = kids_node H (suc f) M d omega in
+  unfolded ∙ step ∙ ap (λ k. branch k (value_at d M)) kids
+
+pub node_ext_cons : (H : List ℕ → List ℕ) (p q : Pair) (rest : List Pair) (i : ℕ)
+    → i < shared_with p.0 (q ∷ rest)
+    → node H (p ∷ q ∷ rest) i
+      ≡ extension (take (shared_with p.0 (q ∷ rest) - i) (drop i p.0))
+          (reference H (node H (p ∷ q ∷ rest) (shared_with p.0 (q ∷ rest))))
+node_ext_cons H p q rest i low =
+  let M : List Pair = p ∷ q ∷ rest in
+  let s = shared_with p.0 (q ∷ rest) in
+  let f = 2 * longest M in
+  let short : s ≤ longest M = grind (shared_with_le p.0 (q ∷ rest)) in
+  let unfolded : node H M i ≡ c H (suc (suc f)) M i = node_fuel H M i (suc (suc f)) omega in
+  let step : c H (suc (suc f)) M i ≡ extension (take (s - i) (drop i p.0)) (reference H (c H (suc f) M s)) =
+    grind (low) in
+  let inner : node H M s ≡ c H (suc f) M s = node_fuel H M s (suc f) (omega (short, low)) in
+  unfolded ∙ step ∙ ap (λ n. extension (take (s - i) (drop i p.0)) (reference H n)) (sym inner)
+
+pub shared_first : (p : Pair) (L : List Pair) (K V : List ℕ)
+    → shared_with p.0 (L ++ ((K, V) ∷ [])) ≡ shared_with K (p ∷ L ++ ((K, V) ∷ []))
+shared_first p L K V =
+  let R : List Pair = L ++ ((K, V) ∷ []) in
+  let M : List Pair = p ∷ R in
+  grind (shared_swap p.0 K M, shared_swap K p.0 M, shared_append p.0 L ((K, V) ∷ []), cp_sym K p.0,
+    shared_with_le p.0 R, cp_self p.0, shared_with_le p.0 L, common_prefix_le p.0 K)
+
+pub node_branch : (H : List ℕ → List ℕ) (L : List Pair) (K V : List ℕ) (d : ℕ)
+    → shared_with K (L ++ ((K, V) ∷ [])) ≡ d → d < length K
+    → node H (L ++ ((K, V) ∷ [])) d
+      ≡ branch
+          (sixteen (λ x. n_of H (under d x (L ++ ((K, V) ∷ []))) (node H (under d x (L ++ ((K, V) ∷ []))) (suc d))))
+          (value_at d (L ++ ((K, V) ∷ [])))
+node_branch H [] K V d real inside = absurd (grind (real, inside, cp_self K))
+node_branch H (p ∷ []) K V d real inside =
+  node_branch_cons H p (K, V) [] d (grind (real, shared_first p [] K V))
+node_branch H (p ∷ q ∷ rest) K V d real inside =
+  node_branch_cons H p q (rest ++ ((K, V) ∷ [])) d (grind (real, shared_first p (q ∷ rest) K V))
+
+pub cp_take : (a b : List ℕ) (d i : ℕ) → d ≤ common_prefix a b → take (d - i) (drop i b) ≡ take (d - i) (drop i a)
+cp_take a b zero i close = grind
+cp_take [] b (suc d) i close = absurd (grind only close)
+cp_take (x ∷ xs) [] (suc d) i close = absurd (grind only close)
+cp_take (x ∷ xs) (y ∷ ys) (suc d) zero close = grind (cp_take xs ys d zero)
+cp_take (x ∷ xs) (y ∷ ys) (suc d) (suc i) close = grind (cp_take xs ys d i)
+
+pub node_ext : (H : List ℕ → List ℕ) (L : List Pair) (K V : List ℕ) (i d : ℕ)
+    → shared_with K (L ++ ((K, V) ∷ [])) ≡ d → d < length K → i < d
+    → node H (L ++ ((K, V) ∷ [])) i
+      ≡ extension (take (d - i) (drop i K)) (reference H (node H (L ++ ((K, V) ∷ [])) d))
+node_ext H [] K V i d real inside low = absurd (grind (real, inside, cp_self K))
+node_ext H (p ∷ []) K V i d real inside low =
+  let first = shared_first p [] K V in
+  let cons = node_ext_cons H p (K, V) [] i (grind (real, first, low)) in
+  let path = cp_take K p.0 d i (grind (real)) in
+  grind only (cons, first, real, path)
+node_ext H (p ∷ q ∷ rest) K V i d real inside low =
+  let first = shared_first p (q ∷ rest) K V in
+  let cons = node_ext_cons H p q (rest ++ ((K, V) ∷ [])) i (grind (real, first, low)) in
+  let path = cp_take K p.0 d i (grind (real)) in
+  grind only (cons, first, real, path)
+
+pub near_shared_ge : (K : List ℕ) (d : ℕ) (J : List Pair) → d ≤ length K → d ≤ shared_with K (near K d J)
+near_shared_ge K d [] inside = grind (inside)
+near_shared_ge K d (pair ∷ rest) inside = grind (near_shared_ge K d rest inside)
+
+pub kin_shared_ge : (A : List Pair) (K V : List ℕ) (d : ℕ) → d ≤ length K → d ≤ shared_with K (kin A K V d)
+kin_shared_ge A K V d inside =
+  grind (near_shared_ge K d A inside, shared_append K (near K d A) ((K, V) ∷ []), cp_self K, inside)
+
+pub kin_next : (A : List Pair) (K V N W : List ℕ) (d : ℕ) → d ≤ common_prefix K N
+    → kin (A ++ ((K, V) ∷ [])) N W d ≡ kin A K V d ++ ((N, W) ∷ [])
+kin_next A K V N W d close =
+  grind (near_append N d A ((K, V) ∷ []), near_switch K N d A close, cp_sym K N, close)
+
+pub shared_next : (A : List Pair) (K V N W : List ℕ) (d : ℕ) → d ≤ length K → d ≤ common_prefix K N
+    → (shared_with K (kin A K V d) ≡ d) ⊎ (common_prefix K N ≡ d)
+    → shared_with N (kin A K V d ++ ((N, W) ∷ [])) ≡ d
+shared_next A K V N W d inside close real =
+  let M = kin A K V d in
+  grind (real, close, kin_shared_ge A K V d inside, shared_swap N K M, shared_swap K N M, cp_sym K N,
+    shared_append N M ((N, W) ∷ []), shared_append N (near K d A) ((K, V) ∷ []), cp_self N, shared_with_le N M,
+    common_prefix_le N K)
+
+pub under_snoc_other : (d x : ℕ) (M : List Pair) (N W : List ℕ) → x ≢ get_or N d 16
+    → under d x (M ++ ((N, W) ∷ [])) ≡ under d x M
+under_snoc_other d x M N W other = grind (under_append d x M ((N, W) ∷ []), other, append-nil (under d x M))
+
+pub under_kin_same : (A : List Pair) (K V : List ℕ) (d : ℕ) → get_or K d 16 < 16
+    → under d (get_or K d 16) (kin A K V d) ≡ kin A K V (suc d)
+under_kin_same A K V d small =
+  grind (under_append d (get_or K d 16) (near K d A) ((K, V) ∷ []), under_near_same K d A small)
+
+pub under_kin_other : (A : List Pair) (K V : List ℕ) (s d x : ℕ) → s < d → x ≢ get_or K s 16
+    → under s x (kin A K V d) ≡ []
+under_kin_other A K V s d x lower other =
+  grind (under_append s x (near K d A) ((K, V) ∷ []), under_near_other K s d x A lower other, other)
+
+pub value_kin_none : (A : List Pair) (K V : List ℕ) (s d : ℕ) → s < d → d ≤ length K
+    → value_at s (kin A K V d) ≡ []
+value_kin_none A K V s d lower inside =
+  grind (value_snoc s (near K d A) K V (omega (lower, inside)), value_near_none K s d A lower)
+
+pub kin_whole : (A : List Pair) (K V : List ℕ) → kin A K V 0 ≡ A ++ ((K, V) ∷ [])
+kin_whole A K V = grind (near_zero K A)
+
+pub kin_same : (A : List Pair) (K V : List ℕ) (a b : ℕ) → near K a A ≡ near K b A → kin A K V a ≡ kin A K V b
+kin_same A K V a b same = grind (same)
+
+pub near_next : (A : List Pair) (K V N : List ℕ) (x : ℕ) → x ≤ common_prefix K N
+    → near N x (A ++ ((K, V) ∷ [])) ≡ near K x A ++ ((K, V) ∷ [])
+near_next A K V N x close =
+  grind (near_append N x A ((K, V) ∷ []), near_switch K N x A close, cp_sym K N, close)
+
+pub before_step : (a b : List ℕ) → before a b ≡ true → common_prefix a b < length a
+    → get_or a (common_prefix a b) 16 < get_or b (common_prefix a b) 16
+before_step [] [] order inside = absurd (grind only order)
+before_step [] (y ∷ ys) order inside = absurd (grind only inside)
+before_step (x ∷ xs) [] order inside = absurd (grind only order)
+before_step (x ∷ xs) (y ∷ ys) order inside =
+  let cases : (x ≡ y) ⊎ (x ≢ y) = omega in
+  elim cases [
+    inl same ↦ grind (before_step xs ys (grind (order, same)) (grind (inside, same)), same)
+  | inr differ ↦ grind (order, differ)
+  ]

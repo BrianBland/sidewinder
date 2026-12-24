@@ -1,0 +1,222 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.trie.crate.given use
+    node-encode_branch-given, node-impl-NodeRef-of_node-given,
+    hash_builder-impl-HashBuilder-close_to-given, hash_builder-impl-HashBuilder-finish_node-given,
+    hash_builder-impl-HashBuilder-flush-given, hash_builder-impl-HashBuilder-retain-given,
+    hash_builder-impl-HashBuilder-set_proof_targets-given, proof-impl-ProofNodes-insert-given,
+    proof-impl-ProofNodes-proof_for-given,
+    nibbles-common_prefix_len-given, nibbles-hex_prefix_decode-given, nibbles-hex_prefix_encode-given, nibbles-impl-Nibbles-extend-given,
+    nibbles-impl-Nibbles-from_key-given, nibbles-impl-Nibbles-from_nibbles-given,
+    ordered-ordered_trie_root_with-given, node-decode_child-given, node-decode_node-given, proof-verify_proof-given,
+    wire-same_hash-given
+from Rattle.trie.types use node-ChildRef
+from Rattle.trie.specs.Lookup use Clash, Due, Framed, Sized, Standing, frame, frames, nibble_keys, root_of
+from Rattle.rlp.specs use sequence
+from Rattle.trie.specs.Ordered use Going
+from Rattle.trie.specs.Nodes use all_embedded
+from Rattle.trie.specs.Builder use Closable, Closing, Ready, Sound, Untouched, depths
+from Rattle.trie.specs.Root use Flushing, Held, Shut, depth_of, queue_ok, queued
+from Rattle.trie.specs.Trie use Pair
+from Rattle.trie.specs.Nodes use keccak
+from Rattle.rlp.specs use header, string
+from Rattle.trie.specs.Paths use common_prefix, hp, is_nibbles, low, pairs, unpack
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub nibbles-common_prefix_len {𝓁} : nibbles-common_prefix_len-given {𝓁, _}
+nibbles-common_prefix_len = record {
+  loop-i = λ now. (now.i ≤ now.limit) × (now.limit ≤ length now.left.now) × (now.limit ≤ length now.right.now)
+    × (now.i + common_prefix (drop now.i now.left.now) (drop now.i now.right.now) ≡ common_prefix now.left.now now.right.now);
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub nibbles-hex_prefix_encode {𝓁} : nibbles-hex_prefix_encode-given {𝓁, _}
+nibbles-hex_prefix_encode = record {
+  loop-i = λ now. (now.i ≤ length now.path.now) × ((length now.path.now - now.i) % 2 ≡ 0)
+    × (now.out.old ++ pairs (low (drop now.i now.path.now)) ≡ now.args.out.old ++ hp (low now.path.now) now.args.leaf);
+  loop-i-measure = λ now. length now.path - now.i;
+}
+
+abbrev pub nibbles-impl-Nibbles-from_key {𝓁} : nibbles-impl-Nibbles-from_key-given {𝓁, _}
+nibbles-impl-Nibbles-from_key = record {
+  loop-i = λ now. (now.i ≤ length now.key.now) × (length now.fields_of-out.nibbles ≡ 64)
+    × (take (2 * now.i) now.fields_of-out.nibbles ≡ unpack (take now.i now.key.now))
+    × (is_nibbles (take (2 * now.i) now.fields_of-out.nibbles) ≡ true);
+  loop-i-measure = λ now. length now.key - now.i;
+}
+
+abbrev pub nibbles-impl-Nibbles-from_nibbles {𝓁} : nibbles-impl-Nibbles-from_nibbles-given {𝓁, _}
+nibbles-impl-Nibbles-from_nibbles = record {
+  loop-i = λ now. (now.i ≤ length now.path.now) × (length now.fields_of-out.nibbles ≡ 64)
+    × (take now.i now.fields_of-out.nibbles ≡ take now.i now.path.now)
+    × (is_nibbles (take now.i now.path.now) ≡ true);
+  loop-i-measure = λ now. length now.path - now.i;
+}
+
+abbrev pub nibbles-impl-Nibbles-extend {𝓁} : nibbles-impl-Nibbles-extend-given {𝓁, _}
+nibbles-impl-Nibbles-extend = record {
+  loop-i = λ now. (now.i ≤ length now.path.now) × (length now.fields_of-self.nibbles ≡ 64)
+    × (now.fields_of-self.len ≡ now.len)
+    × (take (now.len + now.i) now.fields_of-self.nibbles ≡ now.args.self.old ++ low (take now.i now.path.now));
+  loop-i-measure = λ now. length now.path - now.i;
+}
+
+abbrev pub nibbles-hex_prefix_decode {𝓁} : nibbles-hex_prefix_decode-given {𝓁, _}
+nibbles-hex_prefix_decode = record {
+  loop-i = λ now. (1 ≤ now.i) × (now.i ≤ length now.encoded.now)
+    × (length now.out + 2 * (length now.encoded.now - now.i) ≡ now.count) × (now.count ≤ 64)
+    × (is_nibbles now.out ≡ true)
+    × (hp now.out now.leaf ++ drop now.i now.encoded.now ≡ now.encoded.now);
+  loop-i-measure = λ now. length now.encoded - now.i;
+}
+
+abbrev pub node-impl-NodeRef-of_node {𝓁} : node-impl-NodeRef-of_node-given {𝓁, _}
+node-impl-NodeRef-of_node = record {
+  loop-i = λ now. (now.i ≤ length now.encoded.now) × (length now.bytes ≡ 32)
+    × (take now.i now.bytes ≡ take now.i now.encoded.now);
+  loop-i-measure = λ now. length now.encoded - now.i;
+}
+
+abbrev pub node-encode_branch {𝓁} : node-encode_branch-given {𝓁, _}
+node-encode_branch = record {
+  loop-i = λ now. (now.i ≤ 16)
+    × (now.payload ≡ length (string now.value.now) + length (all_embedded (take now.i now.children.now)))
+    × (now.payload ≤ length now.value.now + 9 + 33 * now.i);
+  loop-i-measure = λ now. 16 - now.i;
+  loop-i-2 = λ now. (now.i ≤ 16)
+    × (now.out.old ≡ now.args.out.old ++ header 192 now.payload ++ all_embedded (take now.i now.children.now));
+  loop-i-2-measure = λ now. 16 - now.i;
+}
+
+abbrev pub hash_builder-impl-HashBuilder-set_proof_targets {𝓁} : hash_builder-impl-HashBuilder-set_proof_targets-given {𝓁, _}
+hash_builder-impl-HashBuilder-set_proof_targets = record {
+  loop-i = λ now. Untouched now.self-initial.old now.self.old;
+  loop-i-measure = λ now. length now.keys - now.i;
+}
+
+abbrev pub hash_builder-impl-HashBuilder-retain {𝓁} : hash_builder-impl-HashBuilder-retain-given {𝓁, _}
+hash_builder-impl-HashBuilder-retain = record {
+  loop-i = λ now. now.i-initial ≡ 0;
+  loop-i-measure = λ now. now.args.self.targets - now.i;
+}
+
+abbrev pub hash_builder-impl-HashBuilder-flush {𝓁} : hash_builder-impl-HashBuilder-flush-given {𝓁, _}
+hash_builder-impl-HashBuilder-flush = record {
+  loop-i = λ now.
+    (now.i ≤ now.count)
+    × (map (λ input. keccak input.now) (take now.i now.inputs)
+       ≡ map (λ q. keccak (queued now.fields_of-self.buf q)) (take now.i now.fields_of-self.pending));
+  loop-i-measure = λ now. now.count - now.i;
+  loop-i-2 = λ now.
+    (length now.fields_of-self.frames ≡ length now.fields_of-self-initial.frames)
+    × (map (λ f. f.depth) now.fields_of-self.frames ≡ map (λ f. f.depth) now.fields_of-self-initial.frames)
+    × (Sound now.self-initial.old → queue_ok now.self-initial.old.frames now.self-initial.old.live now.self-initial.old.queue ≡ true
+       → Flushing keccak now.self-initial.old now.fields_of-self.frames (drop now.i now.self-initial.old.queue));
+  loop-i-2-measure = λ now. now.count - now.i;
+}
+
+abbrev pub hash_builder-impl-HashBuilder-close_to {𝓁} : hash_builder-impl-HashBuilder-close_to-given {𝓁, _}
+hash_builder-impl-HashBuilder-close_to = record {
+  loop-self = λ now. Closable now.shared now.args.self.old
+    → Closing now.args.self.old now.self.old
+      × ((A : List Pair) → Held keccak A now.args.self.old
+         → Shut keccak A now.self.old now.shared × (now.shared ≤ depth_of now.self.old (now.self.old.live - 1)));
+  loop-self-measure = λ now. get_or (depths now.self) (now.self.live - 1) 0;
+}
+
+abbrev pub hash_builder-impl-HashBuilder-finish_node {𝓁} : hash_builder-impl-HashBuilder-finish_node-given {𝓁, _}
+hash_builder-impl-HashBuilder-finish_node = record {
+  loop-self = λ now. Ready now.args.self.old
+    → Closing now.args.self.old now.self.old
+      × ((A : List Pair) → Held keccak A now.args.self.old
+         → Shut keccak A now.self.old (suc (length now.args.self.old.key)));
+  loop-self-measure = λ now. now.self.live;
+}
+
+abbrev pub proof-impl-ProofNodes-insert {𝓁} : proof-impl-ProofNodes-insert-given {𝓁, _}
+proof-impl-ProofNodes-insert = record {
+  loop-low = λ now. (now.low ≤ now.high) × (now.high ≤ length now.self.old.paths);
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub proof-impl-ProofNodes-proof_for {𝓁} : proof-impl-ProofNodes-proof_for-given {𝓁, _}
+proof-impl-ProofNodes-proof_for = record {
+  loop-i = λ now. now.i-initial ≡ 0;
+  loop-i-measure = λ now. length now.args.self.paths - now.i;
+}
+
+abbrev pub ordered-ordered_trie_root_with {𝓁} : ordered-ordered_trie_root_with-given {𝓁, _}
+ordered-ordered_trie_root_with = record {
+  loop-position = λ now. Going keccak (map (λ item. item.now) now.items.now) now.position now.builder.old;
+  loop-position-measure = λ now. length now.items - now.position;
+}
+
+abbrev pub node-decode_child {𝓁} : node-decode_child-given {𝓁, _}
+node-decode_child = record {
+  loop-i = λ now. (now.i ≤ 32) × (length now.hash ≡ 32) × (take now.i now.hash ≡ take now.i now.payload.now);
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub node-decode_node {𝓁} : node-decode_node-given {𝓁, _}
+node-decode_node = record {
+  loop-cursor = λ now.
+    (now.count ≤ 17) × (length now.items ≡ 17)
+      × ((fs : List Framed) → now.encoded.now ≡ sequence (frames fs)
+         → (now.cursor.payload ≡ frames fs) × (now.count ≤ length fs)
+           × (now.cursor.at ≡ length (frames (take now.count fs)))
+           × ((j : ℕ) → j < now.count
+              → ((get_or now.items j now.top).list ≡ (get_or fs j (false, [])).0)
+                × ((get_or now.items j now.top).payload ≡ (get_or fs j (false, [])).1)));
+  loop-cursor-measure = λ now. 17 - now.count;
+  loop-i = λ now.
+    (now.i ≤ 16) × (length now.children ≡ 16)
+      × ((fs : List Framed) → now.encoded.now ≡ sequence (frames fs) → (j : ℕ) → j < now.i
+         → ((get_or fs j (false, [])).0 ≡ false → length (get_or fs j (false, [])).1 ≡ 0
+            → get_or now.children j node-ChildRef.Empty ≡ node-ChildRef.Empty)
+           × ((get_or fs j (false, [])).0 ≡ false → 0 < length (get_or fs j (false, [])).1
+              → get_or now.children j node-ChildRef.Empty ≡ node-ChildRef.Hash (get_or fs j (false, [])).1)
+           × ((get_or fs j (false, [])).0 ≡ true
+              → (raw : _) × (get_or now.children j node-ChildRef.Empty ≡ node-ChildRef.Inline raw)
+                × (raw.now ≡ frame (get_or fs j (false, [])))));
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub proof-verify_proof {𝓁} : proof-verify_proof-given {𝓁, _}
+proof-verify_proof = record {
+  loop-used = λ now.
+    (now.used ≤ length now.proof.now) × (now.at ≤ length now.path.now)
+      × ((J : List Pair) → now.root.now ≡ root_of keccak J → nibble_keys J ≡ true → Sized keccak
+         → ((i : ℕ) × (shown : _) × (get_elem? now.proof.now i ≡ Some shown)
+            × Clash keccak J (unpack now.key.now) shown.now)
+           ⊎ Due keccak J (unpack now.key.now) now.at now.expected);
+  loop-used-measure = λ now. length now.proof - now.used;
+  loop-raw = λ now.
+    (now.at ≤ length now.path.now)
+      × ((J : List Pair) → now.root.now ≡ root_of keccak J → nibble_keys J ≡ true → Sized keccak
+         → ((i : ℕ) × (shown : _) × (get_elem? now.proof.now i ≡ Some shown)
+            × Clash keccak J (unpack now.key.now) shown.now)
+           ⊎ Standing keccak J (unpack now.key.now) now.at now.raw.now);
+  loop-raw-measure = λ now. length now.path - now.at;
+}
+
+abbrev pub wire-same_hash {𝓁} : wire-same_hash-given {𝓁, _}
+wire-same_hash = record {
+  loop-i = λ now.
+    (now.i ≤ 32)
+      × (now.gathered ≡ 0 → take now.i now.left.now ≡ take now.i now.right.now)
+      × (take now.i now.left.now ≡ take now.i now.right.now → now.gathered ≡ 0);
+  loop-i-measure = λ now. 32 - now.i;
+}

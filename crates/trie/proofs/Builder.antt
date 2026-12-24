@@ -1,0 +1,357 @@
+-- Facts about lists of open branches and queued nodes. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use elements, get_elem?, get_or, lengths, set, take_of_length-le
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Stack use below, capped, ladder
+from Rattle.trie.crate.proofs.Stack use
+    below_append, below_at, below_more, below_take, capped_append, capped_at, capped_more, get_or_of, ladder_below, ladder_cut,
+    ladder_higher, ladder_lower, ladder_push, ladder_step, ladder_take, ladder_tighten, ladder_under, snoc_at,
+    take_at_back
+from Rattle.trie.specs.Paths use common_prefix
+from Rattle.trie.specs.Builder use
+    Building, Closable, Closing, Kept, Linkable, Moved, Open, Popped, Pushed, Queued, Ready, Sound, depths, ends
+
+pub take_set_next : {A : Type 0} (xs : List A) (n : ℕ) (x : A) → n < length xs
+    → take (suc n) (set xs n x) ≡ take n xs ++ [ x ]
+take_set_next [] n x inside = absurd (grind)
+take_set_next (y ∷ ys) zero x inside = grind
+take_set_next (y ∷ ys) (suc n) x inside = grind (take_set_next ys n x)
+
+pub take_set_before : {A : Type 0} (xs : List A) (n k : ℕ) (x : A) → k ≤ n → take k (set xs n x) ≡ take k xs
+take_set_before [] n k x le = grind
+take_set_before (y ∷ ys) n zero x le = grind
+take_set_before (y ∷ ys) zero (suc k) x le = absurd (omega)
+take_set_before (y ∷ ys) (suc n) (suc k) x le = grind (take_set_before ys n k x)
+
+pub steps_append : (fs gs : List Open) → map (λ g. g.depth) (fs ++ gs) ≡ map (λ g. g.depth) fs ++ map (λ g. g.depth) gs
+steps_append [] gs = refl
+steps_append (f ∷ fs) gs = grind (steps_append fs gs)
+
+pub depths_pushed : (fs : List Open) (f : Open) (n : ℕ) → n ≡ length fs
+    → map (λ g. g.depth) (take (n + 1) (fs ++ [ f ])) ≡ map (λ g. g.depth) (take n fs) ++ [ f.depth ]
+depths_pushed fs f n whole =
+  grind (take_of_length-le (fs ++ [ f ]) {i = n + 1}, take_of_length-le fs {i = n}, steps_append fs [ f ], lengths)
+
+pub depths_replaced : (fs : List Open) (f : Open) (n : ℕ) → n < length fs
+    → map (λ g. g.depth) (take (n + 1) (set fs n f)) ≡ map (λ g. g.depth) (take n fs) ++ [ f.depth ]
+depths_replaced fs f n inside = grind (take_set_next fs n f inside, steps_append (take n fs) [ f ])
+
+pub steps_set : (fs : List Open) (i : ℕ) (f before : Open) → get_elem? fs i ≡ Some before → f.depth ≡ before.depth
+    → map (λ g. g.depth) (set fs i f) ≡ map (λ g. g.depth) fs
+steps_set [] i f before found same = grind
+steps_set (g ∷ fs) zero f before found same = grind
+steps_set (g ∷ fs) (suc i) f before found same = grind (steps_set fs i f before)
+
+pub steps_take : (fs : List Open) (n : ℕ) → map (λ g. g.depth) (take n fs) ≡ take n (map (λ g. g.depth) fs)
+steps_take [] n = grind
+steps_take (f ∷ fs) zero = grind
+steps_take (f ∷ fs) (suc n) = grind (steps_take fs n)
+
+pub depths_kept : (fs gs : List Open) (n : ℕ) → map (λ g. g.depth) fs ≡ map (λ g. g.depth) gs
+    → map (λ g. g.depth) (take n fs) ≡ map (λ g. g.depth) (take n gs)
+depths_kept fs gs n same = grind only (steps_take fs n, steps_take gs n, same)
+
+pub steps_at : (fs : List Open) (i : ℕ) (f : Open) → get_elem? fs i ≡ Some f
+    → get_elem? (map (λ g. g.depth) fs) i ≡ Some f.depth
+steps_at [] i f found = absurd (grind only found)
+steps_at (g ∷ fs) zero f found = grind
+steps_at (g ∷ fs) (suc i) f found = grind (steps_at fs i f)
+
+pub take_at : {A : Type 0} (xs : List A) (n i : ℕ) (x : A) → i < n → get_elem? xs i ≡ Some x
+    → get_elem? (take n xs) i ≡ Some x
+take_at [] n i x inside found = absurd (grind only found)
+take_at (y ∷ ys) zero i x inside found = absurd (omega)
+take_at (y ∷ ys) (suc n) zero x inside found = grind
+take_at (y ∷ ys) (suc n) (suc i) x inside found = grind (take_at ys n i x)
+
+pub steps_put : (fs gs : List Open) (i : ℕ) (f before : Open) → get_elem? fs i ≡ Some before → gs ≡ set fs i f
+    → f.depth ≡ before.depth → (map (λ g. g.depth) gs ≡ map (λ g. g.depth) fs) × (length gs ≡ length fs)
+steps_put fs gs i f before found put same = (grind only (steps_set fs i f before found same, put), grind only (put, lengths))
+
+pub depths_grown : (fs gs : List Open) (f : Open) (n : ℕ) → n ≡ length fs → gs ≡ fs ++ [ f ]
+    → map (λ g. g.depth) (take (n + 1) gs) ≡ map (λ g. g.depth) (take n fs) ++ [ f.depth ]
+depths_grown fs gs f n whole grown = grind only (depths_pushed fs f n whole, grown)
+
+pub depths_swapped : (fs gs : List Open) (f : Open) (n : ℕ) → n < length fs → gs ≡ set fs n f
+    → map (λ g. g.depth) (take (n + 1) gs) ≡ map (λ g. g.depth) (take n fs) ++ [ f.depth ]
+depths_swapped fs gs f n inside swapped = grind only (depths_replaced fs f n inside, swapped)
+
+pub sound_again : (old new : Building) → Sound old → Kept old new → new.live ≡ old.live
+    → length new.frames ≡ length old.frames → depths new ≡ depths old
+    → below (length new.frames) (map (λ p. p.frame) new.queue) ≡ true
+    → below 16 (map (λ p. p.nibble) new.queue) ≡ true → capped (length new.buf) (ends new.queue) ≡ true → Sound new
+sound_again old new sound kept live frames ds a b c = grind
+
+pub map_snoc : {A B : Type 0} (f : A → B) (xs : List A) (x : A) → map f (xs ++ [ x ]) ≡ map f xs ++ [ f x ]
+map_snoc f [] x = refl
+map_snoc f (y ∷ ys) x = grind (map_snoc f ys x)
+
+pub queue_grown : (old new : Building) (e : Queued) → Sound old → Kept old new → new.live ≡ old.live
+    → length new.frames ≡ length old.frames → depths new ≡ depths old → new.buf ≡ old.buf
+    → new.queue ≡ old.queue ++ [ e ] → e.frame < length old.frames → e.nibble < 16
+    → e.start + e.len ≤ length old.buf → Sound new
+queue_grown old new e sound kept live frames ds buf grown a b c =
+  let fa = map_snoc (λ p. p.frame) old.queue e in
+  let fb = map_snoc (λ p. p.nibble) old.queue e in
+  let fc = map_snoc (λ p. p.start + p.len) old.queue e in
+  sound_again old new sound kept live frames ds
+    (grind (fa, grown, frames, below_append (length old.frames) (map (λ p. p.frame) old.queue) [ e.frame ], sound, a))
+    (grind (fb, grown, below_append 16 (map (λ p. p.nibble) old.queue) [ e.nibble ], sound, b))
+    (grind (fc, grown, buf, capped_append (length old.buf) (ends old.queue) [ e.start + e.len ], sound, c))
+
+pub moved_after : (old mid new : Building) → Kept old mid → mid.live ≡ old.live → depths mid ≡ depths old
+    → Moved mid new → Moved old new
+moved_after old mid new kept live ds moved = grind
+
+pub depth_at : (b : Building) (i : ℕ) (f : Open) → i < b.live → get_elem? b.frames i ≡ Some f
+    → get_elem? (depths b) i ≡ Some f.depth
+depth_at b i f inside found = steps_at (take b.live b.frames) i f (take_at b.frames b.live i f inside found)
+
+pub top_below : (b : Building) (i : ℕ) (f : Open) → i < b.live → get_elem? b.frames i ≡ Some f
+    → below (length b.key) (depths b) ≡ true → f.depth < length b.key
+top_below b i f inside found all = below_at (length b.key) i (depths b) f.depth all (depth_at b i f inside found)
+
+pub sound_longer : (old new : Building) → Sound old → Kept old new → new.live ≡ old.live → new.frames ≡ old.frames
+    → new.queue ≡ old.queue → length old.buf ≤ length new.buf → Sound new
+sound_longer old new sound kept live frames queue longer =
+  sound_again old new sound kept live (grind only frames) (grind only (frames, live)) (grind (sound, frames, queue))
+    (grind (sound, queue)) (grind (capped_more (length old.buf) (length new.buf) (ends old.queue) longer, sound, queue))
+
+pub take_take : {A : Type 0} (xs : List A) (k n : ℕ) → k ≤ n → take k (take n xs) ≡ take k xs
+take_take [] k n le = grind
+take_take (y ∷ ys) zero n le = grind
+take_take (y ∷ ys) (suc k) zero le = absurd (omega)
+take_take (y ∷ ys) (suc k) (suc n) le = grind (take_take ys k n)
+
+pub depths_popped : (fs : List Open) (n : ℕ) → 1 ≤ n
+    → map (λ g. g.depth) (take (n - 1) fs) ≡ take (n - 1) (map (λ g. g.depth) (take n fs))
+depths_popped fs n some =
+  grind only (steps_take (take n fs) (n - 1), take_take fs (n - 1) n (omega))
+
+pub popped : (old mid new : Building) (f : Open) (start : ℕ)
+    → Sound mid → Kept old mid → mid.live ≡ old.live → depths mid ≡ depths old
+    → length mid.queue ≤ length old.queue → 1 ≤ mid.live → get_elem? mid.frames (mid.live - 1) ≡ Some f
+    → Kept mid new → new.frames ≡ mid.frames → new.live ≡ mid.live - 1 → new.queue ≡ mid.queue
+    → start ≡ length mid.buf → length mid.buf ≤ length new.buf → Popped start f.depth old new
+popped old mid new f start sound kept live ds shorter some top kept2 frames live2 queue at longer =
+  let cut = depths_popped mid.frames mid.live some in
+  let steps : depths new ≡ take new.live (depths mid) = grind only (cut, frames, live2) in
+  let rungs = ladder_take mid.shallowest (length mid.key) new.live (depths mid) sound.4 in
+  let roomy = capped_more (length mid.buf) (length new.buf) (ends mid.queue) longer sound.3 in
+  let found = depth_at mid (mid.live - 1) f (omega (some)) top in
+  let whole : Sound new =
+    (grind (live2, sound.0, frames, some), grind (sound, frames, queue), grind (sound, queue),
+     grind (roomy, queue), grind (rungs, steps, kept2), grind (sound, kept2, live2, some), grind (sound, kept2)) in
+  (whole, grind (kept, kept2), omega (live2, live, some), grind only (steps, ds),
+   grind only (found, ds, live2), omega (at, longer), grind (sound, queue, at), grind only (queue, shorter))
+
+pub relinked : (old new : Building) (start : ℕ) → Sound old → capped start (ends old.queue) ≡ true
+    → Kept old new → new.frames ≡ old.frames → new.live ≡ old.live → new.queue ≡ old.queue
+    → start ≤ length new.buf → Sound new
+relinked old new start sound ends_before kept frames live queue inside =
+  sound_again old new sound kept live (grind only frames) (grind only (frames, live)) (grind (sound, frames, queue))
+    (grind (sound, queue))
+    (grind (capped_more start (length new.buf) (ends old.queue) inside ends_before, queue))
+
+pub depths_length : (b : Building) → b.live ≤ length b.frames → length (depths b) ≡ b.live
+depths_length b inside = grind (lengths)
+
+pub under_none : (b : Building) (d : ℕ) → b.live ≡ 0 → below d (depths b) ≡ true
+under_none b d none = grind
+
+pub under_top : (b : Building) (d : ℕ) (g : Open) → Sound b → 1 ≤ b.live
+    → get_elem? b.frames (b.live - 1) ≡ Some g → g.depth < d → below d (depths b) ≡ true
+under_top b d g sound some top less =
+  let size = depths_length b sound.0 in
+  let found = depth_at b (b.live - 1) g (omega (some)) top in
+  ladder_below b.shallowest (length b.key) d (depths b) g.depth sound.4 (grind only (found, size)) less
+
+pub pushed_ok : (b y : Building) (d : ℕ) → Sound b → Pushed d b y → below d (depths b) ≡ true
+    → b.shallowest ≤ d → d ≤ length b.key → b.has_leaf ≡ true
+    → Sound y × (ladder b.shallowest d (depths y) ≡ true)
+pushed_ok b y d sound pushed under low high leaf =
+  let rungs = ladder_push b.shallowest (length b.key) d (depths b) sound.4 under low high in
+  let cut = ladder_cut b.shallowest (length b.key) d (depths b) sound.4 under in
+  let tight = ladder_push b.shallowest d d (depths b) cut under low (omega) in
+  let wider = below_more (length b.frames) (length y.frames) (map (λ p. p.frame) b.queue) pushed.5 sound.1 in
+  ((pushed.6, grind (wider, pushed), grind (sound, pushed), grind (sound, pushed), grind (rungs, pushed),
+    grind (leaf, pushed), grind (sound, pushed)), grind only (tight, pushed))
+
+pub pushed_top : (b y : Building) (d : ℕ) (f : Open) → Sound b → Pushed d b y
+    → get_elem? y.frames (y.live - 1) ≡ Some f → f.depth ≡ d
+pushed_top b y d f sound pushed top =
+  let size = depths_length b sound.0 in
+  let found = depth_at y (y.live - 1) f (omega (pushed.1)) top in
+  let last = snoc_at (depths b) d in
+  grind only (found, last, size, pushed.1, pushed.2)
+
+abbrev pub Closed : (shared : ℕ) (old new : Building) → Type 0
+Closed shared old new =
+  Sound new × (length new.queue < 16) × Kept old new × (ladder old.shallowest shared (depths new) ≡ true)
+
+pub valued : (old p new : Building) (shared : ℕ) → Closable shared old → shared ≡ length old.key
+    → Pushed shared old p → Kept p new → new.live ≡ p.live → length new.frames ≡ length p.frames
+    → depths new ≡ depths p → new.queue ≡ p.queue → new.buf ≡ p.buf → Closed shared old new
+valued old p new shared closable whole pushed kept live frames ds queue buf =
+  let ready = closable.0 in
+  let ok = pushed_ok old p shared ready.0 pushed (grind only (ready.2, whole)) closable.3 closable.2 closable.1 in
+  let sound = sound_again p new ok.0 kept live frames ds (grind (ok.0, frames, queue)) (grind (ok.0, queue))
+    (grind (ok.0, queue, buf)) in
+  (sound, grind (ready, pushed, queue), grind (pushed, kept), grind (ok.1, ds))
+
+pub opening : (old x : Building) (shared : ℕ) → Closable shared old → shared ≢ length old.key
+    → (Pushed shared old x × (below shared (depths old) ≡ true)) ⊎ ((x ≡ old) × (1 ≤ old.live))
+    → Ready x × (1 ≤ x.live) × Kept old x
+opening old x shared closable differs way =
+  let ready = closable.0 in
+  elim way [
+    inl made ↦
+      let pushed = made.0 in
+      let ok = pushed_ok old x shared ready.0 pushed made.1 closable.3 closable.2 closable.1 in
+      let all = below_append (length old.key) (depths old) [ shared ] in
+      ((ok.0, grind (ready, pushed), grind (all, ready, pushed, closable, differs)), omega (pushed.1), pushed.0)
+  | inr kept ↦ grind (ready, kept)
+  ]
+
+pub closing_start : (old x a : Building) → Ready x → 1 ≤ x.live → Kept old x → Moved x a → Closing old a
+closing_start old x a ready some kept moved = grind
+
+pub closed : (old l : Building) (shared : ℕ) (top : Open) → Closable shared old → Closing old l
+    → get_elem? l.frames (l.live - 1) ≡ Some top → top.depth ≤ shared → Closed shared old l
+closed old l shared top closable closing found low =
+  let sound = closing.0 in
+  let size = depths_length l sound.0 in
+  let at = depth_at l (l.live - 1) top (omega (closing.3)) found in
+  let tight = ladder_tighten l.shallowest (length l.key) shared (depths l) top.depth sound.4
+    (grind only (at, size)) low in
+  (sound, closing.1, closing.2, grind (tight, closing.2))
+
+-- One turn of the loops that close branches: the top branch of `l` is popped into `p`, a branch is opened at
+-- `shared` if none is there (`y`), and the popped node is linked under the top branch `f` of `y`, which gives `n`.
+pub close_step : (old l p y : Building) (shared start depth : ℕ) (top f : Open)
+    → Kept old l → old.has_leaf ≡ true → old.shallowest ≤ shared → shared ≤ length old.key
+    → Sound l → length l.queue < 16 → 1 ≤ l.live → below (length l.key) (depths l) ≡ true
+    → get_elem? l.frames (l.live - 1) ≡ Some top → shared < top.depth → Popped start depth l p
+    → (Pushed shared p y × (below shared (depths p) ≡ true)) ⊎ ((y ≡ p) × (1 ≤ p.live))
+    → get_elem? y.frames (y.live - 1) ≡ Some f
+    → Linkable start depth (y.live - 1) f.depth y
+      × ((n : Building) → Moved y n
+         → Closing old n × (get_or (depths n) (n.live - 1) 0 < get_or (depths l) (l.live - 1) 0))
+close_step old l p y shared start depth top f kept leaf low high sound room some under found deeper popped way last =
+  let size = depths_length l sound.0 in
+  let at = depth_at l (l.live - 1) top (omega (some)) found in
+  let same : depth ≡ top.depth = grind only (at, popped.4, popped.2) in
+  let inside = below_at (length l.key) (l.live - 1) (depths l) top.depth under at in
+  let top_is = get_or_of (depths l) (l.live - 1) top.depth at in
+  let kept_p = below_take (length l.key) p.live (depths l) under in
+  elim way [
+    inl made ↦
+      let pushed = made.0 in
+      let ok = pushed_ok p y shared popped.0 pushed made.1 (grind (kept, popped.1, low))
+        (grind (kept, popped.1, high)) (grind (kept, popped.1, leaf)) in
+      let f_is = pushed_top p y shared f popped.0 pushed last in
+      let size_p = depths_length p (popped.0).0 in
+      let new_top = get_or_of (depths y) (y.live - 1) shared
+        (grind only (snoc_at (depths p) shared, size_p, pushed.1, pushed.2)) in
+      let all = below_append (length l.key) (depths p) [ shared ] in
+      ((ok.0, grind (popped, pushed), grind (popped, pushed), omega (pushed.6, pushed.1),
+        omega (f_is, same, deeper), grind (inside, same, popped.1, pushed.0), grind (popped, pushed, room)),
+       λ n moved.
+         ((moved.0, moved.1, grind (kept, popped.1, pushed.0, moved.2), omega (moved.3, pushed.1),
+           grind (all, kept_p, popped.3, popped.1, pushed, moved, inside, deeper)),
+          grind (new_top, top_is, moved.3, moved.4, deeper)))
+  | inr stayed ↦
+      let y_is = stayed.0 in
+      let size_p = depths_length p (popped.0).0 in
+      let g : get_elem? p.frames (p.live - 1) ≡ Some f = grind only (last, y_is) in
+      let at_p = depth_at p (p.live - 1) f (omega (stayed.1)) g in
+      let back = take_at_back (depths l) p.live (p.live - 1) f.depth (grind only (at_p, popped.3)) in
+      let step = ladder_step l.shallowest (length l.key) (p.live - 1) (depths l) f.depth depth sound.4 back
+        (grind only (popped.4, stayed.1)) in
+      let new_top = get_or_of (depths p) (p.live - 1) f.depth at_p in
+      ((grind only (popped.0, y_is), grind only (popped.5, y_is), grind only (popped.6, y_is),
+        grind (popped.0, y_is, stayed.1), step, grind (inside, same, popped.1, y_is), grind (popped, y_is, room)),
+       λ n moved.
+         ((moved.0, moved.1, grind (kept, popped.1, y_is, moved.2), grind (moved.3, y_is, stayed.1),
+           grind (kept_p, popped.3, popped.1, y_is, moved)),
+          grind (new_top, top_is, moved.3, moved.4, y_is, step, same)))
+  ]
+
+-- One turn of the loop that finishes the trie: the top branch of `l` is popped into `p`, and the popped node
+-- is linked under the top branch `f` of `p`, which gives `n`.
+pub finish_step : (old l p : Building) (start depth : ℕ) (f : Open)
+    → Kept old l → Sound l → length l.queue < 16 → 1 ≤ l.live → below (length l.key) (depths l) ≡ true
+    → Popped start depth l p → 1 ≤ p.live → get_elem? p.frames (p.live - 1) ≡ Some f
+    → Linkable start depth (p.live - 1) f.depth p
+      × ((n : Building) → Moved p n → Closing old n × (n.live < l.live))
+finish_step old l p start depth f kept sound room some under popped left last =
+  let inside = below_at (length l.key) p.live (depths l) depth under popped.4 in
+  let kept_p = below_take (length l.key) p.live (depths l) under in
+  let at_p = depth_at p (p.live - 1) f (omega (left)) last in
+  let back = take_at_back (depths l) p.live (p.live - 1) f.depth (grind only (at_p, popped.3)) in
+  let step = ladder_step l.shallowest (length l.key) (p.live - 1) (depths l) f.depth depth sound.4 back
+    (grind only (popped.4, left)) in
+  ((popped.0, popped.5, popped.6, grind (popped.0, left), step, grind (inside, popped.1), grind (popped, room)),
+   λ n moved.
+     ((moved.0, moved.1, grind (kept, popped.1, moved.2), grind (moved.3, left),
+       grind (kept_p, popped.3, popped.1, moved)),
+      omega (moved.3, popped.2)))
+
+pub common_prefix_le_right : (a b : List ℕ) → common_prefix a b ≤ length b
+common_prefix_le_right [] b = omega
+common_prefix_le_right (x ∷ xs) [] = omega
+common_prefix_le_right (x ∷ xs) (y ∷ ys) = grind (common_prefix_le_right xs ys)
+
+pub lowered : (old m : Building) (shared : ℕ) → Ready old → old.has_leaf ≡ true → shared ≤ length old.key
+    → m.frames ≡ old.frames → m.live ≡ old.live → m.key ≡ old.key → m.has_leaf ≡ old.has_leaf → m.buf ≡ old.buf
+    → m.queue ≡ old.queue → m.shallowest ≤ old.shallowest → m.shallowest ≤ shared → Closable shared m
+lowered old m shared ready leaf inside frames live key has_leaf buf queue lower low =
+  let sound = ready.0 in
+  let rungs = ladder_lower old.shallowest m.shallowest (length old.key) (depths old) lower sound.4 in
+  (((grind (sound, frames, live), grind (sound, frames, queue), grind (sound, queue), grind (sound, buf, queue),
+     grind (rungs, frames, live, key), grind (leaf, has_leaf), grind (sound, key, lower)),
+    grind (ready, queue), grind (ready, frames, live, key)),
+   grind only (leaf, has_leaf), grind only (inside, key), low)
+
+pub leaf_added : (c new : Building) (low shared : ℕ) → Sound c → length c.queue < 16
+    → ladder low shared (depths c) ≡ true → c.shallowest ≡ low → low ≤ shared → shared < length new.key
+    → new.frames ≡ c.frames → new.live ≡ c.live → new.shallowest ≡ c.shallowest → new.buf ≡ c.buf
+    → new.queue ≡ c.queue → new.has_leaf ≡ true → Ready new
+leaf_added c new low shared sound room rungs is first less frames live shallowest buf queue leaf =
+  let higher = ladder_higher low shared (length new.key) (depths c) (omega (less)) rungs in
+  let under = ladder_under low shared (length new.key) (depths c) rungs less in
+  ((grind (sound, frames, live), grind (sound, frames, queue), grind (sound, queue), grind (sound, buf, queue),
+    grind (higher, frames, live, shallowest, is), grind (leaf), omega (shallowest, is, first, less)),
+   grind only (room, queue), grind (under, frames, live))
+
+pub leaf_first : (old new : Building) → Ready old → old.has_leaf ≡ false → new.frames ≡ old.frames
+    → new.live ≡ old.live → new.shallowest ≡ length new.key → new.buf ≡ old.buf → new.queue ≡ old.queue → Ready new
+leaf_first old new ready none frames live shallowest buf queue =
+  let sound = ready.0 in
+  let empty : old.live ≡ 0 = sound.5 none in
+  ((grind (sound, frames, live), grind (sound, frames, queue), grind (sound, queue), grind (sound, buf, queue),
+    grind (empty, live), grind (empty, live), omega (shallowest)),
+   grind (ready, queue), grind (empty, live))
+
+pub queue_at : (queue : List Queued) (i : ℕ) (item : Queued) → get_elem? queue i ≡ Some item
+    → (get_elem? (map (λ p. p.frame) queue) i ≡ Some item.frame)
+      × (get_elem? (map (λ p. p.nibble) queue) i ≡ Some item.nibble)
+      × (get_elem? (ends queue) i ≡ Some (item.start + item.len))
+queue_at [] i item found = absurd (grind only found)
+queue_at (q ∷ qs) zero item found = grind
+queue_at (q ∷ qs) (suc i) item found = grind (queue_at qs i item)
+
+pub queued_at : (b : Building) (pending : List Queued) (count i : ℕ) (item : Queued)
+    → b.queue ≡ take count pending → i < count → get_elem? pending i ≡ Some item → Sound b
+    → (item.frame < length b.frames) × (item.nibble < 16) × (item.start + item.len ≤ length b.buf)
+queued_at b pending count i item is inside found sound =
+  let here : get_elem? b.queue i ≡ Some item = grind only (is, take_at pending count i item inside found) in
+  let at = queue_at b.queue i item here in
+  (below_at (length b.frames) i (map (λ p. p.frame) b.queue) item.frame sound.1 at.0,
+   below_at 16 i (map (λ p. p.nibble) b.queue) item.nibble sound.2 at.1,
+   capped_at (length b.buf) i (ends b.queue) (item.start + item.len) sound.3 at.2)

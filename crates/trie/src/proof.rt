@@ -1,3 +1,6 @@
+#![dialect(Rust)]
+ghost { from std.List use map };
+ghost { from native.List use get_elem? };
 use core::cmp::Ordering;
 
 use crate::nibbles::compare_paths;
@@ -7,9 +10,9 @@ use crate::nibbles::Nibbles;
 use crate::node::decode_node;
 use crate::node::ChildRef;
 use crate::node::Node;
+use crate::wire;
 use crate::Error;
 use crate::EMPTY_ROOT;
-use keccak::keccak256;
 use keccak::keccak256_20;
 use keccak::keccak256_32;
 
@@ -17,32 +20,47 @@ pub struct ProofNodes {
     paths: Vec<Nibbles>,
     spans: Vec<(usize, usize)>,
     bytes: Vec<u8>,
+    ghost paired: { length spans ≡ length paths },
+    ghost inside: { specs.capped (length bytes) (map (λ span. span.0 + span.1) spans) ≡ true },
 }
 
 impl ProofNodes {
+    #[total]
     pub fn new() -> ProofNodes {
         ProofNodes { paths: Vec::new(), spans: Vec::new(), bytes: Vec::new() }
     }
 
+    #[total]
     pub fn clear(&mut self) {
         self.paths.clear();
         self.spans.clear();
         self.bytes.clear();
     }
 
-    pub fn len(&self) -> usize {
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.paths }
+    {
         self.paths.len()
     }
 
-    pub fn path(&self, index: usize) -> &[u8] {
+    pub fn path(&self, index: usize) -> &[u8]
+        total_if { index < length self.now.paths }
+        panics_only_if { length self.now.paths ≤ index }
+        ensures { get_elem? self.now.paths index ≡ Some result.now }
+    {
         self.paths[index].as_slice()
     }
 
-    pub fn node(&self, index: usize) -> &[u8] {
+    pub fn node(&self, index: usize) -> &[u8]
+        total_if { index < length self.now.paths }
+        panics_only_if { length self.now.paths ≤ index }
+    {
         let (start, len) = self.spans[index];
         &self.bytes[start..start + len]
     }
 
+    #[total]
     pub fn insert(&mut self, path: &[u8], node: &[u8]) -> bool {
         let stored = match Nibbles::from_nibbles(path) {
             Some(stored) => stored,
@@ -73,6 +91,7 @@ impl ProofNodes {
         true
     }
 
+    #[total]
     pub fn proof_for<'a>(&'a self, key: &[u8], out: &mut Vec<&'a [u8]>) -> bool {
         let full = match Nibbles::from_key(key) {
             Some(full) => full,
@@ -91,14 +110,34 @@ impl ProofNodes {
     }
 }
 
-fn finish<'a>(used: usize, total: usize, value: Option<&'a [u8]>) -> Result<Option<&'a [u8]>, Error> {
+#[total]
+fn finish<'a>(used: usize, total: usize, value: Option<&'a [u8]>) -> Result<Option<&'a [u8]>, Error>
+    ensures { (out : _) → result ≡ Ok out → out ≡ value }
+{
     if used != total {
         return Err(Error::ProofTrailing);
     }
     Ok(value)
 }
 
-pub fn verify_proof<'a>(root: &[u8; 32], key: &[u8], proof: &[&'a [u8]]) -> Result<Option<&'a [u8]>, Error> {
+#[total]
+pub fn verify_proof<'a>(root: &[u8; 32], key: &[u8], proof: &[&'a [u8]]) -> Result<Option<&'a [u8]>, Error>
+    ensures absent {
+        (J : List specs.Pair) → root.now ≡ specs.root_of specs.keccak J → specs.nibble_keys J ≡ true
+        → result ≡ Ok None
+        → specs.Clash specs.keccak J (specs.unpack key.now) (128 ∷ [])
+          ⊎ (((i : ℕ) × (shown : _) × (get_elem? proof.now i ≡ Some shown)
+               × specs.Clash specs.keccak J (specs.unpack key.now) shown.now)
+             ⊎ (specs.held (specs.unpack key.now) J ≡ []))
+    }
+    ensures present {
+        (J : List specs.Pair) → root.now ≡ specs.root_of specs.keccak J → specs.nibble_keys J ≡ true
+        → (value : _) → result ≡ Ok (Some value)
+        → ((i : ℕ) × (shown : _) × (get_elem? proof.now i ≡ Some shown)
+           × specs.Clash specs.keccak J (specs.unpack key.now) shown.now)
+          ⊎ (specs.held (specs.unpack key.now) J ≡ value.now)
+    }
+{
     let full = match Nibbles::from_key(key) {
         Some(full) => full,
         None => {
@@ -107,7 +146,7 @@ pub fn verify_proof<'a>(root: &[u8; 32], key: &[u8], proof: &[&'a [u8]]) -> Resu
     };
     let path = full.as_slice();
     if proof.len() == 0 {
-        if *root == EMPTY_ROOT {
+        if wire::same_hash(root, &EMPTY_ROOT) {
             return Ok(None);
         }
         return Err(Error::ProofIncomplete);
@@ -121,7 +160,7 @@ pub fn verify_proof<'a>(root: &[u8; 32], key: &[u8], proof: &[&'a [u8]]) -> Resu
         }
         let mut raw: &'a [u8] = proof[used];
         used += 1;
-        if keccak256(raw) != expected {
+        if !wire::same_hash(&wire::hash(raw), &expected) {
             return Err(Error::ProofMismatch);
         }
         loop {

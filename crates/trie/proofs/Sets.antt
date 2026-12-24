@@ -1,0 +1,249 @@
+-- c(J, i) and TRIE(J) are the same for every order of the pairs of J. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Nodes use branch, extension, leaf, no_reference, reference
+from Rattle.trie.specs.Paths use common_prefix
+from Rattle.trie.specs.Trie use
+    Apart, Mem, Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
+from Rattle.trie.crate.proofs.Trie use common_prefix_le, shared_with_le, sixteen_same
+from Rattle.trie.crate.proofs.Prefix use cp_self, cp_step, cp_sym, cp_take, cp_tri
+from Rattle.trie.crate.proofs.Paths use common_prefix_whole
+from Rattle.trie.crate.proofs.Reads use false_or_true
+
+-- J and K have the same pairs.
+abbrev pub Same : List Pair → List Pair → Type 0
+Same J K = ((I : Pair) → Mem I J → Mem I K) × ((I : Pair) → Mem I K → Mem I J)
+
+-- All keys of J have their first i nibbles in common.
+abbrev pub Shares : ℕ → List Pair → Type 0
+Shares i J = (a b : Pair) → Mem a J → Mem b J → i ≤ common_prefix a.0 b.0
+
+shared_in : (k : List ℕ) (L : List Pair) (q : Pair) → Mem q L → shared_with k L ≤ common_prefix k q.0
+shared_in k [] q inside = absurd inside
+shared_in k (pair ∷ rest) q inside =
+  elim inside [
+    inl here ↦ grind (here)
+  | inr later ↦ grind (shared_in k rest q later)
+  ]
+
+shared_all : (p : Pair) (L : List Pair) (q : Pair) → Mem q (p ∷ L) → shared_with p.0 L ≤ common_prefix p.0 q.0
+shared_all p L q inside =
+  elim inside [
+    inl here ↦ grind (here, shared_with_le p.0 L, cp_self p.0)
+  | inr later ↦ shared_in p.0 L q later
+  ]
+
+shared_most : (k : List ℕ) (L : List Pair) (d : ℕ) → d ≤ length k
+    → ((q : Pair) → Mem q L → d ≤ common_prefix k q.0) → d ≤ shared_with k L
+shared_most k [] d short all = short
+shared_most k (pair ∷ rest) d short all =
+  grind (all pair (inl refl), shared_most k rest d short (λ q inside. all q (inr inside)))
+
+shares_of : (p : Pair) (L : List Pair) → Shares (shared_with p.0 L) (p ∷ L)
+shares_of p L = λ a b ina inb.
+  grind (shared_all p L a ina, shared_all p L b inb, cp_tri a.0 p.0 b.0, cp_sym a.0 p.0)
+
+shared_le : (p q : Pair) (L M : List Pair) → ((I : Pair) → Mem I (q ∷ M) → Mem I (p ∷ L))
+    → shared_with p.0 L ≤ shared_with q.0 M
+shared_le p q L M back =
+  let sh = shares_of p L in
+  let first : Mem q (p ∷ L) = back q (inl refl) in
+  shared_most q.0 M (shared_with p.0 L) (grind (sh q q first first, cp_self q.0))
+    (λ I inside. sh q I first (back I (inr inside)))
+
+under_mem : (i x : ℕ) (J : List Pair) (q : Pair) → Mem q (under i x J) → Mem q J × (get_or q.0 i 16 ≡ x)
+under_mem i x [] q inside = absurd inside
+under_mem i x (pair ∷ rest) q inside =
+  elim (false_or_true (eqb (get_or pair.0 i 16) x)) [
+    inl miss ↦
+      let later : Mem q (under i x rest) =
+        subst (λ t. Mem q (cond t (pair ∷ under i x rest) (under i x rest))) miss inside in
+      let r = under_mem i x rest q later in
+      (inr r.0, r.1)
+  | inr hit ↦
+      let both : Mem q (pair ∷ under i x rest) =
+        subst (λ t. Mem q (cond t (pair ∷ under i x rest) (under i x rest))) hit inside in
+      elim both [
+        inl here ↦ (inl here, grind (here, hit))
+      | inr later ↦ let r = under_mem i x rest q later in (inr r.0, r.1)
+      ]
+  ]
+
+mem_under : (i x : ℕ) (J : List Pair) (q : Pair) → Mem q J → get_or q.0 i 16 ≡ x → Mem q (under i x J)
+mem_under i x [] q inside at = absurd inside
+mem_under i x (pair ∷ rest) q inside at =
+  elim (false_or_true (eqb (get_or pair.0 i 16) x)) [
+    inl miss ↦
+      subst (λ t. Mem q (cond t (pair ∷ under i x rest) (under i x rest))) (sym miss)
+        (elim inside [
+           inl here ↦ absurd (grind (here, miss, at))
+         | inr later ↦ mem_under i x rest q later at
+         ])
+  | inr hit ↦
+      subst (λ t. Mem q (cond t (pair ∷ under i x rest) (under i x rest))) (sym hit)
+        (elim inside [
+           inl here ↦ inl here
+         | inr later ↦ inr (mem_under i x rest q later at)
+         ])
+  ]
+
+same_under : (i x : ℕ) (J K : List Pair) → Same J K → Same (under i x J) (under i x K)
+same_under i x J K same =
+  (λ I inside. let r = under_mem i x J I inside in mem_under i x K I (same.0 I r.0) r.1,
+   λ I inside. let r = under_mem i x K I inside in mem_under i x J I (same.1 I r.0) r.1)
+
+apart_under : (i x : ℕ) (J : List Pair) → Apart J → Apart (under i x J)
+apart_under i x [] apart = apart
+apart_under i x (pair ∷ rest) apart =
+  elim (false_or_true (eqb (get_or pair.0 i 16) x)) [
+    inl miss ↦
+      subst (λ t. Apart (cond t (pair ∷ under i x rest) (under i x rest))) (sym miss) (apart_under i x rest apart.1)
+  | inr hit ↦
+      subst (λ t. Apart (cond t (pair ∷ under i x rest) (under i x rest))) (sym hit)
+        (λ I inside. apart.0 I (under_mem i x rest I inside).0, apart_under i x rest apart.1)
+  ]
+
+shares_under : (i x : ℕ) (J : List Pair) → x < 16 → Shares i J → Shares (suc i) (under i x J)
+shares_under i x J small shares = λ a b ina inb.
+  let ra = under_mem i x J a ina in
+  let rb = under_mem i x J b inb in
+  let base : i ≤ common_prefix a.0 b.0 = shares a b ra.0 rb.0 in
+  grind (cp_step a.0 b.0 i (omega (ra.1, small)), base, ra.1, rb.1)
+
+value_none : (i : ℕ) (J : List Pair) → ((q : Pair) → Mem q J → length q.0 ≢ i) → value_at i J ≡ []
+value_none i [] none = refl
+value_none i (pair ∷ rest) none =
+  elim (false_or_true (eqb (length pair.0) i)) [
+    inl miss ↦ grind (miss, value_none i rest (λ q inside. none q (inr inside)))
+  | inr hit ↦ absurd (none pair (inl refl) (grind (hit)))
+  ]
+
+value_one : (i : ℕ) (J : List Pair) (q : Pair) → Mem q J → length q.0 ≡ i → Shares i J → Apart J
+    → value_at i J ≡ q.1
+value_one i [] q inside ends shares apart = absurd inside
+value_one i (pair ∷ rest) q inside ends shares apart =
+  elim inside [
+    inl here ↦ grind (here, ends)
+  | inr later ↦
+      elim (false_or_true (eqb (length pair.0) i)) [
+        inl miss ↦
+          grind (miss, value_one i rest q later ends (λ a b ina inb. shares a b (inr ina) (inr inb)) apart.1)
+      | inr hit ↦
+          let close : i ≤ common_prefix pair.0 q.0 = shares pair q (inl refl) (inr later) in
+          let whole : pair.0 ≡ q.0 =
+            common_prefix_whole pair.0 q.0 (grind (hit, ends)) (grind (close, hit, common_prefix_le pair.0 q.0)) in
+          absurd (apart.0 q later (sym whole))
+      ]
+  ]
+
+value_found : (i : ℕ) (J : List Pair)
+    → ((q : Pair) × Mem q J × (length q.0 ≡ i)) ⊎ ((q : Pair) → Mem q J → length q.0 ≢ i)
+value_found i [] = inr (λ q inside. absurd inside)
+value_found i (pair ∷ rest) =
+  elim (false_or_true (eqb (length pair.0) i)) [
+    inl miss ↦
+      elim (value_found i rest) [
+        inl some ↦ inl (some.0, inr some.1, some.2)
+      | inr none ↦
+          inr (λ q inside.
+            elim inside [
+              inl here ↦ λ ends. absurd (grind (here, ends, miss))
+            | inr later ↦ none q later
+            ])
+      ]
+  | inr hit ↦ inl (pair, inl refl, grind (hit))
+  ]
+
+value_same : (i : ℕ) (J K : List Pair) → Same J K → Shares i J → Apart J → Apart K → value_at i J ≡ value_at i K
+value_same i J K same shares apart apart' =
+  let shares' : Shares i K = λ a b ina inb. shares a b (same.1 a ina) (same.1 b inb) in
+  elim (value_found i J) [
+    inl some ↦
+      value_one i J some.0 some.1 some.2 shares apart
+        ∙ sym (value_one i K some.0 (same.0 some.0 some.1) some.2 shares' apart')
+  | inr none ↦ value_none i J none ∙ sym (value_none i K (λ q inside. none q (same.1 q inside)))
+  ]
+
+n_same : (H : List ℕ → List ℕ) (M N : List Pair) (a b : List ℕ) → Same M N → a ≡ b → n_of H M a ≡ n_of H N b
+n_same H [] [] a b same eq = refl
+n_same H [] (q ∷ rest) a b same eq = absurd (same.1 q (inl refl))
+n_same H (p ∷ rest) [] a b same eq = absurd (same.0 p (inl refl))
+n_same H (p ∷ rest) (q ∷ others) a b same eq = ap (λ t. reference H t) eq
+
+-- One pair and two pairs with different keys are not the same set.
+one_not_two : (p q r : Pair) (rest : List Pair) → ((I : Pair) → Mem I (q ∷ r ∷ rest) → Mem I (p ∷ []))
+    → Apart (q ∷ r ∷ rest) → ⊥
+one_not_two p q r rest back apart =
+  elim (back q (inl refl)) [
+    inl q_is ↦
+      elim (back r (inr (inl refl))) [
+        inl r_is ↦ apart.0 r (inl refl) (ap (λ t. t.0) (r_is ∙ sym q_is))
+      | inr none ↦ absurd none
+      ]
+  | inr none ↦ absurd none
+  ]
+
+-- c(J, i) depends on the set of pairs only, when their keys differ and share the first i nibbles.
+pub c_same : (H : List ℕ → List ℕ) (fuel : ℕ) (J K : List Pair) (i : ℕ) → Same J K → Apart J → Apart K
+    → Shares i J → c H fuel J i ≡ c H fuel K i
+c_same H zero J K i same apart apart' shares = refl
+c_same H (suc fuel) [] [] i same apart apart' shares = refl
+c_same H (suc fuel) [] (q ∷ rest) i same apart apart' shares = absurd (same.1 q (inl refl))
+c_same H (suc fuel) (p ∷ []) [] i same apart apart' shares = absurd (same.0 p (inl refl))
+c_same H (suc fuel) (p ∷ []) (q ∷ []) i same apart apart' shares =
+  elim (same.1 q (inl refl)) [
+    inl here ↦ ap (λ t. leaf (drop i t.0) t.1) (sym here)
+  | inr none ↦ absurd none
+  ]
+c_same H (suc fuel) (p ∷ []) (q ∷ r ∷ rest) i same apart apart' shares =
+  absurd (one_not_two p q r rest same.1 apart')
+c_same H (suc fuel) (p ∷ n ∷ rest) [] i same apart apart' shares = absurd (same.0 p (inl refl))
+c_same H (suc fuel) (p ∷ n ∷ rest) (q ∷ []) i same apart apart' shares =
+  absurd (one_not_two q p n rest same.0 apart)
+c_same H (suc fuel) (p ∷ n ∷ rest) (q ∷ r ∷ others) i same apart apart' shares =
+  let J : List Pair = p ∷ n ∷ rest in
+  let K : List Pair = q ∷ r ∷ others in
+  let s = shared_with p.0 (n ∷ rest) in
+  let same_s : s ≡ shared_with q.0 (r ∷ others) =
+    omega (shared_le p q (n ∷ rest) (r ∷ others) same.1, shared_le q p (r ∷ others) (n ∷ rest) same.0) in
+  let path : take (s - i) (drop i p.0) ≡ take (s - i) (drop i q.0) =
+    sym (cp_take p.0 q.0 s i (shared_all p (n ∷ rest) q (same.1 q (inl refl)))) in
+  let deep : c H fuel J s ≡ c H fuel K s = c_same H fuel J K s same apart apart' (shares_of p (n ∷ rest)) in
+  let kids : sixteen (λ x. n_of H (under i x J) (c H fuel (under i x J) (suc i)))
+             ≡ sixteen (λ x. n_of H (under i x K) (c H fuel (under i x K) (suc i))) =
+    sixteen_same _ _ (λ x small.
+      n_same H (under i x J) (under i x K) _ _ (same_under i x J K same)
+        (c_same H fuel (under i x J) (under i x K) (suc i) (same_under i x J K same) (apart_under i x J apart)
+           (apart_under i x K apart') (shares_under i x J small shares))) in
+  let value : value_at i J ≡ value_at i K = value_same i J K same shares apart apart' in
+  subst (λ t. cond (ltb i s) (extension (take (s - i) (drop i p.0)) (reference H (c H fuel J s)))
+                (branch (sixteen (λ x. n_of H (under i x J) (c H fuel (under i x J) (suc i)))) (value_at i J))
+              ≡ cond (ltb i t) (extension (take (t - i) (drop i q.0)) (reference H (c H fuel K t)))
+                  (branch (sixteen (λ x. n_of H (under i x K) (c H fuel (under i x K) (suc i)))) (value_at i K)))
+    same_s (cc (path, deep, kids, value))
+
+longest_ge : (J : List Pair) (q : Pair) → Mem q J → length q.0 ≤ longest J
+longest_ge [] q inside = absurd inside
+longest_ge (pair ∷ rest) q inside =
+  elim inside [
+    inl here ↦ grind (here)
+  | inr later ↦ grind (longest_ge rest q later)
+  ]
+
+longest_le : (J K : List Pair) → ((I : Pair) → Mem I J → Mem I K) → longest J ≤ longest K
+longest_le [] K into = omega
+longest_le (pair ∷ rest) K into =
+  grind (longest_ge K pair (into pair (inl refl)), longest_le rest K (λ I inside. into I (inr inside)))
+
+-- TRIE(J) depends on the set of pairs only, when their keys differ.
+pub trie_same : (H : List ℕ → List ℕ) (J K : List Pair) → Same J K → Apart J → Apart K
+    → trie_root H J ≡ trie_root H K
+trie_same H J K same apart apart' =
+  let long : longest J ≡ longest K = omega (longest_le J K same.0, longest_le K J same.1) in
+  ap H (c_same H (2 * longest J + 2) J K 0 same apart apart' (λ a b ina inb. omega))
+    ∙ ap (λ f. H (c H (2 * f + 2) K 0)) long

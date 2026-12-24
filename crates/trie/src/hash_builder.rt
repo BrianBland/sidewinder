@@ -1,0 +1,575 @@
+#![dialect(Rust)]
+use crate::nibbles::common_prefix_len;
+use crate::nibbles::starts_with;
+use crate::nibbles::Nibbles;
+use crate::node::encode_branch;
+use crate::node::encode_extension;
+use crate::node::encode_leaf;
+use crate::node::NodeRef;
+use crate::proof::ProofNodes;
+use crate::wire;
+use crate::Error;
+use crate::EMPTY_ROOT;
+use crate::HASH_BATCH;
+use std::marker::Model;
+
+ghost { from native.List use get_or };
+ghost { from Prim.Native.Nat use suc };
+
+struct Frame {
+    depth: usize,
+    pending: u16,
+    children: [NodeRef; 16],
+    value: Vec<u8>,
+}
+
+impl Model for Frame {
+    ghost Value = { specs.Open };
+    ghost Frame = { λ depth pending children value. record { depth = depth; mask = pending; children = children; value = value } };
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    frame: usize,
+    nibble: usize,
+    start: usize,
+    len: usize,
+}
+
+impl Model for Pending {
+    ghost Value = { specs.Queued };
+    ghost Pending = { λ frame nibble start len. record { frame = frame; nibble = nibble; start = start; len = len } };
+}
+
+pub struct HashBuilder {
+    frames: Vec<Frame>,
+    open: usize,
+    key: Nibbles,
+    value: Vec<u8>,
+    hint: Option<NodeRef>,
+    has_leaf: bool,
+    shallowest: usize,
+    buf: Vec<u8>,
+    pending: [Pending; HASH_BATCH],
+    pending_len: usize,
+    targets: Vec<Nibbles>,
+    proof: ProofNodes,
+    ghost opened: { «open» ≤ length frames },
+    ghost batch: { pending_len ≤ 16 },
+}
+
+impl Model for HashBuilder {
+    ghost Value = { specs.Building };
+    ghost HashBuilder = {
+        λ frames «open» key value hint has_leaf shallowest buf pending pending_len targets proof.
+        record {
+            frames = frames; live = «open»; key = key; value = value; hint = hint; has_leaf = has_leaf;
+            shallowest = shallowest; buf = buf; queue = take pending_len pending; targets = length targets
+        }
+    };
+}
+
+impl HashBuilder {
+    #[total]
+    pub fn new() -> HashBuilder
+        ensures { specs.Ready result }
+        ensures empty { specs.Holds specs.keccak [] result }
+    {
+        HashBuilder {
+            frames: Vec::new(),
+            open: 0,
+            key: Nibbles::new(),
+            value: Vec::new(),
+            hint: None,
+            has_leaf: false,
+            shallowest: 0,
+            buf: Vec::new(),
+            pending: [Pending { frame: 0, nibble: 0, start: 0, len: 0 }; HASH_BATCH],
+            pending_len: 0,
+            targets: Vec::new(),
+            proof: ProofNodes::new(),
+        }
+    }
+
+    #[total]
+    pub fn reset(&mut self)
+        ensures { specs.Ready self.new }
+        ensures empty { specs.Holds specs.keccak [] self.new }
+    {
+        self.open = 0;
+        self.hint = None;
+        self.has_leaf = false;
+        self.shallowest = 0;
+        self.buf.clear();
+        self.pending_len = 0;
+    }
+
+    #[total]
+    pub fn set_proof_targets(&mut self, keys: &[&[u8]]) -> Result<(), Error>
+        ensures { specs.Ready self.old → specs.Ready self.new }
+    {
+        self.targets.clear();
+        self.proof.clear();
+        let mut i: usize = 0;
+        while i < keys.len() {
+            match Nibbles::from_key(keys[i]) {
+                Some(path) => self.targets.push(path),
+                None => {
+                    self.targets.clear();
+                    return Err(Error::KeyTooLong);
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[total]
+    pub fn proof(&self) -> &ProofNodes {
+        &self.proof
+    }
+
+    #[total]
+    pub fn clear_proof(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        self.proof.clear();
+    }
+
+    pub fn add_leaf(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error>
+        total_if { specs.Ready self.old }
+        panics_only_if { ¬ (specs.Ready self.old) }
+        ensures { specs.Ready self.old → specs.Ready self.new }
+        ensures tracks {
+            (J : List specs.Pair) → specs.Ready self.old → specs.Holds specs.keccak J self.old
+            → (done : ⊤) → result ≡ Ok done
+            → specs.Holds specs.keccak (J ++ ((specs.unpack key.now, value.now) ∷ [])) self.new
+        }
+        ensures accepts {
+            specs.Ready self.old → length key.now * 2 ≤ 64 → 0 < length value.now
+            → (self.old.has_leaf ≡ true → specs.before self.old.key (specs.unpack key.now) ≡ true)
+            → (done : ⊤) × (result ≡ Ok done)
+        }
+        ensures last {
+            (done : ⊤) → result ≡ Ok done → (self.new.has_leaf ≡ true) × (self.new.key ≡ specs.unpack key.now)
+        }
+    {
+        match Nibbles::from_key(key) {
+            Some(path) => self.add_leaf_path(&path, value),
+            None => Err(Error::KeyTooLong),
+        }
+    }
+
+    pub fn add_leaf_path(&mut self, path: &Nibbles, value: &[u8]) -> Result<(), Error>
+        total_if { specs.Ready self.old }
+        panics_only_if { ¬ (specs.Ready self.old) }
+        ensures { specs.Ready self.old → specs.Ready self.new }
+        ensures tracks {
+            (J : List specs.Pair) → specs.Ready self.old → specs.Holds specs.keccak J self.old
+            → (done : ⊤) → result ≡ Ok done
+            → specs.Holds specs.keccak (J ++ ((path.now, value.now) ∷ [])) self.new
+        }
+        ensures accepts {
+            specs.Ready self.old → 0 < length value.now
+            → (self.old.has_leaf ≡ true → specs.before self.old.key path.now ≡ true)
+            → (done : ⊤) × (result ≡ Ok done)
+        }
+        ensures last { (done : ⊤) → result ≡ Ok done → (self.new.has_leaf ≡ true) × (self.new.key ≡ path.now) }
+    {
+        if value.len() == 0 {
+            return Err(Error::EmptyValue);
+        }
+        let next = path.as_slice();
+        if self.has_leaf {
+            let previous = self.key.as_slice();
+            let shared = common_prefix_len(previous, next);
+            if shared == next.len() {
+                return Err(Error::KeyOrder);
+            }
+            if shared < previous.len() && next[shared] < previous[shared] {
+                return Err(Error::KeyOrder);
+            }
+            if shared < self.shallowest {
+                self.shallowest = shared;
+            }
+            self.close_to(shared);
+        } else {
+            self.shallowest = next.len();
+        }
+        self.key = *path;
+        self.value.clear();
+        self.value.extend_from_slice(value);
+        self.hint = None;
+        self.has_leaf = true;
+        Ok(())
+    }
+
+    pub fn add_leaf_hinted(&mut self, path: &Nibbles, value: &[u8], node: &NodeRef) -> Result<(), Error>
+        total_if { specs.Ready self.old }
+        panics_only_if { ¬ (specs.Ready self.old) }
+        ensures { specs.Ready self.old → specs.Ready self.new }
+    {
+        self.add_leaf_path(path, value)?;
+        self.hint = Some(*node);
+        Ok(())
+    }
+
+    pub fn root(&mut self) -> [u8; 32]
+        total_if { specs.Ready self.old }
+        panics_only_if { ¬ (specs.Ready self.old) }
+        ensures { specs.Ready self.new }
+        ensures tracks {
+            (J : List specs.Pair) → specs.Ready self.old → specs.Holds specs.keccak J self.old → J ≢ []
+            → result ≡ specs.trie_root specs.keccak J
+        }
+        ensures empty { specs.Holds specs.keccak [] self.new }
+        ensures blank { specs.Ready self.old → self.old.has_leaf ≡ false → result ≡ specs.empty_root }
+    {
+        let out = match self.finish_node(0) {
+            Ok(Some(start)) => {
+                self.retain(0, start);
+                wire::hash(&self.buf[start..])
+            }
+            _ => EMPTY_ROOT,
+        };
+        self.reset();
+        out
+    }
+
+    pub fn finish_subtrie(&mut self, base_depth: usize) -> Result<NodeRef, Error>
+        total_if { specs.Ready self.old }
+        panics_only_if { ¬ (specs.Ready self.old) }
+        ensures { specs.Ready self.new }
+    {
+        let result = match self.finish_node(base_depth) {
+            Ok(Some(start)) => {
+                if self.buf.len() - start >= 32 {
+                    self.retain(base_depth, start);
+                }
+                Ok(NodeRef::of_node(&self.buf[start..]))
+            }
+            Ok(None) => Ok(NodeRef::empty()),
+            Err(error) => Err(error),
+        };
+        self.reset();
+        result
+    }
+
+    #[total]
+    fn push_frame(&mut self, depth: usize)
+        ensures { specs.Pushed depth self.old self.new }
+        ensures fresh {
+            (get_or self.new.frames self.old.live specs.blank ≡ specs.opened depth [])
+            × ((j : ℕ) → j < self.old.live
+               → get_or self.new.frames j specs.blank ≡ get_or self.old.frames j specs.blank)
+        }
+    {
+        if self.open == self.frames.len() {
+            self.frames.push(Frame { depth, pending: 0, children: [NodeRef::empty(); 16], value: Vec::new() });
+        } else {
+            let frame = &mut self.frames[self.open];
+            frame.depth = depth;
+            frame.pending = 0;
+            frame.children = [NodeRef::empty(); 16];
+            frame.value.clear();
+        }
+        self.open += 1;
+    }
+
+    fn retain(&mut self, path_len: usize, start: usize)
+        total_if { (path_len ≤ length self.old.key) × (start ≤ length self.old.buf) }
+        panics_only_if { ¬ ((path_len ≤ length self.old.key) × (start ≤ length self.old.buf)) }
+        ensures { self.new ≡ self.old }
+    {
+        if self.targets.len() == 0 {
+            return;
+        }
+        let path = &self.key.as_slice()[..path_len];
+        let mut i: usize = 0;
+        while i < self.targets.len() {
+            if starts_with(self.targets[i].as_slice(), path) {
+                self.proof.insert(path, &self.buf[start..]);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn flush(&mut self)
+        total_if { specs.Sound self.old }
+        panics_only_if { ¬ (specs.Sound self.old) }
+        ensures {
+            specs.Sound self.old
+            → specs.Moved self.old self.new × (self.new.queue ≡ [])
+              × (length self.new.frames ≡ length self.old.frames)
+        }
+        ensures tracks {
+            specs.Sound self.old → specs.queue_ok self.old.frames self.old.live self.old.queue ≡ true
+            → specs.Alike specs.keccak self.old self.new
+        }
+    {
+        let count = self.pending_len;
+        if count == 0 {
+            return;
+        }
+        let nothing: &[u8] = &[];
+        let mut inputs: [&[u8]; HASH_BATCH] = [nothing; HASH_BATCH];
+        let mut hashes = [[0u8; 32]; HASH_BATCH];
+        let mut i: usize = 0;
+        while i < count {
+            let item = self.pending[i];
+            inputs[i] = &self.buf[item.start..item.start + item.len];
+            i += 1;
+        }
+        wire::hash_batch(&inputs[..count], &mut hashes[..count]);
+        i = 0;
+        while i < count {
+            let item = self.pending[i];
+            let frame = &mut self.frames[item.frame];
+            frame.children[item.nibble] = NodeRef::hash(&hashes[i]);
+            frame.pending = 0;
+            i += 1;
+        }
+        self.pending_len = 0;
+        self.buf.clear();
+    }
+
+    fn emit(&mut self, start: usize, frame: usize, nibble: usize)
+        total_if { specs.Placed start frame nibble self.old }
+        panics_only_if { ¬ (specs.Placed start frame nibble self.old) }
+        ensures { specs.Placed start frame nibble self.old → specs.Moved self.old self.new }
+        ensures tracks {
+            specs.Placed start frame nibble self.old → start < length self.old.buf → frame < self.old.live
+            → specs.queue_ok self.old.frames self.old.live self.old.queue ≡ true
+            → specs.vacant self.old.queue frame nibble ≡ true
+            → specs.Put specs.keccak frame nibble (specs.reference specs.keccak (drop start self.old.buf))
+                self.old self.new
+              × (specs.queue_ok self.new.frames self.new.live self.new.queue ≡ true)
+              × specs.Adds frame nibble self.old.queue self.new.queue
+        }
+    {
+        let len = self.buf.len() - start;
+        if len < 32 {
+            self.frames[frame].children[nibble] = NodeRef::of_node(&self.buf[start..]);
+            self.buf.truncate(start);
+            return;
+        }
+        self.pending[self.pending_len] = Pending { frame, nibble, start, len };
+        self.pending_len += 1;
+        self.frames[frame].pending |= 1u16 << (nibble as u32);
+        if self.pending_len == HASH_BATCH {
+            self.flush();
+        }
+    }
+
+    fn take_reference(&mut self, start: usize) -> NodeRef
+        total_if { start ≤ length self.old.buf }
+        panics_only_if { ¬ (start ≤ length self.old.buf) }
+        ensures {
+            start ≤ length self.old.buf
+            → specs.Kept self.old self.new × (self.new.buf ≡ take start self.old.buf)
+              × (self.new.frames ≡ self.old.frames) × (self.new.live ≡ self.old.live)
+              × (self.new.queue ≡ self.old.queue)
+        }
+        ensures tracks {
+            start ≤ length self.old.buf → specs.capped start (specs.ends self.old.queue) ≡ true
+            → specs.Alike specs.keccak self.old self.new
+              × (start < length self.old.buf
+                 → specs.embedded result ≡ specs.reference specs.keccak (drop start self.old.buf))
+        }
+    {
+        let reference = NodeRef::of_node(&self.buf[start..]);
+        self.buf.truncate(start);
+        reference
+    }
+
+    fn attach_leaf(&mut self)
+        total_if { specs.Ready self.old × (1 ≤ self.old.live) }
+        panics_only_if { ¬ (specs.Ready self.old × (1 ≤ self.old.live)) }
+        ensures { specs.Ready self.old → 1 ≤ self.old.live → specs.Moved self.old self.new }
+        ensures tracks {
+            specs.Ready self.old → 1 ≤ self.old.live → self.old.hint ≡ None
+            → specs.queue_ok self.old.frames self.old.live self.old.queue ≡ true
+            → specs.vacant self.old.queue (self.old.live - 1)
+                (get_or self.old.key (specs.depth_of self.old (self.old.live - 1)) 16) ≡ true
+            → specs.Put specs.keccak (self.old.live - 1)
+                (get_or self.old.key (specs.depth_of self.old (self.old.live - 1)) 16)
+                (specs.reference specs.keccak
+                  (specs.leaf (drop (suc (specs.depth_of self.old (self.old.live - 1))) self.old.key)
+                    self.old.value))
+                self.old self.new
+              × (specs.queue_ok self.new.frames self.new.live self.new.queue ≡ true)
+              × specs.Adds (self.old.live - 1)
+                  (get_or self.old.key (specs.depth_of self.old (self.old.live - 1)) 16)
+                  self.old.queue self.new.queue
+              × (get_or self.old.key (specs.depth_of self.old (self.old.live - 1)) 16 < 16)
+        }
+    {
+        let frame = self.open - 1;
+        let depth = self.frames[frame].depth;
+        if let Some(node) = self.hint {
+            if self.targets.len() == 0 {
+                let nibble = self.key.at(depth) as usize;
+                self.frames[frame].children[nibble] = node;
+                return;
+            }
+        }
+        let start = self.buf.len();
+        encode_leaf(&mut self.buf, &self.key.as_slice()[depth + 1..], self.value.as_slice());
+        if self.buf.len() - start >= 32 {
+            self.retain(depth + 1, start);
+        }
+        let nibble = self.key.at(depth) as usize;
+        self.emit(start, frame, nibble);
+    }
+
+    fn pop_branch(&mut self) -> (usize, usize)
+        total_if { specs.Sound self.old × (1 ≤ self.old.live) }
+        panics_only_if { ¬ (specs.Sound self.old × (1 ≤ self.old.live)) }
+        ensures {
+            specs.Sound self.old → 1 ≤ self.old.live → specs.Popped result.0 result.1 self.old self.new
+        }
+        ensures tracks {
+            specs.Sound self.old → 1 ≤ self.old.live
+            → specs.queue_ok self.old.frames self.old.live self.old.queue ≡ true
+            → specs.Alike specs.keccak self.old self.new
+              × (specs.queue_ok self.new.frames self.new.live self.new.queue ≡ true)
+              × (drop result.0 self.new.buf
+                 ≡ specs.branch (specs.sixteen (λ x. specs.kid specs.keccak self.old (self.old.live - 1) x))
+                     (get_or self.old.frames (self.old.live - 1) specs.blank).value)
+              × specs.Drops self.old.queue self.new.queue
+              × (result.1 ≡ specs.depth_of self.old (self.old.live - 1))
+              × (result.0 < length self.new.buf)
+        }
+    {
+        let index = self.open - 1;
+        if self.frames[index].pending != 0 {
+            self.flush();
+        }
+        let start = self.buf.len();
+        let frame = &self.frames[index];
+        encode_branch(&mut self.buf, &frame.children, frame.value.as_slice());
+        self.open -= 1;
+        (start, frame.depth)
+    }
+
+    fn link_branch(&mut self, start: usize, depth: usize, parent: usize, parent_depth: usize)
+        total_if { specs.Linkable start depth parent parent_depth self.old }
+        panics_only_if { ¬ (specs.Linkable start depth parent parent_depth self.old) }
+        ensures { specs.Linkable start depth parent parent_depth self.old → specs.Moved self.old self.new }
+        ensures tracks {
+            specs.Linkable start depth parent parent_depth self.old → start < length self.old.buf
+            → parent < self.old.live → specs.queue_ok self.old.frames self.old.live self.old.queue ≡ true
+            → specs.vacant self.old.queue parent (get_or self.old.key parent_depth 16) ≡ true
+            → specs.Put specs.keccak parent (get_or self.old.key parent_depth 16)
+                (specs.reference specs.keccak
+                  (cond (ltb (suc parent_depth) depth)
+                    (specs.extension (take (depth - suc parent_depth) (drop (suc parent_depth) self.old.key))
+                      (specs.reference specs.keccak (drop start self.old.buf)))
+                    (drop start self.old.buf)))
+                self.old self.new
+              × (specs.queue_ok self.new.frames self.new.live self.new.queue ≡ true)
+              × specs.Adds parent (get_or self.old.key parent_depth 16) self.old.queue self.new.queue
+              × (get_or self.old.key parent_depth 16 < 16)
+        }
+    {
+        if self.buf.len() - start >= 32 {
+            self.retain(depth, start);
+        }
+        if depth > parent_depth + 1 {
+            let child = self.take_reference(start);
+            encode_extension(&mut self.buf, &self.key.as_slice()[parent_depth + 1..depth], &child);
+            if self.buf.len() - start >= 32 {
+                self.retain(parent_depth + 1, start);
+            }
+        }
+        let nibble = self.key.at(parent_depth) as usize;
+        self.emit(start, parent, nibble);
+    }
+
+    fn close_to(&mut self, shared: usize)
+        total_if { specs.Closable shared self.old }
+        panics_only_if { ¬ (specs.Closable shared self.old) }
+        ensures {
+            specs.Closable shared self.old
+            → specs.Sound self.new × (length self.new.queue < 16) × specs.Kept self.old self.new
+              × (specs.ladder self.old.shallowest shared (specs.depths self.new) ≡ true)
+        }
+        ensures tracks {
+            (A : List specs.Pair) → specs.Closable shared self.old → specs.Held specs.keccak A self.old
+            → specs.Shut specs.keccak A self.new shared × (1 ≤ self.new.live)
+              × (specs.depth_of self.new (self.new.live - 1) ≡ shared)
+        }
+    {
+        if shared == self.key.len() {
+            self.push_frame(shared);
+            let frame = &mut self.frames[self.open - 1];
+            frame.value.extend_from_slice(self.value.as_slice());
+            return;
+        }
+        if self.open == 0 || self.frames[self.open - 1].depth < shared {
+            self.push_frame(shared);
+        }
+        self.attach_leaf();
+        while self.frames[self.open - 1].depth > shared {
+            let (start, depth) = self.pop_branch();
+            if self.open == 0 || self.frames[self.open - 1].depth < shared {
+                self.push_frame(shared);
+            }
+            let parent = self.open - 1;
+            let parent_depth = self.frames[parent].depth;
+            self.link_branch(start, depth, parent, parent_depth);
+        }
+    }
+
+    fn finish_node(&mut self, base_depth: usize) -> Result<Option<usize>, Error>
+        total_if { specs.Ready self.old }
+        panics_only_if { ¬ (specs.Ready self.old) }
+        ensures {
+            specs.Ready self.old
+            → specs.Sound self.new × specs.Kept self.old self.new
+              × ((start : ℕ) → result ≡ Ok (Some start)
+                 → (start ≤ length self.new.buf) × (base_depth ≤ length self.new.key))
+        }
+        ensures tracks {
+            (A : List specs.Pair) → specs.Ready self.old → base_depth ≡ 0 → specs.Held specs.keccak A self.old
+            → (start : ℕ) → result ≡ Ok (Some start)
+            → drop start self.new.buf
+              ≡ specs.node specs.keccak (A ++ ((self.old.key, self.old.value) ∷ [])) 0
+        }
+        ensures found {
+            specs.Ready self.old → self.old.has_leaf ≡ true → base_depth ≡ 0
+            → (start : ℕ) × (result ≡ Ok (Some start))
+        }
+        ensures none { self.old.has_leaf ≡ false → result ≡ Ok None }
+    {
+        if !self.has_leaf {
+            return Ok(None);
+        }
+        if base_depth > self.shallowest {
+            return Err(Error::InvalidPath);
+        }
+        if self.open == 0 {
+            let start = self.buf.len();
+            encode_leaf(&mut self.buf, &self.key.as_slice()[base_depth..], self.value.as_slice());
+            return Ok(Some(start));
+        }
+        self.attach_leaf();
+        loop {
+            let (start, depth) = self.pop_branch();
+            if self.open == 0 {
+                if depth > base_depth {
+                    if self.buf.len() - start >= 32 {
+                        self.retain(depth, start);
+                    }
+                    let child = self.take_reference(start);
+                    encode_extension(&mut self.buf, &self.key.as_slice()[base_depth..depth], &child);
+                }
+                return Ok(Some(start));
+            }
+            let parent = self.open - 1;
+            let parent_depth = self.frames[parent].depth;
+            self.link_branch(start, depth, parent, parent_depth);
+        }
+    }
+}

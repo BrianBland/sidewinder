@@ -1,0 +1,22 @@
+-- Plain facts about lists of numbers, in which the invariants of `HashBuilder` and `ProofNodes` are written.
+-- They come from no document: they only say that an index is in range.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+
+-- Every element is less than n.
+abbrev pub below : ℕ → List ℕ → Bool
+below n [] = true
+below n (d ∷ rest) = ltb d n && below n rest
+
+-- Every element is at most n.
+abbrev pub capped : ℕ → List ℕ → Bool
+capped n [] = true
+capped n (d ∷ rest) = leb d n && capped n rest
+
+-- low ≤ d0 < d1 < .. < dk ≤ high: the depths of the open branches, from the root down.
+abbrev pub ladder : (low high : ℕ) → List ℕ → Bool
+ladder low high [] = true
+ladder low high (d ∷ rest) = leb low d && leb d high && ladder (suc d) high rest

@@ -1,8 +1,10 @@
 mod hash_builder;
 mod nibbles;
 mod node;
+mod ordered;
 mod proof;
 mod sparse;
+mod wire;
 
 pub use hash_builder::HashBuilder;
 pub use nibbles::common_prefix_len;
@@ -21,6 +23,8 @@ pub use node::encode_node;
 pub use node::ChildRef;
 pub use node::Node;
 pub use node::NodeRef;
+pub use ordered::ordered_trie_root;
+pub use ordered::ordered_trie_root_with;
 pub use proof::decode_account;
 pub use proof::verify_account_proof;
 pub use proof::verify_proof;
@@ -58,35 +62,4 @@ pub enum Error {
     ProofMismatch,
     ProofIncomplete,
     ProofTrailing,
-}
-
-pub fn ordered_trie_root_with(builder: &mut HashBuilder, items: &[&[u8]]) -> [u8; 32] {
-    builder.reset();
-    let count = items.len();
-    let low_end = if count < 0x80 { count } else { 0x80 };
-    let mut key: Vec<u8> = Vec::with_capacity(9);
-    let mut position: usize = 0;
-    while position < count {
-        let index = if position + 1 < low_end {
-            position + 1
-        } else if position + 1 == low_end {
-            0
-        } else {
-            position
-        };
-        if items[index].len() != 0 {
-            key.clear();
-            rlp::encode_u64(&mut key, index as u64);
-            if builder.add_leaf(key.as_slice(), items[index]).is_err() {
-                return EMPTY_ROOT;
-            }
-        }
-        position += 1;
-    }
-    builder.root()
-}
-
-pub fn ordered_trie_root(items: &[&[u8]]) -> [u8; 32] {
-    let mut builder = HashBuilder::new();
-    ordered_trie_root_with(&mut builder, items)
 }

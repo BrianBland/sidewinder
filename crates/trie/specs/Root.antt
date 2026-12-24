@@ -1,0 +1,173 @@
+-- What the builder of `hash_builder.rt` holds while it takes pairs in the order of their keys, said with the
+-- functions of the Yellow Paper's appendix D (specs/Trie.antt).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use elements, get_elem?, get_or, lengths, replicate, set
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Nodes use branch, embedded, extension, leaf, no_reference, reference
+from Rattle.trie.specs.Paths use common_prefix
+from Rattle.trie.specs.Builder use Building, Open, Queued
+from Rattle.trie.specs.Trie use Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
+
+-- The pairs of J whose keys share at least d nibbles with `key`.
+abbrev pub near : (key : List ℕ) (d : ℕ) → List Pair → List Pair
+near key d [] = []
+near key d (pair ∷ rest) = cond (leb d (common_prefix key pair.0)) (pair ∷ near key d rest) (near key d rest)
+
+-- The same with the pair of `key` itself, which the builder holds apart, at the end.
+abbrev pub kin : (J : List Pair) (key value : List ℕ) (d : ℕ) → List Pair
+kin J key value d = near key d J ++ ((key, value) ∷ [])
+
+-- The order of the keys: `a` comes before `b`.
+abbrev pub before : List ℕ → List ℕ → Bool
+before [] [] = false
+before [] (y ∷ ys) = true
+before (x ∷ xs) [] = false
+before (x ∷ xs) (y ∷ ys) = ltb x y || (eqb x y && before xs ys)
+
+abbrev pub all_before : List Pair → List ℕ → Bool
+all_before [] key = true
+all_before (pair ∷ rest) key = before pair.0 key && all_before rest key
+
+-- c(J, i) with fuel that it cannot use up.
+abbrev pub node : (H : List ℕ → List ℕ) → List Pair → ℕ → List ℕ
+node H M i = c H (2 * longest M + 2) M i
+
+-- What stands for a branch that is not there.
+abbrev pub blank : Open
+blank = record { depth = 0; mask = 0; children = []; value = [] }
+
+-- A branch as `push_frame` leaves it.
+abbrev pub opened : (depth : ℕ) (value : List ℕ) → Open
+opened depth value = record { depth = depth; mask = 0; children = replicate 16 []; value = value }
+
+-- The bytes of a queued node.
+abbrev pub queued : (buf : List ℕ) → Queued → List ℕ
+queued buf q = take q.len (drop q.start buf)
+
+-- u(x) of the branch `j` once the queued nodes are hashed, where `e` is what the branch holds for x now.
+abbrev pub settle : (H : List ℕ → List ℕ) (buf : List ℕ) (j x : ℕ) → List Queued → List ℕ → List ℕ
+settle H buf j x [] e = e
+settle H buf j x (q ∷ qs) e =
+  settle H buf j x qs (cond (eqb q.frame j && eqb q.nibble x) (reference H (queued buf q)) e)
+
+abbrev pub kid : (H : List ℕ → List ℕ) → Building → (j x : ℕ) → List ℕ
+kid H b j x = settle H b.buf j x b.queue (embedded (get_or (get_or b.frames j blank).children x []))
+
+-- Every queued node has 32 bytes or more and belongs to an open branch whose mask knows of it.
+abbrev pub queue_ok : (frames : List Open) (live : ℕ) → List Queued → Bool
+queue_ok frames live [] = true
+queue_ok frames live (q ∷ qs) =
+  leb 32 q.len && ltb q.frame live && not (eqb (get_or frames q.frame blank).mask 0) && queue_ok frames live qs
+
+-- The depth below which the branch `j` has no branch above it but its parent: 0 for the first.
+abbrev pub floor : Building → ℕ → ℕ
+floor b zero = 0
+floor b (suc j) = suc (get_or b.frames j blank).depth
+
+-- The depth of the open branch `j`.
+abbrev pub depth_of : Building → ℕ → ℕ
+depth_of b j = (get_or b.frames j blank).depth
+
+-- The open branch `j` holds c(J, i)'s parts: its pairs are those that share its depth with the last key, its
+-- value is v, and for each nibble but `skip` its child is n(J', i + 1).
+abbrev pub Hung : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) (j skip : ℕ) → Type 0
+Hung H A b j skip =
+  (near b.key (floor b j) A ≡ near b.key (depth_of b j) A)
+  × ((get_or b.frames j blank).value ≡ value_at (depth_of b j) (kin A b.key b.value (depth_of b j)))
+  × ((x : ℕ) → x < 16 → x ≢ skip
+     → kid H b j x
+       ≡ n_of H (under (depth_of b j) x (kin A b.key b.value (depth_of b j)))
+           (node H (under (depth_of b j) x (kin A b.key b.value (depth_of b j))) (suc (depth_of b j))))
+
+-- The builder after the pairs A and then (key, value), in the order of the keys. `full`: the last branch has
+-- its child on the path of the key as well.
+abbrev pub Grown : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) (full : Bool) → Type 0
+Grown H A b full =
+  (b.has_leaf ≡ true) × (b.hint ≡ None) × (all_before A b.key ≡ true)
+  × (queue_ok b.frames b.live b.queue ≡ true)
+  × ((j : ℕ) → j < b.live
+     → Hung H A b j (cond (full && eqb (suc j) b.live) 16 (get_or b.key (depth_of b j) 16)))
+  × (full ≡ false → near b.key (floor b b.live) A ≡ [])
+
+-- Two pairs part at each open branch whose depth is not `but`: it is a branch of the trie and not a step on the way.
+abbrev pub RealBut : (A : List Pair) (b : Building) (but : ℕ) → Type 0
+RealBut A b but =
+  (j : ℕ) → j < b.live → depth_of b j ≢ but
+  → shared_with b.key (kin A b.key b.value (depth_of b j)) ≡ depth_of b j
+
+abbrev pub RealAll : (A : List Pair) (b : Building) → Type 0
+RealAll A b = (j : ℕ) → j < b.live → shared_with b.key (kin A b.key b.value (depth_of b j)) ≡ depth_of b j
+
+-- Every branch is as it was, for what will be encoded.
+abbrev pub Alike : (H : List ℕ → List ℕ) (old new : Building) → Type 0
+Alike H old new =
+  (j : ℕ)
+  → (depth_of new j ≡ depth_of old j)
+    × ((get_or new.frames j blank).value ≡ (get_or old.frames j blank).value)
+    × ((x : ℕ) → kid H new j x ≡ kid H old j x)
+
+-- The same, but the branch `frame` now has `e` for the nibble `nibble`.
+abbrev pub Put : (H : List ℕ → List ℕ) (frame nibble : ℕ) (e : List ℕ) (old new : Building) → Type 0
+Put H frame nibble e old new =
+  (j : ℕ)
+  → (depth_of new j ≡ depth_of old j)
+    × ((get_or new.frames j blank).value ≡ (get_or old.frames j blank).value)
+    × ((x : ℕ) → kid H new j x ≡ cond (eqb j frame && eqb x nibble) e (kid H old j x))
+
+-- Each queued node belongs to a nibble below the bound of its branch.
+abbrev pub ordered : (bounds : ℕ → ℕ) → List Queued → Bool
+ordered bounds [] = true
+ordered bounds (q ∷ qs) = ltb q.nibble (bounds q.frame) && ordered bounds qs
+
+-- No queued node belongs to this nibble of this branch.
+abbrev pub vacant : List Queued → (frame nibble : ℕ) → Bool
+vacant [] frame nibble = true
+vacant (q ∷ qs) frame nibble = not (eqb q.frame frame && eqb q.nibble nibble) && vacant qs frame nibble
+
+-- The nibbles of a branch that may have a queued node: those before the nibble of the last key, and that one
+-- too once the branch is full.
+abbrev pub bound : Building → Bool → ℕ → ℕ
+bound b full j =
+  cond (full && eqb (suc j) b.live)
+    (cond (eqb (depth_of b j) (length b.key)) 0 (suc (get_or b.key (depth_of b j) 16)))
+    (get_or b.key (depth_of b j) 16)
+
+abbrev pub Low : Building → Bool → Type 0
+Low b full = ordered (bound b full) b.queue ≡ true
+
+-- The queue lost nodes, or gained one for this nibble of this branch.
+abbrev pub Adds : (frame nibble : ℕ) (old new : List Queued) → Type 0
+Adds frame nibble old new =
+  (bounds : ℕ → ℕ) → ordered bounds old ≡ true → nibble < bounds frame → ordered bounds new ≡ true
+
+abbrev pub Drops : (old new : List Queued) → Type 0
+Drops old new = (bounds : ℕ → ℕ) → ordered bounds old ≡ true → ordered bounds new ≡ true
+
+-- The second loop of `flush`: `rest` is still to be given to the branches.
+abbrev pub Flushing : (H : List ℕ → List ℕ) (old : Building) (frames : List Open) (rest : List Queued) → Type 0
+Flushing H old frames rest =
+  (j : ℕ)
+  → ((get_or frames j blank).depth ≡ depth_of old j)
+    × ((get_or frames j blank).value ≡ (get_or old.frames j blank).value)
+    × ((x : ℕ)
+       → settle H old.buf j x rest (embedded (get_or (get_or frames j blank).children x [])) ≡ kid H old j x)
+
+-- Between two pairs: the builder after A and then the last pair, whose leaf is not attached yet.
+abbrev pub Held : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) → Type 0
+Held H A b = Grown H A b false × RealAll A b × Low b false
+
+-- While the last pair is closed: its leaf is attached, and each open branch whose depth is not `but` is a
+-- branch of the trie.
+abbrev pub Shut : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) (but : ℕ) → Type 0
+Shut H A b but = Grown H A b true × RealBut A b but × Low b true
+
+-- The builder holds the pairs J, given in the order of their keys.
+abbrev pub Holds : (H : List ℕ → List ℕ) (J : List Pair) (b : Building) → Type 0
+Holds H J b =
+  ((J ≡ []) × (b.has_leaf ≡ false) × (b.queue ≡ []))
+  ⊎ ((A : List Pair) × (J ≡ A ++ ((b.key, b.value) ∷ [])) × Held H A b)

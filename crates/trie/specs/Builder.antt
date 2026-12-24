@@ -1,0 +1,115 @@
+-- What clauses see of a `HashBuilder`, and the facts that keep its indices in range.
+-- They come from no document. The root that the builder computes is specified in `Trie`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use get_elem?, get_or
+from std.List use map
+from Rattle.trie.specs.Stack use below, capped, ladder
+
+-- A branch that is still open: its depth in nibbles, the mask of children whose hash is awaited, what it stores
+-- for each of its sixteen children, and its value.
+pub record Open : Type 0 where
+  pub depth : ℕ
+  pub mask : ℕ
+  pub children : List (List ℕ)
+  pub value : List ℕ
+
+-- A node of 32 bytes or more that waits in the buffer to be hashed with others: the branch and the nibble that
+-- it belongs to, and where it lies in the buffer.
+pub record Queued : Type 0 where
+  pub frame : ℕ
+  pub nibble : ℕ
+  pub start : ℕ
+  pub len : ℕ
+
+pub record Building : Type 0 where
+  pub frames : List Open
+  pub live : ℕ
+  pub key : List ℕ
+  pub value : List ℕ
+  pub hint : Option (List ℕ)
+  pub has_leaf : Bool
+  pub shallowest : ℕ
+  pub buf : List ℕ
+  pub queue : List Queued
+  pub targets : ℕ
+
+-- The depths of the open branches, from the root down.
+abbrev pub depths : Building → List ℕ
+depths b = map (λ f. f.depth) (take b.live b.frames)
+
+-- Where each queued node ends in the buffer.
+abbrev pub ends : List Queued → List ℕ
+ends queue = map (λ p. p.start + p.len) queue
+
+-- Every index that the builder holds is in range.
+abbrev pub Sound : Building → Type 0
+Sound b =
+  (b.live ≤ length b.frames)
+  × (below (length b.frames) (map (λ p. p.frame) b.queue) ≡ true)
+  × (below 16 (map (λ p. p.nibble) b.queue) ≡ true)
+  × (capped (length b.buf) (ends b.queue) ≡ true)
+  × (ladder b.shallowest (length b.key) (depths b) ≡ true)
+  × (b.has_leaf ≡ false → b.live ≡ 0)
+  × (b.shallowest ≤ length b.key)
+
+-- The state between two calls from outside: there is room in the queue, and every open branch is above the end
+-- of the last key.
+abbrev pub Ready : Building → Type 0
+Ready b = Sound b × (length b.queue < 16) × (below (length b.key) (depths b) ≡ true)
+
+-- What the steps of the builder leave alone.
+abbrev pub Kept : (old new : Building) → Type 0
+Kept old new =
+  (new.key ≡ old.key) × (new.value ≡ old.value) × (new.hint ≡ old.hint) × (new.has_leaf ≡ old.has_leaf)
+  × (new.shallowest ≡ old.shallowest) × (new.targets ≡ old.targets)
+
+-- A step that changes neither the number of open branches nor their depths.
+abbrev pub Moved : (old new : Building) → Type 0
+Moved old new =
+  Sound new × (length new.queue < 16) × Kept old new × (new.live ≡ old.live) × (depths new ≡ depths old)
+
+-- What `push_frame` does.
+abbrev pub Pushed : (depth : ℕ) (old new : Building) → Type 0
+Pushed depth old new =
+  Kept old new × (new.live ≡ old.live + 1) × (depths new ≡ depths old ++ [ depth ]) × (new.buf ≡ old.buf)
+  × (new.queue ≡ old.queue) × (length old.frames ≤ length new.frames) × (new.live ≤ length new.frames)
+
+-- What `pop_branch` does: `start` is where the branch node begins in the buffer and `depth` is its depth.
+abbrev pub Popped : (start depth : ℕ) (old new : Building) → Type 0
+Popped start depth old new =
+  Sound new × Kept old new × (new.live + 1 ≡ old.live) × (depths new ≡ take new.live (depths old))
+  × (get_elem? (depths old) new.live ≡ Some depth) × (start ≤ length new.buf)
+  × (capped start (ends new.queue) ≡ true) × (length new.queue ≤ length old.queue)
+
+-- When a node that begins at `start` in the buffer may be given to a branch.
+abbrev pub Placed : (start frame nibble : ℕ) → Building → Type 0
+Placed start frame nibble b =
+  Sound b × (start ≤ length b.buf) × (capped start (ends b.queue) ≡ true) × (frame < length b.frames)
+  × (nibble < 16) × (length b.queue < 16)
+
+-- When the branch node at `start`, of depth `depth`, may be linked under the branch `parent`.
+abbrev pub Linkable : (start depth parent parent_depth : ℕ) → Building → Type 0
+Linkable start depth parent parent_depth b =
+  Sound b × (start ≤ length b.buf) × (capped start (ends b.queue) ≡ true) × (parent < length b.frames)
+  × (parent_depth < depth) × (depth ≤ length b.key) × (length b.queue < 16)
+
+-- When the leaf of the last key may be closed down to `shared` nibbles.
+abbrev pub Closable : (shared : ℕ) → Building → Type 0
+Closable shared b = Ready b × (b.has_leaf ≡ true) × (shared ≤ length b.key) × (b.shallowest ≤ shared)
+
+-- Everything but the proof targets is the same.
+abbrev pub Untouched : (old new : Building) → Type 0
+Untouched old new =
+  (new.frames ≡ old.frames) × (new.live ≡ old.live) × (new.key ≡ old.key) × (new.has_leaf ≡ old.has_leaf)
+  × (new.shallowest ≡ old.shallowest) × (new.buf ≡ old.buf) × (new.queue ≡ old.queue)
+
+-- The state inside the loops that close branches: sound, with room in the queue and at least one open branch,
+-- each above the end of the last key.
+abbrev pub Closing : (old new : Building) → Type 0
+Closing old new =
+  Sound new × (length new.queue < 16) × Kept old new × (1 ≤ new.live)
+  × (below (length new.key) (depths new) ≡ true)

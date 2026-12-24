@@ -1,0 +1,54 @@
+-- The nodes of a Merkle Patricia trie as bytes. Yellow Paper, appendix D, equations for n(J, i) and c(J, i).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Paths use hp
+from Rattle.rlp.specs use sequence, string
+
+-- Keccak-256 as FIPS 202 defines it (crates/keccak/specs). No proof here looks inside it, so every theorem holds
+-- for any function in its place; `src/wire.rt` ties the code to it by the contract of `keccak256`.
+pub from Rattle.keccak.specs use keccak
+
+-- n(J, i) for a set J that is not empty, as its parent holds it: the node's encoding c if that is shorter than
+-- 32 bytes, and otherwise the string of its hash. H stands for Keccak-256.
+abbrev pub reference : (H : List ℕ → List ℕ) → List ℕ → List ℕ
+reference H c = cond (ltb (length c) 32) c (string (H c))
+
+-- n(∅, i) = (), the empty byte string.
+abbrev pub no_reference : List ℕ
+no_reference = string []
+
+-- What a `NodeRef` stands for is the bytes it stores: nothing, a hash of 32 bytes, or a short encoding.
+-- This is what its parent holds for it.
+abbrev pub embedded : List ℕ → List ℕ
+embedded stored = cond (eqb (length stored) 0) no_reference (cond (eqb (length stored) 32) (string stored) stored)
+
+-- What `NodeRef::of_node` stores for a node's encoding.
+abbrev pub stored_for : (H : List ℕ → List ℕ) → List ℕ → List ℕ
+stored_for H c = cond (ltb (length c) 32) c (H c)
+
+abbrev pub all_embedded : List (List ℕ) → List ℕ
+all_embedded [] = []
+all_embedded (child ∷ rest) = embedded child ++ all_embedded rest
+
+-- c(J, i) for one pair: RLP((HP(I0[i..], 1), I1)).
+abbrev pub leaf : (path value : List ℕ) → List ℕ
+leaf path value = sequence (string (hp path true) ++ string value)
+
+-- c(J, i) where the keys share nibbles beyond i: RLP((HP(I0[i..j-1], 0), n(J, j))). `child` is n(J, j) as bytes.
+abbrev pub extension : (path child : List ℕ) → List ℕ
+extension path child = sequence (string (hp path false) ++ child)
+
+-- c(J, i) otherwise: RLP((u(0), .., u(15), v)). `children` are u(0) to u(15) as bytes.
+abbrev pub branch : (children : List ℕ) (value : List ℕ) → List ℕ
+branch children value = sequence (children ++ string value)

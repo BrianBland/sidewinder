@@ -1,0 +1,107 @@
+-- How `decode_node` reads the items of a node's payload one after another. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, lengths, set, take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.rlp.specs use sequence, string
+use Rattle.rlp.specs as rlp
+from Rattle.trie.specs.Lookup use Framed, frame, frames
+from Rattle.trie.crate.proofs.Shapes use frames_drop, frames_next
+from Rattle.trie.specs.Paths use starts
+from Rattle.trie.crate.proofs.Paths use starts_is
+from native.List use length-drop
+
+-- With n items read, what is left begins with item n, a string or a list, and the place after it is that of n + 1.
+pub frames_step : (fs : List Framed) (n at : ℕ) (payload : List ℕ) → payload ≡ frames fs
+    → at ≡ length (frames (take n fs)) → n < length fs
+    → ((get_or fs n (false, [])).0 ≡ false
+       → drop at payload ≡ string (get_or fs n (false, [])).1 ++ frames (drop (suc n) fs))
+      × ((get_or fs n (false, [])).0 ≡ true
+         → drop at payload ≡ sequence (get_or fs n (false, [])).1 ++ frames (drop (suc n) fs))
+      × (at + length (frame (get_or fs n (false, []))) ≡ length (frames (take (suc n) fs)))
+frames_step fs n at payload is here inside =
+  let f = get_or fs n (false, []) in
+  let cut : drop at payload ≡ frame f ++ frames (drop (suc n) fs)
+    = ap (λ p. drop at p) is ∙ ap (λ a. drop a (frames fs)) here ∙ frames_drop fs n inside in
+  (λ plain.
+     let fr : frame f ≡ string f.1 = grind (plain) in
+     cut ∙ ap (λ x. x ++ frames (drop (suc n) fs)) fr,
+   λ nested.
+     let fr : frame f ≡ sequence f.1 = grind (nested) in
+     cut ∙ ap (λ x. x ++ frames (drop (suc n) fs)) fr,
+   omega (here, frames_next fs n inside))
+
+-- With every item read the payload is used up.
+pub frames_done : (fs : List Framed) (n at : ℕ) (payload : List ℕ) → payload ≡ frames fs
+    → at ≡ length (frames (take n fs)) → length fs ≤ n → length payload ≤ at
+frames_done fs n at payload is here over =
+  let whole : take n fs ≡ fs = take_of_length-le fs over in
+  omega (ap (λ l. length l) is, here, ap (λ l. length (frames l)) whole)
+
+-- What holds of the first n elements holds of the first n + 1 after element n is written.
+pub upto_set : (A : Type 0) (P : ℕ → A → Type 0) (items : List A) (d v : A) (n : ℕ) → n < length items
+    → ((j : ℕ) → j < n → P j (get_or items j d)) → P n v
+    → (j : ℕ) → j < suc n → P j (get_or (set items n v) j d)
+upto_set A P items d v n inside before here j small =
+  let tri : (j < n) ⊎ (j ≡ n) = grind in
+  elim tri [
+    inl low ↦
+      subst (λ x. P j x) (sym (get_or-set-ne items n j v d (λ e. absurd (omega (e, low))))) (before j low)
+  | inr same ↦
+      subst (λ m. P m (get_or (set items n v) m d)) (sym same)
+        (subst (λ x. P n x) (sym (get_or-set_same items n v d inside)) here)
+  ]
+
+pub get_found : (A : Type 0) (l : List A) (i : ℕ) (x d : A) → get_elem? l i ≡ Some x → get_or l i d ≡ x
+get_found A [] i x d found = absurd (grind only found)
+get_found A (y ∷ ys) zero x d found = grind (found)
+get_found A (y ∷ ys) (suc i) x d found = get_found A ys i x d (grind only found)
+
+-- If nothing that begins with an item is left, every item is read.
+pub frames_all : (fs : List Framed) (n at : ℕ) (payload : List ℕ) → payload ≡ frames fs
+    → at ≡ length (frames (take n fs)) → n ≤ length fs
+    → ((x rest : List ℕ) → drop at payload ≢ string x ++ rest)
+    → ((y rest : List ℕ) → drop at payload ≢ sequence y ++ rest) → n ≡ length fs
+frames_all fs n at payload is here low no_string no_list =
+  let tri : (n < length fs) ⊎ (length fs ≤ n) = grind in
+  elim tri [
+    inl inside ↦
+      let step = frames_step fs n at payload is here inside in
+      let kind : ((get_or fs n (false, [])).0 ≡ false) ⊎ ((get_or fs n (false, [])).0 ≡ true) = grind in
+      elim kind [
+        inl plain ↦ absurd (no_string (get_or fs n (false, [])).1 (frames (drop (suc n) fs)) (step.0 plain))
+      | inr nested ↦ absurd (no_list (get_or fs n (false, [])).1 (frames (drop (suc n) fs)) (step.1 nested))
+      ]
+  | inr over ↦ omega (over, low)
+  ]
+
+pub framed_is : (f : Framed) (b : Bool) (x : List ℕ) → f.0 ≡ b → f.1 ≡ x → f ≡ (b, x)
+framed_is f b x p q = grind (p, q)
+
+-- A prefix of what is left of a path ends inside the path.
+pub starts_fits : (p q : List ℕ) (at : ℕ) → at ≤ length p → starts (drop at p) q ≡ true → at + length q ≤ length p
+starts_fits p q at inside follows =
+  let short : length q ≤ length (drop at p) = grind (starts_is (drop at p) q, follows) in
+  omega (short, length-drop at p, inside)
+
+pub empty_of : (l : List ℕ) → length l ≡ 0 → l ≡ []
+empty_of [] none = refl
+empty_of (x ∷ xs) none = absurd (grind only none)
+
+pub zero_or_more : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+zero_or_more zero = inl refl
+zero_or_more (suc n) = inr omega
+
+pub false_or_true : (b : Bool) → (b ≡ false) ⊎ (b ≡ true)
+false_or_true false = inl refl
+false_or_true true = inr refl
+
+-- An item of `rlp` with the kind and the payload of one of ours has its encoding.
+pub encoded_is : (it : rlp.Framed) (f : Framed) → it.list ≡ f.0 → it.payload ≡ f.1 → rlp.encoded it ≡ frame f
+encoded_is it f kind bytes =
+  elim (false_or_true f.0) [
+    inl plain ↦ grind (plain, kind, bytes)
+  | inr nested ↦ grind (nested, kind, bytes)
+  ]

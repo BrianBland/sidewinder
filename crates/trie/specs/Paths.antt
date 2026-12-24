@@ -1,0 +1,68 @@
+-- Paths of a Merkle Patricia trie: sequences of nibbles.
+-- Yellow Paper, appendix C (hex-prefix encoding) and appendix D (the nibbles of a key).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+
+-- Each element is a nibble: a number below 16.
+abbrev pub is_nibbles : List ℕ → Bool
+is_nibbles [] = true
+is_nibbles (x ∷ xs) = ltb x 16 && is_nibbles xs
+
+-- The low four bits of each element.
+abbrev pub low : List ℕ → List ℕ
+low [] = []
+low (x ∷ xs) = (x % 16) ∷ low xs
+
+-- Appendix D: the key b as nibbles, y[2i] = ⌊b[i] / 16⌋ and y[2i + 1] = b[i] mod 16.
+abbrev pub unpack : List ℕ → List ℕ
+unpack [] = []
+unpack (b ∷ rest) = (b / 16) ∷ (b % 16) ∷ unpack rest
+
+-- The length of the longest sequence that both begin with.
+abbrev pub common_prefix : List ℕ → List ℕ → ℕ
+common_prefix [] _ = 0
+common_prefix (x ∷ xs) [] = 0
+common_prefix (x ∷ xs) (y ∷ ys) = cond (eqb x y) (suc (common_prefix xs ys)) 0
+
+-- starts path prefix: path = prefix ++ rest for some rest.
+abbrev pub starts : List ℕ → List ℕ → Bool
+starts _ [] = true
+starts [] (p ∷ ps) = false
+starts (x ∷ xs) (p ∷ ps) = eqb x p && starts xs ps
+
+-- The lexicographic order.
+abbrev pub compare : List ℕ → List ℕ → Ordering
+compare [] [] = Equal
+compare [] (y ∷ ys) = Less
+compare (x ∷ xs) [] = Greater
+compare (x ∷ xs) (y ∷ ys) = cond (ltb x y) Less (cond (ltb y x) Greater (compare xs ys))
+
+-- Appendix C, f(t).
+abbrev pub flag : Bool → ℕ
+flag t = cond t 2 0
+
+-- Appendix C: 16 x[0] + x[1], 16 x[2] + x[3], and so on. A last odd nibble is left out.
+abbrev pub pairs : List ℕ → List ℕ
+pairs [] = []
+pairs (a ∷ []) = []
+pairs (a ∷ b ∷ rest) = (16 * a + b) ∷ pairs rest
+
+abbrev pub hp_odd : List ℕ → Bool → List ℕ
+hp_odd [] t = []
+hp_odd (a ∷ rest) t = (16 * (flag t + 1) + a) ∷ pairs rest
+
+-- Appendix C, HP(x, t).
+abbrev pub hp : List ℕ → Bool → List ℕ
+hp x t = cond (eqb (length x % 2) 0) ((16 * flag t) ∷ pairs x) (hp_odd x t)

@@ -1,0 +1,173 @@
+-- The pairs that `ordered_trie_root` gives its builder are the pairs of the positions, each once. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Paths use common_prefix
+from Rattle.trie.specs.Trie use Apart, Mem, Pair, trie_root
+from Rattle.trie.specs.Root use before
+from Rattle.trie.specs.Ordered use Listed, by_key, index_key, pick, taken, visit
+from Rattle.trie.crate.proofs.Order use before_short, taken_all, visits_ascend
+from Rattle.trie.crate.proofs.Prefix use cp_self
+from Rattle.trie.crate.proofs.Sets use Same, trie_same
+from Rattle.trie.crate.proofs.Reads use false_or_true
+
+mem_append : (I : Pair) (A B : List Pair) → Mem I (A ++ B) → Mem I A ⊎ Mem I B
+mem_append I [] B inside = inr inside
+mem_append I (a ∷ A) B inside =
+  elim inside [
+    inl here ↦ inl (inl here)
+  | inr later ↦
+      elim (mem_append I A B later) [
+        inl left ↦ inl (inr left)
+      | inr right ↦ inr right
+      ]
+  ]
+
+mem_left : (I : Pair) (A B : List Pair) → Mem I A → Mem I (A ++ B)
+mem_left I [] B inside = absurd inside
+mem_left I (a ∷ A) B inside =
+  elim inside [
+    inl here ↦ inl here
+  | inr later ↦ inr (mem_left I A B later)
+  ]
+
+mem_right : (I : Pair) (A B : List Pair) → Mem I B → Mem I (A ++ B)
+mem_right I [] B inside = inside
+mem_right I (a ∷ A) B inside = inr (mem_right I A B inside)
+
+pick_mem : (k : ℕ) (items : List (List ℕ)) (I : Pair) → Mem I (pick k items)
+    → (I ≡ (index_key k, get_or items k [])) × (0 < length (get_or items k []))
+pick_mem k items I inside =
+  elim (false_or_true (eqb (length (get_or items k [])) 0)) [
+    inl miss ↦
+      let one : Mem I ((index_key k, get_or items k []) ∷ []) =
+        subst (λ t. Mem I (cond t [] ((index_key k, get_or items k []) ∷ []))) miss inside in
+      elim one [
+        inl here ↦ (here, grind (miss))
+      | inr none ↦ absurd none
+      ]
+  | inr hit ↦ absurd (subst (λ t. Mem I (cond t [] ((index_key k, get_or items k []) ∷ []))) hit inside)
+  ]
+
+mem_pick : (k : ℕ) (items : List (List ℕ)) → 0 < length (get_or items k [])
+    → Mem (index_key k, get_or items k []) (pick k items)
+mem_pick k items some =
+  let miss : eqb (length (get_or items k [])) 0 ≡ false = grind (some) in
+  subst (λ t. Mem (index_key k, get_or items k []) (cond t [] ((index_key k, get_or items k []) ∷ []))) (sym miss)
+    (inl refl)
+
+apart_pick : (k : ℕ) (items : List (List ℕ)) → Apart (pick k items)
+apart_pick k items =
+  elim (false_or_true (eqb (length (get_or items k [])) 0)) [
+    inl miss ↦
+      subst (λ t. Apart (cond t [] ((index_key k, get_or items k []) ∷ []))) (sym miss) (λ I none. absurd none, tt)
+  | inr hit ↦ subst (λ t. Apart (cond t [] ((index_key k, get_or items k []) ∷ []))) (sym hit) tt
+  ]
+
+taken_mem : (p : ℕ) (items : List (List ℕ)) (I : Pair) → Mem I (taken p items)
+    → (q : ℕ) × (q < p) × Mem I (pick (visit (min (length items) 128) q) items)
+taken_mem zero items I inside = absurd inside
+taken_mem (suc p) items I inside =
+  elim (mem_append I (taken p items) (pick (visit (min (length items) 128) p) items) inside) [
+    inl earlier ↦ let r = taken_mem p items I earlier in (r.0, omega (r.1), r.2)
+  | inr here ↦ (p, omega, here)
+  ]
+
+mem_taken : (p : ℕ) (items : List (List ℕ)) (I : Pair) (q : ℕ) → q < p
+    → Mem I (pick (visit (min (length items) 128) q) items) → Mem I (taken p items)
+mem_taken zero items I q small inside = absurd (omega small)
+mem_taken (suc p) items I q small inside =
+  elim (false_or_true (ltb q p)) [
+    inl miss ↦
+      let same : q ≡ p = grind (miss, small) in
+      mem_right I (taken p items) (pick (visit (min (length items) 128) p) items)
+        (subst (λ t. Mem I (pick (visit (min (length items) 128) t) items)) same inside)
+  | inr hit ↦
+      mem_left I (taken p items) (pick (visit (min (length items) 128) p) items)
+        (mem_taken p items I q (grind (hit)) inside)
+  ]
+
+apart_append : (A B : List Pair) → Apart A → Apart B → ((I J : Pair) → Mem I A → Mem J B → I.0 ≢ J.0)
+    → Apart (A ++ B)
+apart_append [] B apart apart' differ = apart'
+apart_append (a ∷ A) B apart apart' differ =
+  (λ I inside.
+     elim (mem_append I A B inside) [
+       inl left ↦ apart.0 I left
+     | inr right ↦ λ eq. differ a I (inl refl) right (sym eq)
+     ],
+   apart_append A B apart.1 apart' (λ I J ina inb. differ I J (inr ina) inb))
+
+apart_taken : (p : ℕ) (items : List (List ℕ)) → p ≤ length items → length items < 2 ^ 64 → Apart (taken p items)
+apart_taken zero items inside fits = tt
+apart_taken (suc p) items inside fits =
+  let n = length items in
+  let low = min n 128 in
+  apart_append (taken p items) (pick (visit low p) items) (apart_taken p items (omega inside) fits)
+    (apart_pick (visit low p) items)
+    (λ I J ina inb.
+       let r = taken_mem p items I ina in
+       let a = pick_mem (visit low r.0) items I r.2 in
+       let b = pick_mem (visit low p) items J inb in
+       let order : before (index_key (visit low r.0)) (index_key (visit low p)) ≡ true =
+         visits_ascend n low r.0 p grind grind r.1 (omega inside) fits in
+       λ eq.
+         let keys : index_key (visit low r.0) ≡ index_key (visit low p) =
+           sym (ap (λ t. t.0) a.0) ∙ eq ∙ ap (λ t. t.0) b.0 in
+         before_short (index_key (visit low r.0)) (index_key (visit low p)) order
+           (ap (λ t. common_prefix t (index_key (visit low p))) keys ∙ cp_self (index_key (visit low p))))
+
+visit_inside : (n q : ℕ) → q < n → visit (min n 128) q < n
+visit_inside n q small = grind
+
+visit_back : (n k : ℕ) → k < n → (q : ℕ) × (q < n) × (visit (min n 128) q ≡ k)
+visit_back n k small =
+  elim (false_or_true (ltb k (min n 128))) [
+    inl miss ↦ (k, small, grind (miss))
+  | inr hit ↦
+      elim (false_or_true (eqb k 0)) [
+        inl more ↦ (k - 1, omega (small), grind (hit, more))
+      | inr none ↦ (min n 128 - 1, grind (small), grind (hit, none))
+      ]
+  ]
+
+-- Every pair that the builder is given is the pair of a position.
+pub by_key_listed : (items : List (List ℕ)) (I : Pair) → Mem I (by_key items) → Listed items I
+by_key_listed items I inside =
+  let n = length items in
+  let r = taken_mem n items I (subst (λ L. Mem I L) (sym (taken_all items)) inside) in
+  let found = pick_mem (visit (min n 128) r.0) items I r.2 in
+  (visit (min n 128) r.0, visit_inside n r.0 r.1, found.0, found.1)
+
+-- The pair of every position is given to the builder.
+pub listed_by_key : (items : List (List ℕ)) (I : Pair) → Listed items I → Mem I (by_key items)
+listed_by_key items I listed =
+  let n = length items in
+  let back = visit_back n listed.0 listed.1 in
+  subst (λ L. Mem I L) (taken_all items)
+    (mem_taken n items I back.0 back.1
+       (subst (λ t. Mem I (pick t items)) (sym back.2)
+          (subst (λ t. Mem t (pick listed.0 items)) (sym listed.2) (mem_pick listed.0 items listed.3))))
+
+-- No key is given twice.
+pub apart_by_key : (items : List (List ℕ)) → length items < 2 ^ 64 → Apart (by_key items)
+apart_by_key items fits = subst (λ L. Apart L) (taken_all items) (apart_taken (length items) items omega fits)
+
+none_into : (A B : List Pair) → ((I : Pair) → Mem I A → Mem I B) → B ≡ [] → A ≡ []
+none_into [] B into none = refl
+none_into (a ∷ A) B into none = absurd (subst (λ L. Mem a L) none (into a (inl refl)))
+
+-- The root of the pairs given to the builder is the root of every list J that holds the pair of each position once.
+pub set_root : (H : List ℕ → List ℕ) (items : List (List ℕ)) (J : List Pair) → length items < 2 ^ 64 → Apart J
+    → ((I : Pair) → Mem I J → Listed items I) → ((I : Pair) → Listed items I → Mem I J)
+    → (J ≢ [] → by_key items ≢ []) × (J ≡ [] → by_key items ≡ [])
+      × (trie_root H (by_key items) ≡ trie_root H J)
+set_root H items J fits apart into back =
+  let there : (I : Pair) → Mem I (by_key items) → Mem I J = λ I inside. back I (by_key_listed items I inside) in
+  let here : (I : Pair) → Mem I J → Mem I (by_key items) = λ I inside. listed_by_key items I (into I inside) in
+  (λ some none. some (none_into J (by_key items) here none),
+   λ none. none_into (by_key items) J there none,
+   trie_same H (by_key items) J (there, here) (apart_by_key items fits) apart)

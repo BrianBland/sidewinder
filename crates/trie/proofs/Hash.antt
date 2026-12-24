@@ -1,0 +1,41 @@
+-- Two facts about Keccak-256 that the lookup theorem needs: its output has 32 bytes, and the hash of the empty
+-- string's encoding is the root of the empty trie. The second is the specification evaluated by the checker.
+-- They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌, ◌≡◌
+from native.List use lengths, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.keccak.specs use absorb, bytes_of, constant, inject, keccak, padding, permute, round, rounds
+from Rattle.trie.specs.Trie use empty_root
+from Rattle.trie.specs.Lookup use Sized
+
+round_sized : (value : ℕ) (state : List ℕ) → length (round value state) ≡ 25
+unfolding round
+round_sized value state = refl
+
+permute_sized : (state : List ℕ) → length (permute state) ≡ 25
+unfolding permute
+permute_sized state = round_sized (constant 23) (rounds 23 state)
+
+absorb_sized : (blocks : ℕ) (state bytes : List ℕ) → length state ≡ 25 → length (absorb blocks state bytes) ≡ 25
+absorb_sized zero state bytes full = full
+absorb_sized (suc blocks) state bytes full =
+  absorb_sized blocks (permute (inject state (take 136 bytes))) (drop 136 bytes)
+    (permute_sized (inject state (take 136 bytes)))
+
+bytes_sized : (state : List ℕ) → length (bytes_of state) ≡ 8 * length state
+bytes_sized [] = refl
+bytes_sized (word ∷ rest) = grind (lengths, bytes_sized rest)
+
+-- Keccak-256 gives 32 bytes.
+pub keccak_sized : Sized keccak
+unfolding keccak replicate
+keccak_sized = λ x.
+  let padded = x ++ padding (length x) in
+  let state = absorb (length padded / 136) (replicate 25 0) padded in
+  grind (lengths, bytes_sized state, absorb_sized (length padded / 136) (replicate 25 0) padded refl)
+
+-- KEC of the one byte 128, the RLP of the empty string, is the root of the trie with no pair.
+pub blank_hash : keccak (128 ∷ []) ≡ empty_root
+unfolding keccak inject permute round replicate
+blank_hash = refl

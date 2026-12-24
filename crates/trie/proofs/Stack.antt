@@ -1,0 +1,149 @@
+-- Facts about `below`, `capped` and `ladder`. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use elements, get_elem?, get_or, lengths, set
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Stack use below, capped, ladder
+
+pub below_append : (n : ℕ) (xs ys : List ℕ) → below n (xs ++ ys) ≡ (below n xs && below n ys)
+below_append n [] ys = refl
+below_append n (x ∷ xs) ys = grind (below_append n xs ys)
+
+pub below_take : (n k : ℕ) (xs : List ℕ) → below n xs ≡ true → below n (take k xs) ≡ true
+below_take n zero xs all = grind
+below_take n (suc k) [] all = grind
+below_take n (suc k) (x ∷ xs) all = grind (below_take n k xs)
+
+pub below_at : (n i : ℕ) (xs : List ℕ) (x : ℕ) → below n xs ≡ true → get_elem? xs i ≡ Some x → x < n
+below_at n i [] x all found = absurd (grind only found)
+below_at n zero (y ∷ xs) x all found = grind
+below_at n (suc i) (y ∷ xs) x all found = below_at n i xs x (grind) (grind only found)
+
+pub below_more : (n m : ℕ) (xs : List ℕ) → n ≤ m → below n xs ≡ true → below m xs ≡ true
+below_more n m [] le all = refl
+below_more n m (x ∷ xs) le all = grind (below_more n m xs le)
+
+pub capped_append : (n : ℕ) (xs ys : List ℕ) → capped n (xs ++ ys) ≡ (capped n xs && capped n ys)
+capped_append n [] ys = refl
+capped_append n (x ∷ xs) ys = grind (capped_append n xs ys)
+
+pub capped_take : (n k : ℕ) (xs : List ℕ) → capped n xs ≡ true → capped n (take k xs) ≡ true
+capped_take n zero xs all = grind
+capped_take n (suc k) [] all = grind
+capped_take n (suc k) (x ∷ xs) all = grind (capped_take n k xs)
+
+pub capped_at : (n i : ℕ) (xs : List ℕ) (x : ℕ) → capped n xs ≡ true → get_elem? xs i ≡ Some x → x ≤ n
+capped_at n i [] x all found = absurd (grind only found)
+capped_at n zero (y ∷ xs) x all found = grind
+capped_at n (suc i) (y ∷ xs) x all found = capped_at n i xs x (grind) (grind only found)
+
+pub capped_more : (n m : ℕ) (xs : List ℕ) → n ≤ m → capped n xs ≡ true → capped m xs ≡ true
+capped_more n m [] le all = refl
+capped_more n m (x ∷ xs) le all = grind (capped_more n m xs le)
+
+pub ladder_lower : (low low' high : ℕ) (xs : List ℕ) → low' ≤ low → ladder low high xs ≡ true
+    → ladder low' high xs ≡ true
+ladder_lower low low' high [] le all = refl
+ladder_lower low low' high (x ∷ xs) le all = grind
+
+pub ladder_higher : (low high high' : ℕ) (xs : List ℕ) → high ≤ high' → ladder low high xs ≡ true
+    → ladder low high' xs ≡ true
+ladder_higher low high high' [] le all = refl
+ladder_higher low high high' (x ∷ xs) le all = grind (ladder_higher (suc x) high high' xs le)
+
+pub ladder_take : (low high k : ℕ) (xs : List ℕ) → ladder low high xs ≡ true → ladder low high (take k xs) ≡ true
+ladder_take low high zero xs all = grind
+ladder_take low high (suc k) [] all = grind
+ladder_take low high (suc k) (x ∷ xs) all = grind (ladder_take (suc x) high k xs)
+
+pub ladder_at : (low high i : ℕ) (xs : List ℕ) (x : ℕ) → ladder low high xs ≡ true → get_elem? xs i ≡ Some x
+    → (low ≤ x) × (x ≤ high)
+ladder_at low high i [] x all found = absurd (grind only found)
+ladder_at low high zero (y ∷ xs) x all found = grind
+ladder_at low high (suc i) (y ∷ xs) x all found =
+  let rest = ladder_at (suc y) high i xs x (grind) (grind only found) in
+  (grind (rest.0), rest.1)
+
+pub ladder_step : (low high i : ℕ) (xs : List ℕ) (a b : ℕ) → ladder low high xs ≡ true
+    → get_elem? xs i ≡ Some a → get_elem? xs (suc i) ≡ Some b → a < b
+ladder_step low high i [] a b all first second = absurd (grind only first)
+ladder_step low high zero (y ∷ xs) a b all first second =
+  let rest = ladder_at (suc y) high zero xs b (grind) (grind only second) in
+  grind
+ladder_step low high (suc i) (y ∷ xs) a b all first second =
+  ladder_step (suc y) high i xs a b (grind) (grind only first) (grind only second)
+
+pub ladder_push : (low high d : ℕ) (xs : List ℕ) → ladder low high xs ≡ true → below d xs ≡ true → low ≤ d
+    → d ≤ high → ladder low high (xs ++ [ d ]) ≡ true
+ladder_push low high d [] all under first last = grind
+ladder_push low high d (x ∷ xs) all under first last = grind (ladder_push (suc x) high d xs)
+
+pub ladder_below : (low high d : ℕ) (xs : List ℕ) (t : ℕ) → ladder low high xs ≡ true
+    → get_elem? xs (length xs - 1) ≡ Some t → t < d → below d xs ≡ true
+ladder_below low high d [] t all top less = refl
+ladder_below low high d (x ∷ []) t all top less = grind
+ladder_below low high d (x ∷ y ∷ xs) t all top less =
+  let rest = ladder_below (suc x) high d (y ∷ xs) t (grind) (grind only top) less in
+  let first = ladder_at (suc x) high (length (y ∷ xs) - 1) (y ∷ xs) t (grind) (grind only top) in
+  grind
+
+pub ladder_tighten : (low high h : ℕ) (xs : List ℕ) (t : ℕ) → ladder low high xs ≡ true
+    → get_elem? xs (length xs - 1) ≡ Some t → t ≤ h → ladder low h xs ≡ true
+ladder_tighten low high h [] t all top less = refl
+ladder_tighten low high h (x ∷ []) t all top less = grind
+ladder_tighten low high h (x ∷ y ∷ xs) t all top less =
+  let rest = ladder_tighten (suc x) high h (y ∷ xs) t (grind) (grind only top) less in
+  let first = ladder_at (suc x) high (length (y ∷ xs) - 1) (y ∷ xs) t (grind) (grind only top) in
+  grind
+
+pub ladder_cut : (low high d : ℕ) (xs : List ℕ) → ladder low high xs ≡ true → below d xs ≡ true
+    → ladder low d xs ≡ true
+ladder_cut low high d [] all under = refl
+ladder_cut low high d (x ∷ xs) all under = grind (ladder_cut (suc x) high d xs)
+
+pub take_at_back : {A : Type 0} (xs : List A) (n i : ℕ) (x : A) → get_elem? (take n xs) i ≡ Some x
+    → get_elem? xs i ≡ Some x
+take_at_back [] n i x found = absurd (grind only found)
+take_at_back (y ∷ ys) zero i x found = absurd (grind only found)
+take_at_back (y ∷ ys) (suc n) zero x found = grind
+take_at_back (y ∷ ys) (suc n) (suc i) x found = grind (take_at_back ys n i x)
+
+pub get_or_of : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → get_or xs i 0 ≡ x
+get_or_of [] i x found = absurd (grind only found)
+get_or_of (y ∷ ys) zero x found = grind
+get_or_of (y ∷ ys) (suc i) x found = grind (get_or_of ys i x)
+
+pub snoc_at : (xs : List ℕ) (x : ℕ) → get_elem? (xs ++ [ x ]) (length xs) ≡ Some x
+snoc_at [] x = refl
+snoc_at (y ∷ ys) x = grind (snoc_at ys x)
+
+pub ladder_under : (low high k : ℕ) (xs : List ℕ) → ladder low high xs ≡ true → high < k → below k xs ≡ true
+ladder_under low high k [] all less = refl
+ladder_under low high k (x ∷ xs) all less = grind (ladder_under (suc x) high k xs)
+
+pub capped_drop : (n k : ℕ) (xs : List ℕ) → capped n xs ≡ true → capped n (drop k xs) ≡ true
+capped_drop n zero xs all = grind
+capped_drop n (suc k) [] all = grind
+capped_drop n (suc k) (x ∷ xs) all = grind (capped_drop n k xs)
+
+pub capped_insert : (n m : ℕ) (xs : List ℕ) (i x : ℕ) → n ≤ m → x ≤ m → capped n xs ≡ true
+    → capped m (take i xs ++ x ∷ drop i xs) ≡ true
+capped_insert n m xs i x more fits all =
+  let wide = capped_more n m xs more all in
+  grind (capped_append m (take i xs) (x ∷ drop i xs), capped_take m i xs wide, capped_drop m i xs wide)
+
+pub map_insert : {A B : Type 0} (xs : List A) (f : A → B) (i : ℕ) (x : A)
+    → map f (take i xs ++ x ∷ drop i xs) ≡ take i (map f xs) ++ f x ∷ drop i (map f xs)
+map_insert [] f i x = grind
+map_insert (y ∷ ys) f zero x = grind
+map_insert (y ∷ ys) f (suc i) x = grind (map_insert ys f i x)
+
+pub map_at : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x
+    → get_elem? (map f xs) i ≡ Some (f x)
+map_at f [] i x found = absurd (grind only found)
+map_at f (y ∷ ys) zero x found = grind
+map_at f (y ∷ ys) (suc i) x found = grind (map_at f ys i x)

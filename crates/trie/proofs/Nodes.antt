@@ -1,0 +1,37 @@
+-- Facts about the node specs. They cite no goal.
+from Rattle.trie.specs.Nodes use all_embedded, branch, embedded, extension, leaf, no_reference, reference, stored_for
+from Rattle.trie.specs.Paths use flag, hp, hp_odd, is_nibbles, low, pairs
+from Rattle.rlp.specs use header, prefixed, sequence, string
+from Rattle.trie.crate.proofs.Paths use length_hp, length_pairs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub string_hp : (x : List ℕ) (t : Bool) → is_nibbles x ≡ true → length x < 110
+    → string (hp x t) ≡ cond (ltb 1 (length x / 2 + 1)) ((128 + (length x / 2 + 1)) ∷ hp x t) (hp x t)
+string_hp [] t small short = grind
+string_hp (a ∷ []) t small short = grind
+string_hp (a ∷ b ∷ rest) t small short = grind (length_hp (a ∷ b ∷ rest) t)
+
+pub all_embedded_append : (xs ys : List (List ℕ)) → all_embedded (xs ++ ys) ≡ all_embedded xs ++ all_embedded ys
+all_embedded_append [] ys = refl
+all_embedded_append (x ∷ xs) ys = grind (all_embedded_append xs ys, append_assoc)
+
+pub length_embedded : (stored : List ℕ) → length stored ≤ 32 → length (embedded stored) ≤ 33
+length_embedded stored short = grind (lengths)
+
+pub embedded_hash : (stored : List ℕ) → length stored ≡ 32 → embedded stored ≡ 160 ∷ stored
+embedded_hash stored full = grind (lengths)
+
+pub embedded_short : (stored : List ℕ) → 0 < length stored → length stored < 32 → embedded stored ≡ stored
+embedded_short stored some short = grind (lengths)

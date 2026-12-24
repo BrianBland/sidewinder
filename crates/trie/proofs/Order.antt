@@ -1,0 +1,533 @@
+-- The keys RLP(0), RLP(1), .. of `ordered_trie_root` in the order of their nibbles, and the pairs the loop has taken.
+-- They cite no goal.
+from Prim.Native.Nat use log2, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    drop_of_length-le, get_or, get_or-drop, length-drop, length-take_of_le, lengths, take_of_length-le
+from native.Nat use div-div-eq-div-mul, div-one, min-le_left, min-le_right, pow-add
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from std.List use append-nil, append_assoc, map
+from native.List use get_elem?
+from RattleGenerated.Prelude use Some
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.trie.specs.Paths use common_prefix, unpack
+from Rattle.rlp.specs use byte_count, scalar, string
+from Rattle.trie.specs.Trie use Pair
+from Rattle.trie.specs.Builder use Building, Ready
+from Rattle.trie.specs.Root use Holds, before
+from Rattle.trie.specs.Ordered use Going, by_key, index_key, indexed, pick, taken, visit
+
+unpack_append : (a b : List ℕ) → unpack (a ++ b) ≡ unpack a ++ unpack b
+unpack_append [] b = refl
+unpack_append (x ∷ xs) b = ap (λ t. x / 16 ∷ x % 16 ∷ t) (unpack_append xs b)
+
+before_same : (p u v : List ℕ) → before (p ++ u) (p ++ v) ≡ before u v
+before_same [] u v = refl
+before_same (x ∷ xs) u v = grind (before_same xs u v)
+
+before_longer : (x y s t : List ℕ) → before x y ≡ true → length x ≡ length y → before (x ++ s) (y ++ t) ≡ true
+before_longer [] [] s t is same = absurd (grind only is)
+before_longer [] (b ∷ ys) s t is same = absurd (grind only same)
+before_longer (a ∷ xs) [] s t is same = absurd (grind only is)
+before_longer (a ∷ xs) (b ∷ ys) s t is same =
+  let tri : (a ≡ b) ⊎ (a ≢ b) = grind in
+  elim tri [
+    inl eq ↦ grind (before_longer xs ys s t (grind (is, eq)) (grind only same), eq)
+  | inr ne ↦ grind (is, ne)
+  ]
+
+before_byte : (x y : ℕ) → x < y → before (unpack (x ∷ [])) (unpack (y ∷ [])) ≡ true
+before_byte x y less =
+  let tri : (x / 16 < y / 16) ⊎ (y / 16 ≤ x / 16) = grind in
+  elim tri [
+    inl high ↦ grind (high)
+  | inr way ↦
+      let same : x / 16 ≡ y / 16 = omega (less, way) in
+      let rem : x % 16 < y % 16 = omega (less, way) in
+      grind (same, rem)
+  ]
+
+pow_step : (k : ℕ) → 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k)
+pow_step k =
+  let index : 8 * suc k ≡ 8 + 8 * k = omega in
+  let split : 2 ^ (8 + 8 * k) ≡ 2 ^ 8 * 2 ^ (8 * k) = pow-add 2 8 (8 * k) in
+  ap (λ e. 2 ^ e) index ∙ split
+
+be_one : (n : ℕ) → n < 256 → big_endian 1 n ≡ n ∷ []
+be_one n small =
+  let whole : n / 2 ^ (8 * 0) ≡ n = div-one n in
+  let same : n % 256 ≡ n = omega (small) in
+  ap (λ x. x % 256 ∷ []) whole ∙ ap (λ x. x ∷ []) same
+
+be_snoc : (c n : ℕ) → big_endian (suc c) n ≡ big_endian c (n / 256) ++ (n % 256 ∷ [])
+be_snoc zero n = ap (λ x. x % 256 ∷ []) (div-one n)
+be_snoc (suc k) n =
+  let deep : n / 256 / 2 ^ (8 * k) ≡ n / (256 * 2 ^ (8 * k)) = div-div-eq-div-mul n 256 (2 ^ (8 * k)) in
+  let first : n / 2 ^ (8 * suc k) ≡ n / 256 / 2 ^ (8 * k) = ap (λ d. n / d) (pow_step k) ∙ sym deep in
+  ap (λ t. n / 2 ^ (8 * suc k) % 256 ∷ t) (be_snoc k n)
+    ∙ ap (λ f. f % 256 ∷ (big_endian k (n / 256) ++ (n % 256 ∷ []))) first
+
+be_length : (c n : ℕ) → length (big_endian c n) ≡ c
+be_length zero n = refl
+be_length (suc c) n = ap (λ k. suc k) (be_length c n)
+
+be_width : (c a b : ℕ) → length (unpack (big_endian c a)) ≡ length (unpack (big_endian c b))
+be_width zero a b = refl
+be_width (suc c) a b = ap (λ k. suc (suc k)) (be_width c a b)
+
+be_lex : (c a b : ℕ) → a < b → b < 2 ^ (8 * c)
+    → before (unpack (big_endian c a)) (unpack (big_endian c b)) ≡ true
+be_lex zero a b less small = absurd (omega (less, small))
+be_lex (suc c) a b less small =
+  let wide : b < 256 * 2 ^ (8 * c) = subst (λ w. b < w) (pow_step c) small in
+  let ua : unpack (big_endian (suc c) a) ≡ unpack (big_endian c (a / 256)) ++ unpack (a % 256 ∷ [])
+    = ap (λ l. unpack l) (be_snoc c a) ∙ unpack_append (big_endian c (a / 256)) (a % 256 ∷ []) in
+  let ub : unpack (big_endian (suc c) b) ≡ unpack (big_endian c (b / 256)) ++ unpack (b % 256 ∷ [])
+    = ap (λ l. unpack l) (be_snoc c b) ∙ unpack_append (big_endian c (b / 256)) (b % 256 ∷ []) in
+  let tri : (a / 256 < b / 256) ⊎ (b / 256 ≤ a / 256) = grind in
+  let main : before (unpack (big_endian c (a / 256)) ++ unpack (a % 256 ∷ []))
+      (unpack (big_endian c (b / 256)) ++ unpack (b % 256 ∷ [])) ≡ true =
+    elim tri [
+      inl lower ↦
+        before_longer (unpack (big_endian c (a / 256))) (unpack (big_endian c (b / 256))) (unpack (a % 256 ∷ []))
+          (unpack (b % 256 ∷ [])) (be_lex c (a / 256) (b / 256) lower (omega (wide)))
+          (be_width c (a / 256) (b / 256))
+    | inr way ↦
+        let same : b / 256 ≡ a / 256 = omega (less, way) in
+        let rem : a % 256 < b % 256 = omega (less, way) in
+        let tail : before (unpack (a % 256 ∷ [])) (unpack (b % 256 ∷ [])) ≡ true
+          = before_byte (a % 256) (b % 256) rem in
+        subst
+          (λ q. before (unpack (big_endian c (a / 256)) ++ unpack (a % 256 ∷ []))
+            (unpack (big_endian c q) ++ unpack (b % 256 ∷ [])) ≡ true)
+          (sym same)
+          (before_same (unpack (big_endian c (a / 256))) (unpack (a % 256 ∷ [])) (unpack (b % 256 ∷ [])) ∙ tail)
+    ] in
+  ap (λ l. before l (unpack (big_endian (suc c) b))) ua
+    ∙ ap (λ l. before (unpack (big_endian c (a / 256)) ++ unpack (a % 256 ∷ [])) l) ub ∙ main
+
+count_fits : (n : ℕ) → n < 2 ^ (8 * byte_count n)
+count_fits zero = two-pow-pos (8 * 0)
+count_fits (suc n) =
+  let under : suc n < 2 ^ suc (log2 (suc n)) = lt-log2_self (suc n) in
+  let wider : 2 ^ suc (log2 (suc n)) ≤ 2 ^ (8 * (log2 (suc n) / 8 + 1))
+    = two-pow-le-two-pow (suc (log2 (suc n))) (8 * (log2 (suc n) / 8 + 1)) omega in
+  omega (under, wider)
+
+count_low : (n : ℕ) → 0 < n → 2 ^ (8 * (byte_count n - 1)) ≤ n
+count_low zero some = absurd (omega (some))
+count_low (suc n) some =
+  let narrow : 2 ^ (8 * (log2 (suc n) / 8 + 1 - 1)) ≤ 2 ^ log2 (suc n)
+    = two-pow-le-two-pow (8 * (log2 (suc n) / 8 + 1 - 1)) (log2 (suc n)) omega in
+  let above : 2 ^ log2 (suc n) ≤ suc n = log2_self-le (suc n) omega in
+  omega (narrow, above)
+
+count_some : (n : ℕ) → 0 < n → 1 ≤ byte_count n
+count_some zero some = absurd (omega (some))
+count_some (suc n) some = omega
+
+count_small : (n : ℕ) → n < 2 ^ 64 → byte_count n ≤ 8
+count_small zero small = omega
+count_small (suc n) small =
+  let tri : (byte_count (suc n) ≤ 8) ⊎ (9 ≤ byte_count (suc n)) = grind in
+  elim tri [
+    inl ok ↦ ok
+  | inr big ↦
+      let wide : 2 ^ 64 ≤ 2 ^ (8 * (byte_count (suc n) - 1))
+        = two-pow-le-two-pow 64 (8 * (byte_count (suc n) - 1)) (omega (big)) in
+      absurd (omega (wide, count_low (suc n) omega, small))
+  ]
+
+count_one : (n : ℕ) → 0 < n → n < 256 → byte_count n ≡ 1
+count_one zero some small = absurd (omega (some))
+count_one (suc n) some small =
+  let tri : (byte_count (suc n) ≤ 1) ⊎ (2 ≤ byte_count (suc n)) = grind in
+  elim tri [
+    inl ok ↦ omega (ok)
+  | inr big ↦
+      let wide : 2 ^ 8 ≤ 2 ^ (8 * (byte_count (suc n) - 1))
+        = two-pow-le-two-pow 8 (8 * (byte_count (suc n) - 1)) (omega (big)) in
+      absurd (omega (wide, count_low (suc n) some, small))
+  ]
+
+pub key_zero : index_key 0 ≡ 8 ∷ 0 ∷ []
+unfolding scalar
+key_zero = refl
+
+pub key_small : (n : ℕ) → 0 < n → n < 128 → index_key n ≡ n / 16 ∷ n % 16 ∷ []
+unfolding scalar
+key_small n some small =
+  let one : byte_count n ≡ 1 = count_one n some (omega (small)) in
+  let digits : big_endian (byte_count n) n ≡ n ∷ [] = ap (λ k. big_endian k n) one ∙ be_one n (omega (small)) in
+  let whole : string (n ∷ []) ≡ n ∷ [] = grind (small) in
+  ap (λ s. unpack (string s)) digits ∙ ap (λ s. unpack s) whole
+
+string_long : (X : List ℕ) (k : ℕ) → length X ≡ k → k ≤ 8 → (k ≡ 1 → 128 ≤ get_or X 0 0)
+    → unpack (string X) ≡ 8 ∷ k ∷ unpack X
+string_long X k size most high =
+  let tri : (k ≡ 1) ⊎ (k ≢ 1) = grind in
+  let plain : (eqb (length X) 1 && ltb (get_or X 0 0) 128) ≡ false =
+    elim tri [ inl one ↦ grind (high one) | inr other ↦ grind (size, other) ] in
+  let framed : string X ≡ (128 + k) ∷ X = grind (plain, size, most) in
+  let hi : (128 + k) / 16 ≡ 8 = omega (most) in
+  let lo : (128 + k) % 16 ≡ k = omega (most) in
+  ap (λ s. unpack s) framed ∙ ap (λ h. h ∷ (128 + k) % 16 ∷ unpack X) hi ∙ ap (λ l. 8 ∷ l ∷ unpack X) lo
+
+pub key_large : (n : ℕ) → 128 ≤ n → n < 2 ^ 64
+    → index_key n ≡ 8 ∷ byte_count n ∷ unpack (big_endian (byte_count n) n)
+unfolding scalar
+key_large n large small =
+  string_long (big_endian (byte_count n) n) (byte_count n) (be_length (byte_count n) n) (count_small n small)
+    (λ one.
+      let fits : n < 2 ^ (8 * 1) = subst (λ k. n < 2 ^ (8 * k)) one (count_fits n) in
+      let digits : big_endian (byte_count n) n ≡ n ∷ [] = ap (λ k. big_endian k n) one ∙ be_one n (omega (fits)) in
+      subst (λ X. 128 ≤ get_or X 0 0) (sym digits) large)
+
+order_small : (i j : ℕ) → 1 ≤ i → i < j → j < 128 → before (index_key i) (index_key j) ≡ true
+order_small i j some less small =
+  ap (λ k. before k (index_key j)) (key_small i (omega (some)) (omega (less, small)))
+    ∙ ap (λ k. before (i / 16 ∷ i % 16 ∷ []) k) (key_small j (omega (some, less)) small)
+    ∙ before_byte i j less
+
+order_wrap : (i : ℕ) → 1 ≤ i → i < 128 → before (index_key i) (index_key 0) ≡ true
+order_wrap i some small =
+  let last : before (i / 16 ∷ i % 16 ∷ []) (8 ∷ 0 ∷ []) ≡ true = grind (small) in
+  ap (λ k. before k (index_key 0)) (key_small i (omega (some)) small)
+    ∙ ap (λ k. before (i / 16 ∷ i % 16 ∷ []) k) key_zero ∙ last
+
+order_cross : (i j : ℕ) → i < 128 → 128 ≤ j → j < 2 ^ 64 → before (index_key i) (index_key j) ≡ true
+order_cross zero j small large fits =
+  let some : 1 ≤ byte_count j = count_some j (omega (large)) in
+  let last : before (8 ∷ 0 ∷ []) (8 ∷ byte_count j ∷ unpack (big_endian (byte_count j) j)) ≡ true = grind (some) in
+  ap (λ k. before k (index_key j)) key_zero ∙ ap (λ k. before (8 ∷ 0 ∷ []) k) (key_large j large fits) ∙ last
+order_cross (suc m) j small large fits =
+  let last : before (suc m / 16 ∷ suc m % 16 ∷ []) (8 ∷ byte_count j ∷ unpack (big_endian (byte_count j) j)) ≡ true
+    = grind (small) in
+  ap (λ k. before k (index_key j)) (key_small (suc m) omega small)
+    ∙ ap (λ k. before (suc m / 16 ∷ suc m % 16 ∷ []) k) (key_large j large fits) ∙ last
+
+order_large : (i j : ℕ) → 128 ≤ i → i < j → j < 2 ^ 64 → before (index_key i) (index_key j) ≡ true
+order_large i j large less fits =
+  let ci = byte_count i in
+  let cj = byte_count j in
+  let tri : (ci < cj) ⊎ (cj ≤ ci) = grind in
+  let last : before (8 ∷ ci ∷ unpack (big_endian ci i)) (8 ∷ cj ∷ unpack (big_endian cj j)) ≡ true =
+    elim tri [
+      inl shorter ↦ grind (shorter)
+    | inr way ↦
+        let two : (ci ≡ cj) ⊎ (cj < ci) = grind (way) in
+        elim two [
+          inl same ↦
+            let tail : before (unpack (big_endian cj i)) (unpack (big_endian cj j)) ≡ true
+              = be_lex cj i j less (count_fits j) in
+            let tails : before (unpack (big_endian ci i)) (unpack (big_endian cj j)) ≡ true
+              = subst (λ k. before (unpack (big_endian k i)) (unpack (big_endian cj j)) ≡ true) (sym same) tail in
+            grind (same, tails)
+        | inr longer ↦
+            let wide : 2 ^ (8 * cj) ≤ 2 ^ (8 * (ci - 1)) = two-pow-le-two-pow (8 * cj) (8 * (ci - 1)) (omega (longer)) in
+            absurd (omega (wide, count_low i (omega (large)), count_fits j, less))
+        ]
+    ] in
+  ap (λ k. before k (index_key j)) (key_large i large (omega (less, fits)))
+    ∙ ap (λ k. before (8 ∷ ci ∷ unpack (big_endian ci i)) k) (key_large j (omega (large, less)) fits) ∙ last
+
+by_index : (low q p i j : ℕ) → visit low q ≡ i → visit low p ≡ j → before (index_key i) (index_key j) ≡ true
+    → before (index_key (visit low q)) (index_key (visit low p)) ≡ true
+by_index low q p i j qi pj holds =
+  ap (λ x. before (index_key x) (index_key (visit low p))) qi ∙ ap (λ x. before (index_key i) (index_key x)) pj ∙ holds
+
+-- An earlier visit has the smaller key.
+pub visits_ascend : (n low q p : ℕ) → low ≤ 128 → (low < 128 → low ≡ n) → q < p → p < n → n < 2 ^ 64
+    → before (index_key (visit low q)) (index_key (visit low p)) ≡ true
+visits_ascend n low q p most whole less inside fits =
+  let tri : (suc p < low) ⊎ (low ≤ suc p) = grind in
+  elim tri [
+    inl early ↦
+      by_index low q p (suc q) (suc p) (grind (early, less)) (grind (early))
+        (order_small (suc q) (suc p) omega (omega (less)) (omega (early, most)))
+  | inr way ↦
+      let two : (suc p ≡ low) ⊎ (low < suc p) = grind (way) in
+      elim two [
+        inl turn ↦
+          by_index low q p (suc q) 0 (grind (turn, less)) (grind (turn))
+            (order_wrap (suc q) omega (omega (turn, less, most)))
+      | inr late ↦
+          let full : low ≡ 128 = grind (late, inside, whole, most) in
+          let mine : visit low p ≡ p = grind (late) in
+          let three : (suc q < low) ⊎ (low ≤ suc q) = grind in
+          elim three [
+            inl early ↦
+              by_index low q p (suc q) p (grind (early)) mine
+                (order_cross (suc q) p (omega (early, most)) (omega (late, full)) (omega (inside, fits)))
+          | inr rest ↦
+              let four : (suc q ≡ low) ⊎ (low < suc q) = grind (rest) in
+              elim four [
+                inl turn ↦
+                  by_index low q p 0 p (grind (turn)) mine
+                    (order_cross 0 p omega (omega (late, full)) (omega (inside, fits)))
+              | inr after ↦
+                  by_index low q p q p (grind (after)) mine
+                    (order_large q p (omega (after, full)) less (omega (inside, fits)))
+              ]
+          ]
+      ]
+  ]
+
+take_grow : (xs : List (List ℕ)) (p : ℕ) → p < length xs → take (suc p) xs ≡ take p xs ++ (get_or xs p [] ∷ [])
+take_grow [] p inside = absurd (grind only inside)
+take_grow (x ∷ xs) zero inside = refl
+take_grow (x ∷ xs) (suc p) inside = ap (λ t. x ∷ t) (take_grow xs p (grind only inside))
+
+indexed_append : (k m : ℕ) (A B : List (List ℕ)) → m ≡ k + length A
+    → indexed k (A ++ B) ≡ indexed k A ++ indexed m B
+indexed_append k m [] B is =
+  let same : k ≡ m = omega (is) in
+  ap (λ n. indexed n B) same
+indexed_append k m (item ∷ rest) B is = grind (indexed_append (suc k) m rest B (grind (is)))
+
+indexed_grow : (k m p : ℕ) (xs : List (List ℕ)) → p < length xs → m ≡ k + p
+    → indexed k (take (suc p) xs) ≡ indexed k (take p xs) ++ indexed m (get_or xs p [] ∷ [])
+indexed_grow k m p xs inside is =
+  let size : length (take p xs) ≡ p = length-take_of_le p xs (omega (inside)) in
+  ap (λ l. indexed k l) (take_grow xs p inside)
+    ∙ indexed_append k m (take p xs) (get_or xs p [] ∷ []) (omega (is, size))
+
+taken_low : (items : List (List ℕ)) (p : ℕ) → p < min (length items) 128
+    → taken p items ≡ indexed 1 (take p (drop 1 items))
+taken_low items zero inside = refl
+taken_low items (suc p) inside =
+  let most : min (length items) 128 ≤ length items = min-le_left (length items) 128 in
+  let mine : visit (min (length items) 128) p ≡ suc p = grind (inside) in
+  let prior : taken p items ≡ indexed 1 (take p (drop 1 items)) = taken_low items p (omega (inside)) in
+  let size : length (drop 1 items) ≡ length items - 1 = length-drop 1 items in
+  let at : 1 + p ≡ suc p = omega in
+  let item : get_or (drop 1 items) p [] ≡ get_or items (suc p) []
+    = get_or-drop 1 items p [] ∙ ap (λ n. get_or items n []) at in
+  let grow : indexed 1 (take (suc p) (drop 1 items))
+      ≡ indexed 1 (take p (drop 1 items)) ++ indexed (suc p) (get_or (drop 1 items) p [] ∷ [])
+    = indexed_grow 1 (suc p) p (drop 1 items) (omega (inside, size, most)) omega in
+  ap (λ t. t ++ pick (visit (min (length items) 128) p) items) prior
+    ∙ ap (λ v. indexed 1 (take p (drop 1 items)) ++ pick v items) mine
+    ∙ sym (grow ∙ ap (λ x. indexed 1 (take p (drop 1 items)) ++ indexed (suc p) (x ∷ [])) item)
+
+one_first : (items : List (List ℕ)) → 0 < length items → pick 0 items ≡ indexed 0 (take 1 items)
+one_first [] some = absurd (grind only some)
+one_first (x ∷ rest) some = refl
+
+taken_turn : (items : List (List ℕ)) (p : ℕ) → suc p ≡ min (length items) 128
+    → taken (suc p) items ≡ indexed 1 (take 127 (drop 1 items)) ++ indexed 0 (take 1 items)
+taken_turn items p turn =
+  let most : min (length items) 128 ≤ length items = min-le_left (length items) 128 in
+  let top : min (length items) 128 ≤ 128 = min-le_right (length items) 128 in
+  let mine : visit (min (length items) 128) p ≡ 0 = grind (turn) in
+  let first : taken p items ≡ indexed 1 (take p (drop 1 items)) = taken_low items p (omega (turn)) in
+  let size : length (drop 1 items) ≡ length items - 1 = length-drop 1 items in
+  let tri : (p ≡ 127) ⊎ (p ≢ 127) = grind in
+  let same : take p (drop 1 items) ≡ take 127 (drop 1 items) =
+    elim tri [
+      inl full ↦ ap (λ k. take k (drop 1 items)) full
+    | inr short ↦
+        let all : length items ≡ suc p = grind (turn, short, top) in
+        let one : length (drop 1 items) ≤ p = omega (size, all) in
+        let other : length (drop 1 items) ≤ 127 = omega (size, all, turn, top) in
+        take_of_length-le (drop 1 items) one ∙ sym (take_of_length-le (drop 1 items) other)
+    ] in
+  ap (λ t. t ++ pick (visit (min (length items) 128) p) items) first
+    ∙ ap (λ v. indexed 1 (take p (drop 1 items)) ++ pick v items) mine
+    ∙ ap (λ t. indexed 1 t ++ pick 0 items) same
+    ∙ ap (λ t. indexed 1 (take 127 (drop 1 items)) ++ t) (one_first items (omega (turn, most)))
+
+taken_high : (items : List (List ℕ)) (p : ℕ) → 128 ≤ p → p ≤ length items
+    → taken p items
+      ≡ (indexed 1 (take 127 (drop 1 items)) ++ indexed 0 (take 1 items))
+        ++ indexed 128 (take (p - 128) (drop 128 items))
+taken_high items zero large inside = absurd (omega (large))
+taken_high items (suc p) large inside =
+  let base = indexed 1 (take 127 (drop 1 items)) ++ indexed 0 (take 1 items) in
+  let full : min (length items) 128 ≡ 128 = grind (large, inside) in
+  let tri : (suc p ≡ 128) ⊎ (128 ≤ p) = grind (large) in
+  elim tri [
+    inl turn ↦
+      let none : suc p - 128 ≡ 0 = omega (turn) in
+      taken_turn items p (turn ∙ sym full) ∙ sym (append-nil base)
+        ∙ ap (λ k. base ++ indexed 128 (take k (drop 128 items))) (sym none)
+  | inr later ↦
+      let mine : visit (min (length items) 128) p ≡ p = grind (full, later) in
+      let prior : taken p items ≡ base ++ indexed 128 (take (p - 128) (drop 128 items))
+        = taken_high items p later (omega (inside)) in
+      let size : length (drop 128 items) ≡ length items - 128 = length-drop 128 items in
+      let next : suc p - 128 ≡ suc (p - 128) = omega (later) in
+      let at : 128 + (p - 128) ≡ p = omega (later) in
+      let item : get_or (drop 128 items) (p - 128) [] ≡ get_or items p []
+        = get_or-drop 128 items (p - 128) [] ∙ ap (λ n. get_or items n []) at in
+      let grow : indexed 128 (take (suc (p - 128)) (drop 128 items))
+          ≡ indexed 128 (take (p - 128) (drop 128 items)) ++ indexed p (get_or (drop 128 items) (p - 128) [] ∷ [])
+        = indexed_grow 128 p (p - 128) (drop 128 items) (omega (size, inside, later)) (omega (later)) in
+      ap (λ t. t ++ pick (visit (min (length items) 128) p) items) prior
+        ∙ ap (λ v. (base ++ indexed 128 (take (p - 128) (drop 128 items))) ++ pick v items) mine
+        ∙ append_assoc base (indexed 128 (take (p - 128) (drop 128 items))) (pick p items)
+        ∙ ap (λ t. base ++ t)
+          (sym (grow ∙ ap (λ x. indexed 128 (take (p - 128) (drop 128 items)) ++ indexed p (x ∷ [])) item))
+        ∙ ap (λ k. base ++ indexed 128 (take k (drop 128 items))) (sym next)
+  ]
+
+taken_short : (items : List (List ℕ)) → length items < 128 → taken (length items) items ≡ by_key items
+taken_short [] small = refl
+taken_short (x ∷ rest) small =
+  let base = indexed 1 (take 127 (drop 1 (x ∷ rest))) ++ indexed 0 (take 1 (x ∷ rest)) in
+  let turn : suc (length rest) ≡ min (length (x ∷ rest)) 128 = grind (small) in
+  let fits : length (x ∷ rest) ≤ 128 = omega (small) in
+  taken_turn (x ∷ rest) (length rest) turn ∙ sym (append-nil base)
+    ∙ ap (λ t. base ++ indexed 128 t) (sym (drop_of_length-le (x ∷ rest) fits))
+
+-- When the loop has visited every position it holds the pairs of the specification.
+pub taken_all : (items : List (List ℕ)) → taken (length items) items ≡ by_key items
+taken_all items =
+  let base = indexed 1 (take 127 (drop 1 items)) ++ indexed 0 (take 1 items) in
+  let tri : (128 ≤ length items) ⊎ (length items < 128) = grind in
+  elim tri [
+    inl large ↦
+      let size : length (drop 128 items) ≡ length items - 128 = length-drop 128 items in
+      let fits : length (drop 128 items) ≤ length items - 128 = omega (size) in
+      taken_high items (length items) large omega
+        ∙ ap (λ t. base ++ indexed 128 t) (take_of_length-le (drop 128 items) fits)
+  | inr small ↦ taken_short items small
+  ]
+
+string_framed : (X : List ℕ) (k : ℕ) → length X ≡ k → k ≤ 8 → (k ≡ 1 → 128 ≤ get_or X 0 0)
+    → string X ≡ (128 + k) ∷ X
+string_framed X k size most high =
+  let tri : (k ≡ 1) ⊎ (k ≢ 1) = grind in
+  let plain : (eqb (length X) 1 && ltb (get_or X 0 0) 128) ≡ false =
+    elim tri [ inl one ↦ grind (high one) | inr other ↦ grind (size, other) ] in
+  grind (plain, size, most)
+
+rlp_small : (n : ℕ) → 0 < n → n < 128 → string (scalar n) ≡ n ∷ []
+unfolding scalar
+rlp_small n some small =
+  let one : byte_count n ≡ 1 = count_one n some (omega (small)) in
+  let digits : big_endian (byte_count n) n ≡ n ∷ [] = ap (λ k. big_endian k n) one ∙ be_one n (omega (small)) in
+  let whole : string (n ∷ []) ≡ n ∷ [] = grind (small) in
+  ap (λ s. string s) digits ∙ whole
+
+rlp_large : (n : ℕ) → 128 ≤ n → n < 2 ^ 64
+    → string (scalar n) ≡ (128 + byte_count n) ∷ big_endian (byte_count n) n
+unfolding scalar
+rlp_large n large small =
+  string_framed (big_endian (byte_count n) n) (byte_count n) (be_length (byte_count n) n) (count_small n small)
+    (λ one.
+      let fits : n < 2 ^ (8 * 1) = subst (λ k. n < 2 ^ (8 * k)) one (count_fits n) in
+      let digits : big_endian (byte_count n) n ≡ n ∷ [] = ap (λ k. big_endian k n) one ∙ be_one n (omega (fits)) in
+      subst (λ X. 128 ≤ get_or X 0 0) (sym digits) large)
+
+zero_short : length (string (scalar 0)) ≤ 9
+unfolding scalar
+zero_short = grind
+
+-- RLP of a position has at most nine bytes.
+pub index_short : (n : ℕ) → n < 2 ^ 64 → length (string (scalar n)) ≤ 9
+index_short n fits =
+  let tri : (n < 128) ⊎ (128 ≤ n) = grind in
+  elim tri [
+    inl small ↦
+      let two : (n ≡ 0) ⊎ (0 < n) = grind in
+      elim two [
+        inl none ↦ subst (λ k. length (string (scalar k)) ≤ 9) (sym none) zero_short
+      | inr some ↦
+          let size : length (string (scalar n)) ≡ length (n ∷ []) = ap (λ s. length s) (rlp_small n some small) in
+          grind (size)
+      ]
+  | inr large ↦
+      let size : length (string (scalar n)) ≡ length ((128 + byte_count n) ∷ big_endian (byte_count n) n)
+        = ap (λ s. length s) (rlp_large n large fits) in
+      grind (size, be_length (byte_count n) n, count_small n fits)
+  ]
+
+pub before_short : (a b : List ℕ) → before a b ≡ true → common_prefix a b ≢ length b
+before_short [] [] order = absurd (grind only order)
+before_short [] (y ∷ ys) order = grind
+before_short (x ∷ xs) [] order = absurd (grind only order)
+before_short (x ∷ xs) (y ∷ ys) order =
+  let tri : (x ≡ y) ⊎ (x ≢ y) = grind in
+  elim tri [
+    inl same ↦ grind (before_short xs ys (grind (order, same)), same)
+  | inr other ↦ grind (other)
+  ]
+
+snoc_some : (A : List Pair) (p : Pair) → 0 < length (A ++ (p ∷ []))
+snoc_some [] p = grind
+snoc_some (q ∷ rest) p = grind
+
+-- A builder that holds no pair has no last key.
+pub holds_none : (H : List ℕ → List ℕ) (b : Building) → Holds H [] b → b.has_leaf ≡ false
+holds_none H b holds =
+  elim holds [
+    inl none ↦ none.1
+  | inr some ↦ absurd (grind (snoc_some some.0 (b.key, b.value), some.1))
+  ]
+
+pub length_mapped : (A : Type 0) (f : A → List ℕ) (l : List A) → length (map f l) ≡ length l
+length_mapped A f [] = refl
+length_mapped A f (x ∷ xs) = ap (λ n. suc n) (length_mapped A f xs)
+
+pub at_mapped : (A : Type 0) (f : A → List ℕ) (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x
+    → get_or (map f l) i [] ≡ f x
+at_mapped A f [] i x found = absurd (grind only found)
+at_mapped A f (y ∷ ys) zero x found = grind (found)
+at_mapped A f (y ∷ ys) (suc i) x found = at_mapped A f ys i x (grind only found)
+
+-- The bytes of a key the loop has written, as the builder reads them.
+pub key_ready : (key : List ℕ) (index : ℕ) → index < 2 ^ 64 → key ≡ [] ++ string (scalar index)
+    → (length key * 2 ≤ 64) × (unpack key ≡ index_key index)
+key_ready key index fits is =
+  let whole : key ≡ string (scalar index) = is in
+  (grind (index_short index fits, whole), ap (λ k. unpack k) whole)
+
+pub going_start : (H : List ℕ → List ℕ) (items : List (List ℕ)) (b : Building) → Ready b → Holds H [] b
+    → Going H items 0 b
+going_start H items b ready holds =
+  let none = holds_none H b holds in
+  (omega, ready, holds, λ later after within has. absurd (grind only (none, has)))
+
+pub going_order : (H : List ℕ → List ℕ) (items : List (List ℕ)) (p v : ℕ) (b : Building) → Going H items p b
+    → p < length items → v ≡ visit (min (length items) 128) p → b.has_leaf ≡ true
+    → before b.key (index_key v) ≡ true
+going_order H items p v b going inside is has =
+  subst (λ k. before b.key (index_key k) ≡ true) (sym is) (going.3 p omega inside has)
+
+pub going_skip : (H : List ℕ → List ℕ) (items : List (List ℕ)) (p v : ℕ) (b : Building) → Going H items p b
+    → p < length items → v ≡ visit (min (length items) 128) p → length (get_or items v []) ≡ 0
+    → Going H items (suc p) b
+going_skip H items p v b going inside is none =
+  let gone : pick v items ≡ [] = grind (none) in
+  let same : taken (suc p) items ≡ taken p items
+    = ap (λ w. taken p items ++ pick w items) (sym is) ∙ ap (λ t. taken p items ++ t) gone
+      ∙ append-nil (taken p items) in
+  (omega (inside), going.1, subst (λ J. Holds H J b) (sym same) going.2,
+   λ later after within has. going.3 later (omega (after)) within has)
+
+pub going_add : (H : List ℕ → List ℕ) (items : List (List ℕ)) (p v : ℕ) (b : Building) (W : List ℕ)
+    → p < length items → length items < 2 ^ 64 → v ≡ visit (min (length items) 128) p
+    → get_or items v [] ≡ W → 0 < length W → Ready b
+    → Holds H (taken p items ++ ((index_key v, W) ∷ [])) b → b.key ≡ index_key v
+    → Going H items (suc p) b
+going_add H items p v b W inside fits is item some ready holds key =
+  let one : pick v items ≡ (index_key v, W) ∷ [] = grind (item, some) in
+  let grown : taken (suc p) items ≡ taken p items ++ ((index_key v, W) ∷ [])
+    = ap (λ w. taken p items ++ pick w items) (sym is) ∙ ap (λ t. taken p items ++ t) one in
+  let most : min (length items) 128 ≤ 128 = min-le_right (length items) 128 in
+  let whole : min (length items) 128 < 128 → min (length items) 128 ≡ length items = λ under. grind (under) in
+  (omega (inside), ready, subst (λ J. Holds H J b) (sym grown) holds,
+   λ later after within has.
+     subst (λ k. before k (index_key (visit (min (length items) 128) later)) ≡ true)
+       (sym (key ∙ ap (λ w. index_key w) is))
+       (visits_ascend (length items) (min (length items) 128) p later most whole (omega (after)) within fits))
+
+pub going_end : (H : List ℕ → List ℕ) (items : List (List ℕ)) (p : ℕ) (b : Building) → Going H items p b
+    → length items ≤ p → Holds H (by_key items) b
+going_end H items p b going done =
+  let all : p ≡ length items = omega (done, going.0) in
+  subst (λ J. Holds H J b) (ap (λ q. taken q items) all ∙ taken_all items) going.2

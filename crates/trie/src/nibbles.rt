@@ -1,0 +1,256 @@
+#![dialect(Rust)]
+use core::cmp::Ordering;
+use std::marker::Model;
+
+ghost { from native.List use get_elem? };
+
+pub const MAX_NIBBLES: usize = 64;
+
+#[derive(Clone, Copy)]
+pub struct Nibbles {
+    len: u8,
+    nibbles: [u8; MAX_NIBBLES],
+    ghost fits: { len ≤ 64 },
+    ghost small: { specs.is_nibbles (take len nibbles) ≡ true },
+}
+
+impl Model for Nibbles {
+    ghost Value = { List ℕ };
+    ghost Nibbles = { λ len nibbles. take len nibbles };
+}
+
+impl Nibbles {
+    #[total]
+    pub fn new() -> Nibbles
+        ensures { result ≡ [] }
+    {
+        Nibbles { len: 0, nibbles: [0u8; MAX_NIBBLES] }
+    }
+
+    #[total]
+    pub fn from_key(key: &[u8]) -> Option<Nibbles>
+        ensures { result ≡ cond (leb (length key.now * 2) 64) (Some (specs.unpack key.now)) None }
+    {
+        if key.len() * 2 > MAX_NIBBLES {
+            return None;
+        }
+        let mut out = Nibbles::new();
+        let mut i: usize = 0;
+        while i < key.len() {
+            out.nibbles[2 * i] = key[i] >> 4;
+            out.nibbles[2 * i + 1] = key[i] & 15;
+            i += 1;
+        }
+        out.len = (key.len() * 2) as u8;
+        Some(out)
+    }
+
+    #[total]
+    pub fn from_nibbles(path: &[u8]) -> Option<Nibbles>
+        ensures { result ≡ cond (leb (length path.now) 64 && specs.is_nibbles path.now) (Some path.now) None }
+    {
+        if path.len() > MAX_NIBBLES {
+            return None;
+        }
+        let mut out = Nibbles::new();
+        let mut i: usize = 0;
+        while i < path.len() {
+            if path[i] > 15 {
+                return None;
+            }
+            out.nibbles[i] = path[i];
+            i += 1;
+        }
+        out.len = path.len() as u8;
+        Some(out)
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+        ensures valid { (length self.now ≤ 64) × (specs.is_nibbles self.now ≡ true) }
+    {
+        self.len as usize
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.len == 0
+    }
+
+    #[total]
+    pub fn as_slice(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+        ensures valid { (length self.now ≤ 64) × (specs.is_nibbles self.now ≡ true) }
+    {
+        &self.nibbles[..self.len as usize]
+    }
+
+    pub fn at(&self, index: usize) -> u8
+        total_if { index < length self.now }
+        panics_only_if { length self.now ≤ index }
+        ensures { get_elem? self.now index ≡ Some result }
+        ensures nibble { result < 16 }
+    {
+        self.as_slice()[index]
+    }
+
+    #[total]
+    pub fn push(&mut self, nibble: u8) -> bool
+        ensures { result ≡ (ltb (length self.old) 64 && ltb nibble 16) }
+        ensures state { self.new ≡ cond result (self.old ++ [ nibble ]) self.old }
+    {
+        let len = self.len as usize;
+        if len == MAX_NIBBLES || nibble > 15 {
+            return false;
+        }
+        self.nibbles[len] = nibble;
+        self.len += 1;
+        true
+    }
+
+    #[total]
+    pub fn extend(&mut self, path: &[u8]) -> bool
+        ensures { result ≡ leb (length self.old + length path.now) 64 }
+        ensures state { self.new ≡ cond result (self.old ++ specs.low path.now) self.old }
+    {
+        let len = self.len as usize;
+        if path.len() > MAX_NIBBLES - len {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < path.len() {
+            self.nibbles[len + i] = path[i] & 15;
+            i += 1;
+        }
+        self.len = (len + path.len()) as u8;
+        true
+    }
+}
+
+#[total]
+pub fn joined(head: &[u8], tail: &[u8]) -> Nibbles
+    ensures fits { length head.now + length tail.now ≤ 64 → result ≡ specs.low head.now ++ specs.low tail.now }
+    ensures otherwise {
+        64 < length head.now + length tail.now
+        → result ≡ cond (leb (length head.now) 64) (specs.low head.now) (cond (leb (length tail.now) 64) (specs.low tail.now) [])
+    }
+{
+    let mut out = Nibbles::new();
+    out.extend(head);
+    out.extend(tail);
+    out
+}
+
+#[total]
+pub fn common_prefix_len(left: &[u8], right: &[u8]) -> usize
+    ensures { result ≡ specs.common_prefix left.now right.now }
+{
+    let limit = if left.len() < right.len() { left.len() } else { right.len() };
+    let mut i: usize = 0;
+    while i < limit && left[i] == right[i] {
+        i += 1;
+    }
+    i
+}
+
+#[total]
+pub fn starts_with(path: &[u8], prefix: &[u8]) -> bool
+    ensures { result ≡ specs.starts path.now prefix.now }
+{
+    prefix.len() <= path.len() && common_prefix_len(path, prefix) == prefix.len()
+}
+
+#[total]
+pub fn same_path(left: &[u8], right: &[u8]) -> bool
+    ensures same { result ≡ true → left.now ≡ right.now }
+    ensures differ { result ≡ false → left.now ≢ right.now }
+{
+    left.len() == right.len() && common_prefix_len(left, right) == left.len()
+}
+
+#[total]
+pub fn compare_paths(left: &[u8], right: &[u8]) -> Ordering
+    ensures { result ≡ specs.compare left.now right.now }
+{
+    let shared = common_prefix_len(left, right);
+    if shared < left.len() && shared < right.len() {
+        if left[shared] < right[shared] {
+            return Ordering::Less;
+        }
+        return Ordering::Greater;
+    }
+    if left.len() < right.len() {
+        return Ordering::Less;
+    }
+    if left.len() > right.len() {
+        return Ordering::Greater;
+    }
+    Ordering::Equal
+}
+
+#[total]
+pub fn hex_prefix_len(nibble_count: usize) -> usize
+    ensures { (x : List ℕ) (t : Bool) → length x ≡ nibble_count → result ≡ length (specs.hp x t) }
+{
+    nibble_count / 2 + 1
+}
+
+#[total]
+pub fn hex_prefix_encode(out: &mut Vec<u8>, path: &[u8], leaf: bool)
+    ensures { out.new ≡ out.old ++ specs.hp (specs.low path.now) leaf }
+{
+    let flag: u8 = if leaf { 0x20 } else { 0x00 };
+    let mut i: usize = 0;
+    if path.len() % 2 == 1 {
+        out.push(flag | 0x10 | (path[0] & 15));
+        i = 1;
+    } else {
+        out.push(flag);
+    }
+    while i < path.len() {
+        out.push(((path[i] & 15) << 4) | (path[i + 1] & 15));
+        i += 2;
+    }
+}
+
+#[total]
+pub fn hex_prefix_decode(encoded: &[u8]) -> Option<(Nibbles, bool)>
+    ensures accepted {
+        (x : List ℕ) (t : Bool) → result ≡ Some (x, t)
+        → (encoded.now ≡ specs.hp x t) × (length x ≤ 64) × (specs.is_nibbles x ≡ true)
+    }
+    ensures refused {
+        result ≡ None → (x : List ℕ) (t : Bool) → length x ≤ 64 → specs.is_nibbles x ≡ true
+        → encoded.now ≢ specs.hp x t
+    }
+{
+    if encoded.len() == 0 {
+        return None;
+    }
+    let flag = encoded[0] >> 4;
+    if flag > 3 {
+        return None;
+    }
+    let odd = flag & 1 == 1;
+    let leaf = flag & 2 == 2;
+    let count = (encoded.len() - 1) * 2 + (if odd { 1 } else { 0 });
+    if count > MAX_NIBBLES {
+        return None;
+    }
+    let mut out = Nibbles::new();
+    if odd {
+        out.push(encoded[0] & 15);
+    } else if encoded[0] & 15 != 0 {
+        return None;
+    }
+    let mut i: usize = 1;
+    while i < encoded.len() {
+        out.push(encoded[i] >> 4);
+        out.push(encoded[i] & 15);
+        i += 1;
+    }
+    Some((out, leaf))
+}

@@ -1,0 +1,1492 @@
+-- Facts about what the builder holds, said with the Yellow Paper's functions. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb, max, min, not, refl,
+    take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌,
+    ◌⊎◌
+from native.List use
+    drop_of_length-le, take_of_length-le, elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, lengths, replicate, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.trie.crate.proofs.Nodes use all_embedded_append
+from native.Bits use le-bit_or_right, two-pow-lt-two-pow, two-pow-pos
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.trie.specs.Nodes use all_embedded, branch, embedded, extension, leaf, no_reference, reference
+from Rattle.trie.specs.Paths use common_prefix, hp, is_nibbles, low
+from Rattle.rlp.specs use sequence, string
+from Rattle.trie.specs.Stack use below, capped, ladder
+from Rattle.trie.specs.Builder use Building, Kept, Open, Queued, depths, ends
+from Rattle.trie.specs.Trie use Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
+from Rattle.trie.specs.Root use
+    Adds, Alike, Drops, Flushing, Grown, Held, Holds, Hung, Low, Put, RealAll, RealBut, Shut, all_before, before, blank, bound,
+    depth_of, floor, kid, kin, near, node, ordered, queue_ok, queued, settle, vacant
+
+from Rattle.trie.crate.proofs.Trie use common_prefix_le, sixteen_same
+from Rattle.trie.crate.proofs.Builder use depth_at, take_take
+from Rattle.trie.crate.proofs.Stack use below_at, ladder_at
+from Rattle.trie.crate.proofs.Prefix use
+    all_before_near, all_before_next, before_step, cp_get, cp_self, cp_sym, kin_next, kin_same, kin_shared_ge, kin_whole,
+    n_of_snoc, near_append, near_next, near_none, near_squeeze, near_switch, near_zero, node_branch, node_ext, node_leaf,
+    shared_next, under_kin_other, under_kin_same, under_snoc_other, value_kin_none, value_snoc
+
+pub slice_take : (l : List ℕ) (s len n : ℕ) → s + len ≤ n → take len (drop s (take n l)) ≡ take len (drop s l)
+slice_take [] s len n fits = grind
+slice_take (x ∷ xs) s len zero fits = grind
+slice_take (x ∷ xs) zero zero (suc n) fits = refl
+slice_take (x ∷ xs) zero (suc len) (suc n) fits = grind (slice_take xs zero len n)
+slice_take (x ∷ xs) (suc s) len (suc n) fits = grind (slice_take xs s len n)
+
+pub queued_same : (buf buf' : List ℕ) (n : ℕ) (q : Queued) → q.start + q.len ≤ n → take n buf' ≡ take n buf
+    → queued buf' q ≡ queued buf q
+queued_same buf buf' n q fits same =
+  grind (slice_take buf q.start q.len n fits, slice_take buf' q.start q.len n fits, same)
+
+pub settle_buf : (H : List ℕ → List ℕ) (buf buf' : List ℕ) (n j x : ℕ) (qs : List Queued) (e : List ℕ)
+    → capped n (ends qs) ≡ true → take n buf' ≡ take n buf → settle H buf' j x qs e ≡ settle H buf j x qs e
+settle_buf H buf buf' n j x [] e fits same = refl
+settle_buf H buf buf' n j x (q ∷ qs) e fits same =
+  grind (settle_buf H buf buf' n j x qs, queued_same buf buf' n q, fits, same)
+
+pub settle_snoc : (H : List ℕ → List ℕ) (buf : List ℕ) (j x : ℕ) (qs : List Queued) (q : Queued) (e : List ℕ)
+    → settle H buf j x (qs ++ (q ∷ [])) e
+      ≡ cond (eqb q.frame j && eqb q.nibble x) (reference H (queued buf q)) (settle H buf j x qs e)
+settle_snoc H buf j x [] q e = refl
+settle_snoc H buf j x (p ∷ qs) q e = settle_snoc H buf j x qs q _
+
+pub settle_idle : (H : List ℕ → List ℕ) (buf : List ℕ) (j x : ℕ) (fs : List Open) (live : ℕ) (qs : List Queued)
+    (e : List ℕ) → queue_ok fs live qs ≡ true → (get_or fs j blank).mask ≡ 0 → settle H buf j x qs e ≡ e
+settle_idle H buf j x fs live [] e ok idle = refl
+settle_idle H buf j x fs live (q ∷ qs) e ok idle = grind (settle_idle H buf j x fs live qs e, ok, idle)
+
+pub settle_beyond : (H : List ℕ → List ℕ) (buf : List ℕ) (j x : ℕ) (fs : List Open) (live : ℕ) (qs : List Queued)
+    (e : List ℕ) → queue_ok fs live qs ≡ true → live ≤ j → settle H buf j x qs e ≡ e
+settle_beyond H buf j x fs live [] e ok beyond = refl
+settle_beyond H buf j x fs live (q ∷ qs) e ok beyond = grind (settle_beyond H buf j x fs live qs e, ok, beyond)
+
+pub queue_ok_keep : (fs fs' : List Open) (live live' : ℕ) (qs : List Queued) → queue_ok fs live qs ≡ true
+    → live ≤ live' → ((j : ℕ) → j < live → (get_or fs j blank).mask ≢ 0 → (get_or fs' j blank).mask ≢ 0)
+    → queue_ok fs' live' qs ≡ true
+queue_ok_keep fs fs' live live' [] ok le keep = refl
+queue_ok_keep fs fs' live live' (q ∷ qs) ok le keep =
+  grind (queue_ok_keep fs fs' live live' qs (grind only ok) le keep, ok, le, keep q.frame)
+
+pub queue_ok_snoc : (fs : List Open) (live : ℕ) (qs : List Queued) (q : Queued) → queue_ok fs live qs ≡ true
+    → 32 ≤ q.len → q.frame < live → (get_or fs q.frame blank).mask ≢ 0
+    → queue_ok fs live (qs ++ (q ∷ [])) ≡ true
+queue_ok_snoc fs live [] q ok long inside known = grind (long, inside, known)
+queue_ok_snoc fs live (p ∷ qs) q ok long inside known =
+  grind (queue_ok_snoc fs live qs q (grind only ok) long inside known, ok)
+
+pub queue_ok_pop : (fs : List Open) (live : ℕ) (qs : List Queued) → queue_ok fs live qs ≡ true
+    → (get_or fs (live - 1) blank).mask ≡ 0 → queue_ok fs (live - 1) qs ≡ true
+queue_ok_pop fs live [] ok idle = refl
+queue_ok_pop fs live (q ∷ qs) ok idle = grind (queue_ok_pop fs live qs (grind only ok) idle, ok, idle)
+
+-- The branch of depth d, closed, is what its parent of depth pd holds on the path of the key: c(J, pd + 1) is
+-- that branch, or an extension that leads to it.
+pub closed_node : (H : List ℕ → List ℕ) (A : List Pair) (K V : List ℕ) (i d : ℕ) (kids : ℕ → List ℕ)
+    (value : List ℕ) → i ≤ d → d < length K
+    → shared_with K (kin A K V d) ≡ d
+    → value ≡ value_at d (kin A K V d)
+    → ((x : ℕ) → x < 16
+       → kids x ≡ n_of H (under d x (kin A K V d)) (node H (under d x (kin A K V d)) (suc d)))
+    → node H (kin A K V d) i
+      ≡ cond (ltb i d) (extension (take (d - i) (drop i K)) (reference H (branch (sixteen kids) value)))
+          (branch (sixteen kids) value)
+closed_node H A K V i d kids value lower inside real val each =
+  let M = kin A K V d in
+  let same = sixteen_same kids (λ x. n_of H (under d x M) (node H (under d x M) (suc d))) each in
+  let top : node H M d ≡ branch (sixteen kids) value =
+    grind only (node_branch H (near K d A) K V d real inside, same, val) in
+  let cases : (i < d) ⊎ (i ≡ d) = omega lower in
+  elim cases [
+    inl far ↦ grind (node_ext H (near K d A) K V i d real inside far, top, far)
+  | inr here ↦ grind (top, here)
+  ]
+
+pub closed_child : (H : List ℕ → List ℕ) (A : List Pair) (K V : List ℕ) (pd d : ℕ) (kids : ℕ → List ℕ)
+    (value : List ℕ) → get_or K pd 16 < 16 → pd < d → d < length K
+    → near K (suc pd) A ≡ near K d A
+    → shared_with K (kin A K V d) ≡ d
+    → value ≡ value_at d (kin A K V d)
+    → ((x : ℕ) → x < 16
+       → kids x ≡ n_of H (under d x (kin A K V d)) (node H (under d x (kin A K V d)) (suc d)))
+    → reference H
+        (cond (ltb (suc pd) d)
+          (extension (take (d - suc pd) (drop (suc pd) K)) (reference H (branch (sixteen kids) value)))
+          (branch (sixteen kids) value))
+      ≡ n_of H (under pd (get_or K pd 16) (kin A K V pd))
+          (node H (under pd (get_or K pd 16) (kin A K V pd)) (suc pd))
+closed_child H A K V pd d kids value small lower inside gap real val each =
+  let M = kin A K V d in
+  let same : under pd (get_or K pd 16) (kin A K V pd) ≡ M =
+    under_kin_same A K V pd small ∙ kin_same A K V (suc pd) d gap in
+  let whole = closed_node H A K V (suc pd) d kids value (omega lower) inside real val each in
+  grind only (same, whole, n_of_snoc H (near K d A) (K, V) (node H M (suc pd)))
+
+pub root_node : (H : List ℕ → List ℕ) (A : List Pair) (K V : List ℕ) (d : ℕ) (kids : ℕ → List ℕ)
+    (value : List ℕ) → d < length K
+    → near K 0 A ≡ near K d A
+    → shared_with K (kin A K V d) ≡ d
+    → value ≡ value_at d (kin A K V d)
+    → ((x : ℕ) → x < 16
+       → kids x ≡ n_of H (under d x (kin A K V d)) (node H (under d x (kin A K V d)) (suc d)))
+    → cond (ltb 0 d) (extension (take d (drop 0 K)) (reference H (branch (sixteen kids) value)))
+        (branch (sixteen kids) value)
+      ≡ node H (A ++ ((K, V) ∷ [])) 0
+root_node H A K V d kids value inside gap real val each =
+  let whole = closed_node H A K V 0 d kids value omega inside real val each in
+  let all : kin A K V d ≡ A ++ ((K, V) ∷ []) = sym (kin_same A K V 0 d gap) ∙ kin_whole A K V in
+  grind only (whole, all)
+
+pub floor_same : (old new : Building) (j : ℕ) → ((i : ℕ) → depth_of new i ≡ depth_of old i)
+    → floor new j ≡ floor old j
+floor_same old new zero same = refl
+floor_same old new (suc j) same = grind (same j)
+
+-- A branch is not disturbed by what leaves it alike.
+pub hung_alike : (H : List ℕ → List ℕ) (A : List Pair) (old new : Building) (j skip : ℕ) → Alike H old new
+    → new.key ≡ old.key → new.value ≡ old.value → Hung H A old j skip → Hung H A new j skip
+hung_alike H A old new j skip alike key value hung =
+  let here = alike j in
+  let fl = floor_same old new j (λ i. (alike i).0) in
+  (grind only (hung.0, here.0, fl, key), grind only (hung.1, here.0, here.1, key, value),
+   λ x small other. grind only (hung.2 x small other, here.2 x, here.0, key, value))
+
+-- Nor by a child that is put where the branch is not looked at.
+pub hung_put : (H : List ℕ → List ℕ) (A : List Pair) (old new : Building) (t x0 : ℕ) (e : List ℕ) (j skip : ℕ)
+    → Put H t x0 e old new → new.key ≡ old.key → new.value ≡ old.value → Hung H A old j skip
+    → (j ≢ t) ⊎ (x0 ≡ skip) → Hung H A new j skip
+hung_put H A old new t x0 e j skip put key value hung away =
+  let here = put j in
+  let fl = floor_same old new j (λ i. (put i).0) in
+  (grind only (hung.0, here.0, fl, key), grind only (hung.1, here.0, here.1, key, value),
+   λ x small other.
+     let seen : kid H new j x ≡ kid H old j x = grind (here.2 x, away, other) in
+     grind only (hung.2 x small other, seen, here.0, key, value))
+
+-- The child on the path of the key fills the branch.
+pub hung_fill : (H : List ℕ → List ℕ) (A : List Pair) (old new : Building) (t x0 : ℕ) (e : List ℕ)
+    → Put H t x0 e old new → new.key ≡ old.key → new.value ≡ old.value → Hung H A old t x0
+    → e ≡ n_of H (under (depth_of old t) x0 (kin A old.key old.value (depth_of old t)))
+          (node H (under (depth_of old t) x0 (kin A old.key old.value (depth_of old t))) (suc (depth_of old t)))
+    → Hung H A new t 16
+hung_fill H A old new t x0 e put key value hung filled =
+  let here = put t in
+  let fl = floor_same old new t (λ i. (put i).0) in
+  (grind only (hung.0, here.0, fl, key), grind only (hung.1, here.0, here.1, key, value),
+   λ x small other.
+     let cases : (x ≡ x0) ⊎ (x ≢ x0) = grind in
+     elim cases [
+       inl same ↦
+         let seen : kid H new t x ≡ e = grind (here.2 x, same) in
+         grind only (seen, filled, same, here.0, key, value)
+     | inr differ ↦
+         let seen : kid H new t x ≡ kid H old t x = grind (here.2 x, differ) in
+         grind only (hung.2 x small differ, seen, here.0, key, value)
+     ])
+
+pub hung_skip : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) (j s s' : ℕ) → Hung H A b j s → s ≡ s'
+    → Hung H A b j s'
+hung_skip H A b j s s' hung same = subst (λ skip. Hung H A b j skip) same hung
+
+-- `attach_leaf`: the leaf of the last key goes under the last open branch.
+pub grown_attach : (H : List ℕ → List ℕ) (A : List Pair) (old new : Building) (e : List ℕ)
+    → Grown H A old false → 1 ≤ old.live
+    → Put H (old.live - 1) (get_or old.key (depth_of old (old.live - 1)) 16) e old new
+    → e ≡ reference H (leaf (drop (suc (depth_of old (old.live - 1))) old.key) old.value)
+    → get_or old.key (depth_of old (old.live - 1)) 16 < 16
+    → new.key ≡ old.key → new.value ≡ old.value → new.has_leaf ≡ old.has_leaf → new.hint ≡ old.hint
+    → new.live ≡ old.live → queue_ok new.frames new.live new.queue ≡ true
+    → Grown H A new true
+grown_attach H A old new e grown some put leaf_is small key value has hint live ok =
+  let t = old.live - 1 in
+  let d = depth_of old t in
+  let K = old.key in
+  let V = old.value in
+  let x0 = get_or K d 16 in
+  let none : near K (suc d) A ≡ [] = grind (grown.5 refl, some) in
+  let one : under d x0 (kin A K V d) ≡ ((K, V) ∷ []) = grind (under_kin_same A K V d small, none) in
+  let filled : e ≡ n_of H (under d x0 (kin A K V d)) (node H (under d x0 (kin A K V d)) (suc d)) =
+    grind only (leaf_is, one, node_leaf H K V (suc d), n_of_snoc H [] (K, V) (node H ((K, V) ∷ []) (suc d))) in
+  (grind only (grown.0, has), grind only (grown.1, hint), grind only (grown.2, key), ok,
+   λ j inside.
+     let cases : (j ≡ t) ⊎ (j ≢ t) = grind in
+     elim cases [
+       inl top ↦
+         let mine = hung_skip H A old j _ (get_or K (depth_of old j) 16) (grown.4 j (omega (inside, live))) grind in
+         let was : Hung H A old t x0 = subst (λ i. Hung H A old i (get_or K (depth_of old i) 16)) top mine in
+         let now = hung_fill H A old new t x0 e put key value was filled in
+         hung_skip H A new j 16 _ (subst (λ i. Hung H A new i 16) (sym top) now) (grind (top, live, some))
+     | inr other ↦
+         let was = grown.4 j (omega (inside, live)) in
+         let now = hung_put H A old new t x0 e j _ put key value was (inl other) in
+         hung_skip H A new j _ _ now (grind (other, live, some, (put j).0, key))
+     ],
+   λ never. absurd (grind only never))
+
+-- `link_branch`: a closed branch of depth d goes under the last open branch, which is above it.
+pub grown_link : (H : List ℕ → List ℕ) (A : List Pair) (m n : Building) (d : ℕ) (kids : ℕ → List ℕ)
+    (value e : List ℕ)
+    → ((j : ℕ) → j < m.live → Hung H A m j (get_or m.key (depth_of m j) 16))
+    → 1 ≤ m.live → depth_of m (m.live - 1) < d → d < length m.key
+    → get_or m.key (depth_of m (m.live - 1)) 16 < 16
+    → near m.key (suc (depth_of m (m.live - 1))) A ≡ near m.key d A
+    → shared_with m.key (kin A m.key m.value d) ≡ d
+    → value ≡ value_at d (kin A m.key m.value d)
+    → ((x : ℕ) → x < 16
+       → kids x ≡ n_of H (under d x (kin A m.key m.value d)) (node H (under d x (kin A m.key m.value d)) (suc d)))
+    → Put H (m.live - 1) (get_or m.key (depth_of m (m.live - 1)) 16) e m n
+    → e ≡ reference H
+          (cond (ltb (suc (depth_of m (m.live - 1))) d)
+            (extension (take (d - suc (depth_of m (m.live - 1))) (drop (suc (depth_of m (m.live - 1))) m.key))
+              (reference H (branch (sixteen kids) value)))
+            (branch (sixteen kids) value))
+    → n.key ≡ m.key → n.value ≡ m.value → n.has_leaf ≡ true → n.hint ≡ None → n.live ≡ m.live
+    → all_before A m.key ≡ true → queue_ok n.frames n.live n.queue ≡ true
+    → Grown H A n true
+grown_link H A m n d kids value e hungs some lower inside small gap real val each put e_is key value_same has
+    hint live sorted ok =
+  let t = m.live - 1 in
+  let pd = depth_of m t in
+  let K = m.key in
+  let V = m.value in
+  let x0 = get_or K pd 16 in
+  let filled : e ≡ n_of H (under pd x0 (kin A K V pd)) (node H (under pd x0 (kin A K V pd)) (suc pd)) =
+    e_is ∙ closed_child H A K V pd d kids value small lower inside gap real val each in
+  (has, hint, grind only (sorted, key), ok,
+   λ j in_new.
+     let cases : (j ≡ t) ⊎ (j ≢ t) = grind in
+     elim cases [
+       inl top ↦
+         let was : Hung H A m t x0 =
+           subst (λ i. Hung H A m i (get_or K (depth_of m i) 16)) top (hungs j (omega (in_new, live))) in
+         let now = hung_fill H A m n t x0 e put key value_same was filled in
+         hung_skip H A n j 16 _ (subst (λ i. Hung H A n i 16) (sym top) now) (grind (top, live, some))
+     | inr other ↦
+         let was = hungs j (omega (in_new, live)) in
+         let now = hung_put H A m n t x0 e j _ put key value_same was (inl other) in
+         hung_skip H A n j _ _ now (grind (other, live, some, (put j).0, key))
+     ],
+   λ never. absurd (grind only never))
+
+pub floor_below : (old new : Building) (j : ℕ) → ((i : ℕ) → i < j → depth_of new i ≡ depth_of old i)
+    → floor new j ≡ floor old j
+floor_below old new zero same = refl
+floor_below old new (suc j) same = grind (same j omega)
+
+-- A branch is not disturbed by what changes neither it, nor the branch above it, nor the buffer, nor the queue.
+pub hung_same : (H : List ℕ → List ℕ) (A : List Pair) (old new : Building) (j skip : ℕ)
+    → ((i : ℕ) → i ≤ j → get_or new.frames i blank ≡ get_or old.frames i blank)
+    → new.buf ≡ old.buf → new.queue ≡ old.queue → new.key ≡ old.key → new.value ≡ old.value
+    → Hung H A old j skip → Hung H A new j skip
+hung_same H A old new j skip same buf queue key value hung =
+  let here = same j omega in
+  let fl = floor_below old new j (λ i before. grind (same i (omega before))) in
+  (grind only (hung.0, here, fl, key), grind only (hung.1, here, key, value),
+   λ x small other. grind only (hung.2 x small other, here, buf, queue, key, value))
+
+-- What is known of the branches under the last one once it is popped.
+pub hungs_after_pop : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 : Building) → Grown H A s0 true
+    → Alike H s0 s1 → s1.live + 1 ≡ s0.live → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → (j : ℕ) → j < s1.live → Hung H A s1 j (get_or s1.key (depth_of s1 j) 16)
+hungs_after_pop H A s0 s1 grown alike live key value j inside =
+  let was = grown.4 j (omega (inside, live)) in
+  let now = hung_alike H A s0 s1 j _ alike key value was in
+  hung_skip H A s1 j _ _ now (grind (inside, live, (alike j).0, key))
+
+-- The popped branch: where it starts, its value and its children.
+pub popped_top : (H : List ℕ → List ℕ) (A : List Pair) (s0 : Building) → Grown H A s0 true → 1 ≤ s0.live
+    → (near s0.key (floor s0 (s0.live - 1)) A ≡ near s0.key (depth_of s0 (s0.live - 1)) A)
+      × ((get_or s0.frames (s0.live - 1) blank).value
+         ≡ value_at (depth_of s0 (s0.live - 1)) (kin A s0.key s0.value (depth_of s0 (s0.live - 1))))
+      × ((x : ℕ) → x < 16
+         → kid H s0 (s0.live - 1) x
+           ≡ n_of H (under (depth_of s0 (s0.live - 1)) x (kin A s0.key s0.value (depth_of s0 (s0.live - 1))))
+               (node H (under (depth_of s0 (s0.live - 1)) x (kin A s0.key s0.value (depth_of s0 (s0.live - 1))))
+                 (suc (depth_of s0 (s0.live - 1)))))
+popped_top H A s0 grown some =
+  let top = hung_skip H A s0 (s0.live - 1) _ 16 (grown.4 (s0.live - 1) (omega some)) (grind (some)) in
+  (top.0, top.1, λ x small. top.2 x small (omega small))
+
+-- The loop of `close_to` and of `finish_node`, where the popped branch has a branch above it.
+pub grown_relink : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 s2 : Building) (e : List ℕ)
+    → Grown H A s0 true → 2 ≤ s0.live
+    → shared_with s0.key (kin A s0.key s0.value (depth_of s0 (s0.live - 1))) ≡ depth_of s0 (s0.live - 1)
+    → Alike H s0 s1 → s1.live + 1 ≡ s0.live → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → depth_of s1 (s1.live - 1) < depth_of s0 (s0.live - 1) → depth_of s0 (s0.live - 1) < length s0.key
+    → get_or s0.key (depth_of s1 (s1.live - 1)) 16 < 16
+    → Put H (s1.live - 1) (get_or s1.key (depth_of s1 (s1.live - 1)) 16) e s1 s2
+    → e ≡ reference H
+          (cond (ltb (suc (depth_of s1 (s1.live - 1))) (depth_of s0 (s0.live - 1)))
+            (extension
+              (take (depth_of s0 (s0.live - 1) - suc (depth_of s1 (s1.live - 1)))
+                (drop (suc (depth_of s1 (s1.live - 1))) s1.key))
+              (reference H
+                (branch (sixteen (λ x. kid H s0 (s0.live - 1) x)) (get_or s0.frames (s0.live - 1) blank).value)))
+            (branch (sixteen (λ x. kid H s0 (s0.live - 1) x)) (get_or s0.frames (s0.live - 1) blank).value))
+    → s2.key ≡ s1.key → s2.value ≡ s1.value → s2.has_leaf ≡ true → s2.hint ≡ None → s2.live ≡ s1.live
+    → queue_ok s2.frames s2.live s2.queue ≡ true
+    → Grown H A s2 true
+grown_relink H A s0 s1 s2 e grown two real alike live key value lower inside small put e_is key2 value2 has hint
+    live2 ok =
+  let t = s0.live - 1 in
+  let p = s1.live - 1 in
+  let d = depth_of s0 t in
+  let top = popped_top H A s0 grown (omega two) in
+  let t_is : t ≡ suc p = omega (two, live) in
+  let fl : floor s0 t ≡ suc (depth_of s0 p) = ap (λ i. floor s0 i) t_is in
+  let gap : near s1.key (suc (depth_of s1 p)) A ≡ near s1.key d A = grind only (top.0, fl, (alike p).0, key) in
+  grown_link H A s1 s2 d (λ x. kid H s0 t x) (get_or s0.frames t blank).value e
+    (hungs_after_pop H A s0 s1 grown alike live key value) (omega (two, live)) lower (grind only (inside, key))
+    (grind only (small, key)) gap (grind only (real, key, value)) (grind only (top.1, key, value))
+    (λ x small_x. grind only (top.2 x small_x, key, value)) put e_is key2 value2 has hint live2
+    (grind only (grown.2, key)) ok
+
+pub put_as : (H : List ℕ → List ℕ) (f f' x x' : ℕ) (e : List ℕ) (old new : Building) → Put H f x e old new
+    → f ≡ f' → x ≡ x' → Put H f' x' e old new
+put_as H f f' x x' e old new put same_f same_x =
+  subst (λ i. Put H i x' e old new) same_f (subst (λ y. Put H f y e old new) same_x put)
+
+-- A branch that `push_frame` has just opened at depth s, above a closed branch of depth d, or above the leaf of
+-- the last key (then d is the length of the key).
+pub hung_fresh : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) (j s d fl : ℕ) (qf : List Open) (live : ℕ)
+    → get_or b.frames j blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] }
+    → queue_ok qf live b.queue ≡ true → live ≤ j
+    → floor b j ≡ fl → fl ≤ s → s < d → d ≤ length b.key
+    → near b.key fl A ≡ near b.key d A
+    → Hung H A b j (get_or b.key s 16)
+hung_fresh H A b j s d fl qf live frame ok beyond fl_is low lower inside gap =
+  let K = b.key in
+  let V = b.value in
+  let dep : depth_of b j ≡ s = grind (frame) in
+  let squeeze = near_squeeze K fl s d A low (omega lower) gap in
+  let same = kin_same A K V s d squeeze in
+  (grind only (fl_is, dep, gap, squeeze),
+   grind only (frame, dep, same, value_kin_none A K V s d lower inside),
+   λ x small other.
+     let empty : kid H b j x ≡ no_reference =
+       grind (frame, settle_beyond H b.buf j x qf live b.queue no_reference ok beyond, elements) in
+     let none = under_kin_other A K V s d x lower other in
+     grind only (empty, dep, same, none))
+
+-- The branch that ends the last key, when the next key goes on from it.
+pub hung_end : (H : List ℕ → List ℕ) (A : List Pair) (b : Building) (j fl : ℕ) (qf : List Open) (live : ℕ)
+    → get_or b.frames j blank
+      ≡ record { depth = length b.key; mask = 0; children = replicate 16 []; value = b.value }
+    → queue_ok qf live b.queue ≡ true → live ≤ j
+    → floor b j ≡ fl → fl ≤ length b.key → near b.key fl A ≡ []
+    → Hung H A b j 16
+hung_end H A b j fl qf live frame ok beyond fl_is low none =
+  let K = b.key in
+  let V = b.value in
+  let dep : depth_of b j ≡ length K = grind (frame) in
+  let far = near_none K fl (length K) A low none in
+  let alone : kin A K V (length K) ≡ ((K, V) ∷ []) = grind (far) in
+  (grind only (fl_is, dep, none, far),
+   grind (frame, dep, alone),
+   λ x small other.
+     let empty : kid H b j x ≡ no_reference =
+       grind (frame, settle_beyond H b.buf j x qf live b.queue no_reference ok beyond, elements) in
+     let last : get_or K (length K) 16 ≡ 16 = grind (elements) in
+     let out : under (length K) x ((K, V) ∷ []) ≡ [] = grind (small, last) in
+     grind only (empty, dep, alone, out))
+
+-- The loop of `close_to`, where the popped branch gets a new branch of depth s above it.
+pub grown_relink_fresh : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 s2 s3 : Building) (s : ℕ) (e : List ℕ)
+    → Grown H A s0 true → 1 ≤ s0.live
+    → shared_with s0.key (kin A s0.key s0.value (depth_of s0 (s0.live - 1))) ≡ depth_of s0 (s0.live - 1)
+    → Alike H s0 s1 → s1.live + 1 ≡ s0.live → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → queue_ok s1.frames s1.live s1.queue ≡ true
+    → (s1.live ≡ 0) ⊎ ((1 ≤ s1.live) × (depth_of s1 (s1.live - 1) < s))
+    → s < depth_of s0 (s0.live - 1) → depth_of s0 (s0.live - 1) < length s0.key → get_or s0.key s 16 < 16
+    → s2.live ≡ s1.live + 1 → s2.buf ≡ s1.buf → s2.queue ≡ s1.queue → s2.key ≡ s1.key → s2.value ≡ s1.value
+    → ((j : ℕ) → j < s1.live → get_or s2.frames j blank ≡ get_or s1.frames j blank)
+    → get_or s2.frames s1.live blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] }
+    → Put H (s2.live - 1) (get_or s2.key (depth_of s2 (s2.live - 1)) 16) e s2 s3
+    → e ≡ reference H
+          (cond (ltb (suc s) (depth_of s0 (s0.live - 1)))
+            (extension (take (depth_of s0 (s0.live - 1) - suc s) (drop (suc s) s2.key))
+              (reference H
+                (branch (sixteen (λ x. kid H s0 (s0.live - 1) x)) (get_or s0.frames (s0.live - 1) blank).value)))
+            (branch (sixteen (λ x. kid H s0 (s0.live - 1) x)) (get_or s0.frames (s0.live - 1) blank).value))
+    → s3.key ≡ s2.key → s3.value ≡ s2.value → s3.has_leaf ≡ true → s3.hint ≡ None → s3.live ≡ s2.live
+    → queue_ok s3.frames s3.live s3.queue ≡ true
+    → Grown H A s3 true
+grown_relink_fresh H A s0 s1 s2 s3 s e grown some real alike live key value ok1 above lower inside small live2 buf2
+    queue2 key2 value2 same2 frame put e_is key3 value3 has hint live3 ok3 =
+  let t = s0.live - 1 in
+  let d = depth_of s0 t in
+  let K = s0.key in
+  let top = popped_top H A s0 grown some in
+  let t_is : s1.live ≡ t = omega (some, live) in
+  let top_is : s2.live - 1 ≡ t = omega (some, live, live2) in
+  let frame_t : get_or s2.frames t blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] } =
+    subst (λ i. get_or s2.frames i blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] })
+      t_is frame in
+  let dep : depth_of s2 t ≡ s = grind (frame_t) in
+  let fl2 : floor s2 t ≡ floor s0 t =
+    floor_below s0 s2 t (λ i before. grind (same2 i (omega (before, t_is)), (alike i).0)) in
+  let low : floor s0 t ≤ s =
+    elim above [
+      inl none_open ↦
+        let first : t ≡ 0 = omega (none_open, t_is) in
+        let fl : floor s0 t ≡ 0 = ap (λ i. floor s0 i) first in
+        omega fl
+    | inr shallow ↦
+        let p = s1.live - 1 in
+        let next : t ≡ suc p = omega (shallow.0, t_is, some, live) in
+        let fl : floor s0 t ≡ suc (depth_of s0 p) = ap (λ i. floor s0 i) next in
+        grind (fl, shallow.1, (alike p).0)
+    ] in
+  let keys : s2.key ≡ K = key2 ∙ key in
+  let gap_s2 : near s2.key (floor s0 t) A ≡ near s2.key d A = grind only (top.0, keys) in
+  let fresh = hung_fresh H A s2 t s d (floor s0 t) s1.frames s1.live frame_t (grind only (ok1, queue2))
+    (omega t_is) fl2 low lower (grind (inside, keys)) gap_s2 in
+  let hungs : (j : ℕ) → j < s2.live → Hung H A s2 j (get_or s2.key (depth_of s2 j) 16) =
+    λ j inside_j.
+      let cases : (j ≡ t) ⊎ (j < s1.live) = omega (inside_j, live2, t_is) in
+      elim cases [
+        inl here ↦
+          let mine = hung_skip H A s2 t _ (get_or s2.key (depth_of s2 t) 16) fresh (grind (dep)) in
+          subst (λ i. Hung H A s2 i (get_or s2.key (depth_of s2 i) 16)) (sym here) mine
+      | inr lower_j ↦
+          let was = hungs_after_pop H A s0 s1 grown alike live key value j lower_j in
+          let now = hung_same H A s1 s2 j _ (λ i le. same2 i (omega (le, lower_j))) buf2 queue2 key2 value2 was in
+          hung_skip H A s2 j _ _ now (grind (same2 j lower_j, key2))
+      ] in
+  let gap2 : near s2.key (suc (depth_of s2 (s2.live - 1))) A ≡ near s2.key d A =
+    grind only (near_squeeze K (floor s0 t) (suc s) d A (omega low) (omega lower) top.0, keys, dep, top_is) in
+  grown_link H A s2 s3 d (λ x. kid H s0 t x) (get_or s0.frames t blank).value e hungs (omega live2)
+    (grind (dep, top_is, lower)) (grind (inside, keys)) (grind (small, keys, dep, top_is)) gap2
+    (grind only (real, keys, key2, key, value2, value)) (grind only (top.1, keys, value2, value))
+    (λ x small_x. grind only (top.2 x small_x, keys, value2, value)) put
+    (grind only (e_is, dep, top_is)) key3 value3 has hint live3 (grind only (grown.2, keys)) ok3
+
+pub floor_low : (b : Building) (t s : ℕ) → (t ≡ 0) ⊎ ((1 ≤ t) × (depth_of b (t - 1) < s)) → floor b t ≤ s
+floor_low b t s above =
+  elim above [
+    inl none_open ↦
+      let fl : floor b t ≡ 0 = ap (λ i. floor b i) none_open in
+      omega fl
+  | inr shallow ↦
+      let next : t ≡ suc (t - 1) = omega shallow.0 in
+      let fl : floor b t ≡ suc (depth_of b (t - 1)) = ap (λ i. floor b i) next in
+      omega (fl, shallow.1)
+  ]
+
+-- `push_frame` before the leaf of the last key is attached: a branch where the next key parts from the last.
+pub grown_push : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 : Building) (s : ℕ)
+    → Grown H A s0 false
+    → (s0.live ≡ 0) ⊎ ((1 ≤ s0.live) × (depth_of s0 (s0.live - 1) < s))
+    → s < length s0.key
+    → s1.live ≡ s0.live + 1 → s1.buf ≡ s0.buf → s1.queue ≡ s0.queue → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → s1.has_leaf ≡ s0.has_leaf → s1.hint ≡ s0.hint
+    → ((j : ℕ) → j < s0.live → get_or s1.frames j blank ≡ get_or s0.frames j blank)
+    → get_or s1.frames s0.live blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] }
+    → queue_ok s1.frames s1.live s1.queue ≡ true
+    → Grown H A s1 false
+grown_push H A s0 s1 s grown above inside live buf queue key value has hint same frame ok =
+  let t = s0.live in
+  let K = s0.key in
+  let none : near K (floor s0 t) A ≡ [] = grown.5 refl in
+  let low = floor_low s0 t s above in
+  let fl1 : floor s1 t ≡ floor s0 t = floor_below s0 s1 t (λ i before. grind (same i before)) in
+  let far = near_none K (floor s0 t) (length K) A (omega (low, inside)) none in
+  let fresh = hung_fresh H A s1 t s (length s1.key) (floor s0 t) s0.frames s0.live frame
+    (grind only (grown.3, queue)) omega fl1 low (grind (inside, key)) (grind (key))
+    (grind only (none, far, key)) in
+  let dep : depth_of s1 t ≡ s = grind (frame) in
+  let next : s1.live ≡ suc t = omega live in
+  let top_floor : floor s1 s1.live ≡ suc s = ap (λ i. floor s1 i) next ∙ ap suc dep in
+  (grind only (grown.0, has), grind only (grown.1, hint), grind only (grown.2, key), ok,
+   λ j inside_j.
+     let cases : (j ≡ t) ⊎ (j < t) = omega (inside_j, live) in
+     elim cases [
+       inl here ↦
+         let mine = hung_skip H A s1 t _ (cond (false && eqb (suc t) s1.live) 16 (get_or s1.key (depth_of s1 t) 16))
+           fresh (grind (dep)) in
+         subst (λ i. Hung H A s1 i (cond (false && eqb (suc i) s1.live) 16 (get_or s1.key (depth_of s1 i) 16)))
+           (sym here) mine
+     | inr lower_j ↦
+         let now = hung_same H A s0 s1 j _ (λ i le. same i (omega (le, lower_j))) buf queue key value
+           (grown.4 j lower_j) in
+         hung_skip H A s1 j _ _ now (grind (same j lower_j, key))
+     ],
+   λ _. grind only (near_none K (floor s0 t) (suc s) A (omega low) none, top_floor, key))
+
+-- `push_frame` where the last key ends and the next goes on: a branch with the value of the last key.
+pub grown_push_end : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 : Building)
+    → Grown H A s0 false
+    → (s0.live ≡ 0) ⊎ ((1 ≤ s0.live) × (depth_of s0 (s0.live - 1) < length s0.key))
+    → s1.live ≡ s0.live + 1 → s1.buf ≡ s0.buf → s1.queue ≡ s0.queue → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → s1.has_leaf ≡ s0.has_leaf → s1.hint ≡ s0.hint
+    → ((j : ℕ) → j < s0.live → get_or s1.frames j blank ≡ get_or s0.frames j blank)
+    → get_or s1.frames s0.live blank
+      ≡ record { depth = length s0.key; mask = 0; children = replicate 16 []; value = s0.value }
+    → queue_ok s1.frames s1.live s1.queue ≡ true
+    → Grown H A s1 true
+grown_push_end H A s0 s1 grown above live buf queue key value has hint same frame ok =
+  let t = s0.live in
+  let K = s0.key in
+  let none : near K (floor s0 t) A ≡ [] = grown.5 refl in
+  let low = floor_low s0 t (length K) above in
+  let fl1 : floor s1 t ≡ floor s0 t = floor_below s0 s1 t (λ i before. grind (same i before)) in
+  let last = hung_end H A s1 t (floor s0 t) s0.frames s0.live (grind only (frame, key, value))
+    (grind only (grown.3, queue)) omega fl1 (grind (low, key)) (grind only (none, key)) in
+  (grind only (grown.0, has), grind only (grown.1, hint), grind only (grown.2, key), ok,
+   λ j inside_j.
+     let cases : (j ≡ t) ⊎ (j < t) = omega (inside_j, live) in
+     elim cases [
+       inl here ↦
+         let mine = hung_skip H A s1 t _ (cond (true && eqb (suc t) s1.live) 16 (get_or s1.key (depth_of s1 t) 16))
+           last (grind (live)) in
+         subst (λ i. Hung H A s1 i (cond (true && eqb (suc i) s1.live) 16 (get_or s1.key (depth_of s1 i) 16)))
+           (sym here) mine
+     | inr lower_j ↦
+         let now = hung_same H A s0 s1 j _ (λ i le. same i (omega (le, lower_j))) buf queue key value
+           (grown.4 j lower_j) in
+         hung_skip H A s1 j _ _ now (grind (same j lower_j, key, live, lower_j))
+     ],
+   λ never. absurd (grind only never))
+
+pub grown_first : (H : List ℕ → List ℕ) (n : Building) → n.has_leaf ≡ true → n.hint ≡ None → n.live ≡ 0
+    → n.queue ≡ [] → Grown H [] n false × RealAll [] n
+grown_first H n has hint live queue =
+  ((has, hint, refl, grind (queue), λ j inside. absurd (omega (inside, live)), λ _. refl),
+   λ j inside. absurd (omega (inside, live)))
+
+pub root_leaf : (H : List ℕ → List ℕ) (A : List Pair) (s : Building) → Grown H A s false → s.live ≡ 0
+    → node H (A ++ ((s.key, s.value) ∷ [])) 0 ≡ leaf (drop 0 s.key) s.value
+root_leaf H A s grown live =
+  let fl : floor s s.live ≡ 0 = ap (λ i. floor s i) live in
+  let none : A ≡ [] = grind only (grown.5 refl, fl, near_zero s.key A) in
+  grind only (none, node_leaf H s.key s.value 0)
+
+pub root_top : (H : List ℕ → List ℕ) (A : List Pair) (s : Building) → Grown H A s true → s.live ≡ 1
+    → shared_with s.key (kin A s.key s.value (depth_of s 0)) ≡ depth_of s 0 → depth_of s 0 < length s.key
+    → cond (ltb 0 (depth_of s 0))
+        (extension (take (depth_of s 0) (drop 0 s.key))
+          (reference H (branch (sixteen (λ x. kid H s 0 x)) (get_or s.frames 0 blank).value)))
+        (branch (sixteen (λ x. kid H s 0 x)) (get_or s.frames 0 blank).value)
+      ≡ node H (A ++ ((s.key, s.value) ∷ [])) 0
+root_top H A s grown live real inside =
+  let top0 = hung_skip H A s 0 _ 16 (grown.4 0 (omega live)) (grind (live)) in
+  root_node H A s.key s.value (depth_of s 0) (λ x. kid H s 0 x) (get_or s.frames 0 blank).value inside top0.0 real
+    top0.1 (λ x small. top0.2 x small (omega small))
+
+pub real_all_but : (A : List Pair) (b : Building) (but : ℕ) → RealAll A b → RealBut A b but
+real_all_but A b but all = λ j inside _. all j inside
+
+pub real_keep : (A : List Pair) (old new : Building) (but : ℕ) → RealBut A old but
+    → ((j : ℕ) → depth_of new j ≡ depth_of old j) → new.live ≤ old.live → new.key ≡ old.key
+    → new.value ≡ old.value → RealBut A new but
+real_keep A old new but real same live key value =
+  λ j inside other. grind only (real j (omega (inside, live)) (grind (other, same j)), same j, key, value)
+
+pub real_all_keep : (A : List Pair) (old new : Building) → RealAll A old
+    → ((j : ℕ) → depth_of new j ≡ depth_of old j) → new.live ≤ old.live → new.key ≡ old.key
+    → new.value ≡ old.value → RealAll A new
+real_all_keep A old new real same live key value =
+  λ j inside. grind only (real j (omega (inside, live)), same j, key, value)
+
+pub real_push : (A : List Pair) (old new : Building) (but : ℕ) → RealBut A old but → new.live ≡ old.live + 1
+    → ((j : ℕ) → j < old.live → get_or new.frames j blank ≡ get_or old.frames j blank)
+    → depth_of new old.live ≡ but → new.key ≡ old.key → new.value ≡ old.value → RealBut A new but
+real_push A old new but real live same top key value =
+  λ j inside other.
+    let cases : (j ≡ old.live) ⊎ (j < old.live) = omega (inside, live) in
+    elim cases [
+      inl here ↦ absurd (grind (other, top, here))
+    | inr lower_j ↦ grind only (real j lower_j (grind (other, same j lower_j)), same j lower_j, key, value)
+    ]
+
+-- The next key N takes the place of the last one, K: every branch that stays open is on the path of both.
+pub grown_next : (H : List ℕ → List ℕ) (A : List Pair) (s n : Building) (N W : List ℕ) (sh : ℕ)
+    → Grown H A s true → RealBut A s sh → 1 ≤ s.live → depth_of s (s.live - 1) ≡ sh
+    → ((i j : ℕ) → i < j → j < s.live → depth_of s i < depth_of s j)
+    → common_prefix s.key N ≡ sh → before s.key N ≡ true → sh < length N
+    → n.frames ≡ s.frames → n.live ≡ s.live → n.buf ≡ s.buf → n.queue ≡ s.queue → n.key ≡ N → n.value ≡ W
+    → n.has_leaf ≡ true → n.hint ≡ None
+    → Grown H (A ++ ((s.key, s.value) ∷ [])) n false × RealAll (A ++ ((s.key, s.value) ∷ [])) n
+grown_next H A s n N W sh grown real some top rising cp_is order longer frames live buf queue key value has hint =
+  let K = s.key in
+  let V = s.value in
+  let B : List Pair = A ++ ((K, V) ∷ []) in
+  let t = s.live - 1 in
+  let short : sh ≤ length K = grind (cp_is, common_prefix_le K N) in
+  let deep : (j : ℕ) → j < s.live → (depth_of s j ≤ sh) × (j ≢ t → depth_of s j < sh) =
+    λ j inside.
+      let cases : (j ≡ t) ⊎ (j < t) = omega (inside, some) in
+      elim cases [
+        inl here ↦ (grind (top, here), λ other. absurd (other here))
+      | inr lower_j ↦
+          let below_top = rising j t lower_j (omega some) in
+          (omega (below_top, top), λ _. omega (below_top, top))
+      ] in
+  let floors : (j : ℕ) → j < s.live → floor s j ≤ depth_of s j =
+    λ j inside.
+      let cases : (j ≡ 0) ⊎ (1 ≤ j) = omega in
+      elim cases [
+        inl first ↦
+          let fl : floor s j ≡ 0 = ap (λ i. floor s i) first in
+          omega fl
+      | inr later ↦
+          let next : j ≡ suc (j - 1) = omega later in
+          let fl : floor s j ≡ suc (depth_of s (j - 1)) = ap (λ i. floor s i) next in
+          omega (fl, rising (j - 1) j (omega later) inside)
+      ] in
+  let same_depth : (j : ℕ) → depth_of n j ≡ depth_of s j = λ j. grind (frames) in
+  let hungs : (j : ℕ) → j < n.live
+      → Hung H B n j (cond (false && eqb (suc j) n.live) 16 (get_or n.key (depth_of n j) 16)) =
+    λ j inside_n.
+      let inside : j < s.live = omega (inside_n, live) in
+      let d = depth_of s j in
+      let hung = grown.4 j inside in
+      let close : d ≤ common_prefix K N = omega ((deep j inside).0, cp_is) in
+      let fl = floor_below s n j (λ i _. same_depth i) in
+      let low = floors j inside in
+      let kin_is = kin_next A K V N W d close in
+      let near_fl = near_next A K V N (floor s j) (omega (low, close)) in
+      let near_d = near_next A K V N d close in
+      let mine : Hung H B n j (get_or N d 16) =
+        (grind only (hung.0, fl, same_depth j, near_fl, near_d, key),
+         grind only (hung.1, same_depth j, frames, kin_is, key, value,
+           value_snoc d (kin A K V d) N W (omega ((deep j inside).0, longer))),
+         λ x small other.
+           let seen : kid H n j x ≡ kid H s j x = grind only (frames, buf, queue) in
+           let apart : x ≢ cond (true && eqb (suc j) s.live) 16 (get_or K d 16) =
+             let cases : (j ≡ t) ⊎ (j ≢ t) = grind in
+             elim cases [
+               inl here ↦ grind (here, some, small)
+             | inr lower_j ↦
+                 grind (lower_j, some, inside, other, cp_get K N d (omega ((deep j inside).1 lower_j, cp_is)))
+             ] in
+           grind only (hung.2 x small apart, seen, same_depth j, kin_is, key, value,
+             under_snoc_other d x (kin A K V d) N W other)) in
+      hung_skip H B n j _ _ mine (grind (same_depth j, key)) in
+  let next : s.live ≡ suc t = omega some in
+  let top_floor : floor n n.live ≡ suc sh =
+    ap (λ i. floor n i) (live ∙ next) ∙ ap suc (same_depth t ∙ top) in
+  let none : near N (suc sh) B ≡ [] =
+    grind (near_append N (suc sh) A ((K, V) ∷ []), all_before_near A K N sh grown.2 order cp_is, cp_sym K N,
+      cp_is) in
+  ((has, hint, grind only (all_before_next A K N V grown.2 order, key), grind only (grown.3, frames, live, queue),
+    hungs, λ _. grind only (none, top_floor, key)),
+   λ j inside_n.
+     let inside : j < s.live = omega (inside_n, live) in
+     let d = depth_of s j in
+     let close : d ≤ common_prefix K N = omega ((deep j inside).0, cp_is) in
+     let cases : (d ≡ sh) ⊎ (d ≢ sh) = omega in
+     let parts : (shared_with K (kin A K V d) ≡ d) ⊎ (common_prefix K N ≡ d) =
+       elim cases [
+         inl here ↦ inr (cp_is ∙ sym here)
+       | inr other ↦ inl (real j inside other)
+       ] in
+     grind only (shared_next A K V N W d (omega ((deep j inside).0, short)) close parts, kin_next A K V N W d close,
+       same_depth j, key, value))
+
+pub low_snoc : (bounds : ℕ → ℕ) (qs : List Queued) (q : Queued) → ordered bounds qs ≡ true
+    → q.nibble < bounds q.frame → ordered bounds (qs ++ (q ∷ [])) ≡ true
+low_snoc bounds [] q all small = grind (small)
+low_snoc bounds (p ∷ qs) q all small = grind (low_snoc bounds qs q (grind only all) small, all)
+
+pub low_vacant : (bounds : ℕ → ℕ) (qs : List Queued) (frame nibble : ℕ) → ordered bounds qs ≡ true
+    → bounds frame ≤ nibble → vacant qs frame nibble ≡ true
+low_vacant bounds [] frame nibble all above = refl
+low_vacant bounds (q ∷ qs) frame nibble all above =
+  grind (low_vacant bounds qs frame nibble (grind only all) above, all, above)
+
+pub low_agree : (b1 b2 : ℕ → ℕ) (fs : List Open) (live : ℕ) (qs : List Queued) → queue_ok fs live qs ≡ true
+    → ((j : ℕ) → j < live → b1 j ≤ b2 j) → ordered b1 qs ≡ true → ordered b2 qs ≡ true
+low_agree b1 b2 fs live [] ok le all = refl
+low_agree b1 b2 fs live (q ∷ qs) ok le all =
+  grind (low_agree b1 b2 fs live qs (grind only ok) le (grind only all), ok, all, le q.frame)
+
+pub settle_vacant : (H : List ℕ → List ℕ) (buf : List ℕ) (j x : ℕ) (qs : List Queued) (e : List ℕ)
+    → vacant qs j x ≡ true → settle H buf j x qs e ≡ e
+settle_vacant H buf j x [] e free = refl
+settle_vacant H buf j x (q ∷ qs) e free = grind (settle_vacant H buf j x qs e, free)
+
+pub alike_refl : (H : List ℕ → List ℕ) (b : Building) → Alike H b b
+alike_refl H b = λ j. (refl, refl, λ x. refl)
+
+pub alike_trans : (H : List ℕ → List ℕ) (a b e : Building) → Alike H a b → Alike H b e → Alike H a e
+alike_trans H a b e first second =
+  λ j. ((second j).0 ∙ (first j).0, (second j).1 ∙ (first j).1, λ x. (second j).2 x ∙ (first j).2 x)
+
+pub put_alike : (H : List ℕ → List ℕ) (f x : ℕ) (c : List ℕ) (a b e : Building) → Put H f x c a b → Alike H b e
+    → Put H f x c a e
+put_alike H f x c a b e first second =
+  λ j. ((second j).0 ∙ (first j).0, (second j).1 ∙ (first j).1, λ y. (second j).2 y ∙ (first j).2 y)
+
+pub alike_put : (H : List ℕ → List ℕ) (f x : ℕ) (c : List ℕ) (a b e : Building) → Alike H a b → Put H f x c b e
+    → Put H f x c a e
+alike_put H f x c a b e first second =
+  λ j. ((second j).0 ∙ (first j).0, (second j).1 ∙ (first j).1,
+        λ y. grind only ((second j).2 y, (first j).2 y))
+
+-- The branches and the queue are the same, and the buffer is the same as far as the queued nodes go.
+pub alike_same : (H : List ℕ → List ℕ) (old new : Building) (n : ℕ) → new.frames ≡ old.frames
+    → new.queue ≡ old.queue → capped n (ends old.queue) ≡ true → take n new.buf ≡ take n old.buf
+    → Alike H old new
+alike_same H old new n frames queue fits same =
+  λ j. (grind (frames), grind (frames),
+        λ x. grind only (frames, queue,
+          settle_buf H old.buf new.buf n j x old.queue
+            (embedded (get_or (get_or old.frames j blank).children x [])) fits same))
+
+pub queue_ok_set : (fs : List Open) (live : ℕ) (qs : List Queued) (i : ℕ) (g : Open)
+    → queue_ok fs live qs ≡ true → ((get_or fs i blank).mask ≢ 0 → g.mask ≢ 0)
+    → queue_ok (set fs i g) live qs ≡ true
+queue_ok_set fs live qs i g ok keeps =
+  queue_ok_keep fs (set fs i g) live live qs ok omega
+    (λ j inside known.
+      let cases : ((j ≡ i) × (i < length fs)) ⊎ ((j ≢ i) ⊎ (length fs ≤ i)) = omega in
+      elim cases [
+        inl here ↦ grind (here.0, here.1, known, keeps, elements, lengths)
+      | inr away ↦ grind (away, known, elements, lengths)
+      ])
+
+-- `emit`, where the node is short and goes into the branch as it is.
+pub put_inline : (H : List ℕ → List ℕ) (old new : Building) (frame nibble start : ℕ) (f g : Open) (c : List ℕ)
+    → get_or old.frames frame blank ≡ f → frame < length old.frames → nibble < length f.children
+    → new.frames ≡ set old.frames frame g → g.depth ≡ f.depth → g.value ≡ f.value
+    → g.children ≡ set f.children nibble c
+    → new.queue ≡ old.queue → new.buf ≡ take start old.buf → capped start (ends old.queue) ≡ true
+    → vacant old.queue frame nibble ≡ true
+    → Put H frame nibble (embedded c) old new
+put_inline H old new frame nibble start f g c frame_is inside small frames depth value children queue buf fits free =
+  λ j.
+    let cases : (j ≡ frame) ⊎ (j ≢ frame) = omega in
+    let same_buf : take start new.buf ≡ take start old.buf = grind (buf, take_take old.buf start start omega) in
+    elim cases [
+      inl here ↦
+        let now : get_or new.frames j blank ≡ g = grind (frames, here, inside, elements, lengths) in
+        (grind (now, depth, frame_is, here), grind (now, value, frame_is, here),
+         λ x.
+           let moved = settle_buf H old.buf new.buf start j x old.queue
+             (embedded (get_or g.children x [])) fits same_buf in
+           let split : (x ≡ nibble) ⊎ (x ≢ nibble) = omega in
+           elim split [
+             inl at ↦
+               let child : get_or g.children x [] ≡ c = grind (children, at, small, elements, lengths) in
+               grind (now, queue, moved, child, at, here,
+                 settle_vacant H old.buf j x old.queue (embedded c) (grind only (free, here, at)))
+           | inr off ↦
+               let child : get_or g.children x [] ≡ get_or f.children x [] =
+                 grind (children, off, elements, lengths) in
+               grind (now, queue, moved, child, off, here, frame_is)
+           ])
+    | inr away ↦
+        let now : get_or new.frames j blank ≡ get_or old.frames j blank = grind (frames, away, elements, lengths) in
+        (grind (now), grind (now),
+         λ x.
+           let moved = settle_buf H old.buf new.buf start j x old.queue
+             (embedded (get_or (get_or old.frames j blank).children x [])) fits same_buf in
+           grind (now, queue, moved, away))
+    ]
+
+-- `emit`, where the node is long and waits in the queue to be hashed.
+pub put_queued : (H : List ℕ → List ℕ) (old new : Building) (frame nibble : ℕ) (q : Queued) (f g : Open)
+    → get_or old.frames frame blank ≡ f → frame < length old.frames
+    → new.frames ≡ set old.frames frame g → g.depth ≡ f.depth → g.value ≡ f.value → g.children ≡ f.children
+    → new.queue ≡ old.queue ++ (q ∷ []) → q.frame ≡ frame → q.nibble ≡ nibble → new.buf ≡ old.buf
+    → Put H frame nibble (reference H (queued old.buf q)) old new
+put_queued H old new frame nibble q f g frame_is inside frames depth value children queue q_frame q_nibble buf =
+  λ j.
+    let cases : (j ≡ frame) ⊎ (j ≢ frame) = omega in
+    let kids : (get_or new.frames j blank).children ≡ (get_or old.frames j blank).children =
+      elim cases [
+        inl here ↦ grind (frames, here, inside, elements, lengths, children, frame_is)
+      | inr away ↦ grind (frames, away, elements, lengths)
+      ] in
+    (elim cases [
+       inl here ↦ grind (frames, here, inside, elements, lengths, depth, frame_is)
+     | inr away ↦ grind (frames, away, elements, lengths)
+     ],
+     elim cases [
+       inl here ↦ grind (frames, here, inside, elements, lengths, value, frame_is)
+     | inr away ↦ grind (frames, away, elements, lengths)
+     ],
+     λ x.
+       grind (kids, queue, buf, q_frame, q_nibble,
+         settle_snoc H old.buf j x old.queue q (embedded (get_or (get_or old.frames j blank).children x []))))
+
+pub flush_start : (H : List ℕ → List ℕ) (old : Building) → Flushing H old old.frames old.queue
+flush_start H old = λ j. (refl, refl, λ x. refl)
+
+pub flush_step : (H : List ℕ → List ℕ) (old : Building) (frames frames' : List Open) (rest : List Queued)
+    (q : Queued) (f g : Open) (h : List ℕ)
+    → Flushing H old frames (q ∷ rest) → get_or frames q.frame blank ≡ f → q.frame < length frames
+    → q.nibble < length f.children
+    → frames' ≡ set frames q.frame g → g.depth ≡ f.depth → g.value ≡ f.value
+    → g.children ≡ set f.children q.nibble h
+    → embedded h ≡ reference H (queued old.buf q)
+    → Flushing H old frames' rest
+flush_step H old frames frames' rest q f g h flushing frame_is inside small set_is depth value children hashed =
+  λ j.
+    let was = flushing j in
+    let cases : (j ≡ q.frame) ⊎ (j ≢ q.frame) = omega in
+    elim cases [
+      inl here ↦
+        let now : get_or frames' j blank ≡ g = grind (set_is, here, inside, elements, lengths) in
+        (grind (now, depth, frame_is, here, was.0), grind (now, value, frame_is, here, was.1),
+         λ x.
+           let split : (x ≡ q.nibble) ⊎ (x ≢ q.nibble) = omega in
+           elim split [
+             inl at ↦
+               let child : get_or g.children x [] ≡ h = grind (children, at, small, elements, lengths) in
+               grind (was.2 x, now, child, hashed, at, here)
+           | inr off ↦
+               let child : get_or g.children x [] ≡ get_or f.children x [] =
+                 grind (children, off, elements, lengths) in
+               grind (was.2 x, now, child, off, here, frame_is)
+           ])
+    | inr away ↦
+        let now : get_or frames' j blank ≡ get_or frames j blank = grind (set_is, away, elements, lengths) in
+        (grind (now, was.0), grind (now, was.1), λ x. grind (was.2 x, now, away))
+    ]
+
+pub flush_end : (H : List ℕ → List ℕ) (old new : Building) → Flushing H old new.frames [] → new.queue ≡ []
+    → Alike H old new
+flush_end H old new flushing queue =
+  λ j. ((flushing j).0, (flushing j).1, λ x. grind ((flushing j).2 x, queue))
+
+-- The queue stays in order when the last branch gets its child on the path of the key.
+pub low_fill : (old new : Building) (t : ℕ) → Low old false
+    → Adds t (get_or old.key (depth_of old t) 16) old.queue new.queue
+    → t ≡ old.live - 1 → 1 ≤ old.live → depth_of old t < length old.key
+    → ((j : ℕ) → depth_of new j ≡ depth_of old j) → new.key ≡ old.key → new.live ≡ old.live
+    → queue_ok old.frames old.live old.queue ≡ true
+    → Low new true
+low_fill old new t was adds t_is some inside same key live ok =
+  let wider = low_agree (bound old false) (bound new true) old.frames old.live old.queue ok
+    (λ j in_j. grind (same j, key, live, t_is, inside, some)) was in
+  adds (bound new true) wider (grind (same t, key, live, t_is, inside, some))
+
+pub low_pop : (s0 s1 : Building) → Low s0 true → Drops s0.queue s1.queue
+    → queue_ok s1.frames s1.live s1.queue ≡ true → s1.live + 1 ≡ s0.live
+    → ((j : ℕ) → depth_of s1 j ≡ depth_of s0 j) → s1.key ≡ s0.key → Low s1 false
+low_pop s0 s1 was drops ok live same key =
+  low_agree (bound s0 true) (bound s1 false) s1.frames s1.live s1.queue ok
+    (λ j in_j. grind (same j, key, live, in_j)) (drops (bound s0 true) was)
+
+pub low_push : (s0 s1 : Building) (full : Bool) → Low s0 false → s1.queue ≡ s0.queue
+    → queue_ok s0.frames s0.live s0.queue ≡ true → s1.live ≡ s0.live + 1
+    → ((j : ℕ) → j < s0.live → get_or s1.frames j blank ≡ get_or s0.frames j blank) → s1.key ≡ s0.key
+    → Low s1 full
+low_push s0 s1 full was queue ok live same key =
+  let wider = low_agree (bound s0 false) (bound s1 full) s0.frames s0.live s0.queue ok
+    (λ j in_j. grind (same j in_j, key, live, in_j)) was in
+  grind only (wider, queue)
+
+pub low_next : (s n : Building) (N : List ℕ) (sh : ℕ) → Low s true → 1 ≤ s.live
+    → depth_of s (s.live - 1) ≡ sh → ((i j : ℕ) → i < j → j < s.live → depth_of s i < depth_of s j)
+    → common_prefix s.key N ≡ sh → before s.key N ≡ true
+    → queue_ok s.frames s.live s.queue ≡ true
+    → n.frames ≡ s.frames → n.live ≡ s.live → n.queue ≡ s.queue → n.key ≡ N → Low n false
+low_next s n N sh was some top rising cp_is order ok frames live queue key =
+  let K = s.key in
+  let t = s.live - 1 in
+  let wider = low_agree (bound s true) (bound n false) s.frames s.live s.queue ok
+    (λ j in_j.
+      let cases : (j ≡ t) ⊎ (j < t) = omega (in_j, some) in
+      elim cases [
+        inl here ↦
+          let ends : (sh ≡ length K) ⊎ (sh < length K) = grind (cp_is, common_prefix_le K N) in
+          elim ends [
+            inl at_end ↦ grind (here, top, at_end, some, frames, key)
+          | inr within ↦
+              grind (here, top, within, some, frames, key, cp_is,
+                before_step K N order (grind (cp_is, within)))
+          ]
+      | inr lower_j ↦
+          let below_top = rising j t lower_j (omega some) in
+          grind (lower_j, some, frames, key, cp_get K N (depth_of s j) (omega (below_top, top, cp_is)))
+      ]) was in
+  grind only (wider, queue)
+
+-- What `push_frame` does to the list of branches, on either of its ways.
+pub pushed_fresh : (fs fs' : List Open) (n : ℕ) (g : Open)
+    → ((fs' ≡ fs ++ (g ∷ [])) × (n ≡ length fs)) ⊎ ((fs' ≡ set fs n g) × (n < length fs))
+    → (get_or fs' n blank ≡ g) × ((j : ℕ) → j < n → get_or fs' j blank ≡ get_or fs j blank)
+pushed_fresh fs fs' n g way =
+  elim way [
+    inl grown ↦ (grind (grown.0, grown.1, elements, lengths), λ j inside. grind (grown.0, grown.1, inside, elements, lengths))
+  | inr swapped ↦
+      (grind (swapped.0, swapped.1, elements, lengths), λ j inside. grind (swapped.0, swapped.1, inside, elements, lengths))
+  ]
+
+pub take_one_more : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x
+    → take (suc i) xs ≡ take i xs ++ (x ∷ [])
+take_one_more [] i x found = absurd (grind only found)
+take_one_more (y ∷ ys) zero x found = grind (found)
+take_one_more (y ∷ ys) (suc i) x found = grind (take_one_more ys i x (grind only found))
+
+pub drop_one_more : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x
+    → drop i xs ≡ x ∷ drop (suc i) xs
+drop_one_more [] i x found = absurd (grind only found)
+drop_one_more (y ∷ ys) zero x found = grind (found)
+drop_one_more (y ∷ ys) (suc i) x found = grind (drop_one_more ys i x (grind only found))
+
+pub get_or_at : {A : Type 0} (xs : List A) (i : ℕ) (x d : A) → get_elem? xs i ≡ Some x → get_or xs i d ≡ x
+get_or_at [] i x d found = absurd (grind only found)
+get_or_at (y ∷ ys) zero x d found = grind (found)
+get_or_at (y ∷ ys) (suc i) x d found = grind (get_or_at ys i x d (grind only found))
+
+pub queue_ok_at : (fs : List Open) (live : ℕ) (qs : List Queued) (i : ℕ) (q : Queued)
+    → queue_ok fs live qs ≡ true → get_elem? qs i ≡ Some q
+    → (32 ≤ q.len) × (q.frame < live) × ((get_or fs q.frame blank).mask ≢ 0)
+queue_ok_at fs live [] i q ok found = absurd (grind only found)
+queue_ok_at fs live (p ∷ qs) zero q ok found = (grind (ok, found), grind (ok, found), grind (ok, found))
+queue_ok_at fs live (p ∷ qs) (suc i) q ok found =
+  queue_ok_at fs live qs i q (grind only ok) (grind only found)
+
+-- A hash of 32 bytes in a branch stands for the node that was queued, which has 32 bytes or more.
+pub hashed_ref : (H : List ℕ → List ℕ) (buf : List ℕ) (q : Queued) (h : List ℕ) → length h ≡ 32
+    → h ≡ H (queued buf q) → 32 ≤ q.len → q.start + q.len ≤ length buf
+    → embedded h ≡ reference H (queued buf q)
+hashed_ref H buf q h full is long fits =
+  let size : length (queued buf q) ≡ q.len = omega (lengths, fits) in
+  grind (full, is, long, size, lengths)
+
+pub mask_set : (p n : ℕ) → n < 16 → bit_or p ((1 * (2 ^ (n % (2 ^ 32)))) % (2 ^ 16)) ≢ 0
+mask_set p n few =
+  let small : n % (2 ^ 32) ≡ n = omega (few) in
+  let under : 2 ^ n < 2 ^ 16 = two-pow-lt-two-pow n 16 few in
+  let some : 0 < 2 ^ n = two-pow-pos n in
+  let bit : (1 * (2 ^ (n % (2 ^ 32)))) % (2 ^ 16) ≡ 2 ^ n =
+    subst (λ k. (1 * (2 ^ k)) % (2 ^ 16) ≡ 2 ^ n) (sym small) (omega (under)) in
+  omega (le-bit_or_right p ((1 * (2 ^ (n % (2 ^ 32)))) % (2 ^ 16)), bit, some)
+
+pub low_same : (xs : List ℕ) → is_nibbles xs ≡ true → low xs ≡ xs
+low_same [] ok = refl
+low_same (x ∷ xs) ok = grind (low_same xs (grind only ok), ok)
+
+pub is_nibbles_drop : (xs : List ℕ) (n : ℕ) → is_nibbles xs ≡ true → is_nibbles (drop n xs) ≡ true
+is_nibbles_drop [] n ok = grind
+is_nibbles_drop (x ∷ xs) zero ok = ok
+is_nibbles_drop (x ∷ xs) (suc n) ok = grind (is_nibbles_drop xs n (grind only ok))
+
+pub is_nibbles_take : (xs : List ℕ) (n : ℕ) → is_nibbles xs ≡ true → is_nibbles (take n xs) ≡ true
+is_nibbles_take [] n ok = grind
+is_nibbles_take (x ∷ xs) zero ok = refl
+is_nibbles_take (x ∷ xs) (suc n) ok = grind (is_nibbles_take xs n (grind only ok), ok)
+
+pub nibble_at : (xs : List ℕ) (i : ℕ) → is_nibbles xs ≡ true → i < length xs → get_or xs i 16 < 16
+nibble_at [] i ok inside = absurd (grind)
+nibble_at (x ∷ xs) zero ok inside = grind
+nibble_at (x ∷ xs) (suc i) ok inside = grind (nibble_at xs i (grind only ok) (grind))
+
+pub some_sequence : (payload : List ℕ) → 0 < length (sequence payload)
+some_sequence payload = grind (lengths)
+
+peel : (all : List (List ℕ)) (k : ℕ) → k < length all
+    → all_embedded (take (k + 1) all) ≡ all_embedded (take k all) ++ embedded (get_or all k [])
+peel all k inside =
+  let x = get_or all k [] in
+  let found : get_elem? all k ≡ Some x = get_elem?-eq-get_or all [] inside in
+  let one : all_embedded (x ∷ []) ≡ embedded x = append-nil (embedded x) in
+  grind only (take_next all k found, all_embedded_append (take k all) (x ∷ []), one)
+
+chain : (f h : ℕ → List ℕ) → ((k : ℕ) → k < 16 → h (k + 1) ≡ h k ++ f k) → h 0 ≡ [] → h 16 ≡ sixteen f
+chain f h step start =
+  step 15 (omega) ∙ ap (λ t. t ++ f 15) (
+  step 14 (omega) ∙ ap (λ t. t ++ f 14) (
+  step 13 (omega) ∙ ap (λ t. t ++ f 13) (
+  step 12 (omega) ∙ ap (λ t. t ++ f 12) (
+  step 11 (omega) ∙ ap (λ t. t ++ f 11) (
+  step 10 (omega) ∙ ap (λ t. t ++ f 10) (
+  step 9 (omega) ∙ ap (λ t. t ++ f 9) (
+  step 8 (omega) ∙ ap (λ t. t ++ f 8) (
+  step 7 (omega) ∙ ap (λ t. t ++ f 7) (
+  step 6 (omega) ∙ ap (λ t. t ++ f 6) (
+  step 5 (omega) ∙ ap (λ t. t ++ f 5) (
+  step 4 (omega) ∙ ap (λ t. t ++ f 4) (
+  step 3 (omega) ∙ ap (λ t. t ++ f 3) (
+  step 2 (omega) ∙ ap (λ t. t ++ f 2) (
+  step 1 (omega) ∙ ap (λ t. t ++ f 1) (
+  step 0 (omega) ∙ ap (λ t. t ++ f 0) start
+  )))))))))))))))
+
+pub all_sixteen : (cs : List (List ℕ)) → length cs ≡ 16
+    → all_embedded cs ≡ sixteen (λ x. embedded (get_or cs x []))
+all_sixteen cs full =
+  let short : length cs ≤ 16 = omega (full) in
+  let whole : take 16 cs ≡ cs = take_of_length-le cs short in
+  sym (ap all_embedded whole)
+  ∙ chain (λ x. embedded (get_or cs x [])) (λ k. all_embedded (take k cs))
+      (λ k small. peel cs k (omega (small, full))) refl
+
+pub ladder_gap : (low high i k : ℕ) (xs : List ℕ) (a b : ℕ) → ladder low high xs ≡ true
+    → get_elem? xs i ≡ Some a → get_elem? xs (i + suc k) ≡ Some b → a < b
+ladder_gap low high i k [] a b all first second = absurd (grind only first)
+ladder_gap low high zero k (y ∷ xs) a b all first second =
+  let rest = ladder_at (suc y) high k xs b (grind) (grind (second)) in
+  grind
+ladder_gap low high (suc i) k (y ∷ xs) a b all first second =
+  ladder_gap (suc y) high i k xs a b (grind) (grind only first) (grind (second))
+
+pub depth_in : (b : Building) (i : ℕ) → i < b.live → b.live ≤ length b.frames
+    → get_elem? (depths b) i ≡ Some (depth_of b i)
+depth_in b i inside fits =
+  depth_at b i (get_or b.frames i blank) inside (get_elem?-eq-get_or b.frames blank (omega (inside, fits)))
+
+pub rising : (b : Building) (low high : ℕ) → ladder low high (depths b) ≡ true → b.live ≤ length b.frames
+    → (i j : ℕ) → i < j → j < b.live → depth_of b i < depth_of b j
+rising b low high all fits i j lt inside =
+  let first = depth_in b i (omega (lt, inside)) fits in
+  let second = depth_in b j inside fits in
+  let at : i + suc (j - i - 1) ≡ j = omega (lt) in
+  ladder_gap low high i (j - i - 1) (depths b) (depth_of b i) (depth_of b j) all first
+    (subst (λ k. get_elem? (depths b) k ≡ Some (depth_of b j)) (sym at) second)
+
+pub take_after : (a b : List ℕ) (n : ℕ) → n ≡ length a → take n (a ++ b) ≡ a
+take_after [] b n is = grind
+take_after (x ∷ xs) b zero is = absurd (grind)
+take_after (x ∷ xs) b (suc n) is = grind (take_after xs b n (grind))
+
+pub drop_after : (a b : List ℕ) (n : ℕ) → n ≡ length a → drop n (a ++ b) ≡ b
+drop_after [] b n is = grind
+drop_after (x ∷ xs) b zero is = absurd (grind)
+drop_after (x ∷ xs) b (suc n) is = grind (drop_after xs b n (grind))
+
+pub put_to : (H : List ℕ → List ℕ) (f f' x x' : ℕ) (e e' : List ℕ) (old new new' : Building) → Put H f x e old new
+    → f ≡ f' → x ≡ x' → e ≡ e' → new ≡ new' → Put H f' x' e' old new'
+put_to H f f' x x' e e' old new new' put same_f same_x same_e same_new =
+  subst (λ b. Put H f' x' e' old b) same_new
+    (subst (λ c. Put H f' x' c old new) same_e (put_as H f f' x x' e old new put same_f same_x))
+
+pub adds_as : (f f' x x' : ℕ) (q q' r r' : List Queued) → Adds f x q r → f ≡ f' → x ≡ x' → q ≡ q' → r ≡ r'
+    → Adds f' x' q' r'
+adds_as f f' x x' q q' r r' adds same_f same_x same_q same_r =
+  subst (λ i. Adds i x' q' r') same_f
+    (subst (λ y. Adds f y q' r') same_x
+      (subst (λ s. Adds f x s r') same_q (subst (λ s. Adds f x q s) same_r adds)))
+
+pub put_rebuilt : (H : List ℕ → List ℕ) (old mid new : Building) (start frame x : ℕ) (node : List ℕ)
+    → mid.frames ≡ old.frames → mid.queue ≡ old.queue → capped start (ends old.queue) ≡ true
+    → start ≤ length old.buf → mid.buf ≡ take start old.buf ++ node
+    → Put H frame x (reference H (drop start mid.buf)) mid new
+    → Put H frame x (reference H node) old new
+put_rebuilt H old mid new start frame x node frames queue capped_at fits buf put =
+  let size : start ≡ length (take start old.buf) = grind (lengths, fits) in
+  let front : take start mid.buf ≡ take start old.buf =
+    grind only (buf, take_after (take start old.buf) node start size, take_take old.buf start start (omega)) in
+  let alike = alike_same H old mid start frames queue capped_at front in
+  let back : drop start mid.buf ≡ node = grind only (buf, drop_after (take start old.buf) node start size) in
+  alike_put H frame x (reference H node) old mid new alike
+    (subst (λ bytes. Put H frame x (reference H bytes) mid new) back put)
+
+popped_core : (H : List ℕ → List ℕ) (old mid new : Building) (f : Open)
+    → Alike H old mid → mid.live ≡ old.live → 1 ≤ old.live
+    → capped (length mid.buf) (ends mid.queue) ≡ true
+    → queue_ok mid.frames (mid.live - 1) mid.queue ≡ true
+    → ((x : ℕ) → kid H mid (mid.live - 1) x ≡ embedded (get_or f.children x []))
+    → Drops old.queue mid.queue
+    → get_or mid.frames (mid.live - 1) blank ≡ f → length f.children ≡ 16
+    → new.frames ≡ mid.frames → new.queue ≡ mid.queue → new.live + 1 ≡ mid.live
+    → new.buf ≡ mid.buf ++ branch (all_embedded f.children) f.value
+    → Alike H old new
+      × (queue_ok new.frames new.live new.queue ≡ true)
+      × (drop (length mid.buf) new.buf
+         ≡ branch (sixteen (λ x. kid H old (old.live - 1) x)) (get_or old.frames (old.live - 1) blank).value)
+      × Drops old.queue new.queue
+      × (f.depth ≡ depth_of old (old.live - 1))
+      × (length mid.buf < length new.buf)
+popped_core H old mid new f alike live some capped_at ok kids drops top full frames queue less buf =
+  let whole : length mid.buf ≤ length mid.buf = omega in
+  let front : take (length mid.buf) new.buf ≡ take (length mid.buf) mid.buf =
+    grind only (buf, take_after mid.buf (branch (all_embedded f.children) f.value) (length mid.buf) refl,
+      take_of_length-le mid.buf whole) in
+  let after = alike_same H mid new (length mid.buf) frames queue capped_at front in
+  let back : drop (length mid.buf) new.buf ≡ branch (all_embedded f.children) f.value =
+    grind only (buf, drop_after mid.buf (branch (all_embedded f.children) f.value) (length mid.buf) refl) in
+  let j = old.live - 1 in
+  let at : mid.live - 1 ≡ j = omega (live) in
+  let same = alike j in
+  let same_kids : sixteen (λ x. embedded (get_or f.children x [])) ≡ sixteen (λ x. kid H old j x) =
+    sixteen_same (λ x. embedded (get_or f.children x [])) (λ x. kid H old j x)
+      (λ x small. grind only (kids x, (same.2) x, at)) in
+  let value : f.value ≡ (get_or old.frames j blank).value = grind (top, same.1, at) in
+  let depth : f.depth ≡ depth_of old j = grind (top, same.0, at) in
+  (alike_trans H old mid new alike after,
+   grind (ok, frames, queue, less),
+   grind only (back, all_sixteen f.children full, same_kids, value),
+   (λ bounds ord. subst (λ qs. ordered bounds qs ≡ true) (sym queue) (drops bounds ord)),
+   depth,
+   grind (buf, lengths, some_sequence (all_embedded f.children ++ string f.value)))
+
+pub popped_branch : (H : List ℕ → List ℕ) (old mid new : Building) (f : Open)
+    → queue_ok old.frames old.live old.queue ≡ true → capped (length old.buf) (ends old.queue) ≡ true
+    → 1 ≤ old.live
+    → ((mid.queue ≡ []) × Alike H old mid × (mid.live ≡ old.live))
+      ⊎ ((mid ≡ old) × ((get_or old.frames (old.live - 1) blank).mask ≡ 0))
+    → get_or mid.frames (mid.live - 1) blank ≡ f → length f.children ≡ 16
+    → new.frames ≡ mid.frames → new.queue ≡ mid.queue → new.live + 1 ≡ mid.live
+    → new.buf ≡ mid.buf ++ branch (all_embedded f.children) f.value
+    → Alike H old new
+      × (queue_ok new.frames new.live new.queue ≡ true)
+      × (drop (length mid.buf) new.buf
+         ≡ branch (sixteen (λ x. kid H old (old.live - 1) x)) (get_or old.frames (old.live - 1) blank).value)
+      × Drops old.queue new.queue
+      × (f.depth ≡ depth_of old (old.live - 1))
+      × (length mid.buf < length new.buf)
+popped_branch H old mid new f ok capped_at some way top full frames queue less buf =
+  elim way [
+    inl flushed ↦
+      popped_core H old mid new f flushed.1 flushed.2 some (grind (flushed.0)) (grind (flushed.0))
+        (λ x. grind (flushed.0, top)) (λ bounds ord. grind (flushed.0)) top full frames queue less buf
+  | inr idle ↦
+      let same : old ≡ mid = sym idle.0 in
+      popped_core H old mid new f (subst (λ b. Alike H old b) same (alike_refl H old)) (grind only (idle.0)) some
+        (grind (capped_at, idle.0))
+        (grind (queue_ok_pop old.frames old.live old.queue ok idle.1, idle.0))
+        (λ x. grind (settle_idle H old.buf (old.live - 1) x old.frames old.live old.queue
+          (embedded (get_or (get_or old.frames (old.live - 1) blank).children x [])) ok idle.1, idle.0, top))
+        (λ bounds ord. grind (ord, idle.0)) top full frames queue less buf
+  ]
+
+pub some_leaf : (path value : List ℕ) → 0 < length (leaf path value)
+some_leaf path value = some_sequence (string (hp path true) ++ string value)
+
+pub some_extension : (path child : List ℕ) → 0 < length (extension path child)
+some_extension path child = some_sequence (string (hp path false) ++ child)
+
+ok_pushed : (s0 s1 : Building) → queue_ok s0.frames s0.live s0.queue ≡ true → s1.live ≡ s0.live + 1
+    → s1.queue ≡ s0.queue → ((j : ℕ) → j < s0.live → get_or s1.frames j blank ≡ get_or s0.frames j blank)
+    → queue_ok s1.frames s1.live s1.queue ≡ true
+ok_pushed s0 s1 ok live queue kept =
+  grind (queue_ok_keep s0.frames s1.frames s0.live s1.live s0.queue ok (omega (live))
+    (λ j inside some. subst (λ f. f.mask ≢ 0) (sym (kept j inside)) some), queue)
+
+pub held_push : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 : Building) (s : ℕ)
+    → Grown H A s0 false → RealBut A s0 s → Low s0 false
+    → (s0.live ≡ 0) ⊎ ((1 ≤ s0.live) × (depth_of s0 (s0.live - 1) < s))
+    → s < length s0.key
+    → s1.live ≡ s0.live + 1 → s1.buf ≡ s0.buf → s1.queue ≡ s0.queue → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → s1.has_leaf ≡ s0.has_leaf → s1.hint ≡ s0.hint
+    → ((j : ℕ) → j < s0.live → get_or s1.frames j blank ≡ get_or s0.frames j blank)
+    → get_or s1.frames s0.live blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] }
+    → Grown H A s1 false × RealBut A s1 s × Low s1 false
+held_push H A s0 s1 s grown real low under short live buf queue key value leaf hint kept fresh =
+  let ok1 = ok_pushed s0 s1 grown.3 live queue kept in
+  (grown_push H A s0 s1 s grown under short live buf queue key value leaf hint kept fresh ok1,
+   real_push A s0 s1 s real live kept (grind (fresh)) key value,
+   low_push s0 s1 false low queue grown.3 live kept key)
+
+pub shut_end : (H : List ℕ → List ℕ) (A : List Pair) (s0 s1 : Building)
+    → Grown H A s0 false → RealAll A s0 → Low s0 false
+    → (s0.live ≡ 0) ⊎ ((1 ≤ s0.live) × (depth_of s0 (s0.live - 1) < length s0.key))
+    → s1.live ≡ s0.live + 1 → s1.buf ≡ s0.buf → s1.queue ≡ s0.queue → s1.key ≡ s0.key → s1.value ≡ s0.value
+    → s1.has_leaf ≡ s0.has_leaf → s1.hint ≡ s0.hint
+    → ((j : ℕ) → j < s0.live → get_or s1.frames j blank ≡ get_or s0.frames j blank)
+    → get_or s1.frames s0.live blank
+      ≡ record { depth = length s0.key; mask = 0; children = replicate 16 []; value = s0.value }
+    → Shut H A s1 (length s0.key)
+shut_end H A s0 s1 grown real low under live buf queue key value leaf hint kept fresh =
+  let ok1 = ok_pushed s0 s1 grown.3 live queue kept in
+  (grown_push_end H A s0 s1 grown under live buf queue key value leaf hint kept fresh ok1,
+   real_push A s0 s1 (length s0.key) (real_all_but A s0 (length s0.key) real) live kept (grind (fresh)) key value,
+   low_push s0 s1 true low queue grown.3 live kept key)
+
+pub shut_attach : (H : List ℕ → List ℕ) (A : List Pair) (s1 s2 : Building) (but : ℕ)
+    → Grown H A s1 false → RealBut A s1 but → Low s1 false → 1 ≤ s1.live
+    → depth_of s1 (s1.live - 1) < length s1.key
+    → (vacant s1.queue (s1.live - 1) (get_or s1.key (depth_of s1 (s1.live - 1)) 16) ≡ true
+       → Put H (s1.live - 1) (get_or s1.key (depth_of s1 (s1.live - 1)) 16)
+           (reference H (leaf (drop (suc (depth_of s1 (s1.live - 1))) s1.key) s1.value)) s1 s2
+         × (queue_ok s2.frames s2.live s2.queue ≡ true)
+         × Adds (s1.live - 1) (get_or s1.key (depth_of s1 (s1.live - 1)) 16) s1.queue s2.queue
+         × (get_or s1.key (depth_of s1 (s1.live - 1)) 16 < 16))
+    → s2.key ≡ s1.key → s2.value ≡ s1.value → s2.has_leaf ≡ s1.has_leaf → s2.hint ≡ s1.hint → s2.live ≡ s1.live
+    → Shut H A s2 but
+shut_attach H A s1 s2 but grown real lows some short attach key value has hint live =
+  let t = s1.live - 1 in
+  let x = get_or s1.key (depth_of s1 t) 16 in
+  let le : bound s1 false t ≤ x = grind in
+  let out = attach (low_vacant (bound s1 false) s1.queue t x lows le) in
+  let depths : (j : ℕ) → depth_of s2 j ≡ depth_of s1 j = λ j. ((out.0) j).0 in
+  (grown_attach H A s1 s2 (reference H (leaf (drop (suc (depth_of s1 t)) s1.key) s1.value)) grown some out.0 refl
+     out.3 key value has hint live out.1,
+   real_keep A s1 s2 but real depths (omega (live)) key value,
+   low_fill s1 s2 t lows out.2 refl some short depths key live grown.3)
+
+pub shut_relink : (H : List ℕ → List ℕ) (A : List Pair) (s2 s3 s5 : Building) (but start depth parent pd : ℕ)
+    → Shut H A s2 but → 2 ≤ s2.live
+    → ((i j : ℕ) → i < j → j < s2.live → depth_of s2 i < depth_of s2 j)
+    → depth_of s2 (s2.live - 1) ≢ but → depth_of s2 (s2.live - 1) < length s2.key
+    → Alike H s2 s3 → queue_ok s3.frames s3.live s3.queue ≡ true
+    → drop start s3.buf
+      ≡ branch (sixteen (λ x. kid H s2 (s2.live - 1) x)) (get_or s2.frames (s2.live - 1) blank).value
+    → Drops s2.queue s3.queue → depth ≡ depth_of s2 (s2.live - 1) → s3.live + 1 ≡ s2.live
+    → s3.key ≡ s2.key → s3.value ≡ s2.value
+    → parent ≡ s3.live - 1 → pd ≡ depth_of s3 parent
+    → (vacant s3.queue parent (get_or s3.key pd 16) ≡ true
+       → Put H parent (get_or s3.key pd 16)
+           (reference H
+             (cond (ltb (suc pd) depth)
+               (extension (take (depth - suc pd) (drop (suc pd) s3.key)) (reference H (drop start s3.buf)))
+               (drop start s3.buf)))
+           s3 s5
+         × (queue_ok s5.frames s5.live s5.queue ≡ true)
+         × Adds parent (get_or s3.key pd 16) s3.queue s5.queue
+         × (get_or s3.key pd 16 < 16))
+    → s5.key ≡ s3.key → s5.value ≡ s3.value → s5.has_leaf ≡ true → s5.hint ≡ None → s5.live ≡ s3.live
+    → Shut H A s5 but
+shut_relink H A s2 s3 s5 but start depth parent pd shut two rising other short alike ok3 node drops depth_is live3
+    key3 value3 parent_is pd_is link key5 value5 leaf5 hint5 live5 =
+  let top = s2.live - 1 in
+  let t = s3.live - 1 in
+  let depths3 : (j : ℕ) → depth_of s3 j ≡ depth_of s2 j = λ j. (alike j).0 in
+  let low3 = low_pop s2 s3 shut.2 drops ok3 live3 depths3 key3 in
+  let le : bound s3 false parent ≤ get_or s3.key pd 16 = grind (pd_is) in
+  let out = link (low_vacant (bound s3 false) s3.queue parent (get_or s3.key pd 16) low3 le) in
+  let depths5 : (j : ℕ) → depth_of s5 j ≡ depth_of s3 j = λ j. ((out.0) j).0 in
+  let kids = branch (sixteen (λ x. kid H s2 top x)) (get_or s2.frames top blank).value in
+  let e = reference H
+    (cond (ltb (suc (depth_of s3 t)) (depth_of s2 top))
+      (extension (take (depth_of s2 top - suc (depth_of s3 t)) (drop (suc (depth_of s3 t)) s3.key)) (reference H kids))
+      kids) in
+  let pd_top : pd ≡ depth_of s3 t = grind only (pd_is, parent_is) in
+  let put = put_to H parent t (get_or s3.key pd 16) (get_or s3.key (depth_of s3 t) 16) _ e s3 s5 s5 out.0 parent_is
+    (grind only (pd_top)) (grind only (pd_top, depth_is, node)) refl in
+  let rise : depth_of s3 t < depth_of s2 top =
+    omega (depths3 t, rising t top (omega (live3, two)) (omega (two)), live3) in
+  let real_top = shut.1 top (omega (two)) other in
+  let adds = adds_as parent parent (get_or s3.key pd 16) (get_or s3.key (depth_of s3 parent) 16) s3.queue s3.queue
+    s5.queue s5.queue out.2 refl (grind only (pd_is)) refl refl in
+  (grown_relink H A s2 s3 s5 e shut.0 two real_top alike live3 key3 value3 rise short
+     (grind (out.3, pd_top, key3)) put refl key5 value5 leaf5 hint5 live5 out.1,
+   real_keep A s3 s5 but (real_keep A s2 s3 but shut.1 depths3 (omega (live3)) key3 value3) depths5 (omega (live5))
+     key5 value5,
+   low_fill s3 s5 parent low3 adds parent_is (omega (live3, two))
+     (grind (rise, short, key3, parent_is)) depths5 key5 live5 ok3)
+
+pub shut_relink_fresh : (H : List ℕ → List ℕ) (A : List Pair) (s2 s3 s4 s5 : Building) (s start depth parent : ℕ)
+    → Shut H A s2 s → 1 ≤ s2.live
+    → s < depth_of s2 (s2.live - 1) → depth_of s2 (s2.live - 1) < length s2.key
+    → Alike H s2 s3 → queue_ok s3.frames s3.live s3.queue ≡ true
+    → drop start s3.buf
+      ≡ branch (sixteen (λ x. kid H s2 (s2.live - 1) x)) (get_or s2.frames (s2.live - 1) blank).value
+    → Drops s2.queue s3.queue → depth ≡ depth_of s2 (s2.live - 1) → s3.live + 1 ≡ s2.live
+    → s3.key ≡ s2.key → s3.value ≡ s2.value
+    → (s3.live ≡ 0) ⊎ ((1 ≤ s3.live) × (depth_of s3 (s3.live - 1) < s))
+    → s4.live ≡ s3.live + 1 → s4.buf ≡ s3.buf → s4.queue ≡ s3.queue → s4.key ≡ s3.key → s4.value ≡ s3.value
+    → ((j : ℕ) → j < s3.live → get_or s4.frames j blank ≡ get_or s3.frames j blank)
+    → get_or s4.frames s3.live blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] }
+    → parent ≡ s4.live - 1
+    → (vacant s4.queue parent (get_or s4.key s 16) ≡ true
+       → Put H parent (get_or s4.key s 16)
+           (reference H
+             (cond (ltb (suc s) depth)
+               (extension (take (depth - suc s) (drop (suc s) s4.key)) (reference H (drop start s4.buf)))
+               (drop start s4.buf)))
+           s4 s5
+         × (queue_ok s5.frames s5.live s5.queue ≡ true)
+         × Adds parent (get_or s4.key s 16) s4.queue s5.queue
+         × (get_or s4.key s 16 < 16))
+    → s5.key ≡ s4.key → s5.value ≡ s4.value → s5.has_leaf ≡ true → s5.hint ≡ None → s5.live ≡ s4.live
+    → Shut H A s5 s
+shut_relink_fresh H A s2 s3 s4 s5 s start depth parent shut some deeper short alike ok3 node drops depth_is live3
+    key3 value3 under live4 buf4 queue4 key4 value4 kept fresh parent_is link key5 value5 leaf5 hint5 live5 =
+  let top = s2.live - 1 in
+  let t = s4.live - 1 in
+  let depths3 : (j : ℕ) → depth_of s3 j ≡ depth_of s2 j = λ j. (alike j).0 in
+  let low3 = low_pop s2 s3 shut.2 drops ok3 live3 depths3 key3 in
+  let low4 = low_push s3 s4 false low3 queue4 ok3 live4 kept key4 in
+  let ok4 = ok_pushed s3 s4 ok3 live4 queue4 kept in
+  let d4 : depth_of s4 t ≡ s = grind (fresh, live4) in
+  let le : bound s4 false parent ≤ get_or s4.key s 16 = grind (d4, parent_is) in
+  let out = link (low_vacant (bound s4 false) s4.queue parent (get_or s4.key s 16) low4 le) in
+  let depths5 : (j : ℕ) → depth_of s5 j ≡ depth_of s4 j = λ j. ((out.0) j).0 in
+  let kids = branch (sixteen (λ x. kid H s2 top x)) (get_or s2.frames top blank).value in
+  let e = reference H
+    (cond (ltb (suc s) (depth_of s2 top))
+      (extension (take (depth_of s2 top - suc s) (drop (suc s) s4.key)) (reference H kids))
+      kids) in
+  let put = put_to H parent t (get_or s4.key s 16) (get_or s4.key (depth_of s4 t) 16) _ e s4 s5 s5 out.0 parent_is
+    (grind only (d4)) (grind only (depth_is, node, buf4)) refl in
+  let real_top = shut.1 top (omega (some)) (omega (deeper)) in
+  let real3 = real_keep A s2 s3 s shut.1 depths3 (omega (live3)) key3 value3 in
+  let real4 = real_push A s3 s4 s real3 live4 kept (grind (fresh)) key4 value4 in
+  let adds = adds_as parent parent (get_or s4.key s 16) (get_or s4.key (depth_of s4 parent) 16) s4.queue s4.queue
+    s5.queue s5.queue out.2 refl (grind only (d4, parent_is)) refl refl in
+  (grown_relink_fresh H A s2 s3 s4 s5 s e shut.0 some real_top alike live3 key3 value3 ok3 under deeper short
+     (grind (out.3, key4, key3)) live4 buf4 queue4 key4 value4 kept fresh put refl key5 value5 leaf5 hint5 live5 out.1,
+   real_keep A s4 s5 s real4 depths5 (omega (live5)) key5 value5,
+   low_fill s4 s5 parent low4 adds parent_is (omega (live4))
+     (grind (d4, parent_is, deeper, short, key4, key3)) depths5 key5 live5 ok4)
+
+pub shut_root : (H : List ℕ → List ℕ) (A : List Pair) (s2 : Building) (but depth : ℕ) (popped out : List ℕ)
+    → Shut H A s2 but → s2.live ≡ 1 → depth_of s2 0 ≢ but → depth_of s2 0 < length s2.key
+    → popped ≡ branch (sixteen (λ x. kid H s2 (s2.live - 1) x)) (get_or s2.frames (s2.live - 1) blank).value
+    → depth ≡ depth_of s2 (s2.live - 1)
+    → ((0 < depth) × (out ≡ extension (take depth (drop 0 s2.key)) (reference H popped)))
+      ⊎ ((depth ≡ 0) × (out ≡ popped))
+    → out ≡ node H (A ++ ((s2.key, s2.value) ∷ [])) 0
+shut_root H A s2 but depth popped out shut one other short node depth_is way =
+  let zero_top : s2.live - 1 ≡ 0 = omega (one) in
+  let real_top = shut.1 0 (omega (one)) other in
+  let top = root_top H A s2 shut.0 one real_top short in
+  elim way [
+    inl ext ↦ grind (top, ext.0, ext.1, node, depth_is, zero_top)
+  | inr raw ↦ grind (top, raw.0, raw.1, node, depth_is, zero_top)
+  ]
+
+pub top_under : (b : Building) (n : ℕ) → b.live ≤ length b.frames → below n (depths b) ≡ true
+    → (b.live ≡ 0) ⊎ ((1 ≤ b.live) × (depth_of b (b.live - 1) < n))
+top_under b n fits all =
+  let either : (b.live ≡ 0) ⊎ (1 ≤ b.live) = omega in
+  elim either [
+    inl none ↦ inl none
+  | inr some ↦
+      inr (some, below_at n (b.live - 1) (depths b) (depth_of b (b.live - 1)) all
+        (depth_in b (b.live - 1) (omega (some)) fits))
+  ]
+
+pub top_short : (b : Building) (n : ℕ) → b.live ≤ length b.frames → below n (depths b) ≡ true → 1 ≤ b.live
+    → depth_of b (b.live - 1) < n
+top_short b n fits all some =
+  below_at n (b.live - 1) (depths b) (depth_of b (b.live - 1)) all (depth_in b (b.live - 1) (omega (some)) fits)
+
+-- What `attach_leaf` ensures, after its first two premises.
+abbrev pub Attached : (H : List ℕ → List ℕ) (b n : Building) → Type 0
+Attached H b n =
+  b.hint ≡ None → queue_ok b.frames b.live b.queue ≡ true
+  → vacant b.queue (b.live - 1) (get_or b.key (depth_of b (b.live - 1)) 16) ≡ true
+  → Put H (b.live - 1) (get_or b.key (depth_of b (b.live - 1)) 16)
+      (reference H (leaf (drop (suc (depth_of b (b.live - 1))) b.key) b.value)) b n
+    × (queue_ok n.frames n.live n.queue ≡ true)
+    × Adds (b.live - 1) (get_or b.key (depth_of b (b.live - 1)) 16) b.queue n.queue
+    × (get_or b.key (depth_of b (b.live - 1)) 16 < 16)
+
+-- What `link_branch` ensures, after its first premise.
+abbrev pub Linked : (H : List ℕ → List ℕ) (b n : Building) (start depth parent pd : ℕ) → Type 0
+Linked H b n start depth parent pd =
+  start < length b.buf → parent < b.live → queue_ok b.frames b.live b.queue ≡ true
+  → vacant b.queue parent (get_or b.key pd 16) ≡ true
+  → Put H parent (get_or b.key pd 16)
+      (reference H
+        (cond (ltb (suc pd) depth)
+          (extension (take (depth - suc pd) (drop (suc pd) b.key)) (reference H (drop start b.buf)))
+          (drop start b.buf)))
+      b n
+    × (queue_ok n.frames n.live n.queue ≡ true)
+    × Adds parent (get_or b.key pd 16) b.queue n.queue
+    × (get_or b.key pd 16 < 16)
+
+-- What `pop_branch` ensures, after its premises.
+abbrev pub Taken : (H : List ℕ → List ℕ) (b n : Building) (start depth : ℕ) → Type 0
+Taken H b n start depth =
+  Alike H b n × (queue_ok n.frames n.live n.queue ≡ true)
+  × (drop start n.buf ≡ branch (sixteen (λ x. kid H b (b.live - 1) x)) (get_or b.frames (b.live - 1) blank).value)
+  × Drops b.queue n.queue × (depth ≡ depth_of b (b.live - 1)) × (start < length n.buf)
+
+pub attach_shut : (H : List ℕ → List ℕ) (A : List Pair) (s1 s2 : Building) (but : ℕ)
+    → Grown H A s1 false → RealBut A s1 but → Low s1 false → 1 ≤ s1.live
+    → depth_of s1 (s1.live - 1) < length s1.key
+    → Attached H s1 s2 → Kept s1 s2 → s2.live ≡ s1.live
+    → Shut H A s2 but × (depth_of s2 (s2.live - 1) ≡ depth_of s1 (s1.live - 1))
+attach_shut H A s1 s2 but grown real lows some short attach kept live =
+  let t = s1.live - 1 in
+  let x = get_or s1.key (depth_of s1 t) 16 in
+  let le : bound s1 false t ≤ x = grind in
+  let rest = attach grown.1 grown.3 in
+  let out = rest (low_vacant (bound s1 false) s1.queue t x lows le) in
+  (shut_attach H A s1 s2 but grown real lows some short rest kept.0 kept.1 kept.3 kept.2 live,
+   grind (((out.0) t).0, live))
+
+relink_same : (H : List ℕ → List ℕ) (A : List Pair) (s2 s3 s5 : Building) (but start depth parent pd : ℕ)
+    → Shut H A s2 but → 2 ≤ s2.live
+    → ((i j : ℕ) → i < j → j < s2.live → depth_of s2 i < depth_of s2 j)
+    → depth_of s2 (s2.live - 1) ≢ but → depth_of s2 (s2.live - 1) < length s2.key
+    → Taken H s2 s3 start depth → s3.live + 1 ≡ s2.live → Kept s2 s3
+    → parent ≡ s3.live - 1 → pd ≡ depth_of s3 parent
+    → Linked H s3 s5 start depth parent pd → Kept s3 s5 → s5.live ≡ s3.live
+    → Shut H A s5 but × (depth_of s5 (s5.live - 1) ≡ depth_of s3 (s3.live - 1))
+relink_same H A s2 s3 s5 but start depth parent pd shut two rises other short popped live3 kept3 parent_is pd_is link
+    kept5 live5 =
+  let depths3 : (j : ℕ) → depth_of s3 j ≡ depth_of s2 j = λ j. ((popped.0) j).0 in
+  let low3 = low_pop s2 s3 shut.2 popped.3 popped.1 live3 depths3 kept3.0 in
+  let le : bound s3 false parent ≤ get_or s3.key pd 16 = grind (pd_is) in
+  let rest = link popped.5 (omega (parent_is, live3, two)) popped.1 in
+  let out = rest (low_vacant (bound s3 false) s3.queue parent (get_or s3.key pd 16) low3 le) in
+  let leaf5 : s5.has_leaf ≡ true = grind only (kept5.3, kept3.3, (shut.0).0) in
+  let hint5 : s5.hint ≡ None = grind only (kept5.2, kept3.2, (shut.0).1) in
+  (shut_relink H A s2 s3 s5 but start depth parent pd shut two rises other short popped.0 popped.1 popped.2 popped.3
+     popped.4 live3 kept3.0 kept3.1 parent_is pd_is rest kept5.0 kept5.1 leaf5 hint5 live5,
+   grind (((out.0) (s3.live - 1)).0, live5))
+
+pub relink_shut : (H : List ℕ → List ℕ) (A : List Pair) (s2 s3 y s5 : Building) (but start depth parent pd : ℕ)
+    → Shut H A s2 but → 2 ≤ s2.live
+    → ((i j : ℕ) → i < j → j < s2.live → depth_of s2 i < depth_of s2 j)
+    → depth_of s2 (s2.live - 1) ≢ but → depth_of s2 (s2.live - 1) < length s2.key
+    → Taken H s2 s3 start depth → s3.live + 1 ≡ s2.live → Kept s2 s3
+    → y ≡ s3 → parent ≡ y.live - 1 → pd ≡ depth_of y parent
+    → Linked H y s5 start depth parent pd → Kept y s5 → s5.live ≡ y.live
+    → Shut H A s5 but × (depth_of s5 (s5.live - 1) ≡ depth_of s3 (s3.live - 1))
+relink_shut H A s2 s3 y s5 but start depth parent pd shut two rises other short popped live3 kept3 same parent_is
+    pd_is link kept5 live5 =
+  relink_same H A s2 s3 s5 but start depth parent pd shut two rises other short popped live3 kept3
+    (subst (λ b. parent ≡ b.live - 1) same parent_is) (subst (λ b. pd ≡ depth_of b parent) same pd_is)
+    (subst (λ b. Linked H b s5 start depth parent pd) same link) (subst (λ b. Kept b s5) same kept5)
+    (subst (λ b. s5.live ≡ b.live) same live5)
+
+pub relink_shut_fresh : (H : List ℕ → List ℕ) (A : List Pair) (s2 s3 s4 s5 : Building) (s start depth parent pd : ℕ)
+    → Shut H A s2 s → 1 ≤ s2.live
+    → s < depth_of s2 (s2.live - 1) → depth_of s2 (s2.live - 1) < length s2.key
+    → Taken H s2 s3 start depth → s3.live + 1 ≡ s2.live → Kept s2 s3
+    → (s3.live ≡ 0) ⊎ ((1 ≤ s3.live) × (depth_of s3 (s3.live - 1) < s))
+    → Kept s3 s4 → s4.live ≡ s3.live + 1 → s4.buf ≡ s3.buf → s4.queue ≡ s3.queue
+    → (get_or s4.frames s3.live blank ≡ record { depth = s; mask = 0; children = replicate 16 []; value = [] })
+      × ((j : ℕ) → j < s3.live → get_or s4.frames j blank ≡ get_or s3.frames j blank)
+    → parent ≡ s4.live - 1 → pd ≡ depth_of s4 parent
+    → Linked H s4 s5 start depth parent pd → Kept s4 s5 → s5.live ≡ s4.live
+    → Shut H A s5 s × (depth_of s5 (s5.live - 1) ≡ s)
+relink_shut_fresh H A s2 s3 s4 s5 s start depth parent pd shut some deeper short popped live3 kept3 beneath kept4
+    live4 buf4 queue4 fresh parent_is pd_is link kept5 live5 =
+  let depths3 : (j : ℕ) → depth_of s3 j ≡ depth_of s2 j = λ j. ((popped.0) j).0 in
+  let low3 = low_pop s2 s3 shut.2 popped.3 popped.1 live3 depths3 kept3.0 in
+  let low4 = low_push s3 s4 false low3 queue4 popped.1 live4 fresh.1 kept4.0 in
+  let ok4 = ok_pushed s3 s4 popped.1 live4 queue4 fresh.1 in
+  let d4 : depth_of s4 (s4.live - 1) ≡ s = grind (fresh.0, live4) in
+  let pd_s : pd ≡ s = grind only (pd_is, parent_is, d4) in
+  let linked = subst (λ d. Linked H s4 s5 start depth parent d) pd_s link in
+  let le : bound s4 false parent ≤ get_or s4.key s 16 = grind (d4, parent_is) in
+  let rest = linked (grind only (popped.5, buf4)) (omega (parent_is, live4)) ok4 in
+  let out = rest (low_vacant (bound s4 false) s4.queue parent (get_or s4.key s 16) low4 le) in
+  let leaf5 : s5.has_leaf ≡ true = grind only (kept5.3, kept4.3, kept3.3, (shut.0).0) in
+  let hint5 : s5.hint ≡ None = grind only (kept5.2, kept4.2, kept3.2, (shut.0).1) in
+  (shut_relink_fresh H A s2 s3 s4 s5 s start depth parent shut some deeper short popped.0 popped.1 popped.2 popped.3
+     popped.4 live3 kept3.0 kept3.1 beneath live4 buf4 queue4 kept4.0 kept4.1 fresh.1 fresh.0 parent_is rest kept5.0
+     kept5.1 leaf5 hint5 live5,
+   grind (((out.0) (s4.live - 1)).0, live5, d4))
+
+pub holds_first : (H : List ℕ → List ℕ) (n : Building) (N W : List ℕ) → n.has_leaf ≡ true → n.hint ≡ None
+    → n.live ≡ 0 → n.queue ≡ [] → n.key ≡ N → n.value ≡ W → Holds H ((N, W) ∷ []) n
+holds_first H n N W has hint live queue key value =
+  let first = grown_first H n has hint live queue in
+  let lows : Low n false = grind (queue) in
+  let is : (N, W) ∷ [] ≡ [] ++ ((n.key, n.value) ∷ []) = grind only (key, value) in
+  inr ([], is, (first.0, first.1, lows))
+
+pub holds_next : (H : List ℕ → List ℕ) (J A : List Pair) (old c n : Building) (N W : List ℕ) (sh bottom high : ℕ)
+    → J ≡ A ++ ((old.key, old.value) ∷ []) → c.key ≡ old.key → c.value ≡ old.value
+    → Shut H A c sh → 1 ≤ c.live → depth_of c (c.live - 1) ≡ sh
+    → c.live ≤ length c.frames → ladder bottom high (depths c) ≡ true
+    → common_prefix c.key N ≡ sh → before c.key N ≡ true → sh < length N
+    → n.frames ≡ c.frames → n.live ≡ c.live → n.buf ≡ c.buf → n.queue ≡ c.queue → n.key ≡ N → n.value ≡ W
+    → n.has_leaf ≡ true → n.hint ≡ None
+    → Holds H (J ++ ((N, W) ∷ [])) n
+holds_next H J A old c n N W sh bottom high is key value shut some top fits steps shared order short frames live buf
+    queue key_n value_n has hint =
+  let rises = rising c bottom high steps fits in
+  let next = grown_next H A c n N W sh shut.0 shut.1 some top rises shared order short frames live buf queue key_n
+    value_n has hint in
+  let lows = low_next c n N sh shut.2 some top rises shared order (shut.0).3 frames live queue key_n in
+  let all : A ++ ((c.key, c.value) ∷ []) ≡ J = grind only (is, key, value) in
+  let last : J ++ ((N, W) ∷ []) ≡ J ++ ((n.key, n.value) ∷ []) = grind only (key_n, value_n) in
+  inr (J, last,
+    (subst (λ M. Grown H M n false) all next.0, subst (λ M. RealAll M n) all next.1, lows))
