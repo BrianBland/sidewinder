@@ -10,7 +10,13 @@ use evm::Journal;
 use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
+use evm::Opening;
 use evm::TxEnv;
+use gas::amsterdam_intrinsic;
+use gas::grant;
+use gas::settle;
+use gas::Shape;
+use gas::TX_MAX_TOTAL_GAS;
 use precompiles::BasePrecompiles;
 use u256::U256;
 
@@ -19,6 +25,7 @@ use crate::transaction::checked_add;
 use crate::transaction::evm_spec_for;
 use crate::transaction::times_gas;
 use crate::transaction::BlockContext;
+use crate::transaction::SignatureRecoverer;
 use crate::transaction::TxError;
 use crate::transaction::TX_GAS_LIMIT_CAP;
 
@@ -75,7 +82,12 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
             None => return Err(TxError::UnsupportedFork),
         };
         let context = BlockContext { chain_id: config.chain_id, fork, spec, block, precompiles: BasePrecompiles::new(fork), l1_info: None, ethereum: false };
-        Ok(Simulator { context, natives, machine: Machine::new(spec), journal: Journal::new(db) })
+        Ok(Simulator::over(context, db, natives))
+    }
+
+    pub fn over(context: BlockContext, db: D, natives: &'a N) -> Simulator<'a, D, N> {
+        let machine = Machine::new(context.spec);
+        Simulator { context, natives, machine, journal: Journal::new(db) }
     }
 
     pub fn without_memo(mut self) -> Simulator<'a, D, N> {
@@ -91,6 +103,8 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         let limit = self.context.block.gas_limit;
         if self.context.spec.eip7825_tx_gas_cap && limit > TX_GAS_LIMIT_CAP {
             TX_GAS_LIMIT_CAP
+        } else if self.context.spec.amsterdam && limit > TX_MAX_TOTAL_GAS {
+            TX_MAX_TOTAL_GAS
         } else {
             limit
         }
@@ -107,7 +121,13 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     fn execute(&mut self, call: &Simulation, gas_limit: u64, assume: &[(Address, U256, U256)], writes: Option<&mut Vec<(Address, U256, U256, U256)>>) -> Result<Simulated, TxError> {
         let input = call.input.as_slice();
         let create = call.to.is_none();
-        let intrinsic = intrinsic_gas(&self.context.spec, input, create, 0, 0, 0);
+        let amsterdam = self.context.spec.amsterdam;
+        let intrinsic = if amsterdam {
+            let shape = Shape { is_create: create, to_self: call.to == Some(call.from), moves_value: !call.value.is_zero(), addresses: 0, slots: 0, authorizations: 0 };
+            amsterdam_intrinsic(input, &shape)
+        } else {
+            intrinsic_gas(&self.context.spec, input, create, 0, 0, 0)
+        };
         if gas_limit < intrinsic.standard || gas_limit < intrinsic.floor {
             return Err(TxError::IntrinsicGasAboveLimit);
         }
@@ -150,8 +170,24 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
             block: self.context.block.clone(),
             tx: TxEnv { origin: call.from, gas_price: call.gas_price, blob_hashes: Vec::new() },
         };
-        let message = Message { caller: call.from, to: call.to, value: call.value, input, gas_limit: gas_limit - intrinsic.standard };
-        let result = self.machine.transact(&mut self.journal, &env, &self.context.precompiles, self.natives, &message);
+        let mut message = Message { caller: call.from, to: call.to, value: call.value, input, gas_limit: gas_limit - intrinsic.standard };
+        let result = if amsterdam {
+            let grant = grant(gas_limit, intrinsic.standard);
+            message.gas_limit = grant.execution;
+            let opening = Opening { state_gas: grant.state, authorizations: &[] };
+            self.machine.open(&mut self.journal, &env, &self.context.precompiles, self.natives, &message, &opening, &SignatureRecoverer)
+        } else {
+            self.machine.transact(&mut self.journal, &env, &self.context.precompiles, self.natives, &message)
+        };
+        let spent = |refund: i64| {
+            if amsterdam {
+                let of = |refund: i64| settle(gas_limit, intrinsic.floor, result.gas_left, result.state_gas_left, result.state_gas_used, refund).charged;
+                let used = of(refund);
+                (used, of(0) - used)
+            } else {
+                charged(gas_limit, result.gas_left, refund, intrinsic.floor)
+            }
+        };
         if let Some(writes) = writes {
             self.journal.written_since(own, writes);
         }
@@ -159,11 +195,11 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         self.journal.end_tx();
         Ok(match result.status {
             ExitStatus::Success => {
-                let (gas_used, refund) = charged(gas_limit, result.gas_left, result.gas_refund, intrinsic.floor);
+                let (gas_used, refund) = spent(result.gas_refund);
                 Simulated::Success { gas_used, refund, output: result.output }
             }
             ExitStatus::Revert => {
-                let (gas_used, _) = charged(gas_limit, result.gas_left, 0, intrinsic.floor);
+                let (gas_used, _) = spent(0);
                 Simulated::Revert { gas_used, output: result.output }
             }
             ExitStatus::Halt(reason) => Simulated::Halt { reason },
@@ -209,7 +245,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
                 highest = allowance.low_u64();
             }
         }
-        if self.plain_transfer(call) && highest >= TRANSFER_GAS && self.succeeds(call, TRANSFER_GAS)? {
+        if !self.context.spec.amsterdam && self.plain_transfer(call) && highest >= TRANSFER_GAS && self.succeeds(call, TRANSFER_GAS)? {
             return Ok(Estimate::Gas(TRANSFER_GAS));
         }
         let (gas_used, refund) = match self.run(call, highest)? {

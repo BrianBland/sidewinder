@@ -4,8 +4,12 @@ use crate::system_call;
 use crate::take_touched;
 use crate::AccountWrite;
 use crate::BlockContext;
+use crate::Estimate;
 use crate::GasUse;
 use crate::Room;
+use crate::Simulated;
+use crate::Simulation;
+use crate::Simulator;
 use crate::Speculation;
 use crate::Touched;
 use crate::TxError;
@@ -214,4 +218,30 @@ fn a_block_has_room_for_each_sum_apart() {
     let full = whole.less(GasUse { charged: 0, execution: 50_000_000, state: 0 }, 0);
     assert_eq!(full.admits(&context.spec, 10_000_000, 0), Ok(()));
     assert_eq!(full.admits(&context.spec, 10_000_001, 0), Err(TxError::GasLimitAboveBlockRemainder));
+}
+
+#[test]
+fn an_estimate_pays_for_new_state_and_little_more() {
+    let context = || context(Spec::amsterdam(), COINBASE);
+    let outer = outer_code();
+    let call = |to: Address, value: u64| Simulation { from: SENDER, to: Some(to), value: word(value), input: Vec::new(), gas_price: U256::ZERO };
+    let mut simulator = Simulator::over(context(), state(&outer, &INNER_CODE), &NoNatives);
+    assert_eq!(simulator.gas_cap(), 60_000_000);
+    let [spent, _] = both(&context(), &sent(1_000_000), || state(&outer, &INNER_CODE));
+    match simulator.run(&call(OUTER, 0), 1_000_000) {
+        Ok(Simulated::Success { gas_used, .. }) => assert_eq!(gas_used, spent.gas.charged),
+        other => panic!("{:?}", other),
+    }
+    let enough = match simulator.estimate(&call(OUTER, 0), None) {
+        Ok(Estimate::Gas(gas)) => gas,
+        other => panic!("{:?}", other),
+    };
+    assert!(enough > STATE_OF_A_SLOT && enough < spent.gas.charged * 11 / 10);
+    let succeeds = |gas: u64| both(&context(), &sent(gas), || state(&outer, &INNER_CODE))[1].result.as_ref().is_ok_and(|outcome| outcome.success);
+    assert!(succeeds(enough));
+    assert!(!succeeds(spent.gas.charged - STATE_OF_A_SLOT / 2));
+    match simulator.estimate(&call([0x99; 20], 5), None) {
+        Ok(Estimate::Gas(gas)) => assert!(gas > STATE_OF_AN_ACCOUNT && gas < STATE_OF_AN_ACCOUNT + 40_000),
+        other => panic!("{:?}", other),
+    }
 }
