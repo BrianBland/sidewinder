@@ -384,3 +384,28 @@ fn frames_survive_any_split_and_no_damage() {
         length = length * 3 + 1;
     }
 }
+
+#[test]
+fn skippable_chunks_survive_byte_by_byte_feeding() {
+    let plain = b"hello snappy framed stream";
+    let mut framed: Vec<u8> = Vec::new();
+    encode(plain.as_slice(), &mut framed);
+    let mut stream: Vec<u8> = framed[..10].to_vec();
+    stream.extend_from_slice(&[0x80, 20, 0, 0]);
+    stream.extend_from_slice(&[0xaa; 20]);
+    stream.extend_from_slice(&framed[10..]);
+    assert!(unframed(stream.as_slice(), plain.len(), stream.len()).unwrap() == plain.to_vec());
+    assert!(unframed(stream.as_slice(), plain.len(), 1).unwrap() == plain.to_vec());
+    let mut many: Vec<u8> = framed[..10].to_vec();
+    let mut count: usize = 0;
+    while count < 16 {
+        many.extend_from_slice(&[0x80, 2, 0, 0, 1, 2]);
+        count += 1;
+    }
+    let mut too_many = many.clone();
+    too_many.extend_from_slice(&[0x80, 2, 0, 0, 1, 2]);
+    many.extend_from_slice(&framed[10..]);
+    too_many.extend_from_slice(&framed[10..]);
+    assert!(unframed(many.as_slice(), plain.len(), 1).unwrap() == plain.to_vec());
+    assert!(unframed(too_many.as_slice(), plain.len(), 1) == Err(FrameError::Overlong));
+}

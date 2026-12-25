@@ -97,20 +97,22 @@ impl Decoder {
                 }
             } else if kind < FIRST_SKIPPABLE {
                 return Err(FrameError::Kind);
-            } else {
-                self.skipped += 1;
-                if self.skipped > 16 || length > 256 {
-                    return Err(FrameError::Overlong);
-                }
+            } else if self.skipped >= 16 || length > 256 {
+                return Err(FrameError::Overlong);
             }
             if input.len() - at - 4 < length {
                 break;
             }
             let body = &input[at + 4..at + 4 + length];
-            if !self.named || kind == IDENTIFIER[0] {
+            if !self.named {
                 self.identify(body)?;
             } else if kind == COMPRESSED || kind == PLAIN {
                 self.take(kind, body)?;
+            } else {
+                self.skipped += 1;
+                if kind == IDENTIFIER[0] {
+                    self.identify(body)?;
+                }
             }
             at += 4 + length;
         }
