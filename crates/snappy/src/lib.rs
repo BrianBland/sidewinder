@@ -1,5 +1,6 @@
 mod compress;
 mod decompress;
+pub mod frame;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

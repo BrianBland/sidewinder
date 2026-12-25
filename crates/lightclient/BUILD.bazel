@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "lightclient",
+    const_eval = True,
+    deps = [
+        "@rattle//library/std",
+        "//crates/beacon",
+        "//crates/bls12_381",
+        "//crates/clnet",
+        "//crates/discv5",
+        "//crates/gossipsub",
+        "//crates/keccak",
+        "//crates/multiaddr",
+        "//crates/secp256k1",
+        "//crates/snappy",
+        "//crates/sys",
+    ],
+)
+
+rattle_test(
+    name = "lightclient_test",
+    size = "medium",
+    crate = ":lightclient",
+)

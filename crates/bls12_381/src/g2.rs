@@ -1,6 +1,7 @@
 use crate::constants::{G2_B, G2_GENERATOR_X, G2_GENERATOR_Y, G2_PSI_X, G2_PSI_Y, SEED_MAGNITUDE};
+use crate::fp::{fp_from_be_bytes, fp_is_lexicographically_largest, fp_is_zero};
 use crate::fp2::{
-    fp2_add, fp2_conjugate, fp2_double, fp2_half, fp2_eq, fp2_inv, fp2_is_zero, fp2_mul, fp2_neg,
+    fp2_add, fp2_conjugate, fp2_double, fp2_half, fp2_eq, fp2_inv, fp2_is_zero, fp2_mul, fp2_neg, fp2_sqrt,
     fp2_square, fp2_sub, Fp2, FP2_ONE, FP2_ZERO,
 };
 use crate::scalar::{booth, msm_window_width, scalar_is_zero, seed_digits, signed_window, MSM_BUCKET_THRESHOLD};
@@ -492,4 +493,51 @@ fn g2_batch_buckets(points: &[G2Affine], scalars: &[[u8; 32]], count: usize, wid
         }
     }
     result
+}
+
+pub fn g2_affine_from_compressed(bytes: &[u8; 96]) -> Option<G2Affine> {
+    let flags = bytes[0];
+    if flags & 0x80 == 0 {
+        return None;
+    }
+    if flags & 0x40 != 0 {
+        if flags != 0xc0 {
+            return None;
+        }
+        let mut index: usize = 1;
+        while index < 96 {
+            if bytes[index] != 0 {
+                return None;
+            }
+            index += 1;
+        }
+        return Some(G2_AFFINE_INFINITY);
+    }
+    let mut high = [0u8; 48];
+    let mut low = [0u8; 48];
+    let mut index: usize = 0;
+    while index < 48 {
+        high[index] = bytes[index];
+        low[index] = bytes[48 + index];
+        index += 1;
+    }
+    high[0] = flags & 0x1f;
+    let c1 = match fp_from_be_bytes(&high) {
+        Some(value) => value,
+        None => return None,
+    };
+    let c0 = match fp_from_be_bytes(&low) {
+        Some(value) => value,
+        None => return None,
+    };
+    let x = Fp2 { c0: c0, c1: c1 };
+    let right = fp2_add(&fp2_mul(&fp2_square(&x), &x), &G2_B);
+    let root = match fp2_sqrt(&right) {
+        Some(value) => value,
+        None => return None,
+    };
+    let largest =
+        if fp_is_zero(&root.c1) { fp_is_lexicographically_largest(&root.c0) } else { fp_is_lexicographically_largest(&root.c1) };
+    let y = if largest == (flags & 0x20 != 0) { root } else { fp2_neg(&root) };
+    Some(G2Affine { x: x, y: y, infinity: false })
 }

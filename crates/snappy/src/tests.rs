@@ -1,3 +1,7 @@
+use crate::frame::checksum;
+use crate::frame::encode;
+use crate::frame::Decoder;
+use crate::frame::FrameError;
 use crate::vectors::{ENCODED_CASES, GENERATED_CASES, HAND_CASES, HAND_LARGE_CASES, MALFORMED_CASES};
 use crate::{SnappyError, compress, decompress, decompressed_len, max_compressed_len};
 
@@ -336,5 +340,47 @@ fn round_trips_zero_runs() {
         let mut zeros: Vec<u8> = Vec::new();
         zeros.resize(length, 0u8);
         assert!(round_trips(&zeros), "{}", length);
+    }
+}
+
+fn unframed(input: &[u8], wanted: usize, step: usize) -> Result<Vec<u8>, FrameError> {
+    let mut decoder = Decoder::new(wanted);
+    let mut held: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while at < input.len() && !decoder.is_done() {
+        let end = if at + step > input.len() { input.len() } else { at + step };
+        held.extend_from_slice(&input[at..end]);
+        let used = decoder.feed(held.as_slice())?;
+        held = held[used..].to_vec();
+        at = end;
+    }
+    if decoder.is_done() && held.is_empty() && at == input.len() { Ok(decoder.plain) } else { Err(FrameError::Length) }
+}
+
+#[test]
+fn the_frame_checksum_is_masked_castagnoli() {
+    let mut bytes = [0u8; 32];
+    assert!(checksum(&bytes) == 0x8a91_36aau32.rotate_right(15).wrapping_add(0xa282_ead8));
+    bytes = [0xff; 32];
+    assert!(checksum(&bytes) == 0x62a8_ab43u32.rotate_right(15).wrapping_add(0xa282_ead8));
+    assert!(checksum(b"123456789") == 0xe306_9283u32.rotate_right(15).wrapping_add(0xa282_ead8));
+}
+
+#[test]
+fn frames_survive_any_split_and_no_damage() {
+    let mut length: usize = 1;
+    while length < 200_000 {
+        let plain = generate((length % 4) as u8, length as u64, length);
+        let mut framed: Vec<u8> = Vec::new();
+        encode(plain.as_slice(), &mut framed);
+        assert!(unframed(framed.as_slice(), length, 1000).unwrap() == plain);
+        assert!(unframed(framed.as_slice(), length, framed.len()).unwrap() == plain);
+        assert!(unframed(framed.as_slice(), length + 1, 1000).is_err());
+        assert!(unframed(framed.as_slice(), length - 1, 1000).is_err());
+        assert!(unframed(&framed[..framed.len() - 1], length, 1000).is_err());
+        let place = 10 + (length * 7) % (framed.len() - 10);
+        framed[place] ^= 0x10;
+        assert!(unframed(framed.as_slice(), length, 1000).is_err());
+        length = length * 3 + 1;
     }
 }

@@ -69,7 +69,7 @@ Our own work is under MIT or Apache-2.0 at your option (LICENSE-MIT, LICENSE-APA
 ### c-kzg-4844 and kzg-rs
 - Source: https://github.com/ethereum/c-kzg-4844, `src/trusted_setup.txt` as in the crate `c-kzg` 2.1.8 (SHA-256 `d39b9f2d047cc9dca2de58f264b6a09448ccd34db967881a6713eacacf0f26b7`), and its `tests/verify_kzg_proof` cases as copied in the crate `kzg-rs` 0.2.9 (https://github.com/succinctlabs/kzg-rs).
 - Licence: c-kzg-4844 is Apache-2.0 and has no NOTICE file. kzg-rs is MIT, Copyright (c) 2024 Bhargav Annem.
-- What is here: the 4096 G1 points and one G2 point of the Ethereum KZG ceremony, and tables computed from them (`crates/kzg/src/ceremony.rs`, `constants.rs`, `lines.rs`); a subset of the proof cases (`crates/kzg/src/vectors.rs`).
+- What is here: the G1 points and two G2 points of the Ethereum KZG ceremony, and tables computed from them (`crates/kzg/src/ceremony.rs`, `cells_setup.rs`, `constants.rs`, `lines.rs`); a subset of the proof cases (`crates/kzg/src/vectors.rs`).
 - Changes: points reordered and converted to our field representation; cases re-encoded as precompile inputs.
 
 ### revm
@@ -94,6 +94,12 @@ Our own work is under MIT or Apache-2.0 at your option (LICENSE-MIT, LICENSE-APA
 - Licence: Apache-2.0. The project has no NOTICE file.
 - What is here: message encoding cases from the tests in its `src/rpc.rs` (`crates/discv5/src/vectors.rs`).
 - Changes: transcribed into our vector format.
+
+### eth-clients/hoodi
+- Source: https://github.com/eth-clients/hoodi, commit `766d69ecc412b969d036535df8ef88e30e175113`.
+- Licence: MIT.
+- Notice: Copyright (c) 2025 eth-clients.
+- What is here: the consensus-layer bootnode records (`HOODI` in `crates/clnet/src/ethereum_bootnodes.rs`) and the fork epochs, fork versions and blob schedule of the network (`crates/beacon/src/config.rs`).
 
 ### blst
 - Source: https://github.com/supranational/blst, `bindings/vectors/hash_to_curve/BLS12381G1_XMD_SHA-256_SSWU_NU_.json` and the G2 file beside it. They hold the cases of RFC 9380, appendices J.9.2 and J.10.2.
@@ -156,6 +162,8 @@ These need no notice. They are listed so that the origin of every expected value
 |---|---|---|
 | Ethereum Improvement Proposals | CC0 | Test cases printed in EIP-8, EIP-778, EIP-2124, EIP-6122 and EIP-7607; system contract bytecode of EIP-2935 and EIP-4788; the rules themselves |
 | OP Stack specifications (ethereum-optimism/specs) | CC0 | Derivation, fee and upgrade rules |
+| ethereum/consensus-specs at commit `df787fc2e6dd3d4d7ee11612c9204b76f5da542f`, and its test release | CC0 | The rules of `crates/beacon` and `crates/lightclient`; one light client chain and the custody group cases in their vectors |
+| eth-clients/mainnet and eth-clients/sepolia | CC0; Unlicense | Bootnode records and network configurations (`crates/clnet/src/ethereum_bootnodes.rs`, `crates/beacon/src/config.rs`) |
 | IETF RFCs 6979, 7748, 7932, 8439 and 9380 | Test values of published standards | Vectors of the signature, key exchange, cipher, compression and hash-to-curve code |
 | ethereum/devp2p, `discovery/discv5/discv5-wire-test-vectors.md` at commit `9a2eb4d5b9f652063eb28e55753fb877a311e07d` | A protocol specification; its repository has no licence file | discv5 packet and key derivation vectors |
 | NIST P-256 parameters and CAVS vectors | United States government work | `crates/p256`, `crates/aesgcm` |

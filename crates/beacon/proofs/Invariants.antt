@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beacon.crate.given use rules-signers_in-given
+from Rattle.beacon.specs use signers_in
+from RattleGenerated.Prelude use length, take, ℕ, ◌*◌, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub rules-signers_in {𝓁} : rules-signers_in-given {𝓁, _}
+rules-signers_in = record {
+  loop-index = λ now.
+    (now.index ≤ length now.bits.now) × (now.count ≡ signers_in (take now.index now.bits.now)) × (now.count ≤ 8 * now.index);
+  loop-index-measure = λ now. length now.bits - now.index;
+}

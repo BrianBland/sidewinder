@@ -69,7 +69,7 @@ flowchart TD
 | state | `page` (a page of the store as a sorted map), `record` (the bytes of accounts, small storages and the log's records), `pagemap` (which slot of the pages file a page gets, and the records of a checkpoint), `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
-| consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet` |
+| consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet`; `beacon` (light client rules, blobs from columns) and `lightclient` (its service) |
 | RPC | `http`, `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `annals` (old state values on disk), `meter` (metrics) |
 | testing | `eest`, `evmbench` |
 

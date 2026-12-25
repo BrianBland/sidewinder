@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "snappy",
+    const_eval = True,
     deps = ["@rattle//library/std"],
 )
 

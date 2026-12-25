@@ -1,9 +1,12 @@
-use bls12_381::g2::{g2_affine_in_subgroup, g2_affine_is_on_curve};
+use bls12_381::fp2::fp2_eq;
+use bls12_381::g2::{g2_affine_from_compressed, g2_affine_in_subgroup, g2_affine_is_on_curve};
 use bls12_381::fp::fp_to_be_bytes;
 
+use crate::cells::BYTES_PER_CELL;
 use crate::constants::{POINT_EVALUATION_RETURN, TRUSTED_SETUP_TAU_G2};
+use crate::vectors::{CELL_COMMITMENTS, CELL_POLYNOMIALS, CELL_PROOFS};
 use crate::vectors::{POLYNOMIAL, POLYNOMIAL_COMMITMENT, PRECOMPILE_CASES, ROOT_OF_UNITY, TAU_G2_COMPRESSED, VERIFY_CASES};
-use crate::{execute, point_evaluation_precompile, verify_kzg_proof, Committer};
+use crate::{execute, point_evaluation_precompile, verify_kzg_proof, Cells, Committer};
 use bls12_381::constants::SCALAR_MODULUS_BE;
 use u256::U256;
 
@@ -109,4 +112,79 @@ fn a_commitment_follows_from_the_blob() {
     bent[..32].copy_from_slice(&SCALAR_MODULUS_BE);
     assert!(committer.commit(bent.as_slice()).is_none());
     assert!(committer.commit(&blob[..131040]).is_none());
+}
+
+fn cell_blob(terms: &[[u8; 32]; 3]) -> Vec<u8> {
+    let mut coefficients = vec![[0u8; 32]; 131];
+    coefficients[0] = terms[0];
+    coefficients[65] = terms[1];
+    coefficients[130] = terms[2];
+    evaluations(coefficients.as_slice())
+}
+
+fn cell(extended: &[u8], column: usize) -> &[u8] {
+    &extended[BYTES_PER_CELL * column..BYTES_PER_CELL * column + BYTES_PER_CELL]
+}
+
+#[test]
+fn any_half_of_the_columns_gives_the_blob() {
+    let cells = Cells::new();
+    let blob = cell_blob(&CELL_POLYNOMIALS[0]);
+    let extended = cells.extend(blob.as_slice()).unwrap();
+    assert!(extended[..blob.len()] == blob[..]);
+    let odd: Vec<usize> = (0..64).map(|at| 2 * at + 1).collect();
+    let late: Vec<usize> = (0..64).map(|at| 127 - at).collect();
+    let first: Vec<usize> = (0..64).collect();
+    let mixed: Vec<usize> = (0..64).map(|at| (at * 37 + 11) % 128).collect();
+    for columns in [odd, late, first, mixed] {
+        let recovery = cells.recovery(columns.as_slice()).unwrap();
+        let mut given: Vec<&[u8]> = columns.iter().map(|&column| cell(extended.as_slice(), column)).collect();
+        assert!(cells.blob(&recovery, given.as_slice()).unwrap() == blob);
+        let mut bent = given[17].to_vec();
+        bent[95] ^= 1;
+        given[17] = bent.as_slice();
+        assert!(cells.blob(&recovery, given.as_slice()).is_none_or(|other| other != blob));
+        assert!(cells.blob(&recovery, &given[..63]).is_none());
+    }
+    assert!(cells.recovery([3usize; 64].as_slice()).is_none());
+    assert!(cells.recovery([3usize; 63].as_slice()).is_none());
+}
+
+#[test]
+fn cell_proofs_name_the_bent_column() {
+    let cells = Cells::new();
+    let extended: Vec<Vec<u8>> = CELL_POLYNOMIALS.iter().map(|terms| cells.extend(cell_blob(terms).as_slice()).unwrap()).collect();
+    let commitments: Vec<&[u8]> = CELL_COMMITMENTS.iter().map(|bytes| bytes.as_slice()).collect();
+    for (column, proofs) in CELL_PROOFS {
+        let proofs: Vec<&[u8]> = proofs.iter().map(|bytes| bytes.as_slice()).collect();
+        let mut given: Vec<&[u8]> = extended.iter().map(|all| cell(all.as_slice(), column)).collect();
+        assert!(cells.column_holds(column, given.as_slice(), commitments.as_slice(), proofs.as_slice()));
+        assert!(cells.column_holds(column, &given[1..], &commitments[1..], &proofs[1..]));
+        assert!(!cells.column_holds(column ^ 1, given.as_slice(), commitments.as_slice(), proofs.as_slice()));
+        assert!(!cells.column_holds(column, given.as_slice(), &[commitments[1], commitments[0]], proofs.as_slice()));
+        assert!(!cells.column_holds(column, given.as_slice(), commitments.as_slice(), &[proofs[1], proofs[0]]));
+        assert!(!cells.column_holds(column, given.as_slice(), commitments.as_slice(), &proofs[..1]));
+        let mut bent = given[1].to_vec();
+        bent[2047] ^= 1;
+        given[1] = bent.as_slice();
+        assert!(!cells.column_holds(column, given.as_slice(), commitments.as_slice(), proofs.as_slice()));
+    }
+    assert!(!cells.column_holds(0, &[], &[], &[]));
+}
+
+#[test]
+fn a_compressed_second_group_point_is_read_back() {
+    let point = g2_affine_from_compressed(&TAU_G2_COMPRESSED).unwrap();
+    assert!(fp2_eq(&point.x, &TRUSTED_SETUP_TAU_G2.x) && fp2_eq(&point.y, &TRUSTED_SETUP_TAU_G2.y));
+    let mut other = TAU_G2_COMPRESSED;
+    other[0] ^= 0x20;
+    let mirrored = g2_affine_from_compressed(&other).unwrap();
+    assert!(fp2_eq(&mirrored.x, &point.x) && !fp2_eq(&mirrored.y, &point.y) && g2_affine_is_on_curve(&mirrored));
+    other[0] &= 0x7f;
+    assert!(g2_affine_from_compressed(&other).is_none());
+    let mut infinity = [0u8; 96];
+    infinity[0] = 0xc0;
+    assert!(g2_affine_from_compressed(&infinity).unwrap().infinity);
+    infinity[95] = 1;
+    assert!(g2_affine_from_compressed(&infinity).is_none());
 }

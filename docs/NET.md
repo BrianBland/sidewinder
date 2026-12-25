@@ -1,6 +1,6 @@
 # NET
 
-Machine-oriented. Live networking state of `clnet` (libp2p CL) and `elnet` (devp2p EL). Measured 2026-12-18 from a NATed host (outbound only), rustc stand-in release builds.
+Machine-oriented. Live networking state of `clnet` (libp2p CL) and `elnet` (devp2p EL). Ethereum's own beacon chain, which uses the same `clnet` swarm, is in [BEACON.md](BEACON.md). Measured 2026-12-18 from a NATed host (outbound only), rustc stand-in release builds.
 
 ## Protocols implemented
 

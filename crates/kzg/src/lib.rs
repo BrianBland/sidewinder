@@ -1,5 +1,8 @@
 mod blob;
+pub mod cells;
+mod cells_setup;
 mod ceremony;
+mod field;
 mod lines;
 pub mod constants;
 
@@ -21,6 +24,7 @@ use crate::constants::{
 };
 
 pub use crate::blob::{Committer, BYTES_PER_BLOB};
+pub use crate::cells::Cells;
 
 pub const POINT_EVALUATION_ADDRESS: u8 = 0x0a;
 

@@ -3,6 +3,11 @@ use discv5::EnrError;
 use multiaddr::PeerId;
 
 pub const OPSTACK_KEY: &[u8] = b"opstack";
+pub const FORK_KEY: &[u8] = b"eth2";
+pub const NEXT_FORK_KEY: &[u8] = b"nfd";
+pub const CUSTODY_KEY: &[u8] = b"cgc";
+pub const ATTESTATION_KEY: &[u8] = b"attnets";
+pub const SYNC_KEY: &[u8] = b"syncnets";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpStack {
@@ -56,8 +61,56 @@ pub fn peer_id(record: &Enr) -> Option<PeerId> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chain {
+    OpStack(u64),
+    Beacon(BeaconChain),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeaconChain {
+    pub fork_id: [u8; 16],
+    pub next_digest: [u8; 4],
+    pub custody: u64,
+}
+
+pub fn weight(record: &Enr) -> u64 {
+    match record.get_bytes(CUSTODY_KEY) {
+        Some(value) => {
+            let mut total: u64 = 0;
+            let mut index: usize = 0;
+            while index < value.len() && index < 8 {
+                total = total << 8 | value[index] as u64;
+                index += 1;
+            }
+            total
+        }
+        None => 0,
+    }
+}
+
+fn is_on(record: &Enr, chain: &Chain) -> bool {
+    match chain {
+        Chain::OpStack(chain_id) => is_chain(record, *chain_id),
+        Chain::Beacon(beacon) => match record.get_bytes(FORK_KEY) {
+            Some(value) => {
+                value.len() == 16
+                    && value[0] == beacon.fork_id[0]
+                    && value[1] == beacon.fork_id[1]
+                    && value[2] == beacon.fork_id[2]
+                    && value[3] == beacon.fork_id[3]
+            }
+            None => false,
+        },
+    }
+}
+
 pub fn dialable(record: &Enr, chain_id: u64) -> Option<Dialable> {
-    if !is_chain(record, chain_id) {
+    dialable_on(record, &Chain::OpStack(chain_id))
+}
+
+pub fn dialable_on(record: &Enr, chain: &Chain) -> Option<Dialable> {
+    if !is_on(record, chain) {
         return None;
     }
     let ip = match record.ip4() {
@@ -78,38 +131,63 @@ pub fn dialable(record: &Enr, chain_id: u64) -> Option<Dialable> {
     Some(Dialable { node_id: *record.node_id(), peer: peer, ip: ip, port: port })
 }
 
+fn wrapped(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    rlp::encode_bytes(&mut out, bytes);
+    out
+}
+
+fn wrapped_number(value: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    rlp::encode_u64(&mut out, value);
+    out
+}
+
 pub fn sign_local(
     secret: &[u8; 32],
     seq: u64,
-    chain_id: u64,
+    chain: &Chain,
     address: Option<([u8; 4], u16, u16)>,
 ) -> Result<Enr, EnrError> {
-    let mut opstack_plain: Vec<u8> = Vec::new();
-    encode_opstack(chain_id, &mut opstack_plain);
-    let mut opstack_value: Vec<u8> = Vec::new();
-    rlp::encode_bytes(&mut opstack_value, opstack_plain.as_slice());
-    match address {
-        None => Enr::sign(secret, seq, &[(OPSTACK_KEY, opstack_value.as_slice())]),
-        Some((ip, udp, tcp)) => {
-            let mut ip_value: Vec<u8> = Vec::new();
-            rlp::encode_bytes(&mut ip_value, ip.as_slice());
-            let mut udp_value: Vec<u8> = Vec::new();
-            rlp::encode_u64(&mut udp_value, udp as u64);
-            let mut tcp_value: Vec<u8> = Vec::new();
-            rlp::encode_u64(&mut tcp_value, tcp as u64);
-            let ip_key: &[u8] = b"ip";
-            let udp_key: &[u8] = b"udp";
-            let tcp_key: &[u8] = b"tcp";
-            Enr::sign(
-                secret,
-                seq,
-                &[
-                    (ip_key, ip_value.as_slice()),
-                    (OPSTACK_KEY, opstack_value.as_slice()),
-                    (tcp_key, tcp_value.as_slice()),
-                    (udp_key, udp_value.as_slice()),
-                ],
-            )
+    let mut names: Vec<&[u8]> = Vec::new();
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    if let Chain::Beacon(beacon) = chain {
+        names.push(ATTESTATION_KEY);
+        values.push(wrapped([0u8; 8].as_slice()));
+        names.push(CUSTODY_KEY);
+        values.push(wrapped_number(beacon.custody));
+        names.push(FORK_KEY);
+        values.push(wrapped(beacon.fork_id.as_slice()));
+    }
+    if let Some((ip, _, _)) = address {
+        names.push(b"ip");
+        values.push(wrapped(ip.as_slice()));
+    }
+    match chain {
+        Chain::OpStack(chain_id) => {
+            let mut plain: Vec<u8> = Vec::new();
+            encode_opstack(*chain_id, &mut plain);
+            names.push(OPSTACK_KEY);
+            values.push(wrapped(plain.as_slice()));
+        }
+        Chain::Beacon(beacon) => {
+            names.push(NEXT_FORK_KEY);
+            values.push(wrapped(beacon.next_digest.as_slice()));
+            names.push(SYNC_KEY);
+            values.push(wrapped([0u8; 1].as_slice()));
         }
     }
+    if let Some((_, udp, tcp)) = address {
+        names.push(b"tcp");
+        values.push(wrapped_number(tcp as u64));
+        names.push(b"udp");
+        values.push(wrapped_number(udp as u64));
+    }
+    let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(names.len());
+    let mut index: usize = 0;
+    while index < names.len() {
+        pairs.push((names[index], values[index].as_slice()));
+        index += 1;
+    }
+    Enr::sign(secret, seq, pairs.as_slice())
 }

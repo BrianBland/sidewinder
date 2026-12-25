@@ -33,7 +33,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 36 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
-| Unit tests: official vectors and vectors made by generators kept beside each crate | 86 crates | `python3 -I tools/rustc_check.py` |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 92 crates | `python3 -I tools/rustc_check.py` |
 | Memory-safety proofs | 79 of 87 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0), or `state_tests/for_amsterdam` of the test release v21.0.3.

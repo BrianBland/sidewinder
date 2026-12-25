@@ -1,0 +1,262 @@
+use crate::config::Fork;
+use crate::config::Network;
+use crate::config::MINIMAL_PRESET;
+use crate::custody;
+use crate::follow::Contradiction;
+use crate::follow::Follower;
+use crate::follow::Need;
+use crate::follow::Notice;
+use crate::follow::Refusal;
+use crate::light;
+use crate::rules;
+use crate::rules::Facts;
+use crate::rules::Fault;
+use crate::rules::Signer;
+use crate::store::Store;
+use crate::synthetic;
+use crate::synthetic::plan;
+use crate::synthetic::Plan;
+use crate::types::Types;
+use crate::vectors::*;
+
+fn forms() -> (Network, Types) {
+    (synthetic::network(), Types::new(MINIMAL_PRESET, Fork::Gloas))
+}
+
+fn follower(checkpoints: &[(u64, u8)]) -> (Network, Types, Follower) {
+    let (network, types) = forms();
+    let made: Vec<(Vec<u8>, [u8; 32])> = checkpoints.iter().map(|(slot, salt)| synthetic::bootstrap(&types, *slot, *salt)).collect();
+    let roots: Vec<[u8; 32]> = made.iter().map(|pair| pair.1).collect();
+    let mut follower = Follower::new(network.clone(), roots.as_slice());
+    for (bytes, root) in made.iter() {
+        assert!(follower.need(80) == Need::Bootstrap(*root));
+        follower.on_bootstrap(&light::bootstrap_of(&network, &types, bytes).unwrap()).unwrap();
+    }
+    (network, types, follower)
+}
+
+fn give(follower: &mut Follower, types: &Types, plan: &Plan, now: u64) -> Result<Vec<Notice>, Refusal> {
+    let network = follower.network().clone();
+    let bytes = synthetic::update(&network, types, plan);
+    follower.on_update(&light::update_of(&network, types, &bytes.update).unwrap(), now)
+}
+
+#[test]
+fn digests_match_the_live_networks() {
+    for (network, epoch, digest, next) in [
+        (Network::mainnet(), DIGESTS[0].0, DIGESTS[0].1, DIGESTS[0].2),
+        (Network::sepolia(), DIGESTS[1].0, DIGESTS[1].1, DIGESTS[1].2),
+        (Network::hoodi(), DIGESTS[2].0, DIGESTS[2].1, DIGESTS[2].2),
+    ] {
+        assert!(network.digest_at(epoch) == digest);
+        assert!(network.next_digest_at(epoch) == next);
+        assert!(network.fork_of_digest(digest) == Some(network.fork_at(epoch)));
+    }
+    assert!(Network::sepolia().digest_at(353_024) == [0x66, 0x9e, 0x6c, 0x11]);
+}
+
+#[test]
+fn a_recorded_chain_is_followed_step_by_step() {
+    let mut network = synthetic::network();
+    network.genesis_validators_root = CHAIN_GENESIS;
+    network.forks = vec![];
+    for (index, fork) in [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas]
+        .into_iter()
+        .enumerate()
+    {
+        network.forks.push(crate::config::Scheduled { fork, epoch: 0, version: [index as u8, 0, 0, 1] });
+    }
+    let types = Types::new(MINIMAL_PRESET, Fork::Gloas);
+    let bootstrap = light::bootstrap_of(&network, &types, CHAIN_BOOTSTRAP).unwrap();
+    let mut wrong = CHAIN_ROOT;
+    wrong[31] ^= 1;
+    assert!(Store::new(&network, &wrong, &bootstrap).err() == Some(Fault::Header));
+    let mut store = Store::new(&network, &CHAIN_ROOT, &bootstrap).unwrap();
+    for (now, bytes, finalized, head) in CHAIN_STEPS {
+        if bytes.is_empty() {
+            assert!(store.force(&network, *now) == Ok(true));
+        } else {
+            let update = light::update_of(&network, &types, bytes).unwrap();
+            assert!(light::update_of(&network, &types, &bytes[..bytes.len() - 1]).is_none());
+            store.process(&network, &update, *now).unwrap();
+        }
+        assert!(store.finalized.beacon.root == *finalized && store.head.beacon.root == *head);
+    }
+}
+
+fn facts() -> Facts {
+    Facts {
+        now: 700,
+        signature_slot: 700,
+        attested_slot: 699,
+        finalized_slot: 680,
+        store_slot: 650,
+        head_slot: 690,
+        period_slots: 64,
+        next_known: true,
+        signers: 342,
+        committee: 512,
+        threshold: 200,
+        brings_committee: false,
+        brings_finality: true,
+        headers_hold: true,
+        finality_holds: true,
+        committee_holds: true,
+        committee_matches: true,
+        signature_holds: true,
+    }
+}
+
+#[test]
+fn two_thirds_and_nothing_less_finalize() {
+    assert!(rules::decide(&facts()).unwrap().finalize);
+    let mut few = facts();
+    few.signers = 341;
+    let step = rules::decide(&few).unwrap();
+    assert!(!step.finalize && !step.apply && !step.learn && !step.rotate && step.head);
+    for (bend, fault) in [
+        ((|f: &mut Facts| f.signature_holds = false) as fn(&mut Facts), Fault::Signature),
+        (|f| f.finality_holds = false, Fault::FinalityBranch),
+        (|f| f.committee_holds = false, Fault::CommitteeBranch),
+        (|f| f.headers_hold = false, Fault::Header),
+        (|f| f.now = 699, Fault::Slots),
+        (|f| f.attested_slot = 700, Fault::Slots),
+        (|f| f.finalized_slot = 700, Fault::Slots),
+        (|f| f.store_slot = 639 - 64, Fault::Period),
+        (|f| f.store_slot = 704, Fault::Period),
+        (|f| f.signers = 0, Fault::TooFewSigners),
+        (|f| f.signers = 513, Fault::TooFewSigners),
+        (|f| f.store_slot = 699, Fault::Irrelevant),
+    ] {
+        let mut bent = facts();
+        bend(&mut bent);
+        assert!(rules::decide(&bent) == Err(fault));
+    }
+    let mut later = facts();
+    later.store_slot = 639;
+    assert!(rules::signer_of(&later) == Some(Signer::Next));
+    assert!(rules::decide(&later).unwrap().rotate);
+    later.next_known = false;
+    assert!(rules::signer_of(&later).is_none());
+}
+
+#[test]
+fn a_chain_is_followed_over_periods() {
+    let (network, types, mut follower) = follower(&[(16, 1)]);
+    assert!(follower.need(80) == Need::Updates { from: 0, count: 2 });
+    assert!(give(&mut follower, &types, &plan(40, 24), 41).unwrap().len() == 2);
+    assert!(follower.need(41) == Need::Nothing && follower.is_ready(41));
+    let notices = give(&mut follower, &types, &plan(100, 88), 101).unwrap();
+    let bytes = synthetic::update(&network, &types, &plan(100, 88));
+    match notices.as_slice() {
+        [Notice::Head(head), Notice::Final(last)] => {
+            assert!(head.slot == 100 && head.beacon_root == bytes.attested && head.signers == 22);
+            assert!(last.slot == 88 && last.beacon_root == bytes.finalized);
+            assert!(head.hash == synthetic::header(&types, 100, 1, None).hash);
+        }
+        _ => panic!("{notices:?}"),
+    }
+    assert!(give(&mut follower, &types, &plan(300, 280), 301) == Err(Refusal::Fault(Fault::Period)));
+    assert!(follower.need(301) == Need::Updates { from: 1, count: 4 });
+    for period in 2..4 {
+        give(&mut follower, &types, &plan(64 * period + 40, 64 * period + 24), 301).unwrap();
+    }
+    assert!(give(&mut follower, &types, &plan(300, 280), 301).unwrap().len() == 2);
+    assert!(follower.halted().is_none());
+}
+
+#[test]
+fn a_bent_update_changes_nothing() {
+    let (network, types, mut follower) = follower(&[(16, 1)]);
+    let good = plan(40, 24);
+    for (what, bend, refusal) in [
+        ("341 of 512", (|p: &mut Plan| p.signers = 21) as fn(&mut Plan), Refusal::Weak),
+        ("another committee", |p| p.tag = 2, Refusal::Fault(Fault::Signature)),
+        ("another domain", |p| p.version_slot = 320, Refusal::Fault(Fault::Signature)),
+        ("a future slot", |p| p.signature_slot = 43, Refusal::Fault(Fault::Slots)),
+        ("off by one period", |p| p.signature_slot = 64, Refusal::Fault(Fault::Slots)),
+        ("a foreign committee", |p| p.next = Some(9), Refusal::Fault(Fault::CommitteeBranch)),
+    ] {
+        let mut bent = good.clone();
+        bend(&mut bent);
+        assert!(give(&mut follower, &types, &bent, 42) == Err(refusal), "{what}");
+    }
+    let bytes = synthetic::update(&network, &types, &good).update;
+    let end = bytes.len();
+    let committee_branch = 112 + 32 + 352 + 48 * 33;
+    let finality_branch = committee_branch + 352 + 496;
+    for (what, at, fault) in [
+        ("state root", 48, Fault::FinalityBranch),
+        ("execution hash", 112, Fault::Header),
+        ("execution branch", 144, Fault::Header),
+        ("committee key", 500, Fault::CommitteeBranch),
+        ("committee branch", committee_branch, Fault::CommitteeBranch),
+        ("finalized header", committee_branch + 352, Fault::Header),
+        ("finality branch", finality_branch, Fault::FinalityBranch),
+        ("signature", end - 9, Fault::Signature),
+    ] {
+        let mut bent = bytes.clone();
+        bent[at] ^= if what == "finalized header" { 0 } else { 1 };
+        if what == "finalized header" {
+            bent[at + 100] ^= 1;
+        }
+        let update = light::update_of(&network, &types, &bent).unwrap();
+        assert!(follower.on_update(&update, 42) == Err(Refusal::Fault(fault)), "{what}");
+    }
+    let mut swapped = bytes.clone();
+    for index in 0..32 {
+        swapped.swap(finality_branch + index, finality_branch + 32 + index);
+    }
+    let update = light::update_of(&network, &types, &swapped).unwrap();
+    assert!(follower.on_update(&update, 42) == Err(Refusal::Fault(Fault::FinalityBranch)));
+    assert!(follower.head().is_none() && follower.finalized().is_none() && follower.halted().is_none());
+    assert!(give(&mut follower, &types, &good, 42).unwrap().len() == 2);
+}
+
+#[test]
+fn contradictions_stop_the_follower() {
+    let mut twin = plan(50, 24);
+    twin.salt = 2;
+    let mut forked = plan(52, 24);
+    forked.final_salt = 3;
+    for (second, forged) in [(twin.clone(), false), (forked, false), (twin, true)] {
+        let (_, types, mut follower) = follower(&[(16, 1)]);
+        assert!(give(&mut follower, &types, &plan(50, 24), 60).unwrap().len() == 2);
+        let mut second = second;
+        if forged {
+            second.tag = 3;
+            assert!(give(&mut follower, &types, &second, 60) == Err(Refusal::Fault(Fault::Signature)));
+            assert!(follower.halted().is_none());
+            continue;
+        }
+        assert!(give(&mut follower, &types, &second, 60) == Err(Refusal::Halted));
+        match follower.halted().unwrap() {
+            Contradiction::TwoHeads { slot, first, second } => assert!(slot == 50 && first != second),
+            Contradiction::TwoFinals { slot, first, second } => assert!(slot == 24 && first != second),
+            other => panic!("{other:?}"),
+        }
+        assert!(give(&mut follower, &types, &plan(56, 40), 60) == Err(Refusal::Halted));
+        assert!(follower.need(60) == Need::Nothing && !follower.is_ready(60));
+    }
+}
+
+#[test]
+fn two_checkpoints_must_lead_to_one_chain() {
+    let (_, types, mut same) = follower(&[(16, 1), (72, 1)]);
+    assert!(give(&mut same, &types, &plan(40, 24), 101).unwrap().is_empty());
+    assert!(give(&mut same, &types, &plan(100, 88), 101).unwrap().len() == 2);
+    let (network, types, mut other) = follower(&[(16, 1), (24, 5)]);
+    assert!(give(&mut other, &types, &plan(40, 24), 101) == Err(Refusal::Halted));
+    assert!(matches!(other.halted(), Some(Contradiction::TwoFinals { slot: 24, .. })));
+    let (_, types, mut apart) = follower(&[(16, 1), (72, synthetic::OTHER_CHAIN)]);
+    assert!(give(&mut apart, &types, &plan(40, 24), 101) == Err(Refusal::Halted));
+    assert!(matches!(apart.halted(), Some(Contradiction::TwoCommittees { period: 1, .. })) && apart.head().is_none());
+    assert!(network.period_of(63) == 0 && network.period_of(64) == 1);
+}
+
+#[test]
+fn custody_follows_the_recorded_groups() {
+    for (node, count, expected) in CUSTODY {
+        assert!(custody::groups(node, *count) == expected.to_vec());
+    }
+}

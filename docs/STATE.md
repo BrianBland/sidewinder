@@ -51,6 +51,7 @@ Details: [STORE.md](STORE.md).
 ### Networking
 - Consensus layer (`clnet`): discv5, noise, yamux, gossipsub. Execution layer (`elnet`): discv4, RLPx, eth/68 and 69.
 - Both run against Base mainnet and Base Sepolia.
+- A light client of Ethereum's beacon chain (`beacon`, `lightclient`) follows Ethereum mainnet, Sepolia and Hoodi from a checkpoint and fetches blobs from the data columns of its peers, without a beacon node ([BEACON.md](BEACON.md)). The node does not use it yet: L1 derivation still asks a beacon node.
 
 Details: [NET.md](NET.md).
 

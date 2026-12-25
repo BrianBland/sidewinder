@@ -1,0 +1,106 @@
+from Rattle.beacon.types use rules-Facts as Facts, rules-Signer as Signer, rules-Step as Step, Current, Next
+from Rattle.beacon.types use light-Header as Header, light-Update as Update, store-Store as Store
+from Rattle.core.specs.Numbers.Bits use count_ones
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+abbrev pub signers_in : List ℕ → ℕ
+signers_in [] = 0
+signers_in (byte ∷ rest) = count_ones 8 byte + signers_in rest
+
+-- consensus-specs, altair/light-client/sync-protocol. Two thirds of a committee, which has at most 65,536 members.
+pub record Strong (signers committee : ℕ) : Type 0 where
+  pub size : committee ≤ 65536
+  pub all : signers ≤ committee
+  pub two_thirds : 2 * committee ≤ 3 * signers
+
+abbrev pub period : Facts → ℕ → ℕ
+period f slot = slot / f.period_slots
+
+-- The committee that must have signed: the one of the period of the signature. The store knows the committee of the period
+-- of its finalized header, and at times the one after it.
+abbrev pub InPeriod : Facts → Signer → Type 0
+InPeriod f Current = period f f.signature_slot ≡ period f f.store_slot
+InPeriod f Next = (f.next_known ≡ true) × (period f f.signature_slot ≡ period f f.store_slot + 1)
+
+pub record Seated (f : Facts) (who : Signer) : Type 0 where
+  pub periods : f.period_slots ≢ 0
+  pub in_period : InPeriod f who
+
+-- validate_light_client_update without the signature.
+pub record Checked (f : Facts) (who : Signer) : Type 0 where
+  pub some : 0 < f.signers
+  pub all : f.signers ≤ f.committee
+  pub headers : f.headers_hold ≡ true
+  pub not_ahead : f.signature_slot ≤ f.now
+  pub signed_later : f.attested_slot < f.signature_slot
+  pub finalized_before : f.finalized_slot ≤ f.attested_slot
+  pub seated : Seated f who
+  pub news : (f.store_slot < f.attested_slot)
+      ⊎ ((f.next_known ≡ false) × (f.brings_committee ≡ true) × (period f f.attested_slot ≡ period f f.store_slot))
+  pub finality_branch : f.finality_holds ≡ true
+  pub committee_branch : f.committee_holds ≡ true
+  pub same_committee : f.brings_committee ≡ true → f.next_known ≡ true → period f f.attested_slot ≡ period f f.store_slot
+      → f.committee_matches ≡ true
+
+-- What must be true of an update that changes anything.
+pub record Signed (f : Facts) : Type 0 where
+  pub signer : Signer
+  pub checked : Checked f signer
+  pub signature : f.signature_holds ≡ true
+
+-- A header becomes final.
+pub record Final (f : Facts) : Type 0 where
+  pub signed : Signed f
+  pub strong : Strong f.signers f.committee
+  pub brings : f.brings_finality ≡ true
+  pub newer : f.store_slot < f.finalized_slot
+
+-- The first committee for the next period: two thirds signed for it, and it is of the period of the store.
+pub record Learned (f : Facts) : Type 0 where
+  pub signed : Signed f
+  pub strong : Strong f.signers f.committee
+  pub unknown : f.next_known ≡ false
+  pub own_period : period f f.finalized_slot ≡ period f f.store_slot
+
+-- The next committee takes its seat: only when it is known, and by one period at a time.
+pub record Rotated (f : Facts) : Type 0 where
+  pub signed : Signed f
+  pub strong : Strong f.signers f.committee
+  pub known : f.next_known ≡ true
+  pub one_on : period f f.finalized_slot ≡ period f f.store_slot + 1
+
+pub record Headed (f : Facts) : Type 0 where
+  pub signed : Signed f
+  pub enough : f.threshold < f.signers
+  pub newer : f.head_slot < f.attested_slot
+
+-- apply_light_client_update, also used by the forced update, which the node never asks for.
+pub record Applies (f : Facts) (step : Step) : Type 0 where
+  pub rotates : step.rotate ≡ true → (f.next_known ≡ true) × (period f f.finalized_slot ≡ period f f.store_slot + 1)
+  pub learns : step.learn ≡ true → (f.next_known ≡ false) × (period f f.finalized_slot ≡ period f f.store_slot)
+  pub finalizes : step.finalize ≡ true → f.store_slot < f.finalized_slot
+
+abbrev pub is_there : Option Header → Bool
+is_there None = false
+is_there (Some _) = true
+
+abbrev pub slot_of : Option Header → ℕ
+slot_of None = 0
+slot_of (Some header) = header.beacon.slot
+
+-- What the rules are told is what the update and the store say.
+pub record Reads (store : Store) (update : Update) (present : ℕ) (f : Facts) : Type 0 where
+  pub now : f.now ≡ present
+  pub signature_slot : f.signature_slot ≡ update.signature_slot
+  pub attested_slot : f.attested_slot ≡ update.attested.beacon.slot
+  pub finalized_slot : f.finalized_slot ≡ slot_of update.finalized
+  pub store_slot : f.store_slot ≡ store.finalized.beacon.slot
+  pub signers : f.signers ≡ signers_in update.bits
+  pub brings_finality : f.brings_finality ≡ is_there update.finalized
+
+-- The store takes this header for final because of this update.
+pub record Justified (before : Store) (update : Update) (present : ℕ) (header : Header) : Type 0 where
+  pub facts : Facts
+  pub reads : Reads before update present facts
+  pub final : Final facts
+  pub taken : update.finalized ≡ Some header

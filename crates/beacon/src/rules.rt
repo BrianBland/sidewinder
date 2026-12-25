@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Undecodable,
+    TooFewSigners,
+    Header,
+    Slots,
+    Period,
+    Irrelevant,
+    FinalityBranch,
+    CommitteeBranch,
+    CommitteeDiffers,
+    Signature,
+    NotApplicable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signer {
+    Current,
+    Next,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub now: u64,
+    pub signature_slot: u64,
+    pub attested_slot: u64,
+    pub finalized_slot: u64,
+    pub store_slot: u64,
+    pub head_slot: u64,
+    pub period_slots: u64,
+    pub next_known: bool,
+    pub signers: u64,
+    pub committee: u64,
+    pub threshold: u64,
+    pub brings_committee: bool,
+    pub brings_finality: bool,
+    pub headers_hold: bool,
+    pub finality_holds: bool,
+    pub committee_holds: bool,
+    pub committee_matches: bool,
+    pub signature_holds: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub head: bool,
+    pub apply: bool,
+    pub learn: bool,
+    pub rotate: bool,
+    pub finalize: bool,
+}
+
+const MAX_COMMITTEE: u64 = 65_536;
+
+pub fn signers_in(bits: &[u8]) -> u64
+    ensures { result ≡ specs.signers_in bits.now }
+    total_if { ⊤ }
+    panics_only_if { 2 ^ 64 ≤ 8 * length bits.now }
+{
+    let mut count: u64 = 0;
+    let mut index: usize = 0;
+    while index < bits.len() {
+        count += bits[index].count_ones() as u64;
+        index += 1;
+    }
+    count
+}
+
+#[total]
+pub fn is_strong(signers: u64, committee: u64) -> bool
+    ensures { result ≡ true ↔ specs.Strong signers committee }
+{
+    committee <= MAX_COMMITTEE && signers <= committee && signers * 3 >= committee * 2
+}
+
+#[total]
+pub fn signer_of(facts: &Facts) -> Option<Signer>
+    ensures sound { (who : _) → result ≡ Some who → specs.Seated facts.now who }
+    ensures complete { (who : _) → specs.Seated facts.now who → result ≡ Some who }
+{
+    if facts.period_slots == 0 {
+        return None;
+    }
+    let store = facts.store_slot / facts.period_slots;
+    let signed = facts.signature_slot / facts.period_slots;
+    if signed == store {
+        Some(Signer::Current)
+    } else if facts.next_known && signed > store && signed - store == 1 {
+        Some(Signer::Next)
+    } else {
+        None
+    }
+}
+
+#[total]
+pub fn check(facts: &Facts) -> Result<Signer, Fault>
+    ensures sound { (who : _) → result ≡ Ok who → specs.Checked facts.now who }
+    ensures complete { (who : _) → specs.Checked facts.now who → result ≡ Ok who }
+{
+    if facts.signers == 0 || facts.signers > facts.committee {
+        return Err(Fault::TooFewSigners);
+    }
+    if !facts.headers_hold {
+        return Err(Fault::Header);
+    }
+    if facts.signature_slot > facts.now || facts.signature_slot <= facts.attested_slot || facts.attested_slot < facts.finalized_slot {
+        return Err(Fault::Slots);
+    }
+    let signer = match signer_of(facts) {
+        Some(signer) => signer,
+        None => return Err(Fault::Period),
+    };
+    let same_period = facts.attested_slot / facts.period_slots == facts.store_slot / facts.period_slots;
+    if facts.attested_slot <= facts.store_slot && !(!facts.next_known && facts.brings_committee && same_period) {
+        return Err(Fault::Irrelevant);
+    }
+    if !facts.finality_holds {
+        return Err(Fault::FinalityBranch);
+    }
+    if !facts.committee_holds {
+        return Err(Fault::CommitteeBranch);
+    }
+    if facts.brings_committee && facts.next_known && same_period && !facts.committee_matches {
+        return Err(Fault::CommitteeDiffers);
+    }
+    Ok(signer)
+}
+
+#[total]
+pub fn application(facts: &Facts) -> Option<Step>
+    ensures sound { (step : _) → result ≡ Some step → specs.Applies facts.now step }
+{
+    if facts.period_slots == 0 {
+        return None;
+    }
+    let store = facts.store_slot / facts.period_slots;
+    let finalized = facts.finalized_slot / facts.period_slots;
+    if !facts.next_known && finalized != store {
+        return None;
+    }
+    let newer = facts.finalized_slot > facts.store_slot;
+    Some(Step {
+        head: newer && facts.finalized_slot > facts.head_slot,
+        apply: true,
+        learn: !facts.next_known,
+        rotate: facts.next_known && finalized > store && finalized - store == 1,
+        finalize: newer,
+    })
+}
+
+#[total]
+pub fn decide(facts: &Facts) -> Result<Step, Fault>
+    ensures settled { (step : _) → result ≡ Ok step → step.finalize ≡ true → specs.Final facts.now }
+    ensures whole { (step : _) → result ≡ Ok step → step.finalize ≡ true → step.apply ≡ true }
+    ensures learned { (step : _) → result ≡ Ok step → step.learn ≡ true → specs.Learned facts.now }
+    ensures rotated { (step : _) → result ≡ Ok step → step.rotate ≡ true → specs.Rotated facts.now }
+    ensures headed { (step : _) → result ≡ Ok step → step.head ≡ true → specs.Headed facts.now }
+{
+    match check(facts) {
+        Ok(_) => {}
+        Err(fault) => return Err(fault),
+    }
+    if !facts.signature_holds {
+        return Err(Fault::Signature);
+    }
+    let head = facts.signers > facts.threshold && facts.attested_slot > facts.head_slot;
+    let learns = !facts.next_known
+        && facts.brings_committee
+        && facts.brings_finality
+        && facts.finalized_slot / facts.period_slots == facts.attested_slot / facts.period_slots;
+    let newer = facts.brings_finality && facts.finalized_slot > facts.store_slot;
+    if !is_strong(facts.signers, facts.committee) || !(newer || learns) {
+        return Ok(Step { head: head, apply: false, learn: false, rotate: false, finalize: false });
+    }
+    match application(facts) {
+        Some(step) => Ok(Step { head: head, apply: true, learn: step.learn, rotate: step.rotate, finalize: step.finalize }),
+        None => Err(Fault::NotApplicable),
+    }
+}

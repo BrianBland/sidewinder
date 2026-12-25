@@ -1,0 +1,281 @@
+#![dialect(Rust)]
+use bls12_381::g1::G1Affine;
+
+use crate::config::Network;
+use crate::hash::hash_pair;
+use crate::hash::same_bytes;
+use crate::light::current_committee_index;
+use crate::light::finality_index;
+use crate::light::next_committee_index;
+use crate::light::padded_branch_holds;
+use crate::light::Bootstrap;
+use crate::light::Committee;
+use crate::light::Header;
+use crate::light::Update;
+use crate::rules;
+use crate::rules::Facts;
+use crate::rules::Fault;
+use crate::rules::Signer;
+use crate::rules::Step;
+use crate::signature::aggregate_holds;
+
+const DOMAIN_SYNC_COMMITTEE: [u8; 4] = [7, 0, 0, 0];
+
+pub struct Seated {
+    pub committee: Committee,
+    pub keys: Vec<G1Affine>,
+}
+
+pub struct Store {
+    pub finalized: Header,
+    pub head: Header,
+    pub current: Seated,
+    pub next: Option<Seated>,
+    pub best: Option<Update>,
+    pub earlier_signers: u64,
+    pub recent_signers: u64,
+}
+
+fn seat(committee: &Committee) -> Option<Seated> {
+    Some(Seated { committee: committee.clone(), keys: committee.keys()? })
+}
+
+pub fn signing_root(network: &Network, update: &Update) -> [u8; 32] {
+    let before = if update.signature_slot > 1 { update.signature_slot - 1 } else { 0 };
+    let version = network.version_at(network.epoch_of(before));
+    hash_pair(&update.attested.beacon.root, &network.domain(DOMAIN_SYNC_COMMITTEE, version))
+}
+
+fn signed_by(network: &Network, update: &Update, seated: &Seated) -> bool {
+    let mut keys: Vec<G1Affine> = Vec::with_capacity(seated.keys.len());
+    let mut index: usize = 0;
+    while index < seated.keys.len() {
+        if index / 8 < update.bits.len() && (update.bits[index / 8] >> (index % 8)) & 1 == 1 {
+            keys.push(seated.keys[index]);
+        }
+        index += 1;
+    }
+    aggregate_holds(keys.as_slice(), signing_root(network, update).as_slice(), &update.signature)
+}
+
+impl Store {
+    pub fn new(network: &Network, trusted_root: &[u8; 32], bootstrap: &Bootstrap) -> Result<Store, Fault> {
+        let header = &bootstrap.header;
+        if !header.sound || !same_bytes(header.beacon.root.as_slice(), trusted_root.as_slice()) {
+            return Err(Fault::Header);
+        }
+        let index = current_committee_index(network.fork_of_slot(header.beacon.slot));
+        if !padded_branch_holds(&bootstrap.committee.root, bootstrap.branch.as_slice(), index, &header.beacon.state_root) {
+            return Err(Fault::CommitteeBranch);
+        }
+        let current = match seat(&bootstrap.committee) {
+            Some(seated) => seated,
+            None => return Err(Fault::Undecodable),
+        };
+        Ok(Store {
+            finalized: header.clone(),
+            head: header.clone(),
+            current: current,
+            next: None,
+            best: None,
+            earlier_signers: 0,
+            recent_signers: 0,
+        })
+    }
+
+    pub fn period(&self, network: &Network) -> u64 {
+        network.period_of(self.finalized.beacon.slot)
+    }
+
+    pub fn facts(&self, network: &Network, update: &Update, present: u64) -> Facts
+        ensures { specs.Reads self.now update.now present result }
+    {
+        let attested = &update.attested.beacon;
+        let fork = network.fork_of_slot(attested.slot);
+        let signers = rules::signers_in(update.bits.as_slice());
+        let mut most = if self.earlier_signers > self.recent_signers { self.earlier_signers } else { self.recent_signers };
+        if signers > most {
+            most = signers;
+        }
+        let mut headers_hold = update.sound && update.attested.sound;
+        let mut finality_holds = true;
+        let mut finalized_slot: u64 = 0;
+        if let Some(finalized) = &update.finalized {
+            finalized_slot = finalized.beacon.slot;
+            let leaf = if finalized.empty { [0u8; 32] } else { finalized.beacon.root };
+            headers_hold = headers_hold && (finalized.empty || finalized.sound);
+            finality_holds =
+                padded_branch_holds(&leaf, update.finality_branch.as_slice(), finality_index(fork), &attested.state_root);
+        }
+        let mut committee_holds = true;
+        let mut committee_matches = true;
+        if let Some(committee) = &update.committee {
+            committee_holds = padded_branch_holds(
+                &committee.root,
+                update.committee_branch.as_slice(),
+                next_committee_index(fork),
+                &attested.state_root,
+            );
+            if let Some(next) = &self.next {
+                committee_matches = same_bytes(next.committee.root.as_slice(), committee.root.as_slice());
+            }
+        }
+        Facts {
+            now: present,
+            signature_slot: update.signature_slot,
+            attested_slot: attested.slot,
+            finalized_slot: finalized_slot,
+            store_slot: self.finalized.beacon.slot,
+            head_slot: self.head.beacon.slot,
+            period_slots: network.slots_per_period(),
+            next_known: self.next.is_some(),
+            signers: signers,
+            committee: network.preset.committee_size as u64,
+            threshold: most / 2,
+            brings_committee: update.committee.is_some(),
+            brings_finality: update.finalized.is_some(),
+            headers_hold: headers_hold,
+            finality_holds: finality_holds,
+            committee_holds: committee_holds,
+            committee_matches: committee_matches,
+            signature_holds: false,
+        }
+    }
+
+    pub fn signature_holds(&self, network: &Network, update: &Update, signer: Signer) -> bool {
+        match signer {
+            Signer::Current => signed_by(network, update, &self.current),
+            Signer::Next => match &self.next {
+                Some(next) => signed_by(network, update, next),
+                None => false,
+            },
+        }
+    }
+
+    pub fn process(&mut self, network: &Network, update: &Update, present: u64) -> Result<Step, Fault>
+        ensures refused { (fault : _) → result ≡ Err fault → self.new ≡ self.old }
+        ensures kept { (step : _) → result ≡ Ok step → step.finalize ≡ false → self.new.finalized ≡ self.old.finalized }
+        ensures settled { (step : _) → result ≡ Ok step → step.finalize ≡ true → specs.Justified self.old update.now present self.new.finalized }
+    {
+        let mut facts = self.facts(network, update, present);
+        let signer = rules::check(&facts)?;
+        facts.signature_holds = self.signature_holds(network, update, signer);
+        let step = rules::decide(&facts)?;
+        let seated = if step.learn || step.rotate { self.incoming(update)? } else { None };
+        let better = match &self.best {
+            Some(old) => is_better(network, update, old),
+            None => true,
+        };
+        if facts.signers > self.recent_signers {
+            self.recent_signers = facts.signers;
+        }
+        if step.head {
+            self.head = update.attested.clone();
+        }
+        if step.apply {
+            self.apply(update, &step, seated);
+            self.best = None;
+        } else if better {
+            self.best = Some(update.clone());
+        }
+        Ok(step)
+    }
+
+    fn incoming(&self, update: &Update) -> Result<Option<Seated>, Fault> {
+        match &update.committee {
+            Some(committee) => match seat(committee) {
+                Some(seated) => Ok(Some(seated)),
+                None => Err(Fault::Undecodable),
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn apply(&mut self, update: &Update, step: &Step, seated: Option<Seated>)
+        ensures kept { step.now.finalize ≡ false → self.new.finalized ≡ self.old.finalized }
+        ensures settled { (header : _) → step.now.finalize ≡ true → update.now.finalized ≡ Some header → self.new.finalized ≡ header }
+    {
+        if step.learn {
+            self.next = seated;
+        } else if step.rotate {
+            if let Some(next) = self.next.take() {
+                self.current = next;
+            }
+            self.next = seated;
+            self.earlier_signers = self.recent_signers;
+            self.recent_signers = 0;
+        }
+        if step.finalize {
+            if let Some(finalized) = &update.finalized {
+                self.finalized = finalized.clone();
+                if self.finalized.beacon.slot > self.head.beacon.slot {
+                    self.head = self.finalized.clone();
+                }
+            }
+        }
+    }
+
+    pub fn force(&mut self, network: &Network, now: u64) -> Result<bool, Fault> {
+        if now <= self.finalized.beacon.slot.saturating_add(network.slots_per_period()) {
+            return Ok(false);
+        }
+        let mut update = match self.best.take() {
+            Some(update) => update,
+            None => return Ok(false),
+        };
+        if update.finalized_slot() <= self.finalized.beacon.slot {
+            update.finalized = Some(update.attested.clone());
+        }
+        let facts = self.facts(network, &update, now);
+        let step = match rules::application(&facts) {
+            Some(step) => step,
+            None => return Err(Fault::NotApplicable),
+        };
+        let seated = if step.learn || step.rotate { self.incoming(&update)? } else { None };
+        self.apply(&update, &step, seated);
+        Ok(true)
+    }
+}
+
+pub fn is_better(network: &Network, update: &Update, old: &Update) -> bool {
+    let size = network.preset.committee_size as u64;
+    let signers = update.signers();
+    let old_signers = old.signers();
+    let strong = rules::is_strong(signers, size);
+    let old_strong = rules::is_strong(old_signers, size);
+    if strong != old_strong {
+        return strong;
+    }
+    if !strong && signers != old_signers {
+        return signers > old_signers;
+    }
+    let relevant = has_relevant_committee(network, update);
+    if relevant != has_relevant_committee(network, old) {
+        return relevant;
+    }
+    let finality = update.finalized.is_some();
+    if finality != old.finalized.is_some() {
+        return finality;
+    }
+    if finality {
+        let settled = settles_committee(network, update);
+        if settled != settles_committee(network, old) {
+            return settled;
+        }
+    }
+    if signers != old_signers {
+        return signers > old_signers;
+    }
+    if update.attested.beacon.slot != old.attested.beacon.slot {
+        return update.attested.beacon.slot < old.attested.beacon.slot;
+    }
+    update.signature_slot < old.signature_slot
+}
+
+fn has_relevant_committee(network: &Network, update: &Update) -> bool {
+    update.committee.is_some() && network.period_of(update.attested.beacon.slot) == network.period_of(update.signature_slot)
+}
+
+fn settles_committee(network: &Network, update: &Update) -> bool {
+    network.period_of(update.finalized_slot()) == network.period_of(update.attested.beacon.slot)
+}

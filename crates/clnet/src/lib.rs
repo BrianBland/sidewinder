@@ -1,8 +1,10 @@
 pub mod bootnodes;
 pub mod connection;
+pub mod ethereum_bootnodes;
 pub mod node;
 pub mod reactor;
 pub mod record;
+pub mod swarm;
 
 #[cfg(test)]
 mod tests;

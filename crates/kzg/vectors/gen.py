@@ -2,7 +2,8 @@
 
 Run: python3 -I crates/kzg/vectors/gen.py [--check-rpc URL ...]
 Writes src/constants.rs ([tau]G2 in Montgomery form, the return value), src/ceremony.rs (the 4096
-Lagrange G1 points of the same file, compressed, in the order of a blob's elements) and src/vectors.rs.
+Lagrange G1 points of the same file, compressed, in the order of a blob's elements), src/cells_setup.rs
+(scalar field constants, [tau^64]G2 and the first 64 monomial G1 points) and src/vectors.rs.
 It loads the pure-Python BLS12-381 of crates/bls12_381/vectors/gen.py by path.
 With --check-rpc each precompile vector is sent as eth_call to 0x0a on the endpoint and the
 node answer must equal the expected one. Recorded run 2026-12-18: all vectors matched
@@ -375,6 +376,58 @@ def emit_polynomial():
     return "\n".join(out) + "\n"
 
 
+def limbs(value):
+    return "[" + ", ".join("0x%016x" % (value >> 64 * at & 2**64 - 1) for at in range(4)) + "]"
+
+
+def emit_cells_setup():
+    words = read_trusted_setup().split()[2 + FIELD_ELEMENTS_PER_BLOB:]
+    root = pow(7, (R - 1) // (2 * FIELD_ELEMENTS_PER_BLOB), R)
+    assert pow(root, FIELD_ELEMENTS_PER_BLOB, R) == R - 1
+    out = ["pub const MODULUS: [u64; 4] = %s;" % limbs(R),
+           "pub const MODULUS_INVERSE: u64 = 0x%016x;" % (-pow(R, -1, 2**64) % 2**64),
+           "pub const ONE: [u64; 4] = %s;" % limbs(2**256 % R),
+           "pub const R_SQUARED: [u64; 4] = %s;" % limbs(2**512 % R),
+           "pub const GENERATOR: [u64; 4] = %s;" % limbs(7 * 2**256 % R),
+           "pub const ROOT: [u64; 4] = %s;" % limbs(root * 2**256 % R),
+           "pub const TAU_64: [u8; 96] = %s;" % rs_array(bytes.fromhex(words[64])),
+           "pub static MONOMIALS: [[u8; 48]; 64] = ["]
+    out += ["    %s," % rs_array(bytes.fromhex(text)) for text in words[65:129]]
+    return "\n".join(out + ["];", ""])
+
+
+def emit_cells():
+    monomials = [g1_decompress(bytes.fromhex(text)) for text in read_trusted_setup().split()[2 + FIELD_ELEMENTS_PER_BLOB + 65:][:136]]
+    root = pow(7, (R - 1) // (2 * FIELD_ELEMENTS_PER_BLOB), R)
+    out = ["pub const CELL_POLYNOMIALS: [[[u8; 32]; 3]; 2] = ["]
+    polynomials = []
+    for blob in range(2):
+        terms = {at: int.from_bytes(hashlib.sha512(b"kzg cell %d %d" % (blob, at)).digest(), "big") % R for at in (0, 65, 130)}
+        polynomials.append(terms)
+        out.append("    [%s]," % ", ".join(rs_array(value.to_bytes(32, "big")) for value in terms.values()))
+    out += ["];", "pub const CELL_COMMITMENTS: [[u8; 48]; 2] = ["]
+    for terms in polynomials:
+        total = None
+        for at, value in terms.items():
+            total = bls.ec_add(F1, total, bls.ec_mul(F1, value, monomials[at]))
+        out.append("    %s," % rs_array(g1_compress(total)))
+    out += ["];", "pub const CELL_PROOFS: [(usize, [[u8; 48]; 2]); 3] = ["]
+    for column in (0, 5, 127):
+        shift = pow(root, int(format(column, "07b")[::-1], 2) * 64, R)
+        proofs = []
+        for terms in polynomials:
+            rest, total = dict(terms), None
+            for at in (130, 65):
+                value = rest.pop(at)
+                while at >= 64:
+                    total = bls.ec_add(F1, total, bls.ec_mul(F1, value, monomials[at - 64]))
+                    at -= 64
+                    value = value * shift % R
+            proofs.append(rs_array(g1_compress(total)))
+        out.append("    (%d, [%s])," % (column, ", ".join(proofs)))
+    return "\n".join(out + ["];", ""])
+
+
 def check_rpc(url, cases):
     for index, data in enumerate(cases):
         if bls.rpc_call(url, 0x0A, data) != precompile(data):
@@ -389,9 +442,11 @@ def main():
     with open(os.path.join(HERE, "..", "src", "constants.rs"), "w") as f:
         f.write(emit_constants())
     with open(os.path.join(HERE, "..", "src", "vectors.rs"), "w") as f:
-        f.write(emit_vectors(cases) + emit_polynomial())
+        f.write(emit_vectors(cases) + emit_polynomial() + emit_cells())
     with open(os.path.join(HERE, "..", "src", "ceremony.rs"), "w") as f:
         f.write(emit_ceremony())
+    with open(os.path.join(HERE, "..", "src", "cells_setup.rs"), "w") as f:
+        f.write(emit_cells_setup())
     arguments = sys.argv[1:]
     while arguments:
         if arguments[0] == "--check-rpc":

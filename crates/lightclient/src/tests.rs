@@ -1,0 +1,476 @@
+use beacon::columns;
+use beacon::config::BlobLimit;
+use beacon::config::Fork;
+use beacon::config::Network;
+use beacon::config::Scheduled;
+use beacon::config::FAR_FUTURE_EPOCH;
+use beacon::config::MINIMAL_PRESET;
+use beacon::hash::branch_root;
+use beacon::types::Types;
+use bls12_381::g1::g1_affine_to_compressed;
+use bls12_381::g1::g1_from_affine;
+use bls12_381::g1::g1_mul_u64;
+use bls12_381::g1::g1_to_affine;
+use bls12_381::g1::G1_GENERATOR;
+use clnet::connection::ConnEvent;
+use clnet::connection::Connection;
+use clnet::connection::Keys;
+use clnet::swarm::Action;
+use clnet::swarm::Machine;
+use clnet::swarm::Now;
+
+use crate::blobs::BlobFault;
+use crate::blobs::Helper;
+use crate::blobs::Job;
+use crate::blobs::JobReport;
+use crate::node::LightClient;
+use crate::node::Note;
+use crate::node::Settings;
+use crate::service::HeadEvent;
+use crate::vectors::*;
+use crate::wire;
+use crate::wire::Reading;
+use crate::wire::Status;
+use crate::wire::WireFault;
+
+fn with_context(digest: [u8; 4], plain: &[u8]) -> Vec<u8> {
+    let bytes = wire::answer(wire::SUCCESS, plain);
+    let mut out = vec![bytes[0]];
+    out.extend_from_slice(&digest);
+    out.extend_from_slice(&bytes[1..]);
+    out
+}
+
+#[test]
+fn a_response_is_read_in_any_pieces() {
+    let mut plain: Vec<u8> = Vec::new();
+    for index in 0..70_000u32 {
+        plain.push((index.wrapping_mul(index) >> 7) as u8);
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    for part in [&plain[..], &plain[..9]] {
+        bytes.extend_from_slice(&with_context([1, 2, 3, 4], part));
+    }
+    bytes.extend_from_slice(&wire::answer(wire::UNAVAILABLE, b"none"));
+    for step in [1, 7, 5000, bytes.len()] {
+        let mut reading = Reading::new(true, 70_000);
+        let mut chunks = Vec::new();
+        for piece in bytes.chunks(step) {
+            reading.feed(piece, &mut chunks).unwrap();
+        }
+        assert!(reading.is_clean() && chunks.len() == 3);
+        assert!(chunks[0].plain == plain && chunks[0].digest == [1, 2, 3, 4] && chunks[1].plain == plain[..9]);
+        assert!(chunks[2].code == wire::UNAVAILABLE && chunks[2].plain == b"none");
+    }
+    let mut reading = Reading::new(true, 70_000);
+    let mut chunks = Vec::new();
+    reading.feed(&bytes[..bytes.len() - 1], &mut chunks).unwrap();
+    assert!(!reading.is_clean() && chunks.len() == 2);
+    assert!(Reading::new(true, 69_999).feed(&bytes, &mut chunks) == Err(WireFault::TooLarge));
+    bytes[40] ^= 1;
+    assert!(Reading::new(true, 70_000).feed(&bytes, &mut chunks) == Err(WireFault::Frame));
+}
+
+#[test]
+fn requests_are_exact() {
+    let status = Status { digest: [1; 4], finalized_root: [2; 32], finalized_epoch: 3, head_root: [4; 32], head_slot: 5, earliest_slot: 6 };
+    let bytes = wire::request(&status.encode(true));
+    assert!(Status::decode(&wire::read_request(&bytes, 92).unwrap()) == Some(status));
+    assert!(status.encode(false).len() == 84 && Status::decode(&[0; 85]).is_none());
+    assert!(wire::read_request(&bytes, 91) == Err(WireFault::TooLarge));
+    assert!(wire::read_request(&bytes[..bytes.len() - 1], 92) == Err(WireFault::Frame));
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(wire::read_request(&longer, 92) == Err(WireFault::Padding));
+    assert!(wire::topic([0xab, 0, 0x1f, 9], b"beacon_block") == b"/eth2/ab001f09/beacon_block/ssz_snappy");
+    let columns = wire::columns_request(&[9; 32], &[3, 127]);
+    assert!(columns.len() == 4 + 36 + 16 && columns[..4] == [4, 0, 0, 0] && columns[36..40] == [36, 0, 0, 0] && columns[48] == 127);
+}
+
+#[test]
+fn columns_are_shared_out_once() {
+    let all: Vec<u64> = (0..128).collect();
+    let helper = |conn: u64, columns: Vec<u64>, speed_ms: u64| Helper { conn, columns, busy: 0, speed_ms };
+    let mut job = Job::new(1, [0; 32], &[[1; 32]], 0);
+    let plan = job.assign(&[helper(1, all.clone(), 100), helper(2, all.clone(), 50), helper(3, vec![3, 4], 1)]);
+    let mut asked: Vec<usize> = plan.iter().flat_map(|part| part.1.clone()).collect();
+    asked.sort();
+    assert!(asked == (0..64).collect::<Vec<usize>>() && plan[0].0 == 2 && plan.len() == 2);
+    assert!(job.assign(&[helper(4, all.clone(), 1)]).is_empty());
+    job.fail_helper(2);
+    let again = job.assign(&[helper(2, all.clone(), 1), helper(1, all.clone(), 1)]);
+    assert!(again.len() == 1 && again[0].0 == 1 && again[0].1 == plan[0].1);
+    let mut thin = Job::new(1, [0; 32], &[[1; 32]], 0);
+    let odd = all.iter().copied().filter(|column| column % 2 == 1).collect::<Vec<u64>>();
+    let few = all.iter().copied().filter(|column| column % 4 == 0).collect::<Vec<u64>>();
+    let plan = thin.assign(&[helper(1, few.clone(), 1), helper(2, few, 1)]);
+    assert!(plan.len() == 1 && plan[0].1.len() == 32);
+    let plan = thin.assign(&[helper(3, odd, 1)]);
+    assert!(plan.len() == 1 && plan[0].1.len() == 32);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Manner {
+    Honest,
+    Silent,
+    WrongCell,
+    WrongProof,
+    WrongBlock,
+    Truncated,
+    Empty,
+    BadUpdates,
+    OtherFinal,
+}
+
+static SPOKEN: [&[u8]; 8] = [
+    wire::STATUS_V2,
+    wire::METADATA_V3,
+    wire::GOODBYE,
+    wire::BOOTSTRAP,
+    wire::UPDATES_BY_RANGE,
+    wire::FINALITY_UPDATE,
+    wire::OPTIMISTIC_UPDATE,
+    wire::COLUMNS_BY_ROOT,
+];
+
+struct Fake {
+    conn: u64,
+    connection: Connection,
+    manner: Manner,
+    custody: u64,
+}
+
+struct World {
+    network: Network,
+    types: Types,
+    client: LightClient,
+    now: Now,
+    manners: Vec<(Manner, u64)>,
+    fakes: Vec<Fake>,
+    heads: Vec<HeadEvent>,
+    notes: Vec<Note>,
+    root: [u8; 32],
+    header: Vec<u8>,
+    commitments: Vec<u8>,
+    other_header: Vec<u8>,
+    other_commitments: Vec<u8>,
+    inclusion: Vec<[u8; 32]>,
+    column_asks: usize,
+}
+
+const SLOT: u64 = 90;
+const VALUES: [u8; 2] = [5, 77];
+const OTHER_VALUES: [u8; 2] = [6, 78];
+
+fn network(last: Fork) -> Network {
+    let names = [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas];
+    let mut forks = Vec::new();
+    for (index, fork) in names.into_iter().enumerate() {
+        let epoch = if last.at_least(fork) { 0 } else { FAR_FUTURE_EPOCH };
+        forks.push(Scheduled { fork, epoch, version: [index as u8, 0, 0, 1] });
+    }
+    Network {
+        preset: MINIMAL_PRESET,
+        genesis_time: 1000,
+        slot_ms: 12_000,
+        genesis_validators_root: CHAIN_GENESIS,
+        forks,
+        blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }],
+    }
+}
+
+fn element(value: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[31] = value;
+    out
+}
+
+fn block_with(types: &Types, values: &[u8], inclusion: &[[u8; 32]]) -> (Vec<u8>, Vec<u8>) {
+    let mut commitments: Vec<u8> = Vec::new();
+    for value in values {
+        let point = g1_mul_u64(&g1_from_affine(&G1_GENERATOR), *value as u64);
+        commitments.extend_from_slice(&g1_affine_to_compressed(&g1_to_affine(&point)));
+    }
+    let leaf = types.schema.root(types.commitments, &commitments).unwrap();
+    let mut header: Vec<u8> = Vec::new();
+    header.extend_from_slice(&SLOT.to_le_bytes());
+    header.extend_from_slice(&[0; 72]);
+    header.extend_from_slice(&branch_root(&leaf, inclusion, 27));
+    (header, commitments)
+}
+
+fn world(last: Fork, slot: u64, manners: &[(Manner, u64)]) -> World {
+    let network = network(last);
+    let types = Types::new(MINIMAL_PRESET, last);
+    let now = Now { mono_ms: 1_000_000, wall_ms: network.slot_start_ms(slot) + 100 };
+    let settings = Settings {
+        network: network.clone(),
+        checkpoints: vec![CHAIN_ROOT],
+        bootnodes: Vec::new(),
+        target_peers: 16,
+        payloads: true,
+        discovery: false,
+    };
+    let mut client = LightClient::new(settings, &[4; 32], now).unwrap();
+    for index in 0..manners.len() {
+        client.swarm().add_static_peer(None, [10, index as u8, 0, 1], 9000);
+    }
+    let inclusion = vec![[1; 32], [2; 32], [3; 32], [4; 32]];
+    let (header, commitments) = block_with(&types, &VALUES, &inclusion);
+    let (other_header, other_commitments) = block_with(&types, &OTHER_VALUES, &inclusion);
+    World {
+        root: types.schema.root(types.header, &header).unwrap(),
+        network,
+        types,
+        client,
+        now,
+        manners: manners.to_vec(),
+        fakes: Vec::new(),
+        heads: Vec::new(),
+        notes: Vec::new(),
+        header,
+        commitments,
+        other_header,
+        other_commitments,
+        inclusion,
+        column_asks: 0,
+    }
+}
+
+impl World {
+    fn sidecar(&self, column: usize, manner: Manner) -> Vec<u8> {
+        let other = manner == Manner::WrongBlock || manner == Manner::WrongProof;
+        let mut cells: Vec<u8> = Vec::new();
+        for value in if other { OTHER_VALUES } else { VALUES } {
+            for _ in 0..64 {
+                cells.extend_from_slice(&element(value));
+            }
+        }
+        if manner == Manner::WrongCell && column % 13 == 5 {
+            cells[2048 + 31] ^= 1;
+        }
+        let mut proofs = vec![0u8; 96];
+        proofs[0] = 0xc0;
+        proofs[48] = 0xc0;
+        let header = if manner == Manner::WrongBlock { &self.other_header } else { &self.header };
+        let commitments = if other { &self.other_commitments } else { &self.commitments };
+        let fixed = 8 + 4 + 4 + 4 + 208 + 128;
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&(column as u64).to_le_bytes());
+        for offset in [fixed, fixed + cells.len(), fixed + cells.len() + 96] {
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+        }
+        out.extend_from_slice(header);
+        out.extend_from_slice(&[0; 96]);
+        for node in self.inclusion.iter() {
+            out.extend_from_slice(node);
+        }
+        out.extend_from_slice(&cells);
+        out.extend_from_slice(commitments);
+        out.extend_from_slice(&proofs);
+        out
+    }
+
+    fn chunk(&self, plain: &[u8]) -> Vec<u8> {
+        with_context(self.network.digest_at(3), plain)
+    }
+
+    fn reply(&mut self, manner: Manner, custody: u64, protocol: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+        if protocol == wire::STATUS_V2 {
+            let mut status = Status::decode(&wire::read_request(body, 92).unwrap()).unwrap();
+            if manner == Manner::OtherFinal {
+                status.finalized_root = [9; 32];
+                status.finalized_epoch = 9;
+            }
+            return Some(wire::answer(wire::SUCCESS, &status.encode(true)));
+        }
+        if protocol == wire::METADATA_V3 {
+            let mut metadata = wire::metadata(3);
+            metadata[17] = custody as u8;
+            return Some(wire::answer(wire::SUCCESS, &metadata));
+        }
+        if manner == Manner::Silent {
+            return None;
+        }
+        if manner == Manner::Empty {
+            return Some(Vec::new());
+        }
+        if protocol != wire::COLUMNS_BY_ROOT && !self.network.fork_at(0).at_least(Fork::Gloas) {
+            return Some(wire::answer(wire::UNAVAILABLE, b""));
+        }
+        if protocol == wire::BOOTSTRAP {
+            assert!(wire::read_request(body, 32).unwrap() == CHAIN_ROOT);
+            return Some(self.chunk(CHAIN_BOOTSTRAP));
+        }
+        if protocol == wire::UPDATES_BY_RANGE || protocol == wire::FINALITY_UPDATE || protocol == wire::OPTIMISTIC_UPDATE {
+            if protocol != wire::UPDATES_BY_RANGE {
+                return Some(wire::answer(wire::UNAVAILABLE, b""));
+            }
+            let mut out: Vec<u8> = Vec::new();
+            for (_, update, _, _) in CHAIN_STEPS {
+                let mut bytes = update.to_vec();
+                let end = bytes.len();
+                bytes[end - 9] ^= (manner == Manner::BadUpdates) as u8;
+                out.extend_from_slice(&self.chunk(&bytes));
+            }
+            return Some(out);
+        }
+        if protocol == wire::COLUMNS_BY_ROOT {
+            self.column_asks += 1;
+            let request = wire::read_request(body, 2000).unwrap();
+            assert!(request[4..36] == self.root);
+            let mut out: Vec<u8> = Vec::new();
+            for column in request[40..].chunks(8) {
+                out.extend_from_slice(&self.chunk(&self.sidecar(column[0] as usize, manner)));
+            }
+            if manner == Manner::Truncated {
+                out.truncate(out.len() - 7);
+            }
+            return Some(out);
+        }
+        None
+    }
+
+    fn turn(&mut self) {
+        self.now.mono_ms += 50;
+        self.now.wall_ms += 50;
+        self.client.step(self.now);
+        for action in self.client.swarm().take_actions() {
+            match action {
+                Action::Dial { conn, ip, port: _ } => {
+                    let (manner, custody) = self.manners[ip[1] as usize];
+                    let tag = ip[1] + 60;
+                    let keys = Keys { identity_secret: [tag; 32], noise_static: [tag + 1; 32], noise_ephemeral: [tag + 2; 32] };
+                    let connection = Connection::serving(false, keys, None, &[], b"fake", &SPOKEN);
+                    self.fakes.push(Fake { conn, connection, manner, custody });
+                    self.client.swarm().dial_succeeded(conn, self.now);
+                }
+                Action::Close { conn } => self.fakes.retain(|fake| fake.conn != conn),
+            }
+        }
+        for _ in 0..12 {
+            let mut fakes = std::mem::take(&mut self.fakes);
+            for fake in fakes.iter_mut() {
+                let out = self.client.swarm().take_stream_output(fake.conn);
+                fake.connection.receive(&out);
+                for event in fake.connection.take_events() {
+                    if let ConnEvent::Request { stream, protocol, body } = event {
+                        if let Some(reply) = self.reply(fake.manner, fake.custody, SPOKEN[protocol], &body) {
+                            fake.connection.answer(stream, &reply);
+                        }
+                    }
+                }
+                let back = fake.connection.take_output();
+                if !back.is_empty() {
+                    self.client.on_stream(fake.conn, &back, self.now);
+                }
+            }
+            self.fakes = fakes;
+        }
+        self.heads.append(&mut self.client.take_heads());
+        self.notes.append(&mut self.client.take_notes());
+    }
+
+    fn fetch(&mut self) -> (Result<Vec<Vec<u8>>, BlobFault>, JobReport) {
+        for _ in 0..20 {
+            self.turn();
+        }
+        let versioned = columns::versioned_hashes(&self.commitments);
+        self.client.want_blobs(SLOT, self.root, &[versioned[1], versioned[0]], self.now);
+        loop {
+            self.turn();
+            if let Some(done) = self.client.take_blobs(self.now) {
+                return done;
+            }
+        }
+    }
+}
+
+fn right(blobs: &[Vec<u8>]) -> bool {
+    blobs.len() == 2
+        && blobs[0].len() == 131_072
+        && blobs[0].chunks(32).all(|part| part == element(VALUES[1]))
+        && blobs[1].chunks(32).all(|part| part == element(VALUES[0]))
+}
+
+#[test]
+fn blobs_come_back_whatever_one_peer_does() {
+    use Manner::*;
+    for (what, manners, liars, refused, second) in [
+        ("one honest peer", vec![(Honest, 128)], false, false, 1),
+        ("four honest peers", vec![(Honest, 128); 4], false, false, 4),
+        ("a wrong cell", vec![(WrongCell, 128), (Honest, 128)], true, false, 3),
+        ("a wrong inclusion proof", vec![(WrongProof, 128), (Honest, 128)], false, true, 3),
+        ("another block", vec![(WrongBlock, 128), (Honest, 128)], false, true, 3),
+        ("a cut answer", vec![(Truncated, 128), (Honest, 128)], false, true, 3),
+        ("a silent peer", vec![(Silent, 128), (Honest, 128)], false, true, 3),
+        ("an empty answer", vec![(Empty, 128), (Honest, 128)], false, true, 3),
+    ] {
+        let mut world = world(Fork::Fulu, SLOT + 1, &manners);
+        let (result, report) = world.fetch();
+        assert!(right(&result.unwrap()), "{what}");
+        assert!((report.liars > 0) == liars && (report.refused > 0) == refused && report.asks <= second, "{what} {report:?}");
+        assert!(report.ms < 7_000, "{what} {report:?}");
+    }
+}
+
+#[test]
+fn half_the_columns_from_many_peers_are_enough() {
+    let mut world = world(Fork::Fulu, SLOT + 1, &[(Manner::Honest, 64), (Manner::Silent, 8)]);
+    let (result, report) = world.fetch();
+    assert!(right(&result.unwrap()) && report.recovered && world.column_asks == 1);
+    let mut thin = self::world(Fork::Fulu, SLOT + 1, &[(Manner::Honest, 20)]);
+    let (result, _) = thin.fetch();
+    assert!(result == Err(BlobFault::Timeout { held: 20 }));
+}
+
+#[test]
+fn a_hash_outside_the_block_is_refused() {
+    let mut world = world(Fork::Fulu, SLOT + 1, &[(Manner::Honest, 128)]);
+    for _ in 0..20 {
+        world.turn();
+    }
+    world.client.want_blobs(SLOT, world.root, &[[1; 32]], world.now);
+    for _ in 0..10 {
+        world.turn();
+    }
+    assert!(world.client.take_blobs(world.now).unwrap().0 == Err(BlobFault::UnknownHash));
+}
+
+#[test]
+fn the_head_is_found_through_a_lying_peer() {
+    let last = CHAIN_STEPS.last().unwrap();
+    let mut world = world(Fork::Gloas, last.0, &[(Manner::BadUpdates, 4), (Manner::Silent, 4), (Manner::Honest, 4)]);
+    for _ in 0..400 {
+        world.turn();
+    }
+    assert!(world.notes.iter().any(|note| matches!(note, Note::BadPeer { what: "signature or proof", .. })));
+    let mut finals = Vec::new();
+    let mut heads = Vec::new();
+    for event in world.heads.iter() {
+        match event {
+            HeadEvent::Finalized(last) => finals.push(last.beacon_root),
+            HeadEvent::Confirmed(head) => heads.push(head.beacon_root),
+            _ => {}
+        }
+    }
+    assert!(finals.last() == Some(&last.2) && heads.last() == Some(&last.3));
+}
+
+#[test]
+fn many_peers_on_another_chain_stop_the_head() {
+    let last = CHAIN_STEPS.last().unwrap();
+    let mut other = vec![(Manner::Honest, 4)];
+    other.extend_from_slice(&[(Manner::OtherFinal, 4); 3]);
+    let mut world = world(Fork::Gloas, last.0, &other);
+    for _ in 0..400 {
+        world.turn();
+    }
+    assert!(world.client.is_disputed());
+    assert!(world.notes.iter().any(|note| matches!(note, Note::Disputed { disagree: 3, .. })));
+    let mut calm = self::world(Fork::Gloas, last.0, &other[..3]);
+    for _ in 0..400 {
+        calm.turn();
+    }
+    assert!(!calm.client.is_disputed() && !calm.heads.is_empty());
+}

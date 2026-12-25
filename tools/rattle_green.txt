@@ -2,6 +2,7 @@ aes
 aesgcm
 annals
 bal
+beacon
 blake2f
 bls12_381
 bn254
@@ -48,6 +49,7 @@ kzg
 l1fee
 l1rpc
 ledger
+lightclient
 mdbx
 meter
 modexp

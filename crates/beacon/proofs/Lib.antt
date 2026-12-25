@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beacon.crate.needs use
+    rules-signers_in-loop-index-preserved-goal, rules-signers_in-returns-goal, store-impl-Store-process-returns-clause-settled-goal
+from Rattle.beacon.specs use Final, Justified, Reads, is_there, signers_in
+from Rattle.beacon.types use light-Header as Header, light-Update as Update, rules-Facts as Facts, store-Store as Store
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.core.specs.Numbers.Bits use count_ones
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, take, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use take_of_length-le
+from std.Path use sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_lists)
+
+one-more : (list : List ℕ) (byte : ℕ) → signers_in (list ++ [ byte ]) ≡ signers_in list + count_ones 8 byte
+one-more [] byte = omega
+one-more (first ∷ rest) byte = omega (one-more rest byte)
+
+pub rules-signers_in-loop-index-preserved {𝓁} : rules-signers_in-loop-index-preserved-goal {𝓁}
+rules-signers_in-loop-index-preserved known =
+    let bits = known.args.bits.now in
+    let i = known.loop-index.index in
+    let next = take_next bits i known.element-bits.is in
+    let more = one-more (take i bits) known.element-bits.value in
+    let now = known.loop-index.invariant in
+    (omega (known.index.is, known.loop-index-test.is),
+      grind only (known.index.is, known.count.is, known.count_ones.ensures.value.0, now.1, next, more),
+      omega (known.index.is, known.count.is, known.count_ones.ensures.value.1, now.2))
+
+pub rules-signers_in-returns {𝓁} : rules-signers_in-returns-goal {𝓁}
+rules-signers_in-returns known =
+    let bits = known.args.bits.now in
+    let full : take known.loop-index.index bits ≡ bits = take_of_length-le bits (omega (known.loop-index-test.is)) in
+    grind only (known.loop-index.invariant.1, full)
+
+abbrev with-signature : Facts → Bool → Facts
+with-signature f held = record {
+  now = f.now; signature_slot = f.signature_slot; attested_slot = f.attested_slot; finalized_slot = f.finalized_slot; store_slot = f.store_slot; head_slot = f.head_slot;
+  period_slots = f.period_slots; next_known = f.next_known; signers = f.signers; committee = f.committee; threshold = f.threshold; brings_committee = f.brings_committee;
+  brings_finality = f.brings_finality; headers_hold = f.headers_hold; finality_holds = f.finality_holds; committee_holds = f.committee_holds; committee_matches = f.committee_matches;
+  signature_holds = held;
+}
+
+still-reads : (before : Store) (update : Update) (present : ℕ) (f : Facts) (held : Bool)
+    → Reads before update present f → Reads before update present (with-signature f held)
+still-reads before update present f held it = record {
+  now = it.now; signature_slot = it.signature_slot; attested_slot = it.attested_slot; finalized_slot = it.finalized_slot;
+  store_slot = it.store_slot; signers = it.signers; brings_finality = it.brings_finality;
+}
+
+found : (it : Option Header) → is_there it ≡ true → (header : Header) × (it ≡ Some header)
+found None is = absurd (grind only (is))
+found (Some header) is = (header, refl)
+
+pub store-impl-Store-process-returns-clause-settled {𝓁} : store-impl-Store-process-returns-clause-settled-goal {𝓁}
+store-impl-Store-process-returns-clause-settled known = λ step is ends.
+    let own = known.in_ok-step.field-0 in
+    let same : own ≡ step = grind only (is) in
+    let ends-own : own.finalize ≡ true = grind only (same, ends) in
+    let facts = with-signature known.facts-facts.result known.signature_holds-signature_holds.result in
+    let final : Final facts = known.decide-step.ensures.settled own known.in_ok-step.is ends-own in
+    let applied = known.decide-step.ensures.whole own known.in_ok-step.is ends-own in
+    let reads = still-reads known.args.self.old known.args.update.now known.args.present known.facts-facts.result
+          known.signature_holds-signature_holds.result known.facts-facts.ensures.value in
+    let there = found known.args.update.now.finalized (sym reads.brings_finality ∙ final.brings) in
+    elim known.if-apply.branch [
+      inl way ↦
+        let took = way.apply.ensures.settled there.0 ends-own there.1 in
+        record {
+          facts = facts; reads = reads; final = final;
+          taken = grind only (there.1, took, way.self-is, known.end-self);
+        }
+      | inr way ↦ absurd (grind only (applied, way.if-apply.is))
+    ]

@@ -6,9 +6,6 @@ use crate::connection::Failure;
 use crate::connection::Keys;
 use crate::node::CloseReason;
 use crate::node::Config;
-use crate::node::DialBudget;
-use crate::node::full_backoff_ms;
-use crate::node::full_dialing_paused;
 use crate::node::Event;
 use crate::node::IgnoreReason;
 use crate::node::Node;
@@ -16,6 +13,10 @@ use crate::node::Verdict;
 use crate::node::Now;
 use crate::reactor::Reactor;
 use crate::record;
+use crate::record::Chain;
+use crate::swarm::full_backoff_ms;
+use crate::swarm::full_dialing_paused;
+use crate::swarm::DialBudget;
 use multiaddr::PeerId;
 use payload::Version;
 
@@ -300,11 +301,11 @@ fn bootnode_records_are_filtered_by_opstack_chain() {
         assert!(record::dialable(enr, 8453).is_none());
         assert!(record::dialable(enr, 84532).is_some());
     }
-    let local = record::sign_local(&secret(3), 5, 8453, Some(([10, 1, 2, 3], 9003, 9222))).unwrap();
+    let local = record::sign_local(&secret(3), 5, &Chain::OpStack(8453), Some(([10, 1, 2, 3], 9003, 9222))).unwrap();
     let found = record::dialable(&local, 8453).unwrap();
     assert!(found.ip == [10, 1, 2, 3] && found.port == 9222 && found.peer == peer_of(&secret(3)));
     assert!(local.udp4() == Some(9003));
-    assert!(record::dialable(&record::sign_local(&secret(3), 5, 8453, None).unwrap(), 8453).is_none());
+    assert!(record::dialable(&record::sign_local(&secret(3), 5, &Chain::OpStack(8453), None).unwrap(), 8453).is_none());
     assert!(record::decode_opstack(&[0x85]).is_none());
     assert!(record::decode_opstack(&[0x85, 0x42]).is_none());
     assert!(record::decode_opstack(&[0x85, 0x42, 0x01]) == Some(record::OpStack { chain_id: 8453, version: 1 }));
@@ -553,7 +554,7 @@ fn full_peer_redial_schedule_backs_off_under_budget() {
                 dials += 1;
                 window_dials += 1;
                 attempts[index] += 1;
-                let gap = full_backoff_ms(&config, &ids[index], attempts[index]);
+                let gap = full_backoff_ms(&config.limits(), &ids[index], attempts[index]);
                 assert!(gap >= config.full_redial_ms * 3 / 4);
                 assert!(gap <= config.full_backoff_cap_ms);
                 if attempts[index] > 1 && last_gap[index] < config.full_backoff_cap_ms * 3 / 4 {
@@ -575,12 +576,12 @@ fn full_peer_redial_schedule_backs_off_under_budget() {
         assert!(attempts[index] <= 8);
         index += 1;
     }
-    let a = full_backoff_ms(&config, &ids[0], 3);
-    let b = full_backoff_ms(&config, &ids[1], 3);
-    assert_eq!(a, full_backoff_ms(&config, &ids[0], 3));
+    let a = full_backoff_ms(&config.limits(), &ids[0], 3);
+    let b = full_backoff_ms(&config.limits(), &ids[1], 3);
+    assert_eq!(a, full_backoff_ms(&config.limits(), &ids[0], 3));
     assert!(a != b);
-    assert!(full_backoff_ms(&config, &ids[0], 16) <= config.full_backoff_cap_ms);
-    assert!(full_backoff_ms(&config, &ids[0], 16) >= config.full_backoff_cap_ms * 3 / 4);
+    assert!(full_backoff_ms(&config.limits(), &ids[0], 16) <= config.full_backoff_cap_ms);
+    assert!(full_backoff_ms(&config.limits(), &ids[0], 16) >= config.full_backoff_cap_ms * 3 / 4);
     let mut paused = false;
     paused = full_dialing_paused(paused, 11, 12, 8);
     assert!(!paused);
