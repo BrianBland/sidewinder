@@ -93,7 +93,7 @@ impl IndexFile {
         self.slots != 0
     }
 
-    fn vacant(&self, tag: u64, seen: &mut Window) -> Result<u64, Error> {
+    fn place(&self, tag: u64, offset: u64, seen: &mut Window) -> Result<u64, Error> {
         let mask = self.slots - 1;
         let mut slot = tag & mask;
         for _ in 0..self.slots {
@@ -104,7 +104,9 @@ impl IndexFile {
                 }
                 seen.base = Some(base);
             }
-            if get_u64(seen.bytes.as_slice(), (slot - base) as usize * ENTRY) == 0 {
+            let at = (slot - base) as usize * ENTRY;
+            let held = get_u64(seen.bytes.as_slice(), at);
+            if held == 0 || (held == tag && get_u64(seen.bytes.as_slice(), at + 8) == offset) {
                 return Ok(slot);
             }
             slot = (slot + 1) & mask;
@@ -180,7 +182,7 @@ impl IndexFile {
             let mut index = 0usize;
             while index < entries.len() {
                 let (tag, offset) = entries[index];
-                let slot = self.vacant(tag, &mut seen)?;
+                let slot = self.place(tag, offset, &mut seen)?;
                 let mut pair = [0u8; ENTRY];
                 put_u64(pair.as_mut_slice(), 0, tag);
                 put_u64(pair.as_mut_slice(), 8, offset);

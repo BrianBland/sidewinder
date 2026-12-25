@@ -1,5 +1,5 @@
 use sys::Errno;
-use sys::numbers::EINTR;
+use sys::numbers::{AT_FDCWD, EINTR, O_CLOEXEC, O_DIRECTORY, O_RDONLY};
 
 pub const CORRUPT_PAGE: u32 = 1;
 pub const CORRUPT_META: u32 = 2;
@@ -181,6 +181,18 @@ pub fn write_all(fd: i32, data: &[u8], offset: u64) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+pub fn sync_directory(prefix: &[u8]) -> Result<(), Error> {
+    let mut end = prefix.len();
+    while end > 0 && prefix[end - 1] != b'/' {
+        end -= 1;
+    }
+    let name = if end == 0 { path(b".", b"") } else { path(&prefix[0..end], b"") };
+    let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0))?;
+    let synced = io(sys::file::fsync(fd));
+    let _ = sys::file::close(fd);
+    synced
 }
 
 pub fn path(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {

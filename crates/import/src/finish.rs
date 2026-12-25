@@ -4,7 +4,7 @@ use coil::alloc::Allocator;
 use coil::code::CodeStore;
 use coil::codec::push_u64;
 use crate::arena::Pages;
-use coil::io::{io, path, write_all};
+use coil::io::{io, path, sync_directory, write_all};
 use coil::map;
 use coil::store::{META_MAGIC, put_segment};
 use coil::wal::{self, Wal};
@@ -132,11 +132,13 @@ pub fn finalize(
     let id = map::fresh_id();
     from_coil(map::create(prefix, id, pages.live(), 0))?;
     from_coil(map::first_record(prefix, id, lsn, pages.slots(), pagemap::record::WHOLE, blob.as_slice()))?;
+    from_coil(sync_directory(prefix))?;
     let bytes = map::encode_meta(id);
     let meta = truncate_file(prefix, b".meta".as_slice())?;
     let written = write_all(meta, bytes.as_slice(), 0);
     let synced = sys::file::fsync(meta);
     let _ = sys::file::close(meta);
     from_coil(written)?;
-    from_coil(io(synced))
+    from_coil(io(synced))?;
+    from_coil(sync_directory(prefix))
 }

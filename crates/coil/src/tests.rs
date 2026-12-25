@@ -6828,6 +6828,30 @@ fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_a
 }
 
 #[test]
+fn code_index_entries_written_before_a_crash_are_not_written_twice() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let name = crate::io::path(prefix.as_slice(), b".cidx");
+    let entries: Vec<(u64, u64)> = (0u64..40).map(|entry| (entry * 0x9e37_79b9 + 1, entry * 64)).collect();
+    let mut index = crate::cidx::IndexFile::open(name.as_slice(), true).unwrap().unwrap();
+    index.persist(0, 640, &entries[..10]).unwrap();
+    let header = file_bytes(prefix.as_slice(), b".cidx")[..64].to_vec();
+    index.persist(0, 1920, &entries[10..30]).unwrap();
+    drop(index);
+    overwrite(prefix.as_slice(), b".cidx", 0, header.as_slice());
+    let mut index = crate::cidx::IndexFile::open(name.as_slice(), true).unwrap().unwrap();
+    assert_eq!((index.covered, index.count), (640, 10));
+    index.persist(0, 2560, &entries[10..]).unwrap();
+    let mut held: Vec<(u64, u64)> = Vec::new();
+    index.each(|tag, offset| held.push((tag, offset))).unwrap();
+    held.sort_unstable();
+    assert_eq!(held, entries);
+    assert_eq!((index.covered, index.count), (2560, 40));
+    drop(index);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn damage_that_no_crash_leaves_is_an_error_and_never_an_older_state() {
     for case in 0u64..4 {
         let prefix = fresh_prefix();

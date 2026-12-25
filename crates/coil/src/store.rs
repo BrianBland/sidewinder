@@ -12,7 +12,7 @@ use crate::lens::{Find, Lens, Stripe, stripes};
 use crate::lull::{Lull, Reading};
 use crate::io::{
     CORRUPT_BASE, CORRUPT_CODE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, Stats, io, path, read_full,
-    write_all,
+    sync_directory, write_all,
 };
 use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
@@ -627,7 +627,9 @@ impl Store {
             seq += 1;
         }
         write_whole(prefix, b".base".as_slice(), map::encode_pin(pin).as_slice())?;
-        write_whole(prefix, b".meta".as_slice(), map::encode_meta(own).as_slice())
+        sync_directory(prefix)?;
+        write_whole(prefix, b".meta".as_slice(), map::encode_meta(own).as_slice())?;
+        sync_directory(prefix)
     }
 
     pub fn open_overlay(base: &[u8], prefix: &[u8], config: Config) -> Result<Store, Error> {
@@ -854,7 +856,9 @@ impl Store {
             store.accounts = store.format(page::KIND_ACCOUNT, accounts.size)?;
             store.small = store.format(page::KIND_SMALL, small.size)?;
             store.checkpoint_inner(FAULT_NONE)?;
+            sync_directory(prefix)?;
             write_whole(prefix, b".meta".as_slice(), map::encode_meta(store_id).as_slice())?;
+            sync_directory(prefix)?;
         } else {
             store.hands = std::thread::available_parallelism().map_or(1, |count| count.get()).min(REPLAY_HANDS);
             store.replay()?;
@@ -2867,7 +2871,11 @@ impl Store {
     }
 
     pub fn sync(&mut self) -> Result<(), Error> {
-        self.pool.sync_file(self.wal.written_fd()?)?;
+        let written = self.wal.written_fd()?;
+        if let Err(error) = self.pool.sync_file(written) {
+            self.poisoned = true;
+            return Err(error);
+        }
         self.pool.stats.wal_syncs += 1;
         self.durable = (self.wal.seq(), self.wal.offset());
         Ok(())
@@ -2875,6 +2883,7 @@ impl Store {
 
     fn replay_segment(&mut self, fd: i32, seq: u64, state: &mut (u64, u64, u64, bool), bytes: &mut Vec<u8>) -> Result<(), Error> {
         let mut offset = SEGMENT_HEADER;
+        io(sys::file::fsync(fd))?;
         loop {
             if !wal::read_record(fd, offset, bytes)? {
                 return Ok(());

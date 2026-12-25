@@ -1,5 +1,5 @@
 use crate::codec::{get_u64, put_u64};
-use crate::io::{Error, io, read_full, write_all};
+use crate::io::{Error, io, read_full, sync_directory, write_all};
 use crate::record;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -215,6 +215,7 @@ fn create_segment(prefix: &[u8], seq: u64) -> Result<i32, Error> {
     put_u64(header.as_mut_slice(), 8, seq);
     write_all(fd, header.as_slice(), 0)?;
     io(sys::file::fsync(fd))?;
+    sync_directory(prefix)?;
     Ok(fd)
 }
 
