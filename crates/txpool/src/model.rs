@@ -265,6 +265,19 @@ fn compare(pool: &Pool, slow: &Slow, step: u64) {
         })
         .sum::<u64>();
     assert!(shown == payable && gas == 21_000 * payable, "step {step}: lines are not whole");
+    let worths = |most: u64| {
+        let mut out: Vec<i128> = Vec::new();
+        for line in pool.lines(most) {
+            out.extend(line.txs.iter().scan(i128::MAX, |worst, tx| {
+                *worst = (*worst).min(crate::vetted::earns(tx.fee, tx.tip, slow.base_fee));
+                Some(*worst)
+            }));
+        }
+        out.sort_unstable_by(|left, right| right.cmp(left));
+        out
+    };
+    let few = step % 7;
+    assert!(worths(21_000 * few)[..] == worths(u64::MAX)[..few.min(payable) as usize], "step {step}: the best do not come first");
 }
 
 fn account(dice: &mut Dice, nonce: u64) -> Account {

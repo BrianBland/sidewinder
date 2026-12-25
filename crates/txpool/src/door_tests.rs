@@ -208,6 +208,13 @@ fn a_bent_sidecar_is_refused_and_told() {
     let unproved = wrap(other.plain.as_slice(), Some(1), &[other.blob.clone()], &[other.commitment], proofs.as_slice());
     let old = wrap(other.plain.as_slice(), None, &[other.blob.clone()], &[other.commitment], &other.proofs[..1]);
     let short = wrap(other.plain.as_slice(), Some(1), &[other.blob.clone()], &[other.commitment], &other.proofs[..127]);
+    let mut padded = wrap(other.plain.as_slice(), Some(1), &[other.blob.clone(), vec![0; 2_097_152]], &[other.commitment], other.proofs.as_slice());
+    let mut six = Encoder::new();
+    let list = six.begin_list();
+    six.put_raw(&other.plain[1..]);
+    (0..5).for_each(|_| six.put_u64(1));
+    six.end_list(list);
+    let six = [vec![3u8], six.as_slice().to_vec()].concat();
     let mut unsigned = signed(3, &Fields::plain(0));
     let last = unsigned.len() - 1;
     unsigned[last] ^= 1;
@@ -217,13 +224,16 @@ fn a_bent_sidecar_is_refused_and_told() {
     for (peer, raw) in [(2, foreign), (3, unproved), (4, old), (5, short)] {
         assert!(door.offer(arrivals(vec![(peer, raw)])) == 1 && door.serve_blobs(&mut state, Duration::ZERO) == 1);
     }
+    for raw in [six, std::mem::take(&mut padded)] {
+        assert!(door.offer(arrivals(vec![(12, raw)])) == 1 && door.serve_blobs(&mut state, Duration::ZERO) == 1);
+    }
     let plain = signed(4, &Fields::plain(0));
     assert!(door.offer(arrivals(vec![(7, unsigned), (8, vec![2, 0xc1]), (9, plain.clone()), (10, plain.clone())])) == 4);
     assert!(door.serve_plain(&mut state, Duration::ZERO) == 3);
     assert!(*heard.lock().unwrap() == [(6, 3, good.raw.len() as u32), (9, 2, plain.len() as u32)]);
     let told = told.lock().unwrap().clone();
     assert!(told[..4] == [(1, Fault::Sidecar), (2, Fault::Malformed), (3, Fault::Sidecar), (5, Fault::Malformed)], "{told:?}");
-    assert!(told[4..].contains(&(8, Fault::Malformed)));
+    assert!(told[4..6] == [(12, Fault::Malformed); 2] && told[6..].contains(&(8, Fault::Malformed)));
     assert!(door.offer(arrivals(vec![(11, other.raw)])) == 1 && door.serve_blobs(&mut state, Duration::ZERO) == 1);
     assert!(door.status().blob_txs == 2);
 }

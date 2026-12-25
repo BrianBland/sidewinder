@@ -14,6 +14,7 @@ use crate::vetted::lawful;
 use crate::vetted::Vetted;
 
 pub const WINDOW: u64 = 64;
+const LEAST_GAS: u64 = 21_000;
 const OLDEST_GAPPED: u64 = 900;
 const SWEEP: u64 = 32;
 const PLAIN_BUMP: u128 = 110;
@@ -254,7 +255,7 @@ impl Pool {
     pub fn insert(&mut self, tx: Arc<Vetted>, account: Option<Account>, local: bool) -> Result<Option<Arc<Vetted>>, Refusal> {
         let hash = tx.hash;
         let blob = tx.is_blob();
-        if !local && tx.tip < self.limits.least_tip {
+        if tx.tip < self.limits.least_tip {
             return Err(Refusal::TipTooLow);
         }
         let old = self.place(tx, account, local, true)?;
@@ -484,7 +485,13 @@ impl Pool {
                 order.push((worst, chain.held[0].arrival, *sender, at as u32));
             }
         }
-        order.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)).then(left.3.cmp(&right.3)));
+        let better = |left: &(i128, u64, Address, u32), right: &(i128, u64, Address, u32)| right.0.cmp(&left.0).then(left.1.cmp(&right.1)).then(left.3.cmp(&right.3));
+        let most = (most_gas / LEAST_GAS + 1) as usize;
+        if order.len() > most {
+            order.select_nth_unstable_by(most, better);
+            order.truncate(most);
+        }
+        order.sort_unstable_by(better);
         let mut lines: Vec<Line> = Vec::new();
         let mut spots: HashMap<Address, usize> = HashMap::default();
         let mut gas: u64 = 0;

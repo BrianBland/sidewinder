@@ -615,15 +615,20 @@ impl Door {
         };
         let touched: Vec<(Address, Account)> = watched.iter().filter_map(|address| accounts.account(address).map(|account| (*address, account))).collect();
         let fresh: HashMap<Address, Account> = touched.iter().copied().collect();
+        let has_other_rules;
         let returned = back.iter().map(|tx| (tx.clone(), fresh.get(&tx.sender).copied())).collect();
         {
             let mut pool = held(&self.inner.pool);
+            has_other_rules = !pool.law().same_rules(&step.law);
             pool.follow(step.law, step.height, step.included.as_slice(), touched.as_slice(), returned);
             self.settle(&mut pool, back.iter());
         }
         held(&self.inner.shelf).finalize(step.height, step.finalized);
         let mut memory = held(&self.inner.memory);
         memory.passing.clear();
+        if has_other_rules {
+            memory.refused.clear();
+        }
         for tx in back.iter() {
             memory.mined.set.remove(&tx.hash);
         }

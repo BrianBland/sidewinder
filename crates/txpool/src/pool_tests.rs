@@ -66,7 +66,7 @@ fn a_chain_is_ready_up_to_its_first_gap() {
     assert!(pool.insert(made(6, 1, 68, 200, 10, 0, 10, &[]), None, false).err() == Some(Refusal::Known));
     assert!(pool.insert(made(7, 2, 0, 200, 10, 0, 10, &[]), None, false).err() == Some(Refusal::StateMissing));
     assert!(pool.insert(made(8, 1, 8, 200, 0, 0, 10, &[]), None, false).err() == Some(Refusal::TipTooLow));
-    assert!(pool.insert(made(8, 1, 8, 200, 0, 0, 10, &[]), None, true).is_ok());
+    assert!(pool.insert(made(8, 1, 8, 200, 0, 0, 10, &[]), None, true).err() == Some(Refusal::TipTooLow));
 }
 
 #[test]

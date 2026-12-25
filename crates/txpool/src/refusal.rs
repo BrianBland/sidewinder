@@ -47,7 +47,7 @@ impl Refusal {
 
     pub fn lasting(self) -> bool {
         match self {
-            Refusal::Malformed | Refusal::TooLarge | Refusal::Signature | Refusal::Rule(_) | Refusal::FeeTooHigh | Refusal::NonceTooLow => true,
+            Refusal::Malformed | Refusal::TooLarge | Refusal::Signature | Refusal::Rule(_) | Refusal::FeeTooHigh => true,
             _ => false,
         }
     }

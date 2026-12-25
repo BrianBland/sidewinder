@@ -80,6 +80,13 @@ pub(crate) fn unpack(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::
     if raw.first() != Some(&BLOB) {
         return if raw.len() > LARGEST_PLAIN { Err(Refusal::TooLarge) } else { Ok(Draft { raw, sidecar: None }) };
     }
+    unwrapped(raw, cells, law, kzg).map_err(|refusal| match refusal {
+        Refusal::Malformed | Refusal::TooLarge => Refusal::SidecarShape,
+        refusal => refusal,
+    })
+}
+
+fn unwrapped(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::Cells) -> Result<Draft, Refusal> {
     if raw.len() > LARGEST_BLOB {
         return Err(Refusal::TooLarge);
     }
