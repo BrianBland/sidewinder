@@ -69,9 +69,16 @@ A fuzzer that reports nothing may be blind, so bugs were planted on purpose and 
 | beacon: the block hash of a payload is not compared | `ethereum-block` | second hash differs |
 | bal: a list may hold more writes than the block made | `ethereum-blocks` | false list accepted |
 | sched and executor: a stale read of a zero slot is accepted | `ethereum-blocks` | parallel block differs from serial |
+| txpool: the last blob of a transaction is not proved | `pool-sidecar` | wrong sidecar accepted |
+| txpool: the commitments are not compared with the hashes in the transaction | `pool-sidecar` | as above |
+| ethbuilder: a slot stays written after its transaction left the draft | `block-building` | another state root |
+| ethbuilder: a transaction that ran twice counts one wei too much | `block-building` | the value is not what the fee recipient got |
+| ethereum: what the fee recipient gets is missing in the access list | `block-building` | another hash of the access list |
 
 The stale balance guard was missed at first, for two reasons worth remembering: no invented transaction ever recorded a guard, and the first version of `transfers` wrote its balances to the wrong storage slots, so every transfer failed. Coverage did not show either. Check that a target reaches the state it is meant to test.
 
 Three of the fourteen bugs planted for Ethereum were missed at first too. All transactions of an invented block had one sender, so the scheduler ran them in order. The gas limit of an access list was drawn at random and never lay just below what the list needs. And one slow kind of input took nearly all the time of `columns`.
+
+Two of the six planted for the pool and the builder were missed as well. No input ever put the right sidecar of one transaction around another; now some do. The other, a worse block that replaces a better one, `block-building` still does not find: the plan is compared first, and a run has few drafts. A unit test finds it.
 
 The store's fuzzer was blind in the same way: filters were switched on, but it read by hash only, and no filter is built for such reads. A filter that missed slots written while its extent widened got past it. Now that bug is found within 20 seconds, and so are a filter that leaves out one page in seven of a widening extent, slots written during a background scan that are not passed on, and slots that are passed on but forgotten when the scan ends.

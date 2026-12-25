@@ -70,7 +70,7 @@ fn samples() -> &'static Vec<Sample> {
             (fields.to, fields.gas) = (Some(address_of(3)), 100_000);
             fields
         };
-        [(true, vec![9u8]), (true, vec![1, 2]), (false, vec![9]), (false, vec![3, 4, 3])]
+        [(true, vec![9u8, 1]), (true, vec![1, 2]), (false, vec![9, 3, 3]), (false, vec![3, 4, 3])]
             .into_iter()
             .map(|(old, seeds)| Sample { old, wrapped: blob_transaction(2, fields(), &committer, &seeds, !old) })
             .collect()
@@ -79,7 +79,7 @@ fn samples() -> &'static Vec<Sample> {
 
 pub fn sidecar_seeds() -> Vec<Vec<u8>> {
     let edit = |at: u32, xor: u8| [&[at as u8, (at >> 8) as u8, (at >> 16) as u8][..], &[xor]].concat();
-    vec![vec![0], vec![1], vec![2], vec![3], [vec![0], edit(200, 1)].concat(), [vec![2], edit(131_500, 1)].concat(), [vec![3], edit(393_700, 0x20)].concat(), vec![0x12], vec![0x23], vec![0x41, 5], vec![4], vec![8], vec![0x0d], vec![0x0a]]
+    vec![vec![0], vec![1], vec![2], vec![3], [vec![0], edit(200, 1)].concat(), [vec![2], edit(131_500, 1)].concat(), [vec![3], edit(393_700, 0x20)].concat(), vec![0x12], vec![0x23], vec![0x41, 5], vec![4], vec![0x0d], vec![6], vec![8]]
 }
 
 fn with_sidecar_of(plain: &[u8], donor: &ethsim::Wrapped) -> Vec<u8> {
