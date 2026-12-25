@@ -73,7 +73,7 @@ Details: [NET.md](NET.md).
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
 - 85 of 93 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
-- 43 fuzz targets with no open findings. Twenty bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
+- 46 fuzz targets with no open findings. Twenty bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
 

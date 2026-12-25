@@ -7,6 +7,16 @@ pub const WORDS: &[&[u8]] = &[
     b"\"engine_newPayloadV3\"",
     b"\"engine_forkchoiceUpdatedV3\"",
     b"\"engine_getPayloadV4\"",
+    b"\"engine_forkchoiceUpdatedV4\"",
+    b"\"engine_getPayloadV5\"",
+    b"\"engine_getPayloadV6\"",
+    b"\"engine_getBlobsV1\"",
+    b"\"engine_getBlobsV2\"",
+    b"\"engine_getBlobsV3\"",
+    b"\"engine_getBlobsV4\"",
+    b"\"txpool_contentFrom\"",
+    b"\"slotNumber\"",
+    b"\"targetGasLimit\"",
     b"\"engine_exchangeCapabilities\"",
     b"\"engine_getClientVersionV1\"",
     b"\"eth_call\"",
@@ -110,6 +120,19 @@ impl rpc::Handler for Answers {
                 }
                 rpc::Reply::Quantity(1)
             }
+            rpc::Request::EthereumForkchoice(update) => {
+                self.digest.bytes(&update.state.head_block_hash);
+                if let Some(Some(attributes)) = &update.attributes {
+                    self.digest.bytes(&engine::ethereum_payload_id(&update.state.head_block_hash, attributes, 3));
+                    self.digest.text(attributes);
+                }
+                rpc::Reply::Quantity(1)
+            }
+            rpc::Request::GetBlobs { wanted, version } => {
+                assert!(wanted.hashes.as_ref().is_none_or(|hashes| hashes.len() <= 128));
+                self.digest.text(&(&wanted.hashes, wanted.columns, version));
+                rpc::Reply::Null
+            }
             rpc::Request::SendRawTransaction(raw) => {
                 self.digest.bytes(raw);
                 rpc::Reply::Word(types::tx_hash(raw))
@@ -198,7 +221,7 @@ pub fn rpc_body(input: &[u8]) -> u64 {
     let Some((kind, body)) = input.split_first() else { return 0 };
     let mut answers = Answers { digest: Digest::new() };
     let mut out = Vec::new();
-    let scope = if kind & 1 == 0 { rpc::Scope::Engine } else { rpc::Scope::Public };
+    let scope = [rpc::Scope::Engine, rpc::Scope::Public, rpc::Scope::EthereumEngine, rpc::Scope::Ethereum][(kind & 3) as usize];
     rpc::handle_body(&mut answers, scope, body, &mut out);
     if !out.is_empty() {
         assert!(json::Document::parse(&out).is_ok());
@@ -436,6 +459,20 @@ pub fn rpc_seeds() -> Vec<Vec<u8>> {
         &format!("[{{\"headBlockHash\":{hash},\"safeBlockHash\":{hash},\"finalizedBlockHash\":{hash}}},{{\"timestamp\":\"0x5\",\"prevRandao\":{hash},\"suggestedFeeRecipient\":{address},\"withdrawals\":[],\"parentBeaconBlockRoot\":{hash},\"transactions\":[\"0x7e01\"],\"noTxPool\":true,\"gasLimit\":\"0x1c9c380\",\"eip1559Params\":\"0x0000000000000000\",\"minBaseFee\":\"0x1\"}}]"),
     ));
     bodies.push(call("engine_getPayloadV4", "[\"0x0102030405060708\"]"));
+    let state = format!("{{\"headBlockHash\":{hash},\"safeBlockHash\":{hash},\"finalizedBlockHash\":{hash}}}");
+    let given = format!("{{\"index\":\"0x1\",\"validatorIndex\":\"0x2\",\"address\":{address},\"amount\":\"0x3\"}}");
+    let attributes = format!("\"timestamp\":\"0x5\",\"prevRandao\":{hash},\"suggestedFeeRecipient\":{address},\"withdrawals\":[{given}],\"parentBeaconBlockRoot\":{hash}");
+    let columns = format!("\"0x{}\"", "0f".repeat(16));
+    bodies.push(call("engine_forkchoiceUpdatedV3", &format!("[{state},{{{attributes}}}]")));
+    bodies.push(call("engine_forkchoiceUpdatedV4", &format!("[{state},{{{attributes},\"slotNumber\":\"0x9\",\"targetGasLimit\":\"0x3938700\"}},{columns}]")));
+    bodies.push(call("engine_forkchoiceUpdatedV4", &format!("[{state},null,null]")));
+    for version in ["V1", "V2", "V3"] {
+        bodies.push(call(&format!("engine_getBlobs{version}"), &format!("[[{hash},{hash}]]")));
+    }
+    bodies.push(call("engine_getBlobsV4", &format!("[[{hash}],{columns}]")));
+    bodies.push(call("engine_getPayloadV6", "[\"0x0102030405060708\"]"));
+    bodies.push(call("txpool_status", "[]"));
+    bodies.push(call("txpool_contentFrom", &format!("[{address}]")));
     bodies.push(call("engine_exchangeCapabilities", "[[\"engine_newPayloadV4\"]]"));
     bodies.push(call("engine_getClientVersionV1", "[{\"code\":\"RH\",\"name\":\"x\",\"version\":\"1\",\"commit\":\"0x01020304\"}]"));
     bodies.push(call("eth_call", &format!("[{{\"from\":{address},\"to\":{address},\"gas\":\"0x5208\",\"value\":\"0x1\",\"data\":\"0x01\"}},\"latest\"]")));
@@ -463,7 +500,7 @@ pub fn rpc_seeds() -> Vec<Vec<u8>> {
     bodies.push(call("eth_uninstallFilter", "[\"0x01\"]"));
     bodies.push([b"[".to_vec(), call("eth_chainId", "[]"), b",".to_vec(), call("eth_blockNumber", "[]"), b"]".to_vec()].concat());
     bodies.push(b"{\"id\":\"\\u0041\\ud83d\\ude00\",\"method\":\"net_version\",\"jsonrpc\":\"2.0\"}".to_vec());
-    bodies.iter().map(|body| [vec![b' '], body.clone()].concat()).collect()
+    bodies.iter().flat_map(|body| [b' ', b'"'].map(|kind| [vec![kind], body.clone()].concat())).collect()
 }
 
 pub fn http_seeds() -> Vec<Vec<u8>> {

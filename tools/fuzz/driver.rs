@@ -4,6 +4,7 @@ mod beacon;
 #[path = "../../crates/beacon/src/vectors.rs"]
 mod beacon_vectors;
 mod blocks;
+mod building;
 mod chain;
 mod compiled;
 mod eth;
@@ -14,6 +15,8 @@ mod l1;
 mod l1_vectors;
 mod network;
 mod serve;
+#[path = "../ethbuild/stage.rs"]
+mod stage;
 mod world;
 
 use forge::{Compiled, Engine, Lent};
@@ -76,6 +79,9 @@ static TARGETS: &[Target] = &[
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("access-list", 4, eth::access_list, eth::access_list_seeds) },
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("ethereum-block", 1, eth::eth_block, eth::eth_block_seeds) },
     Target { words: world::WORDS, max_len: 8192, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("ethereum-blocks", eth::eth_blocks, eth::eth_blocks_seeds) },
+    Target { peak_bytes: 64 * MIB, cpu_ms: 500, ..items("pool-transaction", 2, building::pool_transaction, building::pool_seeds) },
+    Target { max_len: 64, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("pool-sidecar", building::pool_sidecar, building::sidecar_seeds) },
+    Target { max_len: 64, peak_bytes: 1024 * MIB, cpu_ms: 6000, ..bytes("block-building", building::block_building, building::building_seeds) },
 ];
 
 fn main() {

@@ -34,6 +34,8 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |
 | interpreter against JIT | `compiled` | an invented set of contracts gives the same result, gas, logs, storage and read set interpreted and compiled, at five gas limits (`crates/forge/src/weave.rs`) |
 | serial against parallel | `blocks` `blocks-vault` `transfers` | an invented block gives the same result executed in order and executed speculatively by 2 to 5 workers with random read delays |
+| the pool | `pool-transaction` `pool-sidecar` | `pool-transaction`: what is admitted comes out byte for byte, can pay, and has the sender that a block sees. `pool-sidecar`: a blob transaction changed in any byte, cut short or in the form of the other fork is refused, and the untouched one is not |
+| building blocks | `block-building` | an invented order of transactions, heads, requests with odd attributes and `getPayload` in the middle of a build: each block handed out is executed again and comes out with its hash and its value, and never pays less than one before it |
 | ways to run a block of Ethereum | `ethereum-blocks` | an invented block with all five kinds of transaction, withdrawals and system contracts gives the same receipts, requests and state in order, along its access list, with values that arrive late, and through the scheduler; a list changed in one place is refused |
 
 ## The store

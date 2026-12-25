@@ -16,9 +16,9 @@ CRATES = os.path.join(ROOT, "crates")
 BUILD = os.environ.get("SW_FUZZ_BUILD", "/tmp/sw-fuzz-build")
 WORK = os.environ.get("SW_FUZZ_DIR", "/var/tmp/sw-fuzz")
 DIRECT = ["aes", "aesgcm", "annals", "bal", "beacon", "bls12_381", "brotli", "builder", "chainspec", "clnet", "derive", "discv4", "discv5", "elnet",
-          "engine", "enr", "ethereum", "ethwire", "evm", "executor", "fastlz", "follow", "forge", "gossipsub", "http", "identify", "inflate", "json",
+          "engine", "enr", "ethbuilder", "ethereum", "ethsim", "ethwire", "evm", "executor", "fastlz", "follow", "forge", "gossipsub", "http", "identify", "inflate", "json",
           "jwt", "keccak", "keyed", "kzg", "l1rpc", "ledger", "lightclient", "multiaddr", "multistream", "native", "node", "noise", "payload",
-          "precompiles", "protobuf", "record", "rlp", "rlpx", "rpc", "sched", "secp256k1", "sha256", "snappy", "types", "u256", "x25519", "yamux",
+          "precompiles", "protobuf", "record", "rlp", "rlpx", "rpc", "sched", "secp256k1", "sha256", "snappy", "txpool", "types", "u256", "x25519", "yamux",
           "zstd"]
 COVERAGE = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=3", "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
             "-Cllvm-args=-sanitizer-coverage-pc-table", "-Cllvm-args=-sanitizer-coverage-trace-compares"]
