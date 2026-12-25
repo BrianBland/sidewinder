@@ -79,7 +79,15 @@ fn samples() -> &'static Vec<Sample> {
 
 pub fn sidecar_seeds() -> Vec<Vec<u8>> {
     let edit = |at: u32, xor: u8| [&[at as u8, (at >> 8) as u8, (at >> 16) as u8][..], &[xor]].concat();
-    vec![vec![0], vec![1], vec![2], vec![3], [vec![0], edit(200, 1)].concat(), [vec![2], edit(131_500, 1)].concat(), [vec![3], edit(393_700, 0x20)].concat(), vec![0x12], vec![0x23], vec![0x41, 5]]
+    vec![vec![0], vec![1], vec![2], vec![3], [vec![0], edit(200, 1)].concat(), [vec![2], edit(131_500, 1)].concat(), [vec![3], edit(393_700, 0x20)].concat(), vec![0x12], vec![0x23], vec![0x41, 5], vec![4], vec![8], vec![0x0d], vec![0x0a]]
+}
+
+fn with_sidecar_of(plain: &[u8], donor: &ethsim::Wrapped) -> Vec<u8> {
+    let start = 2 + (donor.raw[1] - 0xf7) as usize;
+    let sidecar = &donor.raw[start + donor.plain.len() - 1..];
+    let length = (plain.len() - 1 + sidecar.len()) as u32;
+    let digits: Vec<u8> = length.to_be_bytes().into_iter().skip_while(|digit| *digit == 0).collect();
+    [&[3, 0xf7 + digits.len() as u8][..], &digits, &plain[1..], sidecar].concat()
 }
 
 pub fn pool_sidecar(input: &[u8]) -> u64 {
@@ -87,7 +95,8 @@ pub fn pool_sidecar(input: &[u8]) -> u64 {
     let first = take.byte();
     let sample = &samples()[(first & 3) as usize];
     let era = if sample.old != (first & 0x10 != 0) { Era::Prague } else { Era::Osaka };
-    let mut raw = sample.wrapped.raw.clone();
+    let donor = &samples()[((first & 3) + (first >> 2 & 3) & 3) as usize];
+    let mut raw = with_sidecar_of(&sample.wrapped.plain, &donor.wrapped);
     if first & 0x40 != 0 {
         raw.truncate(raw.len() - 1 - take.byte() as usize);
     }
@@ -100,7 +109,7 @@ pub fn pool_sidecar(input: &[u8]) -> u64 {
     let stages = STAGES.get_or_init(|| [Era::Prague, Era::Osaka].map(|era| stage(era, 1, GAS_LIMIT)));
     let chain = &stages[(era == Era::Osaka) as usize].chain;
     let door = crate::stage::door_of(chain);
-    let intact = raw == sample.wrapped.raw && sample.old == (era == Era::Prague);
+    let intact = samples().iter().any(|each| each.wrapped.raw == raw && each.old == (era == Era::Prague));
     let mut digest = Digest::new();
     match door.submit(&mut crate::stage::Ledger(std::sync::Arc::clone(&chain.world)), raw) {
         Err(refusal) => {
