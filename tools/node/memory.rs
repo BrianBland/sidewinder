@@ -29,7 +29,7 @@ pub struct Wants {
     pub may_use: u64,
 }
 
-fn number_after(text: &str, name: &str) -> Option<u64> {
+pub fn number_after(text: &str, name: &str) -> Option<u64> {
     text.lines().find(|line| line.starts_with(name)).and_then(|line| line.split_whitespace().nth(1)).and_then(|word| word.parse().ok())
 }
 

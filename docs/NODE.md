@@ -83,6 +83,11 @@ Measured on 20,480 mainnet blocks from April 2024, workers executing in strides:
 - Output (`tools/node/status.py`): the launcher shows one line every five seconds (`--status-every`), made from the `P`, `C`, `G` and `S` lines: head, distance to the highest block a peer has named, blocks and Mgas per second since the last line, execution and gossip peers, safe and finalized heads once L1 is read, resident memory. `I`, `R` and failed `E` lines become sentences. When the node ends it says why: asked to stop, a block that did not reproduce (`F halted`), killed, or died with its last stderr lines. `--raw` prints the driver's lines as `run.py` does. The driver's own output is unchanged.
 - Tests: `python3 -I tools/node/launch_test.py`, `preflight_test.py`, `status_test.py` (sizes, flags against the driver's parser, bundled files, stopping, with a stand-in for the node).
 
+### Swap
+The caches of the node are ordinary memory. When other programs need room, Linux moves the parts that were not read for a while to swap, and the next block that needs them waits for the disk once per page. A node that shares its machine can lose nearly all of its caches that way without any error. The status line names the amount from 256 MB on, and `sidewinder_process_swapped_memory_bytes` ([METRICS.md](METRICS.md)) always.
+- Forbid it for the node alone: `systemd-run --user --scope -p MemorySwapMax=0 ./sidewinder run ...`, or `MemorySwapMax=0` in the unit that starts it. Memory that is in swap already comes back as it is read.
+- The system then has to find room elsewhere, so give the node a size the machine can spare: `MemoryMax=` in the same place. The launcher reads that limit and sizes the caches by it.
+
 ### The parts of an Ethereum node
 `node_driver ethereum ...` (`tools/node/ethereum.rs`) shares with Base what lies in `run.rs`: the store, the state tries, saving and restarting. Its own parts:
 - `chain.rs`: which blocks are known, valid, wrong or waiting for a parent; execution, undoing and redoing; what RPC may see.

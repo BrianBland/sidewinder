@@ -103,7 +103,7 @@ class Status:
         elif name == "stopping":
             self.stopping = True
 
-    def line(self, memory_mb):
+    def line(self, resident_mb):
         clock = time.strftime("%H:%M:%S")
         if self.head is None:
             return "%s  starting, looking for peers (%d so far)" % (clock, self.peers)
@@ -122,20 +122,22 @@ class Status:
         text += "  peers %d+%d" % (self.peers, self.gossip_peers)
         if self.safe is not None:
             text += "  safe %s  finalized %s" % (grouped(self.safe), grouped(self.finalized or 0))
-        if memory_mb:
-            text += "  memory %.1f GB" % (memory_mb / 1024)
+        if resident_mb:
+            text += "  memory %.1f GB" % (resident_mb / 1024)
         return text
 
 
-def resident_mb(pid):
+def memory_mb(pid):
+    found = {"VmRSS:": 0, "VmSwap:": 0}
     try:
         with open("/proc/%d/status" % pid) as handle:
             for line in handle:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) // 1024
-    except (OSError, ValueError):
+                name = line.split(None, 1)[0]
+                if name in found:
+                    found[name] = int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
         pass
-    return 0
+    return found["VmRSS:"], found["VmSwap:"]
 
 
 class EthereumStatus:
@@ -171,7 +173,7 @@ class EthereumStatus:
             elif parts[1] == "stopping":
                 self.stopping = True
 
-    def line(self, memory_mb):
+    def line(self, resident_mb):
         clock, fields = time.strftime("%H:%M:%S"), self.fields
         if self.syncing:
             text = "%s  snap sync: %s" % (clock, self.syncing)
@@ -191,9 +193,13 @@ class EthereumStatus:
             text += "  peers %s+%s" % (fields.get("peers", "0"), fields.get("beacon_peers", "0"))
             if fields.get("finalized", "-").isdigit():
                 text += "  finalized %s" % grouped(fields["finalized"])
-        if memory_mb:
-            text += "  memory %.1f GB" % (memory_mb / 1024)
+        if resident_mb:
+            text += "  memory %.1f GB" % (resident_mb / 1024)
         return text
+
+
+SWAP_WORTH_TELLING_MB = 256
+SWAP_NOTE = "          The system has moved memory of the node to swap, and blocks wait for it to come back. docs/NODE.md, \"Swap\", says how to forbid that.\n"
 
 
 class Readable:
@@ -203,6 +209,7 @@ class Readable:
         self.status = status or Status()
         self.every = every
         self.shown = 0.0
+        self.swap_told = False
         self.words = []
         self.hushed = False
 
@@ -226,7 +233,11 @@ class Readable:
         now = time.monotonic()
         if line.startswith(self.beats) and now - self.shown >= self.every and not self.hushed:
             self.shown = now
-            out.write(self.status.line(resident_mb(pid)) + "\n")
+            resident, swapped = memory_mb(pid)
+            out.write(self.status.line(resident) + (", %.1f GB more in swap" % (swapped / 1024) if swapped >= SWAP_WORTH_TELLING_MB else "") + "\n")
+            if swapped >= SWAP_WORTH_TELLING_MB and not self.swap_told:
+                self.swap_told = True
+                out.write(SWAP_NOTE)
         out.flush()
 
     def ended(self, code, interrupts, log, out):

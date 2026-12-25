@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import unittest
@@ -45,6 +46,26 @@ class Readable(launch_test.Harness):
         self.assertEqual(code, 1)
         self.assertIn("the node process died (signal 4)", shown)
         self.assertIn("panicked: coil overlay", shown)
+
+
+class Swapped(unittest.TestCase):
+    def shown(self, swapped):
+        measured, status.memory_mb = status.memory_mb, lambda pid: (512, swapped)
+        self.addCleanup(setattr, status, "memory_mb", measured)
+        readable, out = status.Readable(0.0), io.StringIO()
+        for _ in range(3):
+            readable.show("P\tt_ms=5000\tpeers=20\tpeer_latest=1000\tfetched=1\tqueued=0\tverified=1\thead=1000\texec_s=0.1\tmgas=1.0\n", 0, out)
+        return out.getvalue()
+
+    def test_memory_in_swap_is_in_every_line_and_explained_once(self):
+        shown = self.shown(6400)
+        self.assertEqual((shown.count("memory 0.5 GB, 6.2 GB more in swap"), shown.count("moved memory of the node to swap")), (3, 1))
+        self.assertNotIn("swap", self.shown(100))
+
+    def test_the_memory_of_a_process_is_read_from_the_system(self):
+        resident, swapped = status.memory_mb(os.getpid())
+        self.assertTrue(1 < resident < 4096 and swapped >= 0)
+        self.assertEqual(status.memory_mb(0), (0, 0))
 
 
 class Following(unittest.TestCase):

@@ -66,6 +66,7 @@ scrape_configs:
 | `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool, Engine API mode only |
 | `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
 | `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |
+| `sidewinder_process_swapped_memory_bytes` | gauge | bytes | memory the system has moved to swap; anything but a few megabytes makes blocks slower ([NODE.md](NODE.md), "Swap") |
 | `sidewinder_heap_small_bytes` | gauge | bytes | what the heap has set aside for blocks up to 32 KiB; it stays with the process |
 | `sidewinder_heap_large_bytes` | gauge | bytes | larger blocks, in use or kept for the next request |
 | `sidewinder_heap_idle_bytes` | gauge | bytes | the part of `sidewinder_heap_large_bytes` that is kept for the next request |
