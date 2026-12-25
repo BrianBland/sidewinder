@@ -14,6 +14,15 @@ use crate::sched::Command;
 use crate::sched::SchedConfig;
 use crate::sched::SchedStats;
 use crate::sched::Scheduler;
+use crate::serve;
+use crate::serve::Ask;
+use crate::serve::Backlog;
+use crate::serve::Cost;
+use crate::serve::Desk;
+use crate::serve::Limits;
+use crate::serve::Seat;
+use crate::serve::Served;
+use crate::serve::Verdict;
 use crate::spine::Spine;
 use crate::store;
 use crate::store::Store;
@@ -47,11 +56,14 @@ const MAX_CRAWL_SEEN: usize = 16384;
 const MAX_CRAWL_QUEUE: usize = 4096;
 const SETTLED_DIALS: usize = 16;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const RANGE_UPDATE_MS: u64 = 120_000;
+const MOST_HEARD: usize = 4096;
 const FIRST_WALK_ID: u64 = 1 << 48;
 const CRAWL_INTERVAL_MS: u64 = 100;
 const CRAWL_QUERIES_PER_ROUND: usize = 8;
 const CRAWL_DISTANCES: [u16; 4] = [256, 255, 254, 253];
 pub const FIRST_RELAYED_ID: u64 = 1 << 62;
+const POOL_MEGABITS: u64 = 20;
 
 pub struct Reply {
     pub peer: u64,
@@ -75,6 +87,8 @@ pub enum DropReason {
     Banned,
     Apart,
     Shutdown,
+    Flood,
+    Stalled,
 }
 
 pub enum Event {
@@ -94,6 +108,7 @@ pub struct PeerInfo {
     pub outbound: bool,
     pub ready: bool,
     pub version: u64,
+    pub offered: u64,
     pub snap: u64,
     pub earliest: u64,
     pub latest: u64,
@@ -160,6 +175,9 @@ pub struct Config {
     pub lookup_interval_ms: u64,
     pub retry_ms: u64,
     pub sched: SchedConfig,
+    pub serve: Option<Limits>,
+    pub pool: bool,
+    pub earliest: u64,
 }
 
 impl Config {
@@ -249,6 +267,9 @@ impl Config {
             lookup_interval_ms: 1000,
             retry_ms: 20000,
             sched: SchedConfig::new(),
+            serve: None,
+            pool: false,
+            earliest: 0,
         }
     }
 
@@ -295,6 +316,10 @@ struct Peer {
     last_ping: u64,
     dead: Option<DropReason>,
     candidate: Option<usize>,
+    seat: Seat,
+    wrote_at: u64,
+    range_sent: (u64, u64),
+    range_at: u64,
 }
 
 struct Candidate {
@@ -311,6 +336,7 @@ struct Ban {
     public_key: [u8; 64],
     ip: [u8; 4],
     until: u64,
+    wide: bool,
 }
 
 struct Supplier {
@@ -359,6 +385,9 @@ pub struct Node {
     closed_bytes_in: u64,
     closed_bytes_out: u64,
     read_buffer: Vec<u8>,
+    asks: Vec<Ask>,
+    desk: Desk,
+    wake_fd: Option<i32>,
 }
 
 fn now_ms() -> u64 {
@@ -540,6 +569,21 @@ impl Node {
                 None => {}
             }
         }
+        let desk = Desk::new(
+            match &config.serve {
+                Some(limits) => *limits,
+                None => Limits::of(if config.pool { POOL_MEGABITS } else { 0 }, 1),
+            },
+            now_ms(),
+        );
+        let wake_fd = if config.serve.is_some() || config.pool {
+            match sys::file::eventfd2(0, EFD_CLOEXEC | EFD_NONBLOCK) {
+                Ok(fd) => Some(fd),
+                Err(errno) => return Err(errno),
+            }
+        } else {
+            None
+        };
         let mut read_buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
         let mut filled: usize = 0;
         while filled < READ_CHUNK_BYTES {
@@ -603,6 +647,9 @@ impl Node {
             closed_bytes_in: 0,
             closed_bytes_out: 0,
             read_buffer: read_buffer,
+            asks: Vec::new(),
+            desk: desk,
+            wake_fd: wake_fd,
         })
     }
 
@@ -648,11 +695,11 @@ impl Node {
         self.add_candidate(public_key, ip, port, true)
     }
 
-    fn banned(&self, public_key: &[u8; 64], ip: [u8; 4], now: u64) -> bool {
+    pub(crate) fn banned(&self, public_key: &[u8; 64], ip: [u8; 4], now: u64) -> bool {
         let mut index: usize = 0;
         while index < self.bans.len() {
             let ban = &self.bans[index];
-            if ban.until > now && (ban.public_key == *public_key || (ban.ip == ip && ip[0] != 127)) {
+            if ban.until > now && (ban.public_key == *public_key || (ban.wide && ban.ip == ip && ip[0] != 127)) {
                 return true;
             }
             index += 1;
@@ -758,7 +805,7 @@ impl Node {
         if self.bans.len() >= MAX_BANS {
             self.bans.remove(0);
         }
-        self.bans.push(Ban { public_key: public_key, ip: ip, until: now + self.config.ban_ms });
+        self.bans.push(Ban { public_key: public_key, ip: ip, until: now + self.config.ban_ms, wide: true });
         index = 0;
         while index < self.candidates.len() {
             if self.candidates[index].public_key == public_key {
@@ -776,6 +823,28 @@ impl Node {
             None => {}
         }
         true
+    }
+
+    fn shun(&mut self, index: usize, wide: bool) {
+        let public_key = self.peers[index].conn.remote_key;
+        let ip = self.peers[index].conn.ip;
+        self.keep_away(&public_key, ip, wide);
+    }
+
+    pub(crate) fn keep_away(&mut self, public_key: &[u8; 64], ip: [u8; 4], wide: bool) {
+        let now = now_ms();
+        let public_key = *public_key;
+        if self.bans.len() >= MAX_BANS {
+            self.bans.remove(0);
+        }
+        self.bans.push(Ban { public_key: public_key, ip: ip, until: now + self.config.ban_ms, wide: wide });
+        let mut at: usize = 0;
+        while at < self.candidates.len() {
+            if self.candidates[at].public_key == public_key || (wide && self.candidates[at].ip == ip && ip[0] != 127) {
+                self.candidates[at].next_try = now + self.config.ban_ms;
+            }
+            at += 1;
+        }
     }
 
     fn remember_supplier(&mut self, index: usize) {
@@ -1121,6 +1190,7 @@ impl Node {
                 outbound: peer.conn.outbound,
                 ready: peer.ready,
                 version: peer.conn.eth_version,
+                offered: peer.conn.eth_offered,
                 snap: peer.conn.snap_version,
                 earliest: earliest,
                 latest: latest,
@@ -1147,7 +1217,7 @@ impl Node {
             }
             index += 1;
         }
-        self.flush();
+        self.flush(now_ms());
         self.sweep(now_ms());
         match self.udp_fd {
             Some(fd) => close_fd(fd),
@@ -1157,6 +1227,11 @@ impl Node {
             Some(fd) => close_fd(fd),
             None => {}
         }
+        match self.wake_fd {
+            Some(fd) => close_fd(fd),
+            None => {}
+        }
+        self.wake_fd = None;
         self.udp_fd = None;
         self.tcp_fd = None;
         self.discovery = None;
@@ -1471,6 +1546,10 @@ impl Node {
             last_ping: now,
             dead: None,
             candidate: candidate,
+            seat: Seat::new(&self.desk.limits, now),
+            wrote_at: now,
+            range_sent: (0, 0),
+            range_at: now,
         });
     }
 
@@ -1490,12 +1569,13 @@ impl Node {
         if now < self.socket_wait {
             return;
         }
+        if self.seated_count() >= self.config.target_peers {
+            return;
+        }
+        let (mut pending, most) = (self.pending_count(), self.dials_at_once());
         let mut index: usize = 0;
         while index < self.candidates.len() {
-            if self.seated_count() >= self.config.target_peers
-                || self.peers.len() >= self.config.max_peers
-                || self.pending_count() >= self.dials_at_once()
-            {
+            if self.peers.len() >= self.config.max_peers || pending >= most {
                 return;
             }
             let ready = !self.candidates[index].active
@@ -1525,6 +1605,7 @@ impl Node {
                             let ip = self.candidates[index].ip;
                             let port = self.candidates[index].port;
                             self.push_peer(fd, true, key, ip, port, Some(index), now);
+                            pending += 1;
                         } else {
                             self.stats.dial_failures += 1;
                             close_fd(fd);
@@ -1554,7 +1635,7 @@ impl Node {
                 Ok((accepted, _)) => accepted,
                 Err(_) => return,
             };
-            if self.peers.len() >= self.config.max_peers {
+            if self.peers.len() >= self.config.max_peers || self.banned(&[0u8; 64], address_ip(address.as_slice()), now) {
                 close_fd(accepted);
                 continue;
             }
@@ -1581,7 +1662,7 @@ impl Node {
                 fork_id: fork_id,
                 earliest_block: match self.store.range() {
                     Some((earliest, _)) => earliest,
-                    None => self.config.head_number,
+                    None => if self.config.serve.is_some() { self.config.earliest } else { self.config.head_number },
                 },
                 latest_block: self.config.head_number,
                 latest_hash: self.config.head_hash,
@@ -1600,6 +1681,7 @@ impl Node {
         }
         self.peers[index].conn.send_eth(message::STATUS, payload.as_slice());
         self.peers[index].status_sent = Some(fork_id);
+        self.peers[index].range_sent = (self.config.earliest, self.config.head_number);
     }
 
     fn become_ready(&mut self, index: usize) {
@@ -1690,6 +1772,22 @@ impl Node {
             return;
         }
         let version = self.peers[index].conn.eth_version;
+        if self.config.serve.is_some() && serve::kind_of(false, code).is_some() {
+            self.ask(index, false, code, data, now);
+            return;
+        }
+        if self.config.pool && (code == message::NEW_POOLED_TRANSACTION_HASHES || code == message::TRANSACTIONS) {
+            self.hear(index, code, data, now);
+            return;
+        }
+        if self.config.pool && (code == message::GET_POOLED_TRANSACTIONS || (code == message::GET_CELLS && version >= message::ETH72)) {
+            self.ask(index, false, code, data, now);
+            return;
+        }
+        if code == message::POOLED_TRANSACTIONS || (code == message::CELLS && version >= message::ETH72) {
+            self.relayed(index, false, code, data);
+            return;
+        }
         let mut reply: Vec<u8> = Vec::new();
         if code == message::GET_BLOCK_HEADERS {
             match message::decode_get_block_headers(data) {
@@ -1816,9 +1914,13 @@ impl Node {
         true
     }
 
-    fn on_snap(&mut self, index: usize, code: u64, data: &[u8]) {
+    fn on_snap(&mut self, index: usize, code: u64, data: &[u8], now: u64) {
         if self.peers[index].remote.is_none() {
             self.peers[index].dead = Some(DropReason::BadStatus);
+            return;
+        }
+        if self.config.serve.is_some() && serve::kind_of(true, code).is_some() {
+            self.ask(index, true, code, data, now);
             return;
         }
         let asks = code == snap::message::GET_ACCOUNT_RANGE
@@ -1838,6 +1940,140 @@ impl Node {
             return;
         }
         self.relayed(index, true, code, data);
+    }
+
+    fn send_nothing(&mut self, index: usize, snap: bool, code: u64, version: u64, id: u64) {
+        let mut reply: Vec<u8> = Vec::new();
+        let answer = serve::empty_reply(snap, code, version, id, &mut reply);
+        if snap {
+            self.peers[index].conn.send_snap(answer, reply.as_slice());
+        } else {
+            self.peers[index].conn.send_eth(answer, reply.as_slice());
+        }
+    }
+
+    fn ask(&mut self, index: usize, snap: bool, code: u64, data: &[u8], now: u64) {
+        let kind = match serve::kind_of(snap, code) {
+            Some(kind) => kind,
+            None => return,
+        };
+        let version = if snap { self.peers[index].conn.snap_version } else { self.peers[index].conn.eth_version };
+        let gone = (snap && code == snap::message::GET_BLOCK_ACCESS_LISTS && version < snap::message::SNAP2)
+            || (!snap && code == message::GET_BLOCK_ACCESS_LISTS && version < message::ETH71)
+            || (!snap && code == message::GET_CELLS && version < message::ETH72);
+        if gone {
+            return;
+        }
+        let id = match serve::request_id(snap, code, version, data) {
+            Some(id) => id,
+            None => {
+                self.desk.served.asked[kind] += 1;
+                self.peers[index].conn.send_disconnect(p2p::DISCONNECT_PROTOCOL_BREACH);
+                self.peers[index].dead = Some(DropReason::Flood);
+                self.shun(index, false);
+                return;
+            }
+        };
+        if kind == serve::TRIE_NODES {
+            self.desk.served.asked[kind] += 1;
+            self.desk.served.answered[kind] += 1;
+            self.send_nothing(index, snap, code, version, id);
+            return;
+        }
+        let backlog = self.backlog(index);
+        let alone = self.desk.served.held == 0;
+        match self.desk.admit(&mut self.peers[index].seat, kind, data.len(), backlog, alone, now) {
+            Verdict::Take(ticket) => {
+                let mut copy: Vec<u8> = Vec::with_capacity(data.len());
+                copy.extend_from_slice(data);
+                self.asks.push(Ask { peer: self.peers[index].conn.id, ticket: ticket, snap: snap, code: code, version: version, data: copy });
+            }
+            Verdict::Hold => {
+                let mut copy: Vec<u8> = Vec::with_capacity(data.len());
+                copy.extend_from_slice(data);
+                let ask = Ask { peer: self.peers[index].conn.id, ticket: 0, snap: snap, code: code, version: version, data: copy };
+                self.desk.hold(&mut self.peers[index].seat, ask);
+            }
+            Verdict::Refuse => self.send_nothing(index, snap, code, version, id),
+            Verdict::Flood => {
+                self.peers[index].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
+                self.peers[index].dead = Some(DropReason::Flood);
+                self.shun(index, true);
+            }
+        }
+    }
+
+    fn backlog(&self, index: usize) -> Backlog {
+        let mut all: usize = 0;
+        let mut at: usize = 0;
+        while at < self.peers.len() {
+            all += self.peers[at].conn.output_room();
+            at += 1;
+        }
+        Backlog { own: self.peers[index].conn.pending_output().len(), all: all }
+    }
+
+    fn release(&mut self, now: u64) {
+        if self.desk.served.held == 0 {
+            return;
+        }
+        let count = self.peers.len();
+        let first = now as usize % count.max(1);
+        let mut turn: usize = 0;
+        while turn < count {
+            let index = (first + turn) % count;
+            turn += 1;
+            if self.peers[index].dead.is_some() {
+                continue;
+            }
+            loop {
+                let alone = self.desk.served.held == self.peers[index].seat.held.len() as u64;
+                let backlog = self.backlog(index);
+                match self.desk.release(&mut self.peers[index].seat, backlog, alone, now) {
+                    Some(ask) => self.asks.push(ask),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    fn hear(&mut self, index: usize, code: u64, data: &[u8], now: u64) {
+        if self.asks.len() >= MOST_HEARD || !self.desk.hears(&mut self.peers[index].seat, data.len(), now) {
+            return;
+        }
+        let mut copy: Vec<u8> = Vec::with_capacity(data.len());
+        copy.extend_from_slice(data);
+        self.asks.push(Ask { peer: self.peers[index].conn.id, ticket: 0, snap: false, code: code, version: self.peers[index].conn.eth_version, data: copy });
+    }
+
+    pub fn take_asks(&mut self) -> Vec<Ask> {
+        core::mem::replace(&mut self.asks, Vec::new())
+    }
+
+    pub fn answer(&mut self, peer: u64, ticket: u64, snap: bool, code: u64, packed: &[u8], cost: Cost) -> bool {
+        let index = match self.peer_index(peer) {
+            Some(index) => index,
+            None => {
+                self.desk.orphan(cost);
+                return false;
+            }
+        };
+        if !self.desk.settle(&mut self.peers[index].seat, ticket, packed.len(), cost) || self.peers[index].dead.is_some() {
+            return false;
+        }
+        self.peers[index].conn.send_packed(snap, code, packed)
+    }
+
+    pub fn served(&self) -> Served {
+        self.desk.served
+    }
+
+    pub fn waker(&self) -> Option<i32> {
+        self.wake_fd
+    }
+
+    pub fn set_range(&mut self, earliest: u64) {
+        self.config.earliest = earliest;
     }
 
     pub fn take_replies(&mut self) -> Vec<Reply> {
@@ -1974,6 +2210,9 @@ impl Node {
         if !(readable || failed) {
             return;
         }
+        if self.stalled(index, now) && !failed {
+            return;
+        }
         let mut closed = false;
         let mut total: usize = 0;
         while total < MAX_READ_PER_POLL {
@@ -2023,7 +2262,10 @@ impl Node {
                         client_id: client_id,
                         version: *version,
                     });
-                    if self.config.require_snap && self.peers[index].conn.snap_version == 0 {
+                    if self.banned(&self.peers[index].conn.remote_key, self.peers[index].conn.ip, now) {
+                        self.peers[index].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
+                        self.peers[index].dead = Some(DropReason::Banned);
+                    } else if self.config.require_snap && self.peers[index].conn.snap_version == 0 {
                         self.peers[index].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
                         self.peers[index].dead = Some(DropReason::Useless);
                     } else if !self.peers[index].conn.outbound || !self.config.adopt_peer_fork_id {
@@ -2032,15 +2274,41 @@ impl Node {
                     }
                 }
                 ConnEvent::Eth { code, data } => self.on_eth(index, *code, data.as_slice(), now),
-                ConnEvent::Snap { code, data } => self.on_snap(index, *code, data.as_slice()),
+                ConnEvent::Snap { code, data } => self.on_snap(index, *code, data.as_slice(), now),
                 ConnEvent::Disconnected { reason } => self.peers[index].dead = Some(DropReason::Remote(*reason)),
-                ConnEvent::Failed { fault } => self.peers[index].dead = Some(DropReason::Conn(*fault)),
+                ConnEvent::Failed { fault } => {
+                    self.peers[index].dead = Some(DropReason::Conn(*fault));
+                    if let (ConnFault::Frame(_), Some(_)) = (fault, self.peers[index].hello_at) {
+                        self.shun(index, false);
+                    }
+                }
             }
             position += 1;
         }
         if closed && self.peers[index].dead.is_none() {
             self.peers[index].dead = Some(DropReason::Closed);
         }
+    }
+
+    fn stalled(&self, index: usize, now: u64) -> bool {
+        match &self.config.serve {
+            Some(limits) => self.peers[index].conn.has_output() && now.saturating_sub(self.peers[index].wrote_at) > limits.stall_ms,
+            None => false,
+        }
+    }
+
+    fn tell_range(&mut self, index: usize, now: u64) {
+        let range = (self.config.earliest, self.config.head_number);
+        let peer = &self.peers[index];
+        if self.config.serve.is_none() || !peer.ready || peer.conn.eth_version < message::ETH69 || peer.range_sent == range || now.saturating_sub(peer.range_at) < RANGE_UPDATE_MS {
+            return;
+        }
+        let update = message::BlockRangeUpdate { earliest_block: range.0, latest_block: range.1, latest_hash: self.config.head_hash };
+        let mut payload: Vec<u8> = Vec::new();
+        message::encode_block_range_update(&update, &mut payload);
+        self.peers[index].conn.send_eth(message::BLOCK_RANGE_UPDATE, payload.as_slice());
+        self.peers[index].range_sent = range;
+        self.peers[index].range_at = now;
     }
 
     fn timers(&mut self, now: u64) {
@@ -2070,16 +2338,30 @@ impl Node {
                         self.peers[index].last_ping = now;
                         self.peers[index].conn.send_ping();
                     }
+                    self.tell_range(index, now);
                 }
             }
             index += 1;
         }
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self, now: u64) {
         let mut index: usize = 0;
         while index < self.peers.len() {
             let fd = self.peers[index].conn.fd;
+            if !self.peers[index].conn.has_output() {
+                self.peers[index].wrote_at = now;
+            } else {
+                match &self.config.serve {
+                    Some(limits) => {
+                        if now.saturating_sub(self.peers[index].wrote_at) > limits.stall_drop_ms && self.peers[index].dead.is_none() && self.peers[index].conn.state != conn::STATE_CONNECTING {
+                            self.desk.served.stalled += 1;
+                            self.peers[index].dead = Some(DropReason::Stalled);
+                        }
+                    }
+                    None => {}
+                }
+            }
             if self.peers[index].conn.pending_output().len() > MAX_OUTPUT_BYTES && self.peers[index].dead.is_none() {
                 self.peers[index].dead = Some(DropReason::Useless);
             }
@@ -2089,6 +2371,7 @@ impl Node {
                         if count == 0 {
                             break;
                         }
+                        self.peers[index].wrote_at = now;
                         self.peers[index].conn.wrote(count);
                     }
                     Err(errno) => {
@@ -2114,6 +2397,7 @@ impl Node {
                 }
             };
             let peer = self.peers.remove(index);
+            self.desk.leave(&peer.seat);
             close_fd(peer.conn.fd);
             self.closed_bytes_in += peer.conn.bytes_in;
             self.closed_bytes_out += peer.conn.bytes_out;
@@ -2140,7 +2424,7 @@ impl Node {
                             self.candidates[candidate].next_try = now + if self.candidates[candidate].fixed { self.config.retry_ms } else { USELESS_MS };
                         }
                         _ => {
-                            if peer.ready {
+                            if peer.ready && !self.banned(&self.candidates[candidate].public_key, self.candidates[candidate].ip, now) {
                                 self.candidates[candidate].next_try = now + self.config.retry_ms;
                             }
                         }
@@ -2169,11 +2453,21 @@ impl Node {
             }
             None => {}
         }
+        match self.wake_fd {
+            Some(fd) => {
+                entries.push(sys::net::pollfd(fd, POLLIN));
+                fixed += 1;
+            }
+            None => {}
+        }
         let polled = self.peers.len();
+        let before = now_ms();
         let mut index: usize = 0;
         while index < polled {
             let conn = &self.peers[index].conn;
             let events = if conn.state == conn::STATE_CONNECTING {
+                POLLOUT
+            } else if self.stalled(index, before) {
                 POLLOUT
             } else if conn.has_output() {
                 POLLIN | POLLOUT
@@ -2192,6 +2486,15 @@ impl Node {
             }
         }
         let now = now_ms();
+        match self.wake_fd {
+            Some(fd) => {
+                if sys::net::pollfd_revents(&entries[fixed - 1]) & POLLIN != 0 {
+                    let mut count = [0u8; 8];
+                    let _ = sys::file::read(fd, &mut count);
+                }
+            }
+            None => {}
+        }
         self.drive_discovery(now);
         index = 0;
         while index < polled {
@@ -2216,7 +2519,8 @@ impl Node {
         self.apply(commands);
         self.canvass();
         self.count_votes(now);
-        self.flush();
+        self.release(now);
+        self.flush(now);
         self.sweep(now);
         self.dial(now);
         Ok(())

@@ -1286,6 +1286,58 @@ impl Blocks {
     }
 }
 
+#[derive(Clone)]
+pub struct Serving {
+    shared: Arc<Shared>,
+}
+
+pub struct Sight {
+    pub number: u64,
+    pub hash: B256,
+    pub state_root: Option<B256>,
+    pub time: u64,
+    pub view: View,
+    pub state: Option<Arc<Chart>>,
+    pub references: Option<Arc<Chart>>,
+    pub version: u64,
+}
+
+impl Serving {
+    pub fn sight(&self) -> Sight {
+        let view = self.shared.published();
+        Sight {
+            number: view.number,
+            hash: view.hash,
+            state_root: view.header.as_ref().map(|header| header.state_root),
+            time: view.header.as_ref().map_or(0, |header| header.timestamp),
+            view: view.state.clone(),
+            state: view.chart.clone(),
+            references: view.references.clone(),
+            version: view.version,
+        }
+    }
+
+    pub fn blocks(&self) -> Chronicle<'_> {
+        self.shared.chronicle(&self.shared.published())
+    }
+
+    pub fn reader(&self) -> &TailReader {
+        &self.shared.reader
+    }
+
+    pub fn lookout(&self) -> &Lookout {
+        &self.shared.lookout
+    }
+
+    pub fn checkpoint(&self) -> Arc<coil::CheckpointState> {
+        self.shared.checkpoint()
+    }
+
+    pub fn block_runs(&self) -> bool {
+        self.shared.block_running.load(Ordering::Relaxed)
+    }
+}
+
 pub struct EngineCalls {
     client: u64,
     batch: bool,
@@ -2341,6 +2393,10 @@ impl RpcService {
 
     pub fn keeps_state(&self) -> bool {
         self.shared.past.is_some()
+    }
+
+    pub fn serving(&self) -> Serving {
+        Serving { shared: Arc::clone(&self.shared) }
     }
 
     pub fn proof_files(&self) -> Option<Arc<Past>> {

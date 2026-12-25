@@ -13,12 +13,12 @@ use crate::blobs::BlobStore;
 use crate::chain::{Blame, Chain, Choice, Payload, Verdict};
 use crate::consensus::{self, Consensus, Sight, Trust};
 use crate::network::Network;
-use crate::pool::{self, PoolSide};
+use crate::pool::{self, ForPeers, PoolSide};
 use crate::peers::{self, Found, Peers};
 use crate::rpc_service::{self, EngineCalls, InitialBlock, RpcConfig, RpcService, Standing, Told};
 use crate::run::*;
 use crate::blob_fetch::{self, blob_hashes, BlobFetch};
-use crate::{halt, memory, metrics, snap_sync};
+use crate::{halt, memory, metrics, snap_sync, tx_gossip};
 
 const IDLE_MS: u64 = 20;
 const UNDO_BLOCKS: usize = 1 << 10;
@@ -60,6 +60,8 @@ pub struct Options {
     pub rpc_max_response_mb: usize,
     pub state_history_gb: u64,
     pub proof_history_gb: u64,
+    pub serve_mbit: u64,
+    pub serve_threads: usize,
     pub engine_listen: String,
     pub engine_jwt: String,
     pub metrics_listen: String,
@@ -105,6 +107,8 @@ impl Default for Options {
             rpc_max_response_mb: 64,
             state_history_gb: 32,
             proof_history_gb: 0,
+            serve_mbit: 100,
+            serve_threads: 1,
             engine_listen: String::new(),
             engine_jwt: String::new(),
             metrics_listen: String::new(),
@@ -181,6 +185,8 @@ impl Options {
                 "--rpc-max-response-mb" => options.rpc_max_response_mb = number(&name, value()),
                 "--state-history-gb" => options.state_history_gb = number(&name, value()),
                 "--proof-history-gb" => options.proof_history_gb = number(&name, value()),
+                "--serve-mbit" => options.serve_mbit = number(&name, value()),
+                "--serve-threads" => options.serve_threads = number(&name, value()),
                 "--engine-listen" => options.engine_listen = value(),
                 "--engine-jwt" => options.engine_jwt = value(),
                 "--metrics-listen" => options.metrics_listen = value(),
@@ -472,6 +478,7 @@ fn plan(options: &Options, roots: u64, serving: Option<&RpcConfig>) -> memory::P
         rpc: serving.map_or(0, rpc_service::most_memory),
         l1: 0,
         txpool: if options.has_pool() { options.pool().most_memory() } else { 0 },
+        peers: if serving.is_some() { elnet::serve::MOST_MEMORY as u64 } else { 0 },
         blocks_ahead: 0,
         blocks_kept: crate::chain::MOST_BYTES_KEPT as u64,
         may_use: options.memory_mb << 20,
@@ -539,11 +546,14 @@ fn start_consensus(options: &Options, config: &EthereumConfig, trust: Trust, ord
 }
 
 fn peer_settings(options: &Options, config: &EthereumConfig) -> peers::Settings {
-    peers::Settings::of(config, &options.datadir, options.p2p_port, options.peers)
+    peers::Settings { serve_mbit: options.serve_mbit, serve_threads: options.serve_threads, ..peers::Settings::of(config, &options.datadir, options.p2p_port, options.peers) }
 }
 
-fn start_peers(options: &Options, config: &EthereumConfig, events: Sender<Event>) -> Peers {
-    Peers::start(peer_settings(options, config), Box::new(move |found| drop(events.send(Event::Found(found))))).unwrap_or_else(|reason| halt::stop(&reason))
+fn start_peers(options: &Options, config: &EthereumConfig, events: Sender<Event>, serving: Option<rpc_service::Serving>, pool: Option<&PoolSide>) -> Peers {
+    let mut settings = peer_settings(options, config);
+    settings.serving = serving;
+    settings.pool = pool.map(|pool| Arc::new(ForPeers(pool.door.clone())) as Arc<dyn tx_gossip::Pool>);
+    Peers::start(settings, Box::new(move |found| drop(events.send(Event::Found(found))))).unwrap_or_else(|reason| halt::stop(&reason))
 }
 
 fn snap_sync_first(options: &Options, inbox: &Receiver<Event>) {
@@ -914,7 +924,7 @@ pub fn main(args: Vec<String>) {
     if let Some((trust, asked)) = asked {
         consensus = Some(start_consensus(&options, start.config, trust, asked, events.clone()));
     }
-    let peers = if options.peers == 0 { None } else { Some(start_peers(&options, start.config, events.clone())) };
+    let peers = if options.peers == 0 { None } else { Some(start_peers(&options, start.config, events.clone(), rpc.as_ref().map(|rpc| rpc.serving()), pool.as_deref())) };
     let mut chain = Chain::new(run, start.config, start.header.clone(), options.workers);
     if let Some(rpc) = rpc {
         chain.serve(rpc);

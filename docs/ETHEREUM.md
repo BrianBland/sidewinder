@@ -73,6 +73,10 @@ The least memory is computed from the sizes of all parts. Tried so far: Sepolia 
 
 **Base without an Ethereum node.** A Base node needs of L1 only its heads, blocks, receipts and the blobs of its inbox. `./sidewinder run --checkpoint ROOT` on a Base network takes those straight from Ethereum's peers, with the same light client ([NODE.md](NODE.md)). Run both nodes when you want Ethereum itself: its state, its RPC, its blocks.
 
+**Answering peers** (`tools/node/serve.rs`, `crates/elnet/src/serve.rs`). The node answers what other nodes ask of it. Blocks: `GetBlockHeaders`, `GetBlockBodies`, `GetReceipts` (eth/69, and the partial answers of eth/70) and `GetBlockAccessLists` (eth/71), for the blocks the RPC history keeps (`--rpc-history-gb`); `Status` and `BlockRangeUpdate` name that range and no more. State, so that others can snap sync from this node: `GetAccountRange`, `GetStorageRanges`, `GetByteCodes` and the access lists of snap/2, for the state of the head and of the 192 blocks before it, as far as the proof history holds them (`--proof-history-gb`, 1 GB unless told otherwise, far more than 192 blocks need; the window starts when the node does). For any other root the answer is empty, never a guess. `GetTrieNodes` gets an empty answer. An answer is read from the node's files when it is asked for; no second copy of blocks or state is kept in memory. A reader does not hold back a commit: if the head moves while an answer is built, the answer is checked as the peer will check it before it is sent, and one that mixes two states does not leave the node. The block files and the reader are those of JSON-RPC, so `./sidewinder run` opens JSON-RPC on a port of this machine only (from 18545 on) when `--rpc-listen` names none. The driver started by hand without `--rpc-listen` answers every request empty.
+
+All peers together get `--serve-mbit` megabits per second (100), one peer a quarter of it, and beside bytes there is a budget of disk reads and of processor time. The answers are built by `--serve-threads` threads (1) at low priority, which stop between two reads while a block is executed. A request over the budget waits, up to 16 a peer; one peer alone may use the whole budget. Beyond that a request gets an empty answer of a few bytes, and a peer with more than 512 of those in ten seconds is dropped and kept away for an hour. A peer that asks and does not read is not read from after two seconds and is dropped after thirty. More in [NET.md](NET.md).
+
 **Both nodes (`--with-l1`).** Two processes of one binary, each with its own directory (`D/base-mainnet`, `D/ethereum`), log and status line. Base gets three fifths of the memory, the Ethereum node the rest and at most 48 GB. Ports are chosen free, from 18545 (RPC), 15052 (blobs), 30303 and 9000 (peers) on. One Ctrl-C stops Base first and its L1 last. If one dies the other goes on and the launcher starts it again, unless it dies five times within a minute of its start. Flags for the Ethereum node go into `--l1-flags "..."`.
 
 ### Validating
@@ -108,10 +112,12 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 | `--blob-gb N`, `--all-blobs` | 256, off | what is kept of blobs |
 | `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |
 | `--peers N` | 50 | execution peers wanted |
+| `--serve-mbit N`, `--serve-threads N` | 100, 1 | what answering peers may cost: megabits per second for all of them, and threads that build the answers |
+| `--proof-history-gb N` | 1 | disk for the trie nodes that blocks replaced: with it the state of older blocks is served to peers and `eth_getProof` answers for them ([RPC.md](RPC.md)). 0 leaves only the head's state |
 | `--state-trie-mb N` | set by the launcher | how big the tops of the state trie will be after the first sync, for the check of the memory before it |
 | `--genesis FILE` | none | start a network of your own from its genesis file, from Prague on |
 
-**Missing:** a first sync of Ethereum mainnet before Amsterdam, blocks before Prague, answering peers' requests for blocks and state, `eth_simulateV1`.
+**Missing:** a first sync of Ethereum mainnet before Amsterdam, blocks before Prague, `eth_simulateV1`, fetching the cells of blob transactions from peers on eth/72.
 
 ### Tests
 ```
@@ -119,5 +125,6 @@ python3 tools/node/ethereum_test.py                                     forks, f
 SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py               every reorg test of execution-spec-tests
 python3 -I tools/node/engine_fixtures.py --fixtures DIR                every engine test, each with a store of its own
 python3 tools/node/l1_launch_test.py                                    two processes under one launcher
+python3 -I tools/node/peers_test.py                                     what peers are answered, proved twice; transactions between four nodes; a second node that snap syncs from the first
 SW_FIXTURES_BIN=FILE python3 tools/node/l1_follow_test.py               a Base follower that reads batches, blobs, deposits and a reorg from this node
 ```

@@ -12,6 +12,8 @@ pub const STATE_CLOSED: u8 = 5;
 
 const MAX_HANDSHAKE_BYTES: usize = 2048;
 const COMPACT_THRESHOLD: usize = 65536;
+pub const KEPT_OUTPUT: usize = 262_144;
+const FRAME_ROOM: usize = 72;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConnFault {
@@ -51,6 +53,7 @@ pub struct Conn {
     pub client_id: Vec<u8>,
     pub eth_version: u64,
     pub snap_version: u64,
+    pub eth_offered: u64,
     pub opened_at: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
@@ -95,6 +98,7 @@ impl Conn {
             client_id: Vec::new(),
             eth_version: 0,
             snap_version: 0,
+            eth_offered: 0,
             opened_at: now,
             bytes_in: 0,
             bytes_out: 0,
@@ -133,11 +137,23 @@ impl Conn {
         &self.outbuf.as_slice()[self.out_at..]
     }
 
+    pub fn output_room(&self) -> usize {
+        self.outbuf.capacity()
+    }
+
     pub fn wrote(&mut self, count: usize) {
         self.out_at += count;
         self.bytes_out += count as u64;
         if self.out_at >= self.outbuf.len() {
+            if self.outbuf.capacity() > KEPT_OUTPUT {
+                self.outbuf = Vec::new();
+            }
             self.outbuf.clear();
+            self.out_at = 0;
+        } else if self.out_at >= COMPACT_THRESHOLD && self.out_at >= self.outbuf.len() / 2 {
+            let mut rest: Vec<u8> = Vec::with_capacity(self.outbuf.len() - self.out_at);
+            rest.extend_from_slice(&self.outbuf.as_slice()[self.out_at..]);
+            self.outbuf = rest;
             self.out_at = 0;
         }
     }
@@ -164,6 +180,23 @@ impl Conn {
         }
         let message_id = self.snap_offset + code;
         self.send(message_id, payload)
+    }
+
+    pub fn send_packed(&mut self, snap: bool, code: u64, packed: &[u8]) -> bool {
+        if snap && self.snap_version == 0 {
+            return false;
+        }
+        let message_id = if snap { self.snap_offset + code } else { self.eth_offset + code };
+        match &mut self.session {
+            Some(session) => {
+                let needed = packed.len() + FRAME_ROOM;
+                if self.outbuf.capacity() - self.outbuf.len() < needed {
+                    self.outbuf.reserve_exact(if needed > KEPT_OUTPUT { needed } else { KEPT_OUTPUT });
+                }
+                session.write_packed(message_id, packed, &mut self.outbuf).is_ok()
+            }
+            None => false,
+        }
     }
 
     pub fn send_disconnect(&mut self, reason: u8) {
@@ -305,6 +338,18 @@ impl Conn {
         }
         let mut shared: Vec<p2p::SharedCapability> = Vec::new();
         p2p::negotiate(offered.as_slice(), hello.capabilities, &mut shared);
+        let mut theirs = hello.capabilities;
+        loop {
+            match theirs.next() {
+                Some(Ok(capability)) => {
+                    let name = capability.name;
+                    if name.len() == 3 && name[0] == b'e' && name[1] == b't' && name[2] == b'h' && capability.version > self.eth_offered {
+                        self.eth_offered = capability.version;
+                    }
+                }
+                _ => break,
+            }
+        }
         let mut found_eth = false;
         index = 0;
         while index < shared.len() {

@@ -23,6 +23,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | group | targets | what must hold |
 |---|---|---|
 | execution-layer peers | `rlp` `ethwire` `rlpx-peer` `rlpx-auth` `backfill` `discv4` `enr` | decode, encode back to the same bytes, no panic, bounded memory; `backfill` drives the real scheduler with invented replies |
+| what peers ask of an Ethereum node | `peer-requests` `peer-transactions` `tx-fetcher` `peer-desk` `packed-frames` | `peer-requests`: every request of eth/69 to eth/72 and snap that parses is written again and read as the same request, never names more hashes than its bytes can hold, and has an empty answer of its own kind with its id in at most 48 bytes. `peer-transactions`: announcements, transactions and cells encode back, a hash covers the transaction and not its blobs, and what was announced and then delivered is never called a lie. `tx-fetcher`: under invented peers, announcements, answers, delays and departures no hash is asked of two peers at once, no request is over its limits, and nothing is remembered when the last announcer has left. `peer-desk`: no ticket twice, never more in flight than the limits, requests that wait are taken in their order and forgotten with their peer, floods counted once. `packed-frames`: a literal frame decompresses to its input, and no accepted frame grows beyond 22 times its size |
 | consensus-layer peers | `discv5` `discv5-header` `discv5-message` `addresses` `libp2p-open` `yamux` `gossip-rpc` `gossip-block` `snappy` | as above; `discv5-header` masks a clear header so mutations reach the parser behind the cipher |
 | clients | `http` `ws-frame` `rpc-body` `json` `jwt` | as above |
 | your L1 node | `l1-reply` | as above; blocks, receipts, blobs and transactions of every type, starting from real replies |
@@ -75,6 +76,12 @@ A fuzzer that reports nothing may be blind, so bugs were planted on purpose and 
 | ethbuilder: a slot stays written after its transaction left the draft | `block-building` | another state root |
 | ethbuilder: a transaction that ran twice counts one wei too much | `block-building` | the value is not what the fee recipient got |
 | ethereum: what the fee recipient gets is missing in the access list | `block-building` | another hash of the access list |
+| elnet: a request for transactions is forgotten while a peer still has it | `tx-fetcher` | a hash is asked of two peers at once |
+| elnet: a hash stays wanted after its last announcer left | `tx-fetcher` | hashes remembered when nobody is left to give them |
+| snap: the empty answer to a range lacks its list of proofs | `peer-requests` | an empty answer that its reader refuses |
+| elnet: the empty answer to a request for cells has the shape of another message | `peer-requests` | an empty answer that its reader refuses |
+| elnet: of the requests that wait for a budget the newest is taken first | `peer-desk` | requests that wait leave in another order than they came |
+| elnet: the waiting requests of a peer that left are still counted | `peer-desk` | the count of waiting requests differs from the model's |
 
 The stale balance guard was missed at first, for two reasons worth remembering: no invented transaction ever recorded a guard, and the first version of `transfers` wrote its balances to the wrong storage slots, so every transfer failed. Coverage did not show either. Check that a target reaches the state it is meant to test.
 

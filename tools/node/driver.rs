@@ -46,6 +46,14 @@ mod memory;
 mod metrics;
 mod network;
 mod rpc_service;
+mod serve;
+mod tx_gossip;
+#[cfg(engine_fixtures)]
+mod sync_check;
+#[cfg(engine_fixtures)]
+mod tx_check;
+#[cfg(engine_fixtures)]
+mod serve_check;
 mod snap_sync;
 mod run;
 mod blob_fetch;
@@ -1872,6 +1880,18 @@ fn main() {
         return block_speed::main(std::env::args().skip(2).collect());
     }
     #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("sync_check") {
+        return sync_check::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("tx_check") {
+        return tx_check::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("serve_check") {
+        return serve_check::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
     if std::env::args().nth(1).as_deref() == Some("l1_feed") {
         return l1_feed::main(std::env::args().skip(2).collect());
     }
@@ -2313,6 +2333,7 @@ fn main() {
             memo: (memo_mb as u64) << 20,
             fetches: engine_port == 0,
             txpool: 0,
+            peers: 0,
             rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             l1: if matches!(l1_access, Some(l1::Access::Network(_))) { l1_net::MOST_MEMORY } else { 0 },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },

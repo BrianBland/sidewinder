@@ -11,6 +11,7 @@ pub const PONG: u64 = 3;
 pub const PROTOCOL_VERSION: u64 = 5;
 pub const RESERVED_MESSAGE_IDS: u64 = 16;
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MOST_GROWTH: usize = 22;
 
 pub const DISCONNECT_REQUESTED: u8 = 0x00;
 pub const DISCONNECT_TCP_ERROR: u8 = 0x01;
@@ -313,6 +314,35 @@ impl Session {
         self.codec.finish_frame(out, start)
     }
 
+    pub fn write_packed(&mut self, message_id: u64, packed: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if message_id >= 0x80 {
+            return Err(Error::InvalidMessageId);
+        }
+        match snappy::decompressed_len(packed) {
+            Ok(len) => {
+                if len > MAX_MESSAGE_BYTES {
+                    return Err(Error::MessageTooLarge);
+                }
+            }
+            Err(error) => return Err(Error::Snappy(error)),
+        }
+        let start = self.codec.begin_frame(out);
+        rlp::encode_u64(out, message_id);
+        if self.compression {
+            out.extend_from_slice(packed);
+        } else {
+            match snappy::decompress(packed, MAX_MESSAGE_BYTES, &mut self.scratch) {
+                Ok(_) => {}
+                Err(error) => {
+                    out.truncate(start);
+                    return Err(Error::Snappy(error));
+                }
+            }
+            out.extend_from_slice(self.scratch.as_slice());
+        }
+        self.codec.finish_frame(out, start)
+    }
+
     pub fn read_header(&mut self, header: &mut [u8; 32]) -> Result<usize, Error> {
         self.codec.read_header(header)
     }
@@ -321,7 +351,8 @@ impl Session {
         self.codec.read_body(body, payload_len)?;
         let (message_id, encoded) = split_message(&body[0..payload_len])?;
         if self.compression {
-            match snappy::decompress(encoded, MAX_MESSAGE_BYTES, data) {
+            let most = encoded.len().saturating_mul(MOST_GROWTH);
+            match snappy::decompress(encoded, if most < MAX_MESSAGE_BYTES { most } else { MAX_MESSAGE_BYTES }, data) {
                 Ok(_) => {}
                 Err(error) => return Err(Error::Snappy(error)),
             }

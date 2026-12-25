@@ -414,6 +414,17 @@ impl Chain {
     }
 
     fn judge(&mut self, payload: Payload) -> Result<Verdict, String> {
+        if let Some(rpc) = &self.rpc {
+            rpc.block_running(true);
+        }
+        let verdict = self.judged(payload);
+        if let Some(rpc) = &self.rpc {
+            rpc.block_running(false);
+        }
+        verdict
+    }
+
+    fn judged(&mut self, payload: Payload) -> Result<Verdict, String> {
         let (hash, number, parent) = (payload.hash, payload.number, payload.parent);
         let began = now_ns();
         self.block_running(true);

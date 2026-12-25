@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc, RwLock};
 use coil::io::path;
 use coil::{BlockInfo, ChangeSet, CheckpointEvent, Store};
 use annals::{Annals, Chart, Limits, Opened, Settings, Writer};
-use rootd::{Lookout, RootState};
+use rootd::{Hang, Lookout, RootState, Twig};
 use evm::{AccountDiff, AccountInfo, Address, Bytecode, StateDiff, B256, KECCAK_EMPTY};
 use sys::numbers::AT_FDCWD;
 use sysraw::PageBacking;
@@ -14,6 +14,7 @@ use u256::U256;
 
 use crate::commit::changes_from_diff;
 use crate::older::{reference_step, state_step, Route, Then};
+use crate::ranges::{Twigs, TWIGS_KEPT};
 use crate::tail::{AccountProof, BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
 
 const ADDRESSES: u64 = 24;
@@ -528,4 +529,43 @@ fn a_gap_in_the_blocks_is_not_whole_until_a_checkpoint_covers_it() {
     }
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+fn leaves_of(seed: u8, count: u8) -> Vec<([u8; 32], Vec<u8>)> {
+    let mut leaves = Vec::new();
+    for at in 0..count {
+        let mut key = [0u8; 32];
+        key[0] = at * 16;
+        key[31] = at;
+        leaves.push((key, vec![seed, at + 1]));
+    }
+    leaves
+}
+
+fn grown(seed: u8, count: u8) -> (Hang, Twig) {
+    let twig = Twig::grow(leaves_of(seed, count), 0);
+    (Hang::whole(&twig.root().expect("a root")), twig)
+}
+
+#[test]
+fn a_kept_subtree_is_used_only_for_the_state_it_was_built_from() {
+    let ((old, first), (new, second)) = (grown(1, 9), grown(2, 9));
+    let (trie, other) = ([7u8; 32], [8u8; 32]);
+    let mut twigs = Twigs::new();
+    assert!(twigs.find(&trie, &old).is_none());
+    twigs.keep(&trie, &old, first);
+    assert!(twigs.find(&trie, &old).is_some());
+    assert!(twigs.find(&other, &old).is_none());
+    assert!(twigs.find(&trie, &new).is_none());
+    twigs.keep(&trie, &new, second);
+    assert_eq!(twigs.kept(), 1);
+    assert!(twigs.find(&trie, &new).is_some());
+    assert!(twigs.find(&trie, &old).is_none());
+    for filler in 0..TWIGS_KEPT as u8 {
+        let (hang, twig) = grown(3 + filler, 5);
+        twigs.keep(&[20 + filler; 32], &hang, twig);
+    }
+    assert_eq!(twigs.kept(), TWIGS_KEPT);
+    assert!(twigs.find(&trie, &new).is_none());
+    assert_eq!((twigs.built, twigs.found), (2 + TWIGS_KEPT as u64, 2));
 }

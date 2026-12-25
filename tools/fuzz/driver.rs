@@ -14,6 +14,7 @@ mod l1;
 #[path = "../../crates/l1rpc/src/vectors.rs"]
 mod l1_vectors;
 mod network;
+mod peers;
 mod serve;
 #[path = "../ethbuild/stage.rs"]
 mod stage;
@@ -53,6 +54,11 @@ static TARGETS: &[Target] = &[
     bytes("gossip-rpc", network::gossip_rpc, network::gossip_rpc_seeds),
     Target { max_len: 65536, peak_bytes: 64 * MIB, ..bytes("gossip-block", network::gossip_block, network::gossip_block_seeds) },
     bytes("snappy", network::snappy_blocks, network::snappy_seeds),
+    Target { max_len: 2048, peak_bytes: 8 * MIB, ..bytes("peer-requests", peers::peer_requests, peers::peer_request_seeds) },
+    Target { max_len: 8192, peak_bytes: 8 * MIB, ..bytes("peer-transactions", peers::peer_transactions, peers::peer_transaction_seeds) },
+    Target { max_len: 1536, peak_bytes: 16 * MIB, ..bytes("tx-fetcher", peers::tx_fetcher, peers::tx_fetcher_seeds) },
+    Target { max_len: 1536, peak_bytes: 8 * MIB, ..bytes("peer-desk", peers::peer_desk, peers::peer_desk_seeds) },
+    Target { max_len: 4096, peak_bytes: 8 * MIB, ..bytes("packed-frames", peers::packed_frames, peers::packed_seeds) },
     Target { words: serve::WORDS, ..bytes("http", serve::http_connection, serve::http_seeds) },
     Target { words: serve::WORDS, ..bytes("ws-frame", serve::ws_frames, serve::ws_seeds) },
     Target { words: serve::WORDS, max_len: 16384, ..bytes("rpc-body", serve::rpc_body, serve::rpc_seeds) },

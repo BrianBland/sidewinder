@@ -19,17 +19,25 @@ pub const BLOCK_RANGE_UPDATE: u64 = 0x11;
 
 pub const GET_BLOCK_ACCESS_LISTS: u64 = 0x12;
 pub const BLOCK_ACCESS_LISTS: u64 = 0x13;
+pub const GET_CELLS: u64 = 0x14;
+pub const CELLS: u64 = 0x15;
 
 pub const ETH68: u64 = 68;
 pub const ETH69: u64 = 69;
 pub const ETH70: u64 = 70;
 pub const ETH71: u64 = 71;
+pub const ETH72: u64 = 72;
 pub const ETH68_MESSAGE_COUNT: u64 = 17;
 pub const ETH69_MESSAGE_COUNT: u64 = 18;
 pub const ETH71_MESSAGE_COUNT: u64 = 20;
+pub const ETH72_MESSAGE_COUNT: u64 = 22;
+pub const CELL_BYTES: usize = 2048;
+pub const CELLS_PER_BLOB: u32 = 128;
 
 pub fn message_count(version: u64) -> u64 {
-    if version >= ETH71 {
+    if version >= ETH72 {
+        ETH72_MESSAGE_COUNT
+    } else if version >= ETH71 {
         ETH71_MESSAGE_COUNT
     } else if version >= ETH69 {
         ETH69_MESSAGE_COUNT
@@ -49,7 +57,10 @@ pub enum Error {
     UnsupportedVersion,
     LengthMismatch,
     EmptyTypedEnvelope,
+    EnvelopeType,
     BloomLength,
+    CellLength,
+    CellMask,
 }
 
 fn rlp_error(error: rlp::Error) -> Error {
@@ -375,6 +386,8 @@ impl<'a> TransactionCursor<'a> {
                     Some(Ok(item.raw()))
                 } else if item.payload().len() == 0 {
                     Some(Err(Error::EmptyTypedEnvelope))
+                } else if item.payload()[0] >= 0x80 {
+                    Some(Err(Error::EnvelopeType))
                 } else {
                     Some(Ok(item.payload()))
                 }
@@ -796,4 +809,265 @@ pub fn encode_receipts70(request_id: u64, last_incomplete: bool, encoded_blocks:
 
 pub fn access_list_of<'a>(item: &Rlp<'a>) -> &'a [u8] {
     if item.is_list() { item.raw() } else { item.payload() }
+}
+
+fn put_mask(out: &mut Vec<u8>, mask: u128) {
+    rlp::encode_bytes(out, &mask.to_be_bytes());
+}
+
+fn mask_of<'a>(item: &Rlp<'a>) -> Result<u128, Error> {
+    let bytes = item.as_bytes().map_err(rlp_error)?;
+    if bytes.len() != 16 {
+        return Err(Error::CellMask);
+    }
+    let mut word = [0u8; 16];
+    word.copy_from_slice(bytes);
+    Ok(u128::from_be_bytes(word))
+}
+
+pub fn encode_new_pooled_transaction_hashes72(types: &[u8], sizes: &[u64], hashes: &[[u8; 32]], cells: u128, out: &mut Vec<u8>) -> Result<(), Error> {
+    let start = out.len();
+    encode_new_pooled_transaction_hashes(types, sizes, hashes, out)?;
+    let mut body: Vec<u8> = Vec::with_capacity(out.len() - start + 17);
+    match rlp::decode_exact(&out.as_slice()[start..]) {
+        Ok(list) => body.extend_from_slice(list.payload()),
+        Err(error) => return Err(Error::Rlp(error)),
+    }
+    put_mask(&mut body, cells);
+    out.truncate(start);
+    let marker = rlp::begin_list(out);
+    out.extend_from_slice(body.as_slice());
+    rlp::end_list(out, marker);
+    Ok(())
+}
+
+pub fn decode_new_pooled_transaction_hashes72<'a>(data: &'a [u8]) -> Result<(PooledHashes<'a>, u128), Error> {
+    let mut fields = outer(data)?;
+    required(&mut fields)?;
+    required(&mut fields)?;
+    required(&mut fields)?;
+    let cells = mask_of(&required(&mut fields)?)?;
+    Ok((decode_new_pooled_transaction_hashes(data)?, cells))
+}
+
+#[derive(Clone, Copy)]
+pub struct CellRequest<'a> {
+    pub request_id: u64,
+    pub hashes: HashCursor<'a>,
+    pub cells: u128,
+}
+
+pub fn encode_get_cells(request_id: u64, hashes: &[[u8; 32]], cells: u128, out: &mut Vec<u8>) {
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < hashes.len() {
+        rlp::encode_bytes(out, &hashes[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    put_mask(out, cells);
+    rlp::end_list(out, marker);
+}
+
+pub fn decode_get_cells<'a>(data: &'a [u8]) -> Result<CellRequest<'a>, Error> {
+    let mut fields = outer(data)?;
+    let request_id = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+    let list = required(&mut fields)?;
+    let hashes = HashCursor { items: ItemCursor::over(list_payload(&list)?) };
+    hashes.count()?;
+    let cells = mask_of(&required(&mut fields)?)?;
+    Ok(CellRequest { request_id: request_id, hashes: hashes, cells: cells })
+}
+
+#[derive(Clone, Copy)]
+pub struct CellGroups<'a> {
+    items: ItemCursor<'a>,
+}
+
+impl<'a> CellGroups<'a> {
+    pub fn next(&mut self) -> Option<Result<&'a [u8], Error>> {
+        match self.items.next() {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(group)) => Some(list_payload(&group)),
+        }
+    }
+}
+
+pub fn cells_in(group: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
+    let mut items = ItemCursor::over(group);
+    let mut count: usize = 0;
+    loop {
+        match items.next() {
+            None => return Ok(count),
+            Some(Err(error)) => return Err(error),
+            Some(Ok(item)) => {
+                let cell = item.as_bytes().map_err(rlp_error)?;
+                if cell.len() != CELL_BYTES {
+                    return Err(Error::CellLength);
+                }
+                out.extend_from_slice(cell);
+                count += 1;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CellReply<'a> {
+    pub request_id: u64,
+    pub hashes: HashCursor<'a>,
+    pub groups: CellGroups<'a>,
+    pub cells: u128,
+}
+
+pub fn encode_cells(request_id: u64, hashes: &[[u8; 32]], groups: &[&[u8]], cells: u128, out: &mut Vec<u8>) -> Result<(), Error> {
+    if hashes.len() != groups.len() {
+        return Err(Error::LengthMismatch);
+    }
+    let mut index: usize = 0;
+    while index < groups.len() {
+        if groups[index].len() % CELL_BYTES != 0 {
+            return Err(Error::CellLength);
+        }
+        index += 1;
+    }
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    let list = rlp::begin_list(out);
+    index = 0;
+    while index < hashes.len() {
+        rlp::encode_bytes(out, &hashes[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    let all = rlp::begin_list(out);
+    index = 0;
+    while index < groups.len() {
+        let group = rlp::begin_list(out);
+        let mut at: usize = 0;
+        while at < groups[index].len() {
+            rlp::encode_bytes(out, &groups[index][at..at + CELL_BYTES]);
+            at += CELL_BYTES;
+        }
+        rlp::end_list(out, group);
+        index += 1;
+    }
+    rlp::end_list(out, all);
+    put_mask(out, cells);
+    rlp::end_list(out, marker);
+    Ok(())
+}
+
+pub fn decode_cells<'a>(data: &'a [u8]) -> Result<CellReply<'a>, Error> {
+    let mut fields = outer(data)?;
+    let request_id = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+    let list = required(&mut fields)?;
+    let hashes = HashCursor { items: ItemCursor::over(list_payload(&list)?) };
+    let all = required(&mut fields)?;
+    let groups = CellGroups { items: ItemCursor::over(list_payload(&all)?) };
+    let cells = mask_of(&required(&mut fields)?)?;
+    if hashes.count()? != groups.items.count()? {
+        return Err(Error::LengthMismatch);
+    }
+    Ok(CellReply { request_id: request_id, hashes: hashes, groups: groups, cells: cells })
+}
+
+pub struct ReceiptFacts<'a> {
+    pub tx_type: u8,
+    pub succeeded: bool,
+    pub cumulative_gas: u64,
+    pub logs: &'a [u8],
+    pub deposit_nonce: Option<u64>,
+    pub deposit_receipt_version: Option<u64>,
+}
+
+pub fn put_receipt69(out: &mut Vec<u8>, receipt: &ReceiptFacts) {
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, receipt.tx_type as u64);
+    rlp::encode_u64(out, if receipt.succeeded { 1 } else { 0 });
+    rlp::encode_u64(out, receipt.cumulative_gas);
+    let logs = rlp::begin_list(out);
+    out.extend_from_slice(receipt.logs);
+    rlp::end_list(out, logs);
+    match receipt.deposit_nonce {
+        Some(nonce) => {
+            rlp::encode_u64(out, nonce);
+            match receipt.deposit_receipt_version {
+                Some(version) => rlp::encode_u64(out, version),
+                None => {}
+            }
+        }
+        None => {}
+    }
+    rlp::end_list(out, marker);
+}
+
+pub fn put_log(out: &mut Vec<u8>, address: &[u8; 20], topics: &[[u8; 32]], data: &[u8]) {
+    let marker = rlp::begin_list(out);
+    rlp::encode_bytes(out, address);
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < topics.len() {
+        rlp::encode_bytes(out, &topics[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    rlp::encode_bytes(out, data);
+    rlp::end_list(out, marker);
+}
+
+pub fn encode_receipts69(request_id: u64, encoded_blocks: &[&[u8]], out: &mut Vec<u8>) {
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < encoded_blocks.len() {
+        out.extend_from_slice(encoded_blocks[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    rlp::end_list(out, marker);
+}
+
+pub const BLOB_TRANSACTION: u8 = 3;
+
+pub fn transaction_hash(envelope: &[u8]) -> Option<([u8; 32], u8)> {
+    if envelope.is_empty() {
+        return None;
+    }
+    let first = envelope[0];
+    if first >= 0xc0 {
+        return match rlp::decode_exact(envelope) {
+            Ok(_) => Some((keccak::keccak256(envelope), 0)),
+            Err(_) => None,
+        };
+    }
+    if first == 0 || first >= 0x80 {
+        return None;
+    }
+    let outer = match rlp::decode_exact(&envelope[1..]) {
+        Ok(outer) => outer,
+        Err(_) => return None,
+    };
+    let mut fields = match outer.items() {
+        Ok(fields) => fields,
+        Err(_) => return None,
+    };
+    if first != BLOB_TRANSACTION {
+        return Some((keccak::keccak256(envelope), first));
+    }
+    let inner = match fields.next() {
+        Some(Ok(inner)) => inner,
+        _ => return None,
+    };
+    if !inner.is_list() {
+        return Some((keccak::keccak256(envelope), first));
+    }
+    let mut plain: Vec<u8> = Vec::with_capacity(1 + inner.raw().len());
+    plain.push(BLOB_TRANSACTION);
+    plain.extend_from_slice(inner.raw());
+    Some((keccak::keccak256(plain.as_slice()), first))
 }

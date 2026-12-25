@@ -14,6 +14,7 @@ use txpool::{Door, Law, Limits, Refusal, Step, Vetted};
 use crate::ground::{HeadGround, Images, Ledger};
 use crate::rpc_service::{Published, Shared};
 use crate::run::{Natives, FORGE};
+use crate::tx_gossip;
 
 const WAIT: Duration = Duration::from_millis(100);
 const POOL_NICE: i32 = 5;
@@ -55,6 +56,55 @@ pub struct Move {
     pub included: Vec<B256>,
     pub touched: Touched,
     pub returned: Vec<types::Bundle>,
+}
+
+pub struct ForPeers(pub Door);
+
+fn told(door: &Door, note: &txpool::Note) -> tx_gossip::Note {
+    let slim = if note.kind == 3 { door.raw(&note.hash).map_or(note.size, |packed| packed.elided_len() as u32) } else { note.size };
+    tx_gossip::Note { hash: note.hash, kind: note.kind, size: note.size, slim, columns: note.columns, origin: note.origin, local: note.local }
+}
+
+impl tx_gossip::Pool for ForPeers {
+    fn offer(&self, arrivals: Vec<tx_gossip::Arrival>) -> usize {
+        let of = |arrival: tx_gossip::Arrival| txpool::Arrival { peer: arrival.peer, raw: arrival.raw, cells: arrival.cells.map(|(mask, cells)| txpool::Cells { mask, cells }) };
+        self.0.offer(arrivals.into_iter().map(of).collect())
+    }
+
+    fn wants(&self, hashes: &[B256]) -> Vec<bool> {
+        self.0.wants(hashes)
+    }
+
+    fn write(&self, hash: &B256, slim: bool, out: &mut Vec<u8>) -> bool {
+        self.0.raw(hash).map(|packed| if slim { packed.write_elided(out) } else { packed.write(out) }).is_some()
+    }
+
+    fn cells(&self, hash: &B256, mask: u128) -> Option<(u128, Vec<u8>)> {
+        self.0.cells(hash, mask)
+    }
+
+    fn known(&self, most: usize) -> Vec<tx_gossip::Note> {
+        self.0.known(most).iter().map(|note| told(&self.0, note)).collect()
+    }
+
+    fn listen(&self, ear: Box<dyn Fn(&[tx_gossip::Note]) + Send + Sync>) {
+        let door = self.0.clone();
+        self.0.listen(Box::new(move |notes| ear(&notes.iter().map(|note| told(&door, note)).collect::<Vec<_>>())));
+    }
+
+    fn complain(&self, ear: Box<dyn Fn(u64, tx_gossip::Fault) + Send + Sync>) {
+        self.0.complain(Box::new(move |peer, fault| {
+            ear(peer, match fault {
+                txpool::Fault::Malformed => tx_gossip::Fault::Malformed,
+                txpool::Fault::Signature => tx_gossip::Fault::Signature,
+                txpool::Fault::Sidecar => tx_gossip::Fault::Sidecar,
+            })
+        }));
+    }
+
+    fn follows(&self) -> bool {
+        self.0.follows()
+    }
 }
 
 pub struct PoolSide {

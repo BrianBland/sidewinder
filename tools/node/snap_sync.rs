@@ -499,6 +499,9 @@ pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<E
     for contact in peers.bootnodes {
         node.add_bootnode(contact);
     }
+    for (key, ip, port) in peers.known {
+        let _ = node.add_peer(&key, ip, port);
+    }
     let tail = Tail::new(settings.blocks.max(HASHES_NEEDED), FIRST_RELAYED_ID + (1 << 60), TIMEOUT_MS);
     let mut session = Session { settings: &settings, node, known, heads: Heads::default(), inbox, tail, recent: Recent::create(format!("{}.blocks", base)), told_at: 0 };
     let mut config = snap::sync::Config::new();

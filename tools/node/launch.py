@@ -120,6 +120,7 @@ EACH_BLOCK_AHEAD_MB = 48
 LEAST_TRIE_MB = 64
 BLOCKS_KEPT_MB = 128
 RPC_WORKER_MB = 64 + 128
+PEERS_MB = 96
 L1_NET_MB = 384
 CHECKPOINT_LASTS_S = 1024 * 32 * 12
 TRACES_KEPT_MB = 64
@@ -138,7 +139,7 @@ def beside_mb(megabytes, memo_mb):
 def rpc_mb(sizes):
     serving = 256 + 256 + sizes["rpc_history_mb"] + sizes["rpc_workers"] * (RPC_WORKER_MB + sizes["rpc_answer_mb"])
     blocks = 256 + sizes["rpc_history_gb"] * 1024 // 400 + 1
-    states = 320 + sizes["state_history_gb"] * 16
+    states = sum(320 + sizes[name] * 16 for name in ("state_history_gb", "proof_history_gb") if sizes[name])
     traces = TRACES_KEPT_MB + sizes["rpc_workers"] * (TRACE_HELPER_MB + sizes["rpc_answer_mb"])
     return serving + blocks + states + traces
 
@@ -159,6 +160,7 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False
         "rpc_history_mb": clamp(megabytes // 32, 64, 1024),
         "rpc_history_gb": clamp(megabytes // 1024, 4, 64),
         "state_history_gb": clamp(megabytes // 2048, 4, 32),
+        "proof_history_gb": 1 if ethereum else 0,
         "txpool_mb": 32,
         "txpool_blob_mb": 64,
     }
@@ -170,7 +172,7 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False
     def need():
         beside = max(sizes["rest_mb"] - CHECKPOINT_ROOM_MB, beside_mb(megabytes, sizes["memo_mb"]))
         fixed = trie_mb + checkpoint_mb(sizes["pool_gb"]) + beside
-        return total() + fixed + (rpc_mb(sizes) if rpc else 0) + (sizes["txpool_mb"] + sizes["txpool_blob_mb"] if ethereum else 0)
+        return total() + fixed + (rpc_mb(sizes) if rpc else 0) + (PEERS_MB + sizes["txpool_mb"] + sizes["txpool_blob_mb"] if ethereum else 0)
 
     def tight():
         return total() > budget or need() > megabytes

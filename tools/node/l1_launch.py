@@ -95,7 +95,7 @@ def command(driver, network, home, genesis, asked, rest, machine):
         "--pool-gb", sizes["pool_gb"], "--arena-gb", sizes["arena_gb"], "--value-mb", sizes["value_mb"], "--sieve-mb", sizes["sieve_mb"],
         "--jit", 16, "--jit-mb", sizes["jit_mb"], "--root-memo-mb", sizes["memo_mb"], "--root-lanes", sizes["root_lanes"],
         "--parallel", launch.clamp(machine["cores"] // 2, 2, 16), "--rpc-workers", sizes["rpc_workers"], "--rpc-max-response-mb", sizes["rpc_answer_mb"],
-        "--rpc-history-mb", sizes["rpc_history_mb"], "--rpc-history-gb", sizes["rpc_history_gb"], "--state-history-gb", sizes["state_history_gb"],
+        "--rpc-history-mb", sizes["rpc_history_mb"], "--rpc-history-gb", sizes["rpc_history_gb"], "--state-history-gb", sizes["state_history_gb"], "--proof-history-gb", sizes["proof_history_gb"],
         "--txpool-mb", sizes["txpool_mb"], "--txpool-blob-mb", sizes["txpool_blob_mb"],
         "--memory-mb", machine["memory"] >> 20, "--state-trie-mb", sizes["trie_mb"], "--peers", asked.peers,
         "--p2p-port", asked.p2p_port or free_port("p2p", "0.0.0.0", taken, both),
@@ -106,7 +106,7 @@ def command(driver, network, home, genesis, asked, rest, machine):
     if asked.checkpoint:
         words += ["--checkpoint", asked.checkpoint]
     listen = asked.rpc_listen
-    if not listen and (asked.engine_listen or asked.beacon_listen):
+    if not listen:
         listen = "127.0.0.1:%d" % free_port("rpc", "127.0.0.1", taken)
     for flag, value in (("--rpc-listen", listen), ("--rpc-cors", asked.rpc_cors), ("--beacon-listen", asked.beacon_listen), ("--metrics-listen", asked.metrics), ("--engine-listen", asked.engine_listen)):
         if value:

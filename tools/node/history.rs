@@ -122,6 +122,18 @@ impl Entry {
         &self.transactions
     }
 
+    pub fn receipts(&self) -> &[Receipt] {
+        &self.receipts
+    }
+
+    pub fn raw_withdrawals(&self) -> &[u8] {
+        &self.beyond.withdrawals
+    }
+
+    pub fn raw_access_list(&self) -> &[u8] {
+        &self.beyond.access_list
+    }
+
     pub fn hash(&self) -> B256 {
         self.hash
     }
@@ -640,11 +652,11 @@ impl<'a> Chronicle<'a> {
         Ok(None)
     }
 
-    fn at(&self, number: u64) -> Result<Option<Held>, Refusal> {
+    pub fn at(&self, number: u64) -> Result<Option<Held>, Refusal> {
         self.look(|history| history.at(number), |disk, ceiling| if number > ceiling { Ok(None) } else { Ok(disk.by_number(number)?.map(Held::Disk)) })
     }
 
-    fn named(&self, hash: &B256) -> Result<Option<Held>, Refusal> {
+    pub fn named(&self, hash: &B256) -> Result<Option<Held>, Refusal> {
         self.look(|history| history.named(hash), |disk, ceiling| Ok(disk.by_hash(hash, ceiling)?.filter(|found| found.1.is_none()).map(|found| Held::Disk(found.0))))
     }
 
@@ -685,7 +697,7 @@ impl<'a> Chronicle<'a> {
         self.memory().latest().or(self.disk.map(|_| self.marks.head))
     }
 
-    fn earliest(&self) -> Option<u64> {
+    pub fn earliest(&self) -> Option<u64> {
         let (near, ceiling) = {
             let history = self.memory();
             (history.earliest(), history.ceiling)

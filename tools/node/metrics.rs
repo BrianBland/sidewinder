@@ -30,6 +30,23 @@ static GOSSIP_PEERS: Gauge = Gauge::new();
 static ETH_BLOCKS: Counter = Counter::new();
 static GOSSIP_BLOCKS: Counter = Counter::new();
 static ETH_BYTES: Counter = Counter::new();
+static PEER_REQUESTS: [Counter; elnet::serve::KINDS] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
+static PEER_ANSWERS: [Counter; elnet::serve::KINDS] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
+static PEER_EMPTY: [Counter; elnet::serve::KINDS] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
+static PEER_REFUSED: Counter = Counter::new();
+static PEER_FLOODS: Counter = Counter::new();
+static PEER_STALLED: Counter = Counter::new();
+static PEER_SERVED_BYTES: Counter = Counter::new();
+static PEER_WAITING: Gauge = Gauge::new();
+static PEER_HELD: Gauge = Gauge::new();
+static TX_HEARD: [Counter; 3] = [Counter::new(), Counter::new(), Counter::new()];
+static TX_SENT: [Counter; 2] = [Counter::new(), Counter::new()];
+static TX_TAKEN: Counter = Counter::new();
+static TX_LATE: Counter = Counter::new();
+static TX_LIARS: Counter = Counter::new();
+static TX_WAITING: Gauge = Gauge::new();
+const LEFT: [&str; 8] = ["peer_left", "timeout", "flood", "stalled", "useless", "shutdown", "other_chain", "fault"];
+static PEER_LEFT: [Counter; 8] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
 static PAGE_HITS: Counter = Counter::new();
 static PAGE_MISSES: Counter = Counter::new();
 static WAL_BYTES: Counter = Counter::new();
@@ -94,6 +111,56 @@ pub fn downloads(peers: &elnet::Stats, blocks: u64, highest: u64) {
     ETH_BYTES.set_total(peers.bytes_in);
     ETH_BLOCKS.set_total(blocks);
     PEER_HEAD_BLOCK.set(Some(highest).filter(|highest| *highest > 0));
+}
+
+pub fn served(served: &elnet::Served) {
+    for kind in 0..elnet::serve::KINDS {
+        PEER_REQUESTS[kind].set_total(served.asked[kind]);
+        PEER_ANSWERS[kind].set_total(served.answered[kind]);
+    }
+    PEER_REFUSED.set_total(served.refused);
+    PEER_FLOODS.set_total(served.floods);
+    PEER_STALLED.set_total(served.stalled);
+    PEER_SERVED_BYTES.set_total(served.bytes);
+    PEER_WAITING.set(Some(served.waiting));
+    PEER_HELD.set(Some(served.held));
+}
+
+pub fn peer_left(reason: &str) {
+    if let Some(at) = LEFT.iter().position(|known| *known == reason) {
+        PEER_LEFT[at].add(1);
+    }
+}
+
+pub fn nothing_held(kind: usize) {
+    PEER_EMPTY[kind].add(1);
+}
+
+pub fn peer_line() -> String {
+    let mut line = String::new();
+    for kind in 0..elnet::serve::KINDS {
+        if PEER_REQUESTS[kind].total() != 0 {
+            line.push_str(&format!("{}={}/{}", elnet::serve::KIND_NAMES[kind], PEER_ANSWERS[kind].total(), PEER_REQUESTS[kind].total()));
+            if PEER_EMPTY[kind].total() != 0 {
+                line.push_str(&format!("({} empty)", PEER_EMPTY[kind].total()));
+            }
+            line.push('\t');
+        }
+    }
+    line.push_str(&format!("refused={}\tfloods={}\tstalled={}\tbytes={}", PEER_REFUSED.total(), PEER_FLOODS.total(), PEER_STALLED.total(), PEER_SERVED_BYTES.total()));
+    line
+}
+
+pub fn gossiped(tally: &crate::tx_gossip::Tally, counts: &elnet::fetch::Counts, waiting: usize) {
+    TX_HEARD[0].set_total(tally.announced_in);
+    TX_HEARD[1].set_total(tally.whole_in);
+    TX_HEARD[2].set_total(tally.fetched);
+    TX_SENT[0].set_total(tally.announced_out);
+    TX_SENT[1].set_total(tally.whole_out);
+    TX_TAKEN.set_total(tally.taken);
+    TX_LATE.set_total(counts.late);
+    TX_LIARS.set_total(tally.liars);
+    TX_WAITING.set(Some(waiting as u64));
 }
 
 pub fn gossip(peers: usize, blocks: u64) {
@@ -196,6 +263,44 @@ fn render() -> Vec<u8> {
     page.sample(b"sidewinder_blocks_received_total", &[(b"protocol", b"eth")], ETH_BLOCKS.total());
     page.sample(b"sidewinder_blocks_received_total", &[(b"protocol", b"gossip")], GOSSIP_BLOCKS.total());
     page.counter(b"sidewinder_eth_received_bytes_total", b"Bytes received from execution-layer peers.", ETH_BYTES.total());
+    if PEER_WAITING.value().is_some() {
+        page.family(b"sidewinder_peer_requests_total", Kind::Counter, b"Requests of execution-layer peers by kind.");
+        for kind in 0..elnet::serve::KINDS {
+            page.sample(b"sidewinder_peer_requests_total", &[(b"kind", elnet::serve::KIND_NAMES[kind].as_bytes())], PEER_REQUESTS[kind].total());
+        }
+        page.family(b"sidewinder_peer_answers_total", Kind::Counter, b"Requests of execution-layer peers that were answered from the store, by kind.");
+        for kind in 0..elnet::serve::KINDS {
+            page.sample(b"sidewinder_peer_answers_total", &[(b"kind", elnet::serve::KIND_NAMES[kind].as_bytes())], PEER_ANSWERS[kind].total().saturating_sub(PEER_EMPTY[kind].total()));
+        }
+        page.family(b"sidewinder_peer_empty_answers_total", Kind::Counter, b"Requests of execution-layer peers answered empty because the block or state is not kept, by kind.");
+        for kind in 0..elnet::serve::KINDS {
+            page.sample(b"sidewinder_peer_empty_answers_total", &[(b"kind", elnet::serve::KIND_NAMES[kind].as_bytes())], PEER_EMPTY[kind].total());
+        }
+        page.counter(b"sidewinder_peer_refused_total", b"Requests answered empty because too many of the peer already wait, or the request is too large.", PEER_REFUSED.total());
+        page.counter(b"sidewinder_peer_floods_total", b"Peers dropped for asking far beyond their budget.", PEER_FLOODS.total());
+        page.counter(b"sidewinder_peer_stalled_total", b"Peers dropped because they did not read their answers.", PEER_STALLED.total());
+        page.counter(b"sidewinder_peer_served_bytes_total", b"Bytes of answers sent to execution-layer peers, as compressed.", PEER_SERVED_BYTES.total());
+        page.gauge(b"sidewinder_peer_requests_waiting", b"Requests of peers that are being answered.", PEER_WAITING.value());
+        page.gauge(b"sidewinder_peer_requests_held", b"Requests of peers that wait for a budget.", PEER_HELD.value());
+    }
+    page.family(b"sidewinder_peer_sessions_ended_total", Kind::Counter, b"Sessions with execution-layer peers that ended after the handshake, by reason.");
+    for (at, reason) in LEFT.iter().enumerate() {
+        page.sample(b"sidewinder_peer_sessions_ended_total", &[(b"reason", reason.as_bytes())], PEER_LEFT[at].total());
+    }
+    if TX_WAITING.value().is_some() {
+        page.family(b"sidewinder_peer_transactions_received_total", Kind::Counter, b"Transactions heard from peers: announced by hash, broadcast whole, fetched after an announcement.");
+        for (at, how) in [b"announced".as_slice(), b"whole", b"fetched"].iter().enumerate() {
+            page.sample(b"sidewinder_peer_transactions_received_total", &[(b"how", how)], TX_HEARD[at].total());
+        }
+        page.family(b"sidewinder_peer_transactions_sent_total", Kind::Counter, b"Transactions told to peers: announced by hash or broadcast whole.");
+        for (at, how) in [b"announced".as_slice(), b"whole"].iter().enumerate() {
+            page.sample(b"sidewinder_peer_transactions_sent_total", &[(b"how", how)], TX_SENT[at].total());
+        }
+        page.counter(b"sidewinder_peer_transactions_taken_total", b"Transactions from peers that the pool took.", TX_TAKEN.total());
+        page.counter(b"sidewinder_peer_transaction_requests_late_total", b"Requests for announced transactions that a peer did not answer in time.", TX_LATE.total());
+        page.counter(b"sidewinder_peer_transaction_liars_total", b"Peers dropped for transactions or announcements that broke the rules.", TX_LIARS.total());
+        page.gauge(b"sidewinder_peer_transactions_wanted", b"Announced transactions not yet fetched.", TX_WAITING.value());
+    }
     page.counter(b"sidewinder_store_page_hits_total", b"Page lookups the pool of the state store answered.", PAGE_HITS.total());
     page.counter(b"sidewinder_store_page_misses_total", b"Page lookups that had to read the disk.", PAGE_MISSES.total());
     page.counter(b"sidewinder_store_wal_bytes_total", b"Bytes appended to the write-ahead log.", WAL_BYTES.total());

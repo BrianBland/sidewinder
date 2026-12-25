@@ -23,6 +23,18 @@ Cells come out of the same pass: the hash of every subtrie at the depth `rootd` 
 - The engine keeps, per peer, a reply size learned from its answers (16 KiB to 2 MiB asked) and a speed. A peer that answers a lie (a range that does not prove, a code or a list or a header with another hash) is dropped and banned, and its range is asked again elsewhere; nothing it sent was stored. A peer that is late three times, empty twelve times or eight times slower than the median is dropped unless three or fewer are left.
 - Limits asked of a peer: 2 MiB a reply, 256 codes, 64 lists, 1,024 headers, 128 bodies or receipts.
 
+## Serving
+
+The other side: `tools/node/serve.rs` answers `GetAccountRange`, `GetStorageRanges`, `GetByteCodes` and the access lists of snap/2 (`follow::ranges`, `follow::TailReader`). The budgets are in [NET.md](NET.md).
+
+- Which states. A request names a state root. The node knows the roots of its last 192 blocks from their headers. The head's state is always served. An older one is served when the proof history (`--proof-history-gb`, 1 GB from `./sidewinder run` unless told otherwise) still holds that block under the same hash; it keeps, for every block, the trie nodes' hashes that the block replaced, and the state history keeps the values. Any other root gets the empty answer: one that is too old, one of a block that a reorganisation left, one that never was. The window begins where the node was started with the option.
+- Leaves. The store is read through the reader that JSON-RPC uses: the pages of the last checkpoint plus the changes of the blocks since, so a reader sees one moment and never waits for a commit or makes one wait. Accounts come in spans of the key space whose width follows how many were found; for an older state the values that later blocks replaced are laid over them.
+- Proofs. The two edges of a range, from the origin and to the last key, are climbed through the cells that `rootd` keeps and finished by hashing the leaves under the lowest cell. That hashed subtree is kept, four a thread (`follow::ranges::Twigs`), and used again for as long as the cell still names its hash: a peer that walks a large storage asks under the same cell many times, and without it half of an answering thread's time went into hashing the same leaves twice an answer. An account range always carries both, also when it is the whole trie from key zero, as other clients send it and their tests expect it. A storage that is whole from key zero has no proof. An empty range still proves that nothing lies at or after the origin.
+- One moment. The leaves are read under the view the request found, which a commit does not change. The store's version is read before and after. If no block was committed meanwhile the answer goes out as built. If one was, the proof is built under a new view of the same root, and the whole answer goes through `snap::range::Verifier` before it leaves the node, as the peer will do; one that does not prove is built again, six times at most with waits that double from 1 ms to 32 ms, then the request gets the empty answer. The wait is worth it: after one empty answer geth sets the peer aside until its next pivot, and our own engine gives up the storage it was fetching. So a long answer is not lost to a chain that commits faster than it can be built. Without a proof history every answer is checked that way.
+- Size. Up to the bytes the request allows and 2 MiB; a storage that does not fit ends the answer with its proof, and the storages before it are whole. Ranges are sent as stored bytes in snappy's literal form: hashes do not compress (7% smaller at a twentieth of the speed), bodies and receipts do.
+- `GetByteCodes`: a code is read by its hash and hashed again before it is sent; the hash of no code at all is answered with an empty item without a read.
+- `GetTrieNodes` is answered empty.
+
 ## Files while a sync runs
 
 | File | Holds |
@@ -72,8 +84,11 @@ An earlier Hoodi run took 570 s to a proved root with the same counts; the time 
 
 Two things the Sepolia run found. The table of coil's code store, which the first version wrote codes through, needs 3.2 GB for 21 M codes; codes are now appended as records and indexed once at the end. And a sync started again with every range already stored ended at its first pivot, with ranges of later pivots in the store and no lists applied; the root was not compared then. Now the manifest's newest pivot must be reached and `replay` always compares.
 
+Serving, measured (the rows of [NET.md](NET.md)): every answer of the checks proves, 11,022 of them through `snap::range::Verifier` and 416 again in Python; a second node of ours syncs from the first alone in 37 to 74 s while the first is killed and started again; one thread builds account ranges at 61 MB/s from warm pages, which is 0.5 Gbit/s and not the 10 Gbit/s that framing alone would allow: the time goes into reading leaves out of the pages and hashing the two edges. The block times of the node do not move with four peers that take all they are given.
+
 ## Open
 
+- Serving: an answer is copied once into its frame; pages do not go to the socket as they are. The state of a block older than 192, or older than the node's start, is not served.
 - No Rattle contract yet states what acceptance implies; crate `snap` is proved safe only.
 - A reorganisation across a used pivot is a fault, not healed.
 - A list that changes storage of an account the store lacks, without changing the account, is refused by `rootd` (`OrphanStorage`); it cannot happen while accounts cannot disappear.

@@ -58,6 +58,7 @@ rattle_binary(
         "//crates/safehead",
         "//crates/secp256k1",
         "//crates/snap",
+        "//crates/snappy",
         "//crates/sched",
         "//crates/sys",
         "//crates/sysraw",

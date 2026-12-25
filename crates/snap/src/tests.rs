@@ -611,6 +611,27 @@ fn a_proof_for_another_origin_does_not_serve() {
 }
 
 #[test]
+fn a_whole_trie_from_key_zero_is_accepted_with_the_proofs_of_its_two_ends() {
+    let mut checked = 0;
+    for count in [1usize, 2, 17, 300] {
+        for accounts in [true, false] {
+            let pairs = make_trie(count, RANDOM, accounts, 500 + count as u64);
+            let case = honest(pairs.as_slice(), &[0u8; 32], count);
+            assert!(!case.proof.is_empty() && case.leaves.len() == count && !case.more);
+            for cut in [NO_CELLS, 0, 2] {
+                let mut cells = Vec::new();
+                let outcome = check(&case, cut, &mut cells).unwrap();
+                assert!(!outcome.more);
+                let fewer = Case { root: case.root, origin: case.origin, leaves: without(&case, count / 2), proof: case.proof.clone(), more: false };
+                assert!(check(&fewer, cut, &mut cells).is_err());
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 24);
+}
+
+#[test]
 fn twice_the_same_node_is_tolerated_and_too_many_are_not() {
     let pairs = make_trie(300, RANDOM, true, 12);
     let case = honest(pairs.as_slice(), &pairs[100].0, 30);

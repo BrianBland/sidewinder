@@ -613,3 +613,44 @@ fn uncompressed_hello_then_compressed_traffic_and_corrupt_snappy() {
     assert!(raw.write_frame(&[0x81, 0x80], &mut bad_id).is_ok());
     assert!(read_message(&mut alice_reader, bad_id.as_slice(), &mut data) == Err(Error::InvalidMessageId));
 }
+
+#[test]
+fn a_small_message_cannot_claim_a_large_size_and_packed_bytes_go_out_as_they_are() {
+    let (initiator, responder) = both_sides(1);
+    let mut alice = Session::new(&initiator);
+    let mut bob = Session::new(&responder);
+    alice.enable_compression();
+    bob.enable_compression();
+    let mut raw = FrameCodec::new(&initiator);
+    let mut bomb = Vec::new();
+    assert!(raw.write_frame(&[0x10, 0x80, 0x80, 0x40, 0x00, 0x61, 0xfe, 0x01, 0x00, 0xfe, 0x01, 0x00], &mut bomb).is_ok());
+    let mut data = Vec::new();
+    assert!(read_message(&mut bob, bomb.as_slice(), &mut data) == Err(Error::Snappy(snappy::SnappyError::TooLarge)));
+    assert!(data.capacity() < 4096);
+    let mut bob = Session::new(&responder);
+    bob.enable_compression();
+    let zeros = vec![0u8; 100_000];
+    let mut tight = Vec::new();
+    snappy::compress(zeros.as_slice(), &mut tight).unwrap();
+    assert!(tight.len() * p2p::MOST_GROWTH >= zeros.len());
+    let mut wire = Vec::new();
+    assert!(alice.write_packed(0x21, tight.as_slice(), &mut wire).is_ok());
+    assert!(read_message(&mut bob, wire.as_slice(), &mut data) == Ok(0x21));
+    assert!(data == zeros);
+    let mut twin = Session::new(&initiator);
+    twin.enable_compression();
+    let mut same = Vec::new();
+    assert!(twin.write_message(0x21, zeros.as_slice(), &mut same).is_ok());
+    assert!(same == wire);
+    let before = wire.len();
+    assert!(alice.write_packed(0x80, tight.as_slice(), &mut wire) == Err(Error::InvalidMessageId));
+    assert!(alice.write_packed(0x21, &[0xff, 0xff, 0xff, 0xff, 0x0f, 0x00], &mut wire) == Err(Error::MessageTooLarge));
+    assert!(alice.write_packed(0x21, &[0x80], &mut wire) == Err(Error::Snappy(snappy::SnappyError::TruncatedLength)));
+    assert!(wire.len() == before);
+    let mut plain = Session::new(&initiator);
+    let mut plain_reader = Session::new(&responder);
+    let mut open = Vec::new();
+    assert!(plain.write_packed(0x05, tight.as_slice(), &mut open).is_ok());
+    assert!(read_message(&mut plain_reader, open.as_slice(), &mut data) == Ok(0x05));
+    assert!(data == zeros);
+}

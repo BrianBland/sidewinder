@@ -477,7 +477,7 @@ pub struct AccountProof {
     pub slots: Vec<SlotProof>,
 }
 
-struct Rewritten {
+pub(crate) struct Rewritten {
     wiped: bool,
     slots: BTreeMap<B256, U256>,
 }
@@ -493,7 +493,7 @@ fn within(range: &Range, key: &B256) -> bool {
 }
 
 impl View {
-    fn rewritten(&self, account_key: &B256) -> Option<Rewritten> {
+    pub(crate) fn rewritten(&self, account_key: &B256) -> Option<Rewritten> {
         let mut found: Option<Rewritten> = None;
         for layer in self.layers.iter() {
             let Some(holding) = layer.accounts.get(account_key).filter(|holding| holding.wiped || !holding.slots.is_empty()) else { continue };
@@ -567,7 +567,7 @@ pub(crate) fn slot_proofs<R: Fn()>(climbs: Vec<Climb>, slot_keys: &[B256], hangs
     Ok(out)
 }
 
-fn slot_leaves(slots: Vec<(B256, U256)>) -> Vec<(B256, Vec<u8>)> {
+pub(crate) fn slot_leaves(slots: Vec<(B256, U256)>) -> Vec<(B256, Vec<u8>)> {
     let mut leaves: Vec<(B256, Vec<u8>)> = Vec::with_capacity(slots.len());
     for (key, value) in slots {
         let mut encoded = Vec::new();
@@ -578,7 +578,7 @@ fn slot_leaves(slots: Vec<(B256, U256)>) -> Vec<(B256, Vec<u8>)> {
 }
 
 impl TailReader {
-    fn slot_ranges<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, over: Option<&Rewritten>, ranges: &[Range], latest: &L, rest: &R) -> Result<Vec<Vec<(B256, U256)>>, Fault> {
+    pub(crate) fn slot_ranges<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, account_key: &B256, over: Option<&Rewritten>, ranges: &[Range], latest: &L, rest: &R) -> Result<Vec<Vec<(B256, U256)>>, Fault> {
         let mut out: Vec<Vec<(B256, U256)>> = Vec::with_capacity(ranges.len());
         for some in ranges.chunks(RANGES_AT_ONCE) {
             rest();

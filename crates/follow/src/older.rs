@@ -26,6 +26,14 @@ impl Route {
     pub fn new() -> Route {
         Route { accounts: Older::new(), storage: Older::new() }
     }
+
+    pub(crate) fn accounts_mut(&mut self) -> &mut Older {
+        &mut self.accounts
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut Older {
+        &mut self.storage
+    }
 }
 
 pub fn node_path(level: usize, prefix: usize) -> B256 {
@@ -72,12 +80,12 @@ fn last_of(range: &Range) -> B256 {
 }
 
 impl Then<'_> {
-    fn olds(&self, trie: &B256, range: &Range) -> Result<BTreeMap<B256, Vec<u8>>, Fault> {
+    pub(crate) fn olds(&self, trie: &B256, range: &Range) -> Result<BTreeMap<B256, Vec<u8>>, Fault> {
         let found = self.state.range(trie, &range.0, &last_of(range), self.number, MOST_UNTRACKED + 1).map_err(|_| Fault::Damaged)?;
         if found.len() > MOST_UNTRACKED { Err(Fault::TooMany) } else { Ok(found) }
     }
 
-    fn references_of(&self, trie: &B256, level: usize, first: usize, count: usize) -> Result<Vec<(usize, u8, [u8; 32])>, Fault> {
+    pub(crate) fn references_of(&self, trie: &B256, level: usize, first: usize, count: usize) -> Result<Vec<(usize, u8, [u8; 32])>, Fault> {
         let (from, to) = (node_path(level, first), node_path(level, first + count - 1));
         let found = self.references.range(trie, &from, &to, self.number, count).map_err(|_| Fault::Damaged)?;
         let mut out = Vec::with_capacity(found.len());
@@ -92,7 +100,7 @@ impl Then<'_> {
         Ok(out)
     }
 
-    fn settled(&self, lookout: &Lookout) -> Result<(), Fault> {
+    pub(crate) fn settled(&self, lookout: &Lookout) -> Result<(), Fault> {
         if lookout.version() == self.version { Ok(()) } else { Err(Fault::Moved) }
     }
 }

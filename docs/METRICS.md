@@ -38,6 +38,22 @@ scrape_configs:
 | `sidewinder_peers{protocol}` | gauge | peers | connected peers: `eth` is the execution layer, `gossip` the consensus layer |
 | `sidewinder_blocks_received_total{protocol}` | counter | blocks | blocks fetched from `eth` peers, and blocks that arrived by `gossip` |
 | `sidewinder_eth_received_bytes_total` | counter | bytes | bytes received from execution-layer peers. Gossip bytes are not counted |
+| `sidewinder_peer_requests_total{kind}` | counter | requests | what execution-layer peers asked of this node: `headers`, `bodies`, `receipts`, `access_lists`, `pooled` (transactions by hash), `cells`, `account_range`, `storage_ranges`, `byte_codes`, `trie_nodes`, `snap_access_lists`, and `gossip` for transactions and their announcements. Only an Ethereum node that answers peers has these and the next eight |
+| `sidewinder_peer_answers_total{kind}` | counter | requests | those answered from the store |
+| `sidewinder_peer_empty_answers_total{kind}` | counter | requests | those answered empty because the block or the state that was named is not kept, the request could not be read, or blocks were committed faster than the answer could be built in six tries |
+| `sidewinder_peer_refused_total` | counter | requests | answered empty because 16 requests of the peer already waited for a budget (`--serve-mbit`), or the request was larger than 256 KiB |
+| `sidewinder_peer_floods_total` | counter | peers | dropped for more than 512 refused requests in ten seconds |
+| `sidewinder_peer_stalled_total` | counter | peers | dropped because they asked and did not read the answers for 30 seconds |
+| `sidewinder_peer_served_bytes_total` | counter | bytes | answers sent, as compressed |
+| `sidewinder_peer_requests_waiting` | gauge | requests | requests being answered at this moment |
+| `sidewinder_peer_requests_held` | gauge | requests | requests that wait for a budget of bytes, disk reads or processor time |
+| `sidewinder_peer_sessions_ended_total{reason}` | counter | sessions | sessions that ended after the handshake: `peer_left` (the peer closed, most often because it is full), `timeout`, `useless` (nothing we could ask of it), `other_chain`, `flood`, `stalled`, `fault` (it broke the protocol), `shutdown` |
+| `sidewinder_peer_transactions_received_total{how}` | counter | transactions | heard from peers: `announced` by hash, sent `whole`, or `fetched` after an announcement. Only with a transaction pool, as the next five |
+| `sidewinder_peer_transactions_sent_total{how}` | counter | transactions | told to peers: `announced` by hash or sent `whole` |
+| `sidewinder_peer_transactions_taken_total` | counter | transactions | of those received, the ones the pool took |
+| `sidewinder_peer_transaction_requests_late_total` | counter | requests | requests for announced transactions not answered within five seconds; the hashes are then asked of another peer that announced them |
+| `sidewinder_peer_transaction_liars_total` | counter | peers | dropped for a transaction that does not match its announcement, a blob transaction sent whole, or one the pool called a fault |
+| `sidewinder_peer_transactions_wanted` | gauge | transactions | announced and not yet fetched |
 | `sidewinder_store_page_hits_total` | counter | lookups | page lookups the store's pool answered from memory |
 | `sidewinder_store_page_misses_total` | counter | lookups | page lookups that had to read the disk |
 | `sidewinder_store_wal_bytes_total` | counter | bytes | bytes appended to the write-ahead log |

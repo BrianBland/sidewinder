@@ -4,6 +4,8 @@ pub mod message;
 mod tests;
 #[cfg(test)]
 mod vectors;
+#[cfg(test)]
+mod vectors72;
 
 pub use forkid::ForkId;
 pub use forkid::Schedule;

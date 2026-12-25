@@ -17,7 +17,7 @@ use crate::run::*;
 const GAS_LIMIT: u64 = 200_000_000;
 const PEOPLE: usize = 2_000;
 const CONTRACTS: usize = 400;
-const FIRST_TIME: u64 = 1_800_000_000;
+pub(crate) const FIRST_TIME: u64 = 1_800_000_000;
 const NOBODY: [u8; 32] = [0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e, 0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21];
 const NO_OMMERS: [u8; 32] = [0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a, 0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47];
 
@@ -45,7 +45,7 @@ impl StateReader for Stored<'_> {
     }
 }
 
-fn name_of(kind: u64, at: usize) -> Address {
+pub(crate) fn name_of(kind: u64, at: usize) -> Address {
     keccak::keccak256(&(((kind) << 40) + at as u64).to_be_bytes())[..20].try_into().expect("20 bytes")
 }
 
@@ -80,12 +80,12 @@ fn rewrite_code(slots: u8) -> Vec<u8> {
     code
 }
 
-struct Kind {
-    count: usize,
-    limit: u64,
+pub(crate) struct Kind {
+    pub(crate) count: usize,
+    pub(crate) limit: u64,
 }
 
-fn kind_of(name: &str) -> Kind {
+pub(crate) fn kind_of(name: &str) -> Kind {
     match name {
         "transfers" => Kind { count: 20_000, limit: 21_000 },
         "swaps" => Kind { count: 4_000, limit: 1_000_000 },
@@ -94,7 +94,7 @@ fn kind_of(name: &str) -> Kind {
     }
 }
 
-fn world(kind: &str, fillers: usize, slots: usize) -> Vec<Account> {
+pub(crate) fn world(kind: &str, fillers: usize, slots: usize) -> Vec<Account> {
     let account = |address: Address, balance: u128, code: Vec<u8>, storage: Vec<([u8; 32], [u8; 32])>| Account { address, nonce: u64::from(!code.is_empty()), balance: U256::from_u128(balance), code, storage };
     let word = |number: u64| U256::from_u64(number).to_be_bytes();
     let mut out: Vec<Account> = (0..PEOPLE).map(|at| account(person(at), 10u128.pow(24), Vec::new(), Vec::new())).collect();
@@ -147,7 +147,7 @@ fn sent(from: usize, nonce: u64, to: &Address, value: u64, limit: u64, data: &[u
     write(Some((&parts, parity)))
 }
 
-fn transactions(name: &str, kind: &Kind, fillers: usize, slots: usize, turn: usize) -> Vec<Vec<u8>> {
+pub(crate) fn transactions(name: &str, kind: &Kind, fillers: usize, slots: usize, turn: usize) -> Vec<Vec<u8>> {
     let one = |at: usize| {
         let mix = turn * kind.count + at;
         let (from, nonce) = (mix % PEOPLE, (mix / PEOPLE) as u64);
@@ -176,7 +176,7 @@ fn body_of(raws: &[Vec<u8>]) -> Vec<u8> {
     body
 }
 
-fn header_after(number: u64, parent: B256) -> Header<'static> {
+pub(crate) fn header_after(number: u64, parent: B256) -> Header<'static> {
     Header {
         parent_hash: parent,
         ommers_hash: NO_OMMERS,
@@ -204,7 +204,7 @@ fn header_after(number: u64, parent: B256) -> Header<'static> {
     }
 }
 
-fn build(chain: &mut Chain, parent: &Header, raws: &[Vec<u8>]) -> Result<Payload, usize> {
+pub(crate) fn build(chain: &mut Chain, parent: &Header, raws: &[Vec<u8>]) -> Result<Payload, usize> {
     let mut encoded = Vec::new();
     parent.encode(&mut encoded);
     let hash = keccak::keccak256(&encoded);
