@@ -1,0 +1,83 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, Info, Rises, account_of, before, empty_info, exactly, indices, keccak, latest, mapped, over, slot_changes, some_info
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- A block is a row of units that run one after the other: the calls before the transactions, every transaction, and the
+-- withdrawals with the calls after them (EIP-7928, "Scope and Inclusion"). `K` names a field of the state, `V` is its value and
+-- `R` what a unit gives besides: receipts, gas, requests, or a refusal.
+pub record Ran (K V R : Type 0) : Type 0 where
+  pub writes : K → Option V
+  pub touches : K → Bool
+  pub gives : R
+
+abbrev pub Units : (K V R : Type 0) → Type 0
+Units K V R = ℕ → (K → V) → Ran K V R
+
+-- What the list says that the state before unit i is: the last change before i, or the state before the block.
+abbrev pub view : {K V : Type 0} → (K → List (ℕ × V)) → (K → V) → ℕ → K → V
+view changes base i = λ key. over (latest (before i (changes key))) (base key)
+
+abbrev pub Ordered : {K V : Type 0} → (K → List (ℕ × V)) → Type 0
+Ordered {K} changes = (key : K) → Rises 0 (indices (changes key))
+
+mod _ {K V R : Type 0} where
+  -- A unit sees the state only through its fields.
+  abbrev pub Steady : Units K V R → Type 0
+  Steady units = (i : ℕ) (one other : K → V) → ((key : K) → one key ≡ other key) → units i one ≡ units i other
+
+  -- The serial definition: the state before unit i.
+  abbrev pub serial : Units K V R → (K → V) → ℕ → K → V
+  serial units base zero = base
+  serial units base (suc i) = λ key. over ((units i (serial units base i)).writes key) (serial units base i key)
+
+  -- What the check of a block compares, unit by unit, each unit run over what the list says.
+  abbrev pub Agrees : Units K V R → (K → List (ℕ × V)) → (K → V) → ℕ → Type 0
+  Agrees units changes base count = (i : ℕ) → i < count → (key : K) → (units i (view changes base i)).writes key ≡ exactly i (changes key)
+
+  -- The list of the block by the serial definition.
+  abbrev pub IsList : Units K V R → (K → List (ℕ × V)) → (K → V) → ℕ → Type 0
+  IsList units changes base count = (i : ℕ) → i < count → (key : K) → (units i (serial units base i)).writes key ≡ exactly i (changes key)
+
+-- The fields of the state that a list of EIP-7928 speaks of, and their values.
+pub data Field : Type 0 where
+  balance nonce code : List ℕ → Field
+  word : List ℕ → ℕ → Field
+
+pub data Held : Type 0 where
+  number : ℕ → Held
+  digest : List ℕ → Held
+
+abbrev pub number_in : Held → ℕ
+number_in (number n) = n
+number_in (digest _) = 0
+
+abbrev pub digest_in : Held → List ℕ
+digest_in (number _) = []
+digest_in (digest hash) = hash
+
+abbrev pub tagged : {X Y : Type 0} → (X → Y) → List (ℕ × X) → List (ℕ × Y)
+tagged f = mapped (λ change. (change.0, f change.1))
+
+abbrev pub unnamed : Account
+unnamed = record { address = []; slots = []; reads = []; balances = []; nonces = []; codes = [] }
+
+abbrev pub changes_in : List Account → Field → List (ℕ × Held)
+changes_in accounts (balance a) = tagged number (over (account_of a accounts) unnamed).balances
+changes_in accounts (nonce a) = tagged number (over (account_of a accounts) unnamed).nonces
+changes_in accounts (code a) = tagged (λ bytes. digest (keccak bytes)) (over (account_of a accounts) unnamed).codes
+changes_in accounts (word a key) = tagged number (slot_changes (account_of a accounts) key)
+
+-- A state is what its reader says of accounts and slots.
+abbrev pub fields_of : (List ℕ → Option Info) → (List ℕ → ℕ → ℕ) → Field → Held
+fields_of info words (balance a) = number (over (info a) empty_info).balance
+fields_of info words (nonce a) = number (over (info a) empty_info).nonce
+fields_of info words (code a) = digest (over (info a) empty_info).code_hash
+fields_of info words (word a key) = number (words a key)
+
+abbrev pub info_in : (Field → Held) → List ℕ → Option Info
+info_in fields a = some_info (record {
+  balance = number_in (fields (balance a));
+  nonce = number_in (fields (nonce a));
+  code_hash = digest_in (fields (code a));
+})

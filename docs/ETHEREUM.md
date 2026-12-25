@@ -18,6 +18,7 @@ Machine-oriented. Executing blocks of Ethereum itself: crates `ethereum` (block 
 - Unit i is compared with the list exactly: every write of the unit is in the list at index i with that value, and the list has no other change at index i (`Audit::writes` counts them).
 - Suppose the list is wrong and i is the first index where it is. All units before i were compared and equal the serial run, so unit i saw the right state, so it wrote what the serial run writes, so the comparison at i fails.
 - Accounts and slots that are only read are marked as units touch them. One that a unit touches and the list lacks fails at once; one that nobody touched fails at the end (`Audit::complete`).
+- This argument is a theorem over a serial definition of a block (`crates/ethereum/specs/Listed.antt`, `lemmas/Truth.antt`, `lemmas/Fields.antt`). Assumed, not proved: a unit's result depends only on the state it reads, and every unit is run and compared.
 - A state that only a lying list can produce (a balance beyond 2^256, for example) is an error of the unit, never a panic.
 - Gas: a running sum of both dimensions stops the block as soon as it passes the header's gas used. Inclusion rules (gas left in the block, blobs) are checked afterwards over prefix sums, in order.
 - `BlockError::is_verdict` separates "the block is invalid" from "the state could not be read". When one unit reports each, the verdict wins.

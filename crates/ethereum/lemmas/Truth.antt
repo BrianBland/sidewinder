@@ -1,0 +1,118 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use Rises, before, exactly, indices, latest, over
+from Rattle.bal.specs.Lemmas.Tests use false-less, false-same, less-false, less-true, same-false, true-less, true-same
+from Rattle.ethereum.specs.Listed use Agrees, IsList, Ordered, Ran, Steady, Units, serial, view
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, refl, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {V : Type 0} where
+  none-before : (low i : ℕ) (xs : List (ℕ × V)) → Rises low (indices xs) → i ≤ low → before i xs ≡ []
+  none-before low i [] _ _ = refl
+  none-before low i (x ∷ xs) rises less =
+      ap (λ test. cond test (x ∷ before i xs) (before i xs)) (less-false (omega (rises.0, less)))
+      ∙ none-before (suc x.0) i xs rises.1 (omega (rises.0, less))
+
+  none-at : (low i : ℕ) (xs : List (ℕ × V)) → Rises low (indices xs) → i < low → exactly i xs ≡ None
+  none-at low i [] _ _ = refl
+  none-at low i (x ∷ xs) rises less =
+      ap (λ test. cond test (Some x.1) (exactly i xs)) (same-false (omega (rises.0, less)))
+      ∙ none-at (suc x.0) i xs rises.1 (omega (rises.0, less))
+
+  abbrev pub either : Option V → Option V → Option V
+  either None other = other
+  either (Some x) _ = Some x
+
+  latest-behind : (x : ℕ × V) (xs : List (ℕ × V)) → latest (x ∷ xs) ≡ either (latest xs) (Some x.1)
+  latest-behind x [] = refl
+  latest-behind x (y ∷ xs) = latest-some y xs (Some x.1)
+    where
+      latest-some : (y : ℕ × V) (xs : List (ℕ × V)) (other : Option V) → latest (y ∷ xs) ≡ either (latest (y ∷ xs)) other
+      latest-some y [] other = refl
+      latest-some y (z ∷ xs) other = latest-some z xs other
+
+  either-over : (one other : Option V) (three : Option V) → either (either one other) three ≡ either one (either other three)
+  either-over None other three = refl
+  either-over (Some x) other three = refl
+
+  -- The state after unit i differs from the one before it by the changes at i.
+  pub latest-next : (low i : ℕ) (xs : List (ℕ × V)) → Rises low (indices xs)
+      → latest (before (suc i) xs) ≡ either (exactly i xs) (latest (before i xs))
+  latest-next low i [] _ = refl
+  latest-next low i (x ∷ xs) rises = by (latest-next (suc x.0) i xs rises.1) (ltb x.0 i) (eqb x.0 i) refl refl
+    where
+      by : latest (before (suc i) xs) ≡ either (exactly i xs) (latest (before i xs)) → (p q : Bool) → ltb x.0 i ≡ p → eqb x.0 i ≡ q
+          → latest (before (suc i) (x ∷ xs)) ≡ either (exactly i (x ∷ xs)) (latest (before i (x ∷ xs)))
+      by known true _ less _ =
+          let t0 : ltb x.0 (suc i) ≡ true = less-true (omega (true-less less)) in
+          let t1 : eqb x.0 i ≡ false = same-false (omega (true-less less)) in
+          ap (λ test. latest (cond test (x ∷ before (suc i) xs) (before (suc i) xs))) t0
+          ∙ (latest-behind x (before (suc i) xs)
+          ∙ (ap (λ it. either it (Some x.1)) known
+          ∙ (either-over (exactly i xs) (latest (before i xs)) (Some x.1)
+          ∙ (ap (either (exactly i xs)) (sym (latest-behind x (before i xs)))
+          ∙ (ap (λ test. either (exactly i xs) (latest (cond test (x ∷ before i xs) (before i xs)))) (sym less)
+          ∙ ap (λ test. either (cond test (Some x.1) (exactly i xs)) (latest (before i (x ∷ xs)))) (sym t1))))))
+      by _ false true not same =
+          let t0 : ltb x.0 (suc i) ≡ true = less-true (omega (true-same same)) in
+          let n0 : before (suc i) xs ≡ [] = none-before (suc x.0) (suc i) xs rises.1 (omega (true-same same)) in
+          ap (λ test. latest (cond test (x ∷ before (suc i) xs) (before (suc i) xs))) t0
+          ∙ (ap (λ ys. latest (x ∷ ys)) n0
+          ∙ ap (λ test. either (cond test (Some x.1) (exactly i xs)) (latest (before i (x ∷ xs)))) (sym same))
+      by _ false false not other =
+          let later : suc i ≤ x.0 = omega (false-less not, false-same other) in
+          let t0 : ltb x.0 (suc i) ≡ false = less-false later in
+          let n0 : before (suc i) xs ≡ [] = none-before (suc x.0) (suc i) xs rises.1 (omega later) in
+          let n1 : before i xs ≡ [] = none-before (suc x.0) i xs rises.1 (omega later) in
+          let n2 : exactly i xs ≡ None = none-at (suc x.0) i xs rises.1 (omega later) in
+          let left : latest (before (suc i) (x ∷ xs)) ≡ None =
+              ap (λ test. latest (cond test (x ∷ before (suc i) xs) (before (suc i) xs))) t0 ∙ ap latest n0 in
+          let mark : exactly i (x ∷ xs) ≡ None = ap (λ test. cond test (Some x.1) (exactly i xs)) other ∙ n2 in
+          let old : latest (before i (x ∷ xs)) ≡ None =
+              ap (λ test. latest (cond test (x ∷ before i xs) (before i xs))) not ∙ ap latest n1 in
+          left ∙ sym (ap (λ it. either it (latest (before i (x ∷ xs)))) mark ∙ old)
+
+  over-either : (one other : Option V) (value : V) → over (either one other) value ≡ over one (over other value)
+  over-either None other value = refl
+  over-either (Some x) other value = refl
+
+  before-zero : (xs : List (ℕ × V)) → before 0 xs ≡ []
+  before-zero [] = refl
+  before-zero (x ∷ xs) = ap (λ test. cond test (x ∷ before 0 xs) (before 0 xs)) (less-false omega) ∙ before-zero xs
+
+mod _ {K V R : Type 0} (units : Units K V R) (changes : K → List (ℕ × V)) (base : K → V) (count : ℕ) (steady : Steady units) (ordered : Ordered changes) where
+  view-next : (i : ℕ) (key : K) → view changes base (suc i) key ≡ over (exactly i (changes key)) (view changes base i key)
+  view-next i key =
+      ap (λ it. over it (base key)) (latest-next 0 i (changes key) (ordered key))
+      ∙ over-either (exactly i (changes key)) (latest (before i (changes key))) (base key)
+
+  -- A list that passes the check says at every index what the serial execution has there: it cannot lie.
+  pub cannot-lie : Agrees units changes base count → (i : ℕ) → i ≤ count → (key : K) → view changes base i key ≡ serial units base i key
+  cannot-lie agrees zero _ key = ap (λ xs. over (latest xs) (base key)) (before-zero (changes key))
+  cannot-lie agrees (suc i) inside key =
+      let so_far = cannot-lie agrees i (omega inside) in
+      let same : units i (view changes base i) ≡ units i (serial units base i) = steady i (view changes base i) (serial units base i) so_far in
+      view-next i key
+      ∙ (ap (λ it. over it (view changes base i key)) (sym (agrees i (omega inside) key))
+      ∙ (ap (λ (ran : Ran K V R). over (ran.writes key) (view changes base i key)) same
+      ∙ ap (over ((units i (serial units base i)).writes key)) (so_far key)))
+
+  -- So every unit gave what it gives in the serial execution: its writes, what it touched, its receipt and its gas.
+  pub same-units : Agrees units changes base count → (i : ℕ) → i < count → units i (view changes base i) ≡ units i (serial units base i)
+  same-units agrees i inside =
+      steady i (view changes base i) (serial units base i) (cannot-lie agrees i (omega inside))
+
+  pub is-list : Agrees units changes base count → IsList units changes base count
+  is-list agrees i inside key = ap (λ (ran : Ran K V R). ran.writes key) (sym (same-units agrees i inside)) ∙ agrees i inside key
+
+  -- And the list of the serial definition passes.
+  pub passes : IsList units changes base count → Agrees units changes base count
+  passes is i inside key =
+      ap (λ (ran : Ran K V R). ran.writes key) (steady i (view changes base i) (serial units base i) (says i (omega inside))) ∙ is i inside key
+    where
+      says : (i : ℕ) → i ≤ count → (key : K) → view changes base i key ≡ serial units base i key
+      says zero _ key = ap (λ xs. over (latest xs) (base key)) (before-zero (changes key))
+      says (suc i) inside key =
+          view-next i key
+          ∙ (ap (λ it. over it (view changes base i key)) (sym (is i (omega inside) key))
+          ∙ ap (over ((units i (serial units base i)).writes key)) (says i (omega inside) key))

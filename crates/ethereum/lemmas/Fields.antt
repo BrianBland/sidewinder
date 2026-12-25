@@ -1,0 +1,163 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Info, IsAccount, IsSlot, Keeps, Rises, Slot, account_of, before, changes_of, empty_info, given, indices, info_after,
+    info_before, keccak, latest, named, of_big_endian, over, silent, slot_changes, some_info, word_before
+from Rattle.ethereum.specs.Listed use Agrees, Field, Held, Ordered, Steady, Units, changes_in, digest, digest_in, fields_of, info_in, number, number_in, serial, tagged, unnamed, view
+from Rattle.ethereum.specs.Listed use balance, code, nonce, word
+from Rattle.ethereum.specs.Lemmas.Truth use cannot-lie
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, refl, true, ℕ, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {X Y : Type 0} (f : X → Y) where
+  tagged-indices : (xs : List (ℕ × X)) → indices (tagged f xs) ≡ indices xs
+  tagged-indices [] = refl
+  tagged-indices (x ∷ xs) = ap (λ rest. x.0 ∷ rest) (tagged-indices xs)
+
+  tagged-before : (i : ℕ) (xs : List (ℕ × X)) → before i (tagged f xs) ≡ tagged f (before i xs)
+  tagged-before i [] = refl
+  tagged-before i (x ∷ xs) = by (ltb x.0 i) (tagged-before i xs)
+    where
+      by : (t : Bool) → before i (tagged f xs) ≡ tagged f (before i xs)
+          → cond t ((x.0, f x.1) ∷ before i (tagged f xs)) (before i (tagged f xs)) ≡ tagged f (cond t (x ∷ before i xs) (before i xs))
+      by true tail = ap (λ rest. (x.0, f x.1) ∷ rest) tail
+      by false tail = tail
+
+  tagged-latest : (xs : List (ℕ × X)) → latest (tagged f xs) ≡ given f (latest xs)
+  tagged-latest [] = refl
+  tagged-latest (x ∷ []) = refl
+  tagged-latest (x ∷ y ∷ xs) = tagged-latest (y ∷ xs)
+
+  -- What the view has for a field, when its changes and its first value are tagged.
+  seen : (i : ℕ) (xs : List (ℕ × X)) → latest (before i (tagged f xs)) ≡ given f (latest (before i xs))
+  seen i xs = ap latest (tagged-before i xs) ∙ tagged-latest (before i xs)
+
+  given-over : (o : Option X) (b : X) → over (given f o) (f b) ≡ f (over o b)
+  given-over None b = refl
+  given-over (Some x) b = refl
+
+  field-seen : (i : ℕ) (xs : List (ℕ × X)) (b : X) → over (latest (before i (tagged f xs))) (f b) ≡ f (over (latest (before i xs)) b)
+  field-seen i xs b = ap (λ o. over o (f b)) (seen i xs) ∙ given-over (latest (before i xs)) b
+
+named-is : {X : Type 0} (key : X → ℕ) (wanted : ℕ) (Is : X → Type 0) (P : Option X → Type 0)
+    → P None → ((x : X) → Is x → P (Some x)) → (xs : List X) → All Is xs → P (named key wanted xs)
+named-is key wanted Is P none some [] _ = none
+named-is key wanted Is P none some (x ∷ xs) each = by (eqb (key x) wanted) (named-is key wanted Is P none some xs each.1)
+  where
+    by : (t : Bool) → P (named key wanted xs) → P (cond t (Some x) (named key wanted xs))
+    by true _ = some x each.0
+    by false tail = tail
+
+mod _ {last most : ℕ} (accounts : List Account) (keeps : Keeps last most accounts) where
+  of-entry : (a : List ℕ) (P : Account → Type 0) → P unnamed → ((it : Account) → IsAccount last it → P it) → P (over (account_of a accounts) unnamed)
+  of-entry a P none some =
+      named-is (λ (it : Account). of_big_endian it.address) (of_big_endian a) (IsAccount last) (λ o. P (over o unnamed)) none some accounts keeps.each
+
+  slot-rises : (key : ℕ) (it : Option Account) → ((x : Account) → it ≡ Some x → IsAccount last x) → Rises 0 (indices (slot_changes it key))
+  slot-rises key None _ = tt
+  slot-rises key (Some it) is =
+      named-is (λ (slot : Slot). slot.key) key (IsSlot last) (λ o. Rises 0 (indices (changes_of o))) tt (λ slot is. is.timed.rises) it.slots
+          (is it refl).slots
+
+  account-is : (a : List ℕ) (x : Account) → account_of a accounts ≡ Some x → IsAccount last x
+  account-is a =
+      named-is (λ (it : Account). of_big_endian it.address) (of_big_endian a) (IsAccount last)
+          (λ o. (x : Account) → o ≡ Some x → IsAccount last x) (λ x is. absurd (grind only is))
+          (λ it is x same. subst (IsAccount last) (some-same same) is) accounts keeps.each
+    where
+      some-same : {one other : Account} → Some one ≡ Some other → one ≡ other
+      some-same {one} same = ap (λ o. over o one) same
+
+  -- The changes of every field stand in the order of the block, as the theorem on the serial execution needs it.
+  pub ordered : Ordered (changes_in accounts)
+  ordered (balance a) = subst (Rises 0) (sym (tagged-indices number (over (account_of a accounts) unnamed).balances))
+      (of-entry a (λ it. Rises 0 (indices it.balances)) tt (λ it is. is.balances.rises))
+  ordered (nonce a) = subst (Rises 0) (sym (tagged-indices number (over (account_of a accounts) unnamed).nonces))
+      (of-entry a (λ it. Rises 0 (indices it.nonces)) tt (λ it is. is.nonces.rises))
+  ordered (code a) = subst (Rises 0) (sym (tagged-indices (λ bytes. digest (keccak bytes)) (over (account_of a accounts) unnamed).codes))
+      (of-entry a (λ it. Rises 0 (indices it.codes)) tt (λ it is. is.codes.rises))
+  ordered (word a key) = subst (Rises 0) (sym (tagged-indices number (slot_changes (account_of a accounts) key)))
+      (slot-rises key (account_of a accounts) (account-is a))
+
+mod _ (accounts : List Account) (info : List ℕ → Option Info) (words : List ℕ → ℕ → ℕ) (i : ℕ) (a : List ℕ) where
+  -- The reader over a list answers what the view of the theorem holds: a slot,
+  pub slot-seen : (key : ℕ)
+      → view (changes_in accounts) (fields_of info words) i (word a key) ≡ number (over (word_before accounts a key i) (words a key))
+  slot-seen key = field-seen number i (slot_changes (account_of a accounts) key) (words a key)
+
+  silent-latest : {X : Type 0} (xs : List X) → silent xs ≡ true → xs ≡ []
+  silent-latest [] _ = refl
+  silent-latest (_ ∷ _) is = absurd (grind only is)
+
+  both : (p q : Bool) → p && q ≡ true → (p ≡ true) × (q ≡ true)
+  both true q is = (refl, is)
+  both false _ is = absurd (grind only is)
+
+  parts : (b one n two : ℕ) (h three : List ℕ) → b ≡ one → n ≡ two → h ≡ three
+      → some_info (record { balance = b; nonce = n; code_hash = h }) ≡ some_info (record { balance = one; nonce = two; code_hash = three })
+  parts b one n two h three first second third =
+      ap (λ x. some_info (record { balance = x; nonce = n; code_hash = h })) first
+      ∙ (ap (λ x. some_info (record { balance = one; nonce = x; code_hash = h })) second
+      ∙ ap (λ x. some_info (record { balance = one; nonce = two; code_hash = x })) third)
+
+  code-over : (o : Option (List ℕ)) (hash : List ℕ)
+      → digest_in (over (given (λ bytes. digest (keccak bytes)) o) (digest hash)) ≡ over (given keccak o) hash
+  code-over None hash = refl
+  code-over (Some bytes) hash = refl
+
+  -- and an account. The state keeps no account without nonce, balance and code (EIP-161).
+  pub account-seen : info a ≡ some_info (over (info a) empty_info)
+      → info_before i (account_of a accounts) (info a) ≡ info_in (view (changes_in accounts) (fields_of info words) i) a
+  account-seen kept = by (account_of a accounts)
+    where
+      was : Info
+      was = over (info a) empty_info
+      quiet : (it : Account) → silent (before i it.balances) && (silent (before i it.nonces) && silent (before i it.codes)) ≡ true
+          → some_info (info_after i it was) ≡ some_info was
+      quiet it is =
+          let one = both (silent (before i it.balances)) _ is in
+          let two = both (silent (before i it.nonces)) _ one.1 in
+          parts _ _ _ _ _ _ (ap (λ xs. over (latest xs) was.balance) (silent-latest (before i it.balances) one.0))
+              (ap (λ xs. over (latest xs) was.nonce) (silent-latest (before i it.nonces) two.0))
+              (ap (λ xs. over (given keccak (latest xs)) was.code_hash) (silent-latest (before i it.codes) two.1))
+      either : (it : Account) (t : Bool) → silent (before i it.balances) && (silent (before i it.nonces) && silent (before i it.codes)) ≡ t
+          → cond t (info a) (some_info (info_after i it was)) ≡ some_info (info_after i it was)
+      either it true is = kept ∙ sym (quiet it is)
+      either it false _ = refl
+      by : (it : Option Account) → info_before i it (info a) ≡ some_info (record {
+        balance = number_in (over (latest (before i (tagged number (over it unnamed).balances))) (number was.balance));
+        nonce = number_in (over (latest (before i (tagged number (over it unnamed).nonces))) (number was.nonce));
+        code_hash = digest_in (over (latest (before i (tagged (λ bytes. digest (keccak bytes)) (over it unnamed).codes))) (digest was.code_hash));
+      })
+      by None = kept
+      by (Some it) =
+          either it _ refl
+          ∙ sym (parts _ _ _ _ _ _ (ap number_in (field-seen number i it.balances was.balance)) (ap number_in (field-seen number i it.nonces was.nonce))
+              (ap (λ o. digest_in (over o (digest was.code_hash))) (seen (λ bytes. digest (keccak bytes)) i it.codes)
+              ∙ code-over (latest (before i it.codes)) was.code_hash))
+
+-- The whole argument for a block with this list: when every unit wrote, over the list, just what the list has at its index, then
+-- the reader over the list says before every unit what the serial execution has there.
+mod _ {R : Type 0} (units : Units Field Held R) (steady : Steady units) {last most : ℕ} (accounts : List Account) (keeps : Keeps last most accounts)
+    (info : List ℕ → Option Info) (words : List ℕ → ℕ → ℕ) (kept : (a : List ℕ) → info a ≡ some_info (over (info a) empty_info)) (count : ℕ)
+    (agrees : Agrees units (changes_in accounts) (fields_of info words) count) where
+  abbrev pub listed : ℕ → Field → Held
+  listed = view (changes_in accounts) (fields_of info words)
+
+  truth : (i : ℕ) → i ≤ count → (field : Field) → listed i field ≡ serial units (fields_of info words) i field
+  truth = cannot-lie units (changes_in accounts) (fields_of info words) count steady (ordered accounts keeps) agrees
+
+  pub true-slots : (i : ℕ) → i ≤ count → (a : List ℕ) (key : ℕ)
+      → over (word_before accounts a key i) (words a key) ≡ number_in (serial units (fields_of info words) i (word a key))
+  true-slots i inside a key = ap number_in (sym (slot-seen accounts info words i a key) ∙ truth i inside (word a key))
+
+  pub true-accounts : (i : ℕ) → i ≤ count → (a : List ℕ)
+      → info_before i (account_of a accounts) (info a) ≡ info_in (serial units (fields_of info words) i) a
+  true-accounts i inside a =
+      account-seen accounts info words i a (kept a)
+      ∙ parts accounts info words i a _ _ _ _ _ _ (ap number_in (truth i inside (balance a))) (ap number_in (truth i inside (nonce a)))
+          (ap digest_in (truth i inside (code a)))
+
+  -- The state after the block: the last change of every field, over the state before it.
+  pub true-end : (field : Field) → listed count field ≡ serial units (fields_of info words) count field
+  true-end = truth count omega
