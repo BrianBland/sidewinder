@@ -37,6 +37,7 @@ pub use fault::BlockError;
 pub use fees::blob_base_fee;
 pub use fees::next_base_fee;
 pub use fees::next_excess_blob_gas;
+pub use groups::REQUEST_CONTRACTS;
 pub use header::check_body;
 pub use header::check_header;
 pub use header::Rules;

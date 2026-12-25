@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ethsim",
+    deps = [
+        "@rattle//library/std",
+        "//crates/bal",
+        "//crates/chainspec",
+        "//crates/ethereum",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/kzg",
+        "//crates/payload",
+        "//crates/record",
+        "//crates/rlp",
+        "//crates/sched",
+        "//crates/secp256k1",
+        "//crates/trie",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "ethsim_test",
+    size = "small",
+    crate = ":ethsim",
+)

@@ -29,6 +29,7 @@ pub(crate) const BUILDER_DEPOSITS_ADDRESS: Address = [
 pub(crate) const BUILDER_EXITS_ADDRESS: Address = [
     0x00, 0x00, 0x64, 0xd6, 0x78, 0x50, 0x5a, 0xd4, 0x8f, 0x8c, 0xcb, 0x09, 0x3b, 0xc6, 0x56, 0x13, 0x80, 0x0e, 0x82, 0x82,
 ];
+pub const REQUEST_CONTRACTS: [Address; 4] = [WITHDRAWALS_ADDRESS, CONSOLIDATIONS_ADDRESS, BUILDER_DEPOSITS_ADDRESS, BUILDER_EXITS_ADDRESS];
 const GWEI: u64 = 1_000_000_000;
 
 pub(crate) trait Stage {
