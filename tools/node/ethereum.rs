@@ -895,6 +895,7 @@ fn start_filling(fetch: Arc<BlobFetch>) -> Sender<(u64, u64)> {
 
 pub fn main(args: Vec<String>) {
     let mut options = Options::read(args);
+    sysraw::signal::block(&STOP_SIGNALS).expect("signal mask");
     if !options.metrics_listen.is_empty() {
         metrics::serve(&options.metrics_listen).unwrap_or_else(|reason| halt::stop(&reason));
     }
@@ -902,7 +903,6 @@ pub fn main(args: Vec<String>) {
     if options.datadir.is_empty() {
         halt::stop("--datadir names the directory of the node");
     }
-    sysraw::signal::block(&STOP_SIGNALS).expect("signal mask");
     std::fs::create_dir_all(&options.datadir).unwrap_or_else(|error| halt::stop(&format!("{}: {}", options.datadir, error)));
     claim(&[&options.datadir]);
     rake_the_heap();

@@ -378,13 +378,17 @@ class EthereumEndToEnd(unittest.TestCase):
         for title, test in self.tests:
             way = line_of(test)
             for how in (signal.SIGTERM, signal.SIGKILL):
-                with Room(self.binary, test, "--persist-every", "2") as node:
+                with Room(self.binary, test, "--persist-every", "2", "--jit", "16", "--jit-mb", "64", "--metrics-listen", "127.0.0.1:0") as node:
                     walk = Walk(node, test)
                     for name in way:
                         self.assertEqual(walk.block(name)["result"]["status"], "VALID", title)
                         self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID", title)
                     last = self.head(node)
+                    if how == signal.SIGTERM:
+                        node.process.send_signal(how)
+                        time.sleep(0.005)
                     node.stop(how)
+                    self.assertEqual(node.process.returncode, 0 if how == signal.SIGTERM else -signal.SIGKILL)
                     node.start()
                     again = self.head(node)
                     known = [walk.hashes[name] for name in ["genesis"] + way]
