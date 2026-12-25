@@ -36,12 +36,12 @@ fn l1_deposit() -> Vec<u8> {
     derive::l1_info_deposit_tx(config, &calldata, &l1.hash, 0, LATEST)
 }
 
-struct Call {
-    to: Option<Address>,
-    value: u64,
-    data: Vec<u8>,
-    gas: u64,
-    tip: u64,
+pub struct Call {
+    pub to: Option<Address>,
+    pub value: u64,
+    pub data: Vec<u8>,
+    pub gas: u64,
+    pub tip: u64,
 }
 
 fn transaction(call: &Call) -> Vec<u8> {
@@ -64,14 +64,14 @@ fn transaction(call: &Call) -> Vec<u8> {
     raw
 }
 
-struct Scene {
-    state: State,
-    raws: Vec<Vec<u8>>,
-    senders: Vec<Address>,
+pub struct Scene {
+    pub state: State,
+    pub raws: Vec<Vec<u8>>,
+    pub senders: Vec<Address>,
 }
 
 impl Scene {
-    fn new(mut state: State, calls: &[Call]) -> Scene {
+    pub fn new(mut state: State, calls: &[Call]) -> Scene {
         let mut raws = vec![l1_deposit()];
         let mut senders = vec![chainspec::BASE_MAINNET.depositor_account];
         for (index, call) in calls.iter().enumerate() {
@@ -83,7 +83,7 @@ impl Scene {
         Scene { state, raws, senders }
     }
 
-    fn input<'a>(&'a self, transactions: &'a [&'a [u8]]) -> BlockInput<'a> {
+    pub fn input<'a>(&'a self, transactions: &'a [&'a [u8]]) -> BlockInput<'a> {
         BlockInput {
             number: 70_000_000,
             timestamp: LATEST,
@@ -98,7 +98,7 @@ impl Scene {
         }
     }
 
-    fn serial(&self) -> Result<BlockOutput, executor::BlockError> {
+    pub fn serial(&self) -> Result<BlockOutput, executor::BlockError> {
         let transactions: Vec<&[u8]> = self.raws.iter().map(|raw| raw.as_slice()).collect();
         let natives = native::BaseNatives::for_chain(&chainspec::BASE_MAINNET, LATEST);
         executor::execute_block(&chainspec::BASE_MAINNET, sched::ReaderDb::new(&self.state), &natives, &self.input(&transactions)).map(|(output, _)| output)

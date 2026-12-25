@@ -111,7 +111,7 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 | `--state-trie-mb N` | set by the launcher | how big the tops of the state trie will be after the first sync, for the check of the memory before it |
 | `--genesis FILE` | none | start a network of your own from its genesis file, from Prague on |
 
-**Missing:** a first sync of Ethereum mainnet before Amsterdam, blocks before Prague, answering peers' requests for blocks and state, `debug_trace*`.
+**Missing:** a first sync of Ethereum mainnet before Amsterdam, blocks before Prague, answering peers' requests for blocks and state, `eth_simulateV1`.
 
 ### Tests
 ```

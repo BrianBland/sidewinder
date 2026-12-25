@@ -32,6 +32,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | files of the RPC history | `history-record` | as above, with checksums made right first so mutations reach the parser |
 | files of the state history | `state-history` | chunks and indexes behind the checksum: what is accepted is written again byte for byte, and each entry is found by a search |
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |
+| traces | `traces` `trace-options` | `traces`: invented contracts under every tracer end as in a normal run, the answer is JSON within its bound, and the first trace of a block equals the second. `trace-options`: no panic |
 | interpreter against JIT | `compiled` | an invented set of contracts gives the same result, gas, logs, storage and read set interpreted and compiled, at five gas limits (`crates/forge/src/weave.rs`) |
 | serial against parallel | `blocks` `blocks-vault` `transfers` | an invented block gives the same result executed in order and executed speculatively by 2 to 5 workers with random read delays |
 | the pool | `pool-transaction` `pool-sidecar` | `pool-transaction`: what is admitted comes out byte for byte, can pay, and has the sender that a block sees. `pool-sidecar`: a blob transaction changed in any byte, cut short or in the form of the other fork is refused, and the untouched one is not |

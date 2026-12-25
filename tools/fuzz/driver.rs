@@ -17,6 +17,7 @@ mod network;
 mod serve;
 #[path = "../ethbuild/stage.rs"]
 mod stage;
+mod traces;
 mod world;
 
 use forge::{Compiled, Engine, Lent};
@@ -72,6 +73,8 @@ static TARGETS: &[Target] = &[
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("blocks-vault", blocks::shared_vault, blocks::vault_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("transfers", blocks::token_transfers, blocks::transfer_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("natives", blocks::native_calls, blocks::native_seeds) },
+    Target { words: blocks::WORDS, peak_bytes: 128 * MIB, cpu_ms: 3000, ..bytes("traces", traces::hostile_code, traces::code_seeds) },
+    Target { words: traces::WORDS, ..bytes("trace-options", traces::options, traces::option_seeds) },
     Target { max_len: 65536, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("beacon-ssz", beacon::ssz_containers, beacon::ssz_seeds) },
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("light-client", beacon::light_client, beacon::light_client_seeds) },
     Target { max_len: 65536, peak_bytes: 32 * MIB, cpu_ms: 500, ..bytes("beacon-wire", beacon::beacon_wire, beacon::beacon_wire_seeds) },

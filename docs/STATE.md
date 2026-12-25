@@ -87,7 +87,7 @@ Details: [NET.md](NET.md).
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
 
 ### Ethereum
-- No answers to peers that ask for blocks or state, no blocks before Prague, no `debug_trace*`.
+- No answers to peers that ask for blocks or state, no blocks before Prague.
 - No validator has proposed a block of a public network with it yet.
 - It has followed public networks for hours, not for weeks.
 
