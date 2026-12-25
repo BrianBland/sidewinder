@@ -82,6 +82,7 @@ pub struct Status {
 pub struct Step {
     pub law: Law,
     pub height: u64,
+    pub head: B256,
     pub finalized: u64,
     pub included: Vec<B256>,
     pub touched: Vec<Address>,
@@ -135,6 +136,7 @@ struct Inner {
     pool: Mutex<Pool>,
     shelf: Mutex<Shelf>,
     law: Mutex<Law>,
+    head: Mutex<B256>,
     kzg: kzg::Cells,
     plain: Queue,
     blobs: Queue,
@@ -230,6 +232,7 @@ impl Door {
                 pool: Mutex::new(Pool::new(law, limits)),
                 shelf: Mutex::new(Shelf::new()),
                 law: Mutex::new(law),
+                head: Mutex::new([0; 32]),
                 kzg: kzg::Cells::new(),
                 plain: Queue::new(),
                 blobs: Queue::new(),
@@ -381,10 +384,10 @@ impl Door {
         held(&self.inner.pool).next_nonce(sender)
     }
 
-    pub fn lines(&self, most_gas: u64) -> (u64, u64, Vec<Line>) {
+    pub fn lines(&self, most_gas: u64) -> (u64, B256, Vec<Line>) {
         let changes = self.changes();
         let pool = held(&self.inner.pool);
-        (changes, pool.height(), pool.lines(most_gas))
+        (changes, *held(&self.inner.head), pool.lines(most_gas))
     }
 
     pub fn of(&self, sender: &Address) -> Vec<(Arc<Vetted>, bool)> {
@@ -618,6 +621,7 @@ impl Door {
             let mut pool = held(&self.inner.pool);
             has_other_rules = !pool.law().same_rules(&step.law);
             pool.follow(step.law, step.height, step.included.as_slice(), touched.as_slice(), returned);
+            *held(&self.inner.head) = step.head;
             self.settle(&mut pool, back.iter());
         }
         held(&self.inner.shelf).finalize(step.height, step.finalized);

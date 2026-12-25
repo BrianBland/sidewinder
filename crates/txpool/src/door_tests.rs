@@ -176,7 +176,7 @@ fn blobs_are_found_by_their_hash_until_the_block_is_final() {
     let (mask, cells) = door.cells(&hash, 1 << 127 | 5).unwrap();
     assert!(mask == 1 << 127 | 5 && cells == made.blob[..2048].repeat(3));
     state.0.get_mut(&address(1)).unwrap().nonce = 1;
-    let step = |height: u64, finalized: u64, included: Vec<[u8; 32]>, returned: Vec<Vec<u8>>| Step { law: law(), height, finalized, included, touched: vec![address(1)], returned };
+    let step = |height: u64, finalized: u64, included: Vec<[u8; 32]>, returned: Vec<Vec<u8>>| Step { law: law(), height, head: [height as u8; 32], finalized, included, touched: vec![address(1)], returned };
     door.follow(&mut state, step(1, 0, vec![hash], Vec::new()));
     assert!(door.get(&hash).is_none() && door.blobs(&[versioned])[0].is_some() && door.status().included == 1);
     assert!(!door.wants(&[hash])[0]);
@@ -281,7 +281,7 @@ fn a_fork_drops_old_sidecars() {
     big.gas = 20_000_000;
     assert!(door.submit(&mut state, signed(2, &big)).is_ok());
     assert!(door.submit(&mut state, signed(3, &Fields::plain(0))).is_ok());
-    door.follow(&mut state, Step { law: law(), height: 1, finalized: 0, included: Vec::new(), touched: Vec::new(), returned: Vec::new() });
+    door.follow(&mut state, Step { law: law(), height: 1, head: [1; 32], finalized: 0, included: Vec::new(), touched: Vec::new(), returned: Vec::new() });
     assert!(door.all().len() == 1 && door.status().blobs == 0 && door.status().dropped == 2);
 }
 

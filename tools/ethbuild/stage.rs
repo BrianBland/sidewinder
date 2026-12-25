@@ -118,7 +118,7 @@ impl Stage {
         let mut touched: Vec<Address> = Vec::new();
         after.each(|address, info, _, _| touched.extend(Some(*address).filter(|_| before.info(address) != Some(*info))));
         before.each(|address, _, _, _| touched.extend(Some(*address).filter(|_| after.info(address).is_none())));
-        let step = Step { law: law_after(&self.chain), height: self.chain.number, finalized: self.chain.number - 1, included, touched, returned: Vec::new() };
+        let step = Step { law: law_after(&self.chain), height: self.chain.number, head: self.chain.hash, finalized: self.chain.number - 1, included, touched, returned: Vec::new() };
         self.door.follow(&mut Ledger(Arc::clone(after)), step);
     }
 

@@ -112,7 +112,7 @@ fn follow(door: Door, mut ledger: Ledger, config: &'static EthereumConfig, slot_
             Touched::All => door.senders(),
         };
         let returned = moved.returned.iter().flat_map(|block| block.iter().map(<[u8]>::to_vec)).collect();
-        door.follow(&mut ledger, Step { law, height: moved.height, finalized: moved.finalized.unwrap_or(0), included: moved.included, touched, returned });
+        door.follow(&mut ledger, Step { law, height: moved.height, head: keccak::keccak256(&moved.header), finalized: moved.finalized.unwrap_or(0), included: moved.included, touched, returned });
     }
 }
 

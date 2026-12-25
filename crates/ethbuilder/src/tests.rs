@@ -80,7 +80,7 @@ fn touched(before: &World, after: &World) -> Vec<Address> {
 }
 
 fn follow(door: &Door, before: &World, chain: &Chain, included: Vec<B256>) {
-    let step = Step { law: law_after(chain), height: chain.number, finalized: chain.number - 1, included, touched: touched(before, &chain.world), returned: Vec::new() };
+    let step = Step { law: law_after(chain), height: chain.number, head: chain.hash, finalized: chain.number - 1, included, touched: touched(before, &chain.world), returned: Vec::new() };
     door.follow(&mut Ledger(Arc::clone(&chain.world)), step);
 }
 
@@ -164,6 +164,31 @@ fn an_order_for_an_unknown_parent_ends_without_a_block() {
     shop.stand(Arc::new(Plot(Arc::clone(&chain.world))), chain.header.clone(), chain.hash);
     shop.order([1; 8], [9; 32], intent_after(&chain, Era::Osaka, 1));
     assert!(shop.payload(&[1; 8]).is_none());
+    shop.close();
+}
+
+#[test]
+fn a_block_on_the_parent_of_the_head_waits_until_the_pool_has_gone_back_too() {
+    let (chain, door, shop, _) = opened(2, 30_000_000);
+    let mut intent = intent_after(&chain, Era::Osaka, 0);
+    shop.order([0; 8], chain.hash, intent.clone());
+    let mined = wait_for(&shop, &[0; 8], |built| !built.transactions.is_empty());
+    let next = judged(&chain, &mined).chain;
+    let has_them_again = (1..6u8).any(|turn| {
+        shop.stand(Arc::new(Plot(Arc::clone(&next.world))), next.header.clone(), next.hash);
+        follow(&door, &chain.world, &next, mined.transactions.iter().map(|tx| tx.hash).collect());
+        shop.stand(Arc::new(Plot(Arc::clone(&chain.world))), chain.header.clone(), chain.hash);
+        intent.prev_randao = [turn; 32];
+        shop.order([turn; 8], chain.hash, intent.clone());
+        std::thread::sleep(Duration::from_millis(8));
+        let returned = mined.transactions.iter().map(|tx| tx.raw.clone()).collect();
+        let step = Step { law: law_after(&chain), height: chain.number, head: chain.hash, finalized: 0, included: Vec::new(), touched: touched(&next.world, &chain.world), returned };
+        door.follow(&mut Ledger(Arc::clone(&chain.world)), step);
+        let built = shop.payload(&[turn; 8]).unwrap();
+        judged(&chain, &built);
+        built.transactions.len() >= mined.transactions.len()
+    });
+    assert!(has_them_again);
     shop.close();
 }
 

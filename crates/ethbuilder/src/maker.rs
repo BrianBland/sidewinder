@@ -529,12 +529,12 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         }
     }
 
-    fn lines(&mut self, scene: &Scene<G>, number: u64, blocks: u64) -> Vec<Line> {
+    fn lines(&mut self, scene: &Scene<G>, blocks: u64) -> Vec<Line> {
         let most = scene.site.parent().map_or(0, |parent| parent.gas_limit).saturating_mul(blocks) / 100 * self.slack;
         let began = Instant::now();
         loop {
-            let (changes, height, lines) = self.inner.door.lines(most);
-            if height >= number || began.elapsed() > POOL_PATIENCE || scene.is_over() {
+            let (changes, head, lines) = self.inner.door.lines(most);
+            if head == scene.site.parent_hash || began.elapsed() > POOL_PATIENCE || scene.is_over() {
                 self.changes = Some(changes);
                 return lines;
             }
@@ -651,7 +651,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
                 }
             }
         }
-        let lines = Arc::new(self.lines(scene, header.number - 1, if is_first { GAS_AT_ONCE } else { GAS_AHEAD }));
+        let lines = Arc::new(self.lines(scene, if is_first { GAS_AT_ONCE } else { GAS_AHEAD }));
         let mut wanted: Vec<usize> = Vec::new();
         for (at, (line, known)) in lines.iter().zip(scene.site.known(lines.as_slice())).enumerate() {
             let last = line.txs.last().map_or([0; 32], |tx| tx.hash);

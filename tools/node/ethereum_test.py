@@ -97,6 +97,7 @@ class EthereumNode(Node):
             "--engine-listen", "127.0.0.1:%d" % engine_port, "--rpc-listen", "127.0.0.1:%d" % http_port, "--engine-jwt", os.path.join(self.directory, "jwt"),
             "--pool-mb", "64", "--arena-mb", "512", "--value-mb", "1", "--root-memo-mb", "1", "--root-lanes", "1", "--parallel", "2", "--rpc-workers", "2",
             "--rpc-history-gb", "1", "--state-history-gb", "1", "--txpool-mb", "16", "--txpool-blob-mb", "32", "--min-tip", "1",
+            "--jit", "16", "--jit-mb", "64", "--metrics-listen", "127.0.0.1:0",
         ] + (self.extra if extra is None else list(extra))
 
     def start(self):
@@ -378,7 +379,7 @@ class EthereumEndToEnd(unittest.TestCase):
         for title, test in self.tests:
             way = line_of(test)
             for how in (signal.SIGTERM, signal.SIGKILL):
-                with Room(self.binary, test, "--persist-every", "2", "--jit", "16", "--jit-mb", "64", "--metrics-listen", "127.0.0.1:0") as node:
+                with Room(self.binary, test, "--persist-every", "2") as node:
                     walk = Walk(node, test)
                     for name in way:
                         self.assertEqual(walk.block(name)["result"]["status"], "VALID", title)
