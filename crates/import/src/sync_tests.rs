@@ -2,16 +2,19 @@ use crate::Error;
 use crate::arena::Run;
 use crate::finish::{CodeLog, CodeSink, open_pages, reopen_pages};
 use crate::sync::{Hand, Shared};
+use crate::plan::Plan;
 use coil::wal;
 use coil::{AccountValue, EMPTY_CODE_HASH, Store};
 use executor::{AccountWrite, SlotWrite};
-use keyed::HashMap;
+use keyed::{HashMap, HashSet};
 use rootd::RootState;
 use snap::mock;
 use snap::mock::World;
-use snap::sync::{Config, Dropped, Engine, Pivot};
+use snap::sync::{Batch, Config, Dropped, Engine, Order, Pivot};
 use snap::work::{Rules, Worker};
 use sys::numbers::AT_FDCWD;
+use std::sync::mpsc;
+use std::time::Duration;
 use sysraw::PageBacking;
 use u256::U256;
 
@@ -665,6 +668,77 @@ fn recorded_runs_lay_every_page_back_where_it_was_written() {
     }
     assert!(!again.read(15, buffer.as_mut_slice()).unwrap());
     sys::file::close(again.fd).unwrap();
+    remove_files(prefix.as_slice());
+}
+
+fn word(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+#[test]
+fn a_shard_sealed_while_another_thread_syncs_its_pages_waits_for_their_record() {
+    let prefix = prefix(12);
+    remove_files(prefix.as_slice());
+    let shared = Shared::create(prefix.as_slice()).unwrap();
+    let first = Pivot { number: 1, hash: [1; 32] };
+    shared.main(Order::Plan(snap::sync::Plan { first, accounts: 100_000, account_bytes: 0, depth: 2, shard_bits: 4 })).unwrap();
+    let last_key = [0x0f; 32];
+    let account = snap::Account { nonce: 1, balance: [0; 32], storage_root: trie::EMPTY_ROOT, code_hash: EMPTY_CODE_HASH };
+    let batch = Batch { shard: 0, pivot: 1, keys: vec![last_key], accounts: vec![account], storages: Vec::new(), larges: Vec::new(), cells: Vec::new() };
+    let (written, wait_written) = mpsc::channel();
+    let (go, wait_go) = mpsc::channel();
+    let (sealed, wait_sealed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let shared = &shared;
+        scope.spawn(move || {
+            let mut hand = Hand::new(shared, 4, 16);
+            hand.apply(0, Order::Batch(batch)).unwrap();
+            written.send(()).unwrap();
+            wait_go.recv().unwrap();
+            hand.apply(0, Order::Seal { shard: 0, owed: Vec::new() }).unwrap();
+            sealed.send(()).unwrap();
+            hand.close().unwrap();
+        });
+        wait_written.recv().unwrap();
+        shared
+            .settle_by(|_| {
+                go.send(()).unwrap();
+                let _ = wait_sealed.recv_timeout(Duration::from_millis(200));
+                Ok(())
+            })
+            .unwrap();
+    });
+    let fd = sys::file::openat(AT_FDCWD, coil::io::path(prefix.as_slice(), b".sync").as_slice(), sys::numbers::O_RDWR, 0).unwrap();
+    let mut log = vec![0u8; 1 << 20];
+    let len = coil::io::read_full(fd, log.as_mut_slice(), 0).unwrap();
+    sys::file::close(fd).unwrap();
+    let mut plan: Option<Plan> = None;
+    let mut recorded: HashSet<u64> = HashSet::default();
+    let (mut at, mut seals) = (0, 0);
+    while at < len {
+        let size = u32::from_le_bytes(log[at..at + 4].try_into().unwrap()) as usize;
+        let body = &log[at + 21..at + 12 + size];
+        match log[at + 12] {
+            1 => plan = Plan::new(body[58], body[59], body[57]),
+            2 => {
+                let (accounts, range) = (plan.unwrap().accounts(), plan.unwrap().account_range(0));
+                assert!(range.1 - range.0 > 8);
+                for bucket in range.0..range.1 {
+                    assert!(recorded.contains(&(accounts.base + bucket)), "sealed before the record of page {}", accounts.base + bucket);
+                }
+                seals += 1;
+            }
+            7 => {
+                for run in body[4..].chunks(16) {
+                    let count = u32::from_le_bytes(run[12..16].try_into().unwrap()) as u64;
+                    recorded.extend(word(run, 0)..word(run, 0) + count);
+                }
+            }
+            kind => panic!("kind {}", kind),
+        }
+        at += 12 + size;
+    }
+    assert!(seals == 1);
     remove_files(prefix.as_slice());
 }
 

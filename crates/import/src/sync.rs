@@ -292,6 +292,7 @@ pub struct Shared {
     arena: Arena,
     cells_fd: i32,
     cells_len: AtomicU64,
+    settling: Mutex<()>,
     log: Mutex<Log>,
     codes: Mutex<Codes>,
     chain: Mutex<Chain>,
@@ -415,6 +416,7 @@ impl Shared {
             arena: Arena::new(0),
             cells_fd: cells,
             cells_len: AtomicU64::new(0),
+            settling: Mutex::new(()),
             log: Mutex::new(Log { fd: log, len: 0 }),
             codes: Mutex::new(Codes { sink: Some(sink), fresh: Vec::new() }),
             chain: Mutex::new(Chain { fd: chain, len: 0, headers: HashMap::default(), lists: HashMap::default() }),
@@ -543,6 +545,7 @@ impl Shared {
             arena: Arena::new(if arena_end > dynamic { arena_end } else { dynamic }),
             cells_fd: cells,
             cells_len: AtomicU64::new(cells_len),
+            settling: Mutex::new(()),
             log: Mutex::new(Log { fd: log, len: at as u64 }),
             codes: Mutex::new(Codes { sink, fresh: Vec::new() }),
             chain: Mutex::new(links),
@@ -682,8 +685,13 @@ impl Shared {
     }
 
     fn settle(&self) -> Result<(), Error> {
+        self.settle_by(|fd| from_coil(io(sys::file::fsync(fd))))
+    }
+
+    pub(crate) fn settle_by(&self, sync: impl FnOnce(i32) -> Result<(), Error>) -> Result<(), Error> {
+        let _alone = held(&self.settling)?;
         let runs = self.pages.take_runs();
-        from_coil(io(sys::file::fsync(self.pages.fd)))?;
+        sync(self.pages.fd)?;
         if runs.len() == 0 {
             return Ok(());
         }
