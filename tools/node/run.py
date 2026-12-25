@@ -137,7 +137,7 @@ def build(work, extra=()):
     ws = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{m}"' for m in members + ["node_driver"]) + "]", "",
           "[profile.release]", "opt-level = 3", "debug = 1", "codegen-units = 1", 'lto = "fat"', 'panic = "abort"', ""]
     put(os.path.join(build_dir, "Cargo.toml"), "\n".join(ws))
-    flags = ["-Ctarget-cpu=%s" % os.environ.get("SW_TARGET_CPU", "native"), "-Awarnings"] + os.environ.get("SW_NODE_RUSTFLAGS", "").split()
+    flags = ["-Ctarget-cpu=%s" % os.environ.get("SW_TARGET_CPU", "native"), "-Awarnings", "-Clink-arg=-Wl,-z,max-page-size=0x200000,-z,separate-loadable-segments"] + os.environ.get("SW_NODE_RUSTFLAGS", "").split()
     profile = "" if extra else profile_for(release_of(env))
     if profile:
         with (gzip.open if profile.endswith(".gz") else open)(profile, "rb") as handle:
@@ -148,6 +148,7 @@ def build(work, extra=()):
     flags += extra
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     env["SW_BUILD_COMMIT"] = commit()
+    env["RUSTC_WRAPPER"] = os.path.join(here, "named.sh")
     r = subprocess.run(["cargo", "build", "-q", "--release", "-p", "node_driver"], cwd=build_dir, env=env)
     if r.returncode != 0:
         sys.exit("node: driver build failed")

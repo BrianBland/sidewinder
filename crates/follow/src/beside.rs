@@ -66,7 +66,8 @@ impl Beside {
             }
         }
         let landings = store.landings();
-        if self.stirred.swap(landings, Ordering::Relaxed) != landings {
+        if self.stirred.load(Ordering::Relaxed) != landings {
+            self.stirred.store(landings, Ordering::Relaxed);
             self.loan.stir();
         }
         Ok(())

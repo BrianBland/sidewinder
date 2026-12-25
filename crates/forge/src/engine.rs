@@ -347,6 +347,7 @@ impl Engine {
             shop.full = true;
             return None;
         }
+        self.arena.widen(shop.used, at + need);
         shop.used = at + need;
         let mut index: usize = 0;
         while index < cells {
@@ -702,6 +703,7 @@ impl Engine {
                     self.arena.write(origin - DOOR, jump(self.arena.address(origin), self.stubs.miss).as_slice());
                     self.arena.write(origin, shop.scratch.bytes.as_slice());
                     shop.pieces.push(Piece { handle, cell, origin, bytes, ops, gap: 0.0, rested: 0 });
+                    self.arena.widen(shop.used, origin + bytes);
                     shop.used = origin + bytes;
                     shop.tally.traces += 1;
                     shop.tally.bytes += bytes;

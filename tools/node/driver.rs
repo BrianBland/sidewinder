@@ -3147,6 +3147,7 @@ fn refuse(block: &Item, reason: &str, follow: bool, guide: &mut Guide, net: &mut
 
 fn main() {
     halt::install();
+    let wide = memory::widen_code();
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
     sys::file::fill_random(&mut secret).expect("random");
@@ -3575,7 +3576,7 @@ fn main() {
             may_use: memory_mb << 20,
         };
         let plan = memory::check(&wants).unwrap_or_else(|reason| halt::stop(&reason));
-        println!("{}", plan.line);
+        println!("{}\tcode_pages={}", plan.line, wide);
         let arena_mb = (plan.arena >> 20) as usize;
         granary::allow_idle(plan.idle as usize);
         let mut run = coil_open(&coil_snapshot, &coil_overlay, &coil_roots, &persist, pool_mb, arena_mb, probe_rounds, !sync_checkpoints, sieve_mb, value_mb, checkpoint_pages, memo_mb, root_lanes, coil::Pace { bytes_per_second: checkpoint_pace_mb_s << 20, depth: checkpoint_depth }, undo_blocks);

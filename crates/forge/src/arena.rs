@@ -1,4 +1,5 @@
-use sysraw::numbers::{MADV_HUGEPAGE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MEMFD_CREATE};
+use sysraw::memory::PAGE_2M;
+use sysraw::numbers::{MADV_COLLAPSE, MADV_HUGEPAGE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, SYS_MEMFD_CREATE};
 
 pub struct Arena {
     write: usize,
@@ -32,6 +33,12 @@ impl Arena {
     pub fn write(&self, at: usize, bytes: &[u8]) {
         assert!(at + bytes.len() <= self.len);
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.write + at) as *mut u8, bytes.len()) }
+    }
+
+    pub fn widen(&self, from: usize, to: usize) {
+        for at in (from / PAGE_2M..to / PAGE_2M).map(|page| page * PAGE_2M) {
+            let _ = unsafe { sysraw::memory::madvise(self.run + at, PAGE_2M, MADV_COLLAPSE) };
+        }
     }
 
     pub fn address(&self, at: usize) -> u64 {

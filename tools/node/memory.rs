@@ -1,3 +1,6 @@
+use sysraw::memory::PAGE_2M;
+use sysraw::numbers::{MADV_COLLAPSE, MADV_HUGEPAGE};
+
 const MB: u64 = 1 << 20;
 const LEAST_ARENA: u64 = 64 * MB;
 const REST: u64 = 512 * MB;
@@ -41,6 +44,22 @@ pub fn available() -> u64 {
             None => return limit,
         }
     }
+}
+
+fn span_of_code(maps: &str) -> Option<(usize, usize)> {
+    let mut words = maps.lines().find(|line| line.contains(" r-xp ") && line.contains('/'))?.split_whitespace();
+    let (start, end) = words.next()?.split_once('-')?;
+    let [start, end, offset] = [start, end, words.nth(1)?].map(|word| usize::from_str_radix(word, 16).ok());
+    if start?.wrapping_sub(offset?) % PAGE_2M != 0 {
+        return None;
+    }
+    Some((start?.next_multiple_of(PAGE_2M), end? / PAGE_2M * PAGE_2M))
+}
+
+pub fn widen_code() -> usize {
+    let Some((start, end)) = std::fs::read_to_string("/proc/self/maps").ok().and_then(|maps| span_of_code(&maps)) else { return 0 };
+    let _ = unsafe { sysraw::memory::madvise(start, end.saturating_sub(start), MADV_HUGEPAGE) };
+    (start..end).step_by(PAGE_2M).filter(|at| unsafe { sysraw::memory::madvise(*at, PAGE_2M, MADV_COLLAPSE) }.is_ok()).count()
 }
 
 fn have(may_use: u64) -> u64 {
