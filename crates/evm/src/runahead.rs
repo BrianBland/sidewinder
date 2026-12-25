@@ -2,13 +2,14 @@ use keyed::{HashMap, HashSet, Keyed};
 use std::rc::Rc;
 use u256::U256;
 
+use crate::amsterdam::{is_outer, moves_of, plain_of, OPERAND};
 use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::branch::{guess, observe, Guess};
 use crate::errand::{Aside, Errand};
 use crate::gas::{
-    CALL_VALUE, CODE_DEPOSIT_BYTE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_RESET, SSTORE_SENTRY,
-    SSTORE_SET, WARM_ACCESS, call_cap, call_gas, copy_cost, create_cost, exp_cost, keccak_cost, log_cost,
-    sstore_cost, word_count,
+    ACCOUNT_WRITE, CALL_VALUE, CODE_COPY, CODE_DEPOSIT_BYTE, COLD_ACCOUNT, COLD_ACCOUNT_ACCESS, COLD_SLOAD, CREATE_ACCESS, KECCAK_WORD,
+    NEW_ACCOUNT, SLOT_WRITE, SSTORE_RESET, SSTORE_SENTRY, SSTORE_SET, VALUE_CALL, WARM_ACCESS, amsterdam_sstore, call_cap, call_gas,
+    copy_cost, create_cost, exp_cost, keccak_cost, log_cost, sstore_cost, word_count,
 };
 use crate::host::{copy_padded, copy_padded_within, CallKind, Frame, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
 use step::code::{push_small, push_wide};
@@ -615,10 +616,13 @@ impl<'a, D: Database> Scene<'a, D> {
         (cell, true)
     }
 
-    fn store(&mut self, address: &Address, key: U256, value: U256, unknown: bool) -> (u64, bool) {
+    fn store(&mut self, address: &Address, key: U256, value: U256, unknown: bool, amsterdam: bool) -> (u64, bool) {
         let (mut cell, cold) = self.load(address, key);
         let exact = !cell.unknown && !unknown && !cell.dirty;
-        let cost = if exact {
+        let cost = if amsterdam {
+            let toll = amsterdam_sstore(&SstoreState { original: cell.original, present: cell.present, cold }, value);
+            toll.access + toll.write
+        } else if exact {
             sstore_cost(&SstoreState { original: cell.original, present: cell.present, cold }, value)
         } else {
             let base = if cell.dirty {
@@ -920,10 +924,14 @@ macro_rules! leave {
 
 fn access_cost<P: PrecompileSet, N: NativeSet>(rules: &Rules<P, N>, address: &Address, cold: bool) -> u64 {
     if cold && !rules.precompiles.contains(address) && !rules.natives.prewarmed(address) {
-        COLD_ACCOUNT_ACCESS
+        unseen_cost(rules.spec)
     } else {
         WARM_ACCESS
     }
+}
+
+fn unseen_cost(spec: &Spec) -> u64 {
+    if spec.amsterdam { COLD_ACCOUNT } else { COLD_ACCOUNT_ACCESS }
 }
 
 fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
@@ -940,6 +948,8 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
     let code_handle = Rc::clone(&level.code);
     let (code, blocks) = code_handle.script(rules.table, rules.spec.fork);
     let env = rules.env;
+    let amsterdam = rules.spec.amsterdam;
+    let mut closing = false;
     let mut pc = level.pc;
     let mut sp = level.sp;
     let mut gas = level.gas;
@@ -953,7 +963,18 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
         if scene.work >= scene.due && scene.done() {
             return Turn::Stopped;
         }
-        let op = code[pc];
+        if closing {
+            closing = false;
+            enter_at!(level, gas, sp, pc, blocks);
+        }
+        let mut op = code[pc];
+        if amsterdam && is_outer(op) {
+            op = plain_of(op);
+            if sp < rules.table[op as usize].pops as usize {
+                fail!(level, gas);
+            }
+            closing = matches!(op, 0x31 | 0x3b | 0x3c | 0x3f | 0x54);
+        }
         pc = pc.wrapping_add(1);
         match op {
             0x00 => leave!(level, pc, sp, gas, Turn::Stop),
@@ -1021,9 +1042,12 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
             }
             0x30 => push!(stack, marks, sp, address_to_word(&level.address), false),
             0x31 | 0x3b | 0x3f => {
+                if amsterdam && op == 0x3b {
+                    charge!(level, gas, CODE_COPY);
+                }
                 if marks[at(sp, 1)] {
                     level.loose = true;
-                    charge!(level, gas, COLD_ACCOUNT_ACCESS);
+                    charge!(level, gas, unseen_cost(rules.spec));
                     put!(stack, marks, sp, 1, U256::ZERO, true);
                 } else {
                     let address = word_to_address(stack[at(sp, 1)]);
@@ -1081,9 +1105,12 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
             0x3c => {
                 let source = stack[at(sp, 3)];
                 let mut found: Option<Rc<Bytecode>> = None;
+                if amsterdam {
+                    charge!(level, gas, CODE_COPY);
+                }
                 if marks[at(sp, 1)] {
                     level.loose = true;
-                    charge!(level, gas, COLD_ACCOUNT_ACCESS);
+                    charge!(level, gas, unseen_cost(rules.spec));
                 } else {
                     let address = word_to_address(stack[at(sp, 1)]);
                     let cold = scene.warm(&address);
@@ -1194,11 +1221,11 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 if marks[at(sp, 1)] {
                     level.loose = true;
-                    charge!(level, gas, SSTORE_RESET);
+                    charge!(level, gas, if amsterdam { COLD_SLOAD + SLOT_WRITE } else { SSTORE_RESET });
                 } else {
                     let (cost, exact) =
-                        scene.store(&level.address, stack[at(sp, 1)], stack[at(sp, 2)], marks[at(sp, 2)]);
-                    if !exact {
+                        scene.store(&level.address, stack[at(sp, 1)], stack[at(sp, 2)], marks[at(sp, 2)], amsterdam);
+                    if !exact || amsterdam {
                         level.loose = true;
                     }
                     charge!(level, gas, cost);
@@ -1350,6 +1377,10 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let (start, len) = region!(level, gas, memory, scene, offset, size, unsure);
                 charge!(level, gas, create_cost(len as u64, rules.spec.eip3860_initcode, op == 0xf5));
+                if amsterdam {
+                    level.loose = true;
+                    charge!(level, gas, CREATE_ACCESS);
+                }
                 if vague || !scene.labour(len / 2) || shade.covers(start, len) {
                     vision.skips += 1;
                     level.loose = true;
@@ -1390,13 +1421,13 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 labour!(scene, (input_len + return_len) / 32);
                 let precompiled = !target_unknown && rules.precompiles.contains(&target);
                 let mut code_found: Option<Rc<Bytecode>> = None;
-                let mut cost = COLD_ACCOUNT_ACCESS;
+                let mut cost = unseen_cost(rules.spec);
                 if !target_unknown {
                     let cold = scene.warm(&target);
                     cost = access_cost(rules, &target, cold);
                     if precompiled {
                         code_found = Some(Rc::new(Bytecode::empty()));
-                    } else if !rules.natives.contains(&target) {
+                    } else if amsterdam || !rules.natives.contains(&target) {
                         code_found = scene.code(&target);
                         let delegate = match &code_found {
                             Some(found) if rules.spec.eip7702_delegation => found.delegation_target(),
@@ -1414,6 +1445,9 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 if value_unknown {
                     level.loose = true;
+                } else if amsterdam && !value.is_zero() {
+                    level.loose = true;
+                    cost += VALUE_CALL;
                 } else if !value.is_zero() {
                     cost += CALL_VALUE;
                     if op == 0xf1 && !target_unknown && scene.figure(&target).is_empty() {
@@ -1422,7 +1456,7 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 charge!(level, gas, cost);
                 match code_found {
-                    None if !scene.surveying || target_unknown || rules.natives.contains(&target) => {
+                    None if !scene.surveying || target_unknown || (!amsterdam && rules.natives.contains(&target)) => {
                         vision.skips += 1;
                         level.loose = true;
                         returned.blur(return_len);
@@ -1484,18 +1518,30 @@ fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
                 if !unknown {
                     let cold = scene.warm(&beneficiary);
                     let mut cost: u64 = 0;
-                    if access_cost(rules, &beneficiary, cold) == COLD_ACCOUNT_ACCESS {
-                        cost += COLD_ACCOUNT_ACCESS;
+                    if access_cost(rules, &beneficiary, cold) != WARM_ACCESS {
+                        cost += unseen_cost(rules.spec);
                     }
                     let own = scene.figure(&level.address);
                     if !own.balance.is_zero() && scene.figure(&beneficiary).is_empty() {
-                        cost += NEW_ACCOUNT;
+                        cost += if amsterdam { ACCOUNT_WRITE } else { NEW_ACCOUNT };
                     }
                     charge!(level, gas, cost);
                     scene.transfer(&level.address, &beneficiary, own.balance, own.balance_unknown);
                 }
                 leave!(level, pc, sp, gas, Turn::Stop);
             }
+            0x4b if amsterdam => push!(stack, marks, sp, U256::from_u64(env.block.slot_number), false),
+            OPERAND if amsterdam => {}
+            0xe6..=0xe8 if amsterdam => match moves_of(op, code_handle.padded()[pc], sp) {
+                Ok((_, lower)) if op == 0xe6 => {
+                    push!(stack, marks, sp, stack[at(sp, lower)], marks[at(sp, lower)]);
+                }
+                Ok((upper, lower)) => {
+                    stack.swap(at(sp, upper + 1), at(sp, lower + 1));
+                    marks.swap(at(sp, upper + 1), at(sp, lower + 1));
+                }
+                Err(_) => fail!(level, gas),
+            },
             _ => fail!(level, gas),
         }
     }
@@ -1737,7 +1783,7 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
         if len > self.rules.spec.max_code_size || (len > 0 && bytes[0] == 0xef) {
             return None;
         }
-        let cost = CODE_DEPOSIT_BYTE * (len as u64);
+        let cost = if self.rules.spec.amsterdam { KECCAK_WORD * word_count(len as u64) } else { CODE_DEPOSIT_BYTE * (len as u64) };
         if level.gas < cost {
             return None;
         }

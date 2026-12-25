@@ -1,5 +1,6 @@
 use u256::{Divisor, U256};
 
+use crate::amsterdam::{is_outer, takes_operand, OPERAND};
 use crate::analysis::{ends_block, Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::engine::{assemble, Entry};
 use step::code::{load_be, push_wide};
@@ -488,13 +489,14 @@ fn emit_block(
             pool.push(tokens[i].imm_wide);
             insts.push(raw(OP_PUSH_WIDE, 0, pc_after, idx));
         } else {
-            insts.push(raw(t0_op, 0, pc_after, pc_after as u64));
+            let operand = tokens[i].imm_u64;
+            insts.push(raw(t0_op, operand as u8, pc_after, pc_after as u64 | operand << 32));
         }
         i += 1;
     }
 }
 
-pub fn compile(padded: &[u8], len: usize, table: &[OpInfo; 256], blocks: &Analysis) -> Program {
+pub fn compile(padded: &[u8], source: &[u8], len: usize, table: &[OpInfo; 256], blocks: &Analysis) -> Program {
     let allow_static = len <= MAX_STATIC_JUMP_LEN;
     let block_count = blocks.count();
     let mut insts: Vec<RawInst> = Vec::with_capacity(len / 2 + block_count + 4);
@@ -514,10 +516,10 @@ pub fn compile(padded: &[u8], len: usize, table: &[OpInfo; 256], blocks: &Analys
         if padded[pc] == 0x5b {
             pc += 1;
             if pc < len && padded[pc] != 0x5b {
-                tokenize_block(padded, len, table, &mut pc, &mut tokens);
+                tokenize_block(padded, source, len, table, &mut pc, &mut tokens);
             }
         } else {
-            tokenize_block(padded, len, table, &mut pc, &mut tokens);
+            tokenize_block(padded, source, len, table, &mut pc, &mut tokens);
         }
         emit_block(&mut tokens, blocks, allow_static, &mut insts, &mut pool, &mut divisors, &mut fixups);
         rank += 1;
@@ -549,14 +551,15 @@ pub fn compile(padded: &[u8], len: usize, table: &[OpInfo; 256], blocks: &Analys
     }
 }
 
-fn tokenize_block(padded: &[u8], len: usize, table: &[OpInfo; 256], pc: &mut usize, tokens: &mut Vec<Token>) {
+fn tokenize_block(padded: &[u8], source: &[u8], len: usize, table: &[OpInfo; 256], pc: &mut usize, tokens: &mut Vec<Token>) {
     loop {
         let start = *pc;
         let op = padded[start];
         let info = table[op as usize];
         if !info.valid {
             *pc = start + 1;
-            tokens.push(Token { op: OP_INVALID, pc_after: *pc as u32, small: false, wide: false, imm_u64: 0, imm_wide: U256::ZERO });
+            let op = if is_outer(op) && table[OPERAND as usize].valid { op } else { OP_INVALID };
+            tokens.push(Token { op, pc_after: *pc as u32, small: false, wide: false, imm_u64: 0, imm_wide: U256::ZERO });
             break;
         }
         *pc = start + 1;
@@ -580,6 +583,11 @@ fn tokenize_block(padded: &[u8], len: usize, table: &[OpInfo; 256], pc: &mut usi
             } else {
                 tokens.push(Token { op, pc_after: *pc as u32, small: false, wide: true, imm_u64: 0, imm_wide: value });
             }
+        } else if takes_operand(op) {
+            if padded[start + 1] == OPERAND {
+                *pc = start + 2;
+            }
+            tokens.push(Token { op, pc_after: *pc as u32, small: false, wide: false, imm_u64: source[start + 1] as u64, imm_wide: U256::ZERO });
         } else {
             tokens.push(Token { op, pc_after: *pc as u32, small: false, wide: false, imm_u64: 0, imm_wide: U256::ZERO });
         }

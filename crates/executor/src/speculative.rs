@@ -27,7 +27,7 @@ use u256::U256;
 use crate::ethereum::blob_gas_of;
 use crate::ethereum::execute_ethereum;
 use crate::ethereum::take_touched;
-use crate::ethereum::GasUse;
+use gas::GasUse;
 use crate::ethereum::Room;
 use crate::ethereum::Touched;
 use crate::folding::fold_symbols;
@@ -308,6 +308,7 @@ pub fn speculate_absolute<D: Database, N: NativeSet>(
         Err(refused) => return (refused, db),
     };
     let mut journal = Journal::new(db);
+    journal.record_touches(context.spec.amsterdam);
     let executed = execute_ethereum(machine, &mut journal, context, natives, &tx, &sender, &Room::whole(context), true);
     let mut speculation = refused(context, Some(sender), TxError::Malformed, tx.tx_type.type_byte(), tx.gas_limit);
     speculation.blob_gas = blob_gas_of(&tx);
@@ -345,6 +346,7 @@ pub fn speculate<D: Database, N: NativeSet>(
     };
     let mut journal = Journal::new(db);
     journal.set_tracing(true);
+    journal.record_touches(context.spec.amsterdam);
     let mut speculation = refused(context, Some(sender), TxError::Malformed, tx.tx_type.type_byte(), tx.gas_limit);
     let executed = if context.ethereum {
         speculation.blob_gas = blob_gas_of(&tx);
@@ -363,9 +365,7 @@ pub fn speculate<D: Database, N: NativeSet>(
         speculation.fees = deferred;
         speculation.writes = capture_writes(&journal, &mut speculation.codes, Some(&mut speculation.credits));
         speculation.credits.extend(tip);
-        if context.spec.amsterdam {
-            speculation.touched = take_touched(&mut journal);
-        }
+        speculation.touched = take_touched(&mut journal);
         speculation.seal(&outcome);
         outcome
     });

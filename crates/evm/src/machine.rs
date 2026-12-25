@@ -1,8 +1,13 @@
 use std::rc::Rc;
 use u256::U256;
 
-use crate::gas::CODE_DEPOSIT_BYTE;
-use crate::host::{CallKind, CallRequest, CreateRequest, Frame, Step, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
+use crate::amsterdam::{overflows, transfer_log};
+use crate::auth::{apply_authorization, authorization_digest, well_formed, AuthOutcome, Authorization, RecoverAuthority};
+use crate::gas::{
+    call_cap, Meter, Reserve, ACCOUNT_WRITE, CODE_BYTE_STATE, CODE_DEPOSIT_BYTE, COLD_ACCOUNT, DELEGATION_STATE, KECCAK_WORD,
+    NEW_ACCOUNT_STATE, WARM_ACCESS,
+};
+use crate::host::{access_account, CallKind, CallRequest, CreateRequest, Frame, Step, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
 use crate::interpreter::run;
 use crate::journal::{Checkpoint, Journal};
 use crate::opcode::{build_table, OpInfo};
@@ -19,17 +24,26 @@ pub struct Message<'a> {
     pub gas_limit: u64,
 }
 
+pub struct Opening<'a> {
+    pub state_gas: u64,
+    pub authorizations: &'a [Authorization],
+}
+
 pub struct FrameResult {
     pub status: ExitStatus,
     pub gas_left: u64,
     pub gas_refund: i64,
     pub output: Vec<u8>,
     pub created_address: Option<Address>,
+    pub state_gas_left: u64,
+    pub state_gas_used: i64,
+    pub impossible: bool,
 }
 
 struct Outcome {
     status: ExitStatus,
     gas_left: u64,
+    reserve: Reserve,
     refund: i64,
     created: Option<Address>,
 }
@@ -42,10 +56,13 @@ struct Parent {
     is_static: bool,
     child_depth: usize,
     child_stack_base: usize,
+    state_gas: u64,
 }
 
 enum Begin {
     Started,
+    Broke,
+    Astray,
     Finished(Outcome),
 }
 
@@ -105,6 +122,7 @@ pub struct Machine {
     frames: Vec<Frame>,
     open: usize,
     ghost: Ghost,
+    astray: bool,
 }
 
 pub fn create_address(sender: &Address, nonce: u64) -> Address {
@@ -174,12 +192,83 @@ fn digest_to_address(digest: &B256) -> Address {
     address
 }
 
-fn soft_failure(gas_limit: u64, reason: HaltReason) -> Begin {
-    Begin::Finished(Outcome { status: ExitStatus::Halt(reason), gas_left: gas_limit, refund: 0, created: None })
+fn soft_failure(gas_limit: u64, state_gas: u64, reason: HaltReason) -> Begin {
+    Begin::Finished(Outcome {
+        status: ExitStatus::Halt(reason),
+        gas_left: gas_limit,
+        reserve: Reserve::of(state_gas),
+        refund: 0,
+        created: None,
+    })
 }
 
 fn dropped() -> Outcome {
-    Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, refund: 0, created: None }
+    Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, reserve: Reserve::of(0), refund: 0, created: None }
+}
+
+struct Known(Option<Address>);
+
+impl RecoverAuthority for Known {
+    fn recover(&self, _digest: &B256, _y_parity: u8, _r: &U256, _s: &U256) -> Option<Address> {
+        self.0
+    }
+}
+
+struct Authority {
+    address: Address,
+    delegated: bool,
+    paid: bool,
+}
+
+fn empower<D: Database, R: RecoverAuthority>(
+    journal: &mut Journal<D>,
+    env: &Env,
+    message: &Message,
+    authorizations: &[Authorization],
+    recoverer: &R,
+    meter: &mut Meter,
+) -> bool {
+    let mut met: Vec<Authority> = Vec::new();
+    for authorization in authorizations {
+        if !well_formed(env.chain_id, authorization) {
+            continue;
+        }
+        let digest = authorization_digest(authorization.chain_id, &authorization.address, authorization.nonce);
+        let Some(address) = recoverer.recover(&digest, authorization.y_parity, &authorization.r, &authorization.s) else {
+            continue;
+        };
+        let (account, _) = journal.warm_address(&address);
+        journal.note_account(account);
+        let place = match met.iter().position(|authority| authority.address == address) {
+            Some(place) => place,
+            None => {
+                let delegated = journal.code(account).delegation_target().is_some();
+                let paid = address == message.caller || (message.to == Some(address) && !message.value.is_zero());
+                met.push(Authority { address, delegated, paid });
+                met.len() - 1
+            }
+        };
+        let AuthOutcome::Applied { refund, .. } = apply_authorization(journal, env.chain_id, authorization, &Known(Some(address))) else {
+            continue;
+        };
+        let authority = &mut met[place];
+        let mut state = if refund == 0 { NEW_ACCOUNT_STATE } else { 0 };
+        if !authority.delegated && authorization.address != [0u8; 20] {
+            authority.delegated = true;
+            state += DELEGATION_STATE;
+        }
+        let execution = if authority.paid { 0 } else { ACCOUNT_WRITE };
+        authority.paid = true;
+        if meter.gas < execution {
+            return false;
+        }
+        meter.gas -= execution;
+        match meter.charge_state(state) {
+            Some(after) => *meter = after,
+            None => return false,
+        }
+    }
+    true
 }
 
 fn parent_of(frame: &Frame) -> Parent {
@@ -191,6 +280,7 @@ fn parent_of(frame: &Frame) -> Parent {
         is_static: frame.is_static,
         child_depth: frame.depth + 1,
         child_stack_base: frame.stack_base + frame.sp + 1,
+        state_gas: frame.reserve.left,
     }
 }
 
@@ -205,6 +295,7 @@ impl Machine {
             frames: Vec::new(),
             open: 0,
             ghost: Ghost::new(),
+            astray: false,
         }
     }
 
@@ -234,7 +325,9 @@ impl Machine {
         checkpoint: Checkpoint,
         result: PrecompileResult,
         gas_limit: u64,
+        state_gas: u64,
     ) -> Outcome {
+        let reserve = Reserve::of(state_gas);
         let mut status = result.status;
         if status == PrecompileStatus::Success && result.gas_used > gas_limit {
             status = PrecompileStatus::OutOfGas;
@@ -248,6 +341,7 @@ impl Machine {
                 Outcome {
                     status: ExitStatus::Success,
                     gas_left: gas_limit - result.gas_used,
+                    reserve,
                     refund: 0,
                     created: None,
                 }
@@ -255,17 +349,18 @@ impl Machine {
             PrecompileStatus::Revert => {
                 journal.revert(checkpoint);
                 self.return_data.extend_from_slice(result.output.as_slice());
-                Outcome { status: ExitStatus::Revert, gas_left: gas_limit - result.gas_used, refund: 0, created: None }
+                Outcome { status: ExitStatus::Revert, gas_left: gas_limit - result.gas_used, reserve, refund: 0, created: None }
             }
             PrecompileStatus::OutOfGas => {
                 journal.revert(checkpoint);
-                Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, refund: 0, created: None }
+                Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, reserve, refund: 0, created: None }
             }
             PrecompileStatus::Failure => {
                 journal.revert(checkpoint);
                 Outcome {
                     status: ExitStatus::Halt(HaltReason::PrecompileFailure),
                     gas_left: 0,
+                    reserve,
                     refund: 0,
                     created: None,
                 }
@@ -284,12 +379,12 @@ impl Machine {
     ) -> Begin {
         self.return_data.clear();
         if parent.child_depth > CALL_DEPTH_LIMIT {
-            return soft_failure(request.gas_limit, HaltReason::CallDepth);
+            return soft_failure(request.gas_limit, parent.state_gas, HaltReason::CallDepth);
         }
         let moves_value = request.kind == CallKind::Call || request.kind == CallKind::CallCode;
         if moves_value && !request.value.is_zero() {
             if !journal.covers(parent.account, request.value) {
-                return soft_failure(request.gas_limit, HaltReason::InsufficientBalance);
+                return soft_failure(request.gas_limit, parent.state_gas, HaltReason::InsufficientBalance);
             }
         }
         let checkpoint = journal.checkpoint();
@@ -303,6 +398,12 @@ impl Machine {
             CallKind::Call => {
                 address = request.target;
                 account = target_account;
+                if self.spec.amsterdam && !request.value.is_zero() && target_account != parent.account {
+                    if overflows(journal, target_account, request.value) {
+                        return Begin::Astray;
+                    }
+                    journal.log(transfer_log(&parent.address, &request.target, request.value));
+                }
                 let _ = journal.transfer(parent.account, target_account, request.value);
             }
             CallKind::StaticCall => {
@@ -326,15 +427,15 @@ impl Machine {
                 request.gas_limit,
                 &self.spec,
             );
-            return Begin::Finished(self.finish_precompile(journal, checkpoint, result, request.gas_limit));
+            return Begin::Finished(self.finish_precompile(journal, checkpoint, result, request.gas_limit, parent.state_gas));
         }
-        if natives.contains(&request.target) {
+        if !self.spec.amsterdam && natives.contains(&request.target) {
             let call = NativeCall { target: request.target, address, caller, value, is_static, gas_limit: request.gas_limit };
             let native =
                 natives.run_native(journal, env, &self.spec, &call, &self.memory[request.input_offset..input_end]);
             let refund = native.gas_refund;
             let result = PrecompileResult { status: native.status, gas_used: native.gas_used, output: native.output };
-            let mut outcome = self.finish_precompile(journal, checkpoint, result, request.gas_limit);
+            let mut outcome = self.finish_precompile(journal, checkpoint, result, request.gas_limit, parent.state_gas);
             if outcome.status == ExitStatus::Success {
                 outcome.refund = refund;
             }
@@ -346,6 +447,7 @@ impl Machine {
             return Begin::Finished(Outcome {
                 status: ExitStatus::Success,
                 gas_left: request.gas_limit,
+                reserve: Reserve::of(parent.state_gas),
                 refund: 0,
                 created: None,
             });
@@ -354,6 +456,8 @@ impl Machine {
         let frame = self.enter(code);
         frame.pc = 0;
         frame.gas = request.gas_limit;
+        frame.reserve = Reserve::of(parent.state_gas);
+        frame.founds = request.founds;
         frame.refund = 0;
         frame.sp = 0;
         frame.stack_base = parent.child_stack_base;
@@ -382,14 +486,14 @@ impl Machine {
     ) -> Begin {
         self.return_data.clear();
         if parent.child_depth > CALL_DEPTH_LIMIT {
-            return soft_failure(request.gas_limit, HaltReason::CallDepth);
+            return soft_failure(request.gas_limit, 0, HaltReason::CallDepth);
         }
         if !journal.covers(parent.account, request.value) {
-            return soft_failure(request.gas_limit, HaltReason::InsufficientBalance);
+            return soft_failure(request.gas_limit, 0, HaltReason::InsufficientBalance);
         }
         let nonce = journal.nonce(parent.account);
         if nonce == 0xffff_ffff_ffff_ffff {
-            return soft_failure(request.gas_limit, HaltReason::NonceOverflow);
+            return soft_failure(request.gas_limit, 0, HaltReason::NonceOverflow);
         }
         let initcode_end = request.initcode_offset + request.initcode_len;
         let initcode = Bytecode::new(&self.memory[request.initcode_offset..initcode_end]);
@@ -406,17 +510,38 @@ impl Machine {
             return Begin::Finished(Outcome {
                 status: ExitStatus::Halt(HaltReason::CreateCollision),
                 gas_left: 0,
+                reserve: Reserve::of(0),
                 refund: 0,
                 created: None,
             });
         }
+        self.launch(journal, parent, Rc::new(initcode), address, account, request.value, request.gas_limit, false);
+        Begin::Started
+    }
+
+    fn launch<D: Database>(
+        &mut self,
+        journal: &mut Journal<D>,
+        parent: &Parent,
+        initcode: Rc<Bytecode>,
+        address: Address,
+        account: usize,
+        value: U256,
+        gas_limit: u64,
+        founds: bool,
+    ) {
         let checkpoint = journal.checkpoint();
         journal.mark_created(account);
-        let _ = journal.transfer(parent.account, account, request.value);
+        if self.spec.amsterdam && !value.is_zero() {
+            journal.log(transfer_log(&parent.address, &address, value));
+        }
+        let _ = journal.transfer(parent.account, account, value);
         let memory_base = self.memory.len();
-        let frame = self.enter(Rc::new(initcode));
+        let frame = self.enter(initcode);
         frame.pc = 0;
-        frame.gas = request.gas_limit;
+        frame.gas = gas_limit;
+        frame.reserve = Reserve::of(parent.state_gas);
+        frame.founds = founds;
         frame.refund = 0;
         frame.sp = 0;
         frame.stack_base = parent.child_stack_base;
@@ -424,7 +549,7 @@ impl Machine {
         frame.address = address;
         frame.account = account;
         frame.caller = parent.address;
-        frame.value = request.value;
+        frame.value = value;
         frame.input_offset = 0;
         frame.input_len = 0;
         frame.is_static = false;
@@ -434,6 +559,45 @@ impl Machine {
         frame.return_offset = 0;
         frame.return_len = 0;
         frame.surveyed.set(Surveyed::NEVER);
+    }
+
+    fn begin_create_amsterdam<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, request: &CreateRequest) -> Begin {
+        self.return_data.clear();
+        let mut parent = parent_of(&self.frames[at]);
+        if parent.child_depth > CALL_DEPTH_LIMIT {
+            return soft_failure(0, parent.state_gas, HaltReason::CallDepth);
+        }
+        if !journal.covers(parent.account, request.value) {
+            return soft_failure(0, parent.state_gas, HaltReason::InsufficientBalance);
+        }
+        let nonce = journal.nonce(parent.account);
+        if nonce == u64::MAX {
+            return soft_failure(0, parent.state_gas, HaltReason::NonceOverflow);
+        }
+        let initcode_end = request.initcode_offset + request.initcode_len;
+        let initcode = Bytecode::new(&self.memory[request.initcode_offset..initcode_end]);
+        let address = match request.salt {
+            Some(salt) => create2_address(&parent.address, salt, &keccak::keccak256(initcode.bytes())),
+            None => create_address(&parent.address, nonce),
+        };
+        let (account, _) = journal.warm_address(&address);
+        journal.note_account(account);
+        let founds = journal.is_empty(account);
+        let creator = &mut self.frames[at];
+        if founds && creator.pay_state(NEW_ACCOUNT_STATE).is_err() {
+            return Begin::Broke;
+        }
+        parent.state_gas = creator.reserve.left;
+        let gas_limit = call_cap(creator.gas);
+        creator.gas -= gas_limit;
+        journal.set_nonce(parent.account, nonce + 1);
+        if journal.has_collision(account, self.spec.eip7610_storage_collision) {
+            return soft_failure(0, parent.state_gas, HaltReason::CreateCollision);
+        }
+        if account != parent.account && overflows(journal, account, request.value) {
+            return Begin::Astray;
+        }
+        self.launch(journal, &parent, Rc::new(initcode), address, account, request.value, gas_limit, founds);
         Begin::Started
     }
 
@@ -441,13 +605,15 @@ impl Machine {
         journal.revert(self.frames[at].checkpoint);
         self.return_data.clear();
         self.memory.truncate(self.frames[at].memory_base);
-        Outcome { status: ExitStatus::Halt(reason), gas_left: 0, refund: 0, created: None }
+        let reserve = Reserve::of(self.frames[at].reserve.base);
+        Outcome { status: ExitStatus::Halt(reason), gas_left: 0, reserve, refund: 0, created: None }
     }
 
     fn finish<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, step: &Step) -> Outcome {
         let frame = &self.frames[at];
         let memory_base = frame.memory_base;
         let gas = frame.gas;
+        let reserve = frame.reserve;
         let refund = frame.refund;
         let mut offset = memory_base;
         let mut len: usize = 0;
@@ -469,7 +635,7 @@ impl Machine {
             Step::Call(_) => {
                 return self.abort(journal, at, HaltReason::InvalidOpcode);
             }
-            Step::Create(_) | Step::Resume => {
+            Step::Create(_) | Step::Resume | Step::Astray => {
                 return self.abort(journal, at, HaltReason::InvalidOpcode);
             }
         }
@@ -477,12 +643,13 @@ impl Machine {
             journal.revert(self.frames[at].checkpoint);
             self.set_return_data(offset, len);
             self.memory.truncate(memory_base);
-            return Outcome { status: ExitStatus::Revert, gas_left: gas, refund: 0, created: None };
+            let Meter { gas, reserve } = Meter { gas, reserve }.undone();
+            return Outcome { status: ExitStatus::Revert, gas_left: gas, reserve, refund: 0, created: None };
         }
         if !self.frames[at].is_create {
             self.set_return_data(offset, len);
             self.memory.truncate(memory_base);
-            return Outcome { status: ExitStatus::Success, gas_left: gas, refund, created: None };
+            return Outcome { status: ExitStatus::Success, gas_left: gas, reserve, refund, created: None };
         }
         if len > self.spec.max_code_size {
             return self.abort(journal, at, HaltReason::CodeSizeLimit);
@@ -490,9 +657,16 @@ impl Machine {
         if len > 0 && self.memory[offset] == 0xef {
             return self.abort(journal, at, HaltReason::InvalidCodePrefix);
         }
-        let deposit = CODE_DEPOSIT_BYTE * (len as u64);
+        let deposit = if self.spec.amsterdam { KECCAK_WORD * (len as u64).div_ceil(32) } else { CODE_DEPOSIT_BYTE * (len as u64) };
         if gas < deposit {
             return self.abort(journal, at, HaltReason::OutOfGas);
+        }
+        let mut meter = Meter { gas: gas - deposit, reserve };
+        if self.spec.amsterdam {
+            meter = match meter.charge_state(CODE_BYTE_STATE * (len as u64)) {
+                Some(meter) => meter,
+                None => return self.abort(journal, at, HaltReason::OutOfGas),
+            };
         }
         if len > 0 {
             let code_hash = keccak::keccak256(&self.memory[offset..offset + len]);
@@ -501,7 +675,8 @@ impl Machine {
         }
         self.return_data.clear();
         self.memory.truncate(memory_base);
-        Outcome { status: ExitStatus::Success, gas_left: gas - deposit, refund, created: Some(self.frames[at].address) }
+        let created = Some(self.frames[at].address);
+        Outcome { status: ExitStatus::Success, gas_left: meter.gas, reserve: meter.reserve, refund, created }
     }
 
     fn deliver(
@@ -510,11 +685,21 @@ impl Machine {
         was_create: bool,
         return_offset: usize,
         return_len: usize,
+        founds: bool,
         outcome: &Outcome,
     ) {
         let parent = &mut self.frames[at];
-        parent.gas += outcome.gas_left;
         let succeeded = outcome.status == ExitStatus::Success;
+        if self.spec.amsterdam {
+            parent.reserve.left = 0;
+            let mut meter = parent.meter().absorb(Meter { gas: outcome.gas_left, reserve: outcome.reserve }, succeeded);
+            if founds && !succeeded {
+                meter = meter.credit_state(NEW_ACCOUNT_STATE);
+            }
+            parent.put_meter(meter);
+        } else {
+            parent.gas += outcome.gas_left;
+        }
         if succeeded {
             parent.refund += outcome.refund;
         }
@@ -567,6 +752,9 @@ impl Machine {
             gas_refund: outcome.refund,
             output,
             created_address: outcome.created,
+            state_gas_left: 0,
+            state_gas_used: 0,
+            impossible: self.astray,
         }
     }
 
@@ -578,6 +766,12 @@ impl Machine {
         natives: &N,
         message: &Message,
     ) -> FrameResult {
+        if self.spec.amsterdam {
+            let opening = Opening { state_gas: 0, authorizations: &[] };
+            let result = self.open(journal, env, precompiles, natives, message, &opening, &Known(None));
+            journal.bury();
+            return result;
+        }
         self.clear(message.input);
         let (caller_account, _) = journal.warm_address(&message.caller);
         if self.spec.eip3651_warm_coinbase {
@@ -591,6 +785,7 @@ impl Machine {
             is_static: false,
             child_depth: 0,
             child_stack_base: 1,
+            state_gas: 0,
         };
         let begin = match message.to {
             Some(to) => {
@@ -616,6 +811,7 @@ impl Machine {
                     input_len: message.input.len(),
                     return_offset: 0,
                     return_len: 0,
+                    founds: false,
                 };
                 self.begin_call(journal, env, precompiles, natives, &parent, &request)
             }
@@ -633,8 +829,140 @@ impl Machine {
         let outcome = match begin {
             Begin::Finished(outcome) => outcome,
             Begin::Started => self.drive(journal, env, precompiles, natives),
+            Begin::Broke | Begin::Astray => dropped(),
         };
         self.result(journal, outcome)
+    }
+
+    pub fn open<D: Database, P: PrecompileSet, N: NativeSet, R: RecoverAuthority>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        opening: &Opening,
+        recoverer: &R,
+    ) -> FrameResult {
+        self.clear(message.input);
+        let (caller, _) = journal.warm_address(&message.caller);
+        let nonce = journal.nonce(caller);
+        let target = match message.to {
+            Some(to) => to,
+            None => create_address(&message.caller, nonce),
+        };
+        if message.to.is_none() {
+            journal.set_nonce(caller, nonce.saturating_add(1));
+        }
+        let start = journal.checkpoint();
+        let mut meter = Meter { gas: message.gas_limit, reserve: Reserve::of(opening.state_gas) };
+        let mut kept: u64 = 0;
+        let begin = match empower(journal, env, message, opening.authorizations, recoverer, &mut meter) {
+            true => {
+                kept = meter.reserve.spilled;
+                meter.reserve = Reserve::of(meter.reserve.left);
+                self.dispatch(journal, env, precompiles, natives, message, caller, &target, &mut meter)
+            }
+            false => Err(HaltReason::OutOfGas),
+        };
+        let mut outcome = match begin {
+            Ok(Begin::Started) => {
+                self.frames[0].put_meter(meter);
+                self.drive(journal, env, precompiles, natives)
+            }
+            Ok(Begin::Finished(outcome)) => {
+                let after = Meter { gas: outcome.gas_left, reserve: meter.reserve };
+                let after = match outcome.status {
+                    ExitStatus::Success => after,
+                    ExitStatus::Revert => after.undone(),
+                    ExitStatus::Halt(_) => Meter { gas: outcome.gas_left, reserve: Reserve::of(after.reserve.base) },
+                };
+                Outcome { gas_left: after.gas, reserve: after.reserve, ..outcome }
+            }
+            Ok(Begin::Broke) | Ok(Begin::Astray) => {
+                self.astray = true;
+                dropped()
+            }
+            Err(reason) => {
+                journal.revert(start);
+                kept = 0;
+                Outcome { status: ExitStatus::Halt(reason), reserve: Reserve::of(opening.state_gas), ..dropped() }
+            }
+        };
+        if outcome.status != ExitStatus::Success {
+            outcome.refund = 0;
+        }
+        let Reserve { left, spilled, .. } = outcome.reserve;
+        let mut result = self.result(journal, outcome);
+        result.state_gas_left = left;
+        result.state_gas_used = (opening.state_gas as i64).wrapping_sub(left as i64).wrapping_add((spilled + kept) as i64);
+        result
+    }
+
+    fn dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        caller: usize,
+        target: &Address,
+        meter: &mut Meter,
+    ) -> Result<Begin, HaltReason> {
+        let _ = journal.warm_address(&env.block.coinbase);
+        let (account, _) = journal.warm_address(target);
+        journal.note_account(account);
+        let creates = message.to.is_none();
+        if creates && journal.has_collision(account, self.spec.eip7610_storage_collision) {
+            return Err(HaltReason::CreateCollision);
+        }
+        if (creates || !message.value.is_zero()) && journal.is_empty(account) {
+            *meter = meter.charge_state(NEW_ACCOUNT_STATE).ok_or(HaltReason::OutOfGas)?;
+        }
+        let mut parent = Parent {
+            address: message.caller,
+            account: caller,
+            caller: [0u8; 20],
+            value: U256::ZERO,
+            is_static: false,
+            child_depth: 0,
+            child_stack_base: 1,
+            state_gas: meter.reserve.left,
+        };
+        if creates {
+            if !journal.covers(caller, message.value) {
+                return Err(HaltReason::InsufficientBalance);
+            }
+            if overflows(journal, account, message.value) {
+                return Ok(Begin::Astray);
+            }
+            let initcode = Rc::new(Bytecode::new(message.input));
+            self.launch(journal, &parent, initcode, *target, account, message.value, meter.gas, false);
+            return Ok(Begin::Started);
+        }
+        let mut code_address = *target;
+        if let Some(delegate) = journal.code(account).delegation_target() {
+            let (place, cost) = access_account(journal, precompiles, natives, &delegate);
+            let cost = if cost == WARM_ACCESS { WARM_ACCESS } else { COLD_ACCOUNT };
+            meter.gas = meter.gas.checked_sub(cost).ok_or(HaltReason::OutOfGas)?;
+            journal.note_account(place);
+            code_address = delegate;
+        }
+        parent.state_gas = meter.reserve.left;
+        let request = CallRequest {
+            kind: CallKind::Call,
+            gas_limit: meter.gas,
+            target: *target,
+            code_address,
+            value: message.value,
+            input_offset: 0,
+            input_len: message.input.len(),
+            return_offset: 0,
+            return_len: 0,
+            founds: false,
+        };
+        Ok(self.begin_call(journal, env, precompiles, natives, &parent, &request))
     }
 
     pub fn scout<D: Database, P: PrecompileSet, N: NativeSet>(
@@ -655,6 +983,7 @@ impl Machine {
             is_static: errand.is_static,
             child_depth: 0,
             child_stack_base: 1,
+            state_gas: 0,
         };
         let target = journal.load_account(&errand.target);
         let delegate = if self.spec.eip7702_delegation { journal.code(target).delegation_target() } else { None };
@@ -668,10 +997,12 @@ impl Machine {
             input_len: errand.input.len(),
             return_offset: 0,
             return_len: 0,
+            founds: false,
         };
         match self.begin_call(journal, env, precompiles, natives, &parent, &request) {
             Begin::Finished(outcome) => outcome.status,
             Begin::Started => self.drive(journal, env, precompiles, natives).status,
+            Begin::Broke | Begin::Astray => dropped().status,
         }
     }
 
@@ -679,8 +1010,21 @@ impl Machine {
         self.memory.clear();
         self.return_data.clear();
         self.open = 0;
+        self.astray = false;
         self.ghost.renew();
         self.memory.extend_from_slice(input);
+    }
+
+    fn close<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, step: &Step) -> Option<Outcome> {
+        let outcome = self.finish(journal, at, step);
+        if at == 0 {
+            return Some(outcome);
+        }
+        let child = &self.frames[at];
+        let (was_create, return_offset, return_len, founds) = (child.is_create, child.return_offset, child.return_len, child.founds);
+        self.open = at;
+        self.deliver(at - 1, was_create, return_offset, return_len, founds, &outcome);
+        None
     }
 
     fn drive<D: Database, P: PrecompileSet, N: NativeSet>(
@@ -743,25 +1087,46 @@ impl Machine {
                 Step::Resume => {}
                 Step::Call(request) => {
                     let parent = parent_of(&self.frames[at]);
-                    if let Begin::Finished(outcome) = self.begin_call(journal, env, precompiles, natives, &parent, request) {
-                        self.deliver(at, false, request.return_offset, request.return_len, &outcome);
+                    match self.begin_call(journal, env, precompiles, natives, &parent, request) {
+                        Begin::Finished(outcome) => {
+                            self.deliver(at, false, request.return_offset, request.return_len, request.founds, &outcome);
+                        }
+                        Begin::Started => {}
+                        Begin::Broke | Begin::Astray => {
+                            self.astray = true;
+                            return dropped();
+                        }
                     }
                 }
                 Step::Create(request) => {
-                    let parent = parent_of(&self.frames[at]);
-                    if let Begin::Finished(outcome) = self.begin_create(journal, &parent, request) {
-                        self.deliver(at, true, 0, 0, &outcome);
+                    let begin = if self.spec.amsterdam {
+                        self.begin_create_amsterdam(journal, at, request)
+                    } else {
+                        let parent = parent_of(&self.frames[at]);
+                        self.begin_create(journal, &parent, request)
+                    };
+                    match begin {
+                        Begin::Finished(outcome) => self.deliver(at, true, 0, 0, false, &outcome),
+                        Begin::Started => {}
+                        Begin::Broke => {
+                            if let Some(outcome) = self.close(journal, at, &Step::Halt(HaltReason::OutOfGas)) {
+                                return outcome;
+                            }
+                        }
+                        Begin::Astray => {
+                            self.astray = true;
+                            return dropped();
+                        }
                     }
                 }
+                Step::Astray => {
+                    self.astray = true;
+                    return dropped();
+                }
                 finished => {
-                    let outcome = self.finish(journal, at, finished);
-                    if at == 0 {
+                    if let Some(outcome) = self.close(journal, at, finished) {
                         return outcome;
                     }
-                    let child = &self.frames[at];
-                    let (was_create, return_offset, return_len) = (child.is_create, child.return_offset, child.return_len);
-                    self.open = at;
-                    self.deliver(at - 1, was_create, return_offset, return_len, &outcome);
                 }
             }
         }

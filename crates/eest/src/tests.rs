@@ -135,3 +135,24 @@ fn malformed_fixtures_are_reported() {
     assert!(tests[0].test.is_err());
     assert!(decode_fixture_file(bytes).unwrap()[0].test.is_ok());
 }
+
+#[test]
+fn a_fixture_without_signed_bytes_runs_from_its_fields() {
+    let mut checked: usize = 0;
+    for (name, bytes) in FIXTURES {
+        for named in decode_fixture_file(bytes).unwrap().iter_mut() {
+            let Ok(test) = &mut named.test else { continue };
+            for at in 0..test.posts.len() {
+                let post = &test.posts[at];
+                let legacy = post.tx_bytes.as_ref().is_some_and(|raw| raw[0] >= 0xc0);
+                if !legacy || post.expect_exception.is_some() {
+                    continue;
+                }
+                test.posts[at].tx_bytes = None;
+                assert!(run_post(test, &test.posts[at], 0, &evm::NoNatives).passed, "{name}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 6, "{checked}");
+}

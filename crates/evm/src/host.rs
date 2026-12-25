@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use u256::U256;
 
-use crate::gas::{COLD_ACCOUNT_ACCESS, WARM_ACCESS};
+use crate::gas::{Reserve, COLD_ACCOUNT_ACCESS, WARM_ACCESS};
 use crate::journal::{Checkpoint, Journal};
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::types::{Address, Bytecode, Database, HaltReason};
@@ -17,6 +17,8 @@ pub struct Frame {
     pub code: Rc<Bytecode>,
     pub pc: usize,
     pub gas: u64,
+    pub reserve: Reserve,
+    pub founds: bool,
     pub refund: i64,
     pub sp: usize,
     pub stack_base: usize,
@@ -54,6 +56,8 @@ impl Frame {
             code,
             pc: 0,
             gas: 0,
+            reserve: Reserve::of(0),
+            founds: false,
             refund: 0,
             sp: 0,
             stack_base: 0,
@@ -93,6 +97,7 @@ pub struct CallRequest {
     pub input_len: usize,
     pub return_offset: usize,
     pub return_len: usize,
+    pub founds: bool,
 }
 
 pub struct CreateRequest {
@@ -111,6 +116,7 @@ pub enum Step {
     Call(CallRequest),
     Create(CreateRequest),
     Resume,
+    Astray,
 }
 
 pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(

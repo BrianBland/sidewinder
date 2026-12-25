@@ -12,9 +12,11 @@ use evm::Journal;
 use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
+use evm::Opening;
 use evm::StateDiff;
 use evm::TxEnv;
 use evm::B256;
+use gas::SLOT_STATE;
 use l1fee::L1BlockInfo;
 use precompiles::BasePrecompiles;
 use types::OrderedRoot;
@@ -48,7 +50,7 @@ use crate::roll::Prepared;
 use crate::roll::Senders;
 use crate::ethereum::blob_gas_of;
 use crate::ethereum::execute_ethereum;
-use crate::ethereum::GasUse;
+use gas::GasUse;
 use crate::ethereum::Room;
 use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
@@ -69,6 +71,7 @@ pub const HISTORY_STORAGE_ADDRESS: Address = [
     0x35,
 ];
 pub const SYSTEM_CALL_GAS_LIMIT: u64 = 30_000_000;
+pub const SYSTEM_CALL_STATE_GAS: u64 = 16 * SLOT_STATE;
 
 pub struct BlockInput<'a> {
     pub number: u64,
@@ -108,6 +111,7 @@ pub fn system_call<D: Database, N: NativeSet>(
     data: &[u8],
 ) -> Result<Vec<u8>, TxError> {
     let target_account = journal.load_account(target);
+    journal.note_account(target_account);
     if journal.code(target_account).is_empty() {
         return Err(TxError::SystemCallWithoutCode);
     }
@@ -124,10 +128,22 @@ pub fn system_call<D: Database, N: NativeSet>(
         input: data,
         gas_limit: SYSTEM_CALL_GAS_LIMIT,
     };
-    let result = machine.transact(journal, &env, &context.precompiles, natives, &message);
+    let result = if context.spec.amsterdam {
+        let start = journal.checkpoint();
+        let opening = Opening { state_gas: SYSTEM_CALL_STATE_GAS, authorizations: &[] };
+        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening, &SignatureRecoverer);
+        journal.bury();
+        if result.impossible {
+            journal.revert(start);
+        }
+        result
+    } else {
+        machine.transact(journal, &env, &context.precompiles, natives, &message)
+    };
     let _ = journal.take_logs();
     journal.end_tx();
     match result.status {
+        _ if result.impossible => Err(TxError::ImpossibleState),
         ExitStatus::Success => Ok(result.output),
         _ => Err(TxError::SystemCallFailed),
     }

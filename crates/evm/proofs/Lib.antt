@@ -1202,14 +1202,14 @@ types-text-impl-Bytecode-new-returns known =
       equal_appends known.extend_from_slice.ensures.value
         ∙ ap (λ start. start ++ code) known.with_capacity-padded.ensures.value in
     let grown = known.resize.ensures.value in
-    let made = known.new-11.ensures.value in
+    let made = known.new-12.ensures.value in
     let whole : take (count + 33) known.borrow-extend_from_slice.new ≡ code =
       ap (take (count + 33)) copied ∙ take_of_length-le code (grind only counted) in
-    let padded : known.new-11.result.padded ≡ code ++ grown.0 =
+    let padded : known.new-12.result.padded ≡ code ++ grown.0 =
       ap (λ image. image.padded) made ∙ grown.2 ∙ ap (λ start. start ++ grown.0) whole in
-    let long : known.new-11.result.len ≡ length code = ap (λ image. image.len) made ∙ counted in
-    let held : take known.new-11.result.len known.new-11.result.padded ≡ code =
-      ap (λ n. take n known.new-11.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0 in
+    let long : known.new-12.result.len ≡ length code = ap (λ image. image.len) made ∙ counted in
+    let held : take known.new-12.result.len known.new-12.result.padded ≡ code =
+      ap (λ n. take n known.new-12.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0 in
     λ i. (held i, long i)
 
 pub auth-authorization_digest-returns {𝓁} : auth-authorization_digest-returns-goal {𝓁}

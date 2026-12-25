@@ -1,9 +1,10 @@
 from Rattle.core.specs.Traits.Cmp use list_eq
-from Rattle.gas.types use spec-Fork as Fork, spec-Spec as Spec
+from Rattle.gas.types use amsterdam-Meter as Meter, amsterdam-Shape as Shape, spec-Fork as Fork, spec-Spec as Spec
 pub from Rattle.gas.types use Amsterdam, Cancun, Merge, Osaka, Prague, Shanghai
 from RattleGenerated.Prelude use ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Integer use positive_part
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+    Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌⊎◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub memory : ℕ → ℕ
 memory words = 3 * words + words * words / 512
@@ -74,3 +75,81 @@ pub record Brings (rules : Spec) (initcode delegation calldata_floor gas_cap : B
 -- What decides which instructions there are: the fork, and whether CLZ (7939) is one.
 abbrev pub Instructs : Spec → Fork → Bool → Type 0
 Instructs rules fork clz = (rules.fork ≡ fork) × (rules.eip7939_clz ≡ clz)
+
+-- Amsterdam: EIP-2780, 7976, 7981 and 8037. What a transaction pays under both its prices, and the price of its data.
+abbrev pub amsterdam_both : Shape → ℕ
+amsterdam_both s =
+    12000 + cond s.is_create 12000 (cond s.to_self 0 (cond s.moves_value 9000 3000))
+    + 16 * (80 * s.addresses + 128 * s.slots)
+
+abbrev pub amsterdam_standard : List ℕ → Shape → ℕ
+amsterdam_standard calldata s =
+    amsterdam_both s + cond s.is_create (2 * ((length calldata + 31) / 32)) 0 + 4 * tokens calldata
+    + 2900 * s.addresses + 2000 * s.slots + 7816 * s.authorizations
+
+abbrev pub amsterdam_floor : List ℕ → Shape → ℕ
+amsterdam_floor calldata s = amsterdam_both s + 64 * length calldata
+
+-- EIP-8037: a frame has execution gas and a reservoir that pays for state only. State is paid from the reservoir first and
+-- from execution gas when that is empty; what execution gas paid is noted as spilled, so that it can go back where it came
+-- from. `base` is the reservoir the frame goes back to when it fails.
+pub record Charged (amount : ℕ) (before after : Meter) : Type 0 where
+  pub paid : after.gas + after.reserve.left + amount ≡ before.gas + before.reserve.left
+  pub reservoir_first : (after.gas ≡ before.gas) ⊎ (after.reserve.left ≡ 0)
+  pub noted : before.gas + before.reserve.spilled < 2 ^ 64 → after.gas + after.reserve.spilled ≡ before.gas + before.reserve.spilled
+  pub base_kept : after.reserve.base ≡ before.reserve.base
+
+-- What a refund of `amount` may bring the two counters to, without leaving 64 bits.
+abbrev pub within : Meter → ℕ → Type 0
+within m amount = m.gas + m.reserve.spilled + m.reserve.left + amount < 2 ^ 64
+
+-- State that is given up again: first back to execution gas as far as it had paid, the rest to the reservoir.
+pub record Credited (amount : ℕ) (before after : Meter) : Type 0 where
+  pub paid : after.gas + after.reserve.left ≡ before.gas + before.reserve.left + amount
+  pub noted : after.gas + after.reserve.spilled ≡ before.gas + before.reserve.spilled
+  pub spill_first : (after.reserve.left ≡ before.reserve.left) ⊎ (after.reserve.spilled ≡ 0)
+  pub base_kept : after.reserve.base ≡ before.reserve.base
+
+-- A frame that reverts has created nothing: both dimensions are as if it had never paid for state.
+pub record Undone (before after : Meter) : Type 0 where
+  pub gas : after.gas ≡ before.gas + before.reserve.spilled
+  pub left : after.reserve.left ≡ before.reserve.base
+  pub base_kept : after.reserve.base ≡ before.reserve.base
+  pub none_spilled : after.reserve.spilled ≡ 0
+
+abbrev pub together : Meter → Meter → Type 0
+together a b = a.gas + b.gas + a.reserve.left + b.reserve.left + a.reserve.spilled + b.reserve.spilled < 2 ^ 64
+
+-- What a call leaves goes to its caller. After a success, a reservoir that has gas again pays back what had spilled.
+pub record Absorbed (succeeded : Bool) (parent child after : Meter) : Type 0 where
+  pub paid : after.gas + after.reserve.left ≡ parent.gas + child.gas + parent.reserve.left + child.reserve.left
+  pub noted : after.gas + after.reserve.spilled ≡ parent.gas + child.gas + parent.reserve.spilled + child.reserve.spilled
+  pub repaid : succeeded ≡ true → (after.reserve.left ≡ 0) ⊎ (after.reserve.spilled ≡ 0)
+  pub apart : succeeded ≡ false → after.gas ≡ parent.gas + child.gas
+  pub base_kept : after.reserve.base ≡ parent.reserve.base
+
+-- EIP-8038 with 8037: what a write costs besides the access, in both dimensions.
+abbrev pub slot_write : Word → Word → Word → ℕ
+slot_write original present next = cond (same present next) 0 (cond (same original present) 10000 0)
+
+abbrev pub slot_state : Word → Word → Word → ℕ
+slot_state original present next =
+    cond (same present next) 0 (cond (same original present) (cond (same original empty) 97920 0) 0)
+
+abbrev pub slot_credit : Word → Word → Word → ℕ
+slot_credit original present next =
+    cond (same present next) 0 (cond (same original next) (cond (same original empty) 97920 0) 0)
+
+abbrev pub slot_refund : Word → Word → Word → ℤ
+slot_refund original present next =
+    cond (same present next) (pos 0)
+      (cond (same original empty) (pos 0)
+          (pos (cond (same next empty) 11616 0) -ℤ pos (cond (same present empty) 11616 0))
+       +ℤ pos (cond (same original next) 10000 0))
+
+abbrev pub after_refund : ℕ → ℕ → ℕ
+after_refund used counter = used - min counter (used / 5)
+
+-- A counter that may stand below zero, as far as it is above.
+abbrev pub over_zero : ℤ → ℕ
+over_zero = positive_part

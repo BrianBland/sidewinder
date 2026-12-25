@@ -1,9 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Tables ⦃this_target : ThisTarget⦄ where
 
-from Rattle.step.crate.contracts use opcode-ABSENT-value, opcode-EVERY-value
+from Rattle.step.crate.contracts use opcode-ABSENT-value, opcode-CREATE-value, opcode-CREATE2-value, opcode-DUPN-value, opcode-EVERY-value, opcode-SLOTNUM-value, opcode-SWAPN-value
 from Rattle.step.crate.needs use opcode-build_table-returns-clause-each-goal
-from Rattle.step.specs.Opcodes use entry, has_cancun, has_shanghai, nothing
+from Rattle.step.specs.Opcodes use entry, has_amsterdam, has_cancun, has_shanghai, nothing
 from Rattle.step.types use opcode-OpInfo as OpInfo
 from RattleGenerated.Prelude use Bool, List, Some, cond, false, inl, inr, length, refl, true, ℕ, ◌<◌, ◌≡◌
 from native.Bool use eq_of_all_below
@@ -24,69 +24,106 @@ same_row a b gas pops pushes valid =
     same_truth true false differ = absurd (omega differ)
     same_truth false true differ = absurd (omega differ)
 
--- The table of the newest rules, without what the switches turn off.
-abbrev trimmed {𝓁} : (shanghai cancun clz : Bool) → List OpInfo
-trimmed shanghai cancun clz =
+-- The table of the rules of Osaka, without what the switches turn off, and with what Amsterdam changes.
+abbrev trimmed {𝓁} : (shanghai cancun clz amsterdam : Bool) → List OpInfo
+trimmed shanghai cancun clz amsterdam =
     let none = opcode-ABSENT-value {𝓁} in
     let a = cond clz (opcode-EVERY-value {𝓁}) (set (opcode-EVERY-value {𝓁}) 0x1e none) in
     let b = cond shanghai a (set a 0x5f none) in
-    cond cancun b (set (set (set (set (set b 0x49 none) 0x4a none) 0x5c none) 0x5d none) 0x5e none)
+    let c = cond cancun b (set (set (set (set (set b 0x49 none) 0x4a none) 0x5c none) 0x5d none) 0x5e none) in
+    cond amsterdam
+      (set (set (set (set (set (set c 0x4b (opcode-SLOTNUM-value {𝓁})) 0xe6 (opcode-DUPN-value {𝓁})) 0xe7 (opcode-SWAPN-value {𝓁}))
+        0xe8 (opcode-SWAPN-value {𝓁})) 0xf0 (opcode-CREATE-value {𝓁})) 0xf5 (opcode-CREATE2-value {𝓁})) c
 
-rows {𝓁} : (shanghai cancun clz : Bool) (op : ℕ) → op < 256 → get_or (trimmed {𝓁} shanghai cancun clz) op nothing ≡ entry shanghai cancun clz op
-rows s c z op low = same_row _ _ (gas s c z op low) (pops s c z op low) (pushes s c z op low) (valid s c z op low)
+rows {𝓁} : (shanghai cancun clz amsterdam : Bool) (op : ℕ) → op < 256
+    → get_or (trimmed {𝓁} shanghai cancun clz amsterdam) op nothing ≡ entry shanghai cancun clz amsterdam op
+rows s c z m op low = same_row _ _ (gas s c z m op low) (pops s c z m op low) (pushes s c z m op low) (valid s c z m op low)
   where
-    gas : (s c z : Bool) (op : ℕ) → op < 256 → (get_or (trimmed {𝓁} s c z) op nothing).gas ≡ (entry s c z op).gas
-    gas true true true = eq_of_all_below 256 _ _ refl
-    gas true true false = eq_of_all_below 256 _ _ refl
-    gas true false true = eq_of_all_below 256 _ _ refl
-    gas true false false = eq_of_all_below 256 _ _ refl
-    gas false true true = eq_of_all_below 256 _ _ refl
-    gas false true false = eq_of_all_below 256 _ _ refl
-    gas false false true = eq_of_all_below 256 _ _ refl
-    gas false false false = eq_of_all_below 256 _ _ refl
-    pops : (s c z : Bool) (op : ℕ) → op < 256 → (get_or (trimmed {𝓁} s c z) op nothing).pops ≡ (entry s c z op).pops
-    pops true true true = eq_of_all_below 256 _ _ refl
-    pops true true false = eq_of_all_below 256 _ _ refl
-    pops true false true = eq_of_all_below 256 _ _ refl
-    pops true false false = eq_of_all_below 256 _ _ refl
-    pops false true true = eq_of_all_below 256 _ _ refl
-    pops false true false = eq_of_all_below 256 _ _ refl
-    pops false false true = eq_of_all_below 256 _ _ refl
-    pops false false false = eq_of_all_below 256 _ _ refl
-    pushes : (s c z : Bool) (op : ℕ) → op < 256 → (get_or (trimmed {𝓁} s c z) op nothing).pushes ≡ (entry s c z op).pushes
-    pushes true true true = eq_of_all_below 256 _ _ refl
-    pushes true true false = eq_of_all_below 256 _ _ refl
-    pushes true false true = eq_of_all_below 256 _ _ refl
-    pushes true false false = eq_of_all_below 256 _ _ refl
-    pushes false true true = eq_of_all_below 256 _ _ refl
-    pushes false true false = eq_of_all_below 256 _ _ refl
-    pushes false false true = eq_of_all_below 256 _ _ refl
-    pushes false false false = eq_of_all_below 256 _ _ refl
-    valid : (s c z : Bool) (op : ℕ) → op < 256 → cond {A = ℕ} (get_or (trimmed {𝓁} s c z) op nothing).valid 1 0 ≡ cond (entry s c z op).valid 1 0
-    valid true true true = eq_of_all_below 256 _ _ refl
-    valid true true false = eq_of_all_below 256 _ _ refl
-    valid true false true = eq_of_all_below 256 _ _ refl
-    valid true false false = eq_of_all_below 256 _ _ refl
-    valid false true true = eq_of_all_below 256 _ _ refl
-    valid false true false = eq_of_all_below 256 _ _ refl
-    valid false false true = eq_of_all_below 256 _ _ refl
-    valid false false false = eq_of_all_below 256 _ _ refl
+    gas : (s c z m : Bool) (op : ℕ) → op < 256 → (get_or (trimmed {𝓁} s c z m) op nothing).gas ≡ (entry s c z m op).gas
+    gas true true true true = eq_of_all_below 256 _ _ refl
+    gas true true true false = eq_of_all_below 256 _ _ refl
+    gas true true false true = eq_of_all_below 256 _ _ refl
+    gas true true false false = eq_of_all_below 256 _ _ refl
+    gas true false true true = eq_of_all_below 256 _ _ refl
+    gas true false true false = eq_of_all_below 256 _ _ refl
+    gas true false false true = eq_of_all_below 256 _ _ refl
+    gas true false false false = eq_of_all_below 256 _ _ refl
+    gas false true true true = eq_of_all_below 256 _ _ refl
+    gas false true true false = eq_of_all_below 256 _ _ refl
+    gas false true false true = eq_of_all_below 256 _ _ refl
+    gas false true false false = eq_of_all_below 256 _ _ refl
+    gas false false true true = eq_of_all_below 256 _ _ refl
+    gas false false true false = eq_of_all_below 256 _ _ refl
+    gas false false false true = eq_of_all_below 256 _ _ refl
+    gas false false false false = eq_of_all_below 256 _ _ refl
+    pops : (s c z m : Bool) (op : ℕ) → op < 256 → (get_or (trimmed {𝓁} s c z m) op nothing).pops ≡ (entry s c z m op).pops
+    pops true true true true = eq_of_all_below 256 _ _ refl
+    pops true true true false = eq_of_all_below 256 _ _ refl
+    pops true true false true = eq_of_all_below 256 _ _ refl
+    pops true true false false = eq_of_all_below 256 _ _ refl
+    pops true false true true = eq_of_all_below 256 _ _ refl
+    pops true false true false = eq_of_all_below 256 _ _ refl
+    pops true false false true = eq_of_all_below 256 _ _ refl
+    pops true false false false = eq_of_all_below 256 _ _ refl
+    pops false true true true = eq_of_all_below 256 _ _ refl
+    pops false true true false = eq_of_all_below 256 _ _ refl
+    pops false true false true = eq_of_all_below 256 _ _ refl
+    pops false true false false = eq_of_all_below 256 _ _ refl
+    pops false false true true = eq_of_all_below 256 _ _ refl
+    pops false false true false = eq_of_all_below 256 _ _ refl
+    pops false false false true = eq_of_all_below 256 _ _ refl
+    pops false false false false = eq_of_all_below 256 _ _ refl
+    pushes : (s c z m : Bool) (op : ℕ) → op < 256 → (get_or (trimmed {𝓁} s c z m) op nothing).pushes ≡ (entry s c z m op).pushes
+    pushes true true true true = eq_of_all_below 256 _ _ refl
+    pushes true true true false = eq_of_all_below 256 _ _ refl
+    pushes true true false true = eq_of_all_below 256 _ _ refl
+    pushes true true false false = eq_of_all_below 256 _ _ refl
+    pushes true false true true = eq_of_all_below 256 _ _ refl
+    pushes true false true false = eq_of_all_below 256 _ _ refl
+    pushes true false false true = eq_of_all_below 256 _ _ refl
+    pushes true false false false = eq_of_all_below 256 _ _ refl
+    pushes false true true true = eq_of_all_below 256 _ _ refl
+    pushes false true true false = eq_of_all_below 256 _ _ refl
+    pushes false true false true = eq_of_all_below 256 _ _ refl
+    pushes false true false false = eq_of_all_below 256 _ _ refl
+    pushes false false true true = eq_of_all_below 256 _ _ refl
+    pushes false false true false = eq_of_all_below 256 _ _ refl
+    pushes false false false true = eq_of_all_below 256 _ _ refl
+    pushes false false false false = eq_of_all_below 256 _ _ refl
+    valid : (s c z m : Bool) (op : ℕ) → op < 256 → cond {A = ℕ} (get_or (trimmed {𝓁} s c z m) op nothing).valid 1 0 ≡ cond (entry s c z m op).valid 1 0
+    valid true true true true = eq_of_all_below 256 _ _ refl
+    valid true true true false = eq_of_all_below 256 _ _ refl
+    valid true true false true = eq_of_all_below 256 _ _ refl
+    valid true true false false = eq_of_all_below 256 _ _ refl
+    valid true false true true = eq_of_all_below 256 _ _ refl
+    valid true false true false = eq_of_all_below 256 _ _ refl
+    valid true false false true = eq_of_all_below 256 _ _ refl
+    valid true false false false = eq_of_all_below 256 _ _ refl
+    valid false true true true = eq_of_all_below 256 _ _ refl
+    valid false true true false = eq_of_all_below 256 _ _ refl
+    valid false true false true = eq_of_all_below 256 _ _ refl
+    valid false true false false = eq_of_all_below 256 _ _ refl
+    valid false false true true = eq_of_all_below 256 _ _ refl
+    valid false false true false = eq_of_all_below 256 _ _ refl
+    valid false false false true = eq_of_all_below 256 _ _ refl
+    valid false false false false = eq_of_all_below 256 _ _ refl
 
 pub opcode-build_table-returns-clause-each {𝓁} : opcode-build_table-returns-clause-each-goal {𝓁}
 opcode-build_table-returns-clause-each known op low =
     let f = known.args.spec.now.fork in let z = known.args.spec.now.eip7939_clz in
-    let s = known.match-fork.value-field-0 in let c = known.match-fork.value-field-1 in
-    let forks : (s ≡ has_shanghai f) × (c ≡ has_cancun f) = elim known.match-fork.branch [
-          | inl way ↦ (way.value-field-0-is ∙ sym (ap has_shanghai way.in-Merge.is), way.value-field-1-is ∙ sym (ap has_cancun way.in-Merge.is))
-          | inr (inl way) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai way.in-Shanghai.is), way.value-field-1-is ∙ sym (ap has_cancun way.in-Shanghai.is))
-          | inr (inr way) ↦ elim way.in-Cancun.is [
-              | inl it ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is))
-              | inr (inl it) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is))
-              | inr (inr (inl it)) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is))
-              | inr (inr (inr it)) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is)) ]
+    let s = known.match-fork.value-field-0 in let c = known.match-fork.value-field-1 in let m = known.match-fork.value-field-2 in
+    let forks : (s ≡ has_shanghai f) × (c ≡ has_cancun f) × (m ≡ has_amsterdam f) = elim known.match-fork.branch [
+          | inl way ↦ (way.value-field-0-is ∙ sym (ap has_shanghai way.in-Merge.is), way.value-field-1-is ∙ sym (ap has_cancun way.in-Merge.is), way.value-field-2-is ∙ sym (ap has_amsterdam way.in-Merge.is))
+          | inr (inl way) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai way.in-Shanghai.is), way.value-field-1-is ∙ sym (ap has_cancun way.in-Shanghai.is), way.value-field-2-is ∙ sym (ap has_amsterdam way.in-Shanghai.is))
+          | inr (inr (inl way)) ↦ elim way.in-Cancun.is [
+              | inl it ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is), way.value-field-2-is ∙ sym (ap has_amsterdam it.is))
+              | inr (inl it) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is), way.value-field-2-is ∙ sym (ap has_amsterdam it.is))
+              | inr (inr it) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is), way.value-field-2-is ∙ sym (ap has_amsterdam it.is)) ]
+          | inr (inr (inr way)) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai way.in-Amsterdam.is), way.value-field-1-is ∙ sym (ap has_cancun way.in-Amsterdam.is), way.value-field-2-is ∙ sym (ap has_amsterdam way.in-Amsterdam.is))
         ] in
-    let whole : known.if-not-cancun.table ≡ trimmed {𝓁} s c z =
-          grind only (known.if-not-cancun.branch, known.if-not-shanghai.branch, known.if-not-eip7939_clz.branch) in
-    get_elem?-eq-get_or known.if-not-cancun.table nothing {n = op} (omega (known.ranges-if-not-cancun.table-length, low))
-      ∙ ap (λ t. Some (get_or t op nothing)) whole ∙ ap Some (rows {𝓁} s c z op low)
-      ∙ ap (λ x. Some (entry x c z op)) forks.0 ∙ ap (λ x. Some (entry (has_shanghai f) x z op)) forks.1
+    let whole : known.if-amsterdam.table ≡ trimmed {𝓁} s c z m =
+          grind only (known.if-amsterdam.branch, known.if-not-cancun.branch, known.if-not-shanghai.branch, known.if-not-eip7939_clz.branch) in
+    get_elem?-eq-get_or known.if-amsterdam.table nothing {n = op} (omega (known.ranges-if-amsterdam.table-length, low))
+      ∙ ap (λ t. Some (get_or t op nothing)) whole ∙ ap Some (rows {𝓁} s c z m op low)
+      ∙ ap (λ x. Some (entry x c z m op)) forks.0 ∙ ap (λ x. Some (entry (has_shanghai f) x z m op)) forks.1
+      ∙ ap (λ x. Some (entry (has_shanghai f) (has_cancun f) z x op)) forks.2

@@ -16,6 +16,7 @@ const LEAST_OPS: usize = 1;
 const MOST_CODE: usize = 24 << 10;
 const MOST_LIMBS: usize = 6000;
 const REPEATS: usize = 12;
+const MOST_DEPTH: usize = 512;
 
 #[derive(Clone, Copy)]
 pub struct Stubs {
@@ -55,9 +56,11 @@ impl Joints {
 
 pub struct Plan<'a> {
     pub code: &'a [u8],
+    pub source: &'a [u8],
     pub len: usize,
     pub blocks: &'a Analysis,
     pub clz: bool,
+    pub amsterdam: bool,
     pub heat: &'a [AtomicU16],
     pub counted: u16,
     pub fates: &'a [AtomicU8],
@@ -320,6 +323,11 @@ impl Plan<'_> {
         }
     }
 
+    #[inline(always)]
+    fn loops(&self, op: u8) -> bool {
+        matches!(op, 0x01..=0x03 | 0x10..=0x19 | 0x50 | 0x56..=0x58 | 0x5a | 0x5f..=0x9f) || (self.amsterdam && matches!(op, evm::OPERAND | 0xe6..=0xe8))
+    }
+
     fn block_cell(&self, pc: usize) -> Option<u32> {
         self.blocks.rank(pc).map(|rank| rank + 1)
     }
@@ -460,7 +468,7 @@ impl<'a> Builder<'a> {
             }
             inside = false;
             ops += 1;
-            if self.header.is_some() && !matches!(self.plan.code[pc], 0x01..=0x03 | 0x10..=0x19 | 0x50 | 0x56..=0x58 | 0x5a | 0x5f..=0x9f) {
+            if self.header.is_some() && !self.plan.loops(self.plan.code[pc]) {
                 return None;
             }
             let next = self.step(pc);
@@ -815,6 +823,13 @@ impl<'a> Builder<'a> {
                 self.pool.push(word);
             }
             0x90..=0x9f => self.pool.exchange((op - 0x8f) as i32),
+            evm::OPERAND if plan.amsterdam => {}
+            0x4b if plan.amsterdam => {
+                self.note(evm::ENV_TIMESTAMP);
+                self.fact(facts.slot_number);
+            }
+            0xe6..=0xe8 if plan.amsterdam => return self.shuffle(pc),
+            0xc0..=0xcc if plan.amsterdam => return self.outer(pc),
             0x00 | 0xfe => return self.end(pc, 0),
             0xf3 | 0xfd => return self.end(pc, 2),
             0xff => return self.end(pc, 1),
@@ -822,6 +837,42 @@ impl<'a> Builder<'a> {
             _ => return self.host(pc, true),
         }
         Next::Go(pc + 1)
+    }
+
+    fn ask(&mut self, needs: usize, grows: usize) {
+        let height = self.pool.height;
+        self.lowest = self.lowest.min(height - needs as i32);
+        self.highest = self.highest.max(height + grows as i32);
+    }
+
+    fn shuffle(&mut self, pc: usize) -> Next {
+        let op = self.plan.code[pc];
+        let Ok((upper, lower)) = evm::moves_of(op, self.plan.source[pc + 1], MOST_DEPTH) else {
+            return self.host(pc, false);
+        };
+        if op == 0xe6 {
+            self.ask(lower, 1);
+            let word = self.pool.peek(lower as i32);
+            let word = self.pool.share_word(word);
+            self.pool.push(word);
+        } else {
+            self.ask(lower + 1, 0);
+            self.pool.exchange_deep(upper as i32, lower as i32);
+        }
+        Next::Go(pc + 1)
+    }
+
+    fn outer(&mut self, pc: usize) -> Next {
+        let (helper, inputs, output) = match self.plan.code[pc] {
+            0xc0 => (HELP_LOOK_BALANCE, 1, true),
+            0xc1 => (HELP_LOOK_CODE_SIZE, 1, true),
+            0xc3 => (HELP_LOOK_CODE_HASH, 1, true),
+            0xc4 => (HELP_READ_SLOT, 1, true),
+            0xc5 => (HELP_WRITE_SLOT, 2, false),
+            _ => return self.host(pc, false),
+        };
+        self.ask(inputs, 0);
+        self.serve(pc, helper, inputs, output, false)
     }
 
     fn replace(&mut self, count: usize, out: Word) {
@@ -1147,7 +1198,7 @@ impl<'a> Builder<'a> {
             self.pool.code.branch(NOT_EQUAL, Goal::Fixed(self.plan.stubs.broke));
         } else {
             let resumes = refusal == Refusal::Resumes;
-            let next = if resumes && helper != HELP_STORE { self.resume_cell(pc + 1) } else { 0 };
+            let next = if resumes && helper != HELP_STORE && helper < HELP_READ_SLOT { self.resume_cell(pc + 1) } else { 0 };
             let stub = self.cold.len();
             self.pool.code.branch(NOT_EQUAL, Goal::Cold(stub));
             self.cold.alu_set(CMP, RAX, BROKE as i32);

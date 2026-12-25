@@ -1,6 +1,9 @@
 use std::ops::Deref;
 
-use evm::{Address, BlockEnv, Database, Env, IdentityOnly, InMemoryDb, Journal, Log, Machine, Message, NativeSet, NoNatives, Spec, TxEnv};
+use evm::{
+    moves_of, Address, BlockEnv, Database, Env, IdentityOnly, InMemoryDb, Journal, Log, Machine, Message, NativeSet, NoNatives, Opening, RecoverAuthority, Spec,
+    TxEnv, B256,
+};
 use u256::U256;
 
 use crate::{Compiled, Engine, Lent};
@@ -32,6 +35,7 @@ struct Weave<'a, C> {
     depth: usize,
     calls: Vec<(usize, u32)>,
     routines: u32,
+    amsterdam: bool,
 }
 
 impl<'a, C: Choice> Weave<'a, C> {
@@ -267,7 +271,33 @@ impl<'a, C: Choice> Weave<'a, C> {
         self.op(test, 2, 1);
     }
 
+    fn shuffle_deep(&mut self) {
+        let op = 0xe6 + self.source.pick(3) as u8;
+        let operand = match self.source.pick(40) {
+            0 => self.source.pick(256) as u8,
+            1 => [90, 91, 127, 128, 81, 82, 255, 0][self.source.pick(8) as usize],
+            _ if op == 0xe8 => ((self.source.pick(6) << 4 | self.source.pick(16)) as u8) ^ 143,
+            _ => 128 + self.source.pick(5) as u8,
+        };
+        let short = self.source.pick(150) == 0;
+        if let Ok((_, lower)) = moves_of(op, operand, 512) {
+            while !short && self.height < lower + (op != 0xe6) as usize {
+                if self.source.pick(4) == 0 {
+                    self.push();
+                } else {
+                    let small = self.source.pick(256) as u8;
+                    self.bytes(&[small]);
+                }
+            }
+        }
+        self.code.extend_from_slice(&[op, operand]);
+        self.height += (op == 0xe6) as usize;
+    }
+
     fn shuffle(&mut self) {
+        if self.amsterdam && self.source.pick(3) == 0 {
+            return self.shuffle_deep();
+        }
         let span = if self.source.pick(6) == 0 { 16 } else { 5 };
         let reach = 1 + self.source.pick(span) as usize;
         match self.source.pick(5) {
@@ -326,6 +356,7 @@ impl<'a, C: Choice> Weave<'a, C> {
                 self.op(op, 1, 1);
             }
             1 => self.op(0x59, 0, 1),
+            2 if self.amsterdam => self.op(0x4b, 0, 1),
             _ => {
                 let op = NONE[self.source.pick(19) as usize];
                 self.op(op, 0, 1);
@@ -705,13 +736,13 @@ impl<'a, C: Choice> Weave<'a, C> {
     }
 }
 
-pub fn program<C: Choice>(source: &mut C) -> Vec<u8> {
+fn program<C: Choice>(source: &mut C, amsterdam: bool) -> Vec<u8> {
     let carried = source.pick(5) == 0;
-    build(source, carried)
+    build(source, carried, amsterdam)
 }
 
-fn build<C: Choice>(source: &mut C, carried: bool) -> Vec<u8> {
-    let mut weave = Weave { source, code: Vec::new(), height: 0, depth: 0, calls: Vec::new(), routines: 0 };
+fn build<C: Choice>(source: &mut C, carried: bool, amsterdam: bool) -> Vec<u8> {
+    let mut weave = Weave { source, code: Vec::new(), height: 0, depth: 0, calls: Vec::new(), routines: 0, amsterdam };
     if carried {
         weave.carried();
     } else {
@@ -760,14 +791,32 @@ pub struct Seen {
     pub text: String,
     pub logs: Vec<Log>,
     pub left: u64,
+    pub state_used: u64,
 }
 
-pub fn perform<D: Database, N: NativeSet>(db: D, natives: &N, spec: Spec, input: &[u8], gas_limit: u64) -> (Seen, D) {
+struct Nobody;
+
+impl RecoverAuthority for Nobody {
+    fn recover(&self, _digest: &B256, _y_parity: u8, _r: &U256, _s: &U256) -> Option<Address> {
+        None
+    }
+}
+
+pub fn perform<D: Database, N: NativeSet>(db: D, natives: &N, spec: Spec, input: &[u8], (gas_limit, state_gas): (u64, u64)) -> (Seen, D) {
     let mut machine = Machine::new(spec);
     let mut journal = Journal::new(db);
     let message = Message { caller: CALLER, to: Some([0xc0; 20]), value: U256::from_u64(5), input, gas_limit };
     let precompiles = IdentityOnly { warm_low_addresses: 17, warm_p256: true };
-    let result = machine.transact(&mut journal, &surroundings(), &precompiles, natives, &message);
+    let result = if spec.amsterdam {
+        journal.record_touches(true);
+        let opening = Opening { state_gas, authorizations: &[] };
+        let result = machine.open(&mut journal, &surroundings(), &precompiles, natives, &message, &opening, &Nobody);
+        journal.bury();
+        result
+    } else {
+        machine.transact(&mut journal, &surroundings(), &precompiles, natives, &message)
+    };
+    let touches = journal.take_touches();
     let logs = journal.take_logs();
     let env_reads = journal.env_reads();
     let reads = journal.take_read_set();
@@ -779,46 +828,64 @@ pub fn perform<D: Database, N: NativeSet>(db: D, natives: &N, spec: Spec, input:
     }).collect();
     accounts.sort();
     let text = format!(
-        "{:?} left={} refund={} output={:?} env={} reads={:?} {:?} diff={:?} gone={:?} codes={}",
-        result.status, result.gas_left, result.gas_refund, result.output, env_reads, reads.accounts, reads.storage, accounts, diff.destroyed, diff.code.len()
+        "{:?} left={} refund={} output={:?} env={} reads={:?} {:?} diff={:?} gone={:?} codes={} state={} {} touches={:?}",
+        result.status, result.gas_left, result.gas_refund, result.output, env_reads, reads.accounts, reads.storage, accounts, diff.destroyed, diff.code.len(),
+        result.state_gas_left, result.state_gas_used, touches
     );
-    (Seen { text, logs, left: result.gas_left }, journal.into_db())
+    let state_used = result.state_gas_used.max(0) as u64;
+    (Seen { text, logs, left: result.gas_left, state_used }, journal.into_db())
 }
 
 pub struct Scene {
     pub programs: Vec<Vec<u8>>,
     pub spec: Spec,
     pub input: Vec<u8>,
-    pub limits: Vec<u64>,
+    pub limits: Vec<(u64, u64)>,
 }
 
 pub fn scene<C: Choice>(source: &mut C) -> Scene {
     let count = 1 + source.pick(PEERS) as usize;
-    let programs: Vec<Vec<u8>> = (0..count).map(|_| program(source)).collect();
-    let spec = match source.pick(8) {
+    let spec = match source.pick(12) {
         0 | 1 => Spec::prague(),
         2 => Spec::shanghai(),
         3 => Spec::merge(),
+        4..=7 => Spec::amsterdam(),
         _ => Spec::osaka(),
     };
+    let programs: Vec<Vec<u8>> = (0..count).map(|_| program(source, spec.amsterdam)).collect();
     let input: Vec<u8> = (0..source.pick(100)).map(|_| source.pick(256) as u8).collect();
     let most = 60_000 + source.pick(200_000) as u64;
     let shares = [1 << 16, source.pick(1 << 16), source.pick(1 << 16), source.pick(1 << 16)];
-    let mut limits = vec![most];
-    let used = most - perform(world(programs.as_slice()), &NoNatives, spec, input.as_slice(), most).0.left;
-    limits.extend(shares.iter().map(|share| (used * *share as u64 >> 16).saturating_sub(1).max(1)));
+    let reserve = match source.pick(6) {
+        _ if !spec.amsterdam => 0,
+        0 => 0,
+        1 | 2 => source.pick(1_000_000) as u64,
+        _ => 20_000_000,
+    };
+    let mut limits = vec![(most, reserve)];
+    let seen = perform(world(programs.as_slice()), &NoNatives, spec, input.as_slice(), (most, reserve)).0;
+    let used = most - seen.left;
+    let part = |whole: u64, share: u32| (whole * share as u64 >> 16).saturating_sub(1);
+    let first = if seen.state_used != 0 { source.pick(3) as usize } else { 0 };
+    for (index, share) in shares.into_iter().enumerate() {
+        limits.push(match (first + index) % 3 {
+            1 if seen.state_used != 0 => (most, part(seen.state_used, share)),
+            2 if seen.state_used != 0 => (used, part(seen.state_used, share)),
+            _ => (part(used, share).max(1), reserve),
+        });
+    }
     Scene { programs, spec, input, limits }
 }
 
 #[cfg(test)]
 pub fn loop_limits<C: Choice>(source: &mut C) -> Scene {
-    let programs = vec![build(source, true)];
+    let programs = vec![build(source, true, false)];
     let spec = Spec::osaka();
     let input = vec![0xff; 32];
     let most = 100_000;
-    let used = most - perform(world(programs.as_slice()), &NoNatives, spec, input.as_slice(), most).0.left;
-    let mut limits = vec![most];
-    limits.extend(0..=used + 1);
+    let used = most - perform(world(programs.as_slice()), &NoNatives, spec, input.as_slice(), (most, 0)).0.left;
+    let mut limits = vec![(most, 0)];
+    limits.extend((0..=used + 1).map(|gas| (gas, 0)));
     Scene { programs, spec, input, limits }
 }
 
@@ -838,7 +905,7 @@ pub fn contest_by<E: Deref<Target = Engine>>(scene: &Scene, engine: impl Fn() ->
         fast = back;
         if expected.text != found.text || !same_logs(&expected.logs, &found.logs) {
             let codes: Vec<String> = scene.programs.iter().map(|code| code.iter().map(|byte| format!("{byte:02x}")).collect()).collect();
-            return Err(format!("gas {} input {:?}\ncodes {:?}\ninterpreted {}\ncompiled    {}", limit, scene.input, codes, expected.text, found.text));
+            return Err(format!("gas {:?} input {:?}\ncodes {:?}\ninterpreted {}\ncompiled    {}", limit, scene.input, codes, expected.text, found.text));
         }
         digest = digest.rotate_left(7) ^ expected.left ^ expected.text.len() as u64;
     }

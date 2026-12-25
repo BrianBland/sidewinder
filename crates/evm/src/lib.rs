@@ -1,3 +1,4 @@
+mod amsterdam;
 mod analysis;
 mod auth;
 mod branch;
@@ -26,6 +27,7 @@ mod precompile;
 mod program;
 mod runahead;
 mod shade;
+mod touches;
 #[cfg(all(
     not(any(feature = "rattle", debug_assertions)),
     target_arch = "x86_64",
@@ -53,6 +55,10 @@ use exec as engine;
 ))]
 use threaded as engine;
 
+#[cfg(test)]
+mod amsterdam_tests;
+#[cfg(test)]
+mod amsterdam_vectors;
 #[cfg(all(test, not(feature = "rattle")))]
 mod contest;
 #[cfg(test)]
@@ -62,6 +68,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use amsterdam::{moves_of, FIRST_OUTER, OPERAND};
 pub use analysis::{Analysis, GAS_MASK as BLOCK_GAS_MASK, GROWTH_SHIFT as BLOCK_GROWTH_SHIFT, HEIGHT_MASK as BLOCK_HEIGHT_MASK, REQUIRED_SHIFT as BLOCK_REQUIRED_SHIFT};
 pub use branch::dead_end_reach;
 pub use auth::{apply_authorization, authorization_digest, AuthOutcome, Authorization, RecoverAuthority};
@@ -75,7 +82,7 @@ pub use journal::{
     Account, AccountDiff, AccountRead, Checkpoint, Journal, ReadSet, Slot, SstoreState, StateDiff, StorageRead, Trailed,
     ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP, FIELD_ALL, FIELD_BALANCE, FIELD_CODE, FIELD_LIVE, FIELD_NONCE, Predicate, Side, Symbol, Test, TAG_CONCRETE, TAG_NONE,
 };
-pub use machine::{create2_address, create_address, transact_call, FrameResult, Machine, Message};
+pub use machine::{create2_address, create_address, transact_call, FrameResult, Machine, Message, Opening};
 pub use precompile::{
     IdentityOnly, NativeCall, NativeResult, NativeSet, NoNatives, NoPrecompiles, PrecompileResult, PrecompileSet, PrecompileStatus,
 };

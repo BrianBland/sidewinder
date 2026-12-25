@@ -74,17 +74,29 @@ fn a_product_by_zero_divided_by_zero_is_zero() {
     for (y, x) in [(1u8, 0u8), (0, 0), (0, 1), (5, 3), (255, 255)] {
         let mut input = vec![0u8; 64];
         (input[31], input[63]) = (y, x);
-        let scene = Scene { programs: vec![undo.clone()], spec: evm::Spec::osaka(), input, limits: vec![100_000, 100_000] };
+        let scene = Scene { programs: vec![undo.clone()], spec: evm::Spec::osaka(), input, limits: vec![(100_000, 0), (100_000, 0)] };
         contest(&scene, engine).unwrap();
     }
+}
+
+fn mostly_older(seed: u64) -> Scene {
+    let tries = (0..64u64).map(|turn| scene(&mut Dice((seed + (turn << 32)).wrapping_mul(0x2545_f491_4f6c_dd1d))));
+    tries.into_iter().find(|scene| seed % 8 == 0 || !scene.spec.amsterdam).unwrap()
+}
+
+fn compiles_to_much(scene: &Scene) -> bool {
+    let engine = Engine::new(1 << 20, 1).unwrap();
+    contest(scene, &engine).unwrap();
+    engine.tally().bytes > 3 * scene.programs.iter().map(|program| program.len()).sum::<usize>()
 }
 
 #[test]
 fn a_full_engine_gives_up_on_each_block_once() {
     let engine: &'static Engine = Box::leak(Box::new(Engine::new(112 << 10, 12).unwrap()));
+    let scenes: Vec<Scene> = (0..2000).map(mostly_older).filter(compiles_to_much).take(60).collect();
     let round = || {
-        for seed in 0..120u64 {
-            agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), engine);
+        for scene in &scenes {
+            contest(scene, engine).unwrap();
         }
         engine.tally()
     };
@@ -105,7 +117,9 @@ fn code_memory_goes_only_to_contracts_that_get_hot() {
     let cold = engine(u16::MAX);
     let fresh = cold.tally().used;
     for seed in 0..50u64 {
-        agree(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)), cold);
+        let mut scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
+        scene.limits.truncate(1);
+        contest(&scene, cold).unwrap();
     }
     let after = cold.tally();
     assert!(after.contracts > 0);
@@ -125,10 +139,10 @@ fn helped(bytes: usize, threshold: u16) -> &'static Forge {
 
 fn work_until(forge: &'static Forge, seeds: u64, enough: impl Fn(&Tally) -> bool) -> Tally {
     let began = std::time::Instant::now();
+    let scenes: Vec<Scene> = (0..seeds).map(mostly_older).collect();
     loop {
-        for seed in 0..seeds {
-            let scene = scene(&mut Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d)));
-            contest_by(&scene, || forge.engine().unwrap()).unwrap();
+        for scene in &scenes {
+            contest_by(scene, || forge.engine().unwrap()).unwrap();
         }
         let tally = forge.engine().unwrap().tally();
         if enough(&tally) {
@@ -169,8 +183,9 @@ fn keeps_the_hot_eighth(visit: impl Fn(&Engine, &[Scene], &[Scene])) {
     let forge = Forge::new(256 << 10, 1).unwrap();
     let engine = forge.engine().unwrap();
     let mut scenes: Vec<Scene> = Vec::new();
-    while engine.tally().used < 220 << 10 {
-        scenes.push(scene(&mut Dice((scenes.len() as u64).wrapping_mul(0x2545_f491_4f6c_dd1d))));
+    while engine.tally().used < 200 << 10 {
+        assert!(scenes.len() < 3000, "{:?}", engine.tally());
+        scenes.push(mostly_older(scenes.len() as u64));
         contest(&scenes[scenes.len() - 1], &engine).unwrap();
     }
     let (hot, cold) = scenes.split_at(scenes.len() / 8);
@@ -245,6 +260,29 @@ impl NativeSet for Forgetful {
 }
 
 #[test]
+fn deep_shuffles_agree_for_every_operand() {
+    let engine = engine(1);
+    for op in 0xe6..=0xe8u8 {
+        for operand in 0..=255u8 {
+            let depth = evm::moves_of(op, operand, 240).map_or(0, |(_, lower)| lower as u8);
+            for height in [depth, depth + 1] {
+                let mut code: Vec<u8> = (0..height).flat_map(|value| [0x60, value]).collect();
+                code.extend_from_slice(&[op, operand, 0x5f, 0x52, 0x5f, 0x51, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+                let scene = Scene { programs: vec![code], spec: Spec::amsterdam(), input: Vec::new(), limits: vec![(100_000, 0); 2] };
+                contest(&scene, engine).unwrap();
+            }
+            let mut code: Vec<u8> = (0..240u8).flat_map(|value| [0x60, value]).collect();
+            code.extend_from_slice(&[op, operand, 0x5f, 0x52, 0x60, 1, 0x52, 0x60, 2, 0x52, 0x4b, 0x60, 3, 0x52, 0x5a, 0x60, 4, 0x52]);
+            code.extend_from_slice(&[op, operand, 0x60, 5, 0x52, 0x59, 0x5f, 0xf3]);
+            let scene = Scene { programs: vec![code], spec: Spec::amsterdam(), input: Vec::new(), limits: vec![(100_000, 0); 3] };
+            if let Err(difference) = contest(&scene, engine) {
+                panic!("{difference}");
+            }
+        }
+    }
+}
+
+#[test]
 fn losing_a_handle_between_check_and_entry_changes_nothing() {
     let natives = Forgetful(Compiled { inner: NoNatives, engine: Some(Lent(engine(1))) });
     for seed in 0..200u64 {
@@ -310,9 +348,11 @@ impl NativeSet for Blueprint {
         *self.0.borrow_mut() = (0..script.blocks.count() as u32).map(|block| {
             let plan = Plan {
                 code: script.code,
+                source: script.source,
                 len: script.len,
                 blocks: script.blocks,
                 clz: script.clz,
+                amsterdam: script.amsterdam,
                 heat: heat.as_slice(),
                 counted: u16::MAX,
                 fates: &[],
@@ -342,7 +382,7 @@ impl NativeSet for Blueprint {
 fn a_trace_that_starts_inside_a_loop_leaves_it_to_the_trace_of_the_loop_header() {
     let countdown = [0x60, 9, 0x5b, 0x80, 0x15, 0x60, 0x0f, 0x57, 0x60, 1, 0x90, 0x03, 0x60, 2, 0x56, 0x5b, 0x00];
     let blueprint = Blueprint(RefCell::new(Vec::new()));
-    perform(world(&[countdown.to_vec()]), &blueprint, Spec::osaka(), &[], 100_000);
+    perform(world(&[countdown.to_vec()]), &blueprint, Spec::osaka(), &[], (100_000, 0));
     let traces = blueprint.0.take();
     let (header, body) = (&traces[1], &traces[2]);
     assert_eq!((header.0.as_slice(), header.1), (&[][..], 9));

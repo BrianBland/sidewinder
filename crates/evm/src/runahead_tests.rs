@@ -3,13 +3,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use u256::U256;
 
+use crate::amsterdam_tests::Nobody;
 use crate::branch::{dead_end, dead_end_reach, effect, guess, observe, Guess};
 use crate::shade::Shade;
 use crate::tests::{run_call, vector_db, vector_env, CaseVector};
 use crate::vectors::{CANCUN_CASES, CASES, PRAGUE_CASES};
 use crate::{
     AccountInfo, Address, Aside, Bytecode, CallKind, Database, Errand, ExitStatus, FrameResult, Glimpse, IdentityOnly, InMemoryDb, Journal, Log,
-    Machine, Message, NoNatives, PrecompileResult, PrecompileSet, PrecompileStatus, Spec, StateDiff, Vision, B256,
+    Machine, Message, NoNatives, Opening, PrecompileResult, PrecompileSet, PrecompileStatus, Spec, StateDiff, Vision, B256,
 };
 
 type Read = (Address, Option<[u64; 4]>);
@@ -496,6 +497,8 @@ struct Ending {
     destroyed: Vec<Address>,
     accounts_read: Vec<crate::AccountRead>,
     storage_read: Vec<crate::StorageRead>,
+    state_gas: (u64, i64),
+    touches: (Vec<Address>, Vec<(Address, U256)>),
 }
 
 fn flatten(diff: &StateDiff) -> Vec<(Address, AccountInfo, Vec<(U256, U256)>)> {
@@ -507,15 +510,27 @@ fn flatten(diff: &StateDiff) -> Vec<(Address, AccountInfo, Vec<(U256, U256)>)> {
 }
 
 fn play<D: Database>(db: D, input: &[u8], gas_limit: u64) -> (Ending, D) {
-    play_with(db, &IdentityOnly { warm_low_addresses: 0x11, warm_p256: true }, input, gas_limit)
+    play_under(Spec::base_current(), db, input, gas_limit)
 }
 
-fn play_with<D: Database, P: PrecompileSet>(db: D, precompiles: &P, input: &[u8], gas_limit: u64) -> (Ending, D) {
+fn play_under<D: Database>(spec: Spec, db: D, input: &[u8], gas_limit: u64) -> (Ending, D) {
+    play_with(spec, db, &IdentityOnly { warm_low_addresses: 0x11, warm_p256: true }, input, gas_limit)
+}
+
+fn play_with<D: Database, P: PrecompileSet>(spec: Spec, db: D, precompiles: &P, input: &[u8], gas_limit: u64) -> (Ending, D) {
     let env = vector_env(0);
-    let mut machine = Machine::new(Spec::base_current());
+    let mut machine = Machine::new(spec);
     let mut journal = Journal::new(db);
+    journal.record_touches(spec.amsterdam);
     let message = Message { caller: [0x11; 20], to: Some(party(0)), value: U256::from_u64(7), input, gas_limit };
-    let result = machine.transact(&mut journal, &env, precompiles, &NoNatives, &message);
+    let opening = Opening { state_gas: 400_000, authorizations: &[] };
+    let result = if spec.amsterdam {
+        machine.open(&mut journal, &env, precompiles, &NoNatives, &message, &opening, &Nobody)
+    } else {
+        machine.transact(&mut journal, &env, precompiles, &NoNatives, &message)
+    };
+    journal.bury();
+    let touches = journal.take_touches();
     let logs = journal.take_logs();
     let reads = journal.read_set().clone();
     let diff = journal.finalize();
@@ -529,6 +544,8 @@ fn play_with<D: Database, P: PrecompileSet>(db: D, precompiles: &P, input: &[u8]
         destroyed: diff.destroyed,
         accounts_read: reads.accounts,
         storage_read: reads.storage,
+        state_gas: (result.state_gas_left, result.state_gas_used),
+        touches,
     };
     (ending, journal.into_db())
 }
@@ -543,9 +560,11 @@ fn assert_same_ending(seed: u64, plain: &Ending, stalled: &Ending) {
     assert!(plain.destroyed == stalled.destroyed, "seed {seed}");
     assert!(plain.accounts_read == stalled.accounts_read, "seed {seed}");
     assert!(plain.storage_read == stalled.storage_read, "seed {seed}");
+    assert_eq!(plain.state_gas, stalled.state_gas, "seed {seed}");
+    assert!(plain.touches == stalled.touches, "seed {seed}");
 }
 
-fn fuzz(seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64) {
+fn fuzz(spec: Spec, seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64) {
     let mut tally = Tally { visions: 0, compared: 0, refused: 0, work: 0, errands: 0 };
     let mut guesses: u64 = 0;
     let mut skips: u64 = 0;
@@ -557,24 +576,31 @@ fn fuzz(seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64) {
             input.push(if dice.below(3) == 0 { dice.next() as u8 } else { 0 });
         }
         let gas_limit = if dice.below(4) == 0 { 20_000 + dice.below(80_000) } else { 3_000_000 };
-        let (plain, _) = play(arena(&mut Dice { state: start }, wild), input.as_slice(), gas_limit);
+        let (plain, _) = play_under(spec, arena(&mut Dice { state: start }, wild), input.as_slice(), gas_limit);
         let known = StallDb::new(arena(&mut Dice { state: start }, wild), 0, seed);
-        let (stalled, mut db) = play(known, input.as_slice(), gas_limit);
+        let (stalled, mut db) = play_under(spec, known, input.as_slice(), gas_limit);
         assert_same_ending(seed, &plain, &stalled);
         let result = FrameResult {
             status: stalled.status,
             gas_left: stalled.gas_left,
             gas_refund: 0,
+            state_gas_left: 0,
+            state_gas_used: 0,
+            impossible: false,
             output: stalled.output,
             created_address: None,
         };
         if wild {
             db.hashes_read = true;
         }
-        compare_visions(&format!("seed {seed}"), &mut db, &result, &mut tally);
+        if spec.amsterdam {
+            tally.visions += db.visions.len();
+        } else {
+            compare_visions(&format!("seed {seed}"), &mut db, &result, &mut tally);
+        }
         for pending in [15u64, 60, 100] {
             let hidden = StallDb::new(arena(&mut Dice { state: start }, wild), pending, seed).with_scouts(dice.below(4) as u32);
-            let (stalled, db) = play(hidden, input.as_slice(), gas_limit);
+            let (stalled, db) = play_under(spec, hidden, input.as_slice(), gas_limit);
             assert_same_ending(seed, &plain, &stalled);
             for (errands, aside) in db.sent.iter() {
                 for errand in errands.iter() {
@@ -593,7 +619,7 @@ fn fuzz(seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64) {
 
 #[test]
 fn generated_programs_end_as_foreseen_and_never_feel_the_copy() {
-    let (tally, guesses, skips) = fuzz(1..1500, false);
+    let (tally, guesses, skips) = fuzz(Spec::base_current(), 1..1500, false);
     assert!(tally.compared > 5000, "{} {}", tally.compared, tally.visions);
     assert!(guesses > 5000 && skips > 1000, "{guesses} {skips}");
     assert!(tally.errands > 500, "{}", tally.errands);
@@ -601,7 +627,41 @@ fn generated_programs_end_as_foreseen_and_never_feel_the_copy() {
 
 #[test]
 fn random_bytes_never_break_the_copy() {
-    let _ = fuzz(1..1500, true);
+    let _ = fuzz(Spec::base_current(), 1..1500, true);
+}
+
+#[test]
+fn a_stalled_amsterdam_run_ends_like_one_that_never_waited() {
+    let (tally, guesses, skips) = fuzz(Spec::amsterdam(), 1..1000, false);
+    assert!(tally.visions > 2000, "{}", tally.visions);
+    assert!(guesses > 2000 && skips > 500, "{guesses} {skips}");
+    let _ = fuzz(Spec::amsterdam(), 1..500, true);
+}
+
+#[test]
+fn a_copy_follows_deep_shuffles_and_the_slot_number() {
+    let mut code: Vec<u8> = vec![0x60, 1, 0x54, 0x50];
+    for slot in 100..140u8 {
+        code.extend_from_slice(&[0x60, slot]);
+    }
+    let read = [0x54u8, 0x50];
+    let (depth_20, depth_18, third_and_fourth) = (131u8, 129, 143 ^ 0x12);
+    code.extend_from_slice(&[0xe6, depth_20]);
+    code.extend_from_slice(&read);
+    code.extend_from_slice(&[0xe7, depth_18]);
+    code.extend_from_slice(&read);
+    code.extend_from_slice(&[0xe8, third_and_fourth, 0x50, 0x50]);
+    code.extend_from_slice(&read);
+    code.extend_from_slice(&[0x4b, 0x61, 1, 0, 0x01]);
+    code.extend_from_slice(&read);
+    code.push(0x00);
+    let (ending, db) = play_under(Spec::amsterdam(), StallDb::new(stage(&code), 100, 3), &[], 1_000_000);
+    assert_eq!(ending.status, ExitStatus::Success);
+    let slots = vec![1, 120, 121, 135, 0x100 + vector_env(0).block.slot_number];
+    assert_eq!(slots_posted(&db), slots);
+    for slot in slots {
+        assert!(db.real.contains(&(party(0), Some([slot, 0, 0, 0]))), "{slot}");
+    }
 }
 
 fn walk_errand(mut db: InMemoryDb, aside: &Aside, errand: &Errand) -> (ExitStatus, HashSet<Read>) {
@@ -802,7 +862,7 @@ fn a_detour_through_precompiles_buys_no_free_work() {
     body.extend_from_slice(&call(5));
     body.extend_from_slice(&call(6));
     let precompiles = Priced { worked: Cell::new(0), refused: Cell::new(0) };
-    let (ending, db) = play_with(StallDb::new(stage(&detour(&body)), 100, 3), &precompiles, &[], 1_000_000);
+    let (ending, db) = play_with(Spec::base_current(), StallDb::new(stage(&detour(&body)), 100, 3), &precompiles, &[], 1_000_000);
     assert_eq!(ending.status, ExitStatus::Success);
     assert!(precompiles.worked.get() >= 3000 && precompiles.worked.get() <= 30_000, "{}", precompiles.worked.get());
     assert!(precompiles.refused.get() > 0);

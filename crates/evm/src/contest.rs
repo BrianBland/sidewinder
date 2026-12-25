@@ -1,10 +1,12 @@
 use std::rc::Rc;
 use u256::U256;
 
+use crate::amsterdam::moves_of;
 use crate::interpreter::{Choice, CHOICE};
 use crate::precompile::{IdentityOnly, NoNatives};
 use crate::types::{AccountInfo, Address, BlockEnv, Bytecode, Database, Env, Glimpse, Spec, TxEnv, Vision, B256};
-use crate::{InMemoryDb, Journal, Machine, Message};
+use crate::amsterdam_tests::Nobody;
+use crate::{InMemoryDb, Journal, Machine, Message, Opening};
 
 const WORLDS: usize = if cfg!(debug_assertions) { 1000 } else { 4000 };
 
@@ -95,6 +97,7 @@ pub struct Case {
     pub codes: Vec<Vec<u8>>,
     pub input: Vec<u8>,
     pub gas: u64,
+    pub state_gas: u64,
     pub value: u64,
     pub create: bool,
 }
@@ -113,6 +116,8 @@ pub struct Obs {
     pub reads_acc: String,
     pub reads_sto: String,
     pub env_reads: u8,
+    pub state_gas: (u64, i64),
+    pub touches: String,
 }
 
 fn build_db(case: &Case) -> InMemoryDb {
@@ -166,8 +171,17 @@ pub fn run_case(case: &Case, mode: Choice, stall_pct: u64) -> Obs {
     let input: &[u8] = if case.create { case.codes[0].as_slice() } else { case.input.as_slice() };
     let msg = Message { caller: CALLER, to, value: U256::from_u64(case.value), input, gas_limit: case.gas };
     CHOICE.set(mode);
-    let res = machine.transact(&mut journal, &env, &pre, &NoNatives, &msg);
+    let res = if case.spec.amsterdam {
+        journal.record_touches(true);
+        let opening = Opening { state_gas: case.state_gas, authorizations: &[] };
+        let res = machine.open(&mut journal, &env, &pre, &NoNatives, &msg, &opening, &Nobody);
+        journal.bury();
+        res
+    } else {
+        machine.transact(&mut journal, &env, &pre, &NoNatives, &msg)
+    };
     CHOICE.set(Choice::Natural);
+    let touches = format!("{:?}", journal.take_touches());
     let mut logs = Vec::new();
     for log in journal.logs() {
         logs.push((log.address, log.topics().to_vec(), log.data.clone()));
@@ -201,6 +215,8 @@ pub fn run_case(case: &Case, mode: Choice, stall_pct: u64) -> Obs {
         reads_acc,
         reads_sto,
         env_reads,
+        state_gas: (res.state_gas_left, res.state_gas_used),
+        touches,
     }
 }
 
@@ -243,6 +259,8 @@ fn first_diff(a: &Obs, b: &Obs) -> String {
     f!(reads_acc);
     f!(reads_sto);
     f!(env_reads);
+    f!(state_gas);
+    f!(touches);
     out
 }
 
@@ -1164,6 +1182,28 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn shuffle(&mut self) {
+        let op = 0xe6 + self.rng.pick(3) as u8;
+        let operand = if self.rng.chance(1, 4) {
+            self.rng.next() as u8
+        } else if op == 0xe8 {
+            ((self.rng.pick(4) << 4 | self.rng.pick(16)) as u8) ^ 143
+        } else {
+            128 + self.rng.pick(4) as u8
+        };
+        if let Ok((_, lower)) = moves_of(op, operand, 512) {
+            while !self.wild && self.h < lower + 1 {
+                self.operand();
+            }
+        }
+        self.code.extend_from_slice(&[op, operand]);
+        self.h += (op == 0xe6) as usize;
+        if self.rng.chance(1, 4) {
+            self.op(0x4b);
+            self.h += 1;
+        }
+    }
+
     pub fn snippet(&mut self) {
         let h_before = self.h;
         match self.rng.pick(100) {
@@ -1205,6 +1245,7 @@ impl<'a> Gen<'a> {
                 let b = (self.rng.next() & 0xff) as u8;
                 self.op(b);
             }
+            _ if self.level >= 4 => self.shuffle(),
             _ => {
                 self.operand();
             }
@@ -1259,18 +1300,19 @@ pub fn gen_program(rng: &mut Rng, level: u8, budget: usize, ncontracts: usize) -
 }
 
 pub fn spec_for(i: usize) -> (Spec, u8) {
-    match i % 8 {
+    match i % 10 {
         0 => (Spec::merge(), 0),
         1 => (Spec::shanghai(), 1),
         2 => (Spec::cancun(), 2),
         3 => (Spec::prague(), 2),
         4 => (Spec::base_current(), 3),
+        6 | 8 | 9 => (Spec::amsterdam(), 4),
         _ => (Spec::osaka(), 3),
     }
 }
 
 pub fn gen_case(rng: &mut Rng) -> Case {
-    let (spec, level) = spec_for(rng.pick(8));
+    let (spec, level) = spec_for(rng.pick(10));
     let n = 1 + rng.pick(4);
     let mut codes = Vec::new();
     let mut i = 0;
@@ -1294,7 +1336,8 @@ pub fn gen_case(rng: &mut Rng) -> Case {
     };
     let value = if rng.chance(1, 8) { 1 + rng.pick(3) as u64 } else { 0 };
     let create = rng.chance(1, 20);
-    Case { spec, codes, input, gas, value, create }
+    let state_gas = if spec.amsterdam { [0, 100_000, rng.pick(400_000), 5_000_000][rng.pick(4)] as u64 } else { 0 };
+    Case { spec, codes, input, gas, state_gas, value, create }
 }
 
 #[test]
@@ -1309,7 +1352,7 @@ fn generated_worlds_run_alike_on_every_path() {
 }
 
 pub fn single(spec: Spec, code: Vec<u8>, gas: u64) -> Case {
-    Case { spec, codes: vec![code], input: vec![0x12; 40], gas, value: 0, create: false }
+    Case { spec, codes: vec![code], input: vec![0x12; 40], gas, state_gas: 300_000, value: 0, create: false }
 }
 
 fn push_raw(code: &mut Vec<u8>, v: U256) {
@@ -1540,7 +1583,7 @@ fn fused_comparisons_and_jumps_match() {
 #[test]
 fn every_opcode_matches_on_every_fork() {
     let mut failures = 0usize;
-    for f in 0..6usize {
+    for f in 0..7usize {
         let (spec, _) = spec_for(if f == 5 { 7 } else { f });
         for op in 0..=255u8 {
             for depth in [0usize, 1, 3, 8, 17] {
@@ -1630,7 +1673,7 @@ fn stacks_near_the_limit_match() {
     let mut failures = 0usize;
     let mut n = 0u64;
     while n < cases {
-        let (spec, level) = spec_for(rng.pick(8));
+        let (spec, level) = spec_for(rng.pick(10));
         let fill = 1000 + rng.pick(25);
         let mut pre: Vec<u8> = Vec::new();
         let mut k = 0usize;
@@ -1668,7 +1711,7 @@ fn stacks_near_the_limit_match() {
         if ncontracts > 1 {
             codes.push(gen_program(&mut rng, level, 60, ncontracts));
         }
-        let case = Case { spec, codes, input: vec![7; 33], gas: 3_000_000, value: 0, create: false };
+        let case = Case { spec, codes, input: vec![7; 33], gas: 3_000_000, state_gas: 300_000, value: 0, create: false };
         expect_same(&case, "deep_stack", &mut failures);
         n += 1;
     }
@@ -1683,7 +1726,7 @@ fn a_callee_that_turns_hot_matches() {
     let mut failures = 0usize;
     let mut n = 0u64;
     while n < cases {
-        let (spec, level) = spec_for(rng.pick(8));
+        let (spec, level) = spec_for(rng.pick(10));
 
         let count = 28 + rng.pick(12) as u8;
         let kind = [0xf1u8, 0xf2, 0xf4, 0xfa][rng.pick(4)];
@@ -1705,7 +1748,7 @@ fn a_callee_that_turns_hot_matches() {
         let callee_budget = 20 + rng.pick(150);
         let callee = gen_program(&mut rng, level, callee_budget, 2);
         let gas = if rng.chance(1, 4) { 200_000 + rng.pick(400_000) as u64 } else { 5_000_000 };
-        let case = Case { spec, codes: vec![main, callee], input: vec![1, 2, 3, 4], gas, value: 0, create: false };
+        let case = Case { spec, codes: vec![main, callee], input: vec![1, 2, 3, 4], gas, state_gas: 300_000, value: 0, create: false };
         let bad = check_case(&case, true);
         if !bad.is_empty() {
             failures += 1;
@@ -1780,7 +1823,7 @@ fn tx_sequence(case: &Case, mode: Choice, stall_pct: u64, count: usize) -> Vec<S
             accounts.push((a.address, format!("{:?}", a.info), storage, a.storage_wiped));
         }
         accounts.sort();
-        out.push(format!("{:?} {} {} {} {} {:?} {:?} {}", res.status, res.gas_left, res.gas_refund, hex(&res.output), nlogs, accounts, diff.destroyed, reads));
+        out.push(format!("{:?} {} {} {} {} {} {:?} {:?} {}", res.status, res.gas_left, res.gas_refund, res.state_gas_used, hex(&res.output), nlogs, accounts, diff.destroyed, reads));
         db = journal.into_db();
         db.inner.apply(&diff);
         k += 1;

@@ -11,6 +11,7 @@ use u256::{slot::whole, U256};
 
 pub use account::Account;
 use world::World;
+use crate::touches::Touches;
 use crate::types::{AccountInfo, Address, Bytecode, Database, Log, B256, KECCAK_EMPTY};
 
 ghost { from native.List use get_elem? };
@@ -187,6 +188,7 @@ pub struct Journal<D> {
     trail: Vec<Trailed>,
     trailed: HashMap<u32, u32>,
     commit_touched: Vec<u32>,
+    pub(crate) touches: Touches,
 }
 
 pub(crate) struct Past<'a> {
@@ -323,6 +325,7 @@ impl<D: Database> Journal<D> {
             trail: Vec::new(),
             trailed: HashMap::default(),
             commit_touched: Vec::new(),
+            touches: Touches::default(),
         }
     }
 
@@ -1375,6 +1378,21 @@ impl<D: Database> Journal<D> {
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.take_logs()
+    }
+
+    pub fn doom(&mut self, account: usize)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures step { self.new.world ≡ specs.run (specs.with_mark account (specs.destroy account)) self.old.world }
+    {
+        self.world.touch(account);
+        self.world.destroy(account);
+    }
+
+    pub fn spare(&mut self, account: usize)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures step { self.new.world ≡ specs.account_at account specs.spared self.old.world }
+    {
+        self.world.spare(account);
     }
 
     pub fn selfdestruct(&mut self, account: usize, beneficiary: usize, always: bool)

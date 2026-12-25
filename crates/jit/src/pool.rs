@@ -771,14 +771,18 @@ impl Pool {
     }
 
     pub fn exchange(&mut self, depth: i32) {
-        self.reach(depth + 1);
+        self.exchange_deep(0, depth);
+    }
+
+    pub fn exchange_deep(&mut self, upper: i32, lower: i32) {
+        self.reach(lower + 1);
         if self.overflow {
             return;
         }
-        let (top, other) = (self.height - 1, self.height - 1 - depth);
-        let (above, below) = (self.word_at(top), self.word_at(other));
-        self.set_word(top, below);
-        self.set_word(other, above);
+        let (upper, lower) = (self.height - 1 - upper, self.height - 1 - lower);
+        let (above, below) = (self.word_at(upper), self.word_at(lower));
+        self.set_word(upper, below);
+        self.set_word(lower, above);
     }
 
     pub fn write_back(&mut self, cold: Option<&mut Code>, keep: i32) {

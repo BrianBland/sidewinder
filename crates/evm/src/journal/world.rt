@@ -322,6 +322,15 @@ impl World {
         }
     }
 
+    pub(super) fn spare(&mut self, account: usize)
+        total_if { ⊤ }
+        panics_only_if { length self.old.accounts ≤ account }
+        ensures step { self.new ≡ specs.account_at account specs.spared self.old }
+        ensures allowed { specs.HasAccount account self.old }
+    {
+        self.accounts[account].destroyed = false;
+    }
+
     #[inline(always)]
     #[total]
     pub(super) fn emit(&mut self, log: Log)

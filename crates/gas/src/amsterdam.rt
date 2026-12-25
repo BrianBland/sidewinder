@@ -1,0 +1,275 @@
+#![dialect(Rust)]
+
+use u256::U256;
+
+use crate::cost::count_zeros;
+use crate::cost::same_word;
+use crate::cost::word_count;
+use crate::cost::IntrinsicGas;
+use crate::cost::SstoreState;
+
+pub const TX_MAX_GAS: u64 = 16_777_216;
+pub const TX_MAX_TOTAL_GAS: u64 = 4_294_967_295;
+pub const NEW_ACCOUNT_STATE: u64 = 183_600;
+pub const SLOT_STATE: u64 = 97_920;
+pub const DELEGATION_STATE: u64 = 35_190;
+pub const CODE_BYTE_STATE: u64 = 1_530;
+pub const COLD_ACCOUNT: u64 = 3_000;
+pub const ACCOUNT_WRITE: u64 = 9_000;
+pub const SLOT_WRITE: u64 = 10_000;
+pub const SLOT_CLEAR_REFUND: i64 = 11_616;
+pub const VALUE_CALL: u64 = 11_300;
+pub const CREATE_ACCESS: u64 = 12_000;
+pub const CODE_COPY: u64 = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shape {
+    pub is_create: bool,
+    pub to_self: bool,
+    pub moves_value: bool,
+    pub addresses: u64,
+    pub slots: u64,
+    pub authorizations: u64,
+}
+
+#[total]
+fn capped(amount: u128) -> u64
+    ensures { result ≡ min (2 ^ 64 - 1) amount }
+{
+    if amount > u64::MAX as u128 { u64::MAX } else { amount as u64 }
+}
+
+#[total]
+pub fn amsterdam_intrinsic(input: &[u8], shape: &Shape) -> IntrinsicGas
+    ensures standard { result.standard ≡ min (2 ^ 64 - 1) (specs.amsterdam_standard input.now shape.now) }
+    ensures floor { result.floor ≡ min (2 ^ 64 - 1) (specs.amsterdam_floor input.now shape.now) }
+{
+    let len = input.len() as u128;
+    let zeros = count_zeros(input) as u128;
+    let destination: u128 = if shape.is_create {
+        12_000
+    } else if shape.to_self {
+        0
+    } else if shape.moves_value {
+        9_000
+    } else {
+        3_000
+    };
+    let listed = 16 * (80 * shape.addresses as u128 + 128 * shape.slots as u128);
+    let both = 12_000 + destination + listed;
+    let initcode = if shape.is_create { 2 * word_count(input.len() as u64) as u128 } else { 0 };
+    let standard = both
+        + initcode
+        + 4 * (zeros + 4 * (len - zeros))
+        + 2_900 * shape.addresses as u128
+        + 2_000 * shape.slots as u128
+        + 7_816 * shape.authorizations as u128;
+    IntrinsicGas { standard: capped(standard), floor: capped(both + 64 * len) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Grant {
+    pub execution: u64,
+    pub state: u64,
+}
+
+#[total]
+pub fn grant(gas_limit: u64, standard: u64) -> Grant
+    ensures whole { standard ≤ gas_limit → result.execution + result.state + standard ≡ gas_limit }
+    ensures capped { standard ≤ 2 ^ 24 → result.execution + standard ≤ 2 ^ 24 }
+    ensures filled { standard ≤ 2 ^ 24 → 0 < result.state → result.execution + standard ≡ 2 ^ 24 }
+{
+    let left = gas_limit.saturating_sub(standard);
+    let most = TX_MAX_GAS.saturating_sub(standard);
+    let execution = if left < most { left } else { most };
+    Grant { execution, state: left - execution }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reserve {
+    pub left: u64,
+    pub base: u64,
+    pub spilled: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Meter {
+    pub gas: u64,
+    pub reserve: Reserve,
+}
+
+impl Reserve {
+    #[total]
+    pub fn of(state: u64) -> Reserve
+        ensures { (result.left ≡ state) × (result.base ≡ state) × (result.spilled ≡ 0) }
+    {
+        Reserve { left: state, base: state, spilled: 0 }
+    }
+}
+
+impl Meter {
+    #[total]
+    #[inline]
+    pub fn charge_state(self, amount: u64) -> Option<Meter>
+        ensures paid { (now : _) → result ≡ Some now → specs.Charged amount self now }
+        ensures refused { result ≡ None → self.gas + self.reserve.left < amount }
+        ensures affordable { self.gas + self.reserve.left < amount → result ≡ None }
+    {
+        let Reserve { left, base, spilled } = self.reserve;
+        if amount <= left {
+            return Some(Meter { gas: self.gas, reserve: Reserve { left: left - amount, base, spilled } });
+        }
+        let rest = amount - left;
+        if rest > self.gas {
+            return None;
+        }
+        Some(Meter { gas: self.gas - rest, reserve: Reserve { left: 0, base, spilled: spilled.saturating_add(rest) } })
+    }
+
+    #[total]
+    #[inline]
+    pub fn credit_state(self, amount: u64) -> Meter
+        ensures { specs.within self amount → specs.Credited amount self result }
+    {
+        let Reserve { left, base, spilled } = self.reserve;
+        let back = if amount < spilled { amount } else { spilled };
+        Meter { gas: self.gas.saturating_add(back), reserve: Reserve { left: left.saturating_add(amount - back), base, spilled: spilled - back } }
+    }
+
+    #[total]
+    #[inline]
+    pub fn undone(self) -> Meter
+        ensures { specs.within self 0 → specs.Undone self result }
+    {
+        let Reserve { base, spilled, .. } = self.reserve;
+        Meter { gas: self.gas.saturating_add(spilled), reserve: Reserve::of(base) }
+    }
+
+    #[total]
+    #[inline]
+    pub fn absorb(self, child: Meter, succeeded: bool) -> Meter
+        ensures { specs.together self child → specs.Absorbed succeeded self child result }
+    {
+        let gas = self.gas.saturating_add(child.gas);
+        let left = self.reserve.left.saturating_add(child.reserve.left);
+        let spilled = self.reserve.spilled.saturating_add(child.reserve.spilled);
+        let back = if !succeeded {
+            0
+        } else if left < spilled {
+            left
+        } else {
+            spilled
+        };
+        Meter { gas: gas.saturating_add(back), reserve: Reserve { left: left - back, base: self.reserve.base, spilled: spilled - back } }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Toll {
+    pub access: u64,
+    pub write: u64,
+    pub state: u64,
+    pub credit: u64,
+    pub refund: i64,
+}
+
+#[total]
+pub fn amsterdam_sstore(state: &SstoreState, value: U256) -> Toll
+    ensures access { result.access ≡ cond state.now.cold 2100 100 }
+    ensures write { result.write ≡ specs.slot_write state.now.original.field-0 state.now.present.field-0 value.field-0 }
+    ensures state { result.state ≡ specs.slot_state state.now.original.field-0 state.now.present.field-0 value.field-0 }
+    ensures credit { result.credit ≡ specs.slot_credit state.now.original.field-0 state.now.present.field-0 value.field-0 }
+    ensures refund { result.refund ≡ specs.slot_refund state.now.original.field-0 state.now.present.field-0 value.field-0 }
+{
+    let access = if state.cold { crate::cost::COLD_SLOAD } else { crate::cost::WARM_ACCESS };
+    let mut toll = Toll { access, write: 0, state: 0, credit: 0, refund: 0 };
+    if same_word(state.present, value) {
+        return toll;
+    }
+    let was_empty = same_word(state.original, U256::ZERO);
+    if same_word(state.original, state.present) {
+        toll.write = SLOT_WRITE;
+        if was_empty {
+            toll.state = SLOT_STATE;
+        } else if same_word(value, U256::ZERO) {
+            toll.refund = SLOT_CLEAR_REFUND;
+        }
+        return toll;
+    }
+    if !was_empty {
+        if same_word(value, U256::ZERO) {
+            toll.refund = SLOT_CLEAR_REFUND;
+        } else if same_word(state.present, U256::ZERO) {
+            toll.refund = -SLOT_CLEAR_REFUND;
+        }
+    }
+    if same_word(state.original, value) {
+        toll.refund += SLOT_WRITE as i64;
+        if was_empty {
+            toll.credit = SLOT_STATE;
+        }
+    }
+    toll
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct GasUse {
+    pub charged: u64,
+    pub execution: u64,
+    pub state: u64,
+}
+
+impl GasUse {
+    #[total]
+    pub fn plain(gas: u64) -> GasUse
+        ensures { (result.charged ≡ gas) × (result.execution ≡ gas) × (result.state ≡ 0) }
+    {
+        GasUse { charged: gas, execution: gas, state: 0 }
+    }
+
+    #[total]
+    pub fn with(self, more: GasUse) -> GasUse
+        ensures charged { result.charged ≡ min (2 ^ 64 - 1) (self.charged + more.charged) }
+        ensures execution { result.execution ≡ min (2 ^ 64 - 1) (self.execution + more.execution) }
+        ensures state { result.state ≡ min (2 ^ 64 - 1) (self.state + more.state) }
+    {
+        GasUse {
+            charged: self.charged.saturating_add(more.charged),
+            execution: self.execution.saturating_add(more.execution),
+            state: self.state.saturating_add(more.state),
+        }
+    }
+
+    #[total]
+    pub fn of_block(&self) -> u64
+        ensures { result ≡ max self.now.execution self.now.state }
+    {
+        if self.execution < self.state { self.state } else { self.execution }
+    }
+}
+
+#[total]
+pub fn settle(gas_limit: u64, floor: u64, gas_left: u64, state_left: u64, state_used: i64, refund: i64) -> GasUse
+    ensures charged {
+        gas_left + state_left ≤ gas_limit
+          → result.charged ≡ max floor (specs.after_refund (gas_limit - (gas_left + state_left)) (specs.over_zero refund))
+    }
+    ensures state { result.state ≡ specs.over_zero state_used }
+    ensures execution {
+        gas_left + state_left ≤ gas_limit
+          → result.execution ≡ max floor (gas_limit - (gas_left + state_left) - specs.over_zero state_used)
+    }
+    ensures bounds { floor ≤ gas_limit → result.charged ≤ gas_limit }
+{
+    let before = gas_limit.saturating_sub(gas_left).saturating_sub(state_left);
+    let owed = if refund > 0 { refund as u64 } else { 0 };
+    let back = if owed < before / 5 { owed } else { before / 5 };
+    let charged = before - back;
+    let state = if state_used > 0 { state_used as u64 } else { 0 };
+    let execution = before.saturating_sub(state);
+    GasUse {
+        charged: if charged < floor { floor } else { charged },
+        execution: if execution < floor { floor } else { execution },
+        state,
+    }
+}

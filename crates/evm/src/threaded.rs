@@ -10,6 +10,7 @@ use core::arch::x86_64::{
 };
 use u256::{slot, Divisor, U256};
 
+use crate::amsterdam::{act, shuffle, Scene};
 use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::gas::{
     CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS, call_cap, call_gas,
@@ -889,6 +890,26 @@ unsafe extern "C" fn op_swap<const N: usize>(
         let old = load(slot);
         store(slot, tos);
         next!(ctx, ip, sp, gas, base, old);
+    }
+}
+
+unsafe extern "C" fn op_shuffle<const OP: u8>(
+    ctx: *mut Ctx,
+    ip: *const ThreadInst,
+    sp: *mut U256,
+    gas: u64,
+    base: *mut U256,
+    tos: __m256i,
+) {
+    unsafe {
+        store(sp.sub(1), tos);
+        match shuffle(OP, ((*ip).imm >> 32) as u8, &mut *base.cast::<[U256; STACK_LIMIT]>(), depth(sp, base)) {
+            Ok(height) => {
+                let sp = base.add(height);
+                next!(ctx, ip, sp, gas, base, load(sp.sub(1)));
+            }
+            Err(reason) => halt(ctx, reason),
+        }
     }
 }
 
@@ -2456,6 +2477,32 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
         }
 
         match op {
+            0xc0..=0xcc => {
+                (frame.pc, frame.sp, frame.gas) = (pc_after as usize, sp, gas);
+                let scene = Scene {
+                    frame: &mut *frame,
+                    stack,
+                    memory: &mut *memory,
+                    return_data,
+                    journal,
+                    env,
+                    spec,
+                    table,
+                    precompiles,
+                    natives,
+                    backdrop,
+                };
+                if let Some(step) = act::<D, P, N, false>(op, scene) {
+                    bail!(step);
+                }
+                (sp, gas) = (frame.sp, frame.gas);
+                sync_mem(ctx, memory);
+            }
+            0x4b => {
+                journal.note_env(ENV_TIMESTAMP);
+                slot::put_low(&mut stack[sp], env.block.slot_number);
+                sp += 1;
+            }
             0x31 => {
                 let address = word_to_address(stack[sp - 1]);
                 let (account, cost, stalled) = reach_h!(sp, &address, 0);
@@ -2712,6 +2759,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                     input_len,
                     return_offset: output_start,
                     return_len: output_len,
+                    founds: false,
                 }));
             }
             0xff => {
@@ -2874,6 +2922,23 @@ fn handler_for(inst: RawInst) -> Handler {
         0x48 => op_basefee,
         0x49 => op_blobhash,
         0x4a => op_host::<0x4a>,
+        0x4b => op_host::<0x4b>,
+        0xc0 => op_host::<0xc0>,
+        0xc1 => op_host::<0xc1>,
+        0xc2 => op_host::<0xc2>,
+        0xc3 => op_host::<0xc3>,
+        0xc4 => op_host::<0xc4>,
+        0xc5 => op_host::<0xc5>,
+        0xc6 => op_host::<0xc6>,
+        0xc7 => op_host::<0xc7>,
+        0xc8 => op_host::<0xc8>,
+        0xc9 => op_host::<0xc9>,
+        0xca => op_host::<0xca>,
+        0xcb => op_host::<0xcb>,
+        0xcc => op_host::<0xcc>,
+        0xe6 => op_shuffle::<0xe6>,
+        0xe7 => op_shuffle::<0xe7>,
+        0xe8 => op_shuffle::<0xe8>,
         0x50 => op_pop,
         0x51 => op_mload,
         0x52 => op_mstore,

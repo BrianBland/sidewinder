@@ -243,10 +243,10 @@ fn rejection_of(error: TxError) -> Rejection {
         TxError::InvalidSignature => Rejection::InvalidSignature,
         TxError::ChainIdMismatch => Rejection::InvalidChainId,
         TxError::GasLimitAboveBlockRemainder | TxError::StateGasAboveBlockRemainder => Rejection::GasAllowanceExceeded,
-        TxError::GasLimitAboveCap | TxError::IntrinsicGasAboveCap => Rejection::GasLimitAboveCap,
+        TxError::GasLimitAboveCap => Rejection::GasLimitAboveCap,
         TxError::FeeCapBelowBaseFee => Rejection::FeeBelowBaseFee,
         TxError::TipAboveFeeCap => Rejection::PriorityAboveMaxFee,
-        TxError::IntrinsicGasAboveLimit => Rejection::IntrinsicGasTooLow,
+        TxError::IntrinsicGasAboveLimit | TxError::IntrinsicGasAboveCap => Rejection::IntrinsicGasTooLow,
         TxError::FloorGasAboveLimit => Rejection::FloorGasTooLow,
         TxError::InitcodeTooLarge => Rejection::InitcodeSizeExceeded,
         TxError::NonceMismatch => Rejection::NonceMismatch,
@@ -297,9 +297,30 @@ pub fn block_context(test: &StateTest, fork: ForkName) -> (BlockContext, Room) {
     (context, room)
 }
 
+fn unsigned(template: &TxTemplate, post: &PostEntry) -> Option<Vec<u8>> {
+    let listed = template.access_lists.iter().any(|list| list.is_some());
+    if listed || template.blob_hashes.is_some() || template.authorizations.is_some() {
+        return None;
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let list = rlp::begin_list(&mut raw);
+    for word in [template.nonce, template.gas_price?, *template.gas_limits.get(post.gas_index)?] {
+        rlp::encode_be_trimmed(&mut raw, &word.to_be_bytes());
+    }
+    rlp::encode_bytes(&mut raw, template.to.as_ref().map_or(&[], |to| to.as_slice()));
+    rlp::encode_be_trimmed(&mut raw, &template.values.get(post.value_index)?.to_be_bytes());
+    rlp::encode_bytes(&mut raw, template.data.get(post.data_index)?);
+    for number in [27, 1, 1] {
+        rlp::encode_u64(&mut raw, number);
+    }
+    rlp::end_list(&mut raw, list);
+    Some(raw)
+}
+
 pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &PostEntry, natives: &N, way: Way) -> Result<Receipt, Rejection> {
     let template = &test.transaction;
-    let raw = match &post.tx_bytes {
+    let built = if post.tx_bytes.is_none() { unsigned(template, post) } else { None };
+    let raw = match post.tx_bytes.as_ref().or(built.as_ref()) {
         Some(raw) => raw.as_slice(),
         None => return Err(Rejection::MalformedField),
     };
@@ -314,7 +335,8 @@ pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &P
     if tx.chain_id.is_some_and(|id| id != test.chain_id) {
         return Err(Rejection::InvalidChainId);
     }
-    let sender = match executor::recover_sender(&tx) {
+    let signer = if built.is_some() { Some(template.sender) } else { executor::recover_sender(&tx) };
+    let sender = match signer {
         Some(sender) if sender == template.sender => sender,
         _ => return Err(Rejection::InvalidSignature),
     };

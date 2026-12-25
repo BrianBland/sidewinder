@@ -1,16 +1,26 @@
 use evm::intrinsic_gas;
 use evm::Address;
+use evm::Authorization;
 use evm::Database;
 use evm::Env;
 use evm::ExitStatus;
 use evm::Fork;
+use evm::IntrinsicGas;
 use evm::Journal;
 use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
+use evm::Opening;
 use evm::Spec;
 use evm::TxEnv;
 use evm::B256;
+use gas::amsterdam_intrinsic;
+use gas::grant;
+use gas::settle;
+use gas::GasUse;
+use gas::Shape;
+use gas::TX_MAX_GAS;
+use gas::TX_MAX_TOTAL_GAS;
 use types::Transaction;
 use types::TxType;
 use u256::U256;
@@ -22,6 +32,7 @@ use crate::listing::apply_authorizations;
 use crate::listing::warm_access_list;
 use crate::paying::settle_gas;
 use crate::transaction::BlockContext;
+use crate::transaction::SignatureRecoverer;
 use crate::transaction::TxOutcome;
 use crate::transaction::TX_GAS_LIMIT_CAP;
 use crate::validity::sender_fault;
@@ -30,31 +41,6 @@ use crate::validity::TxError;
 pub const GAS_PER_BLOB: u64 = 131_072;
 pub const MOST_BLOBS_OF_ONE: usize = 6;
 const VERSIONED_HASH_KZG: u8 = 1;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct GasUse {
-    pub charged: u64,
-    pub execution: u64,
-    pub state: u64,
-}
-
-impl GasUse {
-    pub fn plain(gas: u64) -> GasUse {
-        GasUse { charged: gas, execution: gas, state: 0 }
-    }
-
-    pub fn with(self, more: GasUse) -> GasUse {
-        GasUse {
-            charged: self.charged.saturating_add(more.charged),
-            execution: self.execution.saturating_add(more.execution),
-            state: self.state.saturating_add(more.state),
-        }
-    }
-
-    pub fn of_block(&self) -> u64 {
-        self.execution.max(self.state)
-    }
-}
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Touched {
@@ -169,19 +155,18 @@ pub fn execute_ethereum<D: Database, N: NativeSet>(
     if spec.eip3860_initcode && tx.is_create() && input.len() > spec.max_initcode_size {
         return Err(TxError::InitcodeTooLarge);
     }
-    let intrinsic = intrinsic_gas(
-        spec,
-        input,
-        tx.is_create(),
-        tx.access_list_addresses as u64,
-        tx.access_list_storage_keys as u64,
-        tx.authorization_count as u64,
-    );
+    if spec.amsterdam && tx.gas_limit > TX_MAX_TOTAL_GAS {
+        return Err(TxError::GasLimitAboveCap);
+    }
+    let intrinsic = intrinsic_of(spec, tx, sender);
     if intrinsic.standard > tx.gas_limit {
         return Err(TxError::IntrinsicGasAboveLimit);
     }
     if intrinsic.floor > tx.gas_limit {
         return Err(TxError::FloorGasAboveLimit);
+    }
+    if spec.amsterdam && intrinsic.standard.max(intrinsic.floor) > TX_MAX_GAS {
+        return Err(TxError::IntrinsicGasAboveCap);
     }
     room.admits(spec, tx.gas_limit, blob_gas)?;
     if tx.uses_fee_market() && tx.max_fee_per_gas.lt(tx.max_priority_fee_per_gas) {
@@ -205,24 +190,42 @@ pub fn execute_ethereum<D: Database, N: NativeSet>(
     if !tx.is_create() {
         journal.set_nonce(account, nonce + 1);
     }
-    warm_access_list(journal, tx);
-    let given_back = if tx.tx_type == TxType::Eip7702 { apply_authorizations(journal, context.chain_id, tx) } else { 0 };
     let env = Env { chain_id: context.chain_id, block: context.block.clone(), tx: TxEnv { origin: *sender, gas_price, blob_hashes } };
-    let message = Message { caller: *sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - intrinsic.standard };
-    let result = machine.transact(journal, &env, &context.precompiles, natives, &message);
+    let mut message = Message { caller: *sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - intrinsic.standard };
+    let (result, gas) = if spec.amsterdam {
+        journal.note_account(account);
+        list_accesses(journal, tx);
+        let grant = grant(tx.gas_limit, intrinsic.standard);
+        message.gas_limit = grant.execution;
+        let authorizations = authorizations_of(tx);
+        let opening = Opening { state_gas: grant.state, authorizations: authorizations.as_slice() };
+        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening, &SignatureRecoverer);
+        let gas = settle(tx.gas_limit, intrinsic.floor, result.gas_left, result.state_gas_left, result.state_gas_used, result.gas_refund);
+        (result, gas)
+    } else {
+        warm_access_list(journal, tx);
+        let given_back = if tx.tx_type == TxType::Eip7702 { apply_authorizations(journal, context.chain_id, tx) } else { 0 };
+        let result = machine.transact(journal, &env, &context.precompiles, natives, &message);
+        let refund = given_back as i64 + if result.status == ExitStatus::Success { result.gas_refund } else { 0 };
+        let gas = GasUse::plain(settle_gas(tx.gas_limit, result.gas_left, refund, intrinsic.floor));
+        (result, gas)
+    };
     let success = result.status == ExitStatus::Success;
-    let refund = given_back as i64 + if success { result.gas_refund } else { 0 };
-    let gas = GasUse::plain(settle_gas(tx.gas_limit, result.gas_left, refund, intrinsic.floor));
     let tip = gas_price.sub(base_fee).mul_u64(gas.charged).0;
     let unspent = gas_price.mul_u64(tx.gas_limit - gas.charged).0;
-    let paid = pay(journal, sender, unspent) && (!pays_coinbase || pay(journal, &context.block.coinbase, tip));
-    if !paid {
+    let coinbase = &context.block.coinbase;
+    if result.impossible || !pay(journal, sender, unspent) || (pays_coinbase && !pay(journal, coinbase, tip)) {
         journal.revert(start);
         let _ = journal.take_logs();
+        let _ = journal.take_touches();
         journal.end_tx();
         return Err(TxError::ImpossibleState);
     }
-    let burned = journal.held_account(&context.block.coinbase).is_some_and(|coinbase| journal.account(coinbase).destroyed);
+    if spec.amsterdam {
+        journal.note_address(coinbase);
+        journal.bury();
+    }
+    let burned = !spec.amsterdam && journal.held_account(coinbase).is_some_and(|coinbase| journal.account(coinbase).destroyed);
     let logs = journal.take_logs();
     journal.end_tx();
     let outcome = TxOutcome {
@@ -248,13 +251,49 @@ fn pay<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) -
 }
 
 pub fn take_touched<D: Database>(journal: &mut Journal<D>) -> Touched {
-    let mut touched = Touched::default();
-    for index in 0..journal.account_count() {
-        let account = journal.account(index);
-        touched.accounts.push(account.address);
-        touched.slots.extend(account.slots.iter().map(|slot| (account.address, slot.key)));
+    let (accounts, slots) = journal.take_touches();
+    Touched { accounts, slots }
+}
+
+fn intrinsic_of(spec: &Spec, tx: &Transaction, sender: &Address) -> IntrinsicGas {
+    let (addresses, slots) = (tx.access_list_addresses as u64, tx.access_list_storage_keys as u64);
+    let authorizations = tx.authorization_count as u64;
+    if !spec.amsterdam {
+        return intrinsic_gas(spec, tx.input(), tx.is_create(), addresses, slots, authorizations);
     }
-    touched.accounts.sort();
-    touched.slots.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| if left.1.lt(right.1) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater }));
-    touched
+    let shape = Shape {
+        is_create: tx.is_create(),
+        to_self: tx.to == Some(*sender),
+        moves_value: !tx.value.is_zero(),
+        addresses,
+        slots,
+        authorizations,
+    };
+    amsterdam_intrinsic(tx.input(), &shape)
+}
+
+fn list_accesses<D: Database>(journal: &mut Journal<D>, tx: &Transaction) {
+    let mut entries = tx.access_list();
+    while let Some(entry) = entries.next() {
+        let _ = journal.warm_address(&entry.address);
+        for index in 0..entry.storage_key_count() {
+            journal.list_slot(&entry.address, U256::from_be_bytes(&entry.storage_key(index)));
+        }
+    }
+}
+
+fn authorizations_of(tx: &Transaction) -> Vec<Authorization> {
+    let mut authorizations = Vec::with_capacity(tx.authorization_count);
+    let mut items = tx.authorizations();
+    while let Some(item) = items.next() {
+        authorizations.push(Authorization {
+            chain_id: item.chain_id,
+            address: item.address,
+            nonce: item.nonce,
+            y_parity: item.y_parity,
+            r: U256::from_be_bytes(&item.r),
+            s: U256::from_be_bytes(&item.s),
+        });
+    }
+    authorizations
 }

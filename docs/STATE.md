@@ -20,7 +20,7 @@ Details: [NODE.md](NODE.md).
 - From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. Checked so far: 15.1 million blocks of Base mainnet, through the Canyon and Ecotone transitions, and 19.5 million of Base Sepolia, through Canyon, Ecotone, Fjord, Granite and Holocene.
 
 ### Execution
-- The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
+- The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. So do those of the Amsterdam test release v21.0.3, 16,907 of 16,907. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
 - Speculative parallel execution (`--parallel N`) gives the same result as serial execution on 1,887 captured mainnet blocks (61,477 transactions) with 1 to 31 workers.
 - Contracts that have become warm are decoded once and run on a second interpreter engine: a portable one, which is proved memory-safe, or a direct-threaded one on processors with AVX-512, which is not ([PROOFS.md](PROOFS.md)).
 - Serial execution with prewarm is the flag default (`--parallel 0`).

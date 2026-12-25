@@ -4,7 +4,7 @@ use u256::{
 };
 
 use crate::gas::{
-    COLD_SLOAD, SSTORE_SENTRY, WARM_ACCESS, copy_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
+    CODE_COPY, COLD_SLOAD, SSTORE_SENTRY, WARM_ACCESS, copy_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
 };
 use crate::host::{copy_padded, copy_padded_within, Frame};
 use step::memory::{calldata_word, memory_region};
@@ -202,6 +202,63 @@ impl<'a, D: Database> Desk<'a, D> {
             }
             None => Served::Refused,
         }
+    }
+
+    #[inline]
+    pub fn read_slot(&mut self, key: U256) -> Served {
+        let account = self.frame.account;
+        let slot = match self.journal.held_slot(account, key) {
+            Some(slot) => slot,
+            None if self.journal.slot_stalls(account, key) => return Served::Refused,
+            None => self.journal.fetch_slot(account, key),
+        };
+        self.frame.gas = self.gas;
+        match self.frame.read_slot(self.journal, slot, whole(key)) {
+            Ok(value) => self.out = value,
+            Err(_) => return Served::Broke,
+        }
+        self.gas = self.frame.gas;
+        Served::Done
+    }
+
+    #[inline]
+    pub fn write_slot(&mut self, key: U256, value: U256) -> Served {
+        if self.frame.is_static {
+            return Served::Refused;
+        }
+        if self.gas <= SSTORE_SENTRY {
+            return Served::Broke;
+        }
+        let account = self.frame.account;
+        let slot = match self.journal.held_slot(account, key) {
+            Some(slot) => slot,
+            None if self.journal.slot_stalls(account, key) => return Served::Refused,
+            None => self.journal.fetch_slot(account, key),
+        };
+        self.frame.gas = self.gas;
+        if self.frame.write_slot(self.journal, slot, whole(key), whole(value)).is_err() {
+            return Served::Broke;
+        }
+        self.gas = self.frame.gas;
+        Served::Done
+    }
+
+    pub fn look(&mut self, op: u8, address: U256) -> Served {
+        let account = match self.warm(address) {
+            Some(account) => account,
+            None => return Served::Refused,
+        };
+        self.out = match op {
+            0x31 => self.journal.balance(account),
+            0x3b => {
+                charge!(self, CODE_COPY);
+                U256::from_u64(self.journal.code(account).len() as u64)
+            }
+            _ if self.journal.is_empty(account) => U256::ZERO,
+            _ => U256::from_be_bytes(&self.journal.code_hash(account)),
+        };
+        self.journal.note_account(account);
+        Served::Done
     }
 
     pub fn log(&mut self, topic_count: usize, offset: U256, len: U256, words: &[U256; 4]) -> Served {

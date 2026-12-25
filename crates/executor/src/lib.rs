@@ -21,6 +21,8 @@ mod transaction;
 mod validity;
 
 #[cfg(test)]
+mod amsterdam_tests;
+#[cfg(test)]
 mod simulate_tests;
 #[cfg(test)]
 mod tests;
@@ -29,9 +31,10 @@ mod vectors;
 
 pub use block::{
     block_context, execute_block, system_call, PendingReceipts, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, Progress, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
-    SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
+    SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT, SYSTEM_CALL_STATE_GAS,
 };
-pub use ethereum::{blob_gas_of, execute_ethereum, take_touched, GasUse, Room, Touched, GAS_PER_BLOB, MOST_BLOBS_OF_ONE};
+pub use ethereum::{blob_gas_of, execute_ethereum, take_touched, Room, Touched, GAS_PER_BLOB, MOST_BLOBS_OF_ONE};
+pub use gas::GasUse;
 pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPLOYER_CODE_HASH};
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
 pub use roll::{Prepared, Roll, Senders};

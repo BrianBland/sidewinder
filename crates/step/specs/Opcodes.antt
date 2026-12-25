@@ -27,15 +27,17 @@ in_paris op =
     || among op [ 0xfa, 0xfd, 0xff ]    -- STATICCALL, REVERT, SELFDESTRUCT
 
 -- Shanghai: PUSH0 (EIP-3855). Cancun: BLOBHASH (4844), BLOBBASEFEE (7516), TLOAD and TSTORE (1153), MCOPY (5656).
--- Osaka: CLZ (7939).
-abbrev pub exists : (shanghai cancun clz : Bool) → ℕ → Bool
-exists shanghai cancun clz op =
+-- Osaka: CLZ (7939). Amsterdam: SLOTNUM (7843), and DUPN, SWAPN and EXCHANGE (8024).
+abbrev pub exists : (shanghai cancun clz amsterdam : Bool) → ℕ → Bool
+exists shanghai cancun clz amsterdam op =
     in_paris op
     || (shanghai && eqb op 0x5f)
     || (cancun && among op [ 0x49, 0x4a, 0x5c, 0x5d, 0x5e ])
     || (clz && eqb op 0x1e)
+    || (amsterdam && among op [ 0x4b, 0xe6, 0xe7, 0xe8 ])
 
--- delta. DUPn looks at n items, SWAPn at n + 1, and LOGn takes n topics with an offset and a size.
+-- delta. DUPn looks at n items, SWAPn at n + 1, and LOGn takes n topics with an offset and a size. How far DUPN, SWAPN
+-- and EXCHANGE look says the byte behind them, so the table says 0, and they check the height themselves.
 abbrev pub takes : ℕ → ℕ
 takes op =
     cond (between 0x80 0x8f op) (op - 0x80 + 1)
@@ -59,21 +61,21 @@ adds op =
     cond (between 0x80 0x8f op) (takes op + 1)
     (cond (between 0x90 0x9f op) (takes op)
     (cond (between 0xa0 0xa4 op) 0
-    (cond (among op [ 0x00, 0x37, 0x39, 0x3c, 0x3e, 0x50, 0x52, 0x53, 0x55, 0x56, 0x57, 0x5b, 0x5d, 0x5e, 0xf3, 0xfd, 0xff ]) 0
+    (cond (among op [ 0x00, 0x37, 0x39, 0x3c, 0x3e, 0x50, 0x52, 0x53, 0x55, 0x56, 0x57, 0x5b, 0x5d, 0x5e, 0xe7, 0xe8, 0xf3, 0xfd, 0xff ]) 0
         -- STOP, the copies, POP, MSTORE, MSTORE8, SSTORE, JUMP, JUMPI, JUMPDEST, TSTORE, MCOPY, RETURN, REVERT,
-        -- SELFDESTRUCT
+        -- SELFDESTRUCT, SWAPN, EXCHANGE
     1)))
 
 -- The groups of H.1, and in each the instructions that later EIPs put there.
 abbrev pub W_base : List ℕ
-W_base = [ 0x30, 0x32, 0x33, 0x34, 0x36, 0x38, 0x3a, 0x3d, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4a, 0x50, 0x58, 0x59, 0x5a, 0x5f ]
+W_base = [ 0x30, 0x32, 0x33, 0x34, 0x36, 0x38, 0x3a, 0x3d, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4a, 0x4b, 0x50, 0x58, 0x59, 0x5a, 0x5f ]
     -- ADDRESS, ORIGIN, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE, RETURNDATASIZE, COINBASE, TIMESTAMP, NUMBER,
-    -- PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, BLOBBASEFEE, POP, PC, MSIZE, GAS, PUSH0
+    -- PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, BLOBBASEFEE, SLOTNUM, POP, PC, MSIZE, GAS, PUSH0
 
 abbrev pub W_verylow : List ℕ
-W_verylow = [ 0x01, 0x03, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x35, 0x49, 0x51, 0x52, 0x53 ]
+W_verylow = [ 0x01, 0x03, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x35, 0x49, 0x51, 0x52, 0x53, 0xe6, 0xe7, 0xe8 ]
     -- ADD, SUB, LT, GT, SLT, SGT, EQ, ISZERO, AND, OR, XOR, NOT, BYTE, SHL, SHR, SAR, CALLDATALOAD, BLOBHASH, MLOAD,
-    -- MSTORE, MSTORE8; and PUSH, DUP and SWAP
+    -- MSTORE, MSTORE8, DUPN, SWAPN, EXCHANGE; and PUSH, DUP and SWAP
 
 abbrev pub W_low : List ℕ
 W_low = [ 0x02, 0x04, 0x05, 0x06, 0x07, 0x0b, 0x1e, 0x47 ]    -- MUL, DIV, SDIV, MOD, SMOD, SIGNEXTEND, CLZ, SELFBALANCE
@@ -108,9 +110,14 @@ costs op =
 abbrev pub nothing : OpInfo
 nothing = record { gas = 0; pops = 0; pushes = 0; valid = false }
 
-abbrev pub entry : (shanghai cancun clz : Bool) → ℕ → OpInfo
-entry shanghai cancun clz op =
-    cond (exists shanghai cancun clz op) (record { gas = costs op; pops = takes op; pushes = adds op; valid = true }) nothing
+-- EIP-8038 (Amsterdam): of the price of a creation only the access to the new account is left; the account itself is paid
+-- in state gas.
+abbrev pub cost_in : (amsterdam : Bool) → ℕ → ℕ
+cost_in amsterdam op = cond (amsterdam && among op [ 0xf0, 0xf5 ]) 12000 (costs op)
+
+abbrev pub entry : (shanghai cancun clz amsterdam : Bool) → ℕ → OpInfo
+entry shanghai cancun clz amsterdam op =
+    cond (exists shanghai cancun clz amsterdam op) (record { gas = cost_in amsterdam op; pops = takes op; pushes = adds op; valid = true }) nothing
 
 -- Which of the forks that added instructions a rule set has. CLZ goes by its own switch.
 abbrev pub has_shanghai : Fork → Bool
@@ -129,5 +136,13 @@ has_cancun Prague = true
 has_cancun Osaka = true
 has_cancun Amsterdam = true
 
+abbrev pub has_amsterdam : Fork → Bool
+has_amsterdam Merge = false
+has_amsterdam Shanghai = false
+has_amsterdam Cancun = false
+has_amsterdam Prague = false
+has_amsterdam Osaka = false
+has_amsterdam Amsterdam = true
+
 abbrev pub table_entry : Spec → ℕ → OpInfo
-table_entry rules op = entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz op
+table_entry rules op = entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) op

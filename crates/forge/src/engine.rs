@@ -74,6 +74,7 @@ pub(crate) const FACTS: Facts = Facts {
     base_fee: offset_of!(Env, block.basefee) as i32,
     randomness: offset_of!(Env, block.prevrandao) as i32,
     blob_base_fee: offset_of!(Env, block.blob_basefee) as i32,
+    slot_number: offset_of!(Env, block.slot_number) as i32,
 };
 
 impl Context {
@@ -88,11 +89,15 @@ impl Context {
     }
 }
 
+type Kind = (u64, bool, bool);
+
 struct Contract {
     code: Vec<u8>,
+    source: Vec<u8>,
     len: usize,
     blocks: Analysis,
     clz: bool,
+    amsterdam: bool,
     cells: AtomicUsize,
     heat: Vec<AtomicU16>,
     fates: Vec<AtomicU8>,
@@ -100,16 +105,22 @@ struct Contract {
 }
 
 impl Contract {
-    fn key(&self) -> (u64, bool) {
-        (fingerprint(&self.code[0..self.len]), self.clz)
+    fn source(&self) -> &[u8] {
+        if self.amsterdam { self.source.as_slice() } else { self.code.as_slice() }
+    }
+
+    fn key(&self) -> Kind {
+        (fingerprint(&self.source()[0..self.len]), self.clz, self.amsterdam)
     }
 
     fn again(&self) -> Contract {
         Contract {
             code: self.code.clone(),
+            source: self.source.clone(),
             len: self.len,
             blocks: self.blocks.clone(),
             clz: self.clz,
+            amsterdam: self.amsterdam,
             cells: AtomicUsize::new(0),
             heat: self.heat.iter().map(|heat| AtomicU16::new(heat.load(Ordering::Relaxed) & COUNTED)).collect(),
             fates: self.fates.iter().map(|fate| AtomicU8::new(fate.load(Ordering::Relaxed))).collect(),
@@ -135,7 +146,7 @@ pub struct Tally {
 
 #[derive(Default)]
 struct Registry {
-    known: BTreeMap<(u64, bool), Vec<u32>>,
+    known: BTreeMap<Kind, Vec<u32>>,
     bytes: usize,
 }
 
@@ -293,12 +304,12 @@ impl Engine {
             Ok(registry) => registry,
             Err(_) => return 0,
         };
-        let bytes = &script.code[0..script.len];
-        let key = (fingerprint(bytes), script.clz);
+        let bytes = &if script.amsterdam { script.source } else { script.code }[0..script.len];
+        let key = (fingerprint(bytes), script.clz, script.amsterdam);
         if let Some(handles) = registry.known.get(&key) {
             for handle in handles {
                 if let Some(contract) = self.contract(*handle) {
-                    if contract.code[0..contract.len] == *bytes {
+                    if contract.source()[0..contract.len] == *bytes {
                         return *handle;
                     }
                 }
@@ -317,9 +328,11 @@ impl Engine {
         heat.resize_with(blocks + 1 + room, || AtomicU16::new(0));
         self.enlist(&mut registry, key, Contract {
             code: script.code.to_vec(),
+            source: if script.amsterdam { script.source.to_vec() } else { Vec::new() },
             len: script.len,
             blocks: script.blocks.clone(),
             clz: script.clz,
+            amsterdam: script.amsterdam,
             cells: AtomicUsize::new(0),
             heat,
             fates: (0..=blocks).map(|_| AtomicU8::new(0)).collect(),
@@ -327,8 +340,8 @@ impl Engine {
         })
     }
 
-    fn enlist(&self, registry: &mut Registry, key: (u64, bool), contract: Contract) -> u32 {
-        registry.bytes += contract.code.len() * 2 + contract.heat.len() * 2;
+    fn enlist(&self, registry: &mut Registry, key: Kind, contract: Contract) -> u32 {
+        registry.bytes += contract.code.len() * 2 + contract.source.len() + contract.heat.len() * 2;
         let slot = self.count.fetch_add(1, Ordering::Relaxed);
         let _ = self.contracts[slot as usize].set(contract);
         registry.known.entry(key).or_default().push(slot + 1);
@@ -680,9 +693,11 @@ impl Engine {
             let origin = round(shop.used + DOOR, LINE);
             let plan = Plan {
                 code: contract.code.as_slice(),
+                source: contract.source(),
                 len: contract.len,
                 blocks: &contract.blocks,
                 clz: contract.clz,
+                amsterdam: contract.amsterdam,
                 heat: contract.heat.as_slice(),
                 counted: COUNTED,
                 fates: contract.fates.as_slice(),

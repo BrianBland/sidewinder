@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use crate::amsterdam::{plain_of, FIRST_OUTER};
+
 const ENTRIES: usize = 1 << 16;
 const SCAN_LIMIT: usize = 160;
 const COUNTER_MASK: u64 = 0x07;
@@ -108,6 +110,7 @@ pub fn effect(op: u8) -> (u32, u32) {
         0xf1 | 0xf2 => (7, 1),
         0xf4 | 0xfa => (6, 1),
         0xf5 => (4, 1),
+        FIRST_OUTER..=0xcc => effect(plain_of(op)),
         _ => (0, 0),
     }
 }
@@ -126,7 +129,7 @@ pub fn dead_end_reach(padded: &[u8], len: usize, start: usize) -> Option<u32> {
         height = height.saturating_sub(pops) + pushes;
         match op {
             0xfd | 0xfe => return Some(below),
-            0x00 | 0x55 | 0x57 | 0x5d | 0xf0..=0xf5 | 0xfa | 0xff => return None,
+            0x00 | 0x55 | 0x57 | 0x5d | 0xc5..=0xcc | 0xe6..=0xe8 | 0xf0..=0xf5 | 0xfa | 0xff => return None,
             0x56 => match top {
                 Some(target) => {
                     pc = target;

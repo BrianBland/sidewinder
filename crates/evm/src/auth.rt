@@ -47,7 +47,7 @@ pub fn authorization_digest(chain_id: U256, address: &Address, nonce: u64) -> B2
 }
 
 #[total]
-fn well_formed(chain_id: u64, authorization: &Authorization) -> bool
+pub(crate) fn well_formed(chain_id: u64, authorization: &Authorization) -> bool
     ensures { result ≡ true ↔ specs.WellFormed chain_id authorization.now }
 {
     (authorization.chain_id.is_zero() || authorization.chain_id.eq_u64(chain_id))

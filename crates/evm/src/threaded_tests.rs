@@ -9,7 +9,8 @@ use u256::U256;
 
 const CALLER: u8 = 0x33;
 const POP: u8 = 0x50;
-const LEAVES: [u8; 11] = [0x00, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff, OP_HALT_INVALID_JUMP];
+const LEAVES: [u8; 18] =
+    [0x00, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff, OP_HALT_INVALID_JUMP];
 
 struct Loop {
     code: Vec<u8>,
@@ -44,8 +45,8 @@ impl Loop {
     }
 }
 
-fn plain_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
-    let table = build_table(&Spec::osaka());
+fn plain_loops(spec: &Spec, filler: u8, out: &mut Vec<Vec<u8>>) {
+    let table = build_table(spec);
     for op in 0x01..=0xa4u8 {
         let info = table[op as usize];
         if !info.valid || (0x56..=0x57).contains(&op) || op == 0x5b || (0x60..=0x9f).contains(&op) {
@@ -66,6 +67,12 @@ fn plain_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
     out.push(Loop::new(filler).put(&[0x60, 9, CALLER, POP, POP]).close());
     out.push(Loop::new(filler).put(&[0x60, 9, 0x60, 8, CALLER, POP, POP, POP]).close());
     out.push(Loop::new(filler).put(&[0x68, 1, 2, 3, 4, 5, 6, 7, 8, 9, CALLER, POP, POP]).close());
+}
+
+fn shuffle_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
+    out.push(Loop::new(filler).put(&[0xe6, 128, CALLER, POP, POP]).close());
+    out.push(Loop::new(filler).put(&[0x60, filler, 0xe7, 128, CALLER, POP, POP]).close());
+    out.push(Loop::new(filler).put(&[0xe8, 143 ^ 0x12, CALLER, POP]).close());
 }
 
 fn fused_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
@@ -115,18 +122,25 @@ fn branch_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
 
 #[test]
 fn every_handler_hands_over_without_growing_the_stack() {
-    let mut loops = Vec::new();
-    for filler in [0u8, 0x20] {
-        plain_loops(filler, &mut loops);
-        fused_loops(filler, &mut loops);
-        branch_loops(filler, &mut loops);
-    }
-    let spec = Spec::osaka();
-    let table = build_table(&spec);
     let mut met = [false; 256];
-    for code in &loops {
-        for inst in &Bytecode::new(code).program(&table, spec.fork).2.plain {
-            met[inst.op as usize] = true;
+    let mut runs: Vec<(Spec, Vec<u8>)> = Vec::new();
+    for spec in [Spec::osaka(), Spec::amsterdam()] {
+        let mut loops = Vec::new();
+        for filler in [0u8, 0x20] {
+            plain_loops(&spec, filler, &mut loops);
+            if spec.amsterdam {
+                shuffle_loops(filler, &mut loops);
+            } else {
+                fused_loops(filler, &mut loops);
+                branch_loops(filler, &mut loops);
+            }
+        }
+        let table = build_table(&spec);
+        for code in loops {
+            for inst in &Bytecode::new(&code).program(&table, spec.fork).2.plain {
+                met[inst.op as usize] = true;
+            }
+            runs.push((spec, code));
         }
     }
     let invalid = op_invalid as usize;
@@ -135,11 +149,11 @@ fn every_handler_hands_over_without_growing_the_stack() {
         assert!(met[op as usize] || !known || LEAVES.contains(&op), "no loop reaches {op:#x}");
     }
     std::thread::scope(|scope| {
-        for share in loops.chunks(loops.len().div_ceil(8)) {
+        for share in runs.chunks(runs.len().div_ceil(8)) {
             let narrow = std::thread::Builder::new().stack_size(256 << 10);
             let run = narrow.spawn_scoped(scope, move || {
-                for code in share {
-                    let end = run_case(&single(spec, code.clone(), 20_000_000), Choice::Engine, 0);
+                for (spec, code) in share {
+                    let end = run_case(&single(*spec, code.clone(), 20_000_000), Choice::Engine, 0);
                     assert_eq!(end.status, format!("{:?}", ExitStatus::Halt(HaltReason::OutOfGas)), "{code:02x?}");
                 }
             });

@@ -140,6 +140,11 @@ served!(17, log3, true, |desk, _f, _s, at| desk.log(3, at(0), at(1), &[at(2), at
 served!(18, log4, true, |desk, _f, _s, at| desk.log(4, at(0), at(1), &[at(2), at(3), at(4), at(5)]));
 served!(19, input_word, false, |desk, _f, _s, at| desk.input_word(at(0)));
 served!(20, grow, true, |desk, first, second, _at| desk.grow(first, second));
+served!(21, read_slot, false, |desk, _f, _s, at| desk.read_slot(at(0)));
+served!(22, write_slot, false, |desk, _f, _s, at| desk.write_slot(at(0), at(1)));
+served!(23, look_balance, false, |desk, _f, _s, at| desk.look(0x31, at(0)));
+served!(24, look_code_size, false, |desk, _f, _s, at| desk.look(0x3b, at(0)));
+served!(25, look_code_hash, false, |desk, _f, _s, at| desk.look(0x3f, at(0)));
 
 macro_rules! table {
     ($($of:tt)*) => {
@@ -183,6 +188,11 @@ macro_rules! table {
             smod_by,
             mulmod_by,
             fits,
+            read_slot::door $($of)*,
+            write_slot::door $($of)*,
+            look_balance::door $($of)*,
+            look_code_size::door $($of)*,
+            look_code_hash::door $($of)*,
         ]
     };
 }
@@ -236,6 +246,11 @@ pub unsafe fn serve<D: Database>(which: u32, context: *mut Context, first: u64, 
             log4::WHICH => log4::run::<D>(context, first, second),
             input_word::WHICH => input_word::run::<D>(context, first, second),
             grow::WHICH => grow::run::<D>(context, first, second),
+            read_slot::WHICH => read_slot::run::<D>(context, first, second),
+            write_slot::WHICH => write_slot::run::<D>(context, first, second),
+            look_balance::WHICH => look_balance::run::<D>(context, first, second),
+            look_code_size::WHICH => look_code_size::run::<D>(context, first, second),
+            look_code_hash::WHICH => look_code_hash::run::<D>(context, first, second),
             _ => unreachable!(),
         }
     }

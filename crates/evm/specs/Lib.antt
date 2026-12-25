@@ -336,6 +336,10 @@ emptied a = record a {
 abbrev pub settled : Account → Account
 settled a = cond (a.destroyed || is_empty a.info) (emptied a) (record a { touched = false; exists = true })
 
+-- EIP-8246: an account that is destroyed and still has a balance is not removed.
+abbrev pub spared : Account → Account
+spared a = record a { destroyed = false }
+
 abbrev pub marks : List Undo → List ℕ
 marks [] = []
 marks (Touched i ∷ rest) = i ∷ marks rest

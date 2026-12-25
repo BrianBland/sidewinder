@@ -121,6 +121,22 @@ pub struct IntrinsicGas {
 }
 
 #[total]
+pub fn count_zeros(input: &[u8]) -> u64
+    ensures most { result ≤ length input.now }
+    ensures tokens { result + 4 * (length input.now - result) ≡ specs.tokens input.now }
+{
+    let mut zero_bytes: u64 = 0;
+    let mut index: usize = 0;
+    while index < input.len() {
+        if input[index] == 0 {
+            zero_bytes += 1;
+        }
+        index += 1;
+    }
+    zero_bytes
+}
+
+#[total]
 pub fn intrinsic_gas(
     spec: &Spec,
     input: &[u8],
@@ -139,14 +155,7 @@ pub fn intrinsic_gas(
             (specs.floor input.now spec.now.eip7623_calldata_floor)
     }
 {
-    let mut zero_bytes: u64 = 0;
-    let mut index: usize = 0;
-    while index < input.len() {
-        if input[index] == 0 {
-            zero_bytes += 1;
-        }
-        index += 1;
-    }
+    let zero_bytes = count_zeros(input);
     macro_rules! prices {
         ($width:ty) => {{
             let nonzero_bytes = (input.len() as $width) - zero_bytes as $width;

@@ -15,9 +15,11 @@ pub enum Touch {
 pub struct Script<'a> {
     pub handle: &'a AtomicU64,
     pub code: &'a [u8],
+    pub source: &'a [u8],
     pub len: usize,
     pub blocks: &'a Analysis,
     pub clz: bool,
+    pub amsterdam: bool,
 }
 
 pub struct Flight<'a> {

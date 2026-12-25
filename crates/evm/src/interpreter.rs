@@ -2,6 +2,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use u256::{slot, U256};
 
+use crate::amsterdam::{act, is_outer, shuffle, Scene, OPERAND};
 use crate::analysis::JUMPDEST_FLAG;
 use crate::branch::observe;
 use crate::control::{enter, land};
@@ -291,9 +292,11 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     let script = Script {
         handle: code_handle.native(spec.fork).unwrap_or(&spare),
         code,
+        source: code_handle.padded(),
         len: code_handle.len(),
         blocks,
         clz: spec.eip7939_clz,
+        amsterdam: spec.amsterdam,
     };
     let mut handle: u32 = 0;
     let mut flying: u32 = 0;
@@ -528,6 +531,36 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
             0x4a => {
                 journal.note_env(ENV_BLOB_BASEFEE);
                 push!(stack, sp, env.block.blob_basefee);
+            }
+            0x4b if spec.amsterdam => {
+                journal.note_env(ENV_TIMESTAMP);
+                push_low!(stack, sp, env.block.slot_number);
+            }
+            OPERAND if spec.amsterdam => {}
+            0xe6..=0xe8 if spec.amsterdam => match shuffle(op, code_handle.padded()[pc], stack, sp) {
+                Ok(height) => sp = height,
+                Err(reason) => return Step::Halt(reason),
+            },
+            _ if spec.amsterdam && is_outer(op) => {
+                (frame.pc, frame.sp, frame.gas) = (pc, sp, gas);
+                let scene = Scene {
+                    frame: &mut *frame,
+                    stack: &mut *stack,
+                    memory: &mut *memory,
+                    return_data,
+                    journal: &mut *journal,
+                    env,
+                    spec,
+                    table,
+                    precompiles,
+                    natives,
+                    backdrop: &mut *backdrop,
+                };
+                if let Some(step) = act::<D, P, N, LEARN>(op, scene) {
+                    return step;
+                }
+                (sp, gas) = (frame.sp, frame.gas);
+                open!(compiled, opening, gas, sp, pc, blocks);
             }
             0x54 => {
                 let key = peek(stack, sp, 1);
@@ -788,6 +821,7 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                         input_len,
                         return_offset: output_start,
                         return_len: output_len,
+                    founds: false,
                     })
                 );
             }

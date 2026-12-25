@@ -47,6 +47,7 @@ impl Bytecode {
                 program_clz: OnceLock::new(),
                 merge: OnceLock::new(),
                 shanghai: OnceLock::new(),
+                amsterdam: OnceLock::new(),
                 identity: OnceLock::new(),
                 heat: AtomicU32::new(0),
                 native: AtomicU64::new(0),

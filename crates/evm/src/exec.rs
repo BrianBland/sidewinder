@@ -1,5 +1,6 @@
 use u256::{slot, U256};
 
+use crate::amsterdam::{act, shuffle, Scene};
 use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
 use crate::gas::{
     CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS, call_cap, call_gas,
@@ -743,6 +744,23 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 journal.note_env(ENV_BLOB_BASEFEE);
                 push!(stack, sp, env.block.blob_basefee);
             }
+            0x4b => {
+                journal.note_env(ENV_TIMESTAMP);
+                poke_low(stack, sp, 0, env.block.slot_number);
+                sp = sp.wrapping_add(1);
+            }
+            0xe6..=0xe8 => match shuffle(inst.op, inst.aux, stack, sp) {
+                Ok(height) => sp = height,
+                Err(reason) => return Step::Halt(reason),
+            },
+            0xc0..=0xcc => {
+                (frame.pc, frame.sp, frame.gas) = (inst.pc_after as usize, sp, gas);
+                let scene = Scene { frame, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop };
+                if let Some(step) = act::<D, P, N, false>(inst.op, scene) {
+                    return step;
+                }
+                (sp, gas) = (frame.sp, frame.gas);
+            }
             0x50 => {
                 sp = sp.wrapping_sub(1);
             }
@@ -1002,7 +1020,8 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                         input_offset: input_start,
                         input_len,
                         return_offset: output_start,
-                        return_len: output_len,
+                    return_len: output_len,
+                    founds: false,
                     })
                 );
             }

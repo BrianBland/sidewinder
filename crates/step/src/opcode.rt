@@ -18,6 +18,12 @@ const fn known(gas: u16, pops: u8, pushes: u8) -> OpInfo {
     OpInfo { gas, pops, pushes, valid: true }
 }
 
+const SLOTNUM: OpInfo = known(2, 0, 1);
+const DUPN: OpInfo = known(3, 0, 1);
+const SWAPN: OpInfo = known(3, 0, 0);
+const CREATE: OpInfo = known(12000, 3, 1);
+const CREATE2: OpInfo = known(12000, 4, 1);
+
 const fn info(op: u8) -> OpInfo {
     match op {
         0x00 => known(0, 0, 0),
@@ -76,10 +82,11 @@ pub fn build_table(spec: &Spec) -> [OpInfo; 256]
     ensures size { length result ≡ 256 }
     ensures each { (op : ℕ) → op < 256 → get_elem? result op ≡ Some (specs.table_entry spec.now op) }
 {
-    let (shanghai, cancun) = match spec.fork {
-        Fork::Merge => (false, false),
-        Fork::Shanghai => (true, false),
-        Fork::Cancun | Fork::Prague | Fork::Osaka | Fork::Amsterdam => (true, true),
+    let (shanghai, cancun, amsterdam) = match spec.fork {
+        Fork::Merge => (false, false, false),
+        Fork::Shanghai => (true, false, false),
+        Fork::Cancun | Fork::Prague | Fork::Osaka => (true, true, false),
+        Fork::Amsterdam => (true, true, true),
     };
     let mut table = EVERY;
     if !spec.eip7939_clz {
@@ -94,6 +101,14 @@ pub fn build_table(spec: &Spec) -> [OpInfo; 256]
         table[0x5c] = ABSENT;
         table[0x5d] = ABSENT;
         table[0x5e] = ABSENT;
+    }
+    if amsterdam {
+        table[0x4b] = SLOTNUM;
+        table[0xe6] = DUPN;
+        table[0xe7] = SWAPN;
+        table[0xe8] = SWAPN;
+        table[0xf0] = CREATE;
+        table[0xf5] = CREATE2;
     }
     table
 }

@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use u256::U256;
 
 pub use crate::database::Database;
+use crate::amsterdam::{reading_table, rendered};
 use crate::analysis::{analyze, without_unknown, Analysis};
 use crate::opcode::OpInfo;
 use crate::program::{compile, Program};
@@ -76,6 +77,7 @@ struct Image {
     program_clz: OnceLock<Program>,
     merge: OnceLock<Box<Elder>>,
     shanghai: OnceLock<Box<Elder>>,
+    amsterdam: OnceLock<Box<Elder>>,
     identity: OnceLock<u64>,
     heat: AtomicU32,
     native: AtomicU64,
@@ -84,11 +86,11 @@ struct Image {
 
 impl Image {
     fn elder_bytes(&self) -> usize {
-        [&self.merge, &self.shanghai].into_iter().filter_map(|elder| elder.get()).map(|elder| elder.padded.len() * 2).sum()
+        [&self.merge, &self.shanghai, &self.amsterdam].into_iter().filter_map(|elder| elder.get()).map(|elder| elder.padded.len() * 2).sum()
     }
 
     fn program_bytes(&self) -> usize {
-        let elders = [&self.merge, &self.shanghai].into_iter().filter_map(|elder| elder.get()).map(|elder| &elder.program);
+        let elders = [&self.merge, &self.shanghai, &self.amsterdam].into_iter().filter_map(|elder| elder.get()).map(|elder| &elder.program);
         let programs = [&self.program, &self.program_clz].into_iter().chain(elders);
         programs.filter_map(|program| program.get()).map(|program| program.heap_bytes()).sum()
     }
@@ -130,7 +132,8 @@ impl Bytecode {
 
     pub fn analyzed(&self) -> bool {
         let image = &self.image;
-        image.analysis.get().is_some() || image.analysis_clz.get().is_some() || image.shanghai.get().is_some() || image.merge.get().is_some()
+        let elders = [&image.merge, &image.shanghai, &image.amsterdam];
+        image.analysis.get().is_some() || image.analysis_clz.get().is_some() || elders.into_iter().any(|elder| elder.get().is_some())
     }
 
     pub fn decoded(&self) -> bool {
@@ -147,8 +150,12 @@ impl Bytecode {
 
     pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis) {
         let cell = match fork {
-            Fork::Osaka | Fork::Amsterdam => &self.image.analysis_clz,
+            Fork::Osaka => &self.image.analysis_clz,
             Fork::Prague | Fork::Cancun => &self.image.analysis,
+            Fork::Amsterdam => {
+                let elder = self.renewed(table);
+                return (elder.padded.as_slice(), &elder.analysis);
+            }
             Fork::Shanghai => return self.elder(&self.image.shanghai, table),
             Fork::Merge => return self.elder(&self.image.merge, table),
         };
@@ -161,10 +168,14 @@ impl Bytecode {
 
     pub(crate) fn program_if_ready(&self, fork: Fork) -> Option<(&Analysis, &Program)> {
         match fork {
-            Fork::Osaka | Fork::Amsterdam => Some((self.image.analysis_clz.get()?, self.image.program_clz.get()?)),
+            Fork::Osaka => Some((self.image.analysis_clz.get()?, self.image.program_clz.get()?)),
             Fork::Prague | Fork::Cancun => Some((self.image.analysis.get()?, self.image.program.get()?)),
             Fork::Shanghai => {
                 let elder = self.image.shanghai.get()?;
+                Some((&elder.analysis, elder.program.get()?))
+            }
+            Fork::Amsterdam => {
+                let elder = self.image.amsterdam.get()?;
                 Some((&elder.analysis, elder.program.get()?))
             }
             Fork::Merge => {
@@ -176,15 +187,20 @@ impl Bytecode {
 
     pub(crate) fn program(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis, &Program) {
         match fork {
-            Fork::Osaka | Fork::Amsterdam => {
+            Fork::Osaka => {
                 let analysis = self.image.analysis_clz.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table));
-                let prog = self.image.program_clz.get_or_init(|| compile(self.image.padded.as_slice(), self.image.len, table, analysis));
+                let prog = self.image.program_clz.get_or_init(|| compile(self.image.padded.as_slice(), self.image.padded.as_slice(), self.image.len, table, analysis));
                 (self.image.padded.as_slice(), analysis, prog)
             }
             Fork::Prague | Fork::Cancun => {
                 let analysis = self.image.analysis.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table));
-                let prog = self.image.program.get_or_init(|| compile(self.image.padded.as_slice(), self.image.len, table, analysis));
+                let prog = self.image.program.get_or_init(|| compile(self.image.padded.as_slice(), self.image.padded.as_slice(), self.image.len, table, analysis));
                 (self.image.padded.as_slice(), analysis, prog)
+            }
+            Fork::Amsterdam => {
+                let elder = self.renewed(table);
+                let (text, raw, analysis) = (elder.padded.as_slice(), self.image.padded.as_slice(), &elder.analysis);
+                (text, analysis, elder.program.get_or_init(|| compile(text, raw, self.image.len, &reading_table(table), analysis)))
             }
             Fork::Shanghai => self.elder_program(&self.image.shanghai, table),
             Fork::Merge => self.elder_program(&self.image.merge, table),
@@ -193,8 +209,9 @@ impl Bytecode {
 
     pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU64> {
         match fork {
-            Fork::Osaka | Fork::Amsterdam => Some(&self.image.native_clz),
+            Fork::Osaka => Some(&self.image.native_clz),
             Fork::Prague | Fork::Cancun => Some(&self.image.native),
+            Fork::Amsterdam => Some(&self.image.amsterdam.get()?.native),
             Fork::Shanghai => Some(&self.image.shanghai.get()?.native),
             Fork::Merge => Some(&self.image.merge.get()?.native),
         }
@@ -210,6 +227,14 @@ impl Bytecode {
         (elder.padded.as_slice(), &elder.analysis)
     }
 
+    fn renewed(&self, table: &[OpInfo; 256]) -> &Elder {
+        self.image.amsterdam.get_or_init(|| {
+            let padded = rendered(self.image.padded.as_slice(), self.image.len, table);
+            let analysis = analyze(padded.as_slice(), self.image.len, &reading_table(table));
+            Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
+        })
+    }
+
     #[cold]
     fn elder_program<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> (&'a [u8], &'a Analysis, &'a Program) {
         let elder = cell.get_or_init(|| {
@@ -217,7 +242,7 @@ impl Bytecode {
             let analysis = analyze(padded.as_slice(), self.image.len, table);
             Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
         });
-        let prog = elder.program.get_or_init(|| compile(elder.padded.as_slice(), self.image.len, table, &elder.analysis));
+        let prog = elder.program.get_or_init(|| compile(elder.padded.as_slice(), self.image.padded.as_slice(), self.image.len, table, &elder.analysis));
         (elder.padded.as_slice(), &elder.analysis, prog)
     }
 

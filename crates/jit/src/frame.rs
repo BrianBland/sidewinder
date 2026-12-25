@@ -73,7 +73,12 @@ pub const HELP_SDIV_BY: usize = 35;
 pub const HELP_SMOD_BY: usize = 36;
 pub const HELP_MULMOD_BY: usize = 37;
 pub const HELP_FITS: usize = 38;
-pub const HELPER_COUNT: usize = 39;
+pub const HELP_READ_SLOT: usize = 39;
+pub const HELP_WRITE_SLOT: usize = 40;
+pub const HELP_LOOK_BALANCE: usize = 41;
+pub const HELP_LOOK_CODE_SIZE: usize = 42;
+pub const HELP_LOOK_CODE_HASH: usize = 43;
+pub const HELPER_COUNT: usize = 44;
 
 #[derive(Clone, Copy)]
 pub struct Facts {
@@ -90,4 +95,5 @@ pub struct Facts {
     pub base_fee: i32,
     pub randomness: i32,
     pub blob_base_fee: i32,
+    pub slot_number: i32,
 }
