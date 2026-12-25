@@ -10,9 +10,10 @@ pub enum ForkName {
     Cancun,
     Prague,
     Osaka,
+    Amsterdam,
 }
 
-pub const FORKS: usize = 5;
+pub const FORKS: usize = 6;
 
 impl ForkName {
     pub fn from(&self, first: ForkName) -> bool {
@@ -26,6 +27,7 @@ impl ForkName {
             ForkName::Cancun => 2,
             ForkName::Prague => 3,
             ForkName::Osaka => 4,
+            ForkName::Amsterdam => 5,
         }
     }
 
@@ -36,6 +38,7 @@ impl ForkName {
             ForkName::Cancun => "Cancun",
             ForkName::Prague => "Prague",
             ForkName::Osaka => "Osaka",
+            ForkName::Amsterdam => "Amsterdam",
         }
     }
 
@@ -54,6 +57,9 @@ impl ForkName {
         }
         if same_bytes(label, b"Osaka") {
             return Some(ForkName::Osaka);
+        }
+        if same_bytes(label, b"Amsterdam") {
+            return Some(ForkName::Amsterdam);
         }
         None
     }
@@ -75,6 +81,7 @@ pub struct FixtureEnv {
     pub basefee: U256,
     pub prevrandao: B256,
     pub excess_blob_gas: U256,
+    pub slot_number: u64,
 }
 
 pub struct AccessEntry {
@@ -131,6 +138,7 @@ pub struct StateTest {
     pub pre: Vec<AccountState>,
     pub transaction: TxTemplate,
     pub posts: Vec<PostEntry>,
+    pub skipped: Vec<(Vec<u8>, usize)>,
     pub chain_id: u64,
     pub blob_schedules: [Option<BlobSchedule>; FORKS],
 }
@@ -397,7 +405,11 @@ fn decode_env(value: &Value) -> Result<FixtureEnv, &'static str> {
         Ok(None) => U256::ZERO,
         Err(error) => return Err(error),
     };
-    Ok(FixtureEnv { coinbase, gas_limit, number, timestamp, basefee, prevrandao, excess_blob_gas })
+    let slot_number = match value.get(b"slotNumber") {
+        Some(_) => required_small(value, b"slotNumber")?,
+        None => 0,
+    };
+    Ok(FixtureEnv { coinbase, gas_limit, number, timestamp, basefee, prevrandao, excess_blob_gas, slot_number })
 }
 
 fn decode_words(parent: &Value, key: &[u8]) -> Result<Vec<U256>, &'static str> {
@@ -742,6 +754,7 @@ fn decode_test(value: &Value) -> Result<StateTest, &'static str> {
         None => return Err("missing transaction"),
     };
     let mut posts: Vec<PostEntry> = Vec::new();
+    let mut skipped: Vec<(Vec<u8>, usize)> = Vec::new();
     match value.get(b"post") {
         Some(found) => {
             let mut cursor = found.iter_object();
@@ -768,7 +781,7 @@ fn decode_test(value: &Value) -> Result<StateTest, &'static str> {
                             }
                         }
                     }
-                    None => {}
+                    None => skipped.push((label.as_str_raw().unwrap_or_default().to_vec(), entries.len())),
                 }
             }
         }
@@ -815,7 +828,7 @@ fn decode_test(value: &Value) -> Result<StateTest, &'static str> {
         }
         None => {}
     }
-    Ok(StateTest { env, pre, transaction, posts, chain_id, blob_schedules })
+    Ok(StateTest { env, pre, transaction, posts, skipped, chain_id, blob_schedules })
 }
 
 pub fn decode_fixture_file(input: &[u8]) -> Result<Vec<DecodedTest>, &'static str> {

@@ -74,7 +74,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
             Some(spec) => spec,
             None => return Err(TxError::UnsupportedFork),
         };
-        let context = BlockContext { chain_id: config.chain_id, fork, spec, block, precompiles: BasePrecompiles::new(fork), l1_info: None };
+        let context = BlockContext { chain_id: config.chain_id, fork, spec, block, precompiles: BasePrecompiles::new(fork), l1_info: None, ethereum: false };
         Ok(Simulator { context, natives, machine: Machine::new(spec), journal: Journal::new(db) })
     }
 

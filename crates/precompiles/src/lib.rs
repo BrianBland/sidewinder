@@ -36,6 +36,8 @@ pub const RIPEMD160_WORD_GAS: u64 = 120;
 pub const IDENTITY_BASE_GAS: u64 = 15;
 pub const IDENTITY_WORD_GAS: u64 = 3;
 
+const ETHEREUM_EPOCH: u8 = 0x80;
+
 #[derive(Clone, Copy)]
 pub struct BasePrecompiles {
     kzg: bool,
@@ -128,6 +130,28 @@ impl BasePrecompiles {
             pairing_rules,
             bls_limits,
             epoch: fork.rank(),
+            remembers: true,
+        }
+    }
+
+    pub fn ethereum(fork: evm::Fork) -> BasePrecompiles {
+        let (rank, kzg, bls, osaka) = match fork {
+            evm::Fork::Merge => (0, false, false, false),
+            evm::Fork::Shanghai => (1, false, false, false),
+            evm::Fork::Cancun => (2, true, false, false),
+            evm::Fork::Prague => (3, true, true, false),
+            evm::Fork::Osaka => (4, true, true, true),
+            evm::Fork::Amsterdam => (5, true, true, true),
+        };
+        BasePrecompiles {
+            kzg,
+            bls,
+            p256: osaka,
+            p256_pricing: p256::Pricing::Azul,
+            modexp_rules: if osaka { modexp::Rules::Osaka } else { modexp::Rules::Berlin },
+            pairing_rules: bn254::Rules::Uncapped,
+            bls_limits: bls12_381::PRAGUE_LIMITS,
+            epoch: ETHEREUM_EPOCH + rank,
             remembers: true,
         }
     }

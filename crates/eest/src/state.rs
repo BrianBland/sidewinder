@@ -3,6 +3,7 @@ use std::hash::BuildHasher;
 use std::rc::Rc;
 use u256::U256;
 
+use executor::AccountWrite;
 use evm::{AccountInfo, Address, Bytecode, Database, Glimpse, StateDiff, B256, KECCAK_EMPTY};
 
 use crate::fixture::AccountState;
@@ -180,6 +181,28 @@ impl MemoryState {
                 at += 1;
             }
             index += 1;
+        }
+    }
+}
+
+impl MemoryState {
+    pub fn write(&mut self, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) {
+        for (_, code) in codes {
+            self.insert_code(code.as_slice());
+        }
+        for write in writes {
+            let position = self.ensure(&write.address);
+            if write.cleared {
+                self.clear_storage(position);
+            }
+            let account = &mut self.accounts[position];
+            account.info.balance = write.balance.unwrap_or(account.info.balance);
+            account.info.nonce = write.nonce.unwrap_or(account.info.nonce);
+            account.info.code_hash = write.code.unwrap_or(account.info.code_hash);
+            account.live = !account.info.is_empty();
+            for slot in &write.storage {
+                self.set_slot(position, slot.key, slot.value);
+            }
         }
     }
 }

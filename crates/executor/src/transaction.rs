@@ -88,6 +88,21 @@ pub struct BlockContext {
     pub block: BlockEnv,
     pub precompiles: BasePrecompiles,
     pub l1_info: Option<L1BlockInfo>,
+    pub ethereum: bool,
+}
+
+impl BlockContext {
+    pub fn ethereum(chain_id: u64, spec: Spec, block: BlockEnv) -> BlockContext {
+        BlockContext {
+            chain_id,
+            fork: Fork::Bedrock,
+            spec,
+            block,
+            precompiles: BasePrecompiles::ethereum(spec.fork),
+            l1_info: None,
+            ethereum: true,
+        }
+    }
 }
 
 pub use crate::fees::FeeCredits;

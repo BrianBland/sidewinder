@@ -1,5 +1,5 @@
 from Rattle.step.types use opcode-OpInfo as OpInfo
-from Rattle.gas.types use Cancun, Merge, Osaka, Prague, Shanghai, spec-Fork as Fork, spec-Spec as Spec
+from Rattle.gas.types use Amsterdam, Cancun, Merge, Osaka, Prague, Shanghai, spec-Fork as Fork, spec-Spec as Spec
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 
@@ -119,6 +119,7 @@ has_shanghai Shanghai = true
 has_shanghai Cancun = true
 has_shanghai Prague = true
 has_shanghai Osaka = true
+has_shanghai Amsterdam = true
 
 abbrev pub has_cancun : Fork → Bool
 has_cancun Merge = false
@@ -126,6 +127,7 @@ has_cancun Shanghai = false
 has_cancun Cancun = true
 has_cancun Prague = true
 has_cancun Osaka = true
+has_cancun Amsterdam = true
 
 abbrev pub table_entry : Spec → ℕ → OpInfo
 table_entry rules op = entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz op

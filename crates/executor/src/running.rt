@@ -48,6 +48,7 @@ pub(crate) fn env_for(context: &BlockContext, origin: &Address, gas_price: U256)
             basefee: block.basefee,
             prevrandao: block.prevrandao,
             blob_basefee: block.blob_basefee,
+            slot_number: block.slot_number,
         },
         tx: TxEnv { origin: *origin, gas_price, blob_hashes: Vec::new() },
     }

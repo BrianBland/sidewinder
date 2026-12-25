@@ -293,7 +293,12 @@ fn reason_for(error: TxError) -> RejectReason {
         TxError::InsufficientFunds => RejectReason::InsufficientFunds,
         TxError::EmptyAuthorizationList => RejectReason::Invalid,
         TxError::AuthorizationCreate => RejectReason::Invalid,
-        TxError::MissingL1Info => RejectReason::Unexecutable,
+        TxError::MissingL1Info | TxError::ImpossibleState | TxError::SystemCallWithoutCode | TxError::SystemCallFailed => RejectReason::Unexecutable,
+        TxError::BlobCreate | TxError::NoBlobs | TxError::TooManyBlobs | TxError::BlobVersion => RejectReason::Invalid,
+        TxError::BlobFeeBelowBaseFee => RejectReason::FeeCapBelowBaseFee,
+        TxError::BlobGasAboveBlockRemainder | TxError::StateGasAboveBlockRemainder => RejectReason::BlockGasLimit,
+        TxError::FloorGasAboveLimit => RejectReason::IntrinsicGas,
+        TxError::IntrinsicGasAboveCap => RejectReason::GasLimitAboveCap,
     }
 }
 

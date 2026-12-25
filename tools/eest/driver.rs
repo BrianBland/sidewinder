@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use eest::{decode_fixture_file, explain_state, run_post, ForkName, PostEntry, StateTest};
+use eest::{decode_fixture_file, explain_state, run_post_by, ForkName, PostEntry, StateTest, Way};
 use evm::NoNatives;
 use forge::{Compiled, Engine};
 
@@ -14,15 +14,15 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn run_one(test: &StateTest, post: &PostEntry, explain: bool, haze: u64, engine: Option<&'static Engine>) -> (bool, String) {
+fn run_one(way: Way, test: &StateTest, post: &PostEntry, explain: bool, haze: u64, engine: Option<&'static Engine>) -> (bool, String) {
     let outcome = match engine {
-        Some(engine) => run_post(test, post, haze, &Compiled { inner: NoNatives, engine: Some(engine) }),
-        None => run_post(test, post, haze, &NoNatives),
+        Some(engine) => run_post_by(way, test, post, haze, &Compiled { inner: NoNatives, engine: Some(engine) }),
+        None => run_post_by(way, test, post, haze, &NoNatives),
     };
     let mut detail = String::new();
     match &outcome.result {
         Ok(receipt) => {
-            detail.push_str(&format!("status={:?} gas_used={}", receipt.status, receipt.gas_used));
+            detail.push_str(&format!("success={} gas={:?}", receipt.success, receipt.gas));
         }
         Err(rejection) => {
             detail.push_str(&format!("rejected={}", rejection.label()));
@@ -51,6 +51,7 @@ fn run_one(test: &StateTest, post: &PostEntry, explain: bool, haze: u64, engine:
 fn main() {
     let mut explain = false;
     let mut haze: u64 = 0;
+    let mut way = Way::Direct;
     let mut engine: Option<&'static Engine> = None;
     let mut only: Option<String> = None;
     let mut fork_filter: Option<ForkName> = None;
@@ -61,6 +62,13 @@ fn main() {
             explain = true;
         } else if arg == "--haze" {
             haze = args.next().and_then(|seed| seed.parse().ok()).unwrap();
+        } else if arg == "--way" {
+            way = match args.next().as_deref() {
+                Some("direct") => Way::Direct,
+                Some("absolute") => Way::Absolute,
+                Some("committed") => Way::Committed,
+                other => panic!("--way {other:?}: not one of direct, absolute, committed"),
+            };
         } else if arg == "--jit" {
             let threshold = args.next().and_then(|text| text.parse().ok()).unwrap();
             engine = Engine::new(512 << 20, threshold).map(|engine| &*Box::leak(Box::new(engine)));
@@ -106,6 +114,9 @@ fn main() {
                     continue;
                 }
             };
+            for (label, cases) in &test.skipped {
+                writeln!(out, "S\t{}\t{}", String::from_utf8_lossy(label), cases).unwrap();
+            }
             let mut ordinals = [0usize; eest::FORKS];
             for post in &test.posts {
                 let ordinal = ordinals[post.fork.ordinal()];
@@ -115,7 +126,7 @@ fn main() {
                         continue;
                     }
                 }
-                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(test, post, explain, haze, engine)));
+                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(way, test, post, explain, haze, engine)));
                 let (passed, detail) = match attempt {
                     Ok(found) => found,
                     Err(payload) => {

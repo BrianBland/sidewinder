@@ -746,6 +746,7 @@ fn surroundings() -> Env {
             basefee: U256::from_u64(7),
             prevrandao: [0x5a; 32],
             blob_basefee: U256::from_u64(1),
+            slot_number: 11_111,
         },
         tx: TxEnv { origin: CALLER, gas_price: U256::from_u64(9), blob_hashes: vec![[3; 32]] },
     }

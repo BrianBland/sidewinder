@@ -73,6 +73,7 @@ fn env_for(block: usize, origin: &Address) -> Env {
             basefee: U256::ZERO,
             prevrandao: [0u8; 32],
             blob_basefee: U256::ZERO,
+            slot_number: 0,
         },
         tx: TxEnv { origin: *origin, gas_price: U256::ZERO, blob_hashes: Vec::new() },
     }

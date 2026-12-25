@@ -109,6 +109,8 @@ def run_file(driver, path, extra, timeout):
         parts = line.split("\t")
         if parts[0] == "R" and len(parts) >= 7:
             rows.append(parts[1:7])
+        elif parts[0] == "S" and len(parts) == 3:
+            rows += [["SKIP", parts[1], path, "-", "0", "fork not supported"]] * int(parts[2])
     if note is not None:
         rows.append(["FAIL", "-", path, "-", "0", note])
     return rows
@@ -125,6 +127,7 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--explain", action="store_true")
     parser.add_argument("--haze", type=int, default=0)
+    parser.add_argument("--way", choices=("direct", "absolute", "committed"), default="direct")
     parser.add_argument("--jit", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--depth", type=int, default=3)
@@ -142,6 +145,8 @@ def main():
         extra.append("--explain")
     if args.jit:
         extra += ["--jit", str(args.jit)]
+    if args.way != "direct":
+        extra += ["--way", args.way]
     if args.haze:
         extra += ["--haze", str(args.haze)]
     if args.fork:
@@ -155,6 +160,8 @@ def main():
     by_fork = collections.defaultdict(lambda: [0, 0])
     by_dir = collections.defaultdict(lambda: [0, 0])
     failures = []
+    skipped = collections.Counter(row[1] for row in rows if row[0] == "SKIP")
+    rows = [row for row in rows if row[0] != "SKIP"]
     for status, fork, path, name, ordinal, detail in rows:
         rel = os.path.relpath(path, args.fixtures)
         group = "/".join(rel.split(os.sep)[:-1][: args.depth])
@@ -172,7 +179,9 @@ def main():
         ok, bad = by_fork[fork]
         total[0] += ok
         total[1] += bad
-        lines.append(f"fork {fork:8} pass {ok:6} fail {bad:6} rate {100.0 * ok / max(1, ok + bad):.3f}%")
+        lines.append(f"fork {fork:9} pass {ok:6} fail {bad:6} rate {100.0 * ok / max(1, ok + bad):.3f}%")
+    for fork in sorted(skipped):
+        lines.append(f"fork {fork:9} skipped {skipped[fork]:6}, the rules before the Merge are not supported")
     lines.append(f"total         pass {total[0]:6} fail {total[1]:6} rate {100.0 * total[0] / max(1, sum(total)):.3f}%")
     for group in sorted(by_dir):
         ok, bad = by_dir[group]

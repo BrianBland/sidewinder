@@ -294,6 +294,7 @@ pub fn prewarm<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirro
         basefee: header.base_fee,
         prevrandao: header.prevrandao,
         blob_basefee: U256::ONE,
+        slot_number: 0,
     };
     let mut merged = Prewarmed::new();
     let jobs: Vec<Job> = (0..transactions.len()).map(|at| Job { at, assume: Vec::new() }).collect();

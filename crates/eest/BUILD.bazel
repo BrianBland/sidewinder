@@ -9,6 +9,7 @@ rattle_library(
         "//crates/bls12_381",
         "//crates/bn254",
         "//crates/evm",
+        "//crates/executor",
         "//crates/json",
         "//crates/keccak",
         "//crates/kzg",

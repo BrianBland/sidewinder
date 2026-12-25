@@ -21,8 +21,15 @@ use evm::ENV_PREVRANDAO;
 use evm::ENV_TIMESTAMP;
 use evm::KECCAK_EMPTY;
 use l1fee::L1BlockInfo;
+use types::Transaction;
 use u256::U256;
 
+use crate::ethereum::blob_gas_of;
+use crate::ethereum::execute_ethereum;
+use crate::ethereum::take_touched;
+use crate::ethereum::GasUse;
+use crate::ethereum::Room;
+use crate::ethereum::Touched;
 use crate::folding::fold_symbols;
 use crate::receipt::bloom_of;
 use crate::receipt::encode_logs;
@@ -81,6 +88,9 @@ pub struct Speculation {
     pub stamp: ContextStamp,
     pub bloom: Option<Box<[u8; 256]>>,
     pub encoded_logs: Vec<u8>,
+    pub gas: GasUse,
+    pub blob_gas: u64,
+    pub touched: Touched,
 }
 
 #[derive(Clone)]
@@ -112,6 +122,7 @@ impl ContextStamp {
             && then.basefee == now.basefee
             && then.coinbase == now.coinbase
             && then.gas_limit == now.gas_limit
+            && then.slot_number == now.slot_number
             && self.field_holds(ENV_NUMBER, then.number == now.number)
             && self.field_holds(ENV_TIMESTAMP, then.timestamp == now.timestamp)
             && self.field_holds(ENV_PREVRANDAO, then.prevrandao == now.prevrandao)
@@ -250,6 +261,76 @@ pub fn scout<D: Database, N: NativeSet>(
     journal.into_db()
 }
 
+fn refused(context: &BlockContext, sender: Option<Address>, error: TxError, type_byte: u8, gas_limit: u64) -> Speculation {
+    Speculation {
+        sender,
+        result: Err(error),
+        fees: None,
+        type_byte,
+        gas_limit,
+        reads: ReadSet { accounts: Vec::new(), storage: Vec::new() },
+        writes: Vec::new(),
+        credits: Vec::new(),
+        guards: Vec::new(),
+        deltas: Vec::new(),
+        codes: Vec::new(),
+        stamp: ContextStamp::of(context, 0),
+        bloom: None,
+        encoded_logs: Vec::new(),
+        gas: GasUse::default(),
+        blob_gas: 0,
+        touched: Touched::default(),
+    }
+}
+
+fn opened<'t>(context: &BlockContext, raw: &'t [u8], known_sender: Option<&Address>) -> Result<(Transaction<'t>, Address), Speculation> {
+    let type_byte = if raw.len() != 0 && raw[0] < 0x80 { raw[0] } else { 0 };
+    let tx = match types::decode(raw) {
+        Ok(tx) => tx,
+        Err(_) => return Err(refused(context, None, TxError::Malformed, type_byte, 0)),
+    };
+    match known_sender.copied().or_else(|| recover_sender(&tx)) {
+        Some(sender) => Ok((tx, sender)),
+        None => Err(refused(context, None, TxError::InvalidSignature, tx.tx_type.type_byte(), tx.gas_limit)),
+    }
+}
+
+pub fn speculate_absolute<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    context: &BlockContext,
+    natives: &N,
+    db: D,
+    raw: &[u8],
+    known_sender: Option<&Address>,
+) -> (Speculation, D) {
+    let (tx, sender) = match opened(context, raw, known_sender) {
+        Ok(opened) => opened,
+        Err(refused) => return (refused, db),
+    };
+    let mut journal = Journal::new(db);
+    let executed = execute_ethereum(machine, &mut journal, context, natives, &tx, &sender, &Room::whole(context), true);
+    let mut speculation = refused(context, Some(sender), TxError::Malformed, tx.tx_type.type_byte(), tx.gas_limit);
+    speculation.blob_gas = blob_gas_of(&tx);
+    speculation.result = executed.map(|(outcome, gas, _)| {
+        speculation.gas = gas;
+        speculation.writes = capture_writes(&journal, &mut speculation.codes, None);
+        speculation.touched = take_touched(&mut journal);
+        speculation.seal(&outcome);
+        outcome
+    });
+    speculation.stamp = ContextStamp::of(context, journal.env_reads());
+    (speculation, journal.into_db())
+}
+
+impl Speculation {
+    fn seal(&mut self, outcome: &TxOutcome) {
+        if !outcome.logs.is_empty() {
+            self.bloom = Some(Box::new(bloom_of(outcome.logs.as_slice())));
+            encode_logs(outcome.logs.as_slice(), &mut self.encoded_logs);
+        }
+    }
+}
+
 pub fn speculate<D: Database, N: NativeSet>(
     machine: &mut Machine,
     context: &BlockContext,
@@ -258,104 +339,40 @@ pub fn speculate<D: Database, N: NativeSet>(
     raw: &[u8],
     known_sender: Option<&Address>,
 ) -> (Speculation, D) {
-    let empty = ReadSet { accounts: Vec::new(), storage: Vec::new() };
-    let type_byte = if raw.len() != 0 && raw[0] < 0x80 { raw[0] } else { 0 };
-    let tx = match types::decode(raw) {
-        Ok(tx) => tx,
-        Err(_) => {
-            return (
-                Speculation {
-                    sender: None,
-                    result: Err(TxError::Malformed),
-                    fees: None,
-                    type_byte,
-                    gas_limit: 0,
-                    reads: empty,
-                    writes: Vec::new(),
-                    credits: Vec::new(),
-                    guards: Vec::new(),
-                    deltas: Vec::new(),
-                    codes: Vec::new(),
-                    stamp: ContextStamp::of(context, 0),
-                    bloom: None,
-                    encoded_logs: Vec::new(),
-                },
-                db,
-            );
-        }
-    };
-    let recovered = match known_sender {
-        Some(sender) => Some(*sender),
-        None => recover_sender(&tx),
-    };
-    let sender = match recovered {
-        Some(sender) => sender,
-        None => {
-            return (
-                Speculation {
-                    sender: None,
-                    result: Err(TxError::InvalidSignature),
-                    fees: None,
-                    type_byte: tx.tx_type.type_byte(),
-                    gas_limit: tx.gas_limit,
-                    reads: empty,
-                    writes: Vec::new(),
-                    credits: Vec::new(),
-                    guards: Vec::new(),
-                    deltas: Vec::new(),
-                    codes: Vec::new(),
-                    stamp: ContextStamp::of(context, 0),
-                    bloom: None,
-                    encoded_logs: Vec::new(),
-                },
-                db,
-            );
-        }
+    let (tx, sender) = match opened(context, raw, known_sender) {
+        Ok(opened) => opened,
+        Err(refused) => return (refused, db),
     };
     let mut journal = Journal::new(db);
     journal.set_tracing(true);
-    let block_gas = context.block.gas_limit;
-    let executed = execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true, None);
-    let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
-    let mut fees: Option<FeeCredits> = None;
-    let mut writes: Vec<AccountWrite> = Vec::new();
-    let mut credits: Vec<(Address, U256)> = Vec::new();
-    let mut bloom: Option<Box<[u8; 256]>> = None;
-    let mut encoded_logs: Vec<u8> = Vec::new();
-    let result = match executed {
-        Ok((outcome, deferred)) => {
-            fees = deferred;
-            writes = capture_writes(&journal, &mut codes, Some(&mut credits));
-            if !outcome.logs.is_empty() {
-                bloom = Some(Box::new(bloom_of(outcome.logs.as_slice())));
-                encode_logs(outcome.logs.as_slice(), &mut encoded_logs);
-            }
-            Ok(outcome)
+    let mut speculation = refused(context, Some(sender), TxError::Malformed, tx.tx_type.type_byte(), tx.gas_limit);
+    let executed = if context.ethereum {
+        speculation.blob_gas = blob_gas_of(&tx);
+        execute_ethereum(machine, &mut journal, context, natives, &tx, &sender, &Room::whole(context), false).map(|(outcome, gas, tip)| {
+            speculation.gas = gas;
+            (outcome, None, Some((context.block.coinbase, tip)))
+        })
+    } else {
+        let block_gas = context.block.gas_limit;
+        execute_with_fees(machine, &mut journal, context, natives, &tx, &sender, block_gas, block_gas, true, None).map(|(outcome, deferred)| {
+            speculation.gas = GasUse::plain(outcome.gas_used);
+            (outcome, deferred, None)
+        })
+    };
+    speculation.result = executed.map(|(outcome, deferred, tip)| {
+        speculation.fees = deferred;
+        speculation.writes = capture_writes(&journal, &mut speculation.codes, Some(&mut speculation.credits));
+        speculation.credits.extend(tip);
+        if context.spec.amsterdam {
+            speculation.touched = take_touched(&mut journal);
         }
-        Err(error) => Err(error),
-    };
-    let mut reads = journal.take_read_set();
-    let (guards, deltas) = match &result {
-        Ok(_) => fold_symbols(&journal, &mut writes, &mut reads),
-        Err(_) => (Vec::new(), Vec::new()),
-    };
-    (
-        Speculation {
-            sender: Some(sender),
-            result,
-            fees,
-            type_byte: tx.tx_type.type_byte(),
-            gas_limit: tx.gas_limit,
-            reads,
-            writes,
-            credits,
-            guards,
-            deltas,
-            codes,
-            stamp: ContextStamp::of(context, journal.env_reads()),
-            bloom,
-            encoded_logs,
-        },
-        journal.into_db(),
-    )
+        speculation.seal(&outcome);
+        outcome
+    });
+    speculation.reads = journal.take_read_set();
+    if speculation.result.is_ok() {
+        (speculation.guards, speculation.deltas) = fold_symbols(&journal, &mut speculation.writes, &mut speculation.reads);
+    }
+    speculation.stamp = ContextStamp::of(context, journal.env_reads());
+    (speculation, journal.into_db())
 }

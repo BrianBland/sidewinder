@@ -902,6 +902,7 @@ impl Worker {
             basefee,
             prevrandao: head.prevrandao,
             blob_basefee: U256::ONE,
+            slot_number: 0,
         };
         let natives = native::BaseNatives::for_chain(self.shared.chain, head.timestamp);
         let cache = std::mem::replace(&mut self.codes, node::CodeCache::new(0));

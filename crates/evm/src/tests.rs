@@ -51,6 +51,7 @@ pub fn vector_env(mode: u8) -> Env {
             basefee: U256::from_u64(ENV_BASEFEE),
             prevrandao: ENV_PREVRANDAO,
             blob_basefee: U256::from_u64(ENV_BLOB_BASEFEE),
+            slot_number: ENV_NUMBER + 1,
         },
         tx: TxEnv { origin: ENV_CALLER, gas_price: U256::from_u64(gas_price), blob_hashes: Vec::new() },
     }

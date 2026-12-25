@@ -7,6 +7,7 @@ mod holding;
 mod lane;
 mod ending;
 mod engine;
+mod ethereum;
 mod listing;
 mod paying;
 mod posting;
@@ -27,9 +28,10 @@ mod tests;
 mod vectors;
 
 pub use block::{
-    block_context, execute_block, PendingReceipts, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, Progress, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
+    block_context, execute_block, system_call, PendingReceipts, l1_info_from_first_transaction, BlockError, BlockExecutor, BlockInput, BlockOutput, Progress, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
     SYSTEM_ADDRESS, SYSTEM_CALL_GAS_LIMIT,
 };
+pub use ethereum::{blob_gas_of, execute_ethereum, take_touched, GasUse, Room, Touched, GAS_PER_BLOB, MOST_BLOBS_OF_ONE};
 pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPLOYER_CODE_HASH};
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
 pub use roll::{Prepared, Roll, Senders};
@@ -37,7 +39,7 @@ pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use folding::{fold_symbols, same_address};
 pub use holding::{account_read_holds, blank, guard_holds, guards_hold, has_code, reads_hold};
 pub use speculative::{
-    capture_writes, scout, speculate, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
+    capture_writes, scout, speculate, speculate_absolute, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
 };
 pub use transaction::{
     credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, BlockContext, FeeCredits,

@@ -79,7 +79,7 @@ pub fn build_table(spec: &Spec) -> [OpInfo; 256]
     let (shanghai, cancun) = match spec.fork {
         Fork::Merge => (false, false),
         Fork::Shanghai => (true, false),
-        Fork::Cancun | Fork::Prague | Fork::Osaka => (true, true),
+        Fork::Cancun | Fork::Prague | Fork::Osaka | Fork::Amsterdam => (true, true),
     };
     let mut table = EVERY;
     if !spec.eip7939_clz {

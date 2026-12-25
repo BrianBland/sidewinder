@@ -1,6 +1,6 @@
 from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.gas.types use spec-Fork as Fork, spec-Spec as Spec
-pub from Rattle.gas.types use Cancun, Merge, Osaka, Prague, Shanghai
+pub from Rattle.gas.types use Amsterdam, Cancun, Merge, Osaka, Prague, Shanghai
 from RattleGenerated.Prelude use ◌+ℤ◌, ◌-ℤ◌
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, length, min, pos, true, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌

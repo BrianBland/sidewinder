@@ -5,7 +5,6 @@ import sys
 FIXTURES = os.environ.get("EEST_FIXTURES") or sys.exit("set EEST_FIXTURES to the state_tests directory of execution-spec-tests v5.4.0")
 RELEASE = "ethereum/execution-spec-tests v5.4.0 fixtures_develop.tar.gz"
 FORKS = ["Cancun", "Prague", "Osaka"]
-TX_BYTES_LIMIT = 2048
 SELECTION = [
     ("berlin/eip2930_access_list/test_repeated_address_acl.json", 3),
     ("berlin/eip2930_access_list/test_eip2930_tx_validity.json", 3),
@@ -102,9 +101,7 @@ def slim(test):
             continue
         posts[fork] = []
         for entry in entries:
-            kept = {"hash": entry["hash"], "logs": entry["logs"], "indexes": entry["indexes"]}
-            if len(entry.get("txbytes", "")) <= TX_BYTES_LIMIT:
-                kept["txbytes"] = entry["txbytes"]
+            kept = {"txbytes": entry["txbytes"], "hash": entry["hash"], "logs": entry["logs"], "indexes": entry["indexes"]}
             if "expectException" in entry:
                 kept["expectException"] = entry["expectException"]
             posts[fork].append(kept)

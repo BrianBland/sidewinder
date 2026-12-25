@@ -39,6 +39,18 @@ pub enum TxError {
     EmptyAuthorizationList,
     AuthorizationCreate,
     MissingL1Info,
+    BlobCreate,
+    NoBlobs,
+    TooManyBlobs,
+    BlobVersion,
+    BlobFeeBelowBaseFee,
+    BlobGasAboveBlockRemainder,
+    StateGasAboveBlockRemainder,
+    FloorGasAboveLimit,
+    IntrinsicGasAboveCap,
+    ImpossibleState,
+    SystemCallWithoutCode,
+    SystemCallFailed,
 }
 
 #[derive(Clone, Copy)]

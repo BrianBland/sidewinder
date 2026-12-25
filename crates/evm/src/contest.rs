@@ -150,6 +150,7 @@ pub fn env() -> Env {
             basefee: U256::from_u64(7),
             prevrandao: [0x44; 32],
             blob_basefee: U256::from_u64(3),
+            slot_number: 11_111,
         },
         tx: TxEnv { origin: CALLER, gas_price: U256::from_u64(10), blob_hashes: vec![[0xb1; 32], [0xb2; 32]] },
     }

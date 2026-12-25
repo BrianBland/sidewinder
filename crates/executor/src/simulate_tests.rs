@@ -49,6 +49,7 @@ fn block() -> BlockEnv {
         basefee: U256::from_u64(1_000_000),
         prevrandao: [0x07; 32],
         blob_basefee: U256::ONE,
+        slot_number: 0,
     }
 }
 

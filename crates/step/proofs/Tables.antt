@@ -82,7 +82,8 @@ opcode-build_table-returns-clause-each known op low =
           | inr (inr way) ↦ elim way.in-Cancun.is [
               | inl it ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is))
               | inr (inl it) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is))
-              | inr (inr it) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is)) ]
+              | inr (inr (inl it)) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is))
+              | inr (inr (inr it)) ↦ (way.value-field-0-is ∙ sym (ap has_shanghai it.is), way.value-field-1-is ∙ sym (ap has_cancun it.is)) ]
         ] in
     let whole : known.if-not-cancun.table ≡ trimmed {𝓁} s c z =
           grind only (known.if-not-cancun.branch, known.if-not-shanghai.branch, known.if-not-eip7939_clz.branch) in

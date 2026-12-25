@@ -50,6 +50,7 @@ impl<'a> Case<'a> {
                 basefee: test.env.basefee,
                 prevrandao: test.env.prevrandao,
                 blob_basefee: U256::ONE,
+                slot_number: 0,
             },
             tx: TxEnv { origin: template.sender, gas_price: price, blob_hashes: Vec::new() },
         };

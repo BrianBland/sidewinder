@@ -55,13 +55,13 @@ impl L1Precompiles {
             return self.fork.from(ForkName::Prague);
         }
         if index == P256_INDEX {
-            return self.fork == ForkName::Osaka;
+            return self.fork.from(ForkName::Osaka);
         }
         false
     }
 
     fn run_modexp(&self, input: &[u8], gas_limit: u64) -> PrecompileResult {
-        let rules = if self.fork == ForkName::Osaka { modexp::Rules::Osaka } else { modexp::Rules::Berlin };
+        let rules = if self.fork.from(ForkName::Osaka) { modexp::Rules::Osaka } else { modexp::Rules::Berlin };
         let cost = match modexp::gas(input, rules) {
             Ok(cost) => cost,
             Err(_) => return failure(gas_limit),

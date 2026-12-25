@@ -1,5 +1,5 @@
 use crate::vectors::{FIXTURES, POST_COUNT};
-use crate::{decode_fixture_file, run_post, ForkName};
+use crate::{decode_fixture_file, run_post, run_post_by, ForkName, Way};
 use u256::U256;
 
 #[test]
@@ -25,6 +25,10 @@ fn embedded_fixture_posts_match_expected_roots() {
                 for haze in 1..4 {
                     let hazed = run_post(test, &test.posts[entry], haze, &evm::NoNatives);
                     assert!(hazed.passed, "{} case {} post {} haze {}", FIXTURES[index].0, at, entry, haze);
+                }
+                for way in [Way::Absolute, Way::Committed] {
+                    let apart = run_post_by(way, test, &test.posts[entry], 0, &evm::NoNatives);
+                    assert!(apart.passed, "{} case {} post {} {:?}", FIXTURES[index].0, at, entry, way);
                 }
                 if outcome.result.is_err() {
                     rejections += 1;

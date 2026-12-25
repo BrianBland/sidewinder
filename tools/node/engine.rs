@@ -2105,6 +2105,7 @@ impl<'r> Engine<'r> {
             basefee,
             prevrandao: head.prevrandao,
             blob_basefee: u256::U256::ONE,
+            slot_number: 0,
         };
         let natives = crate::natives_for(self.chain, head.timestamp);
         let cache = std::mem::replace(&mut self.run.codes, node::CodeCache::new(0));

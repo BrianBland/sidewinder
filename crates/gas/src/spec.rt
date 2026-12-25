@@ -7,6 +7,7 @@ pub enum Fork {
     Cancun,
     Prague,
     Osaka,
+    Amsterdam,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,6 +21,7 @@ pub struct Spec {
     pub eip7939_clz: bool,
     pub eip7825_tx_gas_cap: bool,
     pub eip7610_storage_collision: bool,
+    pub amsterdam: bool,
     pub max_code_size: usize,
     pub max_initcode_size: usize,
 }
@@ -65,6 +67,7 @@ impl Spec {
             eip7939_clz: false,
             eip7825_tx_gas_cap: false,
             eip7610_storage_collision: true,
+            amsterdam: false,
             max_code_size: 24576,
             max_initcode_size: 49152,
         }
@@ -91,6 +94,21 @@ impl Spec {
         spec.fork = Fork::Osaka;
         spec.eip7939_clz = true;
         spec.eip7825_tx_gas_cap = true;
+        spec
+    }
+
+    #[total]
+    pub fn amsterdam() -> Spec
+        ensures instructions { specs.Instructs result specs.Amsterdam true }
+        ensures switched { result.amsterdam ≡ true }
+        ensures code { (result.max_code_size ≡ 65536) × (result.max_initcode_size ≡ 131072) }
+    {
+        let mut spec = Spec::osaka();
+        spec.fork = Fork::Amsterdam;
+        spec.amsterdam = true;
+        spec.eip7825_tx_gas_cap = false;
+        spec.max_code_size = 65536;
+        spec.max_initcode_size = 131072;
         spec
     }
 

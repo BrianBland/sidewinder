@@ -147,7 +147,7 @@ impl Bytecode {
 
     pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis) {
         let cell = match fork {
-            Fork::Osaka => &self.image.analysis_clz,
+            Fork::Osaka | Fork::Amsterdam => &self.image.analysis_clz,
             Fork::Prague | Fork::Cancun => &self.image.analysis,
             Fork::Shanghai => return self.elder(&self.image.shanghai, table),
             Fork::Merge => return self.elder(&self.image.merge, table),
@@ -161,7 +161,7 @@ impl Bytecode {
 
     pub(crate) fn program_if_ready(&self, fork: Fork) -> Option<(&Analysis, &Program)> {
         match fork {
-            Fork::Osaka => Some((self.image.analysis_clz.get()?, self.image.program_clz.get()?)),
+            Fork::Osaka | Fork::Amsterdam => Some((self.image.analysis_clz.get()?, self.image.program_clz.get()?)),
             Fork::Prague | Fork::Cancun => Some((self.image.analysis.get()?, self.image.program.get()?)),
             Fork::Shanghai => {
                 let elder = self.image.shanghai.get()?;
@@ -176,7 +176,7 @@ impl Bytecode {
 
     pub(crate) fn program(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis, &Program) {
         match fork {
-            Fork::Osaka => {
+            Fork::Osaka | Fork::Amsterdam => {
                 let analysis = self.image.analysis_clz.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table));
                 let prog = self.image.program_clz.get_or_init(|| compile(self.image.padded.as_slice(), self.image.len, table, analysis));
                 (self.image.padded.as_slice(), analysis, prog)
@@ -193,7 +193,7 @@ impl Bytecode {
 
     pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU64> {
         match fork {
-            Fork::Osaka => Some(&self.image.native_clz),
+            Fork::Osaka | Fork::Amsterdam => Some(&self.image.native_clz),
             Fork::Prague | Fork::Cancun => Some(&self.image.native),
             Fork::Shanghai => Some(&self.image.shanghai.get()?.native),
             Fork::Merge => Some(&self.image.merge.get()?.native),
@@ -249,6 +249,7 @@ pub struct BlockEnv {
     pub basefee: U256,
     pub prevrandao: B256,
     pub blob_basefee: U256,
+    pub slot_number: u64,
 }
 
 #[derive(Clone, Debug)]

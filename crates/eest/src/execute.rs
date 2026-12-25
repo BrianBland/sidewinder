@@ -1,20 +1,11 @@
 use u256::U256;
 
-use evm::{
-    apply_authorization, intrinsic_gas, Address, AuthOutcome, Authorization, BlockEnv, Env, ExitStatus, Journal, Log,
-    Machine, Message, NativeSet, RecoverAuthority, Spec, TxEnv, B256,
-};
+use evm::{Address, BlockEnv, Journal, Log, Machine, NativeSet, Spec, B256};
+use executor::{BlockContext, BlockExecutor, GasUse, Room, TxError, GAS_PER_BLOB};
 
-use crate::fixture::{AccessEntry, BlobSchedule, ForkName, PostEntry, StateTest};
-use crate::precompiles::L1Precompiles;
+use crate::fixture::{BlobSchedule, ForkName, PostEntry, StateTest, TxTemplate};
 use crate::root::{logs_hash, state_root};
 use crate::state::MemoryState;
-
-const GAS_PER_BLOB: u64 = 131072;
-const TX_GAS_CAP: u64 = 16_777_216;
-const OSAKA_BLOBS_PER_TX: u64 = 6;
-const REFUND_QUOTIENT: u64 = 5;
-const VERSIONED_HASH_KZG: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
@@ -150,8 +141,9 @@ impl Rejection {
 }
 
 pub struct Receipt {
-    pub status: ExitStatus,
+    pub success: bool,
     pub gas_used: u64,
+    pub gas: GasUse,
     pub logs: Vec<Log>,
     pub output: Vec<u8>,
     pub created_address: Option<Address>,
@@ -165,14 +157,6 @@ pub struct PostOutcome {
     pub state: MemoryState,
 }
 
-struct Secp256k1Recoverer;
-
-impl RecoverAuthority for Secp256k1Recoverer {
-    fn recover(&self, digest: &B256, y_parity: u8, r: &U256, s: &U256) -> Option<Address> {
-        secp256k1::recover_address(digest, &r.to_be_bytes(), &s.to_be_bytes(), y_parity)
-    }
-}
-
 pub fn spec_for(fork: ForkName) -> Spec {
     match fork {
         ForkName::Paris => Spec::merge(),
@@ -180,6 +164,7 @@ pub fn spec_for(fork: ForkName) -> Spec {
         ForkName::Cancun => Spec::cancun(),
         ForkName::Prague => Spec::prague(),
         ForkName::Osaka => Spec::osaka(),
+        ForkName::Amsterdam => Spec::amsterdam(),
     }
 }
 
@@ -188,6 +173,7 @@ fn default_schedule(fork: ForkName) -> BlobSchedule {
         ForkName::Paris | ForkName::Shanghai | ForkName::Cancun => BlobSchedule { target: 3, max: 6, base_fee_update_fraction: 3338477 },
         ForkName::Prague => BlobSchedule { target: 6, max: 9, base_fee_update_fraction: 5007716 },
         ForkName::Osaka => BlobSchedule { target: 6, max: 9, base_fee_update_fraction: 5007716 },
+        ForkName::Amsterdam => BlobSchedule { target: 14, max: 21, base_fee_update_fraction: 11684671 },
     }
 }
 
@@ -236,375 +222,155 @@ pub fn blob_base_fee(excess_blob_gas: U256, base_fee_update_fraction: u64) -> U2
     output.div(denominator)
 }
 
-fn access_counts(list: &[AccessEntry]) -> (u64, u64) {
-    let mut slots: u64 = 0;
-    let mut index: usize = 0;
-    while index < list.len() {
-        slots += list[index].keys.len() as u64;
-        index += 1;
+fn structural(template: &TxTemplate, error: types::Error, gas_fits: bool) -> Rejection {
+    match error {
+        types::Error::InvalidSignatureV | types::Error::InvalidBool => return Rejection::InvalidSignature,
+        types::Error::IntegerTooLarge if template.nonce.fits_u64() && gas_fits => return Rejection::InvalidChainId,
+        _ => {}
     }
-    (list.len() as u64, slots)
-}
-
-fn check_envelope(test: &StateTest, post: &PostEntry) -> Result<(), Rejection> {
-    let raw = match &post.tx_bytes {
-        Some(raw) => raw.as_slice(),
-        None => return Ok(()),
-    };
-    let expects_rejection = match &post.expect_exception {
-        Some(_) => true,
-        None => false,
-    };
-    let template = &test.transaction;
-    let decoded = match types::decode(raw) {
-        Ok(decoded) => decoded,
-        Err(types::Error::InvalidSignatureV) => return Err(Rejection::InvalidSignature),
-        Err(types::Error::InvalidBool) => return Err(Rejection::InvalidSignature),
-        Err(types::Error::IntegerTooLarge) => {
-            let gas_fits = post.gas_index < template.gas_limits.len() && template.gas_limits[post.gas_index].fits_u64();
-            if template.nonce.fits_u64() && gas_fits {
-                return Err(Rejection::InvalidChainId);
-            }
-            if expects_rejection {
-                return Ok(());
-            }
-            return Err(Rejection::UndecodableBytes);
-        }
-        Err(_) => {
-            if expects_rejection {
-                return Ok(());
-            }
-            return Err(Rejection::UndecodableBytes);
-        }
-    };
-    match decoded.chain_id {
-        Some(chain_id) => {
-            if chain_id != test.chain_id {
-                return Err(Rejection::InvalidChainId);
-            }
-        }
-        None => {}
-    }
-    let signature = match decoded.signature() {
-        Some(signature) => signature,
-        None => return Err(Rejection::UndecodableBytes),
-    };
-    if !secp256k1::is_low_s(&signature.s) {
-        return Err(Rejection::InvalidSignature);
-    }
-    let digest = match decoded.signing_hash() {
-        Some(digest) => digest,
-        None => return Err(Rejection::UndecodableBytes),
-    };
-    match secp256k1::recover_address(&digest, &signature.r, &signature.s, signature.recovery_id) {
-        Some(signer) => {
-            if signer != template.sender {
-                return Err(Rejection::InvalidSignature);
-            }
-        }
-        None => return Err(Rejection::InvalidSignature),
-    }
-    Ok(())
-}
-
-pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &PostEntry, natives: &N) -> Result<Receipt, Rejection> {
-    let fork = post.fork;
-    let spec = spec_for(fork);
-    let template = &test.transaction;
-    match check_envelope(test, post) {
-        Ok(()) => {}
-        Err(rejection) => return Err(rejection),
-    }
-    if post.data_index >= template.data.len()
-        || post.gas_index >= template.gas_limits.len()
-        || post.value_index >= template.values.len()
-    {
-        return Err(Rejection::MalformedField);
-    }
-    let input = template.data[post.data_index].as_slice();
-    let value = template.values[post.value_index];
-    let gas_limit_word = template.gas_limits[post.gas_index];
-    let empty_access: Vec<AccessEntry> = Vec::new();
-    let access_list: &[AccessEntry] = if post.data_index < template.access_lists.len() {
-        match &template.access_lists[post.data_index] {
-            Some(list) => list.as_slice(),
-            None => empty_access.as_slice(),
-        }
+    if template.to.is_none() && template.authorizations.is_some() {
+        Rejection::AuthorizationCreate
+    } else if template.to.is_none() && template.blob_hashes.is_some() {
+        Rejection::BlobCreate
     } else {
-        empty_access.as_slice()
-    };
-    let is_create = match template.to {
-        Some(_) => false,
-        None => true,
-    };
-    let authorization_count: u64 = match &template.authorizations {
-        Some(list) => {
-            if !fork.from(ForkName::Prague) {
-                return Err(Rejection::TypeNotSupported);
-            }
-            if is_create {
-                return Err(Rejection::AuthorizationCreate);
-            }
-            if list.len() == 0 {
-                return Err(Rejection::AuthorizationListEmpty);
-            }
-            list.len() as u64
-        }
-        None => 0,
-    };
-    if !gas_limit_word.fits_u64() {
-        return Err(Rejection::GasAllowanceExceeded);
+        Rejection::UndecodableBytes
     }
-    let gas_limit = gas_limit_word.low_u64();
-    if gas_limit > test.env.gas_limit {
-        return Err(Rejection::GasAllowanceExceeded);
+}
+
+fn rejection_of(error: TxError) -> Rejection {
+    match error {
+        TxError::UnsupportedType => Rejection::TypeNotSupported,
+        TxError::InvalidSignature => Rejection::InvalidSignature,
+        TxError::ChainIdMismatch => Rejection::InvalidChainId,
+        TxError::GasLimitAboveBlockRemainder | TxError::StateGasAboveBlockRemainder => Rejection::GasAllowanceExceeded,
+        TxError::GasLimitAboveCap | TxError::IntrinsicGasAboveCap => Rejection::GasLimitAboveCap,
+        TxError::FeeCapBelowBaseFee => Rejection::FeeBelowBaseFee,
+        TxError::TipAboveFeeCap => Rejection::PriorityAboveMaxFee,
+        TxError::IntrinsicGasAboveLimit => Rejection::IntrinsicGasTooLow,
+        TxError::FloorGasAboveLimit => Rejection::FloorGasTooLow,
+        TxError::InitcodeTooLarge => Rejection::InitcodeSizeExceeded,
+        TxError::NonceMismatch => Rejection::NonceMismatch,
+        TxError::NonceOverflow => Rejection::NonceIsMax,
+        TxError::SenderHasCode => Rejection::SenderNotEoa,
+        TxError::InsufficientFunds => Rejection::InsufficientFunds,
+        TxError::EmptyAuthorizationList => Rejection::AuthorizationListEmpty,
+        TxError::AuthorizationCreate => Rejection::AuthorizationCreate,
+        TxError::BlobCreate => Rejection::BlobCreate,
+        TxError::NoBlobs => Rejection::BlobCountZero,
+        TxError::TooManyBlobs | TxError::BlobGasAboveBlockRemainder => Rejection::BlobCountExceeded,
+        TxError::BlobVersion => Rejection::BlobVersionInvalid,
+        TxError::BlobFeeBelowBaseFee => Rejection::BlobFeeTooLow,
+        TxError::Malformed
+        | TxError::UnsupportedFork
+        | TxError::DaFootprintAboveBlockRemainder
+        | TxError::MissingL1Info
+        | TxError::ImpossibleState
+        | TxError::SystemCallWithoutCode
+        | TxError::SystemCallFailed => Rejection::UndecodableBytes,
     }
-    if spec.eip7825_tx_gas_cap && gas_limit > TX_GAS_CAP {
-        return Err(Rejection::GasLimitAboveCap);
-    }
-    let (access_addresses, access_slots) = access_counts(access_list);
-    let intrinsic = intrinsic_gas(&spec, input, is_create, access_addresses, access_slots, authorization_count);
-    if intrinsic.standard > gas_limit {
-        return Err(Rejection::IntrinsicGasTooLow);
-    }
-    if intrinsic.floor > gas_limit {
-        return Err(Rejection::FloorGasTooLow);
-    }
-    if is_create && input.len() > spec.max_initcode_size {
-        return Err(Rejection::InitcodeSizeExceeded);
-    }
-    let basefee = test.env.basefee;
-    let (max_fee, effective_price) = match template.max_fee_per_gas {
-        Some(max_fee) => {
-            let priority = match template.max_priority_fee_per_gas {
-                Some(priority) => priority,
-                None => U256::ZERO,
-            };
-            if priority.gt(max_fee) {
-                return Err(Rejection::PriorityAboveMaxFee);
-            }
-            if max_fee.lt(basefee) {
-                return Err(Rejection::FeeBelowBaseFee);
-            }
-            let room = max_fee.sub(basefee);
-            let tip = if priority.lt(room) { priority } else { room };
-            (max_fee, basefee.add(tip))
-        }
-        None => {
-            let price = match template.gas_price {
-                Some(price) => price,
-                None => return Err(Rejection::MalformedField),
-            };
-            if price.lt(basefee) {
-                return Err(Rejection::FeeBelowBaseFee);
-            }
-            (price, price)
-        }
-    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Way {
+    Direct,
+    Absolute,
+    Committed,
+}
+
+pub fn block_context(test: &StateTest, fork: ForkName) -> (BlockContext, Room) {
     let schedule = match test.blob_schedules[fork.ordinal()] {
         Some(schedule) => schedule,
         None => default_schedule(fork),
     };
-    let blob_price = blob_base_fee(test.env.excess_blob_gas, schedule.base_fee_update_fraction);
-    let mut blob_hashes: Vec<B256> = Vec::new();
-    let mut blob_gas: u64 = 0;
-    let mut max_blob_cost = U256::ZERO;
-    match &template.blob_hashes {
-        Some(hashes) => {
-            if !fork.from(ForkName::Cancun) {
-                return Err(Rejection::TypeNotSupported);
-            }
-            if is_create {
-                return Err(Rejection::BlobCreate);
-            }
-            if hashes.len() == 0 {
-                return Err(Rejection::BlobCountZero);
-            }
-            let mut blob_limit = schedule.max;
-            if fork == ForkName::Osaka && blob_limit > OSAKA_BLOBS_PER_TX {
-                blob_limit = OSAKA_BLOBS_PER_TX;
-            }
-            if (hashes.len() as u64) > blob_limit {
-                return Err(Rejection::BlobCountExceeded);
-            }
-            let mut index: usize = 0;
-            while index < hashes.len() {
-                if hashes[index][0] != VERSIONED_HASH_KZG {
-                    return Err(Rejection::BlobVersionInvalid);
-                }
-                blob_hashes.push(hashes[index]);
-                index += 1;
-            }
-            let max_blob_fee = match template.max_fee_per_blob_gas {
-                Some(fee) => fee,
-                None => return Err(Rejection::MalformedField),
-            };
-            if max_blob_fee.lt(blob_price) {
-                return Err(Rejection::BlobFeeTooLow);
-            }
-            blob_gas = (hashes.len() as u64) * GAS_PER_BLOB;
-            max_blob_cost = match checked_mul(max_blob_fee, U256::from_u64(blob_gas)) {
-                Some(cost) => cost,
-                None => return Err(Rejection::InsufficientFunds),
-            };
-        }
-        None => {}
-    }
-    let sender = template.sender;
-    let sender_position = state.position(&sender);
-    let (sender_balance, sender_nonce, sender_code) = match sender_position {
-        Some(position) => {
-            let info = state.accounts[position].info;
-            (info.balance, info.nonce, state.code_of(position))
-        }
-        None => return Err(Rejection::InsufficientFunds),
+    let block = BlockEnv {
+        number: test.env.number,
+        coinbase: test.env.coinbase,
+        timestamp: test.env.timestamp,
+        gas_limit: test.env.gas_limit,
+        basefee: test.env.basefee,
+        prevrandao: test.env.prevrandao,
+        blob_basefee: blob_base_fee(test.env.excess_blob_gas, schedule.base_fee_update_fraction),
+        slot_number: test.env.slot_number,
     };
-    if !sender_code.is_empty() {
-        let delegated = match sender_code.delegation_target() {
-            Some(_) => spec.eip7702_delegation,
-            None => false,
-        };
-        if !delegated {
-            return Err(Rejection::SenderNotEoa);
-        }
-    }
-    if !template.nonce.fits_u64() {
-        return Err(Rejection::NonceMismatch);
-    }
-    let nonce = template.nonce.low_u64();
-    if nonce == 0xffff_ffff_ffff_ffff {
-        return Err(Rejection::NonceIsMax);
-    }
-    if nonce != sender_nonce {
-        return Err(Rejection::NonceMismatch);
-    }
-    let max_gas_cost = match checked_mul(max_fee, U256::from_u64(gas_limit)) {
-        Some(cost) => cost,
-        None => return Err(Rejection::InsufficientFunds),
-    };
-    let max_total = match checked_add(max_gas_cost, max_blob_cost) {
-        Some(total) => match checked_add(total, value) {
-            Some(total) => total,
-            None => return Err(Rejection::InsufficientFunds),
-        },
-        None => return Err(Rejection::InsufficientFunds),
-    };
-    if sender_balance.lt(max_total) {
-        return Err(Rejection::InsufficientFunds);
-    }
-    let mut authorizations: Vec<Authorization> = Vec::new();
-    match &template.authorizations {
-        Some(list) => {
-            let mut index: usize = 0;
-            while index < list.len() {
-                let entry = &list[index];
-                if !entry.nonce.fits_u64() || entry.y_parity.gt(U256::from_u64(255)) {
-                    return Err(Rejection::MalformedField);
-                }
-                authorizations.push(Authorization {
-                    chain_id: entry.chain_id,
-                    address: entry.address,
-                    nonce: entry.nonce.low_u64(),
-                    y_parity: entry.y_parity.low_u64() as u8,
-                    r: entry.r,
-                    s: entry.s,
-                });
-                index += 1;
-            }
-        }
-        None => {}
-    }
+    let context = BlockContext::ethereum(test.chain_id, spec_for(fork), block);
+    let room = Room { blobs: schedule.max * GAS_PER_BLOB, ..Room::whole(&context) };
+    (context, room)
+}
 
-    let env = Env {
-        chain_id: test.chain_id,
-        block: BlockEnv {
-            number: test.env.number,
-            coinbase: test.env.coinbase,
-            timestamp: test.env.timestamp,
-            gas_limit: test.env.gas_limit,
-            basefee,
-            prevrandao: test.env.prevrandao,
-            blob_basefee: blob_price,
-        },
-        tx: TxEnv { origin: sender, gas_price: effective_price, blob_hashes },
+pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &PostEntry, natives: &N, way: Way) -> Result<Receipt, Rejection> {
+    let template = &test.transaction;
+    let raw = match &post.tx_bytes {
+        Some(raw) => raw.as_slice(),
+        None => return Err(Rejection::MalformedField),
     };
-    let precompiles = L1Precompiles::new(fork);
+    let tx = match types::decode(raw) {
+        Ok(tx) => tx,
+        Err(error) => {
+            let gas_fits = post.gas_index < template.gas_limits.len() && template.gas_limits[post.gas_index].fits_u64();
+            return Err(structural(template, error, gas_fits));
+        }
+    };
+    let (context, room) = block_context(test, post.fork);
+    if tx.chain_id.is_some_and(|id| id != test.chain_id) {
+        return Err(Rejection::InvalidChainId);
+    }
+    let sender = match executor::recover_sender(&tx) {
+        Some(sender) if sender == template.sender => sender,
+        _ => return Err(Rejection::InvalidSignature),
+    };
     let taken = std::mem::replace(state, MemoryState::new());
-    let mut journal = Journal::new(taken);
-    let (sender_account, _) = journal.warm_address(&sender);
-    let gas_cost = effective_price.mul(U256::from_u64(gas_limit));
-    let blob_cost = blob_price.mul(U256::from_u64(blob_gas));
-    let _ = journal.sub_balance(sender_account, gas_cost.add(blob_cost));
-    if !is_create {
-        journal.set_nonce(sender_account, nonce + 1);
-    }
-    let mut index: usize = 0;
-    while index < access_list.len() {
-        let entry = &access_list[index];
-        let _ = journal.warm_address(&entry.address);
-        let mut at: usize = 0;
-        while at < entry.keys.len() {
-            journal.warm_slot(&entry.address, entry.keys[at]);
-            at += 1;
+    let mut machine = Machine::new(context.spec);
+    let (done, settled) = match way {
+        Way::Direct => {
+            let mut journal = Journal::new(taken);
+            let done = executor::execute_ethereum(&mut machine, &mut journal, &context, natives, &tx, &sender, &room, true);
+            let diff = journal.finalize();
+            let mut settled = journal.into_db();
+            settled.apply(&diff);
+            (done.map(|(outcome, gas, _)| (outcome, gas)), settled)
         }
-        index += 1;
-    }
-    let mut refund: u64 = 0;
-    let recoverer = Secp256k1Recoverer;
-    index = 0;
-    while index < authorizations.len() {
-        match apply_authorization(&mut journal, test.chain_id, &authorizations[index], &recoverer) {
-            AuthOutcome::Applied { authority: _, refund: granted } => {
-                refund += granted;
+        Way::Absolute => {
+            let (speculation, mut settled) = executor::speculate_absolute(&mut machine, &context, natives, taken, raw, Some(&sender));
+            let admitted = room.admits(&context.spec, tx.gas_limit, speculation.blob_gas);
+            if admitted.is_ok() {
+                settled.write(speculation.writes.as_slice(), speculation.codes.as_slice());
             }
-            AuthOutcome::Invalid => {}
+            (admitted.and(speculation.result).map(|outcome| (outcome, speculation.gas)), settled)
         }
-        index += 1;
-    }
-    let mut machine = Machine::new(spec);
-    let message = Message {
-        caller: sender,
-        to: template.to,
-        value,
-        input,
-        gas_limit: gas_limit - intrinsic.standard,
+        Way::Committed => {
+            let (speculation, back) = executor::speculate(&mut machine, &context, natives, taken, raw, Some(&sender));
+            let (gas, result) = (speculation.gas, speculation.result.clone());
+            let admitted = room.admits(&context.spec, tx.gas_limit, speculation.blob_gas);
+            let mut block = BlockExecutor::open(context, back, natives, room.blobs);
+            let committed = block.commit(speculation);
+            let (output, mut settled) = block.finish();
+            settled.apply(&output.state);
+            assert!(committed == (admitted.is_ok() && result.is_ok()) && output.gas_used == if committed { gas.of_block() } else { 0 });
+            (admitted.and(result).map(|outcome| (outcome, gas)), settled)
+        }
     };
-    let result = machine.transact(&mut journal, &env, &precompiles, natives, &message);
-    let mut gas_used = gas_limit - result.gas_left;
-    if result.status == ExitStatus::Success && result.gas_refund > 0 {
-        refund += result.gas_refund as u64;
-    }
-    let refund_cap = gas_used / REFUND_QUOTIENT;
-    if refund > refund_cap {
-        refund = refund_cap;
-    }
-    gas_used -= refund;
-    if gas_used < intrinsic.floor {
-        gas_used = intrinsic.floor;
-    }
-    let (sender_account, _) = journal.warm_address(&sender);
-    journal.add_balance(sender_account, effective_price.mul(U256::from_u64(gas_limit - gas_used)));
-    let (coinbase_account, _) = journal.warm_address(&test.env.coinbase);
-    let tip = effective_price.sub(basefee);
-    journal.add_balance(coinbase_account, tip.mul(U256::from_u64(gas_used)));
-    let logs = journal.take_logs();
-    let diff = journal.finalize();
-    let mut settled = journal.into_db();
-    settled.apply(&diff);
     *state = settled;
-    Ok(Receipt {
-        status: result.status,
-        gas_used,
-        logs,
-        output: result.output,
-        created_address: result.created_address,
-    })
+    match done {
+        Ok((outcome, gas)) => Ok(Receipt {
+            success: outcome.success,
+            gas_used: outcome.gas_used,
+            gas,
+            logs: outcome.logs,
+            output: outcome.output,
+            created_address: outcome.created_address,
+        }),
+        Err(error) => Err(rejection_of(error)),
+    }
 }
 
 pub fn run_post<N: NativeSet>(test: &StateTest, post: &PostEntry, haze: u64, natives: &N) -> PostOutcome {
+    run_post_by(Way::Direct, test, post, haze, natives)
+}
+
+pub fn run_post_by<N: NativeSet>(way: Way, test: &StateTest, post: &PostEntry, haze: u64, natives: &N) -> PostOutcome {
     let mut state = MemoryState::from_accounts(test.pre.as_slice());
     state.haze = haze;
-    let result = execute(&mut state, test, post, natives);
+    let result = execute(&mut state, test, post, natives, way);
     let root = state_root(&state);
     let logs = match &result {
         Ok(receipt) => logs_hash(receipt.logs.as_slice()),
