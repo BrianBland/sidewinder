@@ -344,7 +344,7 @@ class EthereumEndToEnd(unittest.TestCase):
         def said(network, gigabytes, *extra):
             with tempfile.TemporaryDirectory() as home:
                 asked = l1_launch.parser().parse_args(["--rpc-listen", "1", "--peers", "0"])
-                machine = {"memory": gigabytes << 30, "cores": 16, "sizes": launch.sizing(16, gigabytes << 30, True, l1_launch.trie_mb(network, home))}
+                machine = {"memory": gigabytes << 30, "cores": 16, "sizes": launch.sizing(16, gigabytes << 30, True, l1_launch.trie_mb(network, home), True)}
                 words = l1_launch.command(self.binary, network, home, "", asked, list(extra), machine)
                 ended = subprocess.run(words, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(ended.returncode, 0)

@@ -96,7 +96,7 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 | `--checkpoint ROOT[,ROOT]` | none | roots of finalized beacon blocks: turns the light client on |
 | `--rpc-listen`, `--rpc-cors`, `--metrics` | off | as for Base ([RPC.md](RPC.md), [METRICS.md](METRICS.md)) |
 | `--engine-listen [ADDR:]PORT`, `--engine-jwt FILE` | off | Engine API for a consensus client |
-| `--txpool-mb N`, `--txpool-blob-mb N`, `--txpool-count N` | 256, 1024, 65536 | most that the pool holds. On a machine with less than 16 GB the default is less: a 32nd and a 16th of its memory |
+| `--txpool-mb N`, `--txpool-blob-mb N`, `--txpool-count N` | 256, 1024, 65536 | most that the pool holds. On a machine with less than 16 GB the default is less: a 32nd and a 16th of its memory. `./sidewinder run` takes less still where memory is short |
 | `--min-tip WEI` | 1000000 | the pool takes, and a block includes, nothing that tips less for a unit of gas |
 | `--gas-limit N` | the parent's | gas limit that blocks move to, before Amsterdam |
 | `--extra-data TEXT` | `sidewinder` | extra data of a built block, 32 bytes at most |

@@ -40,7 +40,7 @@ def trie_mb(network, home):
 
 
 def machine(network, home, genesis="", share=None):
-    return launch.machine(True, share, launch.LEAST_TRIE_MB if genesis else trie_mb(network, home))
+    return launch.machine(True, share, launch.LEAST_TRIE_MB if genesis else trie_mb(network, home), True)
 
 
 def is_free(host, port, kinds=(socket.SOCK_STREAM,)):
@@ -94,8 +94,9 @@ def command(driver, network, home, genesis, asked, rest, machine):
         driver, "ethereum", "--network", network, "--datadir", home,
         "--pool-gb", sizes["pool_gb"], "--arena-gb", sizes["arena_gb"], "--value-mb", sizes["value_mb"], "--sieve-mb", sizes["sieve_mb"],
         "--jit", 16, "--jit-mb", sizes["jit_mb"], "--root-memo-mb", sizes["memo_mb"], "--root-lanes", sizes["root_lanes"],
-        "--parallel", launch.clamp(machine["cores"] // 2, 2, 16), "--rpc-workers", sizes["rpc_workers"],
+        "--parallel", launch.clamp(machine["cores"] // 2, 2, 16), "--rpc-workers", sizes["rpc_workers"], "--rpc-max-response-mb", sizes["rpc_answer_mb"],
         "--rpc-history-mb", sizes["rpc_history_mb"], "--rpc-history-gb", sizes["rpc_history_gb"], "--state-history-gb", sizes["state_history_gb"],
+        "--txpool-mb", sizes["txpool_mb"], "--txpool-blob-mb", sizes["txpool_blob_mb"],
         "--memory-mb", machine["memory"] >> 20, "--state-trie-mb", sizes["trie_mb"], "--peers", asked.peers,
         "--p2p-port", asked.p2p_port or free_port("p2p", "0.0.0.0", taken, both),
         "--beacon-port", asked.beacon_port or free_port("gossip", "0.0.0.0", taken, both),

@@ -117,7 +117,7 @@ REST_MB = 512 + 1024 + CHECKPOINT_ROOM_MB
 EACH_BLOCK_AHEAD_MB = 48
 LEAST_TRIE_MB = 64
 BLOCKS_KEPT_MB = 128
-RPC_WORKER_MB = 64 + 128 + 16
+RPC_WORKER_MB = 64 + 128
 
 
 def checkpoint_mb(pool_gb):
@@ -130,13 +130,13 @@ def beside_mb(megabytes, memo_mb):
 
 
 def rpc_mb(sizes):
-    serving = 256 + 256 + sizes["rpc_history_mb"] + sizes["rpc_workers"] * RPC_WORKER_MB
+    serving = 256 + 256 + sizes["rpc_history_mb"] + sizes["rpc_workers"] * (RPC_WORKER_MB + sizes["rpc_answer_mb"])
     blocks = 256 + sizes["rpc_history_gb"] * 1024 // 400 + 1
     states = 320 + sizes["state_history_gb"] * 16
     return serving + blocks + states
 
 
-def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB):
+def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False):
     megabytes = memory_bytes >> 20
     budget = megabytes // 2
     sizes = {
@@ -148,9 +148,12 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB):
         "memo_mb": clamp(megabytes // 24, 64, 768),
         "lookahead": clamp(min(cores, megabytes // 1024), 4, 32),
         "rpc_workers": clamp(cores // 4, 2, 4),
+        "rpc_answer_mb": 64 if ethereum else 16,
         "rpc_history_mb": clamp(megabytes // 32, 64, 1024),
         "rpc_history_gb": clamp(megabytes // 1024, 4, 64),
         "state_history_gb": clamp(megabytes // 2048, 4, 32),
+        "txpool_mb": 32,
+        "txpool_blob_mb": 64,
     }
     sizes["rest_mb"] = REST_MB + sizes["memo_mb"] + clamp(megabytes // 32, 64, 512) + sizes["lookahead"] * EACH_BLOCK_AHEAD_MB
 
@@ -160,7 +163,7 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB):
     def need():
         beside = max(sizes["rest_mb"] - CHECKPOINT_ROOM_MB, beside_mb(megabytes, sizes["memo_mb"]))
         fixed = trie_mb + checkpoint_mb(sizes["pool_gb"]) + beside
-        return total() + fixed + (rpc_mb(sizes) if rpc else 0)
+        return total() + fixed + (rpc_mb(sizes) if rpc else 0) + (sizes["txpool_mb"] + sizes["txpool_blob_mb"] if ethereum else 0)
 
     def tight():
         return total() > budget or need() > megabytes
@@ -171,6 +174,9 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB):
             sizes[name] = max(floor, sizes[name] // 2)
     while tight() and sizes["pool_gb"] > 1:
         sizes["pool_gb"] -= 1
+    for name, most in (("txpool_mb", 256), ("txpool_blob_mb", 1024)) if ethereum else ():
+        while sizes[name] < most and need() + sizes[name] <= megabytes:
+            sizes[name] *= 2
     sizes["cache_mb"] = total()
     sizes["rpc_mb"] = rpc_mb(sizes) if rpc else 0
     sizes["need_mb"] = need()
@@ -242,11 +248,11 @@ def lock(datadir):
     return handle
 
 
-def machine(rpc=False, share=None, trie_mb=LEAST_TRIE_MB):
+def machine(rpc=False, share=None, trie_mb=LEAST_TRIE_MB, ethereum=False):
     memory, bounded = total_memory()
     memory = share(memory) if share else memory
     cores = core_count()
-    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc, trie_mb)}
+    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc, trie_mb, ethereum)}
 
 
 def serves(argv):
