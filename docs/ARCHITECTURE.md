@@ -3,7 +3,7 @@
 What exists today, for someone reading the code for the first time. Each part has its own document; this one says how they fit. Plans are marked as plans.
 
 ## In one paragraph
-sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 84 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
+sidewinder is a Base node: it follows the chain, checks every block completely, builds blocks, and answers the Engine API and JSON-RPC. It has no third-party dependencies: networking, codecs, cryptography, the EVM, the state store and the state root are all in this repository, in 96 crates of Rattle's Rust dialect. State lives in our own store (`coil`), laid out so that a cold read costs one disk read. The state root is kept incrementally (`rootd`). Blocks execute speculatively on several cores and commit in order.
 
 ## The program
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
@@ -85,7 +85,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 79 of the 87 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 88 of the 96 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet

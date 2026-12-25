@@ -210,3 +210,39 @@ Warm state, isolating the reseal overhead: `tools/bench/trickle.py` over a captu
 Before grows 1.8× with the block, after 1.2× (exact) and 1.3× (covered). On warm, small state the crew costs more than it saves for small blocks; on mainnet state with cold reads it halves the reseal (table above).
 
 Attribute timestamps: once Denim sub-second blocks are active, consecutive blocks can share a second. forkchoiceUpdated therefore accepts attributes whose timestamp equals the head's, as long as it is the Denim schedule's timestamp for the next block; before Denim it must be greater than the head's.
+
+## Ethereum
+Experimental and unaudited. Code: `crates/txpool` (the pool), `crates/ethbuilder` (order, commit, root), `crates/ethereum/src/assembly.rs` (a block that is put together by the rules that also check one), `tools/node/pool.rs` and `ground.rs` (the node's side). What a validator has to know is in [ETHEREUM.md](ETHEREUM.md#validating).
+
+**Before the request.** After each head, threads of low priority run the pool's transactions on its state, sender by sender, for up to three blocks of gas, as if the next block came one slot later with the last fee recipient. Each result keeps what it read and what it writes. The nodes of the state trie above everything written are fetched too, and drafts of the block are put together every 400 ms, so that the trie is there and mostly hashed. The threads stop while the node executes a block from the network.
+
+**At the request** (`forkchoiceUpdated` with attributes):
+1. An empty block, with withdrawals and system calls, is there first. From then on there is an answer.
+2. The first block with transactions is the last draft, committed again with the timestamp and the randomness of the request, if the fee recipient, the gas limit and the slot were guessed right and the draft holds at least 16 transactions. Without such a draft, and for every block after the first, the pool gives its best transactions, the order is found (below), and the results are committed one after the other. A result counts if everything it read is still so, and no field of the block that it looked at has changed. Otherwise the transaction is executed again, there and then.
+3. A second thread takes the storage writes as they are committed, puts them into the trie and hashes it. After the last system call only the accounts are left, and what changed since.
+4. The header is sealed. Every 20 ms, if the pool has changed, and once more with a longer search if it has not, a new block is put together. It replaces the old one only if it pays more. That ends when the payload is fetched, or after 12 seconds.
+
+`engine_getPayload` gives the best block so far and does not wait for one that is being improved. One exception: within the first 100 ms it waits for the first attempt with transactions to end, because a consensus client that asks at once would otherwise get the empty block. The answer is already written as JSON then.
+
+**The order.** A block has up to three limits: gas for execution, gas for new state (from Amsterdam on, each as large as the block's gas limit) and blobs. Which transactions to take is a knapsack with three limits, in which the transactions of one sender must stay in their order. `plan.rs` gives each limit a price, found by lowering the bound that the prices imply (Lagrange multipliers). A transaction costs what it uses of each limit times the price, so gas that is not scarce costs nothing. Transactions of a sender that pay more than those before them are joined with them. The best payers per cost go in until nothing fits. After that every limit is tried alone, and exchanges of one sender's transactions for another's are tried if there is time. The bound says how much a perfect choice could pay at most.
+
+The pool hands over the best payers for three blocks of gas (two for a first block without a draft). It knows only their gas limits, which are often a multiple of what they use, so the builder asks for as many times more as the last ones used less, up to 30 times. A transaction counts there as no better than the worst one of its sender before it. A good one behind a bad one can so be missed.
+
+The gas limit of a transaction must fit when it starts, not only what it uses. So one with a high limit and a low use goes in early. The rest is sorted by tip, highest first.
+
+**How far from the best.** An exact search over small invented pools (400 with one limit, 400 with three) says that the first plan pays 0.3% and 0.24% less than the best choice on average, and the longer search 0.27% and 0.15%. It finds the best one in 377 and 391 of the 400. The worst single case loses about 30%: a block that only two or three transactions fit into. For 8,000 transactions the bound proves that no more than 0.7 to 1.8% can be missing.
+
+**Times** (`python3 -I tools/ethbuild/run.py speed ERA MEGAGAS ROUNDS WORKERS`, medians of four to six blocks, eight threads ahead of time, full blocks of transfers, token and pool calls and some heavy contracts):
+
+| from `forkchoiceUpdated` | Prague 60 M gas | Amsterdam 60 M | Prague 200 M | Amsterdam 200 M |
+|---|---:|---:|---:|---:|
+| empty block | 0.5 ms | 0.7 ms | 1.1 ms | 1.0 ms |
+| first full block, 1.5 s after the head | 4.5 ms | 7.2 ms | 10.9 ms | 14.9 ms |
+| first full block, at the same moment as a new head | 22 ms | 27 ms | 64 ms | 75 ms |
+| an improvement after new transactions | 10 ms | 13 ms | 27 ms | 31 ms |
+| `getPayload` in the builder, best block at hand | 1 µs | 1 µs | 1 µs | 1 µs |
+
+- With a draft at hand the time goes into committing the results one after the other: 2.2 of 4.5 ms, 3.3 of 7.2, 6.2 of 10.9, 9.0 of 14.9. The root takes less than 1 ms, since the trie is hashed already. The rest is the empty block that comes first, and the hand-over between threads.
+- With a new head at the same moment nothing has run yet. Running the transactions takes 40 to 45% of the time, the root 26 to 35%.
+- These are the times of the builder alone, over a small state in memory. Reading a large state from disk comes on top when nothing ran ahead. The way through the socket is not in them either.
+- The pool takes in a transaction in about 8 µs on one thread, signature included.

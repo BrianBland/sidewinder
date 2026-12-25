@@ -16,6 +16,7 @@ An experimental Base node and block builder with no third-party dependencies. It
 - Reads L1 itself (`--l1`): it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. It needs an L1 execution RPC and a beacon node that still has the blobs, or `--with-l1`.
 - Runs an Ethereum node as well (`--network ethereum`, `sepolia`, `hoodi`; blocks from Prague on) with its own light client, or with your consensus client over the Engine API. `./sidewinder run --with-l1` starts Base and the Ethereum node it reads L1 from, with nothing else installed. The first sync needs the Amsterdam fork: Sepolia and Hoodi have it, Ethereum mainnet gets it on 2027-01-26, and until then Base mainnet still needs an L1 of yours (`--l1`). This part is new: experimental and unaudited like the rest, and it has followed no network for long yet. [docs/ETHEREUM.md](docs/ETHEREUM.md)
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
+- Builds Ethereum blocks from its own transaction pool for a validator, blobs included. Nobody has proposed a block of a public network with it yet: [docs/ETHEREUM.md](docs/ETHEREUM.md#validating).
 - Executes a block's transactions speculatively on several cores and commits them in order.
 - Compiles hot contract code to x86-64. `./sidewinder run` turns the JIT on; the launcher underneath it leaves it off unless given `--jit N`.
 - Metrics for Prometheus (`--metrics`): [docs/METRICS.md](docs/METRICS.md).
@@ -32,12 +33,13 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | The same for Amsterdam, from the test release v21.0.3 | 16,907 of 16,907 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Ethereum: every engine test of the test release v21.0.3 for Prague, Osaka and Amsterdam, each through the Engine API into a store of its own, every block undone again and every 16th store closed and opened | 61,621 tests, 75,311 blocks | `python3 -I tools/node/engine_fixtures.py --fixtures DIR` |
-| Ethereum: every reorg test of that release over the real sockets | 255 tests, 13,397 steps; 24 of the tests end early, at a step that needs a transaction pool (18) or payload building (6) | `SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py` |
+| Ethereum: every reorg test of that release over the real sockets | 255 tests, all to the end | `SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py` |
+| Ethereum blocks built from a pool of ordinary and hostile transactions, executed again by the Python execution specs | 180 blocks of 60 invented chains under the rules of Prague, Osaka and Amsterdam | `python3 -I tools/ethbuild/run.py cases DIR 60 9000`, then `tools/ethbuild/judge.py EXECUTION_SPECS DIR` |
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
-| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 43 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
+| Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 46 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
-| Unit tests: official vectors and vectors made by generators kept beside each crate | 92 crates | `python3 -I tools/rustc_check.py` |
-| Memory-safety proofs | 85 of 93 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 95 crates | `python3 -I tools/rustc_check.py` |
+| Memory-safety proofs | 88 of 96 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0), or `state_tests/for_amsterdam` of the test release v21.0.3.
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
@@ -62,7 +64,7 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 
 ## What "proved" means
 
-- Rattle's verifier proves memory safety for the portable build of 79 of the 87 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
+- Rattle's verifier proves memory safety for the portable build of 88 of the 96 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
 - Proofs about results have begun: Keccak-256, 256-bit arithmetic with its divisions, RLP, the root of a Merkle Patricia trie, the encodings of transactions, headers and receipts, which headers and which transactions are valid, which batches from L1 count, the pages of the state store, gas prices, base fee, L1 fee, what a transaction is charged and who gets it, where a jump may lead, the undoing of a reverted call, the change of state that a transaction leaves, and the fork schedule do what their specifications say. [docs/PROOFS.md](docs/PROOFS.md) lists exactly what. No theorem says yet that the EVM here is the EVM; that rests on the checks above.
 - The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 
