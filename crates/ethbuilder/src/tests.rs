@@ -260,6 +260,23 @@ fn a_block_improved_in_steps_is_worth_as_much_as_one_built_at_once() {
 }
 
 #[test]
+fn limits_far_above_the_use_do_not_leave_the_block_empty() {
+    let (chain, door, shop, _) = opened(2, 1_000_000);
+    for who in 20..40 {
+        for nonce in 0..4 {
+            let mut fields = ethsim::Fields::plain(nonce);
+            (fields.to, fields.gas, fields.tip) = (Some(address_of(1)), 500_000, 3_000_000_000);
+            door.submit(&mut Ledger(Arc::clone(&chain.world)), fields.sign(who)).unwrap();
+        }
+    }
+    shop.order([1; 8], chain.hash, intent_after(&chain, Era::Osaka, 0));
+    let full = wait_for(&shop, &[1; 8], |built| built.gas_used > 480_000);
+    assert!(full.gas_used > 480_000, "{} gas in {} transactions", full.gas_used, full.transactions.len());
+    judged(&chain, &full);
+    shop.close();
+}
+
+#[test]
 fn without_workers_nothing_is_done_before_the_order() {
     let (chain, _, shop, _) = opened(0, 30_000_000);
     std::thread::sleep(Duration::from_millis(100));
