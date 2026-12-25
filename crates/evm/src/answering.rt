@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.evm.specs.Answering use Gives, Notes, Topics, answer, itself, unmoved };
+
+use gas::log_cost;
+use step::memory::memory_region;
+use step::stack::peek;
+use u256::U256;
+
+use crate::host::Step;
+use crate::journal::Journal;
+use crate::types::{Address, Database, HaltReason, Log};
+use crate::walk::Reached;
+
+#[inline(always)]
+pub fn give(op: u8, stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas: u64, way: &mut Step) -> (Reached, usize, u64)
+    ensures {
+        usize_bits ≡ 64 → (extra : ℕ) → (pc : ℕ) → (op ≡ 0xf3) ⊎ (op ≡ 0xfd)
+          → specs.Reaching (Gives base) itself op base extra sp pc gas memory.old memory.new stack.now stack.now way.old way.new result
+    }
+{
+    let Some((offset, len, left)) = memory_region(memory, base, gas, peek(stack, sp, 1), peek(stack, sp, 2)) else {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    };
+    *way = if op == 0xf3 { Step::Return { offset, len } } else { Step::Revert { offset, len } };
+    (Reached::Leave, sp.wrapping_sub(2), left)
+}
+
+#[inline(always)]
+fn topics(stack: &[U256; 1024], sp: usize, count: usize) -> [[u8; 32]; 4]
+    ensures { 2 + count ≤ sp → sp ≤ 1024 → count ≤ 4 → Topics (specs.items stack.now sp) count result }
+{
+    let mut topics = [[0u8; 32]; 4];
+    if count > 0 {
+        topics[0] = peek(stack, sp, 3).to_be_bytes();
+    }
+    if count > 1 {
+        topics[1] = peek(stack, sp, 4).to_be_bytes();
+    }
+    if count > 2 {
+        topics[2] = peek(stack, sp, 5).to_be_bytes();
+    }
+    if count > 3 {
+        topics[3] = peek(stack, sp, 6).to_be_bytes();
+    }
+    topics
+}
+
+#[inline(always)]
+pub fn note<D: Database>(
+    op: u8,
+    stack: &[U256; 1024],
+    sp: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+    journal: &mut Journal<D>,
+    address: &Address,
+    is_static: bool,
+) -> (Reached, usize, u64)
+    ensures told {
+        usize_bits ≡ 64 → (extra : ℕ) → (pc : ℕ) → 0xa0 ≤ op → op ≤ 0xa4
+          → specs.Reaching (Notes address.now is_static) unmoved op base extra sp pc gas memory.old memory.new stack.now stack.now journal.old.world journal.new.world result
+    }
+    ensures db { journal.new.db ≡ journal.old.db }
+{
+    if is_static {
+        return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
+    }
+    let Some((start, len, left)) = memory_region(memory, base, gas, peek(stack, sp, 1), peek(stack, sp, 2)) else {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    };
+    let cost = log_cost(len as u64);
+    if left < cost {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    }
+    let topic_count = (op - 0xa0) as usize;
+    let topics = topics(stack, sp, topic_count);
+    let mut data: Vec<u8> = Vec::with_capacity(len);
+    data.extend_from_slice(&memory[start..start + len]);
+    journal.log(Log { address: *address, topics, topic_count, data });
+    (Reached::On, sp.wrapping_sub(2 + topic_count), left - cost)
+}

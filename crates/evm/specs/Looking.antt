@@ -1,0 +1,132 @@
+from Rattle.evm.specs.Paper use Way
+from Rattle.evm.specs.Paper.Way use goes, halts
+from Rattle.evm.types use host-Frame as Frame, host-Step as Step, types-Env as Env
+from Rattle.keccak.specs use keccak
+from Rattle.step.specs.Memory use Region, Whole, active, priceless, read, touch_cost, touched, words, write
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Opcodes use among
+from Rattle.step.specs.States use Machine, top
+from Rattle.u256.specs use of_big_endian, value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ℕ, ⊤, ◌&&◌, ◌||◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_or, take
+from std.List use map
+
+-- The instructions that look at what a frame runs in and change nothing but the machine.
+
+-- I, the execution environment of the paper (9.3), and I_H, the header of the block: as numbers and bytes.
+pub record Around : Type 0 where
+  pub address : ℕ       -- I_a
+  pub caller : ℕ        -- I_s
+  pub origin : ℕ        -- I_o
+  pub value : ℕ         -- I_v
+  pub price : ℕ         -- I_p
+  pub input : List ℕ    -- I_d
+  pub code : List ℕ     -- I_b
+  pub returned : List ℕ -- mu_o, what the last call gave back (EIP-211)
+  pub coinbase : ℕ
+  pub timestamp : ℕ
+  pub number : ℕ
+  pub prevrandao : ℕ
+  pub gas_limit : ℕ
+  pub chain_id : ℕ
+  pub basefee : ℕ
+  pub blob_basefee : ℕ
+  pub blobs : List ℕ    -- the versioned hashes of the transaction (EIP-4844)
+
+-- The instructions that put one word on the stack, and the word.
+abbrev pub TELLS : List ℕ
+TELLS = [ 0x30, 0x32, 0x33, 0x34, 0x36, 0x38, 0x3a, 0x3d, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4a ]
+
+abbrev pub told_word : Around → ℕ → ℕ
+told_word around op =
+    cond (eqb op 0x30) around.address                  -- ADDRESS
+    (cond (eqb op 0x32) around.origin                  -- ORIGIN
+    (cond (eqb op 0x33) around.caller                  -- CALLER
+    (cond (eqb op 0x34) around.value                   -- CALLVALUE
+    (cond (eqb op 0x36) (length around.input)          -- CALLDATASIZE
+    (cond (eqb op 0x38) (length around.code)           -- CODESIZE
+    (cond (eqb op 0x3a) around.price                   -- GASPRICE
+    (cond (eqb op 0x3d) (length around.returned)       -- RETURNDATASIZE, EIP-211
+    (cond (eqb op 0x41) around.coinbase                -- COINBASE
+    (cond (eqb op 0x42) around.timestamp               -- TIMESTAMP
+    (cond (eqb op 0x43) around.number                  -- NUMBER
+    (cond (eqb op 0x44) around.prevrandao              -- PREVRANDAO, EIP-4399
+    (cond (eqb op 0x45) around.gas_limit               -- GASLIMIT
+    (cond (eqb op 0x46) around.chain_id                -- CHAINID, EIP-1344
+    (cond (eqb op 0x48) around.basefee                 -- BASEFEE, EIP-3198
+    around.blob_basefee))))))))))))))                  -- BLOBBASEFEE, EIP-7516
+
+-- CALLDATACOPY, CODECOPY and RETURNDATACOPY, and what they copy from.
+abbrev pub COPIES : List ℕ
+COPIES = [ 0x37, 0x39, 0x3e ]
+
+abbrev pub source : Around → ℕ → List ℕ
+source around op = cond (eqb op 0x37) around.input (cond (eqb op 0x39) around.code around.returned)
+
+abbrev pub looks : ℕ → Bool
+looks op = among op TELLS || among op COPIES || among op [ 0x20, 0x35, 0x49 ]
+
+abbrev pub paid_for : ℕ → Machine → Machine → Option Machine
+paid_for cost mu after = cond (leb cost mu.gas) (Some (record after { gas = mu.gas - cost; pc = mu.pc + 1 })) None
+
+-- What the node keeps of the block and the transaction says what the paper's I_H and I say. The instructions that only look there:
+abbrev pub BLOCK : List ℕ
+BLOCK = [ 0x32, 0x3a, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4a ]
+
+pub record Heading (around : Around) (env : Env) : Type 0 where
+  pub origin : around.origin ≡ of_big_endian env.tx.origin
+  pub price : around.price ≡ value env.tx.gas_price
+  pub coinbase : around.coinbase ≡ of_big_endian env.block.coinbase
+  pub timestamp : around.timestamp ≡ env.block.timestamp
+  pub number : around.number ≡ env.block.number
+  pub prevrandao : around.prevrandao ≡ of_big_endian env.block.prevrandao
+  pub gas_limit : around.gas_limit ≡ env.block.gas_limit
+  pub chain_id : around.chain_id ≡ env.chain_id
+  pub basefee : around.basefee ≡ value env.block.basefee
+  pub blob_basefee : around.blob_basefee ≡ value env.block.blob_basefee
+  pub blobs : around.blobs ≡ map of_big_endian env.tx.blob_hashes
+
+-- And the node's frame, what the paper's I. The input lies in the memory of the frame that called, below this one's.
+pub record Sight (around : Around) (frame : Frame (List ℕ × ℕ)) (own : List ℕ × ℕ) (back memory : List ℕ) (base : ℕ) : Type 0 where
+  pub address : around.address ≡ of_big_endian frame.address
+  pub caller : around.caller ≡ of_big_endian frame.caller
+  pub value : around.value ≡ value frame.value
+  pub input : around.input ≡ take frame.input_len (drop frame.input_offset memory)
+  pub below : frame.input_offset + frame.input_len ≤ base
+  pub code : around.code ≡ own.0
+  pub size : length around.code ≡ own.1
+  pub returned : around.returned ≡ back
+
+-- The machine behind it, the price in the table paid before; `None` is an exceptional halt. RETURNDATACOPY alone halts
+-- where it would read behind the end (EIP-211); the others read zeros there.
+abbrev pub looked : Around → ℕ → Machine → Option Machine
+looked around op mu =
+    let s = mu.stack in let a = top 0 mu.stack in let b = top 1 mu.stack in let c = top 2 mu.stack in let m = mu.memory in
+    cond (among op TELLS) (paid_for 0 mu (record mu { stack = told_word around op ∷ s }))
+    (cond (among op COPIES)
+        (cond (eqb op 0x3e && leb (length around.returned + 1) (b + c)) None
+            (paid_for (touch_cost a c m + 3 * words c) mu
+                (record mu { memory = write a (read b c (source around op)) (touched a c m); stack = drop 3 s })))
+    (cond (eqb op 0x35) (paid_for 0 mu (record mu { stack = of_big_endian (read a 32 around.input) ∷ drop 1 s }))      -- CALLDATALOAD
+    (cond (eqb op 0x49) (paid_for 0 mu (record mu { stack = get_or around.blobs a 0 ∷ drop 1 s }))                      -- BLOBHASH
+    (paid_for (touch_cost a b m + 6 * words b) mu                                                                       -- KECCAK256
+        (record mu { memory = touched a b m; stack = of_big_endian (keccak (read a b (touched a b m))) ∷ drop 2 s })))))
+
+abbrev pub way_of : Option Machine → Way ⊤ Step
+way_of None = halts
+way_of (Some nu) = goes nu tt
+
+abbrev pub Sees : Around → ℕ → Machine → ⊤ → Way ⊤ Step → Type 0
+Sees around op mu _ way = way ≡ way_of (looked around op mu)
+
+-- None of them leaves the frame.
+abbrev pub stays : ⊤ → Step
+stays _ = Step.Stop
+
+-- The room that a copy needs, with its price taken.
+abbrev pub Paid : (base offset size gas : ℕ) (old new : List ℕ) → Option (ℕ × ℕ × ℕ) → Type 0
+Paid base offset size gas old new None =
+    (take base new ≡ take base old) × Whole (drop base new)
+    × ((gas < touch_cost offset size (drop base old) + 3 * words size) ⊎ (priceless ≤ gas + memory (active (drop base old))))
+Paid base offset size gas old new (Some (start, long, left)) = Region base offset size (gas - 3 * words size) old new (Some (start, long, left)) × (3 * words size ≤ gas)

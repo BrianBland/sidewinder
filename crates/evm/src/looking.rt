@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+ghost { from native.List use set };
+
+use gas::{copy_cost, keccak_cost};
+use step::memory::{calldata_word, copy_padded, copy_padded_within, memory_region};
+use step::stack::{peek, poke, poke_low};
+use u256::U256;
+
+use crate::host::Frame;
+use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
+use crate::types::{address_to_word, Bytecode, Database, Env, HaltReason};
+use crate::walk::Reached;
+
+pub trait Digest {
+    ghost exact: { Type 0 } = { ⊥ };
+
+    fn digest(input: &[u8]) -> U256
+        ensures { exact → specs.value result ≡ specs.of_big_endian (specs.keccak input.now) };
+}
+
+#[inline(always)]
+fn tell(stack: &mut [U256; 1024], sp: usize, gas: u64, word: U256) -> (Reached, usize, u64)
+    ensures {
+        (around : specs.Around) → (op : ℕ) → (base : ℕ) → (extra : ℕ) → (pc : ℕ) → (memory : List ℕ)
+          → specs.among op specs.TELLS ≡ true → specs.value word ≡ specs.told_word around op
+          → specs.Reaching (specs.Sees around) specs.stays op base extra sp pc gas memory memory stack.old stack.new tt tt result
+    }
+{
+    poke(stack, sp, 0, word);
+    (Reached::On, sp.wrapping_add(1), gas)
+}
+
+#[inline(always)]
+fn tell_low(stack: &mut [U256; 1024], sp: usize, gas: u64, word: u64) -> (Reached, usize, u64)
+    ensures {
+        (around : specs.Around) → (op : ℕ) → (base : ℕ) → (extra : ℕ) → (pc : ℕ) → (memory : List ℕ)
+          → specs.among op specs.TELLS ≡ true → word ≡ specs.told_word around op
+          → specs.Reaching (specs.Sees around) specs.stays op base extra sp pc gas memory memory stack.old stack.new tt tt result
+    }
+{
+    poke_low(stack, sp, 0, word);
+    (Reached::On, sp.wrapping_add(1), gas)
+}
+
+#[inline(always)]
+fn load_input(
+    stack: &mut [U256; 1024],
+    sp: usize,
+    gas: u64,
+    memory: &[u8],
+    input_offset: usize,
+    input_len: usize,
+) -> (Reached, usize, u64)
+    ensures {
+        (around : specs.Around) → (base : ℕ) → (extra : ℕ) → (pc : ℕ)
+          → input_offset + input_len ≤ length memory.now → around.input ≡ take input_len (drop input_offset memory.now)
+          → specs.Reaching (specs.Sees around) specs.stays 0x35 base extra sp pc gas memory.now memory.now stack.old stack.new tt tt result
+    }
+{
+    let index = peek(stack, sp, 1);
+    poke(stack, sp, 1, calldata_word(memory, input_offset, input_len, index));
+    (Reached::On, sp, gas)
+}
+
+#[inline(always)]
+fn blob_hash(stack: &mut [U256; 1024], sp: usize, gas: u64, hashes: &[[u8; 32]]) -> (Reached, usize, u64)
+    ensures {
+        usize_bits ≡ 64 → (around : specs.Around) → (base : ℕ) → (extra : ℕ) → (pc : ℕ) → (memory : List ℕ)
+          → around.blobs ≡ specs.map specs.of_big_endian hashes.now
+          → specs.Reaching (specs.Sees around) specs.stays 0x49 base extra sp pc gas memory memory stack.old stack.new tt tt result
+    }
+{
+    let index = peek(stack, sp, 1);
+    let mut result = U256::ZERO;
+    if index.fits_u64() && index.low_u64() < (hashes.len() as u64) {
+        result = U256::from_be_bytes(&hashes[index.low_u64() as usize]);
+    }
+    poke(stack, sp, 1, result);
+    (Reached::On, sp, gas)
+}
+
+#[inline(always)]
+fn hash<H: Digest>(stack: &mut [U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas: u64) -> (Reached, usize, u64)
+    ensures {
+        H-Digest.exact → usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ)
+          → specs.Reaching (specs.Sees around) specs.stays 0x20 base extra sp pc gas memory.old memory.new stack.old stack.new tt tt result
+    }
+{
+    let Some((start, len, left)) = memory_region(memory, base, gas, peek(stack, sp, 1), peek(stack, sp, 2)) else {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    };
+    let cost = keccak_cost(len as u64);
+    if left < cost {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    }
+    poke(stack, sp, 2, H::digest(&memory[start..start + len]));
+    (Reached::On, sp.wrapping_sub(1), left - cost)
+}
+
+#[inline(always)]
+fn room_to_copy(stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas: u64) -> Option<(usize, usize, u64)>
+    ensures {
+        usize_bits ≡ 64 → base ≤ length memory.old → specs.Whole (drop base memory.old) → 3 ≤ sp → sp ≤ 1024
+          → specs.Paid base (specs.top 0 (specs.items stack.now sp)) (specs.top 2 (specs.items stack.now sp)) gas memory.old memory.new result
+    }
+{
+    let (start, len, left) = memory_region(memory, base, gas, peek(stack, sp, 1), peek(stack, sp, 3))?;
+    let cost = copy_cost(len as u64);
+    if left < cost {
+        return None;
+    }
+    Some((start, len, left - cost))
+}
+
+#[inline(always)]
+fn copy(stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas: u64, source: &[u8]) -> (Reached, usize, u64)
+    ensures {
+        usize_bits ≡ 64 → (around : specs.Around) → (op : ℕ) → (extra : ℕ) → (pc : ℕ)
+          → specs.among op specs.COPIES ≡ true → specs.source around op ≡ source.now
+          → (op ≡ 0x3e → specs.top 1 (specs.items stack.now sp) + specs.top 2 (specs.items stack.now sp) ≤ length around.returned)
+          → specs.Reaching (specs.Sees around) specs.stays op base extra sp pc gas memory.old memory.new stack.now stack.now tt tt result
+    }
+{
+    let source_offset = peek(stack, sp, 2);
+    let Some((start, len, left)) = room_to_copy(stack, sp, memory, base, gas) else {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    };
+    copy_padded(memory, start, len, source, source_offset);
+    (Reached::On, sp.wrapping_sub(3), left)
+}
+
+#[inline(always)]
+fn copy_input(
+    stack: &[U256; 1024],
+    sp: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+    input_offset: usize,
+    input_len: usize,
+) -> (Reached, usize, u64)
+    ensures {
+        usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ)
+          → input_offset + input_len ≤ base → around.input ≡ take input_len (drop input_offset memory.old)
+          → specs.Reaching (specs.Sees around) specs.stays 0x37 base extra sp pc gas memory.old memory.new stack.now stack.now tt tt result
+    }
+{
+    let source_offset = peek(stack, sp, 2);
+    let Some((start, len, left)) = room_to_copy(stack, sp, memory, base, gas) else {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    };
+    copy_padded_within(memory, start, len, input_offset, input_len, source_offset);
+    (Reached::On, sp.wrapping_sub(3), left)
+}
+
+#[inline(always)]
+fn copy_returned(stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas: u64, returned: &[u8]) -> (Reached, usize, u64)
+    ensures {
+        usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ) → around.returned ≡ returned.now
+          → specs.Reaching (specs.Sees around) specs.stays 0x3e base extra sp pc gas memory.old memory.new stack.now stack.now tt tt result
+    }
+{
+    let source_offset = peek(stack, sp, 2);
+    let requested = peek(stack, sp, 3);
+    let available = returned.len() as u64;
+    if !source_offset.fits_u64() || !requested.fits_u64() {
+        return (Reached::Halt(HaltReason::ReturnDataOutOfBounds), sp, gas);
+    }
+    if source_offset.low_u64() > available || requested.low_u64() > available - source_offset.low_u64() {
+        return (Reached::Halt(HaltReason::ReturnDataOutOfBounds), sp, gas);
+    }
+    copy(stack, sp, memory, base, gas, returned)
+}
+
+#[inline(never)]
+fn tell_block<D: Database>(op: u8, stack: &mut [U256; 1024], sp: usize, journal: &mut Journal<D>, env: &Env)
+    ensures told {
+        (around : specs.Around) → specs.Heading around env.now → specs.among op specs.BLOCK ≡ true → sp < 1024
+          → (word : _) × (specs.value word ≡ specs.told_word around op) × (stack.new ≡ set stack.old (sp - 0) word)
+    }
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures db { journal.new.db ≡ journal.old.db }
+    ensures world { journal.new.world ≡ journal.old.world }
+    ensures reads { journal.new.reads ≡ journal.old.reads }
+{
+    let block = &env.block;
+    let (word, seen) = match op {
+        0x32 => (address_to_word(&env.tx.origin), 0),
+        0x3a => (env.tx.gas_price, 0),
+        0x41 => (address_to_word(&block.coinbase), ENV_COINBASE),
+        0x42 => (U256::from_u64(block.timestamp), ENV_TIMESTAMP),
+        0x43 => (U256::from_u64(block.number), ENV_NUMBER),
+        0x44 => (U256::from_be_bytes(&block.prevrandao), ENV_PREVRANDAO),
+        0x45 => (U256::from_u64(block.gas_limit), ENV_GAS_LIMIT),
+        0x46 => (U256::from_u64(env.chain_id), 0),
+        0x48 => (block.basefee, 0),
+        _ => (block.blob_basefee, ENV_BLOB_BASEFEE),
+    };
+    journal.note_env(seen);
+    poke(stack, sp, 0, word);
+}
+
+#[inline(always)]
+pub fn look<H: Digest, D: Database>(
+    op: u8,
+    stack: &mut [U256; 1024],
+    sp: usize,
+    memory: &mut Vec<u8>,
+    base: usize,
+    gas: u64,
+    frame: &Frame,
+    code: &Bytecode,
+    returned: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+) -> (Reached, usize, u64)
+    ensures told {
+        H-Digest.exact → usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ)
+          → specs.Sight around frame.now code.now returned.now memory.old base → specs.Heading around env.now → specs.looks op ≡ true
+          → specs.Reaching (specs.Sees around) specs.stays op base extra sp pc gas memory.old memory.new stack.old stack.new tt tt result
+    }
+    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
+    ensures db { journal.new.db ≡ journal.old.db }
+    ensures world { journal.new.world ≡ journal.old.world }
+    ensures reads { journal.new.reads ≡ journal.old.reads }
+{
+    match op {
+        0x20 => hash::<H>(stack, sp, memory, base, gas),
+        0x30 => tell(stack, sp, gas, address_to_word(&frame.address)),
+        0x33 => tell(stack, sp, gas, address_to_word(&frame.caller)),
+        0x34 => tell(stack, sp, gas, frame.value),
+        0x35 => load_input(stack, sp, gas, memory, frame.input_offset, frame.input_len),
+        0x36 => tell_low(stack, sp, gas, frame.input_len as u64),
+        0x37 => copy_input(stack, sp, memory, base, gas, frame.input_offset, frame.input_len),
+        0x38 => tell_low(stack, sp, gas, code.len() as u64),
+        0x39 => copy(stack, sp, memory, base, gas, code.bytes()),
+        0x3d => tell_low(stack, sp, gas, returned.len() as u64),
+        0x3e => copy_returned(stack, sp, memory, base, gas, returned),
+        0x49 => blob_hash(stack, sp, gas, &env.tx.blob_hashes),
+        _ => {
+            tell_block(op, stack, sp, journal, env);
+            (Reached::On, sp.wrapping_add(1), gas)
+        }
+    }
+}

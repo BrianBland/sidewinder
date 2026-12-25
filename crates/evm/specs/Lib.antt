@@ -13,9 +13,13 @@ from Rattle.evm.types.journal-Undo use
 pub from Rattle.evm.specs.Control use Entered, Landed
 pub from Rattle.evm.specs.Instructions use gas_of
 pub from Rattle.evm.specs.Paper use Frugal, worth
-pub from Rattle.step.specs.Memory use priceless
+pub from Rattle.step.specs.Memory use Whole, priceless
 pub from Rattle.evm.specs.Walking use Acted, Closed, Dark, Does, Fresh, Ground, Held, Leapt, Opened, Reaching, Setting, Settled, Stands, Walked, answered, machine
+pub from Rattle.evm.specs.Looking use Around, BLOCK, COPIES, Heading, Paid, Sees, Sight, TELLS, looks, source, stays, told_word
 pub from Rattle.gas.specs use same
+pub from Rattle.step.specs.Opcodes use among
+pub from Rattle.step.specs.States use items, top
+pub from Rattle.u256.specs use of_big_endian
 pub from Rattle.keyed.specs use address_tag, both_tag, key_tag
 from Rattle.keyed.specs use same_bytes, tags
 pub from Rattle.keccak.specs use keccak
@@ -27,13 +31,17 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, ℕ, [], bit_and, cond, drop, eqb, false, length, ltb, not, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌,
     ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?
-from std.List use map, reverse
+from std.List use reverse
+pub from std.List use map
 
 pub mod Control
 pub mod Instructions
 pub mod Lemmas
 pub mod Paper
 pub mod Walking
+pub mod Looking
+pub mod Storing
+pub mod Answering
 
 -- A contract's code and its length. The tables that are filled when they are first asked for are not told of here.
 abbrev pub Bytecode : Type 0

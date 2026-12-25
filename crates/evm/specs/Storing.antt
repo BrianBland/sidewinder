@@ -1,0 +1,103 @@
+from Rattle.evm.specs use Base, Cell, World, account_place, alive, cell, face, fleeting_place, load_transient, or_else, step, store_transient, transient, unless_held
+from Rattle.evm.specs.Paper use Way
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.specs.Walking use Does
+from Rattle.evm.types use host-Step as Step
+from Rattle.gas.specs use charge, refund, same
+from Rattle.step.specs.States use Machine, top
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Some, cond, false, length, not, true, ℕ, ℤ, ◌&&◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌^◌
+from native.List use drop, get_elem?
+
+-- SLOAD, SSTORE, TLOAD and TSTORE. Outside of the machine: the journal's world over the state `base`, and the refund so far.
+abbrev pub Beside : Type 0
+Beside = World × ℤ
+
+-- A word as the node keeps it: four parts of 64 bits. There is one for each number below 2^256.
+pub record Proper (word : U256) : Type 0 where
+  pub four : length word.field-0 ≡ 4
+  pub small : (at part : ℕ) → get_elem? word.field-0 at ≡ Some part → part < 2 ^ 64
+
+-- One cell of one account changes, and nothing else; `live`: the account counts as touched.
+pub record Wrote (base : Base) (self key : List ℕ) (change : Cell → Cell) (live : Bool) (w v : World) : Type 0 where
+  pub faces : (other : List ℕ) → face base v other ≡ cond (live && same self other) (alive (face base w other)) (face base w other)
+  pub cells : (other name : List ℕ)
+      → cell base v other name ≡ cond (same self other && same key name) (change (cell base w other name)) (cell base w other name)
+  pub transients : (other name : List ℕ) → transient v other name ≡ transient w other name
+  pub logs : v.logs ≡ w.logs
+  pub tx : v.tx ≡ w.tx
+  pub stays : (other : List ℕ) (place : ℕ) → account_place other w ≡ Some place → account_place other v ≡ Some place
+
+abbrev pub heated : Cell → Cell
+heated c = record c { warm = true }
+
+abbrev pub written : U256 → Cell → Cell
+written word c = record c { present = word; warm = true }
+
+-- EIP-2929 and EIP-1153: 100 for a slot that was used before in the transaction, 2100 for one that was not.
+abbrev pub load_price : Cell → ℕ
+load_price c = cond c.warm 100 2100
+
+abbrev pub Loads : Base → (self : List ℕ) → Does Beside
+Loads base self _ mu (w, before) way =
+    (key : U256) × Proper key × (value key ≡ top 0 mu.stack) × loads way key.field-0
+  where
+    loads : Way Beside Step → List ℕ → Type 0
+    loads (goes nu (v, after)) key =
+        (load_price (cell base w self key) ≤ mu.gas) × (after ≡ before) × Wrote base self key heated false w v
+        × (nu ≡ record mu { gas = mu.gas - load_price (cell base w self key); pc = mu.pc + 1;
+              stack = value (cell base w self key).present ∷ drop 1 mu.stack })
+    loads halts key = mu.gas < load_price (cell base w self key)
+    loads (leaves _ _ _) _ = ⊥
+
+-- EIP-2200 with EIP-2929 and EIP-3529. What it costs and gives back is in the crate `gas`.
+abbrev pub store_price : Cell → U256 → ℕ
+store_price c word = charge c.original.field-0 c.present.field-0 word.field-0 (not c.warm)
+
+abbrev pub Stores : Base → (self : List ℕ) → (static : Bool) → Does Beside
+Stores base self static _ mu (w, before) way =
+    (key : U256) × (word : U256) × Proper key × Proper word × (value key ≡ top 0 mu.stack) × (value word ≡ top 1 mu.stack) × stores way key.field-0 word
+  where
+    stores : Way Beside Step → List ℕ → U256 → Type 0
+    stores (goes nu (v, after)) key word =
+        let c = cell base w self key in
+        (static ≡ false) × (2300 < mu.gas) × (store_price c word ≤ mu.gas)
+        × (after ≡ before +ℤ refund c.original.field-0 c.present.field-0 word.field-0)
+        × Wrote base self key (written word) (not (same c.present.field-0 word.field-0)) w v
+        × (nu ≡ record mu { gas = mu.gas - store_price c word; pc = mu.pc + 1; stack = drop 2 mu.stack })
+    stores halts key word = (static ≡ true) ⊎ ((mu.gas ≤ 2300) ⊎ (mu.gas < store_price (cell base w self key) word))
+    stores (leaves _ _ _) _ _ = ⊥
+
+-- EIP-1153: storage that ends with the transaction. The price is in the table.
+abbrev pub Recalls : (self : List ℕ) → Does Beside
+Recalls self _ mu (w, before) way = (key : U256) × Proper key × (value key ≡ top 0 mu.stack)
+    × (way ≡ goes (record mu { pc = mu.pc + 1; stack = value (transient w self key.field-0) ∷ drop 1 mu.stack }) (w, before))
+
+pub record Kept_aside (base : Base) (self key : List ℕ) (word : U256) (w v : World) : Type 0 where
+  pub faces : (other : List ℕ) → face base v other ≡ face base w other
+  pub cells : (other name : List ℕ) → cell base v other name ≡ cell base w other name
+  pub transients : (other name : List ℕ) → transient v other name ≡ cond (same self other && same key name) word (transient w other name)
+  pub logs : v.logs ≡ w.logs
+  pub tx : v.tx ≡ w.tx
+  pub accounts : v.accounts ≡ w.accounts
+
+-- What TSTORE does to the journal: a place for the word, if there is none, and the word there.
+abbrev pub laid_aside : (self key : List ℕ) → U256 → World → World
+laid_aside self key word w =
+    step (store_transient (or_else (length w.fleeting) (fleeting_place self key w)) word)
+      (unless_held (fleeting_place self key w) (load_transient self key) w)
+
+abbrev pub Keeps : Base → (self : List ℕ) → (static : Bool) → Does Beside
+Keeps base self static _ mu (w, before) way =
+    (key : U256) × (word : U256) × Proper key × Proper word × (value key ≡ top 0 mu.stack) × (value word ≡ top 1 mu.stack) × keeps way key.field-0 word
+  where
+    keeps : Way Beside Step → List ℕ → U256 → Type 0
+    keeps (goes nu (v, after)) key word =
+        (static ≡ false) × (after ≡ before) × Kept_aside base self key word w v × (nu ≡ record mu { pc = mu.pc + 1; stack = drop 2 mu.stack })
+    keeps halts _ _ = static ≡ true
+    keeps (leaves _ _ _) _ _ = ⊥
+
+abbrev pub stands_still : Beside → Step
+stands_still _ = Step.Stop

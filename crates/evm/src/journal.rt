@@ -16,6 +16,7 @@ use crate::types::{AccountInfo, Address, Bytecode, Database, Log, B256, KECCAK_E
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
+ghost { from Rattle.evm.specs.Storing use laid_aside };
 
 pub const FIELD_BALANCE: u8 = 1;
 pub const FIELD_NONCE: u8 = 2;
@@ -330,7 +331,12 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline(always)]
-    pub fn note_env(&mut self, field: u8) {
+    pub fn note_env(&mut self, field: u8)
+        ensures empty { self.new.empty_code ≡ self.old.empty_code }
+        ensures db { self.new.db ≡ self.old.db }
+        ensures world { self.new.world ≡ self.old.world }
+        ensures reads { self.new.reads ≡ self.old.reads }
+    {
         self.env_reads |= field;
     }
 
@@ -1059,7 +1065,11 @@ impl<D: Database> Journal<D> {
         }
     }
 
-    pub fn slot_stalls(&mut self, account: usize, key: U256) -> bool {
+    pub fn slot_stalls(&mut self, account: usize, key: U256) -> bool
+        ensures behind { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → D-Database.state self.new.db ≡ Some it }
+        ensures world { self.new.world ≡ self.old.world }
+        ensures quiet { self.new.tracing ≡ self.old.tracing }
+    {
         let key = whole(key);
         if self.world.account(account).storage_cleared {
             return false;
@@ -1074,6 +1084,7 @@ impl<D: Database> Journal<D> {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
               → specs.Fetched it.now account key self.old.world self.new.world result × (D-Database.state self.new.db ≡ Some it)
         }
+        ensures quiet { self.new.tracing ≡ self.old.tracing }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let key = whole(key);
@@ -1187,6 +1198,10 @@ impl<D: Database> Journal<D> {
     #[inline]
     pub fn sstore_at(&mut self, account: usize, slot: usize, value: U256) -> SstoreState
         ensures db { self.new.db ≡ self.old.db }
+        ensures step {
+            self.old.tracing ≡ false
+              → (tag : ℕ) × (self.new.world ≡ specs.run (specs.sstore account slot value tag (specs.unchanged account slot value self.old.world)) self.old.world)
+        }
         ensures seen {
             (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → 
               (result.present ≡ s.present) × (result.cold ≡ not (eqb s.accessed_tx (specs.u32 self.old.world.tx)))
@@ -1354,11 +1369,15 @@ impl<D: Database> Journal<D> {
         self.store_at(account, slot, value, tag)
     }
 
-    pub fn tload(&self, address: &Address, key: U256) -> U256 {
+    pub fn tload(&self, address: &Address, key: U256) -> U256
+        ensures { result ≡ specs.transient self.now.world address.now key.field-0 }
+    {
         self.world.transient(address, key)
     }
 
     pub fn tstore(&mut self, address: &Address, key: U256, value: U256)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures step { self.new.world ≡ laid_aside address.now key.field-0 value self.old.world }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         let position = self.world.load_transient(address, key);
@@ -1366,6 +1385,8 @@ impl<D: Database> Journal<D> {
     }
 
     pub fn log(&mut self, log: Log)
+        ensures db { self.new.db ≡ self.old.db }
+        ensures step { self.new.world ≡ specs.step (specs.emit log) self.old.world }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.emit(log);

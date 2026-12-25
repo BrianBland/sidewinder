@@ -1,0 +1,151 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.evm.specs use World, emit, step
+from Rattle.evm.specs.Instructions use ends
+from Rattle.evm.specs.Answering use Gives, Notes, Topics, answer, itself, note_price, unmoved
+from Rattle.evm.specs.Lemmas.Looking use read-in, without
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.specs.Walking use Told, machine
+from Rattle.evm.types use host-Step as Step, types-HaltReason as HaltReason, types-Log as Log, walk-Reached as Reached
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Lemmas.Expansion use memory-mono
+from Rattle.step.specs.Lemmas.Steps use parted
+from Rattle.step.specs.Memory use Region, active, expansion, priceless, read, touch_cost, touched, words
+from Rattle.step.specs.States use Machine, items, top
+from Rattle.u256.specs use of_big_endian
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], eqb, false, inl, inr, length, min, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, drop-take, get_elem?, set, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The machine behind an instruction that has paid `cost`, touched its room and dropped `n` words.
+behind : (base at size cost gas extra pc sp h left_ n : ℕ) (old new : List ℕ) (slots : List U256) → drop base new ≡ touched at size (drop base old) → h ≡ sp - n
+    → left_ + cost ≡ gas
+    → machine base new slots h (pc - 1 + 1) (left_ + extra)
+      ≡ record { gas = gas + extra - cost; pc = pc - 1 + 1; memory = touched at size (drop base old); stack = drop n (items slots sp) }
+behind base at size cost gas extra pc sp h left_ n old new slots over down spent =
+    ap (λ (g : ℕ). record { gas = g; pc = pc - 1 + 1; memory = drop base new; stack = items slots h }) {x = left_ + extra} {y = gas + extra - cost} (omega spent)
+      ∙ ap (λ (m : List ℕ). record { gas = gas + extra - cost; pc = pc - 1 + 1; memory = m; stack = items slots h }) over
+      ∙ ap (λ (s : List ℕ). record { gas = gas + extra - cost; pc = pc - 1 + 1; memory = touched at size (drop base old); stack = s }) (sym (without slots n sp h down))
+
+pub gives-on : (op base extra gas pc sp h start long left_ : ℕ) (old new : List ℕ) (slots : List U256) (before after : Step)
+    → Region base (top 0 (items slots sp)) (top 1 (items slots sp)) gas old new (Some (start, long, left_)) → base ≤ length old → h ≡ sp - 2 → after ≡ answer op start long
+    → Gives base op (machine base old slots sp (pc - 1) (gas + extra)) before (leaves (itself after) (machine base new slots h (pc - 1 + 1) (left_ + extra)) after)
+gives-on op base extra gas pc sp h start long left_ old new slots before after region low down is =
+    let a = top 0 (items slots sp) in let b = top 1 (items slots sp) in
+    let (same, _, there, spent, whole) = region in let (_, over) = parted base old new (touched a b (drop base old)) low whole in
+    (omega spent, refl, (start, is ∙ ap (answer op start) same, there), behind base a b (touch_cost a b (drop base old)) gas extra pc sp h left_ 2 old new slots over down spent)
+
+pub ends-frame : (op : ℕ) → (op ≡ 0xf3) ⊎ (op ≡ 0xfd) → ends op ≡ true
+ends-frame op is = grind only is
+
+pub notes-go-on : (op : ℕ) → 0xa0 ≤ op → op ≤ 0xa4 → ends op ≡ false
+notes-go-on op low high = grind only (low, high)
+
+-- What can be paid for is short.
+short : (at size s gas : ℕ) → memory (expansion s at size) - memory s ≤ gas → gas + memory s < priceless → size ≤ 2 ^ 32
+short at size s gas paid cheap =
+    let sides : (size ≤ 2 ^ 32) ⊎ (2 ^ 32 < size) = omega in
+    elim sides [
+      inl less ↦ less
+    | inr far ↦
+        let wide : 2 ^ 27 ≤ words (at + size) = omega far in
+        let more : words (at + size) ≤ expansion s at size = grind only (far) in
+        let price : priceless ≤ memory (expansion s at size) = memory-mono (2 ^ 27) (expansion s at size) (omega (wide, more)) in
+        absurd (omega (price, paid, cheap))
+    ]
+
+pub note-costs : (base extra gas pc sp start long left_ cost : ℕ) (old new : List ℕ) (slots : List U256)
+    → Region base (top 0 (items slots sp)) (top 1 (items slots sp)) gas old new (Some (start, long, left_)) → gas + extra + memory (active (drop base old)) < priceless
+    → cost ≡ min (2 ^ 64 - 1) (8 * long) → (cost + touch_cost (top 0 (items slots sp)) (top 1 (items slots sp)) (drop base old) ≡ note_price (machine base old slots sp (pc - 1) (gas + extra)))
+note-costs base extra gas pc sp start long left_ cost old new slots (same, _, _, spent, _) cheap is =
+    let a = top 0 (items slots sp) in let b = top 1 (items slots sp) in
+    let little = short a b (active (drop base old)) gas (omega spent) (omega cheap) in omega (is, same, little)
+
+pub notes-on : (self : List ℕ) (static : Bool) (op base extra gas pc sp h start long left_ cost : ℕ) (old new : List ℕ) (slots : List U256) (w v : World) (entry : Log)
+    → Region base (top 0 (items slots sp)) (top 1 (items slots sp)) gas old new (Some (start, long, left_)) → base ≤ length old → gas + extra + memory (active (drop base old)) < priceless
+    → cost ≡ min (2 ^ 64 - 1) (8 * long) → cost ≤ left_ → h ≡ sp - (2 + (op - 0xa0)) → static ≡ false → 0xa0 ≤ op → op ≤ 0xa4
+    → v ≡ step (emit entry) w → entry.address ≡ self → entry.topic_count ≡ op - 0xa0 → Topics (items slots sp) (op - 0xa0) entry.topics
+    → entry.«data» ≡ drop start (take (start + long) new)
+    → Told (Notes self static) unmoved op base extra (machine base old slots sp (pc - 1) (gas + extra)) w v new slots (Reached.On, h, left_ - cost)
+notes-on self static op base extra gas pc sp h start long left_ cost old new slots w v entry region low cheap priced enough down free from to is who many topics_ bytes =
+    let a = top 0 (items slots sp) in let b = top 1 (items slots sp) in let mu = machine base old slots sp (pc - 1) (gas + extra) in
+    let (_, _, _, spent, whole) = region in let (_, over) = parted base old new (touched a b (drop base old)) low whole in
+    let price = note-costs base extra gas pc sp start long left_ cost old new slots region cheap priced in
+    let piece : entry.«data» ≡ read a b (touched a b (drop base old)) = bytes ∙ drop-take start (start + long) new ∙ ap (λ n. take n (drop start new)) {x = start + long - start} {y = long} omega
+          ∙ read-in base a b gas start long left_ old new low region in
+    ((free, omega (price, spent, enough), (entry, is, who, many, topics_, piece),
+      behind base a b (note_price mu) gas extra pc sp h (left_ - cost) (2 + (op - 0xa0)) old new slots over down (omega (price, spent, enough))),
+     λ last. absurd (grind only (last, notes-go-on op from to)))
+
+-- The topics are laid down one after another.
+set-here : (l : List (List ℕ)) (n : ℕ) (x : List ℕ) → n < length l → get_elem? (set l n x) n ≡ Some x
+set-here [] n x below = absurd (grind only below)
+set-here (y ∷ l) zero x below = refl
+set-here (y ∷ l) (suc n) x below = set-here l n x (omega only below)
+
+set-other : (l : List (List ℕ)) (n k : ℕ) (x : List ℕ) → k ≢ n → get_elem? (set l n x) k ≡ get_elem? l k
+set-other [] n k x apart = refl
+set-other (y ∷ l) zero zero x apart = absurd (apart refl)
+set-other (y ∷ l) zero (suc k) x apart = refl
+set-other (y ∷ l) (suc n) zero x apart = refl
+set-other (y ∷ l) (suc n) (suc k) x apart = set-other l n k x (λ e. apart (ap suc e))
+
+abbrev Laid : (stack : List ℕ) (n count : ℕ) (old new : List (List ℕ)) → Type 0
+Laid stack n count old new = ((topic : List ℕ) × (n < count) × (new ≡ set old n topic) × (of_big_endian topic ≡ top (2 + n) stack)) ⊎ ((count ≤ n) × (new ≡ old))
+
+abbrev UpTo : (stack : List ℕ) (n count : ℕ) (topics : List (List ℕ)) → Type 0
+UpTo stack n count topics = (k : ℕ) → k < n → k < count → (topic : List ℕ) × (get_elem? topics k ≡ Some topic) × (of_big_endian topic ≡ top (2 + k) stack)
+
+one-more : (stack : List ℕ) (n count : ℕ) (old new : List (List ℕ)) → n < length old → UpTo stack n count old → Laid stack n count old new → UpTo stack (suc n) count new
+one-more stack n count old new room so_far (inl (topic, below, is, says)) k under in_ = go (which k n)
+  where
+    which : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+    which a b = grind
+    go : (k ≡ n) ⊎ (k ≢ n) → (t : List ℕ) × (get_elem? new k ≡ Some t) × (of_big_endian t ≡ top (2 + k) stack)
+    go (inl same) = (topic, ap (λ l. get_elem? l k) is ∙ ap (get_elem? (set old n topic)) same ∙ set-here old n topic room, says ∙ ap (λ m. top (2 + m) stack) (sym same))
+    go (inr apart) = let (t, there, says_) = so_far k (omega (under, apart)) in_ in (t, ap (λ l. get_elem? l k) is ∙ set-other old n k topic apart ∙ there, says_)
+one-more stack n count old new room so_far (inr (past, is)) k under in_ =
+    let (t, there, says_) = so_far k (omega (under, past, in_)) in_ in (t, ap (λ l. get_elem? l k) is ∙ there, says_)
+
+pub four-topics : (stack : List ℕ) (count : ℕ) (a b c d e : List (List ℕ)) → count ≤ 4 → length a ≡ 4 → length b ≡ 4 → length c ≡ 4 → length d ≡ 4
+    → Laid stack 0 count a b → Laid stack 1 count b c → Laid stack 2 count c d → Laid stack 3 count d e → Topics stack count e
+four-topics stack count a b c d e few la lb lc ld one two three four k in_ =
+    one-more stack 3 count d e (omega ld)
+      (one-more stack 2 count c d (omega lc) (one-more stack 1 count b c (omega lb) (one-more stack 0 count a b (omega la) (λ k none. absurd (omega none)) one) two) three)
+      four k (omega (few, in_)) in_
+
+-- Any words are topics of some bytes.
+some-topics : (stack : List ℕ) (count : ℕ) → count ≤ 4 → (topics : List (List ℕ)) × Topics stack count topics
+some-topics stack count few = ([ [ top 2 stack ], [ top 3 stack ], [ top 4 stack ], [ top 5 stack ] ], said)
+  where
+    single : (n : ℕ) → of_big_endian [ n ] ≡ n
+    single n = grind
+    said : Topics stack count [ [ top 2 stack ], [ top 3 stack ], [ top 4 stack ], [ top 5 stack ] ]
+    said zero _ = ([ top 2 stack ], refl, single _)
+    said (suc zero) _ = ([ top 3 stack ], refl, single _)
+    said (suc (suc zero)) _ = ([ top 4 stack ], refl, single _)
+    said (suc (suc (suc zero))) _ = ([ top 5 stack ], refl, single _)
+    said (suc (suc (suc (suc k)))) in_ = absurd (omega (in_, few))
+
+-- Too little gas for the room, or for the bytes: the paper's machine halts, or is left with less than the rest of the block costs.
+pub notes-poor : (self : List ℕ) (static : Bool) (op base extra gas pc sp : ℕ) (old new : List ℕ) (slots : List U256) (w v : World) (reason : HaltReason) (h g : ℕ) → static ≡ false
+    → 0xa0 ≤ op → op ≤ 0xa4 → gas < note_price (machine base old slots sp (pc - 1) (gas + extra))
+    → Told (Notes self static) unmoved op base extra (machine base old slots sp (pc - 1) (gas + extra)) w v new slots (Reached.Halt reason, h, g)
+notes-poor self static op base extra gas pc sp old new slots w v reason h g free from to less =
+    let mu = machine base old slots sp (pc - 1) (gas + extra) in
+    let sides : (note_price mu ≤ gas + extra) ⊎ (gas + extra < note_price mu) = omega in
+    elim sides [
+      inl enough ↦
+        let (topics, said) = some-topics mu.stack (op - 0xa0) (omega to) in
+        inr (record { gas = gas + extra - note_price mu; pc = pc - 1 + 1; memory = touched (top 0 mu.stack) (top 1 mu.stack) mu.memory; stack = drop (2 + (op - 0xa0)) mu.stack },
+          step (emit (record { address = self; topics = topics; topic_count = op - 0xa0; «data» = read (top 0 mu.stack) (top 1 mu.stack) (touched (top 0 mu.stack) (top 1 mu.stack) mu.memory) })) w,
+          (free, enough, (record { address = self; topics = topics; topic_count = op - 0xa0; «data» = read (top 0 mu.stack) (top 1 mu.stack) (touched (top 0 mu.stack) (top 1 mu.stack) mu.memory) },
+            refl, refl, refl, said, refl), refl), omega (less, enough))
+    | inr short_ ↦ inl (inr short_)
+    ]
+
+pub copied : {given new : List ℕ} → Appends Equal [] given new → new ≡ given
+copied does = equal_appends {old = []} does

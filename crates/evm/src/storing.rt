@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.evm.specs.Storing use Keeps, Loads, Recalls, Stores, stands_still };
+
+use gas::{sstore_cost, sstore_refund, COLD_SLOAD, SSTORE_SENTRY, WARM_ACCESS};
+use step::stack::{peek, poke};
+use u256::U256;
+
+use crate::journal::Journal;
+use crate::types::{Address, Database, HaltReason};
+use crate::walk::Reached;
+
+pub trait Ahead<D: Database> {
+    ghost obeys: { Self → Type 0 } = { λ _. ⊥ };
+
+    fn ahead(&mut self, journal: &mut Journal<D>, stack: &[U256; 1024], sp: usize, memory: &[u8], gas: u64)
+        ensures behind {
+            obeys self.old → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → D-Database.state journal.new.db ≡ Some it
+        }
+        ensures world { obeys self.old → journal.new.world ≡ journal.old.world }
+        ensures quiet { obeys self.old → journal.new.tracing ≡ journal.old.tracing };
+}
+
+#[inline(always)]
+fn place<D: Database, A: Ahead<D>>(
+    journal: &mut Journal<D>,
+    account: usize,
+    key: U256,
+    ahead: &mut A,
+    stack: &[U256; 1024],
+    sp: usize,
+    memory: &[u8],
+    gas: u64,
+) -> (usize, bool)
+    ensures fetched {
+        A-Ahead.obeys ahead.old → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
+          → specs.Fetched it.now account key journal.old.world journal.new.world result.0 × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures quiet { A-Ahead.obeys ahead.old → journal.new.tracing ≡ journal.old.tracing }
+{
+    match journal.held_slot(account, key) {
+        Some(slot) => (slot, false),
+        None => {
+            let stalled = journal.slot_stalls(account, key);
+            if stalled {
+                ahead.ahead(journal, stack, sp, memory, gas);
+            }
+            (journal.fetch_slot(account, key), stalled)
+        }
+    }
+}
+
+#[inline(always)]
+pub fn load<D: Database, A: Ahead<D>, const LEARN: bool>(
+    stack: &mut [U256; 1024],
+    sp: usize,
+    memory: &[u8],
+    gas: u64,
+    journal: &mut Journal<D>,
+    account: usize,
+    ahead: &mut A,
+) -> (Reached, usize, u64)
+    ensures told {
+        A-Ahead.obeys ahead.old → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → journal.old.tracing ≡ false
+          → (self : List ℕ) → specs.account_place self journal.old.world ≡ Some account
+          → (base : ℕ) → (extra : ℕ) → (pc : ℕ) → (refund : ℤ)
+          → specs.Reaching (Loads it.now self) stands_still 0x54 base extra sp pc gas memory.now memory.now stack.old stack.new
+                (journal.old.world, refund) (journal.new.world, refund) result
+    }
+    ensures behind { A-Ahead.obeys ahead.old → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → D-Database.state journal.new.db ≡ Some it }
+{
+    let key = peek(stack, sp, 1);
+    let (slot, stalled) = place(journal, account, key, ahead, stack, sp, memory, gas);
+    let (value, cold) = journal.sload_at(account, slot);
+    let cost = if cold { COLD_SLOAD } else { WARM_ACCESS };
+    if gas < cost {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    }
+    poke(stack, sp, 1, value);
+    (if stalled && !LEARN { Reached::Pause } else { Reached::On }, sp, gas - cost)
+}
+
+#[inline(always)]
+pub fn store<D: Database, A: Ahead<D>, const LEARN: bool>(
+    stack: &[U256; 1024],
+    sp: usize,
+    memory: &[u8],
+    gas: u64,
+    journal: &mut Journal<D>,
+    account: usize,
+    is_static: bool,
+    refund: &mut i64,
+    ahead: &mut A,
+) -> (Reached, usize, u64)
+    ensures told {
+        A-Ahead.obeys ahead.old → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → journal.old.tracing ≡ false
+          → (self : List ℕ) → specs.account_place self journal.old.world ≡ Some account
+          → (base : ℕ) → (extra : ℕ) → (pc : ℕ)
+          → specs.Reaching (Stores it.now self is_static) stands_still 0x55 base extra sp pc gas memory.now memory.now stack.now stack.now
+                (journal.old.world, refund.old) (journal.new.world, refund.new) result
+    }
+    ensures behind { A-Ahead.obeys ahead.old → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → D-Database.state journal.new.db ≡ Some it }
+{
+    if is_static {
+        return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
+    }
+    if gas <= SSTORE_SENTRY {
+        return (Reached::Halt(HaltReason::OutOfGas), sp, gas);
+    }
+    let key = peek(stack, sp, 1);
+    let value = peek(stack, sp, 2);
+    let (slot, stalled) = place(journal, account, key, ahead, stack, sp, memory, gas);
+    let state = journal.sstore_at(account, slot, value);
+    let cost = sstore_cost(&state, value);
+    if gas < cost {
+        return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+    }
+    *refund += sstore_refund(&state, value);
+    (if stalled && !LEARN { Reached::Pause } else { Reached::On }, sp.wrapping_sub(2), gas - cost)
+}
+
+#[inline(always)]
+pub fn recall<D: Database>(stack: &mut [U256; 1024], sp: usize, gas: u64, journal: &Journal<D>, address: &Address) -> (Reached, usize, u64)
+    ensures {
+        (base : ℕ) → (extra : ℕ) → (pc : ℕ) → (refund : ℤ) → (memory : List ℕ)
+          → specs.Reaching (Recalls address.now) stands_still 0x5c base extra sp pc gas memory memory stack.old stack.new
+                (journal.now.world, refund) (journal.now.world, refund) result
+    }
+{
+    let key = peek(stack, sp, 1);
+    poke(stack, sp, 1, journal.tload(address, key));
+    (Reached::On, sp, gas)
+}
+
+#[inline(always)]
+pub fn keep<D: Database>(
+    stack: &[U256; 1024],
+    sp: usize,
+    gas: u64,
+    journal: &mut Journal<D>,
+    address: &Address,
+    is_static: bool,
+) -> (Reached, usize, u64)
+    ensures told {
+        (state : specs.Base) → (base : ℕ) → (extra : ℕ) → (pc : ℕ) → (refund : ℤ) → (memory : List ℕ)
+          → specs.Reaching (Keeps state address.now is_static) stands_still 0x5d base extra sp pc gas memory memory stack.now stack.now
+                (journal.old.world, refund) (journal.new.world, refund) result
+    }
+    ensures db { journal.new.db ≡ journal.old.db }
+{
+    if is_static {
+        return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
+    }
+    let key = peek(stack, sp, 1);
+    let value = peek(stack, sp, 2);
+    journal.tstore(address, key, value);
+    (Reached::On, sp.wrapping_sub(2), gas)
+}

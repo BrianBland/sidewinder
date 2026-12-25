@@ -3,25 +3,29 @@ use std::sync::atomic::AtomicU64;
 use u256::{slot, U256};
 
 use crate::amsterdam::{act, is_outer, shuffle, Scene, OPERAND};
+use crate::answering::{give, note};
 use crate::branch::observe;
 use crate::desk::Desk;
 use crate::flight::{Flight, Script, Touch};
 use crate::gas::{
-    CALL_VALUE, COLD_ACCOUNT_ACCESS, COLD_SLOAD, MEMORY_LIMIT, NEW_ACCOUNT, SSTORE_SENTRY, WARM_ACCESS, call_cap,
-    call_gas, copy_cost, create_cost, keccak_cost, log_cost, memory_expansion, sstore_cost, sstore_refund,
+    CALL_VALUE, COLD_ACCOUNT_ACCESS, NEW_ACCOUNT, WARM_ACCESS, call_cap,
+    call_gas, copy_cost, create_cost,
 };
 use crate::host::{
-    access_account, access_held, copy_padded, copy_padded_within, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT, STACK_ROOM,
+    access_account, access_held, copy_padded, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT, STACK_ROOM,
 };
-use crate::journal::{Journal, ENV_BLOB_BASEFEE, ENV_COINBASE, ENV_GAS_LIMIT, ENV_NUMBER, ENV_PREVRANDAO, ENV_TIMESTAMP};
+use crate::journal::{Journal, ENV_NUMBER, ENV_TIMESTAMP};
+use crate::kcache::keccak_cached;
+use crate::looking::{look, Digest};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::engine::run_program;
 use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
-use step::memory::{calldata_word, memory_region};
+use step::memory::memory_region;
 use step::stack::{peek, poke, poke_low};
 
-use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec, Bytecode};
+use crate::storing::{keep, load, recall, store, Ahead};
+use crate::types::{word_to_address, Address, Database, Env, HaltReason, Spec, Bytecode};
 use crate::walk::{walk, Ended, Outside, Reached};
 
 #[cfg(not(eager))]
@@ -50,22 +54,6 @@ macro_rules! region {
                 return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
             }
         }
-    }};
-}
-
-macro_rules! push {
-    ($stack:ident, $sp:ident, $value:expr) => {{
-        let pushed: U256 = $value;
-        poke($stack, $sp, 0, pushed);
-        $sp = $sp.wrapping_add(1);
-    }};
-}
-
-macro_rules! push_low {
-    ($stack:ident, $sp:ident, $value:expr) => {{
-        let pushed: u64 = $value;
-        poke_low($stack, $sp, 0, pushed);
-        $sp = $sp.wrapping_add(1);
     }};
 }
 
@@ -148,39 +136,38 @@ pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     run_inner::<D, P, N, LEARN, true>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
 }
 
-#[inline(never)]
-fn tell_block<D: Database>(op: u8, stack: &mut [U256; STACK_LIMIT], sp: usize, journal: &mut Journal<D>, env: &Env) {
-    let word = match op {
-        0x32 => address_to_word(&env.tx.origin),
-        0x3a => env.tx.gas_price,
-        0x41 => {
-            journal.note_env(ENV_COINBASE);
-            address_to_word(&env.block.coinbase)
-        }
-        0x42 => {
-            journal.note_env(ENV_TIMESTAMP);
-            U256::from_u64(env.block.timestamp)
-        }
-        0x43 => {
-            journal.note_env(ENV_NUMBER);
-            U256::from_u64(env.block.number)
-        }
-        0x44 => {
-            journal.note_env(ENV_PREVRANDAO);
-            U256::from_be_bytes(&env.block.prevrandao)
-        }
-        0x45 => {
-            journal.note_env(ENV_GAS_LIMIT);
-            U256::from_u64(env.block.gas_limit)
-        }
-        0x46 => U256::from_u64(env.chain_id),
-        0x48 => env.block.basefee,
-        _ => {
-            journal.note_env(ENV_BLOB_BASEFEE);
-            env.block.blob_basefee
-        }
-    };
-    poke(stack, sp, 0, word);
+struct Memo;
+
+impl Digest for Memo {
+    #[inline(always)]
+    fn digest(input: &[u8]) -> U256 {
+        keccak_cached(input)
+    }
+}
+
+struct Behind<'a, 'b, P, N> {
+    frame: &'a Frame,
+    pc: usize,
+    return_data: &'a [u8],
+    env: &'a Env,
+    spec: &'a Spec,
+    table: &'a [OpInfo; 256],
+    precompiles: &'a P,
+    natives: &'a N,
+    backdrop: &'a mut Backdrop<'b>,
+}
+
+impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Ahead<D> for Behind<'a, 'b, P, N> {
+    #[inline(always)]
+    fn ahead(&mut self, journal: &mut Journal<D>, stack: &[U256; STACK_LIMIT], sp: usize, memory: &[u8], gas: u64) {
+        let Behind { frame, pc, return_data, env, spec, table, precompiles, natives, .. } = *self;
+        run_ahead(
+            Stall { frame, pc: pc.wrapping_sub(1), sp, gas, stack, memory, return_data },
+            journal,
+            Rules { env, spec, table, precompiles, natives },
+            self.backdrop,
+        );
+    }
 }
 
 struct Around<'a, 'b, D, P, N, const LEARN: bool> {
@@ -218,15 +205,39 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
         let journal = &mut *self.journal;
         let backdrop = &mut *self.backdrop;
         let base = frame.memory_base;
+        macro_rules! look {
+            ($op:expr) => {
+                return look::<Memo, D>($op, stack, sp, memory, base, gas, frame, code, return_data, journal, env)
+            };
+        }
+        macro_rules! behind {
+            () => {
+                Behind { frame, pc, return_data, env, spec, table, precompiles, natives, backdrop }
+            };
+        }
         match op {
-            0x20 => {
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), peek(stack, sp, 2));
-                charge!(gas, keccak_cost(len as u64));
-                let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
-                poke(stack, sp, 2, digest);
-                sp = sp.wrapping_sub(1);
-            }
-            0x30 => push!(stack, sp, address_to_word(&frame.address)),
+            0x20 => look!(0x20),
+            0x30 => look!(0x30),
+            0x32 => look!(0x32),
+            0x33 => look!(0x33),
+            0x34 => look!(0x34),
+            0x35 => look!(0x35),
+            0x36 => look!(0x36),
+            0x37 => look!(0x37),
+            0x38 => look!(0x38),
+            0x39 => look!(0x39),
+            0x3a => look!(0x3a),
+            0x3d => look!(0x3d),
+            0x3e => look!(0x3e),
+            0x41 => look!(0x41),
+            0x42 => look!(0x42),
+            0x43 => look!(0x43),
+            0x44 => look!(0x44),
+            0x45 => look!(0x45),
+            0x46 => look!(0x46),
+            0x48 => look!(0x48),
+            0x49 => look!(0x49),
+            0x4a => look!(0x4a),
             0x31 => {
                 let address = word_to_address(peek(stack, sp, 1));
                 let (account, cost, stalled) = reach!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
@@ -235,28 +246,6 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                 if stalled {
                     return (Reached::Pause, sp, gas);
                 }
-            }
-            0x33 => push!(stack, sp, address_to_word(&frame.caller)),
-            0x34 => push!(stack, sp, frame.value),
-            0x35 => {
-                let index = peek(stack, sp, 1);
-                poke(stack, sp, 1, calldata_word(memory.as_slice(), frame.input_offset, frame.input_len, index));
-            }
-            0x36 => push_low!(stack, sp, frame.input_len as u64),
-            0x37 => {
-                let source_offset = peek(stack, sp, 2);
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), peek(stack, sp, 3));
-                charge!(gas, copy_cost(len as u64));
-                copy_padded_within(memory, start, len, frame.input_offset, frame.input_len, source_offset);
-                sp = sp.wrapping_sub(3);
-            }
-            0x38 => push_low!(stack, sp, code.len() as u64),
-            0x39 => {
-                let source_offset = peek(stack, sp, 2);
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), peek(stack, sp, 3));
-                charge!(gas, copy_cost(len as u64));
-                copy_padded(memory, start, len, code.bytes(), source_offset);
-                sp = sp.wrapping_sub(3);
             }
             0x3b => {
                 let address = word_to_address(peek(stack, sp, 1));
@@ -281,22 +270,6 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                 if stalled {
                     return (Reached::Pause, sp, gas);
                 }
-            }
-            0x3d => push_low!(stack, sp, return_data.len() as u64),
-            0x3e => {
-                let source_offset = peek(stack, sp, 2);
-                let requested = peek(stack, sp, 3);
-                let available = return_data.len() as u64;
-                if !source_offset.fits_u64() || !requested.fits_u64() {
-                    return (Reached::Halt(HaltReason::ReturnDataOutOfBounds), sp, gas);
-                }
-                if source_offset.low_u64() > available || requested.low_u64() > available - source_offset.low_u64() {
-                    return (Reached::Halt(HaltReason::ReturnDataOutOfBounds), sp, gas);
-                }
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), requested);
-                charge!(gas, copy_cost(len as u64));
-                copy_padded(memory, start, len, return_data, source_offset);
-                sp = sp.wrapping_sub(3);
             }
             0x3f => {
                 let address = word_to_address(peek(stack, sp, 1));
@@ -326,98 +299,24 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                 }
                 poke(stack, sp, 1, result);
             }
-            0x47 => push!(stack, sp, journal.balance(frame.account)),
-            0x49 => {
-                let index = peek(stack, sp, 1);
-                let mut result = U256::ZERO;
-                if index.fits_u64() && index.low_u64() < (env.tx.blob_hashes.len() as u64) {
-                    result = U256::from_be_bytes(&env.tx.blob_hashes[index.low_u64() as usize]);
-                }
-                poke(stack, sp, 1, result);
-            }
-            0x32 | 0x3a | 0x41..=0x46 | 0x48 | 0x4a => {
-                tell_block(op, stack, sp, journal, env);
+            0x47 => {
+                poke(stack, sp, 0, journal.balance(frame.account));
                 sp = sp.wrapping_add(1);
             }
             0x54 => {
-                let key = peek(stack, sp, 1);
-                let mut stalled = false;
-                let slot = match journal.held_slot(frame.account, key) {
-                    Some(slot) => slot,
-                    None => {
-                        if journal.slot_stalls(frame.account, key) {
-                            ahead!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
-                            stalled = !LEARN;
-                        }
-                        journal.fetch_slot(frame.account, key)
-                    }
-                };
-                let (value, cold) = journal.sload_at(frame.account, slot);
-                charge!(gas, if cold { COLD_SLOAD } else { WARM_ACCESS });
-                poke(stack, sp, 1, value);
-                if stalled {
-                    return (Reached::Pause, sp, gas);
-                }
+                let account = frame.account;
+                return load::<D, _, LEARN>(stack, sp, memory, gas, journal, account, &mut behind!());
             }
             0x55 => {
-                if frame.is_static {
-                    return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
-                }
-                if gas <= SSTORE_SENTRY {
-                    return (Reached::Halt(HaltReason::OutOfGas), sp, gas);
-                }
-                let key = peek(stack, sp, 1);
-                let value = peek(stack, sp, 2);
-                let mut stalled = false;
-                let slot = match journal.held_slot(frame.account, key) {
-                    Some(slot) => slot,
-                    None => {
-                        if journal.slot_stalls(frame.account, key) {
-                            ahead!(frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
-                            stalled = !LEARN;
-                        }
-                        journal.fetch_slot(frame.account, key)
-                    }
-                };
-                let state = journal.sstore_at(frame.account, slot, value);
-                charge!(gas, sstore_cost(&state, value));
-                frame.refund += sstore_refund(&state, value);
-                sp = sp.wrapping_sub(2);
-                if stalled {
-                    return (Reached::Pause, sp, gas);
-                }
+                let (account, is_static) = (frame.account, frame.is_static);
+                let mut refund = 0;
+                let after = store::<D, _, LEARN>(stack, sp, memory, gas, journal, account, is_static, &mut refund, &mut behind!());
+                frame.refund += refund;
+                return after;
             }
-            0x5c => {
-                let key = peek(stack, sp, 1);
-                poke(stack, sp, 1, journal.tload(&frame.address, key));
-            }
-            0x5d => {
-                if frame.is_static {
-                    return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
-                }
-                let key = peek(stack, sp, 1);
-                let value = peek(stack, sp, 2);
-                journal.tstore(&frame.address, key, value);
-                sp = sp.wrapping_sub(2);
-            }
-            0xa0..=0xa4 => {
-                if frame.is_static {
-                    return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
-                }
-                let topic_count = (op - 0xa0) as usize;
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), peek(stack, sp, 2));
-                charge!(gas, log_cost(len as u64));
-                let mut topics = [[0u8; 32]; 4];
-                let mut at: usize = 0;
-                while at < topic_count {
-                    topics[at] = peek(stack, sp, 3 + at).to_be_bytes();
-                    at += 1;
-                }
-                let mut data: Vec<u8> = Vec::with_capacity(len);
-                data.extend_from_slice(&memory[start..start + len]);
-                journal.log(Log { address: frame.address, topics, topic_count, data });
-                sp = sp.wrapping_sub(2 + topic_count);
-            }
+            0x5c => return recall(stack, sp, gas, journal, &frame.address),
+            0x5d => return keep(stack, sp, gas, journal, &frame.address, frame.is_static),
+            0xa0..=0xa4 => return note(op, stack, sp, memory, base, gas, journal, &frame.address, frame.is_static),
             0xf0 | 0xf5 => {
                 if frame.is_static {
                     return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
@@ -499,18 +398,8 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                 });
                 return (Reached::Leave, sp, gas);
             }
-            0xf3 => {
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), peek(stack, sp, 2));
-                sp = sp.wrapping_sub(2);
-                self.way = Step::Return { offset: start, len };
-                return (Reached::Leave, sp, gas);
-            }
-            0xfd => {
-                let (start, len) = region!(gas, memory, base, peek(stack, sp, 1), peek(stack, sp, 2));
-                sp = sp.wrapping_sub(2);
-                self.way = Step::Revert { offset: start, len };
-                return (Reached::Leave, sp, gas);
-            }
+            0xf3 => return give(0xf3, stack, sp, memory, base, gas, &mut self.way),
+            0xfd => return give(0xfd, stack, sp, memory, base, gas, &mut self.way),
             0xff => {
                 if frame.is_static {
                     return (Reached::Halt(HaltReason::WriteProtection), sp, gas);

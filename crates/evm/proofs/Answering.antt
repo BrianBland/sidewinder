@@ -1,0 +1,110 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Answering ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.evm.crate.needs use
+    answering-give-returns-goal, answering-give-returns-else-memory_region-goal, answering-note-returns-clause-told-goal, answering-note-returns-else-memory_region-clause-told-goal,
+    answering-note-returns-then-left-cost-clause-told-goal, answering-topics-returns-goal
+from Rattle.evm.specs.Answering use Notes, Topics, answer, itself, note_price, unmoved
+from Rattle.evm.specs.Lemmas.Answering use copied, ends-frame, four-topics, gives-on, note-costs, notes-on, notes-poor
+from Rattle.evm.specs.Lemmas.Looking use no-region, region-at, region-whole, seen
+from Rattle.evm.specs.Walking use machine
+from Rattle.evm.types use host-Step as Step
+from Rattle.evm.types.types-HaltReason use OutOfGas
+from Rattle.step.specs.Opcodes use takes
+from Rattle.step.specs.States use items, top
+from RattleGenerated.Prelude use List, Some, inl, inr, refl, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop, length, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+two-enough : (op sp : ℕ) → (op ≡ 0xf3) ⊎ (op ≡ 0xfd) → takes op ≤ sp → 2 ≤ sp
+two-enough op sp (inl is) deep = subst (λ o. takes o ≤ sp) is deep
+two-enough op sp (inr is) deep = subst (λ o. takes o ≤ sp) is deep
+
+pub answering-give-returns {𝓁} : answering-give-returns-goal {𝓁}
+answering-give-returns known wide extra pc which out deep low room under whole started ending cheap =
+    let a = known.args in let some_ = two-enough a.op a.sp which deep in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp known.peek-2.result omega (omega some_) low known.ranges.stack-length (known.peek-2.ensures.value (omega some_) (omega low)) in
+    let some = known.in-Some in let region = region-at (known.memory_region-offset.ensures.value wide under whole) top_ next_ some.is refl in
+    let (below, full) = region-whole under whole region in
+    let is : a.way.new ≡ answer a.op some.field-0.0 some.field-0.1 = known.end-way ∙ elim known.if-op-eq243.branch [
+          inl b ↦ b.value-is ∙ sym (ap (λ (o : ℕ). answer o some.field-0.0 some.field-0.1) b.if-op-eq243.is)
+        | inr b ↦ b.value-is ∙ sym (ap (λ (o : ℕ). answer o some.field-0.0 some.field-0.1) (elim which [ inl r ↦ absurd (b.if-op-eq243.is r) | inr r ↦ r ]))
+        ] in
+    (gives-on a.op a.base extra a.gas pc a.sp known.wrapping_sub.result some.field-0.0 some.field-0.1 some.field-0.2 a.memory.old a.memory.new a.stack.now a.way.old a.way.new
+      region under (known.wrapping_sub.ensures.exact (omega some_)) is, below, full)
+
+pub answering-give-returns-else-memory_region {𝓁} : answering-give-returns-else-memory_region-goal {𝓁}
+answering-give-returns-else-memory_region known wide extra pc which out deep low room under whole started ending cheap =
+    let a = known.args in let some_ = two-enough a.op a.sp which deep in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp known.peek-2.result omega (omega some_) low known.ranges.stack-length (known.peek-2.ensures.value (omega some_) (omega low)) in
+    let region = region-at (known.memory_region-offset.ensures.value wide under whole) top_ next_ known.in-None.is refl in
+    let (less, below, full) = no-region {more = extra} region cheap whole in
+    (inl (omega (less, ending (ends-frame a.op which))), below, full)
+
+pub answering-topics-returns {𝓁} : answering-topics-returns-goal {𝓁}
+unfolding native.List.replicate
+answering-topics-returns known deep low few =
+    let a = known.args in let s = items a.stack.now a.sp in let r = known.ranges in
+    four-topics s a.count _ known.if-count-gt0.topics known.if-count-gt1.topics known.if-count-gt2.topics known.if-count-gt3.topics few refl
+      known.ranges-if-count-gt0.topics-length known.ranges-if-count-gt1.topics-length known.ranges-if-count-gt2.topics-length
+      (elim known.if-count-gt0.branch [
+          inl b ↦ inl (b.to_be_bytes-topics.result, b.if-count-gt0.is, b.topics-is, b.to_be_bytes-topics.ensures.value
+            ∙ seen a.stack.now 3 a.sp b.peek.result omega (omega (deep, b.if-count-gt0.is)) low r.stack-length (b.peek.ensures.value (omega (deep, b.if-count-gt0.is)) (omega low)))
+        | inr b ↦ inr (b.if-count-gt0.is, b.topics-is) ])
+      (elim known.if-count-gt1.branch [
+          inl b ↦ inl (b.to_be_bytes-topics-then-count-gt1.result, b.if-count-gt1.is, b.topics-is, b.to_be_bytes-topics-then-count-gt1.ensures.value
+            ∙ seen a.stack.now 4 a.sp b.peek-then-count-gt1.result omega (omega (deep, b.if-count-gt1.is)) low r.stack-length (b.peek-then-count-gt1.ensures.value (omega (deep, b.if-count-gt1.is)) (omega low)))
+        | inr b ↦ inr (b.if-count-gt1.is, b.topics-is) ])
+      (elim known.if-count-gt2.branch [
+          inl b ↦ inl (b.to_be_bytes-topics-then-count-gt2.result, b.if-count-gt2.is, b.topics-is, b.to_be_bytes-topics-then-count-gt2.ensures.value
+            ∙ seen a.stack.now 5 a.sp b.peek-then-count-gt2.result omega (omega (deep, b.if-count-gt2.is)) low r.stack-length (b.peek-then-count-gt2.ensures.value (omega (deep, b.if-count-gt2.is)) (omega low)))
+        | inr b ↦ inr (b.if-count-gt2.is, b.topics-is) ])
+      (elim known.if-count-gt3.branch [
+          inl b ↦ inl (b.to_be_bytes-topics-then-count-gt3.result, b.if-count-gt3.is, b.topics-is, b.to_be_bytes-topics-then-count-gt3.ensures.value
+            ∙ seen a.stack.now 6 a.sp b.peek-then-count-gt3.result omega (omega (deep, b.if-count-gt3.is)) low r.stack-length (b.peek-then-count-gt3.ensures.value (omega (deep, b.if-count-gt3.is)) (omega low)))
+        | inr b ↦ inr (b.if-count-gt3.is, b.topics-is) ])
+
+deep-enough : (op sp : ℕ) → 0xa0 ≤ op → op ≤ 0xa4 → takes op ≤ sp → 2 + (op - 0xa0) ≤ sp
+deep-enough op sp from to deep = grind only (from, to, deep)
+
+pub answering-note-returns-else-memory_region-clause-told {𝓁} : answering-note-returns-else-memory_region-clause-told-goal {𝓁}
+answering-note-returns-else-memory_region-clause-told generics known wide extra pc from to out deep low room under whole started ending cheap =
+    let a = known.args in let some_ = deep-enough a.op a.sp from to deep in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp known.peek-2.result omega (omega some_) low known.ranges.stack-length (known.peek-2.ensures.value (omega some_) (omega low)) in
+    let region = region-at (known.memory_region-start.ensures.value wide under whole) top_ next_ known.in-None.is known.end-memory in
+    let (less, below, full) = no-region {more = extra} region cheap whole in
+    (notes-poor a.address.now a.is_static a.op a.base extra a.gas pc a.sp a.memory.old a.memory.new a.stack.now a.journal.old.world a.journal.new.world OutOfGas 0 0
+      known.if-is_static.is from to (omega less), below, full)
+
+pub answering-note-returns-then-left-cost-clause-told {𝓁} : answering-note-returns-then-left-cost-clause-told-goal {𝓁}
+answering-note-returns-then-left-cost-clause-told generics known wide extra pc from to out deep low room under whole started ending cheap =
+    let a = known.args in let some_ = deep-enough a.op a.sp from to deep in let some = known.in-Some in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp known.peek-2.result omega (omega some_) low known.ranges.stack-length (known.peek-2.ensures.value (omega some_) (omega low)) in
+    let region = region-at (known.memory_region-start.ensures.value wide under whole) top_ next_ some.is known.end-memory in
+    let (below, full) = region-whole under whole region in
+    let price = note-costs a.base extra a.gas pc a.sp some.field-0.0 some.field-0.1 some.field-0.2 known.log_cost-cost.result a.memory.old a.memory.new a.stack.now region cheap
+          known.log_cost-cost.ensures.value in let (_, _, _, spent, _) = region in
+    (notes-poor a.address.now a.is_static a.op a.base extra a.gas pc a.sp a.memory.old a.memory.new a.stack.now a.journal.old.world a.journal.new.world OutOfGas 0 0
+      known.if-is_static.is from to (omega (price, spent, known.if-left-cost.is)), below, full)
+
+pub answering-note-returns-clause-told {𝓁} : answering-note-returns-clause-told-goal {𝓁}
+answering-note-returns-clause-told generics known wide extra pc from to out deep low room under whole started ending cheap =
+    let a = known.args in let some_ = deep-enough a.op a.sp from to deep in let some = known.in-Some in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp known.peek-2.result omega (omega some_) low known.ranges.stack-length (known.peek-2.ensures.value (omega some_) (omega low)) in
+    let region = region-at (known.memory_region-start.ensures.value wide under whole) top_ next_ some.is known.end-memory in
+    let (below, full) = region-whole under whole region in let count = known.topic_count.is in
+    (notes-on a.address.now a.is_static a.op a.base extra a.gas pc a.sp known.wrapping_sub.result some.field-0.0 some.field-0.1 some.field-0.2 known.log_cost-cost.result
+      a.memory.old a.memory.new a.stack.now a.journal.old.world a.journal.new.world
+      (record { address = a.address.now; topics = known.topics-topics.result; topic_count = known.topic_count.result; «data» = known.borrow-extend_from_slice.new })
+      region under cheap known.log_cost-cost.ensures.value known.if-left-cost.is (known.wrapping_sub.ensures.exact (omega (some_, count)) ∙ ap (λ (n : ℕ). a.sp - (2 + n)) count)
+      known.if-is_static.is from to known.log.ensures.step refl count
+      (subst (λ n. Topics (items a.stack.now a.sp) n known.topics-topics.result) count (known.topics-topics.ensures.value (omega (some_, count)) low (omega (count, to))))
+      (copied (subst (λ old. Appends Equal old known.checked_subslice.result.now known.borrow-extend_from_slice.new) known.with_capacity-data.ensures.value known.extend_from_slice.ensures.value)
+        ∙ known.checked_subslice.ensures.picks ∙ ap (λ m. drop some.field-0.0 (take (some.field-0.0 + some.field-0.1) m)) (known.deref.ensures.value ∙ sym known.end-memory)),
+     below, full)

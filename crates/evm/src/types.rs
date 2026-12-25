@@ -10,7 +10,7 @@ use crate::program::{compile, Program};
 
 mod text;
 
-pub use text::delegation_of;
+pub use text::{address_to_word, delegation_of};
 
 pub type Address = [u8; 20];
 pub type B256 = [u8; 32];
@@ -138,10 +138,6 @@ impl Bytecode {
 
     pub fn decoded(&self) -> bool {
         self.image.program.get().is_some() || self.image.program_clz.get().is_some()
-    }
-
-    pub fn len(&self) -> usize {
-        self.image.len
     }
 
     pub fn padded(&self) -> &[u8] {
@@ -336,8 +332,4 @@ pub fn word_to_address(word: U256) -> Address {
     let mut address = [0u8; 20];
     u256::slot::put_address(&mut address, &word);
     address
-}
-
-pub fn address_to_word(address: &Address) -> U256 {
-    U256::from_be_slice(address.as_slice())
 }

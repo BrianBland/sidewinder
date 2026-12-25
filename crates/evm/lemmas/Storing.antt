@@ -1,0 +1,425 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Base, Cell, Face, Fetched, Fleeting, Same, Turned, Undo, World, account_at, account_of, account_place, adjust, alive, cell, cell_of,
+    face, face_of, find_by, fleeting_place, fresh_slot, fresh_transient, held_word, holds, is_fleeting, is_slot, load_transient, noted, on_slot, or_else, place_by, place_in, run, slot_at_place,
+    slot_in, slot_name, slot_of, slot_place, sstore, step, store, store_transient, stored, touch, u32, unchanged, unless, unless_held, warm_slot, warmed, with_slot, zero_word
+from Rattle.evm.specs.Lemmas.Effects use account_turned, find_adjusted, held_there, place_adjusted, place_last, same_stays, seen_at, turned_touch
+from Rattle.evm.specs.Lemmas.Filing use found_by, place_there, same_lists, same_self
+from Rattle.evm.specs.Lemmas.Grown use at_adjust
+from Rattle.evm.specs.Lemmas.Warming use fetched_place, fetched_same, heats
+from Rattle.evm.specs.Lemmas.Looking use instead, seen, without
+from Rattle.evm.specs.Paper.Way use goes, halts
+from Rattle.evm.specs.Storing use Kept_aside, Loads, Proper, Stores, Wrote, heated, laid_aside, load_price, stands_still, store_price, written
+from Rattle.evm.specs.Walking use Does, Told, machine
+from Rattle.evm.types use types-HaltReason as HaltReason, host-Step as Step, walk-Reached as Reached
+from Rattle.evm.specs.Instructions use ends
+from Rattle.step.specs.States use Machine, items, top
+from Rattle.u256.specs use value
+from Rattle.evm.types use journal-Slot as Slot
+from Rattle.gas.specs use charge, refund, same
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], ℕ, ℤ, cond, eqb, false, inl, inr, length, not, refl, true, ◌&&◌, ◌+◌, ◌+ℤ◌, ◌++◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌^◌
+from native.List use drop, get_elem?, set
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- One slot is changed: one cell changes, and nothing else that can be seen.
+pub cell_turned : (base : Base) (w : World) (address key : List ℕ) (i j : ℕ) (f : Slot → Slot) (note : Slot → List Undo) (g : Cell → Cell)
+    → account_place address w ≡ Some i
+    → slot_place i key w ≡ Some j
+    → ((x : Slot) → slot_name (f x) ≡ slot_name x)
+    → ((s : Slot) → cell base w address key ≡ cell_of (u32 w.tx) s → cell_of (u32 w.tx) (f s) ≡ g (cell_of (u32 w.tx) s))
+    → Wrote base address key g false w (on_slot i j f note w)
+cell_turned base w address key i j f note g at place names turns = record {
+    faces = λ other. ap (face_from w.tx) (turned_at other) ∙ kept_face (same address other) (account_of base w other);
+    cells = λ other name.
+      ap (λ a. cell_of now (slot_of base a name)) (turned_at other)
+        ∙ over other name (same address other) refl;
+    transients = λ _ _. refl;
+    logs = refl;
+    tx = refl;
+    stays = λ other p found. place_adjusted _ i F w.accounts (λ _. refl) ∙ found
+  }
+  where
+    now : ℕ
+    now = u32 w.tx
+    F : Account → Account
+    F = with_slot j f
+    face_from : ℕ → Account → Face
+    face_from tx a = face_of base tx a
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a) × (a.address ≡ address)
+    a = held_there w address i at
+    turned_at : (other : List ℕ)
+        → account_of base (on_slot i j f note w) other
+          ≡ cond (same address other) (F (account_of base w other)) (account_of base w other)
+    turned_at = account_turned base w address i F (λ b. noted note (get_elem? b.slots j)) at (λ _. refl)
+    kept_face : (hit : Bool) (b : Account) → face_from w.tx (cond hit (F b) b) ≡ face_from w.tx b
+    kept_face true _ = refl
+    kept_face false _ = refl
+    slot_here : place_by (is_slot key) a.0.slots ≡ Some j
+    slot_here = sym (ap (place_in key) a.1) ∙ place
+    s : (s : Slot) × (get_elem? a.0.slots j ≡ Some s) × (slot_name s ≡ key)
+    s = place_there slot_name key (is_slot key) (λ x is. subst (λ n. same n key ≡ true) (sym is) (same_self key))
+          (λ x hit. same_lists (slot_name x) key hit) a.0.slots j slot_here
+    stays_named : (name : List ℕ) (x : Slot) → is_slot name (f x) ≡ is_slot name x
+    stays_named name x = ap (λ n. same n name) (names x)
+    old_is : slot_of base a.0 key ≡ s.0
+    old_is = ap (or_else (fresh_slot (record { field-0 = key }) (held_word base a.0 key) false)) (found_by (is_slot key) a.0.slots j s.0 slot_here s.1)
+    new_is : slot_of base (F a.0) key ≡ f s.0
+    new_is = ap (or_else (fresh_slot (record { field-0 = key }) (held_word base a.0 key) false))
+            (found_by (is_slot key) (F a.0).slots j (f s.0)
+              (place_adjusted (is_slot key) j f a.0.slots (stays_named key) ∙ slot_here)
+              (at_adjust j f a.0.slots s.0 s.1))
+    shows : cell base w address key ≡ cell_of now s.0
+    shows = ap (λ b. cell_of now (slot_of base b key)) (seen_at base w address i a.0 at a.1) ∙ ap (cell_of now) old_is
+    there : (name : List ℕ) (hit : Bool)
+        → same key name ≡ hit
+        → cell_of now (slot_of base (F a.0) name)
+          ≡ cond hit (g (cell_of now (slot_of base a.0 name))) (cell_of now (slot_of base a.0 name))
+    there name true e =
+        let here : cell_of now (slot_of base (F a.0) key) ≡ g (cell_of now (slot_of base a.0 key)) =
+          ap (cell_of now) new_is ∙ turns s.0 shows ∙ ap (λ x. g (cell_of now x)) (sym old_is) in
+        subst (λ n. cell_of now (slot_of base (F a.0) n) ≡ g (cell_of now (slot_of base a.0 n))) (same_lists key name e) here
+    there name false e =
+        ap (λ o. cell_of now (or_else (fresh_slot (record { field-0 = name }) (held_word base a.0 name) false) o))
+          (find_adjusted (is_slot name) j f a.0.slots (stays_named name)
+            (λ x held.
+              ap (λ it. same it name) (ap slot_name (some-injective _ _ (sym held ∙ s.1)) ∙ s.2) ∙ e))
+    over : (other name : List ℕ) (hit : Bool)
+        → same address other ≡ hit
+        → cell_of now (slot_of base (cond hit (F (account_of base w other)) (account_of base w other)) name)
+          ≡ cond (hit && same key name) (g (cell base w other name)) (cell base w other name)
+    over other name true e =
+        let is : account_of base w other ≡ a.0 =
+          ap (account_of base w) (sym (same_lists address other e)) ∙ seen_at base w address i a.0 at a.1 in
+        subst
+          (λ b. cell_of now (slot_of base (F b) name)
+            ≡ cond (same key name) (g (cell_of now (slot_of base b name))) (cell_of now (slot_of base b name)))
+          (sym is) (there name (same key name) refl)
+    over _ _ false _ = refl
+
+-- One change behind another, at the same cell.
+pub wrote_then : (base : Base) (self key : List ℕ) (f g : Cell → Cell) (live more : Bool) (u v w : World)
+    → Wrote base self key f live u v → Wrote base self key g more v w → Wrote base self key (λ c. g (f c)) (live || more) u w
+wrote_then base self key f g live more u v w p q = record {
+    faces = λ other. q.faces other ∙ ap (λ x. cond (more && same self other) (alive x) x) (p.faces other) ∙ twice live more (same self other) (face base u other);
+    cells = λ other name. q.cells other name ∙ ap (λ x. cond (same self other && same key name) (g x) x) (p.cells other name)
+          ∙ both (same self other && same key name) (cell base u other name);
+    transients = λ other name. q.transients other name ∙ p.transients other name;
+    logs = q.logs ∙ p.logs;
+    tx = q.tx ∙ p.tx;
+    stays = λ other place there. q.stays other place (p.stays other place there)
+  }
+  where
+    twice : (l m hit : Bool) (x : Face)
+        → cond (m && hit) (alive (cond (l && hit) (alive x) x)) (cond (l && hit) (alive x) x) ≡ cond ((l || m) && hit) (alive x) x
+    twice false false hit x = refl
+    twice false true hit x = refl
+    twice true false hit x = refl
+    twice true true true x = refl
+    twice true true false x = refl
+    both : (hit : Bool) (x : Cell) → cond hit (g (cond hit (f x) x)) (cond hit (f x) x) ≡ cond hit (g (f x)) x
+    both true x = refl
+    both false x = refl
+
+-- What is read into the journal shows nothing new.
+pub same_wrote : (base : Base) (self key : List ℕ) (f : Cell → Cell) (live : Bool) (u v w : World)
+    → Same base u v → Wrote base self key f live v w → Wrote base self key f live u w
+same_wrote base self key f live u v w p q = record {
+    faces = λ other. q.faces other ∙ ap (λ x. cond (live && same self other) (alive x) x) (p.accounts other);
+    cells = λ other name. q.cells other name ∙ ap (λ x. cond (same self other && same key name) (f x) x) (p.storage other name);
+    transients = λ other name. q.transients other name ∙ p.transients other name;
+    logs = q.logs ∙ p.logs;
+    tx = q.tx ∙ p.tx;
+    stays = λ other place there. q.stays other place (same_stays base u v p other place there)
+  }
+
+pub touch_wrote : (base : Base) (w : World) (self key : List ℕ) (i : ℕ) → account_place self w ≡ Some i
+    → Wrote base self key (λ c. c) true w (step (touch i) w)
+touch_wrote base w self key i at =
+    let p = turned_touch base w self i at in record {
+      faces = p.faces;
+      cells = λ other name. p.cells other name ∙ sym (either (same self other && same key name) (cell base w other name));
+      transients = p.transients;
+      logs = p.logs;
+      tx = p.tx;
+      stays = p.stays
+    }
+  where
+    either : (hit : Bool) (x : Cell) → cond hit x x ≡ x
+    either true x = refl
+    either false x = refl
+
+-- The slot stays where it is when an account changes, but for its slots, or when a slot changes, but for its name.
+slot_stays : (w : World) (self key : List ℕ) (i : ℕ) (F : Account → Account) → account_place self w ≡ Some i
+    → ((a : Account) → place_by (is_slot key) (F a).slots ≡ place_by (is_slot key) a.slots) → slot_place i key (account_at i F w) ≡ slot_place i key w
+slot_stays w self key i F at same_ =
+    let a = held_there w self i at in
+    ap (place_in key) (at_adjust i F w.accounts a.0 a.1) ∙ same_ a.0 ∙ sym (ap (place_in key) a.1)
+
+warm_name : (now : ℕ) (x : Slot) → slot_name (warmed now x) ≡ slot_name x
+warm_name now x = go (eqb x.accessed_tx now)
+  where
+    go : (b : Bool) → slot_name (cond b x (record x { accessed_tx = now; original = x.present })) ≡ slot_name x
+    go true = refl
+    go false = refl
+
+pub load_wrote : (base : Base) (w : World) (self key : List ℕ) (i j : ℕ) → account_place self w ≡ Some i → slot_place i key w ≡ Some j
+    → Wrote base self key heated false w (step (warm_slot i j) w)
+load_wrote base w self key i j at place = cell_turned base w self key i j (warmed (u32 w.tx)) _ heated at place (warm_name (u32 w.tx)) (λ s _. heats (u32 w.tx) s)
+
+-- SSTORE: the slot is used, the account touched if the word is a new one, and the word laid down.
+pub store_wrote : (base : Base) (w : World) (self key : List ℕ) (i j tag : ℕ) (word : U256) (idle : Bool)
+    → account_place self w ≡ Some i → slot_place i key w ≡ Some j
+    → Wrote base self key (written word) (not idle) w (run (sstore i j word tag idle) w)
+store_wrote base w self key i j tag word idle at place = go idle
+  where
+    now : ℕ
+    now = u32 w.tx
+    hot : World
+    hot = step (warm_slot i j) w
+    first : Wrote base self key heated false w hot
+    first = load_wrote base w self key i j at place
+    hot_at : account_place self hot ≡ Some i
+    hot_at = first.stays self i at
+    hot_place : slot_place i key hot ≡ Some j
+    hot_place = slot_stays w self key i (with_slot j (warmed now)) at
+          (λ a. place_adjusted (is_slot key) j (warmed now) a.slots (λ x. ap (λ n. same n key) (warm_name now x))) ∙ place
+    hits : same self self && same key key ≡ true
+    hits = ap (λ b. b && same key key) (same_self self) ∙ same_self key
+    is_hot : (cell base hot self key).warm ≡ true
+    is_hot = ap (λ c. c.warm) (first.cells self key ∙ ap (λ b. cond b (heated (cell base w self key)) (cell base w self key)) hits)
+    made : U256 → U256 → Bool → Cell
+    made present original warm = record { present = present; original = original; warm = warm }
+    lays : (n : ℕ) (s : Slot) → (cell_of n s).warm ≡ true → cell_of n (stored word tag s) ≡ written word (cell_of n s)
+    lays n s e = ap (λ b. made word (cond b s.original word) b) e ∙ sym (ap (λ b. made word (cond b s.original s.present) true) e)
+    laid : (v : World) → account_place self v ≡ Some i → slot_place i key v ≡ Some j → (cell base v self key).warm ≡ true
+        → Wrote base self key (written word) false v (step (store i j word tag) v)
+    laid v at_ place_ warm_ = cell_turned base v self key i j (stored word tag) _ (written word) at_ place_ (λ _. refl)
+          (λ s shown. lays (u32 v.tx) s (sym (ap (λ c. c.warm) shown) ∙ warm_))
+    go : (b : Bool) → Wrote base self key (written word) (not b) w (run (sstore i j word tag b) w)
+    go true = wrote_then base self key heated (written word) false false w hot _ first (laid hot hot_at hot_place is_hot)
+    go false =
+        let second = touch_wrote base hot self key i hot_at in
+        let third = laid (step (touch i) hot) (second.stays self i hot_at)
+              (slot_stays hot self key i (λ a. record a { touched = true }) hot_at (λ _. refl) ∙ hot_place)
+              (ap (λ c. c.warm) (second.cells self key ∙ either (same self self && same key key) (cell base hot self key)) ∙ is_hot) in
+        wrote_then base self key heated (written word) false true w hot _ first (wrote_then base self key (λ c. c) (written word) true false hot _ _ second third)
+      where
+        either : (hit : Bool) (x : Cell) → cond hit x x ≡ x
+        either true x = refl
+        either false x = refl
+
+-- The slot that a place names, and what the state shows there.
+pub slot_shown : (base : Base) (w : World) (self key : List ℕ) (i j : ℕ) → account_place self w ≡ Some i → slot_place i key w ≡ Some j
+    → (s : Slot) × (slot_at_place i j w ≡ Some s) × (cell base w self key ≡ cell_of (u32 w.tx) s)
+slot_shown base w self key i j at place = (s.0, ap (slot_in j) a.1 ∙ s.1,
+    ap (λ b. cell_of (u32 w.tx) (slot_of base b key)) (seen_at base w self i a.0 at a.1)
+      ∙ ap (λ o. cell_of (u32 w.tx) (or_else (fresh_slot (record { field-0 = key }) (held_word base a.0 key) false) o)) (found_by (is_slot key) a.0.slots j s.0 here s.1))
+  where
+    a : (a : Account) × (get_elem? w.accounts i ≡ Some a) × (a.address ≡ self)
+    a = held_there w self i at
+    here : place_by (is_slot key) a.0.slots ≡ Some j
+    here = sym (ap (place_in key) a.1) ∙ place
+    s : (s : Slot) × (get_elem? a.0.slots j ≡ Some s) × (slot_name s ≡ key)
+    s = place_there slot_name key (is_slot key) (λ x is. subst (λ n. same n key ≡ true) (sym is) (same_self key))
+          (λ x hit. same_lists (slot_name x) key hit) a.0.slots j here
+
+-- What `place` found: the slot is there, shows what the state showed before, and nothing else was changed by it.
+pub record Placed (base : Base) (self key : List ℕ) (i j : ℕ) (w u : World) : Type 0 where
+  pub same_ : Same base w u
+  pub at : account_place self u ≡ Some i
+  pub place : slot_place i key u ≡ Some j
+  pub slot : Slot
+  pub there : slot_at_place i j u ≡ Some slot
+  pub shows : cell base w self key ≡ cell_of (u32 u.tx) slot
+
+pub placed : (base : Base) (self : List ℕ) (key : U256) (i j : ℕ) (w u : World) → account_place self w ≡ Some i → Fetched base i key w u j
+    → Placed base self key.field-0 i j w u
+placed base self key i j w u at it =
+    let same_ = fetched_same base i key w u j it in let at_ = same_stays base w u same_ self i at in let place = fetched_place base i key w u j it in
+    let s = slot_shown base u self key.field-0 i j at_ place in
+    record { same_ = same_; at = at_; place = place; slot = s.0; there = s.1; shows = sym (same_.storage self key.field-0) ∙ s.2 }
+
+load_costs : (base : Base) (self key : List ℕ) (i j : ℕ) (w u : World) (cost : ℕ) (cold : Bool) (word : U256) → (p : Placed base self key i j w u)
+    → ◌≡◌ {A = U256 × Bool} (word, cold) (p.slot.present, not (eqb p.slot.accessed_tx (u32 u.tx))) → cost ≡ cond cold 2100 100 → cost ≡ load_price (cell base w self key)
+load_costs base self key i j w u cost cold word p seen_ costs =
+    costs ∙ ap (λ (x : U256 × Bool). cond x.1 2100 100) seen_ ∙ flips (eqb p.slot.accessed_tx (u32 u.tx)) ∙ ap load_price (sym p.shows)
+  where
+    flips : (b : Bool) → ◌≡◌ {A = ℕ} (cond (not b) 2100 100) (cond b 100 2100)
+    flips true = refl
+    flips false = refl
+
+load_seen : (base : Base) (self key : List ℕ) (i j : ℕ) (w u v : World) → Placed base self key i j w u → v ≡ step (warm_slot i j) u → Wrote base self key heated false w v
+load_seen base self key i j w u v p is =
+    subst (Wrote base self key heated false w) (sym is) (same_wrote base self key heated false w u _ p.same_ (load_wrote base u self key i j p.at p.place))
+
+-- SLOAD, once the slot is there.
+pub load_goes : (base : Base) (self : List ℕ) (key : U256) (i j : ℕ) (w u v : World) (r : ℤ) (at gas extra pc sp cost : ℕ) (cold : Bool) (word : U256)
+    (bytes : List ℕ) (slots after : List U256)
+    → (p : Placed base self key.field-0 i j w u) → v ≡ step (warm_slot i j) u → Proper key → value key ≡ top 0 (items slots sp)
+    → ◌≡◌ {A = U256 × Bool} (word, cold) (p.slot.present, not (eqb p.slot.accessed_tx (u32 u.tx))) → cost ≡ cond cold 2100 100 → cost ≤ gas
+    → 1 ≤ sp → sp ≤ 1024 → length slots ≡ 1024 → after ≡ set slots (sp - 1) word
+    → Loads base self 0x54 (machine at bytes slots sp (pc - 1) (gas + extra)) (w, r) (goes (machine at bytes after sp (pc - 1 + 1) (gas - cost + extra)) (v, r))
+load_goes base self key i j w u v r at gas extra pc sp cost cold word bytes slots after p is proper top_ seen_ costs enough some room long done =
+    let c = cell base w self key.field-0 in
+    let price = load_costs base self key.field-0 i j w u cost cold word p seen_ costs in
+    let present : word ≡ c.present = ap (λ (x : U256 × Bool). x.0) seen_ ∙ ap (λ c. c.present) (sym p.shows) in
+    (key, proper, top_, (omega (price, enough), refl,
+     load_seen base self key.field-0 i j w u v p is,
+     ap (λ (g : ℕ). record (machine at bytes slots sp (pc - 1) g) { pc = pc - 1 + 1; stack = items after sp }) {x = gas - cost + extra} {y = gas + extra - load_price c} (omega (price, enough))
+       ∙ ap (λ (l : List ℕ). record (machine at bytes slots sp (pc - 1) (gas + extra - load_price c)) { pc = pc - 1 + 1; stack = l })
+           (sym (instead slots after sp word some room long done) ∙ ap (λ x. value x ∷ drop 1 (items slots sp)) present)))
+
+which : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+which a b = grind
+
+-- And where the node has too little gas for it: the paper's machine halts, or is left with less than the rest of the block costs.
+pub load_poor : (base : Base) (self : List ℕ) (key : U256) (i j : ℕ) (w u v : World) (r : ℤ) (at gas extra pc sp cost h g : ℕ) (cold : Bool) (word : U256)
+    (reason : HaltReason) (bytes : List ℕ) (slots after : List U256)
+    → (p : Placed base self key.field-0 i j w u) → v ≡ step (warm_slot i j) u → Proper key → value key ≡ top 0 (items slots sp)
+    → ◌≡◌ {A = U256 × Bool} (word, cold) (p.slot.present, not (eqb p.slot.accessed_tx (u32 u.tx))) → cost ≡ cond cold 2100 100 → gas < cost
+    → Told (Loads base self) stands_still 0x54 at extra (machine at bytes slots sp (pc - 1) (gas + extra)) (w, r) (v, r) bytes after (Reached.Halt reason, h, g)
+load_poor base self key i j w u v r at gas extra pc sp cost h g cold word reason bytes slots after p is proper top_ seen_ costs less = elim (which (load_price c) (gas + extra)) [
+      inl enough ↦ inr (record mu { gas = gas + extra - load_price c; pc = pc - 1 + 1; stack = value c.present ∷ drop 1 mu.stack }, (v, r),
+          (key, proper, top_, (enough, refl, load_seen base self key.field-0 i j w u v p is, refl)), omega (less, price, enough))
+    | inr short ↦ inl (key, proper, top_, short)
+    ]
+  where
+    c : Cell
+    c = cell base w self key.field-0
+    mu : Machine
+    mu = machine at bytes slots sp (pc - 1) (gas + extra)
+    price : cost ≡ load_price c
+    price = load_costs base self key.field-0 i j w u cost cold word p seen_ costs
+
+-- SSTORE. `extra` is zero here, since it ends the block.
+store_facts : (base : Base) (self key : List ℕ) (i j : ℕ) (w u v : World) (tag : ℕ) (word present original : U256) (cold : Bool)
+    → (p : Placed base self key i j w u) → v ≡ run (sstore i j word tag (unchanged i j word u)) u
+    → present ≡ p.slot.present → cold ≡ not (eqb p.slot.accessed_tx (u32 u.tx)) → original ≡ cond (eqb p.slot.accessed_tx (u32 u.tx)) p.slot.original p.slot.present
+    → Wrote base self key (written word) (not (same (cell base w self key).present.field-0 word.field-0)) w v
+      × (present ≡ (cell base w self key).present) × (cold ≡ not (cell base w self key).warm) × (original ≡ (cell base w self key).original)
+store_facts base self key i j w u v tag word present original cold p is one two three =
+    let idle : unchanged i j word u ≡ same (cell base w self key).present.field-0 word.field-0 =
+          ap (holds word) p.there ∙ ap (λ c. same c.present.field-0 word.field-0) (sym p.shows) in
+    (subst (λ b. Wrote base self key (written word) (not b) w v) idle
+       (subst (Wrote base self key (written word) (not (unchanged i j word u)) w) (sym is)
+         (same_wrote base self key (written word) (not (unchanged i j word u)) w u _ p.same_ (store_wrote base u self key i j tag word (unchanged i j word u) p.at p.place))),
+     one ∙ ap (λ c. c.present) (sym p.shows), two ∙ ap (λ c. not c.warm) (sym p.shows), three ∙ ap (λ c. c.original) (sym p.shows))
+
+pub store_goes : (base : Base) (self : List ℕ) (static : Bool) (key word present original : U256) (i j tag : ℕ) (w u v : World) (r r' : ℤ) (at gas extra pc sp cost h : ℕ) (cold : Bool)
+    (bytes : List ℕ) (slots : List U256)
+    → (p : Placed base self key.field-0 i j w u) → v ≡ run (sstore i j word tag (unchanged i j word u)) u → Proper key → Proper word
+    → value key ≡ top 0 (items slots sp) → value word ≡ top 1 (items slots sp)
+    → present ≡ p.slot.present → cold ≡ not (eqb p.slot.accessed_tx (u32 u.tx)) → original ≡ cond (eqb p.slot.accessed_tx (u32 u.tx)) p.slot.original p.slot.present
+    → cost ≡ charge original.field-0 present.field-0 word.field-0 cold → r' ≡ r +ℤ refund original.field-0 present.field-0 word.field-0
+    → static ≡ false → 2300 < gas → cost ≤ gas → h ≡ sp - 2
+    → Stores base self static 0x55 (machine at bytes slots sp (pc - 1) (gas + extra)) (w, r) (goes (machine at bytes slots h (pc - 1 + 1) (gas - cost + extra)) (v, r'))
+store_goes base self static key word present original i j tag w u v r r' at gas extra pc sp cost h cold bytes slots p is proper proper' top_ next_ one two three costs back free sentry enough down =
+    let c = cell base w self key.field-0 in
+    let (wrote, a, b, d) = store_facts base self key.field-0 i j w u v tag word present original cold p is one two three in
+    let price : cost ≡ store_price c word = costs ∙ ap (λ (x : U256). charge x.field-0 present.field-0 word.field-0 cold) d
+          ∙ ap (λ (x : U256). charge c.original.field-0 x.field-0 word.field-0 cold) a ∙ ap (charge c.original.field-0 c.present.field-0 word.field-0) b in
+    (key, word, proper, proper', top_, next_, (free, omega sentry, omega (price, enough),
+     back ∙ ap (λ (x : U256). r +ℤ refund x.field-0 present.field-0 word.field-0) d ∙ ap (λ (x : U256). r +ℤ refund c.original.field-0 x.field-0 word.field-0) a,
+     wrote,
+     ap (λ (g : ℕ). machine at bytes slots h (pc - 1 + 1) g) {x = gas - cost + extra} {y = gas + extra - store_price c word} (omega (price, enough))
+       ∙ ap (λ (l : List ℕ). record (machine at bytes slots sp (pc - 1) (gas + extra - store_price c word)) { pc = pc - 1 + 1; stack = l }) (sym (without slots 2 sp h down))))
+
+pub store_poor : (base : Base) (self : List ℕ) (static : Bool) (key word present original : U256) (i j tag : ℕ) (w u v : World) (r : ℤ) (at gas extra pc sp cost : ℕ) (cold : Bool)
+    (bytes : List ℕ) (slots : List U256)
+    → (p : Placed base self key.field-0 i j w u) → v ≡ run (sstore i j word tag (unchanged i j word u)) u → Proper key → Proper word
+    → value key ≡ top 0 (items slots sp) → value word ≡ top 1 (items slots sp)
+    → present ≡ p.slot.present → cold ≡ not (eqb p.slot.accessed_tx (u32 u.tx)) → original ≡ cond (eqb p.slot.accessed_tx (u32 u.tx)) p.slot.original p.slot.present
+    → cost ≡ charge original.field-0 present.field-0 word.field-0 cold → gas < cost → extra ≡ 0
+    → Stores base self static 0x55 (machine at bytes slots sp (pc - 1) (gas + extra)) (w, r) halts
+store_poor base self static key word present original i j tag w u v r at gas extra pc sp cost cold bytes slots p is proper proper' top_ next_ one two three costs less last =
+    let c = cell base w self key.field-0 in
+    let (_, a, b, d) = store_facts base self key.field-0 i j w u v tag word present original cold p is one two three in
+    let price : cost ≡ store_price c word = costs ∙ ap (λ (x : U256). charge x.field-0 present.field-0 word.field-0 cold) d
+          ∙ ap (λ (x : U256). charge c.original.field-0 x.field-0 word.field-0 cold) a ∙ ap (charge c.original.field-0 c.present.field-0 word.field-0) b in
+    (key, word, proper, proper', top_, next_, inr (inr (omega (price, less, last))))
+
+-- The storage that ends with the transaction.
+abbrev look_in : List Fleeting → List ℕ → List ℕ → U256
+look_in l other name = (or_else (fresh_transient other name) (find_by (is_fleeting other name) l)).present
+
+grown_look : (self key other name : List ℕ) (l : List Fleeting) → look_in (l ++ [ fresh_transient self key ]) other name ≡ look_in l other name
+grown_look self key other name [] = go (is_fleeting other name (fresh_transient self key))
+  where
+    go : (b : Bool) → (or_else (fresh_transient other name) (cond b (Some (fresh_transient self key)) None)).present ≡ zero_word
+    go true = refl
+    go false = refl
+grown_look self key other name (x ∷ rest) = go (grown_look self key other name rest) (is_fleeting other name x)
+  where
+    go : look_in (rest ++ [ fresh_transient self key ]) other name ≡ look_in rest other name
+        → (b : Bool) → (or_else (fresh_transient other name) (cond b (Some x) (find_by (is_fleeting other name) (rest ++ [ fresh_transient self key ])))).present
+          ≡ (or_else (fresh_transient other name) (cond b (Some x) (find_by (is_fleeting other name) rest))).present
+    go _ true = refl
+    go later false = later
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b e = (refl, e)
+both_true false b e = absurd (grind only e)
+
+changed_look : (self key : List ℕ) (word : U256) (l : List Fleeting) (p : ℕ) → place_by (is_fleeting self key) l ≡ Some p → (other name : List ℕ)
+    → look_in (adjust p (λ s. record s { present = word }) l) other name ≡ cond (same self other && same key name) word (look_in l other name)
+changed_look self key word l p at other name = go (same self other && same key name) refl
+  where
+    lay : Fleeting → Fleeting
+    lay s = record s { present = word }
+    s : (s : Fleeting) × (get_elem? l p ≡ Some s) × (is_fleeting self key s ≡ true)
+    s = place_there (is_fleeting self key) true (is_fleeting self key) (λ _ is. is) (λ _ hit. hit) l p at
+    go : (hit : Bool) → same self other && same key name ≡ hit → look_in (adjust p lay l) other name ≡ cond hit word (look_in l other name)
+    go true e =
+        let (a, b) = both_true (same self other) (same key name) e in
+        subst (λ n. look_in (adjust p lay l) other n ≡ word) (same_lists key name b)
+          (subst (λ o. look_in (adjust p lay l) o key ≡ word) (same_lists self other a)
+            (ap (λ (o : Option Fleeting). (or_else (fresh_transient self key) o).present)
+              (found_by (is_fleeting self key) (adjust p lay l) p (lay s.0) (place_adjusted (is_fleeting self key) p lay l (λ _. refl) ∙ at) (at_adjust p lay l s.0 s.1))))
+    go false e = ap (λ (o : Option Fleeting). (or_else (fresh_transient other name) o).present)
+          (find_adjusted (is_fleeting other name) p lay l (λ _. refl)
+            (λ x held.
+              let (a, b) = both_true _ _ (ap (is_fleeting self key) (some-injective _ _ (sym held ∙ s.1)) ∙ s.2) in
+              ap (λ (n : List ℕ). same n other && same x.key name) (same_lists _ _ a) ∙ ap (λ (n : List ℕ). same self other && same n name) (same_lists _ _ b) ∙ e))
+
+pub kept_aside : (base : Base) (self key : List ℕ) (word : U256) (w : World) → Kept_aside base self key word w (laid_aside self key word w)
+kept_aside base self key word w = go (fleeting_place self key w) refl
+  where
+    go : (o : Option ℕ) → fleeting_place self key w ≡ o
+        → Kept_aside base self key word w (step (store_transient (or_else (length w.fleeting) o) word) (unless_held o (load_transient self key) w))
+    go (Some p) at = record { faces = λ _. refl; cells = λ _ _. refl; transients = changed_look self key word w.fleeting p at; logs = refl; tx = refl; accounts = refl }
+    go None none = record {
+        faces = λ _. refl;
+        cells = λ _ _. refl;
+        transients = λ other name.
+          changed_look self key word (w.fleeting ++ [ fresh_transient self key ]) (length w.fleeting)
+              (place_last (is_fleeting self key) w.fleeting (fresh_transient self key) none (ap (λ b. b && same key key) (same_self self) ∙ same_self key)) other name
+            ∙ ap (cond (same self other && same key name) word) (grown_look self key other name w.fleeting);
+        logs = refl;
+        tx = refl;
+        accounts = refl
+      }
+
+-- The words on the stack are words as the node keeps them.
+item_at : (l : List U256) (i : ℕ) → i < length l → (x : U256) × (get_elem? l i ≡ Some x)
+item_at [] i below = absurd (grind only below)
+item_at (x ∷ rest) zero _ = (x, refl)
+item_at (x ∷ rest) (suc i) below = item_at rest i (omega only below)
+
+pub word_at : (slots : List U256) (d sp : ℕ) → ((i : ℕ) (word : U256) → get_elem? slots i ≡ Some word → length word.field-0 ≡ 4)
+    → ((i : ℕ) (word : U256) → get_elem? slots i ≡ Some word → (at part : ℕ) → get_elem? word.field-0 at ≡ Some part → part < 2 ^ 64)
+    → 0 < d → d ≤ sp → sp ≤ 1024 → length slots ≡ 1024 → (word : U256) × Proper word × (value word ≡ top (d - 1) (items slots sp))
+word_at slots d sp four small some deep low long =
+    let (word, there) = item_at slots (sp - d) (omega (some, deep, low, long)) in
+    (word, record { four = four (sp - d) word there; small = small (sp - d) word there }, seen slots d sp word some deep low long there)
+
+-- Whether the loop goes on or stops there for the rest of the node, the paper's machine has done the same.
+pub on_or_pause : {S : Type 0} (does : Does S) (way : S → Step) (op base extra : ℕ) (mu : Machine) (s t : S) (memory : List ℕ) (slots : List U256) (reached : Reached) (sp gas : ℕ)
+    → (reached ≡ Reached.Pause) ⊎ (reached ≡ Reached.On) → (ends op ≡ true → op ≡ 0x55)
+    → does op mu s (goes (machine base memory slots sp (mu.pc + 1) (gas + extra)) t) → Told does way op base extra mu s t memory slots (reached, sp, gas)
+on_or_pause does way op base extra mu s t memory slots reached sp gas (inl is) last done =
+    subst (λ (r : Reached). Told does way op base extra mu s t memory slots (r, sp, gas)) (sym is) done
+on_or_pause does way op base extra mu s t memory slots reached sp gas (inr is) last done =
+    subst (λ (r : Reached). Told does way op base extra mu s t memory slots (r, sp, gas)) (sym is) (done, last)

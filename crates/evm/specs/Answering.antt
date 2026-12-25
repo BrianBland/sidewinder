@@ -1,0 +1,59 @@
+from Rattle.evm.specs use World, emit, step
+from Rattle.evm.specs.Paper use Way
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.specs.Walking use Does
+from Rattle.evm.types use host-Step as Step, types-Log as Log
+from Rattle.step.specs.Memory use read, touch_cost, touched
+from Rattle.step.specs.States use Machine, top
+from Rattle.u256.specs use of_big_endian
+from RattleGenerated.Prelude use Bool, List, Some, cond, eqb, false, length, true, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?
+
+-- RETURN and REVERT. The state is the way out alone, which the frame that called is told: its answer lies in the memory
+-- that all frames share, where the paper's H reads it, mu_m[a .. a + b - 1], `base` further on.
+abbrev pub answer : (op at size : ℕ) → Step
+answer op at size = cond (eqb op 0xf3) (Step.Return at size) (Step.Revert at size)
+
+abbrev pub itself : Step → Step
+itself way = way
+
+abbrev pub Gives : (base : ℕ) → Does Step
+Gives base op mu _ way = gives way
+  where
+    a : ℕ
+    a = top 0 mu.stack
+    b : ℕ
+    b = top 1 mu.stack
+    gives : Way Step Step → Type 0
+    gives (leaves out nu after) =
+        (touch_cost a b mu.memory ≤ mu.gas) × (out ≡ after)
+        × ((at : ℕ) × (after ≡ answer op at b) × (0 < b → at ≡ base + a))
+        × (nu ≡ record { gas = mu.gas - touch_cost a b mu.memory; pc = mu.pc + 1; memory = touched a b mu.memory; stack = drop 2 mu.stack })
+    gives halts = mu.gas < touch_cost a b mu.memory
+    gives (goes _ _) = ⊥
+
+-- LOG0 to LOG4: 8 for a byte, and the room. What the table says is paid before. The topics are the words behind the first two.
+abbrev pub unmoved : World → Step
+unmoved _ = Step.Stop
+
+abbrev pub Topics : (stack : List ℕ) (count : ℕ) (topics : List (List ℕ)) → Type 0
+Topics stack count topics = (k : ℕ) → k < count → (topic : List ℕ) × (get_elem? topics k ≡ Some topic) × (of_big_endian topic ≡ top (2 + k) stack)
+
+abbrev pub note_price : Machine → ℕ
+note_price mu = touch_cost (top 0 mu.stack) (top 1 mu.stack) mu.memory + 8 * top 1 mu.stack
+
+abbrev pub Notes : (self : List ℕ) → (static : Bool) → Does World
+Notes self static op mu w way = notes way
+  where
+    a : ℕ
+    a = top 0 mu.stack
+    b : ℕ
+    b = top 1 mu.stack
+    notes : Way World Step → Type 0
+    notes (goes nu v) =
+        (static ≡ false) × (note_price mu ≤ mu.gas)
+        × ((entry : Log) × (v ≡ step (emit entry) w) × (entry.address ≡ self) × (entry.topic_count ≡ op - 0xa0)
+            × Topics mu.stack (op - 0xa0) entry.topics × (entry.«data» ≡ read a b (touched a b mu.memory)))
+        × (nu ≡ record { gas = mu.gas - note_price mu; pc = mu.pc + 1; memory = touched a b mu.memory; stack = drop (2 + (op - 0xa0)) mu.stack })
+    notes halts = (static ≡ true) ⊎ (mu.gas < note_price mu)
+    notes (leaves _ _ _) = ⊥

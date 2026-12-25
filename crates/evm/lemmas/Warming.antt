@@ -84,7 +84,7 @@ fetched_place base i key w v place p = go (slot_place i key.field-0 w) refl p.at
           ∙ place_last (is_slot key.field-0) a.0.slots new (sym (ap (place_in key.field-0) a.1) ∙ none) (same_self key.field-0)
           ∙ ap (λ n. Some n) (sym (at ∙ ap slots_in a.1))
 
-heats : (now : ℕ) (s : Slot) → cell_of now (warmed now s) ≡ heat (cell_of now s)
+pub heats : (now : ℕ) (s : Slot) → cell_of now (warmed now s) ≡ heat (cell_of now s)
 heats now s = go (eqb s.accessed_tx now) refl
   where
     made : U256 → U256 → Bool → Cell

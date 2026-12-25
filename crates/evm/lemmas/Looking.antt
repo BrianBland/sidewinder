@@ -1,0 +1,309 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs.Instructions use ends
+from Rattle.evm.specs.Looking use Around, BLOCK, COPIES, Paid, Sees, TELLS, looked, looks, paid_for, source, stays, told_word, way_of
+from Rattle.evm.specs.Paper use worth
+from Rattle.evm.specs.Paper.Way use goes, halts
+from Rattle.evm.specs.Walking use Told, machine
+from Rattle.evm.types use types-HaltReason as HaltReason, walk-Reached as Reached
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Lemmas.Reading use length-read, no-piece, no-read, read-inside
+from Rattle.step.specs.Lemmas.Slots use found, items-drop, items-put, replaced
+from Rattle.step.specs.Lemmas.Steps use laid-over, parted, touched-whole
+from Rattle.step.specs.Memory use Region, Whole, active, priceless, read, touch_cost, touched, words, write
+from Rattle.step.specs.Opcodes use adds, among, takes
+from Rattle.step.specs.States use Machine, items, top
+from Rattle.keccak.specs use keccak
+from Rattle.u256.specs use of_big_endian, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤,
+    ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, drop-drop, drop-take, get_elem?, get_or, length-append, length-drop, length-take, set, take-take
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+pays : (cost gas : ℕ) → cost ≤ gas → leb cost gas ≡ true
+pays cost gas enough = grind only enough
+
+lacks : (cost gas : ℕ) → gas < cost → leb cost gas ≡ false
+lacks cost gas less = grind only less
+
+first : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+first b x y is = ap (λ b. cond b x y) is
+
+-- An instruction that has paid `cost` and left this memory and this stack: the node goes on where the paper's machine does.
+pub told-on : (around : Around) (op base extra cost gas gas' pc sp h : ℕ) (old new : List ℕ) (slots after : List U256) (behind : Machine)
+    → looked around op (machine base old slots sp (pc - 1) (gas + extra)) ≡ paid_for cost (machine base old slots sp (pc - 1) (gas + extra)) behind
+    → gas' + cost ≡ gas → behind.memory ≡ drop base new → behind.stack ≡ items after h → ends op ≡ false
+    → Told (Sees around) stays op base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new after (Reached.On, h, gas')
+told-on around op base extra cost gas gas' pc sp h old new slots after behind is paid bytes stack goes_on =
+    (sym (ap way_of (is ∙ ap (λ b. cond b (Some (record behind { gas = gas + extra - cost; pc = pc - 1 + 1 })) None) (pays cost (gas + extra) (omega paid)))
+        ∙ (let left_ : gas + extra - cost ≡ gas' + extra = omega paid in
+           ap (λ (g : ℕ). goes (record { gas = g; pc = pc - 1 + 1; memory = behind.memory; stack = behind.stack }) tt) left_
+             ∙ ap (λ (m : List ℕ). goes (record { gas = gas' + extra; pc = pc - 1 + 1; memory = m; stack = behind.stack }) tt) bytes
+             ∙ ap (λ (s : List ℕ). goes (record { gas = gas' + extra; pc = pc - 1 + 1; memory = drop base new; stack = s }) tt) stack)),
+     λ last. absurd (grind only (last, goes_on)))
+
+-- One that the gas of the node does not pay for: the paper's machine halts, or is left with less than the rest of the block costs.
+pub told-poor : (around : Around) (op base extra cost gas pc sp : ℕ) (old new : List ℕ) (slots after : List U256) (behind : Machine) (reason : HaltReason) (h g : ℕ)
+    → looked around op (machine base old slots sp (pc - 1) (gas + extra)) ≡ paid_for cost (machine base old slots sp (pc - 1) (gas + extra)) behind
+    → gas < cost → Told (Sees around) stays op base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new after (Reached.Halt reason, h, g)
+told-poor around op base extra cost gas pc sp old new slots after behind reason h g is less = elim (which cost (gas + extra)) [
+      inl enough ↦ inr (record behind { gas = gas + extra - cost; pc = pc - 1 + 1 }, tt,
+          sym (ap way_of (is ∙ ap (λ b. cond b (Some (record behind { gas = gas + extra - cost; pc = pc - 1 + 1 })) None) (pays cost (gas + extra) enough))),
+          omega (less, enough))
+    | inr short ↦ inl (sym (ap way_of (is ∙ ap (λ b. cond b (Some (record behind { gas = gas + extra - cost; pc = pc - 1 + 1 })) None) (lacks cost (gas + extra) short))))
+    ]
+  where
+    which : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+    which a b = grind
+
+pub teller : (op : ℕ) → among op TELLS ≡ true → (takes op ≡ 0) × (adds op ≡ 1) × (ends op ≡ false)
+teller op is = grind only is
+
+pub tells-looked : (around : Around) (op : ℕ) (mu : Machine) → among op TELLS ≡ true
+    → looked around op mu ≡ paid_for 0 mu (record mu { stack = told_word around op ∷ mu.stack })
+tells-looked around op mu is = first (among op TELLS) _ _ is
+
+pub put : (slots after : List U256) (sp h : ℕ) (word : U256) → sp < 1024 → length slots ≡ 1024 → after ≡ set slots (sp - 0) word → h ≡ sp + 1
+    → value word ∷ items slots sp ≡ items after h
+put slots after sp h word room long is next =
+    sym (ap (λ l. items l h) (is ∙ ap (λ i. set slots i word) {x = sp - 0} {y = sp} omega) ∙ ap (items (set slots sp word)) {x = h} {y = suc sp} (omega next)
+      ∙ items-put slots sp word (omega (room, long)))
+
+-- One word in the place of the one on top, and in the place of two.
+pub instead : (slots after : List U256) (sp : ℕ) (word : U256) → 1 ≤ sp → sp ≤ 1024 → length slots ≡ 1024 → after ≡ set slots (sp - 1) word
+    → value word ∷ drop 1 (items slots sp) ≡ items after sp
+instead slots after sp word some room long is = sym (ap (λ l. items l sp) is ∙ replaced slots sp word (omega some) (omega (room, long)))
+
+pub instead-two : (slots after : List U256) (sp h : ℕ) (word : U256) → 2 ≤ sp → sp ≤ 1024 → length slots ≡ 1024 → after ≡ set slots (sp - 2) word → h ≡ sp - 1
+    → value word ∷ drop 2 (items slots sp) ≡ items after h
+instead-two slots after sp h word some room long is next =
+    sym (ap (λ l. items l h) is ∙ ap (items (set slots (sp - 2) word)) {x = h} {y = suc (sp - 2)} (omega (next, some)) ∙ items-put slots (sp - 2) word (omega (some, room, long))
+      ∙ ap (λ l. value word ∷ l) (sym (items-drop slots 2 sp)))
+
+pub without : (slots : List U256) (k sp h : ℕ) → h ≡ sp - k → drop k (items slots sp) ≡ items slots h
+without slots k sp h is = items-drop slots k sp ∙ ap (items slots) (sym is)
+
+-- A piece laid into the room that was paid for.
+pub copied-in : (base at size gas start long left_ : ℕ) (piece old mid new : List ℕ) → base ≤ length old → Whole (drop base old)
+    → Region base at size gas old mid (Some (start, long, left_)) → length piece ≡ size → new ≡ write start piece mid
+    → (take base new ≡ take base old) × (drop base new ≡ write at piece (touched at size (drop base old))) × Whole (drop base new)
+copied-in base at zero gas start long left_ piece old mid new low whole (_, _, _, _, is) none laid =
+    let empty : piece ≡ [] = nothing piece none in
+    let same : new ≡ mid = laid ∙ ap (λ p. write start p mid) empty ∙ no-piece start mid in
+    let t = touched at 0 (drop base old) in
+    let (below, over) = parted base old mid t low is in
+    (ap (take base) same ∙ below, ap (drop base) same ∙ over ∙ sym (ap (λ p. write at p t) empty ∙ no-piece at t),
+     subst Whole (sym (ap (drop base) same ∙ over)) (touched-whole at 0 (drop base old) whole))
+  where
+    nothing : (l : List ℕ) → length l ≡ 0 → l ≡ []
+    nothing [] _ = refl
+    nothing (x ∷ l) none = absurd (omega none)
+copied-in base at (suc n) gas start long left_ piece old mid new low whole (same, fits, there, _, is) size laid =
+    let t = touched at (suc n) (drop base old) in
+    let place : start ≡ base + at = there omega in
+    let wide : length mid ≡ base + length t = ap length is ∙ length-append (take base old) t ∙ ap (λ n. n + length t) (length-take base old ∙ omega low) in
+    laid-over base at piece old mid new t (laid ∙ ap (λ s. write s piece mid) place) is low (omega (fits, same, place, wide, size)) (touched-whole at (suc n) (drop base old) whole)
+
+-- What stands in the room that was paid for.
+pub read-in : (base at size gas start long left_ : ℕ) (old mid : List ℕ) → base ≤ length old → Region base at size gas old mid (Some (start, long, left_))
+    → take long (drop start mid) ≡ read at size (touched at size (drop base old))
+read-in base at zero gas start long left_ old mid low (same, _, _, _, _) = ap (λ n. take n (drop start mid)) same ∙ sym (no-read at (touched at 0 (drop base old)))
+read-in base at (suc n) gas start long left_ old mid low (same, fits, there, _, is) =
+    let t = touched at (suc n) (drop base old) in
+    let place : start ≡ base + at = there omega in
+    let wide : length mid ≡ base + length t = ap length is ∙ length-append (take base old) t ∙ ap (λ n. n + length t) (length-take base old ∙ omega low) in
+    ap (λ n. take n (drop start mid)) same ∙ ap (λ s. take (suc n) (drop s mid)) place ∙ ap (take (suc n)) (sym (drop-drop at base mid) ∙ ap (drop at) (parted base old mid t low is).1)
+      ∙ sym (read-inside at (suc n) t (omega (fits, same, place, wide)))
+
+copy-ops : (op : ℕ) → among op COPIES ≡ true → (op ≡ 0x37) ⊎ ((op ≡ 0x39) ⊎ (op ≡ 0x3e))
+copy-ops op is = grind only is
+
+pub copier : (op : ℕ) → among op COPIES ≡ true → (takes op ≡ 3) × (adds op ≡ 0) × (ends op ≡ false)
+copier op is = grind only is
+
+abbrev pub copy-after : Around → ℕ → Machine → Machine
+copy-after around op mu = record mu {
+    memory = write (top 0 mu.stack) (read (top 1 mu.stack) (top 2 mu.stack) (source around op)) (touched (top 0 mu.stack) (top 2 mu.stack) mu.memory);
+    stack = drop 3 mu.stack }
+
+pub copies-looked : (around : Around) (op : ℕ) (mu : Machine) → among op COPIES ≡ true → (op ≡ 0x3e → top 1 mu.stack + top 2 mu.stack ≤ length around.returned)
+    → looked around op mu ≡ paid_for (touch_cost (top 0 mu.stack) (top 2 mu.stack) mu.memory + 3 * words (top 2 mu.stack)) mu (copy-after around op mu)
+copies-looked around op mu is within = elim (copy-ops op is) [
+      inl call ↦ carry 0x37 call refl
+    | inr (inl own) ↦ carry 0x39 own refl
+    | inr (inr last) ↦ carry 0x3e last (ap (λ b. cond b None (paid_for (touch_cost (top 0 mu.stack) (top 2 mu.stack) mu.memory + 3 * words (top 2 mu.stack)) mu (copy-after around 0x3e mu)))
+          (lacks (length around.returned + 1) (top 1 mu.stack + top 2 mu.stack) (omega (within last))))
+    ]
+  where
+    Goal : ℕ → Type 0
+    Goal op = looked around op mu ≡ paid_for (touch_cost (top 0 mu.stack) (top 2 mu.stack) mu.memory + 3 * words (top 2 mu.stack)) mu (copy-after around op mu)
+    carry : (o : ℕ) → op ≡ o → Goal o → Goal op
+    carry o same it = subst Goal (sym same) it
+
+pub beyond-looked : (around : Around) (mu : Machine) → length around.returned < top 1 mu.stack + top 2 mu.stack → looked around 0x3e mu ≡ None
+beyond-looked around mu past =
+    ap (λ b. cond b None (paid_for (touch_cost (top 0 mu.stack) (top 2 mu.stack) mu.memory + 3 * words (top 2 mu.stack)) mu (copy-after around 0x3e mu)))
+      (pays (length around.returned + 1) (top 1 mu.stack + top 2 mu.stack) (omega past))
+
+-- The two that put a word on the stack.
+pub telling : (around : Around) (op base extra gas pc sp h : ℕ) (bytes : List ℕ) (slots after : List U256) (word : U256) → among op TELLS ≡ true
+    → value word ≡ told_word around op → sp < 1024 → length slots ≡ 1024 → after ≡ set slots (sp - 0) word → h ≡ sp + 1
+    → Told (Sees around) stays op base extra (machine base bytes slots sp (pc - 1) (gas + extra)) tt tt bytes after (Reached.On, h, gas)
+telling around op base extra gas pc sp h bytes slots after word tells is room long done next =
+    let mu = machine base bytes slots sp (pc - 1) (gas + extra) in let (_, _, on) = teller op tells in
+    told-on around op base extra 0 gas gas pc sp h bytes bytes slots after (record mu { stack = told_word around op ∷ mu.stack })
+      (tells-looked around op mu tells) omega refl (ap (λ w. w ∷ items slots sp) (sym is) ∙ put slots after sp h word room long done next) on
+
+-- A word that was looked at, as the number on the paper's stack.
+pub seen : (slots : List U256) (d sp : ℕ) (word : U256) → 0 < d → d ≤ sp → sp ≤ 1024 → length slots ≡ 1024 → get_elem? slots (sp - d) ≡ Some word
+    → value word ≡ top (d - 1) (items slots sp)
+seen slots d sp word some deep low long is = sym (found slots d sp some deep low long is)
+
+pub region-at : {base x y a b gas : ℕ} {old mid new : List ℕ} {result shown : Option (ℕ × ℕ × ℕ)} → Region base x y gas old mid result
+    → x ≡ a → y ≡ b → result ≡ shown → new ≡ mid → Region base a b gas old new shown
+region-at {base} {x} {y} {a} {b} {gas} {old} {mid} {new} {result} {shown} region at size is same =
+    subst (λ (l : List ℕ). Region base a b gas old l shown) (sym same) (subst (Region base a b gas old mid) is
+      (subst (λ (n : ℕ). Region base a n gas old mid result) size (subst (λ (n : ℕ). Region base n y gas old mid result) at region)))
+
+by-words : (price long size cost : ℕ) → cost ≡ price * ((long + 32 - 1) / 32) → long ≡ size → cost ≡ price * words size
+by-words price long size cost is same = is ∙ ap (λ n. price * (n / 32)) {x = long + 32 - 1} {y = size + 31} (omega same)
+
+-- KECCAK256: the room, its price, and the hash of what stands in it.
+pub hash-on : (around : Around) (base extra gas pc sp h g start long left_ cost : ℕ) (old new bytes : List ℕ) (slots after : List U256) (word : U256)
+    → 2 ≤ sp → sp ≤ 1024 → length slots ≡ 1024 → base ≤ length old → Whole (drop base old)
+    → Region base (top 0 (items slots sp)) (top 1 (items slots sp)) gas old new (Some (start, long, left_))
+    → cost ≡ 6 * ((long + 32 - 1) / 32) → cost ≤ left_ → g ≡ left_ - cost
+    → bytes ≡ drop start (take (start + long) new) → value word ≡ of_big_endian (keccak bytes) → after ≡ set slots (sp - 2) word → h ≡ sp - 1
+    → Told (Sees around) stays 0x20 base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new after (Reached.On, h, g)
+      × (take base new ≡ take base old) × Whole (drop base new)
+hash-on around base extra gas pc sp h g start long left_ cost old new bytes slots after word some room deep low whole region priced enough paid picked hashed done next =
+    let mu = machine base old slots sp (pc - 1) (gas + extra) in let a = top 0 mu.stack in let b = top 1 mu.stack in
+    let t = touched a b (drop base old) in let (same, _, _, spent, is) = region in let (below, over) = parted base old new t low is in
+    let cost_ : cost ≡ 6 * words b = by-words 6 long b cost priced same in
+    let piece : bytes ≡ read a b t = picked ∙ drop-take start (start + long) new ∙ ap (λ n. take n (drop start new)) {x = start + long - start} {y = long} omega
+          ∙ read-in base a b gas start long left_ old new low region in
+    (told-on around 0x20 base extra (touch_cost a b (drop base old) + 6 * words b) gas g pc sp h old new slots after
+        (record mu { memory = t; stack = of_big_endian (keccak (read a b t)) ∷ drop 2 mu.stack }) refl (omega (cost_, enough, paid, spent)) (sym over)
+        (ap (λ w. w ∷ drop 2 mu.stack) (sym (hashed ∙ ap (λ l. of_big_endian (keccak l)) piece)) ∙ instead-two slots after sp h word some room deep done next) refl,
+     below, subst Whole (sym over) (touched-whole a b (drop base old) whole))
+
+pub hash-poor : (around : Around) (base extra gas pc sp cost h g : ℕ) (old new : List ℕ) (slots after : List U256) (reason : HaltReason)
+    → gas < touch_cost (top 0 (items slots sp)) (top 1 (items slots sp)) (drop base old) + 6 * words (top 1 (items slots sp))
+    → Told (Sees around) stays 0x20 base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new after (Reached.Halt reason, h, g)
+hash-poor around base extra gas pc sp cost h g old new slots after reason less =
+    let mu = machine base old slots sp (pc - 1) (gas + extra) in let a = top 0 mu.stack in let b = top 1 mu.stack in let t = touched a b (drop base old) in
+    told-poor around 0x20 base extra (touch_cost a b (drop base old) + 6 * words b) gas pc sp old new slots after
+      (record mu { memory = t; stack = of_big_endian (keccak (read a b t)) ∷ drop 2 mu.stack }) reason h g refl less
+
+-- No room: with a price that the paper can write down, the gas was too little.
+pub no-region : {base a b gas more : ℕ} {old new : List ℕ} → Region base a b gas old new None → gas + more + memory (active (drop base old)) < priceless
+    → Whole (drop base old) → (gas < touch_cost a b (drop base old)) × (take base new ≡ take base old) × Whole (drop base new)
+no-region {base} (same, inl less) cheap whole = (less, ap (take base) same, subst (λ (l : List ℕ). Whole (drop base l)) (sym same) whole)
+no-region (same, inr dear) cheap whole = absurd (omega (dear, cheap))
+
+-- The room of a region, before anything is laid into it.
+pub region-whole : {base a b gas start long left_ : ℕ} {old new : List ℕ} → base ≤ length old → Whole (drop base old)
+    → Region base a b gas old new (Some (start, long, left_)) → (take base new ≡ take base old) × Whole (drop base new)
+region-whole {base} {a} {b} {old = old} {new = new} low whole (_, _, _, _, is) =
+    let (below, over) = parted base old new (touched a b (drop base old)) low is in (below, subst Whole (sym over) (touched-whole a b (drop base old) whole))
+
+-- A copy: the room, its price, and what is laid into it.
+pub copy-on : (around : Around) (op base extra gas pc sp h start long left_ from : ℕ) (old mid new bytes : List ℕ) (slots : List U256) → among op COPIES ≡ true
+    → (op ≡ 0x3e → top 1 (items slots sp) + top 2 (items slots sp) ≤ length around.returned) → source around op ≡ bytes → base ≤ length old → Whole (drop base old)
+    → Paid base (top 0 (items slots sp)) (top 2 (items slots sp)) gas old mid (Some (start, long, left_)) → from ≡ top 1 (items slots sp)
+    → new ≡ write start (read from long bytes) mid → h ≡ sp - 3
+    → Told (Sees around) stays op base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new slots (Reached.On, h, left_)
+      × (take base new ≡ take base old) × Whole (drop base new)
+copy-on around op base extra gas pc sp h start long left_ from old mid new bytes slots copies within is low whole (region, enough) at laid next =
+    let mu = machine base old slots sp (pc - 1) (gas + extra) in let a = top 0 mu.stack in let c = top 2 mu.stack in let (_, _, on) = copier op copies in
+    let (same, _, _, spent, _) = region in
+    let piece = read (top 1 mu.stack) c (source around op) in
+    let laid_ : new ≡ write start piece mid = laid ∙ ap (λ p. write start p mid)
+          (ap (λ n. read n long bytes) at ∙ ap (λ n. read (top 1 mu.stack) n bytes) same ∙ ap (read (top 1 mu.stack) c) (sym is)) in
+    let (below, over, full) = copied-in base a c (gas - 3 * words c) start long left_ piece old mid new low whole region (length-read (top 1 mu.stack) c (source around op)) laid_ in
+    (told-on around op base extra (touch_cost a c (drop base old) + 3 * words c) gas left_ pc sp h old new slots slots (copy-after around op mu)
+        (copies-looked around op mu copies within) (omega (spent, enough)) (sym over) (without slots 3 sp h next) on, below, full)
+
+pub copy-poor : (around : Around) (op base extra gas pc sp h g : ℕ) (old new : List ℕ) (slots : List U256) (reason : HaltReason) → among op COPIES ≡ true
+    → (op ≡ 0x3e → top 1 (items slots sp) + top 2 (items slots sp) ≤ length around.returned) → gas + extra + memory (active (drop base old)) < priceless
+    → Paid base (top 0 (items slots sp)) (top 2 (items slots sp)) gas old new None
+    → Told (Sees around) stays op base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new slots (Reached.Halt reason, h, g)
+      × (take base new ≡ take base old) × Whole (drop base new)
+copy-poor around op base extra gas pc sp h g old new slots reason copies within cheap (below, whole, inl less) =
+    let mu = machine base old slots sp (pc - 1) (gas + extra) in
+    (told-poor around op base extra (touch_cost (top 0 mu.stack) (top 2 mu.stack) (drop base old) + 3 * words (top 2 mu.stack)) gas pc sp old new slots slots (copy-after around op mu)
+      reason h g (copies-looked around op mu copies within) less, below, whole)
+copy-poor around op base extra gas pc sp h g old new slots reason copies within cheap (below, whole, inr dear) = absurd (omega (dear, cheap))
+
+pub paid-on : {base a c gas start long left_ cost : ℕ} {old new : List ℕ} → Region base a c gas old new (Some (start, long, left_))
+    → cost ≡ 3 * ((long + 32 - 1) / 32) → cost ≤ left_ → Paid base a c gas old new (Some (start, long, left_ - cost))
+paid-on {c = c} {long = long} {cost = cost} (same, fits, there, spent, is) priced enough =
+    let cost_ : cost ≡ 3 * words c = by-words 3 long c cost priced same in
+    ((same, fits, there, omega (spent, cost_, enough), is), omega (spent, cost_, enough))
+
+pub unpaid : {base a c gas start long left_ cost : ℕ} {old new : List ℕ} → base ≤ length old → Whole (drop base old) → Region base a c gas old new (Some (start, long, left_))
+    → cost ≡ 3 * ((long + 32 - 1) / 32) → left_ < cost → Paid base a c gas old new None
+unpaid {c = c} {long = long} {cost = cost} low whole region priced short =
+    let (same, _, _, spent, _) = region in let (below, full) = region-whole low whole region in
+    let cost_ : cost ≡ 3 * words c = by-words 3 long c cost priced same in (below, full, inl (omega (spent, cost_, short)))
+
+pub unroomed : {base a c gas : ℕ} {old new : List ℕ} → Whole (drop base old) → Region base a c gas old new None → Paid base a c gas old new None
+unroomed {base} whole (same, inl less) = (ap (take base) same, subst (λ (l : List ℕ). Whole (drop base l)) (sym same) whole, inl omega)
+unroomed {base} whole (same, inr dear) = (ap (take base) same, subst (λ (l : List ℕ). Whole (drop base l)) (sym same) whole, inr dear)
+
+-- RETURNDATACOPY from behind the end.
+pub beyond : (around : Around) (base extra gas pc sp h g : ℕ) (old new : List ℕ) (slots : List U256) (reason : HaltReason)
+    → length around.returned < top 1 (items slots sp) + top 2 (items slots sp) → Whole (drop base old) → new ≡ old
+    → Told (Sees around) stays 0x3e base extra (machine base old slots sp (pc - 1) (gas + extra)) tt tt new slots (Reached.Halt reason, h, g)
+      × (take base new ≡ take base old) × Whole (drop base new)
+beyond around base extra gas pc sp h g old new slots reason past whole same =
+    (inl (sym (ap way_of (beyond-looked around (machine base old slots sp (pc - 1) (gas + extra)) past))), ap (take base) same,
+     subst (λ (l : List ℕ). Whole (drop base l)) (sym same) whole)
+
+-- What the low half of a word tells of it.
+pub low-is : (v low : ℕ) → ltb v (2 ^ 64) ≡ true → low ≡ v % 2 ^ 64 → low ≡ v
+low-is v low fits is = grind only (fits, is)
+
+pub too-wide : (v : ℕ) {b : Bool} → b ≡ ltb v (2 ^ 64) → b ≡ false → 2 ^ 64 ≤ v
+too-wide v is lost = grind only (is, lost)
+
+-- The hash that BLOBHASH names, and the zero behind the last one.
+pub hash-there : (l : List (List ℕ)) (i : ℕ) (h : List ℕ) → get_elem? l i ≡ Some h → get_or (map of_big_endian l) i 0 ≡ of_big_endian h
+hash-there [] i h is = absurd (grind only is)
+hash-there (x ∷ l) zero h is = ap (λ (o : Option (List ℕ)). of_big_endian (or_none o)) is
+  where
+    or_none : Option (List ℕ) → List ℕ
+    or_none None = []
+    or_none (Some h) = h
+hash-there (x ∷ l) (suc i) h is = hash-there l i h is
+
+pub no-hash : (l : List (List ℕ)) (i : ℕ) → length l ≤ i → get_or (map of_big_endian l) i 0 ≡ 0
+no-hash [] i past = refl
+no-hash (x ∷ l) zero past = absurd (omega past)
+no-hash (x ∷ l) (suc i) past = no-hash l i (omega past)
+
+pub hash-short : {base a b gas start long left_ cost : ℕ} {old new : List ℕ} → Region base a b gas old new (Some (start, long, left_))
+    → cost ≡ 6 * ((long + 32 - 1) / 32) → left_ < cost → gas < touch_cost a b (drop base old) + 6 * words b
+hash-short {b = b} {long = long} {cost = cost} (same, _, _, spent, _) priced short =
+    let cost_ : cost ≡ 6 * words b = by-words 6 long b cost priced same in omega (spent, cost_, short)
+
+-- What stands below the frame's own memory stays.
+pub kept-below : (base at n : ℕ) (old new : List ℕ) → at + n ≤ base → take base new ≡ take base old → take n (drop at new) ≡ take n (drop at old)
+kept-below base at n old new inside same = cut new ∙ ap (λ l. drop at (take (at + n) l)) same ∙ sym (cut old)
+  where
+    cut : (l : List ℕ) → take n (drop at l) ≡ drop at (take (at + n) (take base l))
+    cut l = ap (λ k. take k (drop at l)) {x = n} {y = at + n - at} omega ∙ sym (drop-take at (at + n) l)
+          ∙ ap (λ k. drop at (take k l)) {x = at + n} {y = min (at + n) base} (omega inside) ∙ ap (drop at) (sym (take-take (at + n) base l))
+
+-- What is left of the instructions that look around, behind the twelve that have a function of their own.
+pub other-looks : (op : ℕ) → looks op ≡ true → op ≢ 0x20 → op ≢ 0x30 → op ≢ 0x33 → op ≢ 0x34 → op ≢ 0x35 → op ≢ 0x36 → op ≢ 0x37 → op ≢ 0x38 → op ≢ 0x39
+    → op ≢ 0x3d → op ≢ 0x3e → op ≢ 0x49 → among op BLOCK ≡ true
+other-looks op is a b c d e f g h i j k l = grind only (is, a, b, c, d, e, f, g, h, i, j, k, l)
+
+pub block-tells : (op : ℕ) → among op BLOCK ≡ true → among op TELLS ≡ true
+block-tells op is = grind only is
+
+pub long-in : (at n : ℕ) (l : List ℕ) → at + n ≤ length l → length (take n (drop at l)) ≡ n
+long-in at n l fits = omega (fits, length-take n (drop at l), length-drop at l)

@@ -1,0 +1,236 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Looking ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.needs use
+    looking-blob_hash-returns-goal, looking-copy_returned-returns-goal, looking-copy_returned-returns-then-not-fits_u64-goal, looking-copy_returned-returns-then-low_u64-sub-goal,
+    looking-copy-returns-goal, looking-copy_input-returns-goal, looking-hash-returns-goal, looking-hash-returns-else-memory_region-goal, looking-hash-returns-then-left-cost-goal,
+    looking-load_input-returns-goal, looking-look-returns-clause-told-goal, looking-room_to_copy-returns-goal, looking-room_to_copy-returns-in_err-start-goal, looking-room_to_copy-returns-then-left-cost-goal,
+    looking-tell-returns-goal, looking-tell_low-returns-goal
+from Rattle.evm.specs.Lemmas.Looking use
+    beyond, block-tells, copier, copy-on, copy-poor, hash-on, hash-poor, hash-short, hash-there, kept-below, long-in, low-is, other-looks, no-hash, no-region, paid-on, region-at, region-whole, seen, unpaid, unroomed, instead, teller, telling, told-on, too-wide
+from Rattle.evm.specs.Walking use Reaching, machine
+from Rattle.evm.types use walk-Reached as Reached
+from Rattle.evm.types.types-HaltReason use OutOfGas, ReturnDataOutOfBounds
+from Rattle.step.specs.Lemmas.Slots use found
+from Rattle.evm.specs.Looking use Around, BLOCK, Paid, Sees, stays
+from Rattle.step.specs.Opcodes use among
+from Rattle.u256.types use U256
+from Rattle.step.specs.Memory use read
+from Rattle.step.specs.States use items, top
+from Rattle.u256.specs use of_big_endian, value
+from RattleGenerated.Prelude use List, Some, inl, inr, refl, true, ℕ, ◌%◌, ◌^◌, ◌≤◌, ◌-◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌
+from RattleLanguage.Target use address_space
+from native.Nat use mod-eq_of_lt
+from native.List use drop, get_elem?, get_or, length, length-take, take
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub looking-tell-returns {𝓁} : looking-tell-returns-goal {𝓁}
+looking-tell-returns known around op base extra pc memory tells is out deep low room under whole started ending cheap =
+    let a = known.args in let (none, one, on) = teller op tells in let free : a.sp < 1024 = omega (room, none, one) in
+    (telling around op base extra a.gas pc a.sp known.wrapping_add.result memory a.stack.old a.stack.new a.word tells is free known.ranges.stack-length
+        (known.poke.ensures.value omega free) (known.wrapping_add.ensures.exact omega), refl, whole)
+
+pub looking-tell_low-returns {𝓁} : looking-tell_low-returns-goal {𝓁}
+looking-tell_low-returns known around op base extra pc memory tells is out deep low room under whole started ending cheap =
+    let a = known.args in let (none, one, on) = teller op tells in let free : a.sp < 1024 = omega (room, none, one) in
+    let (word, same, put) = known.poke_low.ensures.value omega free in
+    (telling around op base extra a.gas pc a.sp known.wrapping_add.result memory a.stack.old a.stack.new word tells (same ∙ is) free known.ranges.stack-length
+        put (known.wrapping_add.ensures.exact omega), refl, whole)
+
+pub looking-load_input-returns {𝓁} : looking-load_input-returns-goal {𝓁}
+looking-load_input-returns known around base extra pc fits input out deep low room under whole started ending cheap =
+    let a = known.args in let at = pc - 1 in let mu = machine base a.memory.now a.stack.old a.sp (pc - 1) (a.gas + extra) in
+    let index : value known.peek-index.result ≡ top 0 mu.stack = sym (found a.stack.old 1 a.sp omega (omega deep) (omega low) known.ranges.stack-length (known.peek-index.ensures.value omega omega)) in
+    let word : value known.calldata_word.result ≡ of_big_endian (read (top 0 mu.stack) 32 around.input) =
+          known.calldata_word.ensures.value (omega fits) ∙ ap (λ i. of_big_endian (read i 32 (take a.input_len (drop a.input_offset a.memory.now)))) index
+            ∙ ap (λ l. of_big_endian (read (top 0 mu.stack) 32 l)) (sym input) in
+    (told-on around 0x35 base extra 0 a.gas a.gas pc a.sp a.sp a.memory.now a.memory.now a.stack.old a.stack.new
+        (record mu { stack = of_big_endian (read (top 0 mu.stack) 32 around.input) ∷ drop 1 mu.stack }) refl omega refl
+        (ap (λ w. w ∷ drop 1 mu.stack) (sym word) ∙ instead a.stack.old a.stack.new a.sp known.calldata_word.result (omega deep) low known.ranges.stack-length
+          (known.poke.ensures.value (omega deep) omega)) refl, refl, whole)
+
+pub looking-hash-returns {𝓁} : looking-hash-returns-goal {𝓁}
+looking-hash-returns generics known exact wide around extra pc out deep low room under whole started ending cheap =
+    let a = known.args in
+    let top_ = seen a.stack.old 1 a.sp known.peek.result omega (omega deep) low known.ranges.stack-length (known.peek.ensures.value (omega deep) (omega low)) in
+    let next_ = seen a.stack.old 2 a.sp known.peek-2.result omega (omega deep) low known.ranges.stack-length (known.peek-2.ensures.value (omega deep) (omega low)) in
+    let some = known.in-Some in let bytes = known.checked_subslice in
+    let region = region-at (known.memory_region-start.ensures.value wide under whole) top_ next_ some.is known.end-memory in
+    hash-on around a.base extra a.gas pc a.sp known.wrapping_sub.result (some.field-0.2 - known.keccak_cost-cost.result) some.field-0.0 some.field-0.1 some.field-0.2 known.keccak_cost-cost.result
+      a.memory.old a.memory.new bytes.result.now a.stack.old a.stack.new known.digest.result (omega deep) low known.ranges.stack-length under whole region known.keccak_cost-cost.ensures.value
+      known.if-left-cost.is refl
+      (bytes.ensures.picks ∙ ap (λ m. drop some.field-0.0 (take (some.field-0.0 + some.field-0.1) m)) (known.deref.ensures.value ∙ sym known.end-memory))
+      (known.digest.ensures.value exact) (known.poke.ensures.value (omega deep) (omega low)) (known.wrapping_sub.ensures.exact (omega deep))
+
+pub looking-hash-returns-else-memory_region {𝓁} : looking-hash-returns-else-memory_region-goal {𝓁}
+looking-hash-returns-else-memory_region generics known exact wide around extra pc out deep low room under whole started ending cheap =
+    let a = known.args in
+    let top_ = seen a.stack.old 1 a.sp known.peek.result omega (omega deep) low known.ranges.stack-length (known.peek.ensures.value (omega deep) (omega low)) in
+    let next_ = seen a.stack.old 2 a.sp known.peek-2.result omega (omega deep) low known.ranges.stack-length (known.peek-2.ensures.value (omega deep) (omega low)) in
+    let region = region-at (known.memory_region-start.ensures.value wide under whole) top_ next_ known.in-None.is known.end-memory in
+    let (less, below, full) = no-region {more = extra} region cheap whole in
+    (hash-poor around a.base extra a.gas pc a.sp 0 0 0 a.memory.old a.memory.new a.stack.old a.stack.new OutOfGas (omega less), below, full)
+
+pub looking-hash-returns-then-left-cost {𝓁} : looking-hash-returns-then-left-cost-goal {𝓁}
+looking-hash-returns-then-left-cost generics known exact wide around extra pc out deep low room under whole started ending cheap =
+    let a = known.args in
+    let top_ = seen a.stack.old 1 a.sp known.peek.result omega (omega deep) low known.ranges.stack-length (known.peek.ensures.value (omega deep) (omega low)) in
+    let next_ = seen a.stack.old 2 a.sp known.peek-2.result omega (omega deep) low known.ranges.stack-length (known.peek-2.ensures.value (omega deep) (omega low)) in
+    let some = known.in-Some in let region = region-at (known.memory_region-start.ensures.value wide under whole) top_ next_ some.is known.end-memory in
+    let (below, full) = region-whole under whole region in
+    (hash-poor around a.base extra a.gas pc a.sp 0 0 0 a.memory.old a.memory.new a.stack.old a.stack.new OutOfGas
+      (hash-short region known.keccak_cost-cost.ensures.value known.if-left-cost.is), below, full)
+
+pub looking-room_to_copy-returns {𝓁} : looking-room_to_copy-returns-goal {𝓁}
+looking-room_to_copy-returns known wide under whole deep low =
+    let a = known.args in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega deep) low known.ranges.stack-length (known.peek.ensures.value (omega deep) (omega low)) in
+    let third = seen a.stack.now 3 a.sp known.peek-2.result omega (omega deep) low known.ranges.stack-length (known.peek-2.ensures.value (omega deep) (omega low)) in
+    paid-on (region-at (known.memory_region-start.ensures.value wide under whole) top_ third known.in_ok-start.is refl) known.copy_cost-cost.ensures.value known.if-left-cost.is
+
+pub looking-room_to_copy-returns-in_err-start {𝓁} : looking-room_to_copy-returns-in_err-start-goal {𝓁}
+looking-room_to_copy-returns-in_err-start known wide under whole deep low =
+    let a = known.args in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega deep) low known.ranges.stack-length (known.peek.ensures.value (omega deep) (omega low)) in
+    let third = seen a.stack.now 3 a.sp known.peek-2.result omega (omega deep) low known.ranges.stack-length (known.peek-2.ensures.value (omega deep) (omega low)) in
+    unroomed whole (region-at (known.memory_region-start.ensures.value wide under whole) top_ third known.in_err-start.is refl)
+
+pub looking-room_to_copy-returns-then-left-cost {𝓁} : looking-room_to_copy-returns-then-left-cost-goal {𝓁}
+looking-room_to_copy-returns-then-left-cost known wide under whole deep low =
+    let a = known.args in
+    let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega deep) low known.ranges.stack-length (known.peek.ensures.value (omega deep) (omega low)) in
+    let third = seen a.stack.now 3 a.sp known.peek-2.result omega (omega deep) low known.ranges.stack-length (known.peek-2.ensures.value (omega deep) (omega low)) in
+    unpaid under whole (region-at (known.memory_region-start.ensures.value wide under whole) top_ third known.in_ok-start.is refl) known.copy_cost-cost.ensures.value known.if-left-cost.is
+
+pub looking-copy-returns {𝓁} : looking-copy-returns-goal {𝓁}
+looking-copy-returns known wide around op extra pc copies is within out deep low room under whole started ending cheap =
+    let a = known.args in let some = known.in-Some in let some_ : 3 ≤ a.sp = omega ((copier op copies).0, deep) in
+    let next_ = seen a.stack.now 2 a.sp known.peek-source_offset.result omega (omega some_) low known.ranges.stack-length (known.peek-source_offset.ensures.value (omega some_) (omega low)) in
+    let paid = subst (Paid a.base (top 0 (items a.stack.now a.sp)) (top 2 (items a.stack.now a.sp)) a.gas a.memory.old known.borrow-room_to_copy.new) some.is
+          (known.room_to_copy-start.ensures.value wide under whole some_ low) in
+    copy-on around op a.base extra a.gas pc a.sp known.wrapping_sub.result some.field-0.0 some.field-0.1 some.field-0.2 (value known.peek-source_offset.result)
+      a.memory.old known.borrow-room_to_copy.new a.memory.new a.source.now a.stack.now copies within is under whole paid next_
+      (known.copy_padded.ensures.value paid.0.1) (known.wrapping_sub.ensures.exact some_)
+
+pub looking-copy_input-returns {𝓁} : looking-copy_input-returns-goal {𝓁}
+looking-copy_input-returns known wide around extra pc inside is out deep low room under whole started ending cheap =
+    let a = known.args in let some = known.in-Some in let mid = known.borrow-room_to_copy.new in
+    let next_ = seen a.stack.now 2 a.sp known.peek-source_offset.result omega (omega deep) low known.ranges.stack-length (known.peek-source_offset.ensures.value (omega deep) (omega low)) in
+    let paid = subst (Paid a.base (top 0 (items a.stack.now a.sp)) (top 2 (items a.stack.now a.sp)) a.gas a.memory.old mid) some.is
+          (known.room_to_copy-start.ensures.value wide under whole (omega deep) low) in
+    let (below, _) = region-whole under whole paid.0 in
+    copy-on around 0x37 a.base extra a.gas pc a.sp known.wrapping_sub.result some.field-0.0 some.field-0.1 some.field-0.2 (value known.peek-source_offset.result)
+      a.memory.old mid a.memory.new (take a.input_len (drop a.input_offset mid)) a.stack.now refl (λ e. grind only e)
+      (is ∙ sym (kept-below a.base a.input_offset a.input_len a.memory.old mid inside below)) under whole paid next_
+      (known.copy_padded_within.ensures.value paid.0.1 (omega (inside, under, ap length below, length-take a.base mid, length-take a.base a.memory.old))) (known.wrapping_sub.ensures.exact (omega deep))
+
+pub looking-copy_returned-returns {𝓁} : looking-copy_returned-returns-goal {𝓁}
+looking-copy_returned-returns known wide around extra pc is out deep low room under whole started ending cheap =
+    let a = known.args in
+    let next_ = seen a.stack.now 2 a.sp known.peek-source_offset.result omega (omega deep) low known.ranges.stack-length (known.peek-source_offset.ensures.value (omega deep) (omega low)) in
+    let third = seen a.stack.now 3 a.sp known.peek-requested.result omega (omega deep) low known.ranges.stack-length (known.peek-requested.ensures.value (omega deep) (omega low)) in
+    let long : length around.returned ≡ known.available.result = ap length is ∙ sym (known.available.is ∙ known.len.ensures.value) in
+    let from = low-is (value known.peek-source_offset.result) known.low_u64-else-low_u64-available-2.result (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is)
+          known.low_u64-else-low_u64-available-2.ensures.value in
+    let size = low-is (value known.peek-requested.result) known.low_u64-else-low_u64-available.result (sym known.fits_u64-else-not-fits_u64.ensures.value ∙ known.if-not-fits_u64-else-not-fits_u64.is)
+          known.low_u64-else-low_u64-available.ensures.value in
+    known.copy.ensures.value wide around 0x3e extra pc refl is (λ _. omega (next_, third, from, size, long, known.sub.passed, known.if-low_u64-sub.is))
+      out deep low room under whole started ending cheap
+
+pub looking-copy_returned-returns-then-not-fits_u64 {𝓁} : looking-copy_returned-returns-then-not-fits_u64-goal {𝓁}
+looking-copy_returned-returns-then-not-fits_u64 known wide around extra pc is out deep low room under whole started ending cheap =
+    let a = known.args in
+    let next_ = seen a.stack.now 2 a.sp known.peek-source_offset.result omega (omega deep) low known.ranges.stack-length (known.peek-source_offset.ensures.value (omega deep) (omega low)) in
+    let third = seen a.stack.now 3 a.sp known.peek-requested.result omega (omega deep) low known.ranges.stack-length (known.peek-requested.ensures.value (omega deep) (omega low)) in
+    let long : length around.returned ≡ known.available.result = ap length is ∙ sym (known.available.is ∙ known.len.ensures.value) in
+    let past : length around.returned < top 1 (items a.stack.now a.sp) + top 2 (items a.stack.now a.sp) = elim known.after-if-not-fits_u64-2.branch [
+          inl far ↦ omega (next_, long, known.available.range, too-wide (value known.peek-source_offset.result) known.fits_u64.ensures.value far.if-not-fits_u64.is)
+        | inr big ↦ omega (third, long, known.available.range,
+            too-wide (value known.peek-requested.result) big.fits_u64-else-not-fits_u64.ensures.value big.if-not-fits_u64-else-not-fits_u64.is)
+        ] in
+    beyond around a.base extra a.gas pc a.sp a.sp a.gas a.memory.old a.memory.new a.stack.now ReturnDataOutOfBounds past whole known.end-memory
+
+pub looking-copy_returned-returns-then-low_u64-sub {𝓁} : looking-copy_returned-returns-then-low_u64-sub-goal {𝓁}
+looking-copy_returned-returns-then-low_u64-sub known wide around extra pc is out deep low room under whole started ending cheap =
+    let a = known.args in
+    let next_ = seen a.stack.now 2 a.sp known.peek-source_offset.result omega (omega deep) low known.ranges.stack-length (known.peek-source_offset.ensures.value (omega deep) (omega low)) in
+    let third = seen a.stack.now 3 a.sp known.peek-requested.result omega (omega deep) low known.ranges.stack-length (known.peek-requested.ensures.value (omega deep) (omega low)) in
+    let long : length around.returned ≡ known.available.result = ap length is ∙ sym (known.available.is ∙ known.len.ensures.value) in
+    let near = sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is in
+    let small = sym known.fits_u64-else-not-fits_u64.ensures.value ∙ known.if-not-fits_u64-else-not-fits_u64.is in
+    let past : length around.returned < top 1 (items a.stack.now a.sp) + top 2 (items a.stack.now a.sp) = elim known.after-if-low_u64-available-2.branch [
+          inl far ↦ omega (next_, long, far.if-low_u64-available.is, low-is (value known.peek-source_offset.result) known.low_u64.result near known.low_u64.ensures.value)
+        | inr big ↦ omega (next_, third, long, big.if-low_u64-sub.is, big.sub.passed,
+            low-is (value known.peek-source_offset.result) big.low_u64-else-low_u64-available-2.result near big.low_u64-else-low_u64-available-2.ensures.value,
+            low-is (value known.peek-requested.result) big.low_u64-else-low_u64-available.result small big.low_u64-else-low_u64-available.ensures.value)
+        ] in
+    beyond around a.base extra a.gas pc a.sp a.sp a.gas a.memory.old a.memory.new a.stack.now ReturnDataOutOfBounds past whole known.end-memory
+
+pub looking-blob_hash-returns {𝓁} : looking-blob_hash-returns-goal {𝓁}
+looking-blob_hash-returns known wide around base extra pc memory is out deep low room under whole started ending cheap =
+    let a = known.args in let mu = machine base memory a.stack.old a.sp (pc - 1) (a.gas + extra) in let index = value known.peek-index.result in
+    let top_ = seen a.stack.old 1 a.sp known.peek-index.result omega (omega deep) low known.ranges.stack-length (known.peek-index.ensures.value (omega deep) (omega low)) in
+    let word : value known.after-if-fits_u64.result ≡ get_or (map of_big_endian a.hashes.now) index 0 = elim known.after-if-fits_u64.branch [
+          inl b ↦
+            let fits_ = sym known.fits_u64.ensures.value ∙ b.if-fits_u64.is in let low_ = low-is index b.low_u64.result fits_ b.low_u64.ensures.value in let again = low-is index b.low_u64-then-low_u64-truncating_cast.result fits_ b.low_u64-then-low_u64-truncating_cast.ensures.value in
+            let place : b.low_u64-then-low_u64-truncating_cast.result % address_space known.target ≡ index =
+                  ap (λ i. i % address_space known.target) again ∙ mod-eq_of_lt (omega (low_, b.if-low_u64-truncating_cast.is, b.len.range)) in
+            ap value b.result-is ∙ b.from_be_bytes-result.ensures.value
+              ∙ sym (hash-there a.hashes.now index b.element-hashes.value (subst (λ i. get_elem? a.hashes.now i ≡ Some b.element-hashes.value) place b.element-hashes.is))
+        | inr b ↦ ap value b.result-is ∙ sym (no-hash a.hashes.now index (elim b.not-then-fits_u64.branch [
+              inl far ↦ omega (too-wide index known.fits_u64.ensures.value far.if-fits_u64.is, known.ranges.hashes-length, ap (λ (n : ℕ). 2 ^ n) wide)
+            | inr past ↦ omega (low-is index past.low_u64.result (sym known.fits_u64.ensures.value ∙ past.if-fits_u64.is) past.low_u64.ensures.value, past.if-low_u64-truncating_cast.is, past.len.ensures.value)
+            ]))
+        ] in
+    (told-on around 0x49 base extra 0 a.gas a.gas pc a.sp a.sp memory memory a.stack.old a.stack.new
+        (record mu { stack = get_or around.blobs (top 0 mu.stack) 0 ∷ drop 1 mu.stack }) refl omega refl
+        (ap (λ w. w ∷ drop 1 mu.stack) (sym (word ∙ ap (λ l. get_or l index 0) (sym is) ∙ ap (λ i. get_or around.blobs i 0) top_))
+          ∙ instead a.stack.old a.stack.new a.sp known.after-if-fits_u64.result (omega deep) low known.ranges.stack-length (known.poke.ensures.value (omega deep) (omega low))) refl, refl, whole)
+
+-- The same, said of what each arm of the match hands on.
+moved : {around : Around} {op op' base extra sp pc gas : ℕ} {old new new' : List ℕ} {slots after after' : List U256} {result result' : Reached × ℕ × ℕ}
+    → op ≡ op' → new ≡ new' → after ≡ after' → result ≡ result'
+    → Reaching (Sees around) stays op' base extra sp pc gas old new' slots after' tt tt result'
+    → Reaching (Sees around) stays op base extra sp pc gas old new slots after tt tt result
+moved {around} {op} {op'} {base} {extra} {sp} {pc} {gas} {old} {new} {new'} {slots} {after} {after'} {result} {result'} one two three four it =
+    subst (λ o. Reaching (Sees around) stays o base extra sp pc gas old new slots after tt tt result) (sym one)
+      (subst (λ m. Reaching (Sees around) stays op' base extra sp pc gas old m slots after tt tt result) (sym two)
+        (subst (λ s. Reaching (Sees around) stays op' base extra sp pc gas old new' slots s tt tt result) (sym three)
+          (subst (λ (r : Reached × ℕ × ℕ). Reaching (Sees around) stays op' base extra sp pc gas old new' slots after' tt tt r) (sym four) it)))
+
+pub looking-look-returns-clause-told {𝓁} : looking-look-returns-clause-told-goal {𝓁}
+looking-look-returns-clause-told generics known exact wide around extra pc sight heading looks_ =
+    let a = known.args in elim known.match-op.branch [
+      inl b ↦ moved b.in_32.is refl refl b.value-is (b.hash.ensures.value exact wide around extra pc)
+    | inr (inl b) ↦ moved b.in_48.is b.end-memory refl b.value-is
+        (b.tell.ensures.value around 0x30 a.base extra pc a.memory.old refl (b.address_to_word.ensures.value ∙ sym sight.address))
+    | inr (inr (inl b)) ↦ moved b.in_51.is b.end-memory refl b.value-is
+        (b.tell-in_51.ensures.value around 0x33 a.base extra pc a.memory.old refl (b.address_to_word-in_51.ensures.value ∙ sym sight.caller))
+    | inr (inr (inr (inl b))) ↦ moved b.in_52.is b.end-memory refl b.value-is (b.tell-in_52.ensures.value around 0x34 a.base extra pc a.memory.old refl (sym sight.value))
+    | inr (inr (inr (inr (inl b)))) ↦ moved b.in_53.is b.end-memory refl b.value-is
+        (λ out deep low room under. subst (λ (m : List ℕ). a.frame.now.input_offset + a.frame.now.input_len ≤ length m → around.input ≡ take a.frame.now.input_len (drop a.frame.now.input_offset m)
+              → Reaching (Sees around) stays 0x35 a.base extra a.sp pc a.gas m m a.stack.old a.stack.new tt tt b.load_input.result) b.deref.ensures.value
+            (b.load_input.ensures.value around a.base extra pc) (omega (sight.below, under)) sight.input out deep low room under)
+    | inr (inr (inr (inr (inr (inl b))))) ↦ moved b.in_54.is b.end-memory refl b.value-is
+        (λ out deep low room under. b.tell_low.ensures.value around 0x36 a.base extra pc a.memory.old refl
+            (sym (ap length sight.input ∙ long-in a.frame.now.input_offset a.frame.now.input_len a.memory.old (omega (sight.below, under)))) out deep low room under)
+    | inr (inr (inr (inr (inr (inr (inl b)))))) ↦ moved b.in_55.is refl b.end-stack b.value-is (b.copy_input.ensures.value wide around extra pc sight.below sight.input)
+    | inr (inr (inr (inr (inr (inr (inr (inl b))))))) ↦ moved b.in_56.is b.end-memory refl b.value-is
+        (b.tell_low-in_56.ensures.value around 0x38 a.base extra pc a.memory.old refl (b.len.ensures.value ∙ sym sight.size))
+    | inr (inr (inr (inr (inr (inr (inr (inr (inl b)))))))) ↦ moved b.in_57.is refl b.end-stack b.value-is
+        (b.copy.ensures.value wide around 0x39 extra pc refl (sight.code ∙ sym b.bytes.ensures.value) (λ e. absurd (grind only e)))
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl b))))))))) ↦ moved b.in_61.is b.end-memory refl b.value-is
+        (b.tell_low-in_61.ensures.value around 0x3d a.base extra pc a.memory.old refl (b.len-in_61.ensures.value ∙ sym (ap length sight.returned)))
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl b)))))))))) ↦ moved b.in_62.is refl b.end-stack b.value-is
+        (b.copy_returned.ensures.value wide around extra pc sight.returned)
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl b))))))))))) ↦ moved b.in_73.is b.end-memory refl b.value-is
+        (b.blob_hash.ensures.value wide around a.base extra pc a.memory.old (heading.blobs ∙ ap (map of_big_endian) (sym b.deref-in_73.ensures.value)))
+    | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr b))))))))))) ↦ moved refl b.end-memory refl b.value-is
+        (λ out deep low room under whole started ending cheap.
+          let block : among a.op BLOCK ≡ true = (let i = b.in_default.is in other-looks a.op looks_ i.0 i.1.0 i.1.1.0 i.1.1.1.0 i.1.1.1.1.0 i.1.1.1.1.1.0 i.1.1.1.1.1.1.0 i.1.1.1.1.1.1.1.0 i.1.1.1.1.1.1.1.1.0 i.1.1.1.1.1.1.1.1.1.0 i.1.1.1.1.1.1.1.1.1.1.0 i.1.1.1.1.1.1.1.1.1.1.1.0) in let tells = block-tells a.op block in
+          let (none, one, on) = teller a.op tells in let free : a.sp < 1024 = omega (room, none, one) in
+          let (word, is, put) = b.tell_block.ensures.told around heading block free in
+          (telling around a.op a.base extra a.gas pc a.sp b.wrapping_add.result a.memory.old a.stack.old a.stack.new word tells is free known.ranges.stack-length
+            put (b.wrapping_add.ensures.exact omega), refl, whole))
+    ]

@@ -1,0 +1,133 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Storing ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.needs use
+    storing-keep-returns-clause-told-goal, storing-keep-returns-then-is_static-clause-told-goal, storing-load-returns-clause-told-goal, storing-load-returns-then-gas-cost-clause-told-goal, storing-recall-returns-goal,
+    storing-store-returns-clause-told-goal, storing-store-returns-then-gas-cost-clause-told-goal, storing-store-returns-then-gas-le2300-clause-told-goal, storing-store-returns-then-is_static-clause-told-goal
+from Rattle.evm.specs.Lemmas.Looking use instead, seen, without
+from Rattle.evm.specs.Lemmas.Storing use kept_aside, load_goes, load_poor, on_or_pause, placed, store_goes, store_poor, word_at
+from Rattle.evm.specs.Paper.Way use goes
+from Rattle.evm.specs.Storing use Kept_aside, Keeps, Loads, Proper, Recalls, Stores, stands_still
+from Rattle.evm.specs.Walking use machine
+from Rattle.evm.types.types-HaltReason use OutOfGas
+from Rattle.step.specs.States use items
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, cond, inl, inr, refl, ℕ, ℤ, ◌+◌, ◌+ℤ◌, ◌-◌, ◌≡◌, ◌∷◌
+from native.List use drop
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub storing-load-returns-clause-told {𝓁} : storing-load-returns-clause-told-goal {𝓁}
+storing-load-returns-clause-told generics known obeys it held quiet self at base extra pc refund out deep low room under whole started ending cheap =
+    let a = known.args in let key = known.peek-key.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
+    let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in
+    let p = placed it.now self key a.account slot a.journal.old.world mid.world at fetched in
+    let top_ = seen a.stack.old 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
+    let costs : known.if-cold.cost ≡ cond known.sload_at-value.result.1 2100 100 = elim known.if-cold.branch [
+          inl b ↦ b.cost-is ∙ ap (λ c. cond c 2100 100) (sym b.if-cold.is)
+        | inr b ↦ b.cost-is ∙ ap (λ c. cond c 2100 100) (sym b.if-cold.is)
+        ] in
+    (on_or_pause (Loads it.now self) stands_still 0x54 base extra (machine base a.memory.now a.stack.old a.sp (pc - 1) (a.gas + extra)) (a.journal.old.world, refund)
+        (a.journal.new.world, refund) a.memory.now a.stack.new known.after-if-stalled.value a.sp (a.gas - known.if-cold.cost)
+        (elim known.after-if-stalled.branch [ inl b ↦ inl b.value-is | inr b ↦ inr b.value-is ]) (λ last. absurd (grind only last))
+        (load_goes it.now self key a.account slot a.journal.old.world mid.world a.journal.new.world refund base a.gas extra pc a.sp known.if-cold.cost known.sload_at-value.result.1
+          known.sload_at-value.result.0 a.memory.now a.stack.old a.stack.new p (known.sload_at-value.ensures.step (known.place-slot.ensures.quiet obeys ∙ quiet))
+          (record { four = known.peek-key.range-field-0-length; small = known.peek-key.range-field-0-items }) top_ (known.sload_at-value.ensures.seen p.slot p.there) costs
+          known.if-gas-cost.is (omega deep) low known.ranges.stack-length (known.poke.ensures.value (omega deep) (omega low))),
+      refl, whole)
+
+pub storing-load-returns-then-gas-cost-clause-told {𝓁} : storing-load-returns-then-gas-cost-clause-told-goal {𝓁}
+storing-load-returns-then-gas-cost-clause-told generics known obeys it held quiet self at base extra pc refund out deep low room under whole started ending cheap =
+    let a = known.args in let key = known.peek-key.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
+    let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in
+    let p = placed it.now self key a.account slot a.journal.old.world mid.world at fetched in
+    let top_ = seen a.stack.old 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
+    let costs : known.if-cold.cost ≡ cond known.sload_at-value.result.1 2100 100 = elim known.if-cold.branch [
+          inl b ↦ b.cost-is ∙ ap (λ c. cond c 2100 100) (sym b.if-cold.is)
+        | inr b ↦ b.cost-is ∙ ap (λ c. cond c 2100 100) (sym b.if-cold.is)
+        ] in
+    (load_poor it.now self key a.account slot a.journal.old.world mid.world a.journal.new.world refund base a.gas extra pc a.sp known.if-cold.cost 0 0 known.sload_at-value.result.1
+          known.sload_at-value.result.0 OutOfGas a.memory.now a.stack.old a.stack.new p (known.sload_at-value.ensures.step (known.place-slot.ensures.quiet obeys ∙ quiet))
+          (record { four = known.peek-key.range-field-0-length; small = known.peek-key.range-field-0-items }) top_ (known.sload_at-value.ensures.seen p.slot p.there) costs
+          known.if-gas-cost.is,
+      refl, whole)
+
+pub storing-store-returns-then-is_static-clause-told {𝓁} : storing-store-returns-then-is_static-clause-told-goal {𝓁}
+storing-store-returns-then-is_static-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
+    let a = known.args in let r = known.ranges in
+    let (key, proper, top_) = word_at a.stack.now 1 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
+    let (word, proper', next_) = word_at a.stack.now 2 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
+    (inl (key, word, proper, proper', top_, next_, inl known.if-is_static.is), refl, whole)
+
+pub storing-store-returns-then-gas-le2300-clause-told {𝓁} : storing-store-returns-then-gas-le2300-clause-told-goal {𝓁}
+storing-store-returns-then-gas-le2300-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
+    let a = known.args in let r = known.ranges in
+    let (key, proper, top_) = word_at a.stack.now 1 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
+    let (word, proper', next_) = word_at a.stack.now 2 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
+    (inl (key, word, proper, proper', top_, next_, inr (inl (omega (ending refl, known.if-gas-le2300.is)))), refl, whole)
+
+pub storing-store-returns-clause-told {𝓁} : storing-store-returns-clause-told-goal {𝓁}
+storing-store-returns-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
+    let a = known.args in let key = known.peek-key.result in let word = known.peek-value.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
+    let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in let state = known.sstore_at-state.result in
+    let p = placed it.now self key a.account slot a.journal.old.world mid.world at fetched in
+    let top_ = seen a.stack.now 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp word omega (omega deep) low known.ranges.stack-length (known.peek-value.ensures.value (omega deep) (omega low)) in
+    let (tag, is) = known.sstore_at-state.ensures.step (known.place-slot.ensures.quiet obeys ∙ quiet) in
+    let (one, two, three) = known.sstore_at-state.ensures.seen p.slot p.there in
+    (on_or_pause (Stores it.now self a.is_static) stands_still 0x55 base extra (machine base a.memory.now a.stack.now a.sp (pc - 1) (a.gas + extra)) (a.journal.old.world, a.refund.old)
+        (a.journal.new.world, a.refund.new) a.memory.now a.stack.now known.after-if-stalled.value known.wrapping_sub.result (a.gas - known.sstore_cost-cost.result)
+        (elim known.after-if-stalled.branch [ inl b ↦ inl b.value-is | inr b ↦ inr b.value-is ]) (λ _. refl)
+        (store_goes it.now self a.is_static key word state.present state.original a.account slot tag a.journal.old.world mid.world a.journal.new.world a.refund.old a.refund.new
+          base a.gas extra pc a.sp known.sstore_cost-cost.result known.wrapping_sub.result state.cold a.memory.now a.stack.now p is
+          (record { four = known.peek-key.range-field-0-length; small = known.peek-key.range-field-0-items })
+          (record { four = known.peek-value.range-field-0-length; small = known.peek-value.range-field-0-items }) top_ next_ one two three
+          known.sstore_cost-cost.ensures.value (known.end-refund ∙ ap (λ r. a.refund.old +ℤ r) known.sstore_refund.ensures.value) known.if-is_static.is known.if-gas-le2300.is
+          known.if-gas-cost.is (known.wrapping_sub.ensures.exact (omega deep))),
+      refl, whole)
+
+pub storing-store-returns-then-gas-cost-clause-told {𝓁} : storing-store-returns-then-gas-cost-clause-told-goal {𝓁}
+storing-store-returns-then-gas-cost-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
+    let a = known.args in let key = known.peek-key.result in let word = known.peek-value.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
+    let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in let state = known.sstore_at-state.result in
+    let p = placed it.now self key a.account slot a.journal.old.world mid.world at fetched in
+    let top_ = seen a.stack.now 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp word omega (omega deep) low known.ranges.stack-length (known.peek-value.ensures.value (omega deep) (omega low)) in
+    let (tag, is) = known.sstore_at-state.ensures.step (known.place-slot.ensures.quiet obeys ∙ quiet) in
+    let (one, two, three) = known.sstore_at-state.ensures.seen p.slot p.there in
+    (inl (store_poor it.now self a.is_static key word state.present state.original a.account slot tag a.journal.old.world mid.world a.journal.new.world a.refund.old
+          base a.gas extra pc a.sp known.sstore_cost-cost.result state.cold a.memory.now a.stack.now p is
+          (record { four = known.peek-key.range-field-0-length; small = known.peek-key.range-field-0-items })
+          (record { four = known.peek-value.range-field-0-length; small = known.peek-value.range-field-0-items }) top_ next_ one two three
+          known.sstore_cost-cost.ensures.value known.if-gas-cost.is (ending refl)),
+      refl, whole)
+
+pub storing-recall-returns {𝓁} : storing-recall-returns-goal {𝓁}
+storing-recall-returns generics known base extra pc refund memory out deep low room under whole started ending cheap =
+    let a = known.args in let key = known.peek-key.result in
+    let top_ = seen a.stack.old 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
+    (((key, record { four = known.peek-key.range-field-0-length; small = known.peek-key.range-field-0-items }, top_,
+       ap (λ (l : List ℕ). goes (record (machine base memory a.stack.old a.sp (pc - 1) (a.gas + extra)) { pc = pc - 1 + 1; stack = l }) (a.journal.now.world, refund))
+         (sym (ap (λ (w : U256). value w ∷ drop 1 (items a.stack.old a.sp)) (sym known.tload.ensures.value)
+           ∙ instead a.stack.old a.stack.new a.sp known.tload.result (omega deep) low known.ranges.stack-length (known.poke.ensures.value (omega deep) (omega low))))),
+      λ last. absurd (grind only last)), refl, whole)
+
+pub storing-keep-returns-then-is_static-clause-told {𝓁} : storing-keep-returns-then-is_static-clause-told-goal {𝓁}
+storing-keep-returns-then-is_static-clause-told generics known state base extra pc refund memory out deep low room under whole started ending cheap =
+    let a = known.args in let r = known.ranges in
+    let (key, proper, top_) = word_at a.stack.now 1 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
+    let (word, proper', next_) = word_at a.stack.now 2 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
+    (inl (key, word, proper, proper', top_, next_, known.if-is_static.is), refl, whole)
+
+pub storing-keep-returns-clause-told {𝓁} : storing-keep-returns-clause-told-goal {𝓁}
+storing-keep-returns-clause-told generics known state base extra pc refund memory out deep low room under whole started ending cheap =
+    let a = known.args in let key = known.peek-key.result in let word = known.peek-value.result in
+    let top_ = seen a.stack.now 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
+    let next_ = seen a.stack.now 2 a.sp word omega (omega deep) low known.ranges.stack-length (known.peek-value.ensures.value (omega deep) (omega low)) in
+    (((key, word, record { four = known.peek-key.range-field-0-length; small = known.peek-key.range-field-0-items },
+       record { four = known.peek-value.range-field-0-length; small = known.peek-value.range-field-0-items }, top_, next_,
+       (known.if-is_static.is, refl,
+        subst (Kept_aside state a.address.now key.field-0 word a.journal.old.world) (sym known.tstore.ensures.step) (kept_aside state a.address.now key.field-0 word a.journal.old.world),
+        ap (λ (l : List ℕ). record (machine base memory a.stack.now a.sp (pc - 1) (a.gas + extra)) { pc = pc - 1 + 1; stack = l })
+          (sym (without a.stack.now 2 a.sp known.wrapping_sub.result (known.wrapping_sub.ensures.exact (omega deep)))))),
+      λ last. absurd (grind only last)), refl, whole)

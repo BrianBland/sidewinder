@@ -31,3 +31,6 @@ pub mod Widening
 pub mod Walking
 pub mod Acting
 pub mod Weeding
+pub mod Looking
+pub mod Storing
+pub mod Answering

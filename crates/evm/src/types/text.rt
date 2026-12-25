@@ -4,6 +4,8 @@ use std::marker::Model;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, OnceLock};
 
+use u256::U256;
+
 use super::{Address, Bytecode, Image, CODE_PADDING, DELEGATION_LEN};
 
 #[total]
@@ -16,6 +18,12 @@ pub fn delegation_of(code: &[u8]) -> Option<Address>
     let mut target = [0u8; 20];
     target.copy_from_slice(&code[3..DELEGATION_LEN]);
     Some(target)
+}
+
+pub fn address_to_word(address: &Address) -> U256
+    ensures { specs.value result ≡ specs.of_big_endian address.now }
+{
+    U256::from_be_slice(address.as_slice())
 }
 
 impl Model for Bytecode {
@@ -60,6 +68,13 @@ impl Bytecode {
         ensures { result.now ≡ specs.text self.now }
     {
         &self.image.padded[0..self.image.len]
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.1 }
+    {
+        self.image.len
     }
 
     #[total]
