@@ -83,7 +83,7 @@ pub fn run(seconds: u64, seed: [u8; 32], bootnodes: Vec<Enr>, networks: &[(&str,
         let name = digests.iter().find(|(_, digest)| *digest == fork.digest).map_or("other", |(name, _)| name);
         writeln!(
             out,
-            "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             name,
             text(id),
             record.get_bytes(b"cgc").map_or(-1, |value| number(value) as i64),
@@ -91,6 +91,7 @@ pub fn run(seconds: u64, seed: [u8; 32], bootnodes: Vec<Enr>, networks: &[(&str,
             record.get_bytes(b"quic").is_some(),
             answered.contains(id),
             text(&fork.digest),
+            record.get_bytes(b"syncnets").map_or(0, number),
         )
         .unwrap();
     }
