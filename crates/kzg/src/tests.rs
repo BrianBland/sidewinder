@@ -4,7 +4,7 @@ use bls12_381::fp::fp_to_be_bytes;
 
 use crate::cells::BYTES_PER_CELL;
 use crate::constants::{POINT_EVALUATION_RETURN, TRUSTED_SETUP_TAU_G2};
-use crate::vectors::{CELL_COMMITMENTS, CELL_POLYNOMIALS, CELL_PROOFS};
+use crate::vectors::{BLOB_PROOFS, CELL_COMMITMENTS, CELL_POLYNOMIALS, CELL_PROOFS};
 use crate::vectors::{POLYNOMIAL, POLYNOMIAL_COMMITMENT, PRECOMPILE_CASES, ROOT_OF_UNITY, TAU_G2_COMPRESSED, VERIFY_CASES};
 use crate::{execute, point_evaluation_precompile, verify_kzg_proof, Cells, Committer};
 use bls12_381::constants::SCALAR_MODULUS_BE;
@@ -187,4 +187,64 @@ fn a_compressed_second_group_point_is_read_back() {
     assert!(g2_affine_from_compressed(&infinity).unwrap().infinity);
     infinity[95] = 1;
     assert!(g2_affine_from_compressed(&infinity).is_none());
+}
+
+#[test]
+fn a_grid_of_cells_is_checked_at_once() {
+    let cells = Cells::new();
+    let committer = Committer::new();
+    let blobs: Vec<Vec<u8>> = CELL_POLYNOMIALS.iter().map(|terms| cell_blob(terms)).collect();
+    let extended: Vec<Vec<u8>> = blobs.iter().map(|blob| cells.extend(blob.as_slice()).unwrap()).collect();
+    let proofs: Vec<Vec<[u8; 48]>> = blobs.iter().map(|blob| cells.prove(&committer, blob.as_slice()).unwrap()).collect();
+    for (column, known) in CELL_PROOFS {
+        assert!(proofs[0][column] == known[0] && proofs[1][column] == known[1]);
+    }
+    let commitments: Vec<&[u8]> = CELL_COMMITMENTS.iter().map(|bytes| bytes.as_slice()).collect();
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    let mut given: Vec<&[u8]> = Vec::new();
+    let mut shown: Vec<&[u8]> = Vec::new();
+    for row in 0..2 {
+        for column in 0..128 {
+            places.push((row, column));
+            given.push(cell(extended[row].as_slice(), column));
+            shown.push(proofs[row][column].as_slice());
+        }
+    }
+    assert!(cells.grid_holds(commitments.as_slice(), places.as_slice(), given.as_slice(), shown.as_slice()));
+    assert!(cells.grid_holds(commitments.as_slice(), &places[77..200], &given[77..200], &shown[77..200]));
+    assert!(cells.grid_holds(commitments.as_slice(), &[], &[], &[]));
+    assert!(!cells.grid_holds(&[commitments[1], commitments[0]], places.as_slice(), given.as_slice(), shown.as_slice()));
+    assert!(!cells.grid_holds(&commitments[..1], places.as_slice(), given.as_slice(), shown.as_slice()));
+    assert!(!cells.grid_holds(commitments.as_slice(), &places[1..], given.as_slice(), shown.as_slice()));
+    shown.swap(3, 4);
+    assert!(!cells.grid_holds(commitments.as_slice(), places.as_slice(), given.as_slice(), shown.as_slice()));
+    shown.swap(3, 4);
+    for at in [0usize, 100, 128, 255] {
+        let mut bent = given[at].to_vec();
+        bent[31] ^= 1;
+        let mut high = given[at].to_vec();
+        high[..32].copy_from_slice(&SCALAR_MODULUS_BE);
+        for other in [bent.as_slice(), high.as_slice()] {
+            let mut changed = given.clone();
+            changed[at] = other;
+            assert!(!cells.grid_holds(commitments.as_slice(), places.as_slice(), changed.as_slice(), shown.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn a_blob_proof_covers_the_whole_blob() {
+    let cells = Cells::new();
+    let committer = Committer::new();
+    for index in 0..2 {
+        let blob = cell_blob(&CELL_POLYNOMIALS[index]);
+        assert!(cells.prove_blob(&committer, blob.as_slice(), &CELL_COMMITMENTS[index]) == Some(BLOB_PROOFS[index]));
+        assert!(cells.blob_holds(blob.as_slice(), &CELL_COMMITMENTS[index], &BLOB_PROOFS[index]));
+        assert!(!cells.blob_holds(blob.as_slice(), &CELL_COMMITMENTS[index ^ 1], &BLOB_PROOFS[index]));
+        assert!(!cells.blob_holds(blob.as_slice(), &CELL_COMMITMENTS[index], &BLOB_PROOFS[index ^ 1]));
+        assert!(!cells.blob_holds(&blob[..131040], &CELL_COMMITMENTS[index], &BLOB_PROOFS[index]));
+        let mut bent = blob.clone();
+        bent[131071] ^= 1;
+        assert!(!cells.blob_holds(bent.as_slice(), &CELL_COMMITMENTS[index], &BLOB_PROOFS[index]));
+    }
 }

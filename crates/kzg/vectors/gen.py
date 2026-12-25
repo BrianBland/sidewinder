@@ -425,6 +425,19 @@ def emit_cells():
                     value = value * shift % R
             proofs.append(rs_array(g1_compress(total)))
         out.append("    (%d, [%s])," % (column, ", ".join(proofs)))
+    out += ["];", "pub const BLOB_PROOFS: [[u8; 48]; 2] = ["]
+    small = pow(7, (R - 1) // FIELD_ELEMENTS_PER_BLOB, R)
+    for terms in polynomials:
+        total = None
+        for at, value in terms.items():
+            total = bls.ec_add(F1, total, bls.ec_mul(F1, value, monomials[at]))
+        blob = b"".join((sum(value * pow(small, blob_order(index) * at, R) for at, value in terms.items()) % R).to_bytes(32, "big") for index in range(FIELD_ELEMENTS_PER_BLOB))
+        z = int.from_bytes(hashlib.sha256(b"FSBLOBVERIFY_V1_" + FIELD_ELEMENTS_PER_BLOB.to_bytes(16, "big") + blob + g1_compress(total)).digest(), "big") % R
+        quotient, carry = None, 0
+        for at in range(130, 0, -1):
+            carry = (carry * z + terms.get(at, 0)) % R
+            quotient = bls.ec_add(F1, quotient, bls.ec_mul(F1, carry, monomials[at - 1]))
+        out.append("    %s," % rs_array(g1_compress(quotient)))
     return "\n".join(out + ["];", ""])
 
 

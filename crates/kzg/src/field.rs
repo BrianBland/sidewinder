@@ -100,6 +100,19 @@ pub fn from_bytes(bytes: &[u8]) -> Option<Element> {
     if at_least(&plain, &MODULUS) { None } else { Some(mul(&plain, &R_SQUARED)) }
 }
 
+pub fn reduced(bytes: &[u8; 32]) -> Element {
+    let mut plain = ZERO;
+    let mut index: usize = 0;
+    while index < 32 {
+        plain[3 - index / 8] = plain[3 - index / 8] << 8 | bytes[index] as u64;
+        index += 1;
+    }
+    while at_least(&plain, &MODULUS) {
+        plain = minus(&plain, &MODULUS).0;
+    }
+    mul(&plain, &R_SQUARED)
+}
+
 pub fn to_bytes(value: &Element) -> [u8; 32] {
     let plain = mul(value, &[1, 0, 0, 0]);
     let mut out = [0u8; 32];
