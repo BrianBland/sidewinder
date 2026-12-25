@@ -5,7 +5,7 @@ use keyed::HashMap;
 use sched::StateReader;
 use u256::U256;
 
-use crate::vectors::{Case, CASES, COINBASE, OPTIONS, SENDER};
+use crate::vectors::{cases, Case, COINBASE, OPTIONS, SENDER};
 use crate::{list_accesses, write_list, Bench, Call, Location, Pulse, Seeing, Seen, Steady, Tracer, Trouble, Versions};
 
 const NOWHERE: Location = Location { block: None, transaction: None };
@@ -51,12 +51,15 @@ fn word(text: &str) -> U256 {
 
 fn world_of(case: &Case) -> World {
     let mut world = World::default();
-    for (place, balance, nonce, code, slots) in case.accounts {
-        let code = bytes(code);
+    for line in case.accounts.split('\n') {
+        let mut parts = line.split(' ');
+        let mut part = || parts.next().unwrap();
+        let (place, balance, nonce, code) = (part(), part(), part(), bytes(part()));
         let code_hash = keccak::keccak256(&code);
         world.accounts.insert(address(place), AccountInfo { balance: word(balance), nonce: word(nonce).low_u64(), code_hash });
         world.codes.insert(code_hash, code);
-        for (slot, value) in slots.iter() {
+        for pair in parts {
+            let (slot, value) = pair.split_once('=').unwrap();
             world.slots.insert((address(place), word(slot).0), word(value));
         }
     }
@@ -89,7 +92,8 @@ fn simulation_of(case: &Case) -> Simulation {
 }
 
 fn list_of(case: &Case) -> Vec<(Address, Vec<U256>)> {
-    case.list.iter().map(|(place, keys)| (address(place), keys.iter().map(|key| U256::from_u64(*key)).collect())).collect()
+    let entries = case.list.split('\n').filter(|line| !line.is_empty());
+    entries.map(|line| (address(&line[..42]), line[42..].split(' ').skip(1).map(word).collect())).collect()
 }
 
 fn tracer_of(text: &str) -> Tracer {
@@ -149,7 +153,7 @@ fn differs(ours: Value, theirs: Value, path: String) -> Option<String> {
 #[test]
 fn every_tracer_answers_like_go_ethereum() {
     let mut wrong = Vec::new();
-    for case in CASES {
+    for case in &cases() {
         assert_eq!(case.answers.len(), OPTIONS.len());
         for (options, want) in OPTIONS.iter().zip(case.answers) {
             let text = traced(case, &tracer_of(options), 64 << 20).unwrap();
@@ -159,12 +163,12 @@ fn every_tracer_answers_like_go_ethereum() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{} of {}\n{}", wrong.len(), CASES.len() * OPTIONS.len(), wrong.join("\n"));
+    assert!(wrong.is_empty(), "{} of {}\n{}", wrong.len(), cases().len() * OPTIONS.len(), wrong.join("\n"));
 }
 
 #[test]
 fn frames_alone_give_what_the_steps_give() {
-    for case in CASES {
+    for case in &cases() {
         for name in ["callTracer", "flatCallTracer", "4byteTracer"] {
             let alone = traced(case, &tracer_of(&format!("{{\"tracer\":\"{name}\"}}")), 64 << 20).unwrap();
             let both = traced(case, &tracer_of(&format!("{{\"tracer\":\"muxTracer\",\"tracerConfig\":{{\"{name}\":{{}},\"prestateTracer\":{{}}}}}}")), 64 << 20).unwrap();
@@ -177,13 +181,13 @@ fn frames_alone_give_what_the_steps_give() {
 #[test]
 fn an_answer_never_grows_past_its_bound() {
     let mut refused = 0;
-    for case in CASES {
+    for case in &cases() {
         for options in OPTIONS {
             let tracer = tracer_of(options);
             let whole = traced(case, &tracer, 64 << 20).unwrap();
             for most in [0, 100, 1000, whole.len() - 1] {
                 match traced(case, &tracer, most) {
-                    Ok(text) => assert!(text.len() <= most, "{} {options} {most}", case.name),
+                    Ok(text) => assert!(text.len() <= most && text == whole, "{} {options} {most}", case.name),
                     Err(trouble) => {
                         assert_eq!(trouble, Trouble::TooLarge);
                         refused += 1;
@@ -192,7 +196,7 @@ fn an_answer_never_grows_past_its_bound() {
             }
         }
     }
-    assert!(refused >= CASES.len() * OPTIONS.len());
+    assert!(refused >= cases().len() * OPTIONS.len());
 }
 
 struct Two;
@@ -213,7 +217,8 @@ impl evm::NativeSet for Two {
 
 #[test]
 fn a_native_contract_that_is_not_warm_from_the_start_has_a_frame_of_its_own() {
-    let case = &CASES[0];
+    let cases = cases();
+    let case = &cases[0];
     let (context, mut world, mut simulation) = (context_of(case), world_of(case), simulation_of(case));
     let mut other = [0xb2; 20];
     other[19] = 1;
@@ -238,6 +243,13 @@ fn a_native_contract_that_is_not_warm_from_the_start_has_a_frame_of_its_own() {
     assert_eq!(count("{\"tracer\":\"callTracer\"}", b"calls", None), 3);
     assert_eq!(count("{\"tracer\":\"flatCallTracer\"}", b"", None), 2);
     assert_eq!(count("", b"trace", Some(Tracer::Parity(crate::Families { trace: true, state_diff: false, vm_trace: false }))), 3);
+    simulation.input = vec![1; 36];
+    for (to, selectors) in [([0xb2; 20], 0), (other, 1)] {
+        simulation.to = Some(to);
+        let call = Call { call: &simulation, gas_limit: 200_000, list: &[] };
+        let (_, text) = bench.trace_call(&world, &call, &tracer_of("{\"tracer\":\"4byteTracer\"}"), &NOWHERE).unwrap();
+        assert_eq!(Document::parse(&text).unwrap().root().len(), selectors);
+    }
 }
 
 struct Never;
@@ -250,7 +262,8 @@ impl Pulse for Never {
 
 #[test]
 fn a_late_trace_stops() {
-    let case = &CASES[2];
+    let cases = cases();
+    let case = &cases[2];
     let (context, world, simulation) = (context_of(case), world_of(case), simulation_of(case));
     let mut bench = Bench::new(&context, &NoNatives, &Never, 1 << 20);
     let call = Call { call: &simulation, gas_limit: case.gas, list: &[] };
@@ -261,7 +274,7 @@ fn a_late_trace_stops() {
 
 #[test]
 fn an_access_list_makes_a_second_run_find_nothing_new() {
-    for case in CASES {
+    for case in &cases() {
         let (context, world, simulation) = (context_of(case), world_of(case), simulation_of(case));
         let listed = list_accesses(&context, &world, &NoNatives, &Steady, &simulation, 1_000_000, &[]).unwrap();
         let again = list_accesses(&context, &world, &NoNatives, &Steady, &simulation, 1_000_000, &listed.list).unwrap();
@@ -274,6 +287,7 @@ fn an_access_list_makes_a_second_run_find_nothing_new() {
         assert_eq!(sorted(&listed.list), sorted(&again.list), "{}", case.name);
         assert_eq!(listed.gas_used, again.gas_used, "{}", case.name);
         assert!(listed.list.iter().all(|(place, keys)| *place != simulation.from && (Some(*place) != simulation.to || !keys.is_empty())));
+        assert!(listed.list.iter().all(|(place, keys)| simulation.to.is_some() || !keys.is_empty() || *place != evm::create_address(&simulation.from, world.accounts[&simulation.from].nonce)));
         let mut out = json::Writer::new();
         write_list(&mut out, &listed);
         let document = Document::parse(out.as_slice()).unwrap();
@@ -327,7 +341,8 @@ fn a_read_value_is_not_asked_for_again() {
             self.0.block_hash(number)
         }
     }
-    let case = &CASES[6];
+    let cases = cases();
+    let case = &cases[6];
     let nothing = Seen::default();
     let first = Seeing::keeping(&nothing, Once(world_of(case), std::cell::Cell::new(0)));
     let (place, slot) = (address(case.to), U256::from_u64(2));

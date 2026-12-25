@@ -1,8 +1,8 @@
 import argparse
 import collections
-import concurrent.futures
 import io
 import json
+import multiprocessing
 import os
 import random
 import subprocess
@@ -11,6 +11,7 @@ import tempfile
 
 FORKS = ("Paris", "Shanghai", "Cancun", "Prague", "Osaka", "Amsterdam")
 SSTORE = 0x55
+MOST_FILE = 8 << 20
 CALLS = (0xF1, 0xF2, 0xF4, 0xFA)
 
 
@@ -79,6 +80,9 @@ def compare(job):
     choose = random.Random(seed)
     with tempfile.TemporaryDirectory() as directory, ForkCache() as cache:
         for path in paths:
+            if os.path.getsize(path) > MOST_FILE:
+                found["files too large"] += 1
+                continue
             cases = [case for case in read_test_cases(path) if case.fork_name in FORKS]
             if not cases:
                 continue
@@ -139,8 +143,8 @@ def main():
     chunk = max(1, min(8, len(files) // args.jobs))
     jobs = [(args.driver, files[at : at + chunk], args.steps, args.cases, args.seed + at) for at in range(0, len(files), chunk)]
     total = collections.Counter()
-    with concurrent.futures.ProcessPoolExecutor(args.jobs, max_tasks_per_child=4) as pool:
-        for found, notes in pool.map(compare, jobs):
+    with multiprocessing.Pool(args.jobs, maxtasksperchild=4) as pool:
+        for found, notes in pool.imap_unordered(compare, jobs):
             total += found
             for note in notes:
                 print(note, flush=True)

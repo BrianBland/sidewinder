@@ -130,7 +130,7 @@ CASES = {
         {A: account(5, 1, bytes.fromhex("ef0100") + bytes.fromhex(B[2:])), B: account(0, 1, LOGGER + call("CALL", C) + code(1, 1, "SSTORE")), C: account(0, 2, bytes.fromhex("ef0100") + bytes.fromhex(D[2:])), D: account(0, 1, code("ADDRESS", "BALANCE", "STOP"))},
         {"to": A, "fork": "Prague"},
     ),
-    "a call of itself until the gas is gone": ({A: account(0, 1, call("CALL", A, gas=1 << 40) + code("STOP"))}, {"to": A, "gas": 60000}),
+    "a call of itself until the gas is gone": ({A: account(0, 1, call("CALL", A, gas=1 << 40) + code("STOP"))}, {"to": A, "gas": 36000}),
     "a precompile that is called itself": ({}, {"to": "0x" + "00" * 19 + "04", "input": "0x0102"}),
     "the sender calls itself": ({}, {"to": SENDER, "value": 2}),
     "a tip for the block's author": ({A: account(0, 1, SETTER, s2=8)}, {"to": A, "price": 19}),
@@ -150,6 +150,8 @@ CASES = {
     "a creation in Amsterdam that cannot pay for its account": ({A: account(50, 3, call("CALL", B, gas=30000) + code("STOP")), B: account(0, 1, code(0, 0, 0, "CREATE"))}, {"to": A, "fork": "Amsterdam"}),
     "a pairing that cannot be paid": ({A: account(0, 1, call("CALL", 15, gas=1000, given=(0, 384)) + call("CALL", 15, gas=1000, given=(0, 100)) + code(255, 28, "MSTORE8") + call("CALL", 5, gas=1000, given=(0, 96)) + code("STOP"))}, {"to": A}),
     "four steps of 299 bytes": ({A: account(0, 1, code(0, 0, 0, 0, 0, 0, "STOP"))}, {"to": A, "gas": 121003}),
+    "logs before, between and after calls": ({A: account(0, 1, LOGGER + call("CALL", B) + LOGGER + call("CALL", C) + call("CALL", B) + LOGGER + code("STOP")), B: account(0, 1, call("CALL", D) + LOGGER)}, {"to": A}),
+    "a creation that looks at itself": ({}, {"input": "0x" + code("ADDRESS", "BALANCE", "STOP").hex(), "value": 3}),
     "a transaction that creates without code": ({}, {"value": 1}),
     "creations in Amsterdam": ({A: account(50, 3, create(deploy(code(1, 2, "ADD", "STOP")), 4) + create(b"\x00", 1 << 70) + code(0, 0, 0, "CREATE") + SETTER, s2=8)}, {"to": A, "gas": 900000, "fork": "Amsterdam"}),
 }
@@ -163,12 +165,11 @@ def main():
     binary, work = sys.argv[1:3]
     nodes, lines = {}, []
     block = {"number": "0x10", "time": "0x3e8", "gasLimit": "0x1c9c380", "feeRecipient": COINBASE, "prevRandao": "0x" + "5a" * 32, "baseFeePerGas": "0x7", "blobBaseFee": "0x1"}
-    lines.append("pub struct Case {\n    pub name: &'static str,\n    pub fork: &'static str,\n    pub accounts: &'static [(&'static str, &'static str, &'static str, &'static str, &'static [(&'static str, &'static str)])],\n    pub to: &'static str,\n    pub gas: u64,\n    pub gas_price: u64,\n    pub value: u64,\n    pub input: &'static str,\n    pub list: &'static [(&'static str, &'static [u64])],\n    pub answers: &'static [&'static str],\n}\n")
+    lines.append("pub struct Case {\n    pub name: &'static str,\n    pub fork: &'static str,\n    pub accounts: &'static str,\n    pub to: &'static str,\n    pub gas: u64,\n    pub gas_price: u64,\n    pub value: u64,\n    pub input: &'static str,\n    pub list: &'static str,\n    pub answers: [&'static str; 7],\n}\n")
     lines.append(f'pub const SENDER: &str = "{SENDER}";\npub const COINBASE: &str = "{COINBASE}";\n')
     lines.append("pub const OPTIONS: &[&str] = &[\n" + "".join(f"    {rust(json.dumps(options))},\n" for options in geth.OPTIONS) + "];\n")
-    lines.append("pub const CASES: &[Case] = &[")
     try:
-        for name, (accounts, sent) in CASES.items():
+        for place, (name, (accounts, sent)) in enumerate(CASES.items()):
             fork = sent.get("fork", "Osaka")
             if fork not in nodes:
                 nodes[fork] = geth.Node(binary, work, fork)
@@ -188,18 +189,16 @@ def main():
                 if "error" in answer:
                     raise SystemExit(f"{name}: {answer['error']}")
                 texts.append(json.dumps(geth.bare(answer["result"]), separators=(",", ":"), ensure_ascii=False))
-            lines.append("    Case {\n" + f"        name: {rust(name)},\n        fork: {rust(fork)},\n        accounts: &[")
-            for address, held in whole.items():
-                slots = ", ".join(f'("{slot}", "{value}")' for slot, value in held["storage"].items())
-                lines.append(f'            ("{address}", "{held["balance"]}", "{held["nonce"]}", "{held["code"]}", &[{slots}]),')
-            keys = ", ".join(f'("{address}", &{keys})' for address, keys in listed)
-            lines.append(f'        ],\n        to: "{sent.get("to", "")}",\n        gas: {gas},\n        gas_price: {price},\n        value: {sent.get("value", 0)},\n        input: "{sent.get("input", "0x")}",\n        list: &[{keys}],\n        answers: &[')
+            lines.append(f"fn case_{place}() -> Case {{\n    Case {{\n        name: {rust(name)},\n        fork: {rust(fork)},")
+            held = "\n".join(" ".join([address, one["balance"], one["nonce"], one["code"], *(f"{slot}={value}" for slot, value in one["storage"].items())]) for address, one in whole.items())
+            keys = "\n".join(" ".join([address, *map(hex, keys)]) for address, keys in listed)
+            lines.append(f'        accounts: {rust(held)},\n        to: "{sent.get("to", "")}",\n        gas: {gas},\n        gas_price: {price},\n        value: {sent.get("value", 0)},\n        input: "{sent.get("input", "0x")}",\n        list: {rust(keys)},\n        answers: [')
             lines += [f"            {rust(text)}," for text in texts]
-            lines.append("        ],\n    },")
+            lines.append("        ],\n    }\n}\n")
     finally:
         for node in nodes.values():
             node.stop()
-    lines.append("];")
+    lines.append("pub fn cases() -> Vec<Case> {\n    let mut all = Vec::new();\n" + "".join(f"    all.push(case_{place}());\n" for place in range(len(CASES))) + "    all\n}")
     with open(os.path.join(os.path.dirname(here), "src", "vectors.rs"), "w") as out:
         out.write("\n".join(lines) + "\n")
 
