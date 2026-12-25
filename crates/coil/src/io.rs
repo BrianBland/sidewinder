@@ -27,6 +27,7 @@ pub enum Error {
     Lent,
     Unsettled,
     OldStoreSyncOrImportAgain,
+    Full,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,7 +56,6 @@ pub struct Stats {
     pub checkpoints: u64,
     pub background_checkpoints: u64,
     pub background_checkpoint_nanos: u64,
-    pub journal_pages: u64,
     pub hot_account_hits: u64,
     pub hot_account_misses: u64,
     pub hot_slot_hits: u64,
@@ -67,12 +67,22 @@ pub struct Stats {
     pub code_fills: u64,
     pub code_writes: u64,
     pub settle_nanos: u64,
-    pub start_copy_nanos: u64,
     pub checkpoint_join_nanos: u64,
     pub start_nanos: u64,
     pub ready_nanos: u64,
     pub record_nanos: u64,
     pub apply_nanos: u64,
+    pub table_loads: u64,
+    pub frozen_copies: u64,
+    pub frozen_waits: u64,
+    pub frozen_wait_nanos: u64,
+    pub checkpoint_syncs: u64,
+    pub checkpoint_writes: u64,
+    pub checkpoint_bytes: u64,
+    pub checkpoint_pages: u64,
+    pub checkpoint_reused: u64,
+    pub checkpoint_appended: u64,
+    pub folds: u64,
 }
 
 impl Stats {
@@ -102,7 +112,6 @@ impl Stats {
             checkpoints: 0,
             background_checkpoints: 0,
             background_checkpoint_nanos: 0,
-            journal_pages: 0,
             hot_account_hits: 0,
             hot_account_misses: 0,
             hot_slot_hits: 0,
@@ -114,12 +123,22 @@ impl Stats {
             code_fills: 0,
             code_writes: 0,
             settle_nanos: 0,
-            start_copy_nanos: 0,
             checkpoint_join_nanos: 0,
             start_nanos: 0,
             ready_nanos: 0,
             record_nanos: 0,
             apply_nanos: 0,
+            table_loads: 0,
+            frozen_copies: 0,
+            frozen_waits: 0,
+            frozen_wait_nanos: 0,
+            checkpoint_syncs: 0,
+            checkpoint_writes: 0,
+            checkpoint_bytes: 0,
+            checkpoint_pages: 0,
+            checkpoint_reused: 0,
+            checkpoint_appended: 0,
+            folds: 0,
         }
     }
 }

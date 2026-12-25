@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use crate::number::{BLOCK, get_u32, padded, put_u32};
+use page::bytes::{get_u64, put_u64};
+use page::sum::{checksum, wide_sum};
+
+pub const TABLE_MAGIC: u64 = 0x0031_4241_544c_4f43;
+pub const GRANULE: u64 = 1024;
+pub const GRANULE_BYTES: usize = 4096;
+pub const GROUP: u64 = 64;
+pub const MOST_GRANULES: u64 = 4_194_304;
+pub const FIX: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TableHead {
+    pub store: u64,
+    pub epoch: u64,
+    pub seq: u64,
+    pub lsn: u64,
+    pub granules: u64,
+    pub chunks: u64,
+    pub fixes: u64,
+    pub dir_sum: u64,
+    pub sums_sum: u64,
+    pub fixes_sum: u64,
+}
+
+impl TableHead {
+    pub fn dir_at(&self) -> u64 {
+        BLOCK
+    }
+
+    pub fn chunks_at(&self) -> u64 {
+        BLOCK + padded(self.granules * 4)
+    }
+
+    pub fn groups(&self) -> u64 {
+        (self.chunks + GROUP - 1) / GROUP
+    }
+
+    pub fn sums_at(&self) -> u64 {
+        self.chunks_at() + self.chunks * GRANULE_BYTES as u64
+    }
+
+    pub fn fixes_at(&self) -> u64 {
+        self.sums_at() + padded(self.groups() * 8)
+    }
+
+    pub fn end(&self) -> u64 {
+        self.fixes_at() + padded(self.fixes * FIX as u64)
+    }
+}
+
+pub fn encode_table_head(head: &TableHead, out: &mut [u8]) {
+    put_u64(out, 0, TABLE_MAGIC);
+    put_u64(out, 8, head.store);
+    put_u64(out, 16, head.epoch);
+    put_u64(out, 24, head.seq);
+    put_u64(out, 32, head.lsn);
+    put_u64(out, 40, head.granules);
+    put_u64(out, 48, head.chunks);
+    put_u64(out, 56, head.fixes);
+    put_u64(out, 64, head.dir_sum);
+    put_u64(out, 72, head.sums_sum);
+    put_u64(out, 80, head.fixes_sum);
+    let sum = checksum(&out[0..88]);
+    put_u64(out, 88, sum);
+}
+
+pub fn decode_table_head(bytes: &[u8]) -> Option<TableHead> {
+    if bytes.len() < 96 || get_u64(bytes, 0) != TABLE_MAGIC || get_u64(bytes, 88) != checksum(&bytes[0..88]) {
+        return None;
+    }
+    let head = TableHead {
+        store: get_u64(bytes, 8),
+        epoch: get_u64(bytes, 16),
+        seq: get_u64(bytes, 24),
+        lsn: get_u64(bytes, 32),
+        granules: get_u64(bytes, 40),
+        chunks: get_u64(bytes, 48),
+        fixes: get_u64(bytes, 56),
+        dir_sum: get_u64(bytes, 64),
+        sums_sum: get_u64(bytes, 72),
+        fixes_sum: get_u64(bytes, 80),
+    };
+    if head.granules > MOST_GRANULES || head.chunks > head.granules || head.fixes > 1 << 32 {
+        return None;
+    }
+    Some(head)
+}
+
+pub fn sum_of(bytes: &[u8]) -> u64 {
+    wide_sum(bytes)
+}
+
+pub fn dir_entry(dir: &[u8], granule: usize) -> u32 {
+    get_u32(dir, granule * 4)
+}
+
+pub fn dir_sound(dir: &[u8], head: &TableHead) -> bool {
+    if dir.len() as u64 != head.granules * 4 || sum_of(dir) != head.dir_sum {
+        return false;
+    }
+    let mut next = 1u32;
+    let mut granule = 0usize;
+    while granule < head.granules as usize {
+        let entry = dir_entry(dir, granule);
+        if entry != 0 {
+            if entry != next {
+                return false;
+            }
+            next += 1;
+        }
+        granule += 1;
+    }
+    (next - 1) as u64 == head.chunks
+}
+
+pub fn push_fix(out: &mut Vec<u8>, page: u32, word: u32) {
+    let at = out.len();
+    out.resize(at + FIX, 0);
+    put_u32(out, at, page);
+    put_u32(out, at + 4, word);
+}
+
+pub fn fix_at(fixes: &[u8], index: usize) -> (u32, u32) {
+    (get_u32(fixes, index * FIX), get_u32(fixes, index * FIX + 4))
+}

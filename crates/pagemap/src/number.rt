@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+
+pub const BASE_BIT: u32 = 2_147_483_648;
+pub const MOST_SLOTS: u64 = 2_147_483_648;
+pub const BLOCK: u64 = 4096;
+
+#[inline(always)]
+pub fn get_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+#[inline(always)]
+pub fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+    let digits = value.to_le_bytes();
+    bytes[at] = digits[0];
+    bytes[at + 1] = digits[1];
+    bytes[at + 2] = digits[2];
+    bytes[at + 3] = digits[3];
+}
+
+pub fn push_u32(out: &mut Vec<u8>, value: u32) {
+    let digits = value.to_le_bytes();
+    out.extend_from_slice(digits.as_slice());
+}
+
+pub fn push_u64(out: &mut Vec<u8>, value: u64) {
+    let digits = value.to_le_bytes();
+    out.extend_from_slice(digits.as_slice());
+}
+
+#[inline(always)]
+pub fn own_slot(word: u32) -> u64
+    ensures value { result ≡ specs.own word }
+    ensures bound { result < 2147483648 }
+{
+    if word >= BASE_BIT { 0 } else { word as u64 }
+}
+
+#[inline(always)]
+pub fn slot_of(word: u32) -> u64
+    ensures { result ≡ word % 2147483648 }
+{
+    (word % BASE_BIT) as u64
+}
+
+#[inline(always)]
+pub fn in_base(word: u32) -> bool
+    ensures { result ≡ leb 2147483648 word }
+{
+    word >= BASE_BIT
+}
+
+pub fn padded(len: u64) -> u64 {
+    (len + BLOCK - 1) / BLOCK * BLOCK
+}

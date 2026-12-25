@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+use crate::free::FreeMap;
+use crate::number::{MOST_SLOTS, own_slot};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Placed {
+    pub reused: u64,
+    pub appended: u64,
+    pub first_appended: u64,
+}
+
+pub fn hint(page: u32, before_page: u32, before_slot: u64, old: u32, neighbour: u32, cursor: u64) -> u64 {
+    if before_slot != 0 && before_page != u32::MAX && before_page + 1 == page {
+        return before_slot + 1;
+    }
+    let beside = own_slot(neighbour);
+    if beside != 0 {
+        return beside + 1;
+    }
+    let own = own_slot(old);
+    if own != 0 {
+        return own;
+    }
+    cursor
+}
+
+fn returning_of(old: &[u32]) -> u64 {
+    let mut returning = 0u64;
+    let mut index = 0usize;
+    while index < old.len() {
+        if own_slot(old[index]) != 0 {
+            returning += 1;
+        }
+        index += 1;
+    }
+    returning
+}
+
+pub fn reuse(map: &mut FreeMap, wanted: u64) -> u64
+    ensures found { result ≢ 0 → specs.Step map.old.bits map.old.slots map.new.bits map.new.slots result }
+    ensures taken { result ≢ 0 → specs.free_at map.old.bits result ≡ true }
+    ensures none { result ≡ 0 → (map.new.bits ≡ map.old.bits) × (map.new.slots ≡ map.old.slots) }
+{
+    match map.nearest(wanted) {
+        Some(found) => {
+            if found != 0 && map.take(found) {
+                found
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+pub fn append(map: &mut FreeMap) -> u64
+    ensures found { result ≢ 0 → specs.Step map.old.bits map.old.slots map.new.bits map.new.slots result }
+    ensures past { result ≢ 0 → map.old.slots ≤ result }
+    ensures none { result ≡ 0 → (map.new.bits ≡ map.old.bits) × (map.new.slots ≡ map.old.slots) }
+{
+    let slot = if map.slots() == 0 { 1 } else { map.slots() };
+    if slot >= MOST_SLOTS {
+        return 0;
+    }
+    map.extend(slot + 1);
+    map.take(slot);
+    slot
+}
+
+pub fn assign(map: &mut FreeMap, pages: &[u32], old: &[u32], neighbours: &[u32], floor: u64, out: &mut Vec<u32>) -> Option<Placed>
+    ensures { result ≢ None → specs.Assigned map.old.bits map.old.slots out.old (length pages.now) map.new.bits map.new.slots out.new }
+{
+    if old.len() != pages.len() || neighbours.len() != pages.len() {
+        return None;
+    }
+    let mut returning = returning_of(old);
+    let mut placed = Placed { reused: 0, appended: 0, first_appended: 0 };
+    let mut before_page = u32::MAX;
+    let mut before_slot = 0u64;
+    let mut cursor = 1u64;
+    let mut index = 0usize;
+    'place: while index < pages.len() {
+        let page = pages[index];
+        let comes_back = own_slot(old[index]) != 0;
+        if comes_back {
+            returning -= 1;
+        }
+        let wanted = hint(page, before_page, before_slot, old[index], neighbours[index], cursor);
+        let spare = comes_back || map.free() > returning + floor;
+        let mut slot = if spare { reuse(map, wanted) } else { 0 };
+        if slot != 0 {
+            placed.reused += 1;
+        } else {
+            slot = append(map);
+            if slot == 0 {
+                return None;
+            }
+            if placed.appended == 0 {
+                placed.first_appended = slot;
+            }
+            placed.appended += 1;
+        }
+        out.push(slot as u32);
+        before_page = page;
+        before_slot = slot;
+        cursor = slot + 1;
+        index += 1;
+    }
+    Some(placed)
+}
+
+fn search(map: &FreeMap, count: u64, near: u64, tries: u32) -> Option<u64> {
+    match map.run(count, near, tries) {
+        Some(first) => Some(first),
+        None => if near > 1 { map.run(count, 1, tries) } else { None },
+    }
+}
+
+pub fn grant(map: &mut FreeMap, count: u64, near: u64, floor: u64, tries: u32) -> Option<u64>
+    ensures run { (first : ℕ) → result ≡ Some first → specs.Granted map.old.bits map.old.slots map.new.bits first count }
+    ensures only { (s : ℕ) → specs.free_at map.new.bits s ≡ true → specs.free_at map.old.bits s ≡ true }
+{
+    if count == 0 {
+        return None;
+    }
+    if map.free() >= count + floor {
+        match search(map, count, near, tries) {
+            Some(first) => {
+                if map.take_run(first, count) {
+                    return Some(first);
+                }
+            }
+            None => {}
+        }
+    }
+    let first = if map.slots() == 0 { 1 } else { map.slots() };
+    if first + count > MOST_SLOTS {
+        return None;
+    }
+    map.extend(first + count);
+    map.clear_run(first, count);
+    Some(first)
+}

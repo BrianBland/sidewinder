@@ -2,22 +2,28 @@ use crate::plan::Plan;
 use crate::{Error, from_coil};
 use coil::alloc::Allocator;
 use coil::code::CodeStore;
-use coil::codec::{checksum, push_u64};
+use coil::codec::push_u64;
+use crate::arena::Pages;
 use coil::io::{io, path, write_all};
+use coil::map;
 use coil::store::{META_MAGIC, put_segment};
 use coil::wal::{self, Wal};
-use coil::{BlockInfo, PAGE_SIZE};
+use coil::BlockInfo;
 use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR, O_TRUNC};
 
 const CHECKPOINT_SEQ: u64 = 1;
 const WAL_FIRST: u64 = 1;
 
-pub fn open_pages(prefix: &[u8], direct: bool) -> Result<i32, Error> {
+pub fn open_pages(prefix: &[u8], direct: bool) -> Result<Pages, Error> {
+    let meta = truncate_file(prefix, b".meta".as_slice())?;
+    let synced = sys::file::fsync(meta);
+    let _ = sys::file::close(meta);
+    from_coil(io(synced))?;
     let name = path(prefix, b".pages".as_slice());
     let flags = O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC;
     if direct {
         match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
-            Ok(fd) => return Ok(fd),
+            Ok(fd) => return Pages::new(fd),
             Err(errno) => {
                 if errno.0 != EINVAL {
                     return Err(Error::Coil(coil::Error::Io(errno.0)));
@@ -25,7 +31,7 @@ pub fn open_pages(prefix: &[u8], direct: bool) -> Result<i32, Error> {
             }
         }
     }
-    from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644)))
+    Pages::new(from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644)))?)
 }
 
 fn truncate_file(prefix: &[u8], suffix: &[u8]) -> Result<i32, Error> {
@@ -83,13 +89,13 @@ pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Allocator {
         }
         index += 1;
     }
-    allocator.release_pending();
+    allocator.release_all();
     allocator
 }
 
 pub fn finalize(
     prefix: &[u8],
-    pages: i32,
+    pages: &Pages,
     plan: &Plan,
     head: &BlockInfo,
     lsn: u64,
@@ -102,14 +108,7 @@ pub fn finalize(
     if next_page < plan.dynamic_base() {
         return Err(Error::Plan);
     }
-    from_coil(io(sys::file::ftruncate(pages, next_page * PAGE_SIZE as u64)))?;
-    from_coil(io(sys::file::fsync(pages)))?;
-    let images = truncate_file(prefix, b".dwb".as_slice())?;
-    let _ = sys::file::close(images);
-    let journal = truncate_file(prefix, b".journal".as_slice())?;
-    let synced = sys::file::fsync(journal);
-    let _ = sys::file::close(journal);
-    from_coil(io(synced))?;
+    from_coil(io(sys::file::fsync(pages.fd)))?;
     let mut stale = WAL_FIRST;
     while wal::remove_segment(prefix, stale) {
         stale += 1;
@@ -130,11 +129,10 @@ pub fn finalize(
     push_u64(&mut blob, code_len);
     push_u64(&mut blob, WAL_FIRST);
     allocator_for(next_page, spare).encode(&mut blob);
-    let mut bytes = Vec::new();
-    push_u64(&mut bytes, META_MAGIC);
-    push_u64(&mut bytes, blob.len() as u64);
-    push_u64(&mut bytes, checksum(blob.as_slice()));
-    bytes.extend_from_slice(blob.as_slice());
+    let id = map::fresh_id();
+    from_coil(map::create(prefix, id, pages.live(), 0))?;
+    from_coil(map::first_record(prefix, id, lsn, pages.slots(), pagemap::record::WHOLE, blob.as_slice()))?;
+    let bytes = map::encode_meta(id);
     let meta = truncate_file(prefix, b".meta".as_slice())?;
     let written = write_all(meta, bytes.as_slice(), 0);
     let synced = sys::file::fsync(meta);

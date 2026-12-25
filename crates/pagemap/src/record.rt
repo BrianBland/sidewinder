@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+use crate::number::{get_u32, padded, push_u32, push_u64, put_u32};
+use page::bytes::{get_u64, put_u64};
+use page::sum::{checksum, wide_sum};
+
+pub const RECORD_MAGIC: u64 = 0x0031_4e45_474c_4f43;
+pub const HEAD: usize = 96;
+pub const PAIR: usize = 16;
+pub const RUN: usize = 16;
+pub const DROP: usize = 8;
+pub const WHOLE: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Head {
+    pub store: u64,
+    pub epoch: u64,
+    pub seq: u64,
+    pub lsn: u64,
+    pub pairs: u32,
+    pub runs: u32,
+    pub drops: u32,
+    pub flags: u32,
+    pub meta_len: u64,
+    pub slots: u64,
+    pub body_len: u64,
+    pub body_sum: u64,
+}
+
+impl Head {
+    pub fn body_bytes(&self) -> u64 {
+        self.pairs as u64 * PAIR as u64 + self.runs as u64 * RUN as u64 + self.drops as u64 * DROP as u64 + self.meta_len
+    }
+
+    pub fn span(&self) -> u64 {
+        padded(HEAD as u64 + self.body_len)
+    }
+}
+
+pub fn encode_head(head: &Head, out: &mut [u8]) {
+    put_u64(out, 0, RECORD_MAGIC);
+    put_u64(out, 8, head.store);
+    put_u64(out, 16, head.epoch);
+    put_u64(out, 24, head.seq);
+    put_u64(out, 32, head.lsn);
+    put_u32(out, 40, head.pairs);
+    put_u32(out, 44, head.runs);
+    put_u32(out, 48, head.drops);
+    put_u32(out, 52, head.flags);
+    put_u64(out, 56, head.meta_len);
+    put_u64(out, 64, head.slots);
+    put_u64(out, 72, head.body_len);
+    put_u64(out, 80, head.body_sum);
+    let sum = checksum(&out[0..88]);
+    put_u64(out, 88, sum);
+}
+
+pub fn decode_head(bytes: &[u8]) -> Option<Head> {
+    if bytes.len() < HEAD || get_u64(bytes, 0) != RECORD_MAGIC || get_u64(bytes, 88) != checksum(&bytes[0..88]) {
+        return None;
+    }
+    let head = Head {
+        store: get_u64(bytes, 8),
+        epoch: get_u64(bytes, 16),
+        seq: get_u64(bytes, 24),
+        lsn: get_u64(bytes, 32),
+        pairs: get_u32(bytes, 40),
+        runs: get_u32(bytes, 44),
+        drops: get_u32(bytes, 48),
+        flags: get_u32(bytes, 52),
+        meta_len: get_u64(bytes, 56),
+        slots: get_u64(bytes, 64),
+        body_len: get_u64(bytes, 72),
+        body_sum: get_u64(bytes, 80),
+    };
+    if head.meta_len > 1 << 40 || head.body_bytes() != head.body_len {
+        return None;
+    }
+    Some(head)
+}
+
+pub fn body_sum(body: &[u8]) -> u64 {
+    wide_sum(body)
+}
+
+pub fn push_pair(out: &mut Vec<u8>, page: u32, word: u32, sum: u64) {
+    push_u32(out, page);
+    push_u32(out, word);
+    push_u64(out, sum);
+}
+
+pub fn push_run(out: &mut Vec<u8>, page: u32, word: u32, count: u32, lsn: u32) {
+    push_u32(out, page);
+    push_u32(out, word);
+    push_u32(out, count);
+    push_u32(out, lsn);
+}
+
+pub fn push_drop(out: &mut Vec<u8>, page: u32, order: u32) {
+    push_u32(out, page);
+    push_u32(out, order);
+}
+
+#[derive(Clone, Copy)]
+pub struct Body<'a> {
+    pub bytes: &'a [u8],
+    pub pairs: usize,
+    pub runs: usize,
+    pub drops: usize,
+}
+
+impl<'a> Body<'a> {
+    pub fn of(head: &Head, bytes: &'a [u8]) -> Option<Body<'a>> {
+        if bytes.len() as u64 != head.body_len || body_sum(bytes) != head.body_sum {
+            return None;
+        }
+        Some(Body { bytes, pairs: head.pairs as usize, runs: head.runs as usize, drops: head.drops as usize })
+    }
+
+    pub fn pair(&self, index: usize) -> (u32, u32, u64) {
+        let at = index * PAIR;
+        (get_u32(self.bytes, at), get_u32(self.bytes, at + 4), get_u64(self.bytes, at + 8))
+    }
+
+    pub fn run(&self, index: usize) -> (u32, u32, u32, u32) {
+        let at = self.pairs * PAIR + index * RUN;
+        (get_u32(self.bytes, at), get_u32(self.bytes, at + 4), get_u32(self.bytes, at + 8), get_u32(self.bytes, at + 12))
+    }
+
+    pub fn dropped(&self, index: usize) -> (u32, u32) {
+        let at = self.pairs * PAIR + self.runs * RUN + index * DROP;
+        (get_u32(self.bytes, at), get_u32(self.bytes, at + 4))
+    }
+
+    pub fn meta(&self) -> &'a [u8] {
+        &self.bytes[self.pairs * PAIR + self.runs * RUN + self.drops * DROP..self.bytes.len()]
+    }
+}
+
+pub fn finish(head: &mut Head, record: &mut Vec<u8>) {
+    head.body_len = (record.len() - HEAD) as u64;
+    head.body_sum = body_sum(&record[HEAD..record.len()]);
+    let whole = head.span() as usize;
+    record.resize(whole, 0);
+    encode_head(head, &mut record[0..HEAD]);
+}

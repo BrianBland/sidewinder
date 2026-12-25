@@ -3,8 +3,7 @@ use crate::approach::{GROUP, Place, approach};
 use crate::changes::ChangeSet;
 use crate::code::{CodeStore, IndexUpdate};
 use crate::codec::{
-    AccountValue, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, checksum, compare,
-    wide_sum,
+    AccountValue, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare,
     decode_account, decode_word, encode_entry, encode_word, get_u64, inline_blob, key32, packed_blob, push_u32, push_u64, put_u32, put_u64,
 };
 use crate::hands::{Cut, Editor, Halt, Order, Piece, Progress, Scribe, Section, Tally, cut_at, goes_on, join, share, starts_of};
@@ -20,11 +19,14 @@ use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, KIND_APPLY, KIND_UNWIND, Reader};
 use crate::segment::{self, ExtentBuilder, ExtentWriter, Probe, Segment, Spill, Sweep};
 use crate::sieve::{ACCOUNTS, Batch, Build, Filter, Sieve, SieveImage, SieveStats, Sower};
-use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot as ReadSnapshot, StagedPages};
+use crate::job::{self, Job, Written};
+use crate::map::{self, Pin, Shared, lock};
+use crate::snapshot::{CheckpointHook, CheckpointState, Snapshot as ReadSnapshot};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
-use uring::layout::IORING_FSYNC_DATASYNC;
-use uring::{Config as RingConfig, Ring, Sqe};
+use pagemap::free::FreeMap;
+use pagemap::number::BASE_BIT;
+use std::sync::Arc;
 use sysraw::{HugeArena, PageBacking};
 use u256::U256;
 
@@ -56,24 +58,17 @@ const PAGES_AHEAD: u32 = 384;
 pub const MAX_BITS: u8 = 32;
 pub const SCRATCH_PAGES: usize = 257;
 pub const MAX_STRIDE: u64 = 4096;
-pub const FAULT_NONE: u8 = 0;
-pub const FAULT_IMAGES: u8 = 1;
-pub const FAULT_IN_PLACE: u8 = 2;
-pub const FAULT_META: u8 = 3;
-pub const FAULT_JOURNAL: u8 = 4;
+pub use crate::job::{FAULT_COMMITTED, FAULT_FIXES, FAULT_FOLDED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_TABLE, FAULT_UNSYNCED, FAULTS, Pace};
 
-pub const META_MAGIC: u64 = 0x3341_5445_4d4c_4f43;
+pub const META_MAGIC: u64 = map::MAGIC;
 const META_BEFORE: [u64; 2] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43];
-const COVER_MAGIC: u64 = 0x5245_564f_434c_4f43;
-const COVER_FIXED: usize = 40;
-const JOURNAL_MAGIC: u64 = 0x314c_4e4a_4c49_4f43;
 const META_FIXED: usize = 224;
 const META_ACCOUNTS: usize = 96;
 const META_SMALL: usize = 152;
 const META_CODE: usize = 208;
 const META_WAL: usize = 216;
-const JOURNAL_FIXED: usize = 48;
 pub(crate) const ZERO_KEY: [u8; 32] = [0u8; 32];
+
 const PIECES_EACH: usize = 4;
 const GRAIN: usize = 1024;
 const WIDE_GRAINS: usize = 4;
@@ -103,6 +98,10 @@ pub struct Config {
     pub checkpoint_background: bool,
     pub background_fault: u8,
     pub checkpoint_pace: Pace,
+    pub checkpoint_spread: u32,
+    pub fold_bytes: u64,
+    pub spare_bytes: u64,
+    pub older_generation: bool,
     pub sieve_bytes: usize,
     pub sieve_heat: u32,
 }
@@ -114,7 +113,7 @@ fn most_dirty(frames: usize, threshold: usize) -> usize {
 
 pub fn checkpoint_bytes(pool_bytes: usize, threshold: usize) -> usize {
     let threshold = if threshold == 0 { DIRTY_PAGES } else { threshold };
-    crate::pool::staging_bytes(most_dirty(pool_bytes / PAGE_SIZE, threshold))
+    most_dirty(pool_bytes / PAGE_SIZE, threshold) * PAGE_SIZE
 }
 
 impl Config {
@@ -136,7 +135,11 @@ impl Config {
             checkpoint_blocks: 0,
             checkpoint_background: false,
             background_fault: FAULT_NONE,
-            checkpoint_pace: UNPACED,
+            checkpoint_pace: job::UNPACED,
+            checkpoint_spread: 50,
+            fold_bytes: 0,
+            spare_bytes: 1 << 20,
+            older_generation: false,
             sieve_bytes: 0,
             sieve_heat: 32,
         }
@@ -180,9 +183,6 @@ struct Pending {
 
 struct Files {
     pages: i32,
-    images: i32,
-    journal: i32,
-    meta: i32,
     code: i32,
     base_pages: i32,
     base_code: i32,
@@ -192,16 +192,12 @@ struct Layer {
     prefix: Vec<u8>,
     pages: i32,
     code: i32,
-    page_count: u64,
     code_len: u64,
 }
 
 impl Drop for Files {
     fn drop(&mut self) {
         let _ = sys::file::close(self.pages);
-        let _ = sys::file::close(self.images);
-        let _ = sys::file::close(self.journal);
-        let _ = sys::file::close(self.meta);
         let _ = sys::file::close(self.code);
         if self.base_pages >= 0 {
             let _ = sys::file::close(self.base_pages);
@@ -233,7 +229,14 @@ pub struct Store {
     durable: (u64, u64),
     checkpoint_lsn: u64,
     checkpoint_seq: u64,
-    cover_loaded: bool,
+    store_id: u64,
+    epoch: u64,
+    generation_end: u64,
+    generation_records: u64,
+    table_bytes: u64,
+    wal_floor: u64,
+    fell_back: bool,
+    last_freeze: u64,
     blocks_since_checkpoint: u64,
     head: BlockInfo,
     undo: Vec<UndoEntry>,
@@ -246,15 +249,11 @@ pub struct Store {
     coded: Vec<u8>,
     fresh: bool,
     overflow: Vec<u64>,
-    dirty_list: Vec<u32>,
-    journal_head: Vec<u8>,
     pending: Vec<Pending>,
     awaited: Vec<Awaited>,
     awaiting: u64,
-    pages_unsynced: bool,
     poisoned: bool,
     background: Option<Background>,
-    staging: Vec<u8>,
     hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     lull: std::sync::Arc<Lull>,
     sieve: Sieve,
@@ -279,149 +278,25 @@ pub struct Store {
     checkpoint_hook: Option<CheckpointHook>,
 }
 
-struct Written {
-    staging: Vec<u8>,
-    head: Vec<u8>,
-    index: Option<IndexUpdate>,
-    indexed: Result<(), Error>,
-    result: Result<(), Error>,
-    nanos: u64,
-}
-
 struct Background {
-    snapshot: Option<Snapshot>,
     handle: Option<std::thread::JoinHandle<Written>>,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    written: Option<Written>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    hurry: Arc<std::sync::atomic::AtomicBool>,
+    unpaced: Arc<std::sync::atomic::AtomicBool>,
     frames: Vec<u32>,
-    ids: Vec<u64>,
+    count: usize,
     epoch: u32,
     seq: u64,
     lsn: u64,
     keep: u64,
-    released: usize,
     durable: (u64, u64),
-}
-
-struct Snapshot {
-    wal_prefix: Vec<u8>,
-    wal_seq: u64,
-    wal_tail: wal::Tail,
-    images: i32,
-    journal: i32,
-    pages: i32,
-    meta: i32,
-    staging: Vec<u8>,
-    base: usize,
-    ids: Vec<u64>,
-    head: Vec<u8>,
-    meta_at: usize,
-    fault: u8,
-    code: i32,
-    index: Option<IndexUpdate>,
-    sync_pages: bool,
-    pace: Pace,
-    lull: std::sync::Arc<Lull>,
-    hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    hook: Option<CheckpointHook>,
-    state: Option<CheckpointState>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Pace {
-    pub bytes_per_second: u64,
-    pub depth: usize,
-}
-
-const UNPACED: Pace = Pace { bytes_per_second: 0, depth: 0 };
-const SEQUENTIAL_RUN: usize = 256;
-const IN_PLACE_RUN: usize = 64;
-const SEQUENTIAL_DEPTH: usize = 8;
-const WRITER_RING: u32 = 256;
-
-impl Snapshot {
-    fn write(&self, ring: &mut Ring, fd: i32, ids: &[u64], sequential: bool) -> Result<(), Error> {
-        let mut issued = 0usize;
-        let mut done = 0usize;
-        let mut inflight = 0usize;
-        let mut failed = false;
-        let most = if sequential { SEQUENTIAL_DEPTH } else { ring.sq_entries() as usize };
-        let depth = if self.pace.depth > 0 && self.pace.depth < most { self.pace.depth } else { most };
-        let began = sys::time::monotonic_nanos();
-        while done < ids.len() {
-            if inflight == 0 {
-                self.lull.wait(&self.hurry);
-            }
-            while issued < ids.len() && inflight < depth && self.lull.open(&self.hurry) {
-                let pages = if sequential { (ids.len() - issued).min(SEQUENTIAL_RUN) } else { run_of(&ids[issued..], IN_PLACE_RUN) };
-                let offset = if sequential { (issued * PAGE_SIZE) as u64 } else { ids[issued] * PAGE_SIZE as u64 };
-                let data = self.staging[self.base + issued * PAGE_SIZE..self.base + (issued + pages) * PAGE_SIZE].as_ptr();
-                let sqe = Sqe::write(fd, data, (pages * PAGE_SIZE) as u32, offset, pages as u64);
-                if !unsafe { ring.push(&sqe) } {
-                    break;
-                }
-                issued += pages;
-                inflight += 1;
-            }
-            if inflight == 0 {
-                continue;
-            }
-            io(ring.submit_and_wait(1))?;
-            while let Some(cqe) = ring.pop() {
-                if cqe.result != (cqe.user_data as usize * PAGE_SIZE) as i32 {
-                    failed = true;
-                }
-                done += cqe.user_data as usize;
-                inflight -= 1;
-            }
-            if self.pace.bytes_per_second > 0 {
-                let due = (done as u128 * PAGE_SIZE as u128 * 1_000_000_000 / self.pace.bytes_per_second as u128) as u64;
-                let spent = sys::time::monotonic_nanos() - began;
-                if due > spent {
-                    std::thread::sleep(std::time::Duration::from_nanos(due - spent));
-                }
-            }
-        }
-        if failed { Err(Error::Io(EIO)) } else { Ok(()) }
-    }
-
-    fn sync(&self, ring: &mut Ring, fd: i32) -> Result<(), Error> {
-        self.lull.wait(&self.hurry);
-        ring_sync(ring, fd)
-    }
-
-    fn settle(&self, fd: i32) -> Result<(), Error> {
-        self.lull.wait(&self.hurry);
-        io(sys::file::fsync(fd))
-    }
+    inline: bool,
 }
 
 pub(crate) fn run_of(ids: &[u64], most: usize) -> usize {
     let most = most.min(ids.len());
     (1..most).find(|at| ids[*at] != ids[0] + *at as u64).unwrap_or(most)
-}
-
-fn lengthen(fd: i32, pages: u64) -> Result<(), Error> {
-    let bytes = pages * PAGE_SIZE as u64;
-    if io(sysraw::file::size(fd))? < bytes {
-        io(sys::file::ftruncate(fd, bytes))?;
-    }
-    Ok(())
-}
-
-fn ring_sync(ring: &mut Ring, fd: i32) -> Result<(), Error> {
-    let sqe = Sqe::fsync(fd, IORING_FSYNC_DATASYNC, 0);
-    if !unsafe { ring.push(&sqe) } {
-        return Err(Error::Io(EIO));
-    }
-    io(ring.submit_and_wait(1))?;
-    let mut failed = false;
-    while let Some(cqe) = ring.pop() {
-        if cqe.result != 0 {
-            failed = true;
-        }
-    }
-    if failed { Err(Error::Io(EIO)) } else { Ok(()) }
 }
 
 pub struct WalHandle {
@@ -448,85 +323,6 @@ impl WalHandle {
     }
 }
 
-const COPY_PAGES: usize = 64;
-
-fn write_snapshot(mut snapshot: Snapshot) -> Written {
-    let began = sys::time::monotonic_nanos();
-    let result = write_snapshot_inner(&mut snapshot);
-    let indexed = match (&result, &mut snapshot.index) {
-        (Ok(()), Some(update)) => update.write(),
-        _ => Ok(()),
-    };
-    Written { staging: snapshot.staging, head: snapshot.head, index: snapshot.index, indexed, result, nanos: sys::time::monotonic_nanos() - began }
-}
-
-fn write_snapshot_inner(snapshot: &mut Snapshot) -> Result<(), Error> {
-    snapshot.settle(snapshot.code)?;
-    if snapshot.sync_pages {
-        snapshot.settle(snapshot.pages)?;
-    }
-    snapshot.wal_tail.wait()?;
-    if let Some(fd) = wal::open_segment(snapshot.wal_prefix.as_slice(), snapshot.wal_seq)? {
-        let synced = snapshot.settle(fd);
-        let _ = sys::file::close(fd);
-        synced?;
-    }
-    let count = snapshot.ids.len();
-    let base = snapshot.base;
-    let mut index = 0usize;
-    while index < count {
-        let page = &mut snapshot.staging[base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE];
-        page::seal(page);
-        let sum = page::stored_checksum(page);
-        put_u64(snapshot.head.as_mut_slice(), JOURNAL_FIXED + index * 16 + 8, sum);
-        index += 1;
-    }
-    let body_sum = checksum(&snapshot.head[JOURNAL_FIXED..snapshot.head.len()]);
-    put_u64(snapshot.head.as_mut_slice(), 32, body_sum);
-    let head_sum = checksum(&snapshot.head[0..40]);
-    put_u64(snapshot.head.as_mut_slice(), 40, head_sum);
-    let mut ring = io(Ring::new(RingConfig::new(WRITER_RING)))?;
-    let _ = ring.most_workers(1, 0);
-    let fault = snapshot.fault;
-    let images = if fault == FAULT_IMAGES { count / 2 } else { count };
-    snapshot.write(&mut ring, snapshot.images, &snapshot.ids[0..images], true)?;
-    snapshot.sync(&mut ring, snapshot.images)?;
-    let head_len = if fault == FAULT_JOURNAL { snapshot.head.len() / 2 } else { snapshot.head.len() };
-    io(sys::file::ftruncate(snapshot.journal, 0))?;
-    write_all(snapshot.journal, &snapshot.head[0..head_len], 0)?;
-    snapshot.settle(snapshot.journal)?;
-    if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
-        return Err(Error::Injected);
-    }
-    let announced = match (&snapshot.hook, snapshot.state.take()) {
-        (Some(hook), Some(mut state)) => {
-            state.staged = Some(std::sync::Arc::new(StagedPages::new(snapshot.ids.as_slice())));
-            let lsn = state.lsn;
-            hook(CheckpointEvent::Starting(std::sync::Arc::new(state)));
-            Some(lsn)
-        }
-        _ => None,
-    };
-    let in_place = if fault == FAULT_IN_PLACE { count / 2 } else { count };
-    lengthen(snapshot.pages, snapshot.ids[0..in_place].last().map_or(0, |last| last + 1))?;
-    snapshot.write(&mut ring, snapshot.pages, &snapshot.ids[0..in_place], false)?;
-    if fault == FAULT_IN_PLACE {
-        if count > 0 {
-            snapshot.staging[base..base + PAGE_SIZE].fill(0xa5);
-            snapshot.write(&mut ring, snapshot.pages, &snapshot.ids[0..1], false)?;
-        }
-        return Err(Error::Injected);
-    }
-    snapshot.sync(&mut ring, snapshot.pages)?;
-    if fault == FAULT_META {
-        return Err(Error::Injected);
-    }
-    write_meta(snapshot.meta, &snapshot.head[snapshot.meta_at..snapshot.head.len()])?;
-    if let (Some(hook), Some(lsn)) = (&snapshot.hook, announced) {
-        hook(CheckpointEvent::Finished { lsn });
-    }
-    Ok(())
-}
 
 impl Drop for Store {
     fn drop(&mut self) {
@@ -535,6 +331,7 @@ impl Drop for Store {
         }
         if let Some(job) = self.background.take() {
             if let Some(handle) = job.handle {
+                job.unpaced.store(true, std::sync::atomic::Ordering::Release);
                 job.hurry.store(true, std::sync::atomic::Ordering::Release);
                 let _ = handle.join();
             }
@@ -634,7 +431,8 @@ fn has_meta(prefix: &[u8]) -> Result<bool, Error> {
 }
 
 fn current(bytes: &[u8]) -> Result<(), Error> {
-    if bytes.len() >= 8 && META_BEFORE.contains(&get_u64(bytes, 0)) { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
+    let old = bytes.len() >= 8 && (META_BEFORE.contains(&get_u64(bytes, 0)) || (get_u64(bytes, 0) == META_MAGIC && bytes.len() != 40));
+    if old { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
 }
 
 pub fn put_segment(out: &mut Vec<u8>, segment: &Segment, bytes: u64) {
@@ -706,138 +504,6 @@ pub fn room_for(size: u8, spare: u8) -> u8 {
     if segment::pages(size) > POOLED_PAGES && order + spare <= MAX_BITS { order + spare } else { order }
 }
 
-fn meta_blob(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 24 || get_u64(bytes, 0) != META_MAGIC {
-        return None;
-    }
-    let len = get_u64(bytes, 8) as usize;
-    if len < META_FIXED || bytes.len() != 24 + len || checksum(&bytes[24..bytes.len()]) != get_u64(bytes, 16) {
-        return None;
-    }
-    if get_u64(bytes, 24) != META_MAGIC {
-        return None;
-    }
-    Some(bytes[24..bytes.len()].to_vec())
-}
-
-fn load_cover(prefix: &[u8], seq: u64, pages: u64) -> Result<Option<Vec<u64>>, Error> {
-    let bytes = match read_whole(prefix, b".cover".as_slice())? {
-        Some(bytes) => bytes,
-        None => return Ok(None),
-    };
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let _ = write_whole(prefix, b".cover".as_slice(), &[]);
-    let words = ((pages + 63) / 64) as usize;
-    if bytes.len() != COVER_FIXED + words * 8
-        || get_u64(&bytes, 0) != COVER_MAGIC
-        || get_u64(&bytes, 8) != seq
-        || get_u64(&bytes, 16) != pages
-        || get_u64(&bytes, 24) != words as u64
-        || wide_sum(&bytes[COVER_FIXED..bytes.len()]) != get_u64(&bytes, 32)
-    {
-        return Ok(None);
-    }
-    let mut bits = Vec::with_capacity(words);
-    for chunk in bytes[COVER_FIXED..bytes.len()].chunks_exact(8) {
-        bits.push(u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]));
-    }
-    Ok(Some(bits))
-}
-
-pub(crate) fn data_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
-    bits.clear();
-    bits.resize(((count + 63) / 64) as usize, 0);
-    if mapped_pages(fd, count, bits) {
-        return Ok(());
-    }
-    bits.clear();
-    bits.resize(((count + 63) / 64) as usize, 0);
-    sought_pages(fd, count, bits)
-}
-
-fn mark_pages(bits: &mut [u64], first: u64, stop: u64) {
-    let mut page = first;
-    while page < stop {
-        if page & 63 == 0 && page + 64 <= stop {
-            bits[(page >> 6) as usize] = !0u64;
-            page += 64;
-        } else {
-            bits[(page >> 6) as usize] |= 1u64 << (page & 63);
-            page += 1;
-        }
-    }
-}
-
-pub(crate) fn mapped_pages(fd: i32, count: u64, bits: &mut [u64]) -> bool {
-    if sys::file::fsync(fd).is_err() {
-        return false;
-    }
-    let end = count * PAGE_SIZE as u64;
-    let lanes = 8u64;
-    let span = ((end / lanes + (1 << 21) - 1) >> 21) << 21;
-    let span = if span == 0 { end.max(1) } else { span };
-    let results: Vec<Result<Vec<(u64, u64, u32)>, sysraw::Errno>> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut start = 0u64;
-        let mut first = true;
-        while start < end || first {
-            first = false;
-            let length = if end - start < span { end - start } else { span };
-            handles.push(scope.spawn(move || {
-                let mut extents = Vec::new();
-                sysraw::file::fiemap(fd, start, length, 0, &mut extents).map(|_| extents)
-            }));
-            start += length;
-            if length == 0 {
-                break;
-            }
-        }
-        handles.into_iter().map(|handle| handle.join().unwrap_or(Err(sysraw::Errno(EIO)))).collect()
-    });
-    for result in results {
-        let extents = match result {
-            Ok(extents) => extents,
-            Err(_) => return false,
-        };
-        for (logical, length, flags) in extents {
-            if flags & sysraw::numbers::FIEMAP_EXTENT_UNWRITTEN != 0 || logical >= end {
-                continue;
-            }
-            let first = logical / PAGE_SIZE as u64;
-            let mut stop = (logical + length + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-            if stop > count {
-                stop = count;
-            }
-            mark_pages(bits, first, stop);
-        }
-    }
-    true
-}
-
-pub(crate) fn sought_pages(fd: i32, count: u64, bits: &mut Vec<u64>) -> Result<(), Error> {
-    let end = count * PAGE_SIZE as u64;
-    let mut at = 0u64;
-    while at < end {
-        let data = match io(sysraw::file::seek_data(fd, at))? {
-            Some(data) => data,
-            None => break,
-        };
-        if data >= end {
-            break;
-        }
-        let hole = io(sysraw::file::seek_hole(fd, data))?;
-        let mut stop = (hole + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
-        if stop > count {
-            stop = count;
-        }
-        mark_pages(bits, data / PAGE_SIZE as u64, stop);
-        at = hole;
-    }
-    Ok(())
-}
-
 fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
     let from = match wal::open_segment_with(base, seq, O_RDONLY)? {
         Some(fd) => fd,
@@ -875,95 +541,6 @@ fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
         Ok(()) => Ok(true),
         Err(error) => Err(error),
     }
-}
-
-fn read_meta(fd: i32) -> Result<(bool, Option<Vec<u8>>), Error> {
-    let mut head = [0u8; 24];
-    let got = read_full(fd, head.as_mut_slice(), 0)?;
-    if got == 0 {
-        return Ok((true, None));
-    }
-    let len = get_u64(head.as_slice(), 8) as usize;
-    current(&head[0..got.min(24)])?;
-    if got != 24 || get_u64(head.as_slice(), 0) != META_MAGIC || len < META_FIXED || len > 1 << 34 {
-        return Ok((false, None));
-    }
-    let mut blob = Vec::new();
-    blob.resize(len, 0u8);
-    if read_full(fd, blob.as_mut_slice(), 24)? != len || checksum(blob.as_slice()) != get_u64(head.as_slice(), 16) {
-        return Ok((false, None));
-    }
-    Ok((false, Some(blob)))
-}
-
-fn write_meta(fd: i32, blob: &[u8]) -> Result<(), Error> {
-    let mut bytes = Vec::new();
-    push_u64(&mut bytes, META_MAGIC);
-    push_u64(&mut bytes, blob.len() as u64);
-    push_u64(&mut bytes, checksum(blob));
-    bytes.extend_from_slice(blob);
-    io(sys::file::ftruncate(fd, 0))?;
-    write_all(fd, bytes.as_slice(), 0)?;
-    io(sys::file::fsync(fd))
-}
-
-fn read_journal(fd: i32) -> Result<Option<(u64, Vec<u8>, Vec<u8>)>, Error> {
-    let mut head = [0u8; JOURNAL_FIXED];
-    if read_full(fd, head.as_mut_slice(), 0)? != JOURNAL_FIXED || get_u64(head.as_slice(), 0) != JOURNAL_MAGIC {
-        return Ok(None);
-    }
-    if get_u64(head.as_slice(), 40) != checksum(&head[0..40]) {
-        return Ok(None);
-    }
-    let seq = get_u64(head.as_slice(), 8);
-    let count = get_u64(head.as_slice(), 16) as usize;
-    let meta_len = get_u64(head.as_slice(), 24) as usize;
-    let mut body = Vec::new();
-    body.resize(count * 16 + meta_len, 0u8);
-    if read_full(fd, body.as_mut_slice(), JOURNAL_FIXED as u64)? != body.len() {
-        return Ok(None);
-    }
-    if checksum(body.as_slice()) != get_u64(head.as_slice(), 32) || meta_len < META_FIXED {
-        return Ok(None);
-    }
-    let mut meta = Vec::new();
-    meta.extend_from_slice(&body[count * 16..count * 16 + meta_len]);
-    body.truncate(count * 16);
-    Ok(Some((seq, body, meta)))
-}
-
-fn redo_images(table: &[u8], images: i32, pages: i32, scratch: &mut [u8]) -> Result<bool, Error> {
-    let count = table.len() / 16;
-    let window = scratch.len() / PAGE_SIZE;
-    let mut pass = 0;
-    while pass < 2 {
-        let mut first = 0usize;
-        while first < count {
-            let batch = if count - first < window { count - first } else { window };
-            let got = read_full(images, &mut scratch[0..batch * PAGE_SIZE], (first * PAGE_SIZE) as u64)?;
-            if got != batch * PAGE_SIZE {
-                return Ok(false);
-            }
-            let mut index = 0usize;
-            while index < batch {
-                let id = get_u64(table, (first + index) * 16);
-                let sum = get_u64(table, (first + index) * 16 + 8);
-                let image = &scratch[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
-                if pass == 0 {
-                    if page::stored_checksum(image) != sum || !page::verify(image, id) {
-                        return Ok(false);
-                    }
-                } else {
-                    write_all(pages, image, id * PAGE_SIZE as u64)?;
-                }
-                index += 1;
-            }
-            first += batch;
-        }
-        pass += 1;
-    }
-    io(sys::file::fsync(pages))?;
-    Ok(true)
 }
 
 pub fn blob_home(count: usize, coded: usize) -> u8 {
@@ -1016,12 +593,41 @@ impl Store {
             None => return Err(Error::Missing),
         };
         current(source.as_slice())?;
-        let blob = need(meta_blob(source.as_slice()), CORRUPT_META)?;
-        let code_len = get_u64(blob.as_slice(), META_CODE);
+        let id = need(map::decode_meta(source.as_slice()), CORRUPT_META)?;
+        let newest = need(map::newest(prefix, id)?, CORRUPT_META)?;
+        if newest.meta.len() < META_FIXED {
+            return Err(Error::Corrupt(CORRUPT_META));
+        }
+        let code_len = get_u64(newest.meta.as_slice(), META_CODE);
         let fd = need(open_read(prefix, b".code".as_slice(), false)?, CORRUPT_CODE)?;
         let result = crate::code::index_file(fd, code_len, path(prefix, b".cidx".as_slice()).as_slice());
         let _ = sys::file::close(fd);
         result
+    }
+
+    fn found_overlay(base: &[u8], prefix: &[u8], id: u64, pin: &Pin) -> Result<(), Error> {
+        let pages = need(open_read(base, b".pages".as_slice(), false)?, CORRUPT_BASE)?;
+        let recovered = map::recover(base, id, pages, -1, true, false);
+        let _ = sys::file::close(pages);
+        let recovered = recovered?;
+        if recovered.seq != pin.seq || recovered.newest_sum != pin.sum || recovered.meta.len() < META_FIXED {
+            return Err(Error::Corrupt(CORRUPT_BASE));
+        }
+        let own = map::fresh_id();
+        map::create(prefix, own, &recovered.shared.live, BASE_BIT)?;
+        let mut blob = recovered.meta;
+        put_u64(blob.as_mut_slice(), 8, 1);
+        map::first_record(prefix, own, recovered.lsn, 1, 0, blob.as_slice())?;
+        let top = open_file(prefix, b".pages".as_slice(), false)?;
+        let emptied = io(sys::file::ftruncate(top, 0));
+        let _ = sys::file::close(top);
+        emptied?;
+        let mut seq = get_u64(blob.as_slice(), META_WAL);
+        while copy_segment(base, prefix, seq)? {
+            seq += 1;
+        }
+        write_whole(prefix, b".base".as_slice(), map::encode_pin(pin).as_slice())?;
+        write_whole(prefix, b".meta".as_slice(), map::encode_meta(own).as_slice())
     }
 
     pub fn open_overlay(base: &[u8], prefix: &[u8], config: Config) -> Result<Store, Error> {
@@ -1030,41 +636,28 @@ impl Store {
             None => return Err(Error::Missing),
         };
         current(source.as_slice())?;
-        let blob = need(meta_blob(source.as_slice()), CORRUPT_BASE)?;
-        match read_whole(prefix, b".base".as_slice())? {
-            Some(pinned) if pinned == source => {}
-            Some(pinned) if meta_blob(pinned.as_slice()).is_some() || has_meta(prefix)? => return Err(Error::Corrupt(CORRUPT_BASE)),
-            _ => {
-                if has_meta(prefix)? {
-                    return Err(Error::Exists);
-                }
-                if let Some(fd) = open_read(base, b".journal".as_slice(), false)? {
-                    let pending = read_journal(fd);
-                    let _ = sys::file::close(fd);
-                    if let Some((seq, _, _)) = pending? {
-                        if seq > get_u64(blob.as_slice(), 8) {
-                            return Err(Error::Corrupt(CORRUPT_BASE));
-                        }
-                    }
-                }
-                write_whole(prefix, b".base".as_slice(), source.as_slice())?;
-            }
+        let id = need(map::decode_meta(source.as_slice()), CORRUPT_BASE)?;
+        if read_whole(base, b".base".as_slice())?.is_some() {
+            return Err(Error::Corrupt(CORRUPT_BASE));
         }
-        if !has_meta(prefix)? {
-            let mut seq = get_u64(blob.as_slice(), META_WAL);
-            while copy_segment(base, prefix, seq)? {
-                seq += 1;
+        let newest = need(map::newest(base, id)?, CORRUPT_BASE)?;
+        if newest.meta.len() < META_FIXED {
+            return Err(Error::Corrupt(CORRUPT_BASE));
+        }
+        let pin = Pin { store: id, epoch: newest.epoch, seq: newest.seq, lsn: newest.lsn, end: newest.end, sum: newest.sum };
+        let pinned = read_whole(prefix, b".base".as_slice())?;
+        if has_meta(prefix)? {
+            match pinned {
+                None => return Err(Error::Exists),
+                Some(bytes) => match map::decode_pin(bytes.as_slice()) {
+                    Some(found) if found.store == pin.store && found.seq == pin.seq && found.lsn == pin.lsn && found.sum == pin.sum => {}
+                    _ => return Err(Error::Corrupt(CORRUPT_BASE)),
+                },
             }
-            write_whole(prefix, b".meta".as_slice(), source.as_slice())?;
+        } else {
+            Store::found_overlay(base, prefix, id, &pin)?;
         }
         let pages = need(open_read(base, b".pages".as_slice(), config.direct_io)?, CORRUPT_BASE)?;
-        let size = match io(sysraw::file::size(pages)) {
-            Ok(size) => size,
-            Err(error) => {
-                let _ = sys::file::close(pages);
-                return Err(error);
-            }
-        };
         let code = match open_read(base, b".code".as_slice(), false) {
             Ok(Some(fd)) => fd,
             Ok(None) => {
@@ -1076,45 +669,33 @@ impl Store {
                 return Err(error);
             }
         };
-        let layer = Layer { prefix: base.to_vec(), pages, code, page_count: size / PAGE_SIZE as u64, code_len: get_u64(blob.as_slice(), META_CODE) };
+        let layer = Layer { prefix: base.to_vec(), pages, code, code_len: get_u64(newest.meta.as_slice(), META_CODE) };
         Store::open_with(prefix, config, Some(layer))
     }
 
     fn open_with(prefix: &[u8], config: Config, layer: Option<Layer>) -> Result<Store, Error> {
-        let mut files = Files { pages: -1, images: -1, journal: -1, meta: -1, code: -1, base_pages: -1, base_code: -1 };
-        let mut layer_pages = 0u64;
+        let mut files = Files { pages: -1, code: -1, base_pages: -1, base_code: -1 };
         let mut layer_code = 0u64;
         let mut layer_index: Option<Vec<u8>> = None;
         let mut base_prefix: Option<Vec<u8>> = None;
         if let Some(layer) = layer {
             files.base_pages = layer.pages;
             files.base_code = layer.code;
-            layer_pages = layer.page_count;
             layer_code = layer.code_len;
             layer_index = Some(path(layer.prefix.as_slice(), b".cidx".as_slice()));
             base_prefix = Some(layer.prefix);
         }
         files.pages = open_file(prefix, b".pages".as_slice(), config.direct_io)?;
-        files.images = open_file(prefix, b".dwb".as_slice(), config.direct_io)?;
-        files.journal = open_file(prefix, b".journal".as_slice(), false)?;
-        files.meta = open_file(prefix, b".meta".as_slice(), false)?;
         files.code = open_file(prefix, b".code".as_slice(), false)?;
-        let mut scratch = io(HugeArena::starting_at(SCRATCH_PAGES * PAGE_SIZE, config.backing))?;
-        let (empty, mut meta) = read_meta(files.meta)?;
-        if let Some((seq, table, blob)) = read_journal(files.journal)? {
-            let newer = match &meta {
-                Some(current) => seq > get_u64(current.as_slice(), 8),
-                None => true,
-            };
-            if newer && redo_images(table.as_slice(), files.images, files.pages, unsafe { scratch.as_mut_slice() })? {
-                write_meta(files.meta, blob.as_slice())?;
-                meta = Some(blob);
+        let scratch = io(HugeArena::starting_at(SCRATCH_PAGES * PAGE_SIZE, config.backing))?;
+        let named = match read_whole(prefix, b".meta".as_slice())? {
+            Some(bytes) if bytes.len() > 0 => {
+                current(bytes.as_slice())?;
+                Some(need(map::decode_meta(bytes.as_slice()), CORRUPT_META)?)
             }
-        }
-        if meta.is_none() && !empty {
-            return Err(Error::Corrupt(CORRUPT_META));
-        }
-        if meta.is_none() && files.base_pages >= 0 {
+            _ => None,
+        };
+        if named.is_none() && files.base_pages >= 0 {
             return Err(Error::Corrupt(CORRUPT_BASE));
         }
         let mut alloc = Allocator::new();
@@ -1128,18 +709,27 @@ impl Store {
         let mut small_bytes = 0u64;
         let mut code_len = 0u64;
         let mut wal_first = 1u64;
+        let mut wal_floor = 0u64;
         let mut lsn = 0u64;
         let mut checkpoint_seq = 0u64;
-        let fresh = meta.is_none();
+        let mut epoch = 0u64;
+        let mut generation_end = 0u64;
+        let mut generation_records = 0u64;
+        let mut table_bytes = 0u64;
+        let mut fell_back = false;
+        let fresh = named.is_none();
         let wal;
-        match &meta {
-            Some(blob) => {
-                let bytes = blob.as_slice();
-                if get_u64(bytes, 0) != META_MAGIC {
+        let store_id;
+        let shared;
+        match named {
+            Some(id) => {
+                let recovered = map::recover(prefix, id, files.pages, files.base_pages, false, config.older_generation)?;
+                let bytes = recovered.meta.as_slice();
+                if bytes.len() < META_FIXED || get_u64(bytes, 0) != META_MAGIC || get_u64(bytes, 8) != recovered.seq || get_u64(bytes, 16) != recovered.lsn {
                     return Err(Error::Corrupt(CORRUPT_META));
                 }
-                checkpoint_seq = get_u64(bytes, 8);
-                lsn = get_u64(bytes, 16);
+                checkpoint_seq = recovered.seq;
+                lsn = recovered.lsn;
                 head.number = get_u64(bytes, 24);
                 head.hash = key32(&bytes[32..64]);
                 head.parent_hash = key32(&bytes[64..96]);
@@ -1148,10 +738,28 @@ impl Store {
                 code_len = get_u64(bytes, META_CODE);
                 wal_first = get_u64(bytes, META_WAL);
                 alloc = need(Allocator::decode(&bytes[META_FIXED..bytes.len()]), CORRUPT_META)?;
+                if let Some(older) = &recovered.kept_from {
+                    if older.len() >= META_FIXED {
+                        wal_floor = get_u64(older.as_slice(), META_WAL).min(wal_first);
+                    }
+                }
                 wal = Wal::open(prefix, wal_first, config.wal_segment_bytes)?;
+                store_id = id;
+                epoch = recovered.epoch;
+                generation_end = recovered.end;
+                generation_records = recovered.records;
+                table_bytes = recovered.table_bytes;
+                fell_back = recovered.fell_back;
+                shared = Arc::new(recovered.shared);
             }
             None => {
                 io(sys::file::ftruncate(files.pages, 0))?;
+                store_id = map::fresh_id();
+                let live = map::Live::new()?;
+                table_bytes = map::create(prefix, store_id, &live, 0)?;
+                let mut free = FreeMap::new();
+                free.extend(1);
+                shared = Arc::new(Shared::new(live, free, Vec::new(), files.pages, files.base_pages));
                 wal = Wal::create(prefix, 1, config.wal_segment_bytes)?;
                 let mut stale = 2u64;
                 while wal::remove_segment(prefix, stale) {
@@ -1167,25 +775,9 @@ impl Store {
         let opened_files = sys::time::monotonic_nanos();
         let code = CodeStore::open_layered(files.code, code_len, files.base_code, layer_code, Some(own_index.as_slice()), base_index)?;
         let code_done = sys::time::monotonic_nanos();
-        let mut pool = Pool::new(files.pages, config.pool_pages, config.ring_entries, config.backing, config.till)?;
+        let pool = Pool::new(shared, config.pool_pages, config.ring_entries, config.backing, config.till)?;
         let pool_done = sys::time::monotonic_nanos();
-        let mut cover_loaded = false;
-        if files.base_pages >= 0 {
-            let saved = if fresh { None } else { load_cover(prefix, checkpoint_seq, layer_pages)? };
-            let bits = match saved {
-                Some(bits) => {
-                    cover_loaded = true;
-                    bits
-                }
-                None => {
-                    let mut bits = Vec::new();
-                    data_pages(files.pages, layer_pages, &mut bits)?;
-                    bits
-                }
-            };
-            pool.layer(files.base_pages, layer_pages, bits);
-        }
-        let layer_done = sys::time::monotonic_nanos();
+        let layer_done = pool_done;
         let mut owned = Vec::new();
         owned.extend_from_slice(prefix);
         let mut store = Store {
@@ -1209,7 +801,14 @@ impl Store {
             durable: (wal_first, SEGMENT_HEADER),
             checkpoint_lsn: lsn,
             checkpoint_seq,
-            cover_loaded,
+            store_id,
+            epoch,
+            generation_end,
+            generation_records,
+            table_bytes,
+            wal_floor,
+            fell_back,
+            last_freeze: 0,
             blocks_since_checkpoint: 0,
             head,
             undo: Vec::new(),
@@ -1222,15 +821,11 @@ impl Store {
             coded: Vec::new(),
             fresh: false,
             overflow: Vec::new(),
-            dirty_list: Vec::new(),
-            journal_head: Vec::new(),
             pending: Vec::new(),
             awaited: Vec::new(),
             awaiting: 0,
-            pages_unsynced: false,
             poisoned: false,
             background: None,
-            staging: Vec::new(),
             hold: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lull: Lull::new(),
             sieve_job: None,
@@ -1259,6 +854,7 @@ impl Store {
             store.accounts = store.format(page::KIND_ACCOUNT, accounts.size)?;
             store.small = store.format(page::KIND_SMALL, small.size)?;
             store.checkpoint_inner(FAULT_NONE)?;
+            write_whole(prefix, b".meta".as_slice(), map::encode_meta(store_id).as_slice())?;
         } else {
             store.hands = std::thread::available_parallelism().map_or(1, |count| count.get()).min(REPLAY_HANDS);
             store.replay()?;
@@ -1272,18 +868,8 @@ impl Store {
         self.checkpoint_hook = hook;
     }
 
-    fn checkpoint_state(&self, lsn: u64) -> CheckpointState {
-        let (base_pages, covered) = self.pool.coverage();
-        CheckpointState {
-            lsn,
-            accounts: self.accounts,
-            small: self.small,
-            base_pages,
-            covered: std::sync::Arc::clone(covered),
-            code_len: self.code.len(),
-            staged: None,
-            settled: true,
-        }
+    fn checkpoint_state(&self, seq: u64, lsn: u64) -> CheckpointState {
+        CheckpointState { lsn, seq, accounts: self.accounts, small: self.small, code_len: self.code.len() }
     }
 
     pub fn snapshot(&self) -> Result<(ReadSnapshot, CheckpointState), Error> {
@@ -1294,9 +880,25 @@ impl Store {
             Some(base) => Some(base.as_slice()),
             None => None,
         };
-        let reader = ReadSnapshot::open(self.prefix.as_slice(), base, self.code.len(), self.code.base_len())?;
-        let state = self.checkpoint_state(self.checkpoint_lsn);
+        let reader = ReadSnapshot::open(self.prefix.as_slice(), base, self.code.len(), self.code.base_len(), Arc::clone(self.pool.shared()))?;
+        let state = self.checkpoint_state(self.checkpoint_seq, self.checkpoint_lsn);
         Ok((reader, state))
+    }
+
+    pub fn fell_back(&self) -> bool {
+        self.fell_back
+    }
+
+    pub fn shared(&self) -> &Arc<map::Shared> {
+        self.pool.shared()
+    }
+
+    pub fn audit(&self) -> map::Audit {
+        self.pool.shared().audit()
+    }
+
+    pub fn generation(&self) -> (u64, u64, u64, u64) {
+        (self.epoch, self.checkpoint_seq, self.generation_records, self.generation_end)
     }
 
     pub fn stats(&self) -> Stats {
@@ -1403,7 +1005,7 @@ impl Store {
     }
 
     pub fn allocated_pages(&self) -> u64 {
-        self.alloc.next_page - 1 - self.alloc.free_pages()
+        self.alloc.next_page - 1 - self.alloc.free_pages() - self.alloc.waiting_pages()
     }
 
     pub fn dirty_pages(&self) -> usize {
@@ -2376,20 +1978,20 @@ impl Store {
 
     fn format(&mut self, kind: u8, size: u8) -> Result<Segment, Error> {
         let scratch = unsafe { self.scratch.as_mut_slice() };
-        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), kind, size, room_for(size, 2), 0, scratch.len());
+        let shared = Arc::clone(self.pool.shared());
+        let mut writer = ExtentWriter::begin(&mut self.alloc, &shared, kind, size, room_for(size, 2), 0, scratch.len());
         let finished = writer.finish(scratch);
         self.absorb(&writer)?;
         let fresh = finished?;
         self.pool.stats.direct_writes += writer.written_pages;
-        self.pages_unsynced = true;
         Ok(fresh)
     }
 
     fn absorb(&mut self, writer: &ExtentWriter) -> Result<(), Error> {
         let mut index = 0usize;
         while index < writer.spans.len() {
-            let (first, count) = writer.spans[index];
-            self.pool.cover(first, count);
+            let (first, slot, count) = writer.spans[index];
+            self.pool.shared().lay(first, slot, count, writer.lsn)?;
             self.pool.discard_range(first, count)?;
             index += 1;
         }
@@ -2398,34 +2000,6 @@ impl Store {
 
     pub fn code_layers(&self) -> (usize, u64, u64) {
         self.code.layers()
-    }
-
-    pub fn cover_loaded(&self) -> bool {
-        self.cover_loaded
-    }
-
-    pub fn save_cover(&mut self) -> Result<bool, Error> {
-        if self.files.base_pages < 0 || self.background.is_some() || self.pool.dirty_pages() > 0 {
-            return Ok(false);
-        }
-        let (pages, covered) = self.pool.coverage();
-        let mut bytes = Vec::with_capacity(COVER_FIXED + covered.len() * 8);
-        push_u64(&mut bytes, COVER_MAGIC);
-        push_u64(&mut bytes, self.checkpoint_seq);
-        push_u64(&mut bytes, pages);
-        push_u64(&mut bytes, covered.len() as u64);
-        push_u64(&mut bytes, 0);
-        for word in covered.iter() {
-            push_u64(&mut bytes, word.load(std::sync::atomic::Ordering::Relaxed));
-        }
-        let sum = wide_sum(&bytes[COVER_FIXED..bytes.len()]);
-        put_u64(&mut bytes, 32, sum);
-        write_whole(self.prefix.as_slice(), b".cover".as_slice(), bytes.as_slice())?;
-        Ok(true)
-    }
-
-    pub fn layered_pages(&self) -> u64 {
-        self.pool.covered_pages()
     }
 
     fn release(&mut self, old: Segment) -> Result<(), Error> {
@@ -2477,7 +2051,8 @@ impl Store {
             return Ok((builder.finish(&mut self.pool)?, bytes));
         }
         let scratch = unsafe { self.scratch.as_mut_slice() };
-        let mut writer = ExtentWriter::begin(&mut self.alloc, self.pool.fd(), page::KIND_SLOT, size, room, lsn, scratch.len());
+        let shared = Arc::clone(self.pool.shared());
+        let mut writer = ExtentWriter::begin(&mut self.alloc, &shared, page::KIND_SLOT, size, room, lsn, scratch.len());
         while at < self.merged.len() {
             let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
             if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
@@ -2491,7 +2066,6 @@ impl Store {
         let extent = finished?;
         self.pool.stats.direct_writes += writer.written_pages;
         self.pool.stats.overflow_pages += writer.overflow_pages;
-        self.pages_unsynced = true;
         Ok((extent, writer.entry_bytes))
     }
 
@@ -3199,10 +2773,10 @@ impl Store {
             return Err(Error::InvalidChange);
         }
         let lsn = self.commit_span((span - 1) as u16, block, changes)?;
-        if let Some(snapshot) = self.background.as_mut().and_then(|job| job.snapshot.as_mut()) {
-            snapshot.pace = UNPACED;
+        if let Some(background) = &self.background {
+            background.unpaced.store(true, std::sync::atomic::Ordering::Release);
+            background.hurry.store(true, std::sync::atomic::Ordering::Release);
         }
-        self.checkpoint_copy(usize::MAX)?;
         Ok(lsn)
     }
 
@@ -3358,7 +2932,7 @@ impl Store {
         while wal::remove_segment(self.prefix.as_slice(), stale) {
             stale += 1;
         }
-        stale = self.wal_first;
+        stale = self.wal_floor;
         while stale > 1 && wal::remove_segment(self.prefix.as_slice(), stale - 1) {
             stale -= 1;
         }
@@ -3368,10 +2942,6 @@ impl Store {
     }
 
     fn encode_meta(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64) {
-        self.encode_meta_with(out, seq, wal_first, false);
-    }
-
-    fn encode_meta_with(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64, released: bool) {
         push_u64(out, META_MAGIC);
         push_u64(out, seq);
         push_u64(out, self.lsn);
@@ -3382,62 +2952,10 @@ impl Store {
         put_segment(out, &self.small, self.small_bytes);
         push_u64(out, self.code.len());
         push_u64(out, wal_first);
-        if released {
-            self.alloc.encode_released(out);
-        } else {
-            self.alloc.encode(out);
-        }
-    }
-
-    fn checkpoint_write(&mut self, list: &[u32], head: &[u8], meta_at: usize, fault: u8) -> Result<(), Error> {
-        let images = if fault == FAULT_IMAGES { &list[0..list.len() / 2] } else { list };
-        self.pool.write_frames(self.files.images, images, Some(0))?;
-        self.pool.sync_file(self.files.images)?;
-        let head_len = if fault == FAULT_JOURNAL { head.len() / 2 } else { head.len() };
-        io(sys::file::ftruncate(self.files.journal, 0))?;
-        write_all(self.files.journal, &head[0..head_len], 0)?;
-        io(sys::file::fsync(self.files.journal))?;
-        if fault == FAULT_IMAGES || fault == FAULT_JOURNAL {
-            return Err(Error::Injected);
-        }
-        let hook = self.checkpoint_hook.clone();
-        if let Some(hook) = &hook {
-            let mut ids: Vec<u64> = Vec::with_capacity(list.len());
-            for frame in list.iter() {
-                ids.push(self.pool.page_id(*frame as usize));
-            }
-            let mut state = self.checkpoint_state(self.lsn);
-            state.settled = false;
-            state.staged = Some(std::sync::Arc::new(StagedPages::new(ids.as_slice())));
-            hook(CheckpointEvent::Starting(std::sync::Arc::new(state)));
-        }
-        let in_place = if fault == FAULT_IN_PLACE { &list[0..list.len() / 2] } else { list };
-        self.pool.write_frames(self.files.pages, in_place, None)?;
-        if fault == FAULT_IN_PLACE {
-            if list.len() > 0 {
-                let scratch = unsafe { self.scratch.as_mut_slice() };
-                scratch[0..PAGE_SIZE].fill(0xa5);
-                let id = self.pool.page_id(list[0] as usize);
-                self.pool.cover(id, 1);
-                write_all(self.files.pages, &scratch[0..PAGE_SIZE], id * PAGE_SIZE as u64)?;
-            }
-            return Err(Error::Injected);
-        }
-        self.pool.sync_file(self.files.pages)?;
-        if fault == FAULT_META {
-            return Err(Error::Injected);
-        }
-        write_meta(self.files.meta, &head[meta_at..head.len()])?;
-        if let Some(hook) = &hook {
-            hook(CheckpointEvent::Finished { lsn: self.lsn });
-        }
-        self.pool.clean(list);
-        self.pool.stats.journal_pages += list.len() as u64;
-        Ok(())
+        self.alloc.encode(out);
     }
 
     fn background_step(&mut self) -> Result<(), Error> {
-        self.checkpoint_copy(COPY_PAGES)?;
         let finished = match &self.background {
             Some(Background { handle: Some(handle), done, .. }) => done.load(std::sync::atomic::Ordering::Acquire) || handle.is_finished(),
             _ => false,
@@ -3455,171 +2973,147 @@ impl Store {
         let by_blocks = self.config.checkpoint_blocks > 0 && self.blocks_since_checkpoint >= self.config.checkpoint_blocks;
         let by_pages = threshold > 0 && self.pool.dirty_pages() >= threshold;
         if by_blocks || by_pages {
-            self.background_start()?;
+            self.background_start(self.config.background_fault, false)?;
         }
         Ok(())
     }
 
-    fn background_start(&mut self) -> Result<(), Error> {
+    fn background_start(&mut self, fault: u8, inline: bool) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         let durable = (self.wal.seq(), self.wal.offset());
-        let sync_pages = self.pages_unsynced;
-        self.pages_unsynced = false;
         let seq = self.checkpoint_seq + 1;
         let mut keep = self.wal.seq();
         if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
             keep = self.undo[self.undo_head].seq;
         }
-        let (epoch, frames, ids) = self.pool.freeze_dirty(std::mem::take(&mut self.staging));
-        let count = frames.len();
-        let mut head = std::mem::take(&mut self.journal_head);
-        head.clear();
-        head.resize(JOURNAL_FIXED + count * 16, 0);
-        let mut index = 0usize;
-        while index < count {
-            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, ids[index]);
-            index += 1;
+        if !self.alloc.freeze() {
+            return Err(Error::Corrupt(CORRUPT_META));
         }
-        let meta_at = head.len();
-        self.encode_meta_with(&mut head, seq, keep, true);
-        put_u64(head.as_mut_slice(), 0, JOURNAL_MAGIC);
-        put_u64(head.as_mut_slice(), 8, seq);
-        put_u64(head.as_mut_slice(), 16, count as u64);
-        let meta_len = (head.len() - meta_at) as u64;
-        put_u64(head.as_mut_slice(), 24, meta_len);
+        let drops = self.alloc.leaving().to_vec();
+        let (epoch, frames, frozen) = self.pool.freeze_dirty();
+        let count = frames.len();
+        let shared = Arc::clone(self.pool.shared());
+        let runs = std::mem::take(&mut lock(&shared.space).runs);
+        let mut meta = Vec::new();
+        self.encode_meta(&mut meta, seq, keep);
         let hook = self.checkpoint_hook.clone();
-        let state = if hook.is_some() {
-            let mut state = self.checkpoint_state(self.lsn);
-            state.settled = false;
-            Some(state)
-        } else {
-            None
-        };
-        let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let snapshot = Snapshot {
+        let state = if hook.is_some() { Some(self.checkpoint_state(seq, self.lsn)) } else { None };
+        let spread = if inline || self.last_freeze == 0 { 0 } else { (began - self.last_freeze) / 100 * self.config.checkpoint_spread as u64 };
+        self.last_freeze = began;
+        let hurry = Arc::new(std::sync::atomic::AtomicBool::new(inline));
+        let unpaced = Arc::new(std::sync::atomic::AtomicBool::new(inline));
+        let job = Job {
+            shared,
+            prefix: self.prefix.clone(),
+            store: self.store_id,
+            epoch: self.epoch,
+            seq,
+            lsn: self.lsn,
+            durable_lsn: self.checkpoint_lsn,
+            end: self.generation_end,
+            records: self.generation_records,
+            table_bytes: self.table_bytes,
+            fold_bytes: self.config.fold_bytes,
+            spare_bytes: self.config.spare_bytes,
+            frozen,
+            runs,
+            drops,
+            meta,
+            fault,
+            settled: inline,
             wal_prefix: self.prefix.clone(),
             wal_seq: durable.0,
-            wal_tail: self.wal.tail(),
-            images: self.files.images,
-            journal: self.files.journal,
-            pages: self.files.pages,
-            meta: self.files.meta,
-            staging: Vec::new(),
-            base: 0,
-            ids: ids.clone(),
-            head,
-            meta_at,
-            fault: self.config.background_fault,
+            wal_tail: if inline { None } else { Some(self.wal.tail()) },
             code: self.code.fd(),
-            index: self.code.take_index(),
-            sync_pages,
+            index: if inline { None } else { self.code.take_index() },
             pace: self.config.checkpoint_pace,
-            lull: std::sync::Arc::clone(&self.lull),
-            hurry: std::sync::Arc::clone(&hurry),
+            spread_nanos: spread,
+            lull: Arc::clone(&self.lull),
+            hurry: Arc::clone(&hurry),
+            unpaced: Arc::clone(&unpaced),
             hook,
             state,
         };
-        self.background = Some(Background {
-            snapshot: Some(snapshot),
-            handle: None,
-            done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            hurry,
-            frames,
-            ids,
-            epoch,
-            seq,
-            lsn: self.lsn,
-            keep,
-            released: self.alloc.pending_len(),
-            durable,
-        });
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut background = Background { handle: None, written: None, done: Arc::clone(&done), hurry, unpaced, frames, count, epoch, seq, lsn: self.lsn, keep, durable, inline };
+        if inline {
+            background.written = Some(job::write(job));
+        } else {
+            let gate = Arc::clone(&self.hold);
+            background.handle = Some(std::thread::spawn(move || {
+                while gate.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let written = job::write(job);
+                done.store(true, std::sync::atomic::Ordering::Release);
+                written
+            }));
+        }
+        self.background = Some(background);
         self.blocks_since_checkpoint = 0;
         self.pool.stats.start_nanos += sys::time::monotonic_nanos() - began;
         Ok(())
     }
 
-    pub fn checkpoint_copy(&mut self, pages: usize) -> Result<(), Error> {
-        let job = match &mut self.background {
-            Some(job) if job.snapshot.is_some() => job,
-            _ => return Ok(()),
-        };
-        let began = sys::time::monotonic_nanos();
-        let left = if pages == usize::MAX { self.pool.copy_all_frozen(self.hands) } else { self.pool.copy_frozen(pages) };
-        self.pool.stats.start_copy_nanos += sys::time::monotonic_nanos() - began;
-        if left > 0 {
-            return Ok(());
-        }
-        let mut snapshot = match job.snapshot.take() {
-            Some(snapshot) => snapshot,
-            None => return Ok(()),
-        };
-        (snapshot.staging, snapshot.base) = self.pool.take_frozen();
-        let flag = std::sync::Arc::clone(&job.done);
-        let gate = std::sync::Arc::clone(&self.hold);
-        job.handle = Some(std::thread::spawn(move || {
-            while gate.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let written = write_snapshot(snapshot);
-            flag.store(true, std::sync::atomic::Ordering::Release);
-            written
-        }));
-        Ok(())
-    }
-
     fn background_finish(&mut self) -> Result<(), Error> {
-        self.checkpoint_copy(usize::MAX)?;
-        let job = match self.background.take() {
-            Some(job) => job,
+        let mut background = match self.background.take() {
+            Some(background) => background,
             None => return Ok(()),
         };
         let began = sys::time::monotonic_nanos();
-        job.hurry.store(true, std::sync::atomic::Ordering::Release);
-        let joined = job.handle.map(|handle| handle.join());
-        self.pool.stats.checkpoint_join_nanos += sys::time::monotonic_nanos() - began;
-        let written = match joined {
-            Some(Ok(written)) => written,
+        background.hurry.store(true, std::sync::atomic::Ordering::Release);
+        let written = match (background.written.take(), background.handle.take().map(|handle| handle.join())) {
+            (Some(written), _) => written,
+            (None, Some(Ok(written))) => written,
             _ => {
                 self.poisoned = true;
                 return Err(Error::Io(EIO));
             }
         };
-        self.staging = written.staging;
-        self.journal_head = written.head;
+        if !background.inline {
+            self.pool.stats.checkpoint_join_nanos += sys::time::monotonic_nanos() - began;
+        }
+        self.pool.thawed();
         if let Some(update) = written.index {
             if let Err(error) = self.code.return_index(update, written.indexed) {
                 self.poisoned = true;
                 return Err(error);
             }
         }
+        self.pool.stats.checkpoint_syncs += written.tally.syncs;
+        self.pool.stats.checkpoint_writes += written.tally.writes;
+        self.pool.stats.checkpoint_bytes += written.tally.bytes;
+        self.pool.stats.checkpoint_reused += written.tally.reused;
+        self.pool.stats.checkpoint_appended += written.tally.appended;
+        self.pool.stats.folds += written.tally.folds;
         if let Err(error) = written.result {
             self.poisoned = true;
             return Err(error);
         }
-        let mut index = 0usize;
-        while index < job.ids.len() {
-            self.pool.cover(job.ids[index], 1);
-            index += 1;
+        self.epoch = written.epoch;
+        self.generation_end = written.end;
+        self.generation_records = written.records;
+        self.table_bytes = written.table_bytes;
+        self.pool.clean_before(background.frames.as_slice(), background.epoch);
+        self.alloc.settle();
+        self.pool.stats.checkpoint_pages += background.count as u64;
+        self.pool.stats.page_writes += background.count as u64;
+        self.checkpoint_seq = background.seq;
+        self.checkpoint_lsn = background.lsn;
+        if background.durable > self.durable {
+            self.durable = background.durable;
         }
-        self.pool.clean_before(job.frames.as_slice(), job.epoch);
-        self.alloc.release_first(job.released);
-        self.pool.stats.journal_pages += job.ids.len() as u64;
-        self.pool.stats.page_writes += 2 * job.ids.len() as u64;
-        self.checkpoint_seq = job.seq;
-        self.checkpoint_lsn = job.lsn;
-        if job.durable > self.durable {
-            self.durable = job.durable;
-        }
-        self.pool.stats.wal_syncs += 1;
         let mut stale = self.wal_first;
-        while stale < job.keep {
-            self.wal.remove(stale);
-            stale += 1;
+        while stale > 1 && wal::remove_segment(self.prefix.as_slice(), stale - 1) {
+            stale -= 1;
         }
-        self.wal_first = job.keep;
+        self.wal_first = background.keep;
         self.pool.stats.checkpoints += 1;
-        self.pool.stats.background_checkpoints += 1;
-        self.pool.stats.background_checkpoint_nanos += written.nanos;
+        if !background.inline {
+            self.pool.stats.wal_syncs += 1;
+            self.pool.stats.background_checkpoints += 1;
+            self.pool.stats.background_checkpoint_nanos += written.nanos;
+        }
         Ok(())
     }
 
@@ -3893,6 +3387,13 @@ impl Store {
         self.hold.store(hold, std::sync::atomic::Ordering::Release);
     }
 
+    pub fn checkpoint_idle(&self) -> bool {
+        match &self.background {
+            Some(Background { handle: Some(handle), done, .. }) => done.load(std::sync::atomic::Ordering::Acquire) || handle.is_finished(),
+            _ => true,
+        }
+    }
+
     pub fn checkpoint_settle(&mut self) -> Result<(), Error> {
         self.background_finish()
     }
@@ -3900,7 +3401,7 @@ impl Store {
     pub fn checkpoint_background(&mut self) -> Result<(), Error> {
         self.live()?;
         self.background_finish()?;
-        let result = self.background_start();
+        let result = self.background_start(self.config.background_fault, false);
         if result.is_err() {
             self.poisoned = true;
         }
@@ -3916,57 +3417,8 @@ impl Store {
         self.sync()?;
         io(sys::file::fsync(self.code.fd()))?;
         self.code.persist_index()?;
-        if self.pages_unsynced {
-            self.pool.sync_file(self.files.pages)?;
-            self.pages_unsynced = false;
-        }
-        self.alloc.release_pending();
-        let seq = self.checkpoint_seq + 1;
-        let mut keep = self.wal.seq();
-        if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
-            keep = self.undo[self.undo_head].seq;
-        }
-        let mut list = std::mem::take(&mut self.dirty_list);
-        let mut head = std::mem::take(&mut self.journal_head);
-        list.clear();
-        self.pool.collect_dirty(&mut list);
-        head.clear();
-        head.resize(JOURNAL_FIXED + list.len() * 16, 0);
-        let mut index = 0usize;
-        while index < list.len() {
-            let frame = list[index] as usize;
-            page::seal(self.pool.raw_mut(frame));
-            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16, self.pool.page_id(frame));
-            let sum = page::stored_checksum(self.pool.page(frame));
-            put_u64(head.as_mut_slice(), JOURNAL_FIXED + index * 16 + 8, sum);
-            index += 1;
-        }
-        let meta_at = head.len();
-        self.encode_meta(&mut head, seq, keep);
-        put_u64(head.as_mut_slice(), 0, JOURNAL_MAGIC);
-        put_u64(head.as_mut_slice(), 8, seq);
-        put_u64(head.as_mut_slice(), 16, list.len() as u64);
-        let meta_len = (head.len() - meta_at) as u64;
-        put_u64(head.as_mut_slice(), 24, meta_len);
-        let body_sum = checksum(&head[JOURNAL_FIXED..head.len()]);
-        put_u64(head.as_mut_slice(), 32, body_sum);
-        let head_sum = checksum(&head[0..40]);
-        put_u64(head.as_mut_slice(), 40, head_sum);
-        let result = self.checkpoint_write(list.as_slice(), head.as_slice(), meta_at, fault);
-        self.dirty_list = list;
-        self.journal_head = head;
-        result?;
-        self.checkpoint_seq = seq;
-        self.checkpoint_lsn = self.lsn;
-        self.blocks_since_checkpoint = 0;
-        let mut stale = self.wal_first;
-        while stale < keep {
-            self.wal.remove(stale);
-            stale += 1;
-        }
-        self.wal_first = keep;
-        self.pool.stats.checkpoints += 1;
-        Ok(())
+        self.background_start(fault, true)?;
+        self.background_finish()
     }
 
     pub fn checkpoint(&mut self) -> Result<(), Error> {

@@ -1,10 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::code::CodeStore;
 use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
 use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_SEGMENT, Error, io, path, read_full};
+use crate::map::Shared;
 use crate::page;
+use pagemap::number::{in_base, slot_of};
 use crate::segment::{Layout, Segment, fraction, full_key, head, skip};
 use crate::store::{blob_find, coded_entry};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_RDONLY};
@@ -18,61 +19,18 @@ pub enum Glance<T> {
     Superseded,
 }
 
-pub struct StagedPages {
-    index: Vec<(u64, u32)>,
-}
-
-impl StagedPages {
-    pub fn new(ids: &[u64]) -> StagedPages {
-        let mut index: Vec<(u64, u32)> = Vec::with_capacity(ids.len());
-        let mut slot: usize = 0;
-        while slot < ids.len() {
-            index.push((ids[slot], slot as u32));
-            slot += 1;
-        }
-        index.sort_unstable_by_key(|entry| entry.0);
-        StagedPages { index }
-    }
-
-    fn slot_of(&self, id: u64) -> Option<u32> {
-        let mut low: usize = 0;
-        let mut high = self.index.len();
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let current = self.index[middle].0;
-            if current < id {
-                low = middle + 1;
-            } else if current > id {
-                high = middle;
-            } else {
-                return Some(self.index[middle].1);
-            }
-        }
-        None
-    }
-}
-
 #[derive(Clone)]
 pub struct CheckpointState {
     pub lsn: u64,
     pub code_len: u64,
+    pub(crate) seq: u64,
     pub(crate) accounts: Segment,
     pub(crate) small: Segment,
-    pub(crate) base_pages: u64,
-    pub(crate) covered: Arc<Vec<AtomicU64>>,
-    pub(crate) staged: Option<Arc<StagedPages>>,
-    pub(crate) settled: bool,
 }
 
 impl CheckpointState {
     pub fn settle(&self) -> CheckpointState {
-        let mut state = self.clone();
-        state.settled = true;
-        state
-    }
-
-    fn is_covered(&self, page: u64) -> bool {
-        page >= self.base_pages || (self.covered[(page >> 6) as usize].load(Ordering::Acquire) >> (page & 63)) & 1 != 0
+        self.clone()
     }
 }
 
@@ -93,8 +51,8 @@ fn open_present(prefix: &[u8], suffix: &[u8], missing: Error) -> Result<i32, Err
 
 pub struct Snapshot {
     pages_fd: i32,
-    images_fd: i32,
     base_pages_fd: i32,
+    shared: Arc<Shared>,
     code_fd: i32,
     base_code_fd: i32,
     code: std::sync::RwLock<CodeStore>,
@@ -104,9 +62,6 @@ impl Drop for Snapshot {
     fn drop(&mut self) {
         if self.pages_fd >= 0 {
             let _ = sys::file::close(self.pages_fd);
-        }
-        if self.images_fd >= 0 {
-            let _ = sys::file::close(self.images_fd);
         }
         if self.base_pages_fd >= 0 {
             let _ = sys::file::close(self.base_pages_fd);
@@ -126,17 +81,16 @@ fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
 }
 
 impl Snapshot {
-    pub fn open(prefix: &[u8], base_prefix: Option<&[u8]>, code_len: u64, base_code_len: u64) -> Result<Snapshot, Error> {
+    pub fn open(prefix: &[u8], base_prefix: Option<&[u8]>, code_len: u64, base_code_len: u64, shared: Arc<Shared>) -> Result<Snapshot, Error> {
         let mut snapshot = Snapshot {
             pages_fd: -1,
-            images_fd: -1,
             base_pages_fd: -1,
+            shared,
             code_fd: -1,
             base_code_fd: -1,
             code: std::sync::RwLock::new(CodeStore::empty()),
         };
         snapshot.pages_fd = open_present(prefix, b".pages".as_slice(), Error::Missing)?;
-        snapshot.images_fd = open_present(prefix, b".dwb".as_slice(), Error::Missing)?;
         snapshot.code_fd = open_present(prefix, b".code".as_slice(), Error::Missing)?;
         let mut base_index: Option<Vec<u8>> = None;
         if let Some(base) = base_prefix {
@@ -171,16 +125,12 @@ impl Snapshot {
     }
 
     fn load_page(&self, state: &CheckpointState, kind: u8, skipped: usize, id: u64, buf: &mut [u8; PAGE_SIZE]) -> Result<bool, Error> {
-        let slot = match &state.staged {
-            Some(staged) => staged.slot_of(id),
-            None => None,
-        };
-        let (fd, offset) = match slot {
-            Some(slot) if !state.settled => (self.images_fd, slot as u64 * PAGE_SIZE as u64),
-            Some(_) => (self.pages_fd, id * PAGE_SIZE as u64),
-            None if self.base_pages_fd >= 0 && !state.is_covered(id) => (self.base_pages_fd, id * PAGE_SIZE as u64),
-            None => (self.pages_fd, id * PAGE_SIZE as u64),
-        };
+        let word = self.shared.word_at(state.seq, id);
+        if word == 0 || (in_base(word) && self.base_pages_fd < 0) {
+            return Ok(false);
+        }
+        let fd = if in_base(word) { self.base_pages_fd } else { self.pages_fd };
+        let offset = slot_of(word) * PAGE_SIZE as u64;
         let got = read_full(fd, buf.as_mut_slice(), offset)?;
         if got != PAGE_SIZE {
             return Ok(false);

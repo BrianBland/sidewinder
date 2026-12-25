@@ -2,6 +2,7 @@ use crate::alloc::Allocator;
 use crate::approach::near;
 use crate::codec::{PAGE_SIZE, compare};
 use crate::io::{CORRUPT_SEGMENT, Error, write_all};
+use crate::map::Shared;
 use crate::page;
 use crate::pool::Pool;
 
@@ -769,8 +770,8 @@ impl ExtentBuilder {
 
 pub struct ExtentWriter {
     segment: Segment,
-    fd: i32,
-    lsn: u64,
+    shared: std::sync::Arc<Shared>,
+    pub lsn: u64,
     opened: u64,
     window_first: u64,
     window_pages: u64,
@@ -778,15 +779,15 @@ pub struct ExtentWriter {
     pub written_pages: u64,
     pub overflow_pages: u64,
     pub entry_bytes: u64,
-    pub spans: Vec<(u64, u64)>,
+    pub spans: Vec<(u64, u64, u64)>,
 }
 
 impl ExtentWriter {
-    pub fn begin(allocator: &mut Allocator, fd: i32, kind: u8, size: u8, room: u8, lsn: u64, scratch_len: usize) -> ExtentWriter {
+    pub fn begin(allocator: &mut Allocator, shared: &std::sync::Arc<Shared>, kind: u8, size: u8, room: u8, lsn: u64, scratch_len: usize) -> ExtentWriter {
         let base = allocator.alloc(room);
         ExtentWriter {
             segment: Segment::within(base, size, room, kind),
-            fd,
+            shared: std::sync::Arc::clone(shared),
             lsn,
             opened: 0,
             window_first: 0,
@@ -803,8 +804,9 @@ impl ExtentWriter {
         if self.overflow_id != 0 {
             let bytes = &mut scratch[0..PAGE_SIZE];
             page::seal(bytes);
-            self.spans.push((self.overflow_id, 1));
-            write_all(self.fd, bytes, self.overflow_id * PAGE_SIZE as u64)?;
+            let slot = self.shared.grant(1)?;
+            write_all(self.shared.pages, bytes, slot * PAGE_SIZE as u64)?;
+            self.spans.push((self.overflow_id, slot, 1));
             self.written_pages += 1;
             self.overflow_id = 0;
         }
@@ -821,9 +823,9 @@ impl ExtentWriter {
             page::seal(&mut scratch[(index + 1) * PAGE_SIZE..(index + 2) * PAGE_SIZE]);
             index += 1;
         }
-        self.spans.push((self.segment.base + self.window_first, count as u64));
-        let offset = (self.segment.base + self.window_first) * PAGE_SIZE as u64;
-        write_all(self.fd, &scratch[PAGE_SIZE..(count + 1) * PAGE_SIZE], offset)?;
+        let slot = self.shared.grant(count as u64)?;
+        write_all(self.shared.pages, &scratch[PAGE_SIZE..(count + 1) * PAGE_SIZE], slot * PAGE_SIZE as u64)?;
+        self.spans.push((self.segment.base + self.window_first, slot, count as u64));
         self.written_pages += count as u64;
         self.window_first = self.opened;
         Ok(())

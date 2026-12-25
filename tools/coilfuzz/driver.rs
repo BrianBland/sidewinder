@@ -109,7 +109,11 @@ fn commit(store: &mut Store, number: u64, parent: u64, changes: &mut ChangeSet) 
 }
 
 fn open(options: &Options, base: &str, top: &str, rng: &mut Rng) -> Store {
-    let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config(options, true)).unwrap();
+    let mut config = config(options, true);
+    config.older_generation = rng.below(6) == 0;
+    let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config).unwrap();
+    let audit = store.audit();
+    assert!(audit.twice == 0, "a slot has two owners after opening: {:?}", audit);
     store.share_strides(options.hands, 1 + rng.below(80) as usize);
     if options.sieve {
         if let Ok(Some(image)) = coil::sieve::read_image(top.as_bytes()) {
@@ -125,10 +129,17 @@ struct Sieved {
     built: u64,
     answered: u64,
     restored: u64,
+    folds: u64,
+    fallbacks: u64,
+    copies: u64,
 }
 
 impl Sieved {
     fn close(&mut self, mut store: Store, saved: bool) {
+        let written = store.stats();
+        self.folds += written.folds;
+        self.copies += written.frozen_copies;
+        self.fallbacks += store.fell_back() as u64;
         let stats = store.sieve_stats();
         self.built += stats.built;
         self.answered += stats.answered;
@@ -194,6 +205,7 @@ fn config(options: &Options, overlay: bool) -> coil::Config {
     config.wal_segment_bytes = 4 << 20;
     config.checkpoint_dirty_pages = 512;
     config.checkpoint_background = true;
+    config.fold_bytes = [0, 1, 1 << 16][(options.seed % 3) as usize];
     if overlay && options.sieve {
         config.sieve_bytes = [1 << 20, 1 << 16, 30_000][(options.seed / 4 % 3) as usize];
         config.sieve_heat = 1 + (options.seed / 2 % 3) as u32;
@@ -515,7 +527,7 @@ fn run(options: &Options) -> u64 {
             unwinds += 1;
         }
         if options.cuts && rng.below(150) == 0 {
-            let stage = 1 + rng.below(4) as u8;
+            let stage = 1 + rng.below(coil::store::FAULTS as u64) as u8;
             let (first, second) = store.global_segments();
             let mut moving = !first.settled() || !second.settled();
             for grower in growers.iter() {
@@ -548,13 +560,18 @@ fn run(options: &Options) -> u64 {
         failures += 1;
     }
     let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
+    let audit = store.audit();
+    if audit.twice != 0 {
+        println!("a slot has two owners at the end: {:?}", audit);
+        failures += 1;
+    }
     let passes = store.scrub_passes();
     sieved.close(store, false);
     if options.sieve && options.seed % 3 != 0 && sieved.answered == 0 {
         println!("no filter ever answered");
         failures += 1;
     }
-    println!("seed {} blocks {} strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} filters {} restored {} answers {} failures {}", options.seed, block, strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, passes, sieved.built, sieved.restored, sieved.answered, failures);
+    println!("seed {} blocks {} strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} filters {} restored {} answers {} folds {} fallbacks {} copies {} failures {}", options.seed, block, strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, passes, sieved.built, sieved.restored, sieved.answered, sieved.folds, sieved.fallbacks, sieved.copies, failures);
     remove(&base);
     remove(&top);
     failures

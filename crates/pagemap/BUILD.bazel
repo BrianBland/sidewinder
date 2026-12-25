@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "pagemap",
+    deps = ["@rattle//library/std", "//crates/page"],
+)
+
+rattle_test(
+    name = "pagemap_test",
+    size = "small",
+    crate = ":pagemap",
+)

@@ -6,7 +6,7 @@ Every crate is proved unless listed here with a reason and an exit plan.
 |---|---|---|---|
 | sysraw | whole crate | raw mmap/hugepage `Mapping`, `HugeArena`, io_uring setup/enter, O_DIRECT `openat`, affinity, futex, thread names; `std::os::linux` lacks wrappers | upstream wrappers or per-call contracts as axioms; hand-prove `Mapping` bounds |
 | uring | whole crate | raw-pointer + atomic access to kernel-shared ring memory | split SQE encoding into a proved module; hand-prove ring index arithmetic |
-| coil | whole crate | raw frame pointers into hugepage buffer pool, io_uring shared buffers | the page format is proved, in `page`; the segments on top of it come next, the pool stays unproved |
+| coil | whole crate | raw frame pointers into hugepage buffer pool, io_uring shared buffers | the page format is proved, in `page`, and the slots of the pages file in `pagemap`; the segments on top of them come next, the pool stays unproved |
 | import | whole crate | hugepage scratch slices (sysraw), O_DIRECT bulk page writes, concurrent page allocator | build pages through `page`; allocator behind a proved interface |
 | rootd | whole crate | depends on unproved coil/sysraw (PageBacking, frontier arena) | prove pure `subtrie` module standalone |
 | forge | whole crate | jumps into machine code the JIT wrote, reads and writes frames through raw pointers from it, maps executable memory | translation validation of each trace against the interpreter's semantics; `jit`, which writes the code, is proved memory-safe already |

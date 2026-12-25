@@ -7,7 +7,7 @@ pub mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use crate::arena::{Arena, Chunk};
+pub use crate::arena::{Arena, Chunk, Pages};
 pub use crate::finish::{CodeSink, allocator_for, finalize, open_pages};
 pub use crate::importer::{Importer, Totals};
 pub use crate::plan::{Plan, SLOT_MEAN_BYTES, extent_size, pages_size};

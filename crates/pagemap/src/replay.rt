@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+use crate::free::FreeMap;
+use crate::number::{MOST_SLOTS, in_base, own_slot, slot_of};
+use crate::record::Body;
+use crate::table::fix_at;
+
+pub fn clear(table: &mut [u32], page: u32, order: u32) -> bool {
+    if order > 32 {
+        return false;
+    }
+    let first = page as u64;
+    let end = first + (1u64 << order);
+    if end > table.len() as u64 {
+        return false;
+    }
+    let mut at = first as usize;
+    while at < end as usize {
+        table[at] = 0;
+        at += 1;
+    }
+    true
+}
+
+pub fn clear_dropped(table: &mut [u32], body: &Body) -> bool {
+    let mut index = 0usize;
+    while index < body.drops {
+        let (page, order) = body.dropped(index);
+        if !clear(table, page, order) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+pub fn apply(table: &mut [u32], body: &Body, slots: u64, gone: &mut Vec<u32>) -> bool {
+    let mut index = 0usize;
+    while index < body.runs {
+        let (page, word, count, _) = body.run(index);
+        let end = page as u64 + count as u64;
+        if end > table.len() as u64 || word == 0 || in_base(word) || slot_of(word) + count as u64 > slots || slots > MOST_SLOTS {
+            return false;
+        }
+        let mut step = 0u32;
+        while step < count {
+            let at = (page + step) as usize;
+            let old = table[at];
+            if own_slot(old) != 0 {
+                gone.push(old);
+            }
+            table[at] = word + step;
+            step += 1;
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < body.pairs {
+        let (page, word, _) = body.pair(index);
+        if page as usize >= table.len() || word == 0 || in_base(word) || slot_of(word) >= slots {
+            return false;
+        }
+        let old = table[page as usize];
+        if own_slot(old) != 0 {
+            gone.push(old);
+        }
+        table[page as usize] = word;
+        index += 1;
+    }
+    true
+}
+
+pub fn fix(table: &mut [u32], fixes: &[u8], count: usize) -> bool {
+    let mut index = 0usize;
+    while index < count {
+        let (page, word) = fix_at(fixes, index);
+        if page as usize >= table.len() {
+            return false;
+        }
+        table[page as usize] = word;
+        index += 1;
+    }
+    true
+}
+
+pub fn name(map: &mut FreeMap, words: &[u32]) -> bool {
+    let mut index = 0usize;
+    while index < words.len() {
+        let slot = own_slot(words[index]);
+        if slot != 0 && !map.take(slot) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}

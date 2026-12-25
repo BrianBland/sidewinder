@@ -1,4 +1,4 @@
-use crate::arena::{Arena, Chunk};
+use crate::arena::{Arena, Chunk, Pages};
 use crate::plan::{Plan, SLOT_MEAN_BYTES};
 use crate::writer::RangeWriter;
 use crate::{Error, from_coil};
@@ -74,7 +74,7 @@ impl Totals {
 pub struct Importer<'a> {
     plan: Plan,
     arena: &'a Arena,
-    fd: i32,
+    pages: &'a Pages,
     lsn: u64,
     chunk: Chunk,
     account_scratch: HugeArena,
@@ -104,7 +104,7 @@ fn trimmed(word: &[u8; 32]) -> &[u8] {
 }
 
 impl<'a> Importer<'a> {
-    pub fn new(plan: &Plan, arena: &'a Arena, fd: i32, lsn: u64, window_pages: usize, chunk_pages: u64) -> Result<Importer<'a>, Error> {
+    pub fn new(plan: &Plan, arena: &'a Arena, pages: &'a Pages, lsn: u64, window_pages: usize, chunk_pages: u64) -> Result<Importer<'a>, Error> {
         if window_pages == 0 {
             return Err(Error::Plan);
         }
@@ -115,7 +115,7 @@ impl<'a> Importer<'a> {
         Ok(Importer {
             plan: *plan,
             arena,
-            fd,
+            pages,
             lsn,
             chunk: Chunk::new(chunk_pages),
             account_scratch,
@@ -158,8 +158,8 @@ impl<'a> Importer<'a> {
         if !self.shard_open || self.storage != STORAGE_NONE {
             return Err(Error::State);
         }
-        self.accounts.finish(self.fd, unsafe { self.account_scratch.as_mut_slice() })?;
-        self.small.finish(self.fd, unsafe { self.small_scratch.as_mut_slice() })?;
+        self.accounts.finish(self.pages, unsafe { self.account_scratch.as_mut_slice() })?;
+        self.small.finish(self.pages, unsafe { self.small_scratch.as_mut_slice() })?;
         self.totals.account_bytes += self.accounts.entry_bytes;
         self.totals.small_bytes += self.small.entry_bytes;
         self.totals.written_pages += self.accounts.written_pages + self.small.written_pages;
@@ -209,7 +209,7 @@ impl<'a> Importer<'a> {
             key.copy_from_slice(&self.blob[at..at + 32]);
             let len = self.blob[at + 32] as usize;
             let value = &self.blob[at + 33..at + 33 + len];
-            self.extent.push(self.fd, scratch, &mut self.chunk, self.arena, &key, value)?;
+            self.extent.push(self.pages, scratch, &mut self.chunk, self.arena, &key, value)?;
             at += 33 + len;
         }
         self.blob.clear();
@@ -245,11 +245,11 @@ impl<'a> Importer<'a> {
             self.promote()?;
         }
         let scratch = unsafe { self.extent_scratch.as_mut_slice() };
-        self.extent.push(self.fd, scratch, &mut self.chunk, self.arena, slot_key, word)
+        self.extent.push(self.pages, scratch, &mut self.chunk, self.arena, slot_key, word)
     }
 
     fn close_extent(&mut self) -> Result<(u64, u64), Error> {
-        self.extent.finish(self.fd, unsafe { self.extent_scratch.as_mut_slice() })?;
+        self.extent.finish(self.pages, unsafe { self.extent_scratch.as_mut_slice() })?;
         self.totals.slots += self.extent.entries;
         self.totals.written_pages += self.extent.written_pages;
         self.totals.overflow_pages += self.extent.overflow_pages;
@@ -270,7 +270,7 @@ impl<'a> Importer<'a> {
                 locator.kind = LOCATOR_INLINE;
             } else {
                 let scratch = unsafe { self.small_scratch.as_mut_slice() };
-                self.small.push(self.fd, scratch, &mut self.chunk, self.arena, key, self.coded.as_slice())?;
+                self.small.push(self.pages, scratch, &mut self.chunk, self.arena, key, self.coded.as_slice())?;
                 self.totals.small_tries += 1;
                 locator.kind = LOCATOR_SMALL;
             }
@@ -294,7 +294,7 @@ impl<'a> Importer<'a> {
         let len = encode_entry(value, locator, self.coded.as_slice(), &mut encoded);
         self.coded.clear();
         let scratch = unsafe { self.account_scratch.as_mut_slice() };
-        self.accounts.push(self.fd, scratch, &mut self.chunk, self.arena, key, &encoded[0..len])?;
+        self.accounts.push(self.pages, scratch, &mut self.chunk, self.arena, key, &encoded[0..len])?;
         self.totals.accounts += 1;
         Ok(())
     }

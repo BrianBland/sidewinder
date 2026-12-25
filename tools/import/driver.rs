@@ -2,7 +2,7 @@ use coil::codec::{encode_account, Locator, ACCOUNT_MAX, LOCATOR_EXTENT, LOCATOR_
 use coil::segment::Segment;
 use coil::store::{blob_home, coded_len, SMALL_MAX_SLOTS};
 use coil::{AccountValue, BlockInfo, Config, Store, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT};
-use import::{finalize, open_pages, Arena, CodeSink, Importer, Plan, Totals};
+use import::{finalize, open_pages, Arena, CodeSink, Importer, Pages, Plan, Totals};
 use mdbx::cursor::open_table;
 use mdbx::format::lexical_less;
 use mdbx::reth::{decode_account, decode_bytecode, decode_stage_checkpoint, decode_storage_entry, BYTECODES, HASHED_ACCOUNTS, HASHED_STORAGES, STAGE_CHECKPOINTS};
@@ -69,7 +69,7 @@ struct Source<'a> {
 struct Sink<'a> {
     plan: Plan,
     arena: &'a Arena,
-    fd: i32,
+    pages: &'a Pages,
     window_pages: usize,
     chunk_pages: u64,
     done: Mutex<Vec<(Totals, Vec<(u64, u64)>)>>,
@@ -78,17 +78,6 @@ struct Sink<'a> {
 struct Checks {
     root_mismatches: AtomicU64,
     stray_storage: AtomicU64,
-}
-
-unsafe extern "C" {
-    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
-}
-
-fn reserve(board: &Board, fd: i32, segment: &Segment) {
-    let status = unsafe { fallocate(fd, 0, (segment.base * 4096) as i64, (segment.buckets() * 4096) as i64) };
-    if status != 0 {
-        board.say(&format!("WARNING fallocate pages {}+{} failed: {}", segment.base, segment.buckets(), std::io::Error::last_os_error()));
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -458,7 +447,7 @@ fn import_shard(
 }
 
 fn import_worker(board: &Board, source: &Source, sink: &Sink) {
-    let mut importer = Importer::new(&sink.plan, sink.arena, sink.fd, 1, sink.window_pages, sink.chunk_pages).expect("importer");
+    let mut importer = Importer::new(&sink.plan, sink.arena, sink.pages, 1, sink.window_pages, sink.chunk_pages).expect("importer");
     let mut accounts = Cursor::new(source.env, &source.snapshot, &source.accounts);
     let mut storages = Cursor::new(source.env, &source.snapshot, &source.storages);
     let mut parts = Cursor::new(source.env, &source.snapshot, &source.storages);
@@ -588,7 +577,7 @@ fn import_codes(board: &Board, source: &Source, prefix: &[u8], readers: usize, l
 }
 
 fn view_files() -> [&'static str; 6] {
-    [".pages", ".meta", ".code", ".dwb", ".journal", ".wal.0000000000000001"]
+    [".pages", ".meta", ".code", ".tab0", ".gen0", ".wal.0000000000000001"]
 }
 
 fn remove_view(view: &str) {
@@ -1146,7 +1135,6 @@ fn main() {
     let mut samples = 10000u64;
     let mut account_bits = 0u8;
     let mut small_bits = 0u8;
-    let mut presize = 4u64 << 40;
     let mut shards = SHARD_COUNT;
     let mut code_readers = 8usize;
     let mut code_limit = u64::MAX;
@@ -1173,7 +1161,6 @@ fn main() {
             "--samples" => samples = value.parse().expect("samples"),
             "--account-bits" => account_bits = value.parse().expect("account bits"),
             "--small-bits" => small_bits = value.parse().expect("small bits"),
-            "--presize" => presize = value.parse().expect("presize"),
             "--code-readers" => code_readers = value.parse().expect("code readers"),
             "--code-limit" => code_limit = value.parse().expect("code limit"),
             "--shards" => shards = value.parse().expect("shards"),
@@ -1221,12 +1208,9 @@ fn main() {
         if std::path::Path::new(&meta_path).exists() {
             std::fs::remove_file(&meta_path).expect("remove stale meta");
         }
-        let fd = open_pages(prefix, true).expect("pages file");
-        sys::file::ftruncate(fd, presize).expect("presize pages file");
+        let pages = open_pages(prefix, true).expect("pages file");
         let arena = Arena::new(plan.dynamic_base());
-        reserve(&board, fd, &plan.accounts());
-        reserve(&board, fd, &plan.small());
-        let sink = Sink { plan, arena: &arena, fd, window_pages, chunk_pages, done: Mutex::new(Vec::new()) };
+        let sink = Sink { plan, arena: &arena, pages: &pages, window_pages, chunk_pages, done: Mutex::new(Vec::new()) };
         let mut codes: Result<(u64, u64, u64), String> = Err(String::from("not run"));
         std::thread::scope(|scope| {
             scope.spawn(|| board.monitor("import", total_entries));
@@ -1321,8 +1305,8 @@ fn main() {
             std::process::exit(2);
         }
         let sync_began = Instant::now();
-        finalize(prefix, fd, &plan, &head, 1, totals.account_bytes, totals.small_bytes, code_len, arena.end(), spare.as_slice()).expect("finalize");
-        sys::file::close(fd).expect("close pages");
+        finalize(prefix, &pages, &plan, &head, 1, totals.account_bytes, totals.small_bytes, code_len, arena.end(), spare.as_slice()).expect("finalize");
+        sys::file::close(pages.fd).expect("close pages");
         board.say(&format!("finalized meta: head {} hash 0x{} pages {} ({} bytes) fsync+meta {:.1}s", head.number, hex(&head.hash), arena.end(), arena.end() * 4096, sync_began.elapsed().as_secs_f64()));
         board.say(&format!("RESULT import OK wall {:.1}s", board.started.elapsed().as_secs_f64()));
     }

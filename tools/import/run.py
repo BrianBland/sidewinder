@@ -14,7 +14,7 @@ WORK = os.environ.get("SW_IMPORT_DIR", "/tmp/sw-import")
 RPC = os.environ.get("SW_BASE_RPC", "")
 DB = os.environ.get("SW_RETH_MDBX", "")
 STORES = os.environ.get("SW_COIL_DIR", "")
-FILES = [".pages", ".code", ".meta", ".dwb", ".journal", ".wal.0000000000000001"]
+FILES = [".pages", ".code", ".meta", ".tab0", ".gen0", ".wal.0000000000000001"]
 USAGE = """usage: tools/import/run.py [--db FILE] [--rpc URL] [--out DIR] [--name NAME] [--block N] [importer flags]
 
 Reads the state out of a reth database and writes it as a sidewinder snapshot, DIR/NAME-N/coil.*,

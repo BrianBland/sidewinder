@@ -1,8 +1,9 @@
 use crate::codec::{PAGE_SIZE, get_u64};
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
 use crate::approach::touch;
+use crate::map::Shared;
 use crate::page;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use sysraw::{HugeArena, Mapping, PageBacking};
@@ -36,7 +37,13 @@ const READ_RETRIES: u8 = 8;
 const TRACKED_PAGES: u64 = 1 << 30;
 const LANDINGS: usize = 1024;
 const TILLED_STEP: usize = 512;
-const COPY_RUN: usize = 256;
+const WAITING: u8 = 0;
+const CLAIMED: u8 = 1;
+const DONE: u8 = 2;
+const COPYING: u8 = 3;
+const COPIED: u8 = 4;
+const SLAB_PAGES: usize = 64;
+const SPINS: u32 = 64;
 const PAGE_TOKEN: u64 = 1 << 63;
 const LANE_TOKEN: u64 = 1 << 62;
 
@@ -49,16 +56,17 @@ pub fn lane_token(lane: usize) -> u64 {
 }
 
 pub struct Index {
-    arena: HugeArena,
+    arena: Arc<HugeArena>,
     page_of: Vec<AtomicU64>,
     state: Vec<AtomicU8>,
     table: Vec<AtomicU32>,
     mask: usize,
     shift: u32,
+    frozen: RwLock<Option<Arc<Frozen>>>,
 }
 
 impl Index {
-    fn new(arena: HugeArena, frames: usize) -> Index {
+    fn new(arena: Arc<HugeArena>, frames: usize) -> Index {
         let mut slots = 16usize;
         let mut log = 4u32;
         while slots < frames * 2 {
@@ -75,7 +83,7 @@ impl Index {
         while table.len() < slots {
             table.push(AtomicU32::new(NO_FRAME));
         }
-        Index { arena, page_of, state, table, mask: slots - 1, shift: 64 - log }
+        Index { arena, page_of, state, table, mask: slots - 1, shift: 64 - log, frozen: RwLock::new(None) }
     }
 
     fn home(&self, page: u64) -> usize {
@@ -117,14 +125,180 @@ impl Index {
             }
             let frame = frame as usize;
             if self.page_of[frame].load(Ordering::Relaxed) == page {
-                return if self.state[frame].load(Ordering::Relaxed) & (VALID | FROZEN) == VALID { Some(frame) } else { None };
+                let state = self.state[frame].load(Ordering::Relaxed);
+                if state & VALID == 0 {
+                    return None;
+                }
+                if state & FROZEN != 0 {
+                    self.thaw(frame, page);
+                }
+                return Some(frame);
             }
             at = (at + 1) & self.mask;
         }
     }
 
+    pub(crate) fn thaw(&self, frame: usize, page: u64) {
+        let frozen = match self.frozen.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(frozen) = frozen {
+            if let Some(at) = frozen.find(page) {
+                if frozen.frames[at] as usize == frame {
+                    frozen.release(at);
+                }
+            }
+        }
+        self.state[frame].fetch_and(!FROZEN, Ordering::AcqRel);
+    }
+
+    fn set_frozen(&self, frozen: Option<Arc<Frozen>>) {
+        match self.frozen.write() {
+            Ok(mut guard) => *guard = frozen,
+            Err(poisoned) => *poisoned.into_inner() = frozen,
+        }
+    }
+
     pub(crate) unsafe fn own(&self, frame: usize) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.arena.as_ptr().add(frame * PAGE_SIZE), PAGE_SIZE) }
+    }
+}
+
+struct Slabs {
+    held: Vec<Mapping>,
+    used: usize,
+}
+
+pub struct Frozen {
+    arena: Arc<HugeArena>,
+    pub ids: Vec<u64>,
+    frames: Vec<u32>,
+    state: Vec<AtomicU8>,
+    copy: Vec<AtomicUsize>,
+    slabs: Mutex<Slabs>,
+    pub copies: AtomicU64,
+    pub waits: AtomicU64,
+    pub wait_nanos: AtomicU64,
+}
+
+impl Frozen {
+    fn frame(&self, at: usize) -> *mut u8 {
+        unsafe { self.arena.as_ptr().add(self.frames[at] as usize * PAGE_SIZE) }
+    }
+
+    fn new(arena: Arc<HugeArena>, ids: Vec<u64>, frames: Vec<u32>) -> Frozen {
+        let mut state = Vec::with_capacity(ids.len());
+        let mut copy = Vec::with_capacity(ids.len());
+        while state.len() < ids.len() {
+            state.push(AtomicU8::new(WAITING));
+            copy.push(AtomicUsize::new(0));
+        }
+        Frozen { arena, ids, frames, state, copy, slabs: Mutex::new(Slabs { held: Vec::new(), used: SLAB_PAGES }), copies: AtomicU64::new(0), waits: AtomicU64::new(0), wait_nanos: AtomicU64::new(0) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn find(&self, page: u64) -> Option<usize> {
+        let (mut low, mut high) = (0usize, self.ids.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.ids[middle] < page {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low < self.ids.len() && self.ids[low] == page { Some(low) } else { None }
+    }
+
+    fn room(&self) -> Option<*mut u8> {
+        let mut slabs = match self.slabs.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if slabs.used == SLAB_PAGES {
+            match Mapping::anonymous(SLAB_PAGES * PAGE_SIZE, 0) {
+                Ok(slab) => slabs.held.push(slab),
+                Err(_) => return None,
+            }
+            slabs.used = 0;
+        }
+        let at = slabs.used;
+        slabs.used += 1;
+        slabs.held.last().map(|slab| unsafe { slab.as_ptr().add(at * PAGE_SIZE) })
+    }
+
+    fn pause(&self, at: usize, state: u8) {
+        let began = sys::time::monotonic_nanos();
+        let mut spins = 0u32;
+        while self.state[at].load(Ordering::Acquire) == state {
+            if spins < SPINS {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.wait_nanos.fetch_add(sys::time::monotonic_nanos() - began, Ordering::Relaxed);
+    }
+
+    pub fn release(&self, at: usize) {
+        loop {
+            match self.state[at].compare_exchange(WAITING, COPYING, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    match self.room() {
+                        Some(room) => {
+                            let from = unsafe { std::slice::from_raw_parts(self.frame(at) as *const u8, PAGE_SIZE) };
+                            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), room, PAGE_SIZE) };
+                            self.copy[at].store(room as usize, Ordering::Release);
+                            self.copies.fetch_add(1, Ordering::Relaxed);
+                            self.state[at].store(COPIED, Ordering::Release);
+                            return;
+                        }
+                        None => {
+                            self.state[at].store(WAITING, Ordering::Release);
+                            self.pause(at, WAITING);
+                        }
+                    }
+                }
+                Err(CLAIMED) => self.pause(at, CLAIMED),
+                Err(COPYING) => self.pause(at, COPYING),
+                Err(_) => return,
+            }
+        }
+    }
+
+    pub fn claim(&self, at: usize) -> *mut u8 {
+        loop {
+            match self.state[at].compare_exchange(WAITING, CLAIMED, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return self.frame(at),
+                Err(COPYING) => self.pause(at, COPYING),
+                Err(COPIED) => return self.copy[at].load(Ordering::Acquire) as *mut u8,
+                Err(_) => return self.frame(at),
+            }
+        }
+    }
+
+    pub fn done(&self, at: usize) {
+        let _ = self.state[at].compare_exchange(CLAIMED, DONE, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn settle(&self) {
+        let mut at = 0usize;
+        while at < self.state.len() {
+            loop {
+                match self.state[at].compare_exchange(WAITING, DONE, Ordering::AcqRel, Ordering::Acquire) {
+                    Err(COPYING) => self.pause(at, COPYING),
+                    Err(CLAIMED) => self.done(at),
+                    _ => break,
+                }
+            }
+            at += 1;
+        }
     }
 }
 
@@ -179,17 +353,12 @@ impl Drop for Tiller {
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.index.set_frozen(None);
         self.tiller = None;
     }
 }
 
 const RUN_PAGES: usize = 257;
-const RUN_BRIDGE: usize = 32;
-
-pub fn staging_bytes(pages: usize) -> usize {
-    let bytes = (pages + 1) * PAGE_SIZE;
-    bytes + bytes / 4
-}
 
 pub struct Pool {
     index: Arc<Index>,
@@ -204,9 +373,7 @@ pub struct Pool {
     epoch: u32,
     ring: Ring,
     fd: i32,
-    base: i32,
-    base_pages: u64,
-    covered: std::sync::Arc<Vec<AtomicU64>>,
+    shared: Arc<Shared>,
     fixed: bool,
     reads_inflight: u32,
     writes_inflight: u32,
@@ -221,17 +388,8 @@ pub struct Pool {
     landings: Vec<u64>,
     landed: u64,
     spans: Mapping,
-    freeze: Freeze,
+    frozen: Option<Arc<Frozen>>,
     pub stats: Stats,
-}
-
-struct Freeze {
-    staging: Vec<u8>,
-    base: usize,
-    frames: Vec<u32>,
-    ids: Vec<u64>,
-    next: usize,
-    left: usize,
 }
 
 fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
@@ -265,7 +423,7 @@ fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
 }
 
 impl Pool {
-    pub fn new(fd: i32, frames: usize, ring_entries: u32, backing: PageBacking, till: bool) -> Result<Pool, Error> {
+    pub fn new(shared: Arc<Shared>, frames: usize, ring_entries: u32, backing: PageBacking, till: bool) -> Result<Pool, Error> {
         if frames < 8 {
             return Err(Error::PoolFull);
         }
@@ -285,7 +443,7 @@ impl Pool {
         };
         let tiller = if till && !fixed { Tiller::start(arena.as_ptr() as usize, frames) } else { None };
         let mut pool = Pool {
-            index: Arc::new(Index::new(arena, frames)),
+            index: Arc::new(Index::new(Arc::new(arena), frames)),
             tiller,
             fresh: 0,
             frames,
@@ -296,10 +454,8 @@ impl Pool {
             touched: Vec::new(),
             epoch: 0,
             ring,
-            fd,
-            base: -1,
-            base_pages: 0,
-            covered: std::sync::Arc::new(Vec::new()),
+            fd: shared.pages,
+            shared,
             fixed,
             reads_inflight: 0,
             writes_inflight: 0,
@@ -314,7 +470,7 @@ impl Pool {
             landings: vec![0; LANDINGS],
             landed: 0,
             spans: io(Mapping::anonymous(CODE_LANES * CODE_SPAN, 0))?,
-            freeze: Freeze { staging: Vec::new(), base: 0, frames: Vec::new(), ids: Vec::new(), next: 0, left: 0 },
+            frozen: None,
             stats: Stats::new(),
         };
         pool.touched.resize(frames, 0);
@@ -327,49 +483,12 @@ impl Pool {
         self.fd
     }
 
-    pub fn layer(&mut self, base: i32, base_pages: u64, covered: Vec<u64>) {
-        self.base = base;
-        self.base_pages = base_pages;
-        let mut shared: Vec<AtomicU64> = Vec::with_capacity(covered.len());
-        for word in covered.iter() {
-            shared.push(AtomicU64::new(*word));
-        }
-        self.covered = std::sync::Arc::new(shared);
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
-    pub fn cover(&mut self, first: u64, count: u64) {
-        if self.base < 0 {
-            return;
-        }
-        let mut page = first;
-        let end = if first + count < self.base_pages { first + count } else { self.base_pages };
-        while page < end {
-            let word = &self.covered[(page >> 6) as usize];
-            word.store(word.load(Ordering::Relaxed) | 1u64 << (page & 63), Ordering::Release);
-            page += 1;
-        }
-    }
-
-    pub fn coverage(&self) -> (u64, &std::sync::Arc<Vec<AtomicU64>>) {
-        (self.base_pages, &self.covered)
-    }
-
-    pub fn covered_pages(&self) -> u64 {
-        let mut total = 0u64;
-        let mut index = 0usize;
-        while index < self.covered.len() {
-            total += self.covered[index].load(Ordering::Relaxed).count_ones() as u64;
-            index += 1;
-        }
-        total
-    }
-
-    pub(crate) fn source(&self, page: u64) -> i32 {
-        if self.base < 0 || page >= self.base_pages || self.covered[(page >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (page & 63)) != 0 {
-            self.fd
-        } else {
-            self.base
-        }
+    pub(crate) fn source(&self, page: u64) -> Option<(i32, u64)> {
+        self.shared.place(page)
     }
 
     pub fn frames(&self) -> usize {
@@ -483,31 +602,12 @@ impl Pool {
     }
 
     fn keep(&mut self, frame: usize) {
-        if self.flags(frame) & FROZEN == 0 {
-            return;
+        if self.flags(frame) & FROZEN != 0 {
+            self.index.thaw(frame, self.held(frame));
         }
-        let page = self.held(frame);
-        let (mut low, mut high) = (0usize, self.freeze.ids.len());
-        while low < high {
-            let middle = (low + high) / 2;
-            if self.freeze.ids[middle] < page {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        self.copy_out(frame, low);
     }
 
-    fn copy_out(&mut self, frame: usize, slot: usize) {
-        let from = self.freeze.base + slot * PAGE_SIZE;
-        let source = unsafe { std::slice::from_raw_parts(self.frame_ptr(frame) as *const u8, PAGE_SIZE) };
-        self.freeze.staging[from..from + PAGE_SIZE].copy_from_slice(source);
-        self.lower(frame, FROZEN);
-        self.freeze.left -= 1;
-    }
-
-    pub fn freeze_dirty(&mut self, mut staging: Vec<u8>) -> (u32, Vec<u32>, Vec<u64>) {
+    pub fn freeze_dirty(&mut self) -> (u32, Vec<u32>, Arc<Frozen>) {
         let mut frames: Vec<u32> = Vec::new();
         self.collect_dirty(&mut frames);
         let mut ids: Vec<u64> = Vec::with_capacity(frames.len());
@@ -515,61 +615,30 @@ impl Pool {
             ids.push(self.held(*frame as usize));
             self.raise(*frame as usize, FROZEN);
         }
-        if staging.len() < (frames.len() + 1) * PAGE_SIZE {
-            drop(staging);
-            staging = vec![0u8; staging_bytes(frames.len())];
-        }
-        let base = (PAGE_SIZE - (staging.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
-        self.freeze = Freeze { staging, base, frames: frames.clone(), ids: ids.clone(), next: 0, left: frames.len() };
+        let frozen = Arc::new(Frozen::new(Arc::clone(&self.index.arena), ids, frames.clone()));
+        self.index.set_frozen(Some(Arc::clone(&frozen)));
+        self.frozen = Some(Arc::clone(&frozen));
         self.epoch = self.epoch.wrapping_add(1);
-        (self.epoch, frames, ids)
+        (self.epoch, frames, frozen)
     }
 
-    pub fn copy_frozen(&mut self, pages: usize) -> usize {
-        let mut copied = 0usize;
-        while copied < pages && self.freeze.left > 0 && self.freeze.next < self.freeze.frames.len() {
-            let slot = self.freeze.next;
-            let frame = self.freeze.frames[slot] as usize;
-            if self.flags(frame) & FROZEN != 0 && self.held(frame) == self.freeze.ids[slot] {
-                self.copy_out(frame, slot);
-                copied += 1;
-            }
-            self.freeze.next += 1;
-        }
-        self.freeze.left
-    }
-
-    pub(crate) fn copy_all_frozen(&mut self, hands: usize) -> usize {
-        let (mut staging, base) = self.take_frozen();
-        let (index, frames, ids) = (&*self.index, self.freeze.frames.as_slice(), self.freeze.ids.as_slice());
-        let end = base + frames.len() * PAGE_SIZE;
-        let runs: Vec<(usize, &mut [u8])> = match staging.get_mut(base..end) {
-            Some(pages) => pages.chunks_mut(COPY_RUN * PAGE_SIZE).enumerate().collect(),
-            None => Vec::new(),
+    pub fn thawed(&mut self) {
+        let frozen = match self.frozen.take() {
+            Some(frozen) => frozen,
+            None => return,
         };
-        let copied = crate::hands::share(hands, runs, |(run, pages)| {
-            let mut copied: Vec<usize> = Vec::new();
-            for (slot, page) in pages.chunks_exact_mut(PAGE_SIZE).enumerate() {
-                let at = run * COPY_RUN + slot;
-                let frame = frames[at] as usize;
-                if index.state[frame].load(Ordering::Relaxed) & FROZEN != 0 && index.page_of[frame].load(Ordering::Relaxed) == ids[at] {
-                    page.copy_from_slice(index.bytes(frame));
-                    copied.push(frame);
-                }
+        self.index.set_frozen(None);
+        let mut at = 0usize;
+        while at < frozen.frames.len() {
+            let frame = frozen.frames[at] as usize;
+            if self.flags(frame) & FROZEN != 0 && self.held(frame) == frozen.ids[at] {
+                self.lower(frame, FROZEN);
             }
-            copied
-        });
-        for frame in copied.iter().flatten() {
-            self.lower(*frame, FROZEN);
-            self.freeze.left -= 1;
+            at += 1;
         }
-        self.freeze.staging = staging;
-        self.freeze.next = self.freeze.frames.len();
-        self.freeze.left
-    }
-
-    pub fn take_frozen(&mut self) -> (Vec<u8>, usize) {
-        (std::mem::take(&mut self.freeze.staging), self.freeze.base)
+        self.stats.frozen_copies += frozen.copies.load(Ordering::Relaxed);
+        self.stats.frozen_waits += frozen.waits.load(Ordering::Relaxed);
+        self.stats.frozen_wait_nanos += frozen.wait_nanos.load(Ordering::Relaxed);
     }
 
     pub fn mark_dirty(&mut self, frame: usize) {
@@ -807,9 +876,13 @@ impl Pool {
         if self.resubmit.len() > 0 {
             let frames = std::mem::take(&mut self.resubmit);
             for frame in frames.iter() {
-                if let Err(error) = self.submit_read(*frame) {
-                    self.mark(*frame, FAILED);
-                    return Err(error);
+                match self.submit_read(*frame) {
+                    Ok(true) => {}
+                    Ok(false) => self.mark(*frame, FAILED),
+                    Err(error) => {
+                        self.mark(*frame, FAILED);
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -904,7 +977,12 @@ impl Pool {
         self.retries[frame] = 0;
         self.issued[frame] = ticks();
         match self.submit_read(frame) {
-            Ok(()) => Ok(frame),
+            Ok(true) => Ok(frame),
+            Ok(false) => {
+                self.land(page_token(page));
+                self.mark(frame, FAILED);
+                Ok(frame)
+            }
             Err(error) => {
                 self.drop_frame(frame);
                 Err(error)
@@ -916,7 +994,7 @@ impl Pool {
         self.fault_reads = count;
     }
 
-    fn submit_read(&mut self, frame: usize) -> Result<(), Error> {
+    fn submit_read(&mut self, frame: usize) -> Result<bool, Error> {
         let page = self.held(frame);
         if page < TRACKED_PAGES {
             let word = (page >> 6) as usize;
@@ -929,8 +1007,11 @@ impl Pool {
             }
             self.loaded[word] |= 1u64 << (page & 63);
         }
-        let offset = page * PAGE_SIZE as u64;
-        let fd = self.source(page);
+        self.stats.table_loads += 1;
+        let (fd, offset) = match self.shared.place(page) {
+            Some(place) => place,
+            None => return Ok(false),
+        };
         let sqe = if self.fixed {
             let buffer = (frame * PAGE_SIZE / FIXED_CHUNK) as u16;
             Sqe::read_fixed(fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, buffer, frame as u64)
@@ -939,7 +1020,7 @@ impl Pool {
         };
         self.reads_inflight += 1;
         match self.push(&sqe) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(error) => {
                 self.reads_inflight -= 1;
                 Err(error)
@@ -1005,20 +1086,18 @@ impl Pool {
                 index += 1;
                 continue;
             }
-            let page = first + index as u64;
-            let fd = self.source(page);
+            let (fd, offset) = match self.shared.place(first + index as u64) {
+                Some(place) => place,
+                None => return Ok(false),
+            };
             let mut end = index + 1;
-            let mut at = end;
-            while at < count && at - end < RUN_BRIDGE && self.source(first + at as u64) == fd {
-                at += 1;
-                if held[at - 1].is_none() {
-                    end = at;
-                }
+            while end < count && held[end].is_none() && self.shared.place(first + end as u64) == Some((fd, offset + ((end - index) * PAGE_SIZE) as u64)) {
+                end += 1;
             }
             let span = &mut out[index * PAGE_SIZE..end * PAGE_SIZE];
             let mut filled = 0usize;
             while filled < span.len() {
-                let got = io(sys::file::pread(fd, &mut span[filled..], page * PAGE_SIZE as u64 + filled as u64))?;
+                let got = io(sys::file::pread(fd, &mut span[filled..], offset + filled as u64))?;
                 if got == 0 {
                     span[filled..].fill(0);
                     break;
@@ -1222,36 +1301,6 @@ impl Pool {
             return Err(Error::Io(EIO));
         }
         Ok(())
-    }
-
-    pub fn write_frames(&mut self, fd: i32, frames: &[u32], sequential_at: Option<u64>) -> Result<(), Error> {
-        let mut index = 0usize;
-        while index < frames.len() {
-            let frame = frames[index] as usize;
-            let offset = match sequential_at {
-                Some(base) => base + (index * PAGE_SIZE) as u64,
-                None => self.held(frame) * PAGE_SIZE as u64,
-            };
-            if fd == self.fd && sequential_at.is_none() {
-                let page = self.held(frame);
-                self.cover(page, 1);
-            }
-            let user_data = TAG_WRITE << TAG_SHIFT | frame as u64;
-            let sqe = if self.fixed {
-                let buffer = (frame * PAGE_SIZE / FIXED_CHUNK) as u16;
-                Sqe::write_fixed(fd, self.frame_ptr(frame) as *const u8, PAGE_SIZE as u32, offset, buffer, user_data)
-            } else {
-                Sqe::write(fd, self.frame_ptr(frame) as *const u8, PAGE_SIZE as u32, offset, user_data)
-            };
-            self.writes_inflight += 1;
-            if let Err(error) = self.push(&sqe) {
-                self.writes_inflight -= 1;
-                return Err(error);
-            }
-            self.stats.page_writes += 1;
-            index += 1;
-        }
-        self.finish_writes()
     }
 
     pub fn sync_file(&mut self, fd: i32) -> Result<(), Error> {

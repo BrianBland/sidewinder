@@ -89,7 +89,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".cidx", ".frontier", ".rootd", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fjournal"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".frontier", ".rootd", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fjournal"] {
         let name = path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }

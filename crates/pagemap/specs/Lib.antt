@@ -1,0 +1,48 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use test_bit
+from native.List use get_or
+
+-- A word of the table names nothing (0), a page of the base file (bit 31 set) or a slot of the store's own file.
+abbrev pub base_bit : ℕ
+base_bit = 2147483648
+
+abbrev pub own : ℕ → ℕ
+own word = cond (ltb word base_bit) word 0
+
+-- The free map holds one bit a slot, 64 to a word: slot s is free when bit s % 64 of word s / 64 is set.
+abbrev pub free_at : List ℕ → ℕ → Bool
+free_at bits slot = test_bit (get_or bits (slot / 64) 0) (slot % 64)
+
+-- One slot leaves the free map, from `bits` of `slots` slots to `bits'` of `slots'`: it is not free afterwards, it
+-- was free before or lies past the end before, and no other slot changes.
+abbrev pub Step : List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+Step bits slots bits' slots' s =
+    (free_at bits' s ≡ false) × (s < slots') × (s < 2147483648) × ((free_at bits s ≡ true) ⊎ (slots ≤ s))
+    × ((o : ℕ) → o ≢ s → free_at bits' o ≡ free_at bits o) × (slots ≤ slots')
+
+-- What an assignment of `done` pages has done: `out` grew by `done` slots. Each was free in the map at the start
+-- or lies past its end (I1), none is free now, no two are the same (I3), and no slot became free.
+abbrev pub Assigned : List ℕ → ℕ → List ℕ → ℕ → List ℕ → ℕ → List ℕ → Type 0
+Assigned bits0 slots0 out0 done bits slots out =
+    (length out ≡ length out0 + done) × (take (length out0) out ≡ out0) × (slots0 ≤ slots)
+    × ((s : ℕ) → free_at bits s ≡ true → free_at bits0 s ≡ true)
+    × ((j : ℕ) → j < done → (free_at bits (get_or out (length out0 + j) 0) ≡ false)
+        × (get_or out (length out0 + j) 0 < slots)
+        × ((free_at bits0 (get_or out (length out0 + j) 0) ≡ true) ⊎ (slots0 ≤ get_or out (length out0 + j) 0)))
+    × ((i j : ℕ) → i < j → j < done → get_or out (length out0 + i) 0 ≢ get_or out (length out0 + j) 0)
+
+-- The slots from `first` up to `upto` left the free map, from `old` to `new`: each was free and is not, and no
+-- other slot changed.
+abbrev pub Run : List ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+Run old new slots first upto =
+    ((s : ℕ) → first ≤ s → s < upto → (free_at old s ≡ true) × (free_at new s ≡ false) × (s < slots))
+    × ((s : ℕ) → (s < first) ⊎ (upto ≤ s) → free_at new s ≡ free_at old s)
+
+-- A run of `count` slots from `first` was granted: none is free now, and each was free before or lies past the
+-- end of the file before (I1).
+abbrev pub Granted : List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+Granted old slots new first count =
+    (s : ℕ) → first ≤ s → s < first + count → (free_at new s ≡ false) × ((free_at old s ≡ true) ⊎ (slots ≤ s))

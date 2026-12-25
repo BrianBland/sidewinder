@@ -1,0 +1,344 @@
+#![dialect(Rust)]
+
+use crate::number::MOST_SLOTS;
+
+pub struct FreeMap {
+    bits: Vec<u64>,
+    some: Vec<u64>,
+    more: Vec<u64>,
+    slots: u64,
+    free: u64,
+}
+
+#[inline(always)]
+fn low(word: u64, from: u64) -> u64 {
+    if from >= 64 {
+        return 64;
+    }
+    ((word >> from) << from).trailing_zeros() as u64
+}
+
+#[inline(always)]
+fn high(word: u64, below: u64) -> u64 {
+    let masked = if below >= 64 {
+        word
+    } else if below == 0 {
+        0
+    } else {
+        word & ((1u64 << below) - 1)
+    };
+    if masked == 0 { 64 } else { 63 - masked.leading_zeros() as u64 }
+}
+
+fn words_for(count: u64) -> usize {
+    ((count + 63) / 64) as usize
+}
+
+impl FreeMap {
+    pub fn new() -> FreeMap {
+        FreeMap { bits: Vec::new(), some: Vec::new(), more: Vec::new(), slots: 0, free: 0 }
+    }
+
+    pub fn slots(&self) -> u64
+        ensures { result ≡ self.now.slots }
+    {
+        self.slots
+    }
+
+    pub fn free(&self) -> u64
+        ensures { result ≡ self.now.free }
+    {
+        self.free
+    }
+
+    fn pad(&mut self, words: usize)
+        ensures bits { (s : ℕ) → specs.free_at self.new.bits s ≡ specs.free_at self.old.bits s }
+        ensures slots { self.new.slots ≡ self.old.slots }
+        ensures free { self.new.free ≡ self.old.free }
+    {
+        'grow: while self.bits.len() < words {
+            self.bits.push(0);
+        }
+    }
+
+    pub fn extend(&mut self, slots: u64)
+        ensures bits { (s : ℕ) → specs.free_at self.new.bits s ≡ specs.free_at self.old.bits s }
+        ensures slots { (self.old.slots ≤ self.new.slots) × (slots ≤ self.new.slots) }
+        ensures free { self.new.free ≡ self.old.free }
+    {
+        if slots <= self.slots {
+            return;
+        }
+        let words = words_for(slots);
+        if words > self.bits.len() {
+            self.pad(words);
+            let some = words_for(words as u64);
+            self.some.resize(some, 0);
+            self.more.resize(words_for(some as u64), 0);
+        }
+        self.slots = slots;
+    }
+
+    pub fn is_free(&self, slot: u64) -> bool
+        ensures { result ≡ true → (slot < self.now.slots) × (specs.free_at self.now.bits slot ≡ true) }
+    {
+        if slot >= self.slots || slot >= MOST_SLOTS {
+            return false;
+        }
+        self.bits[(slot / 64) as usize] & (1u64 << (slot % 64)) != 0
+    }
+
+    fn filled(&mut self, at: usize)
+        ensures bits { self.new.bits ≡ self.old.bits }
+        ensures slots { self.new.slots ≡ self.old.slots }
+        ensures free { self.new.free ≡ self.old.free }
+    {
+        let above = self.some[at >> 6];
+        self.some[at >> 6] = above | 1u64 << (at & 63);
+        if above == 0 {
+            self.more[at >> 12] |= 1u64 << ((at >> 6) & 63);
+        }
+    }
+
+    fn emptied(&mut self, at: usize)
+        ensures bits { self.new.bits ≡ self.old.bits }
+        ensures slots { self.new.slots ≡ self.old.slots }
+        ensures free { self.new.free ≡ self.old.free }
+    {
+        let above = self.some[at >> 6] & !(1u64 << (at & 63));
+        self.some[at >> 6] = above;
+        if above == 0 {
+            self.more[at >> 12] &= !(1u64 << ((at >> 6) & 63));
+        }
+    }
+
+    pub fn release(&mut self, slot: u64) -> bool
+        ensures was { result ≡ true → specs.free_at self.old.bits slot ≡ false }
+        ensures set { result ≡ true → specs.free_at self.new.bits slot ≡ true }
+        ensures kept { result ≡ false → self.new.bits ≡ self.old.bits }
+        ensures rest { (other : ℕ) → other ≢ slot → specs.free_at self.new.bits other ≡ specs.free_at self.old.bits other }
+        ensures count { self.new.free ≡ self.old.free + cond result 1 0 }
+        ensures size { self.new.slots ≡ self.old.slots }
+    {
+        if slot == 0 || slot >= self.slots || slot >= MOST_SLOTS {
+            return false;
+        }
+        let at = (slot / 64) as usize;
+        let bit = 1u64 << (slot % 64);
+        let word = self.bits[at];
+        if word & bit != 0 {
+            return false;
+        }
+        self.bits[at] = word | bit;
+        self.free += 1;
+        if word == 0 {
+            self.filled(at);
+        }
+        true
+    }
+
+    pub fn take(&mut self, slot: u64) -> bool
+        ensures was { result ≡ true → (slot < self.old.slots) × (slot < 2147483648) × (specs.free_at self.old.bits slot ≡ true) }
+        ensures gone { slot < self.old.slots → slot < 2147483648 → specs.free_at self.new.bits slot ≡ false }
+        ensures kept { result ≡ false → self.new.bits ≡ self.old.bits }
+        ensures rest { (other : ℕ) → other ≢ slot → specs.free_at self.new.bits other ≡ specs.free_at self.old.bits other }
+        ensures count { self.new.free + cond result 1 0 ≡ self.old.free }
+        ensures size { self.new.slots ≡ self.old.slots }
+    {
+        if slot >= self.slots || slot >= MOST_SLOTS {
+            return false;
+        }
+        let at = (slot / 64) as usize;
+        let bit = 1u64 << (slot % 64);
+        let word = self.bits[at];
+        if word & bit == 0 {
+            return false;
+        }
+        self.bits[at] = word ^ bit;
+        self.free -= 1;
+        if word == bit {
+            self.emptied(at);
+        }
+        true
+    }
+
+    fn word_after(&self, from: u64) -> Option<u64> {
+        let at = from >> 6;
+        if at >= self.some.len() as u64 {
+            return None;
+        }
+        let found = low(self.some[at as usize], from & 63);
+        if found < 64 {
+            return Some(at * 64 + found);
+        }
+        let mut top = (at + 1) >> 6;
+        let mut bit = (at + 1) & 63;
+        while top < self.more.len() as u64 {
+            let found = low(self.more[top as usize], bit);
+            if found < 64 {
+                let above = top * 64 + found;
+                return Some(above * 64 + self.some[above as usize].trailing_zeros() as u64);
+            }
+            top += 1;
+            bit = 0;
+        }
+        None
+    }
+
+    fn word_before(&self, below: u64) -> Option<u64> {
+        if below == 0 {
+            return None;
+        }
+        let at = (below - 1) >> 6;
+        let found = high(self.some[at as usize], ((below - 1) & 63) + 1);
+        if found < 64 {
+            return Some(at * 64 + found);
+        }
+        if at == 0 {
+            return None;
+        }
+        let mut top = (at - 1) >> 6;
+        let mut bit = ((at - 1) & 63) + 1;
+        loop {
+            let found = high(self.more[top as usize], bit);
+            if found < 64 {
+                let above = top * 64 + found;
+                return Some(above * 64 + 63 - self.some[above as usize].leading_zeros() as u64);
+            }
+            if top == 0 {
+                return None;
+            }
+            top -= 1;
+            bit = 64;
+        }
+    }
+
+    pub fn after(&self, from: u64) -> Option<u64> {
+        let at = from >> 6;
+        if at >= self.bits.len() as u64 {
+            return None;
+        }
+        let found = low(self.bits[at as usize], from & 63);
+        if found < 64 {
+            return Some(at * 64 + found);
+        }
+        match self.word_after(at + 1) {
+            Some(word) => Some(word * 64 + self.bits[word as usize].trailing_zeros() as u64),
+            None => None,
+        }
+    }
+
+    pub fn before(&self, from: u64) -> Option<u64> {
+        let total = self.bits.len() as u64 * 64;
+        let from = if from > total { total } else { from };
+        if from == 0 {
+            return None;
+        }
+        let at = (from - 1) >> 6;
+        let found = high(self.bits[at as usize], ((from - 1) & 63) + 1);
+        if found < 64 {
+            return Some(at * 64 + found);
+        }
+        match self.word_before(at) {
+            Some(word) => Some(word * 64 + 63 - self.bits[word as usize].leading_zeros() as u64),
+            None => None,
+        }
+    }
+
+    pub fn nearest(&self, hint: u64) -> Option<u64> {
+        match (self.after(hint), self.before(hint)) {
+            (Some(up), Some(down)) => Some(if up - hint <= hint - down { up } else { down }),
+            (Some(up), None) => Some(up),
+            (None, down) => down,
+        }
+    }
+
+    pub fn run_from(&self, start: u64, most: u64) -> u64 {
+        let mut length = 0u64;
+        while length < most && start + length < self.slots {
+            let slot = start + length;
+            let word = self.bits[(slot >> 6) as usize] >> (slot & 63);
+            let ones = (!word).trailing_zeros() as u64;
+            let room = 64 - (slot & 63);
+            if ones < room {
+                length += ones;
+                break;
+            }
+            length += room;
+        }
+        if length > most { most } else { length }
+    }
+
+    pub fn run(&self, count: u64, from: u64, tries: u32) -> Option<u64> {
+        if count == 0 {
+            return None;
+        }
+        let mut start = self.after(from)?;
+        let mut left = tries;
+        loop {
+            let length = self.run_from(start, count);
+            if length >= count {
+                return Some(start);
+            }
+            if left == 0 {
+                return None;
+            }
+            left -= 1;
+            start = self.after(start + length + 1)?;
+        }
+    }
+
+    pub fn take_run(&mut self, first: u64, count: u64) -> bool
+        ensures gone { result ≡ true → specs.Run self.old.bits self.new.bits self.old.slots first (first + count) }
+        ensures only { (s : ℕ) → specs.free_at self.new.bits s ≡ true → specs.free_at self.old.bits s ≡ true }
+        ensures size { self.new.slots ≡ self.old.slots }
+    {
+        if self.run_from(first, count) < count {
+            return false;
+        }
+        let end = first + count;
+        let mut slot = first;
+        'each: while slot < end {
+            if !self.take(slot) {
+                return false;
+            }
+            slot += 1;
+        }
+        true
+    }
+
+    pub fn clear_run(&mut self, first: u64, count: u64)
+        ensures gone { first + count ≤ self.old.slots → first + count ≤ 2147483648 → (s : ℕ) → first ≤ s → s < first + count → specs.free_at self.new.bits s ≡ false }
+        ensures only { (s : ℕ) → specs.free_at self.new.bits s ≡ true → specs.free_at self.old.bits s ≡ true }
+        ensures size { self.new.slots ≡ self.old.slots }
+    {
+        let end = first + count;
+        let mut slot = first;
+        'each: while slot < end {
+            self.take(slot);
+            slot += 1;
+        }
+    }
+
+    pub fn release_run(&mut self, first: u64, count: u64) -> u64 {
+        let mut released = 0u64;
+        let mut slot = first;
+        while slot < first + count {
+            if self.release(slot) {
+                released += 1;
+            }
+            slot += 1;
+        }
+        released
+    }
+
+    pub fn counted(&self) -> u64 {
+        let mut total = 0u64;
+        let mut at = 0usize;
+        while at < self.bits.len() {
+            total += self.bits[at].count_ones() as u64;
+            at += 1;
+        }
+        total
+    }
+}

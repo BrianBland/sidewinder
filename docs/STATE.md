@@ -62,7 +62,7 @@ Details: [NET.md](NET.md).
 
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
-- 78 of 86 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 79 of 87 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
 - 36 fuzz targets with no open findings. Six bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
 
@@ -84,7 +84,7 @@ Details: [NET.md](NET.md).
 ### Store
 - `coil` takes two to three times the disk space of its design target.
 - Segments grow by doubling, synchronously. There is one writer.
-- Copy-on-write checkpoints and growth by splitting are designed, not finished ([STORE.md](STORE.md)).
+- A checkpoint writes each changed page once, copy-on-write. Pages do not leave the pool before their checkpoint, so all pages changed between two checkpoints must fit it. Growth by splitting is designed, not finished ([STORE.md](STORE.md)).
 
 ### Proofs and toolchain
 - The node that runs is built by rustc. Rattle builds it as well (`bazel build //tools/node:node_driver`), unproved as a whole program and with portable code only, and the gate replays 200 mainnet blocks through a Rattle build of the same engine. Nobody has run the Rattle-built node for longer than its tests take.
@@ -97,6 +97,6 @@ Details: [NET.md](NET.md).
 1. Reads that depend on each other inside one transaction: wake waiters per key, warm during the state-root window, feed predicted values into speculation, prewarm at transaction intake for the builder.
 2. Runahead: keep running after the awaited read lands, and predict an account's code hash so the copy can enter the call.
 3. State root: feed each transaction's changes to `rootd` as it commits, and fold on a lane while execution continues.
-4. Store: copy-on-write checkpoints and growth by splitting.
+4. Store: pages that leave the pool before their checkpoint, and growth by splitting.
 5. JIT: loops through memory, counters kept between runs, compiling ahead of need.
 6. Proofs: the exit plans in [UNPROVED.md](UNPROVED.md).

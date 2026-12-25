@@ -773,7 +773,7 @@ fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb:
     };
     println!("I\tsieve_restore\tfound={}\tbytes={}\trestored={}\tms={}\tbegun_at={}", sieve_found.0, sieve_found.1, sieve_restored, sieve_read_ms, sieve_found.2);
     let split = store.open_nanos();
-    println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tcover={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.cover_loaded() as u8);
+    println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tfell_back={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.fell_back() as u8);
     let loaded = now_ns();
     let head = store.head().number;
     if head < roots.block() {
@@ -1086,7 +1086,7 @@ fn persist_step(run: &mut CoilRun) {
 fn coil_finish(run: &mut CoilRun) {
     print_run_stats(run);
     let stats = run.store.stats();
-    println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} journal_pages={} start_ms={} start_copy_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.journal_pages, stats.start_nanos / 1_000_000, stats.start_copy_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
+    println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} checkpoint_pages={} frozen_copies={} frozen_waits={} frozen_wait_ms={} start_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.checkpoint_pages, stats.frozen_copies, stats.frozen_waits, stats.frozen_wait_nanos / 1_000_000, stats.start_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
     run.store.checkpoint_settle().expect("coil checkpoint settle");
     let final_began = now_ns();
     run.store.checkpoint().expect("coil final checkpoint");
@@ -1094,9 +1094,6 @@ fn coil_finish(run: &mut CoilRun) {
     println!("F\theap\tsmall_mb={}\tlarge_mb={}\tidle_mb={}\treturned_mb={}", granary::reserved_bytes() >> 20, granary::held_bytes() >> 20, granary::idle_bytes() >> 20, granary::returned_bytes() >> 20);
     println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
     run.store.sync().expect("coil sync");
-    let cover_began = now_ns();
-    let cover = run.store.save_cover().expect("coil cover");
-    println!("F\tcover_saved\t{}\tms={}", cover as u8, (now_ns() - cover_began) / 1_000_000);
     let sieve_began = now_ns();
     let sieve_saved = run.store.save_sieve().expect("coil sieve save");
     println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
@@ -2550,11 +2547,6 @@ fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: Matc
     }
     metrics::committed(header, [run.phase[0], run.phase[1], run.phase[2]], matched.prebuilt, &run.store.stats());
     remember(run, header, *hash);
-    if earlier.is_empty() {
-        if let Err(error) = run.store.checkpoint_copy(2048) {
-            return Err(Stop::Node(format!("checkpoint copy {:?}", error)));
-        }
-    }
     let sieve_began = now_ns();
     let sieved = if !earlier.is_empty() && run.sieve_step > 0 {
         run.store.sieve_backfill()
@@ -3041,7 +3033,6 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
         };
         let block_hash = blocks.get(at).map_or_else(|| keccak::keccak256(header_rlp.as_slice()), |next| next.parent_hash);
         store.commit(&coil::BlockInfo { number: block.number, hash: block_hash, parent_hash: block.parent_hash }, &mut changes).expect("replay commit");
-        let _ = store.checkpoint_copy(2048);
         hashes.insert(block.number, block_hash);
         if let Some(check) = check.as_mut() {
             check.record(&diff);

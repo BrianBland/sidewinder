@@ -61,7 +61,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".cidx"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx"] {
         let name = coil::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -181,11 +181,11 @@ fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots
 
 fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool) -> Totals {
     remove_files(prefix);
-    let fd = open_pages(prefix, true).unwrap();
+    let pages = open_pages(prefix, true).unwrap();
     let arena = Arena::new(plan.dynamic_base());
     let mut importers = Vec::new();
-    importers.push(Importer::new(plan, &arena, fd, 1, 7, 64).unwrap());
-    importers.push(Importer::new(plan, &arena, fd, 1, 3, 16).unwrap());
+    importers.push(Importer::new(plan, &arena, &pages, 1, 7, 64).unwrap());
+    importers.push(Importer::new(plan, &arena, &pages, 1, 3, 16).unwrap());
     let order = [2u64, 0, 3, 1];
     let mut turn = 0usize;
     while turn < order.len() {
@@ -239,8 +239,8 @@ fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool
         assert!(sink.put(hash, code.as_slice()).unwrap());
     }
     let code_len = sink.finish().unwrap();
-    finalize(prefix, fd, plan, head, 1, totals.account_bytes, totals.small_bytes, code_len, arena.end(), spare.as_slice()).unwrap();
-    sys::file::close(fd).unwrap();
+    finalize(prefix, &pages, plan, head, 1, totals.account_bytes, totals.small_bytes, code_len, arena.end(), spare.as_slice()).unwrap();
+    sys::file::close(pages.fd).unwrap();
     totals
 }
 
@@ -481,9 +481,9 @@ fn rejects_unsorted_and_foreign_input() {
     let plan = Plan::new(pages_size(4), 17, 1).unwrap();
     let test_prefix = prefix(4);
     remove_files(test_prefix.as_slice());
-    let fd = open_pages(test_prefix.as_slice(), true).unwrap();
+    let pages = open_pages(test_prefix.as_slice(), true).unwrap();
     let arena = Arena::new(plan.dynamic_base());
-    let mut importer = Importer::new(&plan, &arena, fd, 1, 4, 16).unwrap();
+    let mut importer = Importer::new(&plan, &arena, &pages, 1, 4, 16).unwrap();
     let value = AccountValue::empty();
     let mut low = [0u8; 32];
     low[0] = 0x10;
@@ -511,7 +511,7 @@ fn rejects_unsorted_and_foreign_input() {
     assert_eq!(Plan::sized(2949 * 1000, 2376 * 100, 0), Plan { account_size: 63, small_size: 36, shard_bits: 0 });
     assert_eq!(Plan::sized(1, 1, 3), Plan { account_size: 31, small_size: 31, shard_bits: 3 });
     drop(importer);
-    sys::file::close(fd).unwrap();
+    sys::file::close(pages.fd).unwrap();
     remove_files(test_prefix.as_slice());
     let _ = EMPTY_STORAGE_ROOT;
 }

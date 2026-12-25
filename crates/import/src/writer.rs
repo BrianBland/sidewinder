@@ -1,8 +1,7 @@
-use crate::arena::{Arena, Chunk};
-use crate::{Error, from_coil};
+use crate::arena::{Arena, Chunk, Pages};
+use crate::Error;
 use coil::PAGE_SIZE;
 use coil::codec::compare;
-use coil::io::write_all;
 use coil::page;
 use coil::segment::Segment;
 
@@ -45,18 +44,18 @@ impl RangeWriter {
         self.segment
     }
 
-    fn close_overflow(&mut self, fd: i32, scratch: &mut [u8]) -> Result<(), Error> {
+    fn close_overflow(&mut self, pages: &Pages, scratch: &mut [u8]) -> Result<(), Error> {
         if self.overflow_id != 0 {
             let bytes = &mut scratch[0..PAGE_SIZE];
             page::seal(bytes);
-            from_coil(write_all(fd, bytes, self.overflow_id * PAGE_SIZE as u64))?;
+            pages.write(self.overflow_id, bytes)?;
             self.written_pages += 1;
             self.overflow_id = 0;
         }
         Ok(())
     }
 
-    fn flush_window(&mut self, fd: i32, scratch: &mut [u8]) -> Result<(), Error> {
+    fn flush_window(&mut self, pages: &Pages, scratch: &mut [u8]) -> Result<(), Error> {
         let count = (self.opened - self.window_first) as usize;
         if count == 0 {
             return Ok(());
@@ -66,17 +65,16 @@ impl RangeWriter {
             page::seal(&mut scratch[(index + 1) * PAGE_SIZE..(index + 2) * PAGE_SIZE]);
             index += 1;
         }
-        let offset = (self.segment.base + self.window_first) * PAGE_SIZE as u64;
-        from_coil(write_all(fd, &scratch[PAGE_SIZE..(count + 1) * PAGE_SIZE], offset))?;
+        pages.write(self.segment.base + self.window_first, &scratch[PAGE_SIZE..(count + 1) * PAGE_SIZE])?;
         self.written_pages += count as u64;
         self.window_first = self.opened;
         Ok(())
     }
 
-    fn open_bucket(&mut self, fd: i32, scratch: &mut [u8]) -> Result<(), Error> {
-        self.close_overflow(fd, scratch)?;
+    fn open_bucket(&mut self, pages: &Pages, scratch: &mut [u8]) -> Result<(), Error> {
+        self.close_overflow(pages, scratch)?;
         if self.opened - self.window_first == self.window_pages {
-            self.flush_window(fd, scratch)?;
+            self.flush_window(pages, scratch)?;
         }
         let slot = (self.opened - self.window_first) as usize + 1;
         let bytes = &mut scratch[slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE];
@@ -88,7 +86,7 @@ impl RangeWriter {
 
     pub fn push(
         &mut self,
-        fd: i32,
+        pages: &Pages,
         scratch: &mut [u8],
         chunk: &mut Chunk,
         arena: &Arena,
@@ -107,7 +105,7 @@ impl RangeWriter {
             return Err(Error::Coil(coil::Error::TooLarge));
         }
         while self.opened <= bucket {
-            self.open_bucket(fd, scratch)?;
+            self.open_bucket(pages, scratch)?;
         }
         self.last = *key;
         self.entries += 1;
@@ -121,7 +119,7 @@ impl RangeWriter {
             }
             let fresh = chunk.take(arena, 1);
             page::set_next(bytes, fresh);
-            self.close_overflow(fd, scratch)?;
+            self.close_overflow(pages, scratch)?;
             self.overflow_id = fresh;
             self.overflow_pages += 1;
         }
@@ -134,11 +132,11 @@ impl RangeWriter {
         Ok(())
     }
 
-    pub fn finish(&mut self, fd: i32, scratch: &mut [u8]) -> Result<(), Error> {
+    pub fn finish(&mut self, pages: &Pages, scratch: &mut [u8]) -> Result<(), Error> {
         while self.opened < self.end {
-            self.open_bucket(fd, scratch)?;
+            self.open_bucket(pages, scratch)?;
         }
-        self.close_overflow(fd, scratch)?;
-        self.flush_window(fd, scratch)
+        self.close_overflow(pages, scratch)?;
+        self.flush_window(pages, scratch)
     }
 }

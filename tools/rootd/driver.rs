@@ -125,7 +125,7 @@ fn open_store(prefix: &str, overlay: &str, pool_pages: usize) -> Store {
     } else {
         Store::open_overlay(prefix.as_bytes(), overlay.as_bytes(), store_config(pool_pages)).expect("open overlay")
     };
-    println!("store open {:.2}s layered_pages {}", started.elapsed().as_secs_f64(), store.layered_pages());
+    println!("store open {:.2}s pages {}", started.elapsed().as_secs_f64(), store.allocated_pages());
     store
 }
 
@@ -1262,7 +1262,7 @@ fn open_probe(args: &Args) {
     let elapsed = started.elapsed().as_secs_f64();
     println!("probes {} found {} code_bytes {} {:.1} us per probe", probes, found, code_bytes, elapsed * 1e6 / probes as f64);
     let stats = store.stats();
-    println!("page_reads {} code_reads {} layered_pages {}", stats.page_reads, stats.code_reads, store.layered_pages());
+    println!("page_reads {} code_reads {} pages {}", stats.page_reads, stats.code_reads, store.allocated_pages());
 }
 
 fn main() {

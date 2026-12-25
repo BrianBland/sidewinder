@@ -1,0 +1,79 @@
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr
+from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
+from Rattle.pagemap.specs use free_at
+from native.Bits use
+    bit_and-two-pow, test_bit, test_bit-bit_or, test_bit-bit_xor, test_bit-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.List use elements, get_elem?, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same, lengths, set
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The index of a word of the map fits every machine's `usize`.
+roomy : (size : PointerSize) → 2 ^ 25 ≤ 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]
+roomy bits32 = omega
+roomy bits64 = omega
+
+pub at-fits : (target : Target) (slot at : ℕ) → slot < 2147483648 → at ≡ (slot / 64) % address_space target
+    → at ≡ slot / 64
+at-fits target slot at small is = is ∙ mod-eq_of_lt (omega (small, roomy target.pointer_size))
+
+pub bit-is : (k bit : ℕ) → k < 64 → bit ≡ (1 * 2 ^ k) % 2 ^ 64 → bit ≡ 2 ^ k
+bit-is k bit small is = omega (is, two-pow-lt-two-pow k 64 small)
+
+pub mask-clear : (w k bit : ℕ) → bit ≡ 2 ^ k → bit_and w bit ≡ 0 → test_bit w k ≡ false
+mask-clear w k bit is none = grind (bit_and-two-pow k w, none, is, two-pow-pos k)
+
+pub mask-set : (w k bit : ℕ) → bit ≡ 2 ^ k → bit_and w bit ≢ 0 → test_bit w k ≡ true
+mask-set w k bit is some = grind (bit_and-two-pow k w, some, is)
+
+pub xor-same : (w k : ℕ) → test_bit w k ≡ true → test_bit (bit_xor w (2 ^ k)) k ≡ false
+xor-same w k held = grind (test_bit-bit_xor w (2 ^ k) k, test_bit-two-pow k k, held)
+
+pub xor-other : (w k j : ℕ) → j ≢ k → test_bit (bit_xor w (2 ^ k)) j ≡ test_bit w j
+xor-other w k j apart = grind (test_bit-bit_xor w (2 ^ k) j, test_bit-two-pow k j, apart)
+
+pub or-same : (w k : ℕ) → test_bit (bit_or w (2 ^ k)) k ≡ true
+or-same w k = grind (test_bit-bit_or w (2 ^ k) k, test_bit-two-pow k k)
+
+pub or-other : (w k j : ℕ) → j ≢ k → test_bit (bit_or w (2 ^ k)) j ≡ test_bit w j
+or-other w k j apart = grind (test_bit-bit_or w (2 ^ k) j, test_bit-two-pow k j, apart)
+
+pub held-at : (bits : List ℕ) (i w : ℕ) → get_elem? bits i ≡ Some w → get_or bits i 0 ≡ w
+held-at [] i w found = cc
+held-at (x ∷ xs) zero w found = cc
+held-at (x ∷ xs) (suc i) w found = held-at xs i w found
+
+pub inside : (bits : List ℕ) (i w : ℕ) → get_elem? bits i ≡ Some w → i < length bits
+inside bits i w found =
+    let cases : (i < length bits) ⊎ (length bits ≤ i) = omega in
+    elim cases [ inl lt ↦ lt | inr ge ↦ grind (found, get_elem?-eq-none bits ge) ]
+
+-- A word of the map is replaced: its slots read the new word.
+pub word-new : (bits : List ℕ) (i w v : ℕ) → get_elem? bits i ≡ Some w → get_or (set bits i v) i 0 ≡ v
+word-new bits i w v found = get_or-set_same bits i v 0 (inside bits i w found)
+
+pub free-same : (bits : List ℕ) (slot w v : ℕ) → get_elem? bits (slot / 64) ≡ Some w
+    → free_at (set bits (slot / 64) v) slot ≡ test_bit v (slot % 64)
+free-same bits slot w v found = ap (λ x. test_bit x (slot % 64)) (word-new bits (slot / 64) w v found)
+
+pub free-held : (bits : List ℕ) (slot w : ℕ) → get_elem? bits (slot / 64) ≡ Some w
+    → free_at bits slot ≡ test_bit w (slot % 64)
+free-held bits slot w found = ap (λ x. test_bit x (slot % 64)) (held-at bits (slot / 64) w found)
+
+-- The word of a slot is replaced by one that differs in that slot's bit alone: every other slot reads as before.
+pub free-other : (bits : List ℕ) (slot other w v : ℕ) → other ≢ slot → get_elem? bits (slot / 64) ≡ Some w
+    → ((j : ℕ) → j ≢ slot % 64 → test_bit v j ≡ test_bit w j)
+    → free_at (set bits (slot / 64) v) other ≡ free_at bits other
+free-other bits slot other w v apart found same =
+    let cases : (other / 64 ≡ slot / 64) ⊎ (other / 64 ≢ slot / 64) = omega in
+    elim cases
+      [ inl here ↦
+          let bit : other % 64 ≢ slot % 64 = omega (apart, here) in
+          let new : free_at (set bits (slot / 64) v) other ≡ test_bit v (other % 64) =
+                grind only (word-new bits (slot / 64) w v found, here) in
+          let old : free_at bits other ≡ test_bit w (other % 64) = grind only (held-at bits (slot / 64) w found, here) in
+          new ∙ same (other % 64) bit ∙ sym old
+      | inr there ↦ ap (λ x. test_bit x (other % 64)) (get_or-set-ne bits (slot / 64) (other / 64) v 0 (λ e. there (sym e)))
+      ]

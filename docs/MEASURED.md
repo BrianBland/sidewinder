@@ -64,9 +64,9 @@ Measurements of our own code, with their method, moved out of the status page on
 ## Store (`coil`, docs/STORE.md)
 
 - Density is 2-3x over the design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
-- The checkpoint start fsyncs (code, direct-written pages) run on the writer thread before the journal; writes can be paced (STORE.md).
-- Copy-on-write checkpoints and split-based growth are designed and staged (STORE.md).
-- Checkpoints run in the background by default (`Config.checkpoint_background`; driver `--sync-checkpoints` restores the old path): the main thread syncs the WAL, copies dirty frames into aligned staging and snapshots meta (free list + pending at snapshot); a thread seals and writes images -> journal -> in-place -> meta over its own io_uring while commits continue.
+- The checkpoint start fsyncs (log, code) run on the writer thread before the page writes; the writes are spread over the time to the next checkpoint (STORE.md).
+- Checkpoints are copy-on-write: each changed page is written once, to a free slot, and the last two checkpoints stay on disk (STORE.md, Checkpoints).
+- Checkpoints run in the background by default (`Config.checkpoint_background`; driver `--sync-checkpoints` restores the old path): the main thread freezes the dirty frames and snapshots meta (free list + pending at snapshot); a thread seals each page and writes it once from its frame, then the record, over its own io_uring while commits continue. A commit that changes a frozen page before its write copies that frame aside.
 - Frames re-dirtied in the window stay dirty (per-frame epoch); only pending frees older than the snapshot are released.
 - Backpressure joins at min(2x dirty threshold, pool/2).
 - A 65K-page checkpoint went from 1.75 s of commit stall to ~0 (2000 cold blocks: wall 22.6 -> 20.5 s).
@@ -76,7 +76,7 @@ Measurements of our own code, with their method, moved out of the status page on
 - Cold miss mix (2000 blocks): zero slots 36% of keys needing IO; top contracts' extents are multi-GB, so filters complete at the tip, not in catch-up benches.
 - Driver: --sieve-mb, --sieve-step, --sieve-toggle-s (A/B of answering, G-line tag sv).
 - Live A/B: once filters are built, misses 48 -> 15 per block, zero-slot misses 18 -> 3, exec 7-8.5 -> 5.3-5.5 ms; always on now.
-- Restart state (done): clean shutdown runs a final checkpoint, then writes `<overlay>.cover` (coverage bitmap tagged with checkpoint seq; open skips the FIEMAP/SEEK scan) and `<overlay>.sieve` (all sieve filters, 8 lanes, per-filter wide_sum, header last).
+- Restart state (done): clean shutdown runs a final checkpoint, then writes `<overlay>.sieve` (all sieve filters, 8 lanes, per-filter wide_sum, header last).
 - Both are consumed on load; the sieve image is restored only when the post-replay store lsn and head hash equal the saved ones, so a crash or rewind can never reuse filters that miss later inserts.
 - Warm manifest `<persist>.warm` (<= 256K resident pages) prefetches the hot set while rootd loads.
 

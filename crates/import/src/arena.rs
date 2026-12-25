@@ -1,3 +1,8 @@
+use crate::{Error, from_coil};
+use coil::PAGE_SIZE;
+use coil::io::write_all;
+use coil::map::{Live, PAGE_NUMBERS};
+use pagemap::number::MOST_SLOTS;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Arena {
@@ -52,5 +57,40 @@ impl Chunk {
         }
         self.next = 0;
         self.end = 0;
+    }
+}
+
+pub struct Pages {
+    pub fd: i32,
+    live: Live,
+    slots: AtomicU64,
+}
+
+impl Pages {
+    pub fn new(fd: i32) -> Result<Pages, Error> {
+        Ok(Pages { fd, live: from_coil(Live::new())?, slots: AtomicU64::new(1) })
+    }
+
+    pub fn write(&self, first: u64, bytes: &[u8]) -> Result<(), Error> {
+        let count = (bytes.len() / PAGE_SIZE) as u64;
+        let slot = self.slots.fetch_add(count, Ordering::SeqCst);
+        if first + count > PAGE_NUMBERS || slot + count > MOST_SLOTS {
+            return Err(Error::Coil(coil::Error::TooLarge));
+        }
+        from_coil(write_all(self.fd, bytes, slot * PAGE_SIZE as u64))?;
+        let mut step = 0u64;
+        while step < count {
+            self.live.store(first + step, (slot + step) as u32);
+            step += 1;
+        }
+        Ok(())
+    }
+
+    pub fn slots(&self) -> u64 {
+        self.slots.load(Ordering::SeqCst)
+    }
+
+    pub fn live(&self) -> &Live {
+        &self.live
     }
 }

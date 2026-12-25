@@ -10,7 +10,7 @@ use crate::merger::Merger;
 use crate::page;
 use crate::record;
 use crate::segment::Segment;
-use crate::store::{BlockInfo, Config, Pace, FAULT_IMAGES, FAULT_NONE, FAULT_IN_PLACE, FAULT_JOURNAL, FAULT_META, Store};
+use crate::store::{BlockInfo, Config, Pace, FAULT_COMMITTED, FAULT_FIXES, FAULT_FOLDED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_TABLE, FAULT_UNSYNCED, Store};
 use crate::view::Miss;
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,7 +74,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".frontier", ".base", ".cidx", ".cover", ".sieve", ".values"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".frontier", ".base", ".cidx", ".sieve", ".values"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -83,6 +83,12 @@ fn remove_files(prefix: &[u8]) {
         wal::remove_segment(prefix, seq);
         seq += 1;
     }
+}
+
+fn bare_table(fd: i32) -> Arc<crate::map::Shared> {
+    let mut free = pagemap::free::FreeMap::new();
+    free.extend(1);
+    Arc::new(crate::map::Shared::new(crate::map::Live::new().unwrap(), free, Vec::new(), fd, -1))
 }
 
 fn small_config() -> Config {
@@ -730,9 +736,9 @@ fn interrupted_checkpoints_recover_to_the_latest_block() {
 
 fn run_faults(seed: u64, first_tag: u32) {
     let mut tag = first_tag;
-    for fault in [FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
-        tag += 1;
-        let prefix = prefix(tag);
+    for (fault, older) in [FAULT_PAGES, FAULT_UNSYNCED, FAULT_RECORD, FAULT_STALE, FAULT_COMMITTED, FAULT_TABLE, FAULT_FIXES, FAULT_FOLDED].into_iter().flat_map(|fault| [(fault, false), (fault, true)]) {
+        tag += !older as u32;
+        let prefix = if older { fresh_prefix() } else { prefix(tag) };
         remove_files(prefix.as_slice());
         let universe = universe(seed ^ 9, 150);
         let mut rng = Rng(seed + fault as u64);
@@ -753,10 +759,15 @@ fn run_faults(seed: u64, first_tag: u32) {
         build_block(&mut rng, &mut model.clone(), &universe, &mut changes, 20);
         assert_eq!(store.commit(&block_info(number), &mut changes), Err(Error::Poisoned));
         drop(store);
-        let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+        let mut config = small_config();
+        config.older_generation = older;
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
         assert_eq!(store.lsn(), 26);
-        let expected_checkpoint = if fault == FAULT_IMAGES || fault == FAULT_JOURNAL { 18 } else { 26 };
-        assert_eq!(store.checkpoint_lsn(), expected_checkpoint);
+        let whole = fault == FAULT_COMMITTED || (older && fault == FAULT_STALE);
+        let expected_checkpoint = if whole && !older { 26 } else if whole || !older { 18 } else { 9 };
+        assert_eq!(store.checkpoint_lsn(), expected_checkpoint, "fault {} older {}", fault, older);
+        assert_eq!(store.fell_back(), older || fault == FAULT_STALE, "fault {}", fault);
+        assert_eq!(store.audit().twice, 0);
         check(&mut store, &model, &universe, &mut rng);
         while number <= 34 {
             build_block(&mut rng, &mut model, &universe, &mut changes, 20);
@@ -1031,6 +1042,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     let stats = store.stats();
     assert_eq!(stats.page_prefetches, distinct.len() as u64);
     assert_eq!(stats.page_reads, distinct.len() as u64);
+    assert_eq!(stats.table_loads, stats.page_reads);
     assert_eq!(stats.page_misses, 0);
     store.reset_stats();
     let mut pairs: Vec<([u8; 32], [u8; 32])> = Vec::new();
@@ -1332,7 +1344,7 @@ fn open_without_meta_fails_and_leaves_files_untouched() {
     sys::file::close(fd).unwrap();
     assert_eq!(got, 8192);
     assert!(back[..8192].iter().all(|byte| *byte == 0xA5));
-    for suffix in [".dwb", ".journal", ".meta", ".code"] {
+    for suffix in [".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code"] {
         let name = crate::io::path(prefix.as_slice(), suffix.as_bytes());
         assert!(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).is_err());
     }
@@ -1362,7 +1374,7 @@ fn file_digest(name: &[u8]) -> [u8; 32] {
 
 fn base_names(prefix: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    for suffix in [".pages", ".code", ".meta", ".journal", ".dwb"] {
+    for suffix in [".pages", ".code", ".meta", ".tab0", ".tab1", ".gen0", ".gen1"] {
         out.push(crate::io::path(prefix, suffix.as_bytes()));
     }
     let mut seq = 1u64;
@@ -1384,7 +1396,7 @@ fn set_mode(prefix: &[u8], mode: u32) {
 
 fn digest(prefix: &[u8]) -> Vec<[u8; 32]> {
     let mut out = Vec::new();
-    for suffix in [".pages", ".code", ".meta", ".journal", ".dwb"] {
+    for suffix in [".pages", ".code", ".meta", ".tab0", ".tab1", ".gen0", ".gen1"] {
         out.push(file_digest(crate::io::path(prefix, suffix.as_bytes()).as_slice()));
     }
     let mut seq = 1u64;
@@ -1463,7 +1475,7 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
         }
         number += 1;
     }
-    assert!(store.layered_pages() > 0);
+    assert!(store.audit().named > 0);
     drop(store);
     let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), quiet).unwrap();
     while number <= 712 {
@@ -1472,7 +1484,7 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
         number += 1;
     }
     assert!(store.dirty_pages() > 4);
-    assert_eq!(store.checkpoint_interrupted(FAULT_IN_PLACE), Err(Error::Injected));
+    assert_eq!(store.checkpoint_interrupted(FAULT_COMMITTED), Err(Error::Injected));
     drop(store);
     let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
     assert_eq!(store.lsn(), 712);
@@ -1512,7 +1524,10 @@ fn an_overlay_starts_after_a_power_cut_while_its_first_file_was_written() {
     store.checkpoint().unwrap();
     drop(store);
     let name = |prefix: &[u8], suffix: &str| format!("{}{}", std::str::from_utf8(prefix).unwrap(), suffix);
-    let whole = std::fs::read(name(&base, ".meta")).unwrap();
+    let first = fresh_prefix();
+    drop(Store::open_overlay(base.as_slice(), first.as_slice(), small_config()).unwrap());
+    let whole = std::fs::read(name(&first, ".base")).unwrap();
+    remove_files(first.as_slice());
     for left in [0, 40, whole.len() - 1] {
         let top = fresh_prefix();
         std::fs::write(name(&top, ".base"), &whole[..left]).unwrap();
@@ -1570,9 +1585,9 @@ fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faul
     }
     checkpoints += store.stats().checkpoints;
     assert!(checkpoints >= 10);
-    assert!(store.layered_pages() > 0);
+    assert!(store.audit().named > 0);
     drop(store);
-    for fault in [FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+    for fault in [FAULT_COMMITTED, FAULT_STALE, FAULT_RECORD] {
         let mut manual = background;
         manual.checkpoint_dirty_pages = 0;
         manual.pool_pages = 2048;
@@ -2942,7 +2957,7 @@ fn overlapped_searches_find_what_a_single_search_finds() {
     remove_files(path.as_slice());
     let name = crate::io::path(path.as_slice(), b".pages".as_slice());
     let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    let mut pool = crate::pool::Pool::new(fd, 512, 8, PageBacking::Base, false).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), 512, 8, PageBacking::Base, false).unwrap();
     let mut alloc = crate::alloc::Allocator::new();
     let _ = alloc.alloc(0);
     let mut rng = Rng(1012);
@@ -3125,7 +3140,7 @@ fn prefetched_ranges_scan_without_blocking_misses() {
 fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
     let seed = 0x5eed_bac6u64;
     let mut tag = 940u32;
-    for fault in [FAULT_NONE, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+    for fault in [FAULT_NONE, FAULT_PAGES, FAULT_UNSYNCED, FAULT_RECORD, FAULT_STALE, FAULT_COMMITTED, FAULT_TABLE, FAULT_FIXES, FAULT_FOLDED] {
         tag += 1;
         let prefix = prefix(tag);
         remove_files(prefix.as_slice());
@@ -3169,8 +3184,9 @@ fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
         drop(store);
         let mut store = Store::open(prefix.as_slice(), config).unwrap();
         assert_eq!(store.lsn(), 30);
-        let expected_checkpoint = if fault == FAULT_IMAGES || fault == FAULT_JOURNAL { 18 } else { 26 };
-        assert_eq!(store.checkpoint_lsn(), expected_checkpoint);
+        let expected_checkpoint = if fault == FAULT_NONE || fault == FAULT_COMMITTED { 26 } else { 18 };
+        assert_eq!(store.checkpoint_lsn(), expected_checkpoint, "fault {}", fault);
+        assert_eq!(store.fell_back(), fault == FAULT_STALE, "fault {}", fault);
         check(&mut store, &model, &universe, &mut rng);
         while number <= 38 {
             build_block(&mut rng, &mut model, &universe, &mut changes, 20);
@@ -3474,134 +3490,6 @@ fn wide_sum_changes_with_every_single_bit_flip_and_with_length() {
     for len in 0..=4096usize {
         assert!(seen.insert(crate::codec::wide_sum(&zeros[0..len])));
     }
-}
-
-#[test]
-fn fiemap_coverage_matches_seek_coverage_on_a_sparse_file() {
-    let mut rng = Rng(0xf1e3);
-    let count = 300_000u64;
-    let disk = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/var/tmp".to_string());
-    let mut paths = vec![format!("{}/coil-test-{}-sparse", disk, sys::thread::getpid()), format!("/tmp/coil-test-{}-sparse", sys::thread::getpid())];
-    for (index, name) in paths.drain(..).enumerate() {
-        let path = format!("{}\0", name).into_bytes();
-        let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
-        sys::file::ftruncate(fd, count * 4096).unwrap();
-        let page = [0x5au8; 4096];
-        let mut written = BTreeSet::new();
-        for _ in 0..3000 {
-            let first = rng.below(count - 40);
-            let long = rng.below(5) == 0;
-            let run = 1 + rng.below(if long { 40 } else { 2 });
-            for at in first..first + run {
-                sys::file::pwrite(fd, page.as_slice(), at * 4096).unwrap();
-                written.insert(at);
-            }
-        }
-        sys::file::pwrite(fd, page.as_slice(), (count - 1) * 4096).unwrap();
-        written.insert(count - 1);
-        let mut sought = Vec::new();
-        sought.resize(((count + 63) / 64) as usize, 0u64);
-        crate::store::sought_pages(fd, count, &mut sought).unwrap();
-        let mut found = Vec::new();
-        crate::store::data_pages(fd, count, &mut found).unwrap();
-        assert!(found == sought);
-        let mut mapped = Vec::new();
-        mapped.resize(((count + 63) / 64) as usize, 0u64);
-        let supported = crate::store::mapped_pages(fd, count, &mut mapped);
-        if index == 0 {
-            assert!(supported);
-            assert!(mapped == sought);
-        }
-        for at in written.iter() {
-            assert!(sought[(*at >> 6) as usize] & (1u64 << (*at & 63)) != 0);
-        }
-        let marked: u64 = sought.iter().map(|word| word.count_ones() as u64).sum();
-        assert!(marked >= written.len() as u64 && marked < written.len() as u64 * 2 + 4096);
-        sys::file::close(fd).unwrap();
-        sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
-    }
-}
-
-#[test]
-fn saved_overlay_coverage_reopens_without_a_scan_only_when_it_matches_the_checkpoint() {
-    let base = prefix(990);
-    let top = prefix(991);
-    remove_files(base.as_slice());
-    remove_files(top.as_slice());
-    let universe = universe(0xc0e5, 300);
-    let mut rng = Rng(9901);
-    let mut model = empty_model();
-    let mut changes = ChangeSet::new();
-    let config = small_config();
-    let mut store = Store::create(base.as_slice(), config).unwrap();
-    let mut number = 1u64;
-    while number <= 150 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
-    store.checkpoint().unwrap();
-    drop(store);
-    set_mode(base.as_slice(), 0o444);
-    let cover = crate::io::path(top.as_slice(), b".cover");
-    let cover_name = std::str::from_utf8(&cover[0..cover.len() - 1]).unwrap().to_string();
-    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
-    assert!(!store.cover_loaded());
-    while number <= 260 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
-    assert!(store.dirty_pages() > 0);
-    assert!(!store.save_cover().unwrap());
-    store.checkpoint().unwrap();
-    assert!(store.save_cover().unwrap());
-    let covered = store.layered_pages();
-    assert!(covered > 0);
-    drop(store);
-    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
-    assert!(store.cover_loaded());
-    assert_eq!(store.layered_pages(), covered);
-    assert_eq!(std::fs::metadata(&cover_name).unwrap().len(), 0);
-    check(&mut store, &model, &universe, &mut rng);
-    drop(store);
-    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
-    assert!(!store.cover_loaded());
-    assert_eq!(store.layered_pages(), covered);
-    assert!(store.save_cover().unwrap());
-    drop(store);
-    let saved = std::fs::read(&cover_name).unwrap();
-    for at in [9usize, 33, saved.len() - 1] {
-        let mut damaged = saved.clone();
-        damaged[at] ^= 0x10;
-        std::fs::write(&cover_name, &damaged).unwrap();
-        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
-        assert!(!store.cover_loaded());
-        assert_eq!(store.layered_pages(), covered);
-        check(&mut store, &model, &universe, &mut rng);
-        drop(store);
-    }
-    std::fs::write(&cover_name, &saved).unwrap();
-    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
-    assert!(store.cover_loaded());
-    while number <= 420 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 80);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
-    store.checkpoint().unwrap();
-    let grown = store.layered_pages();
-    assert!(grown > covered);
-    drop(store);
-    std::fs::write(&cover_name, &saved).unwrap();
-    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
-    assert!(!store.cover_loaded());
-    assert_eq!(store.layered_pages(), grown);
-    check(&mut store, &model, &universe, &mut rng);
-    drop(store);
-    set_mode(base.as_slice(), 0o644);
-    remove_files(base.as_slice());
-    remove_files(top.as_slice());
 }
 
 fn sieve_build_all(store: &mut Store, addresses: &[[u8; 20]], span: u64) {
@@ -4027,7 +3915,7 @@ fn a_checkpoint_beside_a_pace(rate: u64, stride: bool) {
     store.checkpoint_settle().unwrap();
     let spent = sys::time::monotonic_nanos() - began;
     let written = store.stats().page_writes - dirty;
-    assert!(written >= 64);
+    assert!(written >= 32);
     let due = written as u128 * PAGE_SIZE as u128 * 1_000_000_000 / rate as u128;
     assert!(if stride { (spent as u128) < due / 2 } else { spent as u128 >= due * 9 / 10 });
     drop(store);
@@ -4088,7 +3976,7 @@ fn a_checkpoint_writes_only_while_nobody_reads_and_never_holds_up_its_join() {
     let mut rng = Rng(19);
     let mut model = empty_model();
     let mut changes = ChangeSet::new();
-    let suffixes = [".pages", ".dwb", ".journal", ".meta"];
+    let suffixes = [".pages", ".tab0", ".tab1", ".gen0", ".gen1"];
     let mut number = 1u64;
     for joined in [false, true] {
         for _ in 0..20 {
@@ -4099,7 +3987,6 @@ fn a_checkpoint_writes_only_while_nobody_reads_and_never_holds_up_its_join() {
         let before = suffixes.map(|suffix| file_bytes(prefix.as_slice(), suffix.as_bytes()));
         let reading = store.lull().read();
         store.checkpoint_background().unwrap();
-        store.checkpoint_copy(usize::MAX).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(suffixes.map(|suffix| file_bytes(prefix.as_slice(), suffix.as_bytes())) == before);
         if joined {
@@ -4427,22 +4314,45 @@ fn saved_values_answer_without_reads_and_only_for_the_state_they_were_saved_at()
     remove_files(prefix.as_slice());
 }
 
-fn check_frozen_pages(tag: u32, rest: impl FnOnce(&mut crate::pool::Pool) -> usize) {
+fn check_frozen_pages(tag: u32, beside: bool) {
     let name = prefix(tag);
     let mut path = name.clone();
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(fd, 1024, 8, PageBacking::Base, false).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), 1024, 8, PageBacking::Base, false).unwrap();
     let pages: Vec<u64> = (0..1000u64).map(|index| (index * 7919) % 5003 + 1).collect();
     for page in pages.iter() {
         let frame = pool.create(*page).unwrap();
         pool.page_mut(frame).fill(*page as u8);
     }
-    let (epoch, frames, ids) = pool.freeze_dirty(Vec::new());
+    let (epoch, frames, frozen) = pool.freeze_dirty();
     let mut sorted = pages.clone();
     sorted.sort_unstable();
-    assert_eq!(ids, sorted);
-    assert_eq!(pool.copy_frozen(5), 995);
+    assert_eq!(frozen.ids, sorted);
+    let ids = sorted;
+    let seen = |at: usize| {
+        let image = unsafe { std::slice::from_raw_parts(frozen.claim(at) as *const u8, PAGE_SIZE) };
+        assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
+        frozen.done(at);
+    };
+    for at in 0..5 {
+        seen(at);
+    }
+    let writer = if beside {
+        let (frozen, ids) = (Arc::clone(&frozen), ids.clone());
+        Some(std::thread::spawn(move || {
+            for at in 5..ids.len() {
+                let image = unsafe { std::slice::from_raw_parts(frozen.claim(at) as *const u8, PAGE_SIZE) };
+                assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
+                if at % 16 == 0 {
+                    std::thread::yield_now();
+                }
+                frozen.done(at);
+            }
+        }))
+    } else {
+        None
+    };
     let changed = pool.fetch(ids[20]).unwrap();
     pool.page_mut(changed).fill(0xee);
     pool.page_mut(changed).fill(0xed);
@@ -4453,28 +4363,40 @@ fn check_frozen_pages(tag: u32, rest: impl FnOnce(&mut crate::pool::Pool) -> usi
     pool.page_mut(again).fill(0xeb);
     let _ = pool.create(ids[23]).unwrap();
     pool.discard(ids[2]).unwrap();
-    assert_eq!(rest(&mut pool), 0);
-    let (staging, base) = pool.take_frozen();
-    for (slot, page) in ids.iter().enumerate() {
-        let copy = &staging[base + slot * PAGE_SIZE..base + (slot + 1) * PAGE_SIZE];
-        assert!(copy.iter().all(|byte| *byte == *page as u8), "page {}", page);
+    for round in 0..3u64 {
+        for at in (30 + round as usize..ids.len()).step_by(7) {
+            let frame = pool.fetch(ids[at]).unwrap();
+            pool.page_mut(frame).fill(0xd0 + round as u8);
+        }
     }
+    match writer {
+        Some(writer) => writer.join().unwrap(),
+        None => {
+            for at in 5..ids.len() {
+                seen(at);
+            }
+            assert_eq!(frozen.copies.load(Ordering::Relaxed), 4 + (30..ids.len()).step_by(7).count() as u64 + (31..ids.len()).step_by(7).count() as u64 + (32..ids.len()).step_by(7).count() as u64);
+        }
+    }
+    frozen.settle();
+    pool.thawed();
     pool.clean_before(frames.as_slice(), epoch);
-    assert_eq!(pool.dirty_pages(), 3);
+    assert_eq!(pool.dirty_pages(), 3 + (30..ids.len()).step_by(7).count() + (31..ids.len()).step_by(7).count() + (32..ids.len()).step_by(7).count());
+    assert!(pool.stats.frozen_copies > 0);
     drop(pool);
     let _ = sys::file::close(fd);
     let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
 }
 
 #[test]
-fn pages_changed_dropped_or_replaced_while_a_checkpoint_copies_are_kept_as_they_were() {
-    check_frozen_pages(1810, |pool| pool.copy_frozen(usize::MAX));
+fn pages_changed_dropped_or_replaced_while_a_checkpoint_writes_are_written_as_they_were() {
+    check_frozen_pages(1810, false);
 }
 
 #[test]
-fn threads_that_share_a_checkpoint_copy_keep_the_same_pages() {
-    check_frozen_pages(1811, |pool| pool.copy_all_frozen(1));
-    check_frozen_pages(1812, |pool| pool.copy_all_frozen(3));
+fn a_writer_beside_the_changes_takes_every_page_as_it_was_frozen() {
+    check_frozen_pages(1811, true);
+    check_frozen_pages(1812, true);
 }
 
 struct Town {
@@ -4820,10 +4742,9 @@ fn snapshot_reads_are_exact(background: bool) {
     })));
 
     let stop = Arc::new(AtomicBool::new(false));
-    let unsettled = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
     for _ in 0..4 {
-        let (reader, shared, stop, unsettled) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop), Arc::clone(&unsettled));
+        let (reader, shared, stop) = (Arc::clone(&reader), Arc::clone(&shared), Arc::clone(&stop));
         handles.push(std::thread::spawn(move || {
             let mut reads = 0u64;
             let mut code = Vec::new();
@@ -4852,7 +4773,6 @@ fn snapshot_reads_are_exact(background: bool) {
                     Glance::Superseded => continue,
                 }
                 reads += 1;
-                unsettled.fetch_add(!state.settled as u64, Ordering::Relaxed);
             }
             reads
         }));
@@ -4866,7 +4786,6 @@ fn snapshot_reads_are_exact(background: bool) {
     for handle in handles {
         assert!(handle.join().unwrap() > 0);
     }
-    assert!(!background || unsettled.load(Ordering::Relaxed) > 0);
     let last = Arc::clone(&*shared.read().unwrap());
     assert_eq!(last.lsn, store.lsn());
     assert_eq!(reader.slot(&last, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(102)));
@@ -5754,7 +5673,7 @@ fn every_key_is_read_while_four_threads_write_beside_a_moving_front() {
 
 #[test]
 fn a_checkpoint_cut_at_any_stage_while_fronts_move_loses_no_key() {
-    for fault in [FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+    for fault in [FAULT_PAGES, FAULT_UNSYNCED, FAULT_RECORD, FAULT_STALE, FAULT_COMMITTED] {
         let prefix = fresh_prefix();
         remove_files(prefix.as_slice());
         let mut rng = Rng(0xc07 + fault as u64);
@@ -6089,10 +6008,10 @@ fn a_store_of_a_format_before_is_refused_whole_and_as_a_base() {
         assert!(matches!(Store::index_code(before.as_slice()), Err(Error::OldStoreSyncOrImportAgain)));
         assert!(matches!(Store::create(before.as_slice(), small_config()), Err(Error::Exists)));
         assert_eq!(std::fs::read(name(&before, ".meta")).unwrap(), meta);
-        for suffix in [".pages", ".dwb", ".journal", ".code", ".cidx"] {
+        for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".code", ".cidx"] {
             assert!(std::fs::metadata(name(&before, suffix)).is_err(), "{}", suffix);
         }
-        for suffix in [".meta", ".pages", ".dwb", ".journal", ".code", ".base", ".cover"] {
+        for suffix in [".meta", ".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".code", ".base"] {
             assert!(std::fs::metadata(name(&top, suffix)).is_err(), "{}", suffix);
         }
         let mut store = Store::create(top.as_slice(), small_config()).unwrap();
@@ -6490,7 +6409,7 @@ fn a_move_between_homes_survives_a_crash_at_every_write_of_its_checkpoint_and_a_
     let mut tag = 7300u32;
     for from in 0..4 {
         for to in 0..4 {
-            for fault in [FAULT_NONE, FAULT_IMAGES, FAULT_IN_PLACE, FAULT_META, FAULT_JOURNAL] {
+            for fault in [FAULT_NONE, FAULT_PAGES, FAULT_UNSYNCED, FAULT_RECORD, FAULT_STALE, FAULT_COMMITTED] {
                 tag += 1;
                 let path = prefix(tag);
                 remove_files(path.as_slice());
@@ -6592,7 +6511,7 @@ fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
     let mut path = prefix(1813);
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(fd, 512, 8, PageBacking::Base, false).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), 512, 8, PageBacking::Base, false).unwrap();
     for page in 1..=400u64 {
         let frame = pool.create(page).unwrap();
         crate::page::init(pool.raw_mut(frame), crate::page::KIND_SLOT, 0, page);
@@ -6601,7 +6520,11 @@ fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
     }
     let mut frames = Vec::new();
     pool.collect_dirty(&mut frames);
-    pool.write_frames(fd, frames.as_slice(), None).unwrap();
+    for frame in frames.iter() {
+        let page = pool.page_id(*frame as usize);
+        crate::io::write_all(fd, pool.page(*frame as usize), page * PAGE_SIZE as u64).unwrap();
+        pool.shared().lay(page, page, 1, 0).unwrap();
+    }
     pool.clean(frames.as_slice());
     let mut rng = Rng(1813);
     let mut ids: Vec<u64> = (1..=400).collect();
@@ -6746,4 +6669,435 @@ fn a_front_asks_for_the_overflow_pages_before_it_reaches_them() {
     }
     drop(store);
     remove_files(&path);
+}
+
+fn table_of(store: &Store) -> BTreeMap<u64, u32> {
+    let mut words = BTreeMap::new();
+    store.shared().live.each_word(0, crate::map::PAGE_NUMBERS, |page, word| {
+        if word != 0 {
+            words.insert(page, word);
+        }
+    });
+    words
+}
+
+fn slot_of(file: &[u8], slot: u64) -> &[u8] {
+    &file[slot as usize * PAGE_SIZE..(slot as usize + 1) * PAGE_SIZE]
+}
+
+fn overwrite(prefix: &[u8], suffix: &[u8], at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let name = crate::io::path(prefix, suffix);
+    let file = std::fs::OpenOptions::new().write(true).open(std::str::from_utf8(&name[..name.len() - 1]).unwrap()).unwrap();
+    file.write_all_at(bytes, at).unwrap();
+    file.sync_all().unwrap();
+}
+
+fn commit_some(store: &mut Store, rng: &mut Rng, model: &mut Model, universe: &Universe, number: &mut u64, blocks: u64) {
+    let mut changes = ChangeSet::new();
+    let end = *number + blocks;
+    while *number < end {
+        build_block(rng, model, universe, &mut changes, 20);
+        store.commit(&block_info(*number), &mut changes).unwrap();
+        *number += 1;
+    }
+}
+
+fn whole_audit(store: &Store) -> crate::map::Audit {
+    let audit = store.audit();
+    assert_eq!(audit.twice, 0, "{:?}", audit);
+    assert_eq!(audit.named + audit.free + audit.quarantined + audit.granted, audit.slots - 1, "{:?}", audit);
+    audit
+}
+
+#[test]
+fn no_write_lands_on_a_slot_that_one_of_the_last_two_generations_names() {
+    for fold in [0u64, 1] {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let mut config = small_config();
+        config.fold_bytes = fold;
+        let universe = universe(71, 300);
+        let mut rng = Rng(1701 + fold);
+        let mut model = empty_model();
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut tables: Vec<BTreeMap<u64, u32>> = Vec::new();
+        let mut file: Vec<u8> = Vec::new();
+        let mut number = 1u64;
+        let mut checked = 0u64;
+        let mut reused = 0u64;
+        for round in 0u64..36 {
+            commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 4);
+            let fault = if round % 4 == 3 { 1 + (round / 4 % crate::store::FAULTS as u64) as u8 } else { FAULT_NONE };
+            if fault == FAULT_NONE {
+                store.checkpoint().unwrap();
+            } else {
+                assert_eq!(store.checkpoint_interrupted(fault), Err(Error::Injected));
+                reused += store.stats().checkpoint_reused;
+                drop(store);
+                store = Store::open(prefix.as_slice(), config).unwrap();
+            }
+            let now = file_bytes(prefix.as_slice(), b".pages");
+            for at in tables.len().saturating_sub(2)..tables.len() {
+                for (page, word) in tables[at].iter() {
+                    if at + 1 < tables.len() && !tables[at + 1].contains_key(page) {
+                        continue;
+                    }
+                    let slot = pagemap::number::own_slot(*word);
+                    assert!(slot != 0 && slot_of(now.as_slice(), slot) == slot_of(file.as_slice(), slot), "round {} fault {} page {} slot {}", round, fault, page, slot);
+                    checked += 1;
+                }
+            }
+            if fault != FAULT_NONE {
+                tables.clear();
+                store.checkpoint().unwrap();
+            }
+            tables.push(table_of(&store));
+            file = file_bytes(prefix.as_slice(), b".pages");
+        }
+        reused += store.stats().checkpoint_reused;
+        assert!(checked > 1000 && reused > 100, "{} {}", checked, reused);
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+}
+
+#[test]
+fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_are_refused() {
+    for case in 0..4 {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let config = small_config();
+        let universe = universe(73, 200);
+        let mut rng = Rng(1900 + case);
+        let mut model = empty_model();
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut number = 1u64;
+        let first = table_of(&store);
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 8);
+        store.checkpoint().unwrap();
+        let second = table_of(&store);
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 8);
+        let (epoch, _, records, end) = store.generation();
+        assert_eq!((epoch, records), (0, 2));
+        store.checkpoint().unwrap();
+        let third = table_of(&store);
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 6);
+        drop(store);
+        let newest = third.iter().find(|(page, word)| second.get(*page) != Some(*word)).map(|(_, word)| pagemap::number::own_slot(*word)).unwrap();
+        let before = second.iter().find(|(page, word)| first.get(*page) != Some(*word)).map(|(_, word)| pagemap::number::own_slot(*word)).unwrap();
+        let record = file_bytes(prefix.as_slice(), b".gen0");
+        assert!(record.len() as u64 > end + 200);
+        match case {
+            0 => overwrite(prefix.as_slice(), b".pages", newest * PAGE_SIZE as u64, &[0u8; PAGE_SIZE]),
+            1 => overwrite(prefix.as_slice(), b".gen0", end + 100, &[record[end as usize + 100] ^ 1]),
+            2 => {
+                let name = crate::io::path(prefix.as_slice(), b".gen0");
+                let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
+                sys::file::ftruncate(fd, end + 70).unwrap();
+                sys::file::close(fd).unwrap();
+            }
+            _ => {
+                overwrite(prefix.as_slice(), b".pages", newest * PAGE_SIZE as u64 + 900, &[0x5au8; 8]);
+                overwrite(prefix.as_slice(), b".pages", before * PAGE_SIZE as u64 + 900, &[0x5au8; 8]);
+            }
+        }
+        if case == 3 {
+            assert_eq!(Store::open(prefix.as_slice(), config).err(), Some(Error::Corrupt(crate::io::CORRUPT_META)));
+            assert_eq!(file_bytes(prefix.as_slice(), b".gen0"), record);
+            remove_files(prefix.as_slice());
+            continue;
+        }
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        assert_eq!(store.fell_back(), case == 0, "case {}", case);
+        assert_eq!((store.lsn(), store.checkpoint_lsn()), (22, 8), "case {}", case);
+        assert_eq!(store.generation().3, end);
+        check(&mut store, &model, &universe, &mut rng);
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 5);
+        store.checkpoint().unwrap();
+        whole_audit(&store);
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        assert!(!store.fell_back());
+        assert_eq!(store.checkpoint_lsn(), 27);
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+}
+
+#[test]
+fn every_slot_has_one_owner_and_the_table_reads_back_word_for_word() {
+    for fold in [0u64, 1] {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let mut config = small_config();
+        config.fold_bytes = fold;
+        let universe = universe(79, 300);
+        let mut rng = Rng(2100 + fold);
+        let mut model = empty_model();
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut number = 1u64;
+        let mut folds = 0u64;
+        for round in 0u64..30 {
+            commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 3);
+            store.checkpoint().unwrap();
+            let audit = whole_audit(&store);
+            let (_, _, records, end) = store.generation();
+            if fold == 1 {
+                assert!(records <= 2 && end <= 2 * 16 * PAGE_SIZE as u64, "{} {}", records, end);
+            }
+            if round % 3 == 2 {
+                let table = table_of(&store);
+                let generation = store.generation();
+                folds += store.stats().folds;
+                drop(store);
+                store = Store::open(prefix.as_slice(), config).unwrap();
+                assert!(table_of(&store) == table, "round {}", round);
+                assert_eq!(store.generation(), generation);
+                assert_eq!(whole_audit(&store), audit);
+                assert!(!store.fell_back());
+            }
+        }
+        assert!(if fold == 1 { folds >= 10 } else { folds == 0 }, "{}", folds);
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+}
+
+#[test]
+fn a_checkpoint_without_room_fails_before_its_first_write() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let config = small_config();
+    let universe = universe(83, 200);
+    let mut rng = Rng(2300);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 10);
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut tight = config;
+    tight.spare_bytes = u64::MAX / 2;
+    let mut store = Store::open(prefix.as_slice(), tight).unwrap();
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 10);
+    let files = [file_bytes(prefix.as_slice(), b".pages"), file_bytes(prefix.as_slice(), b".gen0"), file_bytes(prefix.as_slice(), b".tab0")];
+    assert_eq!(store.checkpoint(), Err(Error::Full));
+    assert!(files == [file_bytes(prefix.as_slice(), b".pages"), file_bytes(prefix.as_slice(), b".gen0"), file_bytes(prefix.as_slice(), b".tab0")]);
+    assert_eq!(store.checkpoint(), Err(Error::Poisoned));
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!((store.lsn(), store.checkpoint_lsn()), (20, 10));
+    check(&mut store, &model, &universe, &mut rng);
+    store.checkpoint().unwrap();
+    whole_audit(&store);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_checkpoint_syncs_its_pages_before_its_record_and_nothing_more() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.fold_bytes = 1 << 30;
+    let universe = universe(97, 200);
+    let mut rng = Rng(2700);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    let mut round = 0;
+    while round < 3 {
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 6);
+        store.sync().unwrap();
+        let before = store.stats();
+        store.checkpoint().unwrap();
+        let after = store.stats();
+        assert!(after.checkpoint_pages > before.checkpoint_pages);
+        assert_eq!(after.checkpoint_syncs - before.checkpoint_syncs, 2);
+        round += 1;
+    }
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn the_log_since_the_checkpoint_before_stays_for_a_fallback() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.wal_segment_bytes = 4 << 10;
+    let universe = universe(101, 200);
+    let mut rng = Rng(2900);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    let mut round = 0;
+    while round < 4 {
+        let (first, _) = store.wal_position();
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 12);
+        assert!(store.wal_position().0 > first + 1);
+        store.checkpoint().unwrap();
+        round += 1;
+    }
+    drop(store);
+    let mut older = config;
+    older.older_generation = true;
+    let mut store = Store::open(prefix.as_slice(), older).unwrap();
+    assert!(store.fell_back());
+    assert_eq!((store.lsn(), store.checkpoint_lsn()), (48, 36));
+    check(&mut store, &model, &universe, &mut rng);
+    whole_audit(&store);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_reader_of_the_checkpoint_before_still_reads_what_that_checkpoint_held() {
+    use crate::snapshot::Glance;
+    use std::sync::{Arc, Mutex};
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    store.commit(&block_info(1), &mut fleet_block(1, 1)).unwrap();
+    store.checkpoint().unwrap();
+    let (reader, first) = store.snapshot().unwrap();
+    let states = Arc::new(Mutex::new(vec![Arc::new(first)]));
+    let seen = Arc::clone(&states);
+    let code = Arc::new(reader);
+    let hook_reader = Arc::clone(&code);
+    store.set_checkpoint_hook(Some(Arc::new(move |event| {
+        if let crate::CheckpointEvent::Starting(state) = event {
+            hook_reader.advance_code(state.code_len).unwrap();
+            seen.lock().unwrap().push(Arc::new(state.settle()));
+        }
+    })));
+    for block in 2..=6u64 {
+        store.commit(&block_info(block), &mut fleet_block(block, 1)).unwrap();
+        store.checkpoint().unwrap();
+        let states = states.lock().unwrap();
+        assert_eq!(states.len() as u64, block);
+        let newest = &states[block as usize - 1];
+        let before = &states[block as usize - 2];
+        assert_eq!(code.slot(newest, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(42 + block)));
+        assert_eq!(code.slot(before, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(41 + block)));
+        match code.account(before, &[0x11u8; 20]).unwrap() {
+            Glance::Ready(Some(account)) => assert_eq!(account.balance, U256::from_u64(999 + block)),
+            _ => panic!("the account of the checkpoint before is gone"),
+        }
+        if block > 2 {
+            match code.slot(&states[block as usize - 3], &[0x11u8; 20], &sieve_slot(1)).unwrap() {
+                Glance::Ready(value) => assert_eq!(value, U256::from_u64(40 + block)),
+                Glance::Superseded => {}
+            }
+        }
+    }
+    let side = |address: &[u8; 20]| keccak::keccak256(address.as_slice())[0] >> 7;
+    let one = [0x51u8; 20];
+    let mut other = [0x52u8; 20];
+    while side(&other) == side(&one) {
+        other[0] += 1;
+    }
+    let holding = |balance: u64| AccountValue { nonce: 1, balance: U256::from_u64(balance), code_hash: EMPTY_CODE_HASH, storage_root: EMPTY_STORAGE_ROOT };
+    for (block, changed) in [(7u64, [true, true]), (8, [false, true]), (9, [true, false])] {
+        let mut changes = ChangeSet::new();
+        if changed[0] {
+            changes.set_account(&one, &holding(block));
+        }
+        if changed[1] {
+            changes.set_account(&other, &holding(block));
+        }
+        store.commit(&block_info(block), &mut changes).unwrap();
+        store.checkpoint().unwrap();
+    }
+    let states = states.lock().unwrap();
+    assert_eq!(states.len(), 9);
+    assert_eq!(code.account(&states[7], &one).unwrap(), Glance::Ready(Some(holding(7))));
+    assert_eq!(code.account(&states[7], &other).unwrap(), Glance::Ready(Some(holding(8))));
+    assert_eq!(code.account(&states[8], &one).unwrap(), Glance::Ready(Some(holding(9))));
+    drop(states);
+    drop(code);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_lens_goes_back_while_a_checkpoint_writes() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.checkpoint_background = true;
+    config.checkpoint_pace = Pace { bytes_per_second: 64 << 10, depth: 1 };
+    let universe = universe(89, 300);
+    let mut rng = Rng(2500);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 30);
+    store.checkpoint_background().unwrap();
+    let lens = store.lend().unwrap();
+    drop(lens);
+    assert_eq!(store.recall(), Ok(()));
+    assert_eq!(store.stats().background_checkpoints, 0);
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 3);
+    store.checkpoint_settle().unwrap();
+    assert_eq!(store.stats().background_checkpoints, 1);
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_checkpoint_spreads_its_writes_over_a_share_of_the_interval_until_someone_waits() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.checkpoint_background = true;
+    config.checkpoint_spread = 50;
+    let universe = universe(97, 300);
+    let mut rng = Rng(2700);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    let mut spent = [0u64; 3];
+    let mut interval = 0u64;
+    for round in 0..3 {
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 30);
+        let began = sys::time::monotonic_nanos();
+        let before = store.stats().background_checkpoint_nanos;
+        store.checkpoint_background().unwrap();
+        if round == 1 {
+            interval = began;
+            while spent[1] == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(sys::time::monotonic_nanos() - began < 20_000_000_000);
+                if store.checkpoint_idle() {
+                    store.checkpoint_settle().unwrap();
+                    spent[1] = store.stats().background_checkpoint_nanos - before;
+                }
+            }
+        } else {
+            if round == 2 {
+                interval = began - interval;
+            }
+            store.checkpoint_settle().unwrap();
+            spent[round] = store.stats().background_checkpoint_nanos - before;
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    assert!(spent[1] >= 250_000_000, "{:?}", spent);
+    assert!(interval >= 600_000_000 && spent[2] < interval / 4, "{:?} {}", spent, interval);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
 }

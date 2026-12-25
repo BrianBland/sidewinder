@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pagemap.crate.given use
+    free-impl-FreeMap-clear_run-given, free-impl-FreeMap-pad-given, free-impl-FreeMap-take_run-given, place-assign-given
+from Rattle.pagemap.specs use Assigned, Run, free_at
+from RattleGenerated.Prelude use false, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub free-impl-FreeMap-pad {𝓁} : free-impl-FreeMap-pad-given {𝓁, _}
+free-impl-FreeMap-pad = record {
+  grow = λ now. ((s : ℕ) → free_at now.self.old.bits s ≡ free_at now.args.self.old.bits s)
+      × (now.self.old.slots ≡ now.args.self.old.slots) × (now.self.old.free ≡ now.args.self.old.free);
+}
+
+abbrev pub place-assign {𝓁} : place-assign-given {𝓁, _}
+place-assign = record {
+  place = λ now. (now.index ≤ length now.pages.now)
+      × Assigned now.args.map.old.bits now.args.map.old.slots now.args.out.old now.index now.map.old.bits now.map.old.slots
+          now.out.old;
+}
+
+abbrev pub free-impl-FreeMap-take_run {𝓁} : free-impl-FreeMap-take_run-given {𝓁, _}
+free-impl-FreeMap-take_run = record {
+  each = λ now. (now.args.first ≤ now.slot) × (now.slot ≤ now.end) × (now.end ≡ now.args.first + now.args.count)
+      × (now.self.old.slots ≡ now.args.self.old.slots)
+      × Run now.args.self.old.bits now.self.old.bits now.self.old.slots now.args.first now.slot;
+}
+
+abbrev pub free-impl-FreeMap-clear_run {𝓁} : free-impl-FreeMap-clear_run-given {𝓁, _}
+free-impl-FreeMap-clear_run = record {
+  each = λ now. (now.args.first ≤ now.slot) × (now.end ≡ now.args.first + now.args.count)
+      × (now.self.old.slots ≡ now.args.self.old.slots)
+      × ((s : ℕ) → free_at now.self.old.bits s ≡ true → free_at now.args.self.old.bits s ≡ true)
+      × (now.end ≤ now.self.old.slots → now.end ≤ 2147483648 → (s : ℕ) → now.args.first ≤ s → s < now.slot
+          → free_at now.self.old.bits s ≡ false);
+}

@@ -148,11 +148,14 @@ impl Sower {
 }
 
 pub(crate) struct Batch {
-    sources: Vec<i32>,
+    sources: Vec<(i32, u64)>,
     held: Vec<u8>,
     segment: Segment,
     lsn: u64,
 }
+
+const HELD: i32 = -1;
+const NOWHERE: i32 = -2;
 
 impl Batch {
     pub fn capture(pool: &Pool, segment: Segment, bucket: u64, lsn: u64) -> Batch {
@@ -163,9 +166,9 @@ impl Batch {
             let id = segment.base + bucket + index as u64;
             if let Some(frame) = pool.standing(id) {
                 held.extend_from_slice(pool.page(frame));
-                sources.push(-1);
+                sources.push((HELD, 0));
             } else {
-                sources.push(pool.source(id));
+                sources.push(pool.source(id).unwrap_or((NOWHERE, 0)));
             }
         }
         Batch { sources, held, segment, lsn }
@@ -178,25 +181,24 @@ impl Batch {
         let mut held = 0usize;
         let mut at = 0usize;
         while at < self.sources.len() {
-            let fd = self.sources[at];
+            let (fd, place) = self.sources[at];
             let mut end = at + 1;
-            while end < self.sources.len() && self.sources[end] == fd && end - at < READ_PAGES {
+            while end < self.sources.len() && end - at < READ_PAGES && self.sources[end].0 == fd && (fd < 0 || self.sources[end].1 == place + ((end - at) * PAGE_SIZE) as u64) {
                 end += 1;
             }
             let len = (end - at) * PAGE_SIZE;
-            let bytes = if fd < 0 {
+            let bytes = if fd == HELD {
                 held += len;
                 &self.held[held - len..held]
             } else {
                 let buf = &mut scratch[offset..offset + len];
-                let first = self.segment.base + build.bucket;
-                let got = read_full(fd, buf, first * PAGE_SIZE as u64)?;
+                let got = if fd == NOWHERE { 0 } else { read_full(fd, buf, place)? };
                 buf[got..].fill(0);
                 &buf[..]
             };
             for page in bytes.chunks_exact(PAGE_SIZE) {
                 let id = self.segment.base + build.bucket;
-                if (fd >= 0 && (!page::verify(page, id) || page::lsn(page) > self.lsn))
+                if (fd != HELD && (!page::verify(page, id) || page::lsn(page) > self.lsn))
                     || page::kind(page) != self.segment.kind || page::skip(page) != self.segment.skip() || page::next(page) != 0 {
                     build.overflow.push((id, build.bucket));
                 } else {

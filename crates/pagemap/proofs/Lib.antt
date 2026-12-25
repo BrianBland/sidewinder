@@ -1,0 +1,144 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl, true, ℕ, ◌%◌, ◌&&◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.pagemap.crate.needs use
+    free-impl-FreeMap-release-returns-clause-rest-goal, free-impl-FreeMap-release-returns-clause-set-goal,
+    free-impl-FreeMap-take-returns-clause-gone-goal, free-impl-FreeMap-take-returns-clause-rest-goal,
+    place-assign-place-init-goal, place-assign-place-preserved-goal
+from Rattle.pagemap.crate.proofs.Placing use assigned-init, assigned-next, step-as
+from Rattle.pagemap.specs use Assigned, Step
+from Rattle.pagemap.crate.proofs.Parts use
+    at-fits, bit-is, free-held, free-other, free-same, mask-clear, mask-set, or-other, or-same, xor-other, xor-same
+from Rattle.pagemap.specs use free_at
+from native.Bits use digit_laws, test_bit
+from native.List use elements, get_elem?, get_or, lengths, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub mod Parts
+pub mod Placing
+
+pub ruleset default_tactic = (auto, with_elements, with_powers, digit_laws, elements, lengths)
+
+pub free-impl-FreeMap-take-returns-clause-gone {𝓁} : free-impl-FreeMap-take-returns-clause-gone-goal {𝓁}
+free-impl-FreeMap-take-returns-clause-gone known _ =
+  let w = known.element-value.value in
+  let slot = known.args.slot in
+  let at : known.at.result ≡ slot / 64 =
+        at-fits known.target slot known.at.result known.if-slot-ge2147483648.is known.at.is in
+  let bit : known.bit.result ≡ 2 ^ (slot % 64) = bit-is (slot % 64) known.bit.result known.shl-bit.passed known.bit.is in
+  let found : get_elem? known.args.self.old.bits (slot / 64) ≡ Some w =
+        grind only (known.element-value.is, known.deref.ensures.value, at) in
+  let new : known.args.self.new.bits ≡ set known.args.self.old.bits (slot / 64) (bit_xor w (2 ^ (slot % 64))) =
+        elim known.if-word-bit.branch
+          [ inl way ↦ grind only (way.emptied.ensures.bits, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          | inr way ↦ grind only (way.end-self, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          ] in
+  let held : test_bit w (slot % 64) ≡ true = mask-set w (slot % 64) known.bit.result bit known.if-word-eq0.is in
+  grind only (new, free-same known.args.self.old.bits slot w (bit_xor w (2 ^ (slot % 64))) found, xor-same w (slot % 64) held)
+
+pub free-impl-FreeMap-take-returns-clause-rest {𝓁} : free-impl-FreeMap-take-returns-clause-rest-goal {𝓁}
+free-impl-FreeMap-take-returns-clause-rest known other apart =
+  let w = known.element-value.value in
+  let slot = known.args.slot in
+  let at : known.at.result ≡ slot / 64 =
+        at-fits known.target slot known.at.result known.if-slot-ge2147483648.is known.at.is in
+  let bit : known.bit.result ≡ 2 ^ (slot % 64) = bit-is (slot % 64) known.bit.result known.shl-bit.passed known.bit.is in
+  let found : get_elem? known.args.self.old.bits (slot / 64) ≡ Some w =
+        grind only (known.element-value.is, known.deref.ensures.value, at) in
+  let new : known.args.self.new.bits ≡ set known.args.self.old.bits (slot / 64) (bit_xor w (2 ^ (slot % 64))) =
+        elim known.if-word-bit.branch
+          [ inl way ↦ grind only (way.emptied.ensures.bits, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          | inr way ↦ grind only (way.end-self, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          ] in
+  let moved = free-other known.args.self.old.bits slot other w (bit_xor w (2 ^ (slot % 64))) apart found
+        (λ j ne. xor-other w (slot % 64) j ne) in
+  grind only (new, moved)
+
+pub free-impl-FreeMap-release-returns-clause-set {𝓁} : free-impl-FreeMap-release-returns-clause-set-goal {𝓁}
+free-impl-FreeMap-release-returns-clause-set known _ =
+  let w = known.element-value.value in
+  let slot = known.args.slot in
+  let at : known.at.result ≡ slot / 64 =
+        at-fits known.target slot known.at.result known.if-slot-ge2147483648.is known.at.is in
+  let bit : known.bit.result ≡ 2 ^ (slot % 64) = bit-is (slot % 64) known.bit.result known.shl-bit.passed known.bit.is in
+  let found : get_elem? known.args.self.old.bits (slot / 64) ≡ Some w =
+        grind only (known.element-value.is, known.deref.ensures.value, at) in
+  let new : known.args.self.new.bits ≡ set known.args.self.old.bits (slot / 64) (bit_or w (2 ^ (slot % 64))) =
+        elim known.if-word-eq0.branch
+          [ inl way ↦ grind only (way.filled.ensures.bits, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          | inr way ↦ grind only (way.end-self, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          ] in
+  grind only (new, free-same known.args.self.old.bits slot w (bit_or w (2 ^ (slot % 64))) found, or-same w (slot % 64))
+
+pub free-impl-FreeMap-release-returns-clause-rest {𝓁} : free-impl-FreeMap-release-returns-clause-rest-goal {𝓁}
+free-impl-FreeMap-release-returns-clause-rest known other apart =
+  let w = known.element-value.value in
+  let slot = known.args.slot in
+  let at : known.at.result ≡ slot / 64 =
+        at-fits known.target slot known.at.result known.if-slot-ge2147483648.is known.at.is in
+  let bit : known.bit.result ≡ 2 ^ (slot % 64) = bit-is (slot % 64) known.bit.result known.shl-bit.passed known.bit.is in
+  let found : get_elem? known.args.self.old.bits (slot / 64) ≡ Some w =
+        grind only (known.element-value.is, known.deref.ensures.value, at) in
+  let new : known.args.self.new.bits ≡ set known.args.self.old.bits (slot / 64) (bit_or w (2 ^ (slot % 64))) =
+        elim known.if-word-eq0.branch
+          [ inl way ↦ grind only (way.filled.ensures.bits, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          | inr way ↦ grind only (way.end-self, known.deref_mut.ensures.after, known.deref_mut.ensures.before,
+              known.end-value, at, bit)
+          ] in
+  let moved = free-other known.args.self.old.bits slot other w (bit_or w (2 ^ (slot % 64))) apart found
+        (λ j ne. or-other w (slot % 64) j ne) in
+  grind only (new, moved)
+
+pub place-assign-place-init {𝓁} : place-assign-place-init-goal {𝓁}
+place-assign-place-init known =
+  (omega, assigned-init known.args.map.old.bits known.args.map.old.slots known.args.out.old)
+
+pub place-assign-place-preserved {𝓁} : place-assign-place-preserved-goal {𝓁}
+place-assign-place-preserved known =
+  let before = known.place.map in
+  let after = known.if-slot-ne0.map in
+  let slot = known.if-slot-ne0.slot in
+  let step : Step before.bits before.slots after.bits after.slots slot =
+        elim known.if-slot-ne0.branch
+          [ inl way ↦
+              elim known.if-spare.branch
+                [ inl tried ↦
+                    let found : tried.reuse-slot.result ≢ 0 = λ none. way.if-slot-ne0.is (tried.slot-is ∙ none) in
+                    let same : tried.borrow-reuse.new ≡ after = sym (way.map-is ∙ tried.map-is) in
+                    step-as before.bits before.slots before.bits before.slots tried.borrow-reuse.new.bits
+                      tried.borrow-reuse.new.slots tried.reuse-slot.result after.bits after.slots slot refl refl
+                      (ap (λ m. m.bits) same) (ap (λ m. m.slots) same) (sym (way.slot-is ∙ tried.slot-is))
+                      (tried.reuse-slot.ensures.found found)
+                | inr skipped ↦ absurd (way.if-slot-ne0.is skipped.slot-is)
+                ]
+          | inr way ↦
+              let from : (known.if-spare.map.bits ≡ before.bits) × (known.if-spare.map.slots ≡ before.slots) =
+                    elim known.if-spare.branch
+                      [ inl tried ↦
+                          let none = tried.reuse-slot.ensures.none (sym tried.slot-is ∙ way.if-slot-ne0.is) in
+                          (ap (λ m. m.bits) tried.map-is ∙ none.0, ap (λ m. m.slots) tried.map-is ∙ none.1)
+                      | inr skipped ↦ (ap (λ m. m.bits) skipped.map-is, ap (λ m. m.slots) skipped.map-is)
+                      ] in
+              let same : way.borrow-append.new ≡ after = sym way.map-is in
+              step-as before.bits before.slots known.if-spare.map.bits known.if-spare.map.slots way.borrow-append.new.bits
+                way.borrow-append.new.slots way.append-slot.result after.bits after.slots slot from.0 from.1
+                (ap (λ m. m.bits) same) (ap (λ m. m.slots) same) (sym way.slot-is)
+                (way.append-slot.ensures.found way.if-slot-eq0.is)
+          ] in
+  let next = assigned-next known.args.map.old.bits known.args.map.old.slots known.args.out.old known.place.index
+        before.bits before.slots known.place.out after.bits after.slots slot known.place.invariant.1 step in
+  let small : slot % 2 ^ 32 ≡ slot = omega step.2 in
+  ( omega (known.place-test.is, known.len-3.ensures.value, known.index.is)
+  , rw (known.index.is, known.push.ensures.value, small) next )

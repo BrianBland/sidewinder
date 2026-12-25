@@ -1,0 +1,96 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl, take, true, ℕ, ◌%◌,
+    ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.pagemap.specs use Assigned, Granted, Run, Step, free_at
+from native.List use
+    elements, get_elem?, get_or, get_or-append, get_or-append_right, length-append, lengths, set, take-append_of_le,
+    take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub old-elem : (out : List ℕ) (s n : ℕ) → n < length out → get_or (out ++ [ s ]) n 0 ≡ get_or out n 0
+old-elem out s n lt = get_or-append out [ s ] 0 n lt
+
+pub new-elem : (out : List ℕ) (s n : ℕ) → n ≡ length out → get_or (out ++ [ s ]) n 0 ≡ s
+new-elem out s n is = grind (get_or-append_right out [ s ] 0 n, is)
+
+pub assigned-init : (bits : List ℕ) (slots : ℕ) (out : List ℕ) → Assigned bits slots out 0 bits slots out
+assigned-init bits slots out =
+    (omega, take_of_length-le out omega, omega, λ s held. held, λ j lt. absurd omega, λ i j lt last. absurd omega)
+
+pub assigned-next : (bits0 : List ℕ) (slots0 : ℕ) (out0 : List ℕ) (done : ℕ) (bits : List ℕ) (slots : ℕ)
+    (out bits' : List ℕ) (slots' s : ℕ)
+    → Assigned bits0 slots0 out0 done bits slots out → Step bits slots bits' slots' s
+    → Assigned bits0 slots0 out0 (done + 1) bits' slots' (out ++ [ s ])
+assigned-next bits0 slots0 out0 done bits slots out bits' slots' s was step =
+    ( omega (length-append out [ s ], was.0)
+    , take-append_of_le (length out0) out [ s ] (omega was.0) ∙ was.1
+    , omega (was.2, step.5)
+    , (λ x held. grind only (held, step.0, step.4 x, was.3 x))
+    , (λ j lt.
+        let cases : (j < done) ⊎ (j ≡ done) = omega lt in
+        elim cases
+          [ inl old ↦
+              let same = old-elem out s (length out0 + j) (omega (was.0, old)) in
+              let had = was.4 j old in
+              ( grind only (same, had.0, step.0, step.4 (get_or out (length out0 + j) 0))
+              , grind only (same, had.1, step.5)
+              , grind only (same, had.2) )
+          | inr last ↦
+              let same = new-elem out s (length out0 + j) (omega (was.0, last)) in
+              ( grind only (same, step.0)
+              , grind only (same, step.1)
+              , grind only (same, step.3, was.3 s, was.2) )
+          ])
+    , (λ i j lt below.
+        let cases : (j < done) ⊎ (j ≡ done) = omega below in
+        elim cases
+          [ inl old ↦
+              grind only (old-elem out s (length out0 + i) (omega (was.0, old, lt)),
+                old-elem out s (length out0 + j) (omega (was.0, old)), was.5 i j lt old)
+          | inr last ↦
+              let had = was.4 i (omega (lt, last)) in
+              grind only (old-elem out s (length out0 + i) (omega (was.0, last, lt)),
+                new-elem out s (length out0 + j) (omega (was.0, last)), had.0, had.1, step.3)
+          ])
+    )
+
+-- The same step, named by other terms that are equal to its own.
+pub step-as : (bits : List ℕ) (slots : ℕ) (bitsA : List ℕ) (slotsA : ℕ) (bits' : List ℕ) (slots' s : ℕ)
+    (bitsB : List ℕ) (slotsB t : ℕ)
+    → bitsA ≡ bits → slotsA ≡ slots → bits' ≡ bitsB → slots' ≡ slotsB → s ≡ t
+    → Step bitsA slotsA bits' slots' s → Step bits slots bitsB slotsB t
+step-as bits slots bitsA slotsA bits' slots' s bitsB slotsB t a b c d e step = rw (← a, ← b, ← c, ← d, ← e) step
+
+pub run-init : (bits : List ℕ) (slots first : ℕ) → Run bits bits slots first first
+run-init bits slots first = (λ s ge lt. absurd omega, λ s out. refl)
+
+pub run-next : (old new new' : List ℕ) (slots first upto : ℕ) → first ≤ upto → Run old new slots first upto
+    → free_at new upto ≡ true → upto < slots → free_at new' upto ≡ false
+    → ((o : ℕ) → o ≢ upto → free_at new' o ≡ free_at new o)
+    → Run old new' slots first (upto + 1)
+run-next old new new' slots first upto le run was below gone rest =
+    ( (λ s ge lt.
+        let cases : (s < upto) ⊎ (s ≡ upto) = omega lt in
+        elim cases
+          [ inl before ↦ let had = run.0 s ge before in (had.0, rest s (omega before) ∙ had.1, had.2)
+          | inr here ↦
+              (grind only (here, was, run.1 upto (inr omega)), grind only (here, gone), omega (here, below))
+          ])
+    , (λ s out.
+        elim out
+          [ inl low ↦ rest s (omega (low, le)) ∙ run.1 s (inl low)
+          | inr high ↦ rest s (omega high) ∙ run.1 s (inr (omega high))
+          ])
+    )
+
+pub run-only : (old new : List ℕ) (slots first upto : ℕ) → Run old new slots first upto
+    → (s : ℕ) → free_at new s ≡ true → free_at old s ≡ true
+run-only old new slots first upto run s held =
+    let low : (s < first) ⊎ (first ≤ s) = omega in
+    elim low
+      [ inl under ↦ sym (run.1 s (inl under)) ∙ held
+      | inr ge ↦
+          let high : (s < upto) ⊎ (upto ≤ s) = omega in
+          elim high [ inl lt ↦ (run.0 s ge lt).0 | inr over ↦ sym (run.1 s (inr over)) ∙ held ]
+      ]

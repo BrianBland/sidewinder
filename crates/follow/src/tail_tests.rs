@@ -264,7 +264,7 @@ fn small_config() -> coil::Config {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".dwb", ".journal", ".meta", ".code", ".cidx"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx"] {
         let _ = sys::file::unlinkat(AT_FDCWD, path(prefix, suffix.as_bytes()).as_slice(), 0);
     }
     for seq in 1..1024u64 {
@@ -374,7 +374,6 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
         world.root = roots.apply(&mut store, &mut changes, number).unwrap();
         let info = BlockInfo { number, hash: block_hash(serial), parent_hash: *hashes.last().unwrap() };
         store.commit(&info, &mut changes).unwrap();
-        store.checkpoint_copy(2048).unwrap();
         sender.send(Update::Block(store.lsn(), BlockChanges::new(diff), world.clone(), store.last_record().to_vec(), roots.take_olds())).unwrap();
         worlds.push(world);
         hashes.push(info.hash);
