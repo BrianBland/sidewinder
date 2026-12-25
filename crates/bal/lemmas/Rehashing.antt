@@ -1,0 +1,68 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Stands, Store, Tiles, account_shown, code_shown, cut, mapped, pair_shown, part, shown, slot_shown,
+    word_shown
+from Rattle.bal.specs.Lemmas.Growing use mapped-same
+from Rattle.bal.specs.Lemmas.Rising use length-mapped
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Code as Code
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ⊤, ◌-◌, ◌∷◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+mapped-drop : {X Y : Type 0} (f : X → Y) (n : ℕ) (xs : List X) → mapped f (drop n xs) ≡ drop n (mapped f xs)
+mapped-drop f zero xs = refl
+mapped-drop f (suc n) [] = refl
+mapped-drop f (suc n) (x ∷ xs) = mapped-drop f n xs
+
+mapped-take : {X Y : Type 0} (f : X → Y) (n : ℕ) (xs : List X) → mapped f (take n xs) ≡ take n (mapped f xs)
+mapped-take f zero xs = refl
+mapped-take f (suc n) [] = refl
+mapped-take f (suc n) (x ∷ xs) = ap (λ ys. f x ∷ ys) (mapped-take f n xs)
+
+pub mapped-part : {X Y : Type 0} (f : X → Y) (from to : ℕ) (xs : List X) → mapped f (part from to xs) ≡ part from to (mapped f xs)
+mapped-part f from to xs = mapped-take f (to - from) (drop from xs) ∙ ap (take (to - from)) (mapped-drop f from xs)
+
+abbrev pub rehashed : Store → List Code → Store
+rehashed store codes = record {
+  slots = store.slots; values = store.values; reads = store.reads; balances = store.balances; nonces = store.nonces; codes = codes;
+}
+
+every : {X : Type 0} (xs : List X) → All (λ _. ⊤) xs
+every [] = tt
+every (x ∷ xs) = (tt, every xs)
+
+abbrev with_codes : Store → AccountEntry → List (ℕ × List ℕ) → Account
+with_codes store entry codes = record {
+  address = entry.address;
+  slots = mapped (slot_shown store.values) (cut entry.slots store.slots);
+  reads = mapped value (cut entry.reads store.reads);
+  balances = mapped word_shown (cut entry.balances store.balances);
+  nonces = mapped pair_shown (cut entry.nonces store.nonces);
+  codes = codes;
+}
+
+-- The hashes of the codes are filled in at the end: nothing that the list says depends on them.
+mod _ (store : Store) (codes : List Code) (says : mapped code_shown codes ≡ mapped code_shown store.codes) where
+  one-kept : (entry : AccountEntry) → account_shown (rehashed store codes) entry ≡ account_shown store entry
+  one-kept entry =
+      let same : mapped code_shown (cut entry.codes codes) ≡ mapped code_shown (cut entry.codes store.codes) =
+          mapped-part code_shown entry.codes.from entry.codes.to codes
+          ∙ (ap (cut entry.codes) says ∙ sym (mapped-part code_shown entry.codes.from entry.codes.to store.codes)) in
+      ap (with_codes store entry) same
+
+  pub shown-kept : (accounts : List AccountEntry) → shown (rehashed store codes) accounts ≡ shown store accounts
+  shown-kept accounts =
+      mapped-same (account_shown (rehashed store codes)) (account_shown store) (λ _. ⊤) (λ entry _. one-kept entry) accounts (every accounts)
+
+  size-kept : length codes ≡ length store.codes
+  size-kept = sym (length-mapped code_shown codes) ∙ (ap length says ∙ length-mapped code_shown store.codes)
+
+  pub stands-kept : (accounts : List AccountEntry) → Stands accounts store → Stands accounts (rehashed store codes)
+  stands-kept accounts stands = record {
+    slots = stands.slots;
+    reads = stands.reads;
+    balances = stands.balances;
+    nonces = stands.nonces;
+    codes = subst (Tiles 0 (mapped (λ (e : AccountEntry). e.codes) accounts)) (sym size-kept) stands.codes;
+    values = stands.values;
+  }

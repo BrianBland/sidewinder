@@ -1,0 +1,98 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Apart, Codes, Gained, GainedSlots, IsAccount, IsSlot, Kept, Never, Nonces, Reads, Slot, SomeReads, SomeSlots, Store, Took, Words,
+    behind, change_item, code_item, code_shown, coded, each, get_elem?, mapped, num, pair_shown, rest, slot_item, slot_shown, word_shown
+from Rattle.bal.specs.Lemmas.Cursors use nothing-left, step-ahead
+from Rattle.bal.specs.Lemmas.Fitting use Plain, each-plain, plain-num, took-kept
+from Rattle.bal.specs.Lemmas.Items use change-plain, change-single, code-plain, code-single, each-same, list-same, num-same, slot-plain, slot-single
+from Rattle.bal.specs.Lemmas.Rising use length-mapped
+from Rattle.rlp.specs use Item, Reading, all_bytes, list
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.List use append-nil
+from std.Path use ap, sym, ◌∙◌
+
+-- The list that was read is the only one that starts there.
+pub coded-ahead : {X : Type 0} (item : X → Item) (Is : X → Type 0) → ((x : X) → Is x → Plain (item x))
+    → ((x y : X) → Is x → Is y → item x ≡ item y → x ≡ y) → (old new : Reading) (xs ys : List X) (more : List ℕ)
+    → Kept old → All Is xs → All Is ys → Took (coded item xs) old new → rest old ≡ coded item ys ++ more → (xs ≡ ys) × (rest new ≡ more)
+coded-ahead item Is plain single old new xs ys more kept good other took same =
+    let ahead = step-ahead old new (list (each item xs)) (list (each item ys)) more kept
+        (each-plain item Is plain xs good) (each-plain item Is plain ys other) took same in
+    (each-same item Is single xs ys good other (list-same ahead.0), ahead.1)
+
+-- Why no good account has the bytes behind an address, at each place where the reading can stop.
+mod _ (last held most : ℕ) (c0 : Reading) (kept : Kept c0) (it : Account) (is : IsAccount last it)
+    (few : held + length it.slots + length it.reads ≤ most) (same : rest c0 ≡ behind it) where
+  abbrev after3 : List ℕ
+  after3 = coded change_item it.nonces ++ coded code_item it.codes
+
+  abbrev after2 : List ℕ
+  after2 = coded change_item it.balances ++ after3
+
+  abbrev after1 : List ℕ
+  after1 = coded num it.reads ++ after2
+
+  pub no-slots : Never (coded slot_item) (SomeSlots last held most) c0 → ⊥
+  no-slots never = never it.slots after1 ((is.slots, is.slot_order), omega few) same
+
+  mod _ (c1 : Reading) (slots0 slots1 : List _) (values0 values1 : List (ℕ × U256)) (one : GainedSlots last c0 c1 slots0 slots1 values0 values1) where
+    first : (mapped (slot_shown values1) one.added ≡ it.slots) × (rest c1 ≡ after1)
+    first = coded-ahead slot_item (IsSlot last) (slot-plain last) (slot-single last) c0 c1 (mapped (slot_shown values1) one.added) it.slots after1
+        kept one.good.0 is.slots one.took same
+
+    k1 : Kept c1
+    k1 = took-kept kept one.took
+
+    pub no-reads : (held1 : ℕ) → held1 ≡ held + length one.added → Never (coded num) (SomeReads held1 most) c1 → ⊥
+    no-reads held1 count never =
+        never it.reads after2
+            ((is.reads, is.read_order), omega (few, count, ap length first.0, length-mapped (slot_shown values1) one.added)) first.1
+
+    mod _ (c2 : Reading) (reads0 reads1 : List U256) (two : Gained value num Reads c1 c2 reads0 reads1) where
+      second : (mapped value two.added ≡ it.reads) × (rest c2 ≡ after2)
+      second = coded-ahead num (λ key. key < 2 ^ 256) (λ x _. plain-num x) (λ x y _ _ e. num-same e) c1 c2 (mapped value two.added) it.reads after2
+          k1 two.good.0 is.reads two.took first.1
+
+      k2 : Kept c2
+      k2 = took-kept k1 two.took
+
+      pub no-common : (i j key : ℕ) → get_elem? (mapped (λ (s : Slot). s.key) (mapped (slot_shown values1) one.added)) i ≡ Some key
+          → get_elem? (mapped value two.added) j ≡ Some key → ⊥
+      no-common i j key left right =
+          is.apart i j key
+              (ap (λ xs. get_elem? (mapped (λ (s : Slot). s.key) xs) i) (sym first.0) ∙ left)
+              (ap (λ xs. get_elem? xs j) (sym second.0) ∙ right)
+
+      pub no-balances : Never (coded change_item) (Words last) c2 → ⊥
+      no-balances never = never it.balances after3 (is.balances, is.balance_values) second.1
+
+      mod _ (c3 : Reading) (balances0 balances1 : List (ℕ × U256)) (three : Gained word_shown change_item (Words last) c2 c3 balances0 balances1) where
+        third : rest c3 ≡ after3
+        third = (coded-ahead change_item (λ change. change.1 < 2 ^ 256) (λ x _. change-plain x) (λ x y _ _ e. change-single x y e) c2 c3
+            (mapped word_shown three.added) it.balances after3 k2 three.good.1 is.balance_values three.took second.1).1
+
+        k3 : Kept c3
+        k3 = took-kept k2 three.took
+
+        pub no-nonces : Never (coded change_item) (Nonces last) c3 → ⊥
+        no-nonces never = never it.nonces (coded code_item it.codes) (is.nonces, is.nonce_values) third
+
+        mod _ (c4 : Reading) (nonces0 nonces1 : List (ℕ × ℕ)) (four : Gained pair_shown change_item (Nonces last) c3 c4 nonces0 nonces1) where
+          fourth : rest c4 ≡ coded code_item it.codes ++ []
+          fourth = (coded-ahead change_item (λ change. change.1 < 2 ^ 64) (λ x _. change-plain x) (λ x y _ _ e. change-single x y e) c3 c4
+              (mapped pair_shown four.added) it.nonces (coded code_item it.codes) k3 four.good.1 is.nonce_values four.took third).1
+              ∙ sym (append-nil (coded code_item it.codes))
+
+          k4 : Kept c4
+          k4 = took-kept k3 four.took
+
+          pub no-codes : Never (coded code_item) (Codes last) c4 → ⊥
+          no-codes never = never it.codes [] (is.codes, is.code_values) fourth
+
+          pub no-more : (c5 : Reading) (codes0 codes1 : List _) → Gained code_shown code_item (Codes last) c4 c5 codes0 codes1
+              → c5.at < length c5.payload → ⊥
+          no-more c5 codes0 codes1 five more =
+              nothing-left c5 (coded-ahead code_item (λ change. all_bytes change.1) (λ x good. code-plain x good) (λ x y _ _ e. code-single x y e)
+                  c4 c5 (mapped code_shown five.added) it.codes [] k4 five.good.1 is.code_values five.took fourth).1 more

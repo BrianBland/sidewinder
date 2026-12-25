@@ -1,0 +1,126 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, GainedAccount, Inside, Stands, Store, Tiles, account_shown, code_shown, cut, mapped, pair_shown, part, ranged, shown,
+    slot_shown, word_shown
+from Rattle.bal.specs.Lemmas.Growing use all-ap, mapped-same, part-kept
+from Rattle.bal.specs.Lemmas.Rising use mapped-append
+from Rattle.bal.specs.Lemmas.Walks use all-append
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Code as Code, list-Range as Range, list-SlotEntry as SlotEntry
+from Rattle.rlp.specs use Reading
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, [], drop, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use length-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub In : ℕ → Range → Type 0
+In end range = (range.from ≤ range.to) × (range.to ≤ end)
+
+pub tiles-in : {E : Type 0} (f : E → Range) (xs : List E) (from end : ℕ) → Tiles from (mapped f xs) end → (from ≤ end) × All (λ x. In end (f x)) xs
+tiles-in f [] from end tiles = (omega tiles, tt)
+tiles-in f (x ∷ xs) from end tiles =
+    let later = tiles-in f xs (f x).to end tiles.2 in
+    (omega (tiles.0, tiles.1, later.0), ((tiles.1, later.0), later.1))
+
+pub tiles-snoc : (ranges : List Range) (from middle end : ℕ) → Tiles from ranges middle → middle ≤ end → Tiles from (ranges ++ [ ranged middle end ]) end
+tiles-snoc [] from middle end tiles more = (sym tiles, more, refl)
+tiles-snoc (range ∷ ranges) from middle end tiles more = (tiles.0, tiles.1, tiles-snoc ranges range.to middle end tiles.2 more)
+
+pub all-both : {X : Type 0} (A B : X → Type 0) (xs : List X) → All A xs → All B xs → All (λ x. A x × B x) xs
+all-both A B [] _ _ = tt
+all-both A B (x ∷ xs) left right = ((left.0, right.0), all-both A B xs left.1 right.1)
+
+all-drop : {X : Type 0} (Is : X → Type 0) (n : ℕ) (xs : List X) → All Is xs → All Is (drop n xs)
+all-drop Is zero xs good = good
+all-drop Is (suc n) [] good = tt
+all-drop Is (suc n) (x ∷ xs) good = all-drop Is n xs good.1
+
+all-take : {X : Type 0} (Is : X → Type 0) (n : ℕ) (xs : List X) → All Is xs → All Is (take n xs)
+all-take Is zero xs good = tt
+all-take Is (suc n) [] good = tt
+all-take Is (suc n) (x ∷ xs) good = (good.0, all-take Is n xs good.1)
+
+pub all-part : {X : Type 0} (Is : X → Type 0) (from to : ℕ) (xs : List X) → All Is xs → All Is (part from to xs)
+all-part Is from to xs good = all-take Is (to - from) (drop from xs) (all-drop Is from xs good)
+
+abbrev pub Held : Store → AccountEntry → Type 0
+Held store entry =
+    In (length store.slots) entry.slots × (In (length store.reads) entry.reads × (In (length store.balances) entry.balances
+        × (In (length store.nonces) entry.nonces × In (length store.codes) entry.codes)))
+
+pub all-held : (accounts : List AccountEntry) (store : Store) → Stands accounts store → All (Held store) accounts
+all-held accounts store stands =
+    all-both (λ e. In (length store.slots) e.slots) _ accounts (tiles-in (λ (e : AccountEntry). e.slots) accounts 0 (length store.slots) stands.slots).1
+    (all-both (λ e. In (length store.reads) e.reads) _ accounts (tiles-in (λ (e : AccountEntry). e.reads) accounts 0 (length store.reads) stands.reads).1
+    (all-both (λ e. In (length store.balances) e.balances) _ accounts
+        (tiles-in (λ (e : AccountEntry). e.balances) accounts 0 (length store.balances) stands.balances).1
+    (all-both (λ e. In (length store.nonces) e.nonces) _ accounts
+        (tiles-in (λ (e : AccountEntry). e.nonces) accounts 0 (length store.nonces) stands.nonces).1
+        (tiles-in (λ (e : AccountEntry). e.codes) accounts 0 (length store.codes) stands.codes).1)))
+
+cut-kept : {X : Type 0} (range : Range) (before after more : List X) → after ≡ before ++ more → In (length before) range
+    → cut range after ≡ cut range before
+cut-kept range before after more grown inside = ap (cut range) grown ∙ part-kept range.from range.to before more inside.0 inside.1
+
+inside-kept : (before after more : List (ℕ × U256)) → after ≡ before ++ more → (slot : SlotEntry) → Inside before slot
+    → (Inside after slot) × (slot_shown after slot ≡ slot_shown before slot)
+inside-kept before after more grown slot inside =
+    ((inside.0, omega (inside.1, ap length grown, length-append before more)),
+        ap (λ xs. record { key = value slot.key; changes = mapped word_shown xs }) (cut-kept slot.values before after more grown inside))
+
+-- One account more: what stood before stands still, and says the same.
+mod _ (last : ℕ) (old new : Reading) (address : List ℕ) (before after : Store) (entry : AccountEntry) (accounts : List AccountEntry)
+    (it : GainedAccount last old new address before after entry) (stands : Stands accounts before) where
+  entry-kept : (e : AccountEntry) → Held before e → account_shown after e ≡ account_shown before e
+  entry-kept e (h0, (h1, (h2, (h3, h4)))) =
+      let s0 = cut-kept e.slots before.slots after.slots it.slots it.all_slots h0 in
+      let s1 = cut-kept e.reads before.reads after.reads it.reads it.all_reads h1 in
+      let s2 = cut-kept e.balances before.balances after.balances it.balances it.all_balances h2 in
+      let s3 = cut-kept e.nonces before.nonces after.nonces it.nonces it.all_nonces h3 in
+      let s4 = cut-kept e.codes before.codes after.codes it.codes it.all_codes h4 in
+      let old_slots = cut e.slots before.slots in
+      let v0 : mapped (slot_shown after.values) old_slots ≡ mapped (slot_shown before.values) old_slots =
+          mapped-same (slot_shown after.values) (slot_shown before.values) (Inside before.values)
+              (λ slot inside. (inside-kept before.values after.values it.values it.all_values slot inside).1) old_slots
+              (all-part (Inside before.values) e.slots.from e.slots.to before.slots stands.values) in
+      let full : _ → _ → _ → _ → _ → Account = λ a b c d f. record {
+        address = e.address; slots = a; reads = mapped value b; balances = mapped word_shown c; nonces = mapped pair_shown d; codes = mapped code_shown f;
+      } in
+      let x1 = cut e.reads after.reads in
+      let x2 = cut e.balances after.balances in
+      let x3 = cut e.nonces after.nonces in
+      let x4 = cut e.codes after.codes in
+      let new_slots = mapped (slot_shown before.values) old_slots in
+      ap (λ v. full v x1 x2 x3 x4) (ap (mapped (slot_shown after.values)) s0 ∙ v0)
+      ∙ (ap (λ v. full new_slots v x2 x3 x4) s1
+      ∙ (ap (λ v. full new_slots (cut e.reads before.reads) v x3 x4) s2
+      ∙ (ap (λ v. full new_slots (cut e.reads before.reads) (cut e.balances before.balances) v x4) s3
+      ∙ ap (λ v. full new_slots (cut e.reads before.reads) (cut e.balances before.balances) (cut e.nonces before.nonces) v) s4)))
+
+  pub shown-grown : shown after (accounts ++ [ entry ]) ≡ shown before accounts ++ [ account_shown after entry ]
+  shown-grown =
+      mapped-append (account_shown after) accounts [ entry ]
+      ∙ ap (λ xs. xs ++ [ account_shown after entry ])
+          (mapped-same (account_shown after) (account_shown before) (Held before) entry-kept accounts (all-held accounts before stands))
+
+  tiled : {X : Type 0} (f : AccountEntry → Range) (olds news more : List X) → news ≡ olds ++ more → f entry ≡ ranged (length olds) (length news)
+      → Tiles 0 (mapped f accounts) (length olds) → Tiles 0 (mapped f (accounts ++ [ entry ])) (length news)
+  tiled f olds news more grown range tiles =
+      subst (λ rs. Tiles 0 rs (length news)) (sym (mapped-append f accounts [ entry ] ∙ ap (λ r. mapped f accounts ++ [ r ]) range))
+          (tiles-snoc (mapped f accounts) 0 (length olds) (length news) tiles (omega (ap length grown, length-append olds more)))
+
+  pub stands-grown : Stands (accounts ++ [ entry ]) after
+  stands-grown = record {
+    slots = tiled (λ (e : AccountEntry). e.slots) before.slots after.slots it.slots it.all_slots (ap (λ (e : AccountEntry). e.slots) it.entry_is) stands.slots;
+    reads = tiled (λ (e : AccountEntry). e.reads) before.reads after.reads it.reads it.all_reads (ap (λ (e : AccountEntry). e.reads) it.entry_is) stands.reads;
+    balances = tiled (λ (e : AccountEntry). e.balances) before.balances after.balances it.balances it.all_balances
+        (ap (λ (e : AccountEntry). e.balances) it.entry_is) stands.balances;
+    nonces = tiled (λ (e : AccountEntry). e.nonces) before.nonces after.nonces it.nonces it.all_nonces
+        (ap (λ (e : AccountEntry). e.nonces) it.entry_is) stands.nonces;
+    codes = tiled (λ (e : AccountEntry). e.codes) before.codes after.codes it.codes it.all_codes (ap (λ (e : AccountEntry). e.codes) it.entry_is) stands.codes;
+    values = subst (All (Inside after.values)) (sym it.all_slots)
+        (all-append (Inside after.values) before.slots it.slots
+            (all-ap (Inside before.values) (Inside after.values)
+                (λ slot inside. (inside-kept before.values after.values it.values it.all_values slot inside).0) before.slots stands.values)
+            it.inside);
+  }

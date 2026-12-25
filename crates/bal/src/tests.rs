@@ -10,7 +10,9 @@ use record::account::EMPTY_STORAGE_ROOT;
 use sched::StateReader;
 use u256::U256;
 
+use crate::list::code_at;
 use crate::list::exactly;
+use crate::list::NO_CODE;
 use crate::vectors::Case;
 use crate::vectors::Held;
 use crate::vectors::CASES;
@@ -111,7 +113,7 @@ fn writes_at(list: &Bal, index: u32) -> Vec<AccountWrite> {
             address: entry.address,
             balance: exactly(entry.balances.within(&list.balances), index),
             nonce: exactly(entry.nonces.within(&list.nonces), index),
-            code: list.code_at(entry, index),
+            code: code_at(entry.codes.within(list.codes.as_slice()), index),
             cleared: false,
             storage,
         };
@@ -386,4 +388,10 @@ fn the_change_before_or_at_an_index_is_the_one_a_scan_finds() {
             assert_eq!(crate::list::exactly(changes.as_slice(), index), same);
         }
     }
+}
+
+#[test]
+fn no_code_has_the_hash_of_nothing() {
+    assert_eq!(NO_CODE, evm::KECCAK_EMPTY);
+    assert_eq!(NO_CODE, keccak::keccak256(&[]));
 }

@@ -1,0 +1,123 @@
+from Prim.Native.Nat use suc, zero
+pub from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use Item, Items, all_bytes, bytes, cons, list, nil, rlp, scalar
+pub from native.List use get_elem?
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, drop, eqb, length, ltb, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+
+-- EIP-7928, "RLP Encoding". A change is an index of the block and the new value.
+pub record Slot : Type 0 where
+  pub key : ℕ
+  pub changes : List (ℕ × ℕ)
+
+pub record Account : Type 0 where
+  pub address : List ℕ
+  pub slots : List Slot
+  pub reads : List ℕ
+  pub balances : List (ℕ × ℕ)
+  pub nonces : List (ℕ × ℕ)
+  pub codes : List (ℕ × List ℕ)
+
+abbrev pub each : {X : Type 0} → (X → Item) → List X → Items
+each _ [] = nil
+each item (x ∷ rest) = cons (item x) (each item rest)
+
+abbrev pub coded : {X : Type 0} → (X → Item) → List X → List ℕ
+coded item xs = rlp (list (each item xs))
+
+abbrev pub num : ℕ → Item
+num n = bytes (scalar n)
+
+abbrev pub change_item : ℕ × ℕ → Item
+change_item change = list (cons (num change.0) (cons (num change.1) nil))
+
+abbrev pub code_item : ℕ × List ℕ → Item
+code_item change = list (cons (num change.0) (cons (bytes change.1) nil))
+
+abbrev pub slot_item : Slot → Item
+slot_item slot = list (cons (num slot.key) (cons (list (each change_item slot.changes)) nil))
+
+abbrev pub account_item : Account → Item
+account_item it =
+    list (cons (bytes it.address) (cons (list (each slot_item it.slots)) (cons (list (each num it.reads))
+        (cons (list (each change_item it.balances)) (cons (list (each change_item it.nonces))
+            (cons (list (each code_item it.codes)) nil))))))
+
+abbrev pub wire : List Account → List ℕ
+wire = coded account_item
+
+-- "Ordering, Uniqueness and Determinism": strictly ascending, so nothing appears twice.
+abbrev pub Rises : ℕ → List ℕ → Type 0
+Rises _ [] = ⊤
+Rises low (x ∷ rest) = (low ≤ x) × Rises (suc x) rest
+
+abbrev pub All : {X : Type 0} → (X → Type 0) → List X → Type 0
+All _ [] = ⊤
+All Is (x ∷ rest) = Is x × All Is rest
+
+abbrev pub mapped : {X Y : Type 0} → (X → Y) → List X → List Y
+mapped _ [] = []
+mapped f (x ∷ rest) = f x ∷ mapped f rest
+
+abbrev pub indices : {X : Type 0} → List (ℕ × X) → List ℕ
+indices = mapped (λ change. change.0)
+
+abbrev pub keys : List Slot → List ℕ
+keys = mapped (λ slot. slot.key)
+
+-- The changes of one field: ascending indices of the block, none after `last`, which is n + 1.
+pub record Timed {X : Type 0} (last : ℕ) (changes : List (ℕ × X)) : Type 0 where
+  pub rises : Rises 0 (indices changes)
+  pub inside : All (λ index. index ≤ last) (indices changes)
+
+pub record IsSlot (last : ℕ) (slot : Slot) : Type 0 where
+  pub key : slot.key < 2 ^ 256
+  pub timed : Timed last slot.changes
+  pub values : All (λ change. change.1 < 2 ^ 256) slot.changes
+  pub some : slot.changes ≢ []
+
+abbrev pub Apart : List ℕ → List ℕ → Type 0
+Apart one other = (i j x : ℕ) → get_elem? one i ≡ Some x → get_elem? other j ≡ Some x → ⊥
+
+pub record IsAccount (last : ℕ) (it : Account) : Type 0 where
+  pub address : all_bytes it.address × (length it.address ≡ 20)
+  pub slots : All (IsSlot last) it.slots
+  pub slot_order : Rises 0 (keys it.slots)
+  pub reads : All (λ key. key < 2 ^ 256) it.reads
+  pub read_order : Rises 0 it.reads
+  pub apart : Apart (keys it.slots) it.reads
+  pub balances : Timed last it.balances
+  pub balance_values : All (λ change. change.1 < 2 ^ 256) it.balances
+  pub nonces : Timed last it.nonces
+  pub nonce_values : All (λ change. change.1 < 2 ^ 64) it.nonces
+  pub codes : Timed last it.codes
+  pub code_values : All (λ change. all_bytes change.1) it.codes
+
+-- "Block Access List Size Constraint": addresses and storage keys together.
+abbrev pub items : List Account → ℕ
+items [] = 0
+items (it ∷ rest) = 1 + length it.slots + length it.reads + items rest
+
+-- Addresses are 20 bytes long, so their lexicographic order is that of the numbers they write in big-endian form.
+pub record Keeps (last most : ℕ) (accounts : List Account) : Type 0 where
+  pub each : All (IsAccount last) accounts
+  pub order : Rises 0 (mapped (λ it. of_big_endian it.address) accounts)
+  pub few : items accounts ≤ most
+
+-- What a list says of one field: the changes before an index of the block, the last of them, and the change at an index.
+abbrev pub before : {X : Type 0} → ℕ → List (ℕ × X) → List (ℕ × X)
+before _ [] = []
+before index (x ∷ rest) = cond (ltb x.0 index) (x ∷ before index rest) (before index rest)
+
+abbrev pub latest : {X : Type 0} → List (ℕ × X) → Option X
+latest [] = None
+latest (x ∷ []) = Some x.1
+latest (_ ∷ y ∷ rest) = latest (y ∷ rest)
+
+abbrev pub exactly : {X : Type 0} → ℕ → List (ℕ × X) → Option X
+exactly _ [] = None
+exactly index (x ∷ rest) = cond (eqb x.0 index) (Some x.1) (exactly index rest)
+
+-- The part of a list that a range names.
+abbrev pub part : {X : Type 0} → (from to : ℕ) → List X → List X
+part from to all = take (to - from) (drop from all)

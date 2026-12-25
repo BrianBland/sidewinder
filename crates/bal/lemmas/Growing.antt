@@ -1,0 +1,44 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, ceiling, get_elem?, mapped, part
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop-append_of_le, drop_left, length-append, length-drop, take-append_of_le, take_left, take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A part of a list stays what it is when the list grows.
+pub part-kept : {X : Type 0} (from to : ℕ) (xs more : List X) → from ≤ to → to ≤ length xs → part from to (xs ++ more) ≡ part from to xs
+part-kept from to xs more order inside =
+    ap (take (to - from)) (drop-append_of_le from xs more (omega (order, inside)))
+    ∙ take-append_of_le (to - from) (drop from xs) more (omega (length-drop from xs, order, inside))
+
+-- What was just put behind a list.
+pub part-new : {X : Type 0} (xs more : List X) → part (length xs) (length (xs ++ more)) (xs ++ more) ≡ more
+part-new xs more =
+    ap (take (length (xs ++ more) - length xs)) (drop_left xs more)
+    ∙ take_of_length-le more (omega (length-append xs more))
+
+pub all-ap : {X : Type 0} (Is Other : X → Type 0) → ((x : X) → Is x → Other x) → (xs : List X) → All Is xs → All Other xs
+all-ap Is Other to [] _ = tt
+all-ap Is Other to (x ∷ xs) good = (to x good.0, all-ap Is Other to xs good.1)
+
+pub mapped-same : {X Y : Type 0} (f g : X → Y) (Is : X → Type 0) → ((x : X) → Is x → f x ≡ g x) → (xs : List X) → All Is xs
+    → mapped f xs ≡ mapped g xs
+mapped-same f g Is same [] _ = refl
+mapped-same f g Is same (x ∷ xs) good =
+    ap (λ y. y ∷ mapped f xs) (same x good.0) ∙ ap (λ ys. g x ∷ ys) (mapped-same f g Is same xs good.1)
+
+pub ceiling-last : {X : Type 0} (f : X → ℕ) (low : ℕ) (xs : List X) (i : ℕ) (x : X) → suc i ≡ length xs → get_elem? xs i ≡ Some x
+    → ceiling low (mapped f xs) ≡ suc (f x)
+ceiling-last f low [] i x size at = absurd omega
+ceiling-last f low (y ∷ []) zero x size at =
+    let same : y ≡ x = grind only at in
+    ap (λ z. suc (f z)) same
+ceiling-last f low (y ∷ []) (suc i) x size at = absurd omega
+ceiling-last f low (y ∷ z ∷ xs) zero x size at = absurd omega
+ceiling-last f low (y ∷ z ∷ xs) (suc i) x size at = ceiling-last f (suc (f y)) (z ∷ xs) i x omega (grind only at)
+
+pub at_later : {X : Type 0} (from i : ℕ) (xs : List X) → from ≤ i → get_elem? (drop from xs) (i - from) ≡ get_elem? xs i
+at_later zero i xs _ = ap (get_elem? xs) (let e : i - 0 ≡ i = omega in e)
+at_later (suc from) zero xs inside = absurd omega
+at_later (suc from) (suc i) [] inside = refl
+at_later (suc from) (suc i) (x ∷ xs) inside = ap (λ n. get_elem? (drop from xs) n) (let e : suc i - suc from ≡ i - from = omega in e) ∙ at_later from i xs omega

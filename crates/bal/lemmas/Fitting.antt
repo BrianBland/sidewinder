@@ -1,0 +1,56 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, each
+from Rattle.bal.specs.Parsing use Kept, Never, Took, Walk, rest
+from Rattle.rlp.specs use AllFit, Fits, Item, Items, Reading, all_bytes, bytes, cons, joined, list, nil, rlp, scalar, sequence, string
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.rlp.specs.Lemmas.Digits use scalar_is
+from Rattle.rlp.specs.Lemmas.Unique use rlp-unique
+from RattleGenerated.Prelude use Bool, List, [], drop, false, length, refl, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use length-append, length-drop
+from std.Path use ap, sym, ◌∙◌
+
+-- An item that is made of bytes, whatever its size.
+abbrev mutual
+  pub Plain : Item → Type 0
+  Plain (bytes x) = all_bytes x
+  Plain (list xs) = AllPlain xs
+
+  pub AllPlain : Items → Type 0
+  AllPlain nil = ⊤
+  AllPlain (cons x xs) = Plain x × AllPlain xs
+
+mutual
+  pub fits : (it : Item) → Plain it → length (rlp it) < 2 ^ 64 → Fits it
+  fits (bytes x) plain small = (plain, omega (small, payload-inside false x))
+  fits (list xs) plain small =
+      let inside : length (joined xs) < 2 ^ 64 = omega (small, payload-inside true (joined xs)) in
+      (all-fit xs plain inside, inside)
+
+  pub all-fit : (xs : Items) → AllPlain xs → length (joined xs) < 2 ^ 64 → AllFit xs
+  all-fit nil _ _ = tt
+  all-fit (cons x xs) plain small =
+      let size : length (joined (cons x xs)) ≡ length (rlp x) + length (joined xs) = length-append (rlp x) (joined xs) in
+      (fits x plain.0 (omega (small, size)), all-fit xs plain.1 (omega (small, size)))
+
+pub each-plain : {X : Type 0} (item : X → Item) (Is : X → Type 0) → ((x : X) → Is x → Plain (item x))
+    → (xs : List X) → All Is xs → AllPlain (each item xs)
+each-plain item Is plain [] _ = tt
+each-plain item Is plain (x ∷ xs) good = (plain x good.0, each-plain item Is plain xs good.1)
+
+pub plain-num : (n : ℕ) → Plain (bytes (scalar n))
+plain-num n = (scalar_is n).digit
+
+-- Two readings of the same bytes are one.
+pub one-reading : (s t : Item) (whole a b : List ℕ) → Plain s → Plain t → length whole < 2 ^ 64
+    → whole ≡ rlp s ++ a → whole ≡ rlp t ++ b → (s ≡ t) × (a ≡ b)
+one-reading s t whole a b left right small one two =
+    rlp-unique s t a b
+        (fits s left (omega (small, ap length one, length-append (rlp s) a)))
+        (fits t right (omega (small, ap length two, length-append (rlp t) b)))
+        (sym one ∙ two)
+
+pub rest-small : (cursor : Reading) → Kept cursor → length (rest cursor) < 2 ^ 63
+rest-small cursor kept = omega (length-drop cursor.at cursor.payload, kept.1)
+
+pub took-kept : {taken : List ℕ} {old new : Reading} → Kept old → Took taken old new → Kept new
+took-kept kept it = (it.inside, omega (kept.1, ap length it.payload))

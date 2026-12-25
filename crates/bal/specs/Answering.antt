@@ -1,0 +1,71 @@
+from Prim.Native.Nat use suc
+from Rattle.bal.specs.Listing use Account, Slot, before, latest, of_big_endian
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.evm.types use types-AccountInfo as AccountInfo
+from Rattle.keccak.specs use keccak
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ◌&&◌, ◌∷◌
+
+-- The entry of a list that has this key; the lists here have each key once.
+abbrev pub named : {X : Type 0} → (X → ℕ) → ℕ → List X → Option X
+named _ _ [] = None
+named key wanted (x ∷ rest) = cond (eqb (key x) wanted) (Some x) (named key wanted rest)
+
+abbrev pub given : {X Y : Type 0} → (X → Y) → Option X → Option Y
+given _ None = None
+given f (Some x) = Some (f x)
+
+abbrev pub over : {X : Type 0} → Option X → X → X
+over None value = value
+over (Some value) _ = value
+
+abbrev pub account_of : List ℕ → List Account → Option Account
+account_of address = named (λ it. of_big_endian it.address) (of_big_endian address)
+
+abbrev pub changes_of : Option Slot → List (ℕ × ℕ)
+changes_of None = []
+changes_of (Some slot) = slot.changes
+
+abbrev pub slot_changes : Option Account → ℕ → List (ℕ × ℕ)
+slot_changes None _ = []
+slot_changes (Some it) key = changes_of (named (λ slot. slot.key) key it.slots)
+
+-- The value that a list gives a slot before an index of the block: that of the last change with a smaller index.
+abbrev pub word_before : List Account → List ℕ → ℕ → ℕ → Option ℕ
+word_before accounts address key index = latest (before index (slot_changes (account_of address accounts) key))
+
+-- An account as the state keeps it, or none (EIP-161: one without nonce, balance and code is not in the state).
+pub record Info : Type 0 where
+  pub balance : ℕ
+  pub nonce : ℕ
+  pub code_hash : List ℕ
+
+abbrev pub no_code : List ℕ
+no_code = keccak []
+
+abbrev pub empty_info : Info
+empty_info = record { balance = 0; nonce = 0; code_hash = no_code }
+
+abbrev pub info_after : ℕ → Account → Info → Info
+info_after index it was = record {
+  balance = over (latest (before index it.balances)) was.balance;
+  nonce = over (latest (before index it.nonces)) was.nonce;
+  code_hash = over (given keccak (latest (before index it.codes))) was.code_hash;
+}
+
+abbrev pub some_info : Info → Option Info
+some_info it = cond (eqb it.nonce 0 && (eqb it.balance 0 && list_eq eqb it.code_hash no_code)) None (Some it)
+
+abbrev pub silent : {X : Type 0} → List X → Bool
+silent [] = true
+silent (_ ∷ _) = false
+
+-- What a list makes of an account that the state had before the block: nothing, when it says nothing of it before the index.
+abbrev pub info_before : ℕ → Option Account → Option Info → Option Info
+info_before _ None base = base
+info_before index (Some it) base =
+    cond (silent (before index it.balances) && (silent (before index it.nonces) && silent (before index it.codes))) base
+        (some_info (info_after index it (over base empty_info)))
+
+abbrev pub info_of : AccountInfo → Info
+info_of info = record { balance = value info.balance; nonce = info.nonce; code_hash = info.code_hash }

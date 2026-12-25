@@ -1,0 +1,26 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, Hashed, code_shown, get_elem?, mapped
+from Rattle.bal.types use list-Code as Code
+from Rattle.keccak.specs use keccak
+from RattleGenerated.Prelude use List, Some, [], refl, take, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use get_or, set
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+pub hashing-next : (codes : List Code) (i : ℕ) (old new : Code) → get_elem? codes i ≡ Some old → code_shown new ≡ code_shown old → Hashed new
+    → All Hashed (take i codes) → All Hashed (take (suc i) (set codes i new)) × (mapped code_shown (set codes i new) ≡ mapped code_shown codes)
+hashing-next [] i old new at _ _ _ = absurd (grind only at)
+hashing-next (code ∷ codes) zero old new at same good _ =
+    ((good, tt), ap (λ x. x ∷ mapped code_shown codes) (same ∙ ap code_shown (let e : old ≡ code = grind only at in e)))
+hashing-next (code ∷ codes) (suc i) old new at same good before =
+    let later = hashing-next codes i old new (grind only at) same good before.1 in
+    ((before.0, later.0), ap (λ xs. code_shown code ∷ xs) later.1)
+
+-- Each code has its hash at its place, whatever stands behind.
+pub filled-at : {B : Type 0} (f : B → List ℕ) (g : Code → B) → ((code : Code) → f (g code) ≡ keccak (code_shown code).1)
+    → (codes : List Code) (more : List (List ℕ)) (i : ℕ) (says : ℕ × List ℕ) → get_elem? (mapped code_shown codes) i ≡ Some says
+    → get_or (map f (mapped g codes) ++ more) i [] ≡ keccak says.1
+filled-at f g same [] more i says at = absurd (grind only at)
+filled-at f g same (code ∷ codes) more zero says at =
+    same code ∙ ap (λ (x : ℕ × List ℕ). keccak x.1) (let e : code_shown code ≡ says = grind only at in e)
+filled-at f g same (code ∷ codes) more (suc i) says at = filled-at f g same codes more i says (grind only at)

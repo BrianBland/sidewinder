@@ -1,0 +1,75 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Hashed, IsAccount, Keeps, Never, Settled, Starts, Store, Took, account_item, account_shown, ceiling, change_item, code_item,
+    code_shown, each, mapped, num, place, rest, shown, slot_item, tally, wire, written
+from Rattle.bal.specs.Lemmas.Accounts use account-plain, account-single
+from Rattle.bal.specs.Lemmas.Cursors use one-frame
+from Rattle.bal.specs.Lemmas.Gathering use ExpectedAccount, Gathered, gathered-ahead, gathered-done
+from Rattle.bal.specs.Lemmas.Items use each-long
+from Rattle.bal.specs.Lemmas.Rehashing use rehashed, shown-kept, stands-kept
+from Rattle.bal.specs.Lemmas.Rising use length-mapped
+from Rattle.bal.specs.Lemmas.Walks use walk-done
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Code as Code
+from Rattle.rlp.specs use Reading, bytes, cons, joined, list, nil, sequence, string
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+from RattleGenerated.Prelude use List, [], drop, length, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use length-append, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A list has one payload only.
+pub payload-same : (p q : List ℕ) → length (sequence p) < 2 ^ 64 → sequence p ≡ sequence q → p ≡ q
+payload-same p q small same =
+    (frame-unique true true p q [] [] (omega (small, payload-inside true p)) (omega (small, ap length same, payload-inside true q))
+        (ap (λ xs. xs ++ []) same)).1
+
+-- A list that keeps the rules and has the bytes that are being read: what stands at the cursor.
+pub expected : (last most n m : ℕ) (raw zeros : List ℕ) (now : Reading) (accounts : List AccountEntry) (store : Store) (weights : List ℕ) (count : ℕ)
+    → last ≡ n → most ≡ m → raw ≡ sequence now.payload → length raw < 2 ^ 32
+    → Gathered last most now.payload zeros now accounts store weights count → now.at < length now.payload
+    → (xs : List Account) → Keeps n m xs → raw ≡ wire xs → ExpectedAccount last most now (ceiling 0 (mapped place accounts)) count
+expected last most n m raw zeros now accounts store weights count one two is small it left xs keeps same =
+    gathered-ahead last most now.payload zeros now accounts store weights count it left xs
+        (subst (λ l. Keeps l most xs) (sym one) (subst (λ l. Keeps n l xs) (sym two) keeps))
+        (payload-same now.payload (joined (each account_item xs)) (omega (small, ap length is)) (sym is ∙ same))
+
+pub no-fields : (last most low held : ℕ) (now : Reading) → ExpectedAccount last most now low held → Never sequence (λ _. ⊤) now → ⊥
+no-fields last most low held now want never =
+    never (joined (cons (bytes want.it.address) (cons (list (each slot_item want.it.slots)) (cons (list (each num want.it.reads))
+        (cons (list (each change_item want.it.balances)) (cons (list (each change_item want.it.nonces))
+            (cons (list (each code_item want.it.codes)) nil))))))) want.more tt want.bytes
+
+pub shorter : (address : List ℕ) (now next inner c0 : Reading) → inner.at ≡ 0 → Took (sequence inner.payload) now next → Took (string address) inner c0
+    → length (rest c0) ≤ length (rest now)
+shorter address now next inner c0 start opens named =
+    omega (ap length opens.before, length-append (sequence inner.payload) (rest next), payload-inside true inner.payload,
+        ap length named.before, length-append (string address) (rest c0), ap length (ap (λ at. drop at inner.payload) start))
+
+-- What the finished list is.
+mod _ (last most : ℕ) (payload : List ℕ) (now : Reading) (accounts : List AccountEntry) (store : Store) (weights : List ℕ) (count : ℕ)
+    (it : Gathered last most payload (replicate (last + 1) 0) now accounts store weights count) (ended : length now.payload ≤ now.at)
+    (codes : List Code) (says : mapped code_shown codes ≡ mapped code_shown store.codes) where
+  same_shown : shown (rehashed store codes) accounts ≡ shown store accounts
+  same_shown = shown-kept store codes says accounts
+
+  pub told-is : (sequence payload ≡ wire (shown (rehashed store codes) accounts)) × Keeps last most (shown (rehashed store codes) accounts)
+  told-is =
+      subst (λ xs. (sequence payload ≡ wire xs) × Keeps last most xs) (sym same_shown)
+          (gathered-done last most payload (replicate (last + 1) 0) now accounts store weights count it ended)
+
+  few-accounts : length accounts ≤ length payload
+  few-accounts =
+      omega (length-mapped (account_shown store) accounts, each-long account_item (shown store accounts),
+          ap length (walk-done account_item (IsAccount last) (account-plain last) (account-single last) payload now (shown store accounts) it.walk ended))
+
+  pub settled-is : (starts : List ℕ) → All Hashed codes → Starts accounts starts → length payload < 2 ^ 32
+      → Settled last accounts (rehashed store codes) weights starts
+  settled-is starts hashes ranked small = record {
+    good = told-is.1.each;
+    order = it.order;
+    stands = stands-kept store codes says accounts it.stands;
+    ranked = ranked;
+    hashes = hashes;
+    counted = it.counted ∙ ap (λ xs. tally (replicate (last + 1) 0) (written xs)) (sym same_shown);
+    few = omega (few-accounts, small);
+  }

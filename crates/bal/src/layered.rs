@@ -25,20 +25,12 @@ impl<'s, 'a, S> Layered<'s, 'a, S> {
 impl<S: StateReader> StateReader for Layered<'_, '_, S> {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         let below = self.base.account(address)?;
-        match self.list.place(address) {
-            Some(place) => Some(self.list.info_before(&self.list.accounts[place], self.index, below)),
-            None => Some(below),
-        }
+        Some(self.list.account_before(address, self.index, below))
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
-        if let Some(place) = self.list.place(address) {
-            if let Some(at) = self.list.slot_place(&self.list.accounts[place], slot) {
-                let values = self.list.slots[at].values.within(self.list.values.as_slice());
-                if let Some(value) = before(values, self.index) {
-                    return Some(value);
-                }
-            }
+        if let Some(value) = self.list.word_before(address, slot, self.index) {
+            return Some(value);
         }
         self.base.storage(address, slot)
     }

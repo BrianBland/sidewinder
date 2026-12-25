@@ -1,0 +1,83 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use Kept, Never, Took, rest
+from Rattle.bal.specs.Lemmas.Fitting use Plain, one-reading, rest-small
+from Rattle.rlp.specs use Framed, IsFrameAt, Item, Items, NoFrameAt, Reading, cons, encoded, joined, list, nil, rlp, sequence
+from Rattle.rlp.specs.Lemmas.Decoding use fits-inside
+from Rattle.rlp.specs.Lemmas.Frames use frame-some
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+from RattleGenerated.Prelude use Bool, List, [], drop, length, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub frame-took : (old new : Reading) (item : Framed) → new.payload ≡ old.payload → IsFrameAt old.payload old.at item new.at
+    → Took (encoded item) old new
+frame-took old new item same it = record {
+  before = it.begins ∙ ap (λ bytes. encoded item ++ drop new.at bytes) (sym same);
+  payload = same;
+  at = it.ends;
+  inside = omega (it.inside, ap length same);
+}
+
+pub nothing-left : (cursor : Reading) → rest cursor ≡ [] → cursor.at < length cursor.payload → ⊥
+nothing-left cursor none more = omega (ap length none, length-drop cursor.at cursor.payload, more)
+
+pub ended-never : (cursor : Reading) → length cursor.payload ≤ cursor.at → Never encoded (λ _. ⊤) cursor
+ended-never cursor ended x more _ same =
+    omega (ap length (sym (drop_of_length-le cursor.payload ended) ∙ same), length-append (encoded x) more, frame-some x.list x.payload)
+
+pub refused-never : (cursor : Reading) → NoFrameAt cursor.payload cursor.at → Never encoded (λ _. ⊤) cursor
+refused-never cursor never x more _ same = never x.list x.payload more same
+
+-- The frame that was read is the only one that starts there.
+pub one-frame : (old new : Reading) (item other : Framed) (more : List ℕ) → Kept old → Took (encoded item) old new
+    → rest old ≡ encoded other ++ more → (item.list ≡ other.list) × (item.payload ≡ other.payload) × (rest new ≡ more)
+one-frame old new item other more kept took same =
+    let small : length (rest old) < 2 ^ 64 = omega (rest-small old kept) in
+    frame-unique item.list other.list item.payload other.payload (rest new) more
+        (fits-inside item.list (rest old) item.payload (rest new) (2 ^ 64) small took.before)
+        (fits-inside other.list (rest old) other.payload more (2 ^ 64) small same)
+        (sym took.before ∙ same)
+
+-- The list that was opened is the only one that starts there.
+pub open-ahead : (old new inner : Reading) (ys : Items) (more : List ℕ) → Kept old → inner.at ≡ 0 → Took (sequence inner.payload) old new
+    → rest old ≡ rlp (list ys) ++ more → (inner.payload ≡ joined ys) × (rest inner ≡ joined ys) × (rest new ≡ more)
+open-ahead old new inner ys more kept start took same =
+    let parts = one-frame old new (record { list = true; payload = inner.payload }) (record { list = true; payload = joined ys }) more kept took same in
+    (parts.1, ap (λ at. drop at inner.payload) start ∙ parts.1, parts.2)
+
+pub step-ahead : (old new : Reading) (s t : Item) (more : List ℕ) → Kept old → Plain s → Plain t → Took (rlp s) old new
+    → rest old ≡ rlp t ++ more → (s ≡ t) × (rest new ≡ more)
+step-ahead old new s t more kept left right took same =
+    one-reading s t (rest old) (rest new) more left right (omega (rest-small old kept)) took.before same
+
+pub took-both : {a b : List ℕ} {x y z : Reading} → Took a x y → Took b y z → Took (a ++ b) x z
+took-both {a} {b} {x} {y} {z} one two = record {
+  before = one.before ∙ (ap (λ it. a ++ it) two.before ∙ sym (append_assoc a b (rest z)));
+  payload = two.payload ∙ one.payload;
+  at = omega (two.at, one.at, length-append a b);
+  inside = two.inside;
+}
+
+pub whole-took : {taken : List ℕ} (start end : Reading) → start.at ≡ 0 → Took taken start end → length end.payload ≤ end.at
+    → start.payload ≡ taken
+whole-took {taken} start end zero-at took ended =
+    ap (λ at. drop at start.payload) (sym zero-at)
+    ∙ (took.before ∙ (ap (λ it. taken ++ it) (drop_of_length-le end.payload ended) ∙ append-nil taken))
+
+-- A list of two items that was read item by item, up to its end.
+pub pair-took : (a b : Item) (old new i0 i1 i2 : Reading) → i0.at ≡ 0 → Took (sequence i0.payload) old new
+    → Took (rlp a) i0 i1 → Took (rlp b) i1 i2 → length i2.payload ≤ i2.at → Took (rlp (list (cons a (cons b nil)))) old new
+pair-took a b old new i0 i1 i2 start took first second ended =
+    let whole : i0.payload ≡ rlp a ++ (rlp b ++ []) =
+        whole-took i0 i2 start (took-both first second) ended ∙ ap (λ it. rlp a ++ it) (sym (append-nil (rlp b))) in
+    record {
+      before = took.before ∙ ap (λ it. sequence it ++ rest new) whole;
+      payload = took.payload;
+      at = took.at ∙ ap (λ it. old.at + length (sequence it)) whole;
+      inside = took.inside;
+    }
+
+-- A cursor that has just been opened.
+pub opened : (inner : Reading) → inner.at ≡ 0 → inner ≡ record { payload = inner.payload; at = 0 }
+opened inner start = ap (λ at. record { payload = inner.payload; at = at }) start

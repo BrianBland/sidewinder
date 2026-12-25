@@ -1,0 +1,98 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use Rises, before, exactly, get_elem?, indices, latest
+from Rattle.bal.specs.Lemmas.Tests use false-same, true-same
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, lengths
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {X : Type 0} where
+  pub at_least : (low : ℕ) (xs : List (ℕ × X)) (i : ℕ) (x : ℕ × X)
+      → Rises low (indices xs) → get_elem? xs i ≡ Some x → low + i ≤ x.0
+  at_least low [] i x _ at = absurd (grind only at)
+  at_least low (y ∷ xs) zero x rises at =
+      let same : y.0 ≡ x.0 = (let e : y ≡ x = grind only at in ap (λ (it : ℕ × X). it.0) e) in
+      omega only (rises.0, same)
+  at_least low (y ∷ xs) (suc i) x rises at =
+      let rest : suc y.0 + i ≤ x.0 = at_least (suc y.0) xs i x rises.1 (grind only at) in
+      omega only (rest, rises.0)
+
+  pub in_order : (low : ℕ) (xs : List (ℕ × X)) (i j : ℕ) (x y : ℕ × X)
+      → Rises low (indices xs) → i < j → get_elem? xs i ≡ Some x → get_elem? xs j ≡ Some y → x.0 < y.0
+  in_order low [] i j x y _ _ at _ = absurd (grind only at)
+  in_order low (z ∷ xs) i zero x y _ less _ _ = absurd (omega only less)
+  in_order low (z ∷ xs) zero (suc j) x y rises _ first second =
+      let same : z.0 ≡ x.0 = (let e : z ≡ x = grind only first in ap (λ (it : ℕ × X). it.0) e) in
+      let rest : suc z.0 + j ≤ y.0 = at_least (suc z.0) xs j y rises.1 (grind only second) in
+      omega only (same, rest)
+  in_order low (z ∷ xs) (suc i) (suc j) x y rises less first second =
+      in_order (suc z.0) xs i j x y rises.1 (omega only less) (grind only first) (grind only second)
+
+  pub before-none : (index : ℕ) (xs : List (ℕ × X))
+      → ((i : ℕ) (x : ℕ × X) → get_elem? xs i ≡ Some x → index ≤ x.0) → before index xs ≡ []
+  before-none index [] _ = refl
+  before-none index (y ∷ xs) late =
+      let here : index ≤ y.0 = late 0 y refl in
+      let rest : before index xs ≡ [] = before-none index xs (λ i x at. late (suc i) x (grind only at)) in
+      grind only (here, rest)
+
+  pub before-take : (index : ℕ) (xs : List (ℕ × X)) (count : ℕ)
+      → ((i : ℕ) (x : ℕ × X) → i < count → get_elem? xs i ≡ Some x → x.0 < index)
+      → ((i : ℕ) (x : ℕ × X) → count ≤ i → get_elem? xs i ≡ Some x → index ≤ x.0)
+      → before index xs ≡ take count xs
+  before-take index [] count _ _ = grind (elements, lengths)
+  before-take index (y ∷ xs) zero _ late =
+      before-none index (y ∷ xs) (λ i x at. late i x omega at) ∙ grind (elements, lengths)
+  before-take index (y ∷ xs) (suc count) early late =
+      let here : y.0 < index = early 0 y omega refl in
+      let rest : before index xs ≡ take count xs =
+          before-take index xs count (λ i x less at. early (suc i) x (omega only less) (grind only at))
+              (λ i x more at. late (suc i) x (omega only more) (grind only at)) in
+      grind (here, rest, elements)
+
+  pub latest-take : (xs : List (ℕ × X)) (i : ℕ) (x : ℕ × X) → get_elem? xs i ≡ Some x → latest (take (suc i) xs) ≡ Some x.1
+  latest-take [] i x at = absurd (grind only at)
+  latest-take (y ∷ xs) zero x at = grind (at, elements)
+  latest-take (y ∷ []) (suc i) x at = absurd (grind only at)
+  latest-take (y ∷ z ∷ xs) (suc i) x at = latest-take (z ∷ xs) i x (grind only at)
+
+  pub exactly-none : (index : ℕ) (xs : List (ℕ × X))
+      → ((i : ℕ) (x : ℕ × X) → get_elem? xs i ≡ Some x → x.0 ≢ index) → exactly index xs ≡ None
+  exactly-none index [] _ = refl
+  exactly-none index (y ∷ xs) other =
+      let here : y.0 ≢ index = other 0 y refl in
+      let rest : exactly index xs ≡ None = exactly-none index xs (λ i x at. other (suc i) x (grind only at)) in
+      grind only (here, rest)
+
+  pub exactly-at : (index : ℕ) (xs : List (ℕ × X)) (count : ℕ) (x : ℕ × X)
+      → ((i : ℕ) (y : ℕ × X) → i < count → get_elem? xs i ≡ Some y → y.0 < index)
+      → get_elem? xs count ≡ Some x → x.0 ≡ index → exactly index xs ≡ Some x.1
+  exactly-at index [] count x _ at _ = absurd (grind only at)
+  exactly-at index (y ∷ xs) zero x _ at same = grind only (at, same)
+  exactly-at index (y ∷ xs) (suc count) x early at same =
+      let here : y.0 < index = early 0 y omega refl in
+      let rest : exactly index xs ≡ Some x.1 =
+          exactly-at index xs count x (λ i z less there. early (suc i) z (omega only less) (grind only there)) (grind only at) same in
+      grind only (here, rest)
+
+  -- What one change says of those behind it, and of those before it.
+  pub kept-late : (index : ℕ) (xs : List (ℕ × X)) (middle : ℕ) (x : ℕ × X) → Rises 0 (indices xs) → get_elem? xs middle ≡ Some x → index ≤ x.0
+      → (i : ℕ) (y : ℕ × X) → middle ≤ i → get_elem? xs i ≡ Some y → index ≤ y.0
+  kept-late index xs middle x rises here more i y late there = by (eqb middle i) refl
+    where
+      by : (t : Bool) → eqb middle i ≡ t → index ≤ y.0
+      by true same = subst (λ (z : ℕ × X). index ≤ z.0) (let e : x ≡ y = grind only (true-same same, here, there) in e) more
+      by false other = omega (in_order 0 xs middle i x y rises (omega (late, false-same other)) here there, more)
+
+  pub kept-early : (index : ℕ) (xs : List (ℕ × X)) (middle : ℕ) (x : ℕ × X) → Rises 0 (indices xs) → get_elem? xs middle ≡ Some x → x.0 < index
+      → (i : ℕ) (y : ℕ × X) → i < middle + 1 → get_elem? xs i ≡ Some y → y.0 < index
+  kept-early index xs middle x rises here less i y early there = by (eqb i middle) refl
+    where
+      by : (t : Bool) → eqb i middle ≡ t → y.0 < index
+      by true same = subst (λ (z : ℕ × X). z.0 < index) (let e : x ≡ y = grind only (true-same same, here, there) in e) less
+      by false other = omega (in_order 0 xs i middle y x rises (omega (early, false-same other)) there here, less)
+
+  pub first-there : (index : ℕ) (xs : List (ℕ × X)) (low i : ℕ) (y x : ℕ × X) → Rises 0 (indices xs) → index ≤ y.0 → low ≤ i
+      → get_elem? xs low ≡ Some y → get_elem? xs i ≡ Some x → x.0 ≡ index → y.0 ≡ index
+  first-there index xs low i y x rises more late here there same = omega (kept-late y.0 xs low y rises here omega i x late there, more, same)

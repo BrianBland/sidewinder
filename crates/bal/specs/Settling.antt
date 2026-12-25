@@ -1,0 +1,42 @@
+from Prim.Native.Nat use suc
+from Rattle.bal.specs.Listing use Account, All, IsAccount, Rises, get_elem?, mapped, of_big_endian
+from Rattle.bal.specs.Parsing use Stands, Store, shown, tally, written
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Bal as Bal, list-Code as Code
+from Rattle.keccak.specs use keccak
+from RattleGenerated.Prelude use List, Some, [], cond, length, ltb, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.List use get_or, replicate
+
+abbrev pub kept : Bal → Store
+kept bal = record { slots = bal.slots; values = bal.values; reads = bal.reads; balances = bal.balances; nonces = bal.nonces; codes = bal.codes }
+
+-- What a parsed list says.
+abbrev pub told : Bal → List Account
+told bal = shown (kept bal) bal.accounts
+
+abbrev pub place : AccountEntry → ℕ
+place entry = of_big_endian entry.address
+
+-- The first two bytes of an address choose its bucket.
+abbrev pub bucket : List ℕ → ℕ
+bucket address = get_or address 0 0 * 256 + get_or address 1 0
+
+abbrev pub under : ℕ → List AccountEntry → ℕ
+under _ [] = 0
+under b (entry ∷ rest) = cond (ltb (bucket entry.address) b) (suc (under b rest)) (under b rest)
+
+-- Where each bucket starts among the sorted accounts.
+abbrev pub Starts : List AccountEntry → List ℕ → Type 0
+Starts accounts starts = (length starts ≡ 65537) × ((b : ℕ) → b < 65537 → get_or starts b 0 ≡ under b accounts)
+
+abbrev pub Hashed : Code → Type 0
+Hashed code = code.hash ≡ keccak code.«bytes».now
+
+-- What holds of every parsed list, whatever is asked of it.
+pub record Settled (last : ℕ) (accounts : List AccountEntry) (store : Store) (weights starts : List ℕ) : Type 0 where
+  pub good : All (IsAccount last) (shown store accounts)
+  pub order : Rises 0 (mapped place accounts)
+  pub stands : Stands accounts store
+  pub ranked : Starts accounts starts
+  pub hashes : All Hashed store.codes
+  pub counted : weights ≡ tally (replicate (last + 1) 0) (written (shown store accounts))
+  pub few : length accounts < 2 ^ 32

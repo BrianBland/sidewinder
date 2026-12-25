@@ -1,0 +1,131 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Walking ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc
+from Rattle.bal.crate.needs use
+    list-hash_codes-loop-at-preserved-goal, list-hash_codes-loop-index-init-goal, list-hash_codes-loop-index-preserved-goal,
+    list-hash_codes-returns-clause-hashes-goal, parse-read_only_and_changed-loop-slot-preserved-goal,
+    parse-read_only_and_changed-returns-clause-apart-goal, parse-read_only_and_changed-returns-then-eq-clause-found-goal
+from Rattle.bal.specs use All, Hashed, code_shown, get_elem?, mapped
+from Rattle.bal.specs.Lemmas.Getting use got-in, take-next
+from Rattle.bal.specs.Lemmas.Hashing use filled-at, hashing-next
+from Rattle.bal.specs.Lemmas.Meeting use mapped-at, nothing-ahead, past-one, past-other
+from Rattle.bal.specs.Lemmas.Rising use length-mapped, mapped-append
+from Rattle.bal.specs.Lemmas.Tests use false-less, false-same, true-less, true-same
+from Rattle.bal.types use list-Code as Code, list-SlotEntry as SlotEntry
+from Rattle.keccak.specs use keccak
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_or, set, take_of_length-le
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The search for a slot that a list names twice.
+pub parse-read_only_and_changed-returns-then-eq-clause-found {𝓁} : parse-read_only_and_changed-returns-then-eq-clause-found-goal {𝓁}
+parse-read_only_and_changed-returns-then-eq-clause-found known _ =
+    let slots = known.args.slots.now in
+    let reads = known.args.reads.now in
+    let same : value known.element-slots.value.key ≡ value known.element-reads.value = true-same (sym known.eq.ensures.value ∙ known.if-eq.is) in
+    (known.loop-slot.slot, known.loop-slot.read, value known.element-slots.value.key,
+     mapped-at (λ (slot : SlotEntry). value slot.key) slots known.loop-slot.slot known.element-slots.value known.element-slots.is,
+     mapped-at value reads known.loop-slot.read known.element-reads.value known.element-reads.is ∙ ap Some (sym same))
+
+pub parse-read_only_and_changed-loop-slot-preserved {𝓁} : parse-read_only_and_changed-loop-slot-preserved-goal {𝓁}
+parse-read_only_and_changed-loop-slot-preserved known =
+    let inv = known.loop-slot.invariant in
+    let one = mapped (λ (slot : SlotEntry). value slot.key) known.args.slots.now in
+    let other = mapped value known.args.reads.now in
+    let i = known.loop-slot.slot in
+    let j = known.loop-slot.read in
+    let x = value known.element-slots.value.key in
+    let y = value known.element-reads.value in
+    let here : get_elem? one i ≡ Some x =
+        mapped-at (λ (slot : SlotEntry). value slot.key) known.args.slots.now i known.element-slots.value known.element-slots.is in
+    let there : get_elem? other j ≡ Some y = mapped-at value known.args.reads.now j known.element-reads.value known.element-reads.is in
+    let apart : x ≢ y = false-same (sym known.eq.ensures.value ∙ known.if-eq.is) in
+    let inside : (i < length known.args.slots.now) × (j < length known.args.reads.now) =
+        (omega (known.if-slot-len.is, known.len.ensures.value), omega (known.if-read-len.is, known.len-then-slot-len.ensures.value)) in
+    elim known.if-lt.branch [
+        inl way ↦
+          (let a : suc i ≡ known.if-lt.slot = omega (way.slot-is, way.slot.is) in
+           let b : j ≡ known.if-lt.read = omega way.read-is in
+           (omega (a, inside.0), omega (b, inv.1), λ slots_rise reads_rise.
+              subst (λ n. (k l key : ℕ) → get_elem? one k ≡ Some key → get_elem? other l ≡ Some key → (n ≤ k) × (known.if-lt.read ≤ l)) a
+                  (subst (λ n. (k l key : ℕ) → get_elem? one k ≡ Some key → get_elem? other l ≡ Some key → (suc i ≤ k) × (n ≤ l)) b
+                      (past-one one other i j x y reads_rise (inv.2 slots_rise reads_rise) here there
+                          (true-less (sym known.lt.ensures.value ∙ way.if-lt.is))))))
+      | inr way ↦
+          (let a : i ≡ known.if-lt.slot = omega way.slot-is in
+           let b : suc j ≡ known.if-lt.read = omega (way.read-is, way.read.is) in
+           (omega (a, inv.0), omega (b, inside.1), λ slots_rise reads_rise.
+              subst (λ n. (k l key : ℕ) → get_elem? one k ≡ Some key → get_elem? other l ≡ Some key → (n ≤ k) × (known.if-lt.read ≤ l)) a
+                  (subst (λ n. (k l key : ℕ) → get_elem? one k ≡ Some key → get_elem? other l ≡ Some key → (i ≤ k) × (n ≤ l)) b
+                      (past-other one other i j x y slots_rise (inv.2 slots_rise reads_rise) here there
+                          (omega (false-less (sym known.lt.ensures.value ∙ way.if-lt.is), apart))))))
+      ]
+
+pub parse-read_only_and_changed-returns-clause-apart {𝓁} : parse-read_only_and_changed-returns-clause-apart-goal {𝓁}
+parse-read_only_and_changed-returns-clause-apart known _ slots_rise reads_rise =
+    let one = mapped (λ (slot : SlotEntry). value slot.key) known.args.slots.now in
+    let other = mapped value known.args.reads.now in
+    nothing-ahead one other known.loop-slot.slot known.loop-slot.read (known.loop-slot.invariant.2 slots_rise reads_rise)
+        (elim known.not-then-slot-len.branch [
+            inl way ↦ inl (omega (way.if-slot-len.is, known.len.ensures.value, length-mapped (λ (slot : SlotEntry). value slot.key) known.args.slots.now))
+          | inr way ↦ inr (omega (way.if-read-len.is, way.len-then-slot-len.ensures.value, length-mapped value known.args.reads.now))
+          ])
+
+-- The hashes of the codes, which one call computes.
+pub list-hash_codes-loop-at-preserved {𝓁} : list-hash_codes-loop-at-preserved-goal {𝓁}
+list-hash_codes-loop-at-preserved known =
+    let inv = known.loop-at.invariant in
+    let codes = known.args.codes.old in
+    let at = known.loop-at.at in
+    let code = known.element-codes.value in
+    let next : suc at ≡ known.at.result = omega known.at.is in
+    (omega (known.at.is, known.loop-at-test.is, known.len-2.ensures.value),
+     known.push.ensures.value ∙ (ap (λ xs. xs ++ [ code.«bytes» ]) inv.1
+     ∙ (sym (mapped-append (λ (c : Code). c.«bytes») (take at codes) [ code ])
+     ∙ ap (mapped (λ (c : Code). c.«bytes»)) (take-next codes at code known.element-codes.is ∙ ap (λ n. take n codes) next))))
+
+pub list-hash_codes-loop-index-init {𝓁} : list-hash_codes-loop-index-init-goal {𝓁}
+list-hash_codes-loop-index-init known =
+    let inv = known.loop-at.invariant in
+    let codes = known.args.codes.old in
+    let whole : known.loop-at.inputs ≡ mapped (λ (c : Code). c.«bytes») codes =
+        inv.1 ∙ ap (mapped (λ (c : Code). c.«bytes»)) (take_of_length-le codes (omega (known.loop-at-test.is, known.len-2.ensures.value))) in
+    let more = drop (length known.as_slice.result.now) known.as_mut_slice.result.old in
+    let hashes : known.borrow-as_mut_slice.new ≡ map (λ input. keccak input.now) (mapped (λ (c : Code). c.«bytes») codes) ++ more =
+        known.as_mut_slice.ensures.after ∙ (known.end-value ∙ (known.keccak256_many.ensures.value
+        ∙ ap (λ xs. map (λ input. keccak input.now) xs ++ more) (known.as_slice.ensures.value ∙ whole))) in
+    let size : length known.borrow-as_mut_slice.new ≡ length codes =
+        omega (ap length (known.as_mut_slice.ensures.after ∙ known.end-value), known.borrow.length, ap length known.as_mut_slice.ensures.before,
+            known.vec!from_elem-hashes.ensures.len, known.vec!len.ensures.value, ap length whole, length-mapped (λ (c : Code). c.«bytes») codes) in
+    (omega, size,
+     (λ i says at. ap (λ xs. get_or xs i []) hashes
+         ∙ filled-at (λ input. keccak input.now) (λ (c : Code). c.«bytes») (λ code. refl) codes more i says at),
+     tt, refl)
+
+pub list-hash_codes-loop-index-preserved {𝓁} : list-hash_codes-loop-index-preserved-goal {𝓁}
+list-hash_codes-loop-index-preserved known =
+    let inv = known.loop-index.invariant in
+    let codes = known.loop-index.codes in
+    let i = known.loop-index.index in
+    let old = known.element-codes.value in
+    let new : Code = record { index = old.index; hash = known.element-value.value; «bytes» = old.«bytes» } in
+    let hash : new.hash ≡ keccak old.«bytes».now =
+        got-in known.borrow-as_mut_slice.new known.deref.result.now i known.element-value.value [] known.deref.ensures.value known.element-value.is
+        ∙ inv.2 i (code_shown old) (ap (λ xs. get_elem? xs i) (sym inv.4) ∙ mapped-at code_shown codes i old known.element-codes.is) in
+    let next = hashing-next codes i old new known.element-codes.is refl hash inv.3 in
+    let e : suc i ≡ known.index.result = omega known.index.is in
+    (omega (e, known.loop-index-test.is, known.len-3.ensures.value),
+     omega (inv.1, ap length next.1, length-mapped code_shown codes, length-mapped code_shown (set codes i new)),
+     inv.2,
+     subst (λ n. All Hashed (take n (set codes i new))) e next.0,
+     next.1 ∙ inv.4)
+
+pub list-hash_codes-returns-clause-hashes {𝓁} : list-hash_codes-returns-clause-hashes-goal {𝓁}
+list-hash_codes-returns-clause-hashes known =
+    let inv = known.loop-index.invariant in
+    let codes = known.loop-index.codes in
+    subst (All Hashed) (take_of_length-le codes (omega (inv.1, known.loop-index-test.is, known.len-3.ensures.value)) ∙ sym known.end-codes) inv.3

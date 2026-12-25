@@ -1,0 +1,59 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, IsAccount, Rises, Settled, Store, account_shown, bucket, cut, get_elem?, mapped, of_big_endian, place, shown, slot_shown, under
+from Rattle.bal.specs.Lemmas.Bucketing use Named, bucket-less, sorted-buckets, under-most, under-suc
+from Rattle.bal.specs.Lemmas.Meeting use mapped-at, rising
+from Rattle.bal.specs.Lemmas.Rising use mapped-mapped
+from Rattle.bal.specs.Lemmas.Searching use Early, Late, Sorted, sorted-part
+from Rattle.bal.types use list-AccountEntry as AccountEntry
+from Rattle.rlp.specs use all_bytes
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use List, Some, [], length, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub all-at : {X : Type 0} (Is : X → Type 0) (xs : List X) (i : ℕ) (x : X) → All Is xs → get_elem? xs i ≡ Some x → Is x
+all-at Is [] i x _ at = absurd (grind only at)
+all-at Is (y ∷ xs) zero x each at = subst Is (let e : y ≡ x = grind only at in e) each.0
+all-at Is (y ∷ xs) (suc i) x each at = all-at Is xs i x each.1 (grind only at)
+
+pub sorted-all : {X : Type 0} (key : X → ℕ) (xs : List X) (target : ℕ) → Rises 0 (mapped key xs) → Sorted key xs target 0 (length xs)
+sorted-all key xs target rises i j x y _ order _ first second =
+    rising 0 (mapped key xs) i j (key x) (key y) rises order (mapped-at key xs i x first) (mapped-at key xs j y second)
+
+mod _ (last : ℕ) (accounts : List AccountEntry) (store : Store) (weights starts : List ℕ) (it : Settled last accounts store weights starts) where
+  pub account-is : (i : ℕ) (entry : AccountEntry) → get_elem? accounts i ≡ Some entry → IsAccount last (account_shown store entry)
+  account-is i entry at =
+      all-at (IsAccount last) (shown store accounts) i (account_shown store entry) it.good (mapped-at (account_shown store) accounts i entry at)
+
+  pub named : Named accounts
+  named i entry at = (account-is i entry at).address
+
+  pub place-start : (address : List ℕ) (low high : ℕ) → all_bytes address → length address ≡ 20 → bucket address < 65536
+      → low ≡ get_or starts (bucket address) 0 → high ≡ get_or starts (bucket address + 1) 0
+      → (low ≤ high) × (high ≤ length accounts) × Early place accounts (of_big_endian address) 0 (length accounts) low
+        × Late place accounts (of_big_endian address) 0 (length accounts) high
+  place-start address low high each size small first second =
+      let b = bucket address in
+      let one : low ≡ under b accounts = first ∙ it.ranked.1 b (omega small) in
+      let two : high ≡ under (b + 1) accounts = second ∙ it.ranked.1 (b + 1) (omega small) in
+      let next : under (b + 1) accounts ≡ under (suc b) accounts = ap (λ n. under n accounts) (let e : b + 1 ≡ suc b = omega in e) in
+      let more = under-suc b accounts in
+      (omega (one, two, next, more), omega (two, under-most (b + 1) accounts),
+       (λ i entry _ early at.
+          let is = named i entry at in
+          bucket-less entry.address address is.0 is.1 each size ((sorted-buckets 0 b accounts i entry it.order named at).0 (omega (early, one)))),
+       (λ i entry late _ at.
+          let is = named i entry at in
+          let above : b + 1 ≤ bucket entry.address = (sorted-buckets 0 (b + 1) accounts i entry it.order named at).1 (omega (late, two)) in
+          omega (bucket-less address entry.address each size is.0 is.1 (omega above))))
+
+  pub slots-sorted : (i : ℕ) (entry : AccountEntry) (target : ℕ) → get_elem? accounts i ≡ Some entry
+      → Sorted (λ slot. value slot.key) store.slots target entry.slots.from entry.slots.to
+  slots-sorted i entry target at =
+      sorted-part (λ slot. value slot.key) store.slots target entry.slots.from entry.slots.to
+          (subst (Rises 0) (mapped-mapped (λ slot. slot.key) (slot_shown store.values) (cut entry.slots store.slots)) (account-is i entry at).slot_order)
+
+  pub reads-sorted : (i : ℕ) (entry : AccountEntry) (target : ℕ) → get_elem? accounts i ≡ Some entry
+      → Sorted value store.reads target entry.reads.from entry.reads.to
+  reads-sorted i entry target at =
+      sorted-part value store.reads target entry.reads.from entry.reads.to (account-is i entry at).read_order

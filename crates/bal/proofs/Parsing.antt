@@ -1,0 +1,224 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Parsing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.crate.needs use
+    parse-parse-accounts-preserved-goal, parse-parse-invariant_of-result-goal, parse-parse-returns-clause-reads-goal,
+    parse-parse-returns-in-Err-2-clause-refuses-goal, parse-parse-returns-in-Err-clause-refuses-goal,
+    parse-parse-returns-in_err-address-clause-refuses-goal, parse-parse-returns-in_err-fields-clause-refuses-goal,
+    parse-parse-returns-in_err-read_account-clause-refuses-goal, parse-parse-returns-then-items-most-clause-refuses-goal,
+    parse-parse-returns-then-not-comes_before-clause-refuses-goal
+from Rattle.bal.specs use
+    All, Hashed, Keeps, Kept, Starts, account_item, ceiling, code_shown, each, get_elem?, mapped, of_big_endian, place, stored, told, wire
+from Rattle.bal.specs.Lemmas.Closing use expected, no-fields, settled-is, shorter, told-is
+from Rattle.bal.specs.Lemmas.Fitting use took-kept
+from Rattle.bal.specs.Lemmas.Gathering use Gathered, address-same, gathered-next, inner-kept, last-place, no-address
+from Rattle.bal.specs.Lemmas.Rehashing use rehashed
+from Rattle.bal.specs.Lemmas.Tests use all-read, false-less, still-open, true-less
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Bal as Bal
+from Rattle.rlp.specs use Framed, Reading, joined, sequence
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, true, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use length-append, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub parse-parse-returns-in-Err-clause-refuses {𝓁} : parse-parse-returns-in-Err-clause-refuses-goal {𝓁}
+parse-parse-returns-in-Err-clause-refuses known e _ _ _ _ xs _ same =
+    let item : Framed = record { list = true; payload = joined (each account_item xs) } in
+    absurd (grind only (known.decode_exact.ensures.complete item same, known.in-Err.is))
+
+pub parse-parse-returns-in-Err-2-clause-refuses {𝓁} : parse-parse-returns-in-Err-2-clause-refuses-goal {𝓁}
+parse-parse-returns-in-Err-2-clause-refuses known e _ _ _ _ xs _ same =
+    let item : Framed = record { list = true; payload = joined (each account_item xs) } in
+    let is : item ≡ known.in-Ok.field-0 = grind only (known.decode_exact.ensures.complete item same, known.in-Ok.is) in
+    absurd (grind only (known.items.ensures.opens (ap (λ (i : Framed). i.list) (sym is)), known.in-Err-items.is))
+
+pub parse-parse-returns-in_err-fields-clause-refuses {𝓁} : parse-parse-returns-in_err-fields-clause-refuses-goal {𝓁}
+parse-parse-returns-in_err-fields-clause-refuses known e _ few small _ xs keeps same =
+    let inv = known.accounts.invariant in
+    let raw = known.args.raw.now in
+    let now = known.accounts.entries in
+    let next = known.borrow-next_list.new in
+    let state = inv.3 small in
+    let left = still-open known.is_done.ensures.value known.accounts-test.is in
+    let last_is : known.last.result ≡ known.args.transactions + 1 = omega (known.last.is, few) in
+    let want = expected known.last.result known.most.result (known.args.transactions + 1) (known.args.gas_limit / 2000) raw
+        (replicate (known.last.result + 1) 0) now known.accounts.accounts (stored known.accounts.parts) known.accounts.parts.weights known.accounts.items
+        last_is known.most.is inv.2 small state left xs keeps same in
+    let low = ceiling 0 (mapped place known.accounts.accounts) in
+    no-fields known.last.result known.most.result low known.accounts.items now want
+        (known.next_list-fields.ensures.refuses known.in_err-fields.field-0 known.in_err-fields.is state.walk.kept)
+
+pub parse-parse-returns-in_err-address-clause-refuses {𝓁} : parse-parse-returns-in_err-address-clause-refuses-goal {𝓁}
+parse-parse-returns-in_err-address-clause-refuses known e _ few small _ xs keeps same =
+    let inv = known.accounts.invariant in
+    let raw = known.args.raw.now in
+    let now = known.accounts.entries in
+    let next = known.borrow-next_list.new in
+    let state = inv.3 small in
+    let left = still-open known.is_done.ensures.value known.accounts-test.is in
+    let last_is : known.last.result ≡ known.args.transactions + 1 = omega (known.last.is, few) in
+    let want = expected known.last.result known.most.result (known.args.transactions + 1) (known.args.gas_limit / 2000) raw
+        (replicate (known.last.result + 1) 0) now known.accounts.accounts (stored known.accounts.parts) known.accounts.parts.weights known.accounts.items
+        last_is known.most.is inv.2 small state left xs keeps same in
+    let low = ceiling 0 (mapped place known.accounts.accounts) in
+    let inner = known.in_ok-fields.field-0 in
+    let opens = known.next_list-fields.ensures.reads inner known.in_ok-fields.is in
+    no-address known.last.result known.most.result low known.accounts.items now next inner state.walk.kept want opens.0 opens.1 opens.2
+        (λ more at. known.next_address-address.ensures.refuses known.in_err-address.field-0 known.in_err-address.is
+            (inner-kept known.last.result known.most.result low known.accounts.items now next inner state.walk.kept want opens.0 opens.1 opens.2)
+            want.it.address more want.is.address at)
+
+pub parse-parse-returns-then-not-comes_before-clause-refuses {𝓁} : parse-parse-returns-then-not-comes_before-clause-refuses-goal {𝓁}
+parse-parse-returns-then-not-comes_before-clause-refuses known e _ few small _ xs keeps same =
+    let inv = known.accounts.invariant in
+    let raw = known.args.raw.now in
+    let now = known.accounts.entries in
+    let next = known.borrow-next_list.new in
+    let state = inv.3 small in
+    let left = still-open known.is_done.ensures.value known.accounts-test.is in
+    let last_is : known.last.result ≡ known.args.transactions + 1 = omega (known.last.is, few) in
+    let want = expected known.last.result known.most.result (known.args.transactions + 1) (known.args.gas_limit / 2000) raw
+        (replicate (known.last.result + 1) 0) now known.accounts.accounts (stored known.accounts.parts) known.accounts.parts.weights known.accounts.items
+        last_is known.most.is inv.2 small state left xs keeps same in
+    let low = ceiling 0 (mapped place known.accounts.accounts) in
+    let inner = known.in_ok-fields.field-0 in
+    let opens = known.next_list-fields.ensures.reads inner known.in_ok-fields.is in
+    let c0 = known.borrow-next_address.new in
+    let address = known.in_ok-address.field-0 in
+    let named = known.next_address-address.ensures.reads address known.in_ok-address.is in
+    let found = address-same known.last.result known.most.result low known.accounts.items now next inner state.walk.kept want opens.0 opens.1 opens.2 c0 address named.0 named.2 in
+    let final = known.len-then-len-ne0.result - 1 in
+    let last = last-place known.accounts.accounts final known.element-value.value
+        (omega (known.sub-then-len-ne0.passed, known.len-then-len-ne0.ensures.value))
+        (ap (λ xs. get_elem? xs final) (sym known.deref.ensures.value) ∙ known.element-value.is) in
+    omega (want.late, last, ap of_big_endian found.0, false-less (sym known.comes_before.ensures.value ∙ known.if-not-comes_before.is))
+
+pub parse-parse-returns-then-items-most-clause-refuses {𝓁} : parse-parse-returns-then-items-most-clause-refuses-goal {𝓁}
+parse-parse-returns-then-items-most-clause-refuses known e _ few small _ xs keeps same =
+    let inv = known.accounts.invariant in
+    let raw = known.args.raw.now in
+    let now = known.accounts.entries in
+    let next = known.borrow-next_list.new in
+    let state = inv.3 small in
+    let left = still-open known.is_done.ensures.value known.accounts-test.is in
+    let last_is : known.last.result ≡ known.args.transactions + 1 = omega (known.last.is, few) in
+    let want = expected known.last.result known.most.result (known.args.transactions + 1) (known.args.gas_limit / 2000) raw
+        (replicate (known.last.result + 1) 0) now known.accounts.accounts (stored known.accounts.parts) known.accounts.parts.weights known.accounts.items
+        last_is known.most.is inv.2 small state left xs keeps same in
+    let low = ceiling 0 (mapped place known.accounts.accounts) in
+    omega (want.few, known.if-items-most.is, known.items-2.is)
+
+pub parse-parse-returns-in_err-read_account-clause-refuses {𝓁} : parse-parse-returns-in_err-read_account-clause-refuses-goal {𝓁}
+parse-parse-returns-in_err-read_account-clause-refuses known e _ few small _ xs keeps same =
+    let inv = known.accounts.invariant in
+    let raw = known.args.raw.now in
+    let now = known.accounts.entries in
+    let next = known.borrow-next_list.new in
+    let state = inv.3 small in
+    let left = still-open known.is_done.ensures.value known.accounts-test.is in
+    let last_is : known.last.result ≡ known.args.transactions + 1 = omega (known.last.is, few) in
+    let want = expected known.last.result known.most.result (known.args.transactions + 1) (known.args.gas_limit / 2000) raw
+        (replicate (known.last.result + 1) 0) now known.accounts.accounts (stored known.accounts.parts) known.accounts.parts.weights known.accounts.items
+        last_is known.most.is inv.2 small state left xs keeps same in
+    let low = ceiling 0 (mapped place known.accounts.accounts) in
+    let inner = known.in_ok-fields.field-0 in
+    let opens = known.next_list-fields.ensures.reads inner known.in_ok-fields.is in
+    let c0 = known.borrow-next_address.new in
+    let address = known.in_ok-address.field-0 in
+    let named = known.next_address-address.ensures.reads address known.in_ok-address.is in
+    let found = address-same known.last.result known.most.result low known.accounts.items now next inner state.walk.kept want opens.0 opens.1 opens.2 c0 address named.0 named.2 in
+    known.read_account.ensures.refuses known.in_err-read_account.field-0 known.in_err-read_account.is
+        (took-kept (inner-kept known.last.result known.most.result low known.accounts.items now next inner state.walk.kept want opens.0 opens.1 opens.2) named.2)
+        (omega (state.room, shorter address now next inner c0 opens.0 opens.2 named.2, small, ap length inv.2, payload-inside true now.payload))
+        want.it want.is (omega (want.few, known.items-2.is)) found.1
+
+pub parse-parse-accounts-preserved {𝓁} : parse-parse-accounts-preserved-goal {𝓁}
+parse-parse-accounts-preserved known =
+    let inv = known.accounts.invariant in
+    let raw = known.args.raw.now in
+    let now = known.accounts.entries in
+    let next = known.borrow-next_list.new in
+    let left = still-open known.is_done.ensures.value known.accounts-test.is in
+    let inner = known.in_ok-fields.field-0 in
+    let opens = known.next_list-fields.ensures.reads inner known.in_ok-fields.is in
+    let c0 = known.borrow-next_address.new in
+    let address = known.in_ok-address.field-0 in
+    let named = known.next_address-address.ensures.reads address known.in_ok-address.is in
+    let entry = known.in_ok-read_account.field-0 in
+    let last = known.last.result in
+    let zeros : List ℕ = replicate (last + 1) 0 in
+    let few : known.borrow-read_account-2.new ≤ known.most.result =
+        omega (known.read_account.ensures.counts entry known.in_ok-read_account.is, known.if-items-most.is) in
+    let same = opens.2.payload in
+    (few, omega (inv.1, known.read_account.ensures.keeps entry known.in_ok-read_account.is), inv.2 ∙ ap sequence (sym same),
+     λ small.
+        let state = inv.3 small in
+        let inner_kept : Kept inner = (omega opens.0, opens.1) in
+        let read = known.read_account.ensures.reads entry known.in_ok-read_account.is (took-kept inner_kept named.2) named.0 named.1
+            (omega (state.room, shorter address now next inner c0 opens.0 opens.2 named.2, small, ap length inv.2, payload-inside true now.payload)) in
+        let late : ceiling 0 (mapped place known.accounts.accounts) ≤ of_big_endian address =
+            elim known.not-then-len-ne0.branch [
+                inl way ↦ none known.accounts.accounts (of_big_endian address) (omega (way.if-len-ne0.is, known.len-2.ensures.value))
+              | inr way ↦
+                  (let final = way.len-then-len-ne0.result - 1 in
+                   let before = last-place known.accounts.accounts final way.element-value.value
+                       (omega (way.sub-then-len-ne0.passed, way.len-then-len-ne0.ensures.value))
+                       (ap (λ xs. get_elem? xs final) (sym way.deref.ensures.value) ∙ way.element-value.is) in
+                   omega (before, true-less (sym way.comes_before.ensures.value ∙ way.if-not-comes_before.is)))
+              ] in
+        subst (λ p. Gathered last known.most.result p zeros next known.borrow-push.new (stored known.borrow-read_account-3.new)
+                known.borrow-read_account-3.new.weights known.borrow-read_account-2.new)
+            (sym same)
+            (subst (λ xs. Gathered last known.most.result now.payload zeros next xs (stored known.borrow-read_account-3.new)
+                    known.borrow-read_account-3.new.weights known.borrow-read_account-2.new)
+                (sym known.push.ensures.value)
+                (gathered-next last known.most.result now.payload zeros now next inner c0 known.borrow-read_account.new known.accounts.accounts
+                    (stored known.accounts.parts) (stored known.borrow-read_account-3.new) known.accounts.parts.weights
+                    known.borrow-read_account-3.new.weights known.accounts.items known.borrow-read_account-2.new address entry state left opens.0 opens.2
+                    named.2 read.0 late read.1 (omega (read.2, known.items-2.is)) few)))
+  where
+    none : (accounts : List AccountEntry) (n : ℕ) → length accounts ≡ 0 → ceiling 0 (mapped place accounts) ≤ n
+    none [] n _ = omega
+    none (x ∷ xs) n some = absurd (omega some)
+
+pub parse-parse-invariant_of-result {𝓁} : parse-parse-invariant_of-result-goal {𝓁}
+parse-parse-invariant_of-result known =
+    let inv = known.accounts.invariant in
+    let now = known.accounts.entries in
+    let small : length known.args.raw.now < 2 ^ 32 = omega (known.if-len-truncating_cast.is, known.len-else-truncating_cast-saturating_add.ensures.value) in
+    let codes_are : known.borrow-as_mut_slice.new ≡ known.borrow.new = known.as_mut_slice.ensures.after ∙ known.end-value in
+    let says = ap (mapped code_shown) codes_are ∙ (known.hash_codes.ensures.says ∙ ap (mapped code_shown) known.as_mut_slice.ensures.before) in
+    let hashes = subst (All Hashed) (sym codes_are) known.hash_codes.ensures.hashes in
+    let starts = subst (λ xs. Starts xs known.starts_of-starts.result) known.as_slice.ensures.value known.starts_of-starts.ensures.value in
+    record {
+      settled = settled-is known.last.result known.most.result now.payload now known.accounts.accounts (stored known.accounts.parts)
+          known.accounts.parts.weights known.accounts.items (inv.3 small) (all-read known.is_done.ensures.value known.accounts-test.is)
+          known.borrow-as_mut_slice.new says known.starts_of-starts.result hashes starts
+          (omega (small, ap length inv.2, payload-inside true now.payload));
+    }
+
+pub parse-parse-returns-clause-reads {𝓁} : parse-parse-returns-clause-reads-goal {𝓁}
+parse-parse-returns-clause-reads known bal is =
+    let inv = known.accounts.invariant in
+    let now = known.accounts.entries in
+    let small : length known.args.raw.now < 2 ^ 32 = omega (known.if-len-truncating_cast.is, known.len-else-truncating_cast-saturating_add.ensures.value) in
+    let codes_are : known.borrow-as_mut_slice.new ≡ known.borrow.new = known.as_mut_slice.ensures.after ∙ known.end-value in
+    let says = ap (mapped code_shown) codes_are ∙ (known.hash_codes.ensures.says ∙ ap (mapped code_shown) known.as_mut_slice.ensures.before) in
+    let last_is : known.last.result ≡ known.args.transactions + 1 = omega (known.last.is, known.if-transactions-sub.is) in
+    let says_all = told-is known.last.result known.most.result now.payload now known.accounts.accounts (stored known.accounts.parts)
+        known.accounts.parts.weights known.accounts.items (inv.3 small) (all-read known.is_done.ensures.value known.accounts-test.is)
+        known.borrow-as_mut_slice.new says in
+    let made : Bal = record {
+      last = known.last.result; accounts = known.accounts.accounts; slots = known.accounts.parts.slots; values = known.accounts.parts.values;
+      reads = known.accounts.parts.reads; balances = known.accounts.parts.balances; nonces = known.accounts.parts.nonces;
+      codes = known.borrow-as_mut_slice.new; weights = known.accounts.parts.weights; starts = known.starts_of-starts.result;
+      by_hash = known.places_of-by_hash.result;
+    } in
+    let same : made ≡ bal = grind only is in
+    subst (λ (b : Bal). (b.last ≡ known.args.transactions + 1) × (known.args.raw.now ≡ wire (told b))
+            × Keeps (known.args.transactions + 1) (known.args.gas_limit / 2000) (told b))
+        same
+        (last_is, inv.2 ∙ says_all.0,
+         subst (λ n. Keeps n (known.args.gas_limit / 2000) (told made)) last_is
+             (subst (λ n. Keeps known.last.result n (told made)) known.most.is says_all.1))

@@ -1,0 +1,160 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use big_endian, get_elem?, of_big_endian
+from Rattle.bal.specs.Lemmas.Tests use same-test
+from Rattle.rlp.specs use all_bytes
+from Rattle.rlp.specs.Lemmas.Digits use below, digits_back
+from RattleGenerated.Prelude use List, Some, [], drop, length, ltb, refl, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use length-append
+from native.Nat use pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An address is a number of 160 bits, read here as two words of eight bytes and one of four.
+of-append : (xs ys : List ℕ) → of_big_endian (xs ++ ys) ≡ of_big_endian xs * 256 ^ length ys + of_big_endian ys
+of-append [] ys = omega
+of-append (x ∷ xs) ys =
+    let wide : 256 ^ length (xs ++ ys) ≡ 256 ^ length xs * 256 ^ length ys = ap (λ n. 256 ^ n) (length-append xs ys) ∙ pow-add 256 (length xs) (length ys) in
+    let a = 256 ^ length xs in
+    let b = 256 ^ length ys in
+    let rest = of-append xs ys in
+    grind only (wide, rest)
+
+halves : (n : ℕ) (xs : List ℕ) → xs ≡ take n xs ++ drop n xs
+halves zero xs = refl
+halves (suc n) [] = refl
+halves (suc n) (x ∷ xs) = ap (λ rest. x ∷ rest) (halves n xs)
+
+short : (n : ℕ) (xs : List ℕ) → length xs ≡ n → take n xs ≡ xs
+short zero [] _ = refl
+short zero (x ∷ xs) wrong = absurd (omega wrong)
+short (suc n) [] _ = refl
+short (suc n) (x ∷ xs) same = ap (λ rest. x ∷ rest) (short n xs (omega same))
+
+long : (n : ℕ) (xs : List ℕ) (more : ℕ) → length xs ≡ n + more → length (drop n xs) ≡ more
+long zero xs more same = omega same
+long (suc n) [] more same = absurd (omega same)
+long (suc n) (x ∷ xs) more same = long n xs more (omega same)
+
+nothing : (n : ℕ) → drop {A = ℕ} n [] ≡ []
+nothing zero = refl
+nothing (suc n) = refl
+
+twice : (n m : ℕ) (xs : List ℕ) → drop n (drop m xs) ≡ drop (m + n) xs
+twice n zero xs = ap (λ k. drop k xs) (let e : n ≡ 0 + n = omega in e)
+twice zero (suc m) [] = sym (nothing (suc m + zero))
+twice (suc n) (suc m) [] = sym (nothing (suc m + suc n))
+twice n (suc m) (x ∷ xs) = twice n m xs ∙ ap (λ k. drop k (x ∷ xs)) (let e : suc (m + n) ≡ suc m + n = omega in e)
+
+in-words : (xs : List ℕ) → length xs ≡ 20
+    → of_big_endian xs ≡ of_big_endian (take 8 xs) * 2 ^ 96 + of_big_endian (take 8 (drop 8 xs)) * 2 ^ 32 + of_big_endian (take 4 (drop 16 xs))
+in-words xs size =
+    let n12 : length (drop 8 xs) ≡ 12 = long 8 xs 12 size in
+    let n4 : length (drop 16 xs) ≡ 4 = long 16 xs 4 size in
+    let one : of_big_endian xs ≡ of_big_endian (take 8 xs) * 256 ^ length (drop 8 xs) + of_big_endian (drop 8 xs) =
+        ap of_big_endian (halves 8 xs) ∙ of-append (take 8 xs) (drop 8 xs) in
+    let two : of_big_endian (drop 8 xs)
+            ≡ of_big_endian (take 8 (drop 8 xs)) * 256 ^ length (drop 8 (drop 8 xs)) + of_big_endian (drop 8 (drop 8 xs)) =
+        ap of_big_endian (halves 8 (drop 8 xs)) ∙ of-append (take 8 (drop 8 xs)) (drop 8 (drop 8 xs)) in
+    let last : drop 8 (drop 8 xs) ≡ take 4 (drop 16 xs) = twice 8 8 xs ∙ sym (short 4 (drop 16 xs) n4) in
+    let w1 : 256 ^ length (drop 8 xs) ≡ 2 ^ 96 = ap (λ n. 256 ^ n) n12 in
+    let w2 : 256 ^ length (drop 8 (drop 8 xs)) ≡ 2 ^ 32 = ap (λ n. 256 ^ n) (ap length (twice 8 8 xs) ∙ n4) in
+    let three = ap of_big_endian last in
+    let p1 = ap (λ w. of_big_endian (take 8 xs) * w) w1 in
+    let p2 = ap (λ w. of_big_endian (take 8 (drop 8 xs)) * w) w2 in
+    omega (one, two, three, p1, p2)
+
+pub next-byte : (n at x : ℕ) (xs : List ℕ) → get_elem? xs at ≡ Some x → take (suc n) (drop at xs) ≡ x ∷ take n (drop (at + 1) xs)
+next-byte n zero x [] at = absurd (grind only at)
+next-byte n (suc i) x [] at = absurd (grind only at)
+next-byte n zero x (y ∷ xs) at = ap (λ z. z ∷ take n xs) (let e : y ≡ x = grind only at in e)
+next-byte n (suc i) x (y ∷ xs) at =
+    next-byte n i x xs (grind only at) ∙ ap (λ k. x ∷ take n (drop k (y ∷ xs))) (let e : suc (i + 1) ≡ suc i + 1 = omega in e)
+
+-- A word of an address, read byte by byte.
+step : (n at k x : ℕ) (xs : List ℕ) → get_elem? xs (at + k) ≡ Some x → take (suc n) (drop (at + k) xs) ≡ x ∷ take n (drop (at + suc k) xs)
+step n at k x xs is = next-byte n (at + k) x xs is ∙ ap (λ m. x ∷ take n (drop m xs)) (let e : at + k + 1 ≡ at + suc k = omega in e)
+
+pub eight-bytes : (at : ℕ) (xs : List ℕ) (a b c d e f g h : ℕ)
+    → get_elem? xs at ≡ Some a → get_elem? xs (at + 1) ≡ Some b → get_elem? xs (at + 2) ≡ Some c → get_elem? xs (at + 3) ≡ Some d
+    → get_elem? xs (at + 4) ≡ Some e → get_elem? xs (at + 5) ≡ Some f → get_elem? xs (at + 6) ≡ Some g → get_elem? xs (at + 7) ≡ Some h
+    → take 8 (drop at xs) ≡ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []
+eight-bytes at xs a b c d e f g h p0 p1 p2 p3 p4 p5 p6 p7 =
+    next-byte 7 at a xs p0
+    ∙ ap (λ r. a ∷ r) (step 6 at 1 b xs p1
+    ∙ ap (λ r. b ∷ r) (step 5 at 2 c xs p2
+    ∙ ap (λ r. c ∷ r) (step 4 at 3 d xs p3
+    ∙ ap (λ r. d ∷ r) (step 3 at 4 e xs p4
+    ∙ ap (λ r. e ∷ r) (step 2 at 5 f xs p5
+    ∙ ap (λ r. f ∷ r) (step 1 at 6 g xs p6
+    ∙ ap (λ r. g ∷ r) (step 0 at 7 h xs p7)))))))
+
+pub four-bytes : (at : ℕ) (xs : List ℕ) (a b c d : ℕ)
+    → get_elem? xs at ≡ Some a → get_elem? xs (at + 1) ≡ Some b → get_elem? xs (at + 2) ≡ Some c → get_elem? xs (at + 3) ≡ Some d
+    → take 4 (drop at xs) ≡ a ∷ b ∷ c ∷ d ∷ []
+four-bytes at xs a b c d p0 p1 p2 p3 =
+    next-byte 3 at a xs p0
+    ∙ ap (λ r. a ∷ r) (step 2 at 1 b xs p1
+    ∙ ap (λ r. b ∷ r) (step 1 at 2 c xs p2
+    ∙ ap (λ r. c ∷ r) (step 0 at 3 d xs p3)))
+
+pub same-number : (xs ys : List ℕ) → all_bytes xs → all_bytes ys → length xs ≡ length ys → of_big_endian xs ≡ of_big_endian ys → xs ≡ ys
+same-number xs ys left right size same =
+    sym (digits_back xs left) ∙ (ap (λ n. big_endian n (of_big_endian xs)) size ∙ (ap (big_endian (length ys)) same ∙ digits_back ys right))
+
+by-front : (a b c d e f : ℕ) → b < 2 ^ 64 → e < 2 ^ 64 → c < 2 ^ 32 → f < 2 ^ 32 → a ≢ d
+    → ltb a d ≡ ltb (a * 2 ^ 96 + b * 2 ^ 32 + c) (d * 2 ^ 96 + e * 2 ^ 32 + f)
+by-front a b c d e f sb se sc sf other = same-test a d _ _ (λ less. omega (less, sb, sc)) (λ less. omega (less, se, sf, other))
+
+by-middle : (a b c d e f : ℕ) → c < 2 ^ 32 → f < 2 ^ 32 → a ≡ d → b ≢ e
+    → ltb b e ≡ ltb (a * 2 ^ 96 + b * 2 ^ 32 + c) (d * 2 ^ 96 + e * 2 ^ 32 + f)
+by-middle a b c d e f sc sf same other = same-test b e _ _ (λ less. omega (less, sc, same)) (λ less. omega (less, sf, other, same))
+
+by-back : (a b c d e f : ℕ) → a ≡ d → b ≡ e → ltb c f ≡ ltb (a * 2 ^ 96 + b * 2 ^ 32 + c) (d * 2 ^ 96 + e * 2 ^ 32 + f)
+by-back a b c d e f one two = same-test c f _ _ (λ less. omega (less, one, two)) (λ less. omega (less, one, two))
+
+all-drop : (n : ℕ) (xs : List ℕ) → all_bytes xs → all_bytes (drop n xs)
+all-drop zero xs each = each
+all-drop (suc n) [] _ = tt
+all-drop (suc n) (x ∷ xs) each = all-drop n xs each.1
+
+all-take : (n : ℕ) (xs : List ℕ) → all_bytes xs → all_bytes (take n xs)
+all-take zero xs _ = tt
+all-take (suc n) [] _ = tt
+all-take (suc n) (x ∷ xs) each = (each.0, all-take n xs each.1)
+
+taken : (n : ℕ) (xs : List ℕ) → n ≤ length xs → length (take n xs) ≡ n
+taken zero xs _ = refl
+taken (suc n) [] few = absurd (omega few)
+taken (suc n) (x ∷ xs) few = omega (taken n xs (omega few))
+
+-- Two addresses, whose words were compared from the front.
+mod _ (left right : List ℕ) (each : all_bytes left) (other : all_bytes right) (size : length left ≡ 20) (long_too : length right ≡ 20) where
+  middle-small : (xs : List ℕ) → all_bytes xs → length xs ≡ 20 → of_big_endian (take 8 (drop 8 xs)) < 2 ^ 64
+  middle-small xs is n =
+      subst (λ k. of_big_endian (take 8 (drop 8 xs)) < 2 ^ (8 * k)) (taken 8 (drop 8 xs) (omega (long 8 xs 12 n)))
+          (below (take 8 (drop 8 xs)) (all-take 8 (drop 8 xs) (all-drop 8 xs is)))
+
+  back-small : (xs : List ℕ) → all_bytes xs → length xs ≡ 20 → of_big_endian (take 4 (drop 16 xs)) < 2 ^ 32
+  back-small xs is n =
+      subst (λ k. of_big_endian (take 4 (drop 16 xs)) < 2 ^ (8 * k)) (taken 4 (drop 16 xs) (omega (long 16 xs 4 n)))
+          (below (take 4 (drop 16 xs)) (all-take 4 (drop 16 xs) (all-drop 16 xs is)))
+
+  whole : ltb (of_big_endian left) (of_big_endian right) ≡ ltb
+      (of_big_endian (take 8 left) * 2 ^ 96 + of_big_endian (take 8 (drop 8 left)) * 2 ^ 32 + of_big_endian (take 4 (drop 16 left)))
+      (of_big_endian (take 8 right) * 2 ^ 96 + of_big_endian (take 8 (drop 8 right)) * 2 ^ 32 + of_big_endian (take 4 (drop 16 right)))
+  whole = ap (λ n. ltb n (of_big_endian right)) (in-words left size) ∙ ap (ltb _) (in-words right long_too)
+
+  pub front-first : of_big_endian (take 8 left) ≢ of_big_endian (take 8 right)
+      → ltb (of_big_endian (take 8 left)) (of_big_endian (take 8 right)) ≡ ltb (of_big_endian left) (of_big_endian right)
+  front-first apart =
+      by-front _ _ _ _ _ _ (middle-small left each size) (middle-small right other long_too) (back-small left each size) (back-small right other long_too) apart
+      ∙ sym whole
+
+  pub middle-next : of_big_endian (take 8 left) ≡ of_big_endian (take 8 right)
+      → of_big_endian (take 8 (drop 8 left)) ≢ of_big_endian (take 8 (drop 8 right))
+      → ltb (of_big_endian (take 8 (drop 8 left))) (of_big_endian (take 8 (drop 8 right))) ≡ ltb (of_big_endian left) (of_big_endian right)
+  middle-next same apart = by-middle _ _ _ _ _ _ (back-small left each size) (back-small right other long_too) same apart ∙ sym whole
+
+  pub back-last : of_big_endian (take 8 left) ≡ of_big_endian (take 8 right)
+      → of_big_endian (take 8 (drop 8 left)) ≡ of_big_endian (take 8 (drop 8 right))
+      → ltb (of_big_endian (take 4 (drop 16 left))) (of_big_endian (take 4 (drop 16 right))) ≡ ltb (of_big_endian left) (of_big_endian right)
+  back-last one two = by-back _ _ _ _ _ _ one two ∙ sym whole

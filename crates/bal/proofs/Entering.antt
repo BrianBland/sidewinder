@@ -1,0 +1,214 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Entering ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bal.crate.needs use
+    parse-read_account-checked_subslice-2-allowed-goal, parse-read_account-checked_subslice-allowed-goal,
+    parse-read_account-returns-clause-reads-goal, parse-read_account-returns-in_err-finished-clause-refuses-goal,
+    parse-read_account-returns-in_err-read_codes-clause-refuses-goal, parse-read_account-returns-in_err-read_nonces-clause-refuses-goal,
+    parse-read_account-returns-in_err-read_reads-clause-refuses-goal, parse-read_account-returns-in_err-read_words-clause-refuses-goal,
+    parse-read_account-returns-then-read_only_and_changed-clause-refuses-goal
+from Rattle.bal.specs use
+    Account, Apart, Codes, Gained, GainedAccount, GainedSlots, IsAccount, Kept, Nonces, Reads, Rises, Slot, Store, Words, account_indices,
+    account_shown, behind, change_item, code_item, code_shown, get_elem?, indices, mapped, num, pair_shown, rest, slot_indices, slot_shown,
+    stored, tally, word_shown
+from Rattle.bal.specs.Lemmas.Entering use no-balances, no-codes, no-common, no-more, no-nonces, no-reads
+from Rattle.bal.specs.Lemmas.Fitting use took-kept
+from Rattle.bal.specs.Lemmas.Rising use length-mapped, mapped-mapped
+from Rattle.bal.specs.Lemmas.Storing use account-counted, account-gained, entered, seen, seen_is
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Code as Code, list-SlotEntry as SlotEntry
+from Rattle.rlp.specs use Reading, all_bytes
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use drop_left, length-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+added-at : {X : Type 0} (before after added : List X) → after ≡ before ++ added → drop (length before) after ≡ added
+added-at before after added grown = ap (drop (length before)) grown ∙ drop_left before added
+
+more-length : {X : Type 0} (before after added : List X) → after ≡ before ++ added → length after ≡ length before + length added
+more-length before after added grown = ap length grown ∙ length-append before added
+
+slot-keys : (values : List (ℕ × U256)) (slots : List SlotEntry)
+    → mapped (λ (s : Slot). s.key) (mapped (slot_shown values) slots) ≡ mapped (λ slot. value slot.key) slots
+slot-keys values slots = mapped-mapped (λ (s : Slot). s.key) (slot_shown values) slots
+
+pub parse-read_account-checked_subslice-allowed {𝓁} : parse-read_account-checked_subslice-allowed-goal {𝓁}
+parse-read_account-checked_subslice-allowed known =
+    let more = (known.read_slots.ensures.counts known.in_ok-read_slots.is).2 in
+    let whole = ap length known.deref.ensures.value in
+    grind (more, whole, known.len-slots.ensures.value)
+
+pub parse-read_account-checked_subslice-2-allowed {𝓁} : parse-read_account-checked_subslice-2-allowed-goal {𝓁}
+parse-read_account-checked_subslice-2-allowed known =
+    let more = (known.read_reads.ensures.counts known.in_ok-read_reads.is).2 in
+    let whole = ap length known.deref-2.ensures.value in
+    grind (more, whole, known.len-reads.ensures.value)
+
+pub parse-read_account-returns-in_err-read_reads-clause-refuses {𝓁} : parse-read_account-returns-in_err-read_reads-clause-refuses-goal {𝓁}
+parse-read_account-returns-in_err-read_reads-clause-refuses known e _ kept room it is few same =
+    let a = known.args in
+    let c0 = a.fields.old in
+    let c1 = known.borrow-read_slots-3.new in
+    let slots1 = known.borrow-read_slots.new in
+    let one = (known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room)).0 in
+    let counts = known.read_slots.ensures.counts known.in_ok-read_slots.is in
+    no-reads a.last a.items.old a.most c0 kept it is few same c1 a.parts.old.slots slots1 a.parts.old.values known.borrow-read_slots-2.new one
+        known.borrow-read_slots-4.new (omega (counts.0, more-length a.parts.old.slots slots1 one.added one.grown))
+        (known.read_reads.ensures.refuses known.in_err-read_reads.field-0 known.in_err-read_reads.is (took-kept kept one.took))
+
+pub parse-read_account-returns-then-read_only_and_changed-clause-refuses {𝓁} :
+    parse-read_account-returns-then-read_only_and_changed-clause-refuses-goal {𝓁}
+parse-read_account-returns-then-read_only_and_changed-clause-refuses known e _ kept room it is few same =
+    let a = known.args in
+    let c0 = a.fields.old in
+    let c1 = known.borrow-read_slots-3.new in
+    let c2 = known.borrow-read_reads-2.new in
+    let slots1 = known.borrow-read_slots.new in
+    let reads1 = known.borrow-read_reads.new in
+    let values1 = known.borrow-read_slots-2.new in
+    let one = (known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room)).0 in
+    let two = known.read_reads.ensures.reads known.in_ok-read_reads.is (took-kept kept one.took) in
+    let s : known.checked_subslice.result.now ≡ one.added =
+        known.checked_subslice.ensures.picks ∙ (ap (drop known.len-slots.result) known.deref.ensures.value
+        ∙ (ap (λ n. drop n slots1) known.len-slots.ensures.value ∙ added-at a.parts.old.slots slots1 one.added one.grown)) in
+    let r : known.checked_subslice-2.result.now ≡ two.added =
+        known.checked_subslice-2.ensures.picks ∙ (ap (drop known.len-reads.result) known.deref-2.ensures.value
+        ∙ (ap (λ n. drop n reads1) known.len-reads.ensures.value ∙ added-at a.parts.old.reads reads1 two.added two.grown)) in
+    let (i, j, key, left, right) = known.read_only_and_changed.ensures.found known.if-read_only_and_changed.is in
+    no-common a.last a.items.old a.most c0 kept it is few same c1 a.parts.old.slots slots1 a.parts.old.values values1 one
+        c2 a.parts.old.reads reads1 two i j key
+        (ap (λ xs. get_elem? xs i) (slot-keys values1 one.added) ∙ (ap (λ xs. get_elem? (mapped (λ slot. value slot.key) xs) i) (sym s) ∙ left))
+        (ap (λ xs. get_elem? (mapped value xs) j) (sym r) ∙ right)
+
+pub parse-read_account-returns-in_err-read_words-clause-refuses {𝓁} : parse-read_account-returns-in_err-read_words-clause-refuses-goal {𝓁}
+parse-read_account-returns-in_err-read_words-clause-refuses known e _ kept room it is few same =
+    let a = known.args in
+    let one = (known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room)).0 in
+    let k1 = took-kept kept one.took in
+    let two = known.read_reads.ensures.reads known.in_ok-read_reads.is k1 in
+    no-balances a.last a.items.old a.most a.fields.old kept it is few same known.borrow-read_slots-3.new
+        a.parts.old.slots known.borrow-read_slots.new a.parts.old.values known.borrow-read_slots-2.new one
+        known.borrow-read_reads-2.new a.parts.old.reads known.borrow-read_reads.new two
+        (known.read_words.ensures.refuses known.in_err-read_words.field-0 known.in_err-read_words.is (took-kept k1 two.took))
+
+pub parse-read_account-returns-in_err-read_nonces-clause-refuses {𝓁} : parse-read_account-returns-in_err-read_nonces-clause-refuses-goal {𝓁}
+parse-read_account-returns-in_err-read_nonces-clause-refuses known e _ kept room it is few same =
+    let a = known.args in
+    let one = (known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room)).0 in
+    let k1 = took-kept kept one.took in
+    let two = known.read_reads.ensures.reads known.in_ok-read_reads.is k1 in
+    let k2 = took-kept k1 two.took in
+    let three = (known.read_words.ensures.reads known.in_ok-read_words.is k2).0 in
+    no-nonces a.last a.items.old a.most a.fields.old kept it is few same known.borrow-read_slots-3.new
+        a.parts.old.slots known.borrow-read_slots.new a.parts.old.values known.borrow-read_slots-2.new one
+        known.borrow-read_reads-2.new a.parts.old.reads known.borrow-read_reads.new two
+        known.borrow-read_words-2.new a.parts.old.balances known.borrow-read_words.new three
+        (known.read_nonces.ensures.refuses known.in_err-read_nonces.field-0 known.in_err-read_nonces.is (took-kept k2 three.took))
+
+pub parse-read_account-returns-in_err-read_codes-clause-refuses {𝓁} : parse-read_account-returns-in_err-read_codes-clause-refuses-goal {𝓁}
+parse-read_account-returns-in_err-read_codes-clause-refuses known e _ kept room it is few same =
+    let a = known.args in
+    let one = (known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room)).0 in
+    let k1 = took-kept kept one.took in
+    let two = known.read_reads.ensures.reads known.in_ok-read_reads.is k1 in
+    let k2 = took-kept k1 two.took in
+    let three = (known.read_words.ensures.reads known.in_ok-read_words.is k2).0 in
+    let k3 = took-kept k2 three.took in
+    let four = (known.read_nonces.ensures.reads known.in_ok-read_nonces.is k3).0 in
+    no-codes a.last a.items.old a.most a.fields.old kept it is few same known.borrow-read_slots-3.new
+        a.parts.old.slots known.borrow-read_slots.new a.parts.old.values known.borrow-read_slots-2.new one
+        known.borrow-read_reads-2.new a.parts.old.reads known.borrow-read_reads.new two
+        known.borrow-read_words-2.new a.parts.old.balances known.borrow-read_words.new three
+        known.borrow-read_nonces-2.new a.parts.old.nonces known.borrow-read_nonces.new four
+        (known.read_codes.ensures.refuses known.in_err-read_codes.field-0 known.in_err-read_codes.is (took-kept k3 four.took))
+
+pub parse-read_account-returns-in_err-finished-clause-refuses {𝓁} : parse-read_account-returns-in_err-finished-clause-refuses-goal {𝓁}
+parse-read_account-returns-in_err-finished-clause-refuses known e _ kept room it is few same =
+    let a = known.args in
+    let one = (known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room)).0 in
+    let k1 = took-kept kept one.took in
+    let two = known.read_reads.ensures.reads known.in_ok-read_reads.is k1 in
+    let k2 = took-kept k1 two.took in
+    let three = (known.read_words.ensures.reads known.in_ok-read_words.is k2).0 in
+    let k3 = took-kept k2 three.took in
+    let four = (known.read_nonces.ensures.reads known.in_ok-read_nonces.is k3).0 in
+    let five = (known.read_codes.ensures.reads known.in_ok-read_codes.is (took-kept k3 four.took)).0 in
+    no-more a.last a.items.old a.most a.fields.old kept it is few same known.borrow-read_slots-3.new
+        a.parts.old.slots known.borrow-read_slots.new a.parts.old.values known.borrow-read_slots-2.new one
+        known.borrow-read_reads-2.new a.parts.old.reads known.borrow-read_reads.new two
+        known.borrow-read_words-2.new a.parts.old.balances known.borrow-read_words.new three
+        known.borrow-read_nonces-2.new a.parts.old.nonces known.borrow-read_nonces.new four
+        known.borrow-read_codes-2.new a.parts.old.codes known.borrow-read_codes.new five
+        (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is)
+
+pub parse-read_account-returns-clause-reads {𝓁} : parse-read_account-returns-clause-reads-goal {𝓁}
+parse-read_account-returns-clause-reads known entry is kept each size room =
+    let a = known.args in
+    let before = stored a.parts.old in
+    let after : Store = record {
+      slots = known.borrow-read_slots.new; values = known.borrow-read_slots-2.new; reads = known.borrow-read_reads.new;
+      balances = known.borrow-read_words.new; nonces = known.borrow-read_nonces.new; codes = known.borrow-read_codes.new;
+    } in
+    let c0 = a.fields.old in
+    let c1 = known.borrow-read_slots-3.new in
+    let c2 = known.borrow-read_reads-2.new in
+    let c3 = known.borrow-read_words-2.new in
+    let c4 = known.borrow-read_nonces-2.new in
+    let c5 = known.borrow-read_codes-2.new in
+    let r1 = known.read_slots.ensures.reads known.in_ok-read_slots.is kept (omega room) in
+    let one = r1.0 in
+    let k1 = took-kept kept one.took in
+    let two = known.read_reads.ensures.reads known.in_ok-read_reads.is k1 in
+    let k2 = took-kept k1 two.took in
+    let r3 = known.read_words.ensures.reads known.in_ok-read_words.is k2 in
+    let three = r3.0 in
+    let k3 = took-kept k2 three.took in
+    let r4 = known.read_nonces.ensures.reads known.in_ok-read_nonces.is k3 in
+    let four = r4.0 in
+    let r5 = known.read_codes.ensures.reads known.in_ok-read_codes.is (took-kept k3 four.took) in
+    let five = r5.0 in
+    let s : known.checked_subslice.result.now ≡ one.added =
+        known.checked_subslice.ensures.picks ∙ (ap (drop known.len-slots.result) known.deref.ensures.value
+        ∙ (ap (λ n. drop n after.slots) known.len-slots.ensures.value ∙ added-at before.slots after.slots one.added one.grown)) in
+    let r : known.checked_subslice-2.result.now ≡ two.added =
+        known.checked_subslice-2.ensures.picks ∙ (ap (drop known.len-reads.result) known.deref-2.ensures.value
+        ∙ (ap (λ n. drop n after.reads) known.len-reads.ensures.value ∙ added-at before.reads after.reads two.added two.grown)) in
+    let keys = slot-keys after.values one.added ∙ ap (mapped (λ slot. value slot.key)) (sym s) in
+    let apart0 = known.read_only_and_changed.ensures.apart known.if-read_only_and_changed.is
+        (subst (Rises 0) keys one.good.1) (subst (λ xs. Rises 0 (mapped value xs)) (sym r) two.good.1) in
+    let apart : Apart (mapped (λ (s : Slot). s.key) (mapped (slot_shown after.values) one.added)) (mapped value two.added) =
+        subst (λ xs. Apart xs (mapped value two.added)) (sym keys)
+            (subst (λ xs. Apart (mapped (λ slot. value slot.key) known.checked_subslice.result.now) (mapped value xs)) r apart0) in
+    let gained = account-gained a.last a.address before after c0 c1 c2 c3 c4 c5 one two three four five (each, size) apart
+        (known.finished.ensures.done known.in_ok-finished.is) in
+    let counted = account-counted a.last a.address before after c0 c1 c2 c3 c4 c5 one two three four five a.parts.old.weights
+        known.borrow-deref_mut.new known.borrow-deref_mut-2.new known.borrow-deref_mut-3.new known.borrow-deref_mut-4.new
+        (sym known.deref_mut.ensures.after ∙ (r1.1 ∙ ap (λ w. tally w (slot_indices (mapped (slot_shown after.values) (drop (length before.slots) after.slots)))) known.deref_mut.ensures.before))
+        (sym known.deref_mut-2.ensures.after ∙ (r3.1 ∙ ap (λ w. tally w (indices (drop (length before.balances) after.balances))) known.deref_mut-2.ensures.before))
+        (sym known.deref_mut-3.ensures.after ∙ (r4.1 ∙ ap (λ w. tally w (indices (drop (length before.nonces) after.nonces))) known.deref_mut-3.ensures.before))
+        (sym known.deref_mut-4.ensures.after ∙ (r5.1 ∙ ap (λ w. tally w (indices (mapped code_shown (drop (length before.codes) after.codes)))) known.deref_mut-4.ensures.before)) in
+    let made = entered a.last a.address before after c0 c1 c2 c3 c4 c5 one two three four five in
+    let small = gained.room in
+    let same : made ≡ entry = grind (known.of.ensures.value, known.of-2.ensures.value, known.of-3.ensures.value, known.of-4.ensures.value,
+        known.of-5.ensures.value, known.len-slots.ensures.value, known.len.ensures.value, known.len-reads.ensures.value, known.len-2.ensures.value,
+        known.len-balances.ensures.value, known.len-3.ensures.value, known.len-nonces.ensures.value, known.len-4.ensures.value,
+        known.len-codes.ensures.value, known.len-5.ensures.value, small, room, is) in
+    let told = seen_is a.last a.address before after c0 c1 c2 c3 c4 c5 one two three four five in
+    let n1 : length (account_shown after made).slots ≡ length one.added = ap (λ (x : Account). length x.slots) told ∙ length-mapped (slot_shown after.values) one.added in
+    let n2 : length (account_shown after made).reads ≡ length two.added = ap (λ (x : Account). length x.reads) told ∙ length-mapped value two.added in
+    let i1 = (known.read_slots.ensures.counts known.in_ok-read_slots.is).0 in
+    let i2 = (known.read_reads.ensures.counts known.in_ok-read_reads.is).0 in
+    let m1 = more-length before.slots after.slots one.added one.grown in
+    let m2 = more-length before.reads after.reads two.added two.grown in
+    let items : a.items.new ≡ a.items.old + length (account_shown after made).slots + length (account_shown after made).reads =
+        omega (n1, n2, i1, i2, m1, m2) in
+    subst (λ p. GainedAccount a.last c0 a.fields.new a.address before (stored p) entry
+            × (p.weights ≡ tally a.parts.old.weights (account_indices (account_shown (stored p) entry)))
+            × (a.items.new ≡ a.items.old + length (account_shown (stored p) entry).slots + length (account_shown (stored p) entry).reads))
+        (sym known.end-parts)
+        (subst (λ x. GainedAccount a.last c0 a.fields.new a.address before after x
+                × (known.borrow-deref_mut-4.new ≡ tally a.parts.old.weights (account_indices (account_shown after x)))
+                × (a.items.new ≡ a.items.old + length (account_shown after x).slots + length (account_shown after x).reads))
+            same
+            (subst (λ c. GainedAccount a.last c0 c a.address before after made) (sym known.end-fields) gained, counted, items))

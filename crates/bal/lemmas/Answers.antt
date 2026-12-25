@@ -1,0 +1,153 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, IsSlot, Rises, Settled, Slot, Store, account_of, account_shown, before, changes_of, cut, exactly, get_elem?, given,
+    latest, mapped, named, of_big_endian, part, place, shown, slot_changes, slot_shown, word_shown
+from Rattle.bal.specs.Lemmas.Growing use at_later
+from Rattle.bal.specs.Lemmas.Meeting use mapped-at
+from Rattle.bal.specs.Lemmas.Placing use account-is, all-at
+from Rattle.bal.specs.Lemmas.Rising use mapped-mapped
+from Rattle.bal.specs.Lemmas.Searching use part-at
+from Rattle.bal.specs.Lemmas.Tests use same-false, same-true
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-SlotEntry as SlotEntry
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, ltb, refl, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+taken-found : {X : Type 0} (n i : ℕ) (xs : List X) (x : X) → get_elem? (take n xs) i ≡ Some x → (i < n) × (get_elem? xs i ≡ Some x)
+taken-found zero i xs x at = absurd (grind only at)
+taken-found (suc n) i [] x at = absurd (grind only at)
+taken-found (suc n) zero (y ∷ xs) x at = (omega, at)
+taken-found (suc n) (suc i) (y ∷ xs) x at =
+    let rest = taken-found n i xs x (grind only at) in
+    (omega rest.0, rest.1)
+
+part-found : {X : Type 0} (from to i : ℕ) (xs : List X) (x : X) → get_elem? (part from to xs) i ≡ Some x
+    → (from + i < to) × (get_elem? xs (from + i) ≡ Some x)
+part-found from to i xs x at =
+    let inside = taken-found (to - from) i (drop from xs) x at in
+    (omega inside.0,
+     sym (at_later from (from + i) xs omega) ∙ (ap (get_elem? (drop from xs)) (let e : from + i - from ≡ i = omega in e) ∙ inside.1))
+
+later : (low x : ℕ) (xs : List ℕ) (i y : ℕ) → Rises low (x ∷ xs) → get_elem? xs i ≡ Some y → x < y
+later low x [] i y _ at = absurd (grind only at)
+later low x (z ∷ xs) zero y rises at = omega (rises.1.0, (let e : z ≡ y = grind only at in e))
+later low x (z ∷ xs) (suc i) y rises at = omega (rises.1.0, later (suc x) z xs i y rises.1 (grind only at))
+
+pub named-found : {X : Type 0} (key : X → ℕ) (low : ℕ) (xs : List X) (i : ℕ) (x : X) (wanted : ℕ)
+    → Rises low (mapped key xs) → get_elem? xs i ≡ Some x → key x ≡ wanted → named key wanted xs ≡ Some x
+named-found key low [] i x wanted _ at _ = absurd (grind only at)
+named-found key low (y ∷ xs) zero x wanted _ at same =
+    let here : y ≡ x = grind only at in
+    ap (λ t. cond t (Some y) (named key wanted xs)) (same-true (ap key here ∙ same)) ∙ ap Some here
+named-found key low (y ∷ xs) (suc i) x wanted rises at same =
+    let less = later low (key y) (mapped key xs) i (key x) rises (mapped-at key xs i x (grind only at)) in
+    ap (λ t. cond t (Some y) (named key wanted xs)) (same-false (let e : key y ≢ wanted = omega (less, same) in e))
+    ∙ named-found key (suc (key y)) xs i x wanted rises.1 (grind only at) same
+
+pub named-none : {X : Type 0} (key : X → ℕ) (xs : List X) (wanted : ℕ) → ((i : ℕ) (x : X) → get_elem? xs i ≡ Some x → key x ≢ wanted)
+    → named key wanted xs ≡ None
+named-none key [] wanted _ = refl
+named-none key (y ∷ xs) wanted other =
+    ap (λ t. cond t (Some y) (named key wanted xs)) (same-false (other 0 y refl))
+    ∙ named-none key xs wanted (λ i x at. other (suc i) x (grind only at))
+
+pub named-mapped : {X Y : Type 0} (f : X → Y) (key : Y → ℕ) (wanted : ℕ) (xs : List X)
+    → named key wanted (mapped f xs) ≡ given f (named (λ x. key (f x)) wanted xs)
+named-mapped f key wanted [] = refl
+named-mapped f key wanted (x ∷ xs) = by (named-mapped f key wanted xs) (eqb (key (f x)) wanted) refl
+  where
+    by : named key wanted (mapped f xs) ≡ given f (named (λ y. key (f y)) wanted xs)
+        → (t : Bool) → eqb (key (f x)) wanted ≡ t → named key wanted (mapped f (x ∷ xs)) ≡ given f (named (λ y. key (f y)) wanted (x ∷ xs))
+    by _ true is =
+        ap (λ t. cond t (Some (f x)) (named key wanted (mapped f xs))) is
+        ∙ sym (ap (λ t. given f (cond t (Some x) (named (λ y. key (f y)) wanted xs))) is)
+    by tail false is =
+        ap (λ t. cond t (Some (f x)) (named key wanted (mapped f xs))) is
+        ∙ (tail ∙ sym (ap (λ t. given f (cond t (Some x) (named (λ y. key (f y)) wanted xs))) is))
+
+-- What stays when only the values of the changes are shown in another way.
+mod _ {V U : Type 0} (f : V → U) where
+  abbrev pub each_shown : ℕ × V → ℕ × U
+  each_shown change = (change.0, f change.1)
+
+  pub before-shown : (index : ℕ) (xs : List (ℕ × V)) → before index (mapped each_shown xs) ≡ mapped each_shown (before index xs)
+  before-shown index [] = refl
+  before-shown index (x ∷ xs) = by (before-shown index xs) (ltb x.0 index) refl
+    where
+      by : before index (mapped each_shown xs) ≡ mapped each_shown (before index xs)
+          → (t : Bool) → ltb x.0 index ≡ t → before index (mapped each_shown (x ∷ xs)) ≡ mapped each_shown (before index (x ∷ xs))
+      by tail true is =
+          ap (λ t. cond t (each_shown x ∷ before index (mapped each_shown xs)) (before index (mapped each_shown xs))) is
+          ∙ (ap (λ ys. each_shown x ∷ ys) tail
+          ∙ sym (ap (λ t. mapped each_shown (cond t (x ∷ before index xs) (before index xs))) is))
+      by tail false is =
+          ap (λ t. cond t (each_shown x ∷ before index (mapped each_shown xs)) (before index (mapped each_shown xs))) is
+          ∙ (tail ∙ sym (ap (λ t. mapped each_shown (cond t (x ∷ before index xs) (before index xs))) is))
+
+  latest-shown : (xs : List (ℕ × V)) → latest (mapped each_shown xs) ≡ given f (latest xs)
+  latest-shown [] = refl
+  latest-shown (x ∷ []) = refl
+  latest-shown (x ∷ y ∷ xs) = latest-shown (y ∷ xs)
+
+  pub last-shown : (index : ℕ) (xs : List (ℕ × V)) → latest (before index (mapped each_shown xs)) ≡ given f (latest (before index xs))
+  last-shown index xs = ap latest (before-shown index xs) ∙ latest-shown (before index xs)
+
+  pub exactly-shown : (index : ℕ) (xs : List (ℕ × V)) → exactly index (mapped each_shown xs) ≡ given f (exactly index xs)
+  exactly-shown index [] = refl
+  exactly-shown index (x ∷ xs) = by (exactly-shown index xs) (eqb x.0 index) refl
+    where
+      by : exactly index (mapped each_shown xs) ≡ given f (exactly index xs) → (t : Bool) → eqb x.0 index ≡ t → exactly index (mapped each_shown (x ∷ xs)) ≡ given f (exactly index (x ∷ xs))
+      by _ true is =
+          ap (λ t. cond t (Some (f x.1)) (exactly index (mapped each_shown xs))) is
+          ∙ sym (ap (λ t. given f (cond t (Some x.1) (exactly index xs))) is)
+      by tail false is =
+          ap (λ t. cond t (Some (f x.1)) (exactly index (mapped each_shown xs))) is
+          ∙ (tail ∙ sym (ap (λ t. given f (cond t (Some x.1) (exactly index xs))) is))
+
+-- Where an account and a slot of a parsed list stand.
+mod _ (last : ℕ) (accounts : List AccountEntry) (store : Store) (weights starts : List ℕ) (it : Settled last accounts store weights starts) where
+  pub account-there : (i : ℕ) (entry : AccountEntry) (address : List ℕ) → get_elem? accounts i ≡ Some entry → entry.address ≡ address
+      → account_of address (shown store accounts) ≡ Some (account_shown store entry)
+  account-there i entry address at same =
+      named-found (λ (a : Account). of_big_endian a.address) 0 (shown store accounts) i (account_shown store entry) (of_big_endian address)
+          (subst (Rises 0) (sym (mapped-mapped (λ (a : Account). of_big_endian a.address) (account_shown store) accounts)) it.order)
+          (mapped-at (account_shown store) accounts i entry at) (ap of_big_endian same)
+
+  pub account-missing : (address : List ℕ) → ((i : ℕ) (entry : AccountEntry) → get_elem? accounts i ≡ Some entry → place entry ≢ of_big_endian address)
+      → account_of address (shown store accounts) ≡ None
+  account-missing address other =
+      named-mapped (account_shown store) (λ (a : Account). of_big_endian a.address) (of_big_endian address) accounts
+      ∙ ap (given (account_shown store)) (named-none place accounts (of_big_endian address) other)
+
+  mod _ (i : ℕ) (entry : AccountEntry) (at : get_elem? accounts i ≡ Some entry) (key : ℕ) where
+    slot-shown-at : (j : ℕ) (slot : SlotEntry) → entry.slots.from ≤ j → j < entry.slots.to → get_elem? store.slots j ≡ Some slot
+        → get_elem? (account_shown store entry).slots (j - entry.slots.from) ≡ Some (slot_shown store.values slot)
+    slot-shown-at j slot after inside there =
+        mapped-at (slot_shown store.values) (cut entry.slots store.slots) (j - entry.slots.from) slot
+            (part-at entry.slots.from entry.slots.to j store.slots after inside ∙ there)
+
+    pub slot-there : (j : ℕ) (slot : SlotEntry) → entry.slots.from ≤ j → j < entry.slots.to → get_elem? store.slots j ≡ Some slot → value slot.key ≡ key
+        → slot_changes (Some (account_shown store entry)) key ≡ mapped word_shown (part slot.values.from slot.values.to store.values)
+    slot-there j slot after inside there same =
+        ap (λ found. changes_of found)
+            (named-found (λ (s : Slot). s.key) 0 (account_shown store entry).slots (j - entry.slots.from) (slot_shown store.values slot) key
+                (account-is last accounts store weights starts it i entry at).slot_order (slot-shown-at j slot after inside there) same)
+
+    pub slot-rises : (j : ℕ) (slot : SlotEntry) → entry.slots.from ≤ j → j < entry.slots.to → get_elem? store.slots j ≡ Some slot
+        → IsSlot last (slot_shown store.values slot)
+    slot-rises j slot after inside there =
+        all-at (IsSlot last) (account_shown store entry).slots (j - entry.slots.from) (slot_shown store.values slot)
+            (account-is last accounts store weights starts it i entry at).slots (slot-shown-at j slot after inside there)
+
+    pub slot-missing : ((j : ℕ) (slot : SlotEntry) → entry.slots.from ≤ j → j < entry.slots.to → get_elem? store.slots j ≡ Some slot → value slot.key ≢ key)
+        → slot_changes (Some (account_shown store entry)) key ≡ []
+    slot-missing other =
+        ap (λ found. changes_of found)
+            (named-mapped (slot_shown store.values) (λ (s : Slot). s.key) key (cut entry.slots store.slots)
+            ∙ ap (given (slot_shown store.values)) (named-none (λ (s : SlotEntry). value s.key) (cut entry.slots store.slots) key none))
+      where
+        none : (j : ℕ) (slot : SlotEntry) → get_elem? (cut entry.slots store.slots) j ≡ Some slot → value slot.key ≢ key
+        none j slot there =
+            let where_it_is = part-found entry.slots.from entry.slots.to j store.slots slot there in
+            other (entry.slots.from + j) slot omega where_it_is.0 where_it_is.1

@@ -1,0 +1,51 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, Rises, Slot, ceiling, get_elem?, indices, mapped, slot_indices, tally
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, length, refl, take, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, length-set, set
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub rises-snoc : (low : ℕ) (xs : List ℕ) (x : ℕ) → Rises low xs → ceiling low xs ≤ x → Rises low (xs ++ [ x ])
+rises-snoc low [] x _ late = (late, tt)
+rises-snoc low (y ∷ xs) x rises late = (rises.0, rises-snoc (suc y) xs x rises.1 late)
+
+pub ceiling-snoc : (low : ℕ) (xs : List ℕ) (x : ℕ) → ceiling low (xs ++ [ x ]) ≡ suc x
+ceiling-snoc low [] x = refl
+ceiling-snoc low (y ∷ xs) x = ceiling-snoc (suc y) xs x
+
+-- What follows in a list that rises lies above all that came before.
+pub rises-ahead : (low : ℕ) (xs : List ℕ) (x : ℕ) (ys : List ℕ) → Rises low (xs ++ (x ∷ ys)) → ceiling low xs ≤ x
+rises-ahead low [] x ys rises = rises.0
+rises-ahead low (y ∷ xs) x ys rises = rises-ahead (suc y) xs x ys rises.1
+
+pub mapped-append : {X Y : Type 0} (f : X → Y) (xs ys : List X) → mapped f (xs ++ ys) ≡ mapped f xs ++ mapped f ys
+mapped-append f [] ys = refl
+mapped-append f (x ∷ xs) ys = ap (λ it. f x ∷ it) (mapped-append f xs ys)
+
+pub length-mapped : {X Y : Type 0} (f : X → Y) (xs : List X) → length (mapped f xs) ≡ length xs
+length-mapped f [] = refl
+length-mapped f (x ∷ xs) = ap suc (length-mapped f xs)
+
+pub mapped-mapped : {X Y Z : Type 0} (g : Y → Z) (f : X → Y) (xs : List X) → mapped g (mapped f xs) ≡ mapped (λ x. g (f x)) xs
+mapped-mapped g f [] = refl
+mapped-mapped g f (x ∷ xs) = ap (λ it. g (f x) ∷ it) (mapped-mapped g f xs)
+
+pub all-mapped : {X Y : Type 0} (Is : Y → Type 0) (f : X → Y) (xs : List X) → All (λ x. Is (f x)) xs → All Is (mapped f xs)
+all-mapped Is f [] _ = tt
+all-mapped Is f (x ∷ xs) good = (good.0, all-mapped Is f xs good.1)
+
+pub tally-append : (counters xs ys : List ℕ) → tally counters (xs ++ ys) ≡ tally (tally counters xs) ys
+tally-append counters [] ys = refl
+tally-append counters (x ∷ xs) ys = tally-append (set counters x ((get_or counters x 0 + 1) % 2 ^ 32)) xs ys
+
+pub length-tally : (counters xs : List ℕ) → length (tally counters xs) ≡ length counters
+length-tally counters [] = refl
+length-tally counters (x ∷ xs) =
+    length-tally (set counters x ((get_or counters x 0 + 1) % 2 ^ 32)) xs
+    ∙ length-set counters x ((get_or counters x 0 + 1) % 2 ^ 32)
+
+pub slot_indices-append : (xs ys : List Slot) → slot_indices (xs ++ ys) ≡ slot_indices xs ++ slot_indices ys
+slot_indices-append [] ys = refl
+slot_indices-append (x ∷ xs) ys =
+    ap (λ it. indices x.changes ++ it) (slot_indices-append xs ys) ∙ sym (append_assoc (indices x.changes) (slot_indices xs) (slot_indices ys))

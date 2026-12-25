@@ -1,0 +1,58 @@
+from Rattle.bal.specs use Kept, Never, Took, rest
+from Rattle.bal.specs.Lemmas.Cursors use one-frame
+from Rattle.bal.specs.Lemmas.Tests use same-true, true-same
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rlp.specs use Framed, Reading, encoded, sequence, string
+from RattleGenerated.Prelude use Bool, List, [], bit_xor, eqb, false, refl, true, ⊤, ℕ, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.Bits use bit_xor-eq-zero_iff
+from std.Path use ap, sym, ◌∙◌
+
+pub not-true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not-true true is = absurd (is refl)
+not-true false _ = refl
+
+pub not-false : (b : Bool) → (b ≡ false → ⊥) → b ≡ true
+not-false true _ = refl
+not-false false is = absurd (is refl)
+
+apart-kinds : true ≡ false → ⊥
+apart-kinds same = absurd (grind only same)
+
+-- A byte string stands where a list was asked for, and the reverse.
+pub no-list : (old new : Reading) (item : Framed) → Kept old → Took (encoded item) old new → item.list ≡ false → Never sequence (λ _. ⊤) old
+no-list old new item kept took is payload more _ at =
+    let other : Framed = record { list = true; payload = payload } in
+    apart-kinds (sym (one-frame old new item other more kept took at).0 ∙ is)
+
+-- The item there is a string that is not among those asked for.
+pub no-string : (old new : Reading) (item : Framed) → Kept old → Took (encoded item) old new
+    → (payload more : List ℕ) → rest old ≡ string payload ++ more → (item.list ≡ false) × (item.payload ≡ payload)
+no-string old new item kept took payload more at =
+    let other : Framed = record { list = false; payload = payload } in
+    let same = one-frame old new item other more kept took at in
+    (same.0, same.1)
+
+-- Byte strings that were compared.
+pub bytes-same : (xs ys : List ℕ) → list_eq eqb xs ys ≡ true → xs ≡ ys
+bytes-same [] [] _ = refl
+bytes-same [] (y ∷ ys) is = absurd (grind only is)
+bytes-same (x ∷ xs) [] is = absurd (grind only is)
+bytes-same (x ∷ xs) (y ∷ ys) is = by (bytes-same xs ys) (eqb x y) refl is
+  where
+    by : (list_eq eqb xs ys ≡ true → xs ≡ ys) → (t : Bool) → eqb x y ≡ t → t && list_eq eqb xs ys ≡ true → x ∷ xs ≡ y ∷ ys
+    by tail true one rest = ap (λ z. z ∷ xs) (true-same one) ∙ ap (λ zs. y ∷ zs) (tail rest)
+    by _ false _ rest = absurd (grind only rest)
+
+pub bytes-equal : (xs : List ℕ) → list_eq eqb xs xs ≡ true
+bytes-equal [] = refl
+bytes-equal (x ∷ xs) = ap (λ t. t && list_eq eqb xs xs) (same-true refl) ∙ bytes-equal xs
+
+pub bytes-apart : (xs ys : List ℕ) → list_eq eqb xs ys ≡ false → xs ≢ ys
+bytes-apart xs ys other same = apart-kinds (sym (bytes-equal xs) ∙ (ap (list_eq eqb xs) same ∙ other))
+
+-- Two numbers whose difference by bits was tested.
+pub no-bits : (a b x : ℕ) (t : Bool) → t ≡ eqb x 0 → x ≡ bit_xor a b → t ≡ true → a ≡ b
+no-bits a b x t is bits so = (bit_xor-eq-zero_iff a b).0 (sym bits ∙ true-same (sym is ∙ so))
+
+pub some-bits : (a b x : ℕ) (t : Bool) → t ≡ eqb x 0 → x ≡ bit_xor a b → t ≡ false → a ≢ b
+some-bits a b x t is bits not same = apart-kinds (sym (same-true (bits ∙ (bit_xor-eq-zero_iff a b).1 same)) ∙ (sym is ∙ not))

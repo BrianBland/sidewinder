@@ -1,0 +1,86 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, each
+from Rattle.bal.specs.Lemmas.Fitting use Plain, one-reading, rest-small, took-kept
+from Rattle.bal.specs.Parsing use Kept, Never, Took, Walk, rest
+from Rattle.rlp.specs use Item, Items, Reading, cons, joined, nil, rlp
+from Rattle.rlp.specs.Lemmas.Unique use rlp-some
+from RattleGenerated.Prelude use
+    Bool, List, [], drop, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub each-append : {X : Type 0} (item : X → Item) (xs ys : List X)
+    → joined (each item (xs ++ ys)) ≡ joined (each item xs) ++ joined (each item ys)
+each-append item [] ys = refl
+each-append item (x ∷ xs) ys =
+    ap (λ it. rlp (item x) ++ it) (each-append item xs ys)
+    ∙ sym (append_assoc (rlp (item x)) (joined (each item xs)) (joined (each item ys)))
+
+pub all-append : {X : Type 0} (Is : X → Type 0) (xs ys : List X) → All Is xs → All Is ys → All Is (xs ++ ys)
+all-append Is [] ys _ right = right
+all-append Is (x ∷ xs) ys left right = (left.0, all-append Is xs ys left.1 right)
+
+pub all-behind : {X : Type 0} (Is : X → Type 0) (xs ys : List X) → All Is (xs ++ ys) → All Is ys
+all-behind Is [] ys good = good
+all-behind Is (x ∷ xs) ys good = all-behind Is xs ys good.1
+
+mod _ {X : Type 0} (item : X → Item) (Is : X → Type 0) (plain : (x : X) → Is x → Plain (item x))
+    (single : (x y : X) → Is x → Is y → item x ≡ item y → x ≡ y) (payload : List ℕ) where
+  pub walk-init : (now : Reading) → now ≡ record { payload = payload; at = 0 } → length payload < 2 ^ 63
+      → Walk item Is payload now []
+  walk-init now is small = record {
+    same = ap (λ (it : Reading). it.payload) is;
+    kept = subst Kept (sym is) (omega, small);
+    good = tt;
+    before = sym (ap rest is);
+    left = λ xs good same. (xs, refl, good, ap rest is ∙ same);
+  }
+
+  -- What a list of good values has at the place of the cursor.
+  pub walk-ahead : (now : Reading) (done : List X) → Walk item Is payload now done → now.at < length now.payload
+      → (xs : List X) → All Is xs → payload ≡ joined (each item xs)
+      → (y : X) × (ys : List X) × (xs ≡ done ++ (y ∷ ys)) × Is y × All Is ys × (rest now ≡ rlp (item y) ++ joined (each item ys))
+  walk-ahead now done it more xs good is = by_left (it.left xs good is)
+    where
+      by_left : ((ys : List X) × (xs ≡ done ++ ys) × All Is ys × (rest now ≡ joined (each item ys)))
+          → (y : X) × (ys : List X) × (xs ≡ done ++ (y ∷ ys)) × Is y × All Is ys × (rest now ≡ rlp (item y) ++ joined (each item ys))
+      by_left ([], _, _, none) = absurd (omega (ap length none, length-drop now.at now.payload, more))
+      by_left (y ∷ ys, split, all-good, same) = (y, ys, split, all-good.0, all-good.1, same)
+
+  pub walk-next : (now next : Reading) (done : List X) (x : X) → Walk item Is payload now done
+      → now.at < length now.payload → Is x → Took (rlp (item x)) now next → Walk item Is payload next (done ++ [ x ])
+  walk-next now next done x it more good step = record {
+    same = step.payload ∙ it.same;
+    kept = took-kept it.kept step;
+    good = all-append Is done [ x ] it.good (good, tt);
+    before = it.before
+        ∙ (ap (λ m. joined (each item done) ++ m) step.before
+        ∙ (sym (append_assoc (joined (each item done)) (rlp (item x)) (rest next))
+        ∙ ap (λ m. m ++ rest next) (ap (λ m. joined (each item done) ++ m) (sym (append-nil (rlp (item x))))
+            ∙ sym (each-append item done [ x ]))));
+    left = λ xs all-good is. follow xs (walk-ahead now done it more xs all-good is);
+  }
+    where
+      follow : (xs : List X)
+          → ((y : X) × (ys : List X) × (xs ≡ done ++ (y ∷ ys)) × Is y × All Is ys × (rest now ≡ rlp (item y) ++ joined (each item ys)))
+          → (ys : List X) × (xs ≡ (done ++ [ x ]) ++ ys) × All Is ys × (rest next ≡ joined (each item ys))
+      follow xs (y, ys, split, is-good, others, same) =
+          let one : (item x ≡ item y) × (rest next ≡ joined (each item ys))
+                = one-reading (item x) (item y) (rest now) (rest next) (joined (each item ys)) (plain x good) (plain y is-good)
+                    (omega (rest-small now it.kept)) step.before same in
+          let here : y ≡ x = sym (single x y good is-good one.0) in
+          (ys, split ∙ (ap (λ z. done ++ (z ∷ ys)) here ∙ sym (append_assoc done [ x ] ys)), others, one.1)
+
+  -- A list that ends here has been read whole, and no other good list has these bytes.
+  pub walk-done : (now : Reading) (done : List X) → Walk item Is payload now done → length now.payload ≤ now.at
+      → payload ≡ joined (each item done)
+  walk-done now done it ended =
+      it.before ∙ (ap (λ m. joined (each item done) ++ m) (drop_of_length-le now.payload ended) ∙ append-nil (joined (each item done)))
+
+  -- If the next value cannot be read, no list of good values has these bytes.
+  pub walk-never : (now : Reading) (done : List X) → Walk item Is payload now done → now.at < length now.payload
+      → Never (λ x. rlp (item x)) Is now → (xs : List X) → All Is xs → payload ≡ joined (each item xs) → ⊥
+  walk-never now done it more never xs good is =
+      let ahead = walk-ahead now done it more xs good is in
+      never ahead.0 (joined (each item ahead.1)) ahead.3 ahead.5

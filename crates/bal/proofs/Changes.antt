@@ -1,0 +1,420 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Changes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.crate.needs use
+    parse-read_words-returns-in_err-change-clause-refuses-goal,
+    parse-read_words-returns-in_err-index-clause-refuses-goal,
+    parse-read_words-returns-in_err-value-clause-refuses-goal,
+    parse-read_words-returns-in_err-finished-clause-refuses-goal,
+    parse-read_words-changes-preserved-goal,
+    parse-read_words-returns-clause-reads-goal,
+    parse-read_nonces-returns-in_err-change-clause-refuses-goal,
+    parse-read_nonces-returns-in_err-index-clause-refuses-goal,
+    parse-read_nonces-returns-in_err-value-clause-refuses-goal,
+    parse-read_nonces-returns-in_err-finished-clause-refuses-goal,
+    parse-read_nonces-nonces-preserved-goal,
+    parse-read_nonces-returns-clause-reads-goal,
+    parse-read_codes-returns-in_err-change-clause-refuses-goal,
+    parse-read_codes-returns-in_err-index-clause-refuses-goal,
+    parse-read_codes-returns-in_err-bytes-clause-refuses-goal,
+    parse-read_codes-returns-in_err-finished-clause-refuses-goal,
+    parse-read_codes-codes-preserved-goal,
+    parse-read_codes-returns-clause-reads-goal
+from Rattle.bal.specs use
+    Gained, Kept, Nonces, Took, Words, Codes, change_item, code_item, code_shown, floor, indices, mapped, num, pair_shown, rest, tally, word_shown
+from Rattle.bal.specs.Lemmas.Changing use
+    Changing, changing-ahead, changing-done, changing-next, no-end, no-index, no-list, no-value
+from Rattle.bal.specs.Lemmas.Cursors use pair-took
+from Rattle.bal.specs.Lemmas.Fitting use plain-num, took-kept
+from Rattle.bal.specs.Lemmas.Items use bytes-same, num-same
+from Rattle.bal.specs.Lemmas.Rising use mapped-mapped
+from Rattle.bal.specs.Lemmas.Tests use all-read, still-open
+from Rattle.bal.types use list-Code as Code, parse-Steps as Steps
+from Rattle.rlp.specs use all_bytes, bytes
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, None, Option, Some, [], drop, length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub parse-read_words-returns-in_err-change-clause-refuses {𝓁} : parse-read_words-returns-in_err-change-clause-refuses-goal {𝓁}
+parse-read_words-returns-in_err-change-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.changes.invariant.2 in
+    let now = known.changes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.changes.steps.before in
+    let left = still-open known.is_done.ensures.value known.changes-test.is in
+    let want = changing-ahead word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.changes.out known.changes.weights state left kept opened.0 opened.2 xs more good same in
+    no-list word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next now before state.walk.kept want
+        (known.next_list-change.ensures.refuses known.in_err-change.field-0 known.in_err-change.is state.walk.kept)
+
+pub parse-read_words-returns-in_err-index-clause-refuses {𝓁} : parse-read_words-returns-in_err-index-clause-refuses-goal {𝓁}
+parse-read_words-returns-in_err-index-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.changes.invariant.2 in
+    let now = known.changes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.changes.steps.before in
+    let left = still-open known.is_done.ensures.value known.changes-test.is in
+    let want = changing-ahead word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.changes.out known.changes.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    no-index word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2
+        (λ n rest few_late at. known.take-index.ensures.refuses known.in_err-index.field-0 known.in_err-index.is kept0 n rest
+            (omega (few_late.0, known.changes.invariant.0), few_late.1) at)
+
+pub parse-read_words-returns-in_err-value-clause-refuses {𝓁} : parse-read_words-returns-in_err-value-clause-refuses-goal {𝓁}
+parse-read_words-returns-in_err-value-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.changes.invariant.2 in
+    let now = known.changes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.changes.steps.before in
+    let left = still-open known.is_done.ensures.value known.changes-test.is in
+    let want = changing-ahead word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.changes.out known.changes.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    no-value word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2 i1 index taken.3
+        (λ rest at. known.next_word-value.ensures.refuses known.in_err-value.field-0 known.in_err-value.is (took-kept kept0 taken.3) want.change.1 rest want.is at)
+
+pub parse-read_words-returns-in_err-finished-clause-refuses {𝓁} : parse-read_words-returns-in_err-finished-clause-refuses-goal {𝓁}
+parse-read_words-returns-in_err-finished-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.changes.invariant.2 in
+    let now = known.changes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.changes.steps.before in
+    let left = still-open known.is_done.ensures.value known.changes-test.is in
+    let want = changing-ahead word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.changes.out known.changes.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    let i2 = known.borrow-next_word.new in
+    let v = known.in_ok-value.field-0 in
+    let read_value = known.next_word-value.ensures.reads v known.in_ok-value.is in
+    no-end word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2 i1 index taken.3 i2 (value v) (plain-num (value v)) read_value.1
+        (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is)
+
+pub parse-read_words-changes-preserved {𝓁} : parse-read_words-changes-preserved-goal {𝓁}
+parse-read_words-changes-preserved known =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.changes.invariant.2 in
+    let now = known.changes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.changes.steps.before in
+    let left = still-open known.is_done.ensures.value known.changes-test.is in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    let i2 = known.borrow-next_word.new in
+    let v = known.in_ok-value.field-0 in
+    let read_value = known.next_word-value.ensures.reads v known.in_ok-value.is in
+    let w : ℕ × U256 = (index, v) in
+    let took = pair-took (num index) (num (value v)) now next i0 i1 i2 inner.0 inner.2 taken.3 read_value.1
+        (known.finished.ensures.done known.in_ok-finished.is) in
+    (ap (λ (s : Steps). s.last) taken.2 ∙ known.changes.invariant.0, omega (known.borrow-count.length, known.changes.invariant.1),
+     subst (λ b. Changing word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old next b known.borrow-push.new known.borrow-count.new)
+         (sym (ap (λ (s : Steps). s.before) taken.2))
+         (subst (λ xs. Changing word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old next (Some index) xs known.borrow-count.new)
+             (sym known.push.ensures.value)
+             (subst (Changing word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old next (Some index) (known.changes.out ++ [ w ]))
+                 (sym known.count.ensures.value)
+                 (changing-next word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old now next before known.changes.out known.changes.weights w state left took read_value.0 taken.1
+                     (omega (taken.0, known.changes.invariant.0))))))
+
+pub parse-read_words-returns-clause-reads {𝓁} : parse-read_words-returns-clause-reads-goal {𝓁}
+parse-read_words-returns-clause-reads known _ kept =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let done = changing-done word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start known.changes.changes a.out.old a.weights.old known.changes.steps.before known.changes.out known.changes.weights known.changes.invariant.2
+        (all-read known.is_done.ensures.value known.changes-test.is) opened.2 in
+    subst (λ w. Gained word_shown change_item (Words a.last) a.fields.old a.fields.new a.out.old a.out.new × (w ≡ tally a.weights.old (indices (drop (length a.out.old) a.out.new)))) (sym known.end-weights)
+        (subst (λ xs. Gained word_shown change_item (Words a.last) a.fields.old a.fields.new a.out.old xs × (known.changes.weights ≡ tally a.weights.old (indices (drop (length a.out.old) xs)))) (sym known.end-out)
+            (done.0, done.1 ∙ ap (tally a.weights.old) (mapped-mapped (λ change. change.0) word_shown (drop (length a.out.old) known.changes.out))))
+
+pub parse-read_nonces-returns-in_err-change-clause-refuses {𝓁} : parse-read_nonces-returns-in_err-change-clause-refuses-goal {𝓁}
+parse-read_nonces-returns-in_err-change-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.nonces.invariant.2 in
+    let now = known.nonces.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.nonces.steps.before in
+    let left = still-open known.is_done.ensures.value known.nonces-test.is in
+    let want = changing-ahead pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.nonces.out known.nonces.weights state left kept opened.0 opened.2 xs more good same in
+    no-list pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next now before state.walk.kept want
+        (known.next_list-change.ensures.refuses known.in_err-change.field-0 known.in_err-change.is state.walk.kept)
+
+pub parse-read_nonces-returns-in_err-index-clause-refuses {𝓁} : parse-read_nonces-returns-in_err-index-clause-refuses-goal {𝓁}
+parse-read_nonces-returns-in_err-index-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.nonces.invariant.2 in
+    let now = known.nonces.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.nonces.steps.before in
+    let left = still-open known.is_done.ensures.value known.nonces-test.is in
+    let want = changing-ahead pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.nonces.out known.nonces.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    no-index pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2
+        (λ n rest few_late at. known.take-index.ensures.refuses known.in_err-index.field-0 known.in_err-index.is kept0 n rest
+            (omega (few_late.0, known.nonces.invariant.0), few_late.1) at)
+
+pub parse-read_nonces-returns-in_err-value-clause-refuses {𝓁} : parse-read_nonces-returns-in_err-value-clause-refuses-goal {𝓁}
+parse-read_nonces-returns-in_err-value-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.nonces.invariant.2 in
+    let now = known.nonces.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.nonces.steps.before in
+    let left = still-open known.is_done.ensures.value known.nonces-test.is in
+    let want = changing-ahead pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.nonces.out known.nonces.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    no-value pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2 i1 index taken.3
+        (λ rest at. known.next_number-value.ensures.refuses known.in_err-value.field-0 known.in_err-value.is (took-kept kept0 taken.3) want.change.1 rest want.is at)
+
+pub parse-read_nonces-returns-in_err-finished-clause-refuses {𝓁} : parse-read_nonces-returns-in_err-finished-clause-refuses-goal {𝓁}
+parse-read_nonces-returns-in_err-finished-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.nonces.invariant.2 in
+    let now = known.nonces.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.nonces.steps.before in
+    let left = still-open known.is_done.ensures.value known.nonces-test.is in
+    let want = changing-ahead pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.nonces.out known.nonces.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    let i2 = known.borrow-next_number.new in
+    let v = known.in_ok-value.field-0 in
+    let read_value = known.next_number-value.ensures.reads v known.in_ok-value.is in
+    no-end pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2 i1 index taken.3 i2 v (plain-num v) read_value.1
+        (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is)
+
+pub parse-read_nonces-nonces-preserved {𝓁} : parse-read_nonces-nonces-preserved-goal {𝓁}
+parse-read_nonces-nonces-preserved known =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.nonces.invariant.2 in
+    let now = known.nonces.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.nonces.steps.before in
+    let left = still-open known.is_done.ensures.value known.nonces-test.is in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    let i2 = known.borrow-next_number.new in
+    let v = known.in_ok-value.field-0 in
+    let read_value = known.next_number-value.ensures.reads v known.in_ok-value.is in
+    let w : ℕ × ℕ = (index, v) in
+    let took = pair-took (num index) (num v) now next i0 i1 i2 inner.0 inner.2 taken.3 read_value.1
+        (known.finished.ensures.done known.in_ok-finished.is) in
+    (ap (λ (s : Steps). s.last) taken.2 ∙ known.nonces.invariant.0, omega (known.borrow-count.length, known.nonces.invariant.1),
+     subst (λ b. Changing pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old next b known.borrow-push.new known.borrow-count.new)
+         (sym (ap (λ (s : Steps). s.before) taken.2))
+         (subst (λ xs. Changing pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old next (Some index) xs known.borrow-count.new)
+             (sym known.push.ensures.value)
+             (subst (Changing pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old next (Some index) (known.nonces.out ++ [ w ]))
+                 (sym known.count.ensures.value)
+                 (changing-next pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last start.payload a.out.old a.weights.old now next before known.nonces.out known.nonces.weights w state left took read_value.0 taken.1
+                     (omega (taken.0, known.nonces.invariant.0))))))
+
+pub parse-read_nonces-returns-clause-reads {𝓁} : parse-read_nonces-returns-clause-reads-goal {𝓁}
+parse-read_nonces-returns-clause-reads known _ kept =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let done = changing-done pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) a.last
+        a.fields.old a.fields.new start known.nonces.changes a.out.old a.weights.old known.nonces.steps.before known.nonces.out known.nonces.weights known.nonces.invariant.2
+        (all-read known.is_done.ensures.value known.nonces-test.is) opened.2 in
+    subst (λ w. Gained pair_shown change_item (Nonces a.last) a.fields.old a.fields.new a.out.old a.out.new × (w ≡ tally a.weights.old (indices (drop (length a.out.old) a.out.new)))) (sym known.end-weights)
+        (subst (λ xs. Gained pair_shown change_item (Nonces a.last) a.fields.old a.fields.new a.out.old xs × (known.nonces.weights ≡ tally a.weights.old (indices (drop (length a.out.old) xs)))) (sym known.end-out)
+            (done.0, done.1 ∙ ap (tally a.weights.old) (mapped-mapped (λ change. change.0) pair_shown (drop (length a.out.old) known.nonces.out))))
+
+pub parse-read_codes-returns-in_err-change-clause-refuses {𝓁} : parse-read_codes-returns-in_err-change-clause-refuses-goal {𝓁}
+parse-read_codes-returns-in_err-change-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.codes.invariant.2 in
+    let now = known.codes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.codes.steps.before in
+    let left = still-open known.is_done.ensures.value known.codes-test.is in
+    let want = changing-ahead code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.codes.out known.codes.weights state left kept opened.0 opened.2 xs more good same in
+    no-list code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        now next now before state.walk.kept want
+        (known.next_list-change.ensures.refuses known.in_err-change.field-0 known.in_err-change.is state.walk.kept)
+
+pub parse-read_codes-returns-in_err-index-clause-refuses {𝓁} : parse-read_codes-returns-in_err-index-clause-refuses-goal {𝓁}
+parse-read_codes-returns-in_err-index-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.codes.invariant.2 in
+    let now = known.codes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.codes.steps.before in
+    let left = still-open known.is_done.ensures.value known.codes-test.is in
+    let want = changing-ahead code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.codes.out known.codes.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    no-index code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2
+        (λ n rest few_late at. known.take-index.ensures.refuses known.in_err-index.field-0 known.in_err-index.is kept0 n rest
+            (omega (few_late.0, known.codes.invariant.0), few_late.1) at)
+
+pub parse-read_codes-returns-in_err-bytes-clause-refuses {𝓁} : parse-read_codes-returns-in_err-bytes-clause-refuses-goal {𝓁}
+parse-read_codes-returns-in_err-bytes-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.codes.invariant.2 in
+    let now = known.codes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.codes.steps.before in
+    let left = still-open known.is_done.ensures.value known.codes-test.is in
+    let want = changing-ahead code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.codes.out known.codes.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    no-value code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2 i1 index taken.3
+        (λ rest at. known.next_bytes-bytes.ensures.refuses known.in_err-bytes.field-0 known.in_err-bytes.is (took-kept kept0 taken.3) want.change.1 rest want.is at)
+
+pub parse-read_codes-returns-in_err-finished-clause-refuses {𝓁} : parse-read_codes-returns-in_err-finished-clause-refuses-goal {𝓁}
+parse-read_codes-returns-in_err-finished-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.codes.invariant.2 in
+    let now = known.codes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.codes.steps.before in
+    let left = still-open known.is_done.ensures.value known.codes-test.is in
+    let want = changing-ahead code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        a.fields.old a.fields.new start now a.out.old a.weights.old before known.codes.out known.codes.weights state left kept opened.0 opened.2 xs more good same in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    let i2 = known.borrow-next_bytes.new in
+    let v = known.in_ok-bytes.field-0 in
+    let read_value = known.next_bytes-bytes.ensures.reads v known.in_ok-bytes.is in
+    no-end code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        now next i0 before state.walk.kept want inner.0 inner.1 inner.2 i1 index taken.3 i2 v.now read_value.0 read_value.1
+        (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is)
+
+pub parse-read_codes-codes-preserved {𝓁} : parse-read_codes-codes-preserved-goal {𝓁}
+parse-read_codes-codes-preserved known =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let state = known.codes.invariant.2 in
+    let now = known.codes.changes in
+    let next = known.borrow-next_list-2.new in
+    let before = known.codes.steps.before in
+    let left = still-open known.is_done.ensures.value known.codes-test.is in
+    let i0 = known.in_ok-change.field-0 in
+    let inner = known.next_list-change.ensures.reads i0 known.in_ok-change.is in
+    let kept0 : Kept i0 = (omega inner.0, inner.1) in
+    let i1 = known.borrow-take.new in
+    let index = known.in_ok-index.field-0 in
+    let taken = known.take-index.ensures.reads index known.in_ok-index.is in
+    let i2 = known.borrow-next_bytes.new in
+    let v = known.in_ok-bytes.field-0 in
+    let read_value = known.next_bytes-bytes.ensures.reads v known.in_ok-bytes.is in
+    let w : Code = record { index = index; hash = replicate 32 0; «bytes» = v } in
+    let took = pair-took (num index) (bytes v.now) now next i0 i1 i2 inner.0 inner.2 taken.3 read_value.1
+        (known.finished.ensures.done known.in_ok-finished.is) in
+    (ap (λ (s : Steps). s.last) taken.2 ∙ known.codes.invariant.0, omega (known.borrow-count.length, known.codes.invariant.1),
+     subst (λ b. Changing code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last start.payload a.out.old a.weights.old next b known.borrow-push.new known.borrow-count.new)
+         (sym (ap (λ (s : Steps). s.before) taken.2))
+         (subst (λ xs. Changing code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last start.payload a.out.old a.weights.old next (Some index) xs known.borrow-count.new)
+             (sym known.push.ensures.value)
+             (subst (Changing code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last start.payload a.out.old a.weights.old next (Some index) (known.codes.out ++ [ w ]))
+                 (sym known.count.ensures.value)
+                 (changing-next code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last start.payload a.out.old a.weights.old now next before known.codes.out known.codes.weights w state left took read_value.0 taken.1
+                     (omega (taken.0, known.codes.invariant.0))))))
+
+pub parse-read_codes-returns-clause-reads {𝓁} : parse-read_codes-returns-clause-reads-goal {𝓁}
+parse-read_codes-returns-clause-reads known _ kept =
+    let a = known.args in
+    let start = known.in_ok-changes.field-0 in
+    let opened = known.next_list-changes.ensures.reads start known.in_ok-changes.is in
+    let done = changing-done code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) a.last
+        a.fields.old a.fields.new start known.codes.changes a.out.old a.weights.old known.codes.steps.before known.codes.out known.codes.weights known.codes.invariant.2
+        (all-read known.is_done.ensures.value known.codes-test.is) opened.2 in
+    subst (λ w. Gained code_shown code_item (Codes a.last) a.fields.old a.fields.new a.out.old a.out.new × (w ≡ tally a.weights.old (indices (mapped code_shown (drop (length a.out.old) a.out.new))))) (sym known.end-weights)
+        (subst (λ xs. Gained code_shown code_item (Codes a.last) a.fields.old a.fields.new a.out.old xs × (known.codes.weights ≡ tally a.weights.old (indices (mapped code_shown (drop (length a.out.old) xs))))) (sym known.end-out)
+            (done.0, done.1))

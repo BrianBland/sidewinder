@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Changes
+pub mod Entering
+pub mod Finding
+pub mod Looking
+pub mod Parsing
+pub mod Reading
+pub mod Slots
+pub mod Walking
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)

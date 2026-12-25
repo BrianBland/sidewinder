@@ -1,0 +1,479 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.rlp.specs use Framed, Reading, all_bytes, encoded, rlp, sequence, string };
+ghost { from Rattle.u256.specs use value };
+ghost { from Rattle.u256.types use U256 };
+
+use evm::Address;
+use rlp::ListCursor;
+use rlp::Rlp;
+use u256::U256;
+
+use crate::address::comes_before;
+use crate::list::hash_codes;
+use crate::list::places_of;
+use crate::list::starts_of;
+use crate::list::AccountEntry;
+use crate::list::Bal;
+use crate::list::Code;
+use crate::list::Range;
+use crate::list::SlotEntry;
+
+pub const GAS_PER_ITEM: u64 = 2_000;
+const GAS_PER_BYTE: u64 = 16;
+const SPARE_BYTES: u64 = 1_048_576;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BalError {
+    TooLong,
+    TooManyItems,
+    Encoding,
+    AddressOrder,
+    SlotOrder,
+    IndexOrder,
+    IndexRange,
+    SlotReadAndChanged,
+    SlotWithoutChange,
+}
+
+#[total]
+fn next_item<'a>(cursor: &mut ListCursor<'a>) -> Result<Rlp<'a>, BalError>
+    ensures reads { (item : Framed) → result ≡ Ok item → specs.Took (encoded item) cursor.old cursor.new }
+    ensures refuses { (e : types.parse-BalError) → result ≡ Err e → specs.Never encoded (λ _. ⊤) cursor.old }
+{
+    match cursor.next() {
+        Some(Ok(item)) => Ok(item),
+        _ => Err(BalError::Encoding),
+    }
+}
+
+#[total]
+fn next_list<'a>(cursor: &mut ListCursor<'a>) -> Result<ListCursor<'a>, BalError>
+    ensures reads {
+        (inner : Reading) → result ≡ Ok inner
+            → (inner.at ≡ 0) × (length inner.payload < 2 ^ 63) × specs.Took (sequence inner.payload) cursor.old cursor.new
+    }
+    ensures refuses { (e : types.parse-BalError) → result ≡ Err e → specs.Kept cursor.old → specs.Never sequence (λ _. ⊤) cursor.old }
+{
+    match next_item(cursor)?.items() {
+        Ok(items) => Ok(items),
+        Err(_) => Err(BalError::Encoding),
+    }
+}
+
+#[total]
+fn next_number(cursor: &mut ListCursor) -> Result<u64, BalError>
+    ensures reads { (n : ℕ) → result ≡ Ok n → (n < 2 ^ 64) × specs.Took (rlp (specs.num n)) cursor.old cursor.new }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept cursor.old
+            → specs.Never (λ n. rlp (specs.num n)) (λ n. n < 2 ^ 64) cursor.old
+    }
+{
+    match next_item(cursor)?.as_u64() {
+        Ok(number) => Ok(number),
+        Err(_) => Err(BalError::Encoding),
+    }
+}
+
+#[total]
+fn next_word(cursor: &mut ListCursor) -> Result<U256, BalError>
+    ensures reads {
+        (word : U256) → result ≡ Ok word → (value word < 2 ^ 256) × specs.Took (rlp (specs.num (value word))) cursor.old cursor.new
+    }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept cursor.old
+            → specs.Never (λ n. rlp (specs.num n)) (λ n. n < 2 ^ 256) cursor.old
+    }
+{
+    match next_item(cursor)?.as_u256_bytes() {
+        Ok(bytes) => Ok(U256::from_be_bytes(&bytes)),
+        Err(_) => Err(BalError::Encoding),
+    }
+}
+
+#[total]
+fn next_bytes<'a>(cursor: &mut ListCursor<'a>) -> Result<&'a [u8], BalError>
+    ensures reads { (it : _) → result ≡ Ok it → all_bytes it.now × specs.Took (string it.now) cursor.old cursor.new }
+    ensures refuses { (e : types.parse-BalError) → result ≡ Err e → specs.Kept cursor.old → specs.Never string all_bytes cursor.old }
+{
+    match next_item(cursor)?.as_bytes() {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(BalError::Encoding),
+    }
+}
+
+#[total]
+fn next_address(cursor: &mut ListCursor) -> Result<Address, BalError>
+    ensures reads {
+        (it : List ℕ) → result ≡ Ok it → all_bytes it × (length it ≡ 20) × specs.Took (string it) cursor.old cursor.new
+    }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept cursor.old → specs.Never string (λ it. all_bytes it × (length it ≡ 20)) cursor.old
+    }
+{
+    match next_item(cursor)?.as_address() {
+        Ok(address) => Ok(address),
+        Err(_) => Err(BalError::Encoding),
+    }
+}
+
+#[total]
+fn finished(cursor: &ListCursor) -> Result<(), BalError>
+    ensures done { result ≡ Ok tt → length cursor.now.payload ≤ cursor.now.at }
+    ensures more { (e : types.parse-BalError) → result ≡ Err e → cursor.now.at < length cursor.now.payload }
+{
+    if cursor.is_done() { Ok(()) } else { Err(BalError::Encoding) }
+}
+
+struct Steps {
+    last: u32,
+    before: Option<u32>,
+}
+
+impl Steps {
+    #[total]
+    fn new(last: u32) -> Steps
+        ensures { result ≡ record { last = last; before = None } }
+    {
+        Steps { last, before: None }
+    }
+
+    #[total]
+    fn take(&mut self, cursor: &mut ListCursor) -> Result<u32, BalError>
+        ensures reads {
+            (index : ℕ) → result ≡ Ok index
+                → (index ≤ self.old.last) × (specs.floor self.old.before ≤ index)
+                  × (self.new ≡ record { last = self.old.last; before = Some index })
+                  × specs.Took (rlp (specs.num index)) cursor.old cursor.new
+        }
+        ensures refuses {
+            (e : types.parse-BalError) → result ≡ Err e → specs.Kept cursor.old
+                → specs.Never (λ n. rlp (specs.num n)) (λ n. (n ≤ self.old.last) × (specs.floor self.old.before ≤ n)) cursor.old
+        }
+    {
+        let number = next_number(cursor)?;
+        if number > self.last as u64 {
+            return Err(BalError::IndexRange);
+        }
+        let index = number as u32;
+        if let Some(before) = self.before {
+            if before >= index {
+                return Err(BalError::IndexOrder);
+            }
+        }
+        self.before = Some(index);
+        Ok(index)
+    }
+}
+
+#[inline]
+fn count(weights: &mut [u32], index: u32)
+    ensures { weights.new ≡ specs.tally weights.old [ index ] }
+    panics_only_if { length weights.old ≤ index }
+{
+    weights[index as usize] = weights[index as usize].wrapping_add(1);
+}
+
+fn read_words(fields: &mut ListCursor, last: u32, out: &mut Vec<(u32, U256)>, weights: &mut [u32]) -> Result<(), BalError>
+    ensures reads {
+        result ≡ Ok tt → specs.Kept fields.old
+            → specs.Gained specs.word_shown specs.change_item (specs.Words last) fields.old fields.new out.old out.new
+              × (weights.new ≡ specs.tally weights.old (specs.indices (drop (length out.old) out.new)))
+    }
+    ensures keeps { result ≡ Ok tt → length weights.new ≡ length weights.old }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
+            → specs.Never (λ xs. specs.coded specs.change_item xs) (specs.Words last) fields.old
+    }
+    panics_only_if { length weights.old ≤ last }
+{
+    let mut changes = next_list(fields)?;
+    let mut steps = Steps::new(last);
+    'changes: while !changes.is_done() {
+        let mut change = next_list(&mut changes)?;
+        let index = steps.take(&mut change)?;
+        let value = next_word(&mut change)?;
+        finished(&change)?;
+        out.push((index, value));
+        count(weights, index);
+    }
+    Ok(())
+}
+
+fn read_nonces(fields: &mut ListCursor, last: u32, out: &mut Vec<(u32, u64)>, weights: &mut [u32]) -> Result<(), BalError>
+    ensures reads {
+        result ≡ Ok tt → specs.Kept fields.old
+            → specs.Gained specs.pair_shown specs.change_item (specs.Nonces last) fields.old fields.new out.old out.new
+              × (weights.new ≡ specs.tally weights.old (specs.indices (drop (length out.old) out.new)))
+    }
+    ensures keeps { result ≡ Ok tt → length weights.new ≡ length weights.old }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
+            → specs.Never (λ xs. specs.coded specs.change_item xs) (specs.Nonces last) fields.old
+    }
+    panics_only_if { length weights.old ≤ last }
+{
+    let mut changes = next_list(fields)?;
+    let mut steps = Steps::new(last);
+    'nonces: while !changes.is_done() {
+        let mut change = next_list(&mut changes)?;
+        let index = steps.take(&mut change)?;
+        let value = next_number(&mut change)?;
+        finished(&change)?;
+        out.push((index, value));
+        count(weights, index);
+    }
+    Ok(())
+}
+
+fn read_codes<'a>(fields: &mut ListCursor<'a>, last: u32, out: &mut Vec<Code<'a>>, weights: &mut [u32]) -> Result<(), BalError>
+    ensures reads {
+        result ≡ Ok tt → specs.Kept fields.old
+            → specs.Gained specs.code_shown specs.code_item (specs.Codes last) fields.old fields.new out.old out.new
+              × (weights.new ≡ specs.tally weights.old (specs.indices (specs.mapped specs.code_shown (drop (length out.old) out.new))))
+    }
+    ensures keeps { result ≡ Ok tt → length weights.new ≡ length weights.old }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
+            → specs.Never (λ xs. specs.coded specs.code_item xs) (specs.Codes last) fields.old
+    }
+    panics_only_if { length weights.old ≤ last }
+{
+    let mut changes = next_list(fields)?;
+    let mut steps = Steps::new(last);
+    'codes: while !changes.is_done() {
+        let mut change = next_list(&mut changes)?;
+        let index = steps.take(&mut change)?;
+        let bytes = next_bytes(&mut change)?;
+        finished(&change)?;
+        out.push(Code { index, hash: [0u8; 32], bytes });
+        count(weights, index);
+    }
+    Ok(())
+}
+
+fn read_slots(
+    fields: &mut ListCursor,
+    last: u32,
+    most: u64,
+    items: &mut u64,
+    slots: &mut Vec<SlotEntry>,
+    values: &mut Vec<(u32, U256)>,
+    weights: &mut [u32],
+) -> Result<(), BalError>
+    ensures reads {
+        result ≡ Ok tt → specs.Kept fields.old → length values.old + length (specs.rest fields.old) < 2 ^ 32
+            → specs.GainedSlots last fields.old fields.new slots.old slots.new values.old values.new
+              × (weights.new
+                  ≡ specs.tally weights.old
+                      (specs.slot_indices (specs.mapped (specs.slot_shown values.new) (drop (length slots.old) slots.new))))
+    }
+    ensures counts {
+        result ≡ Ok tt
+            → (items.new + length slots.old ≡ items.old + length slots.new) × ((items.new ≤ most) ⊎ (items.new ≡ items.old))
+              × (length slots.old ≤ length slots.new)
+    }
+    ensures keeps { result ≡ Ok tt → length weights.new ≡ length weights.old }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old → length values.old + length (specs.rest fields.old) < 2 ^ 32
+            → specs.Never (specs.coded specs.slot_item) (specs.SomeSlots last items.old most) fields.old
+    }
+    panics_only_if { (length weights.old ≤ last) ⊎ (most < items.old) ⊎ (2 ^ 63 ≤ most) }
+{
+    let mut pairs = next_list(fields)?;
+    let first = slots.len();
+    'slots: while !pairs.is_done() {
+        let mut pair = next_list(&mut pairs)?;
+        let key = next_word(&mut pair)?;
+        if slots.len() != first && !slots[slots.len() - 1].key.lt(key) {
+            return Err(BalError::SlotOrder);
+        }
+        let from = values.len();
+        read_words(&mut pair, last, values, weights)?;
+        finished(&pair)?;
+        if values.len() == from {
+            return Err(BalError::SlotWithoutChange);
+        }
+        slots.push(SlotEntry { key, values: Range::of(from, values.len()) });
+        *items += 1;
+        if *items > most {
+            return Err(BalError::TooManyItems);
+        }
+    }
+    Ok(())
+}
+
+fn read_reads(fields: &mut ListCursor, most: u64, items: &mut u64, out: &mut Vec<U256>) -> Result<(), BalError>
+    ensures reads { result ≡ Ok tt → specs.Kept fields.old → specs.Gained value specs.num specs.Reads fields.old fields.new out.old out.new }
+    ensures counts {
+        result ≡ Ok tt
+            → (items.new + length out.old ≡ items.old + length out.new) × ((items.new ≤ most) ⊎ (items.new ≡ items.old))
+              × (length out.old ≤ length out.new)
+    }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
+            → specs.Never (specs.coded specs.num) (specs.SomeReads items.old most) fields.old
+    }
+    panics_only_if { (most < items.old) ⊎ (2 ^ 63 ≤ most) }
+{
+    let mut reads = next_list(fields)?;
+    let first = out.len();
+    'reads: while !reads.is_done() {
+        let key = next_word(&mut reads)?;
+        if out.len() != first && !out[out.len() - 1].lt(key) {
+            return Err(BalError::SlotOrder);
+        }
+        out.push(key);
+        *items += 1;
+        if *items > most {
+            return Err(BalError::TooManyItems);
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn read_only_and_changed(slots: &[SlotEntry], reads: &[U256]) -> bool
+    ensures found {
+        result ≡ true
+            → (i : ℕ) × (j : ℕ) × (key : ℕ) × (specs.get_elem? (specs.mapped (λ slot. value slot.key) slots.now) i ≡ Some key)
+              × (specs.get_elem? (specs.mapped value reads.now) j ≡ Some key)
+    }
+    ensures apart {
+        result ≡ false → specs.Rises 0 (specs.mapped (λ slot. value slot.key) slots.now) → specs.Rises 0 (specs.mapped value reads.now)
+            → specs.Apart (specs.mapped (λ slot. value slot.key) slots.now) (specs.mapped value reads.now)
+    }
+{
+    let mut slot: usize = 0;
+    let mut read: usize = 0;
+    while slot < slots.len() && read < reads.len() {
+        if slots[slot].key.eq(reads[read]) {
+            return true;
+        }
+        if slots[slot].key.lt(reads[read]) {
+            slot += 1;
+        } else {
+            read += 1;
+        }
+    }
+    false
+}
+
+struct Parts<'a> {
+    slots: Vec<SlotEntry>,
+    values: Vec<(u32, U256)>,
+    reads: Vec<U256>,
+    balances: Vec<(u32, U256)>,
+    nonces: Vec<(u32, u64)>,
+    codes: Vec<Code<'a>>,
+    weights: Vec<u32>,
+}
+
+fn read_account<'a>(
+    address: Address,
+    fields: &mut ListCursor<'a>,
+    last: u32,
+    most: u64,
+    items: &mut u64,
+    parts: &mut Parts<'a>,
+) -> Result<AccountEntry, BalError>
+    ensures reads {
+        (entry : types.list-AccountEntry) → result ≡ Ok entry → specs.Kept fields.old → all_bytes address → length address ≡ 20
+            → specs.size (specs.stored parts.old) + length (specs.rest fields.old) < 2 ^ 32
+            → specs.GainedAccount last fields.old fields.new address (specs.stored parts.old) (specs.stored parts.new) entry
+              × (parts.new.weights ≡ specs.tally parts.old.weights (specs.account_indices (specs.account_shown (specs.stored parts.new) entry)))
+              × (items.new
+                  ≡ items.old + length (specs.account_shown (specs.stored parts.new) entry).slots
+                      + length (specs.account_shown (specs.stored parts.new) entry).reads)
+    }
+    ensures counts { (entry : types.list-AccountEntry) → result ≡ Ok entry → (items.new ≤ most) ⊎ (items.new ≡ items.old) }
+    ensures keeps { (entry : types.list-AccountEntry) → result ≡ Ok entry → length parts.new.weights ≡ length parts.old.weights }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
+            → specs.size (specs.stored parts.old) + length (specs.rest fields.old) < 2 ^ 32
+            → (it : specs.Account) → specs.IsAccount last it → items.old + length it.slots + length it.reads ≤ most
+            → specs.rest fields.old ≡ specs.behind it → ⊥
+    }
+    panics_only_if { (length parts.old.weights ≤ last) ⊎ (most < items.old) ⊎ (2 ^ 63 ≤ most) }
+{
+    let slots = parts.slots.len();
+    read_slots(fields, last, most, items, &mut parts.slots, &mut parts.values, &mut parts.weights)?;
+    let reads = parts.reads.len();
+    read_reads(fields, most, items, &mut parts.reads)?;
+    if read_only_and_changed(&parts.slots[slots..], &parts.reads[reads..]) {
+        return Err(BalError::SlotReadAndChanged);
+    }
+    let balances = parts.balances.len();
+    read_words(fields, last, &mut parts.balances, &mut parts.weights)?;
+    let nonces = parts.nonces.len();
+    read_nonces(fields, last, &mut parts.nonces, &mut parts.weights)?;
+    let codes = parts.codes.len();
+    read_codes(fields, last, &mut parts.codes, &mut parts.weights)?;
+    finished(fields)?;
+    Ok(AccountEntry {
+        address,
+        slots: Range::of(slots, parts.slots.len()),
+        reads: Range::of(reads, parts.reads.len()),
+        balances: Range::of(balances, parts.balances.len()),
+        nonces: Range::of(nonces, parts.nonces.len()),
+        codes: Range::of(codes, parts.codes.len()),
+    })
+}
+
+pub(crate) fn parse<'a>(raw: &'a [u8], transactions: usize, gas_limit: u64) -> Result<Bal<'a>, BalError>
+    ensures reads {
+        (bal : types.list-Bal) → result ≡ Ok bal
+            → (bal.last ≡ transactions + 1) × (raw.now ≡ specs.wire (specs.told bal))
+              × specs.Keeps (transactions + 1) (gas_limit / 2000) (specs.told bal)
+    }
+    ensures refuses {
+        (e : types.parse-BalError) → result ≡ Err e → transactions < 2 ^ 32 - 2 → length raw.now < 2 ^ 32
+            → length raw.now ≤ gas_limit / 16 + 2 ^ 20
+            → (accounts : List specs.Account) → specs.Keeps (transactions + 1) (gas_limit / 2000) accounts → raw.now ≡ specs.wire accounts → ⊥
+    }
+{
+    if raw.len() as u64 > (gas_limit / GAS_PER_BYTE).saturating_add(SPARE_BYTES) || raw.len() > u32::MAX as usize {
+        return Err(BalError::TooLong);
+    }
+    if transactions >= (u32::MAX as usize) - 1 {
+        return Err(BalError::IndexRange);
+    }
+    let last = transactions as u32 + 1;
+    let most = gas_limit / GAS_PER_ITEM;
+    let whole = match rlp::decode_exact(raw) {
+        Ok(whole) => whole,
+        Err(_) => return Err(BalError::Encoding),
+    };
+    let mut entries = match whole.items() {
+        Ok(entries) => entries,
+        Err(_) => return Err(BalError::Encoding),
+    };
+    let mut parts = Parts {
+        slots: Vec::new(),
+        values: Vec::new(),
+        reads: Vec::new(),
+        balances: Vec::new(),
+        nonces: Vec::new(),
+        codes: Vec::new(),
+        weights: vec![0u32; last as usize + 1],
+    };
+    let mut accounts: Vec<AccountEntry> = Vec::new();
+    let mut items: u64 = 0;
+    'accounts: while !entries.is_done() {
+        let mut fields = next_list(&mut entries)?;
+        let address = next_address(&mut fields)?;
+        if accounts.len() != 0 && !comes_before(&accounts[accounts.len() - 1].address, &address) {
+            return Err(BalError::AddressOrder);
+        }
+        items += 1;
+        if items > most {
+            return Err(BalError::TooManyItems);
+        }
+        accounts.push(read_account(address, &mut fields, last, most, &mut items, &mut parts)?);
+    }
+    let Parts { slots, values, reads, balances, nonces, mut codes, weights } = parts;
+    hash_codes(codes.as_mut_slice());
+    let starts = starts_of(accounts.as_slice());
+    let by_hash = places_of(codes.as_slice());
+    Ok(Bal { last, accounts, slots, values, reads, balances, nonces, codes, weights, starts, by_hash })
+}

@@ -1,0 +1,237 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use Rises, Starts, bucket, get_elem?, mapped, of_big_endian, place, under
+from Rattle.bal.specs.Lemmas.Meeting use at-inside
+from Rattle.bal.types use list-AccountEntry as AccountEntry
+from Rattle.rlp.specs use all_bytes
+from Rattle.rlp.specs.Lemmas.Digits use below, wide-is
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, length, ltb, refl, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from Rattle.bal.specs.Lemmas.Tests use false-less, false-same, less-false, less-true, same-false, true-less, true-same
+from native.Nat use mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- How many accounts a bucket holds.
+abbrev pub hits : ℕ → List AccountEntry → ℕ
+hits _ [] = 0
+hits b (entry ∷ rest) = cond (eqb (bucket entry.address) b) (suc (hits b rest)) (hits b rest)
+
+pub hits-snoc : (b : ℕ) (xs : List AccountEntry) (x : AccountEntry) → hits b (xs ++ [ x ]) ≡ hits b xs + cond (eqb (bucket x.address) b) 1 0
+hits-snoc b [] x = by (eqb (bucket x.address) b)
+  where
+    by : (t : Bool) → cond t 1 0 ≡ 0 + cond t 1 0
+    by true = refl
+    by false = refl
+hits-snoc b (y ∷ xs) x = by (hits-snoc b xs x) (eqb (bucket y.address) b)
+  where
+    by : hits b (xs ++ [ x ]) ≡ hits b xs + cond (eqb (bucket x.address) b) 1 0 → (t : Bool) → cond t (suc (hits b (xs ++ [ x ]))) (hits b (xs ++ [ x ])) ≡ cond t (suc (hits b xs)) (hits b xs) + cond (eqb (bucket x.address) b) 1 0
+    by later true = omega later
+    by later false = later
+
+pub hits-most : (b : ℕ) (xs : List AccountEntry) → hits b xs ≤ length xs
+hits-most b [] = omega
+hits-most b (x ∷ xs) = by (hits-most b xs) (eqb (bucket x.address) b)
+  where
+    by : hits b xs ≤ length xs → (t : Bool) → cond t (suc (hits b xs)) (hits b xs) ≤ suc (length xs)
+    by later true = omega later
+    by later false = omega later
+
+pub under-most : (b : ℕ) (xs : List AccountEntry) → under b xs ≤ length xs
+under-most b [] = omega
+under-most b (x ∷ xs) = by (under-most b xs) (ltb (bucket x.address) b)
+  where
+    by : under b xs ≤ length xs → (t : Bool) → cond t (suc (under b xs)) (under b xs) ≤ suc (length xs)
+    by later true = omega later
+    by later false = omega later
+
+pub under-zero : (xs : List AccountEntry) → under 0 xs ≡ 0
+under-zero [] = refl
+under-zero (x ∷ xs) =
+    ap (λ t. cond t (suc (under 0 xs)) (under 0 xs)) (less-false omega) ∙ under-zero xs
+
+pub under-suc : (b : ℕ) (xs : List AccountEntry) → under (suc b) xs ≡ under b xs + hits b xs
+under-suc b [] = refl
+under-suc b (x ∷ xs) = by (under-suc b xs) (ltb (bucket x.address) b) (eqb (bucket x.address) b) refl refl
+  where
+    later : ℕ
+    later = under (suc b) xs
+
+    by : under (suc b) xs ≡ under b xs + hits b xs → (p q : Bool) → ltb (bucket x.address) b ≡ p → eqb (bucket x.address) b ≡ q
+        → cond (ltb (bucket x.address) (suc b)) (suc later) later
+            ≡ cond (ltb (bucket x.address) b) (suc (under b xs)) (under b xs) + cond (eqb (bucket x.address) b) (suc (hits b xs)) (hits b xs)
+    by known true _ less _ =
+        let t : ltb (bucket x.address) (suc b) ≡ true = less-true (omega (true-less less)) in
+        let e : eqb (bucket x.address) b ≡ false = same-false (omega (true-less less)) in
+        rw (t, less, e) (omega known)
+    by known false true not same =
+        let t : ltb (bucket x.address) (suc b) ≡ true = less-true (omega (true-same same)) in
+        rw (t, not, same) (omega known)
+    by known false false not other =
+        let t : ltb (bucket x.address) (suc b) ≡ false = less-false (omega (false-less not, false-same other)) in
+        rw (t, not, other) (omega known)
+
+-- An address of 20 bytes is its bucket, then 18 bytes more.
+pub address-split : (address : List ℕ) → all_bytes address → length address ≡ 20
+    → (low : ℕ) × (low < 2 ^ 144) × (of_big_endian address ≡ bucket address * 2 ^ 144 + low)
+address-split [] _ size = absurd (omega size)
+address-split (a ∷ []) _ size = absurd (omega size)
+address-split (a ∷ b ∷ rest) each size =
+    let n18 : length rest ≡ 18 = omega size in
+    let w0 : 256 ^ length rest ≡ 2 ^ 144 = ap (λ n. 256 ^ n) n18 in
+    let w1 : 256 ^ suc (length rest) ≡ 256 * 2 ^ 144 = ap (λ n. 256 ^ suc n) n18 in
+    let small : of_big_endian rest < 2 ^ 144 = subst (λ n. of_big_endian rest < 2 ^ (8 * n)) n18 (below rest each.1.1) in
+    let first : a * 256 ^ suc (length rest) ≡ a * (256 * 2 ^ 144) = ap (λ w. a * w) w1 in
+    let second : b * 256 ^ length rest ≡ b * 2 ^ 144 = ap (λ w. b * w) w0 in
+    (of_big_endian rest, small, omega (first, second))
+
+pub bucket-less : (x y : List ℕ) → all_bytes x → length x ≡ 20 → all_bytes y → length y ≡ 20 → bucket x < bucket y → of_big_endian x < of_big_endian y
+bucket-less x y bx sx by_ sy less =
+    let one = address-split x bx sx in
+    let two = address-split y by_ sy in
+    omega (one.1, one.2, two.2, less)
+
+abbrev pub Named : List AccountEntry → Type 0
+Named accounts = (i : ℕ) (entry : AccountEntry) → get_elem? accounts i ≡ Some entry → all_bytes entry.address × (length entry.address ≡ 20)
+
+-- In a list that is sorted by address, the accounts of the buckets below b come first.
+none-under : (low b : ℕ) (xs : List AccountEntry) → Rises low (mapped place xs) → Named xs
+    → ((entry : AccountEntry) → all_bytes entry.address × (length entry.address ≡ 20) → low ≤ place entry → b ≤ bucket entry.address) → under b xs ≡ 0
+none-under low b [] _ _ _ = refl
+none-under low b (x ∷ xs) rises named above =
+    let here : b ≤ bucket x.address = above x (named 0 x refl) rises.0 in
+    ap (λ t. cond t (suc (under b xs)) (under b xs)) (less-false here)
+    ∙ none-under (suc (place x)) b xs rises.1 (λ i e at. named (suc i) e (grind only at)) (λ e good more. above e good (omega (more, rises.0)))
+
+later-place : (low : ℕ) (ys : List AccountEntry) (i : ℕ) (entry : AccountEntry) → Rises low (mapped place ys) → get_elem? ys i ≡ Some entry
+    → low ≤ place entry
+later-place low [] i entry _ at = absurd (grind only at)
+later-place low (y ∷ ys) zero entry rises at = omega (rises.0, ap place (let e : y ≡ entry = grind only at in e))
+later-place low (y ∷ ys) (suc i) entry rises at = omega (rises.0, later-place (suc (place y)) ys i entry rises.1 (grind only at))
+
+pub sorted-buckets : (low b : ℕ) (xs : List AccountEntry) (i : ℕ) (entry : AccountEntry) → Rises low (mapped place xs) → Named xs
+    → get_elem? xs i ≡ Some entry → ((i < under b xs → bucket entry.address < b) × (under b xs ≤ i → b ≤ bucket entry.address))
+sorted-buckets low b [] i entry _ _ at = absurd (grind only at)
+sorted-buckets low b (x ∷ xs) i entry rises named at =
+    by (λ i at. sorted-buckets (suc (place x)) b xs i entry rises.1 (λ i e at. named (suc i) e (grind only at)) at) (ltb (bucket x.address) b) refl i at
+  where
+    count : ℕ
+    count = under b xs
+
+    named1 : Named xs
+    named1 = λ i e at. named (suc i) e (grind only at)
+
+    by : ((i : ℕ) → get_elem? xs i ≡ Some entry → ((i < under b xs → bucket entry.address < b) × (under b xs ≤ i → b ≤ bucket entry.address)))
+        → (t : Bool) → ltb (bucket x.address) b ≡ t → (i : ℕ) → get_elem? (x ∷ xs) i ≡ Some entry
+        → ((i < cond (ltb (bucket x.address) b) (suc count) count → bucket entry.address < b)
+            × (cond (ltb (bucket x.address) b) (suc count) count ≤ i → b ≤ bucket entry.address))
+    by _ true less zero at =
+        let e : x ≡ entry = grind only at in
+        rw less (λ _. subst (λ (z : AccountEntry). bucket z.address < b) e (true-less less), λ wrong. absurd (omega wrong))
+    by later_at true less (suc i) at =
+        let later = later_at i (grind only at) in
+        rw less (λ early. later.0 (omega early), λ late. later.1 (omega late))
+    by _ false not i at =
+        let here : b ≤ bucket x.address = false-less not in
+        let good = named 0 x refl in
+        let above : (e : AccountEntry) → all_bytes e.address × (length e.address ≡ 20) → suc (place x) ≤ place e → b ≤ bucket e.address =
+            λ e is more. omega (here, not-below e is more) in
+        let none : count ≡ 0 = none-under (suc (place x)) b xs rises.1 named1 above in
+        rw not (λ early. absurd (omega (early, none)), λ _. whole i at above here)
+      where
+        not-below : (e : AccountEntry) → all_bytes e.address × (length e.address ≡ 20) → suc (place x) ≤ place e → bucket x.address ≤ bucket e.address
+        not-below e is more = split (ltb (bucket e.address) (bucket x.address)) refl
+          where
+            split : (t : Bool) → ltb (bucket e.address) (bucket x.address) ≡ t → bucket x.address ≤ bucket e.address
+            split true less =
+                absurd (omega (bucket-less e.address x.address is.0 is.1 (named 0 x refl).0 (named 0 x refl).1 (true-less less), more))
+            split false other = false-less other
+        whole : (i : ℕ) → get_elem? (x ∷ xs) i ≡ Some entry
+            → ((e : AccountEntry) → all_bytes e.address × (length e.address ≡ 20) → suc (place x) ≤ place e → b ≤ bucket e.address)
+            → b ≤ bucket x.address → b ≤ bucket entry.address
+        whole zero at _ here = subst (λ (z : AccountEntry). b ≤ bucket z.address) (let e : x ≡ entry = grind only at in e) here
+        whole (suc i) at above _ =
+            above entry (named (suc i) entry at) (later-place (suc (place x)) xs i entry rises.1 (grind only at))
+
+-- The table of the starts is filled in two walks: first every bucket is counted, one place further on, then the counts are summed up.
+abbrev pub counted : ℕ → List AccountEntry → ℕ
+counted zero _ = 0
+counted (suc b) accounts = hits b accounts
+
+abbrev pub Counts : List AccountEntry → List ℕ → Type 0
+Counts accounts starts = (length starts ≡ 65537) × ((b : ℕ) → b < 65537 → get_or starts b 0 ≡ counted b accounts)
+
+pub counts-init : (starts : List ℕ) → starts ≡ replicate 65537 0 → Counts [] starts
+counts-init starts is = (ap length is ∙ length-replicate 65537 0, λ b less. ap (λ xs. get_or xs b 0) is ∙ (get_or-replicate 0 0 65537 less ∙ none b))
+  where
+    none : (b : ℕ) → 0 ≡ counted b []
+    none zero = refl
+    none (suc b) = refl
+
+pub counts-next : (accounts : List AccountEntry) (starts : List ℕ) (entry : AccountEntry) → bucket entry.address < 65536 → Counts accounts starts
+    → Counts (accounts ++ [ entry ]) (set starts (bucket entry.address + 1) (get_or starts (bucket entry.address + 1) 0 + 1))
+counts-next accounts starts entry small it = (length-set starts (bucket entry.address + 1) (old + 1) ∙ it.0, each)
+  where
+    old : ℕ
+    old = get_or starts (bucket entry.address + 1) 0
+
+    each : (b : ℕ) → b < 65537 → get_or (set starts (bucket entry.address + 1) (get_or starts (bucket entry.address + 1) 0 + 1)) b 0
+        ≡ counted b (accounts ++ [ entry ])
+    each zero less = get_or-set-ne starts (bucket entry.address + 1) 0 (get_or starts (bucket entry.address + 1) 0 + 1) 0 omega ∙ it.1 0 less
+    each (suc c) less = by (eqb (bucket entry.address) c) refl
+      where
+        by : (t : Bool) → eqb (bucket entry.address) c ≡ t
+            → get_or (set starts (bucket entry.address + 1) (get_or starts (bucket entry.address + 1) 0 + 1)) (suc c) 0
+                ≡ hits c (accounts ++ [ entry ])
+        by true same =
+            let here : bucket entry.address + 1 ≡ suc c = omega (true-same same) in
+            ap (λ n. get_or (set starts n (get_or starts n 0 + 1)) (suc c) 0) here
+            ∙ (get_or-set_same starts (suc c) (get_or starts (suc c) 0 + 1) 0 (omega (it.0, less))
+            ∙ (ap (λ n. n + 1) (it.1 (suc c) less)
+            ∙ sym (hits-snoc c accounts entry ∙ ap (λ t. hits c accounts + cond t 1 0) same)))
+        by false other =
+            get_or-set-ne starts (bucket entry.address + 1) (suc c) (get_or starts (bucket entry.address + 1) 0 + 1) 0 (omega (false-same other))
+            ∙ (it.1 (suc c) less
+            ∙ (let e : hits c accounts ≡ hits c accounts + 0 = omega in e)
+            ∙ sym (hits-snoc c accounts entry ∙ ap (λ t. hits c accounts + cond t 1 0) other))
+
+abbrev pub Sums : List AccountEntry → ℕ → List ℕ → Type 0
+Sums accounts done starts =
+    (length starts ≡ 65537) × ((b : ℕ) → b ≤ done → get_or starts b 0 ≡ under b accounts)
+    × ((b : ℕ) → done < b → b < 65537 → get_or starts b 0 ≡ counted b accounts)
+
+pub sums-init : (accounts : List AccountEntry) (starts : List ℕ) → Counts accounts starts → Sums accounts 0 starts
+sums-init accounts starts it = (it.0, first, λ b _ less. it.1 b less)
+  where
+    first : (b : ℕ) → b ≤ 0 → get_or starts b 0 ≡ under b accounts
+    first zero _ = it.1 0 omega ∙ sym (under-zero accounts)
+    first (suc b) wrong = absurd (omega wrong)
+
+pub sums-next : (accounts : List AccountEntry) (done : ℕ) (starts : List ℕ) → done < 65536 → Sums accounts done starts
+    → Sums accounts (done + 1) (set starts (done + 1) (get_or starts (done + 1) 0 + get_or starts done 0))
+sums-next accounts done starts small it = (length-set starts (done + 1) new ∙ it.0, front, back)
+  where
+    new : ℕ
+    new = get_or starts (done + 1) 0 + get_or starts done 0
+
+    front : (b : ℕ) → b ≤ done + 1 → get_or (set starts (done + 1) (get_or starts (done + 1) 0 + get_or starts done 0)) b 0 ≡ under b accounts
+    front b most = by (eqb b (done + 1)) refl
+      where
+        by : (t : Bool) → eqb b (done + 1) ≡ t
+            → get_or (set starts (done + 1) (get_or starts (done + 1) 0 + get_or starts done 0)) b 0 ≡ under b accounts
+        by true same =
+            let here : b ≡ done + 1 = true-same same in
+            let next : done + 1 ≡ suc done = omega in
+            ap (λ n. get_or (set starts (done + 1) (get_or starts (done + 1) 0 + get_or starts done 0)) n 0) here
+            ∙ (get_or-set_same starts (done + 1) (get_or starts (done + 1) 0 + get_or starts done 0) 0 (omega (it.0, small))
+            ∙ (ap (λ n. n + get_or starts done 0) (it.2 (done + 1) omega (omega small) ∙ ap (λ n. counted n accounts) next)
+            ∙ (ap (λ n. hits done accounts + n) (it.1 done omega)
+            ∙ ((let e : hits done accounts + under done accounts ≡ under done accounts + hits done accounts = omega in e)
+            ∙ (sym (under-suc done accounts) ∙ ap (λ n. under n accounts) (sym (here ∙ next)))))))
+        by false other =
+            get_or-set-ne starts (done + 1) b (get_or starts (done + 1) 0 + get_or starts done 0) 0 (omega (false-same other))
+            ∙ it.1 b (omega (false-same other, most))
+
+    back : (b : ℕ) → done + 1 < b → b < 65537
+        → get_or (set starts (done + 1) (get_or starts (done + 1) 0 + get_or starts done 0)) b 0 ≡ counted b accounts
+    back b more less =
+        get_or-set-ne starts (done + 1) b (get_or starts (done + 1) 0 + get_or starts done 0) 0 (omega more) ∙ it.2 b (omega more) less

@@ -1,0 +1,515 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.u256.specs use value };
+ghost { from Rattle.u256.types use U256 };
+
+use evm::AccountInfo;
+use evm::Address;
+use evm::B256;
+use keyed::same_address;
+use keyed::same_hash;
+use keyed::HashMap;
+use record::account::AccountValue;
+use u256::U256;
+
+use crate::address::comes_before;
+use crate::layered::Layered;
+use crate::parse::parse;
+use crate::parse::BalError;
+
+const BUCKETS: usize = 65_536;
+pub(crate) const NO_CODE: B256 = [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82,
+    0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Range {
+    pub from: u32,
+    pub to: u32,
+}
+
+impl Range {
+    #[total]
+    pub(crate) fn of(from: usize, to: usize) -> Range
+        ensures { from < 2 ^ 32 → to < 2 ^ 32 → result ≡ specs.ranged from to }
+    {
+        Range { from: from as u32, to: to as u32 }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.to - self.now.from }
+        panics_only_if { self.now.to < self.now.from }
+    {
+        (self.to - self.from) as usize
+    }
+
+    pub(crate) fn within<'s, T>(&self, all: &'s [T]) -> &'s [T]
+        ensures { result.now ≡ specs.part self.now.from self.now.to all.now }
+        total_if { (self.now.from ≤ self.now.to) × (self.now.to ≤ length all.now) }
+        panics_only_if { (self.now.to < self.now.from) ⊎ (length all.now < self.now.to) }
+    {
+        &all[self.from as usize..self.to as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccountEntry {
+    pub address: Address,
+    pub slots: Range,
+    pub reads: Range,
+    pub balances: Range,
+    pub nonces: Range,
+    pub codes: Range,
+}
+
+impl AccountEntry {
+    pub fn changes_info(&self) -> bool {
+        self.balances.len() + self.nonces.len() + self.codes.len() != 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotEntry {
+    pub key: U256,
+    pub values: Range,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Code<'a> {
+    pub index: u32,
+    pub hash: B256,
+    pub bytes: &'a [u8],
+}
+
+pub trait Sink {
+    fn account(&mut self, address: &Address, value: Option<&AccountValue>);
+    fn slot(&mut self, address: &Address, key: &U256, value: U256);
+    fn code(&mut self, hash: &B256, code: &[u8]);
+}
+
+pub struct Bal<'a> {
+    pub(crate) last: u32,
+    pub(crate) accounts: Vec<AccountEntry>,
+    pub(crate) slots: Vec<SlotEntry>,
+    pub(crate) values: Vec<(u32, U256)>,
+    pub(crate) reads: Vec<U256>,
+    pub(crate) balances: Vec<(u32, U256)>,
+    pub(crate) nonces: Vec<(u32, u64)>,
+    pub(crate) codes: Vec<Code<'a>>,
+    pub(crate) weights: Vec<u32>,
+    pub(crate) starts: Vec<u32>,
+    pub(crate) by_hash: HashMap<B256, u32>,
+    ghost settled: {
+        specs.Settled last accounts
+            (record { slots = slots; values = values; reads = reads; balances = balances; nonces = nonces; codes = codes }) weights starts
+    },
+}
+
+#[total]
+fn first_from<T>(changes: &[(u32, T)], index: u32) -> usize
+    ensures within { result ≤ length changes.now }
+    ensures early {
+        specs.Rises 0 (specs.indices changes.now) → (i : ℕ) (x : ℕ × T) → i < result → get_elem? changes.now i ≡ Some x → x.0 < index
+    }
+    ensures late {
+        specs.Rises 0 (specs.indices changes.now) → (i : ℕ) (x : ℕ × T) → result ≤ i → get_elem? changes.now i ≡ Some x → index ≤ x.0
+    }
+{
+    let mut low: u64 = 0;
+    let mut high: u64 = (changes.len() as u64).min(index as u64);
+    let mut step: u64 = 1;
+    while step <= high {
+        if changes[(high - step) as usize].0 < index {
+            low = high - step + 1;
+            break;
+        }
+        high -= step;
+        step *= 2;
+    }
+    while low < high {
+        let middle = (low + high) / 2;
+        if changes[middle as usize].0 < index {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low as usize
+}
+
+#[total]
+pub(crate) fn before<T: Copy>(changes: &[(u32, T)], index: u32) -> Option<T>
+    ensures { specs.Rises 0 (specs.indices changes.now) → result ≡ specs.latest (specs.before index changes.now) }
+{
+    let low = first_from(changes, index);
+    if low == 0 { None } else { Some(changes[low - 1].1) }
+}
+
+#[total]
+pub(crate) fn exactly<T: Copy>(changes: &[(u32, T)], index: u32) -> Option<T>
+    ensures { specs.Rises 0 (specs.indices changes.now) → result ≡ specs.exactly index changes.now }
+{
+    let low = first_from(changes, index);
+    if low < changes.len() && changes[low].0 == index { Some(changes[low].1) } else { None }
+}
+
+#[total]
+fn first_code(codes: &[Code], index: u32) -> usize
+    ensures within { result ≤ length codes.now }
+    ensures early { (i : ℕ) (x : types.list-Code) → i < result → get_elem? codes.now i ≡ Some x → x.index < index }
+    ensures late {
+        specs.Rises 0 (specs.indices (specs.mapped specs.code_shown codes.now)) → (i : ℕ) (x : types.list-Code) → result ≤ i
+            → get_elem? codes.now i ≡ Some x → index ≤ x.index
+    }
+{
+    let mut at: usize = 0;
+    while at < codes.len() && codes[at].index < index {
+        at += 1;
+    }
+    at
+}
+
+#[total]
+fn code_before(codes: &[Code], index: u32) -> Option<B256>
+    ensures {
+        specs.All specs.Hashed codes.now → specs.Rises 0 (specs.indices (specs.mapped specs.code_shown codes.now))
+            → result ≡ specs.given specs.keccak (specs.latest (specs.before index (specs.mapped specs.code_shown codes.now)))
+    }
+{
+    let at = first_code(codes, index);
+    if at == 0 { None } else { Some(codes[at - 1].hash) }
+}
+
+#[total]
+pub(crate) fn code_at(codes: &[Code], index: u32) -> Option<B256>
+    ensures {
+        specs.All specs.Hashed codes.now → specs.Rises 0 (specs.indices (specs.mapped specs.code_shown codes.now))
+            → result ≡ specs.given specs.keccak (specs.exactly index (specs.mapped specs.code_shown codes.now))
+    }
+{
+    let at = first_code(codes, index);
+    if at < codes.len() && codes[at].index == index { Some(codes[at].hash) } else { None }
+}
+
+#[total]
+fn bucket_of(address: &Address) -> usize
+    ensures { result ≡ specs.bucket address.now }
+    ensures within { result < 65536 }
+{
+    address[0] as usize * 256 + address[1] as usize
+}
+
+pub(crate) fn starts_of(accounts: &[AccountEntry]) -> Vec<u32>
+    ensures { specs.Starts accounts.now result }
+    panics_only_if { 2 ^ 32 ≤ length accounts.now }
+{
+    let mut starts = vec![0u32; BUCKETS + 1];
+    let mut at: usize = 0;
+    while at < accounts.len() {
+        let bucket = bucket_of(&accounts[at].address);
+        starts[bucket + 1] += 1;
+        at += 1;
+    }
+    let mut bucket: usize = 0;
+    while bucket < BUCKETS {
+        starts[bucket + 1] += starts[bucket];
+        bucket += 1;
+    }
+    starts
+}
+
+#[total]
+pub(crate) fn hash_codes(codes: &mut [Code])
+    ensures hashes { specs.All specs.Hashed codes.new }
+    ensures says { specs.mapped specs.code_shown codes.new ≡ specs.mapped specs.code_shown codes.old }
+{
+    let mut inputs: Vec<&[u8]> = Vec::with_capacity(codes.len());
+    let mut at: usize = 0;
+    while at < codes.len() {
+        inputs.push(codes[at].bytes);
+        at += 1;
+    }
+    let mut hashes: Vec<B256> = vec![[0u8; 32]; inputs.len()];
+    keccak::keccak256_many(inputs.as_slice(), hashes.as_mut_slice());
+    let mut index: usize = 0;
+    while index < hashes.len() {
+        codes[index].hash = hashes[index];
+        index += 1;
+    }
+}
+
+pub(crate) fn places_of(codes: &[Code]) -> HashMap<B256, u32> {
+    let mut places: HashMap<B256, u32> = HashMap::default();
+    for (index, code) in codes.iter().enumerate() {
+        places.insert(code.hash, index as u32);
+    }
+    places
+}
+
+impl<'a> Bal<'a> {
+    pub fn parse(raw: &'a [u8], transactions: usize, gas_limit: u64) -> Result<Bal<'a>, BalError>
+        ensures reads {
+            (bal : types.list-Bal) → result ≡ Ok bal
+                → (bal.last ≡ transactions + 1) × (raw.now ≡ specs.wire (specs.told bal))
+                  × specs.Keeps (transactions + 1) (gas_limit / 2000) (specs.told bal)
+        }
+        ensures refuses {
+            (e : types.parse-BalError) → result ≡ Err e → transactions < 2 ^ 32 - 2 → length raw.now < 2 ^ 32
+                → length raw.now ≤ gas_limit / 16 + 2 ^ 20
+                → (accounts : List specs.Account) → specs.Keeps (transactions + 1) (gas_limit / 2000) accounts → raw.now ≡ specs.wire accounts → ⊥
+        }
+    {
+        parse(raw, transactions, gas_limit)
+    }
+
+    pub fn hash(raw: &[u8]) -> B256
+        ensures { result ≡ specs.keccak raw.now }
+    {
+        keccak::keccak256(raw)
+    }
+
+    pub fn accounts(&self) -> &[AccountEntry] {
+        self.accounts.as_slice()
+    }
+
+    pub fn last_index(&self) -> u32 {
+        self.last
+    }
+
+    pub fn slots_of(&self, entry: &AccountEntry) -> &[SlotEntry] {
+        entry.slots.within(self.slots.as_slice())
+    }
+
+    pub fn reads_of(&self, entry: &AccountEntry) -> &[U256] {
+        entry.reads.within(self.reads.as_slice())
+    }
+
+    pub fn values_of(&self, slot: &SlotEntry) -> &[(u32, U256)]
+        ensures { result.now ≡ specs.part slot.now.values.from slot.now.values.to self.now.values }
+        panics_only_if { (slot.now.values.to < slot.now.values.from) ⊎ (length self.now.values < slot.now.values.to) }
+    {
+        slot.values.within(self.values.as_slice())
+    }
+
+    pub fn balances_of(&self, entry: &AccountEntry) -> &[(u32, U256)]
+        ensures { result.now ≡ specs.part entry.now.balances.from entry.now.balances.to self.now.balances }
+        panics_only_if { (entry.now.balances.to < entry.now.balances.from) ⊎ (length self.now.balances < entry.now.balances.to) }
+    {
+        entry.balances.within(self.balances.as_slice())
+    }
+
+    pub fn nonces_of(&self, entry: &AccountEntry) -> &[(u32, u64)]
+        ensures { result.now ≡ specs.part entry.now.nonces.from entry.now.nonces.to self.now.nonces }
+        panics_only_if { (entry.now.nonces.to < entry.now.nonces.from) ⊎ (length self.now.nonces < entry.now.nonces.to) }
+    {
+        entry.nonces.within(self.nonces.as_slice())
+    }
+
+    pub fn code_of(&self, entry: &AccountEntry, at: usize) -> Option<(u32, B256, &'a [u8])>
+        ensures there {
+            (code : types.list-Code) → get_elem? (specs.part entry.now.codes.from entry.now.codes.to self.now.codes) at ≡ Some code
+                → result ≡ Some (code.index, code.hash, code.bytes)
+        }
+        ensures past { length (specs.part entry.now.codes.from entry.now.codes.to self.now.codes) ≤ at → result ≡ None }
+        panics_only_if { (entry.now.codes.to < entry.now.codes.from) ⊎ (length self.now.codes < entry.now.codes.to) }
+    {
+        let codes = entry.codes.within(self.codes.as_slice());
+        if at < codes.len() { Some((codes[at].index, codes[at].hash, codes[at].bytes)) } else { None }
+    }
+
+    pub fn items(&self) -> usize {
+        self.accounts.len() + self.slots.len() + self.reads.len()
+    }
+
+    #[total]
+    pub fn place(&self, address: &Address) -> Option<usize>
+        ensures found {
+            (at : ℕ) → result ≡ Some at
+                → (entry : types.list-AccountEntry) × (get_elem? self.now.accounts at ≡ Some entry) × (entry.address ≡ address.now)
+        }
+        ensures missing {
+            result ≡ None → (i : ℕ) (entry : types.list-AccountEntry) → get_elem? self.now.accounts i ≡ Some entry → entry.address ≢ address.now
+        }
+    {
+        let bucket = bucket_of(address);
+        let mut low = self.starts[bucket] as usize;
+        let mut high = self.starts[bucket + 1] as usize;
+        while low < high {
+            let middle = (low + high) / 2;
+            if comes_before(&self.accounts[middle].address, address) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low < self.accounts.len() && same_address(&self.accounts[low].address, address) { Some(low) } else { None }
+    }
+
+    pub(crate) fn slot_place(&self, entry: &AccountEntry, key: &U256) -> Option<usize>
+        ensures found {
+            (at : ℕ) → result ≡ Some at
+                → (slot : types.list-SlotEntry) × (entry.now.slots.from ≤ at) × (at < entry.now.slots.to)
+                  × (get_elem? self.now.slots at ≡ Some slot) × (value slot.key ≡ value key.now)
+        }
+        ensures missing {
+            (place : ℕ) → get_elem? self.now.accounts place ≡ Some entry.now → result ≡ None
+                → (i : ℕ) (slot : types.list-SlotEntry) → entry.now.slots.from ≤ i → i < entry.now.slots.to
+                → get_elem? self.now.slots i ≡ Some slot → value slot.key ≢ value key.now
+        }
+        total_if { (entry.now.slots.from ≤ entry.now.slots.to) × (entry.now.slots.to ≤ length self.now.slots) }
+        panics_only_if { length self.now.slots < entry.now.slots.to }
+    {
+        let mut low = entry.slots.from as usize;
+        let mut high = entry.slots.to as usize;
+        let end = high;
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.slots[middle].key.lt(*key) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low < end && self.slots[low].key.xor(*key).is_zero() { Some(low) } else { None }
+    }
+
+    pub(crate) fn read_place(&self, entry: &AccountEntry, key: &U256) -> Option<usize>
+        ensures found {
+            (at : ℕ) → result ≡ Some at
+                → (read : U256) × (entry.now.reads.from ≤ at) × (at < entry.now.reads.to)
+                  × (get_elem? self.now.reads at ≡ Some read) × (value read ≡ value key.now)
+        }
+        ensures missing {
+            (place : ℕ) → get_elem? self.now.accounts place ≡ Some entry.now → result ≡ None
+                → (i : ℕ) (read : U256) → entry.now.reads.from ≤ i → i < entry.now.reads.to
+                → get_elem? self.now.reads i ≡ Some read → value read ≢ value key.now
+        }
+        total_if { (entry.now.reads.from ≤ entry.now.reads.to) × (entry.now.reads.to ≤ length self.now.reads) }
+        panics_only_if { length self.now.reads < entry.now.reads.to }
+    {
+        let mut low = entry.reads.from as usize;
+        let mut high = entry.reads.to as usize;
+        let end = high;
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.reads[middle].lt(*key) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low < end && self.reads[low].xor(*key).is_zero() { Some(low) } else { None }
+    }
+
+    pub fn code(&self, hash: &B256) -> Option<&'a [u8]>
+        ensures { (code : _) → result ≡ Some code → specs.keccak code.now ≡ hash.now }
+    {
+        let at = match self.by_hash.get(hash) {
+            Some(at) => *at as usize,
+            None => return None,
+        };
+        if at < self.codes.len() && same_hash(&self.codes[at].hash, hash) { Some(self.codes[at].bytes) } else { None }
+    }
+
+    #[inline]
+    #[total]
+    pub(crate) fn word_before(&self, address: &Address, key: &U256, index: u32) -> Option<U256>
+        ensures { specs.given value result ≡ specs.word_before (specs.told self.now) address.now (value key.now) index }
+    {
+        let entry = match self.place(address) {
+            Some(place) => &self.accounts[place],
+            None => return None,
+        };
+        match self.slot_place(entry, key) {
+            Some(at) => before(self.slots[at].values.within(self.values.as_slice()), index),
+            None => None,
+        }
+    }
+
+    pub fn at<'s, S>(&'s self, index: u32, base: &'s S) -> Layered<'s, 'a, S> {
+        Layered::new(self, index, base)
+    }
+
+    pub(crate) fn info_before(&self, entry: &AccountEntry, index: u32, base: Option<AccountInfo>) -> Option<AccountInfo>
+        ensures {
+            (place : ℕ) → get_elem? self.now.accounts place ≡ Some entry.now
+                → specs.given specs.info_of result
+                    ≡ specs.info_before index (Some (specs.account_shown (specs.kept self.now) entry.now)) (specs.given specs.info_of base)
+        }
+        total_if { (place : ℕ) × (get_elem? self.now.accounts place ≡ Some entry.now) }
+        panics_only_if { (place : ℕ) → get_elem? self.now.accounts place ≢ Some entry.now }
+    {
+        let balance = before(entry.balances.within(self.balances.as_slice()), index);
+        let nonce = before(entry.nonces.within(self.nonces.as_slice()), index);
+        let code = code_before(entry.codes.within(self.codes.as_slice()), index);
+        if balance.is_none() && nonce.is_none() && code.is_none() {
+            return base;
+        }
+        let was = match base {
+            Some(info) => info,
+            None => AccountInfo { balance: U256::from_u64(0), nonce: 0, code_hash: NO_CODE },
+        };
+        let info = AccountInfo {
+            balance: match balance {
+                Some(balance) => balance,
+                None => was.balance,
+            },
+            nonce: match nonce {
+                Some(nonce) => nonce,
+                None => was.nonce,
+            },
+            code_hash: match code {
+                Some(code) => code,
+                None => was.code_hash,
+            },
+        };
+        if info.nonce == 0 && info.balance.is_zero() && same_hash(&info.code_hash, &NO_CODE) { None } else { Some(info) }
+    }
+
+    #[inline]
+    #[total]
+    pub(crate) fn account_before(&self, address: &Address, index: u32, base: Option<AccountInfo>) -> Option<AccountInfo>
+        ensures {
+            specs.given specs.info_of result
+                ≡ specs.info_before index (specs.account_of address.now (specs.told self.now)) (specs.given specs.info_of base)
+        }
+    {
+        match self.place(address) {
+            Some(place) => self.info_before(&self.accounts[place], index, base),
+            None => base,
+        }
+    }
+
+    pub fn changes<K: Sink, F: FnMut(&Address) -> Option<AccountValue>>(&self, mut old: F, out: &mut K) {
+        let end = self.last + 1;
+        for entry in self.accounts.iter() {
+            if entry.slots.len() == 0 && !entry.changes_info() {
+                continue;
+            }
+            let was = old(&entry.address);
+            let info = was.map(|value| AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash });
+            let root = was.map_or(record::account::EMPTY_STORAGE_ROOT, |value| value.storage_root);
+            match self.info_before(entry, end, info) {
+                Some(info) => out.account(
+                    &entry.address,
+                    Some(&AccountValue { nonce: info.nonce, balance: info.balance, code_hash: info.code_hash, storage_root: root }),
+                ),
+                None => {
+                    if was.is_some() {
+                        out.account(&entry.address, None);
+                    }
+                }
+            }
+            for slot in self.slots_of(entry).iter() {
+                let values = slot.values.within(self.values.as_slice());
+                out.slot(&entry.address, &slot.key, values[values.len() - 1].1);
+            }
+            let codes = entry.codes.within(self.codes.as_slice());
+            if codes.len() != 0 && codes[codes.len() - 1].bytes.len() != 0 {
+                out.code(&codes[codes.len() - 1].hash, codes[codes.len() - 1].bytes);
+            }
+        }
+    }
+}

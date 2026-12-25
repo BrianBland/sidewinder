@@ -5,6 +5,7 @@ use evm::Address;
 use executor::AccountWrite;
 use u256::U256;
 
+use crate::list::code_at;
 use crate::list::exactly;
 use crate::list::Bal;
 
@@ -81,7 +82,7 @@ impl<'s, 'a> Audit<'s, 'a> {
                 found += 1;
             }
             if let Some(code) = write.code {
-                if self.list.code_at(entry, index) != Some(code) {
+                if code_at(entry.codes.within(self.list.codes.as_slice()), index) != Some(code) {
                     return false;
                 }
                 found += 1;

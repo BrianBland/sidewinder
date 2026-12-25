@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use Bool, eqb, false, inl, inr, leb, ltb, refl, true, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Path use sym, ◌∙◌
+
+-- Tests of numbers, and what they say.
+pub less-true : {m n : ℕ} → m < n → ltb m n ≡ true
+less-true {m} {n} is = (ltb-eq-true_iff m n).1 is
+
+pub less-false : {m n : ℕ} → n ≤ m → ltb m n ≡ false
+less-false {m} {n} is = (ltb-eq-false_iff m n).1 is
+
+pub true-less : {m n : ℕ} → ltb m n ≡ true → m < n
+true-less {m} {n} is = (ltb-eq-true_iff m n).0 is
+
+pub false-less : {m n : ℕ} → ltb m n ≡ false → n ≤ m
+false-less {m} {n} is = (ltb-eq-false_iff m n).0 is
+
+pub same-true : {m n : ℕ} → m ≡ n → eqb m n ≡ true
+same-true {m} {n} is = (eqb-eq-true_iff m n).1 is
+
+pub same-false : {m n : ℕ} → m ≢ n → eqb m n ≡ false
+same-false {m} {n} is = (eqb-eq-false_iff m n).1 is
+
+pub true-same : {m n : ℕ} → eqb m n ≡ true → m ≡ n
+true-same {m} {n} is = (eqb-eq-true_iff m n).0 is
+
+pub false-same : {m n : ℕ} → eqb m n ≡ false → m ≢ n
+false-same {m} {n} is = (eqb-eq-false_iff m n).0 is
+
+pub same-test : (a b c d : ℕ) → (a < b → c < d) → (c < d → a < b) → ltb a b ≡ ltb c d
+same-test a b c d to back = by (ltb a b) (ltb c d) refl refl
+  where
+    by : (p q : Bool) → ltb a b ≡ p → ltb c d ≡ q → ltb a b ≡ ltb c d
+    by true _ one _ = one ∙ sym (less-true (to (true-less one)))
+    by false false one two = one ∙ sym two
+    by false true one two = absurd (omega (false-less one, back (true-less two)))
+
+pub below-or : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+below-or i n = by (ltb i n) refl
+  where
+    by : (t : Bool) → ltb i n ≡ t → (i < n) ⊎ (n ≤ i)
+    by true less = inl (true-less less)
+    by false more = inr (false-less more)
+
+-- What a cursor says of its end.
+pub still-open : {m n : ℕ} {b : Bool} → b ≡ leb m n → b ≡ false → n < m
+still-open {m} {n} is shut = (leb-eq-false_iff m n).0 (sym is ∙ shut)
+
+pub all-read : {m n : ℕ} {b : Bool} → b ≡ leb m n → b ≡ true → m ≤ n
+all-read {m} {n} is ended = (leb-eq-true_iff m n).0 (sym is ∙ ended)

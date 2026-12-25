@@ -1,0 +1,69 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, Hashed, Rises, before, code_shown, exactly, get_elem?, given, indices, latest, mapped
+from Rattle.bal.specs.Lemmas.Meeting use at-inside, mapped-at
+from Rattle.bal.specs.Lemmas.Order use before-none, before-take, exactly-at, exactly-none, first-there, latest-take
+from Rattle.bal.specs.Lemmas.Placing use all-at
+from Rattle.bal.specs.Lemmas.Rising use length-mapped
+from Rattle.bal.specs.Lemmas.Tests use below-or
+from Rattle.bal.types use list-Code as Code
+from Rattle.keccak.specs use keccak
+from RattleGenerated.Prelude use List, None, Some, [], inl, inr, length, refl, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub mapped-back : {X Y : Type 0} (f : X → Y) (xs : List X) (i : ℕ) (y : Y) → get_elem? (mapped f xs) i ≡ Some y
+    → (x : X) × (get_elem? xs i ≡ Some x) × (f x ≡ y)
+mapped-back f [] i y at = absurd (grind only at)
+mapped-back f (x ∷ xs) zero y at = (x, refl, grind only at)
+mapped-back f (x ∷ xs) (suc i) y at = mapped-back f xs i y (grind only at)
+
+-- What the search for the first change that is not before an index says of the hashes of codes.
+mod _ (index : ℕ) (codes : List Code) (hashed : All Hashed codes) where
+  abbrev Early : ℕ → Type 0
+  Early n = (i : ℕ) (x : Code) → i < n → get_elem? codes i ≡ Some x → x.index < index
+
+  abbrev Late : ℕ → Type 0
+  Late n = (i : ℕ) (x : Code) → n ≤ i → get_elem? codes i ≡ Some x → index ≤ x.index
+
+  early-shown : (n : ℕ) → Early n → (i : ℕ) (y : ℕ × List ℕ) → i < n → get_elem? (mapped code_shown codes) i ≡ Some y → y.0 < index
+  early-shown n early i y less at =
+      let (x, there, same) = mapped-back code_shown codes i y at in
+      subst (λ (z : ℕ × List ℕ). z.0 < index) same (early i x less there)
+
+  late-shown : (n : ℕ) → Late n → (i : ℕ) (y : ℕ × List ℕ) → n ≤ i → get_elem? (mapped code_shown codes) i ≡ Some y → index ≤ y.0
+  late-shown n late i y more at =
+      let (x, there, same) = mapped-back code_shown codes i y at in
+      subst (λ (z : ℕ × List ℕ). index ≤ z.0) same (late i x more there)
+
+  pub no-code-before : Late 0 → given keccak (latest (before index (mapped code_shown codes))) ≡ None
+  no-code-before late =
+      ap (λ xs. given keccak (latest xs)) (before-none index (mapped code_shown codes) (λ i y at. late-shown 0 late i y omega at))
+
+  pub code-before : (n : ℕ) (x : Code) → 0 < n → Early n → Late n → get_elem? codes (n - 1) ≡ Some x
+      → given keccak (latest (before index (mapped code_shown codes))) ≡ Some x.hash
+  code-before n x some early late at =
+      let ys = mapped code_shown codes in
+      ap (λ xs. given keccak (latest xs)) (before-take index ys n (early-shown n early) (late-shown n late))
+      ∙ (ap (λ k. given keccak (latest (take k ys))) (let e : n ≡ suc (n - 1) = omega some in e)
+      ∙ (ap (given keccak) (latest-take ys (n - 1) (code_shown x) (mapped-at code_shown codes (n - 1) x at))
+      ∙ ap Some (sym (all-at Hashed codes (n - 1) x hashed at))))
+
+  pub code-there : (n : ℕ) (x : Code) → Early n → get_elem? codes n ≡ Some x → x.index ≡ index
+      → given keccak (exactly index (mapped code_shown codes)) ≡ Some x.hash
+  code-there n x early at same =
+      ap (given keccak) (exactly-at index (mapped code_shown codes) n (code_shown x) (early-shown n early) (mapped-at code_shown codes n x at) same)
+      ∙ ap Some (sym (all-at Hashed codes n x hashed at))
+
+  pub code-missing : (n : ℕ) → Rises 0 (indices (mapped code_shown codes)) → Early n → Late n
+      → (length codes ≤ n) ⊎ ((x : Code) × (get_elem? codes n ≡ Some x) × (x.index ≢ index))
+      → given keccak (exactly index (mapped code_shown codes)) ≡ None
+  code-missing n rises early late other =
+      let ys = mapped code_shown codes in
+      ap (given keccak) (exactly-none index ys (λ i y at same. elim (below-or i n) [
+          inl less ↦ omega (early-shown n early i y less at, same)
+        | inr more ↦ elim other [
+              inl beyond ↦ omega (at-inside ys i y at, length-mapped code_shown codes, beyond, more)
+            | inr found ↦
+                found.2 (first-there index ys n i (code_shown found.0) y rises (late n found.0 omega found.1) more
+                    (mapped-at code_shown codes n found.0 found.1) at same)
+            ]
+        ]))

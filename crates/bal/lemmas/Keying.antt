@@ -1,0 +1,120 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    All, Apart, Gained, Kept, Never, Reads, Rises, SomeReads, Took, Walk, ceiling, coded, each, get_elem?, mapped, num, rest
+from Rattle.bal.specs.Lemmas.Cursors use nothing-left, open-ahead, opened, step-ahead
+from Rattle.bal.specs.Lemmas.Fitting use Plain, plain-num
+from Rattle.bal.specs.Lemmas.Growing use at_later, ceiling-last
+from Rattle.bal.specs.Lemmas.Items use num-same
+from Rattle.bal.specs.Lemmas.Rising use ceiling-snoc, length-mapped, mapped-append, rises-ahead, rises-snoc
+from Rattle.bal.specs.Lemmas.Walks use walk-ahead, walk-done, walk-init, walk-next
+from Rattle.rlp.specs use Reading, joined, list, rlp, sequence
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, length, refl, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_left, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The loop that reads the slots that were only read.
+abbrev pub Short : ℕ → Type 0
+Short key = key < 2 ^ 256
+
+short-plain : (x : ℕ) → Short x → Plain (num x)
+short-plain x _ = plain-num x
+
+short-single : (x y : ℕ) → Short x → Short y → num x ≡ num y → x ≡ y
+short-single x y _ _ same = num-same same
+
+pub record Keying (payload : List ℕ) (out0 : List U256) (items0 : ℕ) (now : Reading) (out : List U256) (items : ℕ) : Type 0 where
+  pub added : List U256
+  pub grown : out ≡ out0 ++ added
+  pub walk : Walk num Short payload now (mapped value added)
+  pub rises : Rises 0 (mapped value added)
+  pub held : items ≡ items0 + length added
+
+pub keying-init : (payload : List ℕ) (out : List U256) (items : ℕ) (now : Reading) → now.payload ≡ payload → now.at ≡ 0
+    → length payload < 2 ^ 63 → Keying payload out items now out items
+keying-init payload out items now same start small = record {
+  added = [];
+  grown = sym (append-nil out);
+  walk = walk-init num Short short-plain short-single payload now
+      (opened now start ∙ ap (λ p. record { payload = p; at = 0 }) same) small;
+  rises = tt;
+  held = omega;
+}
+
+pub keying-next : (payload : List ℕ) (out0 : List U256) (items0 : ℕ) (now next : Reading) (out : List U256) (items : ℕ) (key : U256)
+    → Keying payload out0 items0 now out items → now.at < length now.payload → value key < 2 ^ 256
+    → ceiling 0 (mapped value (drop (length out0) out)) ≤ value key → Took (rlp (num (value key))) now next
+    → Keying payload out0 items0 next (out ++ [ key ]) (items + 1)
+keying-next payload out0 items0 now next out items key it left small late took =
+    let list_is : mapped value (it.added ++ [ key ]) ≡ mapped value it.added ++ [ value key ] = mapped-append value it.added [ key ] in
+    let tail_is : drop (length out0) out ≡ it.added = ap (drop (length out0)) it.grown ∙ drop_left out0 it.added in
+    record {
+      added = it.added ++ [ key ];
+      grown = ap (λ xs. xs ++ [ key ]) it.grown ∙ append_assoc out0 it.added [ key ];
+      walk = subst (Walk num Short payload next) (sym list_is)
+          (walk-next num Short short-plain short-single payload now next (mapped value it.added) (value key) it.walk left small took);
+      rises = subst (Rises 0) (sym list_is)
+          (rises-snoc 0 (mapped value it.added) (value key) it.rises (subst (λ xs. ceiling 0 (mapped value xs) ≤ value key) tail_is late));
+      held = omega (it.held, length-append it.added [ key ]);
+    }
+
+pub last-read : (out0 out : List U256) (i : ℕ) (key : U256) → length out0 ≤ i → suc i ≡ length out → get_elem? out i ≡ Some key
+    → ceiling 0 (mapped value (drop (length out0) out)) ≡ suc (value key)
+last-read out0 out i key behind size at =
+    ceiling-last value 0 (drop (length out0) out) (i - length out0) key (omega (length-drop (length out0) out, behind, size))
+        (at_later (length out0) i out behind ∙ at)
+
+pub keying-done : (payload : List ℕ) (out0 : List U256) (items0 : ℕ) (old new now : Reading) (out : List U256) (items : ℕ)
+    → Keying payload out0 items0 now out items → length now.payload ≤ now.at → Took (sequence payload) old new
+    → Gained value num Reads old new out0 out
+keying-done payload out0 items0 old new now out items it ended took =
+    let whole : payload ≡ joined (each num (mapped value it.added)) =
+        walk-done num Short short-plain short-single payload now (mapped value it.added) it.walk ended in
+    record {
+      added = it.added;
+      grown = it.grown;
+      good = (it.walk.good, it.rises);
+      took = subst (λ p. Took (sequence p) old new) whole took;
+    }
+
+-- What a good list has at the place of the cursor.
+pub record ExpectedRead (now : Reading) (low held most : ℕ) : Type 0 where
+  pub key : ℕ
+  pub more : List ℕ
+  pub short : key < 2 ^ 256
+  pub late : low ≤ key
+  pub few : held + 1 ≤ most
+  pub bytes : rest now ≡ rlp (num key) ++ more
+
+pub keying-ahead : (payload : List ℕ) (out0 : List U256) (items0 most : ℕ) (old new start now : Reading) (out : List U256) (items : ℕ)
+    → start.payload ≡ payload → Keying payload out0 items0 now out items → now.at < length now.payload
+    → Kept old → start.at ≡ 0 → Took (sequence payload) old new
+    → (xs more : List ℕ) → SomeReads items0 most xs → rest old ≡ coded num xs ++ more
+    → ExpectedRead now (ceiling 0 (mapped value (drop (length out0) out))) items most
+keying-ahead payload out0 items0 most old new start now out items same it left kept zero-at took xs more good bytes =
+    let took_start : Took (sequence start.payload) old new = subst (λ p. Took (sequence p) old new) (sym same) took in
+    let whole = open-ahead old new start (each num xs) more kept zero-at took_start bytes in
+    let done = mapped value it.added in
+    let ahead = walk-ahead num Short short-plain short-single payload now done it.walk left xs good.0.0 (sym same ∙ whole.0) in
+    let tail_is : drop (length out0) out ≡ it.added = ap (drop (length out0)) it.grown ∙ drop_left out0 it.added in
+    record {
+      key = ahead.0;
+      more = joined (each num ahead.1);
+      short = ahead.3;
+      late = subst (λ ys. ceiling 0 (mapped value ys) ≤ ahead.0) (sym tail_is)
+          (rises-ahead 0 done ahead.0 ahead.1 (subst (Rises 0) ahead.2 good.0.1));
+      few = omega (good.1, it.held, ap length ahead.2, length-append done (ahead.0 ∷ ahead.1), length-mapped value it.added);
+      bytes = ahead.5;
+    }
+
+pub same-read : (now next : Reading) (low held most key : ℕ) → Kept now → ExpectedRead now low held most → Took (rlp (num key)) now next
+    → low ≤ key
+same-read now next low held most key kept want took =
+    subst (λ k. low ≤ k) (sym (num-same (step-ahead now next (num key) (num want.key) want.more kept (plain-num key) (plain-num want.key) took want.bytes).0))
+        want.late
+
+pub no-read : (now : Reading) (low held most : ℕ) → ExpectedRead now low held most → Never (λ n. rlp (num n)) (λ n. n < 2 ^ 256) now → ⊥
+no-read now low held most want never = never want.key want.more want.short want.bytes

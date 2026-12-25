@@ -1,0 +1,59 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use Apart, Rises, ceiling, get_elem?, mapped
+from RattleGenerated.Prelude use List, None, Some, [], length, refl, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌
+
+pub mapped-at : {X Y : Type 0} (f : X → Y) (xs : List X) (i : ℕ) (x : X) → get_elem? xs i ≡ Some x → get_elem? (mapped f xs) i ≡ Some (f x)
+mapped-at f [] i x at = absurd (grind only at)
+mapped-at f (y ∷ xs) zero x at = ap (λ z. Some (f z)) (let e : y ≡ x = grind only at in e)
+mapped-at f (y ∷ xs) (suc i) x at = mapped-at f xs i x (grind only at)
+
+pub at-inside : {X : Type 0} (xs : List X) (i : ℕ) (x : X) → get_elem? xs i ≡ Some x → i < length xs
+at-inside [] i x at = absurd (grind only at)
+at-inside (y ∷ xs) zero x at = omega
+at-inside (y ∷ xs) (suc i) x at = omega (at-inside xs i x (grind only at))
+
+from-low : (low : ℕ) (xs : List ℕ) (i x : ℕ) → Rises low xs → get_elem? xs i ≡ Some x → low ≤ x
+from-low low [] i x _ at = absurd (grind only at)
+from-low low (y ∷ xs) zero x rises at = omega (rises.0, (let e : y ≡ x = grind only at in e))
+from-low low (y ∷ xs) (suc i) x rises at = omega (rises.0, from-low (suc y) xs i x rises.1 (grind only at))
+
+pub rising : (low : ℕ) (xs : List ℕ) (i j x y : ℕ) → Rises low xs → i ≤ j → get_elem? xs i ≡ Some x → get_elem? xs j ≡ Some y → x ≤ y
+rising low [] i j x y _ _ at _ = absurd (grind only at)
+rising low (z ∷ xs) zero zero x y _ _ first second =
+    omega ((let e : z ≡ x = grind only first in e), (let e : z ≡ y = grind only second in e))
+rising low (z ∷ xs) zero (suc j) x y rises _ first second =
+    omega ((let e : z ≡ x = grind only first in e), from-low (suc z) xs j y rises.1 (grind only second))
+rising low (z ∷ xs) (suc i) zero x y _ less _ _ = absurd (omega less)
+rising low (z ∷ xs) (suc i) (suc j) x y rises less first second =
+    rising (suc z) xs i j x y rises.1 (omega less) (grind only first) (grind only second)
+
+-- Two lists that rise are walked side by side: a key of both can only lie ahead.
+abbrev pub Ahead : List ℕ → List ℕ → ℕ → ℕ → Type 0
+Ahead one other i0 j0 = (i j key : ℕ) → get_elem? one i ≡ Some key → get_elem? other j ≡ Some key → (i0 ≤ i) × (j0 ≤ j)
+
+pub past-one : (one other : List ℕ) (i0 j0 x y : ℕ) → Rises 0 other → Ahead one other i0 j0 → get_elem? one i0 ≡ Some x
+    → get_elem? other j0 ≡ Some y → x < y → Ahead one other (suc i0) j0
+past-one one other i0 j0 x y rises ahead here there less i j key left right =
+    let so_far = ahead i j key left right in
+    let above : y ≤ key = rising 0 other j0 j y key rises so_far.1 there right in
+    let other_place : i ≢ i0 = λ same.
+        let e : Some x ≡ Some key = sym here ∙ (ap (get_elem? one) (sym same) ∙ left) in
+        let e1 : x ≡ key = grind only e in
+        omega (less, above, e1) in
+    (omega (so_far.0, other_place), so_far.1)
+
+pub past-other : (one other : List ℕ) (i0 j0 x y : ℕ) → Rises 0 one → Ahead one other i0 j0 → get_elem? one i0 ≡ Some x
+    → get_elem? other j0 ≡ Some y → y < x → Ahead one other i0 (suc j0)
+past-other one other i0 j0 x y rises ahead here there less i j key left right =
+    let so_far = ahead i j key left right in
+    let above : x ≤ key = rising 0 one i0 i x key rises so_far.0 here left in
+    let other_place : j ≢ j0 = λ same.
+        let e : Some y ≡ Some key = sym there ∙ (ap (get_elem? other) (sym same) ∙ right) in
+        let e1 : y ≡ key = grind only e in
+        omega (less, above, e1) in
+    (so_far.0, omega (so_far.1, other_place))
+
+pub nothing-ahead : (one other : List ℕ) (i0 j0 : ℕ) → Ahead one other i0 j0 → (length one ≤ i0) ⊎ (length other ≤ j0) → Apart one other
+nothing-ahead one other i0 j0 ahead ended i j key left right =
+    omega (ahead i j key left right, ended, at-inside one i key left, at-inside other j key right)

@@ -1,0 +1,71 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use Rises, get_elem?, mapped, part
+from Rattle.bal.specs.Lemmas.Growing use at_later
+from Rattle.bal.specs.Lemmas.Meeting use mapped-at, rising
+from Rattle.bal.specs.Lemmas.Tests use false-less, true-less
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, false, length, ltb, refl, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from std.Path use ap, sym, ◌∙◌
+
+taken-at : {X : Type 0} (n i : ℕ) (xs : List X) → i < n → get_elem? (take n xs) i ≡ get_elem? xs i
+taken-at zero i xs less = absurd (omega less)
+taken-at (suc n) i [] less = refl
+taken-at (suc n) zero (x ∷ xs) less = refl
+taken-at (suc n) (suc i) (x ∷ xs) less = taken-at n i xs (omega less)
+
+pub part-at : {X : Type 0} (from to i : ℕ) (xs : List X) → from ≤ i → i < to → get_elem? (part from to xs) (i - from) ≡ get_elem? xs i
+part-at from to i xs after inside = taken-at (to - from) (i - from) (drop from xs) (omega (after, inside)) ∙ at_later from i xs after
+
+gone : {X : Type 0} (xs : List X) (a b : ℕ) (x : X) → get_elem? xs a ≡ None → get_elem? xs b ≡ Some x → b < a
+gone [] a b x _ at = absurd (grind only at)
+gone (y ∷ xs) zero b x none _ = absurd (grind only none)
+gone (y ∷ xs) (suc a) zero x _ _ = omega
+gone (y ∷ xs) (suc a) (suc b) x none at = omega (gone xs a b x (grind only none) (grind only at))
+
+-- A search in the part of a list that a range names, whose keys rise.
+mod _ {X : Type 0} (key : X → ℕ) (xs : List X) (target from to : ℕ) where
+  abbrev pub Early : ℕ → Type 0
+  Early low = (i : ℕ) (x : X) → from ≤ i → i < low → get_elem? xs i ≡ Some x → key x < target
+
+  abbrev pub Late : ℕ → Type 0
+  Late high = (i : ℕ) (x : X) → high ≤ i → i < to → get_elem? xs i ≡ Some x → target ≤ key x
+
+  abbrev pub Sorted : Type 0
+  Sorted = (i j : ℕ) (x y : X) → from ≤ i → i ≤ j → j < to → get_elem? xs i ≡ Some x → get_elem? xs j ≡ Some y → key x ≤ key y
+
+  pub sorted-part : Rises 0 (mapped key (part from to xs)) → Sorted
+  sorted-part rises i j x y after order inside first second =
+      rising 0 (mapped key (part from to xs)) (i - from) (j - from) (key x) (key y) rises (omega order)
+          (mapped-at key (part from to xs) (i - from) x (part-at from to i xs after (omega (order, inside)) ∙ first))
+          (mapped-at key (part from to xs) (j - from) y (part-at from to j xs (omega (after, order)) inside ∙ second))
+
+  pub early-next : Sorted → (middle : ℕ) (x : X) → middle < to → get_elem? xs middle ≡ Some x → key x < target → Early (middle + 1)
+  early-next sorted middle x inside here less i y after early there =
+      omega (sorted i middle y x after (omega early) inside there here, less)
+
+  pub late-next : Sorted → (middle : ℕ) (x : X) → from ≤ middle → get_elem? xs middle ≡ Some x → target ≤ key x → Late middle
+  late-next sorted middle x after here more i y late inside there = omega (sorted middle i x y after late inside here there, more)
+
+  -- Nothing but the place where the search ends can hold the key.
+  pub nowhere : (low : ℕ) → from ≤ low → Early low → Late low → ((x : X) → low < to → get_elem? xs low ≡ Some x → key x ≢ target) → Sorted
+      → (i : ℕ) (x : X) → from ≤ i → i < to → get_elem? xs i ≡ Some x → key x ≢ target
+  nowhere low after0 early late not sorted i x after inside at same = by (ltb i low) (get_elem? xs low) refl refl
+    where
+      by : (p : Bool) (it : Option X) → ltb i low ≡ p → get_elem? xs low ≡ it → ⊥
+      by true _ less _ = omega (early i x after (true-less less) at, same)
+      by false None more none = omega (gone xs low i x none at, false-less more)
+      by false (Some y) not_less there =
+          let more : low ≤ i = false-less not_less in
+          let least : target ≤ key y = late low y omega (omega (more, inside)) there in
+          let most : key y ≤ key x = sorted low i y x after0 (omega more) inside there at in
+          not y (omega (more, inside)) there (omega (least, most, same))
+
+pub between : {X : Type 0} (from to : ℕ) (xs : List X) → drop from (take to xs) ≡ part from to xs
+between zero to xs = ap (λ n. take n xs) (let e : to ≡ to - 0 = omega in e)
+between (suc from) zero xs = ap (λ n. take n (drop (suc from) xs)) (let e : 0 ≡ 0 - suc from = omega in e)
+between {X = X} (suc from) (suc to) [] = sym (none (suc to - suc from))
+  where
+    none : (n : ℕ) → take {A = X} n [] ≡ []
+    none zero = refl
+    none (suc n) = refl
+between (suc from) (suc to) (x ∷ xs) =
+    between from to xs ∙ ap (λ n. take n (drop from xs)) (let e : to - from ≡ suc to - suc from = omega in e)

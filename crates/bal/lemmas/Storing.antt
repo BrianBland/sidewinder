@@ -1,0 +1,153 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Apart, Codes, Gained, GainedAccount, GainedSlots, Inside, IsAccount, IsSlot, Kept, Nonces, Reads, Slot, Store, Took, Words, account_indices,
+    account_shown, behind, change_item, code_item, code_shown, coded, cut, each, indices, mapped, num, pair_shown, part, ranged, rest, size,
+    slot_indices, slot_item, slot_shown, tally, word_shown
+from Rattle.bal.specs.Lemmas.Cursors use took-both
+from Rattle.bal.specs.Lemmas.Growing use part-new
+from Rattle.bal.specs.Lemmas.Items use each-long
+from Rattle.bal.specs.Lemmas.Rising use length-mapped, mapped-mapped, tally-append
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Code as Code, list-SlotEntry as SlotEntry
+from Rattle.rlp.specs use Item, Reading, all_bytes, joined, list, rlp
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, [], drop, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_left, length-append
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub part-grown : {X : Type 0} (before after added : List X) → after ≡ before ++ added → part (length before) (length after) after ≡ added
+part-grown before after added grown =
+    ap (λ xs. part (length before) (length xs) xs) grown ∙ part-new before added
+
+-- Every value that was read took a byte at least.
+pub gained-room : {W X : Type 0} (shown : W → X) (item : X → Item) (Good : List X → Type 0) (old new : Reading) (before after : List W)
+    → Gained shown item Good old new before after → length after + length (rest new) ≤ length before + length (rest old)
+gained-room shown item Good old new before after it =
+    let bytes = joined (each item (mapped shown it.added)) in
+    omega (ap length it.grown, length-append before it.added, ap length it.took.before,
+        length-append (coded item (mapped shown it.added)) (rest new), payload-inside true bytes, each-long item (mapped shown it.added),
+        length-mapped shown it.added)
+
+abbrev stored : List ℕ → List Slot → List ℕ → List (ℕ × ℕ) → List (ℕ × ℕ) → List (ℕ × List ℕ) → Account
+stored address slots reads balances nonces codes = record {
+  address = address; slots = slots; reads = reads; balances = balances; nonces = nonces; codes = codes;
+}
+
+-- The five lists of an account were read one after the other.
+mod _ (last : ℕ) (address : List ℕ) (before after : Store) (c0 c1 c2 c3 c4 c5 : Reading)
+    (one : GainedSlots last c0 c1 before.slots after.slots before.values after.values)
+    (two : Gained value num Reads c1 c2 before.reads after.reads)
+    (three : Gained word_shown change_item (Words last) c2 c3 before.balances after.balances)
+    (four : Gained pair_shown change_item (Nonces last) c3 c4 before.nonces after.nonces)
+    (five : Gained code_shown code_item (Codes last) c4 c5 before.codes after.codes) where
+
+  abbrev pub entered : AccountEntry
+  entered = record {
+    address = address;
+    slots = ranged (length before.slots) (length after.slots);
+    reads = ranged (length before.reads) (length after.reads);
+    balances = ranged (length before.balances) (length after.balances);
+    nonces = ranged (length before.nonces) (length after.nonces);
+    codes = ranged (length before.codes) (length after.codes);
+  }
+
+  abbrev pub seen : Account
+  seen = stored address (mapped (slot_shown after.values) one.added) (mapped value two.added) (mapped word_shown three.added)
+      (mapped pair_shown four.added) (mapped code_shown five.added)
+
+  pub seen_is : account_shown after entered ≡ seen
+  seen_is =
+      let s0 : part (length before.slots) (length after.slots) after.slots ≡ one.added = part-grown before.slots after.slots one.added one.grown in
+      let s1 : part (length before.reads) (length after.reads) after.reads ≡ two.added = part-grown before.reads after.reads two.added two.grown in
+      let s2 : part (length before.balances) (length after.balances) after.balances ≡ three.added =
+          part-grown before.balances after.balances three.added three.grown in
+      let s3 : part (length before.nonces) (length after.nonces) after.nonces ≡ four.added =
+          part-grown before.nonces after.nonces four.added four.grown in
+      let s4 : part (length before.codes) (length after.codes) after.codes ≡ five.added = part-grown before.codes after.codes five.added five.grown in
+      let x0 = part (length before.slots) (length after.slots) after.slots in
+      let x1 = part (length before.reads) (length after.reads) after.reads in
+      let x2 = part (length before.balances) (length after.balances) after.balances in
+      let x3 = part (length before.nonces) (length after.nonces) after.nonces in
+      let x4 = part (length before.codes) (length after.codes) after.codes in
+      let f = mapped (slot_shown after.values) in
+      ap (λ v. stored address (f v) (mapped value x1) (mapped word_shown x2) (mapped pair_shown x3) (mapped code_shown x4)) s0
+      ∙ (ap (λ v. stored address (f one.added) (mapped value v) (mapped word_shown x2) (mapped pair_shown x3) (mapped code_shown x4)) s1
+      ∙ (ap (λ v. stored address (f one.added) (mapped value two.added) (mapped word_shown v) (mapped pair_shown x3) (mapped code_shown x4)) s2
+      ∙ (ap (λ v. stored address (f one.added) (mapped value two.added) (mapped word_shown three.added) (mapped pair_shown v) (mapped code_shown x4)) s3
+      ∙ ap (λ v. stored address (f one.added) (mapped value two.added) (mapped word_shown three.added) (mapped pair_shown four.added)
+          (mapped code_shown v)) s4)))
+
+  pub seen-account : all_bytes address × (length address ≡ 20) → Apart (mapped (λ (s : Slot). s.key) seen.slots) seen.reads → IsAccount last seen
+  seen-account short apart = record {
+    address = short;
+    slots = one.good.0;
+    slot_order = one.good.1;
+    reads = two.good.0;
+    read_order = two.good.1;
+    apart = apart;
+    balances = three.good.0;
+    balance_values = three.good.1;
+    nonces = four.good.0;
+    nonce_values = four.good.1;
+    codes = five.good.0;
+    code_values = five.good.1;
+  }
+
+  pub account-gained : all_bytes address × (length address ≡ 20) → Apart (mapped (λ (s : Slot). s.key) seen.slots) seen.reads
+      → length c5.payload ≤ c5.at → GainedAccount last c0 c5 address before after entered
+  account-gained short apart ended = record {
+    slots = one.added;
+    values = one.changes;
+    reads = two.added;
+    balances = three.added;
+    nonces = four.added;
+    codes = five.added;
+    all_slots = one.grown;
+    all_values = one.written;
+    all_reads = two.grown;
+    all_balances = three.grown;
+    all_nonces = four.grown;
+    all_codes = five.grown;
+    inside = one.inside;
+    entry_is = refl;
+    is = subst (IsAccount last) (sym seen_is) (seen-account short apart);
+    took = subst (λ it. Took (behind it) c0 c5) (sym seen_is)
+        (took-both one.took (took-both two.took (took-both three.took (took-both four.took five.took))));
+    ended = ended;
+    room = omega (one.room, gained-room value num Reads c1 c2 before.reads after.reads two,
+        gained-room word_shown change_item (Words last) c2 c3 before.balances after.balances three,
+        gained-room pair_shown change_item (Nonces last) c3 c4 before.nonces after.nonces four,
+        gained-room code_shown code_item (Codes last) c4 c5 before.codes after.codes five);
+  }
+
+  -- Every change of the account was counted once.
+  pub account-counted : (w0 w1 w2 w3 w4 : List ℕ)
+      → w1 ≡ tally w0 (slot_indices (mapped (slot_shown after.values) (drop (length before.slots) after.slots)))
+      → w2 ≡ tally w1 (indices (drop (length before.balances) after.balances))
+      → w3 ≡ tally w2 (indices (drop (length before.nonces) after.nonces))
+      → w4 ≡ tally w3 (indices (mapped code_shown (drop (length before.codes) after.codes)))
+      → w4 ≡ tally w0 (account_indices (account_shown after entered))
+  account-counted w0 w1 w2 w3 w4 first second third fourth =
+      let a = slot_indices seen.slots in
+      let b = indices seen.balances in
+      let c = indices seen.nonces in
+      let d = indices seen.codes in
+      let d0 : drop (length before.slots) after.slots ≡ one.added = ap (drop (length before.slots)) one.grown ∙ drop_left before.slots one.added in
+      let d1 : drop (length before.balances) after.balances ≡ three.added =
+          ap (drop (length before.balances)) three.grown ∙ drop_left before.balances three.added in
+      let d2 : drop (length before.nonces) after.nonces ≡ four.added = ap (drop (length before.nonces)) four.grown ∙ drop_left before.nonces four.added in
+      let d3 : drop (length before.codes) after.codes ≡ five.added = ap (drop (length before.codes)) five.grown ∙ drop_left before.codes five.added in
+      let e1 : w1 ≡ tally w0 a = first ∙ ap (λ xs. tally w0 (slot_indices (mapped (slot_shown after.values) xs))) d0 in
+      let e2 : w2 ≡ tally w1 b =
+          second ∙ (ap (λ xs. tally w1 (indices xs)) d1
+          ∙ ap (tally w1) (sym (mapped-mapped (λ (x : ℕ × ℕ). x.0) word_shown three.added))) in
+      let e3 : w3 ≡ tally w2 c =
+          third ∙ (ap (λ xs. tally w2 (indices xs)) d2
+          ∙ ap (tally w2) (sym (mapped-mapped (λ (x : ℕ × ℕ). x.0) pair_shown four.added))) in
+      let e4 : w4 ≡ tally w3 d = fourth ∙ ap (λ xs. tally w3 (indices (mapped code_shown xs))) d3 in
+      let j3 : w4 ≡ tally w2 (c ++ d) = e4 ∙ (ap (λ w. tally w d) e3 ∙ sym (tally-append w2 c d)) in
+      let j2 : w4 ≡ tally w1 (b ++ (c ++ d)) = j3 ∙ (ap (λ w. tally w (c ++ d)) e2 ∙ sym (tally-append w1 b (c ++ d))) in
+      let j1 : w4 ≡ tally w0 (a ++ (b ++ (c ++ d))) = j2 ∙ (ap (λ w. tally w (b ++ (c ++ d))) e1 ∙ sym (tally-append w0 a (b ++ (c ++ d)))) in
+      j1 ∙ ap (λ it. tally w0 (account_indices it)) (sym seen_is)

@@ -1,0 +1,159 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bal.crate.given use
+    list-first_code-given, list-first_from-given, list-hash_codes-given, list-starts_of-given, list-impl-Bal-a-place-given, list-impl-Bal-a-read_place-given, list-impl-Bal-a-slot_place-given, parse-parse-given, parse-read_codes-given, parse-read_nonces-given, parse-read_only_and_changed-given, parse-read_reads-given,
+    parse-read_slots-given, parse-read_words-given
+from Rattle.bal.specs use
+    All, Hashed, Kept, Rises, code_shown, get_elem?, indices, mapped, num, of_big_endian, pair_shown, place, rest, stored, word_shown
+from Rattle.bal.specs.Lemmas.Bucketing use Counts, Sums
+from Rattle.bal.specs.Lemmas.Changing use Changing
+from Rattle.bal.specs.Lemmas.Fitting use plain-num
+from Rattle.bal.specs.Lemmas.Gathering use Gathered
+from Rattle.bal.specs.Lemmas.Items use bytes-same, num-same
+from Rattle.bal.specs.Lemmas.Keying use Keying
+from Rattle.bal.specs.Lemmas.Meeting use Ahead
+from Rattle.bal.specs.Lemmas.Searching use Early, Late, Sorted
+from Rattle.bal.specs.Lemmas.Slotting use Slotting
+from Rattle.bal.types use list-Code as Code
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use all_bytes, bytes, sequence
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use Some, [], length, take, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, replicate
+
+abbrev pub list-first_from {𝓁} : (g : _) → list-first_from-given {𝓁, _} g
+list-first_from g = record {
+  loop-step = λ now.
+    (now.low ≡ 0) × (now.high ≤ length now.changes.now) × (0 < now.step)
+    × (Rises 0 (indices now.changes.now) → (i : ℕ) (x : _) → now.high ≤ i → get_elem? now.changes.now i ≡ Some x → now.index ≤ x.0)
+    × (now.high ≤ now.index);
+  loop-step-measure = λ now. now.high;
+  loop-low = λ now.
+    (now.low ≤ now.high) × (now.high ≤ length now.changes.now)
+    × (Rises 0 (indices now.changes.now) → (i : ℕ) (x : _) → i < now.low → get_elem? now.changes.now i ≡ Some x → x.0 < now.index)
+    × (Rises 0 (indices now.changes.now) → (i : ℕ) (x : _) → now.high ≤ i → get_elem? now.changes.now i ≡ Some x → now.index ≤ x.0)
+    × (now.high ≤ now.index);
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub parse-read_words {𝓁} : parse-read_words-given {𝓁, _}
+parse-read_words = record {
+  changes = λ now.
+    (now.steps.last ≡ now.args.last) × (length now.weights.old ≡ length now.args.weights.old)
+    × Changing word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) now.args.last
+        now.changes-initial.payload now.args.out.old now.args.weights.old now.changes
+        now.steps.before now.out.old now.weights.old;
+}
+
+abbrev pub parse-read_nonces {𝓁} : parse-read_nonces-given {𝓁, _}
+parse-read_nonces = record {
+  nonces = λ now.
+    (now.steps.last ≡ now.args.last) × (length now.weights.old ≡ length now.args.weights.old)
+    × Changing pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) now.args.last
+        now.changes-initial.payload now.args.out.old now.args.weights.old now.changes
+        now.steps.before now.out.old now.weights.old;
+}
+
+abbrev pub parse-read_codes {𝓁} : parse-read_codes-given {𝓁, _}
+parse-read_codes = record {
+  codes = λ now.
+    (now.steps.last ≡ now.args.last) × (length now.weights.old ≡ length now.args.weights.old)
+    × Changing code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) now.args.last
+        now.changes-initial.payload now.args.out.old now.args.weights.old now.changes
+        now.steps.before now.out.old now.weights.old;
+}
+
+abbrev pub parse-read_slots {𝓁} : parse-read_slots-given {𝓁, _}
+parse-read_slots = record {
+  slots = λ now.
+    (now.first ≡ length now.args.slots.old) × (now.first ≤ length now.slots.old) × (length now.weights.old ≡ length now.args.weights.old)
+    × (now.items.old + length now.args.slots.old ≡ now.args.items.old + length now.slots.old)
+    × ((now.items.old ≤ now.args.most) ⊎ (now.items.old ≡ now.args.items.old))
+    × (length now.args.values.old + length (rest now.args.fields.old) < 2 ^ 32
+        → Slotting now.args.last now.pairs-initial.payload now.args.slots.old now.args.values.old now.args.weights.old now.args.items.old now.pairs
+            now.slots.old now.values.old now.weights.old now.items.old);
+}
+
+abbrev pub parse-read_reads {𝓁} : parse-read_reads-given {𝓁, _}
+parse-read_reads = record {
+  reads = λ now.
+    (now.first ≡ length now.args.out.old) × (now.first ≤ length now.out.old)
+    × (now.items.old + length now.args.out.old ≡ now.args.items.old + length now.out.old)
+    × ((now.items.old ≤ now.args.most) ⊎ (now.items.old ≡ now.args.items.old))
+    × Keying now.reads-initial.payload now.args.out.old now.args.items.old now.reads now.out.old now.items.old;
+}
+
+abbrev pub parse-read_only_and_changed {𝓁} : parse-read_only_and_changed-given {𝓁, _}
+parse-read_only_and_changed = record {
+  loop-slot = λ now.
+    (now.slot ≤ length now.slots.now) × (now.read ≤ length now.reads.now)
+    × (Rises 0 (mapped (λ slot. value slot.key) now.slots.now) → Rises 0 (mapped value now.reads.now)
+        → Ahead (mapped (λ slot. value slot.key) now.slots.now) (mapped value now.reads.now) now.slot now.read);
+  loop-slot-measure = λ now. (length now.slots - now.slot) + (length now.reads - now.read);
+}
+
+abbrev pub parse-parse {𝓁} : parse-parse-given {𝓁, _}
+parse-parse = record {
+  accounts = λ now.
+    (now.items ≤ now.most) × (length now.parts.weights ≡ now.last + 1)
+    × (now.raw.now ≡ sequence now.entries.payload)
+    × (length now.raw.now < 2 ^ 32
+        → Gathered now.last now.most now.entries.payload (replicate (now.last + 1) 0) now.entries now.accounts (stored now.parts) now.parts.weights
+            now.items);
+}
+
+abbrev pub list-impl-Bal-a-place {𝓁} : list-impl-Bal-a-place-given {𝓁, _}
+list-impl-Bal-a-place = record {
+  loop-low = λ now.
+    (now.low ≤ now.high) × (now.high ≤ length now.self.now.accounts)
+    × Early place now.self.now.accounts (of_big_endian now.address.now) 0 (length now.self.now.accounts) now.low
+    × Late place now.self.now.accounts (of_big_endian now.address.now) 0 (length now.self.now.accounts) now.high;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub list-impl-Bal-a-slot_place {𝓁} : list-impl-Bal-a-slot_place-given {𝓁, _}
+list-impl-Bal-a-slot_place = record {
+  loop-low = λ now.
+    (now.entry.now.slots.from ≤ now.low) × ((now.entry.now.slots.from ≤ now.entry.now.slots.to) → now.low ≤ now.high) × (now.high ≤ now.end)
+    × (now.end ≡ now.entry.now.slots.to)
+    × (Sorted (λ slot. value slot.key) now.self.now.slots (value now.key.now) now.entry.now.slots.from now.entry.now.slots.to
+        → Early (λ slot. value slot.key) now.self.now.slots (value now.key.now) now.entry.now.slots.from now.entry.now.slots.to now.low
+          × Late (λ slot. value slot.key) now.self.now.slots (value now.key.now) now.entry.now.slots.from now.entry.now.slots.to now.high);
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub list-impl-Bal-a-read_place {𝓁} : list-impl-Bal-a-read_place-given {𝓁, _}
+list-impl-Bal-a-read_place = record {
+  loop-low = λ now.
+    (now.entry.now.reads.from ≤ now.low) × ((now.entry.now.reads.from ≤ now.entry.now.reads.to) → now.low ≤ now.high) × (now.high ≤ now.end)
+    × (now.end ≡ now.entry.now.reads.to)
+    × (Sorted value now.self.now.reads (value now.key.now) now.entry.now.reads.from now.entry.now.reads.to
+        → Early value now.self.now.reads (value now.key.now) now.entry.now.reads.from now.entry.now.reads.to now.low
+          × Late value now.self.now.reads (value now.key.now) now.entry.now.reads.from now.entry.now.reads.to now.high);
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub list-starts_of {𝓁} : list-starts_of-given {𝓁, _}
+list-starts_of = record {
+  loop-at = λ now. (now.at ≤ length now.accounts.now) × Counts (take now.at now.accounts.now) now.starts;
+  loop-bucket = λ now. (now.bucket ≤ 65536) × Sums now.accounts.now now.bucket now.starts;
+}
+
+abbrev pub list-first_code {𝓁} : list-first_code-given {𝓁, _}
+list-first_code = record {
+  loop-at = λ now. (now.at ≤ length now.codes.now) × ((i : ℕ) (x : Code) → i < now.at → get_elem? now.codes.now i ≡ Some x → x.index < now.index);
+  loop-at-measure = λ now. length now.codes - now.at;
+}
+
+abbrev pub list-hash_codes {𝓁} : list-hash_codes-given {𝓁, _}
+list-hash_codes = record {
+  loop-at = λ now. (now.at ≤ length now.codes.old) × (now.inputs ≡ mapped (λ code. code.«bytes») (take now.at now.codes.old));
+  loop-at-measure = λ now. length now.codes - now.at;
+  loop-index = λ now.
+    (now.index ≤ length now.hashes) × (length now.hashes ≡ length now.codes.old)
+    × ((i : ℕ) (says : _) → get_elem? (mapped code_shown now.args.codes.old) i ≡ Some says → get_or now.hashes i [] ≡ keccak says.1)
+    × All Hashed (take now.index now.codes.old)
+    × (mapped code_shown now.codes.old ≡ mapped code_shown now.args.codes.old);
+  loop-index-measure = λ now. length now.hashes - now.index;
+}

@@ -1,0 +1,204 @@
+from Prim.Native.Nat use suc
+from Rattle.bal.specs.Listing use
+    All, Account, IsAccount, IsSlot, Rises, Slot, Timed, change_item, code_item, coded, each, indices, keys, mapped, num, part, slot_item
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Code as Code, list-Range as Range, list-SlotEntry as SlotEntry, parse-Parts as Parts
+from Rattle.rlp.specs use Item, Reading, all_bytes, joined, rlp
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, length, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, set
+
+-- What a cursor over the items of a list has still to read.
+abbrev pub rest : Reading → List ℕ
+rest cursor = drop cursor.at cursor.payload
+
+-- A cursor whose bytes fit into the address space, which holds for all that `items` opens.
+abbrev pub Kept : Reading → Type 0
+Kept cursor = (cursor.at ≤ length cursor.payload) × (length cursor.payload < 2 ^ 63)
+
+-- The cursor read exactly these bytes.
+pub record Took (taken : List ℕ) (old new : Reading) : Type 0 where
+  pub before : rest old ≡ taken ++ rest new
+  pub payload : new.payload ≡ old.payload
+  pub at : new.at ≡ old.at + length taken
+  pub inside : new.at ≤ length new.payload
+
+-- No encoding of a value of this kind starts where the cursor stands.
+abbrev pub Never : {X : Type 0} → (X → List ℕ) → (X → Type 0) → Reading → Type 0
+Never {X} code Is cursor = (x : X) (more : List ℕ) → Is x → rest cursor ≡ code x ++ more → ⊥
+
+-- A cursor walked from the start of a list over the items of `done`. `left` says that these are the first items of
+-- every list of good values that the bytes can stand for.
+pub record Walk {X : Type 0} (item : X → Item) (Is : X → Type 0) (payload : List ℕ) (now : Reading) (done : List X) : Type 0 where
+  pub same : now.payload ≡ payload
+  pub kept : Kept now
+  pub good : All Is done
+  pub before : payload ≡ joined (each item done) ++ rest now
+  pub left : (xs : List X) → All Is xs → payload ≡ joined (each item xs)
+      → (ys : List X) × (xs ≡ done ++ ys) × All Is ys × (rest now ≡ joined (each item ys))
+
+-- The smallest number that may follow, in a list that rises.
+abbrev pub ceiling : ℕ → List ℕ → ℕ
+ceiling low [] = low
+ceiling _ (x ∷ rest) = ceiling (suc x) rest
+
+abbrev pub floor : Option ℕ → ℕ
+floor None = 0
+floor (Some index) = suc index
+
+-- One more for each index, in counters of 32 bits.
+abbrev pub tally : List ℕ → List ℕ → List ℕ
+tally counters [] = counters
+tally counters (index ∷ rest) = tally (set counters index ((get_or counters index 0 + 1) % 2 ^ 32)) rest
+
+-- The index of every change that a list has, in the order in which the bytes give them.
+abbrev pub slot_indices : List Slot → List ℕ
+slot_indices [] = []
+slot_indices (slot ∷ rest) = indices slot.changes ++ slot_indices rest
+
+abbrev pub account_indices : Account → List ℕ
+account_indices it = slot_indices it.slots ++ (indices it.balances ++ (indices it.nonces ++ indices it.codes))
+
+abbrev pub written : List Account → List ℕ
+written [] = []
+written (it ∷ rest) = account_indices it ++ written rest
+
+-- What the entries of the parsed list stand for.
+abbrev pub word_shown : ℕ × U256 → ℕ × ℕ
+word_shown change = (change.0, value change.1)
+
+abbrev pub pair_shown : ℕ × ℕ → ℕ × ℕ
+pair_shown change = change
+
+abbrev pub code_shown : Code → ℕ × List ℕ
+code_shown code = (code.index, code.«bytes».now)
+
+abbrev pub slot_shown : List (ℕ × U256) → SlotEntry → Slot
+slot_shown values slot = record { key = value slot.key; changes = mapped word_shown (part slot.values.from slot.values.to values) }
+
+abbrev pub Words : ℕ → List (ℕ × ℕ) → Type 0
+Words last changes = Timed last changes × All (λ change. change.1 < 2 ^ 256) changes
+
+abbrev pub Nonces : ℕ → List (ℕ × ℕ) → Type 0
+Nonces last changes = Timed last changes × All (λ change. change.1 < 2 ^ 64) changes
+
+abbrev pub Codes : ℕ → List (ℕ × List ℕ) → Type 0
+Codes last changes = Timed last changes × All (λ change. all_bytes change.1) changes
+
+abbrev pub Reads : List ℕ → Type 0
+Reads xs = All (λ key. key < 2 ^ 256) xs × Rises 0 xs
+
+abbrev pub Slots : ℕ → List Slot → Type 0
+Slots last slots = All (IsSlot last) slots × Rises 0 (keys slots)
+
+-- A list of values was read, and they stand behind those that `out` had.
+pub record Gained {W X : Type 0} (shown : W → X) (item : X → Item) (Good : List X → Type 0) (old new : Reading) (before after : List W) : Type 0 where
+  pub added : List W
+  pub grown : after ≡ before ++ added
+  pub good : Good (mapped shown added)
+  pub took : Took (coded item (mapped shown added)) old new
+
+-- What the parsed list keeps: every kind of entry of all accounts in one vector, where an account names its parts.
+pub record Store : Type 0 where
+  pub slots : List SlotEntry
+  pub values : List (ℕ × U256)
+  pub reads : List U256
+  pub balances : List (ℕ × U256)
+  pub nonces : List (ℕ × ℕ)
+  pub codes : List Code
+
+abbrev pub stored : Parts → Store
+stored parts = record {
+  slots = parts.slots; values = parts.values; reads = parts.reads; balances = parts.balances; nonces = parts.nonces; codes = parts.codes;
+}
+
+abbrev pub cut : {X : Type 0} → Range → List X → List X
+cut range all = part range.from range.to all
+
+abbrev pub account_shown : Store → AccountEntry → Account
+account_shown store entry = record {
+  address = entry.address;
+  slots = mapped (slot_shown store.values) (cut entry.slots store.slots);
+  reads = mapped value (cut entry.reads store.reads);
+  balances = mapped word_shown (cut entry.balances store.balances);
+  nonces = mapped pair_shown (cut entry.nonces store.nonces);
+  codes = mapped code_shown (cut entry.codes store.codes);
+}
+
+abbrev pub Inside : List (ℕ × U256) → SlotEntry → Type 0
+Inside values slot = (slot.values.from ≤ slot.values.to) × (slot.values.to ≤ length values)
+
+-- The same for slots, whose changes stand in a list of their own.
+pub record GainedSlots (last : ℕ) (old new : Reading) (before after : List SlotEntry) (values_before values_after : List (ℕ × U256)) : Type 0 where
+  pub added : List SlotEntry
+  pub changes : List (ℕ × U256)
+  pub grown : after ≡ before ++ added
+  pub written : values_after ≡ values_before ++ changes
+  pub inside : All (Inside values_after) added
+  pub room : length after + length values_after + length (rest new) ≤ length before + length values_before + length (rest old)
+  pub good : Slots last (mapped (slot_shown values_after) added)
+  pub took : Took (coded slot_item (mapped (slot_shown values_after) added)) old new
+
+-- Lists that also leave room under the limit on the number of items.
+abbrev pub SomeSlots : (last held most : ℕ) → List Slot → Type 0
+SomeSlots last held most slots = Slots last slots × (held + length slots ≤ most)
+
+abbrev pub SomeReads : (held most : ℕ) → List ℕ → Type 0
+SomeReads held most xs = Reads xs × (held + length xs ≤ most)
+
+abbrev pub size : Store → ℕ
+size store = length store.slots + length store.values + length store.reads + length store.balances + length store.nonces + length store.codes
+
+-- The bytes of an account behind its address.
+abbrev pub behind : Account → List ℕ
+behind it =
+    coded slot_item it.slots ++ (coded num it.reads ++ (coded change_item it.balances ++ (coded change_item it.nonces ++ coded code_item it.codes)))
+
+abbrev pub ranged : ℕ → ℕ → Range
+ranged from to = record { from = from; to = to }
+
+-- One account was read, and its entries stand behind those that the vectors had.
+pub record GainedAccount (last : ℕ) (old new : Reading) (address : List ℕ) (before after : Store) (entry : AccountEntry) : Type 0 where
+  pub slots : List SlotEntry
+  pub values : List (ℕ × U256)
+  pub reads : List U256
+  pub balances : List (ℕ × U256)
+  pub nonces : List (ℕ × ℕ)
+  pub codes : List Code
+  pub all_slots : after.slots ≡ before.slots ++ slots
+  pub all_values : after.values ≡ before.values ++ values
+  pub all_reads : after.reads ≡ before.reads ++ reads
+  pub all_balances : after.balances ≡ before.balances ++ balances
+  pub all_nonces : after.nonces ≡ before.nonces ++ nonces
+  pub all_codes : after.codes ≡ before.codes ++ codes
+  pub inside : All (Inside after.values) slots
+  pub entry_is : entry ≡ record {
+    address = address;
+    slots = ranged (length before.slots) (length after.slots);
+    reads = ranged (length before.reads) (length after.reads);
+    balances = ranged (length before.balances) (length after.balances);
+    nonces = ranged (length before.nonces) (length after.nonces);
+    codes = ranged (length before.codes) (length after.codes);
+  }
+  pub is : IsAccount last (account_shown after entry)
+  pub took : Took (behind (account_shown after entry)) old new
+  pub ended : length new.payload ≤ new.at
+  pub room : size after ≤ size before + length (rest old)
+
+-- Ranges that lie one behind the other and leave nothing out.
+abbrev pub Tiles : ℕ → List Range → ℕ → Type 0
+Tiles from [] end = from ≡ end
+Tiles from (range ∷ rest) end = (range.from ≡ from) × (range.from ≤ range.to) × Tiles range.to rest end
+
+-- The entries of a parsed list: the parts that the accounts name fill the vectors.
+pub record Stands (accounts : List AccountEntry) (store : Store) : Type 0 where
+  pub slots : Tiles 0 (mapped (λ entry. entry.slots) accounts) (length store.slots)
+  pub reads : Tiles 0 (mapped (λ entry. entry.reads) accounts) (length store.reads)
+  pub balances : Tiles 0 (mapped (λ entry. entry.balances) accounts) (length store.balances)
+  pub nonces : Tiles 0 (mapped (λ entry. entry.nonces) accounts) (length store.nonces)
+  pub codes : Tiles 0 (mapped (λ entry. entry.codes) accounts) (length store.codes)
+  pub values : All (Inside store.values) store.slots
+
+abbrev pub shown : Store → List AccountEntry → List Account
+shown store = mapped (account_shown store)

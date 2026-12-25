@@ -1,0 +1,19 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use get_elem?
+from RattleGenerated.Prelude use List, Some, [], refl, take, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An element that was read, as the element at that place with a default.
+pub got : {X : Type 0} (xs : List X) (i : ℕ) (x d : X) → get_elem? xs i ≡ Some x → x ≡ get_or xs i d
+got [] i x d at = absurd (grind only at)
+got (y ∷ xs) zero x d at = (let e : x ≡ y = grind only at in e)
+got (y ∷ xs) (suc i) x d at = got xs i x d (grind only at)
+
+pub got-in : {X : Type 0} (old now : List X) (i : ℕ) (x d : X) → now ≡ old → get_elem? now i ≡ Some x → x ≡ get_or old i d
+got-in old now i x d same at = got now i x d at ∙ ap (λ xs. get_or xs i d) same
+
+pub take-next : {X : Type 0} (xs : List X) (n : ℕ) (x : X) → get_elem? xs n ≡ Some x → take n xs ++ [ x ] ≡ take (suc n) xs
+take-next [] n x at = absurd (grind only at)
+take-next (y ∷ xs) zero x at = ap (λ z. z ∷ []) (let e : x ≡ y = grind only at in e)
+take-next (y ∷ xs) (suc n) x at = ap (λ ys. y ∷ ys) (take-next xs n x (grind only at))

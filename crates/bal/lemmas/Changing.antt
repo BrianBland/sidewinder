@@ -1,0 +1,152 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    All, Gained, Kept, Never, Rises, Timed, Took, Walk, ceiling, coded, each, floor, indices, mapped, num, rest, tally
+from Rattle.bal.specs.Lemmas.Cursors use nothing-left, open-ahead, opened, pair-took, step-ahead
+from Rattle.bal.specs.Lemmas.Fitting use Plain, plain-num, took-kept
+from Rattle.bal.specs.Lemmas.Items use head-same, list-same, num-same, tail-same
+from Rattle.bal.specs.Lemmas.Rising use ceiling-snoc, mapped-append, rises-ahead, rises-snoc, tally-append
+from Rattle.bal.specs.Lemmas.Walks use all-append, all-behind, walk-ahead, walk-done, walk-init, walk-next
+from Rattle.rlp.specs use Item, Reading, cons, joined, list, nil, rlp, sequence
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, length, refl, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The loops that read a list of changes: `W` is what the code keeps of a change, a pair of an index and a value.
+mod _ {W V : Type 0} (shown : W → ℕ × V) (value_item : V → Item) (Is : ℕ × V → Type 0)
+    (plain : (x : ℕ × V) → Is x → Plain (value_item x.1))
+    (single : (x y : V) → value_item x ≡ value_item y → x ≡ y) (last : ℕ) where
+
+  abbrev pub item : ℕ × V → Item
+  item x = list (cons (num x.0) (cons (value_item x.1) nil))
+
+  abbrev pub Good : List (ℕ × V) → Type 0
+  Good xs = Timed last xs × All Is xs
+
+  item-plain : (x : ℕ × V) → Is x → Plain (item x)
+  item-plain x is = (plain-num x.0, (plain x is, tt))
+
+  item-single : (x y : ℕ × V) → Is x → Is y → item x ≡ item y → x ≡ y
+  item-single x y _ _ same =
+      let inside = list-same same in
+      let first : x.0 ≡ y.0 = num-same (head-same inside) in
+      let second : x.1 ≡ y.1 = single x.1 y.1 (head-same (tail-same inside)) in
+      ap (λ n. (n, x.1)) first ∙ ap (λ n. (y.0, n)) second
+
+  pub record Changing (payload : List ℕ) (out0 : List W) (counters0 : List ℕ) (now : Reading) (before : Option ℕ) (out : List W)
+      (counters : List ℕ) : Type 0 where
+    pub added : List W
+    pub grown : out ≡ out0 ++ added
+    pub walk : Walk item Is payload now (mapped shown added)
+    pub rises : Rises 0 (indices (mapped shown added))
+    pub inside : All (λ index. index ≤ last) (indices (mapped shown added))
+    pub level : floor before ≡ ceiling 0 (indices (mapped shown added))
+    pub counted : counters ≡ tally counters0 (indices (mapped shown added))
+
+  pub changing-init : (payload : List ℕ) (out : List W) (counters : List ℕ) (now : Reading) → now.payload ≡ payload → now.at ≡ 0
+      → length payload < 2 ^ 63 → Changing payload out counters now None out counters
+  changing-init payload out counters now same start small = record {
+    added = [];
+    grown = sym (append-nil out);
+    walk = walk-init item Is item-plain item-single payload now
+        (opened now start ∙ ap (λ p. record { payload = p; at = 0 }) same) small;
+    rises = tt;
+    inside = tt;
+    level = refl;
+    counted = refl;
+  }
+
+  pub changing-next : (payload : List ℕ) (out0 : List W) (counters0 : List ℕ) (now next : Reading) (before : Option ℕ) (out : List W)
+      (counters : List ℕ) (w : W) → Changing payload out0 counters0 now before out counters → now.at < length now.payload
+      → Took (rlp (item (shown w))) now next → Is (shown w) → floor before ≤ (shown w).0 → (shown w).0 ≤ last
+      → Changing payload out0 counters0 next (Some (shown w).0) (out ++ [ w ]) (tally counters [ (shown w).0 ])
+  changing-next payload out0 counters0 now next before out counters w it more took good late few =
+      let list_is : mapped shown (it.added ++ [ w ]) ≡ mapped shown it.added ++ [ shown w ] = mapped-append shown it.added [ w ] in
+      let index_is : indices (mapped shown (it.added ++ [ w ])) ≡ indices (mapped shown it.added) ++ [ (shown w).0 ] =
+          ap indices list_is ∙ mapped-append (λ (change : ℕ × V). change.0) (mapped shown it.added) [ shown w ] in
+      record {
+        added = it.added ++ [ w ];
+        grown = ap (λ xs. xs ++ [ w ]) it.grown ∙ append_assoc out0 it.added [ w ];
+        walk = subst (Walk item Is payload next) (sym list_is)
+            (walk-next item Is item-plain item-single payload now next (mapped shown it.added) (shown w) it.walk more good took);
+        rises = subst (Rises 0) (sym index_is)
+            (rises-snoc 0 (indices (mapped shown it.added)) (shown w).0 it.rises (subst (λ n. n ≤ (shown w).0) it.level late));
+        inside = subst (All (λ index. index ≤ last)) (sym index_is)
+            (all-append (λ index. index ≤ last) (indices (mapped shown it.added)) [ (shown w).0 ] it.inside (few, tt));
+        level = sym (ap (ceiling 0) index_is ∙ ceiling-snoc 0 (indices (mapped shown it.added)) (shown w).0);
+        counted = ap (λ c. tally c [ (shown w).0 ]) it.counted
+            ∙ (sym (tally-append counters0 (indices (mapped shown it.added)) [ (shown w).0 ]) ∙ ap (tally counters0) (sym index_is));
+      }
+
+  pub changing-done : (old new start now : Reading) (out0 : List W) (counters0 : List ℕ) (before : Option ℕ) (out : List W) (counters : List ℕ)
+      → Changing start.payload out0 counters0 now before out counters → length now.payload ≤ now.at
+      → Took (sequence start.payload) old new
+      → Gained shown item Good old new out0 out × (counters ≡ tally counters0 (indices (mapped shown (drop (length out0) out))))
+  changing-done old new start now out0 counters0 before out counters it ended took =
+      let whole : start.payload ≡ joined (each item (mapped shown it.added)) =
+          walk-done item Is item-plain item-single start.payload now (mapped shown it.added) it.walk ended in
+      let same : drop (length out0) out ≡ it.added = ap (drop (length out0)) it.grown ∙ drop_left out0 it.added in
+      (record {
+        added = it.added;
+        grown = it.grown;
+        good = (record { rises = it.rises; inside = it.inside }, it.walk.good);
+        took = subst (λ p. Took (sequence p) old new) whole took;
+      }, it.counted ∙ ap (λ xs. tally counters0 (indices (mapped shown xs))) (sym same))
+
+  -- What a good list has at the place of the cursor: a change that the checks would let pass.
+  pub record Expected (now : Reading) (before : Option ℕ) : Type 0 where
+    pub change : ℕ × V
+    pub more : List ℕ
+    pub is : Is change
+    pub few : change.0 ≤ last
+    pub late : floor before ≤ change.0
+    pub bytes : rest now ≡ rlp (item change) ++ more
+
+  pub changing-ahead : (old new start now : Reading) (out0 : List W) (counters0 : List ℕ) (before : Option ℕ) (out : List W) (counters : List ℕ)
+      → Changing start.payload out0 counters0 now before out counters → now.at < length now.payload
+      → Kept old → start.at ≡ 0 → Took (sequence start.payload) old new
+      → (xs : List (ℕ × V)) (more : List ℕ) → Good xs → rest old ≡ coded item xs ++ more → Expected now before
+  changing-ahead old new start now out0 counters0 before out counters it left kept zero-at took xs more good same =
+      let whole = open-ahead old new start (each item xs) more kept zero-at took same in
+      let ahead = walk-ahead item Is item-plain item-single start.payload now (mapped shown it.added) it.walk left xs good.1 whole.0 in
+      let split : indices xs ≡ indices (mapped shown it.added) ++ (ahead.0.0 ∷ indices ahead.1) =
+          ap indices ahead.2 ∙ mapped-append (λ (change : ℕ × V). change.0) (mapped shown it.added) (ahead.0 ∷ ahead.1) in
+      record {
+        change = ahead.0;
+        more = joined (each item ahead.1);
+        is = ahead.3;
+        few = (all-behind (λ index. index ≤ last) (indices (mapped shown it.added)) (ahead.0.0 ∷ indices ahead.1)
+            (subst (All (λ index. index ≤ last)) split good.0.inside)).0;
+        late = subst (λ n. n ≤ ahead.0.0) (sym it.level)
+            (rises-ahead 0 (indices (mapped shown it.added)) ahead.0.0 (indices ahead.1) (subst (Rises 0) split good.0.rises));
+        bytes = ahead.5;
+      }
+
+  -- The places where the reading of one change can stop, and why a good list cannot be there.
+  mod _ (now next i0 : Reading) (before : Option ℕ) (kept : Kept now) (want : Expected now before) where
+    pub no-list : Never sequence (λ _. ⊤) now → ⊥
+    no-list never = never (joined (cons (num want.change.0) (cons (value_item want.change.1) nil))) want.more tt want.bytes
+
+    mod _ (start : i0.at ≡ 0) (small : length i0.payload < 2 ^ 63) (took : Took (sequence i0.payload) now next) where
+      inside-bytes : rest i0 ≡ rlp (num want.change.0) ++ (rlp (value_item want.change.1) ++ [])
+      inside-bytes = (open-ahead now next i0 (cons (num want.change.0) (cons (value_item want.change.1) nil)) want.more kept start took want.bytes).1
+
+      i0-kept : Kept i0
+      i0-kept = (omega start, small)
+
+      pub no-index : Never (λ n. rlp (num n)) (λ n. (n ≤ last) × (floor before ≤ n)) i0 → ⊥
+      no-index never = never want.change.0 (rlp (value_item want.change.1) ++ []) (want.few, want.late) inside-bytes
+
+      mod _ (i1 : Reading) (index : ℕ) (first : Took (rlp (num index)) i0 i1) where
+        second-bytes : rest i1 ≡ rlp (value_item want.change.1) ++ []
+        second-bytes = (step-ahead i0 i1 (num index) (num want.change.0) (rlp (value_item want.change.1) ++ []) i0-kept
+            (plain-num index) (plain-num want.change.0) first inside-bytes).1
+
+        pub no-value : ((more : List ℕ) → rest i1 ≡ rlp (value_item want.change.1) ++ more → ⊥) → ⊥
+        no-value never = never [] second-bytes
+
+        pub no-end : (i2 : Reading) (v : V) → Plain (value_item v) → Took (rlp (value_item v)) i1 i2 → i2.at < length i2.payload → ⊥
+        no-end i2 v is second more =
+            nothing-left i2 (step-ahead i1 i2 (value_item v) (value_item want.change.1) [] (took-kept i0-kept first)
+                is (plain want.change want.is) second second-bytes).1 more

@@ -1,0 +1,91 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use All, IsSlot, Slot, Timed, change_item, code_item, coded, each, num, slot_item
+from Rattle.bal.specs.Lemmas.Fitting use AllPlain, Plain, all-fit, each-plain, fits, one-reading, plain-num
+from Rattle.bal.specs.Lemmas.Walks use each-append
+from Rattle.rlp.specs use AllFit, Fits, Item, Items, all_bytes, bytes, cons, joined, list, nil, rlp, scalar
+from Rattle.rlp.specs.Lemmas.Unique use joined-some, rlp-some, scalar-same
+from RattleGenerated.Prelude use List, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use length-append
+from std.Path use ap, sym, ◌∙◌
+
+-- Items that are equal have equal parts.
+abbrev contents : Item → List ℕ
+contents (bytes x) = x
+contents (list _) = []
+
+abbrev members : Item → Items
+members (bytes _) = nil
+members (list xs) = xs
+
+abbrev head : Items → Item
+head nil = bytes []
+head (cons x _) = x
+
+abbrev tail : Items → Items
+tail nil = nil
+tail (cons _ xs) = xs
+
+pub bytes-same : {x y : List ℕ} → bytes x ≡ bytes y → x ≡ y
+bytes-same same = ap contents same
+
+pub list-same : {xs ys : Items} → list xs ≡ list ys → xs ≡ ys
+list-same same = ap members same
+
+pub head-same : {x y : Item} {xs ys : Items} → cons x xs ≡ cons y ys → x ≡ y
+head-same same = ap head same
+
+pub tail-same : {x y : Item} {xs ys : Items} → cons x xs ≡ cons y ys → xs ≡ ys
+tail-same same = ap tail same
+
+pub num-same : {n m : ℕ} → num n ≡ num m → n ≡ m
+num-same {n} {m} same = scalar-same n m (bytes-same same)
+
+nil-cons : {x : Item} {xs : Items} → nil ≡ cons x xs → ⊥
+nil-cons {x} {xs} same = joined-some x xs (sym (ap joined same))
+
+pub each-same : {X : Type 0} (item : X → Item) (Is : X → Type 0) → ((x y : X) → Is x → Is y → item x ≡ item y → x ≡ y)
+    → (xs ys : List X) → All Is xs → All Is ys → each item xs ≡ each item ys → xs ≡ ys
+each-same item Is single [] [] _ _ _ = refl
+each-same item Is single [] (y ∷ ys) _ _ same = absurd (nil-cons same)
+each-same item Is single (x ∷ xs) [] _ _ same = absurd (nil-cons (sym same))
+each-same item Is single (x ∷ xs) (y ∷ ys) good other same =
+    ap (λ z. z ∷ xs) (single x y good.0 other.0 (head-same same))
+    ∙ ap (λ zs. y ∷ zs) (each-same item Is single xs ys good.1 other.1 (tail-same same))
+
+pub change-plain : (change : ℕ × ℕ) → Plain (change_item change)
+change-plain change = (plain-num change.0, (plain-num change.1, tt))
+
+pub change-single : (x y : ℕ × ℕ) → change_item x ≡ change_item y → x ≡ y
+change-single x y same =
+    let inside = list-same same in
+    let first : x.0 ≡ y.0 = num-same (head-same inside) in
+    let second : x.1 ≡ y.1 = num-same (head-same (tail-same inside)) in
+    ap (λ n. (n, x.1)) first ∙ ap (λ n. (y.0, n)) second
+
+pub code-plain : (change : ℕ × List ℕ) → all_bytes change.1 → Plain (code_item change)
+code-plain change good = (plain-num change.0, (good, tt))
+
+pub code-single : (x y : ℕ × List ℕ) → code_item x ≡ code_item y → x ≡ y
+code-single x y same =
+    let inside = list-same same in
+    let first : x.0 ≡ y.0 = num-same (head-same inside) in
+    let second : x.1 ≡ y.1 = bytes-same (head-same (tail-same inside)) in
+    ap (λ n. (n, x.1)) first ∙ ap (λ n. (y.0, n)) second
+
+pub slot-plain : (last : ℕ) (slot : Slot) → IsSlot last slot → Plain (slot_item slot)
+slot-plain last slot is =
+    (plain-num slot.key, (each-plain change_item (λ change. change.1 < 2 ^ 256) (λ x _. change-plain x) slot.changes is.values, tt))
+
+pub slot-single : (last : ℕ) (x y : Slot) → IsSlot last x → IsSlot last y → slot_item x ≡ slot_item y → x ≡ y
+slot-single last x y left right same =
+    let inside = list-same same in
+    let first : x.key ≡ y.key = num-same (head-same inside) in
+    let second : x.changes ≡ y.changes =
+        each-same change_item (λ change. change.1 < 2 ^ 256) (λ a b _ _ e. change-single a b e) x.changes y.changes left.values right.values
+            (list-same (head-same (tail-same inside))) in
+    ap (λ n. record { key = n; changes = x.changes }) first ∙ ap (λ n. record { key = y.key; changes = n }) second
+
+-- Every item takes a byte at least.
+pub each-long : {X : Type 0} (item : X → Item) (xs : List X) → length xs ≤ length (joined (each item xs))
+each-long item [] = omega
+each-long item (x ∷ xs) = omega (each-long item xs, rlp-some (item x), length-append (rlp (item x)) (joined (each item xs)))

@@ -1,0 +1,160 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reading ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bal.crate.needs use
+    parse-impl-Steps-take-returns-then-before-index-clause-refuses-goal, parse-impl-Steps-take-returns-then-number-truncating_cast-clause-refuses-goal,
+    parse-next_address-returns-clause-reads-goal, parse-next_address-returns-clause-refuses-goal,
+    parse-next_address-returns-in_err-next_item-clause-refuses-goal, parse-next_bytes-returns-clause-reads-goal,
+    parse-next_bytes-returns-clause-refuses-goal, parse-next_bytes-returns-in_err-next_item-clause-refuses-goal,
+    parse-next_list-returns-clause-reads-goal, parse-next_list-returns-clause-refuses-goal,
+    parse-next_list-returns-in_err-next_item-clause-refuses-goal, parse-next_number-returns-clause-refuses-goal,
+    parse-next_number-returns-in_err-next_item-clause-refuses-goal,
+    parse-next_word-returns-clause-reads-goal, parse-next_word-returns-clause-refuses-goal,
+    parse-next_word-returns-in_err-next_item-clause-refuses-goal
+from Rattle.bal.specs use Never, Took, num, of_big_endian, big_endian
+from Rattle.bal.specs.Lemmas.Cursors use step-ahead
+from Rattle.bal.specs.Lemmas.Fitting use plain-num
+from Rattle.bal.specs.Lemmas.Items use num-same
+from Rattle.bal.specs.Lemmas.Kinds use no-list, no-string, not-false, not-true
+from Rattle.rlp.specs use Framed, IsScalar, IsString, Reading, all_bytes, encoded, rlp, scalar, sequence, string
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.rlp.specs.Lemmas.Digits use value-big_endian
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use List, false, inl, inr, length, refl, true, usize_bits, ⊤, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≡◌
+from RattleStatements.ThisTarget use usize_bits_cases
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub half-space : (n : ℕ) → 2 * n < 2 ^ usize_bits → n < 2 ^ 63
+half-space n small = grind (small, usize_bits_cases)
+
+scalar-bytes : (item : Framed) (n : ℕ) → IsScalar item n → encoded item ≡ rlp (num n)
+scalar-bytes item n (kind, payload) = ap (λ (i : Framed). encoded i) (let e : item ≡ record { list = false; payload = scalar n } = grind only (kind, payload) in e)
+
+string-bytes : (item : Framed) (it : List ℕ) → IsString item it → encoded item ≡ string it
+string-bytes item it (kind, payload) = ap (λ (i : Framed). encoded i) (let e : item ≡ record { list = false; payload = it } = grind only (kind, payload) in e)
+
+pub parse-next_list-returns-in_err-next_item-clause-refuses {𝓁} : parse-next_list-returns-in_err-next_item-clause-refuses-goal {𝓁}
+parse-next_list-returns-in_err-next_item-clause-refuses known e _ _ payload more _ at =
+    known.next_item.ensures.refuses known.in_err-next_item.field-0 known.in_err-next_item.is (record { list = true; payload = payload }) more tt at
+
+pub parse-next_list-returns-clause-reads {𝓁} : parse-next_list-returns-clause-reads-goal {𝓁}
+parse-next_list-returns-clause-reads known inner is =
+    let item = known.in_ok-next_item.field-0 in
+    let listed : item.list ≡ true = not-false item.list (λ unlisted. absurd (grind (known.items.ensures.refuses unlisted, known.match-items.branch, is))) in
+    let same : inner ≡ record { payload = item.payload; at = 0 } = grind (known.items.ensures.opens listed, known.match-items.branch, is) in
+    let took = known.next_item.ensures.reads item known.in_ok-next_item.is in
+    let whole : encoded item ≡ sequence item.payload =
+        ap (λ (i : Framed). encoded i) (let e : item ≡ record { list = true; payload = item.payload } = grind only listed in e) in
+    (ap (λ (r : Reading). r.at) same,
+     subst (λ p. length p < 2 ^ 63) (sym (ap (λ (r : Reading). r.payload) same)) (half-space (length item.payload) (known.items.ensures.fits listed)),
+     subst (λ b. Took b known.args.cursor.old known.args.cursor.new)
+         (whole ∙ ap sequence (sym (ap (λ (r : Reading). r.payload) same))) took)
+
+pub parse-next_list-returns-clause-refuses {𝓁} : parse-next_list-returns-clause-refuses-goal {𝓁}
+parse-next_list-returns-clause-refuses known e is kept =
+    let item = known.in_ok-next_item.field-0 in
+    let unlisted : item.list ≡ false = not-true item.list (λ listed. absurd (grind (known.items.ensures.opens listed, known.match-items.branch, is))) in
+    no-list known.args.cursor.old known.args.cursor.new item kept (known.next_item.ensures.reads item known.in_ok-next_item.is) unlisted
+
+pub parse-next_number-returns-in_err-next_item-clause-refuses {𝓁} : parse-next_number-returns-in_err-next_item-clause-refuses-goal {𝓁}
+parse-next_number-returns-in_err-next_item-clause-refuses known e _ _ n more _ at =
+    known.next_item.ensures.refuses known.in_err-next_item.field-0 known.in_err-next_item.is (record { list = false; payload = scalar n }) more tt at
+
+pub parse-next_number-returns-clause-refuses {𝓁} : parse-next_number-returns-clause-refuses-goal {𝓁}
+parse-next_number-returns-clause-refuses known e is kept n more small at =
+    let item = known.in_ok-next_item.field-0 in
+    let this = no-string known.args.cursor.old known.args.cursor.new item kept (known.next_item.ensures.reads item known.in_ok-next_item.is)
+        (scalar n) more at in
+    absurd (grind (known.as_u64.ensures.complete n small this, known.match-as_u64.branch, is))
+
+pub parse-next_word-returns-in_err-next_item-clause-refuses {𝓁} : parse-next_word-returns-in_err-next_item-clause-refuses-goal {𝓁}
+parse-next_word-returns-in_err-next_item-clause-refuses known e _ _ n more _ at =
+    known.next_item.ensures.refuses known.in_err-next_item.field-0 known.in_err-next_item.is (record { list = false; payload = scalar n }) more tt at
+
+pub parse-next_word-returns-clause-reads {𝓁} : parse-next_word-returns-clause-reads-goal {𝓁}
+parse-next_word-returns-clause-reads known word is =
+    let item = known.in_ok-next_item.field-0 in
+    elim known.match-as_u256_bytes.branch [
+        inl way ↦
+          (let same : way.from_be_bytes.result ≡ word = grind (way.value-is, is) in
+           let (n, small, bytes, scalar_n) = known.as_u256_bytes.ensures.sound way.in-Ok.field-0 way.in-Ok.is in
+           let whole : value word ≡ n =
+               ap value (sym same) ∙ (way.from_be_bytes.ensures.value ∙ (ap of_big_endian bytes ∙ value-big_endian 32 n small)) in
+           subst (λ m. (m < 2 ^ 256) × Took (rlp (num m)) known.args.cursor.old known.args.cursor.new) (sym whole)
+               (small, subst (λ b. Took b known.args.cursor.old known.args.cursor.new) (scalar-bytes item n scalar_n)
+                   (known.next_item.ensures.reads item known.in_ok-next_item.is)))
+      | inr way ↦ absurd (grind (way.value-is, is))
+      ]
+
+pub parse-next_word-returns-clause-refuses {𝓁} : parse-next_word-returns-clause-refuses-goal {𝓁}
+parse-next_word-returns-clause-refuses known e is kept n more small at =
+    let item = known.in_ok-next_item.field-0 in
+    let this = no-string known.args.cursor.old known.args.cursor.new item kept (known.next_item.ensures.reads item known.in_ok-next_item.is)
+        (scalar n) more at in
+    absurd (grind (known.as_u256_bytes.ensures.complete n small this, known.match-as_u256_bytes.branch, is))
+
+pub parse-next_bytes-returns-in_err-next_item-clause-refuses {𝓁} : parse-next_bytes-returns-in_err-next_item-clause-refuses-goal {𝓁}
+parse-next_bytes-returns-in_err-next_item-clause-refuses known e _ _ it more _ at =
+    known.next_item.ensures.refuses known.in_err-next_item.field-0 known.in_err-next_item.is (record { list = false; payload = it }) more tt at
+
+pub parse-next_bytes-returns-clause-reads {𝓁} : parse-next_bytes-returns-clause-reads-goal {𝓁}
+parse-next_bytes-returns-clause-reads known it is =
+    let item = known.in_ok-next_item.field-0 in
+    elim known.match-as_bytes.branch [
+        inl way ↦
+          (let same : way.in-Ok.field-0 ≡ it = grind (way.value-is, is) in
+           subst (λ x. all_bytes x.now × Took (string x.now) known.args.cursor.old known.args.cursor.new) same
+               (each_byte way.in-Ok.field-0.now way.ranges-bytes.bytes-items,
+                subst (λ b. Took b known.args.cursor.old known.args.cursor.new)
+                    (string-bytes item way.in-Ok.field-0.now (known.as_bytes.ensures.sound way.in-Ok.field-0 way.in-Ok.is))
+                    (known.next_item.ensures.reads item known.in_ok-next_item.is)))
+      | inr way ↦ absurd (grind (way.value-is, is))
+      ]
+
+pub parse-next_bytes-returns-clause-refuses {𝓁} : parse-next_bytes-returns-clause-refuses-goal {𝓁}
+parse-next_bytes-returns-clause-refuses known e is kept it more _ at =
+    let item = known.in_ok-next_item.field-0 in
+    let this = no-string known.args.cursor.old known.args.cursor.new item kept (known.next_item.ensures.reads item known.in_ok-next_item.is)
+        it more at in
+    absurd (grind (known.as_bytes.ensures.refuses, known.match-as_bytes.branch, is, this.0))
+
+pub parse-next_address-returns-in_err-next_item-clause-refuses {𝓁} : parse-next_address-returns-in_err-next_item-clause-refuses-goal {𝓁}
+parse-next_address-returns-in_err-next_item-clause-refuses known e _ _ it more _ at =
+    known.next_item.ensures.refuses known.in_err-next_item.field-0 known.in_err-next_item.is (record { list = false; payload = it }) more tt at
+
+pub parse-next_address-returns-clause-reads {𝓁} : parse-next_address-returns-clause-reads-goal {𝓁}
+parse-next_address-returns-clause-reads known it is =
+    let item = known.in_ok-next_item.field-0 in
+    elim known.match-as_address.branch [
+        inl way ↦
+          (let same : way.in-Ok.field-0 ≡ it = grind (way.value-is, is) in
+           let sound = known.as_address.ensures.sound way.in-Ok.field-0 way.in-Ok.is in
+           subst (λ x. all_bytes x × (length x ≡ 20) × Took (string x) known.args.cursor.old known.args.cursor.new) same
+               (each_byte way.in-Ok.field-0 way.ranges-address.address-items, way.ranges-address.address-length,
+                subst (λ b. Took b known.args.cursor.old known.args.cursor.new) (string-bytes item way.in-Ok.field-0 sound.0)
+                    (known.next_item.ensures.reads item known.in_ok-next_item.is)))
+      | inr way ↦ absurd (grind (way.value-is, is))
+      ]
+
+pub parse-next_address-returns-clause-refuses {𝓁} : parse-next_address-returns-clause-refuses-goal {𝓁}
+parse-next_address-returns-clause-refuses known e is kept it more (_, long) at =
+    let item = known.in_ok-next_item.field-0 in
+    let this = no-string known.args.cursor.old known.args.cursor.new item kept (known.next_item.ensures.reads item known.in_ok-next_item.is)
+        it more at in
+    absurd (grind (known.as_address.ensures.complete it long this, known.match-as_address.branch, is))
+
+pub parse-impl-Steps-take-returns-then-number-truncating_cast-clause-refuses {𝓁} :
+    parse-impl-Steps-take-returns-then-number-truncating_cast-clause-refuses-goal {𝓁}
+parse-impl-Steps-take-returns-then-number-truncating_cast-clause-refuses known e _ kept n more (few, _) at =
+    let took = (known.next_number-number.ensures.reads known.in_ok-number.field-0 known.in_ok-number.is).1 in
+    let same = num-same (step-ahead known.args.cursor.old known.args.cursor.new (num known.in_ok-number.field-0) (num n) more kept
+        (plain-num known.in_ok-number.field-0) (plain-num n) took at).0 in
+    absurd (omega (same, few, known.if-number-truncating_cast.is))
+
+pub parse-impl-Steps-take-returns-then-before-index-clause-refuses {𝓁} :
+    parse-impl-Steps-take-returns-then-before-index-clause-refuses-goal {𝓁}
+parse-impl-Steps-take-returns-then-before-index-clause-refuses known e _ kept n more (few, late) at =
+    let took = (known.next_number-number.ensures.reads known.in_ok-number.field-0 known.in_ok-number.is).1 in
+    let same = num-same (step-ahead known.args.cursor.old known.args.cursor.new (num known.in_ok-number.field-0) (num n) more kept
+        (plain-num known.in_ok-number.field-0) (plain-num n) took at).0 in
+    absurd (grind (same, late, known.if-before-index.is, known.index.is, known.in-Some.is, known.ranges.self-last, known.if-number-truncating_cast.is))

@@ -1,0 +1,515 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Finding ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.crate.needs use
+    address-back-returns-goal,
+    address-comes_before-returns-goal,
+    address-comes_before-returns-then-front-front-goal,
+    address-comes_before-returns-then-middle-middle-goal,
+    address-front-returns-goal,
+    address-middle-returns-goal,
+    list-before-returns-goal,
+    list-bucket_of-returns-goal,
+    list-exactly-returns-goal,
+    list-first_from-loop-low-init-goal,
+    list-first_from-loop-low-preserved-goal,
+    list-first_from-loop-step-init-goal,
+    list-first_from-loop-step-preserved-goal,
+    list-impl-Bal-a-place-loop-low-init-goal,
+    list-impl-Bal-a-place-loop-low-preserved-goal,
+    list-impl-Bal-a-place-returns-clause-found-goal,
+    list-impl-Bal-a-place-returns-clause-missing-goal,
+    list-impl-Bal-a-read_place-loop-low-preserved-goal,
+    list-impl-Bal-a-read_place-returns-clause-found-goal,
+    list-impl-Bal-a-read_place-returns-clause-missing-goal,
+    list-impl-Bal-a-slot_place-loop-low-preserved-goal,
+    list-impl-Bal-a-slot_place-returns-clause-found-goal,
+    list-impl-Bal-a-slot_place-returns-clause-missing-goal,
+    list-impl-Range-within-returns-goal,
+    list-starts_of-add-deref_mut-2-allowed-goal,
+    list-starts_of-add-deref_mut-allowed-goal,
+    list-starts_of-loop-at-preserved-goal,
+    list-starts_of-loop-bucket-init-goal,
+    list-starts_of-loop-bucket-preserved-goal
+from Rattle.bal.specs use before, bucket, get_elem?, latest, of_big_endian, place
+from Rattle.bal.specs.Lemmas.Addresses use back-last, eight-bytes, four-bytes, front-first, middle-next, same-number
+from Rattle.bal.specs.Lemmas.Bucketing use Counts, Sums, counted, counts-next, hits, hits-most, sums-init, sums-next, under-most, under-suc
+from Rattle.bal.specs.Lemmas.Getting use got, got-in, take-next
+from Rattle.bal.specs.Lemmas.Kinds use bytes-apart, bytes-same, no-bits, some-bits
+from Rattle.bal.specs.Lemmas.Meeting use at-inside
+from Rattle.bal.specs.Lemmas.Order use at_least, before-none, before-take, exactly-at, exactly-none, first-there, kept-early, kept-late, latest-take
+from Rattle.bal.specs.Lemmas.Placing use named, place-start, reads-sorted, slots-sorted, sorted-all
+from Rattle.bal.specs.Lemmas.Searching use Early, Late, between, early-next, late-next, nowhere
+from Rattle.bal.specs.Lemmas.Tests use below-or, false-less, false-same, true-less, true-same
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-SlotEntry as SlotEntry
+from Rattle.core.specs.Lemmas.Auto use with_elements, with_lists
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use List, Some, [], drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_or, set, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub list-impl-Range-within-returns {𝓁} : list-impl-Range-within-returns-goal {𝓁}
+list-impl-Range-within-returns generics known =
+    known.checked_subslice.ensures.picks ∙ between known.args.self.now.from known.args.self.now.to known.args.all.now
+
+-- The search in a list of changes.
+pub list-first_from-loop-step-init {𝓁} : list-first_from-loop-step-init-goal {𝓁}
+list-first_from-loop-step-init generics known =
+    (refl, grind, grind, (λ rises i x more at.
+        let index : i ≤ x.0 = omega (at_least 0 known.args.changes.now i x rises at) in
+        let there : i < length known.args.changes.now = at-inside known.args.changes.now i x at in
+        grind (index, there, more)), grind)
+
+pub list-first_from-loop-step-preserved {𝓁} : list-first_from-loop-step-preserved-goal {𝓁}
+list-first_from-loop-step-preserved generics known =
+    let inv = known.loop-step.invariant in
+    (refl, omega (known.high.is, inv.1), grind, (λ rises i x more at.
+        kept-late known.args.index known.args.changes.now (known.loop-step.high - known.loop-step.step) known.element-changes.value rises
+            (ap (get_elem? known.args.changes.now) (sym (mod-eq_of_lt (omega (inv.1, inv.2, known.loop-step-test.is, known.len.ensures.value, known.len.range))))
+                 ∙ known.element-changes.is) known.if-changes-index.is i x (omega (more, known.high.is)) at),
+     omega (known.high.is, inv.4))
+
+pub list-first_from-loop-low-init {𝓁} : list-first_from-loop-low-init-goal {𝓁}
+list-first_from-loop-low-init generics known =
+    let inv = known.loop-step.invariant in
+    elim known.after-loop-step.branch [
+        inl way ↦
+          (omega (way.low-is, way.loop-step-test.is, inv.2), inv.1,
+           (λ rises i x early at. kept-early known.args.index known.args.changes.now (known.loop-step.high - known.loop-step.step) way.element-changes.value rises
+               (ap (get_elem? known.args.changes.now) (sym (mod-eq_of_lt (omega (inv.1, inv.2, way.loop-step-test.is, known.len.ensures.value, known.len.range))))
+                    ∙ way.element-changes.is) way.if-changes-index.is i x (omega (early, way.low-is)) at),
+           inv.3, inv.4)
+      | inr way ↦ (omega way.low-is, inv.1, (λ rises i x early at. absurd (omega (early, way.low-is))), inv.3, inv.4)
+      ]
+
+pub list-first_from-loop-low-preserved {𝓁} : list-first_from-loop-low-preserved-goal {𝓁}
+list-first_from-loop-low-preserved generics known =
+    let inv = known.loop-low.invariant in
+    let xs = known.args.changes.now in
+    let middle = known.middle.result in
+    let inside : (known.loop-low.low ≤ middle) × (middle < known.loop-low.high) = omega (known.middle.is, known.loop-low-test.is) in
+    let here : get_elem? xs middle ≡ Some known.element-changes.value =
+        ap (get_elem? xs) (sym (mod-eq_of_lt (omega (inside, inv.1, known.len.ensures.value, known.len.range)))) ∙ known.element-changes.is in
+    elim known.if-changes-index-2.branch [
+        inl way ↦
+          (omega (way.low-is, way.high-is, inside), omega (way.high-is, inv.1),
+           (λ rises i x early at. kept-early known.args.index xs middle known.element-changes.value rises here
+               way.if-changes-index-2.is i x (omega (early, way.low-is)) at),
+           (λ rises i x late at. inv.3 rises i x (omega (late, way.high-is)) at),
+           omega (way.high-is, inv.4))
+      | inr way ↦
+          (omega (way.low-is, way.high-is, inside), omega (way.high-is, inv.1, inside),
+           (λ rises i x early at. inv.2 rises i x (omega (early, way.low-is)) at),
+           (λ rises i x late at. kept-late known.args.index xs middle known.element-changes.value rises here
+               way.if-changes-index-2.is i x (omega (late, way.high-is)) at),
+           omega (way.high-is, inv.4, inside))
+      ]
+
+pub list-before-returns {𝓁} : list-before-returns-goal {𝓁}
+list-before-returns generics known rises =
+    let low = known.first_from-low.result in
+    let is = known.first_from-low.ensures in
+    let xs = known.args.changes.now in
+    elim known.if-low-eq0.branch [
+        inl way ↦
+          way.value-is ∙ sym (ap latest (before-none known.args.index xs (λ i x at. is.late rises i x (omega way.if-low-eq0.is) at)))
+      | inr way ↦
+          way.value-is
+          ∙ sym (ap latest (before-take known.args.index xs low (λ i x early at. is.early rises i x early at) (λ i x late at. is.late rises i x late at))
+              ∙ (ap (λ n. latest (take n xs)) (let e : low ≡ suc (low - 1) = omega way.if-low-eq0.is in e)
+              ∙ latest-take xs (low - 1) way.element-changes.value way.element-changes.is))
+      ]
+
+pub list-exactly-returns {𝓁} : list-exactly-returns-goal {𝓁}
+list-exactly-returns generics known rises =
+    let low = known.first_from-low.result in
+    let is = known.first_from-low.ensures in
+    let xs = known.args.changes.now in
+    let index = known.args.index in
+    elim known.after-if-low-len.branch [
+        inl way ↦
+          way.value-is ∙ sym (exactly-at index xs low way.element-changes.value (λ i y early at. is.early rises i y early at) way.element-changes.is
+              way.if-changes-index.is)
+      | inr way ↦
+          way.value-is ∙ sym (exactly-none index xs (λ i x at same. elim way.not-then-low-len.branch [
+              inl none ↦
+                (let early : i < low = omega (at-inside xs i x at, none.if-low-len.is, known.len.ensures.value) in
+                 omega (is.early rises i x early at, same))
+            | inr other ↦ elim (below-or i low) [
+                inl early ↦ omega (is.early rises i x early at, same)
+              | inr late ↦ other.if-changes-index.is (let e : other.element-changes.value.0 ≡ index =
+                  first-there index xs low i other.element-changes.value x rises (is.late rises low other.element-changes.value omega other.element-changes.is)
+                      late other.element-changes.is at same in e)
+              ]
+            ]))
+      ]
+
+-- Where the accounts of a bucket start.
+pub list-bucket_of-returns {𝓁} : list-bucket_of-returns-goal {𝓁}
+list-bucket_of-returns known =
+    let xs = known.args.address.now in
+    let one : get_or xs 0 0 ≡ known.element-address.value = sym (got xs 0 known.element-address.value 0 known.element-address.is) in
+    let two : get_or xs 1 0 ≡ known.element-address-2.value = sym (got xs 1 known.element-address-2.value 0 known.element-address-2.is) in
+    omega (one, two)
+
+counted-most : (b : ℕ) (accounts : _) → counted b accounts ≤ length accounts
+counted-most b accounts = by b
+  where
+    by : (b : ℕ) → counted b accounts ≤ length accounts
+    by zero = omega
+    by (suc b) = hits-most b accounts
+
+pub list-starts_of-loop-at-preserved {𝓁} : list-starts_of-loop-at-preserved-goal {𝓁}
+list-starts_of-loop-at-preserved known =
+    let inv = known.loop-at.invariant in
+    let xs = known.args.accounts.now in
+    let entry = known.element-accounts.value in
+    let old = known.loop-at.starts in
+    let b : known.bucket_of-bucket.result ≡ bucket entry.address = known.bucket_of-bucket.ensures.value in
+    let small : bucket entry.address < 65536 = omega (b, known.bucket_of-bucket.ensures.within) in
+    let was : known.element-value.value ≡ get_or old (bucket entry.address + 1) 0 =
+        got-in old known.deref_mut.result.old (known.bucket_of-bucket.result + 1) known.element-value.value 0 known.deref_mut.ensures.before
+            known.element-value.is
+        ∙ ap (λ n. get_or old (n + 1) 0) b in
+    let now : known.borrow-deref_mut.new ≡ set old (bucket entry.address + 1) (get_or old (bucket entry.address + 1) 0 + 1) =
+        grind only (known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after, b, was) in
+    (grind,
+     subst (Counts (take known.at.result xs)) (sym now)
+         (subst (λ ys. Counts ys (set old (bucket entry.address + 1) (get_or old (bucket entry.address + 1) 0 + 1)))
+             (take-next xs known.loop-at.at entry known.element-accounts.is
+             ∙ ap (λ n. take n xs) (let e : suc known.loop-at.at ≡ known.at.result = omega known.at.is in e))
+             (counts-next (take known.loop-at.at xs) old entry small inv.1)))
+
+pub list-starts_of-loop-bucket-init {𝓁} : list-starts_of-loop-bucket-init-goal {𝓁}
+list-starts_of-loop-bucket-init known =
+    let inv = known.loop-at.invariant in
+    let xs = known.args.accounts.now in
+    let whole : take known.loop-at.at xs ≡ xs = take_of_length-le xs (omega (known.loop-at-test.is, known.len.ensures.value)) in
+    (omega, sums-init xs known.loop-at.starts (subst (λ ys. Counts ys known.loop-at.starts) whole inv.1))
+
+pub list-starts_of-loop-bucket-preserved {𝓁} : list-starts_of-loop-bucket-preserved-goal {𝓁}
+list-starts_of-loop-bucket-preserved known =
+    let inv = known.loop-bucket.invariant in
+    let xs = known.args.accounts.now in
+    let old = known.loop-bucket.starts in
+    let b = known.loop-bucket.bucket in
+    let one : known.element-value.value ≡ get_or old b 0 =
+        got-in old known.deref.result.now b known.element-value.value 0 known.deref.ensures.value known.element-value.is in
+    let two : known.element-value-2.value ≡ get_or old (b + 1) 0 =
+        got-in old known.deref_mut-2.result.old (b + 1) known.element-value-2.value 0 known.deref_mut-2.ensures.before known.element-value-2.is in
+    let now : known.borrow-deref_mut-2.new ≡ set old (b + 1) (get_or old (b + 1) 0 + get_or old b 0) =
+        grind only (known.end-value, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after, one, two) in
+    (omega (known.bucket.is, known.loop-bucket-test.is),
+     subst (λ n. Sums xs n known.borrow-deref_mut-2.new) (sym known.bucket.is)
+         (subst (Sums xs (b + 1)) (sym now) (sums-next xs b old known.loop-bucket-test.is inv.1)))
+
+pub list-starts_of-add-deref_mut-allowed {𝓁} : list-starts_of-add-deref_mut-allowed-goal {𝓁}
+list-starts_of-add-deref_mut-allowed known full =
+    let inv = known.loop-at.invariant in
+    let xs = known.args.accounts.now in
+    let at = known.bucket_of-bucket.result + 1 in
+    let was : known.element-value.value ≡ get_or known.loop-at.starts at 0 =
+        got-in known.loop-at.starts known.deref_mut.result.old at known.element-value.value 0 known.deref_mut.ensures.before known.element-value.is in
+    let is = inv.1.1 at (omega known.bucket_of-bucket.ensures.within) in
+    let most = counted-most at (take known.loop-at.at xs) in
+    let few : length (take known.loop-at.at xs) ≡ known.loop-at.at = grind only (with_lists, inv.0) in
+    omega (full, was, is, most, few, known.loop-at-test.is, known.len.ensures.value)
+
+pub list-starts_of-add-deref_mut-2-allowed {𝓁} : list-starts_of-add-deref_mut-2-allowed-goal {𝓁}
+list-starts_of-add-deref_mut-2-allowed known full =
+    let inv = known.loop-bucket.invariant in
+    let xs = known.args.accounts.now in
+    let old = known.loop-bucket.starts in
+    let b = known.loop-bucket.bucket in
+    let less = known.loop-bucket-test.is in
+    let one : known.element-value.value ≡ get_or old b 0 =
+        got-in old known.deref.result.now b known.element-value.value 0 known.deref.ensures.value known.element-value.is in
+    let two : known.element-value-2.value ≡ get_or old (b + 1) 0 =
+        got-in old known.deref_mut-2.result.old (b + 1) known.element-value-2.value 0 known.deref_mut-2.ensures.before known.element-value-2.is in
+    let first = inv.1.1 b omega in
+    let second : get_or old (b + 1) 0 ≡ counted (suc b) xs = inv.1.2 (b + 1) omega (omega less) ∙ ap (λ n. counted n xs) (let e : b + 1 ≡ suc b = omega in e) in
+    let next = under-suc b xs in
+    let most = under-most (suc b) xs in
+    let count : counted (suc b) xs ≡ hits b xs = refl in
+    omega (full, one, two, first, second, next, most, count)
+
+-- Addresses are compared by words.
+pub address-front-returns {𝓁} : address-front-returns-goal {𝓁}
+address-front-returns known =
+    let xs = known.args.address.now in
+    let words : List ℕ =
+        known.element-address.value ∷ known.element-address-2.value ∷ known.element-address-3.value ∷ known.element-address-4.value ∷
+        known.element-address-5.value ∷ known.element-address-6.value ∷ known.element-address-7.value ∷ known.element-address-8.value ∷ [] in
+    let is : known.from_be_bytes.result ≡ of_big_endian words = known.from_be_bytes.ensures.value.0 in
+    is ∙ ap of_big_endian (sym (eight-bytes 0 xs
+        known.element-address.value known.element-address-2.value known.element-address-3.value known.element-address-4.value
+        known.element-address-5.value known.element-address-6.value known.element-address-7.value known.element-address-8.value
+        known.element-address.is known.element-address-2.is known.element-address-3.is known.element-address-4.is
+        known.element-address-5.is known.element-address-6.is known.element-address-7.is known.element-address-8.is))
+
+pub address-middle-returns {𝓁} : address-middle-returns-goal {𝓁}
+address-middle-returns known =
+    let xs = known.args.address.now in
+    let words : List ℕ =
+        known.element-address.value ∷ known.element-address-2.value ∷ known.element-address-3.value ∷ known.element-address-4.value ∷
+        known.element-address-5.value ∷ known.element-address-6.value ∷ known.element-address-7.value ∷ known.element-address-8.value ∷ [] in
+    let is : known.from_be_bytes.result ≡ of_big_endian words = known.from_be_bytes.ensures.value.0 in
+    is ∙ ap of_big_endian (sym (eight-bytes 8 xs
+        known.element-address.value known.element-address-2.value known.element-address-3.value known.element-address-4.value
+        known.element-address-5.value known.element-address-6.value known.element-address-7.value known.element-address-8.value
+        known.element-address.is known.element-address-2.is known.element-address-3.is known.element-address-4.is
+        known.element-address-5.is known.element-address-6.is known.element-address-7.is known.element-address-8.is))
+
+pub address-back-returns {𝓁} : address-back-returns-goal {𝓁}
+address-back-returns known =
+    let xs = known.args.address.now in
+    let words : List ℕ =
+        known.element-address.value ∷ known.element-address-2.value ∷ known.element-address-3.value ∷ known.element-address-4.value ∷ [] in
+    let is : known.from_be_bytes.result ≡ of_big_endian words = known.from_be_bytes.ensures.value.0 in
+    is ∙ ap of_big_endian (sym (four-bytes 16 xs
+        known.element-address.value known.element-address-2.value known.element-address-3.value known.element-address-4.value
+        known.element-address.is known.element-address-2.is known.element-address-3.is known.element-address-4.is))
+
+pub address-comes_before-returns-then-front-front {𝓁} : address-comes_before-returns-then-front-front-goal {𝓁}
+address-comes_before-returns-then-front-front known =
+    ap (λ n. ltb n known.front-then-front-front-2.result) known.front-then-front-front.ensures.value ∙ (ap (ltb _) known.front-then-front-front-2.ensures.value
+    ∙ front-first known.args.left.now known.args.right.now (each_byte _ known.ranges.left-items) (each_byte _ known.ranges.right-items)
+        known.ranges.left-length known.ranges.right-length
+        (λ same. known.if-front-front.is (known.front.ensures.value ∙ (same ∙ sym known.front-2.ensures.value))))
+
+pub address-comes_before-returns-then-middle-middle {𝓁} : address-comes_before-returns-then-middle-middle-goal {𝓁}
+address-comes_before-returns-then-middle-middle known =
+    ap (λ n. ltb n known.middle-then-middle-middle-2.result) known.middle-then-middle-middle.ensures.value ∙ (ap (ltb _) known.middle-then-middle-middle-2.ensures.value
+    ∙ middle-next known.args.left.now known.args.right.now (each_byte _ known.ranges.left-items) (each_byte _ known.ranges.right-items)
+        known.ranges.left-length known.ranges.right-length
+        (sym known.front.ensures.value ∙ (known.if-front-front.is ∙ known.front-2.ensures.value))
+        (λ same. known.if-middle-middle.is (known.middle.ensures.value ∙ (same ∙ sym known.middle-2.ensures.value))))
+
+pub address-comes_before-returns {𝓁} : address-comes_before-returns-goal {𝓁}
+address-comes_before-returns known =
+    ap (λ n. ltb n known.back-2.result) known.back.ensures.value ∙ (ap (ltb _) known.back-2.ensures.value
+    ∙ back-last known.args.left.now known.args.right.now (each_byte _ known.ranges.left-items) (each_byte _ known.ranges.right-items)
+        known.ranges.left-length known.ranges.right-length
+        (sym known.front.ensures.value ∙ (known.if-front-front.is ∙ known.front-2.ensures.value))
+        (sym known.middle.ensures.value ∙ (known.if-middle-middle.is ∙ known.middle-2.ensures.value)))
+
+-- The search for an account.
+pub list-impl-Bal-a-place-loop-low-init {𝓁} : list-impl-Bal-a-place-loop-low-init-goal {𝓁}
+list-impl-Bal-a-place-loop-low-init known =
+    let bal = known.args.self.now in
+    let address = known.args.address.now in
+    let b = known.bucket_of-bucket.ensures.value in
+    let low : known.low.result ≡ get_or bal.starts (bucket address) 0 =
+        known.low.is ∙ (got-in bal.starts known.deref.result.now known.bucket_of-bucket.result known.element-value.value 0 known.deref.ensures.value
+            known.element-value.is
+        ∙ ap (λ n. get_or bal.starts n 0) b) in
+    let high : known.high.result ≡ get_or bal.starts (bucket address + 1) 0 =
+        known.high.is ∙ (got-in bal.starts known.deref-2.result.now (known.bucket_of-bucket.result + 1) known.element-value-2.value 0
+            known.deref-2.ensures.value known.element-value-2.is
+        ∙ ap (λ n. get_or bal.starts (n + 1) 0) b) in
+    place-start bal.last bal.accounts _ bal.weights bal.starts known.ranges.self-invariant.settled address known.low.result known.high.result
+        (each_byte address known.ranges.address-items) known.ranges.address-length (omega (b, known.bucket_of-bucket.ensures.within)) low high
+
+pub list-impl-Bal-a-place-loop-low-preserved {𝓁} : list-impl-Bal-a-place-loop-low-preserved-goal {𝓁}
+list-impl-Bal-a-place-loop-low-preserved known =
+    let inv = known.loop-low.invariant in
+    let xs = known.args.self.now.accounts in
+    let target = of_big_endian known.args.address.now in
+    let middle = known.middle.result in
+    let entry = known.element-value-3.value in
+    let here : get_elem? xs middle ≡ Some entry = grind only (known.element-value-3.is, known.deref-3.ensures.value) in
+    let inside : (known.loop-low.low ≤ middle) × (middle < known.loop-low.high) = omega (known.middle.is, known.loop-low-test.is) in
+    let sorted = sorted-all place xs target known.ranges.self-invariant.settled.order in
+    elim known.if-comes_before.branch [
+        inl way ↦
+          (omega (way.low-is, way.high-is, inside), omega (way.high-is, inv.1),
+           subst (Early place xs target 0 (length xs)) (sym way.low-is)
+               (early-next place xs target 0 (length xs) sorted middle entry (omega (inside, inv.1)) here
+                   (true-less (sym known.comes_before.ensures.value ∙ way.if-comes_before.is))),
+           subst (Late place xs target 0 (length xs)) (sym way.high-is) inv.3)
+      | inr way ↦
+          (omega (way.low-is, way.high-is, inside), omega (way.high-is, inv.1, inside),
+           subst (Early place xs target 0 (length xs)) (sym way.low-is) inv.2,
+           subst (Late place xs target 0 (length xs)) (sym way.high-is)
+               (late-next place xs target 0 (length xs) sorted middle entry omega here
+                   (false-less (sym known.comes_before.ensures.value ∙ way.if-comes_before.is))))
+      ]
+
+pub list-impl-Bal-a-slot_place-loop-low-preserved {𝓁} : list-impl-Bal-a-slot_place-loop-low-preserved-goal {𝓁}
+list-impl-Bal-a-slot_place-loop-low-preserved known =
+    let inv = known.loop-low.invariant in
+    let xs = known.args.self.now.slots in
+    let from = known.args.entry.now.slots.from in
+    let to = known.args.entry.now.slots.to in
+    let target = value known.args.key.now in
+    let middle = known.middle.result in
+    let slot = known.element-value.value in
+    let here : get_elem? xs middle ≡ Some slot = grind only (known.element-value.is, known.deref.ensures.value) in
+    let inside : (known.loop-low.low ≤ middle) × (middle < known.loop-low.high) = omega (known.middle.is, known.loop-low-test.is) in
+    elim known.if-lt.branch [
+        inl way ↦
+          (omega (way.low-is, inside, inv.0), (λ _. omega (way.low-is, way.high-is, inside)), omega (way.high-is, inv.2), inv.3,
+           (λ sorted.
+              (subst (Early (λ slot. value slot.key) xs target from to) (sym way.low-is)
+                   (early-next (λ slot. value slot.key) xs target from to sorted middle slot (omega (inside, inv.2, inv.3)) here
+                       (true-less (sym known.lt.ensures.value ∙ way.if-lt.is))),
+               subst (Late (λ slot. value slot.key) xs target from to) (sym way.high-is) (inv.4 sorted).1)))
+      | inr way ↦
+          (omega (way.low-is, inv.0), (λ _. omega (way.low-is, way.high-is, inside)), omega (way.high-is, inv.2, inside), inv.3,
+           (λ sorted.
+              (subst (Early (λ slot. value slot.key) xs target from to) (sym way.low-is) (inv.4 sorted).0,
+               subst (Late (λ slot. value slot.key) xs target from to) (sym way.high-is)
+                   (late-next (λ slot. value slot.key) xs target from to sorted middle slot (omega (inside, inv.0)) here
+                       (false-less (sym known.lt.ensures.value ∙ way.if-lt.is))))))
+      ]
+
+pub list-impl-Bal-a-read_place-loop-low-preserved {𝓁} : list-impl-Bal-a-read_place-loop-low-preserved-goal {𝓁}
+list-impl-Bal-a-read_place-loop-low-preserved known =
+    let inv = known.loop-low.invariant in
+    let xs = known.args.self.now.reads in
+    let from = known.args.entry.now.reads.from in
+    let to = known.args.entry.now.reads.to in
+    let target = value known.args.key.now in
+    let middle = known.middle.result in
+    let read = known.element-value.value in
+    let here : get_elem? xs middle ≡ Some read = grind only (known.element-value.is, known.deref.ensures.value) in
+    let inside : (known.loop-low.low ≤ middle) × (middle < known.loop-low.high) = omega (known.middle.is, known.loop-low-test.is) in
+    elim known.if-lt.branch [
+        inl way ↦
+          (omega (way.low-is, inside, inv.0), (λ _. omega (way.low-is, way.high-is, inside)), omega (way.high-is, inv.2), inv.3,
+           (λ sorted.
+              (subst (Early value xs target from to) (sym way.low-is)
+                   (early-next value xs target from to sorted middle read (omega (inside, inv.2, inv.3)) here
+                       (true-less (sym known.lt.ensures.value ∙ way.if-lt.is))),
+               subst (Late value xs target from to) (sym way.high-is) (inv.4 sorted).1)))
+      | inr way ↦
+          (omega (way.low-is, inv.0), (λ _. omega (way.low-is, way.high-is, inside)), omega (way.high-is, inv.2, inside), inv.3,
+           (λ sorted.
+              (subst (Early value xs target from to) (sym way.low-is) (inv.4 sorted).0,
+               subst (Late value xs target from to) (sym way.high-is)
+                   (late-next value xs target from to sorted middle read (omega (inside, inv.0)) here
+                       (false-less (sym known.lt.ensures.value ∙ way.if-lt.is))))))
+      ]
+
+pub list-impl-Bal-a-place-returns-clause-found {𝓁} : list-impl-Bal-a-place-returns-clause-found-goal {𝓁}
+list-impl-Bal-a-place-returns-clause-found known at is =
+    elim known.after-if-low-len.branch [
+        inl way ↦
+          (let same : known.loop-low.low ≡ at = grind only (way.value-is, is) in
+           (way.element-value-3.value,
+            subst (λ i. get_elem? known.args.self.now.accounts i ≡ Some way.element-value-3.value) same
+                 (grind only (way.element-value-3.is, way.deref-then-low-len.ensures.value)),
+            bytes-same _ _ (sym way.same_address.ensures.value ∙ way.if-same_address.is)))
+      | inr way ↦ absurd (grind only (way.value-is, is))
+      ]
+
+pub list-impl-Bal-a-place-returns-clause-missing {𝓁} : list-impl-Bal-a-place-returns-clause-missing-goal {𝓁}
+list-impl-Bal-a-place-returns-clause-missing known is i entry at same =
+    let bal = known.args.self.now in
+    let xs = bal.accounts in
+    let inv = known.loop-low.invariant in
+    let low = known.loop-low.low in
+    let target = of_big_endian known.args.address.now in
+    let settled = known.ranges.self-invariant.settled in
+    let names = named bal.last xs _ bal.weights bal.starts settled in
+    let level : known.loop-low.high ≡ low = omega (inv.0, known.loop-low-test.is) in
+    let there : i < length xs = at-inside xs i entry at in
+    elim known.after-if-low-len.branch [
+        inl way ↦ absurd (grind only (way.value-is, is))
+      | inr way ↦
+          nowhere place xs target 0 (length xs) low omega inv.2 (subst (Late place xs target 0 (length xs)) level inv.3)
+              (λ other less here equal. elim way.not-then-low-len.branch [
+                  inl beyond ↦ omega (less, beyond.if-low-len.is, known.len.ensures.value)
+                | inr tested ↦
+                    (let e : tested.element-value-3.value ≡ other =
+                         grind only (tested.element-value-3.is, tested.deref-then-low-len.ensures.value, here) in
+                     let is = names low other here in
+                     bytes-apart _ _ (sym tested.same_address.ensures.value ∙ tested.if-same_address.is)
+                         (ap (λ (x : AccountEntry). x.address) e
+                         ∙ same-number other.address known.args.address.now is.0 (each_byte known.args.address.now known.ranges.address-items)
+                             (is.1 ∙ sym known.ranges.address-length) equal))
+                ])
+              (sorted-all place xs target settled.order) i entry omega there at (ap of_big_endian same)
+      ]
+
+pub list-impl-Bal-a-slot_place-returns-clause-found {𝓁} : list-impl-Bal-a-slot_place-returns-clause-found-goal {𝓁}
+list-impl-Bal-a-slot_place-returns-clause-found known at is =
+    let inv = known.loop-low.invariant in
+    elim known.after-if-low-end.branch [
+        inl way ↦
+          (let same : known.loop-low.low ≡ at = grind only (way.value-is, is) in
+           (way.element-value.value,
+            omega (inv.0, same), omega (way.if-low-end.is, inv.3, same),
+             subst (λ i. get_elem? known.args.self.now.slots i ≡ Some way.element-value.value) same
+                  (grind only (way.element-value.is, way.deref-then-low-end.ensures.value)),
+              no-bits _ _ _ _ way.is_zero.ensures.value way.xor.ensures.value way.if-is_zero.is))
+      | inr way ↦ absurd (grind only (way.value-is, is))
+      ]
+
+pub list-impl-Bal-a-slot_place-returns-clause-missing {𝓁} : list-impl-Bal-a-slot_place-returns-clause-missing-goal {𝓁}
+list-impl-Bal-a-slot_place-returns-clause-missing known place at is i slot after inside there =
+    let bal = known.args.self.now in
+    let inv = known.loop-low.invariant in
+    let low = known.loop-low.low in
+    let entry = known.args.entry.now in
+    let target = value known.args.key.now in
+    let sorted = slots-sorted bal.last bal.accounts _ bal.weights bal.starts known.ranges.self-invariant.settled place entry target at in
+    let sides = inv.4 sorted in
+    let level : known.loop-low.high ≡ low = omega (inv.1 omega, known.loop-low-test.is) in
+    elim known.after-if-low-end.branch [
+        inl way ↦ absurd (grind only (way.value-is, is))
+      | inr way ↦
+          nowhere (λ slot. value slot.key) bal.slots target entry.slots.from entry.slots.to low inv.0 sides.0
+              (subst (Late (λ slot. value slot.key) bal.slots target entry.slots.from entry.slots.to) level sides.1)
+              (λ other less here equal. elim way.not-then-low-end.branch [
+                  inl beyond ↦ omega (less, beyond.if-low-end.is, inv.3)
+                | inr tested ↦
+                    (let e : tested.element-value.value ≡ other =
+                         grind only (tested.element-value.is, tested.deref-then-low-end.ensures.value, here) in
+                     some-bits _ _ _ _ tested.is_zero.ensures.value tested.xor.ensures.value tested.if-is_zero.is
+                         (ap (λ (x : SlotEntry). value x.key) e ∙ equal))
+                ])
+              sorted i slot after inside there
+      ]
+
+pub list-impl-Bal-a-read_place-returns-clause-found {𝓁} : list-impl-Bal-a-read_place-returns-clause-found-goal {𝓁}
+list-impl-Bal-a-read_place-returns-clause-found known at is =
+    let inv = known.loop-low.invariant in
+    elim known.after-if-low-end.branch [
+        inl way ↦
+          (let same : known.loop-low.low ≡ at = grind only (way.value-is, is) in
+           (way.element-value.value,
+            omega (inv.0, same), omega (way.if-low-end.is, inv.3, same),
+             subst (λ i. get_elem? known.args.self.now.reads i ≡ Some way.element-value.value) same
+                  (grind only (way.element-value.is, way.deref-then-low-end.ensures.value)),
+              no-bits _ _ _ _ way.is_zero.ensures.value way.xor.ensures.value way.if-is_zero.is))
+      | inr way ↦ absurd (grind only (way.value-is, is))
+      ]
+
+pub list-impl-Bal-a-read_place-returns-clause-missing {𝓁} : list-impl-Bal-a-read_place-returns-clause-missing-goal {𝓁}
+list-impl-Bal-a-read_place-returns-clause-missing known place at is i read after inside there =
+    let bal = known.args.self.now in
+    let inv = known.loop-low.invariant in
+    let low = known.loop-low.low in
+    let entry = known.args.entry.now in
+    let target = value known.args.key.now in
+    let sorted = reads-sorted bal.last bal.accounts _ bal.weights bal.starts known.ranges.self-invariant.settled place entry target at in
+    let sides = inv.4 sorted in
+    let level : known.loop-low.high ≡ low = omega (inv.1 omega, known.loop-low-test.is) in
+    elim known.after-if-low-end.branch [
+        inl way ↦ absurd (grind only (way.value-is, is))
+      | inr way ↦
+          nowhere value bal.reads target entry.reads.from entry.reads.to low inv.0 sides.0
+              (subst (Late value bal.reads target entry.reads.from entry.reads.to) level sides.1)
+              (λ other less here equal. elim way.not-then-low-end.branch [
+                  inl beyond ↦ omega (less, beyond.if-low-end.is, inv.3)
+                | inr tested ↦
+                    (let e : tested.element-value.value ≡ other =
+                         grind only (tested.element-value.is, tested.deref-then-low-end.ensures.value, here) in
+                     some-bits _ _ _ _ tested.is_zero.ensures.value tested.xor.ensures.value tested.if-is_zero.is (ap value e ∙ equal))
+                ])
+              sorted i read after inside there
+      ]

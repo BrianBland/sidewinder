@@ -1,0 +1,320 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Slots ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.crate.needs use
+    parse-read_reads-reads-preserved-goal, parse-read_reads-returns-in_err-key-clause-refuses-goal,
+    parse-read_reads-returns-then-items-most-clause-refuses-goal, parse-read_reads-returns-then-not-lt-clause-refuses-goal,
+    parse-read_slots-returns-clause-reads-goal, parse-read_slots-returns-in_err-finished-clause-refuses-goal,
+    parse-read_slots-returns-in_err-key-clause-refuses-goal, parse-read_slots-returns-in_err-pair-clause-refuses-goal,
+    parse-read_slots-returns-in_err-read_words-clause-refuses-goal, parse-read_slots-returns-then-items-most-clause-refuses-goal,
+    parse-read_slots-returns-then-len-from-clause-refuses-goal, parse-read_slots-returns-then-not-lt-clause-refuses-goal,
+    parse-read_slots-slots-preserved-goal
+from Rattle.bal.specs use
+    GainedSlots, Kept, Slot, Took, ceiling, get_elem?, keys, mapped, ranged, rest, slot_indices, slot_shown, tally
+from Rattle.bal.specs.Lemmas.Fitting use took-kept
+from Rattle.bal.specs.Lemmas.Keying use Keying, keying-ahead, keying-next, last-read, no-read, same-read
+from Rattle.bal.specs.Lemmas.Slotting use
+    Slotting, above, i1-kept, last-key, no-changes, no-empty, no-end, no-key, no-pair, slotting-ahead, slotting-done, slotting-read
+from Rattle.bal.specs.Lemmas.Tests use all-read, still-open, true-less, false-less
+from Rattle.bal.types use list-SlotEntry as SlotEntry
+from Rattle.rlp.specs use Reading, sequence
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, length-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a list fits into, its items fit into.
+opened-room : (values : ℕ) (payload : List ℕ) (old new : Reading) → Took (sequence payload) old new → values + length (rest old) < 2 ^ 32
+    → values + length payload < 2 ^ 32
+opened-room values payload old new took room =
+    omega (room, ap length took.before, length-append (sequence payload) (rest new), payload-inside true payload)
+
+low-first : (values : List (ℕ × U256)) (slots0 slots : List SlotEntry) (n : ℕ) → length slots ≡ length slots0
+    → ceiling 0 (keys (mapped (slot_shown values) (drop (length slots0) slots))) ≤ n
+low-first values slots0 slots n same =
+    let none : drop (length slots0) slots ≡ [] = drop_of_length-le slots (omega same) in
+    subst (λ xs. ceiling 0 (keys (mapped (slot_shown values) xs)) ≤ n) (sym none) omega
+
+low-read : (out0 out : List U256) (n : ℕ) → length out ≡ length out0 → ceiling 0 (mapped value (drop (length out0) out)) ≤ n
+low-read out0 out n same =
+    let none : drop (length out0) out ≡ [] = drop_of_length-le out (omega same) in
+    subst (λ xs. ceiling 0 (mapped value xs) ≤ n) (sym none) omega
+
+pub parse-read_slots-returns-in_err-pair-clause-refuses {𝓁} : parse-read_slots-returns-in_err-pair-clause-refuses-goal {𝓁}
+parse-read_slots-returns-in_err-pair-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    no-pair a.last now next now low known.slots.items a.most state.walk.kept want
+        (known.next_list-pair.ensures.refuses known.in_err-pair.field-0 known.in_err-pair.is state.walk.kept)
+
+pub parse-read_slots-returns-in_err-key-clause-refuses {𝓁} : parse-read_slots-returns-in_err-key-clause-refuses-goal {𝓁}
+parse-read_slots-returns-in_err-key-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    let pair = known.in_ok-pair.field-0 in
+    let inner = known.next_list-pair.ensures.reads pair known.in_ok-pair.is in
+    no-key a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2
+        (known.next_word-key.ensures.refuses known.in_err-key.field-0 known.in_err-key.is (omega inner.0, inner.1))
+
+pub parse-read_slots-returns-then-not-lt-clause-refuses {𝓁} : parse-read_slots-returns-then-not-lt-clause-refuses-goal {𝓁}
+parse-read_slots-returns-then-not-lt-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    let pair = known.in_ok-pair.field-0 in
+    let inner = known.next_list-pair.ensures.reads pair known.in_ok-pair.is in
+    let i1 = known.borrow-next_word.new in
+    let key = known.in_ok-key.field-0 in
+    let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+    let over = above a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1 in
+    let final = known.len-then-len-first.result - 1 in
+    let last = last-key a.last known.slots.values a.slots.old known.slots.slots final known.element-value.value
+        (omega (known.slots.invariant.0, known.slots.invariant.1, known.if-len-first.is, known.len.ensures.value, known.len-then-len-first.ensures.value))
+        (omega (known.sub.passed, known.len-then-len-first.ensures.value))
+        (ap (λ xs. get_elem? xs final) (sym known.deref.ensures.value) ∙ known.element-value.is) in
+    omega (over, last, false-less (sym known.lt.ensures.value ∙ known.if-not-lt.is))
+
+pub parse-read_slots-returns-in_err-read_words-clause-refuses {𝓁} : parse-read_slots-returns-in_err-read_words-clause-refuses-goal {𝓁}
+parse-read_slots-returns-in_err-read_words-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    let pair = known.in_ok-pair.field-0 in
+    let inner = known.next_list-pair.ensures.reads pair known.in_ok-pair.is in
+    let i1 = known.borrow-next_word.new in
+    let key = known.in_ok-key.field-0 in
+    let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+    no-changes a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1
+        (known.read_words.ensures.refuses known.in_err-read_words.field-0 known.in_err-read_words.is
+            (i1-kept a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1))
+
+pub parse-read_slots-returns-in_err-finished-clause-refuses {𝓁} : parse-read_slots-returns-in_err-finished-clause-refuses-goal {𝓁}
+parse-read_slots-returns-in_err-finished-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    let pair = known.in_ok-pair.field-0 in
+    let inner = known.next_list-pair.ensures.reads pair known.in_ok-pair.is in
+    let i1 = known.borrow-next_word.new in
+    let key = known.in_ok-key.field-0 in
+    let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+    let kept1 = i1-kept a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1 in
+    let words = (known.read_words.ensures.reads known.in_ok-read_words.is kept1).0 in
+    no-end a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1 known.borrow-read_words.new known.slots.values
+        known.borrow-read_words-3.new words (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is)
+
+pub parse-read_slots-returns-then-len-from-clause-refuses {𝓁} : parse-read_slots-returns-then-len-from-clause-refuses-goal {𝓁}
+parse-read_slots-returns-then-len-from-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    let pair = known.in_ok-pair.field-0 in
+    let inner = known.next_list-pair.ensures.reads pair known.in_ok-pair.is in
+    let i1 = known.borrow-next_word.new in
+    let key = known.in_ok-key.field-0 in
+    let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+    let kept1 = i1-kept a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1 in
+    let words = (known.read_words.ensures.reads known.in_ok-read_words.is kept1).0 in
+    no-empty a.last now next pair low known.slots.items a.most state.walk.kept want inner.0 inner.1 inner.2 i1 (value key) first.1 known.borrow-read_words.new known.slots.values
+        known.borrow-read_words-3.new words (omega (known.if-len-from.is, known.len-2.ensures.value, known.len-from.ensures.value))
+
+pub parse-read_slots-returns-then-items-most-clause-refuses {𝓁} : parse-read_slots-returns-then-items-most-clause-refuses-goal {𝓁}
+parse-read_slots-returns-then-items-most-clause-refuses known e _ kept room xs more good same =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let want = slotting-ahead a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.most a.fields.old a.fields.new pairs
+        known.slots.pairs known.slots.slots known.slots.values known.slots.weights known.slots.items refl state left kept opened.0 opened.2
+        xs more good same in
+    let low = ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) in
+    let now = known.slots.pairs in
+    let next = known.borrow-next_list-2.new in
+    omega (want.few, known.if-items-most.is)
+
+pub parse-read_slots-slots-preserved {𝓁} : parse-read_slots-slots-preserved-goal {𝓁}
+parse-read_slots-slots-preserved known =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let inv = known.slots.invariant in
+    let left = still-open known.is_done.ensures.value known.slots-test.is in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let pushed = known.push.ensures.value in
+    let size = ap length pushed ∙ length-append known.slots.slots [ record { key = known.in_ok-key.field-0; values = known.of.result } ] in
+    (inv.0, omega (inv.1, size), omega (inv.2, known.borrow-read_words-2.length), omega (inv.3, size), inl known.if-items-most.is,
+     λ room.
+        let state = inv.5 room in
+        let pair = known.in_ok-pair.field-0 in
+        let inner = known.next_list-pair.ensures.reads pair known.in_ok-pair.is in
+        let i1 = known.borrow-next_word.new in
+        let key = known.in_ok-key.field-0 in
+        let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+        let kept1 = took-kept (let k : Kept pair = (omega inner.0, inner.1) in k) first.1 in
+        let words = known.read_words.ensures.reads known.in_ok-read_words.is kept1 in
+        let late : ceiling 0 (keys (mapped (slot_shown known.slots.values) (drop (length a.slots.old) known.slots.slots))) ≤ value key =
+            elim known.not-then-len-first.branch [
+                inl way ↦ low-first known.slots.values a.slots.old known.slots.slots (value key)
+                    (omega (way.if-len-first.is, known.len.ensures.value, known.len-first.ensures.value))
+              | inr way ↦
+                  (let final = way.len-then-len-first.result - 1 in
+                   let last = last-key a.last known.slots.values a.slots.old known.slots.slots final way.element-value.value
+                       (omega (inv.0, inv.1, way.if-len-first.is, known.len.ensures.value, way.len-then-len-first.ensures.value))
+                       (omega (way.sub.passed, way.len-then-len-first.ensures.value))
+                       (ap (λ xs. get_elem? xs final) (sym way.deref.ensures.value) ∙ way.element-value.is) in
+                   omega (last, true-less (sym way.lt.ensures.value ∙ way.if-not-lt.is)))
+              ] in
+        subst (λ xs. Slotting a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old known.borrow-next_list-2.new xs
+                known.borrow-read_words-3.new known.borrow-read_words-2.new (known.slots.items + 1))
+            (sym pushed)
+            (slotting-read a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old known.slots.pairs known.borrow-next_list-2.new pair i1
+                known.borrow-read_words.new known.slots.slots known.slots.values known.borrow-read_words-3.new known.slots.weights
+                known.borrow-read_words-2.new known.slots.items key known.of.result state left inner.0 inner.2 first.0 first.1 words.0
+                (known.finished.ensures.done known.in_ok-finished.is)
+                (λ same. known.if-len-from.is (omega (same, known.len-2.ensures.value, known.len-from.ensures.value))) late words.1
+                (opened-room (length a.values.old) pairs.payload a.fields.old a.fields.new opened.2 room)
+                (λ low high. known.of.ensures.value (omega (low, known.len-from.ensures.value)) (omega (high, known.len-3.ensures.value))
+                    ∙ (ap (λ n. ranged n known.len-3.result) known.len-from.ensures.value
+                    ∙ ap (ranged (length known.slots.values)) known.len-3.ensures.value))))
+
+pub parse-read_slots-returns-clause-reads {𝓁} : parse-read_slots-returns-clause-reads-goal {𝓁}
+parse-read_slots-returns-clause-reads known _ kept room =
+    let a = known.args in
+    let pairs = known.in_ok-pairs.field-0 in
+    let opened = known.next_list-pairs.ensures.reads pairs known.in_ok-pairs.is in
+    let state = known.slots.invariant.5 room in
+    let done = slotting-done a.last pairs.payload a.slots.old a.values.old a.weights.old a.items.old a.fields.old a.fields.new known.slots.pairs
+        known.slots.slots known.slots.values known.slots.weights known.slots.items state (all-read known.is_done.ensures.value known.slots-test.is) opened.2 in
+    subst (λ w. GainedSlots a.last a.fields.old a.fields.new a.slots.old a.slots.new a.values.old a.values.new
+            × (w ≡ tally a.weights.old (slot_indices (mapped (slot_shown a.values.new) (drop (length a.slots.old) a.slots.new)))))
+        (sym known.end-weights)
+        (subst (λ v. GainedSlots a.last a.fields.old a.fields.new a.slots.old a.slots.new a.values.old v
+                × (known.slots.weights ≡ tally a.weights.old (slot_indices (mapped (slot_shown v) (drop (length a.slots.old) a.slots.new)))))
+            (sym known.end-values)
+            (subst (λ s. GainedSlots a.last a.fields.old a.fields.new a.slots.old s a.values.old known.slots.values
+                    × (known.slots.weights ≡ tally a.weights.old (slot_indices (mapped (slot_shown known.slots.values) (drop (length a.slots.old) s)))))
+                (sym known.end-slots) done))
+
+pub parse-read_reads-returns-in_err-key-clause-refuses {𝓁} : parse-read_reads-returns-in_err-key-clause-refuses-goal {𝓁}
+parse-read_reads-returns-in_err-key-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-reads.field-0 in
+    let opened = known.next_list-reads.ensures.reads start known.in_ok-reads.is in
+    let state = known.reads.invariant.4 in
+    let left = still-open known.is_done.ensures.value known.reads-test.is in
+    let want = keying-ahead start.payload a.out.old a.items.old a.most a.fields.old a.fields.new start known.reads.reads known.reads.out
+        known.reads.items refl state left kept opened.0 opened.2 xs more good same in
+    let low = ceiling 0 (mapped value (drop (length a.out.old) known.reads.out)) in
+    no-read known.reads.reads low known.reads.items a.most want
+        (known.next_word-key.ensures.refuses known.in_err-key.field-0 known.in_err-key.is state.walk.kept)
+
+pub parse-read_reads-returns-then-not-lt-clause-refuses {𝓁} : parse-read_reads-returns-then-not-lt-clause-refuses-goal {𝓁}
+parse-read_reads-returns-then-not-lt-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-reads.field-0 in
+    let opened = known.next_list-reads.ensures.reads start known.in_ok-reads.is in
+    let state = known.reads.invariant.4 in
+    let left = still-open known.is_done.ensures.value known.reads-test.is in
+    let want = keying-ahead start.payload a.out.old a.items.old a.most a.fields.old a.fields.new start known.reads.reads known.reads.out
+        known.reads.items refl state left kept opened.0 opened.2 xs more good same in
+    let low = ceiling 0 (mapped value (drop (length a.out.old) known.reads.out)) in
+    let key = known.in_ok-key.field-0 in
+    let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+    let over = same-read known.reads.reads known.borrow-next_word.new low known.reads.items a.most (value key) state.walk.kept want first.1 in
+    let final = known.len-then-len-first.result - 1 in
+    let last = last-read a.out.old known.reads.out final known.element-value.value
+        (omega (known.reads.invariant.0, known.reads.invariant.1, known.if-len-first.is, known.len.ensures.value, known.len-then-len-first.ensures.value))
+        (omega (known.sub.passed, known.len-then-len-first.ensures.value))
+        (ap (λ xs. get_elem? xs final) (sym known.deref.ensures.value) ∙ known.element-value.is) in
+    omega (over, last, false-less (sym known.lt.ensures.value ∙ known.if-not-lt.is))
+
+pub parse-read_reads-returns-then-items-most-clause-refuses {𝓁} : parse-read_reads-returns-then-items-most-clause-refuses-goal {𝓁}
+parse-read_reads-returns-then-items-most-clause-refuses known e _ kept xs more good same =
+    let a = known.args in
+    let start = known.in_ok-reads.field-0 in
+    let opened = known.next_list-reads.ensures.reads start known.in_ok-reads.is in
+    let state = known.reads.invariant.4 in
+    let left = still-open known.is_done.ensures.value known.reads-test.is in
+    let want = keying-ahead start.payload a.out.old a.items.old a.most a.fields.old a.fields.new start known.reads.reads known.reads.out
+        known.reads.items refl state left kept opened.0 opened.2 xs more good same in
+    let low = ceiling 0 (mapped value (drop (length a.out.old) known.reads.out)) in
+    omega (want.few, known.if-items-most.is)
+
+pub parse-read_reads-reads-preserved {𝓁} : parse-read_reads-reads-preserved-goal {𝓁}
+parse-read_reads-reads-preserved known =
+    let a = known.args in
+    let start = known.in_ok-reads.field-0 in
+    let inv = known.reads.invariant in
+    let left = still-open known.is_done.ensures.value known.reads-test.is in
+    let pushed = known.push.ensures.value in
+    let key = known.in_ok-key.field-0 in
+    let first = known.next_word-key.ensures.reads key known.in_ok-key.is in
+    let size = ap length pushed ∙ length-append known.reads.out [ key ] in
+    let late : ceiling 0 (mapped value (drop (length a.out.old) known.reads.out)) ≤ value key =
+        elim known.not-then-len-first.branch [
+            inl way ↦ low-read a.out.old known.reads.out (value key) (omega (way.if-len-first.is, known.len.ensures.value, known.len-first.ensures.value))
+          | inr way ↦
+              (let final = way.len-then-len-first.result - 1 in
+               let last = last-read a.out.old known.reads.out final way.element-value.value
+                   (omega (inv.0, inv.1, way.if-len-first.is, known.len.ensures.value, way.len-then-len-first.ensures.value))
+                   (omega (way.sub.passed, way.len-then-len-first.ensures.value))
+                   (ap (λ xs. get_elem? xs final) (sym way.deref.ensures.value) ∙ way.element-value.is) in
+               omega (last, true-less (sym way.lt.ensures.value ∙ way.if-not-lt.is)))
+          ] in
+    (inv.0, omega (inv.1, size), omega (inv.2, size), inl known.if-items-most.is,
+     subst (λ xs. Keying start.payload a.out.old a.items.old known.borrow-next_word.new xs (known.reads.items + 1)) (sym pushed)
+         (keying-next start.payload a.out.old a.items.old known.reads.reads known.borrow-next_word.new known.reads.out known.reads.items key inv.4 left
+             first.0 late first.1))

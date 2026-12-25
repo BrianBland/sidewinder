@@ -1,0 +1,419 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Looking ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bal.crate.contracts use list-NO_CODE-value
+from Rattle.bal.crate.needs use
+    list-code_at-returns-goal, list-code_before-returns-goal, list-first_code-returns-clause-late-goal, list-impl-Bal-a-account_before-returns-goal,
+    list-impl-Bal-a-account_before-check_bound-allowed-goal, list-impl-Bal-a-account_before-info_before-allowed-goal,
+    list-impl-Bal-a-code-returns-goal, list-impl-Bal-a-code_of-returns-clause-there-goal, list-impl-Bal-a-info_before-returns-goal, list-impl-Bal-a-info_before-returns-then-is_none-goal,
+    list-impl-Bal-a-info_before-within-2-allowed-goal, list-impl-Bal-a-info_before-within-2-ends-goal,
+    list-impl-Bal-a-info_before-within-3-allowed-goal, list-impl-Bal-a-info_before-within-allowed-goal, list-impl-Bal-a-info_before-within-3-ends-goal,
+    list-impl-Bal-a-info_before-within-ends-goal, list-impl-Bal-a-word_before-check_bound-allowed-goal,
+    list-impl-Bal-a-word_before-check_bound-in-Some-allowed-goal, list-impl-Bal-a-word_before-returns-goal,
+    list-impl-Bal-a-word_before-returns-in-None-goal, list-impl-Bal-a-word_before-slot_place-allowed-goal,
+    list-impl-Bal-a-word_before-slot_place-ends-goal, list-impl-Bal-a-word_before-within-allowed-goal,
+    list-impl-Bal-a-word_before-within-ends-goal
+from Rattle.bal.specs use
+    All, Hashed, Info, Inside, Settled, account_of, account_shown, before, code_shown, cut, empty_info, get_elem?, given, info_before, info_of, kept, latest,
+    mapped, no_code, of_big_endian, over, pair_shown, part, place, slot_changes, some_info, word_shown
+from Rattle.bal.specs.Lemmas.Answers use account-missing, account-there, slot-missing, slot-rises, slot-there
+from Rattle.bal.specs.Lemmas.Addresses use same-number
+from Rattle.bal.specs.Lemmas.Coding use code-before, code-missing, code-there, no-code-before
+from Rattle.bal.specs.Lemmas.Informing use
+    changed, chosen, code-last, gone, loud, loud-code, nonce-last, quiet, quiet-code, stays, unchanged, word-last
+from Rattle.bal.specs.Lemmas.Kinds use bytes-same
+from Rattle.bal.specs.Lemmas.Meeting use at-inside, mapped-at
+from Rattle.bal.specs.Lemmas.Order use kept-late
+from Rattle.bal.specs.Lemmas.Placing use account-is, all-at, named
+from Rattle.bal.specs.Lemmas.Tests use same-false
+from Rattle.bal.specs.Lemmas.Tiling use Held, all-held, all-part
+from Rattle.bal.types use list-AccountEntry as AccountEntry, list-Bal as Bal, list-Code as Code, list-SlotEntry as SlotEntry
+from Rattle.keyed.specs use same_bytes
+from Rattle.keccak.specs use inject, keccak, permute, round
+from Rattle.rlp.specs use all_bytes
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?-eq-none, replicate
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+empty-hash {𝓁} : list-NO_CODE-value {𝓁} ≡ no_code
+unfolding keccak inject permute round replicate
+empty-hash = refl
+
+-- The search in the changes of the code.
+pub list-first_code-returns-clause-late {𝓁} : list-first_code-returns-clause-late-goal {𝓁}
+list-first_code-returns-clause-late known rises i x more at =
+    let codes = known.args.codes.now in
+    elim known.not-then-at-len.branch [
+        inl way ↦ absurd (omega (at-inside codes i x at, way.if-at-len.is, known.len.ensures.value, more))
+      | inr way ↦
+          kept-late known.args.index (mapped code_shown codes) known.loop-at.at (code_shown way.element-codes.value) rises
+              (mapped-at code_shown codes known.loop-at.at way.element-codes.value way.element-codes.is) way.if-index-index.is i (code_shown x) more
+              (mapped-at code_shown codes i x at)
+      ]
+
+pub list-code_before-returns {𝓁} : list-code_before-returns-goal {𝓁}
+list-code_before-returns known hashed rises =
+    let is = known.first_code-at.ensures in
+    let index = known.args.index in
+    let codes = known.args.codes.now in
+    elim known.if-at-eq0.branch [
+        inl way ↦ way.value-is ∙ sym (no-code-before index codes hashed (λ i x more at. is.late rises i x (omega (way.if-at-eq0.is, more)) at))
+      | inr way ↦
+          way.value-is ∙ sym (code-before index codes hashed known.first_code-at.result way.element-codes.value (omega way.if-at-eq0.is) is.early
+              (is.late rises) way.element-codes.is)
+      ]
+
+pub list-code_at-returns {𝓁} : list-code_at-returns-goal {𝓁}
+list-code_at-returns known hashed rises =
+    let is = known.first_code-at.ensures in
+    let index = known.args.index in
+    let codes = known.args.codes.now in
+    let at = known.first_code-at.result in
+    elim known.after-if-at-len.branch [
+        inl way ↦
+          way.value-is ∙ sym (code-there index codes hashed at way.element-codes.value is.early way.element-codes.is way.if-index-index.is)
+      | inr way ↦
+          way.value-is ∙ sym (code-missing index codes hashed at rises is.early (is.late rises) (elim way.not-then-at-len.branch [
+              inl beyond ↦ inl (omega (beyond.if-at-len.is, known.len.ensures.value))
+            | inr other ↦ inr (other.element-codes.value, other.element-codes.is, other.if-index-index.is)
+            ]))
+      ]
+
+pub list-impl-Bal-a-code-returns {𝓁} : list-impl-Bal-a-code-returns-goal {𝓁}
+list-impl-Bal-a-code-returns known code is =
+    let bal = known.args.self.now in
+    elim known.after-if-at-len.branch [
+        inl way ↦
+          (let one = way.element-value.value in
+           let two = way.element-value-2.value in
+           let here : get_elem? bal.codes known.at.result ≡ Some one =
+               subst (λ xs. get_elem? xs known.at.result ≡ Some one) way.deref.ensures.value way.element-value.is in
+           let there : get_elem? bal.codes known.at.result ≡ Some two =
+               subst (λ xs. get_elem? xs known.at.result ≡ Some two) way.deref-then-same_hash.ensures.value way.element-value-2.is in
+           let same : two ≡ one = grind only (here, there) in
+           let gives : two.«bytes» ≡ code = grind only (way.value-is, is) in
+           sym (ap (λ b. keccak b.now) gives)
+           ∙ (sym (all-at Hashed bal.codes known.at.result two known.ranges.self-invariant.settled.hashes there)
+           ∙ (ap (λ (c : Code). c.hash) same ∙ bytes-same _ _ (sym way.same_hash.ensures.value ∙ way.if-same_hash.is))))
+      | inr way ↦ absurd (grind only (way.value-is, is))
+      ]
+
+-- An address that the search does not find is not in the list.
+nowhere-told : (bal : Bal) → Settled bal.last bal.accounts (kept bal) bal.weights bal.starts → (address : List ℕ) → all_bytes address → length address ≡ 20
+    → ((i : ℕ) (entry : AccountEntry) → get_elem? bal.accounts i ≡ Some entry → entry.address ≢ address)
+    → account_of address (mapped (account_shown (kept bal)) bal.accounts) ≡ None
+nowhere-told bal it address bytes size missing =
+    account-missing bal.last bal.accounts (kept bal) bal.weights bal.starts it address (λ i entry at same.
+        let is = named bal.last bal.accounts (kept bal) bal.weights bal.starts it i entry at in
+        missing i entry at (same-number entry.address address is.0 bytes (is.1 ∙ sym size) same))
+
+pub list-impl-Bal-a-word_before-returns-in-None {𝓁} : list-impl-Bal-a-word_before-returns-in-None-goal {𝓁}
+list-impl-Bal-a-word_before-returns-in-None known =
+    let bal = known.args.self.now in
+    let address = known.args.address.now in
+    sym (ap (λ found. latest (before known.args.index (slot_changes found (value known.args.key.now))))
+        (nowhere-told bal known.ranges.self-invariant.settled address (each_byte address known.ranges.address-items) known.ranges.address-length
+            (known.place.ensures.missing known.in-None.is)))
+
+pub list-impl-Bal-a-word_before-returns {𝓁} : list-impl-Bal-a-word_before-returns-goal {𝓁}
+list-impl-Bal-a-word_before-returns known =
+    let bal = known.args.self.now in
+    let address = known.args.address.now in
+    let index = known.args.index in
+    let key = value known.args.key.now in
+    let settled = known.ranges.self-invariant.settled in
+    let store = kept bal in
+    let at = known.in-Some.field-0 in
+    let entry = known.element-value.value in
+    let there : get_elem? bal.accounts at ≡ Some entry =
+        subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is in
+    let (other, found, same) = known.place.ensures.found at known.in-Some.is in
+    let own : entry.address ≡ address = ap (λ (e : AccountEntry). e.address) (let e : entry ≡ other = grind only (there, found) in e) ∙ same in
+    let shown = account-there bal.last bal.accounts store bal.weights bal.starts settled at entry address there own in
+    let whole = ap (λ it. latest (before index (slot_changes it key))) shown in
+    elim known.match-slot_place.branch [
+        inl way ↦
+          (let j = way.in-Some-slot_place.field-0 in
+           let (slot, after, inside, held, is_key) = known.slot_place.ensures.found j way.in-Some-slot_place.is in
+           let read = way.element-value-2.value in
+           let mine : get_elem? bal.slots j ≡ Some read =
+               subst (λ xs. get_elem? xs j ≡ Some read) way.deref-in-Some.ensures.value way.element-value-2.is in
+           let slot_is : read ≡ slot = grind only (mine, held) in
+           let good = slot-rises bal.last bal.accounts store bal.weights bal.starts settled at entry there key j slot after inside held in
+           let part_is : way.within.result.now ≡ cut slot.values bal.values =
+               way.within.ensures.value ∙ (ap (cut read.values) way.as_slice.ensures.value
+               ∙ ap (λ (s : SlotEntry). cut s.values bal.values) slot_is) in
+           ap (given value) way.value-is
+           ∙ (word-last index (cut slot.values bal.values) way.within.result.now way.before-2.result part_is good.timed.rises way.before-2.ensures.value
+           ∙ sym (whole ∙ ap (λ xs. latest (before index xs))
+               (slot-there bal.last bal.accounts store bal.weights bal.starts settled at entry there key j slot after inside held is_key))))
+      | inr way ↦
+          ap (given value) way.value-is
+          ∙ sym (whole ∙ ap (λ xs. latest (before index xs))
+              (slot-missing bal.last bal.accounts store bal.weights bal.starts settled at entry there key
+                  (known.slot_place.ensures.missing at there way.in-None-slot_place.is)))
+      ]
+
+-- What the list says of an account before an index.
+pub list-impl-Bal-a-info_before-returns-then-is_none {𝓁} : list-impl-Bal-a-info_before-returns-then-is_none-goal {𝓁}
+list-impl-Bal-a-info_before-returns-then-is_none known at there =
+    let bal = known.args.self.now in
+    let entry = known.args.entry.now in
+    let index = known.args.index in
+    let settled = known.ranges.self-invariant.settled in
+    let good = account-is bal.last bal.accounts (kept bal) bal.weights bal.starts settled at entry there in
+    let it = account_shown (kept bal) entry in
+    let b = word-last index (cut entry.balances bal.balances) known.within.result.now known.before-balance.result
+        (known.within.ensures.value ∙ ap (cut entry.balances) known.as_slice.ensures.value) good.balances.rises known.before-balance.ensures.value in
+    let n = nonce-last index (cut entry.nonces bal.nonces) known.within-2.result.now known.before-nonce.result
+        (known.within-2.ensures.value ∙ ap (cut entry.nonces) known.as_slice-2.ensures.value) good.nonces.rises known.before-nonce.ensures.value in
+    let c = code-last index (cut entry.codes bal.codes) known.within-3.result.now known.code_before-code.result
+        (known.within-3.ensures.value ∙ ap (cut entry.codes) known.as_slice-3.ensures.value)
+        (all-part Hashed entry.codes.from entry.codes.to bal.codes settled.hashes) good.codes.rises known.code_before-code.ensures.value in
+    sym (unchanged index it (given info_of known.args.base)
+        (quiet value known.before-balance.result (before index it.balances) b (sym known.is_none.ensures.value ∙ known.if-is_none.is))
+        (quiet (λ x. x) known.before-nonce.result (before index it.nonces) (given-same known.before-nonce.result ∙ n)
+            (sym known.is_none-then-is_none.ensures.value ∙ known.if-is_none-then-is_none.is))
+        (quiet-code known.code_before-code.result (before index it.codes) c
+            (sym known.is_none-then-is_none-2.ensures.value ∙ known.if-is_none-then-is_none-2.is)))
+  where
+    given-same : (o : Option ℕ) → given (λ x. x) o ≡ o
+    given-same None = refl
+    given-same (Some x) = refl
+
+pub list-impl-Bal-a-info_before-returns {𝓁} : list-impl-Bal-a-info_before-returns-goal {𝓁}
+list-impl-Bal-a-info_before-returns known at there =
+    let bal = known.args.self.now in
+    let entry = known.args.entry.now in
+    let index = known.args.index in
+    let settled = known.ranges.self-invariant.settled in
+    let good = account-is bal.last bal.accounts (kept bal) bal.weights bal.starts settled at entry there in
+    let it = account_shown (kept bal) entry in
+    let b = word-last index (cut entry.balances bal.balances) known.within.result.now known.before-balance.result
+        (known.within.ensures.value ∙ ap (cut entry.balances) known.as_slice.ensures.value) good.balances.rises known.before-balance.ensures.value in
+    let n = given-same known.before-nonce.result
+        ∙ nonce-last index (cut entry.nonces bal.nonces) known.within-2.result.now known.before-nonce.result
+            (known.within-2.ensures.value ∙ ap (cut entry.nonces) known.as_slice-2.ensures.value) good.nonces.rises known.before-nonce.ensures.value in
+    let c = code-last index (cut entry.codes bal.codes) known.within-3.result.now known.code_before-code.result
+        (known.within-3.ensures.value ∙ ap (cut entry.codes) known.as_slice-3.ensures.value)
+        (all-part Hashed entry.codes.from entry.codes.to bal.codes settled.hashes) good.codes.rises known.code_before-code.ensures.value in
+    let was = known.match-base in
+    let was_info : Info = record { balance = value was.was-balance; nonce = was.was-nonce; code_hash = was.was-code_hash } in
+    let was_is : over (given info_of known.args.base) empty_info ≡ was_info = elim was.branch [
+        inl way ↦
+          ap (λ o. over (given info_of o) empty_info) way.in-Some.is
+          ∙ sym (ap (λ v. record { balance = value v; nonce = was.was-nonce; code_hash = was.was-code_hash }) way.was-balance-is
+          ∙ (ap (λ v. record { balance = value way.in-Some.field-0.balance; nonce = v; code_hash = was.was-code_hash }) way.was-nonce-is
+          ∙ ap (λ v. record { balance = value way.in-Some.field-0.balance; nonce = way.in-Some.field-0.nonce; code_hash = v }) way.was-code_hash-is))
+      | inr way ↦
+          ap (λ o. over (given info_of o) empty_info) way.in-None.is
+          ∙ sym (ap (λ v. record { balance = v; nonce = was.was-nonce; code_hash = was.was-code_hash })
+              (ap value way.was-balance-is ∙ way.from_u64.ensures.value)
+          ∙ (ap (λ v. record { balance = 0; nonce = v; code_hash = was.was-code_hash }) way.was-nonce-is
+          ∙ ap (λ v. record { balance = 0; nonce = 0; code_hash = v }) (way.was-code_hash-is ∙ empty-hash {𝓁})))
+      ] in
+    let b_is = chosen value known.before-balance.result (latest (before index it.balances)) was_info.balance (value known.match-balance.value) b
+        (elim known.match-balance.branch [
+            inl way ↦ inl (way.in-Some-balance.field-0, way.in-Some-balance.is, ap value way.value-is)
+          | inr way ↦ inr (way.in-None-balance.is, ap value way.value-is)
+          ]) in
+    let n_is = chosen (λ x. x) known.before-nonce.result (latest (before index it.nonces)) was_info.nonce known.match-nonce.value n
+        (elim known.match-nonce.branch [
+            inl way ↦ inl (way.in-Some-nonce.field-0, way.in-Some-nonce.is, way.value-is)
+          | inr way ↦ inr (way.in-None-nonce.is, way.value-is)
+          ]) in
+    let c_is = chosen (λ x. x) known.code_before-code.result (given keccak (latest (before index it.codes))) was_info.code_hash known.match-code.value
+        (given-same known.code_before-code.result ∙ c)
+        (elim known.match-code.branch [
+            inl way ↦ inl (way.in-Some-code.field-0, way.in-Some-code.is, way.value-is)
+          | inr way ↦ inr (way.in-None-code.is, way.value-is)
+          ]) in
+    let now : Info = record { balance = value known.match-balance.value; nonce = known.match-nonce.value; code_hash = known.match-code.value } in
+    let after : info_before index (Some it) (given info_of known.args.base) ≡ some_info now =
+        changed index it (given info_of known.args.base) (elim known.not-then-is_none.branch [
+            inl way ↦
+              inl (loud value known.before-balance.result (before index it.balances) b (sym known.is_none.ensures.value ∙ way.if-is_none.is))
+          | inr (inl way) ↦
+              inr (inl (loud (λ x. x) known.before-nonce.result (before index it.nonces) n
+                  (sym way.is_none-then-is_none.ensures.value ∙ way.if-is_none-then-is_none.is)))
+          | inr (inr way) ↦
+              inr (inr (loud-code known.code_before-code.result (before index it.codes) c
+                  (sym way.is_none-then-is_none-2.ensures.value ∙ way.if-is_none-then-is_none-2.is)))
+          ])
+        ∙ (ap (λ (w : Info). some_info (record {
+              balance = over (latest (before index it.balances)) w.balance;
+              nonce = over (latest (before index it.nonces)) w.nonce;
+              code_hash = over (given keccak (latest (before index it.codes))) w.code_hash;
+            })) was_is
+        ∙ (ap (λ v. some_info (record {
+              balance = v; nonce = over (latest (before index it.nonces)) was_info.nonce;
+              code_hash = over (given keccak (latest (before index it.codes))) was_info.code_hash;
+            })) b_is
+        ∙ (ap (λ v. some_info (record {
+              balance = now.balance; nonce = v; code_hash = over (given keccak (latest (before index it.codes))) was_info.code_hash;
+            })) n_is
+        ∙ ap (λ v. some_info (record { balance = now.balance; nonce = now.nonce; code_hash = v })) c_is))) in
+    elim known.after-if-nonce-eq0.branch [
+        inl way ↦
+          ap (given info_of) way.value-is
+          ∙ sym (after ∙ gone now way.if-nonce-eq0.is (sym way.is_zero.ensures.value ∙ way.if-is_zero.is)
+              (sym (way.same_hash.ensures.value ∙ ap (same_bytes now.code_hash) (empty-hash {𝓁})) ∙ way.if-same_hash.is))
+      | inr way ↦
+          ap (given info_of) way.value-is
+          ∙ sym (after ∙ stays now (elim way.not-then-nonce-eq0.branch [
+              inl other ↦ inl (same-false other.if-nonce-eq0.is)
+            | inr (inl other) ↦ inr (inl (sym other.is_zero.ensures.value ∙ other.if-is_zero.is))
+            | inr (inr other) ↦
+                inr (inr (sym (other.same_hash.ensures.value ∙ ap (same_bytes now.code_hash) (empty-hash {𝓁})) ∙ other.if-same_hash.is))
+            ]))
+      ]
+  where
+    given-same : {X : Type 0} (o : Option X) → given (λ x. x) o ≡ o
+    given-same None = refl
+    given-same (Some x) = refl
+
+pub list-impl-Bal-a-account_before-returns {𝓁} : list-impl-Bal-a-account_before-returns-goal {𝓁}
+list-impl-Bal-a-account_before-returns known =
+    let bal = known.args.self.now in
+    let address = known.args.address.now in
+    let index = known.args.index in
+    let base = given info_of known.args.base in
+    let settled = known.ranges.self-invariant.settled in
+    elim known.match-place.branch [
+        inl way ↦
+          (let at = way.in-Some.field-0 in
+           let entry = way.element-value.value in
+           let there : get_elem? bal.accounts at ≡ Some entry =
+               subst (λ xs. get_elem? xs at ≡ Some entry) way.deref.ensures.value way.element-value.is in
+           let (other, found, same) = known.place.ensures.found at way.in-Some.is in
+           let own : entry.address ≡ address = ap (λ (e : AccountEntry). e.address) (let e : entry ≡ other = grind only (there, found) in e) ∙ same in
+           ap (given info_of) way.value-is
+           ∙ (way.info_before.ensures.value at there
+           ∙ sym (ap (λ it. info_before index it base)
+               (account-there bal.last bal.accounts (kept bal) bal.weights bal.starts settled at entry address there own))))
+      | inr way ↦
+          ap (given info_of) way.value-is
+          ∙ sym (ap (λ it. info_before index it base)
+              (nowhere-told bal settled address (each_byte address known.ranges.address-items) known.ranges.address-length
+                  (known.place.ensures.missing way.in-None.is)))
+      ]
+
+-- No lookup leaves its part of the list.
+held-at : (bal : Bal) → Settled bal.last bal.accounts (kept bal) bal.weights bal.starts → (at : ℕ) (entry : AccountEntry)
+    → get_elem? bal.accounts at ≡ Some entry → Held (kept bal) entry
+held-at bal it at entry there = all-at (Held (kept bal)) bal.accounts at entry (all-held bal.accounts (kept bal) it.stands) there
+
+pub list-impl-Bal-a-word_before-check_bound-allowed {𝓁} : list-impl-Bal-a-word_before-check_bound-allowed-goal {𝓁}
+list-impl-Bal-a-word_before-check_bound-allowed known over =
+    let bal = known.args.self.now in
+    let at = known.in-Some.field-0 in
+    let (other, found, _) = known.place.ensures.found at known.in-Some.is in
+    absurd (omega (over, at-inside bal.accounts at other found, ap length known.deref.ensures.value))
+
+pub list-impl-Bal-a-word_before-slot_place-ends {𝓁} : list-impl-Bal-a-word_before-slot_place-ends-goal {𝓁}
+list-impl-Bal-a-word_before-slot_place-ends known _ =
+    let entry = known.element-value.value in
+    let at = known.in-Some.field-0 in
+    (held-at known.args.self.now known.ranges.self-invariant.settled at entry
+        (subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is)).0
+
+pub list-impl-Bal-a-word_before-slot_place-allowed {𝓁} : list-impl-Bal-a-word_before-slot_place-allowed-goal {𝓁}
+list-impl-Bal-a-word_before-slot_place-allowed known bad =
+    let entry = known.element-value.value in
+    let at = known.in-Some.field-0 in
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled at entry
+        (subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is) in
+    absurd (omega (bad, held.0.1))
+
+pub list-impl-Bal-a-word_before-check_bound-in-Some-allowed {𝓁} : list-impl-Bal-a-word_before-check_bound-in-Some-allowed-goal {𝓁}
+list-impl-Bal-a-word_before-check_bound-in-Some-allowed known over =
+    let j = known.in-Some-slot_place.field-0 in
+    let (slot, _, _, held, _) = known.slot_place.ensures.found j known.in-Some-slot_place.is in
+    absurd (omega (over, at-inside known.args.self.now.slots j slot held, ap length known.deref-in-Some.ensures.value))
+
+pub list-impl-Bal-a-word_before-within-ends {𝓁} : list-impl-Bal-a-word_before-within-ends-goal {𝓁}
+list-impl-Bal-a-word_before-within-ends known _ =
+    let bal = known.args.self.now in
+    let slot = known.element-value-2.value in
+    let j = known.in-Some-slot_place.field-0 in
+    let inside = all-at (Inside bal.values) bal.slots j slot known.ranges.self-invariant.settled.stands.values
+        (subst (λ xs. get_elem? xs j ≡ Some slot) known.deref-in-Some.ensures.value known.element-value-2.is) in
+    (inside.0, omega (inside.1, ap length known.as_slice.ensures.value))
+
+pub list-impl-Bal-a-word_before-within-allowed {𝓁} : list-impl-Bal-a-word_before-within-allowed-goal {𝓁}
+list-impl-Bal-a-word_before-within-allowed known bad =
+    let bal = known.args.self.now in
+    let slot = known.element-value-2.value in
+    let j = known.in-Some-slot_place.field-0 in
+    let inside = all-at (Inside bal.values) bal.slots j slot known.ranges.self-invariant.settled.stands.values
+        (subst (λ xs. get_elem? xs j ≡ Some slot) known.deref-in-Some.ensures.value known.element-value-2.is) in
+    elim bad [
+        inl turned ↦ absurd (omega (turned, inside.0))
+      | inr beyond ↦ absurd (omega (beyond, inside.1, ap length known.as_slice.ensures.value))
+      ]
+
+pub list-impl-Bal-a-info_before-within-ends {𝓁} : list-impl-Bal-a-info_before-within-ends-goal {𝓁}
+list-impl-Bal-a-info_before-within-ends known stands =
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled stands.0 known.args.entry.now stands.1 in
+    (held.1.1.0.0, omega (held.1.1.0.1, ap length known.as_slice.ensures.value))
+
+pub list-impl-Bal-a-info_before-within-2-ends {𝓁} : list-impl-Bal-a-info_before-within-2-ends-goal {𝓁}
+list-impl-Bal-a-info_before-within-2-ends known stands =
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled stands.0 known.args.entry.now stands.1 in
+    (held.1.1.1.0.0, omega (held.1.1.1.0.1, ap length known.as_slice-2.ensures.value))
+
+pub list-impl-Bal-a-info_before-within-3-ends {𝓁} : list-impl-Bal-a-info_before-within-3-ends-goal {𝓁}
+list-impl-Bal-a-info_before-within-3-ends known stands =
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled stands.0 known.args.entry.now stands.1 in
+    (held.1.1.1.1.0, omega (held.1.1.1.1.1, ap length known.as_slice-3.ensures.value))
+
+pub list-impl-Bal-a-account_before-check_bound-allowed {𝓁} : list-impl-Bal-a-account_before-check_bound-allowed-goal {𝓁}
+list-impl-Bal-a-account_before-check_bound-allowed known over =
+    let at = known.in-Some.field-0 in
+    let (other, found, _) = known.place.ensures.found at known.in-Some.is in
+    absurd (omega (over, at-inside known.args.self.now.accounts at other found, ap length known.deref.ensures.value))
+
+pub list-impl-Bal-a-account_before-info_before-allowed {𝓁} : list-impl-Bal-a-account_before-info_before-allowed-goal {𝓁}
+list-impl-Bal-a-account_before-info_before-allowed known bad =
+    let at = known.in-Some.field-0 in
+    let entry = known.element-value.value in
+    absurd (bad at (subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is))
+
+pub list-impl-Bal-a-info_before-within-allowed {𝓁} : list-impl-Bal-a-info_before-within-allowed-goal {𝓁}
+list-impl-Bal-a-info_before-within-allowed known bad at there =
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled at known.args.entry.now there in
+    elim bad [
+        inl turned ↦ omega (turned, held.1.1.0.0)
+      | inr beyond ↦ omega (beyond, held.1.1.0.1, ap length known.as_slice.ensures.value)
+      ]
+
+pub list-impl-Bal-a-info_before-within-2-allowed {𝓁} : list-impl-Bal-a-info_before-within-2-allowed-goal {𝓁}
+list-impl-Bal-a-info_before-within-2-allowed known bad at there =
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled at known.args.entry.now there in
+    elim bad [
+        inl turned ↦ omega (turned, held.1.1.1.0.0)
+      | inr beyond ↦ omega (beyond, held.1.1.1.0.1, ap length known.as_slice-2.ensures.value)
+      ]
+
+pub list-impl-Bal-a-info_before-within-3-allowed {𝓁} : list-impl-Bal-a-info_before-within-3-allowed-goal {𝓁}
+list-impl-Bal-a-info_before-within-3-allowed known bad at there =
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled at known.args.entry.now there in
+    elim bad [
+        inl turned ↦ omega (turned, held.1.1.1.1.0)
+      | inr beyond ↦ omega (beyond, held.1.1.1.1.1, ap length known.as_slice-3.ensures.value)
+      ]
+
+pub list-impl-Bal-a-code_of-returns-clause-there {𝓁} : list-impl-Bal-a-code_of-returns-clause-there-goal {𝓁}
+list-impl-Bal-a-code_of-returns-clause-there known code found =
+    let codes = known.args.entry.now.codes in
+    let here : get_elem? known.within-codes.result.now known.args.at ≡ Some code =
+        ap (λ l. get_elem? l known.args.at) (known.within-codes.ensures.value ∙ ap (part codes.from codes.to) known.as_slice.ensures.value) ∙ found in
+    elim known.if-at-len.branch [
+        inl way ↦ way.value-is ∙ ap (λ (c : Code). Some (c.index, c.hash, c.bytes)) (some-injective _ _ (sym way.element-codes.is ∙ here))
+      | inr way ↦ (let past : length known.within-codes.result.now ≤ known.args.at = omega (way.if-at-len.is, known.len.ensures.value) in
+          absurd (grind only (here, get_elem?-eq-none known.within-codes.result.now past)))
+      ]

@@ -1,0 +1,53 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Apart, IsAccount, IsSlot, Rises, Slot, Slots, account_item, change_item, code_item, coded, each, indices, items, mapped, num, slot_item
+from Rattle.bal.specs.Lemmas.Fitting use AllPlain, Plain, each-plain, plain-num
+from Rattle.bal.specs.Lemmas.Items use
+    bytes-same, change-plain, change-single, code-plain, code-single, each-same, head-same, list-same, num-same, slot-plain, slot-single, tail-same
+from Rattle.rlp.specs use Item, Items, all_bytes, bytes, cons, joined, list, nil, rlp
+from RattleGenerated.Prelude use List, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, sym, ◌∙◌
+
+pub account-plain : (last : ℕ) (it : Account) → IsAccount last it → Plain (account_item it)
+account-plain last it is = (
+    is.address.0,
+    (each-plain slot_item (IsSlot last) (slot-plain last) it.slots is.slots,
+    (each-plain num (λ key. key < 2 ^ 256) (λ x _. plain-num x) it.reads is.reads,
+    (each-plain change_item (λ change. change.1 < 2 ^ 256) (λ x _. change-plain x) it.balances is.balance_values,
+    (each-plain change_item (λ change. change.1 < 2 ^ 64) (λ x _. change-plain x) it.nonces is.nonce_values,
+    (each-plain code_item (λ change. all_bytes change.1) (λ x is_code. code-plain x is_code) it.codes is.code_values,
+    tt))))))
+
+abbrev built : List ℕ → List Slot → List ℕ → List (ℕ × ℕ) → List (ℕ × ℕ) → List (ℕ × List ℕ) → Account
+built address slots reads balances nonces codes = record {
+  address = address; slots = slots; reads = reads; balances = balances; nonces = nonces; codes = codes;
+}
+
+pub account-single : (last : ℕ) (x y : Account) → IsAccount last x → IsAccount last y → account_item x ≡ account_item y → x ≡ y
+account-single last x y left right same =
+    let m0 = list-same same in
+    let m1 = tail-same m0 in
+    let m2 = tail-same m1 in
+    let m3 = tail-same m2 in
+    let m4 = tail-same m3 in
+    let m5 = tail-same m4 in
+    let address : x.address ≡ y.address = bytes-same (head-same m0) in
+    let slots : x.slots ≡ y.slots =
+        each-same slot_item (IsSlot last) (slot-single last) x.slots y.slots left.slots right.slots (list-same (head-same m1)) in
+    let reads : x.reads ≡ y.reads =
+        each-same num (λ key. key < 2 ^ 256) (λ a b _ _ e. num-same e) x.reads y.reads left.reads right.reads (list-same (head-same m2)) in
+    let balances : x.balances ≡ y.balances =
+        each-same change_item (λ change. change.1 < 2 ^ 256) (λ a b _ _ e. change-single a b e) x.balances y.balances left.balance_values right.balance_values
+            (list-same (head-same m3)) in
+    let nonces : x.nonces ≡ y.nonces =
+        each-same change_item (λ change. change.1 < 2 ^ 64) (λ a b _ _ e. change-single a b e) x.nonces y.nonces left.nonce_values right.nonce_values
+            (list-same (head-same m4)) in
+    let codes : x.codes ≡ y.codes =
+        each-same code_item (λ change. all_bytes change.1) (λ a b _ _ e. code-single a b e) x.codes y.codes left.code_values right.code_values
+            (list-same (head-same m5)) in
+    ap (λ v. built v x.slots x.reads x.balances x.nonces x.codes) address
+    ∙ (ap (λ v. built y.address v x.reads x.balances x.nonces x.codes) slots
+    ∙ (ap (λ v. built y.address y.slots v x.balances x.nonces x.codes) reads
+    ∙ (ap (λ v. built y.address y.slots y.reads v x.nonces x.codes) balances
+    ∙ (ap (λ v. built y.address y.slots y.reads y.balances v x.codes) nonces
+    ∙ ap (λ v. built y.address y.slots y.reads y.balances y.nonces v) codes))))

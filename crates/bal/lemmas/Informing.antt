@@ -1,0 +1,120 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, Hashed, Info, Rises, before, code_shown, empty_info, given, indices, info_after, info_before, latest, mapped, no_code, over,
+    pair_shown, silent, some_info, word_shown
+from Rattle.bal.specs.Lemmas.Answers use last-shown
+from Rattle.bal.specs.Lemmas.Rising use mapped-mapped
+from Rattle.bal.types use list-Code as Code
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.keccak.specs use keccak
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, refl, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a search in the changes that the code holds finds, in the terms of the list.
+pub word-last : (index : ℕ) (cut now : List (ℕ × U256)) (found : Option U256) → now ≡ cut → Rises 0 (indices (mapped word_shown cut))
+    → (Rises 0 (indices now) → found ≡ latest (before index now)) → given value found ≡ latest (before index (mapped word_shown cut))
+word-last index cut now found same rises is =
+    let own : Rises 0 (indices now) =
+        subst (λ xs. Rises 0 (indices xs)) (sym same) (subst (Rises 0) (mapped-mapped (λ (c : ℕ × ℕ). c.0) word_shown cut) rises) in
+    ap (given value) (is own ∙ ap (λ xs. latest (before index xs)) same) ∙ sym (last-shown value index cut)
+
+pairs-same : (xs : List (ℕ × ℕ)) → mapped pair_shown xs ≡ xs
+pairs-same [] = refl
+pairs-same (x ∷ xs) = ap (λ ys. x ∷ ys) (pairs-same xs)
+
+pub nonce-last : (index : ℕ) (cut now : List (ℕ × ℕ)) (found : Option ℕ) → now ≡ cut → Rises 0 (indices (mapped pair_shown cut))
+    → (Rises 0 (indices now) → found ≡ latest (before index now)) → found ≡ latest (before index (mapped pair_shown cut))
+nonce-last index cut now found same rises is =
+    let shown : now ≡ mapped pair_shown cut = same ∙ sym (pairs-same cut) in
+    is (subst (λ xs. Rises 0 (indices xs)) (sym shown) rises) ∙ ap (λ xs. latest (before index xs)) shown
+
+pub code-last : (index : ℕ) (cut now : List Code) (found : Option (List ℕ)) → now ≡ cut → All Hashed cut
+    → Rises 0 (indices (mapped code_shown cut))
+    → (All Hashed now → Rises 0 (indices (mapped code_shown now)) → found ≡ given keccak (latest (before index (mapped code_shown now))))
+    → found ≡ given keccak (latest (before index (mapped code_shown cut)))
+code-last index cut now found same hashed rises is =
+    is (subst (All Hashed) (sym same) hashed) (subst (λ xs. Rises 0 (indices (mapped code_shown xs))) (sym same) rises)
+    ∙ ap (λ xs. given keccak (latest (before index (mapped code_shown xs)))) same
+
+some-none : {X : Type 0} (x : X) → Some x ≡ None → ⊥
+some-none x same = absurd (grind only same)
+
+apart : false ≡ true → ⊥
+apart same = absurd (grind only same)
+
+silent-none : {X : Type 0} (xs : List (ℕ × X)) → latest xs ≡ None → silent xs ≡ true
+silent-none [] _ = refl
+silent-none (x ∷ []) is = absurd (some-none x.1 is)
+silent-none (x ∷ y ∷ xs) is = absurd (apart (silent-none (y ∷ xs) is))
+
+silent-some : {X : Type 0} (xs : List (ℕ × X)) (x : X) → latest xs ≡ Some x → silent xs ≡ false
+silent-some [] x is = absurd (some-none x (sym is))
+silent-some (y ∷ xs) x is = refl
+
+given-none : {X Y : Type 0} (f : X → Y) (o : Option X) → given f o ≡ None → o ≡ None
+given-none f None _ = refl
+given-none f (Some x) is = absurd (some-none (f x) is)
+
+-- What `is_none` says of a search says it of the changes.
+pub quiet : {X Y : Type 0} (f : X → Y) (found : Option X) (xs : List (ℕ × Y)) → given f found ≡ latest xs
+    → (elim found [ Some _ ↦ false | None ↦ true ]) ≡ true → silent xs ≡ true
+quiet f None xs same _ = silent-none xs (sym same)
+quiet f (Some x) xs same is = absurd (apart is)
+
+pub loud : {X Y : Type 0} (f : X → Y) (found : Option X) (xs : List (ℕ × Y)) → given f found ≡ latest xs
+    → (elim found [ Some _ ↦ false | None ↦ true ]) ≡ false → silent xs ≡ false
+loud f None xs same is = absurd (apart (sym is))
+loud f (Some x) xs same is = silent-some xs (f x) (sym same)
+
+pub quiet-code : (found : Option (List ℕ)) (xs : List (ℕ × List ℕ)) → found ≡ given keccak (latest xs)
+    → (elim found [ Some _ ↦ false | None ↦ true ]) ≡ true → silent xs ≡ true
+quiet-code None xs same _ = silent-none xs (given-none keccak (latest xs) (sym same))
+quiet-code (Some x) xs same is = absurd (apart is)
+
+pub loud-code : (found : Option (List ℕ)) (xs : List (ℕ × List ℕ)) → found ≡ given keccak (latest xs)
+    → (elim found [ Some _ ↦ false | None ↦ true ]) ≡ false → silent xs ≡ false
+loud-code None xs same is = absurd (apart (sym is))
+loud-code (Some x) xs same is = by (latest xs) refl
+  where
+    by : (l : Option (List ℕ)) → latest xs ≡ l → silent xs ≡ false
+    by None none = absurd (some-none x (same ∙ ap (given keccak) none))
+    by (Some y) found = silent-some xs y found
+
+all-three : (a b c : Bool) → a ≡ true → b ≡ true → c ≡ true → (a && (b && c)) ≡ true
+all-three a b c one two three = ap (λ t. t && (b && c)) one ∙ (ap (λ t. t && c) two ∙ three)
+
+one-not : (a b c : Bool) → (a ≡ false) ⊎ ((b ≡ false) ⊎ (c ≡ false)) → (a && (b && c)) ≡ false
+one-not false b c _ = refl
+one-not true false c _ = refl
+one-not true true false _ = refl
+one-not true true true (inl is) = absurd (apart (sym is))
+one-not true true true (inr (inl is)) = absurd (apart (sym is))
+one-not true true true (inr (inr is)) = absurd (apart (sym is))
+
+mod _ (index : ℕ) (it : Account) (base : Option Info) where
+  pub unchanged : silent (before index it.balances) ≡ true → silent (before index it.nonces) ≡ true → silent (before index it.codes) ≡ true
+      → info_before index (Some it) base ≡ base
+  unchanged one two three =
+      ap (λ t. cond t base (some_info (info_after index it (over base empty_info)))) (all-three _ _ _ one two three)
+
+  pub changed : (silent (before index it.balances) ≡ false) ⊎ ((silent (before index it.nonces) ≡ false) ⊎ (silent (before index it.codes) ≡ false))
+      → info_before index (Some it) base ≡ some_info (info_after index it (over base empty_info))
+  changed some =
+      ap (λ t. cond t base (some_info (info_after index it (over base empty_info)))) (one-not _ _ _ some)
+
+-- The value after a search: what it found, or what was there.
+pub chosen : {X Y : Type 0} (f : X → Y) (found : Option X) (l : Option Y) (was now : Y) → given f found ≡ l
+    → ((x : X) × (found ≡ Some x) × (now ≡ f x)) ⊎ ((found ≡ None) × (now ≡ was)) → over l was ≡ now
+chosen f found l was now same (inl it) = ap (λ o. over o was) (sym same ∙ ap (given f) it.1) ∙ sym it.2
+chosen f found l was now same (inr it) = ap (λ o. over o was) (sym same ∙ ap (given f) it.0) ∙ sym it.1
+
+pub gone : (it : Info) → it.nonce ≡ 0 → eqb it.balance 0 ≡ true → list_eq eqb it.code_hash no_code ≡ true → some_info it ≡ None
+gone it one two three =
+    ap (λ t. cond t None (Some it)) (all-three (eqb it.nonce 0) _ _ (ap (λ n. eqb n 0) one) two three)
+
+pub stays : (it : Info) → (eqb it.nonce 0 ≡ false) ⊎ ((eqb it.balance 0 ≡ false) ⊎ (list_eq eqb it.code_hash no_code ≡ false))
+    → some_info it ≡ Some it
+stays it some = ap (λ t. cond t None (Some it)) (one-not _ _ _ some)

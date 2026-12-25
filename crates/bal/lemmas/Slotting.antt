@@ -1,0 +1,264 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    All, Gained, GainedSlots, Inside, IsSlot, Kept, Never, Rises, Slot, Slots, SomeSlots, Took, Walk, Words, ceiling, change_item, coded, each, get_elem?,
+    indices, keys, mapped, num, part, ranged, rest, slot_indices, slot_item, slot_shown, tally, word_shown
+from Rattle.bal.specs.Lemmas.Cursors use nothing-left, open-ahead, opened, pair-took, step-ahead
+from Rattle.bal.specs.Lemmas.Entering use coded-ahead
+from Rattle.bal.specs.Lemmas.Fitting use Plain, each-plain, plain-num, took-kept
+from Rattle.bal.specs.Lemmas.Growing use all-ap, at_later, ceiling-last, mapped-same, part-kept, part-new
+from Rattle.bal.specs.Lemmas.Items use change-plain, change-single, each-long, num-same, slot-plain, slot-single
+from Rattle.bal.specs.Lemmas.Rising use ceiling-snoc, length-mapped, mapped-append, mapped-mapped, rises-ahead, rises-snoc, slot_indices-append, tally-append
+from Rattle.bal.specs.Lemmas.Walks use all-append, walk-ahead, walk-done, walk-init, walk-next
+from Rattle.bal.types use list-Range as Range, list-SlotEntry as SlotEntry
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.rlp.specs.Lemmas.Unique use rlp-some
+from Rattle.rlp.specs use Reading, cons, joined, list, nil, rlp, sequence
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, inl, inr, length, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop_left, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The loop that reads the slots of an account.
+mod _ (last : ℕ) where
+  pub record Slotting (payload : List ℕ) (slots0 : List SlotEntry) (values0 : List (ℕ × U256)) (counters0 : List ℕ) (items0 : ℕ)
+      (now : Reading) (slots : List SlotEntry) (values : List (ℕ × U256)) (counters : List ℕ) (items : ℕ) : Type 0 where
+    pub added : List SlotEntry
+    pub changes : List (ℕ × U256)
+    pub grown : slots ≡ slots0 ++ added
+    pub written : values ≡ values0 ++ changes
+    pub inside : All (Inside values) added
+    pub walk : Walk slot_item (IsSlot last) payload now (mapped (slot_shown values) added)
+    pub rises : Rises 0 (keys (mapped (slot_shown values) added))
+    pub counted : counters ≡ tally counters0 (slot_indices (mapped (slot_shown values) added))
+    pub held : items ≡ items0 + length added
+    pub room : length slots + length values + length (rest now) ≤ length slots0 + length values0 + length payload
+
+  pub slotting-init : (payload : List ℕ) (slots : List SlotEntry) (values : List (ℕ × U256)) (counters : List ℕ) (items : ℕ) (now : Reading)
+      → now.payload ≡ payload → now.at ≡ 0 → length payload < 2 ^ 63 → Slotting payload slots values counters items now slots values counters items
+  slotting-init payload slots values counters items now same start small = record {
+    added = [];
+    changes = [];
+    grown = sym (append-nil slots);
+    written = sym (append-nil values);
+    inside = tt;
+    walk = walk-init slot_item (IsSlot last) (slot-plain last) (slot-single last) payload now
+        (opened now start ∙ ap (λ p. record { payload = p; at = 0 }) same) small;
+    rises = tt;
+    counted = refl;
+    held = omega;
+    room = omega (length-drop now.at now.payload, ap length same);
+  }
+
+  shown-kept : (values more : List (ℕ × U256)) (slots : List SlotEntry) → All (Inside values) slots
+      → mapped (slot_shown (values ++ more)) slots ≡ mapped (slot_shown values) slots
+  shown-kept values more slots inside =
+      mapped-same (slot_shown (values ++ more)) (slot_shown values) (Inside values)
+          (λ slot is. ap (λ xs. record { key = value slot.key; changes = mapped word_shown xs })
+              (part-kept slot.values.from slot.values.to values more is.0 is.1)) slots inside
+
+  -- A slot was read whole: its key, then its changes, which are the new end of `values`.
+  pub slotting-next : (payload : List ℕ) (slots0 : List SlotEntry) (values0 : List (ℕ × U256)) (counters0 : List ℕ) (items0 : ℕ)
+      (now next : Reading) (slots : List SlotEntry) (values more : List (ℕ × U256)) (counters : List ℕ) (items : ℕ) (key : U256)
+      → Slotting payload slots0 values0 counters0 items0 now slots values counters items → now.at < length now.payload
+      → value key < 2 ^ 256 → Words last (mapped word_shown more) → more ≢ []
+      → ceiling 0 (keys (mapped (slot_shown values) (drop (length slots0) slots))) ≤ value key
+      → Took (rlp (slot_item (record { key = value key; changes = mapped word_shown more }))) now next
+      → Slotting payload slots0 values0 counters0 items0 next
+          (slots ++ [ record { key = key; values = record { from = length values; to = length (values ++ more) } } ])
+          (values ++ more) (tally counters (indices more)) (items + 1)
+  slotting-next payload slots0 values0 counters0 items0 now next slots values more counters items key it left small words some late took =
+      let entry : SlotEntry = record { key = key; values = record { from = length values; to = length (values ++ more) } } in
+      let slot : Slot = record { key = value key; changes = mapped word_shown more } in
+      let shows : slot_shown (values ++ more) entry ≡ slot =
+          ap (λ xs. record { key = value key; changes = mapped word_shown xs }) (part-new values more) in
+      let is_slot : IsSlot last slot = record { key = small; timed = words.0; values = words.1; some = filled more some } in
+      let old_same = shown-kept values more it.added it.inside in
+      let list_is : mapped (slot_shown (values ++ more)) (it.added ++ [ entry ]) ≡ mapped (slot_shown values) it.added ++ [ slot ] =
+          mapped-append (slot_shown (values ++ more)) it.added [ entry ] ∙ (ap (λ xs. xs ++ [ slot_shown (values ++ more) entry ]) old_same
+          ∙ ap (λ x. mapped (slot_shown values) it.added ++ [ x ]) shows) in
+      let keys_is : keys (mapped (slot_shown (values ++ more)) (it.added ++ [ entry ])) ≡ keys (mapped (slot_shown values) it.added) ++ [ value key ] =
+          ap keys list_is ∙ mapped-append (λ (s : Slot). s.key) (mapped (slot_shown values) it.added) [ slot ] in
+      let tail_is : drop (length slots0) slots ≡ it.added = ap (drop (length slots0)) it.grown ∙ drop_left slots0 it.added in
+      let one_is : slot_indices [ slot ] ≡ indices more =
+          append-nil (indices (mapped word_shown more)) ∙ mapped-mapped (λ (change : ℕ × ℕ). change.0) word_shown more in
+      let indices_is : slot_indices (mapped (slot_shown (values ++ more)) (it.added ++ [ entry ]))
+              ≡ slot_indices (mapped (slot_shown values) it.added) ++ indices more =
+          ap slot_indices list_is ∙ (slot_indices-append (mapped (slot_shown values) it.added) [ slot ]
+          ∙ ap (λ xs. slot_indices (mapped (slot_shown values) it.added) ++ xs) one_is) in
+      let size : length (values ++ more) ≡ length values + length more = length-append values more in
+      record {
+        added = it.added ++ [ entry ];
+        changes = it.changes ++ more;
+        grown = ap (λ xs. xs ++ [ entry ]) it.grown ∙ append_assoc slots0 it.added [ entry ];
+        written = ap (λ xs. xs ++ more) it.written ∙ append_assoc values0 it.changes more;
+        inside = all-append (Inside (values ++ more)) it.added [ entry ]
+            (all-ap (Inside values) (Inside (values ++ more)) (λ s is. (is.0, omega (is.1, size))) it.added it.inside)
+            ((omega size, omega), tt);
+        walk = subst (Walk slot_item (IsSlot last) payload next) (sym list_is)
+            (walk-next slot_item (IsSlot last) (slot-plain last) (slot-single last) payload now next (mapped (slot_shown values) it.added) slot
+                it.walk left is_slot took);
+        rises = subst (Rises 0) (sym keys_is)
+            (rises-snoc 0 (keys (mapped (slot_shown values) it.added)) (value key) it.rises
+                (subst (λ xs. ceiling 0 (keys (mapped (slot_shown values) xs)) ≤ value key) tail_is late));
+        counted = ap (λ c. tally c (indices more)) it.counted
+            ∙ (sym (tally-append counters0 (slot_indices (mapped (slot_shown values) it.added)) (indices more))
+            ∙ ap (tally counters0) (sym indices_is));
+        held = omega (it.held, length-append it.added [ entry ]);
+        room = omega (it.room, size, ap length took.before, length-append (rlp (slot_item slot)) (rest next), length-append slots [ entry ],
+            words-long (value key) more);
+      }
+    where
+      filled : (xs : List (ℕ × U256)) → xs ≢ [] → mapped word_shown xs ≢ []
+      filled [] none = absurd (none refl)
+      filled (x ∷ xs) _ = λ same. absurd (omega (ap length same))
+      words-long : (k : ℕ) (xs : List (ℕ × U256))
+          → 1 + length xs ≤ length (rlp (slot_item (record { key = k; changes = mapped word_shown xs })))
+      words-long k xs =
+          let bytes = joined (each change_item (mapped word_shown xs)) in
+          let behind = rlp (list (each change_item (mapped word_shown xs))) ++ [] in
+          omega (each-long change_item (mapped word_shown xs), length-mapped word_shown xs, payload-inside true bytes,
+              length-append (rlp (list (each change_item (mapped word_shown xs)))) [], length-append (rlp (num k)) behind,
+              payload-inside true (rlp (num k) ++ behind), rlp-some (num k))
+
+  -- What the last key asks of the next one.
+  pub last-key : (values : List (ℕ × U256)) (slots0 slots : List SlotEntry) (i : ℕ) (slot : SlotEntry) → length slots0 ≤ i → suc i ≡ length slots
+      → get_elem? slots i ≡ Some slot → ceiling 0 (keys (mapped (slot_shown values) (drop (length slots0) slots))) ≡ suc (value slot.key)
+  last-key values slots0 slots i slot behind size at =
+      ap (ceiling 0) (mapped-mapped (λ (s : Slot). s.key) (slot_shown values) (drop (length slots0) slots))
+      ∙ ceiling-last (λ (s : SlotEntry). value s.key) 0 (drop (length slots0) slots) (i - length slots0) slot
+          (omega (length-drop (length slots0) slots, behind, size))
+          (at_later (length slots0) i slots behind ∙ at)
+
+  pub slotting-done : (payload : List ℕ) (slots0 : List SlotEntry) (values0 : List (ℕ × U256)) (counters0 : List ℕ) (items0 : ℕ)
+      (old new now : Reading) (slots : List SlotEntry) (values : List (ℕ × U256)) (counters : List ℕ) (items : ℕ)
+      → Slotting payload slots0 values0 counters0 items0 now slots values counters items → length now.payload ≤ now.at
+      → Took (sequence payload) old new
+      → GainedSlots last old new slots0 slots values0 values
+          × (counters ≡ tally counters0 (slot_indices (mapped (slot_shown values) (drop (length slots0) slots))))
+  slotting-done payload slots0 values0 counters0 items0 old new now slots values counters items it ended took =
+      let whole : payload ≡ joined (each slot_item (mapped (slot_shown values) it.added)) =
+          walk-done slot_item (IsSlot last) (slot-plain last) (slot-single last) payload now (mapped (slot_shown values) it.added) it.walk ended in
+      let same : drop (length slots0) slots ≡ it.added = ap (drop (length slots0)) it.grown ∙ drop_left slots0 it.added in
+      (record {
+        added = it.added;
+        changes = it.changes;
+        grown = it.grown;
+        written = it.written;
+        inside = it.inside;
+        room = omega (it.room, ap length took.before, length-append (sequence payload) (rest new), payload-inside true payload);
+        good = (it.walk.good, it.rises);
+        took = subst (λ p. Took (sequence p) old new) whole took;
+      }, it.counted ∙ ap (λ xs. tally counters0 (slot_indices (mapped (slot_shown values) xs))) (sym same))
+
+  -- What a good list has at the place of the cursor.
+  pub record ExpectedSlot (now : Reading) (low held most : ℕ) : Type 0 where
+    pub slot : Slot
+    pub more : List ℕ
+    pub is : IsSlot last slot
+    pub late : low ≤ slot.key
+    pub few : held + 1 ≤ most
+    pub bytes : rest now ≡ rlp (slot_item slot) ++ more
+
+  pub slotting-ahead : (payload : List ℕ) (slots0 : List SlotEntry) (values0 : List (ℕ × U256)) (counters0 : List ℕ) (items0 most : ℕ)
+      (old new start now : Reading) (slots : List SlotEntry) (values : List (ℕ × U256)) (counters : List ℕ) (items : ℕ)
+      → start.payload ≡ payload
+      → Slotting payload slots0 values0 counters0 items0 now slots values counters items → now.at < length now.payload
+      → Kept old → start.at ≡ 0 → Took (sequence payload) old new
+      → (xs : List Slot) (more : List ℕ) → SomeSlots last items0 most xs → rest old ≡ coded slot_item xs ++ more
+      → ExpectedSlot now (ceiling 0 (keys (mapped (slot_shown values) (drop (length slots0) slots)))) items most
+  slotting-ahead payload slots0 values0 counters0 items0 most old new start now slots values counters items same it left kept zero-at took xs more good bytes =
+      let took_start : Took (sequence start.payload) old new = subst (λ p. Took (sequence p) old new) (sym same) took in
+      let whole = open-ahead old new start (each slot_item xs) more kept zero-at took_start bytes in
+      let done = mapped (slot_shown values) it.added in
+      let ahead = walk-ahead slot_item (IsSlot last) (slot-plain last) (slot-single last) payload now done it.walk left xs good.0.0 (sym same ∙ whole.0) in
+      let split : keys xs ≡ keys done ++ (ahead.0.key ∷ keys ahead.1) =
+          ap keys ahead.2 ∙ mapped-append (λ (s : Slot). s.key) done (ahead.0 ∷ ahead.1) in
+      let tail_is : drop (length slots0) slots ≡ it.added = ap (drop (length slots0)) it.grown ∙ drop_left slots0 it.added in
+      record {
+        slot = ahead.0;
+        more = joined (each slot_item ahead.1);
+        is = ahead.3;
+        late = subst (λ ys. ceiling 0 (keys (mapped (slot_shown values) ys)) ≤ ahead.0.key) (sym tail_is)
+            (rises-ahead 0 (keys done) ahead.0.key (keys ahead.1) (subst (Rises 0) split good.0.1));
+        few = omega (good.1, it.held, ap length ahead.2, length-append done (ahead.0 ∷ ahead.1), length-mapped (slot_shown values) it.added);
+        bytes = ahead.5;
+      }
+
+  -- The places where the reading of one slot can stop, and why a good list cannot be there.
+  mod _ (now next i0 : Reading) (low held most : ℕ) (kept : Kept now) (want : ExpectedSlot now low held most) where
+    pub no-pair : Never sequence (λ _. ⊤) now → ⊥
+    no-pair never = never (joined (cons (num want.slot.key) (cons (list (each change_item want.slot.changes)) nil))) want.more tt want.bytes
+
+    mod _ (start : i0.at ≡ 0) (small : length i0.payload < 2 ^ 63) (took : Took (sequence i0.payload) now next) where
+      first-bytes : rest i0 ≡ rlp (num want.slot.key) ++ (coded change_item want.slot.changes ++ [])
+      first-bytes = (open-ahead now next i0 (cons (num want.slot.key) (cons (list (each change_item want.slot.changes)) nil)) want.more kept start took
+          want.bytes).1
+
+      i0-kept : Kept i0
+      i0-kept = (omega start, small)
+
+      pub no-key : Never (λ n. rlp (num n)) (λ n. n < 2 ^ 256) i0 → ⊥
+      no-key never = never want.slot.key (coded change_item want.slot.changes ++ []) want.is.key first-bytes
+
+      mod _ (i1 : Reading) (key : ℕ) (first : Took (rlp (num key)) i0 i1) where
+        key-ahead : (num key ≡ num want.slot.key) × (rest i1 ≡ coded change_item want.slot.changes ++ [])
+        key-ahead = step-ahead i0 i1 (num key) (num want.slot.key) (coded change_item want.slot.changes ++ []) i0-kept
+            (plain-num key) (plain-num want.slot.key) first first-bytes
+
+        pub above : low ≤ key
+        above = subst (λ k. low ≤ k) (sym (num-same key-ahead.0)) want.late
+
+        pub i1-kept : Kept i1
+        i1-kept = took-kept i0-kept first
+
+        pub no-changes : Never (coded change_item) (Words last) i1 → ⊥
+        no-changes never = never want.slot.changes [] (want.is.timed, want.is.values) key-ahead.1
+
+        mod _ (i2 : Reading) (old new : List (ℕ × U256)) (words : Gained word_shown change_item (Words last) i1 i2 old new) where
+          changes-ahead : (mapped word_shown words.added ≡ want.slot.changes) × (rest i2 ≡ [])
+          changes-ahead = coded-ahead change_item (λ change. change.1 < 2 ^ 256) (λ x _. change-plain x) (λ x y _ _ same. change-single x y same)
+              i1 i2 (mapped word_shown words.added) want.slot.changes [] i1-kept words.good.1 want.is.values words.took key-ahead.1
+
+          pub no-end : i2.at < length i2.payload → ⊥
+          no-end more = nothing-left i2 changes-ahead.1 more
+
+          pub no-empty : length new ≡ length old → ⊥
+          no-empty same = want.is.some (sym changes-ahead.0 ∙ none words.added (omega (same, ap length words.grown, length-append old words.added)))
+            where
+              none : (xs : List (ℕ × U256)) → length xs ≡ 0 → mapped word_shown xs ≡ []
+              none [] _ = refl
+              none (x ∷ xs) some = absurd (omega some)
+
+  -- One slot was read, part by part.
+  pub slotting-read : (payload : List ℕ) (slots0 : List SlotEntry) (values0 : List (ℕ × U256)) (counters0 : List ℕ) (items0 : ℕ)
+      (now next i0 i1 i2 : Reading) (slots : List SlotEntry) (values values1 : List (ℕ × U256)) (counters counters1 : List ℕ) (items : ℕ)
+      (key : U256) (range : Range)
+      → Slotting payload slots0 values0 counters0 items0 now slots values counters items → now.at < length now.payload
+      → i0.at ≡ 0 → Took (sequence i0.payload) now next → value key < 2 ^ 256 → Took (rlp (num (value key))) i0 i1
+      → (words : Gained word_shown change_item (Words last) i1 i2 values values1) → length i2.payload ≤ i2.at → length values1 ≢ length values
+      → ceiling 0 (keys (mapped (slot_shown values) (drop (length slots0) slots))) ≤ value key
+      → counters1 ≡ tally counters (indices (drop (length values) values1)) → length values0 + length payload < 2 ^ 32
+      → (length values < 2 ^ 32 → length values1 < 2 ^ 32 → range ≡ ranged (length values) (length values1))
+      → Slotting payload slots0 values0 counters0 items0 next (slots ++ [ record { key = key; values = range } ]) values1 counters1 (items + 1)
+  slotting-read payload slots0 values0 counters0 items0 now next i0 i1 i2 slots values values1 counters counters1 items key range
+          it left start took small first words ended some late counted room is_range =
+      let more = words.added in
+      let entry : ℕ → SlotEntry = λ to. record { key = key; values = ranged (length values) to } in
+      let filled : more ≢ [] = λ none. some (ap length words.grown ∙ (ap (λ xs. length (values ++ xs)) none ∙ ap length (append-nil values))) in
+      let base = slotting-next payload slots0 values0 counters0 items0 now next slots values more counters items key it left small words.good filled late
+          (pair-took (num (value key)) (list (each change_item (mapped word_shown more))) now next i0 i1 i2 start took first words.took ended) in
+      let grown : Slotting payload slots0 values0 counters0 items0 next (slots ++ [ entry (length values1) ]) values1 (tally counters (indices more)) (items + 1) =
+          subst (λ v. Slotting payload slots0 values0 counters0 items0 next (slots ++ [ entry (length v) ]) v (tally counters (indices more)) (items + 1))
+              (sym words.grown) base in
+      let sizes = grown.room in
+      let added = ap length it.grown ∙ length-append slots0 it.added in
+      let one = length-append slots [ entry (length values1) ] in
+      let longer = ap length words.grown ∙ length-append values more in
+      let r : range ≡ ranged (length values) (length values1) = is_range (omega (sizes, added, one, longer, room)) (omega (sizes, added, one, room)) in
+      let c : counters1 ≡ tally counters (indices more) =
+          counted ∙ ap (λ xs. tally counters (indices xs)) (ap (drop (length values)) words.grown ∙ drop_left values more) in
+      subst (λ x. Slotting payload slots0 values0 counters0 items0 next (slots ++ [ record { key = key; values = x } ]) values1 counters1 (items + 1)) (sym r)
+          (subst (λ x. Slotting payload slots0 values0 counters0 items0 next (slots ++ [ entry (length values1) ]) values1 x (items + 1)) (sym c) grown)

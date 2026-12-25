@@ -1,0 +1,198 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.bal.specs use
+    Account, All, GainedAccount, IsAccount, Keeps, Kept, Rises, Stands, Store, Took, Walk, account_indices, account_item, account_shown, behind,
+    ceiling, change_item, code_item, coded, each, get_elem?, indices, items, mapped, num, of_big_endian, place, rest, shown, size, slot_indices, slot_item,
+    tally, wire, written
+from Rattle.bal.specs.Lemmas.Accounts use account-plain, account-single
+from Rattle.bal.specs.Lemmas.Cursors use nothing-left, open-ahead, opened, step-ahead, took-both, whole-took
+from Rattle.bal.specs.Lemmas.Entering use coded-ahead
+from Rattle.bal.specs.Lemmas.Fitting use Plain, rest-small
+from Rattle.bal.specs.Lemmas.Growing use ceiling-last
+from Rattle.bal.specs.Lemmas.Items use bytes-same, each-long, each-same, list-same
+from Rattle.bal.specs.Lemmas.Rising use length-mapped, mapped-append, mapped-mapped, rises-ahead, rises-snoc, tally-append
+from Rattle.bal.specs.Lemmas.Tiling use shown-grown, stands-grown
+from Rattle.bal.specs.Lemmas.Walks use walk-ahead, walk-done, walk-init, walk-next
+from Rattle.bal.types use list-AccountEntry as AccountEntry
+from Rattle.rlp.specs use Reading, all_bytes, bytes, cons, joined, list, nil, rlp, sequence, string
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from RattleGenerated.Prelude use List, Some, [], drop, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub items-append : (xs ys : List Account) → items (xs ++ ys) ≡ items xs + items ys
+items-append [] ys = omega
+items-append (x ∷ xs) ys = omega (items-append xs ys)
+
+pub written-append : (xs ys : List Account) → written (xs ++ ys) ≡ written xs ++ written ys
+written-append [] ys = refl
+written-append (x ∷ xs) ys =
+    ap (λ it. account_indices x ++ it) (written-append xs ys) ∙ sym (append_assoc (account_indices x) (written xs) (written ys))
+
+-- The encoding of an account: its address, then what stands behind.
+pub account-bytes : (it : Account) → rlp (account_item it) ≡ sequence (string it.address ++ behind it)
+account-bytes it =
+    ap (λ xs. sequence (string it.address ++ (coded slot_item it.slots ++ (coded num it.reads
+        ++ (coded change_item it.balances ++ (coded change_item it.nonces ++ xs))))))
+        (append-nil (coded code_item it.codes))
+
+-- The loop that reads the accounts.
+pub record Gathered (last most : ℕ) (payload zeros : List ℕ) (now : Reading) (accounts : List AccountEntry) (store : Store) (weights : List ℕ)
+    (count : ℕ) : Type 0 where
+  pub walk : Walk account_item (IsAccount last) payload now (shown store accounts)
+  pub order : Rises 0 (mapped place accounts)
+  pub stands : Stands accounts store
+  pub counted : weights ≡ tally zeros (written (shown store accounts))
+  pub held : count ≡ items (shown store accounts)
+  pub few : count ≤ most
+  pub room : size store + length (rest now) ≤ length payload
+
+abbrev pub nothing : Store
+nothing = record { slots = []; values = []; reads = []; balances = []; nonces = []; codes = [] }
+
+pub gathered-init : (last most : ℕ) (payload zeros : List ℕ) (now : Reading) → now ≡ record { payload = payload; at = 0 }
+    → length payload < 2 ^ 63 → Gathered last most payload zeros now [] nothing zeros 0
+gathered-init last most payload zeros now is small = record {
+  walk = walk-init account_item (IsAccount last) (account-plain last) (account-single last) payload now is small;
+  order = tt;
+  stands = record { slots = refl; reads = refl; balances = refl; nonces = refl; codes = refl; values = tt };
+  counted = refl;
+  held = refl;
+  few = omega;
+  room = omega (ap length (ap rest is));
+}
+
+mod _ (last most : ℕ) (payload zeros : List ℕ) (now next inner c0 c5 : Reading) (accounts : List AccountEntry) (before after : Store)
+    (weights weights1 : List ℕ) (count count1 : ℕ) (address : List ℕ) (entry : AccountEntry)
+    (it : Gathered last most payload zeros now accounts before weights count) (more : now.at < length now.payload)
+    (start : inner.at ≡ 0) (opens : Took (sequence inner.payload) now next) (named : Took (string address) inner c0)
+    (gained : GainedAccount last c0 c5 address before after entry) where
+  abbrev pub seen : Account
+  seen = account_shown after entry
+
+  seen-named : seen.address ≡ address
+  seen-named = ap (λ (e : AccountEntry). e.address) gained.entry_is
+
+  inner-is : inner.payload ≡ string address ++ behind seen
+  inner-is = whole-took inner c5 start (took-both named gained.took) gained.ended
+
+  took : Took (rlp (account_item seen)) now next
+  took =
+      subst (λ bytes. Took bytes now next)
+          (ap sequence (inner-is ∙ ap (λ a. string a ++ behind seen) (sym seen-named)) ∙ sym (account-bytes seen)) opens
+
+  grown : shown after (accounts ++ [ entry ]) ≡ shown before accounts ++ [ seen ]
+  grown = shown-grown last c0 c5 address before after entry accounts gained it.stands
+
+  pub gathered-next : ceiling 0 (mapped place accounts) ≤ of_big_endian address → weights1 ≡ tally weights (account_indices seen)
+      → count1 ≡ count + (1 + length seen.slots + length seen.reads) → count1 ≤ most
+      → Gathered last most payload zeros next (accounts ++ [ entry ]) after weights1 count1
+  gathered-next late tallied counts few = record {
+    walk = subst (Walk account_item (IsAccount last) payload next) (sym grown)
+        (walk-next account_item (IsAccount last) (account-plain last) (account-single last) payload now next (shown before accounts) seen
+            it.walk more gained.is took);
+    order = subst (Rises 0) (sym (mapped-append place accounts [ entry ]))
+        (rises-snoc 0 (mapped place accounts) (place entry) it.order
+            (subst (λ a. ceiling 0 (mapped place accounts) ≤ of_big_endian a) (sym seen-named) late));
+    stands = stands-grown last c0 c5 address before after entry accounts gained it.stands;
+    counted = tallied ∙ (ap (λ w. tally w (account_indices seen)) it.counted
+        ∙ (sym (tally-append zeros (written (shown before accounts)) (account_indices seen))
+        ∙ ap (tally zeros) (ap (λ xs. written (shown before accounts) ++ xs) (sym (append-nil (account_indices seen)))
+            ∙ (sym (written-append (shown before accounts) [ seen ]) ∙ ap written (sym grown)))));
+    held = omega (counts, it.held, ap items grown, items-append (shown before accounts) [ seen ]);
+    few = few;
+    room = omega (it.room, gained.room, ap length opens.before, length-append (sequence inner.payload) (rest next), payload-inside true inner.payload,
+        ap length named.before, length-append (string address) (rest c0), rest-within);
+  }
+    where
+      rest-within : length (rest inner) ≤ length inner.payload
+      rest-within = omega (ap length (ap (λ at. drop at inner.payload) start))
+
+pub last-place : (accounts : List AccountEntry) (i : ℕ) (entry : AccountEntry) → suc i ≡ length accounts → get_elem? accounts i ≡ Some entry
+    → ceiling 0 (mapped place accounts) ≡ suc (place entry)
+last-place accounts i entry size at = ceiling-last place 0 accounts i entry size at
+
+-- What a list that keeps the rules has at the place of the cursor.
+pub record ExpectedAccount (last most : ℕ) (now : Reading) (low held : ℕ) : Type 0 where
+  pub it : Account
+  pub more : List ℕ
+  pub is : IsAccount last it
+  pub late : low ≤ of_big_endian it.address
+  pub few : held + (1 + length it.slots + length it.reads) ≤ most
+  pub bytes : rest now ≡ rlp (account_item it) ++ more
+
+places : (store : Store) (accounts : List AccountEntry) → mapped (λ (a : Account). of_big_endian a.address) (shown store accounts) ≡ mapped place accounts
+places store accounts = mapped-mapped (λ (a : Account). of_big_endian a.address) (account_shown store) accounts
+
+pub gathered-ahead : (last most : ℕ) (payload zeros : List ℕ) (now : Reading) (accounts : List AccountEntry) (store : Store) (weights : List ℕ) (count : ℕ)
+    → Gathered last most payload zeros now accounts store weights count → now.at < length now.payload
+    → (xs : List Account) → Keeps last most xs → payload ≡ joined (each account_item xs)
+    → ExpectedAccount last most now (ceiling 0 (mapped place accounts)) count
+gathered-ahead last most payload zeros now accounts store weights count it left xs keeps same =
+    let done = shown store accounts in
+    let ahead = walk-ahead account_item (IsAccount last) (account-plain last) (account-single last) payload now done it.walk left xs keeps.each same in
+    let split : mapped (λ (a : Account). of_big_endian a.address) xs
+            ≡ mapped (λ (a : Account). of_big_endian a.address) done ++ (of_big_endian ahead.0.address ∷ mapped (λ (a : Account). of_big_endian a.address) ahead.1) =
+        ap (mapped (λ (a : Account). of_big_endian a.address)) ahead.2
+        ∙ mapped-append (λ (a : Account). of_big_endian a.address) done (ahead.0 ∷ ahead.1) in
+    record {
+      it = ahead.0;
+      more = joined (each account_item ahead.1);
+      is = ahead.3;
+      late = subst (λ ys. ceiling 0 ys ≤ of_big_endian ahead.0.address) (places store accounts)
+          (rises-ahead 0 (mapped (λ (a : Account). of_big_endian a.address) done) (of_big_endian ahead.0.address)
+              (mapped (λ (a : Account). of_big_endian a.address) ahead.1) (subst (Rises 0) split keeps.order));
+      few = omega (keeps.few, ap items ahead.2, items-append done (ahead.0 ∷ ahead.1), it.held);
+      bytes = ahead.5;
+    }
+
+pub gathered-done : (last most : ℕ) (payload zeros : List ℕ) (now : Reading) (accounts : List AccountEntry) (store : Store) (weights : List ℕ) (count : ℕ)
+    → Gathered last most payload zeros now accounts store weights count → length now.payload ≤ now.at
+    → (sequence payload ≡ wire (shown store accounts)) × Keeps last most (shown store accounts)
+gathered-done last most payload zeros now accounts store weights count it ended =
+    (ap sequence (walk-done account_item (IsAccount last) (account-plain last) (account-single last) payload now (shown store accounts) it.walk ended),
+        record {
+          each = it.walk.good;
+          order = subst (Rises 0) (sym (places store accounts)) it.order;
+          few = omega (it.few, it.held);
+        })
+
+-- The places where the reading of one account can stop, and why a list that keeps the rules cannot be there.
+mod _ (last most low held : ℕ) (now next inner : Reading) (kept : Kept now) (want : ExpectedAccount last most now low held)
+    (start : inner.at ≡ 0) (small : length inner.payload < 2 ^ 63) (opens : Took (sequence inner.payload) now next) where
+  inner-bytes : rest inner ≡ string want.it.address ++ behind want.it
+  inner-bytes =
+      let ys = cons (bytes want.it.address) (cons (list (each slot_item want.it.slots)) (cons (list (each num want.it.reads))
+          (cons (list (each change_item want.it.balances)) (cons (list (each change_item want.it.nonces))
+              (cons (list (each code_item want.it.codes)) nil))))) in
+      (open-ahead now next inner ys want.more kept start opens want.bytes).1
+      ∙ ap (λ xs. string want.it.address ++ (coded slot_item want.it.slots ++ (coded num want.it.reads
+          ++ (coded change_item want.it.balances ++ (coded change_item want.it.nonces ++ xs)))))
+          (append-nil (coded code_item want.it.codes))
+
+  pub inner-kept : Kept inner
+  inner-kept = (omega start, small)
+
+  pub no-address : ((more : List ℕ) → rest inner ≡ string want.it.address ++ more → ⊥) → ⊥
+  no-address never = never (behind want.it) inner-bytes
+
+  pub address-same : (c0 : Reading) (address : List ℕ) → all_bytes address → Took (string address) inner c0
+      → (address ≡ want.it.address) × (rest c0 ≡ behind want.it)
+  address-same c0 address each took =
+      let ahead = step-ahead inner c0 (bytes address) (bytes want.it.address) (behind want.it) inner-kept each want.is.address.0 took inner-bytes in
+      (bytes-same ahead.0, ahead.1)
+
+-- A list has one reading only.
+pub one-list : (last most : ℕ) (xs ys : List Account) → Keeps last most xs → Keeps last most ys → length (wire xs) < 2 ^ 63 → wire xs ≡ wire ys → xs ≡ ys
+one-list last most xs ys left right small same =
+    let start : Reading = record { payload = wire xs; at = 0 } in
+    let end : Reading = record { payload = wire xs; at = length (wire xs) } in
+    let none : [] ≡ rest end = sym (drop_of_length-le (wire xs) omega) in
+    (coded-ahead account_item (IsAccount last) (account-plain last) (account-single last) start end xs ys (rest end) (omega, small) left.each right.each
+        (record {
+          before = sym (append-nil (wire xs)) ∙ ap (λ m. wire xs ++ m) none;
+          payload = refl;
+          at = omega;
+          inside = omega;
+        })
+        (same ∙ (sym (append-nil (wire ys)) ∙ ap (λ m. wire ys ++ m) none))).0
