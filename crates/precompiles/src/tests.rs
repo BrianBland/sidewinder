@@ -171,7 +171,10 @@ fn a_set_without_memo_neither_stores_nor_needs_results() {
 #[test]
 fn too_little_gas_is_told_from_a_wrong_input() {
     let set = BasePrecompiles::new(Fork::Jovian);
-    let cases: [(u16, usize, u64); 9] = [
+    let cases: [(u16, usize, u64); 12] = [
+        (0x08, 193, 79000),
+        (0x08, 384 * 500, 45000 + 34000 * 1000),
+        (0x0a, 192, 50000),
         (0x0b, 256, 375),
         (0x0b, 7, 375),
         (0x0c, 160, 12000),

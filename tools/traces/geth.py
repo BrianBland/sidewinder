@@ -177,8 +177,10 @@ def first_difference(ours, theirs, path=""):
 
 
 def beyond_calls(test, fork, post):
-    """Whether debug_traceCall runs another case: an override switches a precompile off, and a call has no limit for execution gas."""
+    """Whether debug_traceCall runs another case: an override switches a precompile off, storage given by one does not make a creation collide, and a call has no limit for execution gas."""
     if any(int(address, 16) <= 0x11 or int(address, 16) == 0x100 for address in test["pre"]):
+        return True
+    if any(held["storage"] and held["code"] == "0x" and number(held["nonce"]) == 0 for held in test["pre"].values()):
         return True
     return fork == "Amsterdam" and number(test["transaction"]["gasLimit"][post["indexes"]["gas"]]) > MOST_EXECUTION_GAS
 

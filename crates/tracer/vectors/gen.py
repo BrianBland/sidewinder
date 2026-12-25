@@ -167,7 +167,7 @@ CASES = {
         {"to": A, "fork": "Shanghai"},
     ),
     "a creation in Amsterdam that cannot pay for its account": ({A: account(50, 3, call("CALL", B, gas=30000) + code("STOP")), B: account(0, 1, code(0, 0, 0, "CREATE"))}, {"to": A, "fork": "Amsterdam"}),
-    "a pairing that cannot be paid": ({A: account(0, 1, call("CALL", 15, gas=1000, given=(0, 384)) + call("CALL", 15, gas=1000, given=(0, 100)) + code(255, 28, "MSTORE8") + call("CALL", 5, gas=1000, given=(0, 96)) + code("STOP"))}, {"to": A}),
+    "precompiles that cannot be paid": ({A: account(0, 1, call("CALL", 10, gas=1000, given=(0, 192)) + call("CALL", 8, gas=1000, given=(0, 100)) + call("CALL", 15, gas=1000, given=(0, 384)) + call("CALL", 15, gas=1000, given=(0, 100)) + code(255, 28, "MSTORE8") + call("CALL", 5, gas=1000, given=(0, 96)) + code("STOP"))}, {"to": A}),
     "a transaction that delegates an account and gets gas back": ({AUTHORITY: account(5, 0, s1=5), B: account(0, 1, code(0, 1, "SSTORE", "ADDRESS", "BALANCE", "STOP"))}, {"to": AUTHORITY, "input": "0x11223344", "delegate": B}),
     "stores at the edge of a stipend": ({A: account(0, 1, call("CALL", B, gas=2306) + call("CALL", B, gas=2307) + code("STOP")), B: account(0, 1, code(1, 1, "SSTORE"), s1=1)}, {"to": A}),
     "four steps of 299 bytes": ({A: account(0, 1, code(0, 0, 0, 0, 0, 0, "STOP"))}, {"to": A, "gas": 121003}),

@@ -259,12 +259,12 @@ impl BasePrecompiles {
             };
         }
         if index == BN254_PAIRING {
-            if !bn254::ecpairing_input_len_allowed(self.pairing_rules, input.len()) {
-                return failure();
-            }
             let cost = bn254::ecpairing_gas(input.len());
             if gas_limit < cost {
                 return out_of_gas(gas_limit);
+            }
+            if !bn254::ecpairing_input_len_allowed(self.pairing_rules, input.len()) {
+                return failure();
             }
             return match bn254::ecpairing_with_rules(input, self.pairing_rules) {
                 Ok(output) => success(cost, owned(output.as_slice())),
@@ -285,6 +285,9 @@ impl BasePrecompiles {
             };
         }
         if index == KZG_POINT_EVALUATION {
+            if gas_limit < kzg::constants::POINT_EVALUATION_GAS {
+                return out_of_gas(gas_limit);
+            }
             return match kzg::execute(input, gas_limit) {
                 Some((cost, output)) => success(cost, owned(output.as_slice())),
                 None => failure(),
