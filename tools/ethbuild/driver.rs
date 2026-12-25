@@ -16,14 +16,15 @@ fn middle(mut times: Vec<f64>) -> f64 {
     times.get(times.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
-fn speed(era: Era, megagas: u64, rounds: usize, workers: usize) {
+fn speed(era: Era, megagas: u64, rounds: usize, workers: usize, pool: usize) {
     let gas_limit = megagas * 1_000_000;
-    let mut stage = Stage::new(era, Mood::Calm, 7, gas_limit, 20_000, 16, workers);
+    let mut stage = Stage::new(era, Mood::Calm, 7, gas_limit, 20_000.max(pool as u32), 16, workers);
     let each = (megagas * 40) as usize;
-    let (taken, spent) = stage.fill(each * 2);
-    println!("pool\ttaken={}\tus_each={:.2}", taken, spent.as_secs_f64() * 1e6 / (each * 2) as f64);
+    let first = pool.max(each * 2);
+    let (taken, spent) = stage.fill(first);
+    println!("pool\ttaken={}\tus_each={:.2}", taken, spent.as_secs_f64() * 1e6 / first as f64);
     for ahead in [Duration::ZERO, Duration::from_millis(1_500)] {
-        let mut columns: Vec<Vec<f64>> = vec![Vec::new(); 12];
+        let mut columns: Vec<Vec<f64>> = vec![Vec::new(); 13];
         let (mut gas, mut count) = (0, 0);
         for _ in 0..rounds {
             stage.stand();
@@ -31,7 +32,8 @@ fn speed(era: Era, megagas: u64, rounds: usize, workers: usize) {
             let began = Instant::now();
             let id = stage.order();
             let (_, empty) = until(&stage.maker, &id, |_| true);
-            let (first, full) = until(&stage.maker, &id, |built| !built.transactions.is_empty());
+            let (first, _) = until(&stage.maker, &id, |built| !built.transactions.is_empty());
+            let full = began.elapsed();
             let known = first.value;
             let (_, _) = stage.fill(each / 50);
             let (better, _) = until(&stage.maker, &id, |built| known.lt(built.value));
@@ -39,8 +41,7 @@ fn speed(era: Era, megagas: u64, rounds: usize, workers: usize) {
             let asked = Instant::now();
             let fetched = stage.maker.payload(&id).expect("a payload");
             let fetch = asked.elapsed();
-            let _ = began;
-            let parts = [first.times.open, first.times.commit, first.times.close, first.times.root, first.times.seal];
+            let parts = [first.times.read, first.times.run, first.times.plan, first.times.commit, first.times.close, first.times.root];
             let again = better.times.commit + better.times.close + better.times.root;
             for (column, value) in columns.iter_mut().zip([millis(empty), millis(full), improved, millis(fetch) * 1e3].into_iter().chain(parts.map(millis)).chain([first.times.again as f64, millis(again)])) {
                 column.push(value);
@@ -50,11 +51,10 @@ fn speed(era: Era, megagas: u64, rounds: usize, workers: usize) {
             stage.go_on(&fetched, verdict.chain);
             let _ = stage.fill(each);
         }
-        let columns: Vec<f64> = columns.into_iter().map(middle).collect();
-        println!(
-            "build\t{:?}\tgas={}M\tahead_ms={}\tfilled={}M\ttxs={}\tempty_ms={:.3}\tfull_ms={:.2}\timprove_ms={:.2}\tget_us={:.1}\topen={:.2}\tcommit={:.2}\tclose={:.2}\troot={:.2}\tseal={:.3}\tagain={}\timproved_parts_ms={:.2}",
-            era, megagas, ahead.as_millis(), gas / rounds as u64, count / rounds, columns[0], columns[1], columns[2], columns[3], columns[4], columns[5], columns[6], columns[7], columns[8], columns[9], columns[10]
-        );
+        let names = ["empty_ms", "full_ms", "improve_ms", "get_us", "read", "run", "plan", "commit", "close", "root", "again", "improved_parts_ms"];
+        print!("build\t{era:?}\tgas={megagas}M\tahead_ms={}\tfilled={}M\ttxs={}", ahead.as_millis(), gas / rounds as u64, count / rounds);
+        names.iter().zip(columns).for_each(|(name, times)| print!("\t{name}={:.2}/{:.2}", times.iter().copied().fold(f64::INFINITY, f64::min), middle(times)));
+        println!();
     }
 }
 
@@ -139,8 +139,8 @@ fn main() {
         _ => Era::Amsterdam,
     };
     match args.first().map(String::as_str) {
-        Some("speed") => speed(era(1), number(2, 60), number(3, 9) as usize, number(4, 4) as usize),
+        Some("speed") => speed(era(1), number(2, 60), number(3, 9) as usize, number(4, 4) as usize, number(5, 0) as usize),
         Some("cases") => cases(args.get(1).map_or(".", String::as_str), number(2, 9) as usize, number(3, 1)),
-        _ => println!("ethbuild speed prague|osaka|amsterdam MEGAGAS ROUNDS WORKERS | ethbuild cases DIRECTORY COUNT SEED"),
+        _ => println!("ethbuild speed prague|osaka|amsterdam MEGAGAS ROUNDS WORKERS POOL | ethbuild cases DIRECTORY COUNT SEED"),
     }
 }

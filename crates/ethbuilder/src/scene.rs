@@ -81,8 +81,9 @@ impl<G: Ground> Site<G> {
         held(&self.versions).get(hash).cloned().unwrap_or_default()
     }
 
-    pub fn latest(&self, hash: &B256) -> Option<Arc<Speculation>> {
-        held(&self.versions).get(hash).and_then(|versions| versions.first().cloned())
+    pub fn known(&self, lines: &[Line]) -> Vec<Vec<Arc<Speculation>>> {
+        let all = held(&self.versions);
+        lines.iter().map(|line| line.txs.iter().map_while(|tx| all.get(&tx.hash).and_then(|versions| versions.first().cloned())).collect()).collect()
     }
 
     pub fn keep(&self, hash: &B256, speculation: Arc<Speculation>) {

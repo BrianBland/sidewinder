@@ -167,6 +167,50 @@ fn an_order_for_an_unknown_parent_ends_without_a_block() {
     shop.close();
 }
 
+fn drafts(shop: &Shop) -> u64 {
+    shop.counts().drafts.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn opened(workers: usize) -> (Chain, Door, Shop, Crowd) {
+    let chain = Chain::begin(Era::Osaka, 30_000_000, Chain::people(20, 1));
+    let door = Door::new(law_after(&chain), Limits::usual());
+    follow(&door, &World::default(), &chain, Vec::new());
+    door.set_follows(true);
+    let mut settings = settings(&chain);
+    settings.workers = workers;
+    let shop: Shop = Maker::start(settings, door.clone(), NoNatives).unwrap();
+    let mut crowd = Crowd::new(5, 20, 1, Mood::Calm);
+    shop.stand(Arc::new(Plot(Arc::clone(&chain.world))), chain.header.clone(), chain.hash);
+    assert!(fill(&door, &chain.world, &mut crowd, 40) > 20);
+    (chain, door, shop, crowd)
+}
+
+#[test]
+fn drafts_go_on_after_an_order_for_another_parent() {
+    let (chain, door, shop, mut crowd) = opened(1);
+    shop.order([1; 8], [9; 32], intent_after(&chain, Era::Osaka, 1));
+    let before = drafts(&shop);
+    let began = Instant::now();
+    while drafts(&shop) < before + 2 {
+        fill(&door, &chain.world, &mut crowd, 1);
+        assert!(began.elapsed() < Duration::from_secs(10), "no drafts any more");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shop.close();
+}
+
+#[test]
+fn without_workers_nothing_is_done_before_the_order() {
+    let (chain, _, shop, _) = opened(0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(drafts(&shop) == 0);
+    shop.order([2; 8], chain.hash, intent_after(&chain, Era::Osaka, 1));
+    let built = shop.payload(&[2; 8]).unwrap();
+    assert!(!built.transactions.is_empty());
+    judged(&chain, &built);
+    shop.close();
+}
+
 #[test]
 fn a_world_reads_as_the_pool_sees_it() {
     let world = Arc::new(Chain::people(3, 1));

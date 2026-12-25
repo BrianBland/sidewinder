@@ -50,6 +50,9 @@ impl Halt {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Times {
+    pub read: Duration,
+    pub run: Duration,
+    pub plan: Duration,
     pub open: Duration,
     pub commit: Duration,
     pub close: Duration,

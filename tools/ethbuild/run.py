@@ -1,10 +1,11 @@
 """Builds blocks for Ethereum out of a pool of made up transactions, for speed and for a second judge.
 
-  python3 -I tools/ethbuild/run.py speed prague|osaka|amsterdam MEGAGAS ROUNDS WORKERS
+  python3 -I tools/ethbuild/run.py speed prague|osaka|amsterdam MEGAGAS ROUNDS WORKERS [POOL]
   python3 -I tools/ethbuild/run.py cases DIRECTORY COUNT SEED
 
 speed prints the time from the order to the empty and to the first full block, cold and
-with the pool executed ahead, of one improvement and of handing the payload out. Every
+with the pool executed ahead, of one improvement and of handing the payload out, each as
+shortest/median, and the parts of the first full block. Every
 block handed out is executed again by the serial run and must come out with its hash.
 cases writes small blocks of random and hostile transactions with the state before them;
 tools/ethbuild/judge.py runs them through the Python specification.

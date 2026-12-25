@@ -12,7 +12,6 @@ use chainspec::EthereumConfig;
 use ethereum::Intent;
 use evm::NativeSet;
 use evm::B256;
-use executor::BlockContext;
 use gas::TX_MAX_GAS;
 use keyed::HashSet;
 use txpool::Door;
@@ -44,6 +43,7 @@ const FETCH_PATIENCE: Duration = Duration::from_millis(1_500);
 const FULL_PATIENCE: Duration = Duration::from_millis(100);
 const JOB_LIFE: Duration = Duration::from_secs(12);
 const GAS_AHEAD: u64 = 3;
+const GAS_AT_ONCE: u64 = 2;
 const EFFORT: usize = 400;
 
 pub struct Settings {
@@ -89,6 +89,7 @@ struct Bench<G> {
     jobs: VecDeque<Arc<Job>>,
     current: Option<Arc<Job>>,
     habit: Option<Intent>,
+    scene: Option<Arc<Scene<G>>>,
 }
 
 struct Task<G> {
@@ -173,7 +174,7 @@ impl<G: Ground + 'static, N: NativeSet + Send + Sync + 'static> Maker<G, N> {
                 settings,
                 door,
                 natives,
-                bench: Mutex::new(Bench { site: None, jobs: VecDeque::new(), current: None, habit: None }),
+                bench: Mutex::new(Bench { site: None, jobs: VecDeque::new(), current: None, habit: None, scene: None }),
                 bell: Condvar::new(),
                 tasks: Mutex::new(Tasks { queue: VecDeque::new(), running: 0 }),
                 work: Condvar::new(),
@@ -218,6 +219,9 @@ impl<G: Ground + 'static, N: NativeSet + Send + Sync + 'static> Maker<G, N> {
             }
         }
         bench.current = Some(job);
+        if let Some(scene) = bench.scene.take() {
+            scene.drop_it();
+        }
         self.inner.counts.jobs.fetch_add(1, Ordering::Relaxed);
         drop(bench);
         self.inner.bell.notify_all();
@@ -347,10 +351,6 @@ struct Bencher<'i, G, N> {
     misses: u32,
 }
 
-fn is_ready<G: Ground>(site: &Site<G>, context: &BlockContext, line: &Line) -> bool {
-    line.txs.iter().all(|tx| site.latest(&tx.hash).is_some_and(|known| known.stamp.admits(context)))
-}
-
 impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     fn new(inner: &'i Inner<G, N>) -> Bencher<'i, G, N> {
         Bencher { inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0 }
@@ -413,7 +413,12 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         let is_new = self.scene.as_ref().is_none_or(|scene| !Arc::ptr_eq(&scene.site, &site));
         let ours = job.clone().filter(|job| job.parent == site.parent_hash && job.is_open());
         let was_ours = self.job.as_ref().map(Arc::as_ptr) == ours.as_ref().map(Arc::as_ptr);
-        if is_new || !was_ours {
+        let was_dropped = self.scene.as_ref().is_some_and(|scene| scene.is_over());
+        if is_new {
+            let root = site.parent().map_or([0; 32], |parent| parent.state_root);
+            self.trunk = Trunk::new(root);
+        }
+        if is_new || was_dropped || !was_ours {
             let intent = ours.as_ref().map(|job| job.intent.clone()).or_else(|| self.expected(&site, habit));
             let Some(intent) = intent else { return false };
             if let Some(old) = self.scene.replace(Arc::new(Scene::new(Arc::clone(&site), intent))) {
@@ -421,10 +426,12 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
             }
             self.tried.clear();
             (self.changes, self.effort, self.misses) = (None, 0, 0);
-        }
-        if is_new {
-            let root = site.parent().map_or([0; 32], |parent| parent.state_root);
-            self.trunk = Trunk::new(root);
+            let mut bench = held(&self.inner.bench);
+            bench.scene = self.scene.clone();
+            if bench.current.as_ref().map(Arc::as_ptr) != job.as_ref().map(Arc::as_ptr) {
+                return false;
+            }
+            drop(bench);
         }
         self.job = job;
         if let Some(ours) = ours {
@@ -454,8 +461,8 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         }
     }
 
-    fn lines(&mut self, scene: &Scene<G>, number: u64) -> Vec<Line> {
-        let most = scene.site.parent().map_or(0, |parent| parent.gas_limit).saturating_mul(GAS_AHEAD);
+    fn lines(&mut self, scene: &Scene<G>, number: u64, blocks: u64) -> Vec<Line> {
+        let most = scene.site.parent().map_or(0, |parent| parent.gas_limit).saturating_mul(blocks);
         let began = Instant::now();
         loop {
             let (changes, height, lines) = self.inner.door.lines(most);
@@ -470,6 +477,9 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     fn turn(&mut self) -> bool {
         let Some(scene) = self.scene.clone() else { return false };
         let job = self.open_job();
+        if job.is_none() && self.inner.settings.workers == 0 {
+            return false;
+        }
         if self.misses > 8 || scene.is_over() || !self.inner.door.follows() {
             return false;
         }
@@ -529,16 +539,15 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
 
     fn items(&self, scene: &Scene<G>, lines: &[Line], is_amsterdam: bool, base_fee: u128) -> Vec<Vec<Item>> {
         let mut chains: Vec<Vec<Item>> = Vec::with_capacity(lines.len());
-        for line in lines.iter() {
+        for (line, known) in lines.iter().zip(scene.site.known(lines)) {
             let mut items: Vec<Item> = Vec::with_capacity(line.txs.len());
-            for tx in line.txs.iter() {
-                let Some(known) = scene.site.latest(&tx.hash) else { break };
+            for (tx, known) in line.txs.iter().zip(known.iter()) {
                 let tip = txpool::earns(tx.fee, tx.tip, base_fee).max(0) as u128;
                 let sendable = tx.sidecar.as_ref().is_none_or(|sidecar| sidecar.whole());
                 if !sendable || tip < self.inner.settings.least_tip {
                     break;
                 }
-                let value = tip_of(&known);
+                let value = tip_of(known);
                 items.push(Item {
                     value: if value.bit_len() > 120 { u128::MAX >> 8 } else { value.low_u128() },
                     tip,
@@ -555,18 +564,23 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     }
 
     fn build(&mut self, scene: &Arc<Scene<G>>, job: Option<&Job>) -> Result<Option<Built>, Halt> {
+        let began = Instant::now();
         let (rules, header) = scene.draft().map_err(Halt::Block)?;
         let context = rules.context(&header);
-        let lines = Arc::new(self.lines(scene, header.number - 1));
+        let is_first = job.is_some_and(|job| !held(&job.state).tried);
+        let lines = Arc::new(self.lines(scene, header.number - 1, if is_first { GAS_AT_ONCE } else { GAS_AHEAD }));
         let mut wanted: Vec<usize> = Vec::new();
-        for (at, line) in lines.iter().enumerate() {
+        for (at, (line, known)) in lines.iter().zip(scene.site.known(lines.as_slice())).enumerate() {
             let last = line.txs.last().map_or([0; 32], |tx| tx.hash);
-            if !is_ready(&scene.site, &context, line) && self.tried.insert(last) {
+            let is_ready = known.len() == line.txs.len() && known.iter().all(|known| known.stamp.admits(&context));
+            if !is_ready && self.tried.insert(last) {
                 wanted.push(at);
             }
         }
+        let read = began.elapsed();
         self.inner.hand_out(scene, &lines, wanted);
         self.inner.help(scene);
+        let ran = began.elapsed();
         if scene.is_lost() {
             return Err(Halt::Lost(Lost::Moved));
         }
@@ -580,10 +594,14 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
                 return Ok(None);
             }
             picks.extend(spare);
+            let planned = began.elapsed();
             match compose(scene, &self.inner.natives, lines.as_slice(), picks.as_slice(), &mut self.trunk, true) {
                 Err(halt) if halt.is_large_list() => space.execution = space.execution / 8 * 7,
                 Err(halt) => return Err(halt),
-                Ok(built) => return Ok(Some(built)),
+                Ok(mut built) => {
+                    (built.times.read, built.times.run, built.times.plan) = (read, ran - read, planned - ran);
+                    return Ok(Some(built));
+                }
             }
         }
         Ok(None)
