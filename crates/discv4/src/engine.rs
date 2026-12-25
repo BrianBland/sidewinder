@@ -19,6 +19,7 @@ pub struct Config {
     pub retry_failed_after_ms: u64,
     pub revalidate_after_ms: u64,
     pub max_peers: usize,
+    pub unix_ms_at_zero: u64,
 }
 
 impl Config {
@@ -31,6 +32,7 @@ impl Config {
             retry_failed_after_ms: 60 * 1000,
             revalidate_after_ms: 10 * 60 * 1000,
             max_peers: 4096,
+            unix_ms_at_zero: 0,
         }
     }
 }
@@ -164,8 +166,12 @@ impl Engine {
         }
     }
 
+    fn unix_seconds(&self, now: u64) -> u64 {
+        (self.config.unix_ms_at_zero + now) / 1000
+    }
+
     fn expiration(&self, now: u64) -> u64 {
-        (now + self.config.packet_lifetime_ms) / 1000
+        self.unix_seconds(now + self.config.packet_lifetime_ms)
     }
 
     fn bonded(&self, peer: &Peer, now: u64) -> bool {
@@ -337,7 +343,7 @@ impl Engine {
         if received.sender == self.key {
             return Ok(());
         }
-        let now_seconds = now / 1000;
+        let now_seconds = self.unix_seconds(now);
         let sender_id = keccak::keccak256_64(&received.sender);
         match received.message {
             Message::Ping { version: _, from, to: _, expiration, enr_sequence: _ } => {

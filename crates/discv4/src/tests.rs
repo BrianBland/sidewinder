@@ -681,3 +681,26 @@ fn iterative_lookup_converges_on_the_globally_closest_nodes() {
         position += 1;
     }
 }
+
+#[test]
+fn an_engine_told_the_time_of_day_sends_and_judges_expiries_by_it() {
+    let mut timing = Config::standard();
+    timing.unix_ms_at_zero = 1_800_000_000_000;
+    let endpoint = Endpoint::v4([10, 0, 0, 1], 30303, 30303);
+    let mut told = Engine::new(secret_of(1), endpoint, timing).unwrap();
+    let untold = Engine::new(secret_of(2), endpoint, Config::standard()).unwrap();
+    let mut out = Vec::new();
+    told.ping(&untold.local_node(), 5_000, &mut out);
+    match packet::decode(out[0].bytes.as_slice()).unwrap().message {
+        Message::Ping { expiration, .. } => assert_eq!(expiration, 1_800_000_025),
+        _ => panic!(),
+    }
+    let mut events = Vec::new();
+    for (expiration, answers) in [(1_800_000_004u64, 0usize), (1_800_000_005, 1)] {
+        let mut ping = Vec::new();
+        packet::encode_ping(&secret_of(2), &endpoint, &endpoint, expiration, None, &mut ping).unwrap();
+        let mut out = Vec::new();
+        told.handle(&[10, 0, 0, 2], 30303, ping.as_slice(), 5_000, &mut out, &mut events).unwrap();
+        assert_eq!(out.len(), answers);
+    }
+}

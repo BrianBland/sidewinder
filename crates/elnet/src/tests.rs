@@ -1115,3 +1115,36 @@ fn a_node_met_over_discv4_is_dialed_only_when_its_eth_record_names_our_fork() {
     assert_eq!(servers[1].peers().iter().filter(|peer| peer.ready).count(), 0);
     assert_eq!(client.stats().discv4_discovered, 1);
 }
+
+#[test]
+fn what_is_sent_over_discv4_expires_after_the_present_on_the_real_clock() {
+    let fd = sys::net::socket(sys::numbers::AF_INET, sys::numbers::SOCK_DGRAM | sys::numbers::SOCK_NONBLOCK, 0).unwrap();
+    sys::net::bind(fd, sys::net::sockaddr_in([127, 0, 0, 1], 0).as_slice()).unwrap();
+    let mut address = [0u8; sys::numbers::SOCKADDR_IN_SIZE];
+    sys::net::getsockname(fd, address.as_mut_slice()).unwrap();
+    let port = u16::from_be_bytes([address[2], address[3]]);
+    let mut config = ethereum_config(0x44, false);
+    config.udp_port = Some(0);
+    let mut client = Node::new(config).unwrap();
+    let key = secp256k1::public_key(&[0x45; 32]).unwrap();
+    client.add_bootnode(discv5::Contact::new(&key, discv5::Endpoint::v4([127, 0, 0, 1], port)).unwrap());
+    let unix = sys::time::realtime_nanos() / 1_000_000_000;
+    let start = now();
+    let mut buffer = [0u8; 2048];
+    loop {
+        assert!(now() - start < DEADLINE_MS);
+        client.poll(5).unwrap();
+        let count = match sys::net::recvfrom(fd, buffer.as_mut_slice(), sys::numbers::MSG_DONTWAIT, address.as_mut_slice()) {
+            Ok((count, _)) => count,
+            Err(_) => continue,
+        };
+        match discv4::packet::decode(&buffer[0..count]) {
+            Ok(discv4::packet::Packet { message: discv4::packet::Message::Ping { expiration, .. }, .. }) => {
+                assert!(expiration > unix && expiration <= unix + 60);
+                break;
+            }
+            _ => {}
+        }
+    }
+    sys::file::close(fd).unwrap();
+}

@@ -45,6 +45,7 @@ const MAX_CANDIDATES: usize = 4096;
 const MAX_CANDIDATES_PER_RANGE: usize = 64;
 const MAX_CRAWL_SEEN: usize = 16384;
 const MAX_CRAWL_QUEUE: usize = 4096;
+const SETTLED_DIALS: usize = 16;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const FIRST_WALK_ID: u64 = 1 << 48;
 const CRAWL_INTERVAL_MS: u64 = 100;
@@ -87,6 +88,7 @@ pub enum Event {
 #[derive(Clone, Copy)]
 pub struct PeerInfo {
     pub id: u64,
+    pub public_key: [u8; 64],
     pub ip: [u8; 4],
     pub port: u16,
     pub outbound: bool,
@@ -528,7 +530,9 @@ impl Node {
         }
         let mut v4: Option<discv4::Engine> = None;
         if config.discv4 && udp_fd.is_some() {
-            match discv4::Engine::new(config.secret, discv4::Endpoint::v4(config.bind_ip, udp_port, tcp_port), discv4::Config::standard()) {
+            let mut timing = discv4::Config::standard();
+            timing.unix_ms_at_zero = (sys::time::realtime_nanos() / 1_000_000).saturating_sub(now_ms());
+            match discv4::Engine::new(config.secret, discv4::Endpoint::v4(config.bind_ip, udp_port, tcp_port), timing) {
                 Some(mut engine) => {
                     engine.set_record(record_raw.as_slice(), 1);
                     v4 = Some(engine);
@@ -1111,6 +1115,7 @@ impl Node {
             };
             out.push(PeerInfo {
                 id: peer.conn.id,
+                public_key: peer.conn.remote_key,
                 ip: peer.conn.ip,
                 port: peer.conn.port,
                 outbound: peer.conn.outbound,
@@ -1445,6 +1450,10 @@ impl Node {
         }
     }
 
+    fn dials_at_once(&self) -> usize {
+        if self.config.max_dials > SETTLED_DIALS && self.seated_count() >= self.config.target_peers / 2 { SETTLED_DIALS } else { self.config.max_dials }
+    }
+
     fn pending_count(&self) -> usize {
         self.peers.len() - self.ready_count()
     }
@@ -1485,7 +1494,7 @@ impl Node {
         while index < self.candidates.len() {
             if self.seated_count() >= self.config.target_peers
                 || self.peers.len() >= self.config.max_peers
-                || self.pending_count() >= self.config.max_dials
+                || self.pending_count() >= self.dials_at_once()
             {
                 return;
             }
