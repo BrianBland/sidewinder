@@ -1149,9 +1149,9 @@ impl Machine {
         let mut gas = request.gas_limit;
         if self.spec.amsterdam {
             match begin {
-                Begin::Broke | Begin::Astray => return,
+                Begin::Astray => return,
                 Begin::Finished(Outcome { status: ExitStatus::Halt(HaltReason::CreateCollision), .. }) | Begin::Started => {}
-                Begin::Finished(_) => {
+                Begin::Finished(_) | Begin::Broke => {
                     watch.unfounded(&target);
                     return;
                 }

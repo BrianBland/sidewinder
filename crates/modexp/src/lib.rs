@@ -175,6 +175,22 @@ pub fn gas(input: &[u8], rules: Rules) -> Result<u64, Error> {
     }
 }
 
+pub fn declared_gas(input: &[u8], rules: Rules) -> u64 {
+    let (mut base, base_fits) = length_word(input, 0);
+    let (mut exponent, exponent_fits) = length_word(input, 32);
+    let (mut modulus, modulus_fits) = length_word(input, 64);
+    if !base_fits {
+        base = UNBOUNDED;
+    }
+    if !exponent_fits {
+        exponent = UNBOUNDED;
+    }
+    if !modulus_fits {
+        modulus = UNBOUNDED;
+    }
+    price(input, &Lengths { base, exponent, modulus }, rules)
+}
+
 fn power_odd(base: &[u64], power: &exponent::Exponent, modulus: &[u64]) -> Vec<u64> {
     if modulus.len() <= small::MOST_LIMBS {
         return small::power(base, power, modulus);

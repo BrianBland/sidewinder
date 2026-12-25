@@ -227,6 +227,7 @@ impl BasePrecompiles {
         if index == MODEXP {
             let cost = match modexp::gas(input, self.modexp_rules) {
                 Ok(cost) => cost,
+                Err(_) if modexp::declared_gas(input, self.modexp_rules) > gas_limit => return out_of_gas(gas_limit),
                 Err(_) => return failure(),
             };
             if gas_limit < cost {
@@ -302,6 +303,7 @@ impl BasePrecompiles {
         let mut output = [0u8; 256];
         match bls12_381::execute(index as u8, input, gas_limit, &self.bls_limits, &mut output) {
             Some((cost, written)) => success(cost, owned(&output[0..written])),
+            None if bls12_381::declared_gas(index as u8, input.len()) > gas_limit => out_of_gas(gas_limit),
             None => failure(),
         }
     }

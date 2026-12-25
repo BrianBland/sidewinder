@@ -167,3 +167,39 @@ fn a_set_without_memo_neither_stores_nor_needs_results() {
     assert!(crate::memo::lookup(0x11, fork.rank(), input.as_slice(), 1_000_000).is_some());
     assert!(apart.status == PrecompileStatus::Success && apart.gas_used == kept.gas_used && apart.output == kept.output);
 }
+
+#[test]
+fn too_little_gas_is_told_from_a_wrong_input() {
+    let set = BasePrecompiles::new(Fork::Jovian);
+    let cases: [(u16, usize, u64); 9] = [
+        (0x0b, 256, 375),
+        (0x0b, 7, 375),
+        (0x0c, 160, 12000),
+        (0x0c, 320 + 9, 22776),
+        (0x0d, 512, 600),
+        (0x0e, 288, 22500),
+        (0x0f, 384, 70300),
+        (0x0f, 100, 37700),
+        (0x10, 64, 5500),
+    ];
+    for (address, length, price) in cases {
+        let mut input = vec![0u8; length];
+        input[0] = 1;
+        let poor = set.run_index(address, input.as_slice(), price - 1);
+        let rich = set.run_index(address, input.as_slice(), price);
+        assert!(poor.status == PrecompileStatus::OutOfGas, "{address} {length}");
+        assert!(rich.status == PrecompileStatus::Failure, "{address} {length}");
+        assert!(poor.gas_used == price - 1 && rich.gas_used == 0);
+    }
+    let empty = set.run_index(0x0c, &[], 0);
+    assert!(empty.status == PrecompileStatus::Failure);
+    let mut long = vec![0u8; 96];
+    long[30] = 4;
+    long[31] = 1;
+    let azul = BasePrecompiles::new(Fork::Azul);
+    let price = 2 * 129 * 129;
+    assert!(azul.run_index(5, long.as_slice(), price - 1).status == PrecompileStatus::OutOfGas);
+    assert!(azul.run_index(5, long.as_slice(), price).status == PrecompileStatus::Failure);
+    long[2] = 1;
+    assert!(set.run_index(5, long.as_slice(), 1 << 60).status == PrecompileStatus::OutOfGas);
+}

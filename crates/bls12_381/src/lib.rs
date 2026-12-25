@@ -296,6 +296,21 @@ pub fn required_gas(address: u8, input_bytes: usize, limits: &InputLimits) -> Op
     None
 }
 
+pub fn declared_gas(address: u8, input_bytes: usize) -> u64 {
+    let price = match address {
+        G1_ADD_ADDRESS => Some(G1_ADD_GAS),
+        G2_ADD_ADDRESS => Some(G2_ADD_GAS),
+        G1_MSM_ADDRESS => g1_msm_gas(input_bytes - input_bytes % G1_MSM_ITEM_BYTES),
+        G2_MSM_ADDRESS => g2_msm_gas(input_bytes - input_bytes % G2_MSM_ITEM_BYTES),
+        PAIRING_CHECK_ADDRESS if input_bytes < PAIRING_ITEM_BYTES => Some(PAIRING_BASE_GAS),
+        PAIRING_CHECK_ADDRESS => pairing_check_gas(input_bytes - input_bytes % PAIRING_ITEM_BYTES),
+        MAP_FP_TO_G1_ADDRESS => Some(MAP_FP_TO_G1_GAS),
+        MAP_FP2_TO_G2_ADDRESS => Some(MAP_FP2_TO_G2_GAS),
+        _ => None,
+    };
+    price.unwrap_or(0)
+}
+
 pub fn g1_add_precompile(input: &[u8]) -> Option<[u8; 128]> {
     if input.len() != 2 * G1_ENCODED_BYTES {
         return None;

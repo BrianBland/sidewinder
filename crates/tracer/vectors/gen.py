@@ -147,6 +147,8 @@ CASES = {
         },
         {"to": A, "fork": "Shanghai"},
     ),
+    "a creation in Amsterdam that cannot pay for its account": ({A: account(50, 3, call("CALL", B, gas=30000) + code("STOP")), B: account(0, 1, code(0, 0, 0, "CREATE"))}, {"to": A, "fork": "Amsterdam"}),
+    "a pairing that cannot be paid": ({A: account(0, 1, call("CALL", 15, gas=1000, given=(0, 384)) + call("CALL", 15, gas=1000, given=(0, 100)) + code(255, 28, "MSTORE8") + call("CALL", 5, gas=1000, given=(0, 96)) + code("STOP"))}, {"to": A}),
     "four steps of 299 bytes": ({A: account(0, 1, code(0, 0, 0, 0, 0, 0, "STOP"))}, {"to": A, "gas": 121003}),
     "a transaction that creates without code": ({}, {"value": 1}),
     "creations in Amsterdam": ({A: account(50, 3, create(deploy(code(1, 2, "ADD", "STOP")), 4) + create(b"\x00", 1 << 70) + code(0, 0, 0, "CREATE") + SETTER, s2=8)}, {"to": A, "gas": 900000, "fork": "Amsterdam"}),

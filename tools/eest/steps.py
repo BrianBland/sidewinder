@@ -139,7 +139,7 @@ def main():
     chunk = max(1, min(8, len(files) // args.jobs))
     jobs = [(args.driver, files[at : at + chunk], args.steps, args.cases, args.seed + at) for at in range(0, len(files), chunk)]
     total = collections.Counter()
-    with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
+    with concurrent.futures.ProcessPoolExecutor(args.jobs, max_tasks_per_child=4) as pool:
         for found, notes in pool.map(compare, jobs):
             total += found
             for note in notes:
