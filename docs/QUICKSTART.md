@@ -72,7 +72,8 @@ Nothing else is needed: no consensus client and no second execution client. The 
 `./sidewinder run --network base-sepolia --with-l1 --datadir DIR --checkpoint ROOT` starts Base Sepolia and the Sepolia node it reads L1 from together, and wants 32 GB. What this can and cannot do yet is in [ETHEREUM.md](ETHEREUM.md).
 
 ## Following from L1, starting from a snapshot
-- `--l1 URL --l1-beacon URL` makes the node read Ethereum L1 itself, so that it knows which blocks are safe and finalized. It needs an L1 execution RPC and a beacon API. [NODE.md](NODE.md) describes it; it was not tried through this command, only through the flags underneath it.
+- `--checkpoint ROOT` makes a Base node read Ethereum itself, straight from Ethereum's own network, so that it knows which blocks are safe and finalized and does not have to trust the sequencer. No Ethereum node is needed. `ROOT` is the root of a finalized block of Ethereum's beacon chain (Sepolia's for Base Sepolia), found as above. Later starts go on without the flag.
+- `--l1 URL --l1-beacon URL` does the same with an Ethereum node and a beacon node of yours. [NODE.md](NODE.md) describes both.
 - If you have a reth database of Base, for example the snapshot Base publishes, the state can be imported from it instead of executing the whole chain: `./sidewinder import`, `./sidewinder frontier`, then `./sidewinder run --coil ... --overlay ... --roots ...`. The steps, and what they cost in disk and time, are in [NODE.md](NODE.md) under Snapshots.
 - Every flag of the node passes through `run` and wins over the defaults it chose from your machine; `./sidewinder run --help` lists the ones that matter and NODE.md the rest.
 

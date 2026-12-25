@@ -249,6 +249,10 @@ def arguments():
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--l1", default="")
     parser.add_argument("--l1-beacon", default="")
+    parser.add_argument("--l1-dir", default="")
+    parser.add_argument("--l1-checkpoint", default="")
+    parser.add_argument("--l1-p2p-port", type=int, default=0)
+    parser.add_argument("--l1-beacon-port", type=int, default=0)
     parser.add_argument("--l1-only", type=int, default=0)
     parser.add_argument("--l1-doubt", type=int, default=0)
     parser.add_argument("--undo-blocks", type=int, default=0)
@@ -406,6 +410,10 @@ def plan(args, driver):
         command.append("--follow")
     if args.l1:
         command.extend(["--l1", args.l1, "--l1-beacon", args.l1_beacon, "--l1-only", str(args.l1_only), "--l1-doubt", str(args.l1_doubt)])
+    if args.l1 == "network":
+        command.extend(["--l1-dir", args.l1_dir, "--l1-p2p-port", str(args.l1_p2p_port), "--l1-beacon-port", str(args.l1_beacon_port)])
+        if args.l1_checkpoint:
+            command.extend(["--l1-checkpoint", args.l1_checkpoint])
     if args.stray_every:
         command.extend(["--stray-every", str(args.stray_every)])
     if args.rewind_crash:

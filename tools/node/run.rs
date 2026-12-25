@@ -116,6 +116,16 @@ pub fn major_faults(path: &str) -> u64 {
     fields.split_whitespace().nth(9).and_then(|field| field.parse().ok()).unwrap_or(0)
 }
 
+pub fn random() -> B256 {
+    let mut out = [0u8; 32];
+    sys::file::fill_random(&mut out).unwrap_or_else(|error| halt::stop(&format!("random numbers: {:?}", error)));
+    out
+}
+
+pub fn unix_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |passed| passed.as_secs())
+}
+
 pub fn now_ns() -> u64 {
     sys::time::monotonic_nanos()
 }

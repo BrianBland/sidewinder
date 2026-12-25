@@ -24,8 +24,35 @@ const MOST_EPOCHS_OLD: u64 = 1_024;
 
 pub struct Trust {
     path: String,
+    kept: String,
     given: String,
     slots_per_epoch: u64,
+}
+
+pub fn network_of(chain_id: u64) -> Option<(beacon::Network, &'static str)> {
+    match chain_id {
+        1 => Some((beacon::Network::mainnet(), "mainnet")),
+        11_155_111 => Some((beacon::Network::sepolia(), "sepolia")),
+        560_048 => Some((beacon::Network::hoodi(), "hoodi")),
+        _ => None,
+    }
+}
+
+pub fn bootnodes_of(chain_id: u64) -> Vec<discv5::Enr> {
+    match chain_id {
+        1 => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::MAINNET),
+        11_155_111 => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::SEPOLIA),
+        560_048 => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::HOODI),
+        _ => Vec::new(),
+    }
+}
+
+pub fn root(name: &str, text: &str) -> B256 {
+    let digits = text.trim().trim_start_matches("0x");
+    if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        crate::halt::stop(&format!("{} takes the root of a finalized beacon block, 32 bytes in hex, not {}", name, text));
+    }
+    unhex32(digits)
 }
 
 fn listed(roots: &[B256]) -> String {
@@ -35,7 +62,7 @@ fn listed(roots: &[B256]) -> String {
 impl Trust {
     pub fn read(directory: &str, given: &[B256], slots_per_epoch: u64, slot_now: u64) -> Result<(Trust, Vec<B256>), String> {
         let path = format!("{}/checkpoint", directory);
-        let mut trust = Trust { path, given: listed(given), slots_per_epoch };
+        let mut trust = Trust { path, kept: format!("{}/given", directory), given: listed(given), slots_per_epoch };
         let Ok(text) = std::fs::read_to_string(&trust.path) else { return Ok((trust, given.to_vec())) };
         let words: Vec<&str> = text.split_whitespace().collect();
         let [root, slot, before] = words.as_slice() else { return Ok((trust, given.to_vec())) };
@@ -58,7 +85,12 @@ impl Trust {
                     crate::halt::say(&format!("E\tlight_client\t{}: {}", self.path, error));
                 }
             }
-            Sight::Contradiction => drop(std::fs::remove_file(&self.path)),
+            Sight::Contradiction => {
+                let _ = std::fs::remove_file(&self.path);
+                if std::fs::metadata(&self.kept).is_ok() {
+                    let _ = write_atomic(&self.kept, b"contradicted\n");
+                }
+            }
             _ => {}
         }
     }
@@ -68,7 +100,7 @@ fn line_of(note: &Note) -> Option<String> {
     Some(match note {
         Note::Following { slot } => format!("I\tlight_client\tfollowing\tslot={}", slot),
         Note::StaleCheckpoint { slot, epochs } => format!("E\tlight_client\tthe checkpoint is old: slot {}, {} epochs ago", slot, epochs),
-        Note::NoBootstrap { .. } => String::from("E\tlight_client\tno peer holds the checkpoint: it must be a finalized block in the first slot of an epoch"),
+        Note::NoBootstrap { .. } => String::from("E\tlight_client\tno peer has sent what the checkpoint needs. Asking on. Is it the root of a finalized block of this network?"),
         Note::Contradiction(_) => String::from("E\tlight_client\tthe checkpoints or their followers contradict each other: no block is confirmed from here on. Start again with a checkpoint that you trust"),
         Note::Disputed { agree, disagree } => format!("E\tlight_client\tthe checkpoints disagree\tagree={}\tdisagree={}", agree, disagree),
         Note::Settled { agree, disagree } => format!("I\tlight_client\tsettled\tagree={}\tdisagree={}", agree, disagree),
@@ -108,13 +140,15 @@ impl Consensus {
                     while let Some(event) = service.poll() {
                         if let HeadEvent::Confirmed(head) | HeadEvent::Revealed(head) = &event {
                             let word = if matches!(event, HeadEvent::Revealed(_)) { "revealed" } else { "confirmed" };
-                            crate::halt::say(&format!("I\t{}\tslot={}\t0x{}\tsigners={}", word, head.slot, hex(&head.hash), head.signers));
+                            println!("I\t{}\tslot={}\t0x{}\tsigners={}", word, head.slot, hex(&head.hash), head.signers);
                         }
                         tell(Sight::Head(event));
                     }
                     for note in service.take_notes() {
-                        if let Some(line) = line_of(&note) {
-                            crate::halt::say(&line);
+                        match line_of(&note) {
+                            Some(line) if line.starts_with('E') => crate::halt::say(&line),
+                            Some(line) => println!("{}", line),
+                            None => {}
                         }
                         if matches!(note, Note::Contradiction(_)) {
                             tell(Sight::Contradiction);
@@ -164,7 +198,12 @@ mod tests {
         trust.see(&last(672, 9));
         assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[9; 32]]);
         assert!(read(&[], 672 + 32 * 1_025).is_err());
+        let kept = format!("{}/given", directory);
         trust.see(&Sight::Contradiction);
+        assert!(std::fs::metadata(&kept).is_err());
+        std::fs::write(&kept, "root 1").unwrap();
+        trust.see(&Sight::Contradiction);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "contradicted\n");
         assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[5; 32], [6; 32]]);
         std::fs::remove_dir_all(&directory).unwrap();
     }

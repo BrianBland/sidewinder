@@ -37,6 +37,7 @@ mod pool;
 mod history;
 mod keeper;
 mod l1;
+mod l1_net;
 #[cfg(engine_fixtures)]
 mod l1_feed;
 #[cfg(engine_fixtures)]
@@ -81,7 +82,7 @@ fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
     forge::Compiled { inner: native::BaseNatives::for_chain(config, timestamp), engine: FORGE.get().and_then(forge::Forge::engine) }
 }
 
-const FAR_GOSSIP: u64 = 4096;
+pub const FAR_GOSSIP: u64 = 4096;
 
 const INDEPENDENT: usize = 3;
 const PUBLIC_PATIENCE_MS: u64 = 30_000;
@@ -1381,7 +1382,7 @@ fn mind(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, keeper: &mut 
         let (safe, finalized) = keeper.proven();
         svc.update_meta(safe, finalized, sync_state(anchor_number, next_number.saturating_sub(1), net.peer_latest().max(far_tip)));
     }
-    if idle && net.is_done() {
+    if idle && net.is_done() && keeper.is_near(*next_number, net.peer_latest().max(far_tip)) {
         keeper.look_back(net, run, *next_number - 1, *parent);
     }
     Ok(())
@@ -1916,6 +1917,7 @@ fn main() {
     let mut follow = false;
     let mut l1_url = String::new();
     let mut l1_beacon = String::new();
+    let mut l1_net = l1_net::Settings { directory: String::new(), checkpoints: Vec::new(), peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
     let mut l1_only = false;
     let mut l1_doubt: u64 = 0;
     let mut stray_every: u64 = 0;
@@ -2041,6 +2043,10 @@ fn main() {
             "--follow" => follow = true,
             "--l1" => l1_url = value(),
             "--l1-beacon" => l1_beacon = value(),
+            "--l1-checkpoint" => l1_net.checkpoints = value().split(',').map(|text| consensus::root("--l1-checkpoint", text)).collect(),
+            "--l1-dir" => l1_net.directory = value(),
+            "--l1-p2p-port" => l1_net.p2p_port = value().parse().expect("l1 p2p port"),
+            "--l1-beacon-port" => l1_net.beacon_port = value().parse().expect("l1 beacon port"),
             "--l1-only" => l1_only = value() == "1",
             "--l1-doubt" => l1_doubt = value().parse().expect("l1 doubt"),
             "--rewind-crash" => rewind_crash = value().parse().expect("rewind crash"),
@@ -2267,6 +2273,11 @@ fn main() {
         Some(start) => start.chain,
         None => chainspec::chain_config_by_id(8453).expect("chain"),
     };
+    let l1_access = match l1_url.as_str() {
+        "" => None,
+        "network" => Some(l1::Access::Network(std::sync::Arc::new(l1_net::Net::start(chain, &l1_net).unwrap_or_else(|reason| halt::stop(&format!("--l1 network: {}", reason)))))),
+        _ => Some(l1::Access::Node { execution: l1_url, beacon: l1_beacon }),
+    };
     let sepolia = chain.chain_id == elnet::node::BASE_SEPOLIA_CHAIN_ID;
     if sepolia {
         let identity = Config::base_sepolia(&secret, &seed);
@@ -2301,6 +2312,7 @@ fn main() {
             fetches: engine_port == 0,
             txpool: 0,
             rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
+            l1: if matches!(l1_access, Some(l1::Access::Network(_))) { l1_net::MOST_MEMORY } else { 0 },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             blocks_kept: 0,
             may_use: memory_mb << 20,
@@ -2590,7 +2602,7 @@ fn main() {
     let mut cl_book: Book = if cl_book_path.is_empty() { Book::default() } else { book_load(&cl_book_path) };
     let mut cl_conn_peer: keyed::HashMap<u64, (([u8; 4], u16), multiaddr::PeerId)> = keyed::HashMap::default();
     let mut cl_book_saved_at: u64 = 0;
-    let mut keeper = keeper::Keeper::new(chain, if l1_url.is_empty() { None } else { Some(keeper::Source { execution: l1_url, beacon: l1_beacon, only: l1_only, doubt_every: l1_doubt }) });
+    let mut keeper = keeper::Keeper::new(chain, l1_access.map(|access| keeper::Source { access, only: l1_only, doubt_every: l1_doubt }));
     let mut reactor = if follow && !keeper.only_l1() {
         let mut seed = [0u8; 32];
         sys::file::fill_random(&mut seed).expect("random");

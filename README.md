@@ -13,8 +13,8 @@ An experimental Base node and block builder with no third-party dependencies. It
 
 - Follows Base mainnet at the tip from its own state store (`coil`) and its own incremental state-root engine (`rootd`).
 - Syncs from public peers, from a state snapshot or from the genesis block.
-- Reads L1 itself (`--l1`): it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. It needs an L1 execution RPC and a beacon node that still has the blobs, or `--with-l1`.
-- Runs an Ethereum node as well (`--network ethereum`, `sepolia`, `hoodi`; blocks from Prague on) with its own light client, or with your consensus client over the Engine API. `./sidewinder run --with-l1` starts Base and the Ethereum node it reads L1 from, with nothing else installed. The first sync needs the Amsterdam fork: Sepolia and Hoodi have it, Ethereum mainnet gets it on 2027-01-26, and until then Base mainnet still needs an L1 of yours (`--l1`). This part is new: experimental and unaudited like the rest, and it has followed no network for long yet. [docs/ETHEREUM.md](docs/ETHEREUM.md)
+- Reads L1 itself: it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. With `--checkpoint ROOT` it reads L1 straight from Ethereum's own network, checked by a light client, with no Ethereum node at all. An L1 node of yours (`--l1`) or a second sidewinder (`--with-l1`) works too.
+- Runs an Ethereum node as well (`--network ethereum`, `sepolia`, `hoodi`; blocks from Prague on) with its own light client, or with your consensus client over the Engine API. `./sidewinder run --with-l1` starts Base and the Ethereum node it reads L1 from, with nothing else installed. The first sync needs the Amsterdam fork: Sepolia and Hoodi have it, Ethereum mainnet gets it on 2027-01-26, and until then Base mainnet reads L1 from its network or from a node of yours. This part is new: experimental and unaudited like the rest, and it has followed no network for long yet. [docs/ETHEREUM.md](docs/ETHEREUM.md)
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
 - Builds Ethereum blocks from its own transaction pool for a validator, blobs included. Nobody has proposed a block of a public network with it yet: [docs/ETHEREUM.md](docs/ETHEREUM.md#validating).
 - Executes a block's transactions speculatively on several cores and commits them in order.
@@ -82,8 +82,8 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 - Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
 - There are no releases and no packaged binaries yet. Build it from source.
 - JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), and `eth_getProof` for the head block, or with `--proof-history-gb` (off by default) for a window as well. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
-- L1 derivation covers Holocene and later rules. An L1 node given with `--l1` is trusted about which chain is canonical. With `--with-l1` a light client decides that instead ([docs/ETHEREUM.md](docs/ETHEREUM.md)).
-- Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
+- L1 derivation covers Holocene and later rules. An L1 node given with `--l1` is trusted about which chain is canonical. With `--checkpoint` or `--with-l1` a light client decides that instead ([docs/ETHEREUM.md](docs/ETHEREUM.md)).
+- Without `--checkpoint` or `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis checks every block, but trusts a table of block hashes in this repository for which chain it is on ([docs/FAULTS.md](docs/FAULTS.md)).
 - The JIT keeps nothing between runs.
 - Starting from a snapshot needs an import from another node's database. Only the genesis path starts from nothing.

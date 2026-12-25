@@ -8,7 +8,8 @@ use types::Header;
 use u256::U256;
 
 use crate::halt;
-use crate::l1::{self, Doubt, Told, Verdict, L1};
+use crate::l1::{self, Access, Doubt, Told, Verdict, L1};
+use crate::l1_net::{self, Net};
 use crate::run::*;
 
 struct Asked {
@@ -147,15 +148,54 @@ fn blob_name(path: &str) {
     }
 }
 
+fn compare(args: &[String]) {
+    let [network, execution, beacon, checkpoint, directory, first, count] = args else { halt::stop("compare NETWORK EXECUTION BEACON CHECKPOINT DIRECTORY FIRST COUNT") };
+    let chain = chainspec::chain_config(if network == "base-sepolia" { chainspec::Chain::BaseSepolia } else { chainspec::Chain::BaseMainnet }).unwrap_or_else(|| halt::stop("no such chain"));
+    let settings = l1_net::Settings { directory: directory.clone(), checkpoints: vec![unhex32(checkpoint)], peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
+    let connected = Net::start(chain, &settings).and_then(|net| {
+        let node = Access::Node { execution: execution.clone(), beacon: beacon.clone() };
+        Ok((L1::connect(chain, &Access::Network(std::sync::Arc::new(net)))?, L1::connect(chain, &node)?))
+    });
+    let (network, node) = connected.unwrap_or_else(|reason| halt::stop(&reason));
+    let (first, count): (u64, u64) = (first.parse().expect("first"), count.parse().expect("count"));
+    let began = now_ns();
+    let (mut same, mut number) = (0, first);
+    while number < first + count {
+        let asked = now_ns();
+        let input = match network.input(number) {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            Err(reason) => {
+                say(&format!("wait\t{}\t{}", number, reason));
+                continue;
+            }
+        };
+        let took = (now_ns() - asked) / 1_000_000;
+        let right = node.input(number).ok().flatten().is_some_and(|other| other.epoch == input.epoch && other.inbox == input.inbox);
+        same += right as u64;
+        say(&format!("block\t{}\t0x{}\tms={}\tinbox={}\tat={}\t{}", number, hex(&input.epoch.header.hash), took, input.inbox.len(), (now_ns() - began) / 1_000_000, if right { "same" } else { "DIFFERENT" }));
+        number += 1;
+    }
+    say(&format!("final\t{:?}\tand\t{:?}", network.finalized().ok().flatten().map(|id| id.number), node.finalized().ok().flatten().map(|id| id.number)));
+    say(&format!("{} of {} the same", same, count));
+}
+
 pub fn main(args: Vec<String>) {
     if let [name, path] = args.as_slice() {
         if name == "blob-name" {
             return blob_name(path);
         }
     }
+    if args.first().is_some_and(|word| word == "compare") {
+        return compare(&args[1..]);
+    }
     let asked = Asked::read(args);
     let mut chain = asked.chain();
-    let input = L1::connect(chain.clone().leak(), &asked.l1, &asked.beacon).and_then(|source| source.input(asked.origin));
+    let access = Access::Node { execution: asked.l1.clone(), beacon: asked.beacon.clone() };
+    let input = L1::connect(chain.clone().leak(), &access).and_then(|source| source.input(asked.origin));
     let first = match input {
         Ok(Some(input)) => input.epoch,
         Ok(None) => halt::stop("the L1 node does not have the first block"),
@@ -169,7 +209,7 @@ pub fn main(args: Vec<String>) {
     let (step, wanted) = first_step(chain, &first);
     print_step(&step, &wanted);
     let mut trail = vec![step.clone()];
-    let watch = l1::start(chain, asked.l1, asked.beacon, vec![step], 1, Doubt { every: 0, above: 0 });
+    let watch = l1::start(chain, access, vec![step], 1, Doubt { every: 0, above: 0 });
     let mut turns = 0;
     loop {
         let Some((turn, verdict)) = watch.hear(turns) else {

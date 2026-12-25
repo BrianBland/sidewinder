@@ -71,7 +71,7 @@ fn main() {
     node.shutdown();
     println!("F\tblocks\t{}\tms\t{}", steps.len(), started.elapsed().as_millis());
     let table: Vec<_> = steps.iter().map(|step| step.hash).collect();
-    let watch = l1::start(cfg, execution, beacon, steps, first + lead, l1::Doubt { every: 0, above: 0 });
+    let watch = l1::start(cfg, l1::Access::Node { execution, beacon }, steps, first + lead, l1::Doubt { every: 0, above: 0 });
     let mut safe = first + lead;
     while started.elapsed() < deadline {
         let Some((_, verdict)) = watch.hear(0) else {

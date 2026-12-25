@@ -98,6 +98,8 @@ class Status:
             self.events.append("reading L1 to learn which blocks are safe and finalized")
         elif name == "l1":
             self.events.append("L1: " + " ".join(parts[1:]))
+        elif name == "light_client" and parts[1:2] == ["following"]:
+            self.events.append("the light client follows Ethereum, and L1 is read from its own network")
         elif name == "jit" and parts[1:2] == ["unavailable"]:
             self.events.append("the JIT is off: this CPU or build lacks what its code needs")
         elif name == "stopping":

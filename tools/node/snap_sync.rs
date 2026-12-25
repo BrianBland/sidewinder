@@ -19,6 +19,7 @@ use crate::archive;
 use crate::consensus::Sight;
 use crate::ethereum::Event;
 use crate::halt;
+use crate::peers::Known;
 use crate::run::*;
 
 const BEHIND_THE_HEAD: u64 = 2;
@@ -148,6 +149,7 @@ impl Recent {
 struct Session<'s> {
     settings: &'s Settings,
     node: Node,
+    known: Known,
     heads: Heads,
     inbox: &'s Receiver<Event>,
     tail: Tail,
@@ -162,6 +164,7 @@ impl Session<'_> {
         if self.node.poll(patience).is_err() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        self.known.see(&self.node, now_ns() / 1_000_000);
         let events = self.node.take_events();
         for event in events.iter() {
             match event {
@@ -492,11 +495,12 @@ pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<E
     let mut peers = peers;
     peers.config.require_snap = true;
     let mut node = Node::new(peers.config).unwrap_or_else(|error| halt::stop(&format!("--p2p-port: {:?}", error)));
+    let known = Known::offered(&peers.directory, &mut node);
     for contact in peers.bootnodes {
         node.add_bootnode(contact);
     }
     let tail = Tail::new(settings.blocks.max(HASHES_NEEDED), FIRST_RELAYED_ID + (1 << 60), TIMEOUT_MS);
-    let mut session = Session { settings: &settings, node, heads: Heads::default(), inbox, tail, recent: Recent::create(format!("{}.blocks", base)), told_at: 0 };
+    let mut session = Session { settings: &settings, node, known, heads: Heads::default(), inbox, tail, recent: Recent::create(format!("{}.blocks", base)), told_at: 0 };
     let mut config = snap::sync::Config::new();
     config.first_id = FIRST_RELAYED_ID;
     config.timeout_ms = TIMEOUT_MS;

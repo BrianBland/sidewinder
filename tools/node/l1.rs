@@ -1,13 +1,14 @@
 use chainspec::ChainConfig;
-use derive::{BlobSidecar, InboxKind, L1BlockInput, L2BlockRef};
+use derive::{BlobSidecar, InboxKind, L1BlockInput, L1Epoch, L2BlockRef};
 use l1rpc::{BlockId, Fault};
 use safehead::{Action, Build, Follower, Step};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SLOTS_BLOBS_ARE_KEPT: u64 = 4096 * 32;
+const SECONDS_BLOBS_ARE_KEPT: u64 = 4096 * 32 * 12;
 const FINALITY_POLL: Duration = Duration::from_secs(30);
 const EMPTY_WAIT: Duration = Duration::from_millis(500);
 const ERROR_WAIT: Duration = Duration::from_secs(3);
@@ -56,21 +57,39 @@ impl Endpoint {
     }
 }
 
-pub struct L1 {
-    cfg: &'static ChainConfig,
+#[derive(Clone)]
+pub enum Access {
+    Node { execution: String, beacon: String },
+    Network(Arc<dyn Origin>),
+}
+
+pub trait Origin: Send + Sync {
+    fn finalized(&self) -> Result<Option<BlockId>, String>;
+    fn numbered(&self, number: u64) -> Result<Option<BlockId>, String>;
+    fn block(&self, cfg: &ChainConfig, number: u64) -> Result<Found, String>;
+}
+
+struct Pair {
     execution: Endpoint,
     beacon: Endpoint,
     genesis_time: u64,
     seconds_per_slot: u64,
+}
+
+pub struct L1 {
+    cfg: &'static ChainConfig,
+    origin: Arc<dyn Origin>,
     ceremony: kzg::Committer,
 }
 
-impl L1 {
-    pub fn connect(cfg: &'static ChainConfig, execution: &str, beacon: &str) -> Result<L1, String> {
-        let mut l1 = L1 { cfg, execution: Endpoint::parse(execution)?, beacon: Endpoint::parse(beacon)?, genesis_time: 0, seconds_per_slot: 1, ceremony: kzg::Committer::new() };
-        l1.genesis_time = l1rpc::decode_genesis_time(&l1.beacon_get(b"/eth/v1/beacon/genesis")?.1).map_err(|fault| format!("beacon genesis: {:?}", fault))?;
-        l1.seconds_per_slot = l1rpc::decode_seconds_per_slot(&l1.beacon_get(b"/eth/v1/config/spec")?.1).map_err(|fault| format!("beacon spec: {:?}", fault))?;
-        Ok(l1)
+pub type Found = Option<(l1rpc::Block, L1Epoch, Vec<Vec<u8>>)>;
+
+impl Pair {
+    fn connect(execution: &str, beacon: &str) -> Result<Pair, String> {
+        let mut pair = Pair { execution: Endpoint::parse(execution)?, beacon: Endpoint::parse(beacon)?, genesis_time: 0, seconds_per_slot: 1 };
+        pair.genesis_time = l1rpc::decode_genesis_time(&pair.beacon_get(b"/eth/v1/beacon/genesis")?.1).map_err(|fault| format!("beacon genesis: {:?}", fault))?;
+        pair.seconds_per_slot = l1rpc::decode_seconds_per_slot(&pair.beacon_get(b"/eth/v1/config/spec")?.1).map_err(|fault| format!("beacon spec: {:?}", fault))?;
+        Ok(pair)
     }
 
     fn beacon_get(&self, target: &[u8]) -> Result<(u16, Vec<u8>), String> {
@@ -92,16 +111,18 @@ impl L1 {
             Err(fault) => Err(format!("L1 block id: {:?}", fault)),
         }
     }
+}
 
-    pub fn tagged(&self, tag: &str) -> Result<Option<BlockId>, String> {
-        self.id(&l1rpc::block_by_tag(tag.as_bytes(), false))
+impl Origin for Pair {
+    fn finalized(&self) -> Result<Option<BlockId>, String> {
+        self.id(&l1rpc::block_by_tag(b"finalized", false))
     }
 
-    pub fn numbered(&self, number: u64) -> Result<Option<BlockId>, String> {
+    fn numbered(&self, number: u64) -> Result<Option<BlockId>, String> {
         self.id(&l1rpc::block_by_number(number, false))
     }
 
-    pub fn input(&self, number: u64) -> Result<Option<L1BlockInput>, String> {
+    fn block(&self, cfg: &ChainConfig, number: u64) -> Result<Found, String> {
         let block = match l1rpc::decode_block(&self.call(&l1rpc::block_by_number(number, true))?) {
             Ok(block) => block,
             Err(Fault::Unknown) => return Ok(None),
@@ -110,31 +131,59 @@ impl L1 {
         if block.header.number != number {
             return Err(format!("asked for L1 block {}, got {}", number, block.header.number));
         }
-        let epoch = match l1rpc::decode_epoch(&self.call(&l1rpc::receipts_by_hash(&block.header.hash))?, &block, self.cfg) {
+        let epoch = match l1rpc::decode_epoch(&self.call(&l1rpc::receipts_by_hash(&block.header.hash))?, &block, cfg) {
             Ok(epoch) => epoch,
             Err(Fault::Unknown) => return Ok(None),
             Err(fault) => return Err(format!("L1 receipts of {}: {:?}", number, fault)),
         };
-        let inbox = &self.cfg.batch_inbox_address;
-        let claims = block.blobs_sent_to(inbox);
-        let (mut blobs, mut commitments) = (Vec::new(), Vec::new());
+        let claims = block.blobs_sent_to(&cfg.batch_inbox_address);
+        let mut blobs = Vec::new();
         if !claims.is_empty() {
             let slot = l1rpc::slot_at(self.genesis_time, self.seconds_per_slot, block.header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
             let (status, reply) = self.beacon_get(&l1rpc::blobs_target(slot, &claims))?;
             if status == 200 {
                 blobs = l1rpc::decode_blobs(&reply).map_err(|fault| format!("blobs of L1 block {}: {:?}", number, fault))?;
-                commitments = blobs.iter().map(|blob| self.ceremony.commit(blob).unwrap_or([0u8; 48])).collect();
             }
-            if let Some(claim) = l1rpc::missing_blob(&claims, &commitments) {
-                if blobs.len() >= claims.len() {
-                    return Err(format!("the beacon node gave the wrong contents for blob {} of L1 block {}", claim.index, number));
-                }
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
-                if now > block.header.timestamp + SLOTS_BLOBS_ARE_KEPT * self.seconds_per_slot {
-                    return Err(format!("the beacon node no longer keeps blob {} of L1 block {}", claim.index, number));
-                }
-                return Ok(None);
+        }
+        Ok(Some((block, epoch, blobs)))
+    }
+}
+
+pub fn too_old_for_blobs(block: &l1rpc::Block) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    now > block.header.timestamp + SECONDS_BLOBS_ARE_KEPT
+}
+
+impl L1 {
+    pub fn connect(cfg: &'static ChainConfig, access: &Access) -> Result<L1, String> {
+        let origin: Arc<dyn Origin> = match access {
+            Access::Node { execution, beacon } => Arc::new(Pair::connect(execution, beacon)?),
+            Access::Network(net) => Arc::clone(net),
+        };
+        Ok(L1 { cfg, origin, ceremony: kzg::Committer::new() })
+    }
+
+    pub fn finalized(&self) -> Result<Option<BlockId>, String> {
+        self.origin.finalized()
+    }
+
+    pub fn numbered(&self, number: u64) -> Result<Option<BlockId>, String> {
+        self.origin.numbered(number)
+    }
+
+    pub fn input(&self, number: u64) -> Result<Option<L1BlockInput>, String> {
+        let Some((block, epoch, blobs)) = self.origin.block(self.cfg, number)? else { return Ok(None) };
+        let inbox = &self.cfg.batch_inbox_address;
+        let claims = block.blobs_sent_to(inbox);
+        let commitments: Vec<[u8; 48]> = blobs.iter().map(|blob| self.ceremony.commit(blob).unwrap_or([0u8; 48])).collect();
+        if let Some(claim) = l1rpc::missing_blob(&claims, &commitments) {
+            if blobs.len() >= claims.len() {
+                return Err(format!("the contents given for blob {} of L1 block {} are wrong", claim.index, number));
             }
+            if too_old_for_blobs(&block) {
+                return Err(format!("nobody keeps blob {} of L1 block {} any more", claim.index, number));
+            }
+            return Ok(None);
         }
         let views: Vec<BlobSidecar> = commitments.iter().zip(&blobs).map(|(commitment, blob)| BlobSidecar { commitment, blob }).collect();
         let items = derive::collect_inbox_data(&block.raw_transactions(), inbox, true, &views);
@@ -196,13 +245,13 @@ pub struct Doubt {
     pub above: u64,
 }
 
-pub fn start(cfg: &'static ChainConfig, execution: String, beacon: String, steps: Vec<Step>, safe: u64, doubt: Doubt) -> Watch {
+pub fn start(cfg: &'static ChainConfig, access: Access, steps: Vec<Step>, safe: u64, doubt: Doubt) -> Watch {
     let (tell, told) = channel::<Told>();
     let (say, verdicts) = channel::<(u64, Verdict)>();
     let voice = Voice { to: say, turns: 0 };
     let work = move || {
         let l1 = loop {
-            match L1::connect(cfg, &execution, &beacon) {
+            match L1::connect(cfg, &access) {
                 Ok(l1) => break l1,
                 Err(reason) => {
                     if !voice.say(Verdict::Note(reason)) {
@@ -281,7 +330,7 @@ pub fn follow(l1: &L1, mut follower: Follower, told: &Receiver<Told>, mut voice:
         }
         if finality_at.is_none_or(|at| at.elapsed() >= FINALITY_POLL) {
             finality_at = Some(Instant::now());
-            if let Ok(Some(id)) = l1.tagged("finalized") {
+            if let Ok(Some(id)) = l1.finalized() {
                 if let Some(block) = follower.finalize(id.number) {
                     voice.say(Verdict::Finalized(block));
                 }

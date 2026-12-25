@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import os
 import platform
+import re
 import resource
 import signal
 import subprocess
@@ -31,7 +32,8 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --network ethereum|sepolia|hoodi   an Ethereum node instead (docs/ETHEREUM.md)
             --with-l1                          run Base and the Ethereum node that it derives its chain from, two processes
             --l1 URL --l1-beacon URL           derive the chain from an Ethereum node that runs already
-            --checkpoint ROOT[,ROOT]           Ethereum, --with-l1: root of a finalized beacon block that you trust
+            --checkpoint ROOT[,ROOT]           root of a finalized beacon block that you trust. Ethereum and --with-l1 start from it;
+                                               alone, Base reads its L1 straight from Ethereum's own network, with no Ethereum node
             --l1-flags "FLAGS"                 --with-l1: more flags for the Ethereum node
             --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
             --rpc-listen 8545                  answer JSON-RPC on this machine (docs/RPC.md)
@@ -118,6 +120,8 @@ EACH_BLOCK_AHEAD_MB = 48
 LEAST_TRIE_MB = 64
 BLOCKS_KEPT_MB = 128
 RPC_WORKER_MB = 64 + 128
+L1_NET_MB = 384
+CHECKPOINT_LASTS_S = 1024 * 32 * 12
 
 
 def checkpoint_mb(pool_gb):
@@ -136,8 +140,8 @@ def rpc_mb(sizes):
     return serving + blocks + states
 
 
-def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False):
-    megabytes = memory_bytes >> 20
+def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False, l1_net=False):
+    megabytes = (memory_bytes >> 20) - (L1_NET_MB if l1_net else 0)
     budget = megabytes // 2
     sizes = {
         "trie_mb": trie_mb,
@@ -179,7 +183,7 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False
             sizes[name] *= 2
     sizes["cache_mb"] = total()
     sizes["rpc_mb"] = rpc_mb(sizes) if rpc else 0
-    sizes["need_mb"] = need()
+    sizes["need_mb"] = need() + (L1_NET_MB if l1_net else 0)
     sizes["fits"] = not tight()
     sizes["parallel"] = clamp(cores // 4, 2, 8)
     sizes["recover_threads"] = clamp(cores // 8, 1, 4)
@@ -248,11 +252,11 @@ def lock(datadir):
     return handle
 
 
-def machine(rpc=False, share=None, trie_mb=LEAST_TRIE_MB, ethereum=False):
+def machine(rpc=False, share=None, trie_mb=LEAST_TRIE_MB, ethereum=False, l1_net=False):
     memory, bounded = total_memory()
     memory = share(memory) if share else memory
     cores = core_count()
-    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc, trie_mb, ethereum)}
+    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc, trie_mb, ethereum, l1_net)}
 
 
 def serves(argv):
@@ -420,6 +424,59 @@ def binary_choice(wants_build, target_cpu):
     return packed.choose(root, release, preflight.cpu_flags(), packed.libc_version())
 
 
+def l1_place(home):
+    return os.path.join(home, "l1")
+
+
+def kept_root(home):
+    try:
+        words = read(os.path.join(l1_place(home), "given")).split()
+    except OSError:
+        return ""
+    if words[:1] == ["contradicted"]:
+        sys.exit("sidewinder: the light client stopped because what it was told contradicts itself. Pass --checkpoint with the root of a finalized block that you trust.")
+    if len(words) != 2:
+        return ""
+    followed = os.path.exists(os.path.join(l1_place(home), "checkpoint"))
+    if not followed and time.time() - float(words[1]) > CHECKPOINT_LASTS_S:
+        sys.exit("sidewinder: the --checkpoint given last is more than 4 days old, and no final block was followed from it. Pass a newer one.")
+    return words[0]
+
+
+def keep_root(home, root):
+    os.makedirs(l1_place(home), exist_ok=True)
+    path = os.path.join(l1_place(home), "given")
+    with open(path + ".new", "w") as handle:
+        handle.write("%s %d\n" % (root, time.time()))
+    os.replace(path + ".new", path)
+
+
+def passed(rest, name):
+    found = ""
+    for word, after in zip(rest, rest[1:] + [""]):
+        if word == name or word.startswith(name + "="):
+            found = word[len(name) + 1:] or after
+    return found
+
+
+def reads_l1_network(own, rest, home):
+    source = passed(rest, "--l1")
+    for root in filter(None, own.checkpoint.split(",")):
+        if not re.fullmatch("(0x)?[0-9a-fA-F]{64}", root):
+            sys.exit("sidewinder: --checkpoint takes the root of a finalized beacon block, 32 bytes in hex, not " + root)
+    if source not in ("", "network"):
+        if own.checkpoint:
+            sys.exit("sidewinder: --checkpoint makes the node read L1 from Ethereum's own network, --l1 from a node of yours. Leave one of them out.")
+        return False
+    if own.with_l1:
+        return False
+    if own.checkpoint or passed(rest, "--l1-checkpoint") or kept_root(home):
+        return True
+    if source:
+        sys.exit("sidewinder: to read L1 from Ethereum's own network the node needs --checkpoint ROOT, the root of a finalized beacon block that you trust.")
+    return False
+
+
 def plan_run(argv, run, share=None):
     own, rest = run_parser().parse_known_args(argv)
     if own.help:
@@ -430,17 +487,19 @@ def plan_run(argv, run, share=None):
         sys.exit("sidewinder: --coil needs --overlay and --roots (docs/NODE.md, Snapshots)")
     if not snapshot and not own.datadir and not own.build_only:
         sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
-    given = machine(serves(rest), share)
+    home = os.path.dirname(os.path.abspath(os.path.expanduser(own.overlay))) if snapshot else os.path.abspath(os.path.expanduser(own.datadir or "."))
+    l1_net = reads_l1_network(own, rest, home)
+    given = machine(serves(rest), share, l1_net=l1_net)
     flags = default_flags(given["sizes"]) + (["--memory-mb", str(given["memory"] >> 20)] if share else [])
     if "--until" not in rest and "--engine-port" not in rest:
         flags.append("--follow")
     flags += ["--network", own.network, "--work", own.work]
+    if l1_net:
+        flags += ["--l1", "network", "--l1-dir", l1_place(home), "--l1-checkpoint", own.checkpoint or passed(rest, "--l1-checkpoint") or kept_root(home)]
     if snapshot:
-        home = os.path.dirname(os.path.abspath(os.path.expanduser(own.overlay)))
         persist = own.persist or os.path.join(home, "rootd")
         flags += ["--coil", own.coil, "--overlay", own.overlay, "--roots", own.roots, "--persist", persist, "--cl-book", os.path.join(home, "clbook")]
     else:
-        home = os.path.abspath(os.path.expanduser(own.datadir or "."))
         flags += ["--datadir", home, "--cl-book", os.path.join(home, "clbook")]
         if own.persist:
             flags += ["--persist", own.persist]
@@ -526,8 +585,8 @@ def command_run(argv):
             return run_with_l1(asked, argv, run)
         if asked.network not in GENESIS_SHA256:
             return run_ethereum(asked, rest, run)
-        if asked.checkpoint or asked.l1_flags:
-            sys.exit("sidewinder: --checkpoint and --l1-flags belong to an Ethereum node: --network ethereum, or --with-l1")
+        if asked.l1_flags:
+            sys.exit("sidewinder: --l1-flags is for the Ethereum node that --with-l1 starts")
     own, args, home, snapshot = plan_run(argv, run)
     choice = {"given": os.path.expanduser(own.driver)} if own.driver else binary_choice(own.build or own.build_only, own.target_cpu)
     if own.build_only:
@@ -537,13 +596,15 @@ def command_run(argv):
         return 0
     if not own.no_check:
         import preflight
-        if not preflight.report(preflight.preflight(home, own.network, machine(serves(argv)), choice)):
+        if not preflight.report(preflight.preflight(home, own.network, machine(serves(argv), l1_net=args.l1 == "network"), choice)):
             sys.exit("sidewinder: not starting. Fix the lines marked FAIL, or pass --no-check to try anyway.")
     if "refusal" in choice:
         sys.exit("sidewinder: " + choice["refusal"])
     os.makedirs(home, exist_ok=True)
     held = lock(home)
     claim_network(own.network, home)
+    if own.checkpoint:
+        keep_root(home, own.checkpoint)
     if not snapshot:
         args.genesis = own.genesis or genesis_file(own.network, home)
     if "path" in choice:

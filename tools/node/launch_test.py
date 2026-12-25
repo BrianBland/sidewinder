@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import gzip
 import hashlib
@@ -148,9 +149,10 @@ class Sizing(unittest.TestCase):
     def test_a_node_that_serves_rpc_fits_the_machine_it_was_sized_for(self):
         for megabytes in list(range(7168, 70000, 517)) + [128 << 10, 512 << 10]:
             for cores in (2, 4, 8, 16, 64):
-                sizes = launch.sizing(cores, megabytes << 20, True)
-                self.assertTrue(sizes["fits"], (megabytes, sizes))
-                self.assertLessEqual(sizes["need_mb"], megabytes, (megabytes, sizes))
+                for l1_net_mb in (0, launch.L1_NET_MB):
+                    sizes = launch.sizing(cores, megabytes + l1_net_mb << 20, True, l1_net=l1_net_mb > 0)
+                    self.assertTrue(sizes["fits"], (megabytes, sizes))
+                    self.assertLessEqual(sizes["need_mb"], megabytes + l1_net_mb, (megabytes, sizes))
 
     def test_the_estimate_covers_what_the_node_counted_on_three_machines(self):
         large = {"pool_gb": 2, "rpc_history_mb": 1024, "rpc_workers": 4, "rpc_history_gb": 64, "state_history_gb": 32, "rpc_answer_mb": 16}
@@ -202,6 +204,38 @@ class Flags(unittest.TestCase):
         self.assertFalse(snapshot)
         self.assertEqual(args.datadir, "/tmp/x")
         self.assertEqual(args.cl_book, "/tmp/x/clbook")
+
+    def test_a_checkpoint_makes_base_read_l1_from_its_own_network(self):
+        home = tempfile.mkdtemp()
+        self.assertEqual(self.plan(["--datadir", home])[1].l1, "")
+        own, args, _, _ = self.plan(["--datadir", home, "--checkpoint", "0x" + "ab" * 32])
+        self.assertEqual((args.l1, args.l1_dir, args.l1_checkpoint), ("network", home + "/l1", "0x" + "ab" * 32))
+        command = lambda args: run.plan(argparse.Namespace(**{**vars(args), "genesis": "genesis.json"}), "driver")[0]
+        words = command(args)
+        self.assertEqual([words[words.index(name) + 1] for name in ("--l1", "--l1-dir", "--l1-checkpoint")], ["network", home + "/l1", "0x" + "ab" * 32])
+        launch.keep_root(home, own.checkpoint)
+        self.assertEqual(command(self.plan(["--datadir", home])[1]), words)
+        self.assertEqual(self.plan(["--datadir", home, "--l1", "http://x"])[1].l1, "http://x")
+        with self.assertRaises(SystemExit):
+            self.plan(["--datadir", home, "--l1=http://x", "--checkpoint", "0x" + "ab" * 32])
+        self.assertEqual(command(self.plan(["--datadir", home, "--l1", "network"])[1]), words)
+        given = os.path.join(home, "l1", "given")
+        old = "0x%s %d\n" % ("ab" * 32, time.time() - 5 * 86_400)
+        for text in (old, "contradicted\n"):
+            with open(given, "w") as handle:
+                handle.write(text)
+            with self.assertRaises(SystemExit):
+                self.plan(["--datadir", home])
+            self.assertEqual(command(self.plan(["--datadir", home, "--checkpoint", "0x" + "ab" * 32])[1]), words)
+        with open(given, "w") as handle:
+            handle.write(old)
+        open(os.path.join(home, "l1", "checkpoint"), "w").close()
+        self.assertEqual(command(self.plan(["--datadir", home])[1]), words)
+        os.unlink(given)
+        for wrong in (["--l1", "network"], ["--checkpoint", "0x12"], ["--checkpoint", "ab" * 33], ["--checkpoint", "xy" * 32]):
+            with self.assertRaises(SystemExit):
+                self.plan(["--datadir", home, *wrong])
+        shutil.rmtree(home)
 
     def test_a_file_that_is_already_right_is_left_alone(self):
         path = os.path.join(tempfile.mkdtemp(), "Cargo.toml")

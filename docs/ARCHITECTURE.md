@@ -9,7 +9,7 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 - One process. The entry point is `tools/node/driver.rs`, started by `tools/node/run.py`, which generates a cargo workspace over `crates/` and builds it with rustc. There is no packaged binary, and the Rattle build of the node is not what runs (docs/PROOFS.md).
 - It runs in one of four ways:
   - sync: fetch blocks from execution-layer peers and execute them, from a state snapshot or from genesis (`--genesis`);
-  - follow (`--follow`): take new blocks from consensus-layer gossip, fill gaps from execution-layer peers, stay at the tip; with `--l1` it also reads L1, derives the chain from the batches there, and knows by itself which blocks are safe and finalized (docs/NODE.md);
+  - follow (`--follow`): take new blocks from consensus-layer gossip, fill gaps from execution-layer peers, stay at the tip; with `--checkpoint` or `--l1` it also reads L1, derives the chain from the batches there, and knows by itself which blocks are safe and finalized (docs/NODE.md);
   - Engine API (`--engine-port`): a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) or a validator (`newPayload`) driven by a consensus client, with JSON-RPC on the same process;
   - oracle modes for testing, which read state from another node's RPC.
 
@@ -54,7 +54,8 @@ flowchart TD
 | `tiller` | touches the page pool's memory after start, then ends |
 | checkpoint | seals and writes pages while commits continue |
 | JSON-RPC | with `--rpc-listen`: connections, a state view fed by the main thread through a channel, workers, all at low priority (docs/RPC.md) |
-| `l1` | with `--l1`: reads L1 blocks and blobs, checks them, derives payload attributes |
+| `l1` | with `--checkpoint` or `--l1`: takes L1 blocks and blobs, checks them, derives payload attributes |
+| `l1-net`, `light-client` | with `--checkpoint`: fetch L1 blocks from execution peers; confirm L1 heads and fetch blobs from beacon peers |
 | `scrub` | re-reads stored pages and checks them against the trie |
 
 ## Crates by layer
@@ -89,8 +90,8 @@ What stands behind the claim that blocks are executed correctly, strongest first
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet
-- L1 derivation covers Holocene and later rules, and needs an L1 execution node and a beacon node that still has the blobs (about 18 days). The L1 execution node is trusted about which chain is canonical: only the Ethereum node of `--with-l1` has a light client.
-- Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
+- L1 derivation covers Holocene and later rules, and the blobs must still be there (about 18 days). With `--checkpoint` or `--with-l1` a light client decides which L1 chain is canonical. An L1 execution node given with `--l1 URL` is trusted about that.
+- Without `--checkpoint` or `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), and `eth_getProof` for the head block, or with `--proof-history-gb` (off by default) for a window as well. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT, and without authentication on `--http-port` if one is given.
 - The JIT keeps nothing between runs.
 - No packaged binary.

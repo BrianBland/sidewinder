@@ -11,7 +11,7 @@ use crate::block_fetch::Fate;
 use crate::beacon_api::{Beacon, Constants};
 use crate::blobs::BlobStore;
 use crate::chain::{Blame, Chain, Choice, Payload, Verdict};
-use crate::consensus::{Consensus, Sight, Trust};
+use crate::consensus::{self, Consensus, Sight, Trust};
 use crate::network::Network;
 use crate::pool::{self, PoolSide};
 use crate::peers::{self, Found, Peers};
@@ -131,14 +131,6 @@ fn number<T: std::str::FromStr>(name: &str, text: String) -> T {
     text.parse().unwrap_or_else(|_| halt::stop(&format!("{} does not take {}", name, text)))
 }
 
-fn root(name: &str, text: &str) -> B256 {
-    let digits = text.trim().trim_start_matches("0x");
-    if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        halt::stop(&format!("{} takes the root of a finalized beacon block, 32 bytes in hex, not {}", name, text));
-    }
-    unhex32(digits)
-}
-
 fn extra_data(text: String) -> Vec<u8> {
     if text.len() > 32 {
         halt::stop("--extra-data takes at most 32 bytes");
@@ -196,7 +188,7 @@ impl Options {
                 "--metrics-listen" => options.metrics_listen = value(),
                 "--beacon-listen" => options.beacon_listen = value(),
                 "--blob-gb" => options.blob_gb = number(&name, value()),
-                "--checkpoint" => options.checkpoints = value().split(',').map(|text| root(&name, text)).collect(),
+                "--checkpoint" => options.checkpoints = value().split(',').map(|text| consensus::root(&name, text)).collect(),
                 "--beacon-port" => options.beacon_port = number(&name, value()),
                 "--beacon-peers" => options.beacon_peers = number(&name, value()),
                 "--p2p-port" => options.p2p_port = number(&name, value()),
@@ -476,6 +468,7 @@ fn plan(options: &Options, roots: u64, serving: Option<&RpcConfig>) -> memory::P
         memo: (options.memo_mb as u64) << 20,
         fetches: true,
         rpc: serving.map_or(0, rpc_service::most_memory),
+        l1: 0,
         txpool: if options.has_pool() { options.pool().most_memory() } else { 0 },
         blocks_ahead: 0,
         blocks_kept: crate::chain::MOST_BYTES_KEPT as u64,
@@ -501,35 +494,8 @@ fn next_event(inbox: &Receiver<Event>, patience: Duration) -> Option<Event> {
     }
 }
 
-fn random() -> B256 {
-    let mut out = [0u8; 32];
-    sys::file::fill_random(&mut out).unwrap_or_else(|error| halt::stop(&format!("random numbers: {:?}", error)));
-    out
-}
-
-fn kept_secret(datadir: &str) -> B256 {
-    let path = format!("{}/p2p-secret", datadir);
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if text.trim().len() == 64 && text.trim().bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return unhex32(text.trim());
-        }
-    }
-    let secret = random();
-    write_atomic(&path, format!("{}\n", hex(&secret)).as_bytes()).unwrap_or_else(|error| halt::stop(&format!("{}: {}", path, error)));
-    secret
-}
-
-fn beacon_network(config: &EthereumConfig) -> Option<(::beacon::Network, &'static str)> {
-    match config.chain_id {
-        1 => Some((::beacon::Network::mainnet(), "mainnet")),
-        11_155_111 => Some((::beacon::Network::sepolia(), "sepolia")),
-        560_048 => Some((::beacon::Network::hoodi(), "hoodi")),
-        _ => None,
-    }
-}
-
 fn constants_of(config: &EthereumConfig) -> Constants {
-    let Some((network, name)) = beacon_network(config) else {
+    let Some((network, name)) = consensus::network_of(config.chain_id) else {
         return Constants {
             name: "private",
             genesis_time: config.genesis_time,
@@ -557,7 +523,7 @@ fn trusted(options: &mut Options) -> Option<Trust> {
     if !options.genesis.is_empty() || (options.checkpoints.is_empty() && !options.engine_listen.is_empty()) {
         return None;
     }
-    let (network, _) = beacon_network(&config_of(&options.network))?;
+    let (network, _) = consensus::network_of(config_of(&options.network).chain_id)?;
     let slot = unix_seconds().saturating_sub(network.genesis_time) * 1000 / network.slot_ms;
     let (trust, roots) = Trust::read(&options.datadir, &options.checkpoints, network.preset.slots_per_epoch, slot).unwrap_or_else(|reason| halt::stop(&reason));
     options.checkpoints = roots;
@@ -565,32 +531,13 @@ fn trusted(options: &mut Options) -> Option<Trust> {
 }
 
 fn start_consensus(options: &Options, config: &EthereumConfig, trust: Trust, orders: Receiver<blob_fetch::Order>, events: Sender<Event>) -> Consensus {
-    let Some((network, name)) = beacon_network(config) else { halt::stop("--checkpoint: the beacon chain of this network is not known") };
-    let bootnodes = match name {
-        "mainnet" => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::MAINNET),
-        "sepolia" => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::SEPOLIA),
-        _ => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::HOODI),
-    };
-    let settings = lightclient::Settings { network, checkpoints: options.checkpoints.clone(), bootnodes, target_peers: options.beacon_peers, payloads: true, discovery: true };
+    let Some((network, _)) = consensus::network_of(config.chain_id) else { halt::stop("--checkpoint: the beacon chain of this network is not known") };
+    let settings = lightclient::Settings { network, checkpoints: options.checkpoints.clone(), bootnodes: consensus::bootnodes_of(config.chain_id), target_peers: options.beacon_peers, payloads: true, discovery: true };
     Consensus::start(settings, random(), options.beacon_port, orders, trust, Box::new(move |sight| drop(events.send(Event::Sight(sight))))).unwrap_or_else(|reason| halt::stop(&reason))
 }
 
 fn peer_settings(options: &Options, config: &EthereumConfig) -> peers::Settings {
-    let (secret, seed, now) = (kept_secret(&options.datadir), random(), unix_seconds());
-    let mut settings = elnet::Config::ethereum(&secret, &seed, config.chain_id, &config.genesis_hash, config.genesis_time, &config.block_forks, &config.time_forks(), now);
-    settings.udp_port = Some(options.p2p_port);
-    settings.tcp_port = Some(options.p2p_port);
-    settings.relay = true;
-    settings.target_peers = options.peers;
-    settings.max_peers = options.peers * 2;
-    let known: &[&[u8]] = match config.chain_id {
-        1 => &elnet::networks::MAINNET_BOOTNODES,
-        11_155_111 => &elnet::networks::SEPOLIA_BOOTNODES,
-        560_048 => &elnet::networks::HOODI_BOOTNODES,
-        _ => &[],
-    };
-    let bootnodes = known.iter().filter_map(|text| discv5::Contact::from_enode(text)).collect();
-    peers::Settings { config: settings, bootnodes }
+    peers::Settings::of(config, &options.datadir, options.p2p_port, options.peers)
 }
 
 fn start_peers(options: &Options, config: &EthereumConfig, events: Sender<Event>) -> Peers {
@@ -613,10 +560,6 @@ fn snap_sync_first(options: &Options, inbox: &Receiver<Event>) {
         history_gb: if options.rpc_listen.is_empty() { 0 } else { options.rpc_history_gb },
     };
     snap_sync::run(settings, peer_settings(options, config), inbox);
-}
-
-fn unix_seconds() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |passed| passed.as_secs())
 }
 
 #[derive(Default)]
@@ -959,7 +902,7 @@ pub fn main(args: Vec<String>) {
             store: Some(Arc::clone(&store)),
             orders: Mutex::new(orders),
             clock: blob_fetch::Clock { genesis_time: constants.genesis_time, seconds_per_slot: constants.seconds_per_slot },
-            inboxes: if options.all_blobs || beacon_network(start.config).is_none() { None } else { Some(blob_fetch::inboxes_on(start.config.chain_id)) },
+            inboxes: if options.all_blobs || consensus::network_of(start.config.chain_id).is_none() { None } else { Some(blob_fetch::inboxes_on(start.config.chain_id)) },
         });
         filled = Some(start_filling(Arc::clone(&fetch)));
         let door = Beacon::start(ip, port, constants, Some(store), Box::new(fetch)).unwrap_or_else(|reason| halt::stop(&reason));
