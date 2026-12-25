@@ -13,7 +13,8 @@ An experimental Base node and block builder with no third-party dependencies. It
 
 - Follows Base mainnet at the tip from its own state store (`coil`) and its own incremental state-root engine (`rootd`).
 - Syncs from public peers, from a state snapshot or from the genesis block.
-- Reads L1 itself (`--l1`): it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. It needs an L1 execution RPC and a beacon node that still has the blobs.
+- Reads L1 itself (`--l1`): it derives the chain from the batches posted there, and so knows which blocks are safe and finalized without a consensus client. It needs an L1 execution RPC and a beacon node that still has the blobs, or `--with-l1`.
+- Runs an Ethereum node as well (`--network ethereum`, `sepolia`, `hoodi`; blocks from Prague on) with its own light client, or with your consensus client over the Engine API. `./sidewinder run --with-l1` starts Base and the Ethereum node it reads L1 from, with nothing else installed. The first sync needs the Amsterdam fork: Sepolia and Hoodi have it, Ethereum mainnet gets it on 2027-01-26, and until then Base mainnet still needs an L1 of yours (`--l1`). This part is new: experimental and unaudited like the rest, and it has followed no network for long yet. [docs/ETHEREUM.md](docs/ETHEREUM.md)
 - Serves the Engine API as a sequencer (builds and seals payloads) and as a validator (`newPayload`).
 - Executes a block's transactions speculatively on several cores and commits them in order.
 - Compiles hot contract code to x86-64. `./sidewinder run` turns the JIT on; the launcher underneath it leaves it off unless given `--jit N`.
@@ -30,6 +31,8 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Sync from genesis with every receipts root checked, and a state root for every block or, far behind the tip, for every group of up to 4,096 blocks | more than 15.1 million blocks of Base mainnet and 19.5 million of Base Sepolia | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | The same for Amsterdam, from the test release v21.0.3 | 16,907 of 16,907 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
+| Ethereum: every engine test of the test release v21.0.3 for Prague, Osaka and Amsterdam, each through the Engine API into a store of its own, every block undone again and every 16th store closed and opened | 61,621 tests, 75,311 blocks | `python3 -I tools/node/engine_fixtures.py --fixtures DIR` |
+| Ethereum: every reorg test of that release over the real sockets | 255 tests, 13,397 steps; 24 of the tests end early, at a step that needs a transaction pool (18) or payload building (6) | `SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py` |
 | Speculative execution equals serial execution on captured mainnet blocks, also with random read delays | 1,887 blocks, 61,477 transactions | `SW_BASE_RPC=URL python3 tools/replay/replay.py --from 71988786 --to 71990672 --parallel 4`; it needs an archive node once, then `--offline`; `SW_REPLAY_AHEAD=1` adds the delays |
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 43 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
@@ -77,7 +80,7 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 - Linux on x86-64 only. It was developed on one machine with AVX-512 and NVMe. The portable code paths are tested but not tuned.
 - There are no releases and no packaged binaries yet. Build it from source.
 - JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), and `eth_getProof` for the head block, or with `--proof-history-gb` (off by default) for a window as well. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
-- L1 derivation covers Holocene and later rules. The L1 execution node is trusted about which chain is canonical: there is no L1 light client.
+- L1 derivation covers Holocene and later rules. An L1 node given with `--l1` is trusted about which chain is canonical. With `--with-l1` a light client decides that instead ([docs/ETHEREUM.md](docs/ETHEREUM.md)).
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis checks every block, but trusts a table of block hashes in this repository for which chain it is on ([docs/FAULTS.md](docs/FAULTS.md)).
 - The JIT keeps nothing between runs.

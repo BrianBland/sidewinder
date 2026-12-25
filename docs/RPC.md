@@ -45,7 +45,25 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `eth_subscribe` `eth_unsubscribe` | live pushes over WebSocket (`newHeads`, `logs` with address and topic filters; at most 32 per connection and 1,024 in total). Reorgs push the new branch headers and removed logs with `"removed": true` |
 | `eth_newFilter` `eth_newBlockFilter` `eth_getFilterChanges` `eth_getFilterLogs` `eth_uninstallFilter` | bounded in-memory filters (1,024 at most), forgotten after 5 minutes without a poll. Events are kept in a 4,096-event / 128 MiB ring only while at least one filter exists; a filter overtaken by the ring is removed and `eth_getFilterChanges` returns `-32000` `filter not found`. A size refusal does not advance the filter cursor |
 
-Not served: `debug_*`, `trace_*`.
+Not served for Base: `debug_*`, `trace_*`.
+
+### On an Ethereum node
+`./sidewinder run --network ethereum|sepolia|hoodi --rpc-listen 8545` ([ETHEREUM.md](ETHEREUM.md)) serves the methods above except `eth_sendRawTransaction`, and these:
+
+| method | answered from |
+|---|---|
+| `eth_baseFee` `eth_blobBaseFee` | the prices of the next block, from the head's header |
+| `eth_getHeaderByNumber` `eth_getHeaderByHash` | history |
+| `eth_getUncleCountByBlockNumber` `eth_getUncleCountByBlockHash` | always 0: the node knows no block from before proof of stake |
+| `eth_getBlockAccessList` `debug_getRawBlockAccessList` | history, from Amsterdam on. -32001 for a block before it |
+| `debug_getRawHeader` `debug_getRawBlock` `debug_getRawReceipts` `debug_getRawTransaction` `eth_getRawTransactionByHash` | history, the bytes as they are hashed |
+
+- Blocks have `withdrawals`, `withdrawalsRoot`, `blobGasUsed`, `excessBlobGas`, `parentBeaconBlockRoot`, `requestsHash` and from Amsterdam `blockAccessListHash` and `slotNumber`. Transactions of types 0 to 4 have the fields of execution-apis, receipts of blob transactions `blobGasUsed` and `blobGasPrice`.
+- `eth_feeHistory` has `baseFeePerBlobGas` and `blobGasUsedRatio`. Its rewards follow the specification: percentiles of the gas in the receipts, which from Amsterdam on is not the header's `gasUsed`.
+- `safe` and `finalized` are what the light client or the consensus client named last. Before that they give an error, as the specification asks.
+- From Amsterdam on `eth_estimateGas` counts the gas for new state.
+- `eth_getBlockByNumber` with whole transactions and `eth_getBlockReceipts` are what a Base node reads from its L1.
+- Not served: `debug_trace*`, `trace_*`, `eth_simulateV1`, `eth_createAccessList`, `eth_config`, `eth_capabilities`.
 
 The Engine API mode (driver flag `--http-port`) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
 

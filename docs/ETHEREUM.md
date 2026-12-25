@@ -31,3 +31,56 @@ python3 -I tools/ethblocks/run.py --speed 3                 synthetic blocks of 
 python3 -I tools/ethblocks/run.py --networks DIR            the built-in networks against their genesis files
 ```
 Every block runs all three ways that apply; each must give the fixture's verdict and, when valid, its state root. The counts are by network, kind of block and way.
+
+## Running a node
+Experimental and unaudited. Run it beside a client you trust, not instead of it.
+
+```
+./sidewinder run --network ethereum --datadir D --checkpoint ROOT      also sepolia, hoodi
+./sidewinder run --with-l1 --datadir D --checkpoint ROOT                Base and the Ethereum node it derives its chain from
+./sidewinder check --with-l1 --datadir D                                look at the machine first
+```
+
+Nothing else has to be installed: no consensus client, no other execution client. `ROOT` is the root of a finalized beacon block in the first slot of an epoch, at most four days old ([BEACON.md](BEACON.md)). The first start needs it. Later ones go on from the last final block the node has followed (`D/checkpoint`), unless you give another `ROOT` or the node was off for more than four days. Take it from a source that you trust, better from two and compare them; several roots, separated by commas, must agree with each other.
+
+**What the light client trusts.** It starts at `ROOT` and follows the sync committee: 512 validators, changed every 27 hours. A block is confirmed when two thirds of them have signed for it. It does not count the votes of all validators, so a dishonest majority of one committee could show it a wrong head, while the block itself is still executed and checked here in full: a wrong state, an invalid transaction or a wrong root is refused whoever signed it. A wrong `ROOT` puts the node on another chain. If its sources contradict each other it confirms nothing more and says so.
+
+**The first start: snap sync** (`tools/node/snap_sync.rs`). The node has no state yet and asks peers for it. It takes a head that the light client has confirmed, two blocks back, fetches every account, slot and code of that state with proofs, then the access lists of the blocks that came meanwhile, and compares the resulting root with the header. A peer that sends anything a header does not vouch for is dropped. With it come the last 8,192 blocks with their receipts, which RPC and a Base node need. A stopped or killed sync goes on from what is on the disk. It needs access lists, so it works from Amsterdam on: on `ethereum` from 2027-01-26.
+
+Run twice on Hoodi, on 25 December 2026, from public peers: 57.9 million accounts, 283 million slots and 5.1 million codes, 34 GB on the disk. The first time it took about 20 minutes; the node was killed while it built the state root, went on by itself and had its first head 159 seconds later. The second time it was killed after 7 minutes with 70% of the state fetched, and had its first head 6 minutes after the restart. Every block compared with a public node was the same. Sepolia has been fetched only in part, `ethereum` not at all.
+
+**A block, from the wire to the disk** (`tools/node/ethereum.rs`, `tools/node/chain.rs`). It is executed as soon as it arrives, before anything confirms it. With an access list (Amsterdam) three things run side by side: the store reads what the list names, the state root is computed from the list, and all processors execute transactions. It is valid when execution agrees with the header and the root is the header's. Then it goes to the store, log first. Head, safe and finalized move only when the light client or `engine_forkchoiceUpdated` says so, and RPC shows no block before that. From Amsterdam on the light client proves a block one slot after it came.
+
+**Reorgs** undo blocks, 1,024 at most (`--undo-blocks`). A deeper one is refused with -38006, and so is one to a branch of more blocks than that which were never named as head on the way. Changes of the last 96 blocks are kept, and up to 1,024 within 128 MB, so a block that was executed on a branch we left is not executed again when the head returns to it.
+
+**Safe and finalized** must lie on the chain of the head, or the call is refused with -38002. One case is let through: after a first sync the node does not know the blocks below the ones it fetched, so an unknown hash may simply be older. Until a mark has been set, such a hash counts as not named: the head moves and RPC knows no `finalized` block yet.
+
+**A verdict and a fault are two things.** A block that breaks a rule gets `INVALID` and the node goes on. A store that cannot be read stops the node: it says nothing about the block.
+
+**A consensus client instead of the light client:** pass `--engine-listen 8551`, and after the first sync, which needs it, leave `--checkpoint` out. The secret is written to `D/jwt.hex`, or name one with `--engine-jwt`. `engine_newPayloadV4/V5`, `forkchoiceUpdatedV3/V4`, `getPayloadBodiesByHash/Range`, `exchangeCapabilities` and `getClientVersionV1` are answered. This node does not build blocks: `payloadId` is always `null` and `engine_getPayload` answers -38001, so do not validate with it. `engine_getBlobs` finds nothing, because there is no transaction pool.
+
+**Blobs** (`tools/node/beacon_api.rs`, `blobs.rs`, `blob_fetch.rs`). `--beacon-listen` opens the three routes that a Base node asks: `/eth/v1/beacon/genesis`, `/eth/v1/config/spec` and `/eth/v1/beacon/blobs/{slot}` with `versioned_hashes`. Blobs sent to the inboxes of Base and Base Sepolia are fetched when their block is confirmed and kept for 18 days in `D/blobs`, at most `--blob-gb` (256). Others are fetched when somebody asks. `--all-blobs` keeps every one. 404 means that the slot has none of them, 503 that they could not be found in time.
+
+**Both nodes (`--with-l1`).** Two processes of one binary, each with its own directory (`D/base-mainnet`, `D/ethereum`), log and status line. Base gets three fifths of the memory, the Ethereum node the rest and at most 48 GB. Ports are chosen free, from 18545 (RPC), 15052 (blobs), 30303 and 9000 (peers) on. One Ctrl-C stops Base first and its L1 last. If one dies the other goes on and the launcher starts it again, unless it dies five times within a minute of its start. Flags for the Ethereum node go into `--l1-flags "..."`.
+
+| flag | default | meaning |
+|---|---|---|
+| `--checkpoint ROOT[,ROOT]` | none | roots of finalized beacon blocks: turns the light client on |
+| `--rpc-listen`, `--rpc-cors`, `--metrics` | off | as for Base ([RPC.md](RPC.md), [METRICS.md](METRICS.md)) |
+| `--engine-listen [ADDR:]PORT`, `--engine-jwt FILE` | off | Engine API for a consensus client |
+| `--beacon-listen [ADDR:]PORT` | off, on with `--with-l1` | the beacon routes above |
+| `--blob-gb N`, `--all-blobs` | 256, off | what is kept of blobs |
+| `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |
+| `--peers N` | 50 | execution peers wanted |
+| `--genesis FILE` | none | start a network of your own from its genesis file, from Prague on |
+
+**Missing:** a first sync of Ethereum mainnet before Amsterdam, payload building, a transaction pool (`eth_sendRawTransaction` is refused), blocks before Prague, answering peers' requests for blocks and state, `debug_trace*`.
+
+### Tests
+```
+python3 tools/node/ethereum_test.py                                     forks, forkchoice, restarts and kills over the real sockets
+SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py               every reorg test of execution-spec-tests
+python3 -I tools/node/engine_fixtures.py --fixtures DIR                every engine test, each with a store of its own
+python3 tools/node/l1_launch_test.py                                    two processes under one launcher
+SW_FIXTURES_BIN=FILE python3 tools/node/l1_follow_test.py               a Base follower that reads batches, blobs, deposits and a reorg from this node
+```

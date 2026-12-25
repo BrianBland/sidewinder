@@ -70,9 +70,11 @@ Wave A code must also be valid Rust. Before reporting, copy the crate (and the c
 | `BASE_REPO` | a checkout of base/base, read by the generators |
 | `SW_BASE_CHAINS` | `crates/common/chains/src/config.rs` of that checkout, read by the tools for execution-layer bootnodes |
 | `SW_BASE_COMPOSE` | optional: any file that lists `enode://` URLs of peers to dial first |
+| `SW_EXECUTION_APIS` | the `tests` directory of ethereum/execution-apis |
 | `EEST_FIXTURES` | the `state_tests` directory of an execution-spec-tests release |
 | `EEST_BLOCKS` | the `blockchain_tests` directory of an execution-specs release that has Amsterdam |
 | `SW_ETHBLOCKS_DIR` | where `tools/ethblocks` builds (default under `/tmp`) |
+| `EEST_ENGINE` | the `blockchain_tests_engine` directory of the same release |
 | `SW_RETH_DATA`, `SW_RETH_MDBX` | the data directory of a synced Base reth node, and its `db/mdbx.dat` |
 | `SW_COIL_DIR` | where `tools/import` writes snapshots |
 | `MDBX_SRC` | the libmdbx source that reth vendors, for the `mdbx` generator |

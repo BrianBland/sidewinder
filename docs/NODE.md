@@ -83,6 +83,13 @@ Measured on 20,480 mainnet blocks from April 2024, workers executing in strides:
 - Output (`tools/node/status.py`): the launcher shows one line every five seconds (`--status-every`), made from the `P`, `C`, `G` and `S` lines: head, distance to the highest block a peer has named, blocks and Mgas per second since the last line, execution and gossip peers, safe and finalized heads once L1 is read, resident memory. `I`, `R` and failed `E` lines become sentences. When the node ends it says why: asked to stop, a block that did not reproduce (`F halted`), killed, or died with its last stderr lines. `--raw` prints the driver's lines as `run.py` does. The driver's own output is unchanged.
 - Tests: `python3 -I tools/node/launch_test.py`, `preflight_test.py`, `status_test.py` (sizes, flags against the driver's parser, bundled files, stopping, with a stand-in for the node).
 
+### The parts of an Ethereum node
+`node_driver ethereum ...` (`tools/node/ethereum.rs`) shares with Base what lies in `run.rs`: the store, the state tries, saving and restarting. Its own parts:
+- `chain.rs`: which blocks are known, valid, wrong or waiting for a parent; execution, undoing and redoing; what RPC may see.
+- `consensus.rs`: the light client on a thread of its own. `peers.rs` and `block_fetch.rs`: blocks between our head and a confirmed one, asked by hash from many peers. Every body and access list is compared with its header before the node sees it, so a lying peer costs itself its place and never condemns a block.
+- `beacon_api.rs`, `blob_fetch.rs`, `blobs.rs`: the beacon routes, finding the block of a slot, and the blobs on disk.
+- `l1_launch.py`: flags, ports and memory of the Ethereum node, and both nodes under one launcher.
+
 ## Profile-guided build
 - Real blocks run through a lot of code once, so the CPU waits for instructions more than for data. `run.py` therefore builds the node as one unit (`lto = "fat"`) and, if `tools/node/profile/rustc-<release>.profdata.gz` exists for the rustc in use, with that profile: the compiler then knows which paths are hot, inlines and orders the code accordingly.
 - A profile names functions by a hash that contains the rustc release, so it fits that release only. With another rustc the node is built without it, and the launcher says which release has one. Code that changed since the training is compiled as usual. `SW_NODE_PROFILE=off` ignores the profile, or names another file.
