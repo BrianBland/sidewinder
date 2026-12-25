@@ -81,7 +81,7 @@ impl<D: Database> Journal<D> {
         accounts.sort_unstable();
         let mut slots: Vec<(Address, U256)> =
             touches.slots.iter().map(|(account, key)| (self.address_of(*account as usize), *key)).collect();
-        slots.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.to_be_bytes().cmp(&right.1.to_be_bytes())));
+        slots.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.0.iter().rev().cmp(right.1.0.iter().rev())));
         slots.dedup();
         (accounts, slots)
     }

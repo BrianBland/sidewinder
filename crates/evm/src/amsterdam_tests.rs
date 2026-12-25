@@ -333,3 +333,15 @@ fn a_contract_that_ends_in_its_first_transaction_keeps_no_code() {
     let left = ran.diff.accounts.iter().find(|account| account.address == born).unwrap();
     assert_eq!((left.info.balance, left.info.nonce, left.info.code_hash), (word(9), 0, crate::KECCAK_EMPTY));
 }
+
+#[test]
+fn touched_slots_come_in_the_order_of_their_numbers() {
+    let mut journal = Journal::new(InMemoryDb::new());
+    journal.record_touches(true);
+    let account = journal.load_account(&FIRST);
+    let sorted = [U256([1, 0, 0, 0]), U256([2, 0, 0, 0]), U256([0, 1, 0, 0]), U256([1, 1, 0, 0]), U256([0, 0, 1, 0]), U256([5, 5, 5, 1])];
+    for index in [5, 2, 0, 4, 1, 3, 0] {
+        journal.note_slot(account, sorted[index], true);
+    }
+    assert_eq!(journal.take_touches().1, sorted.map(|key| (FIRST, key)));
+}
