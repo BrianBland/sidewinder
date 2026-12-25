@@ -11,6 +11,7 @@ use evm::B256;
 use executor::AccountWrite;
 use keyed::HashMap;
 use sched::load_code;
+use sched::publish_codes;
 use sched::StateReader;
 use sched::Wait;
 use u256::U256;
@@ -80,6 +81,51 @@ impl<R: StateReader> Database for UnitDb<'_, R> {
 
     fn storage_since(&mut self, _address: &Address, _slot: &U256, base: U256) -> U256 {
         base
+    }
+}
+
+pub struct StateDb<R> {
+    pub reader: R,
+    pub missing: u32,
+    codes: Codes,
+}
+
+impl<R: StateReader> StateDb<R> {
+    pub fn new(reader: R) -> StateDb<R> {
+        StateDb { reader, missing: 0, codes: Codes::new() }
+    }
+
+    pub fn publish(&self) {
+        publish_codes(&self.reader, &self.codes.held);
+    }
+
+    fn with<T>(&mut self, read: impl FnOnce(&mut UnitDb<'_, R>) -> T) -> T {
+        let mut unit = UnitDb { reader: &self.reader, codes: &mut self.codes, missing: 0 };
+        let out = read(&mut unit);
+        self.missing += unit.missing;
+        out
+    }
+}
+
+impl<R: StateReader> Database for StateDb<R> {
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.with(|unit| unit.basic(address))
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+        self.with(|unit| unit.code_by_hash(code_hash))
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        self.with(|unit| unit.storage(address, slot))
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        self.with(|unit| unit.block_hash(number))
+    }
+
+    fn has_storage(&mut self, address: &Address) -> bool {
+        self.reader.has_storage(address)
     }
 }
 

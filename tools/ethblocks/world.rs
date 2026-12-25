@@ -155,3 +155,25 @@ impl StateReader for World {
         self.accounts.get(address).is_some_and(|holding| !holding.slots.is_empty())
     }
 }
+
+impl StateReader for &World {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+        <World as StateReader>::account(self, address)
+    }
+
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+        <World as StateReader>::storage(self, address, slot)
+    }
+
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+        <World as StateReader>::code(self, code_hash)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<B256> {
+        <World as StateReader>::block_hash(self, number)
+    }
+
+    fn has_storage(&self, address: &Address) -> bool {
+        <World as StateReader>::has_storage(self, address)
+    }
+}

@@ -52,6 +52,7 @@ pub struct SparseTrie {
     spans: Vec<(u32, usize, usize)>,
     buf: Vec<u8>,
     hashes: Vec<[u8; 32]>,
+    veiled: [u8; 32],
 }
 
 fn path_of(path: &[u8]) -> Nibbles {
@@ -117,6 +118,7 @@ impl SparseTrie {
             spans: Vec::new(),
             buf: Vec::new(),
             hashes: Vec::new(),
+            veiled: [0u8; 32],
         }
     }
 
@@ -126,6 +128,21 @@ impl SparseTrie {
             trie.root = trie.alloc(SparseNode::Blinded, NodeRef::hash(root), false);
         }
         trie
+    }
+
+    pub fn veiled(&self) -> &[u8; 32] {
+        &self.veiled
+    }
+
+    fn note_veiled(&mut self, path: &[u8], last: Option<u8>) {
+        let mut key = [0u8; 32];
+        let mut at: usize = 0;
+        while at < path.len() + last.is_some() as usize && at < 64 {
+            let nibble = if at < path.len() { path[at] } else { last.unwrap_or(0) };
+            key[at / 2] |= if at % 2 == 0 { nibble << 4 } else { nibble };
+            at += 1;
+        }
+        self.veiled = key;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -298,6 +315,7 @@ impl SparseTrie {
                     at += consumed;
                 }
                 Step::Fail(error) => {
+                    self.note_veiled(&path[..at], None);
                     return Err(error);
                 }
                 Step::Update => {
@@ -390,6 +408,7 @@ impl SparseTrie {
                     (child, 1)
                 }
                 SparseNode::Blinded => {
+                    self.note_veiled(&path[..at], None);
                     return Err(Error::Blinded);
                 }
                 SparseNode::Free => {
@@ -439,6 +458,7 @@ impl SparseTrie {
             return Ok(true);
         }
         if let SparseNode::Blinded = &self.nodes[survivor as usize].node {
+            self.note_veiled(&path[..at - 1], Some(survivor_nibble as u8));
             return Err(Error::Blinded);
         }
         self.release(current);

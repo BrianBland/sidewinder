@@ -571,6 +571,20 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.apply_checked(speculation, false)
     }
 
+    pub fn apply_copy(&mut self, speculation: &Speculation) -> bool {
+        let Ok(outcome) = &speculation.result else { return false };
+        self.settle();
+        let left = Left { writes: speculation.writes.as_slice(), deltas: speculation.deltas.as_slice(), credits: speculation.credits.as_slice(), fees: speculation.fees.as_ref() };
+        commit_run(&mut self.journal, left, &self.context.block.coinbase, speculation.reads.accounts.as_slice(), speculation.codes.as_slice(), false);
+        let unsealed = Unsealed { type_byte: speculation.type_byte, outcome: outcome.clone(), bloom: speculation.bloom.clone(), encoded_logs: speculation.encoded_logs.clone() };
+        self.record(unsealed, speculation.gas, speculation.blob_gas);
+        true
+    }
+
+    pub fn room_left(&self) -> Room {
+        self.room.less(self.spent, self.blob_gas)
+    }
+
     pub fn apply_same_base(&mut self, speculation: Speculation) -> bool {
         self.apply_checked(speculation, true)
     }

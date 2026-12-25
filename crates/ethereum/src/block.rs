@@ -126,8 +126,12 @@ impl<'a> EthBlock<'a> {
     }
 
     pub fn withdrawals_root(&self) -> B256 {
-        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(self.withdrawals.len());
-        for withdrawal in self.withdrawals.iter() {
+        EthBlock::withdrawals_root_of(self.withdrawals.as_slice())
+    }
+
+    pub fn withdrawals_root_of(withdrawals: &[Withdrawal]) -> B256 {
+        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(withdrawals.len());
+        for withdrawal in withdrawals.iter() {
             let mut one: Vec<u8> = Vec::with_capacity(48);
             put_withdrawal(&mut one, withdrawal);
             encoded.push(one);

@@ -46,20 +46,20 @@ use crate::EthBlock;
 use crate::EthOutput;
 use crate::Rules;
 
-const COUNTER: Address = [0xc0; 20];
-const COINBASE: Address = [0xcb; 20];
+pub(crate) const COUNTER: Address = [0xc0; 20];
+pub(crate) const COINBASE: Address = [0xcb; 20];
 const LARGE: u128 = 1_000_000_000_000_000_000_000;
 
 #[derive(Default)]
-struct World {
-    accounts: HashMap<Address, AccountInfo>,
-    slots: HashMap<(Address, [u64; 4]), U256>,
+pub(crate) struct World {
+    pub(crate) accounts: HashMap<Address, AccountInfo>,
+    pub(crate) slots: HashMap<(Address, [u64; 4]), U256>,
     codes: HashMap<B256, Vec<u8>>,
     lost: OnceLock<Address>,
 }
 
 impl World {
-    fn deploy(&mut self, address: Address, code: &[u8]) {
+    pub(crate) fn deploy(&mut self, address: Address, code: &[u8]) {
         let code_hash = keccak::keccak256(code);
         self.codes.insert(code_hash, code.to_vec());
         self.accounts.insert(address, AccountInfo { balance: U256::ZERO, nonce: 1, code_hash });
@@ -84,14 +84,14 @@ impl StateReader for World {
     }
 }
 
-fn person(at: usize) -> Address {
+pub(crate) fn person(at: usize) -> Address {
     let mut address = [0xaau8; 20];
     address[18] = (at >> 8) as u8;
     address[19] = at as u8;
     address
 }
 
-fn signed(nonce: u64, to: &Address, value: u64, gas_limit: u64, data: &[u8]) -> Vec<u8> {
+pub(crate) fn signed(nonce: u64, to: &Address, value: u64, gas_limit: u64, data: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = vec![2];
     let whole = rlp::begin_list(&mut out);
     rlp::encode_u64(&mut out, 1);
@@ -111,18 +111,18 @@ fn signed(nonce: u64, to: &Address, value: u64, gas_limit: u64, data: &[u8]) -> 
     out
 }
 
-struct Scene {
-    world: World,
-    raws: Vec<Vec<u8>>,
-    senders: Vec<Address>,
-    withdrawals: Vec<Withdrawal>,
+pub(crate) struct Scene {
+    pub(crate) world: World,
+    pub(crate) raws: Vec<Vec<u8>>,
+    pub(crate) senders: Vec<Address>,
+    pub(crate) withdrawals: Vec<Withdrawal>,
 }
 
-fn increments() -> Vec<u8> {
+pub(crate) fn increments() -> Vec<u8> {
     vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x33, 0x54, 0x50, 0x43, 0x33, 0x55, 0x60, 0x20, 0x5f, 0xa0, 0x00]
 }
 
-fn scene(count: usize) -> Scene {
+pub(crate) fn scene(count: usize) -> Scene {
     let mut world = World::default();
     world.deploy(COUNTER, increments().as_slice());
     world.deploy(WITHDRAWALS_ADDRESS, &[0x60, 0x03, 0x5f, 0xf3]);
@@ -150,7 +150,7 @@ fn scene(count: usize) -> Scene {
     Scene { world, raws, senders, withdrawals }
 }
 
-fn plain_header<'a>() -> Header<'a> {
+pub(crate) fn plain_header<'a>() -> Header<'a> {
     Header {
         parent_hash: [1u8; 32],
         ommers_hash: keccak::keccak256(&[0xc0]),

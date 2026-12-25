@@ -1,3 +1,4 @@
+mod assembly;
 mod block;
 mod execute;
 mod fault;
@@ -13,8 +14,17 @@ mod unit;
 mod view;
 
 #[cfg(test)]
+mod assembly_tests;
+#[cfg(test)]
 mod tests;
 
+pub use assembly::draft_header;
+pub use assembly::steer_gas_limit;
+pub use assembly::Assembled;
+pub use assembly::Assembly;
+pub use assembly::Intent;
+pub use assembly::Passed;
+pub use assembly::BLOCK_SLACK;
 pub use block::EthBlock;
 pub use block::LARGEST_BLOCK;
 pub use execute::build_list;
@@ -32,3 +42,4 @@ pub use header::check_header;
 pub use header::Rules;
 pub use output::EthOutput;
 pub use requests::requests_hash;
+pub use view::StateDb;

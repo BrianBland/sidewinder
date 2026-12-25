@@ -87,7 +87,7 @@ pub fn blob_gas_of(tx: &Transaction) -> u64 {
     tx.blob_versioned_hash_count as u64 * GAS_PER_BLOB
 }
 
-fn blobs_of(context: &BlockContext, tx: &Transaction) -> Result<Vec<B256>, TxError> {
+fn blobs_of(fork: Fork, tx: &Transaction) -> Result<Vec<B256>, TxError> {
     if tx.tx_type != TxType::Eip4844 {
         return Ok(Vec::new());
     }
@@ -98,15 +98,12 @@ fn blobs_of(context: &BlockContext, tx: &Transaction) -> Result<Vec<B256>, TxErr
     if count == 0 {
         return Err(TxError::NoBlobs);
     }
-    if matches!(context.spec.fork, Fork::Osaka | Fork::Amsterdam) && count > MOST_BLOBS_OF_ONE {
+    if matches!(fork, Fork::Osaka | Fork::Amsterdam) && count > MOST_BLOBS_OF_ONE {
         return Err(TxError::TooManyBlobs);
     }
     let hashes: Vec<B256> = (0..count).filter_map(|index| tx.blob_versioned_hash(index)).collect();
     if hashes.iter().any(|hash| hash[0] != VERSIONED_HASH_KZG) {
         return Err(TxError::BlobVersion);
-    }
-    if tx.max_fee_per_blob_gas.lt(context.block.blob_basefee) {
-        return Err(TxError::BlobFeeBelowBaseFee);
     }
     Ok(hashes)
 }
@@ -120,23 +117,11 @@ fn type_exists(fork: Fork, tx_type: TxType) -> bool {
     }
 }
 
-pub fn execute_ethereum<D: Database, N: NativeSet>(
-    machine: &mut Machine,
-    journal: &mut Journal<D>,
-    context: &BlockContext,
-    natives: &N,
-    tx: &Transaction,
-    sender: &Address,
-    room: &Room,
-    pays_coinbase: bool,
-) -> Result<(TxOutcome, GasUse, U256), TxError> {
-    let spec = &context.spec;
-    let base_fee = context.block.basefee;
-    let input = tx.input();
+pub fn standing(spec: &Spec, chain_id: u64, tx: &Transaction, sender: &Address) -> Result<(IntrinsicGas, Vec<B256>), TxError> {
     if !type_exists(spec.fork, tx.tx_type) {
         return Err(TxError::UnsupportedType);
     }
-    if tx.chain_id.is_some_and(|id| id != context.chain_id) {
+    if tx.chain_id.is_some_and(|id| id != chain_id) {
         return Err(TxError::ChainIdMismatch);
     }
     if tx.tx_type == TxType::Eip7702 {
@@ -147,12 +132,11 @@ pub fn execute_ethereum<D: Database, N: NativeSet>(
             return Err(TxError::EmptyAuthorizationList);
         }
     }
-    let blob_hashes = blobs_of(context, tx)?;
-    let blob_gas = blob_gas_of(tx);
+    let blob_hashes = blobs_of(spec.fork, tx)?;
     if spec.eip7825_tx_gas_cap && tx.gas_limit > TX_GAS_LIMIT_CAP {
         return Err(TxError::GasLimitAboveCap);
     }
-    if spec.eip3860_initcode && tx.is_create() && input.len() > spec.max_initcode_size {
+    if spec.eip3860_initcode && tx.is_create() && tx.input().len() > spec.max_initcode_size {
         return Err(TxError::InitcodeTooLarge);
     }
     if spec.amsterdam && tx.gas_limit > TX_MAX_TOTAL_GAS {
@@ -168,10 +152,36 @@ pub fn execute_ethereum<D: Database, N: NativeSet>(
     if spec.amsterdam && intrinsic.standard.max(intrinsic.floor) > TX_MAX_GAS {
         return Err(TxError::IntrinsicGasAboveCap);
     }
-    room.admits(spec, tx.gas_limit, blob_gas)?;
     if tx.uses_fee_market() && tx.max_fee_per_gas.lt(tx.max_priority_fee_per_gas) {
         return Err(TxError::TipAboveFeeCap);
     }
+    Ok((intrinsic, blob_hashes))
+}
+
+pub fn most_cost(tx: &Transaction) -> Option<U256> {
+    let blobs = times_gas(tx.max_fee_per_blob_gas, blob_gas_of(tx))?;
+    Some(compute_required(blobs, U256::ZERO, tx.max_fee_per_gas, tx.gas_limit, tx.value)?.required)
+}
+
+pub fn execute_ethereum<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    journal: &mut Journal<D>,
+    context: &BlockContext,
+    natives: &N,
+    tx: &Transaction,
+    sender: &Address,
+    room: &Room,
+    pays_coinbase: bool,
+) -> Result<(TxOutcome, GasUse, U256), TxError> {
+    let spec = &context.spec;
+    let base_fee = context.block.basefee;
+    let input = tx.input();
+    let (intrinsic, blob_hashes) = standing(spec, context.chain_id, tx, sender)?;
+    let blob_gas = blob_gas_of(tx);
+    if tx.tx_type == TxType::Eip4844 && tx.max_fee_per_blob_gas.lt(context.block.blob_basefee) {
+        return Err(TxError::BlobFeeBelowBaseFee);
+    }
+    room.admits(spec, tx.gas_limit, blob_gas)?;
     let gas_price = tx.effective_gas_price(base_fee).ok_or(TxError::FeeCapBelowBaseFee)?;
     let most_for_blobs = times_gas(tx.max_fee_per_blob_gas, blob_gas).ok_or(TxError::InsufficientFunds)?;
     let paid_for_blobs = times_gas(context.block.blob_basefee, blob_gas).ok_or(TxError::InsufficientFunds)?;
