@@ -157,6 +157,41 @@ impl<'a> LentLeaves<'a> {
         LentLeaves { loan, ring, asked: keyed::HashSet::default() }
     }
 
+    pub fn accounts(&mut self, keys: &[[u8; 32]]) -> Result<Vec<Option<AccountValue>>, Error> {
+        let mut found: Vec<Option<AccountValue>> = vec![None; keys.len()];
+        let mut left: Vec<usize> = (0..keys.len()).collect();
+        while !left.is_empty() {
+            let mut pages: Vec<u64> = Vec::new();
+            let read = self.with(|lens| {
+                let reader = lens.reader();
+                pages.clear();
+                let mut corrupt = false;
+                let mut after = left.clone();
+                after.retain(|index| match reader.account(&keys[*index]) {
+                    Ok(value) => {
+                        found[*index] = value.map(|(value, _)| value);
+                        false
+                    }
+                    Err(Miss::Need(page)) => {
+                        pages.push(page);
+                        true
+                    }
+                    Err(Miss::Corrupt) => {
+                        corrupt = true;
+                        false
+                    }
+                });
+                if corrupt { Err(Error::Corrupt(CORRUPT_SEGMENT)) } else { Ok(after) }
+            })?;
+            left = read?;
+            if !left.is_empty() {
+                self.ask(pages.as_slice());
+                self.await_landing(&|asked| pages.iter().all(|page| !asked.contains(page)))?;
+            }
+        }
+        Ok(found)
+    }
+
     pub fn summon(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
         changes.seal();
         let accounts = changes.accounts.len();

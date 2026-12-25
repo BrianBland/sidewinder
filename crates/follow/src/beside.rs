@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use coil::{ChangeSet, Error, LentLeaves, Loan, Store};
 use rootd::RootState;
 
+use crate::tail::BlockChanges;
+
 const LEND_LIMIT_NANOS: u64 = 5_000_000_000;
 const READS_BESIDE: u32 = 192;
 const READS_ALONE: u32 = 448;
@@ -32,6 +34,21 @@ impl Beside {
         let mut leaves = LentLeaves::new(&self.loan, ring);
         leaves.summon(changes).map_err(rootd::Error::Store)?;
         roots.apply(&mut leaves, changes, number)
+    }
+
+    pub fn work_out_list(&self, roots: &mut RootState, list: &bal::Bal, number: u64, ring: &dyn Fn()) -> Result<([u8; 32], ChangeSet, BlockChanges), rootd::Error> {
+        let _leaving = Leaving(&self.done);
+        let mut leaves = LentLeaves::new(&self.loan, ring);
+        let changed: Vec<&[u8]> = list.accounts().iter().filter(|entry| entry.changes_info() || !list.slots_of(entry).is_empty()).map(|entry| entry.address.as_slice()).collect();
+        let mut keys = vec![[0u8; 32]; changed.len()];
+        keccak::keccak256_many(changed.as_slice(), keys.as_mut_slice());
+        let mut olds = leaves.accounts(keys.as_slice()).map_err(rootd::Error::Store)?.into_iter();
+        let written = BlockChanges::of_list(list, |_| olds.next().flatten());
+        let mut changes = ChangeSet::new();
+        written.write_into(&mut changes);
+        leaves.summon(&mut changes).map_err(rootd::Error::Store)?;
+        let root = roots.apply(&mut leaves, &mut changes, number)?;
+        Ok((root, changes, written))
     }
 
     pub fn done(&self) -> bool {

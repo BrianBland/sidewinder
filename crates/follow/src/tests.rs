@@ -755,6 +755,86 @@ fn a_state_root_beside_execution_asks_for_its_pages_in_portions() {
     remove_files(prefix.as_slice());
 }
 
+#[test]
+fn an_access_list_gives_the_root_and_the_changes_of_its_block() {
+    let prefix = prefix(34);
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
+    let mut model = Model { accounts: BTreeMap::new() };
+    let slots: Vec<(u64, u64)> = (0..200u64).map(|slot| (slot, slot + 1)).collect();
+    let mut accounts: Vec<AccountDiff> = (0..40u8).map(|owner| account([0x40 + owner; 20], 1, 5, KECCAK_EMPTY, slots.as_slice())).collect();
+    accounts.push(account([0x90; 20], 0, 7, KECCAK_EMPTY, &[]));
+    let first = StateDiff { accounts, destroyed: vec![], code: vec![] };
+    model.apply(&first);
+    let expected = model.root();
+    assert_eq!(step(&mut store, &mut roots, &first, 1, &expected), Ok(expected));
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
+
+    let code = vec![0x60u8, 0x01, 0x60, 0x02];
+    let code_hash = keccak::keccak256(&code);
+    let word = U256::from_u64;
+    let write = |address: [u8; 20], balance: Option<u64>, nonce: Option<u64>, code: Option<B256>, slots: &[(u64, u64)]| executor::AccountWrite {
+        address,
+        balance: balance.map(word),
+        nonce,
+        code,
+        cleared: false,
+        storage: slots.iter().map(|(key, value)| executor::SlotWrite { key: word(*key), value: word(*value), start: None, from_base: false }).collect(),
+    };
+    let mut builder = bal::Builder::new();
+    builder.touched_account(&[0x41; 20]);
+    builder.touched_slot(&[0x42; 20], &word(9));
+    let codes = [(code_hash, code.clone())];
+    builder.writes(1, &[write([0x43; 20], Some(9), None, None, &[(3, 0), (500, 8)]), write([0x90; 20], Some(0), None, None, &[])], &codes);
+    builder.writes(2, &[write([0x43; 20], Some(11), Some(2), None, &[(3, 77)]), write([0xa0; 20], Some(1), Some(1), Some(code_hash), &[(1, 2)])], &codes);
+    builder.writes(3, &[write([0x44; 20], None, None, None, &[(7, 0)])], &codes);
+    let raw = builder.finish();
+    let list = bal::Bal::parse(&raw, 2, 30_000_000).unwrap();
+
+    let second = StateDiff {
+        accounts: vec![
+            account([0x43; 20], 2, 11, KECCAK_EMPTY, &[(3, 77), (500, 8)]),
+            account([0x44; 20], 1, 5, KECCAK_EMPTY, &[(7, 0)]),
+            account([0xa0; 20], 1, 1, code_hash, &[(1, 2)]),
+        ],
+        destroyed: vec![[0x90; 20]],
+        code: vec![],
+    };
+    model.apply(&second);
+    let beside = crate::Beside::new();
+    let (root, mut changes, written) = std::thread::scope(|scope| {
+        let job = scope.spawn(|| beside.work_out_list(&mut roots, &list, 2, &|| {}));
+        while !beside.done() {
+            let _ = beside.lend(&mut store);
+            beside.serve(&mut store).unwrap();
+            store.prefetch_poll(false).unwrap();
+            if store.starving() {
+                beside.recall(&mut store).unwrap();
+            }
+        }
+        beside.attend(&mut store).unwrap();
+        job.join().unwrap().unwrap()
+    });
+    assert_eq!(root, model.root());
+    let mut again = ChangeSet::new();
+    written.clone().write_into(&mut again);
+    assert_eq!((again.accounts.len(), again.slots.len(), again.codes.len()), (4, 4, 1));
+    let back = written.diff();
+    assert_eq!(back.destroyed, second.destroyed);
+    assert_eq!(back.code[0].0, code_hash);
+    for (found, wanted) in back.accounts.iter().zip(second.accounts.iter()) {
+        assert!(found.address == wanted.address && found.info == wanted.info && found.storage == wanted.storage);
+    }
+    store.commit(&block(2), &mut changes).unwrap();
+    assert_eq!(store.account(&[0x90; 20]).unwrap(), None);
+    assert_eq!(store.storage(&[0x43; 20], &word(3).to_be_bytes()).unwrap(), word(77));
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
 fn roots_of(model: &Model, address: &Address) -> [u8; 32] {
     let mut sorted: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
     for (slot, value) in model.accounts.get(address).unwrap().1.iter() {

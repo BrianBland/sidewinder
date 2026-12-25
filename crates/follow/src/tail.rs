@@ -42,7 +42,72 @@ pub struct BlockChanges {
     code: Vec<(B256, Vec<u8>)>,
 }
 
+fn copy_of(change: &AccountDiff) -> AccountDiff {
+    AccountDiff { address: change.address, info: change.info, storage: change.storage.clone(), storage_wiped: change.storage_wiped }
+}
+
+impl Clone for BlockChanges {
+    fn clone(&self) -> BlockChanges {
+        BlockChanges { accounts: self.accounts.iter().map(copy_of).collect(), destroyed: self.destroyed.clone(), code: self.code.clone() }
+    }
+}
+
+struct Listed {
+    changes: BlockChanges,
+}
+
+impl bal::Sink for Listed {
+    fn account(&mut self, address: &Address, value: Option<&AccountValue>) {
+        match value {
+            Some(value) => self.changes.accounts.push(AccountDiff { address: *address, info: info_of(value), storage: Vec::new(), storage_wiped: false }),
+            None => self.changes.destroyed.push(*address),
+        }
+    }
+
+    fn slot(&mut self, address: &Address, key: &U256, value: U256) {
+        if let Some(account) = self.changes.accounts.last_mut().filter(|account| account.address == *address) {
+            account.storage.push((*key, value));
+        }
+    }
+
+    fn code(&mut self, hash: &B256, code: &[u8]) {
+        self.changes.code.push((*hash, code.to_vec()));
+    }
+}
+
 impl BlockChanges {
+    pub fn of_list(list: &bal::Bal, old: impl FnMut(&Address) -> Option<AccountValue>) -> BlockChanges {
+        let mut listed = Listed { changes: BlockChanges { accounts: Vec::with_capacity(list.accounts().len()), destroyed: Vec::new(), code: Vec::new() } };
+        list.changes(old, &mut listed);
+        listed.changes
+    }
+
+    pub fn write_into(&self, changes: &mut ChangeSet) {
+        changes.clear();
+        for (hash, code) in self.code.iter() {
+            changes.add_code(hash, code);
+        }
+        for address in self.destroyed.iter() {
+            changes.delete_account(address);
+        }
+        for account in self.accounts.iter() {
+            let value = AccountValue { nonce: account.info.nonce, balance: account.info.balance, code_hash: account.info.code_hash, storage_root: coil::EMPTY_STORAGE_ROOT };
+            if account.storage_wiped {
+                changes.renew_account(&account.address, &value);
+            } else {
+                changes.set_account(&account.address, &value);
+            }
+            for (slot, value) in account.storage.iter() {
+                changes.set_slot(&account.address, &slot.to_be_bytes(), *value);
+            }
+        }
+    }
+
+    pub fn diff(&self) -> StateDiff {
+        let code = self.code.iter().map(|(hash, code)| (*hash, std::rc::Rc::new(evm::Bytecode::new(code)))).collect();
+        StateDiff { accounts: self.accounts.iter().map(copy_of).collect(), destroyed: self.destroyed.clone(), code }
+    }
+
     pub fn new(diff: StateDiff) -> BlockChanges {
         let mut code: Vec<(B256, Vec<u8>)> = Vec::with_capacity(diff.code.len());
         for (hash, bytecode) in diff.code.iter() {
