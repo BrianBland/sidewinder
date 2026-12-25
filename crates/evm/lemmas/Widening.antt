@@ -1,0 +1,155 @@
+from Prim.Native.Nat use max, suc, zero
+from Rattle.evm.specs.Paper use worth
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Lemmas.Expansion use memory-mono
+from Rattle.step.specs.Lemmas.Reading use length-read, length-write, no-piece, no-read, read-beyond, read-inside, read-split
+from Rattle.step.specs.Lemmas.Steps use paid
+from Rattle.step.specs.Memory use Whole, active, expansion, grown, read, touch_cost, touched, words, write
+from Rattle.step.specs.States use Machine, compute, computes, dups, exchanged, memory_after, pc_after, plain, pushes_data, stack_after, stepped, surcharge, swaps, top
+from Rattle.step.specs.Opcodes use takes
+from Rattle.u256.specs use big_endian, of_big_endian
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.List use drop, drop-eq-get_or-cons, get_or, length-append, length-replicate, replicate, take
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+less_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+less_or a b = grind
+
+eq_or : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+eq_or a b = grind
+
+beyond : (m : List ℕ) (at : ℕ) → length m ≤ at → get_or m at 0 ≡ 0
+beyond [] at _ = grind
+beyond (x ∷ m) zero past = absurd (omega past)
+beyond (x ∷ m) (suc at) past = beyond m at (omega past)
+
+one-read : (at : ℕ) (m : List ℕ) → read at 1 m ≡ [ get_or m at 0 ]
+unfolding replicate
+one-read at m = elim (less_or at (length m)) [
+    inl inside ↦ read-inside at 1 m (omega inside) ∙ ap (take 1) (drop-eq-get_or-cons m at 0 inside)
+  | inr past ↦ read-beyond at 1 m past ∙ ap (λ x. [ x ]) (sym (beyond m at past))
+  ]
+
+-- What is read depends on the bytes alone, and there are zeros behind the end.
+pub same-read : (l m : List ℕ) → ((i : ℕ) → get_or l i 0 ≡ get_or m i 0) → (at n : ℕ) → read at n l ≡ read at n m
+same-read l m same at zero = no-read at l ∙ sym (no-read at m)
+same-read l m same at (suc n) =
+    let all = λ (k : List ℕ). ap (λ c. read at c k) {x = suc n} {y = 1 + n} omega ∙ read-split at 1 n k ∙ ap (λ x. x ++ read (at + 1) n k) (one-read at k) in
+    all l ∙ ap (λ x. [ x ] ++ read (at + 1) n l) (same at) ∙ ap (λ r. [ get_or m at 0 ] ++ r) (same-read l m same (at + 1) n) ∙ sym (all m)
+
+-- The stack behind an instruction, given the number that it reads in the code.
+abbrev stacked : (data_ op : ℕ) → Machine → List ℕ
+stacked data_ op mu =
+    let s = mu.stack in
+    cond (computes op) (compute op s ∷ drop (takes op) s)
+    (cond (pushes_data op) (data_ ∷ s)
+    (cond (dups op) (top (op - 0x80) s ∷ s)
+    (cond (swaps op) (exchanged (op - 0x90 + 1) s)
+    (cond (eqb op 0x51) (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)
+    (cond (eqb op 0x58) (mu.pc ∷ s)
+    (cond (eqb op 0x59) (32 * active mu.memory ∷ s)
+    (drop (takes op) s)))))))
+
+-- So a step over a code is a step over the code with zeros behind it.
+pub same-step : (l m : List ℕ) → ((i : ℕ) → get_or l i 0 ≡ get_or m i 0) → (op : ℕ) (mu : Machine) → stepped l op mu ≡ stepped m op mu
+same-step l m same op mu =
+    ap (λ data_. cond (leb (surcharge op mu) mu.gas)
+      (Some (record { gas = mu.gas - surcharge op mu; pc = pc_after op mu.pc; memory = memory_after op mu; stack = stacked data_ op mu })) None)
+      (ap of_big_endian (same-read l m same (mu.pc + 1) (op - 0x5f)))
+
+active-touched : (offset size : ℕ) (m : List ℕ) → Whole m → (length (touched offset size m) ≡ 32 * expansion (active m) offset size)
+    × (active (touched offset size m) ≡ expansion (active m) offset size)
+active-touched offset size m whole =
+    let more : active m ≤ expansion (active m) offset size = grind in
+    let long : length (touched offset size m) ≡ 32 * expansion (active m) offset size =
+          omega (length-append m (replicate (32 * expansion (active m) offset size - length m) 0), length-replicate {A = ℕ} (32 * expansion (active m) offset size - length m) 0, more, whole) in
+    (long, omega long)
+
+fits : (offset size s : ℕ) → 0 < size → offset + size ≤ 32 * expansion s offset size
+fits offset size s some = grind
+
+bytes-long : (n v : ℕ) → length (big_endian n v) ≡ n
+bytes-long zero v = refl
+bytes-long (suc n) v = grind only (bytes-long n v)
+
+kept-active : (at : ℕ) (piece m : List ℕ) → at + length piece ≤ length m → active (write at piece m) ≡ active m
+kept-active at piece m inside = ap (λ n. n / 32) (length-write at piece m inside)
+
+-- What a step adds to the memory, its price holds.
+grows : (op : ℕ) (mu : Machine) → plain op ≡ true → Whole mu.memory → memory (active (memory_after op mu)) ≤ memory (active mu.memory) + surcharge op mu
+grows op mu is whole = elim (eq_or op 0x51) [
+    inl load ↦ subst (λ o. Goal o) (sym load) (omega (price a 32))
+  | inr one ↦ elim (eq_or op 0x52) [
+      inl store ↦ subst (λ o. Goal o) (sym store)
+        (omega (price a 32, ap memory (kept-active a (big_endian 32 b) (touched a 32 m) (omega (bytes-long 32 b, fits a 32 (active m) omega, (active-touched a 32 m whole).0)))))
+    | inr two ↦ elim (eq_or op 0x53) [
+        inl byte_ ↦ subst (λ o. Goal o) (sym byte_)
+          (omega (price a 1, ap memory (kept-active a [ b % 256 ] (touched a 1 m) (omega (fits a 1 (active m) omega, (active-touched a 1 m whole).0)))))
+      | inr three ↦ elim (eq_or op 0x5e) [
+          inl copy ↦ subst (λ o. Goal o) (sym copy) (elim (eq_or c 0) [
+              inl none ↦ omega (price (max a b) c, ap (λ l. memory (active l))
+                (ap (λ l. write a l (touched (max a b) c m)) (ap (λ k. read b k (touched (max a b) c m)) none ∙ no-read b (touched (max a b) c m))
+                  ∙ no-piece a (touched (max a b) c m)))
+            | inr some ↦ omega (price (max a b) c, ap memory (kept-active a (read b c (touched (max a b) c m)) (touched (max a b) c m)
+                (omega (length-read b c (touched (max a b) c m), fits (max a b) c (active m) (omega some), (active-touched (max a b) c m whole).0))))
+            ])
+        | inr four ↦ omega (ap (λ l. memory (active l)) (calm one two three four))
+        ]
+      ]
+    ]
+  ]
+  where
+    m : List ℕ
+    m = mu.memory
+    a : ℕ
+    a = top 0 mu.stack
+    b : ℕ
+    b = top 1 mu.stack
+    c : ℕ
+    c = top 2 mu.stack
+    Goal : ℕ → Type 0
+    Goal o = memory (active (memory_after o mu)) ≤ memory (active mu.memory) + surcharge o mu
+    price : (offset size : ℕ) → memory (active (touched offset size m)) ≤ memory (active m) + touch_cost offset size m
+    price offset size =
+        let up : memory (active m) ≤ memory (expansion (active m) offset size) = memory-mono (active m) (expansion (active m) offset size) grind in
+        omega (ap memory (active-touched offset size m whole).1, up)
+    calm : op ≢ 0x51 → op ≢ 0x52 → op ≢ 0x53 → op ≢ 0x5e → memory_after op mu ≡ mu.memory
+    calm one two three four = grind only (one, two, three, four)
+
+-- A step taken with less gas is the step taken with more, but for the gas; and without the gas for it there is none.
+pub spared : (code : List ℕ) (op : ℕ) (mu nu : Machine) (extra : ℕ) → stepped code op mu ≡ Some nu
+    → (stepped code op (record mu { gas = mu.gas + extra }) ≡ Some (record nu { gas = nu.gas + extra })) × (nu.gas + surcharge op mu ≡ mu.gas)
+      × (nu.memory ≡ memory_after op mu)
+spared code op mu nu extra = go (leb (surcharge op mu) mu.gas) refl
+  where
+    after : ℕ → Machine
+    after g = record { gas = g; pc = pc_after op mu.pc; memory = memory_after op mu; stack = stack_after code op mu }
+    go : (b : Bool) → leb (surcharge op mu) mu.gas ≡ b → cond b (Some (after (mu.gas - surcharge op mu))) None ≡ Some nu
+        → (stepped code op (record mu { gas = mu.gas + extra }) ≡ Some (record nu { gas = nu.gas + extra })) × (nu.gas + surcharge op mu ≡ mu.gas)
+          × (nu.memory ≡ memory_after op mu)
+    go true enough is =
+        let same : after (mu.gas - surcharge op mu) ≡ nu = some-injective _ _ is in
+        let paid_ : surcharge op mu ≤ mu.gas = grind only enough in
+        subst (λ nu. (stepped code op (record mu { gas = mu.gas + extra }) ≡ Some (record nu { gas = nu.gas + extra })) × (nu.gas + surcharge op mu ≡ mu.gas)
+            × (nu.memory ≡ memory_after op mu)) same
+          (paid code op (record mu { gas = mu.gas + extra }) (mu.gas - surcharge op mu + extra) (pc_after op mu.pc) (memory_after op mu) (stack_after code op mu)
+            (omega paid_) refl refl refl, omega paid_, refl)
+    go false short is = absurd (grind only is)
+
+pub unspared : (code : List ℕ) (op : ℕ) (mu : Machine) → stepped code op mu ≡ None → mu.gas < surcharge op mu
+unspared code op mu = go (leb (surcharge op mu) mu.gas) refl
+  where
+    go : (b : Bool) → leb (surcharge op mu) mu.gas ≡ b
+        → cond {A = Option Machine} b (Some (record { gas = mu.gas - surcharge op mu; pc = pc_after op mu.pc; memory = memory_after op mu; stack = stack_after code op mu })) None ≡ None
+        → mu.gas < surcharge op mu
+    go true _ is = absurd (grind only is)
+    go false short _ = grind only short
+
+-- A step never leaves a frame worth more.
+pub worth-falls : (code : List ℕ) (op : ℕ) (mu nu : Machine) → plain op ≡ true → Whole mu.memory → stepped code op mu ≡ Some nu → worth nu ≤ worth mu
+worth-falls code op mu nu is whole does =
+    let (_, gas, wide) = spared code op mu nu 0 does in
+    omega (grows op mu is whole, gas, ap (λ m. memory (active m)) wide)

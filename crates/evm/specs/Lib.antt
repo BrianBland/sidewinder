@@ -1,6 +1,6 @@
 from Prim.Native.Nat use bit_or, min, suc, zero
 pub from Rattle.evm.specs.Instructions use
-    Analysed, Block, Destination, Instruction, Ranked, Run, below, ends, lit, width
+    Analysed, Block, Destination, Instruction, Ranked, Run, Weeded, below, ends, lit, width
 from Rattle.evm.types use auth-Authorization as Authorization
 pub from Rattle.evm.types.auth-AuthOutcome use Applied, Invalid
 from Rattle.evm.types use
@@ -12,6 +12,9 @@ from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
 pub from Rattle.evm.specs.Control use Entered, Landed
 pub from Rattle.evm.specs.Instructions use gas_of
+pub from Rattle.evm.specs.Paper use Frugal, worth
+pub from Rattle.step.specs.Memory use priceless
+pub from Rattle.evm.specs.Walking use Acted, Closed, Dark, Does, Fresh, Ground, Held, Leapt, Opened, Reaching, Setting, Settled, Stands, Walked, answered, machine
 pub from Rattle.gas.specs use same
 pub from Rattle.keyed.specs use address_tag, both_tag, key_tag
 from Rattle.keyed.specs use same_bytes, tags
@@ -29,6 +32,8 @@ from std.List use map, reverse
 pub mod Control
 pub mod Instructions
 pub mod Lemmas
+pub mod Paper
+pub mod Walking
 
 -- A contract's code and its length. The tables that are filled when they are first asked for are not told of here.
 abbrev pub Bytecode : Type 0

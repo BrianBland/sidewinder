@@ -1,0 +1,171 @@
+from Rattle.evm.specs.Instructions use Analysed, Destination, Enough, Instruction, Run, ends, gas_of, highest, lit, row
+from Rattle.evm.specs.Paper use Frugal, Passes, Runs, Way, reaches_out, worth
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.types use host-Step as Step, types-HaltReason as HaltReason, walk-Ended as Ended, walk-Reached as Reached, walk-Turn as Turn
+from Rattle.evm.types.host-Step use Stop
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.step.specs.Memory use Whole, priceless
+from Rattle.step.specs.Opcodes use adds, exists, has_amsterdam, table_entry, takes
+from Rattle.step.specs.States use Machine, items
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, length, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?, get_or
+
+-- What the interpreter runs: the first `size` bytes are the code of the contract, zeros stand behind them, and the table
+-- has the prices of the rule set. An instruction that the rule set does not know is one that no rule set knows: under old
+-- rules the code that is run has INVALID there.
+pub record Ground (padded : List ℕ) (size : ℕ) (rules : Spec) (table : List OpInfo) (starts blocks : List ℕ) : Type 0 where
+  pub room : size + 33 ≤ length padded
+  pub small : size < 2 ^ 25
+  pub zeros : (i : ℕ) → size ≤ i → get_or padded i 0 ≡ 0
+  pub analysed : Analysed (take size padded) table starts blocks
+  pub priced : (op : ℕ) → row table op ≡ table_entry rules op
+  pub early : has_amsterdam rules.fork ≡ false
+  pub known : (pc op : ℕ) → Instruction (take size padded) pc → get_elem? (take size padded) pc ≡ Some op
+      → exists true true rules.eip7939_clz false op ≡ true → (table_entry rules op).valid ≡ true
+
+-- The one difference between the node and the paper's machine. The node takes the fixed prices of a block all at once when
+-- it enters the block, and compares the stack once. So inside of a block it holds less gas than the paper's machine: less
+-- by the prices of the instructions that are left in the block. `rest` are those, the next one first; none are left where
+-- the next block has not been entered yet.
+pub record Held (code : List ℕ) (table : List OpInfo) (starts : List ℕ) (pc height : ℕ) (rest : List ℕ) : Type 0 where
+  pub placed : Instruction code pc
+  pub end : ℕ
+  pub run : Run code pc rest end
+  pub going : (i op : ℕ) → get_elem? rest i ≡ Some op → i + 1 < length rest → ((row table op).valid ≡ true) × (ends op ≡ false)
+  pub inland : (i op : ℕ) → get_elem? rest i ≡ Some op → op ≢ 0x5b
+  pub enough : Enough table height rest
+  pub low : highest table height rest ≤ 1024
+  pub inner : (q : ℕ) → pc < q → q < end → lit starts q ≡ false
+  pub next : end < length code → lit starts end ≡ true
+  pub cut : (op : ℕ) → get_elem? rest (length rest - 1) ≡ Some op → (row table op).valid ≡ true → ends op ≡ false
+      → end < length code → get_elem? code end ≡ Some 0x5b
+
+-- Between two blocks the loop itself goes on only to a JUMPDEST, which enters the next block, or to the end of the code.
+abbrev pub Fresh : List ℕ → ℕ → List ℕ → Type 0
+Fresh code pc rest = rest ≡ [] → pc < length code → get_elem? code pc ≡ Some 0x5b
+
+-- In the middle of a block no block starts.
+abbrev pub Dark : List ℕ → ℕ → List ℕ → Type 0
+Dark starts pc rest = rest ≢ [] → lit starts pc ≡ false
+
+-- A block that cannot be paid, lacks an item, or lets the stack grow beyond 1024.
+abbrev pub Broken : List ℕ → List OpInfo → (pc height gas : ℕ) → Type 0
+Broken code table pc height gas =
+    (ops : List ℕ) × (end : ℕ) × Run code pc ops end
+    × ((i op : ℕ) → get_elem? ops i ≡ Some op → i + 1 < length ops → ((row table op).valid ≡ true) × (ends op ≡ false))
+    × ((gas < gas_of table ops) ⊎ (Enough table height ops → ⊥) ⊎ (1024 < highest table height ops))
+
+-- Entering a block, and its JUMPDEST with it, if it has one.
+abbrev pub Entering : List ℕ → List OpInfo → List ℕ → (pc height gas next left : ℕ) → Type 0
+Entering code table starts pc height gas next left =
+    (rest : List ℕ) × Held code table starts next height rest × Fresh code next rest
+    × (((next ≡ pc) × (left + gas_of table rest ≡ gas))
+        ⊎ ((next ≡ pc + 1) × (get_elem? code pc ≡ Some 0x5b) × (left + gas_of table rest + 1 ≡ gas)))
+
+abbrev pub Opened : List ℕ → List OpInfo → List ℕ → (compiled : Bool) → (pc height gas : ℕ) → Turn → Type 0
+Opened code table starts compiled pc height gas (Turn.Open h next left) = (compiled ≡ true) × (h ≡ height) × (next ≡ pc) × (left ≡ gas)
+Opened code table starts compiled pc height gas (Turn.On h next left) =
+    (compiled ≡ false) × (h ≡ height) × Entering code table starts pc height gas next left
+Opened code table starts compiled pc height gas (Turn.Halt _) = Broken code table pc height gas
+Opened code table starts compiled pc height gas _ = ⊥
+
+abbrev pub Leapt : List ℕ → List OpInfo → List ℕ → (compiled : Bool) → (target height gas : ℕ) → Turn → Type 0
+Leapt code table starts compiled target height gas (Turn.Open h next left) =
+    Destination code target × (h ≡ height) × (next ≡ target) × (left ≡ gas)
+Leapt code table starts compiled target height gas (Turn.Warm h next left) =
+    Destination code target × (h ≡ height) × (next ≡ target) × (left ≡ gas)
+Leapt code table starts compiled target height gas (Turn.On h next left) =
+    Destination code target × (compiled ≡ false) × (h ≡ height) × Entering code table starts target height gas next left
+Leapt code table starts compiled target height gas (Turn.Halt _) =
+    (Destination code target → ⊥) ⊎ (Destination code target × Broken code table target height gas)
+Leapt code table starts compiled target height gas _ = ⊥
+
+abbrev pub Does : Type 0 → Type 1
+Does S = ℕ → Machine → S → Way S Step → Type 0
+
+abbrev pub machine : (base : ℕ) (memory : List ℕ) (slots : List U256) (sp pc gas : ℕ) → Machine
+machine base memory slots sp pc gas = record { gas = gas; pc = pc; memory = drop base memory; stack = items slots sp }
+
+-- What the function that carries out an instruction that reaches out may answer. `extra` is the gas that the node has
+-- taken for the instructions behind it in the block, which the paper's machine still holds. A halt for want of gas can
+-- come earlier here than in the paper: then the paper's machine is left with less than those prices, and halts within the
+-- block. Of the instructions that end a block, the loop goes on behind SSTORE alone.
+abbrev pub Told : {S : Type 0} → Does S → (S → Step) → (op base extra : ℕ) (mu : Machine) (s t : S) (memory : List ℕ) (slots : List U256) → Reached × ℕ × ℕ → Type 0
+Told does way op base extra mu s t memory slots (Reached.On, sp, gas) =
+    does op mu s (goes (machine base memory slots sp (mu.pc + 1) (gas + extra)) t) × (ends op ≡ true → op ≡ 0x55)
+Told does way op base extra mu s t memory slots (Reached.Pause, sp, gas) = does op mu s (goes (machine base memory slots sp (mu.pc + 1) (gas + extra)) t)
+Told {S = S} does way op base extra mu s t memory slots (Reached.Halt _, sp, gas) =
+    does op mu s halts ⊎ ((nu : Machine) × (u : S) × does op mu s (goes nu u) × (nu.gas < extra))
+Told does way op base extra mu s t memory slots (Reached.Leave, sp, gas) =
+    does op mu s (leaves (way t) (machine base memory slots sp (mu.pc + 1) (gas + extra)) t)
+
+abbrev pub Reaching : {S : Type 0} → Does S → (S → Step) → (op base extra sp pc gas : ℕ) (old new : List ℕ) (slots after : List U256) (s t : S)
+    → Reached × ℕ × ℕ → Type 0
+Reaching does way op base extra sp pc gas old new slots after s t result =
+    reaches_out op ≡ true → takes op ≤ sp → sp ≤ 1024 → sp + adds op ≤ 1024 + takes op → base ≤ length old → Whole (drop base old)
+    → 0 < pc → (ends op ≡ true → extra ≡ 0) → worth (machine base old slots sp (pc - 1) (gas + extra)) < priceless
+    → Told does way op base extra (machine base old slots sp (pc - 1) (gas + extra)) s t new after result
+      × (take base new ≡ take base old) × Whole (drop base new)
+
+-- A relation that whatever an instruction does to the state keeps, such as that a checkpoint can still be gone back to.
+pub record Closed {S : Type 0} (led : S → S → Type 0) : Type 0 where
+  pub none : (s : S) → led s s
+  pub both : (s t u : S) → led s t → led t u → led s u
+
+mod _ (code : List ℕ) (rules : Spec) (table : List OpInfo) (starts : List ℕ) (base : ℕ) {S : Type 0} (does : Does S) (way : S → Step) (from : Machine) (first : S) where
+  -- Where the node stands, the paper's machine has come to, with the prices of what is left of the block still in hand.
+  pub record At (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas : ℕ) (rest : List ℕ) : Type 0 where
+    pub held : Held code table starts pc sp rest
+    pub passes : Passes code rules Stop does from first (machine base memory slots sp pc (gas + gas_of table rest)) s
+    pub worth : worth (machine base memory slots sp pc (gas + gas_of table rest)) < priceless
+
+  -- How the loop may end. `Halt`: the paper's machine has an exceptional halt there, or later in the same block. `Leave`:
+  -- it ends in the same way, with the same gas, stack, memory and state. The others hand over to the rest of the node in
+  -- the middle of the frame: before a block, or behind an instruction.
+  abbrev pub Walked : (memory : List ℕ) (slots : List U256) (s : S) → Ended → Type 0
+  Walked memory slots s (Ended.Once sp pc gas) = (rest : List ℕ) × At memory slots s sp pc gas rest × Fresh code pc rest × Dark starts pc rest
+  Walked memory slots s (Ended.Pause sp pc gas) = (rest : List ℕ) × At memory slots s sp pc gas rest × Dark starts pc rest
+  Walked memory slots s (Ended.Open sp pc gas) = At memory slots s sp pc gas []
+  Walked memory slots s (Ended.Warm sp pc gas) = At memory slots s sp pc gas [] × (lit starts pc ≡ true)
+  Walked memory slots s (Ended.Halt _) = Runs code rules Stop does from first halts
+  Walked memory slots s (Ended.Stop sp pc gas) = Runs code rules Stop does from first (leaves Stop (machine base memory slots sp pc gas) s)
+  Walked memory slots s (Ended.Leave sp pc gas) = Runs code rules Stop does from first (leaves (way s) (machine base memory slots sp pc gas) s)
+
+  abbrev pub Acted : (compiled : Bool) (memory : List ℕ) (slots : List U256) (s : S) (old new : Ended) → Option (ℕ × ℕ × ℕ) → Type 0
+  Acted compiled memory slots s old new None = Walked memory slots s new
+  Acted compiled memory slots s old new (Some (sp, pc, gas)) =
+      (new ≡ old) × ((rest : List ℕ) × At memory slots s sp pc gas rest × Fresh code pc rest × (compiled ≡ true → Dark starts pc rest))
+
+-- What holds of the state and the memory before and behind each instruction.
+pub record Stands {S : Type 0} (rule : S → Type 0) (bottom : S → ℕ) (base : ℕ) (s : S) (memory : List ℕ) : Type 0 where
+  pub obeys : rule s
+  pub floor : bottom s ≡ base
+  pub deep : base ≤ length memory
+  pub whole : Whole (drop base memory)
+
+-- A result of the loop's helpers, told to the loop: it goes on, or `end` says how it ends.
+abbrev pub Settled : (old new : Ended) → Turn → Option (ℕ × ℕ × ℕ) → Type 0
+Settled old new (Turn.On sp pc gas) result = (new ≡ old) × (result ≡ Some (sp, pc, gas))
+Settled old new (Turn.Open sp pc gas) result = (new ≡ Ended.Open sp pc gas) × (result ≡ None)
+Settled old new (Turn.Warm sp pc gas) result = (new ≡ Ended.Warm sp pc gas) × (result ≡ None)
+Settled old new (Turn.Pause sp pc gas) result = (new ≡ Ended.Pause sp pc gas) × (result ≡ None)
+Settled old new (Turn.Halt reason) result = (new ≡ Ended.Halt reason) × (result ≡ None)
+Settled old new (Turn.Stop sp pc gas) result = (new ≡ Ended.Stop sp pc gas) × (result ≡ None)
+Settled old new (Turn.Leave sp pc gas) result = (new ≡ Ended.Leave sp pc gas) × (result ≡ None)
+
+abbrev pub answered : (sp pc gas : ℕ) → Reached → Turn
+answered sp pc gas Reached.On = Turn.On sp pc gas
+answered sp pc gas Reached.Pause = Turn.Pause sp pc gas
+answered sp pc gas (Reached.Halt reason) = Turn.Halt reason
+answered sp pc gas Reached.Leave = Turn.Leave sp pc gas
+
+-- What stays the same while the loop runs.
+pub record Setting {S : Type 0} (does : Does S) (led : S → S → Type 0) (padded : List ℕ) (size : ℕ) (rules : Spec) (table : List OpInfo)
+    (starts blocks : List ℕ) (count : Bool) : Type 0 where
+  pub ground : Ground padded size rules table starts blocks
+  pub leading : count ≡ rules.eip7939_clz
+  pub frugal : Frugal rules does
+  pub closed : Closed led

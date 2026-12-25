@@ -1,0 +1,726 @@
+from Prim.Native.Nat use max, suc, zero
+from Rattle.evm.specs.Control use Entered
+from Rattle.evm.specs.Instructions use
+    Block, Destination, Enough, Instruction, Run, behind, below, ends, gas_of, Straight, highest, lit, moved, nothing, row, width
+from Rattle.evm.specs.Paper use Fine, Frugal, Passes, Runs, Step, Way, charged, op_at, reaches_out, worth
+from Rattle.evm.specs.Paper.Passes use further, here
+from Rattle.evm.specs.Paper.Runs use halted, left, onward
+from Rattle.evm.specs.Paper.Step use astray, branch, branch_astray, jump, mark, pass, reach, refused, starved, stop, tell, work
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.specs.Lemmas.Prepaid use Unable, doomed, fine_or, known_row, plain_moves
+from Rattle.evm.specs.Lemmas.Widening use same-step, spared, unspared, worth-falls
+from Rattle.evm.specs.Lemmas.Runs use in-list, row-is, run-forward, width-some
+from Rattle.evm.specs.Walking use
+    Acted, At, Broken, Dark, Does, Entering, Fresh, Ground, Held, Leapt, Opened, Settled, Told, Walked, answered, machine
+from Rattle.evm.types use host-Step as Ending, types-HaltReason as HaltReason, walk-Ended as Ended, walk-Reached as Reached, walk-Turn as Turn
+from Rattle.evm.types.host-Step use Stop
+from Rattle.evm.types.types-HaltReason use OutOfGas, StackOverflow, StackUnderflow
+from Rattle.gas.specs use memory
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.step.specs.Memory use Whole, active, priceless, read
+from Rattle.step.specs.Opcodes use adds, among, cost_in, costs, exists, has_amsterdam, has_cancun, has_shanghai, table_entry, takes
+from Rattle.step.specs.Opcodes use nothing as nothing_
+from Rattle.step.specs.States use Answers, Machine, Stepped, items, plain, stepped, surcharge, top
+from Rattle.step.specs.Lemmas.Slots use items-drop, length-items
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, ℕ, ⊤,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-take, length-take
+from std.Path use ap, subst, sym, ◌∙◌
+
+yes_or_no : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+yes_or_no true = inl refl
+yes_or_no false = inr refl
+
+eq_or : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+eq_or a b = grind
+
+pub less_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+less_or a b = grind
+
+item : (l : List ℕ) (i : ℕ) {x : ℕ} → get_elem? l i ≡ Some x → get_or l i 0 ≡ x
+item l i found = grind only (get_elem?-eq-get_or l 0 (in-list l i found), found)
+
+-- The last of several is the last of those behind the first.
+last-of : (x : ℕ) (l : List ℕ) (op : ℕ) → get_elem? l (length l - 1) ≡ Some op → get_elem? (x ∷ l) (length (x ∷ l) - 1) ≡ Some op
+last-of x l op is =
+    let some = in-list l (length l - 1) is in
+    ap (get_elem? (x ∷ l)) (let e : length (x ∷ l) - 1 ≡ suc (length l - 1) = omega some in e) ∙ is
+
+pub rises : (table : List OpInfo) (h : ℕ) (ops : List ℕ) → h ≤ highest table h ops
+rises table h [] = omega
+rises table h (op ∷ rest) = omega
+
+-- Between blocks: before a place where one starts, or the end of the code.
+pub between-blocks : {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ}
+    → Ground padded size rules table starts blocks → (pc height : ℕ) → Destination (take size padded) pc → height ≤ 1024
+    → Held (take size padded) table starts pc height []
+between-blocks so pc height there low = record {
+  placed = there.0;
+  end = pc;
+  run = refl;
+  going = λ i op found. absurd (grind only found);
+  inland = λ i op found. absurd (grind only found);
+  enough = tt;
+  low = low;
+  inner = λ q above under. absurd (omega (above, under));
+  next = λ _. so.analysed.targets pc there;
+  cut = λ op found. absurd (grind only found);
+}
+
+-- Behind the next instruction of a block, or past its JUMPDEST.
+pub onto : {code : List ℕ} {table : List OpInfo} {starts : List ℕ} {pc height op : ℕ} {more : List ℕ} → Held code table starts pc height (op ∷ more)
+    → Held code table starts (pc + width op) (moved table op height) more
+onto {code = code} {table = table} {starts = starts} {pc = pc} {height = height} {op = op} {more = more} so = record {
+  placed = behind so.placed so.run.0;
+  end = so.end;
+  run = so.run.1;
+  going = λ i o found more_. so.going (suc i) o found (omega only more_);
+  inland = λ i o found. so.inland (suc i) o found;
+  enough = so.enough.1;
+  low = omega only so.low;
+  inner = λ q above under. so.inner q (omega (above, width-some op)) under;
+  next = so.next;
+  cut = λ o found. so.cut o (last-of op more o found);
+}
+
+pub onto-dark : {code : List ℕ} {table : List OpInfo} {starts : List ℕ} {pc height op : ℕ} {more : List ℕ} → Held code table starts pc height (op ∷ more)
+    → Dark starts (pc + width op) more
+onto-dark {more = []} so some = absurd (some refl)
+onto-dark {code = code} {pc = pc} {op = op} {more = x ∷ rest} so some =
+    so.inner (pc + width op) (omega (width-some op)) (omega (run-forward code (pc + width op) (x ∷ rest) so.end so.run.1))
+
+pub onto-fresh : {code : List ℕ} {table : List OpInfo} {starts : List ℕ} {pc height op : ℕ} {more : List ℕ} → Held code table starts pc height (op ∷ more)
+    → (row table op).valid ≡ true → ends op ≡ false → Fresh code (pc + width op) more
+onto-fresh {code = code} {pc = pc} {op = op} {more = []} so valid on none less =
+    ap (get_elem? code) so.run.1 ∙ so.cut op refl valid on (omega (less, so.run.1))
+onto-fresh {more = x ∷ rest} so valid on none less = absurd (grind only none)
+
+-- The word 0 is the word of a block that costs nothing, so `enter` lets it pass.
+abbrev no-block : Block [ 0 ] [ nothing ] 0 1 0
+no-block = record {
+  ops = [ 0 ];
+  run = (refl, refl);
+  some = λ none. grind only none;
+  straight = λ i op found. (λ some. absurd (omega (in-list [ 0 ] i found, some)), λ more. absurd (omega more));
+  gas = refl;
+  required = λ height low. (λ _. omega, λ _. (omega, tt));
+  growth = λ height _. (λ high. omega high, λ room. omega room);
+  cut = λ op _ _ _ less. absurd (omega less);
+  target = refl;
+}
+
+pub nothing-taken : (sp gas : ℕ) (result : Result ℕ HaltReason) → sp ≤ 1024
+    → ((code : List ℕ) (table : List OpInfo) (start end : ℕ) (block : Block code table start end 0) → sp ≤ 1024 → gas_of table block.ops < 2 ^ 40
+        → Entered table block.ops sp gas result)
+    → result ≡ Ok gas
+nothing-taken sp gas (Ok left_) low does = ap Ok (omega ((does [ 0 ] [ nothing ] 0 1 no-block low omega).0))
+nothing-taken sp gas (Err OutOfGas) low does = absurd (omega (does [ 0 ] [ nothing ] 0 1 no-block low omega))
+nothing-taken sp gas (Err StackUnderflow) low does = absurd (does [ 0 ] [ nothing ] 0 1 no-block low omega (omega, tt))
+nothing-taken sp gas (Err StackOverflow) low does = absurd (omega ((does [ 0 ] [ nothing ] 0 1 no-block low omega).1, low))
+nothing-taken sp gas (Err _) low does = absurd (does [ 0 ] [ nothing ] 0 1 no-block low omega)
+
+-- No price in the table is above 32000, so a block of a code of this size costs less than forty bits hold.
+gas-low : (rules : Spec) (op : ℕ) → (table_entry rules op).gas ≤ 32000
+gas-low rules op = known (exists (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) op)
+  where
+    costs-low : costs op ≤ 32000
+    costs-low = grind
+    either : (b : Bool) → cond b 12000 (costs op) ≤ 32000
+    either true = omega
+    either false = costs-low
+    known : (b : Bool) → (cond b (record { gas = cost_in (has_amsterdam rules.fork) op; pops = takes op; pushes = adds op; valid = true }) nothing_).gas ≤ 32000
+    known true = either (has_amsterdam rules.fork && among op [ 0xf0, 0xf5 ])
+    known false = omega
+
+gas-bound : (rules : Spec) (table : List OpInfo) → ((op : ℕ) → row table op ≡ table_entry rules op) → (ops : List ℕ) → gas_of table ops ≤ 32000 * length ops
+gas-bound rules table priced [] = omega
+gas-bound rules table priced (op ∷ rest) =
+    let one : (row table op).gas ≤ 32000 = subst (λ r. r.gas ≤ 32000) (sym (priced op)) (gas-low rules op) in
+    omega (one, gas-bound rules table priced rest)
+
+run-short : (code : List ℕ) (start : ℕ) (ops : List ℕ) (end : ℕ) → Run code start ops end → length ops ≤ length code - start
+run-short code start [] end run = omega
+run-short code start (op ∷ rest) end run =
+    omega (run-short code (start + width op) rest end run.1, in-list code start run.0, width-some op)
+
+-- Amsterdam has another price for creations alone.
+unraised : (m : Bool) (x : ℕ) → cond (m && false) 12000 x ≡ x
+unraised true _ = refl
+unraised false _ = refl
+
+-- What the table says of JUMPDEST, under all rules: it costs 1 and leaves the stack alone.
+mark-row : (rules : Spec) (table : List OpInfo) → ((op : ℕ) → row table op ≡ table_entry rules op)
+    → ((row table 0x5b).gas ≡ 1) × ((h : ℕ) → moved table 0x5b h ≡ h) × ((row table 0x5b).valid ≡ true)
+mark-row rules table priced =
+    subst (λ r. (r.gas ≡ 1) × ((h : ℕ) → h - r.pops + r.pushes ≡ h) × (r.valid ≡ true)) (sym (priced 0x5b)) (unraised (has_amsterdam rules.fork) 1, (λ h. omega), refl)
+
+nothing-there : (l : List ℕ) (i : ℕ) → length l ≤ i → get_or l i 0 ≡ 0
+nothing-there [] i _ = grind
+nothing-there (x ∷ l) zero past = absurd (omega past)
+nothing-there (x ∷ l) (suc i) past = nothing-there l i (omega past)
+
+module-size : {padded : List ℕ} {size : ℕ} → size + 33 ≤ length padded → length (take size padded) ≡ size
+module-size {padded = padded} {size = size} room = omega (length-take size padded, room)
+
+mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ} (so : Ground padded size rules table starts blocks) where
+  abbrev code : List ℕ
+  code = take size padded
+
+  size-is : length code ≡ size
+  size-is = module-size so.room
+
+  cheap : (pc : ℕ) (ops : List ℕ) (end : ℕ) → Run code pc ops end → gas_of table ops < 2 ^ 40
+  cheap pc ops end run = omega (gas-bound rules table so.priced ops, run-short code pc ops end run, size-is, so.small)
+
+  -- The block that starts at a place, with its JUMPDEST paid and passed, if it has one.
+  enter-block : (pc sp gas left_ word end : ℕ) → lit starts pc ≡ true → (block : Block code table pc end word) → (end < length code → lit starts end ≡ true)
+      → ((q : ℕ) → pc < q → q < end → lit starts q ≡ false) → sp ≤ 1024 → Entered table block.ops sp gas (Ok left_)
+      → Entering code table starts pc sp gas (pc + word / 2 ^ 63) left_
+  enter-block pc sp gas left_ word end on block next inner low (paid, enough, high) = go block.ops refl
+    where
+      placed : Instruction code pc
+      placed = so.analysed.instruction pc on
+      flag : (first : ℕ) → get_elem? code pc ≡ Some first → word / 2 ^ 63 ≡ cond (eqb first 0x5b) 1 0
+      flag first found = block.target ∙ ap (λ o. cond (eqb o 0x5b) 1 0) (item code pc found)
+      go : (ops : List ℕ) → block.ops ≡ ops → Entering code table starts pc sp gas (pc + word / 2 ^ 63) left_
+      go [] none = absurd (block.some none)
+      go (first ∷ rest) is = elim (eq_or first 0x5b) [
+            inl dest ↦
+              let (one, level, valid) = mark-row rules table so.priced in
+              let far : pc + width first ≡ pc + word / 2 ^ 63 = grind only (flag first run.0, dest) in
+              let same : moved table first sp ≡ sp = ap (λ o. moved table o sp) dest ∙ level sp in
+              let behind_ : Held code table starts (pc + width first) (moved table first sp) rest = record {
+                  placed = behind placed run.0;
+                  end = end;
+                  run = run.1;
+                  going = λ i o found more. (straight (suc i) o found).1 (omega only more);
+                  inland = λ i o found. (straight (suc i) o found).0 omega;
+                  enough = (subst (Enough table sp) is enough).1;
+                  low = omega only (subst (λ l. highest table sp l ≤ 1024) is high);
+                  inner = λ q above under. inner q (omega (above, width-some first)) under;
+                  next = next;
+                  cut = λ o found. cut o (last-of first rest o found);
+              } in
+              let fresh : Fresh code (pc + width first) rest = λ none less.
+                    let ended : pc + width first ≡ end = subst (λ l. Run code (pc + width first) l end) none run.1 in
+                    ap (get_elem? code) ended
+                      ∙ cut first (ap (λ l. get_elem? (first ∷ l) (length (first ∷ l) - 1)) none) (ap (λ o. (row table o).valid) dest ∙ valid) (ap ends dest) (omega (less, ended)) in
+              (rest, subst (λ h. Held code table starts (pc + word / 2 ^ 63) h rest) same (subst (λ p. Held code table starts p (moved table first sp) rest) far behind_),
+               subst (λ p. Fresh code p rest) far fresh,
+               inr (grind only (flag first run.0, dest), run.0 ∙ ap Some dest,
+                    omega (ap (λ l. left_ + gas_of table l) (sym is) ∙ paid, ap (λ o. (row table o).gas) dest, one)))
+          | inr other ↦ subst (λ p. Entering code table starts pc sp gas p left_)
+              (let stay : pc ≡ pc + word / 2 ^ 63 = grind only (flag first run.0, other) in stay)
+              (first ∷ rest, record {
+                  placed = placed;
+                  end = end;
+                  run = run;
+                  going = λ i o found more. (straight i o found).1 more;
+                  inland = λ i o found. elim (eq_or i 0) [
+                      inl none ↦ λ same_. other (grind only (found, none, same_))
+                    | inr some ↦ (straight i o found).0 (omega some)
+                  ];
+                  enough = subst (Enough table sp) is enough;
+                  low = subst (λ l. highest table sp l ≤ 1024) is high;
+                  inner = inner;
+                  next = next;
+                  cut = cut;
+              }, (λ none. absurd (grind only none)), inl (refl, ap (λ l. left_ + gas_of table l) (sym is) ∙ paid))
+          ]
+        where
+          run : Run code pc (first ∷ rest) end
+          run = subst (λ l. Run code pc l end) is block.run
+          straight : Straight table (first ∷ rest)
+          straight = subst (Straight table) is block.straight
+          cut : (op : ℕ) → get_elem? (first ∷ rest) (length (first ∷ rest) - 1) ≡ Some op → (row table op).valid ≡ true → ends op ≡ false
+              → end < length code → get_elem? code end ≡ Some 0x5b
+          cut = subst (λ l. (op : ℕ) → get_elem? l (length l - 1) ≡ Some op → (row table op).valid ≡ true → ends op ≡ false
+              → end < length code → get_elem? code end ≡ Some 0x5b) is block.cut
+
+  -- What `open` finds between two blocks, from the word that it looks up and what `enter` makes of it.
+  pub entering : (pc sp gas word : ℕ) (result : Result ℕ HaltReason) → Held code table starts pc sp []
+      → word ≡ cond (lit starts pc) (get_or blocks (below starts pc) 0) 0
+      → ((code : List ℕ) (table : List OpInfo) (start end : ℕ) (block : Block code table start end word) → sp ≤ 1024
+          → gas_of table block.ops < 2 ^ 40 → Entered table block.ops sp gas result)
+      → elim result [ Ok left_ ↦ Entering code table starts pc sp gas (pc + word / 2 ^ 63) left_ | Err _ ↦ Broken code table pc sp gas ]
+  entering pc sp gas word result held is does = elim (yes_or_no (lit starts pc)) [
+      inl on ↦
+        let word-is : word ≡ get_or blocks (below starts pc) 0 = is ∙ ap (λ b. cond b (get_or blocks (below starts pc) 0) 0) on in
+        let (end, block_, next, inner) = so.analysed.block pc on in
+        let block = subst (Block code table pc end) (sym word-is) block_ in
+        by-block on end block next inner result (does code table pc end block held.low (cheap pc block.ops end block.run))
+    | inr off ↦
+        let none : word ≡ 0 = is ∙ ap (λ b. cond b (get_or blocks (below starts pc) 0) 0) off in
+        let same : result ≡ Ok gas = nothing-taken sp gas result held.low
+              (subst (λ w. (code : List ℕ) (table : List OpInfo) (start end : ℕ) (block : Block code table start end w) → sp ≤ 1024
+                → gas_of table block.ops < 2 ^ 40 → Entered table block.ops sp gas result) none does) in
+        subst (λ r. elim r [ Ok left_ ↦ Entering code table starts pc sp gas (pc + word / 2 ^ 63) left_ | Err _ ↦ Broken code table pc sp gas ]) (sym same)
+          (subst (λ p. Entering code table starts pc sp gas p gas) (let stay : pc ≡ pc + word / 2 ^ 63 = omega none in stay)
+            ([], held, (λ _ less. absurd (grind only (off, held.run, held.next, less))), inl (refl, omega)))
+    ]
+    where
+      by-block : lit starts pc ≡ true → (end : ℕ) (block : Block code table pc end word) → (end < length code → lit starts end ≡ true)
+          → ((q : ℕ) → pc < q → q < end → lit starts q ≡ false) → (result : Result ℕ HaltReason) → Entered table block.ops sp gas result
+          → elim result [ Ok left_ ↦ Entering code table starts pc sp gas (pc + word / 2 ^ 63) left_ | Err _ ↦ Broken code table pc sp gas ]
+      by-block on end block next inner (Ok left_) entered = enter-block pc sp gas left_ word end on block next inner held.low entered
+      by-block on end block next inner (Err OutOfGas) entered = (block.ops, end, block.run, (λ i o found. (block.straight i o found).1), inl entered)
+      by-block on end block next inner (Err StackUnderflow) entered = (block.ops, end, block.run, (λ i o found. (block.straight i o found).1), inr (inl entered))
+      by-block on end block next inner (Err StackOverflow) entered = (block.ops, end, block.run, (λ i o found. (block.straight i o found).1), inr (inr entered.1))
+      by-block on end block next inner (Err _) entered = absurd entered
+
+mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ} (so : Ground padded size rules table starts blocks)
+    (base : ℕ) {S : Type 0} (does : Does S) (way : S → Ending) (frugal : Frugal rules does) (from : Machine) (first : S) where
+  through : (mu nu : Machine) (s t : S) (way : Way S Ending) → Passes (take size padded) rules Stop does mu s nu t
+      → Runs (take size padded) rules Stop does nu t way → Runs (take size padded) rules Stop does mu s way
+  through mu nu s t way here rest = rest
+  through mu nu s t way (further before step) rest = through mu _ s _ way before (onward step rest)
+
+  mark_step : (mu : Machine) (s : S) → get_elem? (take size padded) mu.pc ≡ Some 0x5b → 1 ≤ mu.gas → length mu.stack ≤ 1024
+      → Step (take size padded) rules Stop does mu s (goes (record mu { gas = mu.gas - 1; pc = mu.pc + 1 }) s)
+  mark_step mu s found some low = mark (item (take size padded) mu.pc found) (record { known = refl; items = omega; room = omega low; gas = some })
+
+  -- The paper's machine halts within the block that the node cannot enter.
+  broken_runs : (mu : Machine) (s : S) → Broken (take size padded) table mu.pc (length mu.stack) mu.gas → length mu.stack ≤ 1024
+      → Runs (take size padded) rules Stop does mu s halts
+  broken_runs mu s (ops, end, run, going, unable) low =
+      doomed (take size padded) rules table so.priced so.early Stop does frugal ops mu s end run going low unable
+
+  abbrev At_ : (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas : ℕ) (rest : List ℕ) → Type 0
+  At_ = At (take size padded) rules table starts base does way from first
+
+  abbrev Walked_ : (memory : List ℕ) (slots : List U256) (s : S) → Ended → Type 0
+  Walked_ = Walked (take size padded) rules table starts base does way from first
+
+  carry : (P : ℕ → ℕ → ℕ → Type 0) {a b c x y z : ℕ} → x ≡ a → y ≡ b → z ≡ c → P a b c → P x y z
+  carry P {a} {b} {c} {x} {y} {z} p q r it = subst (λ x. P x y z) (sym p) (subst (λ y. P a y z) (sym q) (subst (λ z. P a b z) (sym r) it))
+
+  low-stack : (slots : List U256) (sp : ℕ) → sp ≤ 1024 → length (items slots sp) ≤ 1024
+  low-stack slots sp low = omega (length-items slots sp, low)
+
+  -- What becomes of the frame where the next block begins.
+  pub opened-acts : (compiled : Bool) (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas : ℕ) (old new : Ended) (turn : Turn) (result : Option (ℕ × ℕ × ℕ))
+      → At_ memory slots s sp pc gas [] → Opened (take size padded) table starts compiled pc sp gas turn → Settled old new turn result
+      → Acted (take size padded) rules table starts base does way from first compiled memory slots s old new result
+  opened-acts compiled memory slots s sp pc gas old new (Turn.Open h next left_) result at (on, same, place, paid) (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end) (carry (λ h n l. At_ memory slots s h n l []) same place paid at))
+  opened-acts compiled memory slots s sp pc gas old new (Turn.On h next left_) result at (off, same, (rest, held, fresh, ways)) (end, some) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym some)
+        (subst (λ h. (new ≡ old) × ((rest : List ℕ) × At_ memory slots s h next left_ rest × Fresh (take size padded) next rest × (compiled ≡ true → Dark starts next rest)))
+          (sym same) (end, (rest, record { held = held; passes = by ways; worth = less ways }, fresh, (λ on. absurd (grind only (on, off))))))
+    where
+      by : ((next ≡ pc) × (left_ + gas_of table rest ≡ gas)) ⊎ ((next ≡ pc + 1) × (get_elem? (take size padded) pc ≡ Some 0x5b) × (left_ + gas_of table rest + 1 ≡ gas))
+          → Passes (take size padded) rules Stop does from first (machine base memory slots sp next (left_ + gas_of table rest)) s
+      by (inl (stay, paid)) =
+          carry (λ (a b c : ℕ). Passes (take size padded) rules Stop does from first (machine base memory slots a b c) s) refl stay (let e : left_ + gas_of table rest ≡ gas + 0 = omega paid in e) at.passes
+      by (inr (past, found, paid)) =
+          carry (λ (a b c : ℕ). Passes (take size padded) rules Stop does from first (machine base memory slots a b c) s) refl past (let e : left_ + gas_of table rest ≡ gas + 0 - 1 = omega paid in e)
+            (further at.passes (mark_step (machine base memory slots sp pc (gas + 0)) s found (omega paid) (low-stack slots sp at.held.low)))
+      less : ((next ≡ pc) × (left_ + gas_of table rest ≡ gas)) ⊎ ((next ≡ pc + 1) × (get_elem? (take size padded) pc ≡ Some 0x5b) × (left_ + gas_of table rest + 1 ≡ gas))
+          → worth (machine base memory slots sp next (left_ + gas_of table rest)) < priceless
+      less (inl (_, paid)) = omega (paid, at.worth)
+      less (inr (_, _, paid)) = omega (paid, at.worth)
+  opened-acts compiled memory slots s sp pc gas old new (Turn.Halt reason) result at broken (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end)
+          (through from _ first s halts at.passes
+            (broken_runs (machine base memory slots sp pc (gas + 0)) s
+              (carry (λ (a b c : ℕ). Broken (take size padded) table b a c) (length-items slots sp) refl (let e : gas + 0 ≡ gas = omega in e) broken)
+              (low-stack slots sp at.held.low))))
+  opened-acts compiled memory slots s sp pc gas old new _ result at not _ = absurd not
+
+  facts : (op : ℕ) → (row table op).valid ≡ true
+      → ((row table op).gas ≡ costs op) × ((row table op).pops ≡ takes op) × ((row table op).pushes ≡ adds op) × ((table_entry rules op).valid ≡ true)
+  facts op valid =
+      let known = ap (λ r. r.valid) (sym (so.priced op)) ∙ valid in
+      let (a, b, c) = known_row rules op so.early known in
+      (ap (λ r. r.gas) (so.priced op) ∙ a, ap (λ r. r.pops) (so.priced op) ∙ b, ap (λ r. r.pushes) (so.priced op) ∙ c, known)
+
+  -- Where an instruction of the block stands next, and is known: the paper's machine can start it.
+  pub fine-here : (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas op : ℕ) (more : List ℕ) → At_ memory slots s sp pc gas (op ∷ more)
+      → (row table op).valid ≡ true → Fine rules op (machine base memory slots sp pc (gas + gas_of table (op ∷ more)))
+  fine-here memory slots s sp pc gas op more at valid =
+      let (cost, out, in_, known) = facts op valid in
+      record {
+        known = known;
+        items = omega (at.held.enough.0, out, length-items slots sp);
+        room = omega (at.held.low, at.held.enough.0, rises table (moved table op sp) more, out, in_, length-items slots sp);
+        gas = omega cost;
+      }
+
+  here-op : (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas op : ℕ) (more : List ℕ) → At_ memory slots s sp pc gas (op ∷ more)
+      → op_at (take size padded) pc ≡ op
+  here-op memory slots s sp pc gas op more at = item (take size padded) pc at.held.run.0
+
+  -- A step that leaves less gas than the rest of the block costs: the paper's machine halts within the block.
+  short-of : (sp pc op : ℕ) (more : List ℕ) (nu : Machine) (t : S) → Held (take size padded) table starts pc sp (op ∷ more) → (row table op).valid ≡ true
+      → nu.pc ≡ pc + width op → length nu.stack + takes op ≡ sp + adds op → nu.gas < gas_of table more
+      → Runs (take size padded) rules Stop does nu t halts
+  short-of sp pc op more nu t held valid place height short =
+      let (_, out, in_, _) = facts op valid in
+      let next = onto held in
+      let level : moved table op sp ≡ length nu.stack = omega (out, in_, height, held.enough.0) in
+      doomed (take size padded) rules table so.priced so.early Stop does frugal more nu t next.end
+        (subst (λ p. Run (take size padded) p more next.end) (sym place) next.run) next.going (omega (level, rises table (moved table op sp) more, next.low)) (inl short)
+
+  zeros-behind : (i : ℕ) → get_or padded i 0 ≡ get_or (take size padded) i 0
+  zeros-behind i = elim (less_or i size) [
+      inl inside ↦ sym (get_or-take size padded i 0 inside)
+    | inr past ↦ so.zeros i past ∙ sym (nothing-there (take size padded) i (omega (past, length-take size padded)))
+    ]
+
+  -- One plain instruction.
+  pub plained : (compiled : Bool) (old new : List ℕ) (slots after : List U256) (s : S) (sp pc next gas op : ℕ) (more : List ℕ) (old_end new_end : Ended)
+      (result : Option (ℕ × ℕ × ℕ)) → At_ old slots s sp pc gas (op ∷ more) → plain op ≡ true → (row table op).valid ≡ true
+      → base ≤ length old → Whole (drop base old) → next ≡ pc + 1 → Stepped padded op base gas next old new slots after sp result
+      → new_end ≡ old_end → old_end ≡ Ended.Halt OutOfGas
+      → Acted (take size padded) rules table starts base does way from first compiled new after s old_end new_end result
+        × (take base new ≡ take base old) × Whole (drop base new)
+  plained compiled old new slots after s sp pc next gas op more old_end new_end result at is valid deep whole there does_ same out =
+      by result (subst (λ p. Answers padded op base (record { gas = gas; pc = p; memory = drop base old; stack = items slots sp }) old new after result)
+        (let e : next - 1 ≡ pc = omega there in e) (does_ fine_items at_low fine_room deep whole (omega there)))
+    where
+      fine : Fine rules op (machine base old slots sp pc (gas + gas_of table (op ∷ more)))
+      fine = fine-here old slots s sp pc gas op more at valid
+      fine_items : takes op ≤ sp
+      fine_items = omega (fine.items, length-items slots sp)
+      fine_room : sp + adds op ≤ 1024 + takes op
+      fine_room = omega (fine.room, length-items slots sp)
+      at_low : sp ≤ 1024
+      at_low = omega (at.held.low, rises table sp (op ∷ more))
+      not_last : ends op ≡ false
+      not_last = grind only is
+      low : Machine
+      low = machine base old slots sp pc gas
+      high : Machine
+      high = machine base old slots sp pc (gas + gas_of table more)
+      -- Behind the fixed price the paper's machine holds what the node holds, and the prices of the rest of the block.
+      held-gas : gas + gas_of table (op ∷ more) - costs op ≡ gas + gas_of table more
+      held-gas = omega (facts op valid).0
+      here_ : op_at (take size padded) pc ≡ op
+      here_ = here-op old slots s sp pc gas op more at
+      paper : (o : Option Machine) → stepped (take size padded) op high ≡ o
+          → stepped (take size padded) (op_at (take size padded) pc) (charged (op_at (take size padded) pc) (machine base old slots sp pc (gas + gas_of table (op ∷ more)))) ≡ o
+      paper o does = ap (λ o. stepped (take size padded) o (charged o (machine base old slots sp pc (gas + gas_of table (op ∷ more))))) here_
+          ∙ ap (λ g. stepped (take size padded) op (machine base old slots sp pc g)) held-gas ∙ does
+      moves : (nu : Machine) → stepped (take size padded) op high ≡ Some nu
+          → Step (take size padded) rules Stop does (machine base old slots sp pc (gas + gas_of table (op ∷ more))) s (goes nu s)
+      moves nu does = work nu (ap plain here_ ∙ is) (subst (λ o. Fine rules o (machine base old slots sp pc (gas + gas_of table (op ∷ more)))) (sym here_) fine) (paper (Some nu) does)
+      lacking : gas < surcharge op low → (o : Option Machine) → stepped (take size padded) op high ≡ o
+          → Runs (take size padded) rules Stop does (machine base old slots sp pc (gas + gas_of table (op ∷ more))) s halts
+      lacking less None does =
+          halted (starved (ap plain here_ ∙ is) (subst (λ o. Fine rules o (machine base old slots sp pc (gas + gas_of table (op ∷ more)))) (sym here_) fine) (paper None does))
+      lacking less (Some nu) does =
+          let (_, place, height) = plain_moves (take size padded) op high nu is fine.items does in
+          let (_, cost, _) = spared (take size padded) op high nu 0 does in
+          onward (moves nu does) (short-of sp pc op more nu s at.held valid place (omega (height, length-items slots sp)) (omega (cost, less)))
+      by : (result : Option (ℕ × ℕ × ℕ)) → Answers padded op base low old new after result
+          → Acted (take size padded) rules table starts base does way from first compiled new after s old_end new_end result
+            × (take base new ≡ take base old) × Whole (drop base new)
+      by None (inl none, below, all) =
+          (subst (Walked_ new after s) (sym (same ∙ out))
+            (through from _ first s halts at.passes (lacking (unspared padded op low none) (stepped (take size padded) op high) refl)), below, all)
+      by None (inr rich, below, all) = absurd (omega (rich, at.worth))
+      by (Some (sp', pc', gas')) (does, below, all) =
+          let after_ = machine base new after sp' pc' gas' in
+          let nu = machine base new after sp' pc' (gas' + gas_of table more) in
+          let does' : stepped (take size padded) op high ≡ Some nu =
+                sym (same-step padded (take size padded) zeros-behind op high) ∙ (spared padded op low after_ (gas_of table more) does).0 in
+          let (_, place, height) = plain_moves (take size padded) op high nu is fine.items does' in
+          let (_, out_, in_, _) = facts op valid in
+          let level : moved table op sp ≡ sp' = omega (out_, in_, height, fine_items, length-items slots sp, length-items after sp') in
+          let Held_ = Held (take size padded) table starts in
+          ((same, (more, record {
+              held = subst (λ p. Held_ p sp' more) (sym place) (subst (λ h. Held_ (pc + width op) h more) level (onto at.held));
+              passes = further at.passes (moves nu does');
+              worth = omega (worth-falls (take size padded) op high nu is whole does', at.worth, (facts op valid).0)
+            }, subst (λ p. Fresh (take size padded) p more) (sym place) (onto-fresh at.held valid not_last),
+            (λ _. subst (λ p. Dark starts p more) (sym place) (onto-dark at.held)))), below, all)
+
+  -- What stands next in the block is what the code has there. Where no block is entered, it is a JUMPDEST, or the end of the code.
+  pub standing : (sp pc op : ℕ) (rest : List ℕ) → Held (take size padded) table starts pc sp rest → Fresh (take size padded) pc rest → op ≡ get_or padded pc 0
+      → ((rest ≡ []) × ((op ≡ 0x5b) ⊎ (op ≡ 0))) ⊎ ((more : List ℕ) × (rest ≡ op ∷ more) × (op ≢ 0x5b))
+  standing sp pc op [] held fresh is = inl (refl, elim (less_or pc (length (take size padded))) [
+      inl inside ↦ inl (is ∙ zeros-behind pc ∙ item (take size padded) pc (fresh refl inside))
+    | inr past ↦ inr (is ∙ zeros-behind pc ∙ nothing-there (take size padded) pc past)
+    ])
+  standing sp pc op (x ∷ more) held fresh is =
+      let same : x ≡ op = sym (item (take size padded) pc held.run.0) ∙ sym (zeros-behind pc) ∙ sym is in
+      inr (more, ap (λ o. o ∷ more) same, λ dest. held.inland 0 x refl (same ∙ dest))
+
+  pub known-here : (sp pc op : ℕ) (more : List ℕ) → Held (take size padded) table starts pc sp (op ∷ more)
+      → exists true true rules.eip7939_clz false op ≡ true → (row table op).valid ≡ true
+  known-here sp pc op more held is = ap (λ r. r.valid) (so.priced op) ∙ so.known pc op held.placed held.run.0 is
+
+  pub last-one : (sp pc op : ℕ) (more : List ℕ) → Held (take size padded) table starts pc sp (op ∷ more) → ends op ≡ true → more ≡ []
+  last-one sp pc op [] held _ = refl
+  last-one sp pc op (x ∷ more) held last = absurd (grind only (last, (held.going 0 op refl omega).1))
+
+  -- An instruction that no rule set, or not this one, knows.
+  pub refused-acts : (compiled : Bool) (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas op : ℕ) (more : List ℕ) (old new : Ended) (reason : HaltReason)
+      (result : Option (ℕ × ℕ × ℕ)) → At_ memory slots s sp pc gas (op ∷ more) → (table_entry rules op).valid ≡ false → Settled old new (Turn.Halt reason) result
+      → Acted (take size padded) rules table starts base does way from first compiled memory slots s old new result
+  refused-acts compiled memory slots s sp pc gas op more old new reason result at unknown (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end) (through from _ first s halts at.passes
+          (halted (refused (λ fine. grind only (fine.known, unknown, here-op memory slots s sp pc gas op more at))))))
+
+  pub stop-acts : (compiled : Bool) (memory : List ℕ) (slots : List U256) (s : S) (sp pc next gas op : ℕ) (rest : List ℕ) (old new : Ended)
+      (result : Option (ℕ × ℕ × ℕ)) → At_ memory slots s sp pc gas rest → Fresh (take size padded) pc rest → op ≡ get_or padded pc 0 → op ≡ 0 → next ≡ pc + 1
+      → Settled old new (Turn.Stop sp next gas) result
+      → Acted (take size padded) rules table starts base does way from first compiled memory slots s old new result
+  stop-acts compiled memory slots s sp pc next gas op rest old new result at fresh is zero_ there (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end)
+          (subst (λ (g : ℕ). Runs (take size padded) rules Stop does from first (leaves Stop (machine base memory slots sp next g) s)) free_
+            (subst (λ (p : ℕ). Runs (take size padded) rules Stop does from first (leaves Stop (machine base memory slots sp p (gas + gas_of table rest)) s)) (sym there)
+              (through from _ first s _ at.passes (left (stop stands (record {
+                  known = ap (λ o. (table_entry rules o).valid) stands;
+                  items = subst (λ o. takes o ≤ length (items slots sp)) (sym stands) omega;
+                  room = subst (λ o. length (items slots sp) + adds o ≤ 1024 + takes o) (sym stands) (omega (length-items slots sp, at.held.low, rises table sp rest));
+                  gas = subst (λ o. costs o ≤ gas + gas_of table rest) (sym stands) omega
+              })))))))
+    where
+      stands : op_at (take size padded) pc ≡ 0
+      stands = sym (zeros-behind pc) ∙ sym is ∙ zero_
+      free_ : gas + gas_of table rest ≡ gas
+      free_ = elim (standing sp pc op rest at.held fresh is) [
+          inl (none_, _) ↦ ap (λ l. gas + gas_of table l) none_ ∙ omega
+        | inr (more, all, _) ↦
+            let alone = last-one sp pc op more (subst (Held (take size padded) table starts pc sp) all at.held) (ap ends zero_) in
+            let nought : (row table op).gas ≡ 0 = ap (λ o. (row table o).gas) zero_ ∙ ap (λ r. r.gas) (so.priced 0) ∙ unraised (has_amsterdam rules.fork) 0 in
+            ap (λ l. gas + gas_of table l) all ∙ ap (λ l. gas + gas_of table (op ∷ l)) alone ∙ omega nought
+        ]
+
+  -- An instruction that the paper's machine gets past, with the prices of the rest of the block still in hand: the node
+  -- stands behind it.
+  stepped-on : (old new : List ℕ) (slots after : List U256) (s t : S) (sp pc gas op h next left_ : ℕ) (more : List ℕ) → At_ old slots s sp pc gas (op ∷ more)
+      → (row table op).valid ≡ true → next ≡ pc + width op → h + takes op ≡ sp + adds op
+      → worth (machine base new after h next (left_ + gas_of table more)) ≤ worth (machine base old slots sp pc (gas + gas_of table (op ∷ more)))
+      → Step (take size padded) rules Stop does (machine base old slots sp pc (gas + gas_of table (op ∷ more))) s (goes (machine base new after h next (left_ + gas_of table more)) t)
+      → At_ new after t h next left_ more
+  stepped-on old new slots after s t sp pc gas op h next left_ more at valid place height low step =
+      let (_, out, in_, _) = facts op valid in
+      let level : moved table op sp ≡ h = omega (out, in_, height, at.held.enough.0) in
+      record {
+        held = subst (λ p. Held (take size padded) table starts p h more) (sym place) (subst (λ h. Held (take size padded) table starts (pc + width op) h more) level (onto at.held));
+        passes = further at.passes step;
+        worth = omega (low, at.worth);
+      }
+
+  wide-one : (op : ℕ) → reaches_out op ≡ true → width op ≡ 1
+  wide-one op out = grind only out
+
+  -- An instruction that reaches out.
+  mod _ (old new : List ℕ) (slots after : List U256) (s t : S) (sp pc next gas op : ℕ) (more : List ℕ) (at : At_ old slots s sp pc gas (op ∷ more))
+      (out : reaches_out op ≡ true) (valid : (row table op).valid ≡ true) (there : next ≡ pc + 1) where
+    abbrev pub mu : Machine
+    mu = machine base old slots sp (next - 1) (gas + gas_of table more)
+
+    takes-step : (way : Way S Ending) → does op mu s way
+        → Step (take size padded) rules Stop does (machine base old slots sp pc (gas + gas_of table (op ∷ more))) s way
+    takes-step way it =
+        let here_ = here-op old slots s sp pc gas op more at in
+        let cost : gas + gas_of table (op ∷ more) - costs op ≡ gas + gas_of table more = omega (facts op valid).0 in
+        reach (ap reaches_out here_ ∙ out)
+          (subst (λ o. Fine rules o (machine base old slots sp pc (gas + gas_of table (op ∷ more)))) (sym here_) (fine-here old slots s sp pc gas op more at valid))
+          (subst (λ o. does o (charged o (machine base old slots sp pc (gas + gas_of table (op ∷ more)))) s way) (sym here_)
+            (subst (λ g. does op (machine base old slots sp pc g) s way) (sym cost)
+              (subst (λ p. does op (machine base old slots sp p (gas + gas_of table more)) s way) (let e : next - 1 ≡ pc = omega there in e) it)))
+
+    pub out-goes : (h left_ : ℕ) → does op mu s (goes (machine base new after h (next - 1 + 1) (left_ + gas_of table more)) t) → At_ new after t h next left_ more
+    out-goes h left_ it =
+        let (_, low, _, height) = frugal.going op mu (machine base new after h (next - 1 + 1) (left_ + gas_of table more)) s t it in
+        let place : next - 1 + 1 ≡ next = omega there in
+        stepped-on old new slots after s t sp pc gas op h next left_ more at valid (omega (there, wide-one op out)) (omega (height, length-items slots sp, length-items after h))
+          (omega low)
+          (subst (λ (p : ℕ). Step (take size padded) rules Stop does (machine base old slots sp pc (gas + gas_of table (op ∷ more))) s
+              (goes (machine base new after h p (left_ + gas_of table more)) t)) place (takes-step _ it))
+
+    pub out-halts : does op mu s halts ⊎ ((nu : Machine) × (u : S) × does op mu s (goes nu u) × (nu.gas < gas_of table more))
+        → Runs (take size padded) rules Stop does from first halts
+    out-halts (inl it) = through from _ first s halts at.passes (halted (takes-step halts it))
+    out-halts (inr (nu, u, it, short)) =
+        let (_, _, place, height) = frugal.going op mu nu s u it in
+        through from _ first s halts at.passes (onward (takes-step (goes nu u) it)
+          (short-of sp pc op more nu u at.held valid (omega (place, there, wide-one op out)) (omega (height, length-items slots sp)) short))
+
+    pub out-leaves : (ending : Ending) (h left_ : ℕ) → does op mu s (leaves ending (machine base new after h (next - 1 + 1) (left_ + gas_of table more)) t)
+        → Runs (take size padded) rules Stop does from first (leaves ending (machine base new after h next left_) t)
+    out-leaves ending h left_ it =
+        let none_ = last-one sp pc op more at.held (frugal.leaving op mu _ s t ending it) in
+        let exact : left_ + gas_of table more ≡ left_ = ap (λ l. left_ + gas_of table l) none_ ∙ omega in
+        let place : next - 1 + 1 ≡ next = omega there in
+        subst (λ (g : ℕ). Runs (take size padded) rules Stop does from first (leaves ending (machine base new after h next g) t)) exact
+          (subst (λ (p : ℕ). Runs (take size padded) rules Stop does from first (leaves ending (machine base new after h p (left_ + gas_of table more)) t)) place
+            (through from _ first s _ at.passes (left (takes-step _ it))))
+
+    -- What `reach` answers, if the loop does not go on.
+    pub not-going : (compiled : Bool) (old_end new_end : Ended) (reached : Reached) (h left_ : ℕ) (result : Option (ℕ × ℕ × ℕ)) → reached ≢ Reached.On
+        → Told does way op base (gas_of table more) mu s t new after (reached, h, left_) → Settled old_end new_end (answered h next left_ reached) result
+        → Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end result
+    not-going compiled old_end new_end Reached.On h left_ result off _ _ = absurd (off refl)
+    not-going compiled old_end new_end Reached.Pause h left_ result _ it (end, none) =
+        let place : pc + width op ≡ next = omega (there, wide-one op out) in
+        subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym none)
+          (subst (Walked_ new after t) (sym end) (more, out-goes h left_ it, subst (λ p. Dark starts p more) place (onto-dark at.held)))
+    not-going compiled old_end new_end (Reached.Halt reason) h left_ result _ it (end, none) =
+        subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym none)
+          (subst (Walked_ new after t) (sym end) (out-halts it))
+    not-going compiled old_end new_end Reached.Leave h left_ result _ it (end, none) =
+        subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym none)
+          (subst (Walked_ new after t) (sym end) (out-leaves (way t) h left_ it))
+
+    -- What `reach` answers, as the loop takes it: but for SSTORE, which opens the next block.
+    pub outgoing : (compiled : Bool) (old_end new_end : Ended) (reached : Reached) (h left_ : ℕ) (result : Option (ℕ × ℕ × ℕ)) → op ≢ 0x55
+        → Told does way op base (gas_of table more) mu s t new after (reached, h, left_) → Settled old_end new_end (answered h next left_ reached) result
+        → Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end result
+    outgoing compiled old_end new_end Reached.On h left_ result not_store (it, ending) (end, some) =
+        let on : ends op ≡ false = elim (yes_or_no (ends op)) [ inl last ↦ absurd (not_store (ending last)) | inr on ↦ on ] in
+        let place : pc + width op ≡ next = omega (there, wide-one op out) in
+        subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym some)
+          (end, (more, out-goes h left_ it, subst (λ p. Fresh (take size padded) p more) place (onto-fresh at.held valid on),
+            (λ _. subst (λ p. Dark starts p more) place (onto-dark at.held))))
+    outgoing compiled old_end new_end Reached.Pause h left_ result _ told settled = not-going compiled old_end new_end Reached.Pause h left_ result (λ e. grind only e) told settled
+    outgoing compiled old_end new_end (Reached.Halt reason) h left_ result _ told settled = not-going compiled old_end new_end (Reached.Halt reason) h left_ result (λ e. grind only e) told settled
+    outgoing compiled old_end new_end Reached.Leave h left_ result _ told settled = not-going compiled old_end new_end Reached.Leave h left_ result (λ e. grind only e) told settled
+
+  -- What a jump leads to: a place where a block starts, or an exceptional halt.
+  pub leapt-acts : (compiled : Bool) (memory : List ℕ) (slots : List U256) (s : S) (sp target gas : ℕ) (old new : Ended) (turn : Turn) (result : Option (ℕ × ℕ × ℕ))
+      → (Destination (take size padded) target → At_ memory slots s sp target gas [])
+      → ((Destination (take size padded) target → ⊥) → Runs (take size padded) rules Stop does from first halts)
+      → Leapt (take size padded) table starts compiled target sp gas turn → Settled old new turn result
+      → Acted (take size padded) rules table starts base does way from first compiled memory slots s old new result
+  leapt-acts compiled memory slots s sp target gas old new (Turn.Open h next left_) result lands strays (there, same, place, paid) (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end) (carry (λ h n l. At_ memory slots s h n l []) same place paid (lands there)))
+  leapt-acts compiled memory slots s sp target gas old new (Turn.Warm h next left_) result lands strays (there, same, place, paid) (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end) (carry (λ h n l. At_ memory slots s h n l []) same place paid (lands there), ap (lit starts) place ∙ so.analysed.targets target there))
+  leapt-acts compiled memory slots s sp target gas old new (Turn.On h next left_) result lands strays (there, off, same, into) settled =
+      opened-acts compiled memory slots s sp target gas old new (Turn.On h next left_) result (lands there) (off, same, into) settled
+  leapt-acts compiled memory slots s sp target gas old new (Turn.Halt reason) result lands strays (inl nowhere) (end, none) =
+      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
+        (subst (Walked_ memory slots s) (sym end) (strays nowhere))
+  leapt-acts compiled memory slots s sp target gas old new (Turn.Halt reason) result lands strays (inr (there, broken)) settled =
+      opened-acts compiled memory slots s sp target gas old new (Turn.Halt reason) result (lands there) broken settled
+  leapt-acts compiled memory slots s sp target gas old new _ result lands strays not _ = absurd not
+
+  -- Behind an instruction that ends its block, all gas is in the open.
+  block-over : (memory : List ℕ) (slots after : List U256) (s : S) (sp pc gas op h next : ℕ) (more : List ℕ) → At_ memory slots s sp pc gas (op ∷ more)
+      → (row table op).valid ≡ true → ends op ≡ true → Held (take size padded) table starts next h []
+      → Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+          (goes (machine base memory after h next (gas + gas_of table (op ∷ more) - costs op)) s)
+      → At_ memory after s h next gas []
+  block-over memory slots after s sp pc gas op h next more at valid last held step =
+      let none_ = last-one sp pc op more at.held last in
+      let exact : gas + gas_of table (op ∷ more) - costs op ≡ gas + 0 = ap (λ l. gas + gas_of table (op ∷ l) - costs op) none_ ∙ omega (facts op valid).0 in
+      record {
+        held = held;
+        passes = further at.passes (subst (λ (g : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+            (goes (machine base memory after h next g) s)) exact step);
+        worth = omega (exact, at.worth);
+      }
+
+  -- The place behind such an instruction.
+  behind-last : (sp pc op h : ℕ) (more : List ℕ) → Held (take size padded) table starts pc sp (op ∷ more) → (row table op).valid ≡ true
+      → ends op ≡ true → h + takes op ≡ sp + adds op → Held (take size padded) table starts (pc + width op) h []
+  behind-last sp pc op h more held valid last height =
+      let (_, out, in_, _) = facts op valid in
+      let level : moved table op sp ≡ h = omega (out, in_, height, held.enough.0) in
+      subst (λ h. Held (take size padded) table starts (pc + width op) h []) level
+        (subst (Held (take size padded) table starts (pc + width op) (moved table op sp)) (last-one sp pc op more held last) (onto held))
+
+  mod _ (memory : List ℕ) (slots : List U256) (s : S) (sp pc next gas op : ℕ) (more : List ℕ) (at : At_ memory slots s sp pc gas (op ∷ more))
+      (there : next ≡ pc + 1) where
+    here_ : op_at (take size padded) pc ≡ op
+    here_ = here-op memory slots s sp pc gas op more at
+
+    fine-as : (o : ℕ) → op ≡ o → (row table op).valid ≡ true → Fine rules o (machine base memory slots sp pc (gas + gas_of table (op ∷ more)))
+    fine-as o is valid = subst (λ o. Fine rules o (machine base memory slots sp pc (gas + gas_of table (op ∷ more)))) is (fine-here memory slots s sp pc gas op more at valid)
+
+    known-as : (o : ℕ) → op ≡ o → exists true true rules.eip7939_clz false o ≡ true → (row table op).valid ≡ true
+    known-as o is known = known-here sp pc op more at.held (ap (exists true true rules.eip7939_clz false) is ∙ known)
+
+    goes-to : (after : List U256) (h p : ℕ) (g : ℕ) (stack : List ℕ) → stack ≡ items after h
+        → Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+            (goes (record { gas = g; pc = p; memory = drop base memory; stack = stack }) s)
+        → Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s (goes (machine base memory after h p g) s)
+    goes-to after h p g stack same =
+        subst (λ (l : List ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+            (goes (record { gas = g; pc = p; memory = drop base memory; stack = l }) s)) same
+
+    pub jump-lands : op ≡ 0x56 → (target : ℕ) → target ≡ top 0 (items slots sp) → Destination (take size padded) target → At_ memory slots s (sp - 1) target gas []
+    jump-lands is target aim place =
+        let valid = known-as 0x56 is refl in let fine = fine-as 0x56 is valid in
+        let deep : 1 ≤ sp = omega (fine.items, length-items slots sp) in
+        block-over memory slots slots s sp pc gas op (sp - 1) target more at valid (ap ends is)
+          (between-blocks so target (sp - 1) place (omega (at.held.low, rises table sp (op ∷ more))))
+          (goes-to slots (sp - 1) target (gas + gas_of table (op ∷ more) - costs op) (drop 1 (items slots sp)) (items-drop slots 1 sp)
+            (subst (λ (p : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                (goes (record { gas = gas + gas_of table (op ∷ more) - costs op; pc = p; memory = drop base memory; stack = drop 1 (items slots sp) }) s)) (sym aim)
+              (subst (λ (c : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                  (goes (record { gas = gas + gas_of table (op ∷ more) - c; pc = top 0 (items slots sp); memory = drop base memory; stack = drop 1 (items slots sp) }) s))
+                (sym (ap costs is)) (jump (here_ ∙ is) fine (subst (Destination (take size padded)) aim place)))))
+
+    pub jump-strays : op ≡ 0x56 → (target : ℕ) → target ≡ top 0 (items slots sp) → (Destination (take size padded) target → ⊥)
+        → Runs (take size padded) rules Stop does from first halts
+    jump-strays is target aim nowhere =
+        through from _ first s halts at.passes
+          (halted (astray (here_ ∙ is) (fine-as 0x56 is (known-as 0x56 is refl)) (subst (λ t. Destination (take size padded) t → ⊥) aim nowhere)))
+
+    pub branch-lands : op ≡ 0x57 → (target : ℕ) → target ≡ top 0 (items slots sp) → top 1 (items slots sp) ≢ 0 → Destination (take size padded) target
+        → At_ memory slots s (sp - 2) target gas []
+    branch-lands is target aim taken place =
+        let valid = known-as 0x57 is refl in let fine = fine-as 0x57 is valid in
+        let deep : 2 ≤ sp = omega (fine.items, length-items slots sp) in
+        block-over memory slots slots s sp pc gas op (sp - 2) target more at valid (ap ends is)
+          (between-blocks so target (sp - 2) place (omega (at.held.low, rises table sp (op ∷ more))))
+          (goes-to slots (sp - 2) target (gas + gas_of table (op ∷ more) - costs op) (drop 2 (items slots sp)) (items-drop slots 2 sp)
+            (subst (λ (p : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                (goes (record { gas = gas + gas_of table (op ∷ more) - costs op; pc = p; memory = drop base memory; stack = drop 2 (items slots sp) }) s)) (sym aim)
+              (subst (λ (c : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                  (goes (record { gas = gas + gas_of table (op ∷ more) - c; pc = top 0 (items slots sp); memory = drop base memory; stack = drop 2 (items slots sp) }) s))
+                (sym (ap costs is)) (branch (here_ ∙ is) fine taken (subst (Destination (take size padded)) aim place)))))
+
+    pub branch-strays : op ≡ 0x57 → (target : ℕ) → target ≡ top 0 (items slots sp) → top 1 (items slots sp) ≢ 0 → (Destination (take size padded) target → ⊥)
+        → Runs (take size padded) rules Stop does from first halts
+    branch-strays is target aim taken nowhere =
+        through from _ first s halts at.passes
+          (halted (branch_astray (here_ ∙ is) (fine-as 0x57 is (known-as 0x57 is refl)) taken (subst (λ t. Destination (take size padded) t → ⊥) aim nowhere)))
+
+    pub branch-passes : op ≡ 0x57 → top 1 (items slots sp) ≡ 0 → At_ memory slots s (sp - 2) next gas []
+    branch-passes is untaken =
+        let valid = known-as 0x57 is refl in let fine = fine-as 0x57 is valid in
+        let deep : 2 ≤ sp = omega (fine.items, length-items slots sp) in
+        let height : sp - 2 + takes op ≡ sp + adds op = ap (λ o. sp - 2 + takes o) is ∙ omega deep ∙ sym (ap (λ o. sp + adds o) is) in
+        let place : pc + width op ≡ next = ap (λ o. pc + width o) is ∙ omega there in
+        block-over memory slots slots s sp pc gas op (sp - 2) next more at valid (ap ends is)
+          (subst (λ p. Held (take size padded) table starts p (sp - 2) []) place (behind-last sp pc op (sp - 2) more at.held valid (ap ends is) height))
+          (goes-to slots (sp - 2) next (gas + gas_of table (op ∷ more) - costs op) (drop 2 (items slots sp)) (items-drop slots 2 sp)
+            (subst (λ (p : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                (goes (record { gas = gas + gas_of table (op ∷ more) - costs op; pc = p; memory = drop base memory; stack = drop 2 (items slots sp) }) s)) (sym there)
+              (subst (λ (c : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                  (goes (record { gas = gas + gas_of table (op ∷ more) - c; pc = pc + 1; memory = drop base memory; stack = drop 2 (items slots sp) }) s))
+                (sym (ap costs is)) (pass (here_ ∙ is) fine untaken))))
+
+    -- GAS tells what the paper's machine has left behind it: the node holds as much there, as a block ends with GAS.
+    pub gas-told : op ≡ 0x5a → (after : List U256) → items after (sp + 1) ≡ gas ∷ items slots sp → At_ memory after s (sp + 1) next gas []
+    gas-told is after put =
+        let valid = known-as 0x5a is refl in let fine = fine-as 0x5a is valid in
+        let height : sp + 1 + takes op ≡ sp + adds op = ap (λ o. sp + 1 + takes o) is ∙ omega ∙ sym (ap (λ o. sp + adds o) is) in
+        let place : pc + width op ≡ next = ap (λ o. pc + width o) is ∙ omega there in
+        let exact : gas + gas_of table (op ∷ more) - costs 0x5a ≡ gas
+              = ap (λ l. gas + gas_of table (op ∷ l) - costs 0x5a) (last-one sp pc op more at.held (ap ends is)) ∙ omega ((facts op valid).0, ap costs is) in
+        block-over memory slots after s sp pc gas op (sp + 1) next more at valid (ap ends is)
+          (subst (λ p. Held (take size padded) table starts p (sp + 1) []) place (behind-last sp pc op (sp + 1) more at.held valid (ap ends is) height))
+          (goes-to after (sp + 1) next (gas + gas_of table (op ∷ more) - costs op) ((gas + gas_of table (op ∷ more) - costs 0x5a) ∷ items slots sp)
+              (ap (λ g. g ∷ items slots sp) exact ∙ sym put)
+            (subst (λ (p : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                (goes (record { gas = gas + gas_of table (op ∷ more) - costs op; pc = p; memory = drop base memory; stack = (gas + gas_of table (op ∷ more) - costs 0x5a) ∷ items slots sp }) s)) (sym there)
+              (subst (λ (c : ℕ). Step (take size padded) rules Stop does (machine base memory slots sp pc (gas + gas_of table (op ∷ more))) s
+                  (goes (record { gas = gas + gas_of table (op ∷ more) - c; pc = pc + 1; memory = drop base memory; stack = (gas + gas_of table (op ∷ more) - costs 0x5a) ∷ items slots sp }) s))
+                (sym (ap costs is)) (tell (here_ ∙ is) fine))))

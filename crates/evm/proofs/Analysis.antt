@@ -1,3 +1,6 @@
+from Rattle.evm.specs.Lemmas.Weeding use Weeding, weeding-invalid, weeding-none, weeding-valid
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from RattleGenerated.Prelude use ThisTarget
 mod Analysis ⦃this_target : ThisTarget⦄ where
 
@@ -10,7 +13,7 @@ from Rattle.evm.crate.needs use
     analysis-impl-Analysis-rank_and_block-returns-goal, analysis-impl-Analysis-rank_and_block-returns-then-word-eq0-goal,
     analysis-impl-Analysis-rank_and_block-returns-then-word_index-len-goal, analysis-impl-Analysis-starts-returns-goal,
     analysis-mark-returns-clause-lit-goal, analysis-ranks_of-loop-ranks-preserved-goal, analysis-scan-loop-info-preserved-goal,
-    analysis-scan-returns-goal
+    analysis-scan-returns-goal, analysis-without_unknown-loop-pc-init-goal, analysis-without_unknown-loop-pc-preserved-goal
 from Rattle.evm.specs.Instructions use Analysed, Block, Ranked, below, ends, lit, row, width
 from Rattle.evm.specs.Lemmas.Places use
     all-below, below-less, below-more, below-word, counted, dark, in-words, is-lit, marked, one-bit, outside, shifted-lit, unlit
@@ -59,12 +62,12 @@ analysis-impl-Analysis-is_jump_target-returns known code table so =
     let word = get_or known.args.self.now.blocks (below words pc) 0 in
     (λ yes.
        let on : lit words pc ≡ true = grind only (yes, known.lookup.ensures.value) in
-       let (end, block, _) = so.block pc on in
+       let (end, block, _, _) = so.block pc on in
        let first : get_or code pc 0 ≡ 0x5b = grind only (yes, known.lookup.ensures.value, on, block.target) in
        (so.instruction pc on, get_elem?-eq-get_or code 0 (so.inside pc on) ∙ ap Some first),
      λ there.
        let on = so.targets pc there in
-       let (end, block, _) = so.block pc on in
+       let (end, block, _, _) = so.block pc on in
        grind only (known.lookup.ensures.value, on, block.target, held-at code pc there.1))
 
 pub analysis-impl-Analysis-rank_and_block-returns-then-word_index-len {𝓁} : analysis-impl-Analysis-rank_and_block-returns-then-word_index-len-goal {𝓁}
@@ -341,6 +344,51 @@ analysis-scan-returns known =
         inl way ↦ grind only (way.target-is, way.if-padded-eq91-2.is, first)
       | inr way ↦ grind only (way.target-is, way.if-padded-eq91-2.is, first)
       ] in
+    let behind : (row table known.element-padded.value).valid ≡ true → ends known.element-padded.value ≡ false → known.pc.result < length code
+            → get_elem? code known.pc.result ≡ Some 0x5b
+          = λ valid on more. elim known.after-if-not-valid-2.branch [
+              inl one ↦ elim one.after-if-not-valid-3.branch [
+                  inl two ↦ elim two.after-if-not-valid-4.branch [
+                      inl unknown ↦ absurd (grind only (valid, unknown.if-not-valid.is, ap (λ r. r.valid) (row-is table known.element-padded.value info known.element-table.is)))
+                    | inr last ↦ absurd (grind only (on, last.ends_block.ensures.value, last.if-ends_block.is))
+                  ]
+                | inr past ↦ absurd (omega (past.if-pc-len.is, more, length-take known.args.len known.args.padded.now))
+              ]
+            | inr jump ↦
+                in-front known.args.padded.now known.args.len known.pc.result (omega (more, length-take known.args.len known.args.padded.now)) jump.element-padded-2.is
+                  ∙ ap Some jump.if-padded-eq91.is
+          ] in
     block-of code table known.args.start known.pc.result known.gas.result known.if-pops-held.required
       (known.if-pops-held.held - known.pops.result + info.pushes) known.if-held-peak.peak known.element-padded.value known.growth.result flag known.pack.result done
-      known.growth.is refl (omega (known.pack.ensures.value, aims))
+      known.growth.is refl behind (omega (known.pack.ensures.value, aims))
+
+copied : {given new : List ℕ} → Appends Equal [] given new → new ≡ given
+copied does = equal_appends {old = []} does
+
+pub analysis-without_unknown-loop-pc-init {𝓁} : analysis-without_unknown-loop-pc-init-goal {𝓁}
+analysis-without_unknown-loop-pc-init known fits =
+    subst (λ out. Weeding known.args.padded.now out known.args.table.now known.args.len 0)
+      (sym (copied (subst (λ old. Appends Equal old known.args.padded.now known.borrow-extend_from_slice.new) known.with_capacity-out.ensures.value known.extend_from_slice.ensures.value)))
+      (weeding-none known.args.padded.now known.args.table.now known.args.len)
+
+pub analysis-without_unknown-loop-pc-preserved {𝓁} : analysis-without_unknown-loop-pc-preserved-goal {𝓁}
+analysis-without_unknown-loop-pc-preserved known fits =
+    let old = known.args.padded.now in let table = known.args.table.now in let len = known.args.len in let at = known.loop-pc.pc in
+    let op = known.element-padded.value in let so = known.loop-pc.invariant fits in
+    let info = row-is table op known.element-table.value known.element-table.is in
+    let next : known.after-if-op-ge96.pc ≡ at + width op = elim known.after-if-op-ge96.branch [
+          inl way ↦ grind only (way.pc-is, way.pc-2.is, known.pc.is, way.if-op-ge96.is, way.if-op-le127.is)
+        | inr way ↦ elim way.not-then-op-ge96.branch [
+              inl low ↦ grind only (way.pc-is, known.pc.is, low.if-op-ge96.is)
+            | inr high ↦ grind only (way.pc-is, known.pc.is, high.if-op-le127.is)
+            ]
+        ] in
+    subst (Weeding old known.if-not-valid.out table len) (sym next) (elim known.if-not-valid.branch [
+        inl way ↦
+          let put : way.borrow-deref_mut.new ≡ set known.loop-pc.out at 0xfe = grind only (way.deref_mut.ensures.before, way.deref_mut.ensures.after, way.end-value) in
+          subst (λ out. Weeding old out table len (at + width op)) (sym (way.out-is ∙ put))
+            (weeding-invalid old known.loop-pc.out table len at op so known.loop-pc-test.is fits known.element-padded.is (ap (λ r. r.valid) info ∙ way.if-not-valid.is))
+      | inr way ↦
+          subst (λ out. Weeding old out table len (at + width op)) (sym way.out-is)
+            (weeding-valid old known.loop-pc.out table len at op so known.loop-pc-test.is fits known.element-padded.is (ap (λ r. r.valid) info ∙ way.if-not-valid.is))
+      ])

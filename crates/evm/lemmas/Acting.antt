@@ -1,0 +1,361 @@
+from Rattle.evm.specs.Instructions use Destination, Instruction, ends, gas_of, lit, row, width
+from Rattle.evm.specs.Paper use Frugal, Passes, Runs, Way, reaches_out, worth
+from Rattle.evm.specs.Paper.Passes use further, here
+from Rattle.evm.specs.Paper.Runs use onward
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.specs.Lemmas.Walking use
+    branch-lands, branch-passes, branch-strays, gas-told, jump-lands, jump-strays, known-here, last-one, leapt-acts, opened-acts, out-goes, outgoing, not-going,
+    plained, refused-acts, standing, stop-acts, between-blocks, fine-here, rises
+from Rattle.evm.specs.Walking use
+    Acted, At, Closed, Dark, Does, Fresh, Held, Leapt, Opened, Reaching, Setting, Settled, Stands, Told, Walked, answered, machine
+from Rattle.evm.types use host-Step as Ending, types-HaltReason as HaltReason, walk-Ended as Ended, walk-Reached as Reached, walk-Turn as Turn
+from Rattle.evm.types.host-Step use Stop
+from Rattle.evm.types.types-HaltReason use OutOfGas
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.step.specs.Memory use Whole, priceless
+from Rattle.step.specs.Opcodes use adds, exists, has_amsterdam, has_cancun, has_shanghai, table_entry, takes
+from Rattle.step.specs.States use Machine, Stepped, items, plain, top
+from Rattle.step.specs.Lemmas.Slots use found, items-put, length-items
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, usize_bits, ℕ,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?, get_or, length-take, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `act` finds: the next instruction `op`, at `pc`, with `rest` left of the block, it included.
+pub record Next (padded : List ℕ) (size : ℕ) (rules : Spec) (table : List OpInfo) (starts blocks : List ℕ) (clz : Bool) (base : ℕ)
+    {S : Type 0} (does : Does S) (obeys : S → Type 0) (floor : S → ℕ) (led : S → S → Type 0)
+    (old : List ℕ) (slots : List U256) (s : S) (sp pc next gas op : ℕ) (rest : List ℕ) (old_end : Ended) : Type 0 where
+  pub setting : Setting does led padded size rules table starts blocks clz
+  pub stands : Stands obeys floor base s old
+  pub there : next ≡ pc + 1
+  pub is : op ≡ get_or padded pc 0
+  pub held : Held (take size padded) table starts pc sp rest
+  pub fresh : Fresh (take size padded) pc rest
+  pub low : worth (machine base old slots sp pc (gas + gas_of table rest)) < priceless
+  pub out : old_end ≡ Ended.Halt OutOfGas
+  pub long : length slots ≡ 1024
+
+-- An instruction that is in none of the lists.
+pub unknown-valid : (rules : Spec) (op : ℕ) → exists (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) op ≡ false → (table_entry rules op).valid ≡ false
+unknown-valid rules op is = grind only is
+
+mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ} {clz : Bool} {base : ℕ}
+    {S : Type 0} {does : Does S} {way : S → Ending} {obeys : S → Type 0} {floor : S → ℕ} {led : S → S → Type 0}
+    {old : List ℕ} {slots : List U256} {s : S} {sp pc next gas op : ℕ} {rest : List ℕ} {old_end : Ended}
+    (so : Next padded size rules table starts blocks clz base does obeys floor led old slots s sp pc next gas op rest old_end) (compiled : Bool) where
+  abbrev from : Machine
+  from = machine base old slots sp pc (gas + gas_of table rest)
+
+  abbrev Acted_ : (new : List ℕ) (after : List U256) (t : S) (new_end : Ended) → Option (ℕ × ℕ × ℕ) → Type 0
+  Acted_ new after t new_end = Acted (take size padded) rules table starts base does way from s compiled new after t old_end new_end
+
+  abbrev pub Claim : (new : List ℕ) (after : List U256) (t : S) (new_end : Ended) → Option (ℕ × ℕ × ℕ) → Type 0
+  Claim new after t new_end result =
+      Acted_ new after t new_end result × Stands obeys floor base t new × led s t × (take base new ≡ take base old)
+
+  first-at : (l : List ℕ) → rest ≡ l → At (take size padded) rules table starts base does way from s old slots s sp pc gas l
+  first-at l all = subst (At (take size padded) rules table starts base does way from s old slots s sp pc gas) all
+      (record { held = so.held; passes = here; worth = so.low })
+
+  -- Nothing but the stack was touched.
+  quiet : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} → t ≡ s → new ≡ old → v ≡ r
+      → Acted_ old after s new_end r → Claim new after t new_end v
+  quiet {new = new} {after = after} {t = t} {new_end = new_end} {r = r} {v = v} state memory_ value_ acted =
+      subst (λ v. Claim new after t new_end v) (sym value_)
+        (subst (λ t. Claim new after t new_end r) (sym state)
+          (subst (λ new. Claim new after s new_end r) (sym memory_)
+            (acted, so.stands, so.setting.closed.none s, refl)))
+
+  same-stack : {after : List U256} {new_end : Ended} {r : Option (ℕ × ℕ × ℕ)} → after ≡ slots → Acted_ old slots s new_end r → Acted_ old after s new_end r
+  same-stack {new_end = new_end} {r = r} is acted = subst (λ after. Acted_ old after s new_end r) (sym is) acted
+
+  -- Any instruction but STOP and JUMPDEST stands within a block.
+  within : op ≢ 0 → op ≢ 0x5b → (more : List ℕ) × (rest ≡ op ∷ more)
+  within not_stop not_mark = elim (standing so.setting.ground base does way so.setting.frugal from s sp pc op rest so.held so.fresh so.is) [
+      inl (_, which) ↦ elim which [ inl mark ↦ absurd (not_mark mark) | inr stop ↦ absurd (not_stop stop) ]
+    | inr (more, all, _) ↦ (more, all)
+    ]
+
+  known-op : (more : List ℕ) → rest ≡ op ∷ more → exists true true rules.eip7939_clz false op ≡ true → (row table op).valid ≡ true
+  known-op more all = known-here so.setting.ground base does way so.setting.frugal from s sp pc op more (subst (Held (take size padded) table starts pc sp) all so.held)
+
+  pub plain-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (o : ℕ) → op ≡ o → plain o ≡ true
+      → o ≢ 0 → o ≢ 0x5b → exists true true rules.eip7939_clz false o ≡ true
+      → Stepped padded o base gas next old new slots after sp r
+      → new_end ≡ old_end → t ≡ s → v ≡ r → Claim new after t new_end v
+  plain-claim {new = new} {after = after} {t = t} {new_end = new_end} {r = r} {v = v} o same is not_stop not_mark known does_ kept state value_ =
+      let (more, all) = within (λ e. not_stop (sym same ∙ e)) (λ e. not_mark (sym same ∙ e)) in
+      let valid = known-op more all (ap (exists true true rules.eip7939_clz false) same ∙ known) in
+      let (acted, below, whole) = plained so.setting.ground base does way so.setting.frugal from s compiled old new slots after s sp pc next gas op more old_end new_end r
+            (first-at (op ∷ more) all) (ap plain same ∙ is) valid so.stands.deep so.stands.whole so.there
+            (subst (λ o. Stepped padded o base gas next old new slots after sp r) (sym same) does_) kept so.out in
+      subst (λ v. Claim new after t new_end v) (sym value_) (subst (λ t. Claim new after t new_end r) (sym state)
+        (acted, record { obeys = so.stands.obeys; floor = so.stands.floor; deep = grown below; whole = whole }, so.setting.closed.none s, below))
+    where
+      grown : take base new ≡ take base old → base ≤ length new
+      grown same_ = omega (ap length same_, so.stands.deep, length-take base new, length-take base old)
+
+  pub stop-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} → op ≡ 0
+      → Settled old_end new_end (Turn.Stop sp next gas) r → t ≡ s → after ≡ slots → new ≡ old → v ≡ r → Claim new after t new_end v
+  stop-claim {new_end = new_end} {r = r} zero_ settled state stack memory_ value_ = quiet state memory_ value_ (same-stack stack
+      (stop-acts so.setting.ground base does way so.setting.frugal from s compiled old slots s sp pc next gas op rest old_end new_end r (first-at rest refl) so.fresh so.is zero_ so.there settled))
+
+  pub unknown-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (reason : HaltReason) → op ≢ 0 → op ≢ 0x5b
+      → exists (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) op ≡ false
+      → Settled old_end new_end (Turn.Halt reason) r → t ≡ s → after ≡ slots → new ≡ old → v ≡ r → Claim new after t new_end v
+  unknown-claim {new_end = new_end} {r = r} reason not_stop not_mark unknown settled state stack memory_ value_ =
+      let (more, all) = within not_stop not_mark in
+      quiet state memory_ value_ (same-stack stack
+        (refused-acts so.setting.ground base does way so.setting.frugal from s compiled old slots s sp pc gas op more old_end new_end reason r (first-at (op ∷ more) all)
+          (unknown-valid rules op unknown) settled))
+
+  -- What the two words on top are for the paper.
+  top-is : (d : ℕ) {x : U256} → 0 < d → d ≤ sp → get_elem? slots (sp - d) ≡ Some x → value x ≡ top (d - 1) (items slots sp)
+  top-is d some deep at = sym (found slots d sp some deep (omega (so.held.low, rises table sp rest)) so.long at)
+
+  pub mark-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (at : ℕ) → op ≡ 0x5b → at ≡ next - 1
+      → (Held (take size padded) table starts at sp [] → Opened (take size padded) table starts compiled at sp gas turn)
+      → Settled old_end new_end turn r → t ≡ s → after ≡ slots → new ≡ old → v ≡ r → Claim new after t new_end v
+  mark-claim {new_end = new_end} {r = r} turn at mark back opens settled state stack memory_ value_ =
+      let none : rest ≡ [] = elim (standing so.setting.ground base does way so.setting.frugal from s sp pc op rest so.held so.fresh so.is) [
+              inl (none, _) ↦ none
+            | inr (_, _, not_mark) ↦ absurd (not_mark mark)
+            ] in
+      let place : at ≡ pc = omega (back, so.there) in
+      quiet state memory_ value_ (same-stack stack
+        (opened-acts so.setting.ground base does way so.setting.frugal from s compiled old slots s sp pc gas old_end new_end turn r (first-at [] none)
+          (subst (λ p. Opened (take size padded) table starts compiled p sp gas turn) place
+            (opens (subst (λ p. Held (take size padded) table starts p sp []) (sym place) (subst (Held (take size padded) table starts pc sp) none so.held)))) settled))
+
+  pub jump-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (target : U256) (h : ℕ) → op ≡ 0x56
+      → (1 ≤ sp → sp < 1 + 1024 → get_elem? slots (sp - 1) ≡ Some target) → (1 ≤ sp → h ≡ sp - 1)
+      → (h ≤ 1024 → Leapt (take size padded) table starts compiled (value target) h gas turn)
+      → Settled old_end new_end turn r → t ≡ s → after ≡ slots → new ≡ old → v ≡ r → Claim new after t new_end v
+  jump-claim {new_end = new_end} {r = r} turn target h is aims lower leaps settled state stack memory_ value_ =
+      let (more, all) = within (omega is) (omega is) in
+      let at = first-at (op ∷ more) all in
+      let valid = known-op more all (ap (exists true true rules.eip7939_clz false) is) in
+      let deep : 1 ≤ sp = omega (takes-of more at valid, ap takes is) in
+      let low : sp ≤ 1024 = omega (so.held.low, rises table sp rest) in
+      let aim = top-is 1 omega deep (aims deep (omega low)) in
+      let jumps = lower deep in
+      quiet state memory_ value_ (same-stack stack
+        (leapt-acts so.setting.ground base does way so.setting.frugal from s compiled old slots s h (value target) gas old_end new_end turn r
+          (λ place. subst (λ h. At (take size padded) rules table starts base does way from s old slots s h (value target) gas []) (sym jumps)
+            (jump-lands so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more at so.there is (value target) aim place))
+          (jump-strays so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more at so.there is (value target) aim)
+          (leaps (omega (jumps, low))) settled))
+    where
+      takes-of : (more : List ℕ) → At (take size padded) rules table starts base does way from s old slots s sp pc gas (op ∷ more) → (row table op).valid ≡ true → takes op ≤ sp
+      takes-of more at valid = omega ((fine-here so.setting.ground base does way so.setting.frugal from s old slots s sp pc gas op more at valid).items, length-items slots sp)
+
+  takes-of : (more : List ℕ) → rest ≡ op ∷ more → (row table op).valid ≡ true → takes op ≤ sp
+  takes-of more all valid = omega ((fine-here so.setting.ground base does way so.setting.frugal from s old slots s sp pc gas op more (first-at (op ∷ more) all) valid).items, length-items slots sp)
+
+  sp-low : sp ≤ 1024
+  sp-low = omega (so.held.low, rises table sp rest)
+
+  -- JUMPI that does not jump.
+  pub passes-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (condition : U256) (h : ℕ) → op ≡ 0x57
+      → (2 ≤ sp → sp < 2 + 1024 → get_elem? slots (sp - 2) ≡ Some condition) → eqb (value condition) 0 ≡ true → (2 ≤ sp → h ≡ sp - 2)
+      → (Held (take size padded) table starts next h [] → Opened (take size padded) table starts compiled next h gas turn)
+      → Settled old_end new_end turn r → t ≡ s → after ≡ slots → new ≡ old → v ≡ r → Claim new after t new_end v
+  passes-claim {new_end = new_end} {r = r} turn condition h is says zero_ lower opens settled state stack memory_ value_ =
+      let (more, all) = within (omega is) (omega is) in
+      let valid = known-op more all (ap (exists true true rules.eip7939_clz false) is) in
+      let deep : 2 ≤ sp = omega (takes-of more all valid, ap takes is) in
+      let nought : value condition ≡ 0 = grind only zero_ in
+      let untaken : top 1 (items slots sp) ≡ 0 = sym (top-is 2 omega deep (says deep (omega sp-low))) ∙ nought in
+      let at : At (take size padded) rules table starts base does way from s old slots s h next gas [] =
+            subst (λ h. At (take size padded) rules table starts base does way from s old slots s h next gas []) (sym (lower deep))
+              (branch-passes so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more (first-at (op ∷ more) all) so.there is untaken) in
+      quiet state memory_ value_ (same-stack stack
+        (opened-acts so.setting.ground base does way so.setting.frugal from s compiled old slots s h next gas old_end new_end turn r at (opens at.held) settled))
+
+  pub branch-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (target condition : U256) (h : ℕ) → op ≡ 0x57
+      → (1 ≤ sp → sp < 1 + 1024 → get_elem? slots (sp - 1) ≡ Some target)
+      → (2 ≤ sp → sp < 2 + 1024 → get_elem? slots (sp - 2) ≡ Some condition) → eqb (value condition) 0 ≡ false → (2 ≤ sp → h ≡ sp - 2)
+      → (h ≤ 1024 → Leapt (take size padded) table starts compiled (value target) h gas turn)
+      → Settled old_end new_end turn r → t ≡ s → after ≡ slots → new ≡ old → v ≡ r → Claim new after t new_end v
+  branch-claim {new_end = new_end} {r = r} turn target condition h is aims says some lower leaps settled state stack memory_ value_ =
+      let (more, all) = within (omega is) (omega is) in
+      let at = first-at (op ∷ more) all in
+      let valid = known-op more all (ap (exists true true rules.eip7939_clz false) is) in
+      let deep : 2 ≤ sp = omega (takes-of more all valid, ap takes is) in
+      let aim = top-is 1 omega (omega deep) (aims (omega deep) (omega sp-low)) in
+      let taken : top 1 (items slots sp) ≢ 0 = λ none. grind only (some, top-is 2 omega deep (says deep (omega sp-low)), none) in
+      let jumps = lower deep in
+      quiet state memory_ value_ (same-stack stack
+        (leapt-acts so.setting.ground base does way so.setting.frugal from s compiled old slots s h (value target) gas old_end new_end turn r
+          (λ place. subst (λ h. At (take size padded) rules table starts base does way from s old slots s h (value target) gas []) (sym jumps)
+            (branch-lands so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more at so.there is (value target) aim taken place))
+          (branch-strays so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more at so.there is (value target) aim taken)
+          (leaps (omega (jumps, sp-low))) settled))
+
+  pub gas-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (h : ℕ) → op ≡ 0x5a
+      → (0 ≤ sp → sp < 0 + 1024 → (word : U256) × (value word ≡ gas) × (after ≡ set slots (sp - 0) word)) → (sp < 1024 → h ≡ sp + 1)
+      → (Held (take size padded) table starts next h [] → Opened (take size padded) table starts compiled next h gas turn)
+      → Settled old_end new_end turn r → t ≡ s → new ≡ old → v ≡ r → Claim new after t new_end v
+  gas-claim {after = after} {new_end = new_end} {r = r} turn h is puts higher opens settled state memory_ value_ =
+      let (more, all) = within (omega is) (omega is) in
+      let valid = known-op more all (ap (exists true true rules.eip7939_clz false) is) in
+      let first_ = first-at (op ∷ more) all in
+      let room : sp < 1024 = omega ((fine-here so.setting.ground base does way so.setting.frugal from s old slots s sp pc gas op more first_ valid).room, length-items slots sp, ap takes is, ap adds is) in
+      let (word, tells, put) = puts omega (omega room) in
+      let stack : items after (sp + 1) ≡ gas ∷ items slots sp =
+            ap (λ l. items l (sp + 1)) (put ∙ ap (λ i. set slots i word) {x = sp - 0} {y = sp} omega) ∙ ap (items (set slots sp word)) {x = sp + 1} {y = suc sp} omega
+              ∙ items-put slots sp word (omega (room, so.long)) ∙ ap (λ v. v ∷ items slots sp) tells in
+      let at : At (take size padded) rules table starts base does way from s old after s h next gas [] =
+            subst (λ h. At (take size padded) rules table starts base does way from s old after s h next gas []) (sym (higher room))
+              (gas-told so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more first_ so.there is after stack) in
+      quiet state memory_ value_
+        (opened-acts so.setting.ground base does way so.setting.frugal from s compiled old after s h next gas old_end new_end turn r at (opens at.held) settled)
+
+  -- An instruction that reaches out: what `reach` promises, for the rest of the block.
+  mod _ {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} (reached : Reached) (h left_ : ℕ)
+      (does_ : (extra : ℕ) → obeys s → Reaching does way op (floor s) extra sp next gas old new slots after s t (reached, h, left_) × obeys t × (floor t ≡ floor s) × led s t)
+      (known : exists true true rules.eip7939_clz false op ≡ true) (outer : reaches_out op ≡ true) where
+    reached-out : (more : List ℕ) → rest ≡ op ∷ more
+        → Told does way op base (gas_of table more) (machine base old slots sp (next - 1) (gas + gas_of table more)) s t new after (reached, h, left_)
+          × Stands obeys floor base t new × led s t × (take base new ≡ take base old)
+    reached-out more all =
+        let valid = known-op more all known in
+        let at = first-at (op ∷ more) all in
+        let fine = fine-here so.setting.ground base does way so.setting.frugal from s old slots s sp pc gas op more at valid in
+        let (tells, obeys_, bottom, led_) = does_ (gas_of table more) so.stands.obeys in
+        let tells_ = subst (λ base. Reaching does way op base (gas_of table more) sp next gas old new slots after s t (reached, h, left_)) so.stands.floor tells in
+        let alone : ends op ≡ true → gas_of table more ≡ 0 = λ last.
+              ap (gas_of table) (last-one so.setting.ground base does way so.setting.frugal from s sp pc op more at.held last) in
+        let cheap : worth (machine base old slots sp (next - 1) (gas + gas_of table more)) < priceless = omega at.worth in
+        let (told, below, whole) = tells_ outer (takes-of more all valid) sp-low (omega (fine.room, length-items slots sp)) so.stands.deep so.stands.whole
+              (omega so.there) alone cheap in
+        (told, record { obeys = obeys_; floor = bottom ∙ so.stands.floor; deep = omega (ap length below, so.stands.deep, length-take base new, length-take base old); whole = whole }, led_, below)
+
+    pub reach-claim : {r v : Option (ℕ × ℕ × ℕ)} → op ≢ 0x55 → Settled old_end new_end (answered h next left_ reached) r → v ≡ r → Claim new after t new_end v
+    reach-claim {r = r} not_store settled value_ =
+        let (more, all) = within (λ e. grind only (outer, e)) (λ e. grind only (outer, e)) in
+        let (told, stands_, led_, below) = reached-out more all in
+        subst (λ v. Claim new after t new_end v) (sym value_)
+          (outgoing so.setting.ground base does way so.setting.frugal from s old new slots after s t sp pc next gas op more (first-at (op ∷ more) all) outer
+            (known-op more all known) so.there compiled old_end new_end reached h left_ r not_store told settled, stands_, led_, below)
+
+    -- SSTORE ends its block, as what is left of the gas matters to it.
+    pub store-on : {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) → op ≡ 0x55 → reached ≡ Reached.On
+        → (Held (take size padded) table starts next h [] → Opened (take size padded) table starts compiled next h left_ turn)
+        → Settled old_end new_end turn r → v ≡ r → Claim new after t new_end v
+    store-on {r = r} turn store on opens settled value_ =
+        let (more, all) = within (omega store) (omega store) in
+        let (told, stands_, led_, below) = reached-out more all in
+        let at_ = first-at (op ∷ more) all in
+        let (it, _) = subst (λ (reached : Reached). Told does way op base (gas_of table more) (machine base old slots sp (next - 1) (gas + gas_of table more)) s t new after (reached, h, left_)) on told in
+        let last = last-one so.setting.ground base does way so.setting.frugal from s sp pc op more at_.held (ap ends store) in
+        let at = subst (At (take size padded) rules table starts base does way from s new after t h next left_) last
+              (out-goes so.setting.ground base does way so.setting.frugal from s old new slots after s t sp pc next gas op more at_ outer (known-op more all known) so.there h left_ it) in
+        subst (λ v. Claim new after t new_end v) (sym value_)
+          (opened-acts so.setting.ground base does way so.setting.frugal from s compiled new after t h next left_ old_end new_end turn r at (opens at.held) settled, stands_, led_, below)
+
+    pub store-else : {r v : Option (ℕ × ℕ × ℕ)} → op ≡ 0x55 → reached ≢ Reached.On → Settled old_end new_end (answered h next left_ reached) r → v ≡ r
+        → Claim new after t new_end v
+    store-else {r = r} store off settled value_ =
+        let (more, all) = within (omega store) (omega store) in
+        let (told, stands_, led_, below) = reached-out more all in
+        subst (λ v. Claim new after t new_end v) (sym value_)
+          (not-going so.setting.ground base does way so.setting.frugal from s old new slots after s t sp pc next gas op more (first-at (op ∷ more) all) outer
+            (known-op more all known) so.there compiled old_end new_end reached h left_ r off told settled, stands_, led_, below)
+
+-- From where the walk began to where it stands, and on to where the next instruction leads.
+mod _ {code : List ℕ} {rules : Spec} {table : List OpInfo} {starts : List ℕ} {base : ℕ} {S : Type 0} {does : Does S} {way : S → Ending} where
+  joined : {mu nu xi : Machine} {s t u : S} → Passes code rules Stop does mu s nu t → Passes code rules Stop does nu t xi u → Passes code rules Stop does mu s xi u
+  joined before here = before
+  joined before (further more step) = further (joined before more) step
+
+  runs-on : {mu nu : Machine} {s t : S} {way : Way S Ending} → Passes code rules Stop does mu s nu t → Runs code rules Stop does nu t way → Runs code rules Stop does mu s way
+  runs-on here rest = rest
+  runs-on (further before step) rest = runs-on before (onward step rest)
+
+  at-on : {from mid : Machine} {first s t : S} {memory : List ℕ} {slots : List U256} {sp pc gas : ℕ} {rest : List ℕ} → Passes code rules Stop does from first mid s
+      → At code rules table starts base does way mid s memory slots t sp pc gas rest → At code rules table starts base does way from first memory slots t sp pc gas rest
+  at-on before at = record { held = at.held; passes = joined before at.passes; worth = at.worth }
+
+  pub walked-on : {from mid : Machine} {first s t : S} {memory : List ℕ} {slots : List U256} (new_end : Ended) → Passes code rules Stop does from first mid s
+      → Walked code rules table starts base does way mid s memory slots t new_end → Walked code rules table starts base does way from first memory slots t new_end
+  walked-on (Ended.Once sp pc gas) before (rest, at, fresh, dark) = (rest, at-on before at, fresh, dark)
+  walked-on (Ended.Pause sp pc gas) before (rest, at, others) = (rest, at-on before at, others)
+  walked-on (Ended.Open sp pc gas) before at = at-on before at
+  walked-on (Ended.Warm sp pc gas) before (at, others) = (at-on before at, others)
+  walked-on (Ended.Halt _) before runs = runs-on before runs
+  walked-on (Ended.Stop sp pc gas) before runs = runs-on before runs
+  walked-on (Ended.Leave sp pc gas) before runs = runs-on before runs
+
+  -- What the loop keeps.
+  abbrev pub Going : (obeys : S → Type 0) (floor : S → ℕ) (led : S → S → Type 0) (from : Machine) (first : S) (origin : List ℕ)
+      (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas : ℕ) (end : Ended) → Type 0
+  Going obeys floor led from first origin memory slots s sp pc gas end =
+      (rest : List ℕ) × At code rules table starts base does way from first memory slots s sp pc gas rest × Fresh code pc rest
+      × Stands obeys floor base s memory × led first s × (take base memory ≡ take base origin) × (end ≡ Ended.Halt OutOfGas)
+
+-- Where a frame is taken up again: before a block, which is entered, or within one that has been paid, where the word is 0.
+mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ} {clz : Bool} {base : ℕ}
+    {S : Type 0} {does : Does S} {way : S → Ending} {led : S → S → Type 0} (setting : Setting does led padded size rules table starts blocks clz)
+    (memory : List ℕ) (slots : List U256) (s : S) (sp pc gas : ℕ) (new : Ended) (turn : Turn) (r : Option (ℕ × ℕ × ℕ)) where
+  pub opening-acts : (rest : List ℕ) → Held (take size padded) table starts pc sp rest → Dark starts pc rest
+      → worth (machine base memory slots sp pc (gas + gas_of table rest)) < priceless
+      → (lit starts pc ≡ false → false ≡ false → sp ≤ 1024 → turn ≡ Turn.On sp pc gas)
+      → (Held (take size padded) table starts pc sp [] → Opened (take size padded) table starts false pc sp gas turn)
+      → Settled (Ended.Halt OutOfGas) new turn r
+      → Acted (take size padded) rules table starts base does way (machine base memory slots sp pc (gas + gas_of table rest)) s false memory slots s (Ended.Halt OutOfGas) new r
+        × ((h p g : ℕ) → r ≡ Some (h, p, g) → h ≡ sp)
+  opening-acts [] held dark low passes opens settled =
+      (opened-acts setting.ground base does way setting.frugal _ s false memory slots s sp pc gas (Ended.Halt OutOfGas) new turn r
+        (record { held = held; passes = here; worth = low }) (opens held) settled,
+       same-height turn (opens held) settled)
+    where
+      same-height : (turn : Turn) → Opened (take size padded) table starts false pc sp gas turn → Settled (Ended.Halt OutOfGas) new turn r
+          → (h p g : ℕ) → r ≡ Some (h, p, g) → h ≡ sp
+      same-height (Turn.On h' p' g') (_, same, _) (_, some) h p g is = grind only (some, is, same)
+      same-height (Turn.Open _ _ _) _ (_, none) h p g is = absurd (grind only (none, is))
+      same-height (Turn.Halt _) _ (_, none) h p g is = absurd (grind only (none, is))
+      same-height _ not _ h p g is = absurd not
+  opening-acts (x ∷ more) held dark low passes opens settled =
+      let on : turn ≡ Turn.On sp pc gas = passes (dark (λ none. grind only none)) refl (omega (held.low, rises table sp (x ∷ more))) in
+      let (kept, some) = subst (λ turn. Settled (Ended.Halt OutOfGas) new turn r) on settled in
+      (subst (Acted (take size padded) rules table starts base does way (machine base memory slots sp pc (gas + gas_of table (x ∷ more))) s false memory slots s (Ended.Halt OutOfGas) new) (sym some)
+        (kept, (x ∷ more, record { held = held; passes = here; worth = low }, (λ none. absurd (grind only none)), (λ on. absurd (grind only on)))),
+       (λ h p g is. grind only (some, is)))
+
+-- One turn of the loop, from where the walk began.
+mod _ {code : List ℕ} {rules : Spec} {table : List OpInfo} {starts : List ℕ} {base : ℕ} {S : Type 0} {does : Does S} {way : S → Ending}
+    {obeys : S → Type 0} {floor : S → ℕ} {led : S → S → Type 0} (closed : Closed led) (from : Machine) (first : S) (origin : List ℕ) where
+  acted-on : {mid : Machine} {s t : S} {compiled : Bool} {new : List ℕ} {after : List U256} {end new_end : Ended} (r : Option (ℕ × ℕ × ℕ))
+      → Passes code rules Stop does from first mid s → Acted code rules table starts base does way mid s compiled new after t end new_end r
+      → Acted code rules table starts base does way from first compiled new after t end new_end r
+  acted-on {new_end = new_end} None before walked = walked-on new_end before walked
+  acted-on (Some (h, p, g)) before (kept, (rest, at, fresh, dark)) = (kept, (rest, at-on before at, fresh, dark))
+
+  pub turned : {memory new : List ℕ} {slots after : List U256} {s t : S} {sp pc gas : ℕ} {end new_end : Ended} (compiled : Bool) (r : Option (ℕ × ℕ × ℕ))
+      → Going {code = code} {rules = rules} {table = table} {starts = starts} {base = base} {does = does} {way = way} obeys floor led from first origin memory slots s sp pc gas end
+      → ((rest : List ℕ) → Stands obeys floor base s memory → Held code table starts pc sp rest → Fresh code pc rest
+          → worth (machine base memory slots sp pc (gas + gas_of table rest)) < priceless → end ≡ Ended.Halt OutOfGas
+          → Acted code rules table starts base does way (machine base memory slots sp pc (gas + gas_of table rest)) s compiled new after t end new_end r
+            × Stands obeys floor base t new × led s t × (take base new ≡ take base memory))
+      → Acted code rules table starts base does way from first compiled new after t end new_end r
+        × Stands obeys floor base t new × led first t × (take base new ≡ take base origin) × (end ≡ Ended.Halt OutOfGas)
+  turned compiled r (rest, at, fresh, stands, led_, below, out) does_ =
+      let (acted, stands_, on, same) = does_ rest stands at.held fresh at.worth out in
+      (acted-on r at.passes acted, stands_, closed.both _ _ _ led_ on, same ∙ below, out)
+
+-- The end of the walk: what it hands back is what the last turn left.
+pub well-at : {code : List ℕ} {rules : Spec} {table : List OpInfo} {starts : List ℕ} {base : ℕ} {S : Type 0} (does : Does S) (way : S → Ending)
+    (obeys : S → Type 0) (floor : S → ℕ) (led : S → S → Type 0) (from : Machine) (first : S) (origin : List ℕ) (new_end : Ended)
+    {memory memory' : List ℕ} {slots slots' : List U256} {s s' : S} → memory' ≡ memory → slots' ≡ slots → s' ≡ s
+    → Walked code rules table starts base does way from first memory slots s new_end × Stands obeys floor base s memory × led first s × (take base memory ≡ take base origin)
+    → Walked code rules table starts base does way from first memory' slots' s' new_end × Stands obeys floor base s' memory' × led first s' × (take base memory' ≡ take base origin)
+well-at {code} {rules} {table} {starts} {base} does way obeys floor led from first origin new_end {memory} {memory'} {slots} {slots'} {s} {s'} a b c it =
+    subst (λ m. Walked code rules table starts base does way from first m slots' s' new_end × Stands obeys floor base s' m × led first s' × (take base m ≡ take base origin)) (sym a)
+      (subst (λ v. Walked code rules table starts base does way from first memory v s' new_end × Stands obeys floor base s' memory × led first s' × (take base memory ≡ take base origin)) (sym b)
+        (subst (λ t. Walked code rules table starts base does way from first memory slots t new_end × Stands obeys floor base t memory × led first t × (take base memory ≡ take base origin)) (sym c) it))

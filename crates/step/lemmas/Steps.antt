@@ -59,11 +59,13 @@ touched-whole offset size m whole =
 
 pub refusal : (code : List ℕ) (op base offset size gas pc : ℕ) (old new : List ℕ) (slots after : List U256) (sp : ℕ)
     → (touch_cost offset size (drop base old) ≤ surcharge op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }))
-    → Region base offset size gas old new None
+    → Whole (drop base old) → Region base offset size gas old new None
     → Answers code op base (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) old new after None
-refusal code op base offset size gas pc old new slots after sp price (_, inl less) =
-    inl (poor code op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) (omega (less, price)))
-refusal code op base offset size gas pc old new slots after sp price (_, inr far) = inr far
+refusal code op base offset size gas pc old new slots after sp price whole (same, inl less) =
+    (inl (poor code op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) (omega (less, price))),
+     ap (take base) same, subst Whole (sym (ap (drop base) same)) whole)
+refusal code op base offset size gas pc old new slots after sp price whole (same, inr far) =
+    (inr far, ap (take base) same, subst Whole (sym (ap (drop base) same)) whole)
 
 pub laid-over : (base at : ℕ) (p old mid new t : List ℕ) → new ≡ write (base + at) p mid → mid ≡ take base old ++ t → base ≤ length old
     → at + length p ≤ length t → Whole t

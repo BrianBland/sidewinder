@@ -1,0 +1,92 @@
+from Rattle.evm.specs.Instructions use Destination, Run, ends, gas_of, row, width
+from Rattle.gas.specs use memory
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.step.specs.Memory use active
+from Rattle.step.specs.Opcodes use adds, among, costs, table_entry, takes
+from Rattle.step.specs.States use Machine, plain, stepped, top
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], false, length, not, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?, get_or
+from Prim.Native.Nat use suc, zero
+
+-- Yellow Paper 9.4: the machine of one frame, instruction by instruction, each with its whole price. `S` is all that lies
+-- outside of the machine: the state of the accounts with the substate, and what the frame was called with. `E` is how a
+-- frame can end there. What an instruction does with them is a parameter.
+
+-- w: the instruction at the program counter, STOP behind the end of the code.
+abbrev pub op_at : List ℕ → ℕ → ℕ
+op_at code pc = get_or code pc 0x00
+
+-- Z, the exceptional halts that every instruction can meet: it is unknown, lacks an item, lets the stack grow beyond
+-- 1024, or cannot pay the fixed part of its price.
+pub record Fine (rules : Spec) (op : ℕ) (mu : Machine) : Type 0 where
+  pub known : (table_entry rules op).valid ≡ true
+  pub items : takes op ≤ length mu.stack
+  pub room : length mu.stack + adds op ≤ 1024 + takes op
+  pub gas : costs op ≤ mu.gas
+
+abbrev pub charged : ℕ → Machine → Machine
+charged op mu = record mu { gas = mu.gas - costs op }
+
+-- STOP, the jumps, GAS and JUMPDEST need nothing but the machine either.
+abbrev pub steers : ℕ → Bool
+steers op = among op [ 0x00, 0x56, 0x57, 0x5a, 0x5b ]
+
+abbrev pub reaches_out : ℕ → Bool
+reaches_out op = not (plain op || steers op)
+
+-- What one instruction leads to: the next one; an exceptional halt, which takes all gas and whose changes to the state
+-- are taken back, so that nothing else is said of it; or the end of the frame, or a pause of it while another one runs.
+pub data Way (S E : Type 0) : Type 0 where
+  goes : Machine → S → Way S E
+  halts : Way S E
+  leaves : E → Machine → S → Way S E
+
+-- What the frame can still pay: its gas, with what its memory has cost.
+abbrev pub worth : Machine → ℕ
+worth mu = mu.gas + memory (active mu.memory)
+
+mod _ (code : List ℕ) (rules : Spec) {S E : Type 0} (stopped : E) (outside : ℕ → Machine → S → Way S E → Type 0) where
+  pub data Step (mu : Machine) (s : S) : Way S E → Type 0 where
+    refused : (Fine rules (op_at code mu.pc) mu → ⊥) → Step mu s halts
+    stop : op_at code mu.pc ≡ 0x00 → Fine rules (op_at code mu.pc) mu 
+        → Step mu s (leaves stopped (record mu { pc = mu.pc + 1 }) s)
+    work : (after : Machine) → plain (op_at code mu.pc) ≡ true → Fine rules (op_at code mu.pc) mu
+        → stepped code (op_at code mu.pc) (charged (op_at code mu.pc) mu) ≡ Some after → Step mu s (goes after s)
+    starved : plain (op_at code mu.pc) ≡ true → Fine rules (op_at code mu.pc) mu
+        → stepped code (op_at code mu.pc) (charged (op_at code mu.pc) mu) ≡ None → Step mu s halts
+    jump : op_at code mu.pc ≡ 0x56 → Fine rules 0x56 mu → Destination code (top 0 mu.stack)
+        → Step mu s (goes (record (charged 0x56 mu) { pc = top 0 mu.stack; stack = drop 1 mu.stack }) s)
+    astray : op_at code mu.pc ≡ 0x56 → Fine rules 0x56 mu → (Destination code (top 0 mu.stack) → ⊥) → Step mu s halts
+    pass : op_at code mu.pc ≡ 0x57 → Fine rules 0x57 mu → top 1 mu.stack ≡ 0
+        → Step mu s (goes (record (charged 0x57 mu) { pc = mu.pc + 1; stack = drop 2 mu.stack }) s)
+    branch : op_at code mu.pc ≡ 0x57 → Fine rules 0x57 mu → top 1 mu.stack ≢ 0 → Destination code (top 0 mu.stack)
+        → Step mu s (goes (record (charged 0x57 mu) { pc = top 0 mu.stack; stack = drop 2 mu.stack }) s)
+    branch_astray : op_at code mu.pc ≡ 0x57 → Fine rules 0x57 mu → top 1 mu.stack ≢ 0 → (Destination code (top 0 mu.stack) → ⊥)
+        → Step mu s halts
+    tell : op_at code mu.pc ≡ 0x5a → Fine rules 0x5a mu
+        → Step mu s (goes (record (charged 0x5a mu) { pc = mu.pc + 1; stack = (mu.gas - costs 0x5a) ∷ mu.stack }) s)
+    mark : op_at code mu.pc ≡ 0x5b → Fine rules 0x5b mu → Step mu s (goes (record (charged 0x5b mu) { pc = mu.pc + 1 }) s)
+    reach : {way : Way S E} → reaches_out (op_at code mu.pc) ≡ true → Fine rules (op_at code mu.pc) mu
+        → outside (op_at code mu.pc) (charged (op_at code mu.pc) mu) s way → Step mu s way
+
+  -- X, the execution of a frame: from one instruction to the next, until one of them ends it.
+  pub data Runs : Machine → S → Way S E → Type 0 where
+    halted : {mu : Machine} {s : S} → Step mu s halts → Runs mu s halts
+    left : {mu nu : Machine} {s t : S} {e : E} → Step mu s (leaves e nu t) → Runs mu s (leaves e nu t)
+    onward : {mu nu : Machine} {s t : S} {way : Way S E} → Step mu s (goes nu t) → Runs nu t way → Runs mu s way
+
+  -- Several instructions that the frame gets past.
+  pub data Passes : Machine → S → Machine → S → Type 0 where
+    here : {mu : Machine} {s : S} → Passes mu s mu s
+    further : {mu nu xi : Machine} {s t u : S} → Passes mu s nu t → Step nu t (goes xi u) → Passes mu s xi u
+
+-- What is asked of the instructions that reach out: each has some outcome; the frame ends or pauses only behind one that
+-- ends a block; and to the next one it goes on with the stack as high as the table says, and worth no more than before.
+pub record Frugal (rules : Spec) {S E : Type 0} (outside : ℕ → Machine → S → Way S E → Type 0) : Type 0 where
+  pub some : (op : ℕ) (mu : Machine) (s : S) → reaches_out op ≡ true → (table_entry rules op).valid ≡ true → takes op ≤ length mu.stack
+      → (way : Way S E) × outside op mu s way
+  pub leaving : (op : ℕ) (mu nu : Machine) (s t : S) (e : E) → outside op mu s (leaves e nu t) → ends op ≡ true
+  pub going : (op : ℕ) (mu nu : Machine) (s t : S) → outside op mu s (goes nu t)
+      → (nu.gas ≤ mu.gas) × (worth nu ≤ worth mu) × (nu.pc ≡ mu.pc + 1) × (length nu.stack + takes op ≡ length mu.stack + adds op)

@@ -1,0 +1,151 @@
+from Rattle.evm.specs.Instructions use Analysed, Instruction, Weeded, row, width
+from Rattle.evm.specs.Instructions.Instruction use at_start, behind
+from Rattle.evm.specs.Lemmas.Runs use apart, in-list, width-some
+from Rattle.evm.specs.Walking use Ground
+from Rattle.gas.types use spec-Fork as Fork, spec-Spec as Spec
+from Rattle.step.specs.Opcodes use entry, exists, has_amsterdam, has_cancun, has_shanghai, table_entry
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from RattleGenerated.Prelude use List, Some, cond, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, get_or-take, length-set, length-take, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `without_unknown` has done when it stands at `at`.
+pub record Weeding (old new : List ℕ) (table : List OpInfo) (len at : ℕ) : Type 0 where
+  pub size : length new ≡ length old
+  pub here : Instruction (take len old) at
+  pub kept : (i : ℕ) → (get_or new i 0 ≡ get_or old i 0)
+      ⊎ (Instruction (take len old) i × (i < len) × ((row table (get_or old i 0)).valid ≡ false) × (get_or new i 0 ≡ 0xfe))
+  pub known : (i : ℕ) → i < at → i < len → Instruction (take len old) i → ((row table (get_or new i 0)).valid ≡ true) ⊎ (get_or new i 0 ≡ 0xfe)
+  pub ahead : (i : ℕ) → at ≤ i → get_or new i 0 ≡ get_or old i 0
+
+pub weeding-none : (old : List ℕ) (table : List OpInfo) (len : ℕ) → Weeding old old table len 0
+weeding-none old table len = record {
+  size = refl;
+  here = at_start;
+  kept = λ i. inl refl;
+  known = λ i under. absurd (omega under);
+  ahead = λ i _. refl;
+}
+
+pub weeded : (old new : List ℕ) (table : List OpInfo) (len at : ℕ) → Weeding old new table len at → len ≤ at → Weeded old new table len
+weeded old new table len at so past = record {
+  size = so.size;
+  kept = so.kept;
+  known = λ i inside. so.known i (omega (inside, past)) inside;
+}
+
+three : (a b : ℕ) → (a < b) ⊎ ((a ≡ b) ⊎ (b < a))
+three a b = grind
+
+mod _ (old new : List ℕ) (table : List OpInfo) (len at op : ℕ) (so : Weeding old new table len at) (inside : at < len) (room : len ≤ length old) (is : get_elem? old at ≡ Some op) where
+  item : get_or old at 0 ≡ op
+  item = grind only (get_elem?-eq-get_or old 0 (in-list old at is), is)
+
+  there : get_elem? (take len old) at ≡ Some op
+  there = get_elem?-eq-get_or (take len old) 0 (omega (length-take len old, inside, room)) ∙ ap Some (get_or-take len old at 0 inside ∙ item)
+
+  -- Between an instruction and the next one stands none.
+  between : (i : ℕ) → at < i → i < at + width op → Instruction (take len old) i → ⊥
+  between i above under one = omega (apart (take len old) at i op so.here one there above, under)
+
+  pub weeding-valid : (row table op).valid ≡ true → Weeding old new table len (at + width op)
+  weeding-valid valid = record {
+    size = so.size;
+    here = behind so.here there;
+    kept = so.kept;
+    known = λ i under low one. elim (three i at) [
+        inl before ↦ so.known i before low one
+      | inr (inl same) ↦ inl (ap (λ i. (row table (get_or new i 0)).valid) same ∙ ap (λ o. (row table o).valid) (so.ahead at omega ∙ item) ∙ valid)
+      | inr (inr past) ↦ absurd (between i past under one)
+      ];
+    ahead = λ i past. so.ahead i (omega past);
+  }
+
+  pub weeding-invalid : (row table op).valid ≡ false → Weeding old (set new at 0xfe) table len (at + width op)
+  weeding-invalid unknown = record {
+    size = length-set new at 0xfe ∙ so.size;
+    here = behind so.here there;
+    kept = λ i. elim (three i at) [
+        inl before ↦ subst (λ v. (v ≡ get_or old i 0) ⊎ (Instruction (take len old) i × (i < len) × ((row table (get_or old i 0)).valid ≡ false) × (v ≡ 0xfe)))
+              (sym (other i (omega before))) (so.kept i)
+      | inr (inl same) ↦ inr (subst (Instruction (take len old)) (sym same) so.here, omega (same, inside),
+              ap (λ i. (row table (get_or old i 0)).valid) same ∙ ap (λ o. (row table o).valid) item ∙ unknown, ap (λ i. get_or (set new at 0xfe) i 0) same ∙ put)
+      | inr (inr past) ↦ inl (other i (omega past) ∙ so.ahead i (omega past))
+      ];
+    known = λ i under low one. elim (three i at) [
+        inl before ↦ subst (λ v. ((row table v).valid ≡ true) ⊎ (v ≡ 0xfe)) (sym (other i (omega before))) (so.known i before low one)
+      | inr (inl same) ↦ inr (ap (λ i. get_or (set new at 0xfe) i 0) same ∙ put)
+      | inr (inr past) ↦ absurd (between i past under one)
+      ];
+    ahead = λ i past. other i (omega (past, width-some op)) ∙ so.ahead i (omega past);
+  }
+    where
+      other : (i : ℕ) → i ≢ at → get_or (set new at 0xfe) i 0 ≡ get_or new i 0
+      other i apart_ = get_or-set-ne new at i 0xfe 0 (λ same. apart_ (sym same))
+      put : get_or (set new at 0xfe) at 0 ≡ 0xfe
+      put = get_or-set_same new at 0xfe 0 (omega (so.size, inside, room))
+
+-- The code under older rules has its instructions where the code has them, as INVALID and what it replaces are one byte wide.
+pub same-places : (old new : List ℕ) (table : List OpInfo) (len : ℕ) → Weeded old new table len → len ≤ length old
+    → ((op : ℕ) → 0x60 ≤ op → op ≤ 0x7f → (row table op).valid ≡ true) → (at : ℕ) → Instruction (take len new) at → Instruction (take len old) at
+same-places old new table len so room pushes _ at_start = at_start
+same-places old new table len so room pushes _ (behind {at = at} {op = op} before found) =
+    let inside : at < len = omega (in-list (take len new) at found, length-take len new) in
+    let under : at < length (take len old) = omega (length-take len old, inside, room) in
+    let is : get_or new at 0 ≡ op = sym (get_or-take len new at 0 inside) ∙ (let e = get_elem?-eq-get_or (take len new) 0 (in-list (take len new) at found) in grind only (e, found)) in
+    let there : get_elem? (take len old) at ≡ Some (get_or old at 0) = get_elem?-eq-get_or (take len old) 0 under ∙ ap Some (get_or-take len old at 0 inside) in
+    let one = same-places old new table len so room pushes at before in
+    let wide : width op ≡ width (get_or old at 0) = elim (so.kept at) [
+          inl same ↦ ap width (sym is ∙ same)
+        | inr (_, _, unknown, put) ↦ ap width (sym is ∙ put) ∙ sym (narrow (get_or old at 0) (λ low high. grind only (pushes (get_or old at 0) low high, unknown)))
+        ] in
+    subst (λ w. Instruction (take len old) (at + w)) (sym wide) (behind one there)
+  where
+    narrow : (o : ℕ) → (0x60 ≤ o → o ≤ 0x7f → ⊥) → width o ≡ 1
+    narrow o not = grind only not
+
+-- So an instruction of it is one that the table knows, or one that no rule set knows.
+pub weeded-known : (old new : List ℕ) (table : List OpInfo) (len : ℕ) → Weeded old new table len → len ≤ length old
+    → ((op : ℕ) → 0x60 ≤ op → op ≤ 0x7f → (row table op).valid ≡ true) → (at op : ℕ) → Instruction (take len new) at → get_elem? (take len new) at ≡ Some op
+    → op ≢ 0xfe → (row table op).valid ≡ true
+weeded-known old new table len so room pushes at op one found other =
+    let inside : at < len = omega (in-list (take len new) at found, length-take len new) in
+    let is : get_or new at 0 ≡ op = sym (get_or-take len new at 0 inside) ∙ (let e = get_elem?-eq-get_or (take len new) 0 (in-list (take len new) at found) in grind only (e, found)) in
+    elim (so.known at inside (same-places old new table len so room pushes at one)) [
+      inl valid ↦ ap (λ o. (row table o).valid) (sym is) ∙ valid
+    | inr put ↦ absurd (other (sym is ∙ put))
+    ]
+
+-- What `walk` asks of the code, from what `analyze` and `without_unknown` promise. Under rules that have every
+-- instruction of Cancun the code is run as it is, under older ones without what they do not know.
+mod _ (rules : Spec) (table : List OpInfo) (priced : (op : ℕ) → row table op ≡ table_entry rules op) (early : has_amsterdam rules.fork ≡ false) (old : List ℕ) (len : ℕ) (starts blocks : List ℕ)
+    (room : len + 33 ≤ length old) (small : len < 2 ^ 25) (zeros : (i : ℕ) → len ≤ i → get_or old i 0 ≡ 0) where
+  pub grounded : has_cancun rules.fork ≡ true → Analysed (take len old) table starts blocks → Ground old len rules table starts blocks
+  grounded cancun analysed = record {
+    room = room; small = small; zeros = zeros; analysed = analysed; priced = priced; early = early;
+    known = λ pc op _ _ is. valid-now rules op cancun is;
+  }
+    where
+      valid-now : (rules : Spec) (op : ℕ) → has_cancun rules.fork ≡ true → exists true true rules.eip7939_clz false op ≡ true → (table_entry rules op).valid ≡ true
+      valid-now rules op cancun is =
+          let both : has_shanghai rules.fork ≡ true = later rules.fork cancun in
+          subst (λ a. (entry a (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) op).valid ≡ true) (sym both)
+            (subst (λ b. (entry true b rules.eip7939_clz (has_amsterdam rules.fork) op).valid ≡ true) (sym cancun) (grind only is))
+        where
+          later : (fork : Fork) → has_cancun fork ≡ true → has_shanghai fork ≡ true
+          later fork is = grind only is
+
+  pub grounded-elder : (new : List ℕ) → Weeded old new table len → Analysed (take len new) table starts blocks → Ground new len rules table starts blocks
+  grounded-elder new so analysed = record {
+    room = omega (room, so.size); small = small;
+    zeros = λ i past. elim (so.kept i) [ inl same ↦ same ∙ zeros i past | inr (_, inside, _, _) ↦ absurd (omega (inside, past)) ];
+    analysed = analysed; priced = priced; early = early;
+    known = λ pc op one found is. ap (λ r. r.valid) (sym (priced op))
+      ∙ weeded-known old new table len so (omega room) (λ o low high. ap (λ r. r.valid) (priced o) ∙ push-valid o low high) pc op one found
+          (λ invalid. never (ap (exists true true rules.eip7939_clz false) (sym invalid) ∙ is));
+  }
+    where
+      push-valid : (o : ℕ) → 0x60 ≤ o → o ≤ 0x7f → (table_entry rules o).valid ≡ true
+      push-valid o low high = grind only (low, high)
+      never : exists true true rules.eip7939_clz false 0xfe ≡ true → ⊥
+      never is = grind only is

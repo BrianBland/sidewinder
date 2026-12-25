@@ -193,6 +193,7 @@ pub record Covered (code : List ℕ) (table : List OpInfo) (starts blocks : List
   pub instruction : (q : ℕ) → lit starts q ≡ true → Instruction code q
   pub block : (q : ℕ) → lit starts q ≡ true
       → (end : ℕ) × Block code table q end (get_or blocks (below starts q) 0) × (end < at → lit starts end ≡ true) × (end ≤ at)
+          × ((r : ℕ) → q < r → r < end → lit starts r ≡ false)
   pub targets : (q : ℕ) → Destination code q → q < at → lit starts q ≡ true
 
 pub row-is : (table : List OpInfo) (op : ℕ) (info : OpInfo) → get_elem? table op ≡ Some info → row table op ≡ info
@@ -203,6 +204,7 @@ row-is (x ∷ rest) (suc op) info is = row-is rest op info is
 -- A block that `scan` has come to the end of.
 pub record Ended (code : List ℕ) (table : List OpInfo) (start at gas required held peak op : ℕ) : Type 0 where
   pub ops : List ℕ
+  pub last : get_elem? ops (length ops - 1) ≡ Some op
   pub run : Run code start ops at
   pub some : ops ≢ []
   pub straight : Straight table ops
@@ -212,6 +214,13 @@ pub record Ended (code : List ℕ) (table : List OpInfo) (start at gas required 
 not-empty : (ops : List ℕ) (last : ℕ) → ops ++ [ last ] ≢ []
 not-empty [] last is = grind only is
 not-empty (x ∷ rest) last is = grind only is
+
+last-is : (ops : List ℕ) (op : ℕ) → get_elem? (ops ++ [ op ]) (length (ops ++ [ op ]) - 1) ≡ Some op
+last-is ops op = ap (get_elem? (ops ++ [ op ])) (let e : length (ops ++ [ op ]) - 1 ≡ length ops = omega (length-append ops [ op ]) in e) ∙ at-end ops op
+  where
+    at-end : (ops : List ℕ) (op : ℕ) → get_elem? (ops ++ [ op ]) (length ops) ≡ Some op
+    at-end [] op = refl
+    at-end (_ ∷ rest) op = at-end rest op
 
 pub ended : (code : List ℕ) (table : List OpInfo) (start at gas required held peak op : ℕ) (info : OpInfo) (gas' required' held' peak' lack : ℕ)
     → Scanned code table start at gas required held peak → get_elem? code at ≡ Some op → get_elem? table op ≡ Some info
@@ -229,6 +238,7 @@ ended code table start at gas required held peak op info gas' required' held' pe
           = ap (max (peak + lack)) h ∙ sym is-peak in
     record {
       ops = so.ops ++ [ op ];
+      last = last-is so.ops op;
       run = run-more code start so.ops at op so.run here;
       some = not-empty so.ops op;
       straight = straight-more table so.ops op so.going fresh;
@@ -242,9 +252,10 @@ ended code table start at gas required held peak op info gas' required' held' pe
 pub block-of : (code : List ℕ) (table : List OpInfo) (start at gas required held peak op growth target word : ℕ)
     → Ended code table start at gas required held peak op → growth ≡ peak - required
     → target ≡ cond (eqb (get_or code start 0) 0x5b) 1 0
+    → ((row table op).valid ≡ true → ends op ≡ false → at < length code → get_elem? code at ≡ Some 0x5b)
     → word ≡ min gas (2 ^ 40 - 1) + 2 ^ 40 * min required 1025 + 2 ^ 51 * min growth 1025 + 2 ^ 63 * target
     → Block code table start at word
-block-of code table start at gas required held peak op growth target word so grows aims is =
+block-of code table start at gas required held peak op growth target word so grows aims cut is =
     let few : target ≤ 1 = grind only aims in
     let (a, b, c, d) = word-of (min gas (2 ^ 40 - 1)) (min required 1025) (min growth 1025) target omega omega omega few in
     let a = ap (λ w. w % 2 ^ 40) is ∙ a in
@@ -265,6 +276,7 @@ block-of code table start at gas required held peak op growth target word so gro
         let split : required + (h - required) ≡ h = omega low in
         let top = ap (λ x. highest table x so.ops) (sym split) ∙ so.measured.top (h - required) in
         (λ room. omega (c, top, room, low, grows, so.measured.low), λ room. omega (c, top, room, low, grows, so.measured.low));
+      cut = λ other its valid on. cut (ap (λ o. (row table o).valid) (same-some (sym so.last ∙ its)) ∙ valid) (ap ends (same-some (sym so.last ∙ its)) ∙ on);
       target = d ∙ aims;
     }
 
@@ -309,6 +321,14 @@ grown code table starts starts' blocks word at end so block marks =
      ap (λ i. get_or (blocks ++ [ word ]) i 0) (here ∙ sym so.count) ∙ get_or-append_right blocks [ word ] 0 (length blocks) (omega)
        ∙ ap (λ i. get_or [ word ] i 0) (let none : length blocks - length blocks ≡ 0 = omega in none))
 
+unlit : {code : List ℕ} (starts starts' : List ℕ) (at r : ℕ) → lit starts' r ≡ (lit starts r || eqb r at) → at < r
+    → (lit starts r ≡ true → (r < at) × (r < length code)) → lit starts' r ≡ false
+unlit starts starts' at r marks above inside = go (lit starts r) refl
+  where
+    go : (b : Bool) → lit starts r ≡ b → lit starts' r ≡ false
+    go true on = absurd (omega ((inside on).0, above))
+    go false off = let other : r ≢ at = omega above in grind only (marks, off, other)
+
 pub covered-more : (code : List ℕ) (table : List OpInfo) (starts starts' blocks : List ℕ) (word at end : ℕ)
     → Covered code table starts blocks at → Block code table at end word → at < length code
     → ((q : ℕ) → lit starts' q ≡ (lit starts q || eqb q at))
@@ -323,6 +343,7 @@ covered-more code table starts starts' blocks word at end so block room marks =
         | inr same ↦ omega same
         ]) (end - suc at) in
     let place : suc at + (end - suc at) ≡ end = omega far in
+    let dark = λ (r : ℕ) (above : at < r). unlit starts starts' at r (marks r) above (so.inside r) in
     record {
       here = reached code at block.ops end so.here block.run;
       begins = λ _. elim (compare-places 0 at) [
@@ -341,18 +362,20 @@ covered-more code table starts starts' blocks word at end so block room marks =
         ];
       block = λ q on. elim (which starts at q (sym (marks q) ∙ on)) [
           inl before ↦
-            let (stop, its, next, low) = so.block q before in
+            let (stop, its, next, low, none) = so.block q before in
             (stop, subst (Block code table q stop) (sym (old q before)) its,
              (λ _. elim (compare-places stop at) [
                  inl less ↦ kept stop (next less)
                | inr (inl same) ↦ ap (lit starts') same ∙ own
                | inr (inr more) ↦ absurd (omega (more, low))
                ]),
-             omega (low, far))
+             omega (low, far),
+             λ r above under. let other : r ≢ at = omega (under, low) in grind only (marks r, none r above under, other))
         | inr same ↦
             (end, subst (λ p. Block code table p end (get_or (blocks ++ [ word ]) (below starts' p) 0)) (sym same)
                 (subst (Block code table at end) (sym new) block),
-             (λ less. absurd (omega less)), omega)
+             (λ less. absurd (omega less)), omega,
+             λ r above under. dark r (omega (above, same)))
         ];
       targets = λ q there less. elim (compare-places q at) [
           inl before ↦ kept q (so.targets q there before)
@@ -368,6 +391,6 @@ analysed code table starts blocks at so whole = record {
   begins = λ some. so.begins (omega (some, whole));
   inside = λ q on. (so.inside q on).1;
   instruction = so.instruction;
-  block = λ q on. let (end, its, next, _) = so.block q on in (end, its, λ less. next (omega (less, whole)));
+  block = λ q on. let (end, its, next, _, none) = so.block q on in (end, its, (λ less. next (omega (less, whole))), none);
   targets = λ q there. so.targets q there (omega (whole, in-list code q there.1));
 }

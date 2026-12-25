@@ -1,0 +1,277 @@
+from Prim.Native.Nat use max, suc, zero
+from Rattle.evm.specs.Instructions use Destination, ENDS, Enough, Run, ends, gas_of, highest, moved, nothing, row, width
+from Rattle.evm.specs.Paper use Fine, Frugal, Passes, Runs, Step, Way, charged, op_at, reaches_out, steers
+from Rattle.evm.specs.Paper.Runs use halted, onward
+from Rattle.evm.specs.Paper.Step use mark, reach, refused, starved, work
+from Rattle.evm.specs.Paper.Way use goes, halts, leaves
+from Rattle.evm.specs.Lemmas.Runs use in-list
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.step.specs.Memory use active, read, touched
+from Rattle.step.specs.Opcodes use adds, among, costs, entry, exists, has_amsterdam, has_cancun, has_shanghai, table_entry, takes
+from Rattle.step.specs.States use
+    Machine, compute, computes, dups, exchanged, memory_after, pc_after, plain, pushes_data, stack_after, stepped, surcharge, swaps, top
+from Rattle.u256.specs use of_big_endian
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, not, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, length-drop, length-set, set
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+le_or : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+le_or zero _ = inl omega
+le_or (suc _) zero = inr omega
+le_or (suc a) (suc b) = elim (le_or a b) [ inl low ↦ inl (omega only low) | inr high ↦ inr (omega only high) ]
+
+yes_or_no : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+yes_or_no true = inl refl
+yes_or_no false = inr refl
+
+-- What the table says of an instruction that is known.
+pub known_row : (rules : Spec) (op : ℕ) → has_amsterdam rules.fork ≡ false → (table_entry rules op).valid ≡ true
+    → ((table_entry rules op).gas ≡ costs op) × ((table_entry rules op).pops ≡ takes op) × ((table_entry rules op).pushes ≡ adds op)
+known_row rules op early =
+    subst (λ m. (entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz m op).valid ≡ true
+          → ((entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz m op).gas ≡ costs op)
+            × ((entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz m op).pops ≡ takes op)
+            × ((entry (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz m op).pushes ≡ adds op))
+      (sym early) (go (exists (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz false op))
+  where
+    go : (b : Bool)
+        → (cond b (record { gas = costs op; pops = takes op; pushes = adds op; valid = true }) nothing).valid ≡ true
+        → ((cond b (record { gas = costs op; pops = takes op; pushes = adds op; valid = true }) nothing).gas ≡ costs op)
+          × ((cond b (record { gas = costs op; pops = takes op; pushes = adds op; valid = true }) nothing).pops ≡ takes op)
+          × ((cond b (record { gas = costs op; pops = takes op; pushes = adds op; valid = true }) nothing).pushes ≡ adds op)
+    go true _ = (refl, refl, refl)
+    go false e = absurd (grind only e)
+
+-- An instruction either can start, or meets an exceptional halt.
+pub fine_or : (rules : Spec) (op : ℕ) (mu : Machine) → Fine rules op mu ⊎ (Fine rules op mu → ⊥)
+fine_or rules op mu = elim (yes_or_no (table_entry rules op).valid) [
+    inr unknown ↦ inr (λ fine. grind only (unknown, fine.known))
+  | inl known ↦ elim (le_or (takes op) (length mu.stack)) [
+        inr few ↦ inr (λ fine. omega only (few, fine.items))
+      | inl items ↦ elim (le_or (length mu.stack + adds op) (1024 + takes op)) [
+            inr high ↦ inr (λ fine. omega only (high, fine.room))
+          | inl room ↦ elim (le_or (costs op) mu.gas) [
+                inr poor ↦ inr (λ fine. omega only (poor, fine.gas))
+              | inl gas ↦ inl (record { known = known; items = items; room = room; gas = gas })
+            ]
+        ]
+    ]
+]
+
+computes_one : (op : ℕ) → computes op ≡ true → adds op ≡ 1
+computes_one op is = grind only is
+
+pushes_one : (op : ℕ) → pushes_data op ≡ true → (adds op ≡ 1) × (takes op ≡ 0)
+pushes_one op is = grind only is
+
+dups_one : (op : ℕ) → dups op ≡ true → adds op ≡ takes op + 1
+dups_one op is = grind only is
+
+swaps_none : (op : ℕ) → swaps op ≡ true → adds op ≡ takes op
+swaps_none op is = grind only is
+
+rest_none : (op : ℕ) → plain op ≡ true → computes op ≡ false → pushes_data op ≡ false → dups op ≡ false → swaps op ≡ false
+    → op ≢ 0x51 → op ≢ 0x58 → op ≢ 0x59 → adds op ≡ 0
+rest_none op is a b c d e f g = grind only (is, a, b, c, d, e, f, g)
+
+none_of : (op x : ℕ) → eqb op x ≡ false → op ≢ x
+none_of op x e same_ = grind only (e, same_)
+
+height_after : (code : List ℕ) (op : ℕ) (mu : Machine) → plain op ≡ true → takes op ≤ length mu.stack
+    → length (stack_after code op mu) + takes op ≡ length mu.stack + adds op
+height_after code op mu is_plain items =
+    by_computes (computes op) refl
+  where
+    s : List ℕ
+    s = mu.stack
+    dropped : (n : ℕ) → length (drop n s) ≡ length s - n
+    dropped n = length-drop n s
+    rest : List ℕ
+    rest = drop (takes op) s
+    by_msize : (a b c d x y z : Bool) → computes op ≡ a → a ≡ false → pushes_data op ≡ b → b ≡ false → dups op ≡ c → c ≡ false → swaps op ≡ d → d ≡ false
+        → eqb op 0x51 ≡ x → eqb op 0x58 ≡ y → eqb op 0x59 ≡ z
+        → length (cond x (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)
+            (cond y (mu.pc ∷ s) (cond z (32 * active mu.memory ∷ s) rest))) + takes op ≡ length s + adds op
+    by_msize _ _ _ _ true _ _ _ _ _ _ _ _ _ _ x _ _ =
+        let is : op ≡ 0x51 = grind only x in
+        let facts : (takes op ≡ 1) × (adds op ≡ 1) = subst (λ o. (takes o ≡ 1) × (adds o ≡ 1)) (sym is) (refl, refl) in
+        omega only (facts, dropped 1, items)
+    by_msize _ _ _ _ false true _ _ _ _ _ _ _ _ _ _ y _ =
+        let is : op ≡ 0x58 = grind only y in
+        let facts : (takes op ≡ 0) × (adds op ≡ 1) = subst (λ o. (takes o ≡ 0) × (adds o ≡ 1)) (sym is) (refl, refl) in
+        omega only facts
+    by_msize _ _ _ _ false false true _ _ _ _ _ _ _ _ _ _ z =
+        let is : op ≡ 0x59 = grind only z in
+        let facts : (takes op ≡ 0) × (adds op ≡ 1) = subst (λ o. (takes o ≡ 0) × (adds o ≡ 1)) (sym is) (refl, refl) in
+        omega only facts
+    by_msize _ _ _ _ false false false a af b bf c cf d df x y z =
+        let none : adds op ≡ 0 =
+          rest_none op is_plain (a ∙ af) (b ∙ bf) (c ∙ cf) (d ∙ df) (none_of op 0x51 x) (none_of op 0x58 y) (none_of op 0x59 z) in
+        omega only (none, dropped (takes op), items)
+    by_swaps : (a b c d : Bool) → computes op ≡ a → a ≡ false → pushes_data op ≡ b → b ≡ false → dups op ≡ c → c ≡ false → swaps op ≡ d
+        → length (cond d (exchanged (op - 0x90 + 1) s)
+            (cond (eqb op 0x51) (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)
+            (cond (eqb op 0x58) (mu.pc ∷ s) (cond (eqb op 0x59) (32 * active mu.memory ∷ s) rest)))) + takes op ≡ length s + adds op
+    by_swaps _ _ _ true _ _ _ _ _ _ d =
+        let kept : length (exchanged (op - 0x90 + 1) s) ≡ length s =
+          length-set (set s 0 (top (op - 0x90 + 1) s)) (op - 0x90 + 1) (top 0 s) ∙ length-set s 0 (top (op - 0x90 + 1) s) in
+        omega only (kept, swaps_none op d)
+    by_swaps a b c false ae af be bf ce cf de = by_msize a b c false (eqb op 0x51) (eqb op 0x58) (eqb op 0x59) ae af be bf ce cf de refl refl refl refl
+    by_dups : (a b c : Bool) → computes op ≡ a → a ≡ false → pushes_data op ≡ b → b ≡ false → dups op ≡ c
+        → length (cond c (top (op - 0x80) s ∷ s) (cond (swaps op) (exchanged (op - 0x90 + 1) s)
+            (cond (eqb op 0x51) (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)
+            (cond (eqb op 0x58) (mu.pc ∷ s) (cond (eqb op 0x59) (32 * active mu.memory ∷ s) rest))))) + takes op ≡ length s + adds op
+    by_dups _ _ true _ _ _ _ c = omega only (dups_one op c)
+    by_dups a b false ae af be bf ce = by_swaps a b false (swaps op) ae af be bf ce refl refl
+    by_pushes : (a b : Bool) → computes op ≡ a → a ≡ false → pushes_data op ≡ b
+        → length (cond b (of_big_endian (read (mu.pc + 1) (op - 0x5f) code) ∷ s) (cond (dups op) (top (op - 0x80) s ∷ s)
+            (cond (swaps op) (exchanged (op - 0x90 + 1) s)
+            (cond (eqb op 0x51) (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)
+            (cond (eqb op 0x58) (mu.pc ∷ s) (cond (eqb op 0x59) (32 * active mu.memory ∷ s) rest)))))) + takes op ≡ length s + adds op
+    by_pushes _ true _ _ b = omega only (pushes_one op b)
+    by_pushes a false ae af be = by_dups a false (dups op) ae af be refl refl
+    by_computes : (a : Bool) → computes op ≡ a
+        → length (cond a (compute op s ∷ rest) (cond (pushes_data op) (of_big_endian (read (mu.pc + 1) (op - 0x5f) code) ∷ s)
+            (cond (dups op) (top (op - 0x80) s ∷ s) (cond (swaps op) (exchanged (op - 0x90 + 1) s)
+            (cond (eqb op 0x51) (of_big_endian (read (top 0 s) 32 (touched (top 0 s) 32 mu.memory)) ∷ drop 1 s)
+            (cond (eqb op 0x58) (mu.pc ∷ s) (cond (eqb op 0x59) (32 * active mu.memory ∷ s) rest))))))) + takes op ≡ length s + adds op
+    by_computes true a = omega only (computes_one op a, dropped (takes op), items)
+    by_computes false a = by_pushes false (pushes_data op) a refl refl
+
+-- What a plain instruction does to the place in the code and to the height of the stack.
+pub plain_moves : (code : List ℕ) (op : ℕ) (mu nu : Machine) → plain op ≡ true → takes op ≤ length mu.stack → stepped code op mu ≡ Some nu
+    → (nu.gas ≤ mu.gas) × (nu.pc ≡ mu.pc + width op) × (length nu.stack + takes op ≡ length mu.stack + adds op)
+plain_moves code op mu nu is_plain items = go (leb (surcharge op mu) mu.gas)
+  where
+    after : Machine
+    after = record {
+        gas = mu.gas - surcharge op mu;
+        pc = pc_after op mu.pc;
+        memory = memory_after op mu;
+        stack = stack_after code op mu
+    }
+    place : pc_after op mu.pc ≡ mu.pc + width op
+    place = grind
+    go : (b : Bool) → cond b (Some after) None ≡ Some nu
+        → (nu.gas ≤ mu.gas) × (nu.pc ≡ mu.pc + width op) × (length nu.stack + takes op ≡ length mu.stack + adds op)
+    go true is =
+        subst (λ nu. (nu.gas ≤ mu.gas) × (nu.pc ≡ mu.pc + width op) × (length nu.stack + takes op ≡ length mu.stack + adds op))
+          (some-injective _ _ is) (omega, place, height_after code op mu is_plain items)
+    go false is = absurd (grind only is)
+
+at_op : (code : List ℕ) (pc op : ℕ) → get_elem? code pc ≡ Some op → op_at code pc ≡ op
+at_op code pc op found = grind only (get_elem?-eq-get_or code 0 (in-list code pc found), found)
+
+wide_one : (op : ℕ) → reaches_out op ≡ true → width op ≡ 1
+wide_one op out = grind only out
+
+-- An instruction that does not end a block is plain, or JUMPDEST, or reaches out.
+pub goes_on : (op : ℕ) → ends op ≡ false → (plain op ≡ true) ⊎ (op ≡ 0x5b) ⊎ (reaches_out op ≡ true)
+goes_on op not_end = elim (yes_or_no (plain op)) [
+    inl is ↦ inl is
+  | inr isnt ↦ elim (yes_or_no (steers op)) [
+        inl turn ↦ inr (inl (grind only (not_end, turn)))
+      | inr other ↦ inr (inr (ap (λ b. not (b || steers op)) isnt ∙ ap not other))
+    ]
+]
+
+-- Why the instructions of a block cannot all be carried out: their fixed prices are more than there is, one of them lacks
+-- an item, or one lets the stack grow beyond 1024.
+abbrev pub Unable : List OpInfo → List ℕ → Machine → Type 0
+Unable table rest mu =
+    (mu.gas < gas_of table rest) ⊎ (Enough table (length mu.stack) rest → ⊥) ⊎ (1024 < highest table (length mu.stack) rest)
+
+abbrev pub Going : List OpInfo → List ℕ → Type 0
+Going table rest = (i op : ℕ) → get_elem? rest i ≡ Some op → i + 1 < length rest → ((row table op).valid ≡ true) × (ends op ≡ false)
+
+mod _ (code : List ℕ) (rules : Spec) (table : List OpInfo) (priced : (op : ℕ) → row table op ≡ table_entry rules op) (early : has_amsterdam rules.fork ≡ false)
+    {S E : Type 0} (stopped : E) (outside : ℕ → Machine → S → Way S E → Type 0) (frugal : Frugal rules outside) where
+  one_doomed : (op : ℕ) (more : List ℕ) (mu : Machine) (s : S) (end : ℕ) → Run code mu.pc (op ∷ more) end → Going table (op ∷ more)
+      → length mu.stack ≤ 1024 → Unable table (op ∷ more) mu
+      → ((nu : Machine) (t : S) → Run code nu.pc more end → Going table more → length nu.stack ≤ 1024 → Unable table more nu
+          → Runs code rules stopped outside nu t halts)
+      → Runs code rules stopped outside mu s halts
+  one_doomed op more mu s end run going low unable later =
+      elim (fine_or rules op mu) [
+          inr bad ↦ halted (refused (subst (λ o. Fine rules o mu → ⊥) (sym is) bad))
+        | inl fine ↦ elim (yes_or_no (ends op)) [
+              inl last ↦ absurd (whole fine more refl (alone last more refl) unable)
+            | inr on ↦ elim (goes_on op on) [
+                  inl is_plain ↦ by_plain fine is_plain (stepped code op (charged op mu)) refl
+                | inr (inl dest) ↦
+                    next fine (record (charged op mu) { pc = mu.pc + 1 }) s
+                      (subst (λ o. Step code rules stopped outside mu s (goes (record (charged o mu) { pc = mu.pc + 1 }) s)) (sym dest)
+                        (mark (is ∙ dest) (subst (λ o. Fine rules o mu) dest fine)))
+                      (omega only fine.gas) (ap (λ w. mu.pc + w) (sym (ap width dest)))
+                      (ap (λ o. length mu.stack + takes o) dest ∙ sym (ap (λ o. length mu.stack + adds o) dest))
+                | inr (inr out) ↦ by_way fine on out (frugal.some op (charged op mu) s out fine.known fine.items)
+              ]
+          ]
+      ]
+    where
+      is : op_at code mu.pc ≡ op
+      is = at_op code mu.pc op run.0
+      facts : Fine rules op mu → ((row table op).gas ≡ costs op) × ((row table op).pops ≡ takes op) × ((row table op).pushes ≡ adds op)
+      facts fine =
+          subst (λ r. (r.gas ≡ costs op) × (r.pops ≡ takes op) × (r.pushes ≡ adds op)) (sym (priced op)) (known_row rules op early fine.known)
+      alone : ends op ≡ true → (l : List ℕ) → more ≡ l → more ≡ []
+      alone _ [] e = e
+      alone last (x ∷ l) e =
+          absurd (grind only (last, (going 0 op refl (let long : 0 + 1 < suc (length more) = omega only (ap length e) in long)).1))
+      whole : Fine rules op mu → (l : List ℕ) → l ≡ more → more ≡ [] → Unable table (op ∷ more) mu → ⊥
+      whole fine _ _ none unable =
+          by (subst (λ l. Unable table (op ∷ l) mu) none unable)
+        where
+          f : ((row table op).gas ≡ costs op) × ((row table op).pops ≡ takes op) × ((row table op).pushes ≡ adds op)
+          f = facts fine
+          by : Unable table [ op ] mu → ⊥
+          by (inl poor) = omega only (poor, f.0, fine.gas)
+          by (inr (inl lacks)) = lacks (omega only (f.1, fine.items), tt)
+          by (inr (inr high)) = omega only (high, low, f, fine.room, fine.items)
+      next : Fine rules op mu → (nu : Machine) (t : S) → Step code rules stopped outside mu s (goes nu t) → nu.gas ≤ mu.gas - costs op → nu.pc ≡ mu.pc + width op
+          → length nu.stack + takes op ≡ length mu.stack + adds op → Runs code rules stopped outside mu s halts
+      next fine nu t step gas pc height =
+          let f = facts fine in
+          let level : length nu.stack ≡ moved table op (length mu.stack) = omega only (f.1, f.2, fine.items, height) in
+          let left : Unable table more nu = elim unable [
+              inl poor ↦ inl (omega only (poor, f.0, fine.gas, gas))
+            | inr (inl lacks) ↦ inr (inl (λ enough. lacks (omega only (f.1, fine.items), subst (λ h. Enough table h more) level enough)))
+            | inr (inr high) ↦ inr (inr (subst (λ h. 1024 < highest table h more) (sym level) (omega only (high, low))))
+          ] in
+          let then_ = later nu t (subst (λ p. Run code p more end) (sym pc) run.1)
+              (λ i o at more_. going (suc i) o at (omega only more_)) (omega only (height, fine.room)) left in
+          onward step then_
+      by_plain : Fine rules op mu → plain op ≡ true → (o : Option Machine) → stepped code op (charged op mu) ≡ o → Runs code rules stopped outside mu s halts
+      by_plain fine is_plain None e =
+          halted (starved (ap plain is ∙ is_plain) (subst (λ o. Fine rules o mu) (sym is) fine) (ap (λ o. stepped code o (charged o mu)) is ∙ e))
+      by_plain fine is_plain (Some nu) e =
+          let m = plain_moves code op (charged op mu) nu is_plain fine.items e in
+          next fine nu s
+            (work nu (ap plain is ∙ is_plain) (subst (λ o. Fine rules o mu) (sym is) fine) (ap (λ o. stepped code o (charged o mu)) is ∙ e))
+            m.0 m.1 m.2
+      reached : Fine rules op mu → reaches_out op ≡ true → (way : Way S E) → outside op (charged op mu) s way → Step code rules stopped outside mu s way
+      reached fine out way does =
+          reach (ap reaches_out is ∙ out) (subst (λ o. Fine rules o mu) (sym is) fine)
+            (subst (λ o. outside o (charged o mu) s way) (sym is) does)
+      along : Fine rules op mu → ends op ≡ false → reaches_out op ≡ true → (way : Way S E) → outside op (charged op mu) s way
+          → Runs code rules stopped outside mu s halts
+      along fine on out halts does = halted (reached fine out halts does)
+      along fine on out (leaves e nu t) does = absurd (grind only (on, frugal.leaving op (charged op mu) nu s t e does))
+      along fine on out (goes nu t) does =
+          let (gas, _, pc, height) = frugal.going op (charged op mu) nu s t does in
+          next fine nu t (reached fine out (goes nu t) does) gas (pc ∙ ap (λ w. mu.pc + w) (sym (wide_one op out))) height
+      by_way : Fine rules op mu → ends op ≡ false → reaches_out op ≡ true → (way : Way S E) × outside op (charged op mu) s way
+          → Runs code rules stopped outside mu s halts
+      by_way fine on out (way, does) = along fine on out way does
+
+  -- Such a block ends in an exceptional halt, whatever its instructions that reach out do before that.
+  pub doomed : (rest : List ℕ) (mu : Machine) (s : S) (end : ℕ) → Run code mu.pc rest end → Going table rest → length mu.stack ≤ 1024
+      → Unable table rest mu → Runs code rules stopped outside mu s halts
+  doomed [] mu s end _ _ low (inl poor) = absurd (omega only poor)
+  doomed [] mu s end _ _ low (inr (inl lacks)) = absurd (lacks tt)
+  doomed [] mu s end _ _ low (inr (inr high)) = absurd (omega only (high, low))
+  doomed (op ∷ more) mu s end run going low unable =
+      one_doomed op more mu s end run going low unable (λ nu t. doomed more nu t end)

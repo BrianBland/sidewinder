@@ -1,0 +1,363 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_or };
+
+use step::stack::{peek, poke_low};
+use step::step;
+use u256::U256;
+
+use crate::analysis::Analysis;
+use crate::control::{enter, land};
+use crate::host::Step;
+use crate::types::HaltReason;
+
+const WARM_BACK_JUMPS: u32 = 512;
+
+pub enum Reached {
+    On,
+    Pause,
+    Halt(HaltReason),
+    Leave,
+}
+
+pub trait Outside {
+    ghost does: { specs.Does Self } = { λ _ _ _ _. ⊥ };
+    ghost obeys: { Self → Type 0 } = { λ _. ⊥ };
+    ghost floor: { Self → ℕ } = { λ _. 0 };
+    ghost way: { Self → types.host-Step } = { λ _. types.host-Step.Stop };
+    ghost led: { Self → Self → Type 0 } = { λ _ _. ⊤ };
+
+    fn learn(&self, pc: usize, taken: bool);
+
+    fn reach(
+        &mut self,
+        op: u8,
+        stack: &mut [U256; 1024],
+        sp: usize,
+        pc: usize,
+        memory: &mut Vec<u8>,
+        gas: u64,
+    ) -> (Reached, usize, u64)
+        ensures {
+            usize_bits ≡ 64 → (extra : ℕ) → obeys self.old
+              → specs.Reaching does way op (floor self.old) extra sp pc gas memory.old memory.new stack.old stack.new self.old self.new result
+                × obeys self.new × (floor self.new ≡ floor self.old) × led self.old self.new
+        };
+}
+
+pub enum Ended {
+    Once(usize, usize, u64),
+    Open(usize, usize, u64),
+    Warm(usize, usize, u64),
+    Pause(usize, usize, u64),
+    Halt(HaltReason),
+    Stop(usize, usize, u64),
+    Leave(usize, usize, u64),
+}
+
+enum Turn {
+    On(usize, usize, u64),
+    Open(usize, usize, u64),
+    Warm(usize, usize, u64),
+    Pause(usize, usize, u64),
+    Halt(HaltReason),
+    Stop(usize, usize, u64),
+    Leave(usize, usize, u64),
+}
+
+#[inline(always)]
+fn open(blocks: &Analysis, compiled: bool, sp: usize, pc: usize, gas: u64) -> Turn
+    ensures {
+        usize_bits ≡ 64 → (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _) → specs.Ground code size rules table blocks.now.starts blocks.now.blocks
+          → (specs.lit blocks.now.starts pc ≡ false → compiled ≡ false → sp ≤ 1024 → result ≡ types.walk-Turn.On sp pc gas)
+            × (specs.Held (take size code) table blocks.now.starts pc sp []
+                → specs.Opened (take size code) table blocks.now.starts compiled pc sp gas result)
+    }
+{
+    if compiled {
+        return Turn::Open(sp, pc, gas);
+    }
+    let word = blocks.lookup(pc);
+    match enter(word, sp, gas) {
+        Ok(left) => Turn::On(sp, pc.wrapping_add((word >> 63) as usize), left),
+        Err(reason) => Turn::Halt(reason),
+    }
+}
+
+#[inline(always)]
+fn returns(jumps: &mut u32, target: U256, pc: usize) -> bool {
+    if target.fits_u64() && (target.low_u64() as usize) < pc {
+        *jumps = jumps.wrapping_add(1);
+        return *jumps == WARM_BACK_JUMPS;
+    }
+    false
+}
+
+#[inline(always)]
+fn leap(
+    blocks: &Analysis,
+    compiled: bool,
+    fast: bool,
+    jumps: &mut u32,
+    target: U256,
+    sp: usize,
+    pc: usize,
+    gas: u64,
+) -> Turn
+    ensures {
+        usize_bits ≡ 64 → (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _)
+          → specs.Ground code size rules table blocks.now.starts blocks.now.blocks → sp ≤ 1024
+          → specs.Leapt (take size code) table blocks.now.starts compiled (specs.value target) sp gas result
+    }
+{
+    let warm = fast && !compiled && returns(jumps, target, pc);
+    match land(blocks, target) {
+        Some((at, word)) => {
+            if warm {
+                return Turn::Warm(sp, at, gas);
+            }
+            if compiled {
+                return Turn::Open(sp, at, gas);
+            }
+            match enter(word, sp, gas) {
+                Ok(left) => Turn::On(sp, at.wrapping_add(1), left),
+                Err(reason) => Turn::Halt(reason),
+            }
+        }
+        None => Turn::Halt(HaltReason::InvalidJump),
+    }
+}
+
+#[inline(always)]
+fn told(reached: Reached, sp: usize, next: usize, gas: u64) -> Turn
+    ensures {
+        result ≡ specs.answered sp next gas reached
+    }
+{
+    match reached {
+        Reached::On => Turn::On(sp, next, gas),
+        Reached::Pause => Turn::Pause(sp, next, gas),
+        Reached::Halt(reason) => Turn::Halt(reason),
+        Reached::Leave => Turn::Leave(sp, next, gas),
+    }
+}
+
+#[inline(always)]
+fn settle(end: &mut Ended, turn: Turn) -> Option<(usize, usize, u64)>
+    ensures {
+        specs.Settled end.old end.new turn result
+    }
+{
+    match turn {
+        Turn::On(sp, pc, gas) => return Some((sp, pc, gas)),
+        Turn::Open(sp, pc, gas) => *end = Ended::Open(sp, pc, gas),
+        Turn::Warm(sp, pc, gas) => *end = Ended::Warm(sp, pc, gas),
+        Turn::Pause(sp, pc, gas) => *end = Ended::Pause(sp, pc, gas),
+        Turn::Halt(reason) => *end = Ended::Halt(reason),
+        Turn::Stop(sp, pc, gas) => *end = Ended::Stop(sp, pc, gas),
+        Turn::Leave(sp, pc, gas) => *end = Ended::Leave(sp, pc, gas),
+    }
+    None
+}
+
+#[inline(always)]
+fn later<O: Outside>(
+    op: u8,
+    amsterdam: bool,
+    end: &mut Ended,
+    outside: &mut O,
+    blocks: &Analysis,
+    compiled: bool,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    sp: usize,
+    next: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures halts { amsterdam ≡ false → specs.Settled end.old end.new (types.walk-Turn.Halt types.types-HaltReason.InvalidOpcode) result }
+    ensures stays { amsterdam ≡ false → (outside.new ≡ outside.old) × (stack.new ≡ stack.old) × (memory.new ≡ memory.old) }
+{
+    if !amsterdam {
+        return settle(end, Turn::Halt(HaltReason::InvalidOpcode));
+    }
+    match op {
+        0x0c | 0x4b | 0xe6..=0xe8 => {
+            let (reached, height, left) = outside.reach(op, stack, sp, next, memory, gas);
+            settle(end, told(reached, height, next, left))
+        }
+        0xc0..=0xcc => match outside.reach(op, stack, sp, next, memory, gas) {
+            (Reached::On, height, left) => settle(end, open(blocks, compiled, height, next, left)),
+            (reached, height, left) => settle(end, told(reached, height, next, left)),
+        },
+        _ => settle(end, Turn::Halt(HaltReason::InvalidOpcode)),
+    }
+}
+
+#[inline(always)]
+fn act<O: Outside, const LEARN: bool, const FAST: bool>(
+    op: u8,
+    end: &mut Ended,
+    outside: &mut O,
+    code: &[u8],
+    blocks: &Analysis,
+    clz: bool,
+    amsterdam: bool,
+    compiled: bool,
+    jumps: &mut u32,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    base: usize,
+    sp: usize,
+    next: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    ensures {
+        usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _) → (rest : List ℕ)
+          → specs.Setting O-Outside.does O-Outside.led code.now size rules table blocks.now.starts blocks.now.blocks clz → amsterdam ≡ false
+          → specs.Stands O-Outside.obeys O-Outside.floor base outside.old memory.old
+          → (pc : ℕ) → next ≡ pc + 1 → op ≡ get_or code.now pc 0
+          → specs.Held (take size code.now) table blocks.now.starts pc sp rest → specs.Fresh (take size code.now) pc rest
+          → specs.worth (specs.machine base memory.old stack.old sp pc (gas + specs.gas_of table rest)) < specs.priceless
+          → end.old ≡ types.walk-Ended.Halt types.types-HaltReason.OutOfGas
+          → specs.Acted (take size code.now) rules table blocks.now.starts base O-Outside.does O-Outside.way
+                (specs.machine base memory.old stack.old sp pc (gas + specs.gas_of table rest)) outside.old
+                compiled memory.new stack.new outside.new end.old end.new result
+            × specs.Stands O-Outside.obeys O-Outside.floor base outside.new memory.new
+            × O-Outside.led outside.old outside.new × (take base memory.new ≡ take base memory.old)
+    }
+{
+    match op {
+        0x1e if !clz => settle(end, Turn::Halt(HaltReason::InvalidOpcode)),
+        0x01 => step(0x01, code, stack, sp, next, memory, base, gas),
+        0x02 => step(0x02, code, stack, sp, next, memory, base, gas),
+        0x03 => step(0x03, code, stack, sp, next, memory, base, gas),
+        0x04 => step(0x04, code, stack, sp, next, memory, base, gas),
+        0x05 => step(0x05, code, stack, sp, next, memory, base, gas),
+        0x06 => step(0x06, code, stack, sp, next, memory, base, gas),
+        0x07 => step(0x07, code, stack, sp, next, memory, base, gas),
+        0x08 => step(0x08, code, stack, sp, next, memory, base, gas),
+        0x09 => step(0x09, code, stack, sp, next, memory, base, gas),
+        0x0a => step(0x0a, code, stack, sp, next, memory, base, gas),
+        0x0b => step(0x0b, code, stack, sp, next, memory, base, gas),
+        0x10 => step(0x10, code, stack, sp, next, memory, base, gas),
+        0x11 => step(0x11, code, stack, sp, next, memory, base, gas),
+        0x12 => step(0x12, code, stack, sp, next, memory, base, gas),
+        0x13 => step(0x13, code, stack, sp, next, memory, base, gas),
+        0x14 => step(0x14, code, stack, sp, next, memory, base, gas),
+        0x15 => step(0x15, code, stack, sp, next, memory, base, gas),
+        0x16 => step(0x16, code, stack, sp, next, memory, base, gas),
+        0x17 => step(0x17, code, stack, sp, next, memory, base, gas),
+        0x18 => step(0x18, code, stack, sp, next, memory, base, gas),
+        0x19 => step(0x19, code, stack, sp, next, memory, base, gas),
+        0x1a => step(0x1a, code, stack, sp, next, memory, base, gas),
+        0x1b => step(0x1b, code, stack, sp, next, memory, base, gas),
+        0x1c => step(0x1c, code, stack, sp, next, memory, base, gas),
+        0x1d => step(0x1d, code, stack, sp, next, memory, base, gas),
+        0x1e => step(0x1e, code, stack, sp, next, memory, base, gas),
+        0x50 => step(0x50, code, stack, sp, next, memory, base, gas),
+        0x51 => step(0x51, code, stack, sp, next, memory, base, gas),
+        0x52 => step(0x52, code, stack, sp, next, memory, base, gas),
+        0x53 => step(0x53, code, stack, sp, next, memory, base, gas),
+        0x58 => step(0x58, code, stack, sp, next, memory, base, gas),
+        0x59 => step(0x59, code, stack, sp, next, memory, base, gas),
+        0x5e => step(0x5e, code, stack, sp, next, memory, base, gas),
+        0x5f => step(0x5f, code, stack, sp, next, memory, base, gas),
+        0x60 => step(0x60, code, stack, sp, next, memory, base, gas),
+        0x61..=0x67 => step(op, code, stack, sp, next, memory, base, gas),
+        0x68..=0x7f => step(op, code, stack, sp, next, memory, base, gas),
+        0x80..=0x8f => step(op, code, stack, sp, next, memory, base, gas),
+        0x90..=0x9f => step(op, code, stack, sp, next, memory, base, gas),
+        0x00 => settle(end, Turn::Stop(sp, next, gas)),
+        0x56 => settle(end, leap(blocks, compiled, FAST && !LEARN, jumps, peek(stack, sp, 1), sp.wrapping_sub(1), next, gas)),
+        0x57 => {
+            let target = peek(stack, sp, 1);
+            let condition = peek(stack, sp, 2);
+            if LEARN {
+                outside.learn(next.wrapping_sub(1), !condition.is_zero());
+            }
+            if condition.is_zero() {
+                settle(end, open(blocks, compiled, sp.wrapping_sub(2), next, gas))
+            } else {
+                settle(end, leap(blocks, compiled, FAST && !LEARN, jumps, target, sp.wrapping_sub(2), next, gas))
+            }
+        }
+        0x5a => {
+            poke_low(stack, sp, 0, gas);
+            settle(end, open(blocks, compiled, sp.wrapping_add(1), next, gas))
+        }
+        0x5b => settle(end, open(blocks, compiled, sp, next.wrapping_sub(1), gas)),
+        0x55 => match outside.reach(op, stack, sp, next, memory, gas) {
+            (Reached::On, height, left) => settle(end, open(blocks, compiled, height, next, left)),
+            (reached, height, left) => settle(end, told(reached, height, next, left)),
+        },
+        0x20 | 0x30..=0x4a | 0x54 | 0x5c | 0x5d | 0xa0..=0xa4 | 0xf0..=0xf5 | 0xfa | 0xfd | 0xff => {
+            let (reached, height, left) = outside.reach(op, stack, sp, next, memory, gas);
+            settle(end, told(reached, height, next, left))
+        }
+        _ => later(op, amsterdam, end, outside, blocks, compiled, stack, memory, sp, next, gas),
+    }
+}
+
+#[inline(always)]
+pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
+    outside: &mut O,
+    code: &[u8],
+    blocks: &Analysis,
+    clz: bool,
+    amsterdam: bool,
+    compiled: bool,
+    opening: bool,
+    once: bool,
+    jumps: &mut u32,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    base: usize,
+    height: usize,
+    start: usize,
+    given: u64,
+) -> Ended
+    ensures {
+        usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _) → (rest : List ℕ)
+          → specs.Setting O-Outside.does O-Outside.led code.now size rules table blocks.now.starts blocks.now.blocks clz → amsterdam ≡ false
+          → specs.Stands O-Outside.obeys O-Outside.floor base outside.old memory.old
+          → specs.Held (take size code.now) table blocks.now.starts start height rest
+          → (opening ≡ false → specs.Fresh (take size code.now) start rest) → (opening ≡ true → specs.Dark blocks.now.starts start rest)
+          → (once ≡ true → compiled ≡ true)
+          → specs.worth (specs.machine base memory.old stack.old height start (given + specs.gas_of table rest)) < specs.priceless
+          → specs.Walked (take size code.now) rules table blocks.now.starts base O-Outside.does O-Outside.way
+                (specs.machine base memory.old stack.old height start (given + specs.gas_of table rest)) outside.old
+                memory.new stack.new outside.new result
+            × specs.Stands O-Outside.obeys O-Outside.floor base outside.new memory.new
+            × O-Outside.led outside.old outside.new × (take base memory.new ≡ take base memory.old)
+    }
+{
+    let mut sp = height;
+    let mut pc = start;
+    let mut gas = given;
+    let mut end = Ended::Halt(HaltReason::OutOfGas);
+    if opening {
+        match settle(&mut end, open(blocks, false, sp, pc, gas)) {
+            Some((_, next, left)) => {
+                pc = next;
+                gas = left;
+            }
+            None => return end,
+        }
+    }
+    loop {
+        let op = code[pc];
+        match act::<O, LEARN, FAST>(
+            op, &mut end, outside, code, blocks, clz, amsterdam, compiled, jumps, stack, memory, base, sp, pc.wrapping_add(1), gas,
+        ) {
+            Some((height, next, left)) => {
+                sp = height;
+                pc = next;
+                gas = left;
+            }
+            None => return end,
+        }
+        if once {
+            return Ended::Once(sp, pc, gas);
+        }
+    }
+}

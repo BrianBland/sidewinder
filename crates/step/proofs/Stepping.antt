@@ -59,7 +59,7 @@ step-mload-returns-in_err-start known code is64 deep full room low whole started
     let region = subst (λ r. Region base (value known.peek.result) 32 known.args.gas old known.borrow-memory_word.new (with_length 32 r)) known.in_err-start.is
           (known.memory_word-start.ensures.value is64 low whole) in
     refusal code 0x51 base (value known.peek.result) 32 known.args.gas (known.args.pc - 1) old known.args.memory.new slots known.args.stack.new sp
-        (omega (ap (λ o. touch_cost o 32 (drop base old)) at)) (subst (λ m. Region base (value known.peek.result) 32 known.args.gas old m None) (sym known.end-memory) region)
+        (omega (ap (λ o. touch_cost o 32 (drop base old)) at)) whole (subst (λ m. Region base (value known.peek.result) 32 known.args.gas old m None) (sym known.end-memory) region)
 
 pub step-mload-returns {𝓁} : step-mload-returns-goal {𝓁}
 step-mload-returns known code is64 deep full room low whole started =
@@ -89,10 +89,10 @@ step-mload-returns known code is64 deep full room low whole started =
 
 refused_word : (code : List ℕ) (op base gas pc : ℕ) (old mid new : List ℕ) (slots after : List U256) (sp offset size : ℕ) (result : Option (ℕ × ℕ × ℕ))
     → touch_cost offset size (drop base old) ≤ surcharge op (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp })
-    → result ≡ None → new ≡ mid → Region base offset size gas old mid result
+    → Whole (drop base old) → result ≡ None → new ≡ mid → Region base offset size gas old mid result
     → Answers code op base (record { gas = gas; pc = pc; memory = drop base old; stack = items slots sp }) old new after None
-refused_word code op base gas pc old mid new slots after sp offset size result price none same region =
-    refusal code op base offset size gas pc old new slots after sp price
+refused_word code op base gas pc old mid new slots after sp offset size result price whole none same region =
+    refusal code op base offset size gas pc old new slots after sp price whole
       (subst (λ m. Region base offset size gas old m None) (sym same) (subst (Region base offset size gas old mid) none region))
 
 pub step-mstore-returns-in_err-start {𝓁} : step-mstore-returns-in_err-start-goal {𝓁}
@@ -101,7 +101,7 @@ step-mstore-returns-in_err-start known code is64 deep full room low whole starte
     let at = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek.ensures.value (omega deep) omega) in
     refused_word code 0x52 base known.args.gas (known.args.pc - 1) known.args.memory.old known.borrow-memory_word.new known.args.memory.new slots
         known.args.stack.new sp (value known.peek.result) 32 (with_length 32 known.memory_word-start.result)
-        (omega (ap (λ o. touch_cost o 32 (drop base known.args.memory.old)) at)) (ap (with_length 32) known.in_err-start.is) known.end-memory
+        (omega (ap (λ o. touch_cost o 32 (drop base known.args.memory.old)) at)) whole (ap (with_length 32) known.in_err-start.is) known.end-memory
         (known.memory_word-start.ensures.value is64 low whole)
 
 pub step-mstore-returns {𝓁} : step-mstore-returns-goal {𝓁}
@@ -144,7 +144,7 @@ step-mstore8-returns-in_err-start known code is64 deep full room low whole start
     let at = found slots 1 sp omega (omega deep) full known.ranges.stack-length (known.peek.ensures.value (omega deep) omega) in
     refused_word code 0x53 base known.args.gas (known.args.pc - 1) known.args.memory.old known.borrow-memory_region.new known.args.memory.new slots
         known.args.stack.new sp (value known.peek.result) 1 known.memory_region-start.result
-        (omega (ap (λ o. touch_cost o 1 (drop base known.args.memory.old)) at)) known.in_err-start.is known.end-memory
+        (omega (ap (λ o. touch_cost o 1 (drop base known.args.memory.old)) at)) whole known.in_err-start.is known.end-memory
         (known.memory_region-start.ensures.value is64 low whole)
 
 pub step-mstore8-returns {𝓁} : step-mstore8-returns-goal {𝓁}
@@ -187,7 +187,7 @@ step-mcopy-returns-in_err-count known code is64 deep full room low whole started
     refused_word code 0x5e base known.args.gas (known.args.pc - 1) known.args.memory.old known.borrow-memory_region.new known.args.memory.new slots
         known.args.stack.new sp (value known.if-gt.farthest) (value known.peek-len.result) known.memory_region-count.result
         (omega (ap (λ o. touch_cost o (top 2 s) (drop base known.args.memory.old)) far, ap (λ n. touch_cost (value known.if-gt.farthest) n (drop base known.args.memory.old)) third))
-        known.in_err-count.is known.end-memory
+        whole known.in_err-count.is known.end-memory
         (known.memory_region-count.ensures.value is64 low whole)
 
 pub step-mcopy-returns-then-left-cost {𝓁} : step-mcopy-returns-then-left-cost-goal {𝓁}
@@ -203,10 +203,13 @@ step-mcopy-returns-then-left-cost known code is64 deep full room low whole start
     let f = value known.if-gt.farthest in let c = value known.peek-len.result in
     let region : Region base f c known.args.gas old mid (Some known.in_ok-count.field-0) =
           subst (Region base f c known.args.gas old mid) known.in_ok-count.is (known.memory_region-count.ensures.value is64 low whole) in
-    let (long, _, _, cost, _) = region in
+    let (long, _, _, cost, is) = region in
+    let (below, over) = parted base old mid (touched f c m) low is in
     let price : touch_cost (max (top 0 s) (top 1 s)) (top 2 s) m ≡ touch_cost f c m = ap (λ o. touch_cost o (top 2 s) m) far ∙ ap (λ n. touch_cost f n m) third in
-    inl (poor code 0x5e (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s })
+    ( inl (poor code 0x5e (record { gas = known.args.gas; pc = known.args.pc - 1; memory = m; stack = s })
           (omega (price, cost, known.if-left-cost.is, known.copy_cost-cost.ensures.value, long, third)))
+    , ap (take base) known.end-memory ∙ below
+    , subst Whole (sym (ap (drop base) known.end-memory ∙ over)) (touched-whole f c m whole) )
 
 pub step-mcopy-returns {𝓁} : step-mcopy-returns-goal {𝓁}
 step-mcopy-returns known code is64 deep full room low whole started =

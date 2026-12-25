@@ -50,8 +50,9 @@ step-step-returns-then-gas-cost known is64 plain_op padded =
         let s = items a.stack.old a.sp in
         let second : top 1 s ≡ value known.peek.result = found a.stack.old 2 a.sp omega deep full known.ranges.stack-length (known.peek.ensures.value deep omega) in
         let bits : known.bit_len.result ≡ 256 - clz (top 1 s) = known.bit_len.ensures.value ∙ ap (λ n. 256 - clz n) (sym second) in
-        inl (poor a.code.now 0x0a (record { gas = a.gas; pc = a.pc - 1; memory = drop a.base a.memory.old; stack = s })
-          (omega (known.if-gas-cost.is, known.exp_cost-cost.ensures.value, bits))))
+        (inl (poor a.code.now 0x0a (record { gas = a.gas; pc = a.pc - 1; memory = drop a.base a.memory.old; stack = s })
+          (omega (known.if-gas-cost.is, known.exp_cost-cost.ensures.value, bits))),
+          ap (take a.base) known.end-memory, subst Whole (sym (ap (drop a.base) known.end-memory)) whole))
 
 pub step-step-returns {𝓁} : step-step-returns-goal {𝓁}
 step-step-returns known is64 plain_op padded =

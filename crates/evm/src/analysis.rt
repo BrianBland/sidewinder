@@ -140,7 +140,9 @@ fn width(op: u8) -> usize
     if op >= 0x60 && op <= 0x7f { (op - 0x5e) as usize } else { 1 }
 }
 
-pub fn without_unknown(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8> {
+pub fn without_unknown(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8>
+    ensures { len ≤ length padded.now → specs.Weeded padded.now result table.now len }
+{
     let mut out: Vec<u8> = Vec::with_capacity(padded.len());
     out.extend_from_slice(padded);
     let mut pc: usize = 0;

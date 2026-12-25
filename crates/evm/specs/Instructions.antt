@@ -1,6 +1,6 @@
 from Rattle.step.types use opcode-OpInfo as OpInfo
 from RattleGenerated.Prelude use
-    Bool, List, None, Some, [], cond, eqb, false, leb, length, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌
+    Bool, List, None, Some, [], cond, eqb, false, leb, length, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌↔◌, ◌⊎◌
 from native.Bits use test_bit
 from native.List use get_elem?, get_or
 from Prim.Native.Nat use max, min, suc, zero
@@ -70,7 +70,8 @@ abbrev pub Straight : List OpInfo → List ℕ → Type 0
 Straight table ops = (i op : ℕ) → get_elem? ops i ≡ Some op
     → (0 < i → op ≢ 0x5b) × (i + 1 < length ops → ((row table op).valid ≡ true) × (ends op ≡ false))
 
--- What a block at `start` weighs, up to `end`: its gas, how many items it must find so that no instruction lacks one,
+-- What a block at `start` weighs, up to `end`, which it reaches unless its last instruction ends it, is unknown, or has a
+-- JUMPDEST or the end of the code behind it: its gas, how many items it must find so that no instruction lacks one,
 -- and how much it may grow the stack, which has room for 1024. `word` holds them in 40, 11 and 11 bits, and whether a
 -- jump may lead to it.
 pub record Block (code : List ℕ) (table : List OpInfo) (start end word : ℕ) : Type 0 where
@@ -82,6 +83,8 @@ pub record Block (code : List ℕ) (table : List OpInfo) (start end word : ℕ) 
   pub required : (height : ℕ) → height ≤ 1024 → Enough table height ops ↔ (word / 2 ^ 40 % 2 ^ 11 ≤ height)
   pub growth : (height : ℕ) → Enough table height ops
       → (highest table height ops ≤ 1024) ↔ (height + word / 2 ^ 51 % 2 ^ 11 ≤ 1024)
+  pub cut : (op : ℕ) → get_elem? ops (length ops - 1) ≡ Some op → (row table op).valid ≡ true → ends op ≡ false
+      → end < length code → get_elem? code end ≡ Some 0x5b
   pub target : word / 2 ^ 63 ≡ cond (eqb (get_or code start 0) 0x5b) 1 0
 
 -- A set of places, 64 to a word, and how many of them lie below one.
@@ -98,11 +101,20 @@ pub record Ranked (words ranks : List ℕ) : Type 0 where
   pub few : below words (64 * length words) < 2 ^ 32
 
 -- The blocks cover the code from its start: behind each one the next one starts. Every place that a jump may lead to
--- starts one, and the block of a place stands at its rank among them.
+-- starts one, none starts inside of another, and the block of a place stands at its rank among them.
 pub record Analysed (code : List ℕ) (table : List OpInfo) (starts blocks : List ℕ) : Type 0 where
   pub begins : 0 < length code → lit starts 0 ≡ true
   pub inside : (at : ℕ) → lit starts at ≡ true → at < length code
   pub instruction : (at : ℕ) → lit starts at ≡ true → Instruction code at
   pub block : (at : ℕ) → lit starts at ≡ true
       → (end : ℕ) × Block code table at end (get_or blocks (below starts at) 0) × (end < length code → lit starts end ≡ true)
+          × ((q : ℕ) → at < q → q < end → lit starts q ≡ false)
   pub targets : (at : ℕ) → Destination code at → lit starts at ≡ true
+
+-- The code under older rules. An instruction that the table does not know has INVALID in its place, which is one byte
+-- wide as well; every other byte, and every byte that only follows a PUSH, stays.
+pub record Weeded (old new : List ℕ) (table : List OpInfo) (len : ℕ) : Type 0 where
+  pub size : length new ≡ length old
+  pub kept : (at : ℕ) → (get_or new at 0 ≡ get_or old at 0)
+      ⊎ (Instruction (take len old) at × (at < len) × ((row table (get_or old at 0)).valid ≡ false) × (get_or new at 0 ≡ 0xfe))
+  pub known : (at : ℕ) → at < len → Instruction (take len old) at → ((row table (get_or new at 0)).valid ≡ true) ⊎ (get_or new at 0 ≡ 0xfe)

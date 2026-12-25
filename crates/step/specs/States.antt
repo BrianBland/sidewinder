@@ -146,10 +146,11 @@ Computed op old sp new left = takes op ≤ sp → sp ≤ 1024
     → (left ≡ sp + 1 - takes op) × (items new left ≡ compute op (items old sp) ∷ drop (takes op) (items old sp))
 
 -- What a function that performs `op` may answer: the machine behind the step, with the memory of the frames below the base
--- as it was; or that the gas does not suffice. See `Region` for the one difference, which no frame can pay for.
+-- as it was; or that the gas does not suffice, and then too the memory below the base is as it was. See `Region` for the one difference, which no frame can pay for.
 abbrev pub Answers : (code : List ℕ) (op base : ℕ) (mu : Machine) (old new : List ℕ) → List U256 → Option (ℕ × ℕ × ℕ) → Type 0
 Answers code op base mu old new slots None =
-    (stepped code op mu ≡ None) ⊎ (priceless ≤ mu.gas + memory (active mu.memory))
+    ((stepped code op mu ≡ None) ⊎ (priceless ≤ mu.gas + memory (active mu.memory)))
+    × (take base new ≡ take base old) × Whole (drop base new)
 Answers code op base mu old new slots (Some (sp, pc, gas)) =
     (stepped code op mu ≡ Some (record { gas = gas; pc = pc; memory = drop base new; stack = items slots sp }))
     × (take base new ≡ take base old) × Whole (drop base new)

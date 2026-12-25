@@ -37,6 +37,7 @@ mod touches;
 ))]
 mod threaded;
 mod types;
+mod walk;
 
 #[cfg(not(all(
     not(any(feature = "rattle", debug_assertions)),

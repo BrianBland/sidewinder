@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+ghost { from native.List use get_or };
+
 use u256::U256;
 
 use crate::analysis::{Analysis, GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, REQUIRED_SHIFT};
@@ -33,6 +35,12 @@ pub fn land(blocks: &Analysis, target: U256) -> Option<(usize, u64)>
     ensures {
         usize_bits ≡ 64 → (code : List ℕ) → (table : _) → length code < 2 ^ 64
             → specs.Analysed code table blocks.now.starts blocks.now.blocks → specs.Landed code table (specs.value target) result
+    }
+    ensures looked {
+        elim result [
+          None ↦ ⊤
+        | Some (at, word) ↦ word ≡ cond (specs.lit blocks.now.starts at) (get_or blocks.now.blocks (specs.below blocks.now.starts at) 0) 0
+        ]
     }
 {
     if !target.fits_u64() {

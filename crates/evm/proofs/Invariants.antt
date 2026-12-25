@@ -2,25 +2,32 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.crate.given use
-    analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given,
+    analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given, analysis-without_unknown-given,
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
     journal-diff-diff_of-given, journal-diff-written-given, journal-world-cool-given,
     journal-impl-Journal-D-has_collision-given, journal-merge-dry-given, journal-merge-merge-given, journal-merge-place_of-given, journal-merge-rewrite-given,
     journal-merge-rewrite_all-given, journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
-from Rattle.evm.types use journal-Slot as Slot
+from Rattle.evm.crate.given use walk-walk-given
+from Rattle.evm.types use journal-Slot as Slot, walk-Ended as Ended
 from Rattle.evm.specs use address_tag, value, changed_names, is_dry, merged_all, places_of, rewritten, rewritten_all
 from Rattle.evm.specs use
     Account, Apart, Undoable, account_diff, below, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
     key_tag, marked, marks, revert, slot_diff, slot_name, still_marked, unstamped
+from Rattle.evm.specs.Lemmas.Acting use Going
+from Rattle.evm.specs.Walking use Dark, Fresh, Held, Setting, Stands, machine
+from Rattle.evm.specs.Instructions use gas_of
+from Rattle.evm.specs.Paper use worth
+from Rattle.step.specs.Memory use priceless
 from Rattle.evm.specs.Lemmas.Filing use Left
 from Rattle.evm.specs.Lemmas.Grown use changed_to
 from Rattle.evm.specs.Lemmas.Runs use Covered, Scanned
+from Rattle.evm.specs.Lemmas.Weeding use Weeding
 from Rattle.keyed.specs use left, tags
 from native.List use get_elem?
 from std.List use map
-from RattleGenerated.Prelude use Some, ℕ, drop, length, take, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, ℕ, false, true, usize_bits, drop, length, take, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
@@ -117,6 +124,11 @@ analysis-scan = record {
       Scanned (take now.len now.padded.now) now.table.now now.start now.pc now.gas now.required now.held now.peak
 }
 
+abbrev pub analysis-without_unknown {𝓁} : analysis-without_unknown-given {𝓁, _}
+analysis-without_unknown = record {
+    loop-pc = λ now. now.len ≤ length now.padded.now → Weeding now.padded.now now.out now.table.now now.len now.pc
+}
+
 abbrev pub analysis-ranks_of {𝓁} : analysis-ranks_of-given {𝓁, _}
 analysis-ranks_of = record {
     loop-ranks = λ now.
@@ -179,4 +191,21 @@ journal-impl-Journal-D-has_collision generics = record {
       × ((a : Account) (j : ℕ) (s : Slot) → get_elem? now.args.self.old.world.accounts now.account ≡ Some a → j < now.index
           → get_elem? a.slots j ≡ Some s → value s.present ≡ 0)
       × (now.self.old.reads ≡ marked 7 (get_elem? now.args.self.old.world.accounts now.account) now.args.self.old.reads)
+}
+
+-- Whatever the walk was promised at its start, it stands where the paper's machine has come to.
+abbrev pub walk-walk {𝓁} : (generics : _) → walk-walk-given {𝓁, _} generics
+walk-walk generics = record {
+    loop-op = λ now.
+      usize_bits ≡ 64 → (size : ℕ) (rules : _) (table : _) (rest : List ℕ)
+        → Setting generics.O-Outside.does generics.O-Outside.led now.code.now size rules table now.blocks.now.starts now.blocks.now.blocks now.clz → now.amsterdam ≡ false
+        → Stands generics.O-Outside.obeys generics.O-Outside.floor now.base now.args.outside.old now.args.memory.old
+        → Held (take size now.code.now) table now.blocks.now.starts now.args.start now.args.height rest
+        → (now.args.opening ≡ false → Fresh (take size now.code.now) now.args.start rest)
+        → (now.args.opening ≡ true → Dark now.blocks.now.starts now.args.start rest)
+        → worth (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) < priceless
+        → Going {code = take size now.code.now} {rules = rules} {table = table} {starts = now.blocks.now.starts} {base = now.base} {does = generics.O-Outside.does} {way = generics.O-Outside.way}
+            generics.O-Outside.obeys generics.O-Outside.floor generics.O-Outside.led
+            (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) now.args.outside.old now.args.memory.old
+            now.memory.old now.stack.old now.outside.old now.sp now.pc now.gas now.end
 }
