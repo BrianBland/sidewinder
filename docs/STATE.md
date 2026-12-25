@@ -18,6 +18,7 @@ Details: [NODE.md](NODE.md).
 ### Ethereum
 - `--network sepolia` and `--network hoodi` run an Ethereum node: snap sync from public peers, then every block executed and compared with its header, with its own light client or a consensus client over the Engine API. Both networks were synced and followed, and every block and receipt compared with a public node was the same.
 - `--network ethereum` works from the Amsterdam fork on (2027-01-26): snap sync needs the access lists it brings.
+- It keeps a transaction pool, blobs included, exchanges transactions with its peers and builds blocks for a validator over the Engine API.
 - `--with-l1` starts Base and the Ethereum node it reads L1 from. Tested end to end with a chain of our own, not yet on the public networks.
 - All 61,621 engine tests of the release v21.0.3 for Prague, Osaka and Amsterdam pass, each with a store of its own.
 
@@ -73,7 +74,7 @@ Details: [NET.md](NET.md).
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
 - 88 of 96 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
-- 46 fuzz targets with no open findings. Twenty bugs planted on purpose were all found ([FUZZING.md](FUZZING.md)).
+- 46 fuzz targets with no open findings. Twenty-five bugs planted on purpose are all found; six were missed until the inputs were improved ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
 
@@ -86,7 +87,8 @@ Details: [NET.md](NET.md).
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
 
 ### Ethereum
-- No transaction pool, no block building, no answers to peers that ask for blocks or state, no blocks before Prague, no `debug_trace*`.
+- No answers to peers that ask for blocks or state, no blocks before Prague, no `debug_trace*`.
+- No validator has proposed a block of a public network with it yet.
 - It has followed public networks for hours, not for weeks.
 
 ### Execution and building
