@@ -219,6 +219,7 @@ pub struct LightClient {
     stopped: bool,
     next_sync_ms: u64,
     bootstrap_asked_ms: u64,
+    starts_an_epoch: Option<[u8; 32]>,
     next_poll_ms: u64,
     turn: usize,
     pub tally: Tally,
@@ -279,8 +280,9 @@ impl LightClient {
             full_low_water: 8,
             max_backoff_ms: 3_600_000,
             stable_connection_ms: 30_000,
+            lonely_lookup_interval_ms: 100,
             lookup_interval_ms: 500,
-            max_lookups: 10,
+            max_lookups: 40,
             idle_lookup_interval_ms: 60_000,
             gossip: gossip_settings(),
             trace_rpc: false,
@@ -324,6 +326,7 @@ impl LightClient {
             stopped: false,
             next_sync_ms: 0,
             bootstrap_asked_ms: 0,
+            starts_an_epoch: None,
             next_poll_ms: 0,
             turn: 0,
             tally: Tally {
@@ -946,9 +949,14 @@ impl LightClient {
                 let known = self.read_block(fork, plain);
                 match known {
                     Some((known, _)) if same_bytes(known.root.as_slice(), root.as_slice()) => {
+                        self.place_checkpoint(&known, now);
                         if let Some(job) = &mut self.job {
                             if same_bytes(job.root.as_slice(), root.as_slice()) && job.commitments.is_none() {
-                                job.commitments = Some(known.commitments);
+                                if known.slot > job.slot {
+                                    job.look_in(known.header.beacon.parent_root);
+                                } else {
+                                    job.commitments = Some(known.commitments);
+                                }
                             }
                         }
                     }
@@ -957,6 +965,23 @@ impl LightClient {
             }
             Purpose::Columns(root) => self.on_column(conn, root, fork, plain, now),
             _ => {}
+        }
+    }
+
+    fn place_checkpoint(&mut self, block: &KnownBlock, now: Now) {
+        if self.follower.need(self.slot(now)) != Need::Bootstrap(block.root) {
+            return;
+        }
+        if block.slot % self.network.preset.slots_per_epoch == 0 {
+            self.starts_an_epoch = Some(block.root);
+        } else if self.follower.step_back(&block.root, &block.header.beacon.parent_root) {
+            self.bootstrap_asked_ms = 0;
+            self.next_sync_ms = now.mono_ms;
+            let mut index: usize = 0;
+            while index < self.friends.len() {
+                self.friends[index].refuses_light = false;
+                index += 1;
+            }
         }
     }
 
@@ -1478,11 +1503,15 @@ impl LightClient {
     }
 
     fn light_friend(&mut self) -> Option<u64> {
+        self.any_friend(true)
+    }
+
+    fn any_friend(&mut self, for_light: bool) -> Option<u64> {
         let mut tried: usize = 0;
         while tried < self.friends.len() {
             self.turn = self.turn.wrapping_add(1);
             let friend = &self.friends[self.turn % self.friends.len()];
-            if friend.status.is_some() && !friend.refuses_light {
+            if friend.status.is_some() && !(for_light && friend.refuses_light) {
                 return Some(friend.conn);
             }
             tried += 1;
@@ -1506,6 +1535,11 @@ impl LightClient {
                     } else if now.mono_ms.saturating_sub(self.bootstrap_asked_ms) > BOOTSTRAP_PATIENCE_MS {
                         self.bootstrap_asked_ms = now.mono_ms;
                         self.notes.push(Note::NoBootstrap { root: root });
+                    }
+                    if self.starts_an_epoch != Some(root) && self.asking(&Purpose::Block(root)) == 0 {
+                        if let Some(conn) = self.any_friend(false) {
+                            self.ask_one(conn, Purpose::Block(root), wire::BLOCKS_BY_ROOT, root.as_slice(), true, MAX_BLOCK_BYTES, now);
+                        }
                     }
                     if self.asking(&Purpose::Bootstrap(root)) < 2 {
                         if let Some(conn) = self.light_friend() {
@@ -1544,8 +1578,12 @@ impl LightClient {
 
     pub fn want_blobs(&mut self, slot: u64, root: [u8; 32], versioned: &[[u8; 32]], now: Now) {
         let mut job = Job::new(slot, root, versioned, now.mono_ms);
-        if let Some(index) = self.known_block(&root) {
-            job.commitments = Some(self.known[index].commitments.clone());
+        while job.commitments.is_none() {
+            match self.known_block(&job.root) {
+                Some(index) if self.known[index].slot > slot => job.look_in(self.known[index].header.beacon.parent_root),
+                Some(index) => job.commitments = Some(self.known[index].commitments.clone()),
+                None => break,
+            }
         }
         if self.assembler.is_none() {
             self.assembler = Some(Assembler::new());
@@ -1732,19 +1770,9 @@ impl LightClient {
         if now.mono_ms.saturating_sub(job.block_asked_ms) < 1_500 && job.block_asked_ms != 0 {
             return;
         }
-        if self.friends.is_empty() {
-            return;
-        }
-        let mut tried: usize = 0;
-        while tried < self.friends.len() {
-            self.turn = self.turn.wrapping_add(1);
-            let conn = self.friends[self.turn % self.friends.len()].conn;
-            if self.friends[self.turn % self.friends.len()].status.is_some() {
-                job.block_asked_ms = now.mono_ms;
-                self.ask_one(conn, Purpose::Block(job.root), wire::BLOCKS_BY_ROOT, job.root.as_slice(), true, MAX_BLOCK_BYTES, now);
-                return;
-            }
-            tried += 1;
+        if let Some(conn) = self.any_friend(false) {
+            job.block_asked_ms = now.mono_ms;
+            self.ask_one(conn, Purpose::Block(job.root), wire::BLOCKS_BY_ROOT, job.root.as_slice(), true, MAX_BLOCK_BYTES, now);
         }
     }
 }

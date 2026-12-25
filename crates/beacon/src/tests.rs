@@ -399,3 +399,16 @@ fn custody_follows_the_recorded_groups() {
         assert!(custody::groups(node, *count) == expected.to_vec());
     }
 }
+
+#[test]
+fn a_checkpoint_steps_back_to_its_parent_until_it_has_begun() {
+    let (network, types) = forms();
+    let (bytes, root) = synthetic::bootstrap(&types, 16, 1);
+    let mut follower = Follower::new(network.clone(), &[[7; 32]]);
+    assert!(!follower.step_back(&[8; 32], &root));
+    assert!(follower.need(80) == Need::Bootstrap([7; 32]));
+    assert!(follower.step_back(&[7; 32], &root));
+    assert!(follower.need(80) == Need::Bootstrap(root));
+    follower.on_bootstrap(&light::bootstrap_of(&network, &types, &bytes).unwrap()).unwrap();
+    assert!(!follower.step_back(&root, &[9; 32]) && follower.need(80) != Need::Bootstrap(root));
+}

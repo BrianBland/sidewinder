@@ -50,6 +50,7 @@ pub struct Limits {
     pub full_low_water: usize,
     pub max_backoff_ms: u64,
     pub stable_connection_ms: u64,
+    pub lonely_lookup_interval_ms: u64,
     pub lookup_interval_ms: u64,
     pub max_lookups: usize,
     pub idle_lookup_interval_ms: u64,
@@ -59,6 +60,18 @@ pub struct Limits {
     pub served: &'static [&'static [u8]],
     pub heavy_first: bool,
     pub least_per_sync_net: usize,
+}
+
+impl Limits {
+    pub fn lookup_pause_ms(&self, peers: usize) -> u64 {
+        if peers * 2 < self.target_peers {
+            self.lonely_lookup_interval_ms
+        } else if peers < self.target_peers {
+            self.lookup_interval_ms
+        } else {
+            self.idle_lookup_interval_ms
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -773,7 +786,7 @@ impl Swarm {
             self.discovery.start_lookup(&local, now.mono_ms);
             self.active_lookups += 1;
             self.stats.lookups += 1;
-            self.next_lookup_ms = now.mono_ms + self.limits.lookup_interval_ms;
+            self.next_lookup_ms = now.mono_ms + self.limits.lookup_pause_ms(0);
         }
     }
 
@@ -795,9 +808,7 @@ impl Swarm {
         if self.limits.discovery {
             self.discovery.tick(now.mono_ms);
             if now.mono_ms >= self.next_lookup_ms && self.active_lookups < self.limits.max_lookups {
-                let wanted = self.established_count() < self.limits.target_peers;
-                let interval = if wanted { self.limits.lookup_interval_ms } else { self.limits.idle_lookup_interval_ms };
-                self.next_lookup_ms = now.mono_ms + interval;
+                self.next_lookup_ms = now.mono_ms + self.limits.lookup_pause_ms(self.established_count());
                 let target = self.discovery.random_node_id();
                 self.discovery.start_lookup(&target, now.mono_ms);
                 self.active_lookups += 1;

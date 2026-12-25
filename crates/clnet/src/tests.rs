@@ -747,3 +747,14 @@ fn a_node_that_lacks_carriers_of_a_sync_net_dials_them_beyond_its_target() {
     assert_eq!(swarm.thin_sync_nets(), 0b1111);
     assert_eq!(dialed, [4, 5, 6]);
 }
+
+#[test]
+fn few_peers_make_the_search_hurry() {
+    let mut limits = test_config(&secret(1)).limits();
+    limits.target_peers = 16;
+    limits.lonely_lookup_interval_ms = 100;
+    limits.lookup_interval_ms = 500;
+    limits.idle_lookup_interval_ms = 60_000;
+    let pauses: Vec<u64> = [0, 7, 8, 15, 16, 40].iter().map(|peers| limits.lookup_pause_ms(*peers)).collect();
+    assert_eq!(pauses, [100, 100, 500, 500, 60_000, 60_000]);
+}

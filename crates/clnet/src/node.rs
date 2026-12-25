@@ -118,6 +118,7 @@ impl Config {
             full_low_water: self.full_low_water,
             max_backoff_ms: self.max_backoff_ms,
             stable_connection_ms: self.stable_connection_ms,
+            lonely_lookup_interval_ms: self.lookup_interval_ms,
             lookup_interval_ms: self.lookup_interval_ms,
             max_lookups: 3,
             idle_lookup_interval_ms: self.idle_lookup_interval_ms,

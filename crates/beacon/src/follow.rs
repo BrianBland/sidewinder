@@ -195,6 +195,18 @@ impl Follower {
         !self.stores.is_empty() && self.halted.is_none()
     }
 
+    pub fn step_back(&mut self, root: &[u8; 32], parent: &[u8; 32]) -> bool {
+        let mut index: usize = 0;
+        while index < self.stores.len() {
+            if self.stores[index].is_none() && same_bytes(self.checkpoints[index].as_slice(), root.as_slice()) {
+                self.checkpoints[index] = *parent;
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
     pub fn on_bootstrap(&mut self, bootstrap: &Bootstrap) -> Result<(), Refusal> {
         if self.halted.is_some() {
             return Err(Refusal::Halted);

@@ -131,7 +131,7 @@ enum Manner {
     OtherFinal,
 }
 
-static SPOKEN: [&[u8]; 8] = [
+static SPOKEN: [&[u8]; 9] = [
     wire::STATUS_V2,
     wire::METADATA_V3,
     wire::GOODBYE,
@@ -140,6 +140,7 @@ static SPOKEN: [&[u8]; 8] = [
     wire::FINALITY_UPDATE,
     wire::OPTIMISTIC_UPDATE,
     wire::COLUMNS_BY_ROOT,
+    wire::BLOCKS_BY_ROOT,
 ];
 
 struct Fake {
@@ -165,6 +166,8 @@ struct World {
     other_commitments: Vec<u8>,
     inclusion: Vec<[u8; 32]>,
     column_asks: usize,
+    block_asks: Vec<[u8; 32]>,
+    blocks: Vec<Sent>,
 }
 
 const SLOT: u64 = 90;
@@ -243,6 +246,8 @@ fn world(last: Fork, slot: u64, manners: &[(Manner, u64)]) -> World {
         other_commitments,
         inclusion,
         column_asks: 0,
+        block_asks: Vec::new(),
+        blocks: Vec::new(),
     }
 }
 
@@ -308,8 +313,14 @@ impl World {
             return Some(wire::answer(wire::UNAVAILABLE, b""));
         }
         if protocol == wire::BOOTSTRAP {
-            assert!(wire::read_request(body, 32).unwrap() == CHAIN_ROOT);
-            return Some(self.chunk(CHAIN_BOOTSTRAP));
+            let known = wire::read_request(body, 32).unwrap() == CHAIN_ROOT;
+            return Some(if known { self.chunk(CHAIN_BOOTSTRAP) } else { wire::answer(wire::UNAVAILABLE, b"") });
+        }
+        if protocol == wire::BLOCKS_BY_ROOT {
+            let root = wire::read_request(body, 32).unwrap();
+            self.block_asks.push(root.as_slice().try_into().unwrap());
+            let block = self.blocks.iter().find(|block| block.root.as_slice() == root);
+            return Some(block.map(|block| self.chunk(&block.bytes)).unwrap_or_default());
         }
         if protocol == wire::UPDATES_BY_RANGE || protocol == wire::FINALITY_UPDATE || protocol == wire::OPTIMISTIC_UPDATE {
             if protocol != wire::UPDATES_BY_RANGE {
@@ -338,6 +349,21 @@ impl World {
             return Some(out);
         }
         None
+    }
+
+    fn add_chain<const N: usize>(&mut self, mut parent: [u8; 32], slots: [u64; N]) -> Vec<[u8; 32]> {
+        let (whole, inner) = (self.types.signed_block.unwrap(), self.types.block.unwrap());
+        let mut roots = Vec::new();
+        for slot in slots {
+            let mut block = sent_block(&self.types, slot, [0; 32], [0; 32]);
+            put(&self.types, &mut block.bytes, &[(whole, 0), (inner, 2)], &parent);
+            let place = self.types.schema.fields(whole, &block.bytes).unwrap()[0];
+            block.root = self.types.schema.root(inner, place.of(&block.bytes)).unwrap();
+            parent = block.root;
+            roots.push(parent);
+            self.blocks.push(block);
+        }
+        roots
     }
 
     fn turn(&mut self) {
@@ -464,6 +490,46 @@ fn the_head_is_found_through_a_lying_peer() {
         }
     }
     assert!(finals.last() == Some(&last.2) && heads.last() == Some(&last.3));
+}
+
+#[test]
+fn a_checkpoint_inside_an_epoch_is_followed_back_to_the_start_of_one() {
+    let last = CHAIN_STEPS.last().unwrap();
+    let mut world = world(Fork::Gloas, last.0, &[(Manner::Honest, 4), (Manner::Empty, 4), (Manner::Honest, 4)]);
+    let start = light::bootstrap_of(&world.network, &world.types, CHAIN_BOOTSTRAP).unwrap().header.beacon.slot;
+    let parent = world.add_chain(CHAIN_ROOT, [1, 2, 5, 7].map(|ahead| start + ahead)).pop().unwrap();
+    let settings = Settings { network: world.network.clone(), checkpoints: vec![parent], bootnodes: Vec::new(), target_peers: 16, payloads: true, discovery: false };
+    world.client = LightClient::new(settings, &[4; 32], world.now).unwrap();
+    for index in 0..3 {
+        world.client.swarm().add_static_peer(None, [10, index, 0, 1], 9000);
+    }
+    for _ in 0..400 {
+        world.turn();
+    }
+    let heads: Vec<[u8; 32]> = world.heads.iter().filter_map(|event| if let HeadEvent::Confirmed(head) = event { Some(head.beacon_root) } else { None }).collect();
+    assert!(heads.last() == Some(&last.3));
+}
+
+#[test]
+fn blobs_are_looked_for_in_the_ancestor_that_stands_in_their_slot() {
+    let last = CHAIN_STEPS.last().unwrap();
+    let mut world = world(Fork::Gloas, last.0, &[(Manner::Honest, 0)]);
+    let roots = world.add_chain(CHAIN_ROOT, [last.0 - 9, last.0 - 7, last.0 - 6, last.0 - 5]);
+    for (slot, from, asked) in [(last.0 - 9, 2, vec![roots[2], roots[1], roots[0]]), (last.0 - 7, 1, vec![roots[1]]), (last.0 - 8, 1, vec![roots[1], roots[0]])] {
+        for _ in 0..20 {
+            world.turn();
+        }
+        world.block_asks.clear();
+        world.client.want_blobs(slot, roots[from], &[[1; 32]], world.now);
+        let mut done = None;
+        while done.is_none() {
+            world.turn();
+            done = world.client.take_blobs(world.now);
+        }
+        assert!(done.unwrap().0 == Err(BlobFault::NoBlobs));
+        world.block_asks.retain(|root| *root != CHAIN_ROOT);
+        assert!(world.block_asks == asked);
+    }
 }
 
 #[test]

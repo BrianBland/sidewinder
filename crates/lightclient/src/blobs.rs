@@ -118,6 +118,14 @@ impl Job {
         false
     }
 
+    pub fn look_in(&mut self, root: [u8; 32]) {
+        self.root = root;
+        self.block_asked_ms = 0;
+        self.held.clear();
+        self.waiting.clear();
+        self.failed.clear();
+    }
+
     pub fn fail_helper(&mut self, conn: u64) {
         if !holds(self.failed.as_slice(), conn) {
             self.failed.push(conn);
