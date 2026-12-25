@@ -1,0 +1,76 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Requests ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bal.specs.Lemmas.Searching use between
+from Rattle.bal.specs.Lemmas.Tests use true-same
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.ethereum.crate.needs use requests-read_deposit-returns-clause-reads-goal, requests-word_is-returns-goal
+from Rattle.ethereum.specs.Requests use DepositEvent, deposit_request, part
+from Rattle.u256.specs use of_big_endian
+from RattleGenerated.Prelude use List, drop, eqb, inl, inr, length, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
+from native.List use length-take
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub requests-word_is-returns {𝓁} : requests-word_is-returns-goal {𝓁}
+requests-word_is-returns known =
+    let log = known.args.«data».now in
+    let at = known.args.at in
+    let here : known.checked_subslice.result.now ≡ part log at 32 =
+        known.checked_subslice.ensures.picks ∙ (between at (at + 32) log ∙ ap (part log at) (let e : at + 32 - at ≡ 32 = omega in e)) in
+    let short : length known.checked_subslice.result.now ≤ 32 = omega (ap length here, length-take 32 (drop at log)) in
+    known.eq_u64.ensures.value ∙ ap (λ n. eqb n known.args.value) (known.from_be_slice.ensures.value short ∙ ap of_big_endian here)
+
+five : (old a b c d e : List ℕ) → (((old ++ a) ++ b) ++ c) ++ (d ++ e) ≡ old ++ (a ++ (b ++ (c ++ (d ++ e))))
+five old a b c d e =
+    append_assoc ((old ++ a) ++ b) c (d ++ e) ∙ (append_assoc (old ++ a) b (c ++ (d ++ e)) ∙ append_assoc old a (b ++ (c ++ (d ++ e))))
+
+pub requests-read_deposit-returns-clause-reads {𝓁} : requests-read_deposit-returns-clause-reads-goal {𝓁}
+requests-read_deposit-returns-clause-reads known yes_ =
+    let log = known.args.«data».now in
+    let old = known.args.out.old in
+    let event : DepositEvent log = elim known.after-if-len-eq576.branch [
+        inl way ↦ record {
+          size = sym known.len.ensures.value ∙ way.if-len-eq576.is;
+          pubkey_offset = true-same (sym way.word_is.ensures.value ∙ way.if-word_is.is);
+          withdrawal_credentials_offset = true-same (sym way.word_is-then-word_is.ensures.value ∙ way.if-word_is-then-word_is.is);
+          amount_offset = true-same (sym way.word_is-then-word_is-2.ensures.value ∙ way.if-word_is-then-word_is-2.is);
+          signature_offset = true-same (sym way.word_is-then-word_is-3.ensures.value ∙ way.if-word_is-then-word_is-3.is);
+          index_offset = true-same (sym way.word_is-then-word_is-4.ensures.value ∙ way.if-word_is-then-word_is-4.is);
+          pubkey_size = true-same (sym way.word_is-then-word_is-5.ensures.value ∙ way.if-word_is-then-word_is-5.is);
+          withdrawal_credentials_size = true-same (sym way.word_is-then-word_is-6.ensures.value ∙ way.if-word_is-then-word_is-6.is);
+          amount_size = true-same (sym way.word_is-then-word_is-7.ensures.value ∙ way.if-word_is-then-word_is-7.is);
+          signature_size = true-same (sym way.word_is-then-word_is-8.ensures.value ∙ way.if-word_is-then-word_is-8.is);
+          index_size = true-same (sym way.word_is-then-word_is-9.ensures.value ∙ way.if-word_is-then-word_is-9.is);
+        }
+      | inr way ↦ absurd (grind only (yes_, way.holds-is))
+      ] in
+    let out : known.args.out.new ≡ old ++ deposit_request log =
+        elim known.if-holds.branch [
+            inl way ↦
+              let a = way.checked_subslice.ensures.picks ∙ between 192 240 log in
+              let b = way.checked_subslice-then-holds.ensures.picks ∙ between 288 320 log in
+              let c = way.checked_subslice-then-holds-2.ensures.picks ∙ between 352 360 log in
+              let d = way.checked_subslice-then-holds-3.ensures.picks ∙ between 416 512 log in
+              let e = way.checked_subslice-then-holds-4.ensures.picks ∙ between 544 552 log in
+              let o1 : way.borrow-extend_from_slice.new ≡ old ++ part log 192 48 =
+                  equal_appends way.extend_from_slice.ensures.value ∙ ap (λ x. old ++ x) a in
+              let o2 : way.borrow-extend_from_slice-then-holds.new ≡ (old ++ part log 192 48) ++ part log 288 32 =
+                  equal_appends way.extend_from_slice-then-holds.ensures.value
+                  ∙ (ap (λ l. l ++ way.checked_subslice-then-holds.result.now) o1 ∙ ap (λ x. (old ++ part log 192 48) ++ x) b) in
+              let o3 : way.borrow-extend_from_slice-then-holds-2.new ≡ ((old ++ part log 192 48) ++ part log 288 32) ++ part log 352 8 =
+                  equal_appends way.extend_from_slice-then-holds-2.ensures.value
+                  ∙ (ap (λ l. l ++ way.checked_subslice-then-holds-2.result.now) o2 ∙ ap (λ x. ((old ++ part log 192 48) ++ part log 288 32) ++ x) c) in
+              let o4 : way.borrow-extend_from_slice-then-holds-3.new ≡ (((old ++ part log 192 48) ++ part log 288 32) ++ part log 352 8) ++ part log 416 96 =
+                  equal_appends way.extend_from_slice-then-holds-3.ensures.value
+                  ∙ (ap (λ l. l ++ way.checked_subslice-then-holds-3.result.now) o3
+                     ∙ ap (λ x. (((old ++ part log 192 48) ++ part log 288 32) ++ part log 352 8) ++ x) d) in
+              let o5 : known.args.out.new ≡ ((((old ++ part log 192 48) ++ part log 288 32) ++ part log 352 8) ++ part log 416 96) ++ part log 544 8 =
+                  equal_appends way.extend_from_slice-then-holds-4.ensures.value
+                  ∙ (ap (λ l. l ++ way.checked_subslice-then-holds-4.result.now) o4
+                     ∙ ap (λ x. ((((old ++ part log 192 48) ++ part log 288 32) ++ part log 352 8) ++ part log 416 96) ++ x) e) in
+              o5 ∙ (append_assoc (((old ++ part log 192 48) ++ part log 288 32) ++ part log 352 8) (part log 416 96) (part log 544 8)
+                ∙ five old (part log 192 48) (part log 288 32) (part log 352 8) (part log 416 96) (part log 544 8))
+          | inr way ↦ absurd (grind only (yes_, way.if-holds.is))
+          ] in
+    (event, out)

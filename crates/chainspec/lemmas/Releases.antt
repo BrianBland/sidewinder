@@ -1,0 +1,106 @@
+from Rattle.chainspec.specs.Ethereum use Follows, Release, blobs_by_time, blobs_of, fork_by_time, hoodi_schedule, mainnet_schedule, merged, released, sepolia_schedule
+from Rattle.chainspec.types use
+    Amsterdam, ethereum-BlobParams as BlobParams, Cancun, ethereum-EthereumConfig as EthereumConfig,
+    ethereum-EthereumFork as EthereumFork, Osaka, Paris, Prague, Shanghai
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, refl, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bool use leb-eq-true_iff
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub leb-false : {a b : ℕ} → b < a → leb a b ≡ false
+leb-false {a} {b} less = by (leb a b) refl
+  where
+    by : (t : Bool) → leb a b ≡ t → t ≡ false
+    by false _ = refl
+    by true is = absurd (omega ((leb-eq-true_iff a b).0 is, less))
+
+pub leb-true : {a b : ℕ} → a ≤ b → leb a b ≡ true
+leb-true {a} {b} less = (leb-eq-true_iff a b).1 less
+
+-- The six times of a schedule after Shanghai in their order: Cancun, Prague, Osaka, two blob forks, Amsterdam.
+mod _ (cancun prague osaka one two amsterdam time : ℕ) (rises : (cancun < prague) × (prague < osaka) × (osaka < one) × (one < two) × (two < amsterdam)) where
+  tests : (P : (c p o b d a : Bool) → Type 0) → P false false false false false false → P true false false false false false → P true true false false false false
+      → P true true true false false false → P true true true true false false → P true true true true true false → P true true true true true true
+      → P (leb cancun time) (leb prague time) (leb osaka time) (leb one time) (leb two time) (leb amsterdam time)
+  tests P p0 p1 p2 p3 p4 p5 p6 =
+      put (leb cancun time) (leb prague time) (leb osaka time) (leb one time) (leb two time) (leb amsterdam time)
+          (λ is. down (omega ((leb-eq-true_iff prague time).0 is, rises.0)))
+          (λ is. down (omega ((leb-eq-true_iff osaka time).0 is, rises.1)))
+          (λ is. down (omega ((leb-eq-true_iff one time).0 is, rises.2)))
+          (λ is. down (omega ((leb-eq-true_iff two time).0 is, rises.3)))
+          (λ is. down (omega ((leb-eq-true_iff amsterdam time).0 is, rises.4)))
+    where
+      down : {a : ℕ} → a ≤ time → leb a time ≡ true
+      down = leb-true
+      no_way : false ≡ true → ⊥
+      no_way is = absurd (grind only is)
+      put : (c p o b d a : Bool) → (p ≡ true → c ≡ true) → (o ≡ true → p ≡ true) → (b ≡ true → o ≡ true) → (d ≡ true → b ≡ true) → (a ≡ true → d ≡ true) → P c p o b d a
+      put true true true true true true _ _ _ _ _ = p6
+      put true true true true true false _ _ _ _ _ = p5
+      put true true true true false false _ _ _ _ _ = p4
+      put true true true false false false _ _ _ _ _ = p3
+      put true true false false false false _ _ _ _ _ = p2
+      put true false false false false false _ _ _ _ _ = p1
+      put false false false false false false _ _ _ _ _ = p0
+      put false true _ _ _ _ q _ _ _ _ = absurd (no_way (q refl))
+      put _ false true _ _ _ _ q _ _ _ = absurd (no_way (q refl))
+      put _ _ false true _ _ _ _ q _ _ = absurd (no_way (q refl))
+      put _ _ _ false true _ _ _ _ q _ = absurd (no_way (q refl))
+      put _ _ _ _ false true _ _ _ _ q = absurd (no_way (q refl))
+
+-- What a configuration and a table say, by the tests of the times. The networks differ in the times only.
+abbrev fork_in : (s c p o a : Bool) → EthereumFork
+fork_in s c p o a = cond a Amsterdam (cond o Osaka (cond p Prague (cond c Cancun (cond s Shanghai Paris))))
+
+abbrev params_in : (c p b d : Bool) → Option BlobParams
+params_in c p b d =
+    cond d (blobs_of 14 21 11684671) (cond b (blobs_of 10 15 8346193) (cond p (blobs_of 6 9 5007716) (cond c (blobs_of 3 6 3338477) None)))
+
+abbrev release : ℕ → EthereumFork → Option BlobParams → Release
+release from fork blobs = record { from = from; fork = fork; blobs = blobs }
+
+mod _ (t0 t1 t2 t3 t4 t5 t6 : ℕ) where
+  abbrev table : (s c p o b d a : Bool) → Release
+  table s c p o b d a =
+      cond s (cond c (cond p (cond o (cond b (cond d (cond a (release t6 Amsterdam (blobs_of 14 21 11684671)) (release t5 Osaka (blobs_of 14 21 11684671)))
+          (release t4 Osaka (blobs_of 10 15 8346193))) (release t3 Osaka (blobs_of 6 9 5007716))) (release t2 Prague (blobs_of 6 9 5007716)))
+          (release t1 Cancun (blobs_of 3 6 3338477))) (release t0 Shanghai None)) merged
+
+  abbrev Match : Bool → (c p o b d a : Bool) → Type 0
+  Match s c p o b d a = (c ≡ true → s ≡ true) → (fork_in s c p o a ≡ (table s c p o b d a).fork) × (params_in c p b d ≡ (table s c p o b d a).blobs)
+
+  agree : (s : Bool) (time : ℕ) → (t1 < t2) × (t2 < t3) × (t3 < t4) × (t4 < t5) × (t5 < t6)
+      → Match s (leb t1 time) (leb t2 time) (leb t3 time) (leb t4 time) (leb t5 time) (leb t6 time)
+  agree true time rises = tests t1 t2 t3 t4 t5 t6 time rises (Match true) (λ _. (refl, refl)) (λ _. (refl, refl)) (λ _. (refl, refl)) (λ _. (refl, refl))
+      (λ _. (refl, refl)) (λ _. (refl, refl)) (λ _. (refl, refl))
+  agree false time rises = tests t1 t2 t3 t4 t5 t6 time rises (Match false) (λ _. (refl, refl)) (λ q. absurd (wrong (q refl))) (λ q. absurd (wrong (q refl)))
+      (λ q. absurd (wrong (q refl))) (λ q. absurd (wrong (q refl))) (λ q. absurd (wrong (q refl))) (λ q. absurd (wrong (q refl)))
+    where
+      wrong : false ≡ true → ⊥
+      wrong is = absurd (grind only is)
+
+abbrev pub blob_forks : (t1 t2 t4 t5 : ℕ) → List (ℕ × BlobParams)
+blob_forks t1 t2 t4 t5 =
+  [ (t1, record { target = 3; max = 6; fraction = 3338477 }), (t2, record { target = 6; max = 9; fraction = 5007716 }),
+    (t4, record { target = 10; max = 15; fraction = 8346193 }), (t5, record { target = 14; max = 21; fraction = 11684671 }) ]
+
+pub mainnet-follows : (c : EthereumConfig) → Follows (record c {
+  shanghai = Some 1681338455; cancun = Some 1710338135; prague = Some 1746612311; osaka = Some 1764798551; amsterdam = Some 1800974423;
+  blobs = blob_forks 1710338135 1746612311 1765290071 1767747671;
+}) mainnet_schedule
+mainnet-follows c time =
+    agree 1681338455 1710338135 1746612311 1764798551 1765290071 1767747671 1800974423 (leb 1681338455 time) time omega
+        (λ is. leb-true (omega ((leb-eq-true_iff 1710338135 time).0 is)))
+
+pub sepolia-follows : (c : EthereumConfig) → Follows (record c {
+  shanghai = Some 1677557088; cancun = Some 1706655072; prague = Some 1741159776; osaka = Some 1760427360; amsterdam = Some 1791294816;
+  blobs = blob_forks 1706655072 1741159776 1761017184 1761607008;
+}) sepolia_schedule
+sepolia-follows c time =
+    agree 1677557088 1706655072 1741159776 1760427360 1761017184 1761607008 1791294816 (leb 1677557088 time) time omega
+        (λ is. leb-true (omega ((leb-eq-true_iff 1706655072 time).0 is)))
+
+pub hoodi-follows : (c : EthereumConfig) → Follows (record c {
+  shanghai = Some 0; cancun = Some 0; prague = Some 1742999832; osaka = Some 1761677592; amsterdam = Some 1797361944;
+  blobs = blob_forks 0 1742999832 1762365720 1762955544;
+}) hoodi_schedule
+hoodi-follows c time = agree 0 0 1742999832 1761677592 1762365720 1762955544 1797361944 (leb 0 time) time omega (λ _. leb-true omega)

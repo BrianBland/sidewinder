@@ -1,1 +1,11 @@
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Fees
+pub mod Headers
+pub mod Requests
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from std.List use append_assoc
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append_assoc)

@@ -1,0 +1,102 @@
+from Rattle.chainspec.specs use blobs_by_time, eip1559_next_base_fee, fork_by_time, includes
+from Rattle.chainspec.types use
+    Amsterdam, ethereum-BlobParams as BlobParams, ethereum-EthereumConfig as EthereumConfig, ethereum-EthereumFork as EthereumFork,
+    Osaka, Prague
+from Rattle.ethereum.specs.Fees use Blobs, NextExcess
+from Rattle.gas.specs use Amsterdam as Fork_Amsterdam, Instructs, Osaka as Fork_Osaka, Prague as Fork_Prague
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use list, nil, rlp
+from Rattle.types.specs use Header
+from RattleGenerated.Prelude use [], Bool, List, None, Option, Some, false, length, true, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌*◌, ◌<◌, ◌∷◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero None = 0
+or_zero (Some n) = n
+
+-- A field that a fork has, and that the forks before it don't have.
+abbrev pub Present : {X : Type 0} → Bool → Option X → Type 0
+Present true field = field ≢ None
+Present _ field = field ≡ None
+
+-- EIP-1559, EIP-4895, EIP-4844, EIP-4788 and EIP-7685 are active; EIP-7928 and EIP-7843 come with Amsterdam.
+pub record Shaped (fork : EthereumFork) (h : Header) : Type 0 where
+  pub base_fee : h.base_fee ≢ None
+  pub withdrawals_root : h.withdrawals_root ≢ None
+  pub blob_gas_used : h.blob_gas_used ≢ None
+  pub excess_blob_gas : h.excess_blob_gas ≢ None
+  pub beacon_root : h.beacon_root ≢ None
+  pub requests_hash : h.requests_hash ≢ None
+  pub block_access_list_hash : Present (includes fork Amsterdam) h.block_access_list_hash
+  pub slot_number : Present (includes fork Amsterdam) h.slot_number
+
+-- What a header must be by itself, from Prague on.
+pub record Sound (fork : EthereumFork) (blobs : Blobs) (h : Header) : Type 0 where
+  pub shaped : Shaped fork h
+  -- Yellow Paper 4.4.4.
+  pub gas_limit : 5000 ≤ h.gas_limit
+  pub gas_used : h.gas_used ≤ h.gas_limit
+  pub extra_data : length h.extra_data ≤ 32
+  -- EIP-3675: what is left of proof of work.
+  pub difficulty : h.difficulty ≡ 0
+  pub nonce : h.nonce ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+  pub ommers_hash : h.ommers_hash ≡ keccak (rlp (list nil))
+  -- EIP-4844: no more blobs than the maximum, each of 2^17 gas.
+  pub blob_gas : or_zero h.blob_gas_used ≤ blobs.max * 131072
+
+-- What it must be as the child of `parent`, whose hash is `parent_hash`.
+pub record Child (fork : EthereumFork) (blobs : Blobs) (parent : Header) (parent_hash : List ℕ) (h : Header) : Type 0 where
+  pub hash : h.parent_hash ≡ parent_hash
+  -- Yellow Paper 4.4.4: a later time, the next number, and a gas limit that moves by less than a 1024th.
+  pub later : parent.timestamp < h.timestamp
+  pub number : h.number ≡ parent.number + 1
+  pub lower : parent.gas_limit < h.gas_limit + parent.gas_limit / 1024
+  pub upper : h.gas_limit < parent.gas_limit + parent.gas_limit / 1024
+  -- EIP-1559 with an elasticity of 2 and a denominator of 8.
+  pub parent_fee : ℕ
+  pub parent_fee_is : parent.base_fee ≡ Some parent_fee
+  pub price : h.base_fee ≡ Some (eip1559_next_base_fee parent.gas_used parent.gas_limit parent_fee 8 2)
+  -- EIP-4844, and EIP-7918 from Osaka on.
+  pub next : ℕ
+  pub next_is : NextExcess (includes fork Osaka) blobs (or_zero parent.excess_blob_gas) (or_zero parent.blob_gas_used) parent_fee next
+  pub excess : h.excess_blob_gas ≡ Some next
+
+pub record Valid (fork : EthereumFork) (blobs : Blobs) (parent : Header) (parent_hash : List ℕ) (h : Header) : Type 0 where
+  pub sound : Sound fork blobs h
+  pub child : Child fork blobs parent parent_hash h
+
+-- Parameters that EIP-4844's formulas are made for. Every entry of the networks' schedules is of this kind.
+pub record Usual (blobs : Blobs) : Type 0 where
+  pub fraction : 0 < blobs.fraction
+  pub fraction_small : blobs.fraction < 2 ^ 32
+  pub some : 0 < blobs.max
+  pub target : blobs.target ≤ blobs.max
+  pub max_small : blobs.max < 2 ^ 32
+
+-- An answer in 64 bits: the number that a rule asks for, or none when it has more bits.
+abbrev pub Exactly : Option ℕ → (ℕ → Type 0) → Type 0
+Exactly (Some next) Is = Is next
+Exactly None Is = (next : ℕ) → Is next → 2 ^ 64 ≤ next
+
+abbrev pub blobs_in : BlobParams → Blobs
+blobs_in params = record { target = params.target; max = params.max; fraction = params.fraction }
+
+-- The rules in force at a time: EIP-7607's forks from Prague on, with the blob parameters of the configuration.
+pub record InForce (config : EthereumConfig) (time : ℕ) (fork : EthereumFork) (blobs : Blobs) : Type 0 where
+  pub fork_is : fork ≡ fork_by_time config time
+  pub known : includes fork Prague ≡ true
+  pub params : BlobParams
+  pub params_are : blobs_by_time None config.blobs time ≡ Some params
+  pub blobs_are : blobs ≡ blobs_in params
+
+-- The instructions of a fork, and the switch for the gas rules of Amsterdam.
+abbrev pub Executes : EthereumFork → Spec → Type 0
+Executes Prague spec = Instructs spec Fork_Prague false
+Executes Osaka spec = Instructs spec Fork_Osaka true
+Executes Amsterdam spec = Instructs spec Fork_Amsterdam true × (spec.amsterdam ≡ true)
+Executes _ _ = ⊥
+
+-- A parent that was accepted: no more gas used than allowed, and a base fee far below 2^63 wei.
+pub record Small (parent : Header) : Type 0 where
+  pub gas : parent.gas_used ≤ parent.gas_limit
+  pub fee : (fee : ℕ) → parent.base_fee ≡ Some fee → fee < 2 ^ 63

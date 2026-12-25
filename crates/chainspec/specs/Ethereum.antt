@@ -1,0 +1,84 @@
+from Rattle.chainspec.types use
+    Amsterdam, ethereum-BlobParams as BlobParams, Cancun, ethereum-EthereumConfig as EthereumConfig,
+    ethereum-EthereumFork as EthereumFork, Osaka, Paris, Prague, Shanghai
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, ℕ, ◌∷◌, ◌≡◌
+
+-- The forks after the Merge in their order (execution-specs, "Protocol Releases").
+abbrev pub ethereum_rank : EthereumFork → ℕ
+ethereum_rank Paris = 0
+ethereum_rank Shanghai = 1
+ethereum_rank Cancun = 2
+ethereum_rank Prague = 3
+ethereum_rank Osaka = 4
+ethereum_rank Amsterdam = 5
+
+abbrev pub includes : EthereumFork → EthereumFork → Bool
+includes one other = leb (ethereum_rank other) (ethereum_rank one)
+
+-- A fork is active in every block whose time isn't before the fork's.
+abbrev pub reached : Option ℕ → ℕ → Bool
+reached None _ = false
+reached (Some at) time = leb at time
+
+abbrev pub fork_by_time : EthereumConfig → ℕ → EthereumFork
+fork_by_time c time =
+    cond (reached c.amsterdam time) Amsterdam
+        (cond (reached c.osaka time) Osaka
+            (cond (reached c.prague time) Prague (cond (reached c.cancun time) Cancun (cond (reached c.shanghai time) Shanghai Paris))))
+
+-- EIP-7840 and EIP-7892: the blob parameters in force are those of the last entry that isn't later than the block.
+abbrev pub blobs_by_time : Option BlobParams → List (ℕ × BlobParams) → ℕ → Option BlobParams
+blobs_by_time found [] _ = found
+blobs_by_time found (x ∷ rest) time = blobs_by_time (cond (leb x.0 time) (Some x.1) found) rest time
+
+-- What holds from a time on. The tables below are those of the networks: EIP-7569 (Cancun), EIP-7600 (Prague), EIP-7607 with
+-- EIP-7892's blob-parameter-only forks (Osaka, BPO1, BPO2), and EIP-7773 (Amsterdam).
+pub record Release : Type 0 where
+  pub from : ℕ
+  pub fork : EthereumFork
+  pub blobs : Option BlobParams
+
+abbrev pub blobs_of : (target max fraction : ℕ) → Option BlobParams
+blobs_of target max fraction = Some (record { target = target; max = max; fraction = fraction })
+
+abbrev pub mainnet_schedule : List Release
+mainnet_schedule =
+  [ record { from = 1681338455; fork = Shanghai; blobs = None },
+    record { from = 1710338135; fork = Cancun; blobs = blobs_of 3 6 3338477 },
+    record { from = 1746612311; fork = Prague; blobs = blobs_of 6 9 5007716 },
+    record { from = 1764798551; fork = Osaka; blobs = blobs_of 6 9 5007716 },
+    record { from = 1765290071; fork = Osaka; blobs = blobs_of 10 15 8346193 },
+    record { from = 1767747671; fork = Osaka; blobs = blobs_of 14 21 11684671 },
+    record { from = 1800974423; fork = Amsterdam; blobs = blobs_of 14 21 11684671 } ]
+
+abbrev pub sepolia_schedule : List Release
+sepolia_schedule =
+  [ record { from = 1677557088; fork = Shanghai; blobs = None },
+    record { from = 1706655072; fork = Cancun; blobs = blobs_of 3 6 3338477 },
+    record { from = 1741159776; fork = Prague; blobs = blobs_of 6 9 5007716 },
+    record { from = 1760427360; fork = Osaka; blobs = blobs_of 6 9 5007716 },
+    record { from = 1761017184; fork = Osaka; blobs = blobs_of 10 15 8346193 },
+    record { from = 1761607008; fork = Osaka; blobs = blobs_of 14 21 11684671 },
+    record { from = 1791294816; fork = Amsterdam; blobs = blobs_of 14 21 11684671 } ]
+
+abbrev pub hoodi_schedule : List Release
+hoodi_schedule =
+  [ record { from = 0; fork = Shanghai; blobs = None },
+    record { from = 0; fork = Cancun; blobs = blobs_of 3 6 3338477 },
+    record { from = 1742999832; fork = Prague; blobs = blobs_of 6 9 5007716 },
+    record { from = 1761677592; fork = Osaka; blobs = blobs_of 6 9 5007716 },
+    record { from = 1762365720; fork = Osaka; blobs = blobs_of 10 15 8346193 },
+    record { from = 1762955544; fork = Osaka; blobs = blobs_of 14 21 11684671 },
+    record { from = 1797361944; fork = Amsterdam; blobs = blobs_of 14 21 11684671 } ]
+
+abbrev pub released : Release → List Release → ℕ → Release
+released now [] _ = now
+released now (next ∷ rest) time = cond (leb next.from time) (released next rest time) now
+
+abbrev pub merged : Release
+merged = record { from = 0; fork = Paris; blobs = None }
+
+-- A configuration follows a table when it gives every block the fork and the blob parameters of the table.
+abbrev pub Follows : EthereumConfig → List Release → Type 0
+Follows c schedule = (time : ℕ)
+    → (fork_by_time c time ≡ (released merged schedule time).fork) × (blobs_by_time None c.blobs time ≡ (released merged schedule time).blobs)

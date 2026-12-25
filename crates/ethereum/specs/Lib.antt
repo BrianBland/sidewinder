@@ -1,2 +1,13 @@
+pub from Rattle.chainspec.specs use eip1559_next_base_fee, includes
+pub from Rattle.chainspec.types use Amsterdam, Osaka
+pub from Rattle.ethereum.specs.Fees use Blobs, Exponential, NextExcess
+pub from Rattle.ethereum.specs.Headers use
+    Child, Exactly, Executes, InForce, Present, Shaped, Small, Sound, Usual, Valid, blobs_in, or_zero
+pub from Rattle.ethereum.specs.Requests use DepositEvent, deposit_request, word_at
+pub from Rattle.types.specs use Header, header_of
+
+pub mod Fees
+pub mod Headers
 pub mod Lemmas
 pub mod Listed
+pub mod Requests

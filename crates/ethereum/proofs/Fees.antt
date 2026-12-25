@@ -1,0 +1,104 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Fees ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ethereum.crate.needs use
+    fees-blob_base_fee-loop-term-preserved-goal,
+    fees-blob_base_fee-loop-term-smaller-goal,
+    fees-excess_after-returns-goal,
+    fees-excess_after-returns-then-sum-target-goal
+from Rattle.bal.specs.Lemmas.Tests use false-same
+from Rattle.ethereum.specs.Fees use Exponential, carried, term, terms
+from Rattle.ethereum.specs.Headers use blobs_in
+from Rattle.ethereum.specs.Lemmas.Exponents use advance, few-terms, has-price
+from Rattle.ethereum.specs.Lemmas.Nexts use before-target, in-64, past-target, priced
+from Rattle.u256.specs use quotient, value
+from RattleGenerated.Prelude use cond, false, inl, inr, ltb, refl, true, ℕ, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use div-lt_iff_lt-mul
+from std.Path use ap, sym, ◌∙◌
+
+pub fees-blob_base_fee-loop-term-preserved {𝓁} : fees-blob_base_fee-loop-term-preserved-goal {𝓁}
+fees-blob_base_fee-loop-term-preserved known =
+    let n = known.args.excess in
+    let d = known.args.fraction in
+    let inv = known.loop-term.invariant in
+    let some = known.div.passed in
+    let gentle : n < 100 * d = (div-lt_iff_lt-mul some).0 known.if-div-ge100.is in
+    let more : 0 < value known.loop-term.term = omega (false-same (sym known.is_zero.ensures.value ∙ known.loop-term-test.is)) in
+    let next = advance n d some (omega known.if-fraction-gt4294967295.is) gentle known.ranges.excess
+        known.loop-term.step (value known.loop-term.term) (value known.loop-term.sum) inv.0 inv.2 inv.3 more in
+    let e : known.step.result - 1 ≡ known.loop-term.step = omega known.step.is in
+    let up : value known.mul.result ≡ value known.loop-term.term * n % 2 ^ 256 =
+        known.mul.ensures.value ∙ ap (λ m. value known.loop-term.term * m % 2 ^ 256) known.from_u64-numerator.ensures.value in
+    let down : value known.from_u128.result ≡ d * known.loop-term.step = known.from_u128.ensures.value ∙ known.mul-2.ensures.value in
+    (omega known.step.is, omega (known.step.is, next.0),
+     known.div-term.ensures.value ∙ (ap (λ m. quotient m (value known.from_u128.result)) up
+        ∙ (ap (quotient (value known.loop-term.term * n % 2 ^ 256)) down ∙ (next.2 ∙ ap (term n d) (sym e)))),
+     known.add-sum.ensures.value ∙ (next.1 ∙ ap (terms n d) (sym e)))
+
+pub fees-blob_base_fee-loop-term-smaller {𝓁} : fees-blob_base_fee-loop-term-smaller-goal {𝓁}
+fees-blob_base_fee-loop-term-smaller known =
+    let n = known.args.excess in
+    let d = known.args.fraction in
+    let inv = known.loop-term.invariant in
+    let some = known.div.passed in
+    let gentle : n < 100 * d = (div-lt_iff_lt-mul some).0 known.if-div-ge100.is in
+    let more : 0 < value known.loop-term.term = omega (false-same (sym known.is_zero.ensures.value ∙ known.loop-term-test.is)) in
+    let few = few-terms n d some (omega known.if-fraction-gt4294967295.is) gentle (known.loop-term.step - 1) (omega (more, inv.2)) in
+    omega (few, inv.0, known.step.is)
+
+pub fees-excess_after-returns-then-sum-target {𝓁} : fees-excess_after-returns-then-sum-target-goal {𝓁}
+fees-excess_after-returns-then-sum-target known usual _ =
+    let args = known.args in
+    let blobs = blobs_in args.params.now in
+    let (price, so) = has-price args.excess blobs.fraction usual.fraction in
+    record {
+      price = price;
+      is_price = so;
+      is = sym (before-target args.reserve blobs args.excess args.used (value args.fee) price
+          (omega (known.if-sum-target.is, known.add-sum.ensures.value, known.mul-target.ensures.value)));
+    }
+
+pub fees-excess_after-returns {𝓁} : fees-excess_after-returns-goal {𝓁}
+fees-excess_after-returns known usual low =
+    let args = known.args in
+    let blobs = blobs_in args.params.now in
+    let fee = value args.fee in
+    let n = args.excess in
+    let d = blobs.fraction in
+    let next = known.after-if-reserve.next in
+    let late : blobs.target * 131072 ≤ n + args.used =
+        omega (known.if-sum-target.is, known.add-sum.ensures.value, known.mul-target.ensures.value) in
+    let found : (price : ℕ) × Exponential n d price × (next ≡ carried args.reserve blobs n args.used fee price) =
+        elim known.after-if-reserve.branch [
+            inl way ↦
+              let real = priced n d (value way.blob_base_fee.result) fee usual.fraction usual.fraction_small low
+                  way.blob_base_fee.ensures.price way.blob_base_fee.ensures.steep in
+              let below = sym real.test ∙ (sym way.below_reserve.ensures.value ∙ way.if-below_reserve.is) in
+              let shown = past-target args.reserve true blobs n args.used fee real.is late below in
+              (real.is, real.so,
+               way.next-is ∙ (way.add-next.ensures.value ∙ (ap (λ m. n + m) (way.div.ensures.value.1 ∙ ap (λ m. m / blobs.max) way.mul.ensures.value)
+                  ∙ sym (shown ∙ ap (λ r. cond (r && true) (n + args.used * (blobs.max - blobs.target) / blobs.max) (n + args.used - blobs.target * 131072)) way.if-reserve.is))))
+          | inr way ↦
+              let left : next ≡ n + args.used - blobs.target * 131072 =
+                  way.next-is ∙ (way.sub-next.ensures.value.1 ∙ (ap (λ m. m - known.mul-target.result) known.add-sum.ensures.value
+                    ∙ ap (λ m. n + args.used - m) known.mul-target.ensures.value)) in
+              elim way.not-then-reserve.branch [
+                  inl off ↦
+                    let (price, so) = has-price n d usual.fraction in
+                    let shown = past-target args.reserve (ltb (131072 * price) (8192 * fee)) blobs n args.used fee price late refl in
+                    (price, so, left ∙ sym (shown ∙ ap (λ r. cond (r && ltb (131072 * price) (8192 * fee))
+                        (n + args.used * (blobs.max - blobs.target) / blobs.max) (n + args.used - blobs.target * 131072)) off.if-reserve.is))
+                | inr on ↦
+                    let real = priced n d (value on.blob_base_fee.result) fee usual.fraction usual.fraction_small low
+                        on.blob_base_fee.ensures.price on.blob_base_fee.ensures.steep in
+                    let above = sym real.test ∙ (sym on.below_reserve.ensures.value ∙ on.if-below_reserve.is) in
+                    let shown = past-target args.reserve false blobs n args.used fee real.is late above in
+                    (real.is, real.so, left ∙ sym (shown ∙ ap (λ r. cond (r && false)
+                        (n + args.used * (blobs.max - blobs.target) / blobs.max) (n + args.used - blobs.target * 131072)) on.if-reserve.is))
+                ]
+          ] in
+    in-64 args.reserve blobs n args.used fee next found.0 known.if-next-truncating_cast.value usual.fraction found.1 found.2
+        (elim known.if-next-truncating_cast.branch [
+            inl way ↦ inl (way.if-next-truncating_cast.is, way.value-is)
+          | inr way ↦ inr (way.if-next-truncating_cast.is, way.value-is)
+          ])

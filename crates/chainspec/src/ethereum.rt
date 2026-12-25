@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlobParams {
     pub target: u64,
@@ -54,12 +56,43 @@ const HOODI_GENESIS: [u8; 32] = [
     0x6b, 0x98, 0xaa, 0x8a, 0x34, 0xd1, 0x55, 0x7c, 0x97, 0x1b,
 ];
 
-fn reached(at: Option<u64>, time: u64) -> bool {
-    at.is_some_and(|at| at <= time)
+impl EthereumFork {
+    #[total]
+    pub fn rank(self) -> u8
+        ensures { result ≡ specs.ethereum_rank self }
+    {
+        match self {
+            EthereumFork::Paris => 0,
+            EthereumFork::Shanghai => 1,
+            EthereumFork::Cancun => 2,
+            EthereumFork::Prague => 3,
+            EthereumFork::Osaka => 4,
+            EthereumFork::Amsterdam => 5,
+        }
+    }
+
+    #[total]
+    pub fn includes(self, fork: EthereumFork) -> bool
+        ensures { result ≡ specs.includes self fork }
+    {
+        self.rank() >= fork.rank()
+    }
+}
+
+#[total]
+fn reached(at: Option<u64>, time: u64) -> bool
+    ensures { result ≡ specs.reached at time }
+{
+    match at {
+        Some(at) => at <= time,
+        None => false,
+    }
 }
 
 impl EthereumConfig {
-    pub fn mainnet() -> EthereumConfig {
+    pub fn mainnet() -> EthereumConfig
+        ensures { specs.Follows result specs.mainnet_schedule }
+    {
         EthereumConfig {
             chain_id: 1,
             genesis_hash: MAINNET_GENESIS,
@@ -77,7 +110,9 @@ impl EthereumConfig {
         }
     }
 
-    pub fn sepolia() -> EthereumConfig {
+    pub fn sepolia() -> EthereumConfig
+        ensures { specs.Follows result specs.sepolia_schedule }
+    {
         EthereumConfig {
             chain_id: 11_155_111,
             genesis_hash: SEPOLIA_GENESIS,
@@ -93,7 +128,9 @@ impl EthereumConfig {
         }
     }
 
-    pub fn hoodi() -> EthereumConfig {
+    pub fn hoodi() -> EthereumConfig
+        ensures { specs.Follows result specs.hoodi_schedule }
+    {
         EthereumConfig {
             chain_id: 560_048,
             genesis_hash: HOODI_GENESIS,
@@ -118,7 +155,10 @@ impl EthereumConfig {
         }
     }
 
-    pub fn fork_at(&self, time: u64) -> EthereumFork {
+    #[total]
+    pub fn fork_at(&self, time: u64) -> EthereumFork
+        ensures { result ≡ specs.fork_by_time self.now time }
+    {
         if reached(self.amsterdam, time) {
             EthereumFork::Amsterdam
         } else if reached(self.osaka, time) {
@@ -134,18 +174,28 @@ impl EthereumConfig {
         }
     }
 
-    pub fn blobs_at(&self, time: u64) -> Option<BlobParams> {
+    #[total]
+    pub fn blobs_at(&self, time: u64) -> Option<BlobParams>
+        ensures { result ≡ specs.blobs_by_time None self.now.blobs time }
+    {
         let mut found: Option<BlobParams> = None;
-        for (from, params) in self.blobs.iter() {
-            if *from <= time {
-                found = Some(*params);
+        let mut at: usize = 0;
+        while at < self.blobs.len() {
+            if self.blobs[at].0 <= time {
+                found = Some(self.blobs[at].1);
             }
+            at += 1;
         }
         found
     }
 
     pub fn time_forks(&self) -> Vec<u64> {
-        let mut times: Vec<u64> = [self.shanghai, self.cancun, self.prague, self.osaka, self.amsterdam].iter().flatten().copied().collect();
+        let mut times: Vec<u64> = Vec::new();
+        for at in [self.shanghai, self.cancun, self.prague, self.osaka, self.amsterdam] {
+            if let Some(at) = at {
+                times.push(at);
+            }
+        }
         for (from, _) in self.blobs.iter() {
             times.push(*from);
         }

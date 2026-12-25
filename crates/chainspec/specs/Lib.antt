@@ -41,6 +41,12 @@ from RattleGenerated.Prelude use
     max, min, not, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌
 from native.List use get_or, replicate
 
+pub from Rattle.chainspec.specs.Ethereum use
+    Follows, Release, blobs_by_time, ethereum_rank, fork_by_time, hoodi_schedule, includes, mainnet_schedule, reached, sepolia_schedule
+
+pub mod Ethereum
+pub mod Lemmas
+
 abbrev pub be_nat_go : ℕ → List ℕ → ℕ
 be_nat_go acc [] = acc
 be_nat_go acc (b ∷ bs) = be_nat_go (acc * 256 + b) bs

@@ -4,9 +4,10 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.chainspec.crate.given use
     denim-base_time_source_hash_domain_preimage-given,
     denim-base_time_source_hash_preimage-given,
-    denim-decode_base_time_calldata-given
-from Rattle.chainspec.specs use all_zero, be_bytes_u64
-from RattleGenerated.Prelude use [], drop, take, true, ℕ, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+    denim-decode_base_time_calldata-given,
+    ethereum-impl-EthereumConfig-blobs_at-given
+from Rattle.chainspec.specs use all_zero, be_bytes_u64, blobs_by_time
+from RattleGenerated.Prelude use None, [], drop, length, take, true, ℕ, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use replicate
 
 abbrev pub denim-decode_base_time_calldata {𝓁} : denim-decode_base_time_calldata-given {𝓁, _}
@@ -34,4 +35,12 @@ denim-base_time_source_hash_domain_preimage = record {
     × (take 32 now.preimage ≡ replicate 31 0 ++ [ 3 ])
     × (take now.index (drop 32 now.preimage) ≡ take now.index now.deposit_id_hash.now);
   loop-index-measure = λ now. 32 - now.index;
+}
+
+abbrev pub ethereum-impl-EthereumConfig-blobs_at {𝓁} : ethereum-impl-EthereumConfig-blobs_at-given {𝓁, _}
+ethereum-impl-EthereumConfig-blobs_at = record {
+  loop-at = λ now.
+    (now.at ≤ length now.args.self.now.blobs)
+    × (blobs_by_time now.found (drop now.at now.args.self.now.blobs) now.time ≡ blobs_by_time None now.args.self.now.blobs now.time);
+  loop-at-measure = λ now. length now.args.self.blobs - now.at;
 }

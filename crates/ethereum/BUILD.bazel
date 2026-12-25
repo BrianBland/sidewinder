@@ -8,6 +8,7 @@ rattle_library(
         "//crates/chainspec",
         "//crates/evm",
         "//crates/executor",
+        "//crates/gas",
         "//crates/keccak",
         "//crates/keyed",
         "//crates/payload",

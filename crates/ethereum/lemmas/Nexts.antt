@@ -1,0 +1,88 @@
+from Rattle.bal.specs.Lemmas.Tests use false-less, less-false, less-true, true-less
+from Rattle.chainspec.specs use eip1559_next_base_fee
+from Rattle.ethereum.specs.Fees use Blobs, Exponential, NextExcess, carried
+from Rattle.ethereum.specs.Headers use Exactly
+from Rattle.ethereum.specs.Lemmas.Exponents use has-price, one-price, price-high
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, inl, inr, leb, ltb, max, refl, true, ℕ, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bool use leb-eq-true_iff
+from native.Nat use div-le_of_le-mul, mod-eq_of_lt, mul-le-mul_left
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The base fee of a child fits into 64 bits when its parent was accepted.
+pub fee-fits : (used limit fee : ℕ) → used ≤ limit → fee < 2 ^ 63 → eip1559_next_base_fee used limit fee 8 2 < 2 ^ 64
+fee-fits used limit fee less small = by (eqb (limit / 2) 0) refl (eqb used (limit / 2)) (ltb (limit / 2) used) refl
+  where
+    by : (none : Bool) → eqb (limit / 2) 0 ≡ none → (same above : Bool) → ltb (limit / 2) used ≡ above
+        → cond (none || same) fee
+            (cond above (fee + max 1 (fee * (used - limit / 2) / (limit / 2) / 8)) (fee - fee * (limit / 2 - used) / (limit / 2) / 8)) < 2 ^ 64
+    by true _ _ _ _ = omega small
+    by false _ true _ _ = omega small
+    by false _ false false _ = omega small
+    by false some false true _ =
+        let half : 1 ≤ limit / 2 = grind only some in
+        let wide : fee * (used - limit / 2) ≤ fee * (2 * (limit / 2)) = mul-le-mul_left fee (let e : used - limit / 2 ≤ 2 * (limit / 2) = omega (less, half) in e) in
+        let e1 : fee * (2 * (limit / 2)) ≡ limit / 2 * (2 * fee) = grind only in
+        let most : fee * (used - limit / 2) / (limit / 2) ≤ 2 * fee = div-le_of_le-mul (limit / 2) (omega (wide, e1)) in
+        omega (most, small)
+
+-- What the largest number stands for: a price too high for a base fee of 64 bits to matter.
+pub record Priced (excess fraction price fee : ℕ) : Type 0 where
+  pub is : ℕ
+  pub so : Exponential excess fraction is
+  pub test : ltb (131072 * price) (8192 * fee) ≡ ltb (131072 * is) (8192 * fee)
+
+pub priced : (excess fraction price fee : ℕ) → 0 < fraction → fraction < 2 ^ 32 → fee < 2 ^ 64
+    → (0 < fraction → fraction < 2 ^ 32 → excess < 100 * fraction → Exponential excess fraction price)
+    → (100 * fraction ≤ excess → price ≡ 2 ^ 256 - 1) → Priced excess fraction price fee
+priced excess fraction price fee some small low gentle steep = by (leb (100 * fraction) excess) refl
+  where
+    by : (t : Bool) → leb (100 * fraction) excess ≡ t → Priced excess fraction price fee
+    by false less = record {
+      is = price;
+      so = gentle some small (grind only (less, leb-eq-true_iff (100 * fraction) excess));
+      test = refl;
+    }
+    by true late =
+        let above = (leb-eq-true_iff (100 * fraction) excess).0 late in
+        let (real, so) = has-price excess fraction some in
+        let high = price-high excess fraction some above real so in
+        record {
+          is = real;
+          so = so;
+          test = less-false (omega (steep above, low)) ∙ sym (less-false (omega (high, low)));
+        }
+
+pub before-target : (reserve : Bool) (blobs : Blobs) (excess used fee price : ℕ) → excess + used < blobs.target * 131072
+    → carried reserve blobs excess used fee price ≡ 0
+before-target reserve blobs excess used fee price early =
+    ap (λ t. cond t 0 (cond (reserve && ltb (131072 * price) (8192 * fee)) (excess + used * (blobs.max - blobs.target) / blobs.max)
+        (excess + used - blobs.target * 131072))) (less-true early)
+
+pub past-target : (reserve below : Bool) (blobs : Blobs) (excess used fee price : ℕ) → blobs.target * 131072 ≤ excess + used
+    → ltb (131072 * price) (8192 * fee) ≡ below
+    → carried reserve blobs excess used fee price
+      ≡ cond (reserve && below) (excess + used * (blobs.max - blobs.target) / blobs.max) (excess + used - blobs.target * 131072)
+past-target reserve below blobs excess used fee price late is =
+    ap (λ t. cond t 0 (cond (reserve && ltb (131072 * price) (8192 * fee)) (excess + used * (blobs.max - blobs.target) / blobs.max)
+        (excess + used - blobs.target * 131072))) (less-false late)
+    ∙ ap (λ t. cond (reserve && t) (excess + used * (blobs.max - blobs.target) / blobs.max) (excess + used - blobs.target * 131072)) is
+
+pub one-next : (reserve : Bool) (blobs : Blobs) (excess used fee a b : ℕ) → 0 < blobs.fraction
+    → NextExcess reserve blobs excess used fee a → NextExcess reserve blobs excess used fee b → a ≡ b
+one-next reserve blobs excess used fee a b some one two =
+    one.is ∙ (ap (carried reserve blobs excess used fee) (one-price excess blobs.fraction some one.price two.price one.is_price two.is_price) ∙ sym two.is)
+
+-- The answer in 64 bits, from the number itself.
+pub in-64 : (reserve : Bool) (blobs : Blobs) (excess used fee next price : ℕ) (answer : Option ℕ) → 0 < blobs.fraction
+    → Exponential excess blobs.fraction price → next ≡ carried reserve blobs excess used fee price
+    → ((next ≤ 18446744073709551615) × (answer ≡ Some (next % 2 ^ 64))) ⊎ ((18446744073709551615 < next) × (answer ≡ None))
+    → Exactly answer (NextExcess reserve blobs excess used fee)
+in-64 reserve blobs excess used fee next price answer some so is (inl (small, there)) =
+    subst (λ it. Exactly it (NextExcess reserve blobs excess used fee)) (sym there)
+        (record { price = price; is_price = so; is = mod-eq_of_lt (let e : next < 2 ^ 64 = omega small in e) ∙ is })
+in-64 reserve blobs excess used fee next price answer some so is (inr (large, there)) =
+    subst (λ it. Exactly it (NextExcess reserve blobs excess used fee)) (sym there)
+        (λ other it.
+          let same = one-next reserve blobs excess used fee other next some it (record { price = price; is_price = so; is = is }) in
+          omega (same, large))

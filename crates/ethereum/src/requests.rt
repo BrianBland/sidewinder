@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+
+use evm::Address;
+use evm::Log;
+use evm::B256;
+use sha256::sha256;
+use u256::U256;
+
+const DEPOSIT_TOPIC: B256 = [
+    0x64, 0x9b, 0xbc, 0x62, 0xd0, 0xe3, 0x13, 0x42, 0xaf, 0xea, 0x4e, 0x5c, 0xd8, 0x2d, 0x40, 0x49, 0xe7, 0xe1, 0xee, 0x91, 0x2f, 0xc0,
+    0x88, 0x9a, 0xa7, 0x90, 0x80, 0x3b, 0xe3, 0x90, 0x38, 0xc5,
+];
+const EVENT_LEN: usize = 576;
+
+pub const DEPOSITS: u8 = 0;
+
+fn word_is(data: &[u8], at: usize, value: u64) -> bool
+    ensures { result ≡ eqb (specs.word_at data.now at) value }
+    panics_only_if { length data.now < at + 32 }
+{
+    U256::from_be_slice(&data[at..at + 32]).eq_u64(value)
+}
+
+fn read_deposit(data: &[u8], out: &mut Vec<u8>) -> bool
+    ensures reads { result ≡ true → specs.DepositEvent data.now × (out.new ≡ out.old ++ specs.deposit_request data.now) }
+    ensures refuses { result ≡ false → specs.DepositEvent data.now → ⊥ }
+{
+    let holds = data.len() == EVENT_LEN
+        && word_is(data, 0, 160)
+        && word_is(data, 32, 256)
+        && word_is(data, 64, 320)
+        && word_is(data, 96, 384)
+        && word_is(data, 128, 512)
+        && word_is(data, 160, 48)
+        && word_is(data, 256, 32)
+        && word_is(data, 320, 8)
+        && word_is(data, 384, 96)
+        && word_is(data, 512, 8);
+    if holds {
+        out.extend_from_slice(&data[192..240]);
+        out.extend_from_slice(&data[288..320]);
+        out.extend_from_slice(&data[352..360]);
+        out.extend_from_slice(&data[416..512]);
+        out.extend_from_slice(&data[544..552]);
+    }
+    holds
+}
+
+pub fn add_deposits(contract: &Address, logs: &[Log], out: &mut Vec<u8>) -> bool {
+    logs.iter()
+        .filter(|log| log.address == *contract && log.topics().first() == Some(&DEPOSIT_TOPIC))
+        .all(|log| read_deposit(log.data.as_slice(), out))
+}
+
+pub fn typed(kind: u8, body: &[u8]) -> Option<Vec<u8>>
+    ensures empty { length body.now ≡ 0 → result ≡ None }
+    ensures some { 0 < length body.now → result ≡ Some (kind ∷ body.now) }
+{
+    if body.is_empty() {
+        return None;
+    }
+    let mut request: Vec<u8> = Vec::with_capacity(body.len() + 1);
+    request.push(kind);
+    request.extend_from_slice(body);
+    Some(request)
+}
+
+pub fn requests_hash(requests: &[Vec<u8>]) -> B256 {
+    let mut hashes: Vec<u8> = Vec::with_capacity(requests.len() * 32);
+    for request in requests.iter() {
+        hashes.extend_from_slice(sha256(request.as_slice()).as_slice());
+    }
+    sha256(hashes.as_slice())
+}

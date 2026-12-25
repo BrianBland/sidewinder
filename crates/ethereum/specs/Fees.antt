@@ -1,0 +1,36 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, cond, ltb, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≡◌
+
+-- EIP-4844, "fake_exponential": an integer approximation of d * e^(n/d), summed up to the first term that is zero, and then
+-- divided by d. With MIN_BASE_FEE_PER_BLOB_GAS = 1 this is the price of one blob gas.
+abbrev pub term : (n d : ℕ) → ℕ → ℕ
+term _ d zero = d
+term n d (suc k) = term n d k * n / (d * suc k)
+
+abbrev pub terms : (n d : ℕ) → ℕ → ℕ
+terms _ _ zero = 0
+terms n d (suc k) = terms n d k + term n d k
+
+pub record Exponential (n d x : ℕ) : Type 0 where
+  pub count : ℕ
+  pub ended : term n d count ≡ 0
+  pub is : x ≡ terms n d count / d
+
+-- EIP-4844 and EIP-7918, "calc_excess_blob_gas": blobs of 2^17 gas; from Osaka on the target is left alone while a blob
+-- costs less than 2^13 gas at the base fee.
+pub record Blobs : Type 0 where
+  pub target : ℕ
+  pub max : ℕ
+  pub fraction : ℕ
+
+abbrev pub carried : (reserve : Bool) → Blobs → (excess used base_fee price : ℕ) → ℕ
+carried reserve blobs excess used base_fee price =
+    cond (ltb (excess + used) (blobs.target * 131072)) 0
+        (cond (reserve && ltb (131072 * price) (8192 * base_fee))
+            (excess + used * (blobs.max - blobs.target) / blobs.max)
+            (excess + used - blobs.target * 131072))
+
+pub record NextExcess (reserve : Bool) (blobs : Blobs) (excess used base_fee next : ℕ) : Type 0 where
+  pub price : ℕ
+  pub is_price : Exponential excess blobs.fraction price
+  pub is : next ≡ carried reserve blobs excess used base_fee price

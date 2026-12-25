@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.u256.specs use value };
+
+use chainspec::BlobParams;
+use chainspec::EthereumConfig;
+use chainspec::EthereumFork;
+use evm::Spec;
+use keyed::same_hash;
+use types::Header;
+
+use crate::fault::BlockError;
+use crate::fees::excess_below;
+use crate::fees::next_base_fee;
+
+pub(crate) const LEAST_GAS_LIMIT: u64 = 5_000;
+pub(crate) const GAS_LIMIT_STEP: u64 = 1_024;
+const LONGEST_EXTRA_DATA: usize = 32;
+const BLOB_GAS: u64 = 131_072;
+pub(crate) const NO_OMMERS: [u8; 32] = [
+    0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a, 0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a,
+    0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rules {
+    pub chain_id: u64,
+    pub fork: EthereumFork,
+    pub spec: Spec,
+    pub blobs: BlobParams,
+    pub deposit_contract: [u8; 20],
+}
+
+impl Rules {
+    #[total]
+    pub fn at(config: &EthereumConfig, time: u64) -> Result<Rules, BlockError>
+        ensures found {
+            (rules : types.header-Rules) → result ≡ Ok rules
+                → specs.InForce config.now time rules.fork (specs.blobs_in rules.blobs) × (rules.chain_id ≡ config.now.chain_id)
+                  × (rules.deposit_contract ≡ config.now.deposit_contract) × specs.Executes rules.fork rules.spec
+        }
+        ensures missing {
+            (e : types.fault-BlockError) → result ≡ Err e
+                → (fork : _) (blobs : _) → specs.InForce config.now time fork blobs → ⊥
+        }
+    {
+        let fork = config.fork_at(time);
+        let spec = match fork {
+            EthereumFork::Prague => Spec::prague(),
+            EthereumFork::Osaka => Spec::osaka(),
+            EthereumFork::Amsterdam => Spec::amsterdam(),
+            _ => return Err(BlockError::UnsupportedFork),
+        };
+        match config.blobs_at(time) {
+            Some(blobs) => Ok(Rules { chain_id: config.chain_id, fork, spec, blobs, deposit_contract: config.deposit_contract }),
+            None => Err(BlockError::UnsupportedFork),
+        }
+    }
+
+    #[total]
+    pub fn has_list(&self) -> bool
+        ensures { result ≡ specs.includes self.now.fork specs.Amsterdam }
+    {
+        self.fork.includes(EthereumFork::Amsterdam)
+    }
+
+    pub fn most_blob_gas(&self) -> u64 {
+        self.blobs.max * BLOB_GAS
+    }
+}
+
+#[total]
+fn shape_holds(rules: &Rules, header: &Header) -> bool
+    ensures { result ≡ true ↔ specs.Shaped rules.now.fork (specs.header_of header.now) }
+{
+    header.base_fee.is_some()
+        && header.withdrawals_root.is_some()
+        && header.blob_gas_used.is_some()
+        && header.excess_blob_gas.is_some()
+        && header.parent_beacon_block_root.is_some()
+        && header.requests_hash.is_some()
+        && header.block_access_list_hash.is_some() == rules.has_list()
+        && header.slot_number.is_some() == rules.has_list()
+}
+
+#[total]
+fn own_fault(rules: &Rules, header: &Header) -> Option<BlockError>
+    ensures sound { result ≡ None → specs.Sound rules.now.fork (specs.blobs_in rules.now.blobs) (specs.header_of header.now) }
+    ensures complete { specs.Sound rules.now.fork (specs.blobs_in rules.now.blobs) (specs.header_of header.now) → result ≡ None }
+{
+    if !shape_holds(rules, header) {
+        return Some(BlockError::Shape);
+    }
+    if header.gas_limit < LEAST_GAS_LIMIT {
+        return Some(BlockError::GasLimit);
+    }
+    if header.gas_used > header.gas_limit {
+        return Some(BlockError::GasAboveLimit);
+    }
+    if header.extra_data.len() > LONGEST_EXTRA_DATA {
+        return Some(BlockError::ExtraData);
+    }
+    if !header.difficulty.is_zero() {
+        return Some(BlockError::Difficulty);
+    }
+    if u64::from_be_bytes(header.nonce) != 0 {
+        return Some(BlockError::Nonce);
+    }
+    if !same_hash(&header.ommers_hash, &NO_OMMERS) {
+        return Some(BlockError::Ommers);
+    }
+    if let Some(used) = header.blob_gas_used {
+        if used as u128 > rules.blobs.max as u128 * BLOB_GAS as u128 {
+            return Some(BlockError::BlobGasUsed);
+        }
+    }
+    None
+}
+
+#[total]
+fn child_fault(rules: &Rules, parent: &Header, parent_hash: &[u8; 32], header: &Header) -> Option<BlockError>
+    ensures sound {
+        specs.Usual (specs.blobs_in rules.now.blobs) → parent.now.gas_used ≤ parent.now.gas_limit → result ≡ None
+            → specs.Child rules.now.fork (specs.blobs_in rules.now.blobs) (specs.header_of parent.now) parent_hash.now (specs.header_of header.now)
+    }
+    ensures complete {
+        specs.Usual (specs.blobs_in rules.now.blobs) → specs.Small (specs.header_of parent.now)
+            → specs.Child rules.now.fork (specs.blobs_in rules.now.blobs) (specs.header_of parent.now) parent_hash.now (specs.header_of header.now)
+            → result ≡ None
+    }
+{
+    if !same_hash(&header.parent_hash, parent_hash) {
+        return Some(BlockError::ParentHash);
+    }
+    if header.timestamp <= parent.timestamp {
+        return Some(BlockError::Timestamp);
+    }
+    if parent.number == u64::MAX || header.number != parent.number + 1 {
+        return Some(BlockError::Number);
+    }
+    let reach = parent.gas_limit / GAS_LIMIT_STEP;
+    let moved = if header.gas_limit > parent.gas_limit { header.gas_limit - parent.gas_limit } else { parent.gas_limit - header.gas_limit };
+    if moved >= reach {
+        return Some(BlockError::GasLimit);
+    }
+    match (next_base_fee(parent), header.base_fee) {
+        (Some(expected), Some(base_fee)) if base_fee.eq(expected) => {}
+        _ => return Some(BlockError::BaseFee),
+    }
+    match (excess_below(parent, &rules.blobs, rules.fork.includes(EthereumFork::Osaka)), header.excess_blob_gas) {
+        (Some(expected), Some(excess)) if excess == expected => None,
+        _ => Some(BlockError::ExcessBlobGas),
+    }
+}
+
+#[total]
+pub fn check_header(config: &EthereumConfig, parent: &Header, parent_hash: &[u8; 32], header: &Header) -> Result<Rules, BlockError>
+    ensures accepts {
+        (rules : types.header-Rules) → result ≡ Ok rules → specs.Usual (specs.blobs_in rules.blobs) → parent.now.gas_used ≤ parent.now.gas_limit
+            → specs.InForce config.now header.now.timestamp rules.fork (specs.blobs_in rules.blobs) × specs.Executes rules.fork rules.spec
+              × specs.Valid rules.fork (specs.blobs_in rules.blobs) (specs.header_of parent.now) parent_hash.now (specs.header_of header.now)
+    }
+    ensures refuses {
+        (e : types.fault-BlockError) → result ≡ Err e → specs.Small (specs.header_of parent.now)
+            → (fork : _) (blobs : _) → specs.InForce config.now header.now.timestamp fork blobs → specs.Usual blobs
+            → specs.Valid fork blobs (specs.header_of parent.now) parent_hash.now (specs.header_of header.now) → ⊥
+    }
+{
+    let rules = Rules::at(config, header.timestamp)?;
+    if let Some(fault) = own_fault(&rules, header) {
+        return Err(fault);
+    }
+    if let Some(fault) = child_fault(&rules, parent, parent_hash, header) {
+        return Err(fault);
+    }
+    Ok(rules)
+}

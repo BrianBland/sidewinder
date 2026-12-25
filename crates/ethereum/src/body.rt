@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+
+use chainspec::EthereumFork;
+use keyed::same_hash;
+use payload::Withdrawal;
+use types::Header;
+
+use crate::fault::BlockError;
+use crate::header::Rules;
+
+pub const LARGEST_BLOCK: usize = 8_388_608;
+
+pub struct EthBlock<'a> {
+    pub header: Header<'a>,
+    pub transactions: Vec<&'a [u8]>,
+    pub withdrawals: Vec<Withdrawal>,
+    pub ommers: usize,
+    pub size: usize,
+}
+
+pub fn check_body(rules: &Rules, block: &EthBlock) -> Result<(), BlockError>
+    ensures {
+        result ≡ Ok tt → (specs.includes rules.now.fork specs.Osaka ≡ true → block.now.size ≤ 8388608) × (block.now.ommers ≡ 0)
+            × (block.now.header.withdrawals_root ≢ None)
+    }
+{
+    if rules.fork.includes(EthereumFork::Osaka) && block.size > LARGEST_BLOCK {
+        return Err(BlockError::TooLarge);
+    }
+    if block.ommers != 0 {
+        return Err(BlockError::Ommers);
+    }
+    if !same_hash(&block.header.transactions_root, &block.transactions_root()) {
+        return Err(BlockError::TransactionsRoot);
+    }
+    match &block.header.withdrawals_root {
+        Some(root) if same_hash(root, &block.withdrawals_root()) => Ok(()),
+        _ => Err(BlockError::WithdrawalsRoot),
+    }
+}

@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.u256.specs use value };
+
+use chainspec::calc_next_block_base_fee;
+use chainspec::BaseFeeParams;
+use chainspec::BlobParams;
+use types::Header;
+use u256::U256;
+
+const BASE_FEE_PARAMS: BaseFeeParams = BaseFeeParams { max_change_denominator: 8, elasticity_multiplier: 2 };
+const BLOB_GAS: u64 = 131_072;
+const FEE_PER_BLOB_FEE: u64 = 16;
+const STEEPEST: u64 = 100;
+const LARGEST_FRACTION: u64 = 0xffff_ffff;
+
+#[total]
+pub fn next_base_fee(parent: &Header) -> Option<U256>
+    ensures some {
+        (next : _) → result ≡ Some next
+            → (fee : _) × (parent.now.base_fee ≡ Some fee) × (value fee < 2 ^ 63)
+              × (value next ≡ specs.eip1559_next_base_fee parent.now.gas_used parent.now.gas_limit (value fee) 8 2 % 2 ^ 64)
+    }
+    ensures none { result ≡ None → (fee : _) → parent.now.base_fee ≡ Some fee → 2 ^ 63 ≤ value fee }
+{
+    let fee = match parent.base_fee {
+        Some(fee) => fee,
+        None => return None,
+    };
+    if U256::from_u64(u64::MAX / 2).lt(fee) {
+        return None;
+    }
+    Some(U256::from_u64(calc_next_block_base_fee(parent.gas_used, parent.gas_limit, fee.low_u64(), BASE_FEE_PARAMS)))
+}
+
+#[total]
+pub fn blob_base_fee(excess: u64, fraction: u64) -> U256
+    ensures price { 0 < fraction → fraction < 2 ^ 32 → excess < 100 * fraction → specs.Exponential excess fraction (value result) }
+    ensures steep { 100 * fraction ≤ excess → value result ≡ 2 ^ 256 - 1 }
+{
+    if fraction == 0 || fraction > LARGEST_FRACTION || excess / fraction >= STEEPEST {
+        return U256::MAX;
+    }
+    let numerator = U256::from_u64(excess);
+    let mut sum = U256::from_u64(0);
+    let mut term = U256::from_u64(fraction);
+    let mut step: u64 = 1;
+    while !term.is_zero() {
+        sum = sum.add(term);
+        term = term.mul(numerator).div(U256::from_u128(fraction as u128 * step as u128));
+        step += 1;
+    }
+    sum.div(U256::from_u64(fraction))
+}
+
+#[total]
+fn below_reserve(fee: U256, price: U256) -> bool
+    ensures { result ≡ ltb (131072 * value price) (8192 * value fee) }
+{
+    let steps = fee.div(U256::from_u64(FEE_PER_BLOB_FEE));
+    price.lt(steps) || (price.eq(steps) && fee.low_u64() % FEE_PER_BLOB_FEE != 0)
+}
+
+#[total]
+pub(crate) fn excess_after(excess: u64, used: u64, fee: U256, params: &BlobParams, reserve: bool) -> Option<u64>
+    ensures {
+        specs.Usual (specs.blobs_in params.now) → value fee < 2 ^ 64
+            → specs.Exactly result (λ next. specs.NextExcess reserve (specs.blobs_in params.now) excess used (value fee) next)
+    }
+{
+    let target = params.target as u128 * BLOB_GAS as u128;
+    let sum = excess as u128 + used as u128;
+    if sum < target {
+        return Some(0);
+    }
+    if params.max < params.target || params.max == 0 {
+        return None;
+    }
+    let next = if reserve && below_reserve(fee, blob_base_fee(excess, params.fraction)) {
+        excess as u128 + used as u128 * (params.max - params.target) as u128 / params.max as u128
+    } else {
+        sum - target
+    };
+    if next <= u64::MAX as u128 { Some(next as u64) } else { None }
+}
+
+#[total]
+fn or_zero(field: Option<u64>) -> u64
+    ensures { result ≡ specs.or_zero field }
+{
+    match field {
+        Some(value) => value,
+        None => 0,
+    }
+}
+
+#[total]
+pub(crate) fn excess_below(parent: &Header, params: &BlobParams, reserve: bool) -> Option<u64>
+    ensures {
+        (fee : _) → parent.now.base_fee ≡ Some fee → value fee < 2 ^ 64 → specs.Usual (specs.blobs_in params.now)
+            → specs.Exactly result (λ next. specs.NextExcess reserve (specs.blobs_in params.now) (specs.or_zero parent.now.excess_blob_gas)
+                (specs.or_zero parent.now.blob_gas_used) (value fee) next)
+    }
+{
+    let fee = match parent.base_fee {
+        Some(fee) => fee,
+        None => U256::from_u64(0),
+    };
+    excess_after(or_zero(parent.excess_blob_gas), or_zero(parent.blob_gas_used), fee, params, reserve)
+}
+
+#[total]
+pub fn next_excess_blob_gas(parent: &Header, params: &BlobParams, reserve: bool) -> u64 {
+    match excess_below(parent, params, reserve) {
+        Some(next) => next,
+        None => u64::MAX,
+    }
+}

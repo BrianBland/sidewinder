@@ -3,17 +3,9 @@ use payload::Withdrawal;
 use rlp::Rlp;
 use types::Header;
 
+pub use crate::body::EthBlock;
+pub use crate::body::LARGEST_BLOCK;
 use crate::fault::BlockError;
-
-pub const LARGEST_BLOCK: usize = 8_388_608;
-
-pub struct EthBlock<'a> {
-    pub header: Header<'a>,
-    pub transactions: Vec<&'a [u8]>,
-    pub withdrawals: Vec<Withdrawal>,
-    pub ommers: usize,
-    pub size: usize,
-}
 
 fn malformed(_: rlp::Error) -> BlockError {
     BlockError::Encoding

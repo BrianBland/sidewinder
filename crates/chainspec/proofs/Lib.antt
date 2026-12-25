@@ -17,10 +17,12 @@ from Rattle.chainspec.crate.needs use
     denim-decode_base_time_calldata-returns-goal,
     denim-decode_base_time_calldata-returns-then-calldata-ne0-goal,
     denim-decode_base_time_calldata-returns-then-not-is_valid_timestamp_millis_part-goal,
-    denim-encode_base_time_calldata-returns-goal
+    denim-encode_base_time_calldata-returns-goal,
+    ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved-goal
 from Rattle.chainspec.specs use
     BASE_TIME_SET_SEL, all_zero, be_bytes_u16, be_bytes_u32, be_bytes_u64, be_nat, be_nat_go,
-    eip1559_next_base_fee, encode_jovian_spec
+    blobs_by_time, eip1559_next_base_fee, encode_jovian_spec
+from Rattle.chainspec.specs.Lemmas.Releases use leb-false, leb-true
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use
     at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
@@ -662,3 +664,29 @@ denim-base_time_source_hash_domain_preimage-loop-index-preserved known =
   (omega only (known.index.is, known.loop-index-test.is),
    p_head,
    grind only (known.index.is, lhs, rhs, known.loop-index.invariant.2))
+
+pub ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved {𝓁} : ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved-goal {𝓁}
+ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved known =
+    let inv = known.loop-at.invariant in
+    let xs = known.args.self.now.blobs in
+    let time = known.args.time in
+    let here : get_elem? xs known.loop-at.at ≡ Some known.element-value.value =
+        ap (λ xs. get_elem? xs known.loop-at.at) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let whole : blobs_by_time (cond (leb known.element-value.value.0 time) (Some known.element-value.value.1) known.loop-at.found) (drop (known.loop-at.at + 1) xs) time
+            ≡ blobs_by_time None xs time =
+        sym (ap (λ rest. blobs_by_time known.loop-at.found rest time) (drop_next xs known.loop-at.at here)) ∙ inv.1 in
+    let next : blobs_by_time known.if-deref-time.found (drop (known.loop-at.at + 1) xs) time ≡ blobs_by_time None xs time =
+        elim known.if-deref-time.branch [
+            inl way ↦
+              let again : get_elem? xs known.loop-at.at ≡ Some way.element-value-2.value =
+                  ap (λ xs. get_elem? xs known.loop-at.at) (sym way.deref-then-deref-time.ensures.value) ∙ way.element-value-2.is in
+              let same : known.element-value.value ≡ way.element-value-2.value = grind only (here, again) in
+              ap (λ found. blobs_by_time found (drop (known.loop-at.at + 1) xs) time)
+                  (way.found-is ∙ ap (λ x. Some x.1) (sym same)
+                    ∙ sym (ap (λ b. cond b (Some known.element-value.value.1) known.loop-at.found) (leb-true way.if-deref-time.is))) ∙ whole
+          | inr way ↦
+              ap (λ found. blobs_by_time found (drop (known.loop-at.at + 1) xs) time)
+                  (way.found-is ∙ sym (ap (λ b. cond b (Some known.element-value.value.1) known.loop-at.found) (leb-false way.if-deref-time.is))) ∙ whole
+          ] in
+    (omega (known.at.is, known.loop-at-test.is, known.len.ensures.value),
+     ap (λ at. blobs_by_time known.if-deref-time.found (drop at xs) time) known.at.is ∙ next)

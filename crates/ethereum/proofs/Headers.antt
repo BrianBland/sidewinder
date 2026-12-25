@@ -1,0 +1,148 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Headers ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bal.specs.Lemmas.Kinds use bytes-apart, bytes-same
+from Rattle.bal.specs.Lemmas.Tests use false-same, true-same
+from Rattle.chainspec.specs use eip1559_next_base_fee, includes
+from Rattle.chainspec.types use Osaka
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.ethereum.crate.contracts use header-NO_OMMERS-value
+from Rattle.ethereum.crate.needs use
+    header-child_fault-returns-clause-complete-goal,
+    header-child_fault-returns-clause-sound-goal,
+    header-child_fault-returns-else-clause-complete-goal,
+    header-child_fault-returns-then-not-same_hash-clause-complete-goal,
+    header-own_fault-returns-clause-sound-goal,
+    header-own_fault-returns-then-not-same_hash-clause-complete-goal
+from Rattle.ethereum.specs.Fees use NextExcess
+from Rattle.ethereum.specs.Headers use Exactly, blobs_in, or_zero
+from Rattle.ethereum.specs.Lemmas.Nexts use fee-fits, one-next
+from Rattle.keccak.specs use inject, keccak, permute, round
+from Rattle.rlp.specs use list, nil, rlp
+from Rattle.types.specs use amount, header_of
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use Bool, None, Option, Some, inl, inr, refl, ℕ, ◌%◌, ◌*◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use replicate
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The hash of the RLP of an empty list.
+no-ommers {𝓁} : header-NO_OMMERS-value {𝓁} ≡ keccak (rlp (list nil))
+unfolding keccak inject permute round replicate
+no-ommers = refl
+
+some-amount : (field : Option U256) (n : ℕ) → amount field ≡ Some n → (word : U256) × (field ≡ Some word) × (value word ≡ n)
+some-amount None n is = absurd (grind only is)
+some-amount (Some word) n is = (word, refl, grind only is)
+
+pub header-own_fault-returns-then-not-same_hash-clause-complete {𝓁} : header-own_fault-returns-then-not-same_hash-clause-complete-goal {𝓁}
+header-own_fault-returns-then-not-same_hash-clause-complete known sound =
+    absurd (bytes-apart known.args.header.now.ommers_hash (header-NO_OMMERS-value {𝓁})
+        (sym known.same_hash.ensures.value ∙ known.if-not-same_hash.is) (sound.ommers_hash ∙ sym (no-ommers {𝓁})))
+
+pub header-own_fault-returns-clause-sound {𝓁} : header-own_fault-returns-clause-sound-goal {𝓁}
+header-own_fault-returns-clause-sound known _ =
+    let header = known.args.header.now in
+    record {
+      shaped = known.shape_holds.ensures.value.0 known.if-not-shape_holds.is;
+      gas_limit = known.if-gas_limit-lt5000.is;
+      gas_used = known.if-gas_used-gas_limit.is;
+      extra_data = omega (known.len.ensures.value, known.if-len-gt32.is);
+      difficulty = true-same (sym known.is_zero.ensures.value ∙ known.if-not-is_zero.is);
+      nonce = sym known.from_be_bytes.ensures.value.1 ∙ ap (big_endian 8) known.if-from_be_bytes-ne0.is;
+      ommers_hash = bytes-same header.ommers_hash (header-NO_OMMERS-value {𝓁}) (sym known.same_hash.ensures.value ∙ known.if-not-same_hash.is) ∙ no-ommers {𝓁};
+      blob_gas = elim known.after-match-blob_gas_used.branch [
+          inl way ↦ omega (ap or_zero way.in-Some.is, way.mul.ensures.value, way.if-truncating_cast-mul.is)
+        | inr way ↦ omega (ap or_zero way.in-None.is)
+        ];
+    }
+
+pub header-child_fault-returns-then-not-same_hash-clause-complete {𝓁} : header-child_fault-returns-then-not-same_hash-clause-complete-goal {𝓁}
+header-child_fault-returns-then-not-same_hash-clause-complete known _ _ child =
+    absurd (bytes-apart known.args.header.now.parent_hash known.args.parent_hash.now
+        (sym known.same_hash.ensures.value ∙ known.if-not-same_hash.is) child.hash)
+
+pub header-child_fault-returns-else-clause-complete {𝓁} : header-child_fault-returns-else-clause-complete-goal {𝓁}
+header-child_fault-returns-else-clause-complete known _ small child =
+    let parent = known.args.parent.now in
+    let (fee, fee-is, fee-value) = some-amount parent.base_fee child.parent_fee child.parent_fee_is in
+    let low = small.fee child.parent_fee child.parent_fee_is in
+    let (price, price-is, price-value) = some-amount known.args.header.now.base_fee _ child.price in
+    elim known.not-in-Some.branch [
+        inl way ↦ absurd (omega (known.next_base_fee.ensures.none way.in-None.is fee fee-is, fee-value, low))
+      | inr (inl way) ↦ absurd (grind only (way.in-None-2.is, price-is))
+      | inr (inr way) ↦
+          let (other, other-is, _, next) = known.next_base_fee.ensures.some way.in-Some.field-0 way.in-Some.is in
+          let same : other ≡ fee = grind only (other-is, fee-is) in
+          let here : way.in-Some-2.field-0 ≡ price = grind only (way.in-Some-2.is, price-is) in
+          let fits = fee-fits parent.gas_used parent.gas_limit child.parent_fee small.gas low in
+          let there : value way.in-Some.field-0 ≡ eip1559_next_base_fee parent.gas_used parent.gas_limit child.parent_fee 8 2 =
+              next ∙ (ap (λ m. eip1559_next_base_fee parent.gas_used parent.gas_limit m 8 2 % 2 ^ 64) (ap value same ∙ fee-value) ∙ mod-eq_of_lt fits) in
+          absurd (false-same (sym way.eq.ensures.value ∙ way.if-eq.is) (ap value here ∙ (price-value ∙ sym there)))
+      ]
+
+pub header-child_fault-returns-clause-sound {𝓁} : header-child_fault-returns-clause-sound-goal {𝓁}
+header-child_fault-returns-clause-sound known usual gas none =
+    let parent = known.args.parent.now in
+    let header = known.args.header.now in
+    let blobs = blobs_in known.args.rules.now.blobs in
+    let osaka = includes known.args.rules.now.fork Osaka in
+    let (fee, fee-is, low, next) = known.next_base_fee.ensures.some known.in-Some.field-0 known.in-Some.is in
+    let price : value known.in-Some-2.field-0 ≡ eip1559_next_base_fee parent.gas_used parent.gas_limit (value fee) 8 2 =
+        true-same (sym known.eq.ensures.value ∙ known.if-eq.is) ∙ (next ∙ mod-eq_of_lt (fee-fits parent.gas_used parent.gas_limit (value fee) gas low)) in
+    let asked = known.excess_below.ensures.value fee fee-is (omega low) usual in
+    let Next : Bool → ℕ → Type 0 = λ reserve. NextExcess reserve blobs (or_zero parent.excess_blob_gas) (or_zero parent.blob_gas_used) (value fee) in
+    elim known.after-match-2.branch [
+        inl way ↦ record {
+          hash = bytes-same header.parent_hash known.args.parent_hash.now (sym known.same_hash.ensures.value ∙ known.if-not-same_hash.is);
+          later = known.if-timestamp-timestamp.is;
+          number = known.if-number-add.is;
+          lower = elim known.if-gas_limit-gas_limit.branch [
+              inl side ↦ omega (side.if-gas_limit-gas_limit.is, known.if-moved-reach.is, known.reach.is)
+            | inr side ↦ omega (side.moved-is, side.moved.is, known.if-moved-reach.is, known.reach.is, side.if-gas_limit-gas_limit.is)
+            ];
+          upper = elim known.if-gas_limit-gas_limit.branch [
+              inl side ↦ omega (side.moved-is, side.moved.is, known.if-moved-reach.is, known.reach.is, side.if-gas_limit-gas_limit.is)
+            | inr side ↦ omega (side.if-gas_limit-gas_limit.is, known.if-moved-reach.is, known.reach.is)
+            ];
+          parent_fee = value fee;
+          parent_fee_is = ap amount fee-is;
+          price = ap amount known.in-Some-2.is ∙ ap Some price;
+          next = way.in-Some-3.field-0;
+          next_is = subst (λ reserve. Next reserve way.in-Some-3.field-0) known.includes.ensures.value
+              (subst (λ it. Exactly it (Next known.includes.result)) way.in-Some-3.is asked);
+          excess = way.in-Some-4.is ∙ ap Some way.if.is;
+        }
+      | inr way ↦ absurd (grind only (none, way.value-is))
+      ]
+
+pub header-child_fault-returns-clause-complete {𝓁} : header-child_fault-returns-clause-complete-goal {𝓁}
+header-child_fault-returns-clause-complete known usual small child =
+    let parent = known.args.parent.now in
+    let header = known.args.header.now in
+    let blobs = blobs_in known.args.rules.now.blobs in
+    let osaka = includes known.args.rules.now.fork Osaka in
+    let (fee, fee-is, fee-value) = some-amount parent.base_fee child.parent_fee child.parent_fee_is in
+    let low = small.fee child.parent_fee child.parent_fee_is in
+    let Next : Bool → ℕ → ℕ → Type 0 = λ reserve fee. NextExcess reserve blobs (or_zero parent.excess_blob_gas) (or_zero parent.blob_gas_used) fee in
+    let asked : Exactly known.excess_below.result (Next osaka child.parent_fee) =
+        subst (λ fee. Exactly known.excess_below.result (Next osaka fee)) fee-value
+            (subst (λ reserve. Exactly known.excess_below.result (Next reserve (value fee))) known.includes.ensures.value
+                (known.excess_below.ensures.value fee fee-is (omega (fee-value, low)) usual)) in
+    elim known.after-match-2.branch [
+        inl way ↦ way.value-is
+      | inr way ↦
+          elim way.not-in-Some-2.branch [
+              inl it ↦
+                let far : 2 ^ 64 ≤ child.next = subst (λ r. Exactly r (Next osaka child.parent_fee)) it.in-None-3.is asked child.next child.next_is in
+                absurd (omega (far, known.ranges.header-excess_blob_gas-variants.Some child.next child.excess))
+            | inr (inl it) ↦ absurd (grind only (it.in-None-4.is, child.excess))
+            | inr (inr it) ↦
+                let there = subst (λ r. Exactly r (Next osaka child.parent_fee)) it.in-Some-3.is asked in
+                let same = one-next osaka blobs (or_zero parent.excess_blob_gas) (or_zero parent.blob_gas_used) child.parent_fee
+                    child.next it.in-Some-3.field-0 usual.fraction child.next_is there in
+                let mine : it.in-Some-4.field-0 ≡ child.next = grind only (it.in-Some-4.is, child.excess) in
+                absurd (it.if.is (mine ∙ same))
+            ]
+      ]

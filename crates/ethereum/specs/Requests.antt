@@ -1,0 +1,26 @@
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from RattleGenerated.Prelude use List, drop, length, take, ℕ, ◌+◌, ◌++◌, ◌≡◌
+
+-- EIP-6110: the data of a DepositEvent is the ABI encoding of five byte strings, whose places and sizes are fixed.
+abbrev pub word_at : List ℕ → ℕ → ℕ
+word_at bytes at = of_big_endian (take 32 (drop at bytes))
+
+pub record DepositEvent (bytes : List ℕ) : Type 0 where
+  pub size : length bytes ≡ 576
+  pub pubkey_offset : word_at bytes 0 ≡ 160
+  pub withdrawal_credentials_offset : word_at bytes 32 ≡ 256
+  pub amount_offset : word_at bytes 64 ≡ 320
+  pub signature_offset : word_at bytes 96 ≡ 384
+  pub index_offset : word_at bytes 128 ≡ 512
+  pub pubkey_size : word_at bytes 160 ≡ 48
+  pub withdrawal_credentials_size : word_at bytes 256 ≡ 32
+  pub amount_size : word_at bytes 320 ≡ 8
+  pub signature_size : word_at bytes 384 ≡ 96
+  pub index_size : word_at bytes 512 ≡ 8
+
+abbrev pub part : List ℕ → (from size : ℕ) → List ℕ
+part bytes from size = take size (drop from bytes)
+
+-- pubkey ++ withdrawal_credentials ++ amount ++ signature ++ index
+abbrev pub deposit_request : List ℕ → List ℕ
+deposit_request bytes = part bytes 192 48 ++ (part bytes 288 32 ++ (part bytes 352 8 ++ (part bytes 416 96 ++ part bytes 544 8)))
