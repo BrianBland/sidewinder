@@ -5,6 +5,7 @@ use crate::contest::{run_case, single};
 use crate::interpreter::Choice;
 use crate::types::{Bytecode, HaltReason, Spec};
 use crate::ExitStatus;
+use u256::U256;
 
 const CALLER: u8 = 0x33;
 const POP: u8 = 0x50;
@@ -145,4 +146,40 @@ fn every_handler_hands_over_without_growing_the_stack() {
             assert!(run.is_ok());
         }
     });
+}
+
+#[test]
+fn a_word_added_or_taken_carries_through_every_limb() {
+    let high = u64::MAX;
+    let values = [
+        [0, 0, 0, 0],
+        [1, 0, 0, 0],
+        [high, 0, 0, 0],
+        [high, high, 0, 0],
+        [high, high, high, 0],
+        [high; 4],
+        [0, 1, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 1],
+        [high - 6, high, 5, high],
+        [6, 0, high, 0],
+    ];
+    for word in [1u64, 7, high] {
+        let mut code = Vec::new();
+        for (tail, at) in [(&[0x01][..], 0u8), (&[0x90, 0x03], 0x20), (&[0x81, 0x01], 0x40)] {
+            code.extend_from_slice(&[0x5f, 0x35, 0x67]);
+            code.extend_from_slice(&word.to_be_bytes());
+            code.extend_from_slice(tail);
+            code.extend_from_slice(&[0x60, at, 0x52]);
+        }
+        code.extend_from_slice(&[0x60, 0x60, 0x5f, 0xf3]);
+        for limbs in values {
+            let value = U256(limbs);
+            let mut case = single(Spec::osaka(), code.clone(), 100_000);
+            case.input = value.to_be_bytes().to_vec();
+            let sum = value.add(U256::from_u64(word)).to_be_bytes();
+            let rest = value.sub(U256::from_u64(word)).to_be_bytes();
+            assert_eq!(run_case(&case, Choice::Engine, 0).output, [sum, rest, sum].concat(), "{limbs:x?} {word:x}");
+        }
+    }
 }

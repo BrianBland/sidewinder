@@ -180,6 +180,32 @@ unsafe fn add256(a: __m256i, b: __m256i) -> __m256i {
 }
 
 #[inline(always)]
+unsafe fn add_word(a: __m256i, b: u64) -> __m256i {
+    unsafe {
+        let sum = _mm256_add_epi64(a, from_u64(b));
+        if (_mm_cvtsi128_si64(_mm256_castsi256_si128(sum)) as u64) < b { ripple_up(sum) } else { sum }
+    }
+}
+
+#[inline(always)]
+unsafe fn sub_word(a: __m256i, b: u64) -> __m256i {
+    unsafe {
+        let difference = _mm256_sub_epi64(a, from_u64(b));
+        if (_mm_cvtsi128_si64(_mm256_castsi256_si128(a)) as u64) < b { ripple_down(difference) } else { difference }
+    }
+}
+
+#[cold]
+unsafe extern "C" fn ripple_up(sum: __m256i) -> __m256i {
+    unsafe { add256(sum, _mm256_setr_epi64x(0, 1, 0, 0)) }
+}
+
+#[cold]
+unsafe extern "C" fn ripple_down(difference: __m256i) -> __m256i {
+    unsafe { sub256(difference, _mm256_setr_epi64x(0, 1, 0, 0)) }
+}
+
+#[inline(always)]
 unsafe fn sub256(a: __m256i, b: __m256i) -> __m256i {
     unsafe {
         let diff = _mm256_sub_epi64(a, b);
@@ -1315,7 +1341,7 @@ unsafe extern "C" fn op_add_imm(
     tos: __m256i,
 ) {
     unsafe {
-        next!(ctx, ip, sp, gas, base, add256(tos, from_u64((*ip).imm)));
+        next!(ctx, ip, sp, gas, base, add_word(tos, (*ip).imm));
     }
 }
 
@@ -1328,7 +1354,7 @@ unsafe extern "C" fn op_sub_imm(
     tos: __m256i,
 ) {
     unsafe {
-        next!(ctx, ip, sp, gas, base, sub256(tos, from_u64((*ip).imm)));
+        next!(ctx, ip, sp, gas, base, sub_word(tos, (*ip).imm));
     }
 }
 
@@ -1623,7 +1649,7 @@ unsafe extern "C" fn op_push_dup_add<const N: usize>(
     unsafe {
         let a = if N == 1 { tos } else { load(sp.sub(N)) };
         store(sp.sub(1), tos);
-        next!(ctx, ip, sp.add(1), gas, base, add256(a, from_u64((*ip).imm)));
+        next!(ctx, ip, sp.add(1), gas, base, add_word(a, (*ip).imm));
     }
 }
 
