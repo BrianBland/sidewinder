@@ -129,7 +129,7 @@ impl PoolSide {
             extra_data: options.extra_data,
             gas_target: options.gas_limit,
             least_tip: options.limits.least_tip,
-            nice: BUILD_NICE,
+            worker_starts: || drop(sysraw::thread::set_nice(0, BUILD_NICE)),
             render,
         };
         let maker = Maker::start(settings, door.clone(), natives).map_err(|error| format!("build thread {}", error))?;

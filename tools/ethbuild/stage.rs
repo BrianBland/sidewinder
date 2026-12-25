@@ -106,7 +106,7 @@ impl Stage {
         let mut crowd = Crowd::new(seed, people, copies, mood);
         crowd.with_cells = era != Era::Prague;
         let door = door_of(&chain);
-        let settings = Settings { config: chain.config, workers, slot_seconds: 12, extra_data: b"sample".to_vec(), gas_target: None, least_tip: 0, nice: 0, render: |_| Vec::new() };
+        let settings = Settings { config: chain.config, workers, slot_seconds: 12, extra_data: b"sample".to_vec(), gas_target: None, least_tip: 0, worker_starts: || (), render: |_| Vec::new() };
         let maker = Maker::start(settings, door.clone(), NoNatives).expect("threads");
         let stage = Stage { era, chain, crowd, door, maker, turn: 0 };
         stage.follow(&World::default(), Vec::new());

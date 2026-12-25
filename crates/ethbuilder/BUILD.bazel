@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "ethbuilder",
+    const_eval = True,
     deps = [
         "@rattle//library/std",
         "//crates/bal",
@@ -16,7 +17,6 @@ rattle_library(
         "//crates/payload",
         "//crates/rlp",
         "//crates/sched",
-        "//crates/sysraw",
         "//crates/trie",
         "//crates/txpool",
         "//crates/types",

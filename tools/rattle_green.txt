@@ -20,7 +20,9 @@ eest
 elnet
 engine
 enr
+ethbuilder
 ethereum
+ethsim
 ethwire
 evm
 evmbench
@@ -85,6 +87,7 @@ step
 sys
 sysraw
 trie
+txpool
 types
 u256
 uring

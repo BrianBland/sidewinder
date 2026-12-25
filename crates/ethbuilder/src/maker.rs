@@ -59,7 +59,7 @@ pub struct Settings {
     pub extra_data: Vec<u8>,
     pub gas_target: Option<u64>,
     pub least_tip: u128,
-    pub nice: i32,
+    pub worker_starts: fn(),
     pub render: fn(&Built) -> Vec<u8>,
 }
 
@@ -304,7 +304,7 @@ impl<G: Ground, N: NativeSet> Inner<G, N> {
     }
 
     fn crew(&self) {
-        let _ = sysraw::thread::set_nice(0, self.settings.nice);
+        (self.settings.worker_starts)();
         loop {
             let task = {
                 let mut tasks = held(&self.tasks);
