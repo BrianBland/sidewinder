@@ -116,6 +116,10 @@ impl BlockChanges {
         BlockChanges { accounts: diff.accounts, destroyed: diff.destroyed, code }
     }
 
+    pub fn touched(&self) -> Vec<Address> {
+        self.destroyed.iter().copied().chain(self.accounts.iter().map(|account| account.address)).collect()
+    }
+
     pub fn bytes(&self) -> usize {
         let mut total = self.destroyed.len() * size_of::<Address>() + self.accounts.len() * size_of::<AccountDiff>();
         for account in self.accounts.iter() {
@@ -140,6 +144,10 @@ fn info_of(value: &AccountValue) -> AccountInfo {
 impl UndoneChanges {
     pub fn new() -> UndoneChanges {
         UndoneChanges { accounts: Vec::new(), slots: Vec::new() }
+    }
+
+    pub fn touched(&self) -> Vec<B256> {
+        self.accounts.iter().map(|(key, _)| *key).collect()
     }
 
     pub fn add(&mut self, changes: &ChangeSet) {
@@ -643,12 +651,15 @@ impl TailReader {
     }
 
     pub fn prove<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, lookout: &Lookout, state_root: &B256, address: &Address, slots: &[B256], latest: &L, rest: &R) -> Result<AccountProof, Fault> {
-        let key = keccak::keccak256_20(address);
-        let trunk = lookout.climb(lookout.accounts(), state_root, &key, &mut Trodden::new()).ok_or(Fault::Moved)?;
-        let slot_keys: Vec<B256> = slots.iter().map(keccak::keccak256_32).collect();
-        let place = lookout.storage(&key);
+        let keys: Vec<B256> = slots.iter().map(keccak::keccak256_32).collect();
+        self.prove_hashed(view, lookout, state_root, &keccak::keccak256_20(address), keys.as_slice(), latest, rest)
+    }
+
+    pub fn prove_hashed<L: Fn() -> Arc<CheckpointState>, R: Fn()>(&self, view: &View, lookout: &Lookout, state_root: &B256, key: &B256, slot_keys: &[B256], latest: &L, rest: &R) -> Result<AccountProof, Fault> {
+        let trunk = lookout.climb(lookout.accounts(), state_root, key, &mut Trodden::new()).ok_or(Fault::Moved)?;
+        let place = lookout.storage(key);
         let claimed = place.as_ref().map(|place| lookout.root(place));
-        let mut climbs: Vec<Climb> = Vec::with_capacity(slots.len());
+        let mut climbs: Vec<Climb> = Vec::with_capacity(slot_keys.len());
         let mut trodden = Trodden::new();
         if let Some(root) = &claimed {
             for slot in slot_keys.iter() {
@@ -656,11 +667,11 @@ impl TailReader {
             }
         }
         let mut nodes = trunk.nodes;
-        let Some(hang) = trunk.hang else { return Ok(AccountProof::absent(nodes, slots.len())) };
+        let Some(hang) = trunk.hang else { return Ok(AccountProof::absent(nodes, slot_keys.len())) };
         let accounts = self.accounts_under(view, lookout, &range_of(&hang), &BTreeMap::new(), latest, rest)?;
-        let account = accounts.get(&key).copied();
-        account_twig(&accounts, &hang).ok_or(Fault::Moved)?.collect(&key, &mut nodes);
-        let Some(account) = account else { return Ok(AccountProof::absent(nodes, slots.len())) };
+        let account = accounts.get(key).copied();
+        account_twig(&accounts, &hang).ok_or(Fault::Moved)?.collect(key, &mut nodes);
+        let Some(account) = account else { return Ok(AccountProof::absent(nodes, slot_keys.len())) };
         if claimed.is_some_and(|root| root != account.storage_root) {
             return Err(Fault::Moved);
         }
@@ -670,8 +681,8 @@ impl TailReader {
             }
         }
         let hangs = hangs_of(climbs.as_slice());
-        let found = self.slots_under(view, &key, &hangs, latest, rest)?;
-        let slots = slot_proofs(climbs, slot_keys.as_slice(), &hangs, found, rest)?;
+        let found = self.slots_under(view, key, &hangs, latest, rest)?;
+        let slots = slot_proofs(climbs, slot_keys, &hangs, found, rest)?;
         Ok(AccountProof { account: Some(account), nodes, slots })
     }
 }
