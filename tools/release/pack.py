@@ -18,6 +18,7 @@ import packed
 PLAIN = [
     ("sidewinder", "sidewinder"),
     ("tools/node/launch.py", "tools/node/launch.py"),
+    ("tools/node/l1_launch.py", "tools/node/l1_launch.py"),
     ("tools/node/packed.py", "tools/node/packed.py"),
     ("tools/node/preflight.py", "tools/node/preflight.py"),
     ("tools/node/run.py", "tools/node/run.py"),

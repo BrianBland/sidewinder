@@ -138,9 +138,69 @@ def resident_mb(pid):
     return 0
 
 
+class EthereumStatus:
+    def __init__(self):
+        self.head = None
+        self.fields = {}
+        self.syncing = None
+        self.halted = None
+        self.stopping = False
+        self.last_error = None
+        self.events = []
+
+    def take(self, line):
+        kind, parts = line[:2], line.rstrip("\n").split("\t")
+        if kind == "T\t":
+            self.fields = fields_of(line)
+            if self.fields.get("head", "").isdigit():
+                self.head = int(self.fields["head"])
+        elif kind == "Y\t":
+            self.syncing = " ".join(part.replace("=", " ") for part in parts[1:])
+        elif kind == "E\t":
+            self.last_error = " ".join(parts[1:])
+            self.events.append("error: " + self.last_error)
+        elif kind == "F\t":
+            head = fields_of(line).get("head", "")
+            self.head = int(head) if head.isdigit() else self.head
+        elif kind == "I\t":
+            if parts[1] == "ready":
+                self.events.append("state on disk is at block %s" % grouped(parts[2]))
+                self.head, self.syncing = int(parts[2]), None
+            elif parts[1] == "light_client":
+                self.events.append("light client: " + " ".join(parts[2:]))
+            elif parts[1] == "stopping":
+                self.stopping = True
+
+    def line(self, memory_mb):
+        clock, fields = time.strftime("%H:%M:%S"), self.fields
+        if self.syncing:
+            text = "%s  snap sync: %s" % (clock, self.syncing)
+        elif self.head is None:
+            return "%s  starting" % clock
+        else:
+            text = "%s  block %s" % (clock, grouped(self.head))
+            age = int(time.time()) - int(fields.get("time") or 0)
+            if fields.get("syncing") == "1":
+                text += "  fetching the blocks up to the confirmed head"
+            elif 0 <= age < 100:
+                text += "  at the tip, %d s after its slot" % age
+            elif fields.get("beacon_peers") == "0":
+                text += "  looking for beacon peers"
+            else:
+                text += "  waiting for a confirmed head"
+            text += "  peers %s+%s" % (fields.get("peers", "0"), fields.get("beacon_peers", "0"))
+            if fields.get("finalized", "-").isdigit():
+                text += "  finalized %s" % grouped(fields["finalized"])
+        if memory_mb:
+            text += "  memory %.1f GB" % (memory_mb / 1024)
+        return text
+
+
 class Readable:
-    def __init__(self, every):
-        self.status = Status()
+    beats = ("P\t",)
+
+    def __init__(self, every, status=None):
+        self.status = status or Status()
         self.every = every
         self.shown = 0.0
         self.words = []
@@ -164,7 +224,7 @@ class Readable:
             out.write(time.strftime("%H:%M:%S") + "  " + event + "\n")
         del self.status.events[:]
         now = time.monotonic()
-        if line.startswith("P\t") and now - self.shown >= self.every and not self.hushed:
+        if line.startswith(self.beats) and now - self.shown >= self.every and not self.hushed:
             self.shown = now
             out.write(self.status.line(resident_mb(pid)) + "\n")
         out.flush()
@@ -197,3 +257,10 @@ class Readable:
             out.write("  " + line.rstrip("\n")[:300] + "\n")
         out.write("The next start resumes from the last checkpoint on disk. Full log: %s\n" % log.path)
         return 1
+
+
+class ReadableEthereum(Readable):
+    beats = ("T\t", "Y\t")
+
+    def __init__(self, every):
+        super().__init__(every, EthereumStatus())

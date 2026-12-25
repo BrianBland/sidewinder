@@ -127,6 +127,7 @@ def mount_of(place):
 
 OK, WARN, FAIL = "ok", "warn", "FAIL"
 TOPS_TODAY_GB = 20
+STATE_GB = {"ethereum": 600, "sepolia": 300, "hoodi": 100}
 
 
 def preflight(datadir, network, machine, binary=None):
@@ -197,6 +198,8 @@ def preflight(datadir, network, machine, binary=None):
             say(FAIL, "disk", "%s: cannot open a file for direct I/O (%s). Put --datadir on ext4 or xfs on a local disk, not tmpfs or a network share." % (place, refusal))
         elif free < 20:
             say(FAIL, "disk", "%.0f GB free in %s: too little to begin. Free space or choose another --datadir." % (free, place))
+        elif free < STATE_GB.get(network, 0) and network != "base-mainnet":
+            say(WARN, "disk", "%.0f GB free in %s: plan for %d GB for %s, its history and the blobs." % (free, place, STATE_GB[network], network))
         elif free < 2000 and network == "base-mainnet":
             say(WARN, "disk", "%.0f GB free in %s: enough to begin, not for all of Base mainnet. Its state at block 72 million takes 1.4 TB in our store; plan for 2 TB of NVMe." % (free, place))
         else:

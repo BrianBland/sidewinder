@@ -19,6 +19,7 @@ GENESIS_SHA256 = {
     "base-mainnet": "3f4917647eee22e360cfba6bf04ee881019047391e0b3f2dc41a1ccaf89d606e",
     "base-sepolia": "32013d869d58f2a7c67c6e355c813584c13ff84d3021e582205e09d74bb8b741",
 }
+NETWORKS = ["base-mainnet", "base-sepolia", "ethereum", "sepolia", "hoodi"]
 FOREVER_SECONDS = 315_360_000
 FOREVER_BLOCKS = 1 << 40
 LOG_LIMIT = 256 << 20
@@ -27,7 +28,11 @@ USAGE = """usage: ./sidewinder <command> [flags]
   run     start the node: a packed release runs its own binary, a source checkout builds one with cargo first
             --datadir DIR                      sync from the genesis block over public peers, then follow the chain
             --network base-mainnet|base-sepolia   which chain (default base-mainnet)
-            --l1 URL --l1-beacon URL           also derive the chain from Ethereum L1 (base-mainnet only)
+            --network ethereum|sepolia|hoodi   an Ethereum node instead (docs/ETHEREUM.md)
+            --with-l1                          run Base and the Ethereum node that it derives its chain from, two processes
+            --l1 URL --l1-beacon URL           derive the chain from an Ethereum node that runs already
+            --checkpoint ROOT[,ROOT]           Ethereum, --with-l1: root of a finalized beacon block that you trust
+            --l1-flags "FLAGS"                 --with-l1: more flags for the Ethereum node
             --coil S --overlay O --roots R     start from an imported snapshot instead (docs/NODE.md)
             --rpc-listen 8545                  answer JSON-RPC on this machine (docs/RPC.md)
             --metrics 9100                     serve metrics for Prometheus on this machine (docs/METRICS.md)
@@ -36,6 +41,7 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --build                            build from source even where a packed binary lies beside this file
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here
   check   look at this machine and say what would stop the node, and which binary would run    [--datadir DIR]
+            --network NAME, --with-l1          the same as for run
   build   build the node from source and print the path of the binary
   import    turn the state in a reth database into a snapshot     (./sidewinder import --help)
   frontier  build the state-root frontier of a snapshot           (./sidewinder frontier --help)
@@ -228,8 +234,9 @@ def lock(datadir):
     return handle
 
 
-def machine(rpc=False):
+def machine(rpc=False, share=None):
     memory, bounded = total_memory()
+    memory = share(memory) if share else memory
     cores = core_count()
     return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc)}
 
@@ -354,7 +361,10 @@ def refuse_platform():
 def run_parser():
     parser = argparse.ArgumentParser(prog="sidewinder run", allow_abbrev=False, add_help=False)
     parser.add_argument("--datadir", default="")
-    parser.add_argument("--network", default="base-mainnet", choices=sorted(GENESIS_SHA256))
+    parser.add_argument("--network", default="base-mainnet", choices=NETWORKS)
+    parser.add_argument("--with-l1", action="store_true")
+    parser.add_argument("--l1-flags", default="")
+    parser.add_argument("--checkpoint", default="")
     parser.add_argument("--coil", default="")
     parser.add_argument("--overlay", default="")
     parser.add_argument("--roots", default="")
@@ -396,7 +406,7 @@ def binary_choice(wants_build, target_cpu):
     return packed.choose(root, release, preflight.cpu_flags(), packed.libc_version())
 
 
-def plan_run(argv, run):
+def plan_run(argv, run, share=None):
     own, rest = run_parser().parse_known_args(argv)
     if own.help:
         print(USAGE)
@@ -406,7 +416,8 @@ def plan_run(argv, run):
         sys.exit("sidewinder: --coil needs --overlay and --roots (docs/NODE.md, Snapshots)")
     if not snapshot and not own.datadir and not own.build_only:
         sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
-    flags = default_flags(machine(serves(rest))["sizes"])
+    given = machine(serves(rest), share)
+    flags = default_flags(given["sizes"]) + (["--memory-mb", str(given["memory"] >> 20)] if share else [])
     if "--until" not in rest and "--engine-port" not in rest:
         flags.append("--follow")
     flags += ["--network", own.network, "--work", own.work]
@@ -423,10 +434,86 @@ def plan_run(argv, run):
     return own, args, home, snapshot
 
 
+def driver_of(own, run):
+    choice = {"given": os.path.expanduser(own.driver)} if own.driver else binary_choice(own.build, own.target_cpu)
+    if "refusal" in choice:
+        sys.exit("sidewinder: " + choice["refusal"])
+    if "path" in choice:
+        sys.stdout.write("using the packed %s binary of commit %s (%s)\n" % (choice["level"], choice["commit"], choice["why"]))
+    return choice
+
+
+def checked(own, places):
+    if own.no_check:
+        return
+    import preflight
+    if not all([preflight.report(preflight.preflight(*place)) for place in places]):
+        sys.exit("sidewinder: not starting. Fix the lines marked FAIL, or pass --no-check to try anyway.")
+
+
+def with_checkpoint(own):
+    if own.checkpoint:
+        own.l1_flags += " --checkpoint " + own.checkpoint
+
+
+def run_ethereum(own, rest, run):
+    import l1_launch
+    if not own.datadir:
+        sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
+    with_checkpoint(own)
+    home = os.path.abspath(os.path.expanduser(own.datadir))
+    given, choice = machine(True), driver_of(own, run)
+    checked(own, [(home, own.network, given, choice)])
+    held = l1_launch.prepare(home, own.network)
+    driver = choice.get("path") or choice.get("given") or build(run, own.work, own.target_cpu)
+    raise_open_files()
+    log = Log(own.log or os.path.join(home, "sidewinder.log"))
+    sys.stdout.write("starting %s in %s. Everything the node prints goes to %s\n" % (own.network, home, log.path))
+    sys.stdout.flush()
+    code = l1_launch.run_alone(own, rest, driver, home, log, given)
+    log.close()
+    held.close()
+    return code
+
+
+def run_with_l1(own, argv, run):
+    import l1_launch
+    if own.network not in l1_launch.L1_OF or own.coil or not own.datadir:
+        sys.exit("sidewinder: --with-l1 needs --datadir DIR and --network base-mainnet or base-sepolia")
+    with_checkpoint(own)
+    share = lambda which: lambda memory: l1_launch.shares(memory)[which]
+    homes, choice = l1_launch.homes(own.datadir, own.network), driver_of(own, run)
+    given = machine(True, share(1))
+    checked(own, [(homes[0], own.network, machine(serves(argv), share(0)), choice), (homes[1], l1_launch.L1_OF[own.network], given, choice)])
+    held = [l1_launch.prepare(homes[0], own.network), l1_launch.prepare(homes[1], l1_launch.L1_OF[own.network])]
+    own, args, home, _ = plan_run(argv + ["--datadir", homes[0]], run, share(0))
+    with_checkpoint(own)
+    if args.l1:
+        sys.exit("sidewinder: --with-l1 brings its own L1. Leave --l1 and --l1-beacon out, or --with-l1.")
+    args.genesis = own.genesis or genesis_file(own.network, home)
+    driver = choice.get("path") or choice.get("given") or build(run, own.work, own.target_cpu)
+    raise_open_files()
+    command, _, _ = run.plan(args, driver)
+    sys.stdout.write("starting %s in %s and %s in %s. Each writes everything it prints to sidewinder.log in its directory\n" % (own.network, homes[0], l1_launch.L1_OF[own.network], homes[1]))
+    sys.stdout.flush()
+    code = l1_launch.run_pair(own, command, driver, homes[1], given, lambda name: Log(os.path.join(homes[name == "ethereum"], "sidewinder.log")))
+    for handle in held:
+        handle.close()
+    return code
+
+
 def command_run(argv):
     refuse_platform()
     sys.path.insert(0, here)
     import run
+    asked, rest = run_parser().parse_known_args(argv)
+    if not asked.help and not asked.build_only:
+        if asked.with_l1:
+            return run_with_l1(asked, argv, run)
+        if asked.network not in GENESIS_SHA256:
+            return run_ethereum(asked, rest, run)
+        if asked.checkpoint or asked.l1_flags:
+            sys.exit("sidewinder: --checkpoint and --l1-flags belong to an Ethereum node: --network ethereum, or --with-l1")
     own, args, home, snapshot = plan_run(argv, run)
     choice = {"given": os.path.expanduser(own.driver)} if own.driver else binary_choice(own.build or own.build_only, own.target_cpu)
     if own.build_only:
@@ -473,12 +560,23 @@ def command_check(argv):
     import preflight
     parser = argparse.ArgumentParser(prog="sidewinder check", allow_abbrev=False)
     parser.add_argument("--datadir", default=".")
-    parser.add_argument("--network", default="base-mainnet", choices=sorted(GENESIS_SHA256))
+    parser.add_argument("--network", default="base-mainnet", choices=NETWORKS)
+    parser.add_argument("--with-l1", action="store_true")
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--target-cpu", default=os.environ.get("SW_TARGET_CPU", "native"))
     args = parser.parse_args(argv)
     choice = binary_choice(args.build, args.target_cpu)
-    return 0 if preflight.report(preflight.preflight(os.path.expanduser(args.datadir), args.network, machine(), choice)) else 1
+    place = os.path.expanduser(args.datadir)
+    if not args.with_l1:
+        return 0 if preflight.report(preflight.preflight(place, args.network, machine(), choice)) else 1
+    import l1_launch
+    if args.network not in l1_launch.L1_OF:
+        sys.exit("sidewinder: --with-l1 needs --network base-mainnet or base-sepolia")
+    good = True
+    for which, network in enumerate((args.network, l1_launch.L1_OF[args.network])):
+        print("%s, with its share of this machine's memory:" % network)
+        good &= preflight.report(preflight.preflight(place, network, machine(which == 1, lambda memory: l1_launch.shares(memory)[which]), choice))
+    return 0 if good else 1
 
 
 def command_tool(script, argv):
