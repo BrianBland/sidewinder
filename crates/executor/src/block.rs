@@ -34,7 +34,7 @@ use crate::ending::pay_later;
 use crate::posting::commit_run;
 use crate::posting::Left;
 use crate::holding::guards_hold;
-use crate::speculative::capture_writes;
+use crate::capturing::capture_writes;
 use crate::holding::reads_hold_checked;
 use crate::speculative::trail_changes;
 use crate::speculative::AccountWrite;

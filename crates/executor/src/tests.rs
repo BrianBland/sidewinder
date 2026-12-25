@@ -433,7 +433,7 @@ fn a_touched_account_that_was_never_there_leaves_no_write() {
         seen.sort();
         seen
     };
-    let captured = crate::speculative::capture_writes(&journal, &mut Vec::new(), None);
+    let captured = crate::capture_writes(&journal, &mut Vec::new(), None);
     assert_eq!(seen(&captured), [(emptied, true), (made, true)]);
     assert_eq!(seen(&crate::speculative::trail_changes(&journal).writes), [(emptied, false), (made, true)]);
 }

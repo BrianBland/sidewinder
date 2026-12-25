@@ -1,0 +1,113 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Capturing ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.executor.specs.Lemmas.Fitting use faithful_all
+from Rattle.evm.specs use from_option, gather
+from Rattle.evm.specs.Lemmas.Balances use word_small
+from Rattle.evm.specs.Lemmas.Leaving use gather_done, gather_step
+from Rattle.executor.crate.needs use
+    capturing-changed_slots-loop-at-preserved-goal, capturing-changed_slots-returns-goal, capturing-info_then-returns-clause-small-goal,
+    capturing-info_now-returns-clause-small-goal, capturing-balance_out-returns-then-not-balance_observed-goal, capturing-capture-loop-index-preserved-goal,
+    capturing-capture-returns-goal, capturing-capture_writes-returns-clause-plain-goal,
+    capturing-capture_writes-returns-clause-faithful-goal
+from Rattle.executor.specs use Balanced, Captured, Faithful, amounts, balance_seen, is_credit, word_out
+from Rattle.executor.specs.Lemmas.Capturing use amounts_push, captured_next, captured_done, captured_plain
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.u256.specs use value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+from std.List use append-nil
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub capturing-changed_slots-loop-at-preserved {𝓁} : capturing-changed_slots-loop-at-preserved-goal {𝓁}
+capturing-changed_slots-loop-at-preserved known =
+    let s = known.element-value.value in
+    let grown : known.if-not-same_word.storage ≡ known.loop-at.storage ++ word_out s =
+      elim known.if-not-same_word.branch [
+        inl way ↦
+          way.storage-is ∙ way.push.ensures.value
+            ∙ ap (λ idle. known.loop-at.storage ++ cond idle [] [ record { key = s.key; value = s.present; start = Some s.db_value; from_base = s.from_base } ])
+                (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
+        | inr way ↦
+          way.storage-is ∙ sym (append-nil known.loop-at.storage)
+            ∙ ap (λ idle. known.loop-at.storage ++ cond idle [] [ record { key = s.key; value = s.present; start = Some s.db_value; from_base = s.from_base } ])
+                (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
+      ] in
+    gather_step word_out known.loop-at.at known.at.result known.fields_of-account.slots s known.loop-at.storage
+      known.if-not-same_word.storage (sym (ap (λ l. get_elem? l known.loop-at.at) known.deref.ensures.value) ∙ known.element-value.is) known.loop-at.invariant grown known.at.is
+
+pub capturing-changed_slots-returns {𝓁} : capturing-changed_slots-returns-goal {𝓁}
+capturing-changed_slots-returns known =
+    gather_done word_out known.loop-at.at known.fields_of-account.slots known.loop-at.storage
+        (grind only (known.loop-at-test.is, known.len.ensures.value)) known.loop-at.invariant
+      ∙ ap (λ a. gather word_out a.slots) (sym known.fields_of-account.is)
+
+pub capturing-info_then-returns-clause-small {𝓁} : capturing-info_then-returns-clause-small-goal {𝓁}
+capturing-info_then-returns-clause-small known =
+    word_small known.match-db_info.value.balance known.ranges-match-db_info.value-balance-field-0-length known.ranges-match-db_info.value-balance-field-0-items
+
+pub capturing-info_now-returns-clause-small {𝓁} : capturing-info_now-returns-clause-small-goal {𝓁}
+capturing-info_now-returns-clause-small known =
+    word_small known.if-exists.value.balance known.ranges-if-exists.value-balance-field-0-length known.ranges-if-exists.value-balance-field-0-items
+
+pub capturing-balance_out-returns-then-not-balance_observed {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-balance_out-returns-then-not-balance_observed-goal {𝓁}
+capturing-balance_out-returns-then-not-balance_observed generics known there =
+    let aside = known.args.aside in
+    let a = known.args.account.now in
+    let test : aside && is_credit (balance_seen known.args.journal.now.reads a) a.exists (value known.args.before) (value known.args.after) ≡ true =
+      elim known.after-if-gt.branch [
+          inl way ↦ grind only (known.if-aside.is, way.if-gt.is, known.gt.ensures.value)
+        | inr way ↦
+          let seen = way.balance_observed.ensures.value a there in
+          let there_is : a.exists ≡ true = ap (λ a. a.exists) known.fields_of-account.is ∙ way.if-exists.is in
+          grind only (known.if-aside.is, way.if-gt.is, known.gt.ensures.value, way.if-lt.is, way.lt.ensures.value, there_is, way.if-not-balance_observed.is, seen)
+      ] in
+    subst (λ b. Balanced b a.address known.args.before known.args.after known.args.credits.old known.args.credits.new None) (sym test)
+      (refl, amounts_push known.args.credits.old known.args.credits.new a.address known.sub.result
+        ((value known.args.after + 2 ^ 256 - value known.args.before) % 2 ^ 256)
+        (known.push.ensures.value ∙ ap (λ it. known.args.credits.old ++ [ (it.address, known.sub.result) ]) (sym known.fields_of-account.is)) known.sub.ensures.value)
+
+pub capturing-capture-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture-loop-index-preserved-goal {𝓁}
+capturing-capture-loop-index-preserved generics known =
+    let all = known.args.journal.now.world.accounts in
+    let n = known.loop-index.index in
+    let here = has_some all n (grind only (known.loop-index-test.is, known.account_count.ensures.count)) in
+    let grown : known.after-match-capture_account.writes ≡ known.loop-index.writes ++ from_option known.capture_account.result =
+      elim known.after-match-capture_account.branch [
+          inl way ↦ way.writes-is ∙ way.push.ensures.value ∙ ap (λ o. known.loop-index.writes ++ from_option o) (sym way.in-Some.is)
+        | inr way ↦ way.writes-is ∙ sym (append-nil known.loop-index.writes) ∙ ap (λ o. known.loop-index.writes ++ from_option o) (sym way.in-None.is)
+      ] in
+    captured_next known.args.aside known.args.journal.now.reads all n known.index.result here.0 here.1 known.index.is known.loop-index.invariant
+      (known.capture_account.ensures.value here.0 here.1) grown
+
+pub capturing-capture-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture-returns-goal {𝓁}
+capturing-capture-returns generics known =
+    captured_done known.args.aside known.args.journal.now.reads known.args.journal.now.world.accounts known.loop-index.index
+      (grind only (known.loop-index-test.is, known.account_count.ensures.count)) (sym known.end-codes) (sym known.end-credits) known.loop-index.invariant
+
+pub capturing-capture_writes-returns-clause-plain {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture_writes-returns-clause-plain-goal {𝓁}
+capturing-capture_writes-returns-clause-plain generics known none =
+    elim known.match-credits.branch [
+        inl way ↦ absurd (grind only (none, way.in-Some.is))
+      | inr way ↦ subst (Captured false known.args.journal.now.reads known.args.journal.now.world.accounts known.args.codes.old known.args.codes.new [] []) (sym way.value-is)
+          (captured_plain known.args.journal.now.reads known.args.journal.now.world.accounts way.capture-in-None.ensures.value)
+    ]
+
+pub capturing-capture_writes-returns-clause-faithful {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture_writes-returns-clause-faithful-goal {𝓁}
+capturing-capture_writes-returns-clause-faithful generics known base no_codes over =
+    elim known.match-credits.branch [
+        inl way ↦ (λ none. absurd (grind only (none, way.in-Some.is)), λ paid some no_credits.
+          let same_ : way.in-Some.field-0 ≡ paid = some-injective _ _ (sym way.in-Some.is ∙ some) in
+          subst (Faithful base known.args.journal.now.world known.args.codes.new paid.new) (sym way.value-is)
+            (subst (λ p. Faithful base known.args.journal.now.world known.args.codes.new p.new way.capture.result) same_
+              (faithful_all true known.args.journal.now.reads known.args.journal.now.world way.capture.ensures.value no_codes
+                (ap (λ p. p.old) same_ ∙ no_credits) base over)))
+      | inr way ↦ (λ _.
+          subst (Faithful base known.args.journal.now.world known.args.codes.new []) (sym way.value-is)
+            (faithful_all false known.args.journal.now.reads known.args.journal.now.world
+              (captured_plain known.args.journal.now.reads known.args.journal.now.world.accounts way.capture-in-None.ensures.value) no_codes refl
+              base over), λ _ some. absurd (grind only (way.in-None.is, some)))
+    ]

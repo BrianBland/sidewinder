@@ -1,0 +1,154 @@
+pub from Rattle.evm.specs use Apart, slot_name
+from Rattle.evm.specs use
+    Account, AccountsApart, Base, Bytecode, Grounded, Uncoded, World, balance_told, coded, diff_of, empty_info, from_option, gather, info_after, info_or_empty, is_nil,
+    is_none, is_some, new_world, record_of, same, text, word_after, zero_word
+from Rattle.evm.types use journal-ReadSet as ReadSet, journal-Slot as Slot, types-AccountInfo as AccountInfo
+from Rattle.executor.specs.Holding use eq_list
+from Rattle.executor.specs.Posting use Books, Neat, Once, Opens, Right, Sound, Supplied, all_left, books, leave, sheet_in
+from Rattle.executor.types use speculative-AccountWrite as AccountWrite, speculative-SlotWrite as SlotWrite
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, not, true, ℕ, ◌%◌, ◌<◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?
+from std.List use map
+
+-- What a run did, as the difference between its journal and the state below it. An account that is gone, or was never
+-- there, counts as one with nothing.
+abbrev pub then_of : Account → AccountInfo
+then_of a = info_or_empty a.db_info
+
+abbrev pub now_of : Account → AccountInfo
+now_of a = cond a.exists a.info empty_info
+
+abbrev pub never_there : Account → Bool
+never_there a = is_none a.db_info && not a.exists
+
+-- Whether the run has asked for the balance itself.
+abbrev pub balance_seen : ReadSet → Account → Bool
+balance_seen reads a = balance_told (record_of reads a)
+
+-- A gain is a credit, and so is a loss that the run never looked at.
+abbrev pub is_credit : (seen there : Bool) → (before after : ℕ) → Bool
+is_credit seen there before after = ltb before after || (ltb after before && there && not seen)
+
+abbrev pub is_aside : (aside seen : Bool) → Account → Bool
+is_aside aside seen a = aside && is_credit seen a.exists (value (then_of a).balance) (value (now_of a).balance)
+
+abbrev pub credit_out : (aside seen : Bool) → Account → List (List ℕ × ℕ)
+credit_out aside seen a =
+    cond (is_aside aside seen a)
+      [ (a.address, (value (now_of a).balance + 2 ^ 256 - value (then_of a).balance) % 2 ^ 256) ] []
+
+-- Balance, nonce, code and slots only where they differ from what the state has.
+abbrev pub balance_out : (aside seen : Bool) → Account → Option U256
+balance_out aside seen a =
+    cond (is_aside aside seen a) None (cond (same (now_of a).balance.field-0 (then_of a).balance.field-0) None (Some (now_of a).balance))
+
+abbrev pub nonce_out : Account → Option ℕ
+nonce_out a = cond (eqb (now_of a).nonce (then_of a).nonce) None (Some (now_of a).nonce)
+
+abbrev pub new_hash : (before after : List ℕ) → Option (List ℕ)
+new_hash before after = cond (eq_list after before) None (Some after)
+
+abbrev pub hash_out : Account → Option (List ℕ)
+hash_out a = new_hash (then_of a).code_hash (now_of a).code_hash
+
+abbrev pub word_out : Slot → List SlotWrite
+word_out s =
+    cond (same s.present.field-0 s.db_value.field-0) []
+      [ record { key = s.key; value = s.present; start = Some s.db_value; from_base = s.from_base } ]
+
+abbrev pub words_out : Account → List SlotWrite
+words_out a = gather word_out a.slots
+
+-- The code goes along with a hash that is new.
+abbrev pub code_out : List ℕ → Option Bytecode → List (List ℕ × List ℕ)
+code_out _ None = []
+code_out hash (Some code) = cond (eq_list hash empty_info.code_hash) [] [ (hash, text code) ]
+
+abbrev pub code_with : Option (List ℕ) → Option Bytecode → List (List ℕ × List ℕ)
+code_with None _ = []
+code_with (Some hash) code = code_out hash code
+
+abbrev pub write_out : (aside seen : Bool) → Account → AccountWrite
+write_out aside seen a = record {
+    address = a.address;
+    balance = balance_out aside seen a;
+    nonce = nonce_out a;
+    code = hash_out a;
+    cleared = a.storage_cleared;
+    storage = words_out a
+}
+
+-- An account is written if any of it differs, or if its storage was wiped and it was ever there.
+abbrev pub says : AccountWrite → Bool → Bool
+says w never = is_some w.balance || is_some w.nonce || is_some w.code || not (is_nil w.storage) || (w.cleared && not never)
+
+abbrev pub written_out : (aside seen : Bool) → Account → List AccountWrite
+written_out aside seen a = cond (says (write_out aside seen a) (never_there a)) [ write_out aside seen a ] []
+
+abbrev pub amounts : List (List ℕ × U256) → List (List ℕ × ℕ)
+amounts = map (λ c. (c.0, value c.1))
+
+-- The new balance is written, or what was gained is added to the credits.
+abbrev pub Balanced : Bool → List ℕ → (before after : U256) → (credits credits_then : List (List ℕ × U256)) → Option U256 → Type 0
+Balanced true address before after credits credits_then write =
+    (write ≡ None) × (amounts credits_then ≡ amounts credits ++ [ (address, (value after + 2 ^ 256 - value before) % 2 ^ 256) ])
+Balanced false _ before after credits credits_then write =
+    (write ≡ cond (same after.field-0 before.field-0) None (Some after)) × (credits_then ≡ credits)
+
+pub record Taken_out (aside seen : Bool) (a : Account) (codes codes_then : List (List ℕ × List ℕ)) (credits credits_then : List (List ℕ × U256))
+    (write : Option AccountWrite) : Type 0 where
+  pub writes : from_option write ≡ written_out aside seen a
+  pub codes_are : codes_then ≡ codes ++ code_with (hash_out a) a.code
+  pub credits_are : amounts credits_then ≡ amounts credits ++ credit_out aside seen a
+  pub words : Apart (map slot_name a.slots)
+  pub then_small : value (then_of a).balance < 2 ^ 256
+  pub now_small : value (now_of a).balance < 2 ^ 256
+
+-- The whole journal, account by account in its order.
+pub record Captured (aside : Bool) (reads : ReadSet) (accounts : List Account) (codes codes_then : List (List ℕ × List ℕ))
+    (credits credits_then : List (List ℕ × U256)) (writes : List AccountWrite) : Type 0 where
+  pub writes_are : writes ≡ gather (λ a. written_out aside (balance_seen reads a) a) accounts
+  pub codes_are : codes_then ≡ codes ++ gather (λ a. code_with (hash_out a) a.code) accounts
+  pub credits_are : amounts credits_then ≡ amounts credits ++ gather (λ a. credit_out aside (balance_seen reads a) a) accounts
+  pub small : (i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → (value (then_of a).balance < 2 ^ 256) × (value (now_of a).balance < 2 ^ 256)
+  pub words : (i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → Apart (map slot_name a.slots)
+
+-- EIP-684 and EIP-7610: a contract that is there opened only where no storage was.
+abbrev pub Unbuilt : Base → World → Type 0
+Unbuilt base w =
+    (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → a.storage_cleared ≡ true → a.exists ≡ true
+      → (key : List ℕ) → base.word a.address key ≡ zero_word
+
+-- A journal whose transaction has ended, over the state it ran on: EIP-161 holds before it and after it.
+pub record Over (base : Base) (w : World) : Type 0 where
+  pub rooted : Grounded base w
+  pub apart : AccountsApart w.accounts
+  pub unbuilt : Unbuilt base w
+  pub before : Neat (books base new_world)
+  pub after : Neat (books base w)
+
+-- The state that the difference of a journal gives.
+abbrev pub changed_by : Base → List Account → Books
+changed_by base accounts = record {
+    sheet = λ a. sheet_in (info_after (diff_of accounts) a (base.info a));
+    word = λ a key. value (word_after (diff_of accounts) a key (base.word a key))
+}
+
+-- A code of the store has no zeros of its own behind it: it is the code of its bytes.
+abbrev pub Trimmed : (List ℕ → Bytecode) → Type 0
+Trimmed store = (hash : List ℕ) → store hash ≡ coded (text (store hash))
+
+-- What the writes and credits of a run mean over the state it ran on. To commit them there gives the state that the
+-- journal shows, and so does the journal's own difference. No account is written twice, a contract opens only where no
+-- storage is, no code is missing, and each code is that of its hash.
+pub record Faithful (base : Base) (w : World) (codes : List (List ℕ × List ℕ)) (credits : List (List ℕ × U256)) (writes : List AccountWrite)
+    : Type 0 where
+  pub committed : (coinbase : List ℕ) → leave (all_left writes [] credits coinbase None) (books base new_world) ≡ books base w
+  pub told : changed_by base w.accounts ≡ books base w
+  pub once : Once writes
+  pub opens : (now : Books) → now ≡ books base new_world → Opens writes now
+  pub supplied : Uncoded w → Supplied codes writes
+  pub right : (store : List ℕ → Bytecode) → Trimmed store → Sound base store w → Right store codes

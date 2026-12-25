@@ -220,7 +220,7 @@ mod _ (base : Base) (f g one mid h two : Face) (used : Bool) (due left : ℕ)
               right_of true _ is = is
               right_of false _ bad = absurd (grind only bad)
 
-only_same : (a b : List ℕ) → eq_bytes a b ≡ true → a ≡ b
+pub only_same : (a b : List ℕ) → eq_bytes a b ≡ true → a ≡ b
 only_same [] [] _ = refl
 only_same [] (_ ∷ _) bad = absurd (grind only bad)
 only_same (_ ∷ _) [] bad = absurd (grind only bad)

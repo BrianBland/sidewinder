@@ -80,6 +80,7 @@ from Rattle.evm.crate.needs use
     journal-world-impl-World-floor-returns-then-lt-3-clause-holds-goal,
     journal-world-impl-World-leave-returns-clause-accounts_apart-goal,
     journal-world-impl-World-leave-returns-clause-slots_apart-goal,
+    journal-world-impl-World-accounts-returns-clause-apart-goal,
     journal-world-impl-World-load_account-invariant_of-self-goal,
     journal-world-impl-World-load_account-returns-clause-held-goal,
     journal-world-impl-World-load_account-returns-in-Some-clause-held-goal,
@@ -913,6 +914,10 @@ pub journal-world-impl-World-leave-returns-clause-accounts_apart {𝓁} : journa
 journal-world-impl-World-leave-returns-clause-accounts_apart known =
     subst AccountsApart (ap (λ w. w.accounts) (sym known.fields_of-self.is ∙ known.close.ensures.value))
       known.invariant_of-self.filed.0.apart
+
+pub journal-world-impl-World-accounts-returns-clause-apart {𝓁} : journal-world-impl-World-accounts-returns-clause-apart-goal {𝓁}
+journal-world-impl-World-accounts-returns-clause-apart known =
+    subst AccountsApart (ap (λ w. w.accounts) (sym known.fields_of-self.is)) known.invariant_of-self.filed.0.apart
 
 pub journal-world-impl-World-leave-returns-clause-slots_apart {𝓁} : journal-world-impl-World-leave-returns-clause-slots_apart-goal {𝓁}
 journal-world-impl-World-leave-returns-clause-slots_apart known =

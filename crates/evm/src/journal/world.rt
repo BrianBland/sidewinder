@@ -115,7 +115,8 @@ impl World {
     #[inline(always)]
     #[total]
     pub(super) fn accounts(&self) -> &[Account]
-        ensures { result.now ≡ self.now.accounts }
+        ensures value { result.now ≡ self.now.accounts }
+        ensures apart { specs.AccountsApart self.now.accounts }
     {
         self.accounts.as_slice()
     }

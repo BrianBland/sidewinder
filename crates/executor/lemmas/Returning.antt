@@ -1,0 +1,691 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Apart, Base, Rooted, Rooted_slot, World, account_of, diff_of, empty_info, find_by, fresh_account, fresh_slot, gather, held_word,
+    info_after, info_or_empty, is_account, is_nil, is_none, is_slot, is_some, looked_up, new_world, or_else, place_by, plus, same, slot_name, storage_diff,
+    word_after, zero_word
+from Rattle.evm.specs.Lemmas.Filing use
+    found_by, is_account_only, is_account_yes, is_slot_only, is_slot_yes, missing, none_by, place_there, same_self, sought
+from Rattle.evm.specs.Lemmas.Leaving use apart_rest, info_elsewhere, info_right, not_same, word_elsewhere, word_not_held, word_read, word_right
+from Rattle.evm.specs.Lemmas.Steps use same_numbers, same_words
+from Rattle.evm.types use journal-ReadSet as ReadSet, journal-Slot as Slot, types-AccountInfo as AccountInfo
+from Rattle.executor.specs.Capturing use
+    Captured, Over, amounts, balance_out, balance_seen, changed_by, credit_out, hash_out, is_aside, never_there, nonce_out, now_of, says, then_of,
+    word_out, words_out, write_out, written_out
+from Rattle.executor.specs.Fees use eq_bytes
+from Rattle.executor.specs.Holding use eq_list, eq_list_sound
+from Rattle.executor.specs.Lemmas.Later use only_same
+from Rattle.executor.specs.Paying use credited, named_in
+from Rattle.executor.specs.Posting use
+    Books, Left, Sheet, Stood, all_left, books, changed_sheet, changed_word, leave, no_sheet, or_number, paid_in_all, sheet_in, sheet_written, vacant, word_written,
+    words_written, write_sheets, write_words
+from Rattle.executor.types use speculative-AccountWrite as AccountWrite, speculative-SlotWrite as SlotWrite
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a list does in turn to one thing, when it was gathered from others and only the one with this name matters.
+mod _ {A B S : Type 0} (f : A → List B) (name : A → List ℕ) (key : List ℕ) (all : List B → S → S)
+    (idle : (s : S) → all [] s ≡ s)
+    (joins : (xs ys : List B) (s : S) → all (xs ++ ys) s ≡ all ys (all xs s))
+    (other : (x : A) (s : S) → (name x ≡ key → ⊥) → all (f x) s ≡ s) where
+  pub none_acts : (xs : List A) (s : S) → ((i : ℕ) → get_elem? (map name xs) i ≡ Some key → ⊥) → all (gather f xs) s ≡ s
+  none_acts [] s _ = idle s
+  none_acts (x ∷ xs) s none =
+      joins (f x) (gather f xs) s ∙ ap (all (gather f xs)) (other x s (λ is. none 0 (ap Some is))) ∙ none_acts xs s (λ i. none (suc i))
+
+  pub one_acts : (xs : List A) (i : ℕ) (a : A) (s : S) → get_elem? xs i ≡ Some a → name a ≡ key → Apart (map name xs)
+      → all (gather f xs) s ≡ all (f a) s
+  one_acts [] _ _ _ found _ _ = absurd (grind only found)
+  one_acts (x ∷ xs) zero a s found named apart =
+      joins (f x) (gather f xs) s
+        ∙ none_acts xs (all (f x) s)
+            (λ i there. absurd (omega only (apart 0 (suc i) key (ap Some (ap name (some-injective _ _ found) ∙ named)) there)))
+        ∙ ap (λ it. all (f it) s) (some-injective _ _ found)
+  one_acts (x ∷ xs) (suc i) a s found named apart =
+      joins (f x) (gather f xs) s
+        ∙ ap (all (gather f xs)) (other x s (λ is. omega only (apart 0 (suc i) key (ap Some is) (at_name xs i a found ∙ ap Some named))))
+        ∙ one_acts xs i a s found named (apart_rest (name x) (map name xs) apart)
+    where
+      at_name : (xs : List A) (i : ℕ) (a : A) → get_elem? xs i ≡ Some a → get_elem? (map name xs) i ≡ Some (name a)
+      at_name [] _ _ found = absurd (grind only found)
+      at_name (x ∷ _) zero _ found = ap Some (ap name (some-injective _ _ found))
+      at_name (_ ∷ xs) (suc i) a found = at_name xs i a found
+
+sheets_join : (a : List ℕ) (xs ys : List AccountWrite) (s : Sheet) → write_sheets (xs ++ ys) a s ≡ write_sheets ys a (write_sheets xs a s)
+sheets_join _ [] _ _ = refl
+sheets_join a (w ∷ rest) ys s = sheets_join a rest ys (cond (same w.address a) (sheet_written w s) s)
+
+words_join : (a key : List ℕ) (xs ys : List AccountWrite) (n : ℕ) → write_words (xs ++ ys) a key n ≡ write_words ys a key (write_words xs a key n)
+words_join _ _ [] _ _ = refl
+words_join a key (w ∷ rest) ys n = words_join a key rest ys (cond (same w.address a) (word_written w key n) n)
+
+slots_join : (key : List ℕ) (xs ys : List SlotWrite) (n : ℕ) → words_written (xs ++ ys) key n ≡ words_written ys key (words_written xs key n)
+slots_join _ [] _ _ = refl
+slots_join key (s ∷ rest) ys n = slots_join key rest ys (cond (same s.key.field-0 key) (value s.value) n)
+
+-- The credits as plain numbers.
+abbrev named_among : List (List ℕ × ℕ) → List ℕ → Bool
+named_among [] _ = false
+named_among (c ∷ rest) a = eq_bytes a c.0 || named_among rest a
+
+abbrev sum_among : List (List ℕ × ℕ) → List ℕ → ℕ
+sum_among [] _ = 0
+sum_among (c ∷ rest) a = cond (eq_bytes a c.0) c.1 0 + sum_among rest a
+
+named_is : (credits : List (List ℕ × U256)) (a : List ℕ) → named_in credits a ≡ named_among (amounts credits) a
+named_is [] _ = refl
+named_is (c ∷ rest) a = ap (λ b. eq_bytes a c.0 || b) (named_is rest a)
+
+credited_is : (credits : List (List ℕ × U256)) (a : List ℕ) → credited credits a ≡ sum_among (amounts credits) a
+credited_is [] _ = refl
+credited_is (c ∷ rest) a = ap (λ n. cond (eq_bytes a c.0) (value c.1) 0 + n) (credited_is rest a)
+
+or_assoc : (a b c : Bool) → a || (b || c) ≡ (a || b) || c
+or_assoc true _ _ = refl
+or_assoc false _ _ = refl
+
+or_none : (b : Bool) → b || false ≡ b
+or_none true = refl
+or_none false = refl
+
+or_all : (b : Bool) → b || true ≡ true
+or_all true = refl
+or_all false = refl
+
+named_join : (a : List ℕ) (xs ys : List (List ℕ × ℕ)) (b : Bool) → b || named_among (xs ++ ys) a ≡ (b || named_among xs a) || named_among ys a
+named_join a [] ys b = ap (λ c. c || named_among ys a) (sym (or_none b))
+named_join a (c ∷ rest) ys b =
+    or_assoc b (eq_bytes a c.0) (named_among (rest ++ ys) a) ∙ named_join a rest ys (b || eq_bytes a c.0)
+      ∙ ap (λ d. d || named_among ys a) (sym (or_assoc b (eq_bytes a c.0) (named_among rest a)))
+
+sum_join : (a : List ℕ) (xs ys : List (List ℕ × ℕ)) (n : ℕ) → n + sum_among (xs ++ ys) a ≡ (n + sum_among xs a) + sum_among ys a
+sum_join a [] ys n = omega
+sum_join a (c ∷ rest) ys n =
+    let more = sum_join a rest ys (n + cond (eq_bytes a c.0) c.1 0) in omega only more
+
+bytes_self : (a : List ℕ) → eq_bytes a a ≡ true
+bytes_self [] = refl
+bytes_self (x ∷ xs) = grind (bytes_self xs)
+
+bytes_apart : (a b : List ℕ) → (b ≡ a → ⊥) → eq_bytes a b ≡ false
+bytes_apart a b differ = go (eq_bytes a b) refl
+  where
+    go : (it : Bool) → eq_bytes a b ≡ it → it ≡ false
+    go true e = absurd (differ (sym (only_same a b e)))
+    go false _ = refl
+
+both_no : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+both_no true _ e = absurd (grind only e)
+both_no false _ e = (refl, e)
+
+no_option : {A : Type 0} (o : Option A) → is_some o ≡ false → o ≡ None
+no_option None _ = refl
+no_option (Some _) e = absurd (grind only e)
+
+no_list : {A : Type 0} (l : List A) → not (is_nil l) ≡ false → l ≡ []
+no_list [] _ = refl
+no_list (_ ∷ _) e = absurd (grind only e)
+
+abbrev present_sheet : Account → Sheet
+present_sheet a = sheet_in (cond a.exists (Some a.info) None)
+
+-- What one account of the journal does to its own sheet and words.
+mod _ (aside seen : Bool) (a : Account) where
+  abbrev w : AccountWrite
+  w = write_out aside seen a
+
+  abbrev said : Bool
+  said = says w (never_there a)
+
+  abbrev moved : Bool
+  moved = is_aside aside seen a
+
+  abbrev amount : ℕ
+  amount = (value (now_of a).balance + 2 ^ 256 - value (then_of a).balance) % 2 ^ 256
+
+  abbrev pub own : Sheet → Sheet
+  own s = paid_in_all moved amount (cond said (sheet_written w s) s)
+
+  silent : said ≡ false → (w.balance ≡ None) × (w.nonce ≡ None) × (w.code ≡ None) × (w.storage ≡ [])
+  silent e =
+      let one = both_no (is_some w.balance || is_some w.nonce || is_some w.code || not (is_nil w.storage)) (w.cleared && not (never_there a)) e in
+      let two = both_no (is_some w.balance || is_some w.nonce || is_some w.code) (not (is_nil w.storage)) one.0 in
+      let three = both_no (is_some w.balance || is_some w.nonce) (is_some w.code) two.0 in
+      let four = both_no (is_some w.balance) (is_some w.nonce) three.0 in
+      (no_option w.balance four.0, no_option w.nonce four.1, no_option w.code three.1, no_list w.storage two.1)
+
+  abbrev put_in : Sheet → Bool → Sheet
+  put_in s there = record {
+      balance = or_number s.balance w.balance;
+      nonce = or_else s.nonce w.nonce;
+      code_hash = or_else s.code_hash w.code;
+      there = there
+  }
+
+  put_there : (s : Sheet) → cond said (sheet_written w s) s ≡ put_in s (s.there || said)
+  put_there s = go said silent
+    where
+      go : (b : Bool) → (b ≡ false → (w.balance ≡ None) × (w.nonce ≡ None) × (w.code ≡ None) × (w.storage ≡ []))
+          → cond b (sheet_written w s) s ≡ put_in s (s.there || b)
+      go true _ = ap (put_in s) (sym (or_all s.there))
+      go false none =
+          let it = none refl in
+          λ i. record {
+            balance = or_number s.balance (sym it.0 i);
+            nonce = or_else s.nonce (sym it.1 i);
+            code_hash = or_else s.code_hash (sym it.2 i);
+            there = sym (or_none s.there) i
+          }
+
+  abbrev start : Sheet
+  start = sheet_in a.db_info
+
+  starts : start ≡ record { balance = value (then_of a).balance; nonce = (then_of a).nonce; code_hash = (then_of a).code_hash; there = start.there }
+  starts = go a.db_info
+    where
+      go : (o : Option AccountInfo) → sheet_in o ≡ record {
+          balance = value (info_or_empty o).balance;
+          nonce = (info_or_empty o).nonce;
+          code_hash = (info_or_empty o).code_hash;
+          there = (sheet_in o).there
+      }
+      go None = refl
+      go (Some _) = refl
+
+  abbrev shown : Bool → Sheet
+  shown there = record { balance = value (now_of a).balance; nonce = (now_of a).nonce; code_hash = (now_of a).code_hash; there = there }
+
+  nonce_is : or_else (then_of a).nonce (nonce_out a) ≡ (now_of a).nonce
+  nonce_is = go (eqb (now_of a).nonce (then_of a).nonce) (same_numbers (now_of a).nonce (then_of a).nonce)
+    where
+      go : (b : Bool) → (b ≡ true → (now_of a).nonce ≡ (then_of a).nonce)
+          → or_else (then_of a).nonce (cond b None (Some (now_of a).nonce)) ≡ (now_of a).nonce
+      go true is = sym (is refl)
+      go false _ = refl
+
+  hash_is : or_else (then_of a).code_hash (hash_out a) ≡ (now_of a).code_hash
+  hash_is = go (eq_list (now_of a).code_hash (then_of a).code_hash) (eq_list_sound (now_of a).code_hash (then_of a).code_hash)
+    where
+      go : (b : Bool) → (b ≡ true → (now_of a).code_hash ≡ (then_of a).code_hash)
+          → or_else (then_of a).code_hash (cond b None (Some (now_of a).code_hash)) ≡ (now_of a).code_hash
+      go true is = sym (is refl)
+      go false _ = refl
+
+  back_again : (before after : ℕ) → before < 2 ^ 256 → after < 2 ^ 256 → plus before ((after + 2 ^ 256 - before) % 2 ^ 256) ≡ after
+  back_again _ _ low high = omega only (low, high)
+
+  mod _ (then_small : value (then_of a).balance < 2 ^ 256) (now_small : value (now_of a).balance < 2 ^ 256) where
+    pub own_shown : (there : Bool) × (own start ≡ shown there)
+    own_shown = go moved
+      where
+        before : U256
+        before = (then_of a).balance
+        after : U256
+        after = (now_of a).balance
+        rest : (o : Option U256) (there : Bool) → Sheet
+        rest o there = record {
+            balance = or_number (value before) o;
+            nonce = or_else (then_of a).nonce (nonce_out a);
+            code_hash = or_else (then_of a).code_hash (hash_out a);
+            there = there
+        }
+        written : (o : Option U256) → w.balance ≡ o → cond said (sheet_written w start) start ≡ rest o (start.there || said)
+        written o is =
+            put_there start
+              ∙ ap (λ s. record {
+                  balance = or_number s.balance w.balance;
+                  nonce = or_else s.nonce w.nonce;
+                  code_hash = or_else s.code_hash w.code;
+                  there = start.there || said
+                }) starts
+              ∙ ap (λ b. rest b (start.there || said)) is
+        settle : (n : ℕ) (there : Bool) → n ≡ value after
+            → record { balance = n; nonce = or_else (then_of a).nonce (nonce_out a); code_hash = or_else (then_of a).code_hash (hash_out a); there = there }
+                ≡ shown there
+        settle _ there is = λ i. record { balance = is i; nonce = nonce_is i; code_hash = hash_is i; there = there }
+        kept : (b : Bool) → (b ≡ true → after ≡ before) → or_number (value before) (cond b None (Some after)) ≡ value after
+        kept true is = ap value (sym (is refl))
+        kept false _ = refl
+        go : (m : Bool) → (there : Bool) × (paid_in_all moved amount (cond said (sheet_written w start) start) ≡ shown there)
+        go _ = by_way moved refl
+          where
+            by_way : (m : Bool) → moved ≡ m → (there : Bool) × (paid_in_all moved amount (cond said (sheet_written w start) start) ≡ shown there)
+            by_way true is =
+                (true,
+                  ap (λ m. paid_in_all m amount (cond said (sheet_written w start) start)) is
+                    ∙ ap (paid_in_all true amount)
+                        (written None (ap (λ m. cond m None (cond (same after.field-0 before.field-0) None (Some after))) is))
+                    ∙ settle (plus (value before) amount) true (back_again (value before) (value after) then_small now_small))
+            by_way false is =
+                (start.there || said,
+                  ap (λ m. paid_in_all m amount (cond said (sheet_written w start) start)) is
+                    ∙ written (cond (same after.field-0 before.field-0) None (Some after))
+                        (ap (λ m. cond m None (cond (same after.field-0 before.field-0) None (Some after))) is)
+                    ∙ settle (or_number (value before) (cond (same after.field-0 before.field-0) None (Some after))) (start.there || said)
+                        (kept (same after.field-0 before.field-0) (same_words after before)))
+
+  pub own_gone : (own start).there ≡ false → own start ≡ no_sheet
+  own_gone = go moved said start stands
+    where
+      stands : Stood start
+      stands = by a.db_info
+        where
+          by : (o : Option AccountInfo) → Stood (sheet_in o)
+          by None _ = refl
+          by (Some _) e = absurd (grind only e)
+      go : (m t : Bool) (s : Sheet) → Stood s
+          → (paid_in_all m amount (cond t (sheet_written w s) s)).there ≡ false
+          → paid_in_all m amount (cond t (sheet_written w s) s) ≡ no_sheet
+      go true _ _ _ e = absurd (grind only e)
+      go false true _ _ e = absurd (grind only e)
+      go false false _ stood e = stood e
+
+  present_shown : present_sheet a ≡ shown a.exists
+  present_shown = go a.exists
+    where
+      go : (b : Bool) → sheet_in (cond b (Some a.info) None) ≡ record {
+          balance = value (cond b a.info empty_info).balance;
+          nonce = (cond b a.info empty_info).nonce;
+          code_hash = (cond b a.info empty_info).code_hash;
+          there = b
+      }
+      go true = refl
+      go false = refl
+
+  -- The words of the account, when nothing of an earlier contract is left below a storage that was cleared.
+  mod _ (base : Base) (rooted : (j : ℕ) (s : Slot) → get_elem? a.slots j ≡ Some s → Rooted_slot base a s)
+      (apart : Apart (map slot_name a.slots))
+      (bare : a.storage_cleared ≡ true → (key : List ℕ) → base.word a.address key ≡ zero_word) (key : List ℕ) where
+    abbrev held : ℕ
+    held = value (base.word a.address key)
+
+    wiped_same : (cleared : Bool) → (cleared ≡ true → held ≡ 0) → (b : Bool) → cond (cleared && b) 0 held ≡ held
+    wiped_same true none true = sym (none refl)
+    wiped_same true _ false = refl
+    wiped_same false _ _ = refl
+
+    pub words_same : cond said (word_written w key held) held ≡ words_written (words_out a) key held
+    words_same = go said (λ e. (silent e).3)
+      where
+        go : (b : Bool) → (b ≡ false → w.storage ≡ []) → cond b (word_written w key held) held ≡ words_written (words_out a) key held
+        go true _ =
+            ap (words_written (words_out a) key)
+              (wiped_same a.storage_cleared (λ is. ap value (bare is key)) (elim w.nonce [ None ↦ false | Some n ↦ not (eqb n 0) ]))
+        go false none = ap (λ l. words_written l key held) (sym (none refl))
+
+    other_word : (s : Slot) (n : ℕ) → (slot_name s ≡ key → ⊥) → words_written (word_out s) key n ≡ n
+    other_word s n differ = go (same s.present.field-0 s.db_value.field-0)
+      where
+        go : (idle : Bool)
+            → words_written (cond idle [] [ record { key = s.key; value = s.present; start = Some s.db_value; from_base = s.from_base } ]) key n ≡ n
+        go true = refl
+        go false = ap (λ hit. cond hit (value s.present) n) (not_same s.key.field-0 key differ)
+
+    root_value : (s : Slot) → Rooted_slot base a s → slot_name s ≡ key → value s.db_value ≡ held
+    root_value s (inl is) named = ap value is ∙ ap (λ k. value (base.word a.address k)) named
+    root_value s (inr is) _ = ap value (is.1 ∙ sym (bare is.0 key))
+
+    this_word : (s : Slot) → Rooted_slot base a s → slot_name s ≡ key → words_written (word_out s) key held ≡ value s.present
+    this_word s root named = go (same s.present.field-0 s.db_value.field-0) (same_words s.present s.db_value)
+      where
+        go : (idle : Bool) → (idle ≡ true → s.present ≡ s.db_value)
+            → words_written (cond idle [] [ record { key = s.key; value = s.present; start = Some s.db_value; from_base = s.from_base } ]) key held
+                ≡ value s.present
+        go true is = sym (ap value (is refl) ∙ root_value s root named)
+        go false _ = ap (λ k. cond (same k key) (value s.present) held) named ∙ ap (λ hit. cond hit (value s.present) held) (same_self key)
+
+    unread : value (held_word base a key) ≡ held
+    unread = go a.storage_cleared bare
+      where
+        go : (b : Bool) → (b ≡ true → (key : List ℕ) → base.word a.address key ≡ zero_word) → value (cond b zero_word (base.word a.address key)) ≡ held
+        go true none = ap value (sym (none refl key))
+        go false _ = refl
+
+    pub own_word : words_written (words_out a) key held ≡ value (or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false) (find_by (is_slot key) a.slots)).present
+    own_word = go (place_by (is_slot key) a.slots) refl
+      where
+        go : (o : Option ℕ) → place_by (is_slot key) a.slots ≡ o
+            → words_written (words_out a) key held
+                ≡ value (or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false) (find_by (is_slot key) a.slots)).present
+        go None none =
+            none_acts word_out slot_name key (λ l n. words_written l key n) (λ _. refl) (slots_join key) other_word a.slots held
+                (λ i. missing slot_name key (is_slot key) (is_slot_yes key) (is_slot_only key) a.slots i none)
+              ∙ sym unread
+              ∙ ap (λ o. value (or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false) o).present)
+                  (sym (none_by (is_slot key) a.slots none))
+        go (Some j) some =
+            let it = place_there slot_name key (is_slot key) (is_slot_yes key) (is_slot_only key) a.slots j some in
+            one_acts word_out slot_name key (λ l n. words_written l key n) (λ _. refl) (slots_join key) other_word a.slots j it.0 held it.1 it.2 apart
+              ∙ this_word it.0 (rooted j it.0 it.1) it.2
+              ∙ ap (λ o. value (or_else (fresh_slot (record { field-0 = key }) (held_word base a key) false) o).present)
+                  (sym (found_by (is_slot key) a.slots j it.0 some it.1))
+
+-- What the whole journal does to one address: only the account of that name counts.
+mod _ (seen : Account → Bool) (aside : Bool) (key : List ℕ) where
+  abbrev out : Account → List AccountWrite
+  out a = written_out aside (seen a) a
+
+  abbrev due : Account → List (List ℕ × ℕ)
+  due a = credit_out aside (seen a) a
+
+  other_out : (a : Account) (s : Sheet) → (a.address ≡ key → ⊥) → write_sheets (out a) key s ≡ s
+  other_out a s differ = go (says (write_out aside (seen a) a) (never_there a))
+    where
+      go : (b : Bool) → write_sheets (cond b [ write_out aside (seen a) a ] []) key s ≡ s
+      go true = ap (λ hit. cond hit (sheet_written (write_out aside (seen a) a) s) s) (not_same a.address key differ)
+      go false = refl
+
+  other_words : (slot : List ℕ) (a : Account) (n : ℕ) → (a.address ≡ key → ⊥) → write_words (out a) key slot n ≡ n
+  other_words slot a n differ = go (says (write_out aside (seen a) a) (never_there a))
+    where
+      go : (b : Bool) → write_words (cond b [ write_out aside (seen a) a ] []) key slot n ≡ n
+      go true = ap (λ hit. cond hit (word_written (write_out aside (seen a) a) slot n) n) (not_same a.address key differ)
+      go false = refl
+
+  other_named : (a : Account) (b : Bool) → (a.address ≡ key → ⊥) → b || named_among (due a) key ≡ b
+  other_named a b differ = go (is_aside aside (seen a) a)
+    where
+      go : (c : Bool) → b || named_among (cond c [ (a.address, amount aside (seen a) a) ] []) key ≡ b
+      go true = ap (λ hit. b || (hit || false)) (bytes_apart key a.address differ) ∙ or_none b
+      go false = or_none b
+
+  other_sum : (a : Account) (n : ℕ) → (a.address ≡ key → ⊥) → n + sum_among (due a) key ≡ n
+  other_sum a n differ = go (is_aside aside (seen a) a)
+    where
+      go : (c : Bool) → n + sum_among (cond c [ (a.address, amount aside (seen a) a) ] []) key ≡ n
+      go true = ap (λ hit. n + (cond hit (amount aside (seen a) a) 0 + 0)) (bytes_apart key a.address differ) ∙ omega
+      go false = omega
+
+  same_out : (a : Account) (s : Sheet) → a.address ≡ key
+      → write_sheets (out a) key s ≡ cond (says (write_out aside (seen a) a) (never_there a)) (sheet_written (write_out aside (seen a) a) s) s
+  same_out a s named = go (says (write_out aside (seen a) a) (never_there a))
+    where
+      go : (b : Bool) → write_sheets (cond b [ write_out aside (seen a) a ] []) key s ≡ cond b (sheet_written (write_out aside (seen a) a) s) s
+      go true = ap (λ hit. cond hit (sheet_written (write_out aside (seen a) a) s) s) (ap (λ x. same x key) named ∙ same_self key)
+      go false = refl
+
+  same_words_out : (slot : List ℕ) (a : Account) (n : ℕ) → a.address ≡ key
+      → write_words (out a) key slot n ≡ cond (says (write_out aside (seen a) a) (never_there a)) (word_written (write_out aside (seen a) a) slot n) n
+  same_words_out slot a n named = go (says (write_out aside (seen a) a) (never_there a))
+    where
+      go : (b : Bool) → write_words (cond b [ write_out aside (seen a) a ] []) key slot n ≡ cond b (word_written (write_out aside (seen a) a) slot n) n
+      go true = ap (λ hit. cond hit (word_written (write_out aside (seen a) a) slot n) n) (ap (λ x. same x key) named ∙ same_self key)
+      go false = refl
+
+  same_due : (a : Account) (s : Sheet) → a.address ≡ key
+      → paid_in_all (false || named_among (due a) key) (0 + sum_among (due a) key) s ≡ paid_in_all (is_aside aside (seen a) a) (amount aside (seen a) a) s
+  same_due a s named = go (is_aside aside (seen a) a)
+    where
+      go : (c : Bool)
+          → paid_in_all (named_among (cond c [ (a.address, amount aside (seen a) a) ] []) key)
+              (0 + sum_among (cond c [ (a.address, amount aside (seen a) a) ] []) key) s
+            ≡ paid_in_all c (amount aside (seen a) a) s
+      go true =
+          ap (λ hit. paid_in_all (hit || false) (0 + (cond hit (amount aside (seen a) a) 0 + 0)) s) (ap (eq_bytes key) named ∙ bytes_self key)
+            ∙ ap (λ n. paid_in_all true n s) omega
+      go false = refl
+
+  mod _ (accounts : List Account) (credits : List (List ℕ × U256)) (owed : amounts credits ≡ gather due accounts) (coinbase : List ℕ) (s : Sheet) where
+    changed_is : changed_sheet (all_left (gather out accounts) [] credits coinbase None) key s
+        ≡ paid_in_all (false || named_among (gather due accounts) key) (0 + sum_among (gather due accounts) key) (write_sheets (gather out accounts) key s)
+    changed_is =
+        ap (λ b. paid_in_all b (credited credits key) (write_sheets (gather out accounts) key s)) (named_is credits key ∙ ap (λ l. named_among l key) owed)
+          ∙ ap (λ n. paid_in_all (named_among (gather due accounts) key) n (write_sheets (gather out accounts) key s))
+              (credited_is credits key ∙ ap (λ l. sum_among l key) owed ∙ plain (sum_among (gather due accounts) key))
+      where
+        plain : (n : ℕ) → n ≡ 0 + n
+        plain _ = omega
+
+    pub changed_none : ((i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some key → ⊥)
+        → changed_sheet (all_left (gather out accounts) [] credits coinbase None) key s ≡ s
+    changed_none none =
+        changed_is
+          ∙ ap (λ b. paid_in_all b (0 + sum_among (gather due accounts) key) (write_sheets (gather out accounts) key s))
+              (none_acts due (λ a. a.address) key (λ l b. b || named_among l key) or_none (named_join key) other_named accounts false none)
+          ∙ none_acts out (λ a. a.address) key (λ l s. write_sheets l key s) (λ _. refl) (sheets_join key) other_out accounts s none
+
+    pub changed_one : (i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → a.address ≡ key → Apart (map (λ a. a.address) accounts)
+        → changed_sheet (all_left (gather out accounts) [] credits coinbase None) key s ≡ own aside (seen a) a s
+    changed_one i a found named apart =
+        changed_is
+          ∙ ap (λ b. paid_in_all b (0 + sum_among (gather due accounts) key) (write_sheets (gather out accounts) key s))
+              (one_acts due (λ a. a.address) key (λ l b. b || named_among l key) or_none (named_join key) other_named accounts i a false found named apart)
+          ∙ ap (λ n. paid_in_all (false || named_among (due a) key) n (write_sheets (gather out accounts) key s))
+              (one_acts due (λ a. a.address) key (λ l n. n + sum_among l key) (λ n. let e : n + 0 ≡ n = omega in e) (sum_join key) other_sum accounts i a 0 found named apart)
+          ∙ same_due a (write_sheets (gather out accounts) key s) named
+          ∙ ap (paid_in_all (is_aside aside (seen a) a) (amount aside (seen a) a))
+              (one_acts out (λ a. a.address) key (λ l s. write_sheets l key s) (λ _. refl) (sheets_join key) other_out accounts i a s found named apart
+                ∙ same_out a s named)
+
+  pub words_none : (accounts : List Account) (slot : List ℕ) (n : ℕ) → ((i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some key → ⊥)
+      → write_words (gather out accounts) key slot n ≡ n
+  words_none accounts slot n =
+      none_acts out (λ a. a.address) key (λ l n. write_words l key slot n) (λ _. refl) (words_join key slot) (other_words slot) accounts n
+
+  pub words_one : (accounts : List Account) (slot : List ℕ) (n : ℕ) (i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → a.address ≡ key
+      → Apart (map (λ a. a.address) accounts)
+      → write_words (gather out accounts) key slot n
+          ≡ cond (says (write_out aside (seen a) a) (never_there a)) (word_written (write_out aside (seen a) a) slot n) n
+  words_one accounts slot n i a found named apart =
+      one_acts out (λ a. a.address) key (λ l n. write_words l key slot n) (λ _. refl) (words_join key slot) (other_words slot) accounts i a n found named apart
+        ∙ same_words_out slot a n named
+
+pub fresh_info : (o : Option AccountInfo) → cond (is_some o) (Some (info_or_empty o)) None ≡ o
+fresh_info None = refl
+fresh_info (Some _) = refl
+
+empty_is : vacant no_sheet ≡ true
+empty_is = refl
+
+vacant_not : (s : Sheet) → s ≡ no_sheet → vacant s ≡ false → ⊥
+vacant_not s is not_it = grind only (ap vacant is, not_it, empty_is)
+
+mod _ (base : Base) (v : World) (over : Over base v) where
+  abbrev below : Books
+  below = books base new_world
+
+  below_sheet : (a : List ℕ) → below.sheet a ≡ sheet_in (base.info a)
+  below_sheet a = ap sheet_in (fresh_info (base.info a))
+
+  -- Each address either stands at one place of the journal or nowhere.
+  place_or_none : (P : List ℕ → Type 0)
+      → ((i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → account_of base v a.address ≡ a → P a.address)
+      → ((key : List ℕ) → ((i : ℕ) → get_elem? (map (λ a. a.address) v.accounts) i ≡ Some key → ⊥)
+          → account_of base v key ≡ fresh_account key (base.info key) 0 → P key)
+      → (key : List ℕ) → P key
+  place_or_none P held free key = go (place_by (is_account key) v.accounts) refl
+    where
+      go : (o : Option ℕ) → place_by (is_account key) v.accounts ≡ o → P key
+      go None none =
+          free key (λ i. missing (λ a. a.address) key (is_account key) (is_account_yes key) (is_account_only key) v.accounts i none)
+            (ap (or_else (fresh_account key (base.info key) 0)) (none_by (is_account key) v.accounts none))
+      go (Some i) some =
+          let it = place_there (λ a. a.address) key (is_account key) (is_account_yes key) (is_account_only key) v.accounts i some in
+          subst (λ k. account_of base v k ≡ it.0 → P k) it.2 (held i it.0 it.1)
+            (ap (or_else (fresh_account key (base.info key) 0)) (found_by (is_account key) v.accounts i it.0 some it.1))
+
+  -- An account that is held is the one that its address shows.
+  pub held_at : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → account_of base v a.address ≡ a
+  held_at i a found =
+      ap (or_else (fresh_account a.address (base.info a.address) 0))
+        (found_by (is_account a.address) v.accounts i a
+          (sought (λ a. a.address) a.address (is_account a.address) (is_account_yes a.address) (is_account_only a.address) v.accounts i a found
+            (is_account_yes a.address a refl) over.apart) found)
+
+  mod _ (aside : Bool) (seen : Account → Bool) (credits : List (List ℕ × U256)) (coinbase : List ℕ)
+      (owed : amounts credits ≡ gather (λ a. credit_out aside (seen a) a) v.accounts)
+      (small : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → (value (then_of a).balance < 2 ^ 256) × (value (now_of a).balance < 2 ^ 256))
+      (words : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → Apart (map slot_name a.slots)) where
+    abbrev left : Left
+    left = all_left (gather (λ a. written_out aside (seen a) a) v.accounts) [] credits coinbase None
+
+    abbrev Same_at : List ℕ → Type 0
+    Same_at key = ((leave left below).sheet key ≡ (books base v).sheet key) × ((slot : List ℕ) → (leave left below).word key slot ≡ (books base v).word key slot)
+
+    free_same : (key : List ℕ) → ((i : ℕ) → get_elem? (map (λ a. a.address) v.accounts) i ≡ Some key → ⊥)
+        → account_of base v key ≡ fresh_account key (base.info key) 0 → Same_at key
+    free_same key none fresh =
+        (ap (λ s. cond (vacant s) no_sheet s) kept ∙ settled (vacant (below.sheet key)) refl ∙ sheet_kept,
+          λ slot.
+            ap (λ s. cond (vacant s) 0 (write_words (gather (λ a. written_out aside (seen a) a) v.accounts) key slot (below.word key slot))) kept
+              ∙ ap (cond (vacant (below.sheet key)) 0) (words_none seen aside key v.accounts slot (below.word key slot) none)
+              ∙ settled_word slot (vacant (below.sheet key)) refl
+              ∙ ap (λ a. value (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) (find_by (is_slot slot) a.slots)).present) (sym fresh))
+      where
+        kept : changed_sheet left key (below.sheet key) ≡ below.sheet key
+        kept = changed_none seen aside key v.accounts credits owed coinbase (below.sheet key) none
+        settled : (b : Bool) → vacant (below.sheet key) ≡ b → cond b no_sheet (below.sheet key) ≡ below.sheet key
+        settled true is = sym ((over.before key).0 is).0
+        settled false _ = refl
+        settled_word : (slot : List ℕ) (b : Bool) → vacant (below.sheet key) ≡ b → cond b 0 (below.word key slot) ≡ below.word key slot
+        settled_word slot true is = sym (((over.before key).0 is).1 slot)
+        settled_word _ false _ = refl
+        sheet_kept : below.sheet key ≡ (books base v).sheet key
+        sheet_kept = ap (λ a. sheet_in (cond a.exists (Some a.info) None)) (sym fresh)
+
+    held_same : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → account_of base v a.address ≡ a → Same_at a.address
+    held_same i a found there =
+        go (vacant (present_sheet a)) refl
+      where
+        root : Rooted base a
+        root = over.rooted i a found
+        begun : below.sheet a.address ≡ sheet_in a.db_info
+        begun = below_sheet a.address ∙ ap sheet_in (sym root.info)
+        mine : Sheet
+        mine = own aside (seen a) a (sheet_in a.db_info)
+        turned : changed_sheet left a.address (below.sheet a.address) ≡ mine
+        turned =
+            changed_one seen aside a.address v.accounts credits owed coinbase (below.sheet a.address) i a found refl over.apart
+              ∙ ap (own aside (seen a) a) begun
+        looks : (t : Bool) × (mine ≡ shown aside (seen a) a t)
+        looks = own_shown aside (seen a) a (small i a found).0 (small i a found).1
+        book : (books base v).sheet a.address ≡ present_sheet a
+        book = ap (λ x. sheet_in (cond x.exists (Some x.info) None)) there
+        alike : vacant mine ≡ vacant (present_sheet a)
+        alike = ap vacant looks.1 ∙ sym (ap vacant (present_shown aside (seen a) a))
+        go : (b : Bool) → vacant (present_sheet a) ≡ b → Same_at a.address
+        go true is =
+            let gone = (over.after a.address).0 (ap vacant book ∙ is) in
+            let all : vacant (changed_sheet left a.address (below.sheet a.address)) ≡ true = ap vacant turned ∙ alike ∙ is in
+            (ap (λ b. cond b no_sheet (changed_sheet left a.address (below.sheet a.address))) all ∙ sym gone.0,
+              λ slot. ap (λ b. cond b 0 (changed_word left a.address slot (below.word a.address slot))) all ∙ sym (gone.1 slot))
+        go false is =
+            let none : vacant (changed_sheet left a.address (below.sheet a.address)) ≡ false = ap vacant turned ∙ alike ∙ is in
+            (ap (λ b. cond b no_sheet (changed_sheet left a.address (below.sheet a.address))) none ∙ turned ∙ one ∙ sym book,
+              λ slot. ap (λ b. cond b 0 (changed_word left a.address slot (below.word a.address slot))) none ∙ word slot)
+          where
+            stays : a.exists ≡ true
+            stays = by a.exists refl
+              where
+                by : (b : Bool) → a.exists ≡ b → b ≡ true
+                by true _ = refl
+                by false e = absurd (vacant_not (present_sheet a) (ap (λ b. sheet_in (cond b (Some a.info) None)) e) is)
+            one : mine ≡ present_sheet a
+            one = by looks.0 looks.1
+              where
+                by : (t : Bool) → mine ≡ shown aside (seen a) a t → mine ≡ present_sheet a
+                by true e = e ∙ ap (shown aside (seen a) a) (sym stays) ∙ sym (present_shown aside (seen a) a)
+                by false e = absurd (vacant_not mine (own_gone aside (seen a) a (ap (λ s. s.there) e)) (alike ∙ is))
+            bare : a.storage_cleared ≡ true → (key : List ℕ) → base.word a.address key ≡ zero_word
+            bare cleared = over.unbuilt i a found cleared stays
+            word : (slot : List ℕ) → changed_word left a.address slot (below.word a.address slot) ≡ (books base v).word a.address slot
+            word slot =
+                words_one seen aside a.address v.accounts slot (below.word a.address slot) i a found refl over.apart
+                  ∙ words_same aside (seen a) a base root.slots (words i a found) bare slot
+                  ∙ own_word aside (seen a) a base root.slots (words i a found) bare slot
+                  ∙ ap (λ a. value (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) (find_by (is_slot slot) a.slots)).present) (sym there)
+
+    pub all_same : (key : List ℕ) → Same_at key
+    all_same = place_or_none Same_at held_same free_same
+
+  -- What the difference of the journal says of the state is the same.
+  abbrev Told_at : List ℕ → Type 0
+  Told_at key = ((changed_by base v.accounts).sheet key ≡ (books base v).sheet key) × ((slot : List ℕ) → (changed_by base v.accounts).word key slot ≡ (books base v).word key slot)
+
+  pub all_told : ((i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → Apart (map slot_name a.slots)) → (key : List ℕ) → Told_at key
+  all_told words = place_or_none Told_at held free
+    where
+      free : (key : List ℕ) → ((i : ℕ) → get_elem? (map (λ a. a.address) v.accounts) i ≡ Some key → ⊥)
+          → account_of base v key ≡ fresh_account key (base.info key) 0 → Told_at key
+      free key none fresh =
+          (ap sheet_in (info_elsewhere v.accounts key none (base.info key) ∙ sym (fresh_info (base.info key)))
+              ∙ ap (λ a. sheet_in (cond a.exists (Some a.info) None)) (sym fresh),
+            λ slot.
+              ap value (word_elsewhere v.accounts key none slot (base.word key slot))
+                ∙ ap (λ a. value (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) (find_by (is_slot slot) a.slots)).present) (sym fresh))
+      held : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → account_of base v a.address ≡ a → Told_at a.address
+      held i a found there = (sheet, λ slot. go a.exists refl slot)
+        where
+          root : Rooted base a
+          root = over.rooted i a found
+          sheet : (changed_by base v.accounts).sheet a.address ≡ (books base v).sheet a.address
+          sheet =
+              ap (λ o. sheet_in (info_after (diff_of v.accounts) a.address o)) (sym root.info)
+                ∙ ap sheet_in (info_right v.accounts over.apart i a found)
+                ∙ ap (λ x. sheet_in (cond x.exists (Some x.info) None)) (sym there)
+          book : (books base v).sheet a.address ≡ present_sheet a
+          book = ap (λ x. sheet_in (cond x.exists (Some x.info) None)) there
+          go : (b : Bool) → a.exists ≡ b → (slot : List ℕ) → (changed_by base v.accounts).word a.address slot ≡ (books base v).word a.address slot
+          go false gone slot =
+              ap value (word_read v.accounts over.apart i a found slot (base.word a.address slot))
+                ∙ ap (λ b. value (cond b (or_else (cond a.storage_wiped zero_word (base.word a.address slot)) (looked_up slot (storage_diff a)))
+                    (cond (is_none a.db_info) (base.word a.address slot) zero_word))) gone
+                ∙ never a.db_info (sym root.info)
+                ∙ sym (((over.after a.address).0 (ap vacant (book ∙ ap (λ b. sheet_in (cond b (Some a.info) None)) gone))).1 slot)
+            where
+              never : (o : Option AccountInfo) → base.info a.address ≡ o → value (cond (is_none o) (base.word a.address slot) zero_word) ≡ 0
+              never None is = ((over.before a.address).0 (ap vacant (below_sheet a.address ∙ ap sheet_in is))).1 slot
+              never (Some _) _ = refl
+          go true stays slot = by (place_by (is_slot slot) a.slots) refl
+            where
+              bare : a.storage_cleared ≡ true → (key : List ℕ) → base.word a.address key ≡ zero_word
+              bare cleared = over.unbuilt i a found cleared stays
+              old : U256
+              old = base.word a.address slot
+              floor : (b : Bool) → (b ≡ true → old ≡ zero_word) → cond b zero_word old ≡ old
+              floor true none = sym (none refl)
+              floor false _ = refl
+              lies : cond a.storage_wiped zero_word old ≡ old
+              lies = floor a.storage_wiped (λ e. bare (root.wiped e) slot)
+              roots : (s : Slot) → Rooted_slot base a s → slot_name s ≡ slot → s.db_value ≡ old
+              roots s (inl is) named = is ∙ ap (base.word a.address) named
+              roots s (inr is) _ = is.1 ∙ sym (bare is.0 slot)
+              by : (o : Option ℕ) → place_by (is_slot slot) a.slots ≡ o → (changed_by base v.accounts).word a.address slot ≡ (books base v).word a.address slot
+              by None none =
+                  ap value
+                      (word_not_held v.accounts over.apart i a found slot old
+                          (λ j. missing slot_name slot (is_slot slot) (is_slot_yes slot) (is_slot_only slot) a.slots j none)
+                        ∙ ap (λ b. cond b (cond a.storage_wiped zero_word old) (cond (is_none a.db_info) old zero_word)) stays
+                        ∙ lies ∙ sym (floor a.storage_cleared (λ e. bare e slot))
+                        ∙ ap (λ o. (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) o).present)
+                            (sym (none_by (is_slot slot) a.slots none)))
+                    ∙ ap (λ a. value (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) (find_by (is_slot slot) a.slots)).present) (sym there)
+              by (Some j) some =
+                  let it = place_there slot_name slot (is_slot slot) (is_slot_yes slot) (is_slot_only slot) a.slots j some in
+                  ap value
+                      (ap (λ k. word_after (diff_of v.accounts) a.address k old) (sym it.2)
+                        ∙ word_right v.accounts over.apart i a found j it.0 old (words i a found) it.1 (roots it.0 (root.slots j it.0 it.1) it.2 ∙ sym lies)
+                        ∙ ap (λ b. cond b it.0.present (cond (is_none a.db_info) old zero_word)) stays
+                        ∙ ap (λ o. (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) o).present)
+                            (sym (found_by (is_slot slot) a.slots j it.0 some it.1)))
+                    ∙ ap (λ a. value (or_else (fresh_slot (record { field-0 = slot }) (held_word base a slot) false) (find_by (is_slot slot) a.slots)).present) (sym there)
+
+-- What was captured and then committed is what the journal shows, and what its difference says.
+pub capture_then_commit : (base : Base) (v : World) → Over base v
+    → (aside : Bool) (reads : ReadSet) (codes codes_then : List (List ℕ × List ℕ)) (credits : List (List ℕ × U256)) (writes : List AccountWrite) (coinbase : List ℕ)
+    → Captured aside reads v.accounts codes codes_then [] credits writes
+    → (leave (all_left writes [] credits coinbase None) (books base new_world) ≡ books base v) × (changed_by base v.accounts ≡ books base v)
+capture_then_commit base v over aside reads codes codes_then credits writes coinbase it =
+    let each = all_same base v over aside (balance_seen reads) credits coinbase it.credits_are it.small it.words in
+    let told = all_told base v over it.words in
+    (ap (λ l. leave (all_left l [] credits coinbase None) (books base new_world)) it.writes_are
+        ∙ (λ i. record {
+            sheet = λ a. (each a).0 i;
+            word = λ a key. (each a).1 key i
+          }),
+      λ i. record { sheet = λ a. (told a).0 i; word = λ a key. (told a).1 key i })

@@ -13,3 +13,6 @@ pub mod Writing
 pub mod Leaving
 pub mod Folding
 pub mod Meaning
+pub mod Capturing
+pub mod Returning
+pub mod Fitting

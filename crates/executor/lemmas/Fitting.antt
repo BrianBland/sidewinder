@@ -1,0 +1,309 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs use
+    Account, Apart, Base, Behind, Bytecode, Uncoded, World, account_of, coded, empty_code_hash, empty_info, fresh_account, gather, is_none, new_world, now_info, now_word, or_else, text, zero_word
+from Rattle.evm.specs.Lemmas.Filing use named_at
+from Rattle.evm.specs.Lemmas.Leaving use apart_rest
+from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet
+from Rattle.executor.specs.Applying use BaseTrue, born
+from Rattle.executor.specs.Capturing use
+    Captured, Faithful, Over, Trimmed, balance_seen, code_out, code_with, hash_out, never_there, new_hash, nonce_out, now_of, says, then_of, write_out, written_out
+from Rattle.executor.specs.Holding use eq_list, eq_list_same, eq_list_sound
+from Rattle.executor.specs.Lemmas.Joining use found_by
+from Rattle.executor.specs.Lemmas.Returning use capture_then_commit, fresh_info, held_at
+from Rattle.executor.specs.Posting use Books, Fitting, Known, Once, Opens, Right, Sound, StartsTrue, Supplied, all_left, books, leave, sheet_in
+from Rattle.executor.types use speculative-AccountWrite as AccountWrite
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {A : Type 0} where
+  in_either : (l m : List A) (i : ℕ) (y : A) → get_elem? (l ++ m) i ≡ Some y
+      → (get_elem? l i ≡ Some y) ⊎ ((j : ℕ) × (get_elem? m j ≡ Some y))
+  in_either [] _ i _ found = inr (i, found)
+  in_either (_ ∷ _) _ zero _ found = inl found
+  in_either (_ ∷ l) m (suc i) y found = in_either l m i y found
+
+  in_left : (l m : List A) (i : ℕ) (y : A) → get_elem? l i ≡ Some y → get_elem? (l ++ m) i ≡ Some y
+  in_left [] _ _ _ found = absurd (grind only found)
+  in_left (_ ∷ _) _ zero _ found = found
+  in_left (_ ∷ l) m (suc i) y found = in_left l m i y found
+
+  in_right : (l m : List A) (i : ℕ) (y : A) → get_elem? m i ≡ Some y → (j : ℕ) × (get_elem? (l ++ m) j ≡ Some y)
+  in_right [] _ i _ found = (i, found)
+  in_right (_ ∷ l) m i y found = let it = in_right l m i y found in (suc it.0, it.1)
+
+mod _ {A B : Type 0} (f : A → List B) where
+  -- What is in the whole came from one of them.
+  from_one : (xs : List A) (i : ℕ) (y : B) → get_elem? (gather f xs) i ≡ Some y
+      → (k : ℕ) × (x : A) × (j : ℕ) × (get_elem? xs k ≡ Some x) × (get_elem? (f x) j ≡ Some y)
+  from_one [] _ _ found = absurd (grind only found)
+  from_one (x ∷ xs) i y found = elim (in_either (f x) (gather f xs) i y found) [
+      inl here ↦ (zero, x, i, refl, here)
+    | inr later ↦ let it = from_one xs later.0 y later.1 in (suc it.0, it.1, it.2, it.3, it.4)
+  ]
+
+  to_whole : (xs : List A) (k : ℕ) (x : A) (j : ℕ) (y : B) → get_elem? xs k ≡ Some x → get_elem? (f x) j ≡ Some y
+      → (i : ℕ) × (get_elem? (gather f xs) i ≡ Some y)
+  to_whole [] _ _ _ _ found _ = absurd (grind only found)
+  to_whole (x ∷ xs) zero z j y found there =
+      (j, in_left (f x) (gather f xs) j y (ap (λ a. get_elem? (f a) j) (some-injective _ _ found) ∙ there))
+  to_whole (x ∷ xs) (suc k) z j y found there =
+      let it = to_whole xs k z j y found there in in_right (f x) (gather f xs) it.0 y it.1
+
+-- Where each gives one at most, of its own name, no name comes twice.
+mod _ {A B : Type 0} (f : A → List B) (name : A → List ℕ) (tag : B → List ℕ)
+    (one : (x : A) → (f x ≡ []) ⊎ ((y : B) × (f x ≡ [ y ]) × (tag y ≡ name x))) where
+  only_there : (z y : B) (j : ℕ) → get_elem? [ z ] j ≡ Some y → (j ≡ 0) × (z ≡ y)
+  only_there z y zero at = (refl, some-injective _ _ at)
+  only_there z y (suc _) at = absurd (grind only at)
+
+  tagged : (x : A) (y : B) (j : ℕ) → get_elem? (f x) j ≡ Some y → (j ≡ 0) × (name x ≡ tag y)
+  tagged x y j at = elim (one x) [
+      inl none ↦ absurd (nothing j (sym (ap (λ l. get_elem? l j) none) ∙ at))
+    | inr some ↦
+        let it = only_there some.0 y j (sym (ap (λ l. get_elem? l j) some.1) ∙ at) in
+        (it.0, sym some.2 ∙ ap tag it.1)
+  ]
+    where
+      nothing : (j : ℕ) → get_elem? {A = B} [] j ≡ Some y → ⊥
+      nothing _ e = grind only e
+
+  named_in_whole : (xs : List A) (i : ℕ) (y : B) → get_elem? (gather f xs) i ≡ Some y
+      → (k : ℕ) × (get_elem? (map name xs) k ≡ Some (tag y))
+  named_in_whole xs i y found =
+      let it = from_one f xs i y found in
+      (it.0, named_at name it.0 xs it.1 it.3 ∙ ap Some (tagged it.1 y it.2 it.4).1)
+
+  gathered_once : (xs : List A) → Apart (map name xs) → (i j : ℕ) (y z : B)
+      → get_elem? (gather f xs) i ≡ Some y → get_elem? (gather f xs) j ≡ Some z → tag y ≡ tag z → i ≡ j
+  gathered_once [] _ _ _ _ _ found _ _ = absurd (grind only found)
+  gathered_once (x ∷ xs) apart i j y z here there same_ = elim (one x) [
+      inl none ↦
+        let drop_it : gather f (x ∷ xs) ≡ gather f xs = ap (λ l. l ++ gather f xs) none in
+        gathered_once xs (apart_rest (name x) (map name xs) apart) i j y z (sym (ap (λ l. get_elem? l i) drop_it) ∙ here)
+          (sym (ap (λ l. get_elem? l j) drop_it) ∙ there) same_
+    | inr some ↦
+        let step_it : gather f (x ∷ xs) ≡ some.0 ∷ gather f xs = ap (λ l. l ++ gather f xs) some.1 in
+        go (λ i j a b. gathered_once xs (apart_rest (name x) (map name xs) apart) i j y z a b same_) some.0 some.2 i j
+          (sym (ap (λ l. get_elem? l i) step_it) ∙ here) (sym (ap (λ l. get_elem? l j) step_it) ∙ there)
+  ]
+    where
+      first : (w u : B) → tag w ≡ name x → w ≡ u → (k : ℕ) (v : B) → get_elem? (gather f xs) k ≡ Some v → tag u ≡ tag v → ⊥
+      first w u named is k v found same_ =
+          let it = named_in_whole xs k v found in
+          omega only (apart 0 (suc it.0) (name x) refl (it.1 ∙ ap Some (sym same_ ∙ ap tag (sym is) ∙ named)))
+      go : ((i j : ℕ) → get_elem? (gather f xs) i ≡ Some y → get_elem? (gather f xs) j ≡ Some z → i ≡ j)
+          → (w : B) → tag w ≡ name x → (i j : ℕ) → get_elem? (w ∷ gather f xs) i ≡ Some y → get_elem? (w ∷ gather f xs) j ≡ Some z → i ≡ j
+      go _ _ _ zero zero _ _ = refl
+      go _ w named zero (suc j) a b = absurd (first w y named (some-injective _ _ a) j z b same_)
+      go _ w named (suc i) zero a b = absurd (first w z named (some-injective _ _ b) i y a (sym same_))
+      go later _ _ (suc i) (suc j) a b = ap suc (later i j a b)
+
+mod _ (aside seen : Bool) (a : Account) where
+  one_written : (written_out aside seen a ≡ []) ⊎ ((y : AccountWrite) × (written_out aside seen a ≡ [ y ]) × (y.address ≡ a.address))
+  one_written = go (says (write_out aside seen a) (never_there a))
+    where
+      go : (b : Bool)
+          → (cond b [ write_out aside seen a ] [] ≡ []) ⊎ ((y : AccountWrite) × (cond b [ write_out aside seen a ] [] ≡ [ y ]) × (y.address ≡ a.address))
+      go true = inr (write_out aside seen a, refl, refl)
+      go false = inl refl
+
+  its_write : (w : AccountWrite) (j : ℕ) → get_elem? (written_out aside seen a) j ≡ Some w → write_out aside seen a ≡ w
+  its_write w = go (says (write_out aside seen a) (never_there a))
+    where
+      go : (b : Bool) (j : ℕ) → get_elem? (cond b [ write_out aside seen a ] []) j ≡ Some w → write_out aside seen a ≡ w
+      go true zero at = some-injective _ _ at
+      go true (suc _) at = absurd (grind only at)
+      go false _ at = absurd (grind only at)
+
+-- An account that is gone has no nonce, so nothing is born with it.
+born_there : (aside seen : Bool) (a : Account) → born (write_out aside seen a) ≡ true → (a.storage_cleared ≡ true) × (a.exists ≡ true)
+born_there aside seen a = go a.storage_cleared a.exists
+  where
+    numbered : (b : Bool) → ℕ → Option ℕ
+    numbered b n = cond b None (Some n)
+    none : (b : Bool) → elim (numbered b 0) [ None ↦ false | Some n ↦ not (eqb n 0) ] ≡ false
+    none true = refl
+    none false = refl
+    go : (cleared there : Bool)
+        → cleared && elim (cond (eqb (cond there a.info empty_info).nonce (then_of a).nonce) None (Some (cond there a.info empty_info).nonce)) [
+              None ↦ false
+            | Some n ↦ not (eqb n 0)
+          ] ≡ true
+        → (cleared ≡ true) × (there ≡ true)
+    go true true _ = (refl, refl)
+    go true false e = absurd (grind only (none (eqb 0 (then_of a).nonce), e))
+    go false _ e = absurd (grind only e)
+
+hash_then : (a : Account) (hash : List ℕ) → hash_out a ≡ Some hash
+    → ((now_of a).code_hash ≡ hash) × (eq_list (now_of a).code_hash (then_of a).code_hash ≡ false)
+hash_then a hash = go (eq_list (now_of a).code_hash (then_of a).code_hash)
+  where
+    go : (b : Bool) → cond b None (Some (now_of a).code_hash) ≡ Some hash → ((now_of a).code_hash ≡ hash) × (b ≡ false)
+    go true e = absurd (grind only e)
+    go false e = (some-injective _ _ e, refl)
+
+-- A hash that is not the one of no code belongs to an account that is there.
+hash_there : (a : Account) → ((now_of a).code_hash ≡ empty_code_hash → ⊥) → a.exists ≡ true
+hash_there a = go a.exists
+  where
+    go : (b : Bool) → ((cond b a.info empty_info).code_hash ≡ empty_code_hash → ⊥) → b ≡ true
+    go true _ = refl
+    go false no_code = absurd (no_code refl)
+
+shown_hash : (a : Account) → a.exists ≡ true → (now_of a).code_hash ≡ a.info.code_hash
+shown_hash a there = ap (λ b. (cond b a.info empty_info).code_hash) there
+
+code_put : (hash : List ℕ) (o : Option Bytecode) (j : ℕ) (c : List ℕ × List ℕ) → get_elem? (code_out hash o) j ≡ Some c
+    → (code : Bytecode) × (o ≡ Some code) × ((hash, text code) ≡ c) × (eq_list hash empty_code_hash ≡ false)
+code_put _ None _ _ at = absurd (grind only at)
+code_put hash (Some code) j c at = go (eq_list hash empty_code_hash) j at
+  where
+    go : (b : Bool) (j : ℕ) → get_elem? (cond b [] [ (hash, text code) ]) j ≡ Some c
+        → (other : Bytecode) × (Some code ≡ Some other) × ((hash, text other) ≡ c) × (b ≡ false)
+    go true _ at = absurd (grind only at)
+    go false zero at = (code, refl, some-injective _ _ at, refl)
+    go false (suc _) at = absurd (grind only at)
+
+code_taken : (hashes : Option (List ℕ)) (o : Option Bytecode) (j : ℕ) (c : List ℕ × List ℕ) → get_elem? (code_with hashes o) j ≡ Some c
+    → (hash : List ℕ) × (hashes ≡ Some hash) × (get_elem? (code_out hash o) j ≡ Some c)
+code_taken None _ _ _ at = absurd (grind only at)
+code_taken (Some hash) _ _ _ at = (hash, refl, at)
+
+-- What a commit asks of a run, from what the capture gives over a journal whose transaction has ended.
+mod _ (base : Base) (v : World) (over : Over base v) (aside : Bool) (reads : ReadSet) (codes_then : List (List ℕ × List ℕ))
+    (credits : List (List ℕ × U256)) (writes : List AccountWrite) (it : Captured aside reads v.accounts [] codes_then [] credits writes) where
+  abbrev from_here : Account → List AccountWrite
+  from_here a = written_out aside (balance_seen reads a) a
+
+  -- Each write is that of an account.
+  whose : (i : ℕ) (w : AccountWrite) → get_elem? writes i ≡ Some w
+      → (k : ℕ) × (a : Account) × (get_elem? v.accounts k ≡ Some a) × (write_out aside (balance_seen reads a) a ≡ w)
+  whose i w found =
+      let is = from_one from_here v.accounts i w (sym (ap (λ l. get_elem? l i) it.writes_are) ∙ found) in
+      (is.0, is.1, is.3, its_write aside (balance_seen reads is.1) is.1 w is.2 is.4)
+
+  pub written_once : Once writes
+  written_once i j w u here there same_ =
+      gathered_once from_here (λ a. a.address) (λ w. w.address) (λ a. one_written aside (balance_seen reads a) a) v.accounts over.apart i j w u
+        (sym (ap (λ l. get_elem? l i) it.writes_are) ∙ here) (sym (ap (λ l. get_elem? l j) it.writes_are) ∙ there) same_
+
+  pub opens_bare : (now : Books) → now ≡ books base new_world → Opens writes now
+  opens_bare now is i w found is_born key =
+      let from = whose i w found in
+      let new = born_there aside (balance_seen reads from.1) from.1 (ap born from.3 ∙ is_born) in
+      ap (λ b. b.word w.address key) is ∙ ap (λ a. value (base.word a key)) (sym (ap (λ w. w.address) from.3))
+        ∙ ap value (over.unbuilt from.0 from.1 from.2 new.0 new.1 key)
+
+  pub codes_supplied : Uncoded v → Supplied codes_then writes
+  codes_supplied coded_ i w found hash wrote =
+      by (eq_list hash empty_code_hash) refl from.1.code refl
+    where
+      from : (k : ℕ) × (a : Account) × (get_elem? v.accounts k ≡ Some a) × (write_out aside (balance_seen reads a) a ≡ w)
+      from = whose i w found
+      out : hash_out from.1 ≡ Some hash
+      out = ap (λ w. w.code) from.3 ∙ wrote
+      is : ((now_of from.1).code_hash ≡ hash) × (eq_list (now_of from.1).code_hash (then_of from.1).code_hash ≡ false)
+      is = hash_then from.1 hash out
+      Goal : Type 0
+      Goal = (hash ≡ empty_code_hash) ⊎ ((at : ℕ) × (c : List ℕ × List ℕ) × (get_elem? codes_then at ≡ Some c) × (c.0 ≡ hash))
+      by : (b : Bool) → eq_list hash empty_code_hash ≡ b → (o : Option Bytecode) → from.1.code ≡ o → Goal
+      by true plain _ _ = inl (eq_list_sound hash empty_code_hash plain)
+      by false real (Some code) kept =
+          let put : get_elem? (code_with (hash_out from.1) from.1.code) 0 ≡ Some (hash, text code) =
+            ap (λ o. get_elem? (code_with o from.1.code) 0) out ∙ ap (λ o. get_elem? (code_out hash o) 0) kept
+              ∙ ap (λ b. get_elem? (cond b [] [ (hash, text code) ]) 0) real in
+          let at = to_whole (λ a. code_with (hash_out a) a.code) v.accounts from.0 from.1 0 (hash, text code) from.2 put in
+          inr (at.0, (hash, text code), ap (λ l. get_elem? l at.0) it.codes_are ∙ at.1, refl)
+      by false real None kept =
+          let there = hash_there from.1 (λ none. grind only (ap (λ h. eq_list h empty_code_hash) (sym is.0 ∙ none), eq_list_same empty_code_hash, real)) in
+          elim (coded_ from.0 from.1 from.2 kept) [
+              inl old ↦
+                absurd
+                  (grind only
+                    (ap (λ h. eq_list h (then_of from.1).code_hash) (shown_hash from.1 there ∙ old), eq_list_same (then_of from.1).code_hash, is.1))
+            | inr none ↦ inl (sym is.0 ∙ shown_hash from.1 there ∙ none)
+          ]
+
+  pub codes_right : (store : List ℕ → Bytecode) → Trimmed store → Sound base store v → Right store codes_then
+  codes_right store trimmed sound i c found =
+      ap (λ c. store c.0) (sym put.2) ∙ trimmed taken.0 ∙ ap (λ b. coded (text b)) (sym mine) ∙ ap (λ c. coded c.1) put.2
+    where
+      from : (k : ℕ) × (a : Account) × (j : ℕ) × (get_elem? v.accounts k ≡ Some a) × (get_elem? (code_with (hash_out a) a.code) j ≡ Some c)
+      from = from_one (λ a. code_with (hash_out a) a.code) v.accounts i c (sym (ap (λ l. get_elem? l i) it.codes_are) ∙ found)
+      taken : (hash : List ℕ) × (hash_out from.1 ≡ Some hash) × (get_elem? (code_out hash from.1.code) from.2 ≡ Some c)
+      taken = code_taken (hash_out from.1) from.1.code from.2 c from.4
+      put : (code : Bytecode) × (from.1.code ≡ Some code) × ((taken.0, text code) ≡ c) × (eq_list taken.0 empty_code_hash ≡ false)
+      put = code_put taken.0 from.1.code from.2 c taken.2
+      is : ((now_of from.1).code_hash ≡ taken.0) × (eq_list (now_of from.1).code_hash (then_of from.1).code_hash ≡ false)
+      is = hash_then from.1 taken.0 taken.1
+      there : from.1.exists ≡ true
+      there =
+          hash_there from.1
+            (λ none. grind only (ap (λ h. eq_list h empty_code_hash) (sym is.0 ∙ none), eq_list_same empty_code_hash, put.3))
+      place : (k : ℕ) (a : Account) → get_elem? v.accounts k ≡ Some a → account_of base v a.address ≡ a
+      place k a at = held_at base v over k a at
+      mine : put.0 ≡ store taken.0
+      mine =
+          sym (ap (or_else (base.code from.1.info.code_hash)) put.1)
+            ∙ sym (ap (λ a. or_else (base.code a.info.code_hash) a.code) (place from.0 from.1 from.3))
+            ∙ (sound from.1.address).0
+            ∙ ap (λ a. store a.info.code_hash) (place from.0 from.1 from.3)
+            ∙ ap store (sym (shown_hash from.1 there) ∙ is.0)
+
+  pub faithful : Faithful base v codes_then credits writes
+  faithful =
+      let both = λ (coinbase : List ℕ). capture_then_commit base v over aside reads [] codes_then credits writes coinbase it in
+      record {
+        committed = λ coinbase. (both coinbase).0;
+        told = (both []).1;
+        once = written_once;
+        opens = opens_bare;
+        supplied = codes_supplied;
+        right = codes_right
+      }
+
+pub faithful_all : (aside : Bool) (reads : ReadSet) (w : World) {codes codes_then : List (List ℕ × List ℕ)} {credits credits_then : List (List ℕ × U256)}
+    {writes : List AccountWrite}
+    → Captured aside reads w.accounts codes codes_then credits credits_then writes
+    → codes ≡ [] → credits ≡ []
+    → (base : Base) → Over base w → Faithful base w codes_then credits_then writes
+faithful_all aside reads w {codes} {codes_then} {credits} {credits_then} {writes} it no_codes no_credits base over =
+    faithful base w over aside reads codes_then credits_then writes
+      (subst (λ c. Captured aside reads w.accounts c codes_then [] credits_then writes) no_codes
+        (subst (λ c. Captured aside reads w.accounts codes codes_then c credits_then writes) no_credits it))
+
+-- The state as a journal shows it is a state to run on.
+books_found : (base : Base) (w : World) → books (found_by base w) new_world ≡ books base w
+books_found base w = λ i. record {
+    sheet = λ a. sheet_in (fresh_info (now_info base w a) i);
+    word = λ a key. value (now_word base w a key)
+}
+
+-- A run on what the block's journal shows is fit for a commit to it. Only the marks of what was known from the base are
+-- still to be true.
+pub fit_to_commit : (it : Behind) (w v : World) (store : List ℕ → Bytecode) (same_base : Bool) (reads : List AccountRead)
+    {codes : List (List ℕ × List ℕ)} {credits : List (List ℕ × U256)} {writes : List AccountWrite}
+    → Faithful (found_by it.now w) v codes credits writes
+    → Uncoded v → Trimmed store → Sound (found_by it.now w) store v
+    → (same_base ≡ true → BaseTrue it.beneath.info reads × StartsTrue it.beneath.word writes)
+    → Fitting it store same_base reads codes writes w
+fit_to_commit it w v store same_base reads is coded_ trimmed sound marks = record {
+    known = marks;
+    right = is.right store trimmed sound;
+    supplied = is.supplied coded_;
+    once = is.once;
+    opens = is.opens (books it.now w) (sym (books_found it.now w))
+}
+
+-- And the commit then leaves the block with what the run's journal showed.
+pub committed_to : (it : Behind) (w v : World) {codes : List (List ℕ × List ℕ)} {credits : List (List ℕ × U256)} {writes : List AccountWrite}
+    → Faithful (found_by it.now w) v codes credits writes
+    → (coinbase : List ℕ) → leave (all_left writes [] credits coinbase None) (books it.now w) ≡ books (found_by it.now w) v
+committed_to it w v {credits} {writes} is coinbase =
+    ap (leave (all_left writes [] credits coinbase None)) (sym (books_found it.now w)) ∙ is.committed coinbase

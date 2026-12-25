@@ -625,11 +625,16 @@ impl<D: Database> Journal<D> {
         &self.world.account(account)
     }
 
-    pub fn account_count(&self) -> usize {
+    pub fn account_count(&self) -> usize
+        ensures count { result ≡ length self.now.world.accounts }
+        ensures apart { specs.AccountsApart self.now.world.accounts }
+    {
         self.world.accounts().len()
     }
 
-    pub fn balance_observed(&self, account: usize) -> bool {
+    pub fn balance_observed(&self, account: usize) -> bool
+        ensures { (a : _) → get_elem? self.now.world.accounts account ≡ Some a → result ≡ specs.balance_told (specs.record_of self.now.reads a) }
+    {
         match self.record_at(account) {
             Some(place) => (self.reads.accounts[place].fields & FIELD_BALANCE) != 0,
             None => true,

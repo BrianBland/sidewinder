@@ -2,6 +2,7 @@ mod block;
 mod deployer;
 mod fees;
 mod applying;
+mod capturing;
 mod folding;
 mod holding;
 mod lane;
@@ -41,8 +42,9 @@ pub use roll::{Prepared, Roll, Senders};
 pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use folding::{fold_symbols, same_address};
 pub use holding::{account_read_holds, blank, guard_holds, guards_hold, has_code, reads_hold};
+pub use capturing::capture_writes;
 pub use speculative::{
-    capture_writes, scout, speculate, speculate_absolute, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
+    scout, speculate, speculate_absolute, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
 };
 pub use transaction::{
     credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, BlockContext, FeeCredits,

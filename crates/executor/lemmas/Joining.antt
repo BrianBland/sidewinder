@@ -14,7 +14,7 @@ from native.List use get_elem?
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 -- The state that a run finds: what the journal holds, or else what is below it.
-abbrev found_by : Base → World → Base
+abbrev pub found_by : Base → World → Base
 found_by base w = record base { info = now_info base w; word = now_word base w }
 
 abbrev reply : Base → Question → Reply

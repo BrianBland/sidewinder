@@ -1,0 +1,90 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.evm.specs use Account, Apart, from_option, gather, slot_name
+from Rattle.evm.specs.Lemmas.Leaving use gather_done, gather_step
+from Rattle.evm.specs.Lemmas.Recording use map_append
+from Rattle.evm.types use journal-ReadSet as ReadSet
+from Rattle.executor.specs.Capturing use Captured, Taken_out, amounts, balance_seen, code_with, credit_out, hash_out, now_of, then_of, written_out
+from Rattle.executor.types use speculative-AccountWrite as AccountWrite
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
+from Rattle.u256.specs use value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, take-length, take_of_length-le
+from std.List use append-nil, append_assoc, map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub amounts_push : (old new : List (List ℕ × U256)) (address : List ℕ) (amount : U256) (n : ℕ)
+    → new ≡ old ++ [ (address, amount) ] → value amount ≡ n → amounts new ≡ amounts old ++ [ (address, n) ]
+amounts_push old new address amount n is right =
+    ap amounts is ∙ map_append (λ c. (c.0, value c.1)) old [ (address, amount) ] ∙ ap (λ n. amounts old ++ [ (address, n) ]) right
+
+at_take_small : {A : Type 0} (n i : ℕ) (l : List A) (x : A) → get_elem? (take n l) i ≡ Some x → (i < n) × (get_elem? l i ≡ Some x)
+at_take_small zero _ _ _ found = absurd (grind only found)
+at_take_small (suc _) _ [] _ found = absurd (grind only found)
+at_take_small (suc _) zero (_ ∷ _) _ found = (omega, found)
+at_take_small (suc n) (suc i) (_ ∷ rest) x found =
+    let more = at_take_small n i rest x found in (omega only more.0, more.1)
+
+pub captured_next : (aside : Bool) (reads : ReadSet) (all : List Account) (n next : ℕ) (a : Account)
+    → get_elem? all n ≡ Some a → next ≡ n + 1
+    → {codes held codes_then : List (List ℕ × List ℕ)} {credits owed credits_then : List (List ℕ × U256)}
+    → {writes writes_then : List AccountWrite} {write : Option AccountWrite}
+    → Captured aside reads (take n all) codes held credits owed writes
+    → Taken_out aside (balance_seen reads a) a held codes_then owed credits_then write
+    → writes_then ≡ writes ++ from_option write
+    → Captured aside reads (take next all) codes codes_then credits credits_then writes_then
+captured_next aside reads all n next a found more {codes} {held} {codes_then} {credits} {owed} {credits_then} {writes} {writes_then} {write} past one grown = record {
+    writes_are =
+      gather_step _ n next all a writes writes_then found past.writes_are
+        (grown ∙ ap (λ l. writes ++ l) one.writes) more;
+    codes_are =
+      one.codes_are ∙ ap (λ l. l ++ code_with (hash_out a) a.code) past.codes_are
+        ∙ append_assoc codes _ (code_with (hash_out a) a.code)
+        ∙ ap (λ l. codes ++ l) (gather_step (λ a. code_with (hash_out a) a.code) n next all a _ _ found refl refl more);
+    credits_are =
+      one.credits_are ∙ ap (λ l. l ++ credit_out aside (balance_seen reads a) a) past.credits_are
+        ∙ append_assoc (amounts credits) _ (credit_out aside (balance_seen reads a) a)
+        ∙ ap (λ l. amounts credits ++ l) (gather_step (λ a. credit_out aside (balance_seen reads a) a) n next all a _ _ found refl refl more);
+    small = λ i b at.
+      let where_ = at_take_small next i all b at in
+      elim (same_or_not i n) [
+          inl here ↦ subst (λ c. (value (then_of c).balance < 2 ^ 256) × (value (now_of c).balance < 2 ^ 256))
+              (some-injective _ _ (sym found ∙ ap (get_elem? all) (sym here) ∙ where_.1)) (one.then_small, one.now_small)
+        | inr other ↦ past.small i b (at_take all n i (omega only (where_.0, more, other)) ∙ where_.1)
+      ];
+    words = λ i b at.
+      let where_ = at_take_small next i all b at in
+      elim (same_or_not i n) [
+          inl here ↦ subst (λ c. Apart (map slot_name c.slots))
+              (some-injective _ _ (sym found ∙ ap (get_elem? all) (sym here) ∙ where_.1)) one.words
+        | inr other ↦ past.words i b (at_take all n i (omega only (where_.0, more, other)) ∙ where_.1)
+      ]
+}
+
+pub captured_done : (aside : Bool) (reads : ReadSet) (all : List Account) (n : ℕ) → length all ≤ n
+    → {codes held codes_then : List (List ℕ × List ℕ)} {credits owed credits_then : List (List ℕ × U256)} {writes : List AccountWrite}
+    → held ≡ codes_then → owed ≡ credits_then
+    → Captured aside reads (take n all) codes held credits owed writes
+    → Captured aside reads all codes codes_then credits credits_then writes
+captured_done aside reads all n over {codes} {held} {codes_then} {credits} {owed} {credits_then} {writes} codes_same credits_same past =
+    subst (λ l. Captured aside reads l codes codes_then credits credits_then writes) (take_of_length-le all over)
+      (subst (λ c. Captured aside reads (take n all) codes c credits credits_then writes) codes_same
+        (subst (λ c. Captured aside reads (take n all) codes held credits c writes) credits_same past))
+
+nothing_gathered : {A B : Type 0} (l : List A) → gather {B = B} (λ _. []) l ≡ []
+nothing_gathered [] = refl
+nothing_gathered (_ ∷ rest) = nothing_gathered rest
+
+pub captured_plain : (reads : ReadSet) (all : List Account) {codes codes_then : List (List ℕ × List ℕ)} {credits credits_then : List (List ℕ × U256)}
+    {writes : List AccountWrite}
+    → Captured false reads all codes codes_then credits credits_then writes → Captured false reads all codes codes_then [] [] writes
+captured_plain reads all it = record {
+    writes_are = it.writes_are;
+    codes_are = it.codes_are;
+    credits_are = sym (nothing_gathered all);
+    small = it.small;
+    words = it.words
+}

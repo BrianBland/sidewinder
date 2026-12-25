@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
-    applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
+    capturing-capture-given, capturing-changed_slots-given, applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
     folding-fold_symbols-given, folding-guard_all-given, folding-unwrite-given, posting-apply_credits_commit-given, posting-apply_deltas_commit-given, posting-apply_writes_commit-given, posting-slots_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
 from Rattle.evm.specs.Lemmas.Finishing use Underway
 from Rattle.executor.specs use
@@ -14,6 +14,8 @@ from Rattle.executor.specs use
     Ahead, AllHeard, Behind, Delegation, Entry, Formed, IsDelegation, IsEntry, Shows, Transaction, delegation_item,
     Led, empty_code_hash, entry_item, eq_list, joined, strings
 from Rattle.executor.specs.Lemmas.Listing use Entered, Listed
+from Rattle.executor.specs use Captured, word_out
+from Rattle.evm.specs use gather
 from RattleGenerated.Prelude use List, Some, [], cond, drop, false, length, take, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 from std.List use map
@@ -210,4 +212,17 @@ folding-fold_symbols generics = record {
     × Fold_all now.args.journal.now.world.accounts now.args.journal.now.predicates now.args.journal.now.symbols
         (record { reads = now.args.reads.old.storage; writes = now.args.writes.old; guards = []; deltas = [] }) now.index
         (record { reads = now.reads.old.storage; writes = now.writes.old; guards = now.guards; deltas = now.deltas });
+}
+
+abbrev pub capturing-changed_slots {𝓁} : capturing-changed_slots-given {𝓁, _}
+capturing-changed_slots = record {
+  loop-at = λ now. now.storage ≡ gather word_out (take now.at now.fields_of-account.slots);
+  loop-at-measure = λ now. length now.fields_of-account.slots - now.at;
+}
+
+abbrev pub capturing-capture {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → capturing-capture-given {𝓁, _} generics
+capturing-capture generics = record {
+  loop-index = λ now.
+    Captured now.args.aside now.args.journal.now.reads (take now.index now.args.journal.now.world.accounts)
+      now.args.codes.old now.codes.old now.args.credits.old now.credits.old now.writes;
 }

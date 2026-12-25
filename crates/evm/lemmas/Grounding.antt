@@ -1,0 +1,415 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.evm.specs use
+    Account, Acts, Allowed, Base, Codeless, Grounded, HasAccount, Led, Op, Possible, Rooted, Rooted_slot, Uncoded, Undo, World, account_at, act, adjust, call,
+    closed, cooled, done, emptied, emptied_slot, empty_code_hash, fresh_account, fresh_slot, held_word, info_or_empty, is_empty, is_some, leave, new_world,
+    next_tx, noted, on_account, or_else, revert, rewind, run, settle_all, settled, slot_name, step, same, u32, undone, unless, unstamped, warmed, with_slot, zero_word
+from Rattle.evm.specs.Lemmas.Alike use AccountAlike, SlotAlike, SlotsAlike, Untouched, Unused, AccountsAlike
+from Rattle.evm.specs.Lemmas.Composites use u32_small
+from Rattle.evm.specs.Lemmas.Grown use Every, Grown, every_adjust, every_append, every_at, every_drop, every_map, every_push, every_take
+from Rattle.evm.specs.Lemmas.NoTrace use Fit, fits_on, leave_back, leave_small, leave_stamped, revert_alike, run_back, step_fits
+from Rattle.evm.specs.Lemmas.Recording use adjust_same, map_append
+from Rattle.evm.specs.Op use
+    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, set_tag, store, store_transient, touch, warm_account, warm_slot
+from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot, types-AccountInfo as AccountInfo
+from Rattle.evm.types.journal-Undo use
+    AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub every_from : {A : Type 0} (P : A → Type 0) (xs : List A) → ((i : ℕ) (x : A) → get_elem? xs i ≡ Some x → P x) → Every P xs
+every_from _ [] _ = tt
+every_from P (x ∷ xs) each = (each 0 x refl, every_from P xs (λ i. each (suc i)))
+
+mod _ (base : Base) where
+  abbrev From : List ℕ → Bool → Slot → Type 0
+  From address cleared s = (s.db_value ≡ base.word address s.key.field-0) ⊎ ((cleared ≡ true) × (s.db_value ≡ zero_word))
+
+  record Based (a : Account) : Type 0 where
+    info : a.db_info ≡ base.info a.address
+    slots : Every (From a.address a.storage_cleared) a.slots
+    wiped : a.storage_wiped ≡ true → a.storage_cleared ≡ true
+
+  abbrev All_based : World → Type 0
+  All_based w = Every Based w.accounts
+
+  one_slot : (j : ℕ) (f : Slot → Slot) (a : Account) → ((s : Slot) → From a.address a.storage_cleared s → From a.address a.storage_cleared (f s))
+      → Based a → Based (with_slot j f a)
+  one_slot j f a each it = record {
+      info = it.info;
+      slots = every_adjust (From a.address a.storage_cleared) j f a.slots (λ s _ was. each s was) it.slots;
+      wiped = it.wiped
+  }
+
+  warm_based : (address : List ℕ) (cleared : Bool) (tx : ℕ) (s : Slot) → From address cleared s → From address cleared (warmed tx s)
+  warm_based address cleared tx s was = go (eqb s.accessed_tx tx)
+    where
+      go : (b : Bool) → From address cleared (cond b s (record s { accessed_tx = tx; original = s.present }))
+      go true = was
+      go false = was
+
+  cleared_later : (address : List ℕ) (cleared : Bool) (s : Slot) → From address cleared s → From address true s
+  cleared_later _ _ _ (inl was) = inl was
+  cleared_later _ _ _ (inr was) = inr (refl, was.1)
+
+  fresh_based : (address : List ℕ) (cleared : Bool) (key : U256) (v : U256) (from_base : Bool) → v ≡ cond cleared zero_word (base.word address key.field-0)
+      → From address cleared (fresh_slot key v from_base)
+  fresh_based _ true _ _ _ is = inr (refl, is)
+  fresh_based _ false _ _ _ is = inl is
+
+  step_based : (op : Op) (w : World) → Allowed base op w → All_based w → All_based (step op w)
+  step_based (touch i) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (set_balance i _) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (set_nonce i _) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (set_code i _ _) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (warm_account i) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (warm_slot i j) w _ =
+      every_adjust Based i _ w.accounts (λ a _. one_slot j (warmed (u32 w.tx)) a (warm_based a.address a.storage_cleared (u32 w.tx)))
+  step_based (store i j _ _) w _ = every_adjust Based i _ w.accounts (λ a _. one_slot j _ a (λ _ was. was))
+  step_based (store_transient _ _) _ _ = λ all. all
+  step_based (create i) w _ =
+      every_adjust Based i _ w.accounts
+        (λ a _ it. record {
+          info = it.info;
+          slots = widen a.address a.storage_cleared a.slots it.slots;
+          wiped = λ _. refl
+        })
+    where
+      widen : (address : List ℕ) (cleared : Bool) (slots : List Slot) → Every (From address cleared) slots → Every (From address true) slots
+      widen _ _ [] _ = tt
+      widen address cleared (s ∷ rest) all = (cleared_later address cleared s all.0, widen address cleared rest all.1)
+  step_based (destroy i) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (emit _) _ _ = λ all. all
+  step_based (load_account address loaded read) w allowed = λ all.
+      every_push Based w.accounts (fresh_account address loaded read) all
+        record { info = allowed.0; slots = tt; wiped = λ e. absurd (grind only e) }
+  step_based (load_code i _) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
+  step_based (load_slot i key v from_base) w allowed =
+      every_adjust Based i _ w.accounts
+        (λ a found it. record {
+          info = it.info;
+          slots =
+            every_push (From a.address a.storage_cleared) a.slots (fresh_slot key v from_base) it.slots
+              (fresh_based a.address a.storage_cleared key v from_base
+                (allowed.2 ∙ ap (λ a. held_word base a key.field-0) (some-injective _ _ (sym allowed.1 ∙ found))));
+          wiped = it.wiped
+        })
+  step_based (load_transient _ _) _ _ = λ all. all
+  step_based (set_tag i j _) w _ = every_adjust Based i _ w.accounts (λ a _. one_slot j _ a (λ _ was. was))
+
+  slot_carried : (address : List ℕ) (cleared : Bool) (now : ℕ) (s t : Slot) → SlotAlike now s t → From address cleared s → From address cleared t
+  slot_carried address cleared now s t look was =
+      let key : t.key ≡ s.key = ap (λ l. l.key) look in
+      let db : t.db_value ≡ s.db_value = ap (λ l. l.db_value) look in
+      elim was [
+          inl is ↦ inl (db ∙ is ∙ ap (λ k. base.word address k.field-0) (sym key))
+        | inr is ↦ inr (is.0, db ∙ is.1)
+      ]
+
+  slot_unused : (address : List ℕ) (cleared : Bool) (now : ℕ) (s : Slot) → Untouched base address cleared now s → From address cleared s
+  slot_unused address cleared now s look =
+      slot_carried address cleared now (fresh_slot s.key (cond cleared zero_word (base.word address s.key.field-0)) false) s look
+        (fresh_based address cleared s.key (cond cleared zero_word (base.word address s.key.field-0)) false refl)
+
+  slots_carried : (address : List ℕ) (cleared : Bool) (tx : ℕ) (old new : List Slot) → SlotsAlike base tx address cleared old new
+      → Every (From address cleared) old → Every (From address cleared) new
+  slots_carried _ _ _ [] [] _ _ = tt
+  slots_carried address cleared tx [] (t ∷ new) grown _ =
+      (slot_unused address cleared (u32 tx) t grown.0, slots_carried address cleared tx [] new grown.1 tt)
+  slots_carried _ _ _ (_ ∷ _) [] grown _ = absurd grown
+  slots_carried address cleared tx (s ∷ old) (t ∷ new) grown all =
+      (slot_carried address cleared (u32 tx) s t grown.0 all.0, slots_carried address cleared tx old new grown.1 all.1)
+
+  carried : (tx : ℕ) (a b : Account) → AccountAlike base tx a b → Based a → Based b
+  carried tx a b alike it =
+      let address : b.address ≡ a.address = ap (λ l. l.address) alike.look in
+      let cleared : b.storage_cleared ≡ a.storage_cleared = ap (λ l. l.storage_cleared) alike.look in
+      record {
+        info = ap (λ l. l.db_info) alike.look ∙ it.info ∙ ap base.info (sym address);
+        slots =
+          subst (λ n. Every (From n b.storage_cleared) b.slots) (sym address)
+            (subst (λ c. Every (From a.address c) b.slots) (sym cleared) (slots_carried a.address a.storage_cleared tx a.slots b.slots alike.slots it.slots));
+        wiped = λ e. cleared ∙ it.wiped (sym (ap (λ l. l.storage_wiped) alike.look) ∙ e)
+      }
+
+  all_carried : (tx : ℕ) (old new : List Account) → AccountsAlike base tx old new → Every Based old → Every Based new
+  all_carried _ [] [] _ _ = tt
+  all_carried tx [] (b ∷ new) grown _ =
+      (carried tx (fresh_account b.address (base.info b.address) 0) b grown.0 record { info = refl; slots = tt; wiped = λ e. absurd (grind only e) },
+        all_carried tx [] new grown.1 tt)
+  all_carried _ (_ ∷ _) [] grown _ = absurd grown
+  all_carried tx (a ∷ old) (b ∷ new) grown all = (carried tx a b grown.0 all.0, all_carried tx old new grown.1 all.1)
+
+  run_based : (acts : Acts) (w : World) → Fit w → Possible base acts w → All_based w → All_based (run acts w)
+  run_based done _ _ _ all = all
+  run_based (act op rest) w fit possible all =
+      run_based rest (step op w) (step_fits base op w fit possible.0).1 possible.1 (step_based op w possible.0 all)
+  run_based (call inner true rest) w fit possible all =
+      let inside = run_back base inner w fit possible.0 in
+      run_based rest (run inner w) inside.1 possible.1 (run_based inner w fit possible.0 all)
+  run_based (call inner false rest) w fit possible all =
+      let inside = run_back base inner w fit possible.0 in
+      run_based rest (leave false w (run inner w))
+        (fits_on base w (leave false w (run inner w)) fit (leave_back base false w (run inner w) inside.0)
+          (leave_small false w (run inner w) inside.1.small) (leave_stamped false w (run inner w) inside.1.stamped))
+        possible.1
+        (all_carried w.tx w.accounts (leave false w (run inner w)).accounts (revert_alike base w (run inner w) inside.0).accounts all)
+
+  settled_based : (a : Account) → Based a → Based (settled a)
+  settled_based a it = go (a.destroyed || is_empty a.info)
+    where
+      zeros : (slots : List Slot) → Every (From a.address true) (map emptied_slot slots)
+      zeros [] = tt
+      zeros (_ ∷ rest) = (inr (refl, refl), zeros rest)
+      go : (b : Bool) → Based (cond b (emptied a) (record a { touched = false; exists = true }))
+      go true = record { info = it.info; slots = zeros a.slots; wiped = λ _. refl }
+      go false = record { info = it.info; slots = it.slots; wiped = it.wiped }
+
+  settle_based : (which : List ℕ) (accounts : List Account) → Every Based accounts → Every Based (settle_all which accounts)
+  settle_based [] _ all = all
+  settle_based (i ∷ rest) accounts all =
+      settle_based rest (adjust i settled accounts) (every_adjust Based i settled accounts (λ a _. settled_based a) all)
+
+  next_based : (w : World) → All_based w → All_based (next_tx w)
+  next_based w all = go (ltb w.tx (2 ^ 32 - 1))
+    where
+      cool : (a : Account) → Based a → Based (unstamped a)
+      cool a it = record {
+          info = it.info;
+          slots = every_map (From a.address a.storage_cleared) (From a.address a.storage_cleared) cooled (λ _ was. was) a.slots it.slots;
+          wiped = it.wiped
+      }
+      go : (b : Bool) → All_based (cond b (record w { undo = []; fleeting = []; tx = w.tx + 1 }) (record w { accounts = map unstamped w.accounts; undo = []; fleeting = []; tx = 1 }))
+      go true = all
+      go false = every_map Based Based unstamped cool w.accounts all
+
+  based : (w : World) → Grounded base w → All_based w
+  based w grounded = every_from Based w.accounts (λ i a found.
+      let it = grounded i a found in
+      record { info = it.info; slots = every_from (From a.address a.storage_cleared) a.slots it.slots; wiped = it.wiped })
+
+  grounds : (w : World) → All_based w → Grounded base w
+  grounds w all i a found =
+      let it = every_at Based i w.accounts a all found in
+      record { info = it.info; slots = λ j s there. every_at (From a.address a.storage_cleared) j a.slots s it.slots there; wiped = it.wiped }
+
+  -- What the journal loaded stays what the state below had, through every operation and every call that was taken back.
+  pub grounded_led : (w v : World) → Fit w → Led base w v → Grounded base w → Grounded base v
+  grounded_led w v fit led it =
+      grounds v (subst All_based (sym led.2) (run_based led.0 w fit led.1 (based w it)))
+
+  pub grounded_closed : (which : List ℕ) (w : World) → Grounded base w → Grounded base (closed which w)
+  grounded_closed which w it =
+      grounds (closed which w) (next_based (record w { accounts = settle_all which w.accounts }) (settle_based which w.accounts (based w it)))
+
+  pub grounded_new : Grounded base new_world
+  grounded_new _ _ found = absurd (grind only found)
+
+-- Which account an undone code goes back to, and what it had loaded.
+abbrev Loads : World → List (Option AccountInfo)
+Loads w = map (λ a. a.db_info) w.accounts
+
+abbrev Went : List (Option AccountInfo) → Undo → Type 0
+Went loads (Code i before) =
+    before.1 ≡ None → (o : Option AccountInfo) × (get_elem? loads i ≡ Some o)
+      × ((before.0 ≡ (info_or_empty o).code_hash) ⊎ (before.0 ≡ empty_code_hash))
+Went _ (AccountWarmed _) = ⊤
+Went _ (SlotWarmed _ _) = ⊤
+Went _ (Balance _ _) = ⊤
+Went _ (Nonce _ _) = ⊤
+Went _ (Storage _ _ _ _) = ⊤
+Went _ (Transient _ _) = ⊤
+Went _ (Touched _) = ⊤
+Went _ (Created _ _ _ _) = ⊤
+Went _ (Destroyed _) = ⊤
+
+record Told (w : World) : Type 0 where
+  accounts : Every Codeless w.accounts
+  undo : Every (Went (Loads w)) w.undo
+
+at_load : (xs : List Account) (i : ℕ) (a : Account) → get_elem? xs i ≡ Some a → get_elem? (map (λ a. a.db_info) xs) i ≡ Some a.db_info
+at_load [] _ _ found = absurd (grind only found)
+at_load (_ ∷ _) zero _ found = ap Some (ap (λ a. a.db_info) (some-injective _ _ found))
+at_load (_ ∷ xs) (suc i) a found = at_load xs i a found
+
+undone_loads : (entry : Undo) (w : World) → Loads (undone entry w) ≡ Loads w
+undone_loads (AccountWarmed i) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (SlotWarmed i _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Balance i _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Nonce i _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Code i _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Storage i _ _ _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Transient _ _) _ = refl
+undone_loads (Touched i) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Created i _ _ _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Destroyed i) w = adjust_same _ _ (λ _. refl) i w.accounts
+
+undone_codeless : (entry : Undo) (w : World) → Went (Loads w) entry → Every Codeless w.accounts → Every Codeless (undone entry w).accounts
+undone_codeless (AccountWarmed i) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (SlotWarmed i _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Balance i _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Nonce i _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Code i before) w went =
+    every_adjust Codeless i _ w.accounts
+      (λ a found _ none.
+        let it = went none in
+        subst (λ o. (before.0 ≡ (info_or_empty o).code_hash) ⊎ (before.0 ≡ empty_code_hash))
+          (some-injective _ _ (sym it.1 ∙ at_load w.accounts i a found)) it.2)
+undone_codeless (Storage i _ _ _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Transient _ _) _ _ = λ all. all
+undone_codeless (Touched i) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Created i _ _ _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Destroyed i) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+
+rewind_codeless : (entries : List Undo) (w : World) → Every (Went (Loads w)) entries → Every Codeless w.accounts
+    → Every Codeless (rewind entries w).accounts × (Loads (rewind entries w) ≡ Loads w)
+rewind_codeless [] _ _ all = (all, refl)
+rewind_codeless (entry ∷ rest) w went all =
+    let later = rewind_codeless rest w went.1 all in
+    (undone_codeless entry (rewind rest w) (subst (λ l. Went l entry) (sym later.1) went.0) later.0, undone_loads entry (rewind rest w) ∙ later.1)
+
+back_told : (undos logs : ℕ) (w : World) → Told w → Told (revert undos logs w)
+back_told undos logs w it =
+    let back = rewind_codeless (drop undos w.undo) w (every_drop (Went (Loads w)) undos w.undo it.undo) it.accounts in
+    record {
+      accounts = back.0;
+      undo = subst (λ l. Every (Went l) (take undos w.undo)) (sym back.1) (every_take (Went (Loads w)) undos w.undo it.undo)
+    }
+
+-- A step on one account that keeps its code, or gives it one, and what it writes down.
+one_told : (i : ℕ) (f : Account → Account) (note : Account → List Undo) (w : World)
+    → ((a : Account) → (f a).db_info ≡ a.db_info)
+    → ((a : Account) → Codeless a → Codeless (f a))
+    → ((a : Account) → get_elem? w.accounts i ≡ Some a → Codeless a → Every (Went (Loads w)) (note a))
+    → Told w → Told (on_account i f note w)
+one_told i f note w loads each notes it = record {
+    accounts = every_adjust Codeless i f w.accounts (λ a _. each a) it.accounts;
+    undo =
+      subst (λ l. Every (Went l) (w.undo ++ noted note (get_elem? w.accounts i))) (sym (adjust_same (λ a. a.db_info) f loads i w.accounts))
+        (every_append (Went (Loads w)) w.undo (noted note (get_elem? w.accounts i)) it.undo (by (get_elem? w.accounts i) refl))
+  }
+  where
+    by : (o : Option Account) → get_elem? w.accounts i ≡ o → Every (Went (Loads w)) (noted note o)
+    by None _ = tt
+    by (Some a) found = notes a found (every_at Codeless i w.accounts a it.accounts found)
+
+maybe : (loads : List (Option AccountInfo)) (b : Bool) (entry : Undo) → Went loads entry → Every (Went loads) (unless b entry)
+maybe _ true _ _ = tt
+maybe _ false _ went = (went, tt)
+
+maybe_slot : (loads : List (Option AccountInfo)) (note : Slot → List Undo) → ((s : Slot) → Every (Went loads) (note s)) → (o : Option Slot) → Every (Went loads) (noted note o)
+maybe_slot _ _ _ None = tt
+maybe_slot _ _ each (Some s) = each s
+
+quiet_told : (i : ℕ) (f : Account → Account) (w : World) → ((a : Account) → (f a).db_info ≡ a.db_info) → ((a : Account) → Codeless a → Codeless (f a))
+    → Told w → Told (account_at i f w)
+quiet_told i f w loads each it = record {
+    accounts = every_adjust Codeless i f w.accounts (λ a _. each a) it.accounts;
+    undo = subst (λ l. Every (Went l) w.undo) (sym (adjust_same (λ a. a.db_info) f loads i w.accounts)) it.undo
+}
+
+more_loads : (loads more : List (Option AccountInfo)) (entries : List Undo) → Every (Went loads) entries → Every (Went (loads ++ more)) entries
+more_loads _ _ [] _ = tt
+more_loads loads more (entry ∷ rest) all = (one entry all.0, more_loads loads more rest all.1)
+  where
+    further : (l : List (Option AccountInfo)) (i : ℕ) (o : Option AccountInfo) → get_elem? l i ≡ Some o → get_elem? (l ++ more) i ≡ Some o
+    further [] _ _ found = absurd (grind only found)
+    further (_ ∷ _) zero _ found = found
+    further (_ ∷ l) (suc i) o found = further l i o found
+    one : (entry : Undo) → Went loads entry → Went (loads ++ more) entry
+    one (Code i _) went = λ none. let it = went none in (it.0, further loads i it.0 it.1, it.2)
+    one (AccountWarmed _) _ = tt
+    one (SlotWarmed _ _) _ = tt
+    one (Balance _ _) _ = tt
+    one (Nonce _ _) _ = tt
+    one (Storage _ _ _ _) _ = tt
+    one (Transient _ _) _ = tt
+    one (Touched _) _ = tt
+    one (Created _ _ _ _) _ = tt
+    one (Destroyed _) _ = tt
+
+step_told : (base : Base) (op : Op) (w : World) → Fit w → Told w → Told (step op w)
+step_told _ (touch i) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ a _ _. maybe _ a.touched _ tt)
+step_told _ (set_balance i _) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ _ _ _. maybe _ _ _ tt)
+step_told _ (set_nonce i _) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ _ _ _. maybe _ _ _ tt)
+step_told _ (set_code i _ _) w fit =
+    one_told i _ _ w (λ _. refl) (λ _ _ none. absurd (grind only none))
+      (λ a found codeless.
+        (λ none. (a.db_info,
+            ap (get_elem? (Loads w)) (u32_small i (omega only (at_bound w.accounts i found, fit.small.accounts))) ∙ at_load w.accounts i a found,
+            codeless none), tt))
+step_told _ (warm_account i) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ _ _ _. maybe _ _ _ tt)
+step_told _ (warm_slot i j) w _ =
+    one_told i _ _ w (λ _. refl) (λ _ it. it) (λ a _ _. maybe_slot _ _ (λ _. maybe _ _ _ tt) (get_elem? a.slots j))
+step_told _ (store i j _ _) w _ =
+    one_told i _ _ w (λ _. refl) (λ _ it. it) (λ a _ _. maybe_slot _ _ (λ _. maybe _ _ _ tt) (get_elem? a.slots j))
+step_told _ (store_transient p v) w _ = λ it. record {
+    accounts = it.accounts;
+    undo = every_append (Went (Loads w)) w.undo _ it.undo (by (get_elem? w.fleeting p))
+  }
+  where
+    by : (o : Option Fleeting) → Every (Went (Loads w)) (noted (λ s. unless (same s.present.field-0 v.field-0) (Transient (u32 p) s.present)) o)
+    by None = tt
+    by (Some _) = maybe _ _ _ tt
+step_told _ (create i) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ _ _ _. (tt, tt))
+step_told _ (destroy i) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ _ _ _. maybe _ _ _ tt)
+step_told _ (emit _) _ _ = λ it. record { accounts = it.accounts; undo = it.undo }
+step_told _ (load_account address loaded read) w _ = λ it. record {
+    accounts = every_push Codeless w.accounts (fresh_account address loaded read) it.accounts (λ _. inl refl);
+    undo =
+      subst (λ l. Every (Went l) w.undo) (sym (map_append (λ a. a.db_info) w.accounts [ fresh_account address loaded read ]))
+        (more_loads (Loads w) [ loaded ] w.undo it.undo)
+}
+step_told _ (load_code i _) w _ = quiet_told i _ w (λ _. refl) (λ _ _ none. absurd (grind only none))
+step_told _ (load_slot i _ _ _) w _ = quiet_told i _ w (λ _. refl) (λ _ it. it)
+step_told _ (load_transient _ _) _ _ = λ it. record { accounts = it.accounts; undo = it.undo }
+step_told _ (set_tag i _ _) w _ = quiet_told i _ w (λ _. refl) (λ _ it. it)
+
+run_told : (base : Base) (acts : Acts) (w : World) → Fit w → Possible base acts w → Told w → Told (run acts w)
+run_told _ done _ _ _ it = it
+run_told base (act op rest) w fit possible it =
+    run_told base rest (step op w) (step_fits base op w fit possible.0).1 possible.1 (step_told base op w fit it)
+run_told base (call inner true rest) w fit possible it =
+    run_told base rest (run inner w) (run_back base inner w fit possible.0).1 possible.1 (run_told base inner w fit possible.0 it)
+run_told base (call inner false rest) w fit possible it =
+    let inside = run_back base inner w fit possible.0 in
+    run_told base rest (leave false w (run inner w))
+      (fits_on base w (leave false w (run inner w)) fit (leave_back base false w (run inner w) inside.0)
+        (leave_small false w (run inner w) inside.1.small) (leave_stamped false w (run inner w) inside.1.stamped))
+      possible.1 (back_told (length w.undo) (length w.logs) (run inner w) (run_told base inner w fit possible.0 it))
+
+settled_codeless : (a : Account) → Codeless a → Codeless (settled a)
+settled_codeless a it = go (a.destroyed || is_empty a.info)
+  where
+    go : (b : Bool) → Codeless (cond b (emptied a) (record a { touched = false; exists = true }))
+    go true = λ _. inr refl
+    go false = it
+
+settle_codeless : (which : List ℕ) (accounts : List Account) → Every Codeless accounts → Every Codeless (settle_all which accounts)
+settle_codeless [] _ all = all
+settle_codeless (i ∷ rest) accounts all =
+    settle_codeless rest (adjust i settled accounts) (every_adjust Codeless i settled accounts (λ a _. settled_codeless a) all)
+
+-- Between two transactions nothing is left to undo.
+pub uncoded_led : (base : Base) (w v : World) → Fit w → w.undo ≡ [] → Led base w v → Uncoded w → Uncoded v
+uncoded_led base w v fit nothing led it i a found =
+    let start : Told w = record { accounts = every_from Codeless w.accounts it; undo = subst (Every (Went (Loads w))) (sym nothing) tt } in
+    every_at Codeless i v.accounts a (subst Told (sym led.2) (run_told base led.0 w fit led.1 start)).accounts found
+
+pub uncoded_closed : (which : List ℕ) (w : World) → Uncoded w → Uncoded (closed which w)
+uncoded_closed which w it i a found = every_at Codeless i (closed which w).accounts a (go (ltb w.tx (2 ^ 32 - 1))) found
+  where
+    settled_all : Every Codeless (settle_all which w.accounts)
+    settled_all = settle_codeless which w.accounts (every_from Codeless w.accounts it)
+    go : (b : Bool) → Every Codeless (cond b (record w { accounts = settle_all which w.accounts; undo = []; fleeting = []; tx = w.tx + 1 })
+        (record w { accounts = map unstamped (settle_all which w.accounts); undo = []; fleeting = []; tx = 1 })).accounts
+    go true = settled_all
+    go false = every_map Codeless Codeless unstamped (λ _ it. it) (settle_all which w.accounts) settled_all
+
+pub uncoded_new : Uncoded new_world
+uncoded_new _ _ found = absurd (grind only found)

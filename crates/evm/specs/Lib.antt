@@ -539,6 +539,26 @@ Stores base address = (key : List ℕ) × (same (base.word address key).field-0 
 abbrev pub held_word : Base → Account → List ℕ → U256
 held_word base a key = cond a.storage_cleared zero_word (base.word a.address key)
 
+-- What a slot started from is what the state below holds, or zero over storage that was cleared.
+abbrev pub Rooted_slot : Base → Account → Slot → Type 0
+Rooted_slot base a s = (s.db_value ≡ base.word a.address s.key.field-0) ⊎ ((a.storage_cleared ≡ true) × (s.db_value ≡ zero_word))
+
+-- What an account started from is what the state below has.
+pub record Rooted (base : Base) (a : Account) : Type 0 where
+  pub info : a.db_info ≡ base.info a.address
+  pub slots : (j : ℕ) (s : Slot) → get_elem? a.slots j ≡ Some s → Rooted_slot base a s
+  pub wiped : a.storage_wiped ≡ true → a.storage_cleared ≡ true
+
+abbrev pub Grounded : Base → World → Type 0
+Grounded base w = (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → Rooted base a
+
+-- An account whose code was never asked for has the code it came with, or none.
+abbrev pub Codeless : Account → Type 0
+Codeless a = a.code ≡ None → (a.info.code_hash ≡ (info_or_empty a.db_info).code_hash) ⊎ (a.info.code_hash ≡ empty_code_hash)
+
+abbrev pub Uncoded : World → Type 0
+Uncoded w = (i : ℕ) (a : Account) → get_elem? w.accounts i ≡ Some a → Codeless a
+
 abbrev pub Allowed : Base → Op → World → Type 0
 Allowed _ (touch i) w = HasAccount i w
 Allowed _ (set_balance i _) w = HasAccount i w
@@ -1149,6 +1169,11 @@ record_of reads a = record_in (get_elem? reads.accounts a.read_index) a.address
 
 abbrev pub Looked : (fields field : ℕ) → Type 0
 Looked fields field = bit_and fields field ≢ 0
+
+-- Whether the balance itself was asked for. An account without a record counts as one that was asked.
+abbrev pub balance_told : Option AccountRead → Bool
+balance_told None = true
+balance_told (Some r) = not (eqb (bit_and r.fields 1) 0)
 
 -- All these fields are marked in the record of the account, if it has one.
 abbrev pub Told : (fields i : ℕ) → World → ReadSet → Type 0

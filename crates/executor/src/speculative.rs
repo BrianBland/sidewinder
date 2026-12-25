@@ -30,6 +30,8 @@ use crate::ethereum::take_touched;
 use gas::GasUse;
 use crate::ethereum::Room;
 use crate::ethereum::Touched;
+use crate::capturing::capture_writes;
+use crate::capturing::stays_absent;
 use crate::folding::fold_symbols;
 use crate::receipt::bloom_of;
 use crate::receipt::encode_logs;
@@ -132,77 +134,6 @@ impl ContextStamp {
     fn field_holds(&self, field: u8, same: bool) -> bool {
         (self.reads & field) == 0 || same
     }
-}
-
-pub fn capture_writes<D: Database>(
-    journal: &Journal<D>,
-    codes: &mut Vec<(B256, Vec<u8>)>,
-    credits: Option<&mut Vec<(Address, U256)>>,
-) -> Vec<AccountWrite> {
-    let mut credits = credits;
-    let mut writes: Vec<AccountWrite> = Vec::new();
-    let mut index: usize = 0;
-    while index < journal.account_count() {
-        let account = journal.account(index);
-        let before = match &account.db_info {
-            Some(info) => info,
-            None => &AccountInfo::EMPTY,
-        };
-        let after = if account.exists { &account.info } else { &AccountInfo::EMPTY };
-        let mut balance = if after.balance != before.balance { Some(after.balance) } else { None };
-        if after.balance.gt(before.balance) || (after.balance.lt(before.balance) && account.exists && !journal.balance_observed(index)) {
-            match &mut credits {
-                Some(credits) => {
-                    credits.push((account.address, after.balance.sub(before.balance)));
-                    balance = None;
-                }
-                None => {}
-            }
-        }
-        let nonce = if after.nonce != before.nonce { Some(after.nonce) } else { None };
-        let mut code: Option<B256> = None;
-        if after.code_hash != before.code_hash {
-            code = Some(after.code_hash);
-            if after.code_hash != KECCAK_EMPTY {
-                match &account.code {
-                    Some(bytecode) => {
-                        let mut bytes: Vec<u8> = Vec::with_capacity(bytecode.len());
-                        bytes.extend_from_slice(bytecode.bytes());
-                        codes.push((after.code_hash, bytes));
-                    }
-                    None => {}
-                }
-            }
-        }
-        let mut storage: Vec<SlotWrite> = Vec::new();
-        let mut at: usize = 0;
-        while at < account.slots.len() {
-            if account.slots[at].present != account.slots[at].db_value {
-                storage.push(SlotWrite { key: account.slots[at].key, value: account.slots[at].present, start: Some(account.slots[at].db_value), from_base: account.slots[at].from_base });
-            }
-            at += 1;
-        }
-        let cleared = account.storage_cleared;
-        let changed = match balance {
-            Some(_) => true,
-            None => false,
-        } || match nonce {
-            Some(_) => true,
-            None => false,
-        } || match code {
-            Some(_) => true,
-            None => false,
-        };
-        if changed || storage.len() != 0 || (cleared && !stays_absent(account)) {
-            writes.push(AccountWrite { address: account.address, balance, nonce, code, cleared, storage });
-        }
-        index += 1;
-    }
-    writes
-}
-
-fn stays_absent(account: &evm::Account) -> bool {
-    account.db_info.is_none() && !account.exists
 }
 
 pub struct Changes {

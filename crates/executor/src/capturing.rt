@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+use evm::Account;
+use evm::AccountInfo;
+use evm::Address;
+use evm::Database;
+use evm::Journal;
+use evm::B256;
+use evm::KECCAK_EMPTY;
+use gas::same_word;
+use u256::U256;
+
+use crate::holding::same_bytes;
+use crate::speculative::AccountWrite;
+use crate::speculative::SlotWrite;
+
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+
+#[total]
+#[inline(always)]
+pub(crate) fn stays_absent(account: &Account) -> bool
+    ensures { result ≡ specs.never_there account.now }
+{
+    account.db_info.is_none() && !account.exists
+}
+
+#[total]
+#[inline(always)]
+fn says(write: &AccountWrite, never: bool) -> bool
+    ensures { result ≡ specs.says write.now never }
+{
+    write.balance.is_some() || write.nonce.is_some() || write.code.is_some() || write.storage.len() != 0 || (write.cleared && !never)
+}
+
+#[total]
+#[inline]
+fn changed_slots(account: &Account) -> Vec<SlotWrite>
+    ensures value { result ≡ specs.words_out account.now }
+    ensures apart { specs.Apart (map specs.slot_name account.now.slots) }
+{
+    let mut storage: Vec<SlotWrite> = Vec::new();
+    let mut at = 0usize;
+    while at < account.slots.len() {
+        let slot = &account.slots[at];
+        if !same_word(slot.present, slot.db_value) {
+            storage.push(SlotWrite { key: slot.key, value: slot.present, start: Some(slot.db_value), from_base: slot.from_base });
+        }
+        at += 1;
+    }
+    storage
+}
+
+#[total]
+#[inline]
+fn info_then(account: &Account) -> AccountInfo
+    ensures value { result ≡ specs.then_of account.now }
+    ensures small { specs.value result.balance < 2 ^ 256 }
+{
+    match &account.db_info {
+        Some(info) => *info,
+        None => AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY },
+    }
+}
+
+#[total]
+#[inline]
+fn info_now(account: &Account) -> AccountInfo
+    ensures value { result ≡ specs.now_of account.now }
+    ensures small { specs.value result.balance < 2 ^ 256 }
+{
+    if account.exists {
+        account.info
+    } else {
+        AccountInfo { balance: U256([0, 0, 0, 0]), nonce: 0, code_hash: KECCAK_EMPTY }
+    }
+}
+
+#[inline]
+fn balance_out<D: Database>(
+    journal: &Journal<D>,
+    index: usize,
+    account: &Account,
+    before: U256,
+    after: U256,
+    credits: &mut Vec<(Address, U256)>,
+    aside: bool,
+) -> Option<U256>
+    ensures {
+        get_elem? journal.now.world.accounts index ≡ Some account.now
+          → specs.Balanced (aside && specs.is_credit (specs.balance_seen journal.now.reads account.now) account.now.exists (specs.value before) (specs.value after))
+              account.now.address before after credits.old credits.new result
+    }
+{
+    if aside && (after.gt(before) || (after.lt(before) && account.exists && !journal.balance_observed(index))) {
+        credits.push((account.address, after.sub(before)));
+        return None;
+    }
+    if same_word(after, before) { None } else { Some(after) }
+}
+
+#[inline]
+fn hash_out(account: &Account, before: &B256, after: &B256, codes: &mut Vec<(B256, Vec<u8>)>) -> Option<B256>
+    ensures hash { result ≡ specs.new_hash before.now after.now }
+    ensures codes { codes.new ≡ codes.old ++ specs.code_with result account.now.code }
+{
+    if same_bytes(after, before) {
+        return None;
+    }
+    if !same_bytes(after, &KECCAK_EMPTY) {
+        if let Some(bytecode) = &account.code {
+            let mut bytes: Vec<u8> = Vec::with_capacity(bytecode.len());
+            bytes.extend_from_slice(bytecode.bytes());
+            codes.push((*after, bytes));
+        }
+    }
+    Some(*after)
+}
+
+#[inline]
+fn capture_account<D: Database>(
+    journal: &Journal<D>,
+    index: usize,
+    codes: &mut Vec<(B256, Vec<u8>)>,
+    credits: &mut Vec<(Address, U256)>,
+    aside: bool,
+) -> Option<AccountWrite>
+    ensures {
+        (a : _) → get_elem? journal.now.world.accounts index ≡ Some a
+          → specs.Taken_out aside (specs.balance_seen journal.now.reads a) a codes.old codes.new credits.old credits.new result
+    }
+{
+    let account = journal.account(index);
+    let before = info_then(account);
+    let after = info_now(account);
+    let balance = balance_out(journal, index, account, before.balance, after.balance, credits, aside);
+    let nonce = if after.nonce != before.nonce { Some(after.nonce) } else { None };
+    let code = hash_out(account, &before.code_hash, &after.code_hash, codes);
+    let storage = changed_slots(account);
+    let cleared = account.storage_cleared;
+    let write = AccountWrite { address: account.address, balance, nonce, code, cleared, storage };
+    if says(&write, stays_absent(account)) { Some(write) } else { None }
+}
+
+fn capture<D: Database>(
+    journal: &Journal<D>,
+    codes: &mut Vec<(B256, Vec<u8>)>,
+    credits: &mut Vec<(Address, U256)>,
+    aside: bool,
+) -> Vec<AccountWrite>
+    ensures { specs.Captured aside journal.now.reads journal.now.world.accounts codes.old codes.new credits.old credits.new result }
+{
+    let mut writes: Vec<AccountWrite> = Vec::new();
+    let mut index = 0usize;
+    while index < journal.account_count() {
+        if let Some(write) = capture_account(journal, index, codes, credits, aside) {
+            writes.push(write);
+        }
+        index += 1;
+    }
+    writes
+}
+
+pub fn capture_writes<D: Database>(
+    journal: &Journal<D>,
+    codes: &mut Vec<(B256, Vec<u8>)>,
+    credits: Option<&mut Vec<(Address, U256)>>,
+) -> Vec<AccountWrite>
+    ensures plain {
+        credits ≡ None → specs.Captured false journal.now.reads journal.now.world.accounts codes.old codes.new [] [] result
+    }
+    ensures aside {
+        (paid : _) → credits ≡ Some paid
+          → specs.Captured true journal.now.reads journal.now.world.accounts codes.old codes.new paid.old paid.new result
+    }
+    ensures faithful {
+        (base : _) → codes.old ≡ [] → specs.Over base journal.now.world
+          → (credits ≡ None → specs.Faithful base journal.now.world codes.new [] result)
+            × ((paid : _) → credits ≡ Some paid → paid.old ≡ [] → specs.Faithful base journal.now.world codes.new paid.new result)
+    }
+{
+    match credits {
+        Some(credits) => capture(journal, codes, credits, true),
+        None => {
+            let mut none: Vec<(Address, U256)> = Vec::new();
+            capture(journal, codes, &mut none, false)
+        }
+    }
+}

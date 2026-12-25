@@ -246,7 +246,7 @@ mod _ (accounts : List Account) (apart : Apart (map (λ a. a.address) accounts))
       go false _ None _ = refl
       go false _ (Some _) _ = refl
 
-  word_read : (key : List ℕ) (before : U256)
+  pub word_read : (key : List ℕ) (before : U256)
       → word_after (diff_of accounts) a.address key before
           ≡ cond a.exists (or_else (cond a.storage_wiped zero_word before) (looked_up key (storage_diff a)))
               (cond (is_none a.db_info) before zero_word)
