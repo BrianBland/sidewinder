@@ -2528,6 +2528,7 @@ impl<'r> Handler for Engine<'r> {
             | Request::PayloadBodiesByHash { .. }
             | Request::PayloadBodiesByRange { .. }
             | Request::GetBlobs { .. }
+            | Request::Trace(_)
             | Request::PoolStatus
             | Request::PoolContent
             | Request::PoolContentFrom(_)

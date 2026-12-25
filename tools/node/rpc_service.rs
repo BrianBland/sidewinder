@@ -23,13 +23,14 @@ use crate::past::{self, Keeper, Kind, Past};
 use crate::history::{self, Beyond, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 use crate::network::Network;
 use crate::pool::{self, Move, PoolSide, Touched};
+use crate::tracing::Traces;
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
 const CLIENT: engine::ClientVersion<'static> = engine::ClientVersion { code: b"SW", name: b"sidewinder", version: b"0", commit: [0u8; 4] };
 const SUGGESTED_TIP: u64 = 1_000_000;
 const MOST_LOG_BLOCKS: u64 = 10_000;
 const MOST_LOGS: usize = 10_000;
-const MOST_CALL_GAS: u64 = 50_000_000;
+pub const MOST_CALL_GAS: u64 = 50_000_000;
 const MOST_QUEUED: usize = 1024;
 const MOST_FORWARDS: usize = 64;
 const MOST_BEHIND: usize = 2048;
@@ -57,9 +58,9 @@ const PROOF_RESTS: u32 = 200;
 const PROOF_PAUSE: Duration = Duration::from_micros(300);
 const UPDATER_NICE: i32 = 5;
 const SERVING_NICE: i32 = 10;
-const LONGEST_WAIT: Duration = Duration::from_millis(5);
-const TURN: Duration = Duration::from_micros(500);
-const GLANCE: Duration = Duration::from_micros(200);
+pub const LONGEST_WAIT: Duration = Duration::from_millis(5);
+pub const TURN: Duration = Duration::from_micros(500);
+pub const GLANCE: Duration = Duration::from_micros(200);
 const FILTER_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_FILTERS: usize = 1024;
 const MAX_FEED_EVENTS: usize = 4096;
@@ -171,7 +172,7 @@ pub fn most_memory(config: &RpcConfig) -> u64 {
     let threads = config.workers.max(1) + if config.sequencer_url.is_empty() { 0 } else { FORWARDERS };
     let per_thread = WORKER_CODE_CACHE_BYTES + MOST_CALL_BYTES + config.max_response_bytes;
     let whole = config.history_bytes as u64 + serving_memory(config) as u64 + MOST_BYTES_BEHIND as u64 + archive::most_memory(config.history_disk_bytes) + past::most_memory(config.state_disk_bytes) + past::most_memory(kept_for_proofs(config));
-    whole.saturating_add((threads as u64).saturating_mul(per_thread as u64))
+    whole.saturating_add((threads as u64).saturating_mul(per_thread as u64)).saturating_add(crate::tracing::most_memory(config.workers, config.max_response_bytes))
 }
 
 fn read<T: ?Sized>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -186,7 +187,7 @@ fn hold<T: ?Sized>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn refuse<T>(code: i32, message: &str) -> Result<T, Refusal> {
+pub fn refuse<T>(code: i32, message: &str) -> Result<T, Refusal> {
     Err(Refusal { code, message: String::from(message) })
 }
 
@@ -599,7 +600,7 @@ pub struct Published {
 }
 
 pub struct Shared {
-    network: Network,
+    pub network: Network,
     pub reader: TailReader,
     pub lookout: Lookout,
     published: RwLock<Arc<Published>>,
@@ -609,14 +610,15 @@ pub struct Shared {
     proofs: Option<Arc<Past>>,
     filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
-    most_bytes: usize,
+    pub most_bytes: usize,
     pub block_running: AtomicBool,
-    berths: Berths,
+    pub berths: Berths,
+    pub traces: Traces,
     pool: OnceLock<Arc<PoolSide>>,
 }
 
 impl Shared {
-    fn damaged(&self) -> Fault {
+    pub fn damaged(&self) -> Fault {
         for past in self.past.iter().chain(self.proofs.iter()) {
             past.ring(false);
         }
@@ -627,7 +629,7 @@ impl Shared {
         Arc::clone(&read(&self.published))
     }
 
-    fn chronicle(&self, view: &Published) -> Chronicle<'_> {
+    pub fn chronicle(&self, view: &Published) -> Chronicle<'_> {
         let marks = Marks { head: view.number, safe: view.safe, finalized: view.finalized };
         Chronicle { history: &self.history, disk: self.archive.as_ref().and_then(|archive| archive.disk()), marks }
     }
@@ -646,24 +648,24 @@ impl Shared {
 }
 
 #[derive(Clone)]
-struct Moment {
-    number: u64,
-    hash: B256,
+pub struct Moment {
+    pub number: u64,
+    pub hash: B256,
     chart: Arc<Chart>,
 }
 
-struct Backing<'a> {
+pub struct Backing<'a> {
     shared: &'a Shared,
     view: &'a Published,
     moment: Option<Moment>,
-    header: Option<&'a ExecHeader>,
+    pub header: Option<&'a ExecHeader>,
     renewed: Option<Arc<Published>>,
     scratch: Vec<u8>,
-    fault: Option<Fault>,
+    pub fault: Option<Fault>,
 }
 
 impl<'a> Backing<'a> {
-    fn new(shared: &'a Shared, view: &'a Published, moment: Option<Moment>) -> Backing<'a> {
+    pub fn new(shared: &'a Shared, view: &'a Published, moment: Option<Moment>) -> Backing<'a> {
         Backing { shared, view, moment, header: None, renewed: None, scratch: Vec::new(), fault: None }
     }
 
@@ -700,14 +702,14 @@ impl<'a> Backing<'a> {
         }
     }
 
-    fn account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Fault> {
+    pub fn account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Fault> {
         if self.moment.is_none() {
             return self.shared.account(self.view, address);
         }
         self.read(&annals::ACCOUNTS, || keccak::keccak256_20(address), past::account_in, |shared, view| shared.account(view, address))
     }
 
-    fn slot(&mut self, address: &Address, slot: &[u8; 32]) -> Result<U256, Fault> {
+    pub fn slot(&mut self, address: &Address, slot: &[u8; 32]) -> Result<U256, Fault> {
         if self.moment.is_none() {
             return self.shared.slot(self.view, address, slot);
         }
@@ -762,7 +764,7 @@ fn refused(code: i32) -> Answer {
     Answer::Plain(Reply::Error { code, message: engine::message_for(code) })
 }
 
-fn rejection(error: executor::TxError) -> &'static [u8] {
+pub fn rejection(error: executor::TxError) -> &'static [u8] {
     match error {
         executor::TxError::InsufficientFunds => b"insufficient funds for gas * price + value",
         executor::TxError::IntrinsicGasAboveLimit => b"intrinsic gas too low",
@@ -772,7 +774,7 @@ fn rejection(error: executor::TxError) -> &'static [u8] {
     }
 }
 
-enum Answer {
+pub enum Answer {
     Plain(Reply<'static>),
     Data(Vec<u8>),
     Text(Vec<u8>),
@@ -796,7 +798,7 @@ impl Answer {
     }
 }
 
-enum Trouble {
+pub enum Trouble {
     Fault(Fault),
     Refusal(Refusal),
 }
@@ -813,22 +815,23 @@ impl From<Refusal> for Trouble {
     }
 }
 
-struct Scene {
-    blob_price: U256,
-    slot_number: u64,
+pub struct Scene {
+    pub blob_price: U256,
+    pub slot_number: u64,
 }
 
-struct Worker {
-    shared: Arc<Shared>,
+pub struct Worker {
+    pub shared: Arc<Shared>,
     codes: node::CodeCache,
     turn_ends: Option<Instant>,
-    berth: Berth,
+    pub berth: Berth,
     route: Option<(B256, Address, Route)>,
+    pub heir: Option<Heir>,
 }
 
 impl Worker {
-    fn new(shared: Arc<Shared>) -> Worker {
-        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None, berth: Berth::new(), route: None }
+    pub fn new(shared: Arc<Shared>) -> Worker {
+        Worker { shared, codes: node::CodeCache::new(WORKER_CODE_CACHE_BYTES), turn_ends: None, berth: Berth::new(), route: None, heir: None }
     }
 
     fn rest(&self, left: &Cell<u32>) {
@@ -838,7 +841,7 @@ impl Worker {
         }
     }
 
-    fn give_way(&mut self) {
+    pub fn give_way(&mut self) {
         let running = || self.shared.block_running.load(Ordering::Relaxed);
         if !running() {
             return;
@@ -853,7 +856,7 @@ impl Worker {
         self.turn_ends = Some(Instant::now() + TURN);
     }
 
-    fn moment(&self, view: &Published, tag: BlockTag) -> Result<Option<Moment>, Trouble> {
+    pub fn moment(&self, view: &Published, tag: BlockTag) -> Result<Option<Moment>, Trouble> {
         let now = match tag {
             BlockTag::Latest | BlockTag::Pending => true,
             BlockTag::Number(number) => number == view.number,
@@ -881,7 +884,7 @@ impl Worker {
         }
     }
 
-    fn header_at(&self, view: &Published, moment: Option<&Moment>) -> Result<Arc<ExecHeader>, Trouble> {
+    pub fn header_at(&self, view: &Published, moment: Option<&Moment>) -> Result<Arc<ExecHeader>, Trouble> {
         let Some(moment) = moment else {
             return match view.header.as_ref() {
                 Some(header) => Ok(Arc::clone(header)),
@@ -895,7 +898,7 @@ impl Worker {
         }
     }
 
-    fn scene_at(&self, view: &Published, moment: Option<&Moment>) -> Result<Scene, Trouble> {
+    pub fn scene_at(&self, view: &Published, moment: Option<&Moment>) -> Result<Scene, Trouble> {
         if !self.shared.network.is_ethereum() {
             return Ok(Scene { blob_price: U256::ONE, slot_number: 0 });
         }
@@ -1167,6 +1170,7 @@ impl Worker {
             Request::Proof { address, keys, tag } => self.prove(view, address, keys.as_slice(), *tag)?,
             Request::Call { request, tag } => self.simulate(view, request, *tag, false)?,
             Request::EstimateGas { request, tag } => self.simulate(view, request, *tag, true)?,
+            Request::Trace(request) => crate::tracing::answer(self, view, request)?,
             Request::SendRawTransaction(raw) => self.forward(raw.as_slice(), deadline)?,
             Request::NewFilter(filter) => Answer::Text(hold(&self.shared.filters).install(FilterKind::Logs(filter.clone()), Instant::now())?),
             Request::NewBlockFilter => Answer::Text(hold(&self.shared.filters).install(FilterKind::Blocks, Instant::now())?),
@@ -1212,7 +1216,10 @@ impl Worker {
     fn work(&mut self, item: WorkItem) -> Vec<Chunk> {
         let deadline = item.arrived + FORWARD_LIMIT;
         let most = self.shared.most_bytes;
-        if let ([Call::Open { id, silent: false, request: request @ (Request::GetPayload { .. } | Request::GetBlobs { .. }) }], false) = (item.calls.as_slice(), item.batch) {
+        if let ([Call::Open { id, silent: false, request: request @ (Request::GetPayload { .. } | Request::GetBlobs { .. } | Request::Trace(_)) }], false) = (item.calls.as_slice(), item.batch) {
+            if matches!(request, Request::Trace(_)) {
+                self.give_way();
+            }
             return match self.answer(request, deadline) {
                 Answer::Json(text) => around(id, Chunk::Owned(text)),
                 Answer::Shared(text) => around(id, Chunk::Shared(text)),
@@ -1798,6 +1805,20 @@ impl Desk for RpcDesk {
 }
 
 #[derive(Clone)]
+pub struct Heir {
+    crew: Crew,
+    client: u64,
+}
+
+impl Heir {
+    pub fn follow(&self) {
+        let heir = self.clone();
+        SERVED.with(|served| served.set(heir.client));
+        crate::halt::survive(Box::new(move |reason| replace_worker(heir.crew, reason)));
+    }
+}
+
+#[derive(Clone)]
 struct Crew {
     nice: i32,
     shared: Arc<Shared>,
@@ -1840,10 +1861,11 @@ fn run_worker(crew: Crew) {
     let _ = sysraw::thread::set_nice(0, crew.nice);
     let successor = crew.clone();
     crate::halt::survive(Box::new(move |reason| replace_worker(successor, reason)));
-    let mut worker = Worker::new(crew.shared);
+    let mut worker = Worker::new(Arc::clone(&crew.shared));
     while let Some(item) = crew.queue.next() {
         let client = item.client;
         SERVED.with(|served| served.set(client));
+        worker.heir = Some(Heir { crew: crew.clone(), client });
         let body = worker.work(item);
         hold(&crew.completed.items).push_back((client, body));
         crew.completed.bell.ring();
@@ -2139,12 +2161,14 @@ impl RpcService {
             most_bytes: config.max_response_bytes,
             block_running: AtomicBool::new(false),
             berths: Berths::beside_this_thread(),
+            traces: Traces::new(config.workers),
             pool: OnceLock::new(),
         });
 
         let mut server = rpcserver::Server::new(config.max_connections);
         server.set_memory_limit(serving_memory(&config));
         let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: config.max_body_bytes, ..rpc::PUBLIC_LIMITS });
+        policy.max_response_bytes = config.max_response_bytes;
         policy.cors = config.cors;
         if network.is_ethereum() {
             policy.scope = Scope::Ethereum;

@@ -6,6 +6,7 @@ pub enum Namespace {
     Engine,
     Debug,
     Txpool,
+    Trace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,9 +80,23 @@ pub enum Method {
     TxpoolContent,
     TxpoolContentFrom,
     TxpoolInspect,
+    EthCreateAccessList,
+    DebugTraceTransaction,
+    DebugTraceBlockByNumber,
+    DebugTraceBlockByHash,
+    DebugTraceBlock,
+    DebugTraceCall,
+    TraceBlock,
+    TraceTransaction,
+    TraceGet,
+    TraceCall,
+    TraceCallMany,
+    TraceReplayTransaction,
+    TraceReplayBlockTransactions,
+    TraceFilter,
 }
 
-pub const METHODS: [Method; 69] = [
+pub const METHODS: [Method; 83] = [
     Method::Web3ClientVersion,
     Method::EthChainId,
     Method::EthBlockNumber,
@@ -151,6 +166,20 @@ pub const METHODS: [Method; 69] = [
     Method::TxpoolContent,
     Method::TxpoolContentFrom,
     Method::TxpoolInspect,
+    Method::EthCreateAccessList,
+    Method::DebugTraceTransaction,
+    Method::DebugTraceBlockByNumber,
+    Method::DebugTraceBlockByHash,
+    Method::DebugTraceBlock,
+    Method::DebugTraceCall,
+    Method::TraceBlock,
+    Method::TraceTransaction,
+    Method::TraceGet,
+    Method::TraceCall,
+    Method::TraceCallMany,
+    Method::TraceReplayTransaction,
+    Method::TraceReplayBlockTransactions,
+    Method::TraceFilter,
 ];
 
 fn same(left: &[u8], right: &[u8]) -> bool {
@@ -239,6 +268,20 @@ impl Method {
             Method::TxpoolContent => b"txpool_content",
             Method::TxpoolContentFrom => b"txpool_contentFrom",
             Method::TxpoolInspect => b"txpool_inspect",
+            Method::EthCreateAccessList => b"eth_createAccessList",
+            Method::DebugTraceTransaction => b"debug_traceTransaction",
+            Method::DebugTraceBlockByNumber => b"debug_traceBlockByNumber",
+            Method::DebugTraceBlockByHash => b"debug_traceBlockByHash",
+            Method::DebugTraceBlock => b"debug_traceBlock",
+            Method::DebugTraceCall => b"debug_traceCall",
+            Method::TraceBlock => b"trace_block",
+            Method::TraceTransaction => b"trace_transaction",
+            Method::TraceGet => b"trace_get",
+            Method::TraceCall => b"trace_call",
+            Method::TraceCallMany => b"trace_callMany",
+            Method::TraceReplayTransaction => b"trace_replayTransaction",
+            Method::TraceReplayBlockTransactions => b"trace_replayBlockTransactions",
+            Method::TraceFilter => b"trace_filter",
         }
     }
 
@@ -294,6 +337,20 @@ impl Method {
             Method::TxpoolContent => Namespace::Txpool,
             Method::TxpoolContentFrom => Namespace::Txpool,
             Method::TxpoolInspect => Namespace::Txpool,
+            Method::EthCreateAccessList => Namespace::Eth,
+            Method::DebugTraceTransaction => Namespace::Debug,
+            Method::DebugTraceBlockByNumber => Namespace::Debug,
+            Method::DebugTraceBlockByHash => Namespace::Debug,
+            Method::DebugTraceBlock => Namespace::Debug,
+            Method::DebugTraceCall => Namespace::Debug,
+            Method::TraceBlock => Namespace::Trace,
+            Method::TraceTransaction => Namespace::Trace,
+            Method::TraceGet => Namespace::Trace,
+            Method::TraceCall => Namespace::Trace,
+            Method::TraceCallMany => Namespace::Trace,
+            Method::TraceReplayTransaction => Namespace::Trace,
+            Method::TraceReplayBlockTransactions => Namespace::Trace,
+            Method::TraceFilter => Namespace::Trace,
             _ => Namespace::Engine,
         }
     }

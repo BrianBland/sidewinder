@@ -23,6 +23,8 @@ use crate::eth::FeeHistoryRequest;
 use crate::eth::LogFilter;
 use crate::eth::ProofKey;
 use crate::eth::SubscriptionKind;
+use crate::trace;
+use crate::trace::TraceRequest;
 
 pub const MAX_BATCH_CALLS: usize = 1024;
 pub const PUBLIC_MAX_BATCH_CALLS: usize = 100;
@@ -104,6 +106,7 @@ pub enum Request<'a> {
     PoolContent,
     PoolContentFrom([u8; 20]),
     PoolInspect,
+    Trace(TraceRequest),
 }
 
 #[derive(Clone, Copy)]
@@ -348,6 +351,20 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
         Method::TxpoolContent => without_params(call, Request::PoolContent),
         Method::TxpoolContentFrom => Ok(Request::PoolContentFrom(eth::address_only(call)?)),
         Method::TxpoolInspect => without_params(call, Request::PoolInspect),
+        Method::EthCreateAccessList => Ok(Request::Trace(trace::access_list(call)?)),
+        Method::DebugTraceTransaction => Ok(Request::Trace(trace::transaction(call)?)),
+        Method::DebugTraceBlockByNumber => Ok(Request::Trace(trace::block_by_number(call)?)),
+        Method::DebugTraceBlockByHash => Ok(Request::Trace(trace::block_by_hash(call)?)),
+        Method::DebugTraceBlock => Ok(Request::Trace(trace::raw_block(call)?)),
+        Method::DebugTraceCall => Ok(Request::Trace(trace::call_at(call)?)),
+        Method::TraceBlock => Ok(Request::Trace(trace::frames_of_block(call)?)),
+        Method::TraceTransaction => Ok(Request::Trace(trace::frames_of_transaction(call)?)),
+        Method::TraceGet => Ok(Request::Trace(trace::frame_of_transaction(call)?)),
+        Method::TraceCall => Ok(Request::Trace(trace::parity_call(call)?)),
+        Method::TraceCallMany => Ok(Request::Trace(trace::parity_calls(call)?)),
+        Method::TraceReplayTransaction => Ok(Request::Trace(trace::replay_transaction(call)?)),
+        Method::TraceReplayBlockTransactions => Ok(Request::Trace(trace::replay_block(call)?)),
+        Method::TraceFilter => Ok(Request::Trace(trace::filter(call)?)),
     }
 }
 
@@ -464,6 +481,7 @@ fn detached(request: Request) -> Request<'static> {
         Request::PoolContent => Request::PoolContent,
         Request::PoolContentFrom(address) => Request::PoolContentFrom(address),
         Request::PoolInspect => Request::PoolInspect,
+        Request::Trace(request) => Request::Trace(request),
     }
 }
 

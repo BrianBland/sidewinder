@@ -3,6 +3,7 @@ mod dispatch;
 mod eth;
 mod ethereum;
 mod render;
+mod trace;
 pub mod ws;
 
 #[cfg(test)]
@@ -19,6 +20,8 @@ mod ethereum_vectors;
 mod proof_tests;
 #[cfg(test)]
 mod proof_vectors;
+#[cfg(test)]
+mod trace_tests;
 #[cfg(test)]
 mod vectors;
 #[cfg(test)]
@@ -93,3 +96,7 @@ pub use render::Placement;
 pub use render::ProofFacts;
 pub use render::SlotFacts;
 pub use render::ReceiptFacts;
+pub use trace::AccessList;
+pub use trace::TraceFilter;
+pub use trace::TraceRequest;
+pub use trace::MOST_CALLS_IN_ONE;

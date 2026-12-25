@@ -1,6 +1,6 @@
 # RPC
 
-JSON-RPC over HTTP and WebSocket (RFC 6455) on the same port while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads, subscriptions and filters), `tools/node/berth.rs` (which processors they use), `tools/node/history.rs` (blocks in memory, and answers from both places), `tools/node/archive.rs` and `crates/ledger` (blocks on disk), `tools/node/past.rs` and `crates/annals` (state at older blocks), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rootd/src/lookout.rs` (reads of the tries' tops for proofs), `crates/rpc` (decoding, rendering and WebSocket framing), `crates/rpcserver` (connections).
+JSON-RPC over HTTP and WebSocket (RFC 6455) on the same port while the node follows the chain or syncs from genesis. Code: `tools/node/rpc_service.rs` (threads, subscriptions and filters), `tools/node/berth.rs` (which processors they use), `tools/node/history.rs` (blocks in memory, and answers from both places), `tools/node/archive.rs` and `crates/ledger` (blocks on disk), `tools/node/past.rs` and `crates/annals` (state at older blocks), `tools/node/tracing.rs` and `crates/tracer` (traces), `crates/follow/src/tail.rs` (state view), `crates/coil/src/snapshot.rs` (reads next to the store), `crates/rootd/src/lookout.rs` (reads of the tries' tops for proofs), `crates/rpc` (decoding, rendering and WebSocket framing), `crates/rpcserver` (connections).
 
 ## Turning it on
 ```
@@ -45,7 +45,11 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 | `eth_subscribe` `eth_unsubscribe` | live pushes over WebSocket (`newHeads`, `logs` with address and topic filters; at most 32 per connection and 1,024 in total). Reorgs push the new branch headers and removed logs with `"removed": true` |
 | `eth_newFilter` `eth_newBlockFilter` `eth_getFilterChanges` `eth_getFilterLogs` `eth_uninstallFilter` | bounded in-memory filters (1,024 at most), forgotten after 5 minutes without a poll. Events are kept in a 4,096-event / 128 MiB ring only while at least one filter exists; a filter overtaken by the ring is removed and `eth_getFilterChanges` returns `-32000` `filter not found`. A size refusal does not advance the filter cursor |
 
-Not served for Base: `debug_*`, `trace_*`.
+| `eth_createAccessList` | a call at any block of the window, run until the list no longer changes. Leaves out the sender, the called contract without slots, and precompiles |
+| `debug_traceTransaction` `debug_traceBlockByNumber` `debug_traceBlockByHash` `debug_traceBlock` `debug_traceCall` | the block run again, on the state before it ([Traces](#traces)) |
+| `trace_block` `trace_transaction` `trace_get` `trace_filter` `trace_call` `trace_callMany` `trace_replayTransaction` `trace_replayBlockTransactions` | the same |
+
+Not served for Base: `debug_getRaw*`, `eth_simulateV1`.
 
 ### On an Ethereum node
 `./sidewinder run --network ethereum|sepolia|hoodi --rpc-listen 8545` ([ETHEREUM.md](ETHEREUM.md)) serves the methods above, and these:
@@ -66,9 +70,35 @@ Not served for Base: `debug_*`, `trace_*`.
 - `safe` and `finalized` are what the light client or the consensus client named last. Before that they give an error, as the specification asks.
 - From Amsterdam on `eth_estimateGas` counts the gas for new state.
 - `eth_getBlockByNumber` with whole transactions and `eth_getBlockReceipts` are what a Base node reads from its L1.
-- Not served: `debug_trace*`, `trace_*`, `eth_simulateV1`, `eth_createAccessList`, `eth_config`, `eth_capabilities`.
+- Not served: `eth_simulateV1`, `eth_config`, `eth_capabilities`.
 
 The Engine API mode (driver flag `--http-port`) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
+
+## Traces
+A trace needs the block in the history and the state of its parent, so the window of `--state-history-gb` says how far back it goes. The answers are those of go-ethereum (`debug_*`, `eth_createAccessList`) and of Parity's `trace_*` as today's nodes give them.
+
+| `tracer` | `tracerConfig` |
+|---|---|
+| none: struct logs | `enableMemory` `enableReturnData` `disableStack` `disableStorage` `limit` (bytes, 0 for none), next to `tracer`, not in `tracerConfig` |
+| `callTracer` | `onlyTopCall` `withLog` |
+| `prestateTracer` | `diffMode` `disableCode` `disableStorage` `includeEmpty` |
+| `flatCallTracer` | `convertParityErrors` `includePrecompiles` |
+| `4byteTracer` `noopTracer` | |
+| `muxTracer` | an object of tracers and their options, at most 16 |
+
+- Tracers written in JavaScript are refused.
+- `debug_traceCall` runs on the state after the block it names. `txIndex` in its options puts it before that transaction of the block instead. State and block overrides are refused, as `eth_call` has none.
+- `timeout` in the options is a duration such as `10s`. Without it a transaction or a call has 5 s and a block 60 s, which is also the most. Afterwards: -32000 `execution timeout`.
+- An answer stops at `--rpc-max-response-mb` with -32005 `response too large`. Struct logs of a full block are larger than the default allows (117 MB for a mainnet block on average, against 0.3 MB from `callTracer`): trace single transactions, use `limit`, or raise it.
+- `trace_filter` takes at most 100 blocks a query, the latest one if none are named. With both `fromAddress` and `toAddress` a frame matches if either does, unless `mode` is `intersection`.
+- `trace_call`, `trace_callMany` and the `trace_replay*` methods take `trace`, `stateDiff` and `vmTrace`. `trace_callMany` takes at most 256 calls, each on what the ones before it wrote. In `vmTrace` an operation that fails has cost 0.
+- An unknown block or transaction is an error for `debug_*` and `trace_replayTransaction`, and null for the other `trace_*` methods, as an unknown path is for `trace_get`.
+- The deposits of Base are traced like other transactions, without a fee. The block's system calls, before its first transaction and after its last, are not in the answer but in the state the transactions see. Withdrawals are neither.
+- A call to one of Base's native contracts is one frame without inner ones, though the account there has code. As with precompiles, `trace_*` and `flatCallTracer` leave out an inner call without value to one at a fixed address (the token factory, the registries), and show it if it is the transaction's own call. A call to a token is always shown. `prestateTracer` includes the accounts and slots a native contract used, and the vaults that take a transaction's fees.
+- A failed call to a precompile has the error `precompiled failed`, where go-ethereum has a text of its own for each. go-ethereum's `gasUsed` of the first frame, used here for `debug_*`, includes the intrinsic gas, that of `trace_*` does not. A log's `index` counts through the block, as in its receipt.
+- From Amsterdam on a struct log has `stateGasCost` where an operation pays or gives back state gas, and `gas` counts execution gas only.
+
+How it is made: the first trace of a block runs it once with the usual engines and keeps what each transaction wrote. After that every transaction can be traced alone, on the state it saw, so a block is traced on several threads at once (as many as `--rpc-workers`, for all requests together). Tracers that need frames only are written during that first run. The writes of the last 8 blocks are kept, at most 128 MB. From Amsterdam on the block's access list has them already and there is no first run. A trace gives way to the block thread like any long call and runs on the processors left to RPC.
 
 ## Which blocks
 - State exists for a window of blocks that ends at the head. It begins where the node first followed the chain block by block with `--rpc-listen`, survives restarts and crashes, and loses its oldest blocks when `--state-history-gb` is used up. A state read at a block before it gives 4444 `pruned history unavailable`. With `--state-history-gb 0` only the head block has state, and any other known block gives -32000 `state is only kept for the head block`.
@@ -127,7 +157,7 @@ The Engine API mode (driver flag `--http-port`) answers the same methods except 
 |---|---|
 | 3 | reverted, with the revert data if there is any |
 | 4444 | block outside the history, or state or a proof outside its window |
-| -32000 | state not available, a stored block that fails its checksum, transaction refused, sequencer unreachable, or `state is moving, try again` when 2 s were not enough for a proof between two blocks |
+| -32000 | state not available, a trace that ran out of time or whose options cannot be read, a stored block that fails its checksum, transaction refused, sequencer unreachable, or `state is moving, try again` when 2 s were not enough for a proof between two blocks |
 | -32001 | block not found |
 | -32005 | a limit: log range, log count, response size, leaves of a proof, server busy |
 | -32600 -32601 -32602 -32700 | JSON-RPC standard. A log or fee range beyond the head is -32602, as are more than 1,024 slots in a proof |
@@ -183,6 +213,8 @@ Receipts carry `l1Fee` `l1GasUsed` `l1GasPrice` `l1FeeScalar` before Ecotone, `l
 - `tools/node/history_test.py`: asks a node, restarts it with the state at, below and above the history, kills it, rewinds it and damages its files, and compares answers byte for byte. `SW_HISTORY_CHAIN=FILE` does so with recorded blocks. `tools/siege` cases `history_through_kills` and `history_forgets_a_fork` do it to a syncing node.
 - `crates/annals`: random blocks with creations, wipes and destructions, reorgs, groups, gaps, budget cuts, restarts, writes stopped at any step and flipped bits, every read of a key and of a range compared with a map of every block in memory. `tools/node/past.rs` does the same with a real store and its records, and opens a copy of the files each time a block is reported to be on the disk.
 - `tools/node/state_test.py`: one node answers state reads and calls while its head is N, block after block. Another is asked the same at N afterwards, while its head moves, after a restart, a kill, rewinds, a fork and damaged files, and has to give the same answers. Proofs are part of the questions. The made chain destroys and re-creates contracts and crosses Ecotone. `SW_HISTORY_CHAIN=FILE` uses recorded blocks. The two `tools/siege` cases above compare older state, too.
+- `tools/node/trace_test.py`: every trace method over HTTP on a made chain and on Ethereum's reorg tests: traces against receipts and against each other, first and repeated, limits and refusals. `SW_HISTORY_CHAIN=FILE` does so with recorded blocks, `SW_TRACES_KNOWN=DIRECTORY` also compares with the answers of another node.
+- `tools/traces/geth.py`: our tracers against those of a go-ethereum binary over the state tests. `tools/traces/run.py` runs go-ethereum's own tracer tests, `tools/eest/steps.py` compares each step with the Python execution specifications.
 - `tools/node/ws_test.py`: end-to-end Python (stdlib) WebSocket, subscription, reorg, filter, slow-reader and flood tests against the node driver.
 - `run.py`'s driver takes `--replay-chain FILE` to replay recorded blocks with the RPC on, into a store made anew in `replay-chain` under `--datadir`. `--replay-rewind-every N --replay-rewind-depth D` adds reorgs, `--replay-skip N` turns the RPC on after N blocks, as if the node had been restarted there, `--replay-state FILE` writes the final state for comparison, `--replay-headers FILE` supplies the real headers, `--replay-safe-lag N` puts `safe` N and `finalized` 2N blocks behind the head.
 - `python3 -I tools/node/proof_check.py HOST:PORT --keys FILE` asks a running node for proofs and checks each against the state root of its block, with its own Keccak, RLP and trie walk. `--keys` holds lines of an address and its slots.

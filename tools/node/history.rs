@@ -218,7 +218,7 @@ impl Entry {
         self.transactions.iter().collect()
     }
 
-    fn senders(&self) -> &[Address] {
+    pub fn senders(&self) -> &[Address] {
         self.senders.get_or_init(|| executor::recover_senders(self.views().as_slice()).into_iter().map(|sender| sender.unwrap_or([0u8; 20])).collect())
     }
 
@@ -373,6 +373,21 @@ impl Entry {
     fn render_raw_block(&self, out: &mut Writer) {
         let withdrawals = self.header().withdrawals_root.map(|_| self.withdrawals());
         out.hex_bytes(rpc::encode_block(self.header.as_slice(), self.views().as_slice(), withdrawals).as_slice());
+    }
+
+    pub fn encoded_block(&self) -> Vec<u8> {
+        rpc::encode_block(self.header.as_slice(), self.views().as_slice(), Some(self.withdrawals()))
+    }
+
+    pub fn first_logs(&self) -> Vec<u64> {
+        let mut firsts = Vec::with_capacity(self.receipts.len() + 1);
+        let mut logs = 0;
+        firsts.push(logs);
+        for receipt in self.receipts.iter() {
+            logs += receipt.logs.len() as u64;
+            firsts.push(logs);
+        }
+        firsts
     }
 
     fn withdrawals(&self) -> &[u8] {
@@ -876,7 +891,7 @@ pub struct Pages<'a> {
 }
 
 impl<'a> Pages<'a> {
-    fn access_list(&mut self, held: &Held) -> Result<Option<Vec<u8>>, Refusal> {
+    pub fn access_list(&mut self, held: &Held) -> Result<Option<Vec<u8>>, Refusal> {
         let place = match held {
             Held::Memory(entry) => return Ok(Some(entry.beyond.access_list.clone()).filter(|list| !list.is_empty())),
             Held::Disk(place) => place,

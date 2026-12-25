@@ -12,7 +12,7 @@ pub enum BlockTag {
     Hash([u8; 32]),
 }
 
-fn params<'a>(call: &Call<'a>, least: usize, most: usize) -> Result<Value<'a>, i32> {
+pub fn params<'a>(call: &Call<'a>, least: usize, most: usize) -> Result<Value<'a>, i32> {
     let params = match call.params {
         Some(params) => params,
         None => return Err(jsonrpc::INVALID_PARAMS),
@@ -23,7 +23,7 @@ fn params<'a>(call: &Call<'a>, least: usize, most: usize) -> Result<Value<'a>, i
     Ok(params)
 }
 
-fn fixed<const N: usize>(value: Option<Value>) -> Result<[u8; N], i32> {
+pub fn fixed<const N: usize>(value: Option<Value>) -> Result<[u8; N], i32> {
     let raw = match value {
         Some(value) => match value.as_str_raw() {
             Some(raw) => raw,
@@ -277,7 +277,7 @@ pub struct FeeHistoryRequest {
     pub has_percentiles: bool,
 }
 
-fn quantity_u64(value: Option<Value>) -> Result<u64, i32> {
+pub fn quantity_u64(value: Option<Value>) -> Result<u64, i32> {
     let raw = match value {
         Some(value) => match value.as_str_raw() {
             Some(raw) => raw,
@@ -291,7 +291,7 @@ fn quantity_u64(value: Option<Value>) -> Result<u64, i32> {
     }
 }
 
-fn quantity_or_u64(value: Option<Value>) -> Result<u64, i32> {
+pub fn quantity_or_u64(value: Option<Value>) -> Result<u64, i32> {
     let value = match value {
         Some(value) => value,
         None => return Err(jsonrpc::INVALID_PARAMS),
@@ -375,7 +375,7 @@ pub fn block_id_only(call: &Call) -> Result<BlockTag, i32> {
     block_id(params.index(0))
 }
 
-fn block_id(value: Option<Value>) -> Result<BlockTag, i32> {
+pub fn block_id(value: Option<Value>) -> Result<BlockTag, i32> {
     if let Some(value) = value {
         if let Some(raw) = value.as_str_raw() {
             if raw.len() == 66 && hex::has_prefix(raw) {
@@ -651,14 +651,8 @@ pub fn log_matches_filter(log: &evm::Log, filter: &LogFilter) -> bool {
     true
 }
 
-pub fn call_at(call: &Call) -> Result<(CallRequest, BlockTag), i32> {
-    let params = params(call, 1, 3)?;
-    if let Some(overrides) = params.index(2) {
-        if !overrides.is_null() {
-            return Err(jsonrpc::INVALID_PARAMS);
-        }
-    }
-    let object = match params.index(0) {
+pub fn call_object(value: Option<Value>) -> Result<CallRequest, i32> {
+    let object = match value {
         Some(object) if object.kind() == Kind::Object => object,
         _ => return Err(jsonrpc::INVALID_PARAMS),
     };
@@ -672,7 +666,7 @@ pub fn call_at(call: &Call) -> Result<(CallRequest, BlockTag), i32> {
         },
         _ => None,
     };
-    let request = CallRequest {
+    Ok(CallRequest {
         from: optional_address(object, b"from")?,
         to: optional_address(object, b"to")?,
         gas,
@@ -681,6 +675,15 @@ pub fn call_at(call: &Call) -> Result<(CallRequest, BlockTag), i32> {
         max_priority_fee_per_gas: optional_word(object, b"maxPriorityFeePerGas")?,
         value: optional_word(object, b"value")?.unwrap_or([0u8; 32]),
         input: call_input(object)?,
-    };
-    Ok((request, tag_param(params.index(1))?))
+    })
+}
+
+pub fn call_at(call: &Call) -> Result<(CallRequest, BlockTag), i32> {
+    let params = params(call, 1, 3)?;
+    if let Some(overrides) = params.index(2) {
+        if !overrides.is_null() {
+            return Err(jsonrpc::INVALID_PARAMS);
+        }
+    }
+    Ok((call_object(params.index(0))?, tag_param(params.index(1))?))
 }

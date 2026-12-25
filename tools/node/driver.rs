@@ -50,6 +50,7 @@ mod snap_sync;
 mod run;
 mod blob_fetch;
 mod stride;
+mod tracing;
 
 #[cfg(not(feature = "rattle"))]
 #[global_allocator]

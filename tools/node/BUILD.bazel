@@ -61,6 +61,7 @@ rattle_binary(
         "//crates/sched",
         "//crates/sys",
         "//crates/sysraw",
+        "//crates/tracer",
         "//crates/txpool",
         "//crates/types",
         "//crates/u256",
