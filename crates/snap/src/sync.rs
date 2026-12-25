@@ -38,6 +38,7 @@ pub const DROP_SLOW: u8 = 3;
 const REFETCH_BYTES: u64 = 4096;
 const CODE_WANTED: u8 = 1;
 const CODE_STORED: u8 = 2;
+const CODE_ORDERED: u8 = 3;
 const CODE_BOOK_PARTS: usize = 256;
 const LINK_WANTED: u8 = 0;
 const LINK_ASKED: u8 = 1;
@@ -232,6 +233,7 @@ struct Ack {
     bytes: usize,
     seals: Option<usize>,
     ends: Option<usize>,
+    code: Option<[u8; 32]>,
 }
 
 struct Peer {
@@ -641,6 +643,10 @@ impl Engine {
             Some(large) => self.larges[large].done = true,
             None => {}
         }
+        match ack.code {
+            Some(hash) => self.codes.insert(hash, CODE_STORED),
+            None => {}
+        }
     }
 
     pub fn pivot(&mut self, pivot: Pivot) {
@@ -734,7 +740,11 @@ impl Engine {
     fn order(&mut self, lane: u64, bytes: usize, order: Order) -> u64 {
         self.next_ticket += 1;
         let id = self.next_ticket;
-        self.unacked.insert(id, Ack { bytes: bytes, seals: None, ends: None });
+        let code = match &order {
+            Order::Code { hash, code: _ } => Some(*hash),
+            _ => None,
+        };
+        self.unacked.insert(id, Ack { bytes: bytes, seals: None, ends: None, code: code });
         self.unacked_bytes += bytes;
         self.orders.push(Ticket { id: id, lane: lane, bytes: bytes, order: order });
         id
@@ -1228,7 +1238,7 @@ impl Engine {
             owed.sort();
             owed.dedup();
             let ticket = self.order(shard as u64, 0, Order::Seal { shard: shard as u64, owed: owed });
-            self.unacked.insert(ticket, Ack { bytes: 0, seals: Some(shard), ends: None });
+            self.unacked.insert(ticket, Ack { bytes: 0, seals: Some(shard), ends: None, code: None });
             self.shards[shard].state = ShardState::Sealing;
             self.active -= 1;
         } else {
@@ -1407,7 +1417,7 @@ impl Engine {
             self.larges[large].open -= 1;
             if self.larges[large].open == 0 {
                 let ticket = self.order(LANE_MAIN, 0, Order::LargeDone { id: id, slots: self.larges[large].slots, bytes: self.larges[large].bytes });
-                self.unacked.insert(ticket, Ack { bytes: 0, seals: None, ends: Some(large) });
+                self.unacked.insert(ticket, Ack { bytes: 0, seals: None, ends: Some(large), code: None });
             }
         } else {
             self.larges[large].parts[part].cursor = next;
@@ -1427,7 +1437,7 @@ impl Engine {
                 None => CODE_STORED,
             };
             if state == CODE_WANTED {
-                self.codes.insert(hash, CODE_STORED);
+                self.codes.insert(hash, CODE_ORDERED);
                 self.codes_open -= 1;
                 self.stats.codes += 1;
                 self.stats.code_bytes += code.len() as u64;

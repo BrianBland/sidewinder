@@ -1419,6 +1419,43 @@ fn a_still_chain_from_one_honest_peer_gives_the_state_and_every_cell() {
 }
 
 #[test]
+fn a_seal_names_every_code_whose_store_has_not_answered_yet() {
+    let mut dice = Dice::new(47);
+    let mut world = World::new(6, 500);
+    town(&mut world, &mut dice, 900, 260, 2, 1, 5000);
+    let mut net = Net::new(world, vec![fair(1, 20)], small_config());
+    net.hold_orders = true;
+    let mut late: Vec<(u64, crate::sync::Ticket)> = Vec::new();
+    let mut under_way = 0usize;
+    net.run(600, |net| {
+        for ticket in net.engine.take_orders() {
+            if let Order::Seal { shard, owed } = &ticket.order {
+                for (key, account) in net.shelf.accounts.iter() {
+                    if lane_of(key, 4) == *shard && account.has_code() && !net.shelf.codes.contains_key(&account.code_hash) {
+                        assert!(owed.contains(&account.code_hash));
+                        under_way += late.iter().any(|(_, held)| matches!(&held.order, Order::Code { hash, .. } if *hash == account.code_hash)) as usize;
+                    }
+                }
+            }
+            if matches!(ticket.order, Order::Code { .. }) {
+                late.push((net.now + 400, ticket));
+            } else {
+                net.shelf.apply(&net.world, ticket.order);
+                net.engine.stored(ticket.id);
+            }
+        }
+        while late.len() > 0 && late[0].0 <= net.now {
+            let (_, ticket) = late.remove(0);
+            net.shelf.apply(&net.world, ticket.order);
+            net.engine.stored(ticket.id);
+        }
+    });
+    assert!(under_way > 0);
+    let last = net.world.head().number;
+    assert_eq!(net.shelf.differences(&net.world, last), 0);
+}
+
+#[test]
 fn ten_peers_some_slow_some_lying_one_short_reach_the_state_of_a_moving_head() {
     let mut dice = Dice::new(7);
     let mut world = World::new(6, 100);
