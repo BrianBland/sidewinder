@@ -214,7 +214,7 @@ pub fn start(cfg: &'static ChainConfig, execution: String, beacon: String, steps
         };
         let blocks: Option<Vec<_>> = steps.iter().map(|step| step.observed(cfg)).collect();
         drop(steps);
-        match blocks.and_then(|blocks| Follower::new(cfg, derive::ETHEREUM_MAINNET_BLOB_SCHEDULE, blocks, safe)) {
+        match blocks.and_then(|blocks| Follower::new(cfg, blob_schedule(cfg.l1_chain_id), blocks, safe)) {
             Some(follower) => follow(&l1, follower, &told, voice, cfg, doubt),
             None => {
                 voice.say(Verdict::Halted("the L2 blocks to start from do not link".to_string()));
@@ -347,6 +347,27 @@ pub fn follow(l1: &L1, mut follower: Follower, told: &Receiver<Told>, mut voice:
         };
         if !sent {
             return;
+        }
+    }
+}
+
+fn blob_schedule(l1_chain_id: u64) -> derive::L1BlobSchedule {
+    let Some(config) = chainspec::EthereumConfig::by_chain_id(l1_chain_id) else { return derive::ETHEREUM_MAINNET_BLOB_SCHEDULE };
+    let from = |params: chainspec::BlobParams| config.blobs.iter().find(|(_, held)| *held == params).map(|(time, _)| *time);
+    derive::L1BlobSchedule { prague_timestamp: config.prague, osaka_timestamp: config.osaka, bpo1_timestamp: from(chainspec::BPO1_BLOBS), bpo2_timestamp: from(chainspec::BPO2_BLOBS) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_blob_prices_of_each_l1_come_from_its_own_forks() {
+        assert!(blob_schedule(1) == derive::ETHEREUM_MAINNET_BLOB_SCHEDULE);
+        let sepolia = blob_schedule(11_155_111);
+        assert!(sepolia != derive::ETHEREUM_MAINNET_BLOB_SCHEDULE && sepolia.bpo2_timestamp > sepolia.bpo1_timestamp);
+        for id in [8453, 84532] {
+            assert!(chainspec::EthereumConfig::by_chain_id(chainspec::chain_config_by_id(id).unwrap().l1_chain_id).is_some());
         }
     }
 }

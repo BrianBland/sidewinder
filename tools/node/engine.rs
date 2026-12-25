@@ -903,7 +903,7 @@ impl<'r> Engine<'r> {
             history.above_disk(std::sync::Arc::clone(&archive.settled), head.number);
         }
         if !storage.head_on_disk {
-            let inserted = history.insert(head.number, head_hash, head_rlp, types::Bundle::default(), Vec::new(), Vec::new(), None);
+            let inserted = history.insert(head.number, head_hash, head_rlp, types::Bundle::default(), Vec::new(), Vec::new(), None, crate::history::Beyond::default());
             if let (Some(archive), Some(entry)) = (&storage.archive, inserted.added) {
                 if entry.is_whole() {
                     archive.keep(inserted.ticket, entry);
@@ -1212,7 +1212,7 @@ impl<'r> Engine<'r> {
         for entry in self.pending.iter() {
             self.pending_hashes.insert(entry.ticket.hash);
         }
-        let inserted = self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None);
+        let inserted = self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None, crate::history::Beyond::default());
         if let Some(archive) = &self.archive {
             match inserted.added {
                 Some(entry) => archive.keep(inserted.ticket, entry),
@@ -1999,7 +1999,7 @@ impl<'r> Engine<'r> {
             Some(gathered) => gathered,
             None => return Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
         };
-        match gathered.and_then(|gathered| crate::history::render(self.chain, request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES, &mut crate::history::Pages { disk, rest: &mut || {} })) {
+        match gathered.and_then(|gathered| crate::history::render(&crate::network::Network::Base(self.chain), request, gathered, MOST_LOGS, rpc::DEFAULT_MAX_RESPONSE_BYTES, &mut crate::history::Pages { disk, rest: &mut || {} })) {
             Ok(crate::history::Found::Nothing) => Reply::Null,
             Ok(crate::history::Found::Count(count)) => Reply::Quantity(count),
             Ok(crate::history::Found::Json(json)) => {
@@ -2511,7 +2511,23 @@ impl<'r> Handler for Engine<'r> {
             | Request::NewBlockFilter
             | Request::GetFilterChanges(_)
             | Request::GetFilterLogs(_)
-            | Request::UninstallFilter(_) => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
+            | Request::UninstallFilter(_)
+            | Request::BaseFee
+            | Request::BlobBaseFee
+            | Request::HeaderByNumber(_)
+            | Request::HeaderByHash(_)
+            | Request::BlockAccessList(_)
+            | Request::UncleCount(_)
+            | Request::RawHeader(_)
+            | Request::RawBlock(_)
+            | Request::RawTransaction(_)
+            | Request::RawReceipts(_)
+            | Request::RawBlockAccessList(_)
+            | Request::NewEthereumPayload(_)
+            | Request::EthereumForkchoice(_)
+            | Request::PayloadBodiesByHash { .. }
+            | Request::PayloadBodiesByRange { .. }
+            | Request::GetBlobs { .. } => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
             Request::NewPayload(submitted) => {
                 let arrived = crate::now_ns();
                 let roll = self.roll.take();

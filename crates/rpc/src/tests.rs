@@ -132,6 +132,7 @@ impl Handler for Node {
                     execution_requests: &[],
                 })
             }
+            _ => Reply::Null,
         }
     }
 }

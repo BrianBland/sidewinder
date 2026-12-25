@@ -7,7 +7,7 @@ use crate::error::{Error, Flaw};
 use crate::file::{remove, sync_directory, File};
 use crate::filter::Filter;
 use crate::ledger::{Active, Ledger, Shelf, State};
-use crate::record::{append_block, append_cut, bloom_of, padded, Draft};
+use crate::record::{append_block, append_cut, bloom_of, Draft};
 use crate::scan::{inspect, Found};
 
 const CHUNK: usize = 1_048_576;
@@ -303,7 +303,7 @@ impl Writer {
             return Ok(false);
         }
         self.pay();
-        let size = padded(draft.size());
+        let size = draft.span();
         let keys = draft.tx_hashes.len() as u64 + 1;
         if self.is_full(number, size, keys) {
             let mut turned = self.flush(gate);

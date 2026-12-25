@@ -65,6 +65,7 @@ pub struct ReceiptFacts<'a> {
     pub deposit_receipt_version: Option<u64>,
     pub effective_gas_price: U256,
     pub blob_gas_used: Option<u64>,
+    pub blob_gas_price: Option<U256>,
     pub from: [u8; 20],
     pub to: Option<[u8; 20]>,
     pub contract_address: Option<[u8; 20]>,
@@ -306,6 +307,12 @@ pub fn write_header_fields(writer: &mut Writer, header: &Header, hash: &[u8; 32]
     if let Some(hash) = header.requests_hash {
         field_hex(writer, b"requestsHash", hash.as_slice());
     }
+    if let Some(hash) = header.block_access_list_hash {
+        field_hex(writer, b"blockAccessListHash", hash.as_slice());
+    }
+    if let Some(slot) = header.slot_number {
+        field_u64(writer, b"slotNumber", slot);
+    }
 }
 
 fn write_access_list(writer: &mut Writer, tx: &Transaction) {
@@ -430,18 +437,28 @@ fn write_deposit(writer: &mut Writer, tx: &Transaction, hash: &[u8; 32], placeme
 }
 
 pub fn write_transaction(writer: &mut Writer, raw: &[u8], sender: &[u8; 20], placement: Option<&Placement>, deposit: Option<&DepositFacts>) -> bool {
+    write_transaction_named(writer, raw, &keccak::keccak256(raw), sender, placement, deposit)
+}
+
+pub fn write_transaction_named(
+    writer: &mut Writer,
+    raw: &[u8],
+    hash: &[u8; 32],
+    sender: &[u8; 20],
+    placement: Option<&Placement>,
+    deposit: Option<&DepositFacts>,
+) -> bool {
     let tx = match types::decode(raw) {
         Ok(tx) => tx,
         Err(_) => return false,
     };
-    let hash = keccak::keccak256(raw);
     writer.begin_object();
     if tx.tx_type == TxType::Deposit {
         let facts = match deposit {
             Some(facts) => DepositFacts { nonce: facts.nonce, receipt_version: facts.receipt_version },
             None => DepositFacts { nonce: 0, receipt_version: None },
         };
-        write_deposit(writer, &tx, &hash, placement, &facts);
+        write_deposit(writer, &tx, hash, placement, &facts);
         writer.end_object();
         return true;
     }
@@ -518,7 +535,7 @@ pub fn write_header(writer: &mut Writer, header: &Header, hash: &[u8; 32], times
     writer.end_object();
 }
 
-pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: u64, timestamp_millis: Option<u64>, body: Body) {
+pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: u64, timestamp_millis: Option<u64>, body: Body, withdrawals: &[u8]) {
     writer.begin_object();
     write_header_fields(writer, header, hash);
     if let Some(millis) = timestamp_millis {
@@ -543,8 +560,7 @@ pub fn write_block(writer: &mut Writer, header: &Header, hash: &[u8; 32], size: 
     }
     if header.withdrawals_root.is_some() {
         writer.key(b"withdrawals");
-        writer.begin_array();
-        writer.end_array();
+        crate::ethereum::write_withdrawals(writer, withdrawals);
     }
     writer.end_object();
 }
@@ -604,6 +620,9 @@ pub fn write_receipt(writer: &mut Writer, facts: &ReceiptFacts, placement: &Plac
     field_word(writer, b"effectiveGasPrice", facts.effective_gas_price);
     if let Some(blob_gas_used) = facts.blob_gas_used {
         field_u64(writer, b"blobGasUsed", blob_gas_used);
+    }
+    if let Some(price) = facts.blob_gas_price {
+        field_word(writer, b"blobGasPrice", price);
     }
     field_hex(writer, b"from", facts.from.as_slice());
     field_address_or_null(writer, b"to", &facts.to);
@@ -669,7 +688,7 @@ fn string_len(len: usize, first: u8) -> usize {
     list_header_len(len) + len
 }
 
-pub fn block_size(header: &[u8], transactions: &[&[u8]], withdrawals: bool) -> u64 {
+pub fn block_size(header: &[u8], transactions: &[&[u8]], withdrawals: usize) -> u64 {
     let mut body: usize = 0;
     let mut index: usize = 0;
     while index < transactions.len() {
@@ -683,9 +702,6 @@ pub fn block_size(header: &[u8], transactions: &[&[u8]], withdrawals: bool) -> u
         }
         index += 1;
     }
-    let mut payload = header.len() + list_header_len(body) + body + 1;
-    if withdrawals {
-        payload += 1;
-    }
+    let payload = header.len() + list_header_len(body) + body + 1 + withdrawals;
     (list_header_len(payload) + payload) as u64
 }

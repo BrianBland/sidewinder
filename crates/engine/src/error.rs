@@ -16,6 +16,7 @@ pub enum Error {
     VersionedHashesNotEmpty,
     ExecutionRequestsNotEmpty,
     BlobsBundleNotEmpty,
+    ExecutionRequests,
     Payload(payload::Error),
 }
 

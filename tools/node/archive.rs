@@ -23,6 +23,7 @@ pub const TO_THE_END: u64 = 0;
 const OPEN_FILE_TABLES: u64 = 128 << 20;
 const BYTES_PER_FILTER_BYTE: u64 = 400;
 const SUFFIX: &str = ".blocks";
+const SIGNERS: usize = 6;
 
 enum Task {
     Keep { ticket: u64, entry: Arc<Entry>, bytes: usize },
@@ -279,6 +280,39 @@ impl Archive {
             }
         }
     }
+}
+
+pub struct Past {
+    pub number: u64,
+    pub hash: B256,
+    pub header: Vec<u8>,
+    pub body: Vec<u8>,
+    pub receipts: Vec<ledger::Receipt>,
+}
+
+pub fn fill(directory: &str, chain: u64, budget: u64, blocks: impl Iterator<Item = Option<Past>>) -> Result<u64, String> {
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let present = sequences(directory, SUFFIX)?;
+    let (lull, hurry, unsent) = (coil::Lull::new(), AtomicBool::new(true), Cell::new(0));
+    let gate = Quiet { lull: &lull, hurry: &hurry, unsent: &unsent };
+    let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
+    let Opened { mut writer, .. } = ledger::open(settings, &present, &gate).map_err(explain)?;
+    let mut kept = 0;
+    for block in blocks {
+        let block = block.ok_or("a block cannot be read")?;
+        let transactions = node::transactions_of(&block.body).ok_or("a block body cannot be read")?;
+        let mut tx_hashes = vec![[0u8; 32]; transactions.len()];
+        keccak::keccak256_many(transactions.as_slice(), tx_hashes.as_mut_slice());
+        let senders: Vec<evm::Address> = crate::chain::recover(&transactions, SIGNERS).ok_or("a signature cannot be read")?;
+        let withdrawals = crate::history::withdrawals_of(&block.body);
+        let draft = ledger::Draft { number: block.number, hash: &block.hash, header: &block.header, timestamp_millis: None, transactions, tx_hashes: &tx_hashes, senders: &senders, receipts: &block.receipts, withdrawals: &withdrawals, access_list: &[] };
+        kept += u64::from(writer.put(&draft, &gate).map_err(explain)?);
+        if writer.staged() >= CHUNK {
+            writer.flush(&gate).map_err(explain)?;
+        }
+    }
+    writer.flush(&gate).map_err(explain)?;
+    Ok(kept)
 }
 
 enum Next {

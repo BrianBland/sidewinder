@@ -1,6 +1,7 @@
 mod connection;
 mod dispatch;
 mod eth;
+mod ethereum;
 mod render;
 pub mod ws;
 
@@ -10,6 +11,10 @@ mod tests;
 mod eth_tests;
 #[cfg(test)]
 mod eth_vectors;
+#[cfg(test)]
+mod ethereum_tests;
+#[cfg(test)]
+mod ethereum_vectors;
 #[cfg(test)]
 mod proof_tests;
 #[cfg(test)]
@@ -49,6 +54,10 @@ pub use dispatch::Request;
 pub use dispatch::Scope;
 pub use dispatch::MAX_BATCH_CALLS;
 pub use dispatch::PUBLIC_MAX_BATCH_CALLS;
+pub use ethereum::encode_block;
+pub use ethereum::withdrawal_of;
+pub use ethereum::write_block_access_list;
+pub use ethereum::write_withdrawals;
 pub use eth::log_matches_filter;
 pub use eth::BloomProbe;
 pub use eth::BlockTag;
@@ -76,6 +85,7 @@ pub use render::write_proof;
 pub use render::write_quantity_word;
 pub use render::write_receipt;
 pub use render::write_transaction;
+pub use render::write_transaction_named;
 pub use render::Body;
 pub use render::DepositFacts;
 pub use render::OpReceiptFacts;

@@ -1,0 +1,170 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use lightclient::{BlobFault, BlobSource, LightClient, HeadEvent, HeadSource, Note, Service, Settings};
+use evm::B256;
+
+use crate::run::{hex, unhex32, write_atomic};
+use crate::blob_fetch::{Lack, Order};
+
+pub struct Consensus {
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+pub enum Sight {
+    Head(HeadEvent),
+    Peers(usize),
+    Contradiction,
+}
+
+const MOST_EPOCHS_OLD: u64 = 1_024;
+
+pub struct Trust {
+    path: String,
+    given: String,
+    slots_per_epoch: u64,
+}
+
+fn listed(roots: &[B256]) -> String {
+    roots.iter().map(|root| hex(root)).collect::<Vec<String>>().join(",")
+}
+
+impl Trust {
+    pub fn read(directory: &str, given: &[B256], slots_per_epoch: u64, slot_now: u64) -> Result<(Trust, Vec<B256>), String> {
+        let path = format!("{}/checkpoint", directory);
+        let mut trust = Trust { path, given: listed(given), slots_per_epoch };
+        let Ok(text) = std::fs::read_to_string(&trust.path) else { return Ok((trust, given.to_vec())) };
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let [root, slot, before] = words.as_slice() else { return Ok((trust, given.to_vec())) };
+        let (true, Ok(slot)) = (root.len() == 64 && root.bytes().all(|digit| digit.is_ascii_hexdigit()), slot.parse::<u64>()) else { return Ok((trust, given.to_vec())) };
+        if !given.is_empty() && trust.given != *before {
+            return Ok((trust, given.to_vec()));
+        }
+        let epochs = slot_now.saturating_sub(slot) / slots_per_epoch;
+        if epochs > MOST_EPOCHS_OLD {
+            return Err(format!("the last final block that this node followed is {} days old: pass a newer --checkpoint", epochs * slots_per_epoch * 12 / 86_400));
+        }
+        trust.given = before.to_string();
+        Ok((trust, vec![unhex32(root)]))
+    }
+
+    fn see(&self, sight: &Sight) {
+        match sight {
+            Sight::Head(HeadEvent::Finalized(last)) if last.slot % self.slots_per_epoch == 0 => {
+                if let Err(error) = write_atomic(&self.path, format!("{} {}\n{}\n", hex(&last.beacon_root), last.slot, self.given).as_bytes()) {
+                    crate::halt::say(&format!("E\tlight_client\t{}: {}", self.path, error));
+                }
+            }
+            Sight::Contradiction => drop(std::fs::remove_file(&self.path)),
+            _ => {}
+        }
+    }
+}
+
+fn line_of(note: &Note) -> Option<String> {
+    Some(match note {
+        Note::Following { slot } => format!("I\tlight_client\tfollowing\tslot={}", slot),
+        Note::StaleCheckpoint { slot, epochs } => format!("E\tlight_client\tthe checkpoint is old: slot {}, {} epochs ago", slot, epochs),
+        Note::NoBootstrap { .. } => String::from("E\tlight_client\tno peer holds the checkpoint: it must be a finalized block in the first slot of an epoch"),
+        Note::Contradiction(_) => String::from("E\tlight_client\tthe checkpoints or their followers contradict each other: no block is confirmed from here on. Start again with a checkpoint that you trust"),
+        Note::Disputed { agree, disagree } => format!("E\tlight_client\tthe checkpoints disagree\tagree={}\tdisagree={}", agree, disagree),
+        Note::Settled { agree, disagree } => format!("I\tlight_client\tsettled\tagree={}\tdisagree={}", agree, disagree),
+        _ => return None,
+    })
+}
+
+fn serve(service: &mut Service, order: Order) {
+    let answer = service.blobs(order.slot, &order.beacon_root, &order.versioned).map_err(|fault| match fault {
+        BlobFault::UnknownHash | BlobFault::NoBlobs => Lack::Unknown,
+        BlobFault::Timeout { held } => Lack::Late(format!("only {} columns of slot {} were found in time", held, order.slot)),
+        BlobFault::Stopped => Lack::Late(String::from("the light client has stopped")),
+    });
+    let _ = order.reply.send(answer);
+}
+
+impl Consensus {
+    pub fn start(settings: Settings, seed: B256, port: u16, orders: Receiver<Order>, trust: Trust, tell: Box<dyn Fn(Sight) + Send>) -> Result<Consensus, String> {
+        let tell = move |sight: Sight| {
+            trust.see(&sight);
+            tell(sight);
+        };
+        let node = LightClient::new(settings, &seed, clnet::reactor::clock()).ok_or("the light client needs --checkpoint")?;
+        let any = [0; 4];
+        let mut service = Service::new(node, (any, port), Some((any, port))).map_err(|error| format!("--beacon-port {}: {:?}", port, error))?;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&stopping);
+        let thread = std::thread::Builder::new()
+            .name(String::from("light-client"))
+            .spawn(move || {
+                let mut peers = 0;
+                while !told.load(Ordering::Acquire) {
+                    match orders.try_recv() {
+                        Ok(order) => serve(&mut service, order),
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+                    }
+                    while let Some(event) = service.poll() {
+                        if let HeadEvent::Confirmed(head) = &event {
+                            crate::halt::say(&format!("I\tconfirmed\tslot={}\t0x{}\tsigners={}", head.slot, hex(&head.hash), head.signers));
+                        }
+                        tell(Sight::Head(event));
+                    }
+                    for note in service.take_notes() {
+                        if let Some(line) = line_of(&note) {
+                            crate::halt::say(&line);
+                        }
+                        if matches!(note, Note::Contradiction(_)) {
+                            tell(Sight::Contradiction);
+                        }
+                    }
+                    let now = service.node().friend_count();
+                    if now != peers {
+                        peers = now;
+                        tell(Sight::Peers(peers));
+                    }
+                }
+                service.shutdown();
+            })
+            .map_err(|error| format!("light client thread {}", error))?;
+        Ok(Consensus { stopping, thread: Some(thread) })
+    }
+
+    pub fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightclient::Confirmed;
+
+    #[test]
+    fn a_restart_goes_on_from_the_last_final_block_until_another_checkpoint_is_given() {
+        let directory = format!("{}/sw-trust-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let read = |given: &[B256], slot: u64| Trust::read(&directory, given, 32, slot);
+        let last = |slot: u64, root: u8| Sight::Head(HeadEvent::Finalized(Confirmed { hash: [1; 32], slot, beacon_root: [root; 32], signers: 400 }));
+        assert_eq!(read(&[], 700).unwrap().1, Vec::<B256>::new());
+        let (trust, roots) = read(&[[5; 32], [6; 32]], 700).unwrap();
+        assert_eq!(roots, [[5; 32], [6; 32]]);
+        trust.see(&last(640, 7));
+        trust.see(&last(671, 8));
+        assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[7; 32]]);
+        assert_eq!(read(&[[9; 32]], 700).unwrap().1, [[9; 32]]);
+        let (trust, roots) = read(&[], 640 + 32 * 1_024).unwrap();
+        assert_eq!(roots, [[7; 32]]);
+        trust.see(&last(672, 9));
+        assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[9; 32]]);
+        assert!(read(&[], 672 + 32 * 1_025).is_err());
+        trust.see(&Sight::Contradiction);
+        assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[5; 32], [6; 32]]);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

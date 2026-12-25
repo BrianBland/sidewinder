@@ -8,7 +8,7 @@ use crate::book::{index_size, seed_of, Book, Row, PAGE};
 use crate::bytes::tag_of;
 use crate::error::Error;
 use crate::file::File;
-use crate::record::{decode, Block, Depth, Extent};
+use crate::record::{decode, list_in, list_of, Block, Depth, Extent, SUM};
 use crate::table::{Key, Table, WHOLE_BLOCK};
 
 pub struct Active {
@@ -306,6 +306,25 @@ impl Ledger {
         match decode(bytes.as_slice(), seed_of(self.chain, place.seq), depth) {
             Some(block) if block.number == place.number && block.hash == place.hash => Ok(block),
             _ => Err(Error::Damaged),
+        }
+    }
+
+    pub fn access_list(&self, place: &Place) -> Result<Option<Vec<u8>>, Error> {
+        let file = self.open(place.seq)?;
+        let seed = seed_of(self.chain, place.seq);
+        let mut head = Vec::new();
+        head.resize(place.extent.upto(Depth::Header), 0u8);
+        file.read_exact(head.as_mut_slice(), place.offset)?;
+        let Some((at, len)) = list_of(head.as_slice(), seed) else { return Err(Error::Damaged) };
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut section = Vec::new();
+        section.resize(SUM + len, 0u8);
+        file.read_exact(section.as_mut_slice(), place.offset + at as u64)?;
+        match list_in(section.as_slice(), &place.hash, seed) {
+            Some(list) => Ok(Some(list)),
+            None => Err(Error::Damaged),
         }
     }
 

@@ -9,6 +9,9 @@ use evm::B256;
 use json::Writer;
 use ledger::{Depth, Ledger, Place};
 
+use crate::fees::render_fee_history;
+use crate::network::Network;
+
 pub const SERVER_ERROR: i32 = -32000;
 pub const LIMIT_EXCEEDED: i32 = -32005;
 pub const NOT_FOUND: i32 = -32001;
@@ -43,6 +46,16 @@ pub fn receipt_from_executed(receipt: &executor::ExecutedReceipt) -> Receipt {
     }
 }
 
+pub fn withdrawals_of(body: &[u8]) -> Vec<u8> {
+    let Ok(mut parts) = rlp::decode_exact(body).and_then(|list| list.items()) else { return Vec::new() };
+    let _ = parts.next();
+    let _ = parts.next();
+    match parts.next() {
+        Some(Ok(list)) if list.is_list() && list.raw().len() > 1 => list.raw().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 pub struct Entry {
     hash: B256,
     header: Vec<u8>,
@@ -52,6 +65,13 @@ pub struct Entry {
     senders: OnceLock<Vec<Address>>,
     whole: bool,
     timestamp_millis: Option<u64>,
+    beyond: Beyond,
+}
+
+#[derive(Default)]
+pub struct Beyond {
+    pub withdrawals: Vec<u8>,
+    pub access_list: Vec<u8>,
 }
 
 const ENTRY_OVERHEAD: usize = 512;
@@ -71,6 +91,7 @@ impl Entry {
             senders: known,
             whole: true,
             timestamp_millis: block.timestamp_millis,
+            beyond: Beyond { withdrawals: block.withdrawals, access_list: Vec::new() },
         }
     }
 
@@ -88,7 +109,17 @@ impl Entry {
             tx_hashes: self.tx_hashes.as_slice(),
             senders: self.senders(),
             receipts: self.receipts.as_slice(),
+            withdrawals: self.beyond.withdrawals.as_slice(),
+            access_list: self.beyond.access_list.as_slice(),
         }
+    }
+
+    pub fn raw_header(&self) -> &[u8] {
+        &self.header
+    }
+
+    pub fn raw_transactions(&self) -> &types::Bundle {
+        &self.transactions
     }
 
     pub fn hash(&self) -> B256 {
@@ -176,10 +207,10 @@ impl Entry {
     fn weight(&self) -> usize {
         let transactions = self.transactions.weight() + self.transactions.len() * TRANSACTION_OVERHEAD;
         let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + LOG_OVERHEAD).sum();
-        ENTRY_OVERHEAD + self.header.len() + transactions + logs
+        ENTRY_OVERHEAD + self.header.len() + self.beyond.withdrawals.len() + self.beyond.access_list.len() + transactions + logs
     }
 
-    fn header(&self) -> types::Header<'_> {
+    pub fn header(&self) -> types::Header<'_> {
         types::decode_header(self.header.as_slice()).expect("stored header")
     }
 
@@ -205,12 +236,16 @@ impl Entry {
     fn write_transaction(&self, header: &types::Header, index: usize, out: &mut Writer) {
         let placement = self.placement(header, index);
         let facts = self.receipts.get(index).and_then(|receipt| receipt.deposit_nonce.map(|nonce| rpc::DepositFacts { nonce, receipt_version: receipt.deposit_receipt_version }));
-        rpc::write_transaction(out, self.transactions.raw(index), &self.senders()[index], Some(&placement), facts.as_ref());
+        rpc::write_transaction_named(out, self.transactions.raw(index), &self.tx_hashes[index], &self.senders()[index], Some(&placement), facts.as_ref());
     }
 
     fn render_block(&self, full: bool, out: &mut Writer) {
         let header = self.header();
-        let size = rpc::block_size(self.header.as_slice(), self.views().as_slice(), header.withdrawals_root.is_some());
+        let withdrawals = match header.withdrawals_root {
+            Some(_) => self.beyond.withdrawals.len().max(1),
+            None => 0,
+        };
+        let size = rpc::block_size(self.header.as_slice(), self.views().as_slice(), withdrawals);
         let mut rendered = Writer::new();
         if full {
             rendered.begin_array();
@@ -220,7 +255,7 @@ impl Entry {
             rendered.end_array();
         }
         let body = if full { rpc::Body::Full(rendered.as_slice()) } else { rpc::Body::Hashes(self.tx_hashes.as_slice()) };
-        rpc::write_block(out, &header, &self.hash, size, self.timestamp_millis, body);
+        rpc::write_block(out, &header, &self.hash, size, self.timestamp_millis, body, self.beyond.withdrawals.as_slice());
     }
 
     fn render_transaction(&self, index: usize, out: &mut Writer) {
@@ -232,19 +267,20 @@ impl Entry {
         l1fee::parse_l1_info(tx.input()).ok()
     }
 
-    fn write_receipt(&self, chain: &chainspec::ChainConfig, header: &types::Header, info: Option<&l1fee::L1BlockInfo>, index: usize, first_log_index: usize, out: &mut Writer) -> bool {
+    fn write_receipt(&self, network: &Network, blob_price: Option<u256::U256>, header: &types::Header, info: Option<&l1fee::L1BlockInfo>, index: usize, first_log_index: usize, out: &mut Writer) -> bool {
         let raw = self.transactions.raw(index);
         let Ok(tx) = types::decode(raw) else { return false };
         let receipt = &self.receipts[index];
         let sender = self.senders()[index];
         let placement = self.placement(header, index);
         let nonce = if tx.is_deposit() { receipt.deposit_nonce.unwrap_or(0) } else { tx.nonce };
-        let (blob_gas_used, op) = match info {
-            Some(info) => {
+        let (blob_gas_used, op) = match (network, info) {
+            (Network::Ethereum(_), _) => (Some(executor::blob_gas_of(&tx)).filter(|gas| *gas > 0), None),
+            (Network::Base(chain), Some(info)) => {
                 let (blob_gas_used, op) = rpc::op_receipt_facts(info, raw, chain.fork_at(header.timestamp));
                 (blob_gas_used, Some(op))
             }
-            None => (None, None),
+            (Network::Base(_), None) => (None, None),
         };
         let bloom = executor::bloom_of(receipt.logs.as_slice());
         let facts = rpc::ReceiptFacts {
@@ -259,6 +295,7 @@ impl Entry {
             deposit_receipt_version: receipt.deposit_receipt_version,
             effective_gas_price: rpc::effective_gas_price(raw, placement.base_fee).unwrap_or(u256::U256::ZERO),
             blob_gas_used,
+            blob_gas_price: blob_price.filter(|_| blob_gas_used.is_some()),
             from: sender,
             to: tx.to,
             contract_address: if tx.is_create() { Some(rpc::create_address(&sender, nonce)) } else { None },
@@ -269,24 +306,102 @@ impl Entry {
         true
     }
 
-    fn render_receipt(&self, chain: &chainspec::ChainConfig, index: usize, out: &mut Writer) -> bool {
-        let first_log_index = self.receipts[..index].iter().map(|earlier| earlier.logs.len()).sum();
-        self.write_receipt(chain, &self.header(), self.l1_info().as_ref(), index, first_log_index, out)
+    fn blob_price(&self, network: &Network, header: &types::Header) -> Option<u256::U256> {
+        if network.is_ethereum() { network.blob_fees(header).map(|fees| fees.price) } else { None }
     }
 
-    fn render_receipts(&self, chain: &chainspec::ChainConfig, out: &mut Writer) -> bool {
+    fn render_receipt(&self, network: &Network, index: usize, out: &mut Writer) -> bool {
+        let first_log_index = self.receipts[..index].iter().map(|earlier| earlier.logs.len()).sum();
         let header = self.header();
-        let info = self.l1_info();
+        let info = if network.is_ethereum() { None } else { self.l1_info() };
+        self.write_receipt(network, self.blob_price(network, &header), &header, info.as_ref(), index, first_log_index, out)
+    }
+
+    fn render_receipts(&self, network: &Network, out: &mut Writer) -> bool {
+        let header = self.header();
+        let info = if network.is_ethereum() { None } else { self.l1_info() };
+        let blob_price = self.blob_price(network, &header);
         out.begin_array();
         let mut first_log_index: usize = 0;
         for index in 0..self.receipts.len() {
-            if !self.write_receipt(chain, &header, info.as_ref(), index, first_log_index, out) {
+            if !self.write_receipt(network, blob_price, &header, info.as_ref(), index, first_log_index, out) {
                 return false;
             }
             first_log_index += self.receipts[index].logs.len();
         }
         out.end_array();
         true
+    }
+
+    pub fn tips(&self, base_fee: u256::U256) -> Vec<(u128, u64)> {
+        let mut tips: Vec<(u128, u64)> = Vec::with_capacity(self.transactions.len());
+        for (index, raw) in self.transactions.iter().enumerate() {
+            let gas_used = self.receipts.get(index).map_or(0, |receipt| receipt.gas_used);
+            let tip = match types::decode(raw) {
+                Ok(tx) if tx.tx_type != types::TxType::Deposit => {
+                    let effective = rpc::effective_gas_price(raw, base_fee.low_u64()).unwrap_or(u256::U256::ZERO);
+                    if effective.lt(base_fee) { 0u128 } else { effective.sub(base_fee).low_u128() }
+                }
+                _ => 0u128,
+            };
+            tips.push((tip, gas_used));
+        }
+        tips.sort_unstable_by_key(|item| item.0);
+        tips
+    }
+
+    fn render_raw_receipts(&self, out: &mut Writer) {
+        let mut encoded: Vec<u8> = Vec::new();
+        out.begin_array();
+        for receipt in self.receipts.iter() {
+            let logs: Vec<types::Log> = receipt.logs.iter().map(|log| types::Log { address: log.address, topics: log.topics(), data: log.data.as_slice() }).collect();
+            let plain = types::Receipt {
+                type_byte: receipt.type_byte,
+                success: receipt.success,
+                cumulative_gas_used: receipt.cumulative_gas_used,
+                logs: logs.as_slice(),
+                deposit_nonce: receipt.deposit_nonce,
+                deposit_receipt_version: receipt.deposit_receipt_version,
+            };
+            encoded.clear();
+            plain.encode_for_root_with_bloom(&executor::bloom_of(receipt.logs.as_slice()), &mut encoded);
+            out.hex_bytes(encoded.as_slice());
+        }
+        out.end_array();
+    }
+
+    fn render_raw_block(&self, out: &mut Writer) {
+        let withdrawals = self.header().withdrawals_root.map(|_| self.withdrawals());
+        out.hex_bytes(rpc::encode_block(self.header.as_slice(), self.views().as_slice(), withdrawals).as_slice());
+    }
+
+    fn withdrawals(&self) -> &[u8] {
+        if self.beyond.withdrawals.is_empty() { &[0xc0] } else { self.beyond.withdrawals.as_slice() }
+    }
+
+    fn render_body(&self, access_list: Option<Option<&[u8]>>, out: &mut Writer) {
+        out.begin_object();
+        out.key(b"transactions");
+        out.begin_array();
+        for raw in self.transactions.iter() {
+            out.hex_bytes(raw);
+        }
+        out.end_array();
+        out.key(b"withdrawals");
+        match self.header().withdrawals_root {
+            Some(_) => {
+                rpc::write_withdrawals(out, self.beyond.withdrawals.as_slice());
+            }
+            None => out.null(),
+        }
+        if let Some(list) = access_list {
+            out.key(b"blockAccessList");
+            match list {
+                Some(list) => out.hex_bytes(list),
+                None => out.null(),
+            }
+        }
+        out.end_object();
     }
 }
 
@@ -350,7 +465,7 @@ impl History {
         self.tickets
     }
 
-    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: types::Bundle, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>) -> Inserted {
+    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: types::Bundle, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>, beyond: Beyond) -> Inserted {
         let removed = self.truncate_from(number);
         self.tickets += 1;
         let ticket = self.tickets;
@@ -358,7 +473,7 @@ impl History {
         if let Some(senders) = senders.filter(|senders| senders.len() == transactions.len()) {
             let _ = known.set(senders);
         }
-        let mut entry = Entry { hash, header, transactions, receipts, tx_hashes, senders: known, whole: false, timestamp_millis: None };
+        let mut entry = Entry { hash, header, transactions, receipts, tx_hashes, senders: known, whole: false, timestamp_millis: None, beyond };
         let (rootless, timestamp) = match types::decode_header(entry.header.as_slice()) {
             Ok(fields) => (fields.transactions_root == coil::EMPTY_STORAGE_ROOT, fields.timestamp),
             Err(_) => return Inserted { removed, added: None, ticket },
@@ -541,6 +656,16 @@ impl<'a> Chronicle<'a> {
         Ok(header.map(|header| (hash, header)))
     }
 
+    pub fn with_header<T>(&self, number: u64, look: impl Fn(&types::Header) -> T) -> Result<Option<T>, Refusal> {
+        let held = self.at(number)?;
+        let raw = match (&held, self.disk) {
+            (Some(Held::Memory(entry)), _) => return Ok(Some(look(&entry.header()))),
+            (Some(Held::Disk(place)), Some(disk)) => disk.read(place, Depth::Header).map_err(|error| unreadable(Some(number), error))?.header,
+            _ => return Ok(None),
+        };
+        Ok(types::decode_header(raw.as_slice()).ok().map(|header| look(&header)))
+    }
+
     fn latest(&self) -> Option<u64> {
         self.memory().latest().or(self.disk.map(|_| self.marks.head))
     }
@@ -651,8 +776,50 @@ impl<'a> Chronicle<'a> {
             }
             rpc::Request::GetLogs(filter) => self.logs(filter, most_blocks),
             rpc::Request::FeeHistory(asked) => self.fees(asked),
+            rpc::Request::HeaderByNumber(tag) | rpc::Request::RawHeader(tag) => block(*tag),
+            rpc::Request::HeaderByHash(hash) => block(rpc::BlockTag::Hash(*hash)),
+            rpc::Request::UncleCount(tag) => self.find(*tag).map(|found| found.map_or(Gathered::Nothing, |_| Gathered::Count(0))),
+            rpc::Request::BaseFee | rpc::Request::BlobBaseFee => block(rpc::BlockTag::Latest),
+            rpc::Request::BlockAccessList(rpc::BlockTag::Pending) => Ok(Gathered::Nothing),
+            rpc::Request::RawBlock(tag) | rpc::Request::RawReceipts(tag) | rpc::Request::BlockAccessList(tag) | rpc::Request::RawBlockAccessList(tag) => {
+                self.find_whole(*tag).map(|found| found.map_or(Gathered::Nothing, Gathered::Block))
+            }
+            rpc::Request::RawTransaction(hash) => self.located(hash).map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index))),
             _ => return None,
         })
+    }
+
+    pub fn bodies(&self, start: u64, count: u64) -> Result<Vec<Option<Held>>, Refusal> {
+        let last = start.saturating_add(count - 1).min(self.latest().unwrap_or(0));
+        (start..=last).map(|number| Ok(self.at(number)?.filter(|held| held.is_whole()))).collect()
+    }
+
+    pub fn number_by_hash(&self, hash: &B256) -> Option<u64> {
+        match self.named(hash).ok()?? {
+            Held::Memory(entry) => Some(entry.header().number),
+            Held::Disk(place) => Some(place.number),
+        }
+    }
+
+    pub fn entry_at(&self, number: u64, depth: Depth) -> Option<Arc<Entry>> {
+        match (self.at(number).ok()??, self.disk) {
+            (Held::Memory(entry), _) => Some(entry),
+            (Held::Disk(place), Some(disk)) => Some(Arc::new(Entry::from_disk(disk.read(&place, depth).ok()?))),
+            _ => None,
+        }
+    }
+
+    pub fn header_bytes(&self, number: u64, hash: &B256) -> Option<Vec<u8>> {
+        let raw = match (self.at(number).ok()??, self.disk) {
+            (Held::Memory(entry), _) => entry.header.clone(),
+            (Held::Disk(place), Some(disk)) => disk.read(&place, Depth::Header).ok()?.header.to_vec(),
+            _ => return None,
+        };
+        Some(raw).filter(|raw| keccak::keccak256(raw) == *hash)
+    }
+
+    pub fn body_of(&self, hash: &B256) -> Result<Option<Held>, Refusal> {
+        Ok(self.named(hash)?.filter(|held| held.is_whole()))
     }
 
     fn logs(&self, filter: &rpc::LogFilter, most_blocks: u64) -> Result<Gathered, Refusal> {
@@ -709,7 +876,17 @@ pub struct Pages<'a> {
 }
 
 impl<'a> Pages<'a> {
-    fn fetch(&mut self, held: &Held, depth: Depth) -> Result<Arc<Entry>, Refusal> {
+    fn access_list(&mut self, held: &Held) -> Result<Option<Vec<u8>>, Refusal> {
+        let place = match held {
+            Held::Memory(entry) => return Ok(Some(entry.beyond.access_list.clone()).filter(|list| !list.is_empty())),
+            Held::Disk(place) => place,
+        };
+        (self.rest)();
+        let Some(disk) = self.disk else { return pruned() };
+        disk.access_list(place).map_err(|error| unreadable(Some(place.number), error))
+    }
+
+    pub fn fetch(&mut self, held: &Held, depth: Depth) -> Result<Arc<Entry>, Refusal> {
         let place = match held {
             Held::Memory(entry) => return Ok(Arc::clone(entry)),
             Held::Disk(place) => place,
@@ -720,17 +897,56 @@ impl<'a> Pages<'a> {
     }
 }
 
-pub fn render(chain: &chainspec::ChainConfig, request: &rpc::Request, gathered: Gathered, most_logs: usize, most_bytes: usize, pages: &mut Pages) -> Result<Found, Refusal> {
+pub fn render(network: &Network, request: &rpc::Request, gathered: Gathered, most_logs: usize, most_bytes: usize, pages: &mut Pages) -> Result<Found, Refusal> {
     let mut out = Writer::new();
     let complete = match (gathered, request) {
+        (Gathered::Nothing, rpc::Request::RawBlockAccessList(_)) => return refuse(NOT_FOUND, String::from("Resource not found")),
         (Gathered::Nothing, _) => return Ok(Found::Nothing),
         (Gathered::Count(count), _) => return Ok(Found::Count(count)),
-        (Gathered::Block(held), rpc::Request::BlockReceipts(_)) => pages.fetch(&held, Depth::Whole)?.render_receipts(chain, &mut out),
+        (Gathered::Block(held), rpc::Request::BlockReceipts(_)) => pages.fetch(&held, Depth::Whole)?.render_receipts(network, &mut out),
         (Gathered::Block(held), rpc::Request::BlockByNumber { full, .. } | rpc::Request::BlockByHash { full, .. }) => {
             pages.fetch(&held, Depth::Whole)?.render_block(*full, &mut out);
             true
         }
-        (Gathered::Transaction(held, index), rpc::Request::TransactionReceipt(_)) => pages.fetch(&held, Depth::Whole)?.render_receipt(chain, index, &mut out),
+        (Gathered::Block(held), rpc::Request::HeaderByNumber(_) | rpc::Request::HeaderByHash(_)) => {
+            pages.fetch(&held, Depth::Header)?.render_header(&mut out);
+            true
+        }
+        (Gathered::Block(held), rpc::Request::BaseFee | rpc::Request::BlobBaseFee) => {
+            let entry = pages.fetch(&held, Depth::Header)?;
+            let price = if matches!(request, rpc::Request::BaseFee) { network.next_base_fee(&entry.header()) } else { network.next_blob_price(&entry.header()) };
+            rpc::write_quantity_word(&mut out, &price.to_be_bytes());
+            true
+        }
+        (Gathered::Block(held), rpc::Request::RawHeader(_)) => {
+            out.hex_bytes(pages.fetch(&held, Depth::Header)?.header.as_slice());
+            true
+        }
+        (Gathered::Block(held), rpc::Request::RawBlock(_)) => {
+            pages.fetch(&held, Depth::Whole)?.render_raw_block(&mut out);
+            true
+        }
+        (Gathered::Block(held), rpc::Request::RawReceipts(_)) => {
+            pages.fetch(&held, Depth::Whole)?.render_raw_receipts(&mut out);
+            true
+        }
+        (Gathered::Block(held), rpc::Request::BlockAccessList(_) | rpc::Request::RawBlockAccessList(_)) => {
+            if !network.has_access_lists(pages.fetch(&held, Depth::Header)?.header().timestamp) {
+                return refuse(NOT_FOUND, String::from("Resource not found"));
+            }
+            let Some(list) = pages.access_list(&held)? else { return pruned() };
+            if matches!(request, rpc::Request::RawBlockAccessList(_)) {
+                out.hex_bytes(list.as_slice());
+                true
+            } else {
+                rpc::write_block_access_list(&mut out, list.as_slice())
+            }
+        }
+        (Gathered::Transaction(held, index), rpc::Request::RawTransaction(_)) => {
+            out.hex_bytes(pages.fetch(&held, Depth::Whole)?.transactions.raw(index));
+            true
+        }
+        (Gathered::Transaction(held, index), rpc::Request::TransactionReceipt(_)) => pages.fetch(&held, Depth::Whole)?.render_receipt(network, index, &mut out),
         (Gathered::Transaction(held, index), _) => {
             pages.fetch(&held, Depth::Whole)?.render_transaction(index, &mut out);
             true
@@ -740,7 +956,7 @@ pub fn render(chain: &chainspec::ChainConfig, request: &rpc::Request, gathered: 
             true
         }
         (Gathered::Range(blocks), rpc::Request::FeeHistory(asked)) => {
-            render_fee_history(chain, blocks.as_slice(), asked, pages, &mut out)?;
+            render_fee_history(network, blocks.as_slice(), asked, pages, &mut out)?;
             true
         }
         _ => false,
@@ -751,6 +967,25 @@ pub fn render(chain: &chainspec::ChainConfig, request: &rpc::Request, gathered: 
     Ok(Found::Json(out.into_bytes()))
 }
 
+pub fn render_bodies(found: &[Option<Held>], lists: bool, most_bytes: usize, pages: &mut Pages) -> Result<Vec<u8>, Refusal> {
+    let mut out = Writer::new();
+    out.begin_array();
+    for held in found {
+        let Some(held) = held else {
+            out.null();
+            continue;
+        };
+        let access_list = if lists { Some(pages.access_list(held)?) } else { None };
+        let entry = pages.fetch(held, Depth::Whole)?;
+        entry.render_body(access_list.as_ref().map(|list| list.as_deref()), &mut out);
+        if out.as_slice().len() > most_bytes {
+            return refuse(LIMIT_EXCEEDED, String::from("response too large"));
+        }
+    }
+    out.end_array();
+    Ok(out.into_bytes())
+}
+
 fn render_logs(blocks: &[Held], filter: &rpc::LogFilter, most_logs: usize, most_bytes: usize, pages: &mut Pages, out: &mut Writer) -> Result<(), Refusal> {
     let probe = rpc::BloomProbe::new(filter);
     let mut emitted: usize = 0;
@@ -759,133 +994,5 @@ fn render_logs(blocks: &[Held], filter: &rpc::LogFilter, most_logs: usize, most_
         pages.fetch(held, Depth::Logs)?.write_matching_logs(filter, &probe, false, &mut emitted, most_logs, most_bytes, out)?;
     }
     out.end_array();
-    Ok(())
-}
-
-fn render_fee_history(chain: &chainspec::ChainConfig, blocks: &[Held], req: &rpc::FeeHistoryRequest, pages: &mut Pages, out: &mut Writer) -> Result<(), Refusal> {
-    if blocks.is_empty() {
-        out.raw(b"{\"oldestBlock\":\"0x0\",\"gasUsedRatio\":[]}");
-        return Ok(());
-    }
-    let depth = if req.reward_percentiles.is_empty() { Depth::Header } else { Depth::Whole };
-    let mut base_fees: Vec<u256::U256> = Vec::with_capacity(blocks.len() + 1);
-    let mut gas_ratios: Vec<f64> = Vec::with_capacity(blocks.len());
-    let mut blob_base_fees: Vec<u64> = Vec::with_capacity(blocks.len() + 1);
-    let mut blob_ratios: Vec<f64> = Vec::with_capacity(blocks.len());
-    let mut rewards: Vec<Vec<u128>> = Vec::new();
-    let mut last_next_base_fee = u256::U256::ZERO;
-    let mut last_blob_base_fee = 0u64;
-    for (position, held) in blocks.iter().enumerate() {
-        let entry = pages.fetch(held, depth)?;
-        let header = entry.header();
-        let base_fee = header.base_fee.unwrap_or(u256::U256::ZERO);
-        let base_fee_u64 = base_fee.low_u64();
-        base_fees.push(base_fee);
-        let ratio = if header.gas_limit == 0 { 0.0 } else { header.gas_used as f64 / header.gas_limit as f64 };
-        gas_ratios.push(ratio);
-        let is_ecotone = chain.is_active(chainspec::Fork::Ecotone, header.timestamp);
-        let is_isthmus = chain.is_active(chainspec::Fork::Isthmus, header.timestamp);
-        let blob_base = if is_ecotone { 1 } else { 0 };
-        blob_base_fees.push(blob_base);
-        let max_blob_gas = if is_isthmus { 1_179_648.0 } else { 786_432.0 };
-        let blob_ratio = if is_ecotone { header.blob_gas_used.unwrap_or(0) as f64 / max_blob_gas } else { 0.0 };
-        blob_ratios.push(blob_ratio);
-        if position + 1 == blocks.len() {
-            let fields = chainspec::HeaderFields {
-                timestamp: header.timestamp,
-                gas_limit: header.gas_limit,
-                gas_used: header.gas_used,
-                base_fee_per_gas: header.base_fee.map(|fee| fee.low_u64()),
-                blob_gas_used: header.blob_gas_used,
-                extra_data: header.extra_data,
-            };
-            let next_ts = header.timestamp.saturating_add(chain.block_time.max(1));
-            let next_fee = chain.next_base_fee(&fields, next_ts).unwrap_or(base_fee_u64);
-            last_next_base_fee = u256::U256::from_u64(next_fee);
-            last_blob_base_fee = if chain.is_active(chainspec::Fork::Ecotone, next_ts) { 1 } else { 0 };
-        }
-        if !req.reward_percentiles.is_empty() {
-            let mut tips: Vec<(u128, u64)> = Vec::with_capacity(entry.transactions.len());
-            for (tx_idx, raw) in entry.transactions.iter().enumerate() {
-                let gas_used = entry.receipts.get(tx_idx).map(|r| r.gas_used).unwrap_or(0);
-                let tip = match types::decode(raw) {
-                    Ok(tx) if tx.tx_type == types::TxType::Deposit => 0u128,
-                    Ok(tx) => {
-                        let effective = rpc::effective_gas_price(raw, base_fee_u64).unwrap_or(u256::U256::ZERO);
-                        if effective.lt(base_fee) { 0u128 } else { effective.sub(base_fee).low_u128() }
-                    }
-                    Err(_) => 0u128,
-                };
-                tips.push((tip, gas_used));
-            }
-            tips.sort_unstable_by_key(|item| item.0);
-            let mut block_rewards: Vec<u128> = Vec::with_capacity(req.reward_percentiles.len());
-            let total_gas = header.gas_used as u128;
-            for &p_scaled in req.reward_percentiles.iter() {
-                if tips.is_empty() || total_gas == 0 {
-                    block_rewards.push(0);
-                    continue;
-                }
-                let threshold = total_gas.saturating_mul(p_scaled as u128) / (100 * rpc::PERCENTILE_SCALE as u128);
-                let mut cumulative: u128 = 0;
-                let mut chosen = tips[tips.len() - 1].0;
-                for &(tip, gas_used) in tips.iter() {
-                    cumulative += gas_used as u128;
-                    if cumulative >= threshold {
-                        chosen = tip;
-                        break;
-                    }
-                }
-                block_rewards.push(chosen);
-            }
-            rewards.push(block_rewards);
-        }
-    }
-    base_fees.push(last_next_base_fee);
-    blob_base_fees.push(last_blob_base_fee);
-    out.begin_object();
-    out.key(b"oldestBlock");
-    out.quantity_u64(blocks.first().map_or(0, |held| held.number()));
-    out.key(b"baseFeePerGas");
-    out.begin_array();
-    for fee in base_fees.iter() {
-        rpc::write_quantity_word(out, &fee.to_be_bytes());
-    }
-    out.end_array();
-    out.key(b"gasUsedRatio");
-    out.begin_array();
-    for ratio in gas_ratios.iter() {
-        let formatted = format!("{}", ratio);
-        out.raw(formatted.as_bytes());
-    }
-    out.end_array();
-    out.key(b"baseFeePerBlobGas");
-    out.begin_array();
-    for fee in blob_base_fees.iter() {
-        out.quantity_u64(*fee);
-    }
-    out.end_array();
-    out.key(b"blobGasUsedRatio");
-    out.begin_array();
-    for ratio in blob_ratios.iter() {
-        let formatted = format!("{}", ratio);
-        out.raw(formatted.as_bytes());
-    }
-    out.end_array();
-    if req.has_percentiles {
-        out.key(b"reward");
-        out.begin_array();
-        for row in rewards.iter() {
-            out.begin_array();
-            for &tip in row.iter() {
-                let mut word = [0u8; 32];
-                word[16..32].copy_from_slice(&tip.to_be_bytes());
-                rpc::write_quantity_word(out, &word);
-            }
-            out.end_array();
-        }
-        out.end_array();
-    }
-    out.end_object();
     Ok(())
 }

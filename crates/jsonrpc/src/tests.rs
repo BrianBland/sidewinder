@@ -143,7 +143,7 @@ fn engine_method_names_exist_in_the_base_client_and_capabilities() {
     let mut engine_methods: usize = 0;
     while index < METHODS.len() {
         let method = METHODS[index];
-        if method.namespace() == Namespace::Engine {
+        if method.namespace() == Namespace::Engine && !method.only_on_ethereum() {
             engine_methods += 1;
             assert!(contains(BASE_CLIENT_ENGINE_METHODS, method.name()));
             if method != Method::EngineExchangeCapabilities {

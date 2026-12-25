@@ -6,7 +6,7 @@ use evm::Log;
 
 use crate::error::{Error, Flaw};
 use crate::file::{remove, File};
-use crate::record::{append_block, decode, seal, Block, Depth, Draft, Receipt};
+use crate::record::{append_block, decode, list_of, seal, Block, Depth, Draft, Receipt};
 use crate::writer::{open, Gate, Limits, Opened, Settings, Writer};
 
 const CHAIN: u64 = 8453;
@@ -59,7 +59,7 @@ fn header_with(dice: &mut Dice) -> Vec<u8> {
 
 fn invented(dice: &mut Dice, number: u64) -> Block {
     let count = dice.below(6) as usize;
-    let mut block = Block { number, hash: dice.word(), header: header_with(dice), timestamp_millis: dice.maybe(), transactions: Vec::new(), tx_hashes: Vec::new(), senders: Vec::new(), receipts: Vec::new() };
+    let mut block = Block { number, hash: dice.word(), header: header_with(dice), timestamp_millis: dice.maybe(), transactions: Vec::new(), tx_hashes: Vec::new(), senders: Vec::new(), receipts: Vec::new(), withdrawals: Vec::new() };
     while block.transactions.len() < count {
         let len = dice.below(400) as usize;
         block.transactions.push(dice.bytes(len));
@@ -87,7 +87,22 @@ fn invented(dice: &mut Dice, number: u64) -> Block {
             deposit_receipt_version: dice.maybe(),
         });
     }
+    if block.timestamp_millis.is_none() {
+        let len = dice.below(120) as usize;
+        block.withdrawals = dice.bytes(len);
+    }
     block
+}
+
+fn list_for(block: &Block) -> &[u8] {
+    let len = if block.timestamp_millis.is_some() || block.hash[1] % 3 == 0 { 0 } else { block.hash[2] as usize };
+    &block.header[..len.min(block.header.len())]
+}
+
+fn without_list(dice: &mut Dice) -> [u8; 32] {
+    let mut hash = dice.word();
+    hash[1] = 0;
+    hash
 }
 
 fn draft_of(block: &Block) -> Draft<'_> {
@@ -100,12 +115,20 @@ fn draft_of(block: &Block) -> Draft<'_> {
         tx_hashes: block.tx_hashes.as_slice(),
         senders: block.senders.as_slice(),
         receipts: block.receipts.as_slice(),
+        withdrawals: block.withdrawals.as_slice(),
+        access_list: list_for(block),
     }
 }
 
 fn encoded(block: &Block) -> Vec<u8> {
     let mut out = Vec::new();
     append_block(&mut out, 0, &draft_of(block));
+    out
+}
+
+fn encoded_without_list(block: &Block) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_block(&mut out, 0, &Draft { access_list: &[], ..draft_of(block) });
     out
 }
 
@@ -197,6 +220,7 @@ fn same_as(opened: &Opened, chain: &Chain, all: &[Rc<Block>]) {
             let logs = ledger.read(&place, Depth::Logs).unwrap();
             assert!(logs.transactions.is_empty() && logs.tx_hashes == block.tx_hashes && logs.receipts.len() == block.receipts.len() && logs.header == block.header);
             assert!(ledger.read(&place, Depth::Header).unwrap().header == block.header);
+            assert!(ledger.access_list(&place).unwrap().unwrap_or_default() == list_for(block));
         }
     }
     let mut expected = Vec::new();
@@ -430,8 +454,8 @@ fn a_flipped_bit_in_a_finished_file_is_never_an_answer() {
     }
     let image: Image = present(prefix.as_slice()).into_iter().map(|seq| (seq, contents(prefix.as_slice(), seq))).collect();
     let ruin = prefix_for("flip", 1);
-    let (mut refusals, mut errors) = (0, 0);
-    for turn in 0..80 {
+    let (mut refusals, mut errors, mut lists) = (0, 0, 0);
+    for turn in 0..400 {
         let mut broken = image.clone();
         let victim = dice.below(image.len() as u64 - 1) as usize;
         let bytes = &mut broken[victim].1;
@@ -456,7 +480,16 @@ fn a_flipped_bit_in_a_finished_file_is_never_an_answer() {
             let live = play.chain.get(&block.number).is_some_and(|kept| kept.hash == block.hash);
             match again.ledger.by_hash(&block.hash, u64::MAX) {
                 Ok(Some((place, _))) => match again.ledger.read(&place, Depth::Whole) {
-                    Ok(found) => assert!(encoded(&found) == encoded(block) && (live || !again.refused.is_empty())),
+                    Ok(found) => {
+                        assert!(encoded(&found) == encoded(block) && (live || !again.refused.is_empty()));
+                        match again.ledger.access_list(&place) {
+                            Ok(list) => assert!(list.unwrap_or_default() == list_for(block)),
+                            Err(error) => {
+                                assert_eq!(error, Error::Damaged);
+                                lists += 1;
+                            }
+                        }
+                    }
                     Err(error) => {
                         assert_eq!(error, Error::Damaged);
                         errors += 1;
@@ -470,7 +503,7 @@ fn a_flipped_bit_in_a_finished_file_is_never_an_answer() {
             }
         }
     }
-    assert!(refusals > 0 && errors > 0);
+    assert!(refusals > 0 && errors > 0 && lists > 0);
     clear(prefix.as_slice());
     clear(ruin.as_slice());
 }
@@ -483,7 +516,7 @@ fn blocks_behind_a_damaged_one_do_not_return() {
     let first = invented(&mut dice, 1);
     let mut alike = Vec::new();
     for number in 1..=6 {
-        alike.push(Block { number, hash: dice.word(), header: first.header.clone(), timestamp_millis: None, transactions: Vec::new(), tx_hashes: Vec::new(), senders: Vec::new(), receipts: Vec::new() });
+        alike.push(Block { number, hash: without_list(&mut dice), header: first.header.clone(), timestamp_millis: None, transactions: Vec::new(), tx_hashes: Vec::new(), senders: Vec::new(), receipts: Vec::new(), withdrawals: Vec::new() });
     }
     let mut opened = start(prefix.as_slice(), small());
     for block in alike.iter() {
@@ -497,7 +530,7 @@ fn blocks_behind_a_damaged_one_do_not_return() {
     replace(prefix.as_slice(), 1, bytes.as_slice());
     let mut opened = start(prefix.as_slice(), small());
     assert_eq!((opened.torn.as_slice(), opened.ledger.reach()), ([1].as_slice(), 4));
-    alike[3].hash = dice.word();
+    alike[3].hash = without_list(&mut dice);
     opened.writer.put(&draft_of(&alike[3]), &Calm).unwrap();
     opened.writer.flush(&Calm).unwrap();
     drop(opened);
@@ -567,7 +600,7 @@ fn what_decodes_encodes_back_to_the_same_bytes() {
     let mut dice = Dice { state: 6 };
     let mut survivors = 0;
     for _ in 0..3000 {
-        let mut record = encoded(&invented(&mut dice, 5));
+        let mut record = encoded_without_list(&invented(&mut dice, 5));
         let whole = record.clone();
         for _ in 0..dice.below(3) + 1 {
             let at = dice.below(record.len() as u64) as usize;
@@ -575,8 +608,11 @@ fn what_decodes_encodes_back_to_the_same_bytes() {
         }
         assert!(record == whole || decode(record.as_slice(), 0, Depth::Whole).is_none() || record[..record.len() - 7] == whole[..whole.len() - 7]);
         seal(record.as_mut_slice(), 0);
+        if list_of(record.as_slice(), 0).is_some_and(|(_, len)| len != 0) {
+            continue;
+        }
         if let Some(block) = decode(record.as_slice(), 0, Depth::Whole) {
-            let back = encoded(&block);
+            let back = encoded_without_list(&block);
             let same = back.len() - 7;
             assert!(back[..same] == record[..same]);
             survivors += 1;

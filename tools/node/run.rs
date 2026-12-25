@@ -2,8 +2,10 @@ use std::io::Write;
 
 use evm::Address;
 use evm::B256;
+use evm::KECCAK_EMPTY;
 use keyed::HashMap;
 use node::ExecHeader;
+use u256::U256;
 
 use crate::berth;
 use crate::guide::Stop;
@@ -351,6 +353,70 @@ pub fn beside(home: Option<&str>, name: &str) -> String {
     }
 }
 
+pub struct Planted {
+    pub base: String,
+    pub overlay: String,
+    pub roots: String,
+    pub hashes: String,
+}
+
+pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestamp: u64, chain_id: u64, account_bits: u8) -> Planted {
+    let base = format!("{}/base", datadir);
+    let overlay = format!("{}/live", datadir);
+    let roots = format!("{}/roots", datadir);
+    let hashes = format!("{}/hashes", datadir);
+    let chain_file = format!("{}/chain_id", datadir);
+    if !std::path::Path::new(&hashes).exists() {
+        clear_unfinished(datadir);
+        let mut config = coil::Config::new();
+        config.pool_pages = 1 << 14;
+        config.account_bits = account_bits;
+        config.backing = sysraw::PageBacking::Transparent;
+        let mut store = coil::Store::create(base.as_bytes(), config).expect("genesis store");
+        let mut changes = coil::ChangeSet::new();
+        for account in accounts.iter() {
+            let code_hash = if account.code.is_empty() { KECCAK_EMPTY } else { keccak::keccak256(account.code.as_slice()) };
+            if !account.code.is_empty() {
+                changes.add_code(&code_hash, account.code.as_slice());
+            }
+            changes.set_account(&account.address, &coil::AccountValue { nonce: account.nonce, balance: account.balance, code_hash, storage_root: coil::EMPTY_STORAGE_ROOT });
+            for (slot, value) in account.storage.iter() {
+                changes.set_slot(&account.address, slot, U256::from_be_bytes(value));
+            }
+        }
+        let mut root_config = rootd::Config::new();
+        root_config.arena_bytes = 1 << 30;
+        root_config.backing = sysraw::PageBacking::Transparent;
+        let mut roots_state = rootd::RootState::empty(root_config).expect("genesis rootd");
+        let root = roots_state.apply(&mut store, &mut changes, 0).expect("genesis root");
+        assert_eq!(root, genesis::state_root(accounts), "rootd genesis root disagrees with the trie");
+        store.commit(&coil::BlockInfo { number: 0, hash: *hash, parent_hash: [0u8; 32] }, &mut changes).expect("genesis commit");
+        store.checkpoint().expect("genesis checkpoint");
+        roots_state.save(roots.as_bytes()).expect("genesis rootd save");
+        drop(store);
+        write_atomic(&chain_file, format!("{}\n", chain_id).as_bytes()).expect("chain_id file");
+        write_atomic(&hashes, format!("0 {} {}\n", hex(hash), timestamp).as_bytes()).expect("hashes file");
+        println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(hash), hex(&root), accounts.len());
+    } else {
+        let saved = std::fs::read_to_string(&hashes).unwrap_or_else(|error| halt::stop(&format!("{} cannot be read: {}", hashes, error)));
+        let found = saved.lines().find(|line| line.split_whitespace().next() == Some("0")).and_then(|line| line.split_whitespace().nth(1)).map(unhex32);
+        match found {
+            Some(existing) if existing == *hash => {}
+            Some(existing) => halt::stop(&format!("{} belongs to genesis 0x{}, not 0x{}", datadir, hex(&existing), hex(hash))),
+            None => halt::stop(&format!("{} has no genesis line", hashes)),
+        }
+        if std::path::Path::new(&chain_file).exists() {
+            let saved_chain = std::fs::read_to_string(&chain_file).ok().and_then(|text| text.trim().parse::<u64>().ok());
+            match saved_chain {
+                Some(existing) if existing == chain_id => {}
+                Some(existing) => halt::stop(&format!("{} belongs to chain {}, not {}", datadir, existing, chain_id)),
+                None => halt::stop(&format!("{} cannot be parsed", chain_file)),
+            }
+        }
+    }
+    Planted { base, overlay, roots, hashes }
+}
+
 pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool_mb: usize, arena_mb: usize, probe_rounds: u32, background: bool, sieve_mb: usize, value_mb: usize, checkpoint_pages: usize, memo_mb: usize, root_lanes: usize, pace: coil::Pace, undo_blocks: usize) -> CoilRun {
     let mut config = coil::Config::new();
     if undo_blocks > 0 {
@@ -610,7 +676,7 @@ pub const GROW_AT_ONCE_SECONDS: u64 = 60;
 
 pub fn coil_grow(run: &mut CoilRun, timestamp: u64) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
-    run.far_behind = now > timestamp + GROW_AT_ONCE_SECONDS;
+    run.far_behind = now > timestamp.saturating_add(GROW_AT_ONCE_SECONDS);
     if run.roots.growing() == 0 {
         return Ok(());
     }

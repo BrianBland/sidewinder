@@ -24,6 +24,7 @@ pub struct Wants {
     pub fetches: bool,
     pub rpc: u64,
     pub blocks_ahead: u64,
+    pub blocks_kept: u64,
     pub may_use: u64,
 }
 
@@ -91,7 +92,7 @@ pub fn check(wants: &Wants) -> Result<Plan, String> {
         ("rpc", wants.rpc, "--rpc-history-mb"),
         ("idle_heap", idle, "idle heap"),
         ("margin", (have / 16).min(MOST_MARGIN), "margin"),
-        ("rest", REST + wants.blocks_ahead.saturating_mul(EACH_BLOCK_AHEAD), "rest"),
+        ("rest", REST + wants.blocks_ahead.saturating_mul(EACH_BLOCK_AHEAD).saturating_add(wants.blocks_kept), "rest"),
     ];
     let spent = others.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));
     let least = wants.roots_on_disk.max(LEAST_ARENA);

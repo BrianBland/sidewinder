@@ -49,7 +49,7 @@ fn blocks_render_like_base_reth_node() {
             hashes.push(keccak::keccak256(transactions[index].as_slice()));
             index += 1;
         }
-        let size = crate::block_size(encoded.as_slice(), views.as_slice(), header.withdrawals_root.is_some());
+        let size = crate::block_size(encoded.as_slice(), views.as_slice(), header.withdrawals_root.is_some() as usize);
         let mut rendered = Writer::new();
         rendered.begin_array();
         index = 0;
@@ -69,7 +69,7 @@ fn blocks_render_like_base_reth_node() {
         rendered.end_array();
         let mut writer = Writer::new();
         let body = if full { Body::Full(rendered.as_slice()) } else { Body::Hashes(hashes.as_slice()) };
-        crate::write_block(&mut writer, &header, &hash, size, None, body);
+        crate::write_block(&mut writer, &header, &hash, size, None, body, &[]);
         assert!(same(writer.as_slice(), expected.as_bytes()));
         case += 1;
     }
@@ -126,6 +126,7 @@ fn receipts_agree_with_base_reth_node_outside_the_l1_fee_fields() {
             deposit_receipt_version: if deposit { Some(quantity(text(b"depositReceiptVersion"))) } else { None },
             effective_gas_price: crate::effective_gas_price(raw.as_slice(), base_fee).unwrap(),
             blob_gas_used: Some(0),
+            blob_gas_price: None,
             from: fixed::<20>(text(b"from")),
             to: tx.to,
             contract_address: None,
@@ -254,6 +255,7 @@ fn op_receipt_facts_match_bedrock_ecotone_isthmus_and_jovian_fields() {
         deposit_receipt_version: None,
         effective_gas_price: u256::U256::from_u64(3),
         blob_gas_used: bg_bed,
+        blob_gas_price: None,
         from: [2u8; 20],
         to: Some([3u8; 20]),
         contract_address: None,

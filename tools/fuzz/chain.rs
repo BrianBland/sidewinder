@@ -235,11 +235,14 @@ pub fn history_records(input: &[u8]) -> u64 {
         tx_hashes: &whole.tx_hashes,
         senders: &whole.senders,
         receipts: &whole.receipts,
+        withdrawals: &whole.withdrawals,
+        access_list: &[],
     };
     assert!(draft.fits());
     let mut again = Vec::new();
     let extent = ledger::append_block(&mut again, HISTORY_SEED, &draft);
-    assert!(again[..extent.len as usize] == record[..extent.len as usize]);
+    let names_a_list = ledger::list_of(&record, HISTORY_SEED).is_some_and(|(_, len)| len != 0);
+    assert!(names_a_list || again[..extent.len as usize] == record[..extent.len as usize]);
     assert!(ledger::decode(&record, HISTORY_SEED + 1, ledger::Depth::Header).is_none());
     digest.bytes(&again);
     digest.finish()
@@ -275,6 +278,8 @@ pub fn history_seeds() -> Vec<Vec<u8>> {
                     tx_hashes: &vec![evm::B256::from([4; 32]); count],
                     senders: &vec![evm::Address::from([5; 20]); count],
                     receipts: &receipts[..count],
+                    withdrawals: if count == 2 { &[0xc1, 0xc0] } else { &[] },
+                    access_list: if count == 3 { &[0xc0] } else { &[] },
                 },
             );
             out

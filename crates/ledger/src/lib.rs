@@ -18,6 +18,7 @@ pub use crate::ledger::Ledger;
 pub use crate::ledger::Place;
 pub use crate::record::append_block;
 pub use crate::record::decode;
+pub use crate::record::list_of;
 pub use crate::record::seal;
 pub use crate::record::Block;
 pub use crate::record::Depth;

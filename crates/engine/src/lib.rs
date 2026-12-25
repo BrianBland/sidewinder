@@ -1,9 +1,14 @@
 mod attributes;
 mod error;
+mod ethereum;
 mod field;
 mod payload_json;
 mod status;
 
+#[cfg(test)]
+mod ethereum_tests;
+#[cfg(test)]
+mod ethereum_vectors;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -22,6 +27,18 @@ pub use attributes::ForkchoiceState;
 pub use attributes::ForkchoiceUpdatedRequest;
 pub use attributes::PayloadAttributes;
 pub use error::Error;
+pub use ethereum::decode_bodies_by_hash;
+pub use ethereum::decode_bodies_by_range;
+pub use ethereum::decode_ethereum_forkchoice;
+pub use ethereum::decode_ethereum_payload;
+pub use ethereum::decode_get_blobs;
+pub use ethereum::Era;
+pub use ethereum::EthereumAttributes;
+pub use ethereum::EthereumForkchoice;
+pub use ethereum::EthereumPayload;
+pub use ethereum::Flaw;
+pub use ethereum::MOST_BLOB_HASHES;
+pub use ethereum::MOST_BODIES;
 pub use field::ByteList;
 pub use payload_json::decode_envelope;
 pub use payload_json::decode_execution_payload;
@@ -42,6 +59,7 @@ pub use status::decode_payload_status;
 pub use status::message_for;
 pub use status::write_capabilities;
 pub use status::write_client_versions;
+pub use status::write_ethereum_capabilities;
 pub use status::write_forkchoice_updated_result;
 pub use status::write_payload_status;
 pub use status::ClientVersion;
@@ -49,6 +67,8 @@ pub use status::DecodedPayloadStatus;
 pub use status::PayloadStatus;
 pub use status::Status;
 pub use status::CAPABILITIES;
+pub use status::ETHEREUM_CAPABILITIES;
+pub use status::TOO_DEEP_REORG;
 pub use status::INVALID_FORKCHOICE_STATE;
 pub use status::INVALID_PAYLOAD_ATTRIBUTES;
 pub use status::TOO_LARGE_REQUEST;

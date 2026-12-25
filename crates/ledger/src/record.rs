@@ -5,6 +5,7 @@ use evm::B256;
 use crate::bytes::{address, get_u32, get_u64, push_u32, push_u64, put_u32, put_u64, sum, word32, Reader};
 
 pub const RECORD: usize = 64;
+pub const SUM: usize = 8;
 pub const MOST_HEADER: usize = 65_536;
 const MOST_TRANSACTIONS: usize = 1_048_576;
 const MOST_SECTION: usize = 1_073_741_824;
@@ -12,12 +13,14 @@ const MAGIC: u32 = 0x4b4c_4253;
 const KIND_BLOCK: u8 = 1;
 const KIND_CUT: u8 = 2;
 const STAMPED: u8 = 1;
+const EXTENDED: u8 = 2;
 const SUCCESS: u8 = 1;
 const HAS_NONCE: u8 = 2;
 const HAS_VERSION: u8 = 4;
 const BLOOM_AT: usize = 192;
 const BLOOM: usize = 256;
 
+#[derive(Clone)]
 pub struct Receipt {
     pub type_byte: u8,
     pub success: bool,
@@ -37,6 +40,8 @@ pub struct Draft<'a> {
     pub tx_hashes: &'a [B256],
     pub senders: &'a [Address],
     pub receipts: &'a [Receipt],
+    pub withdrawals: &'a [u8],
+    pub access_list: &'a [u8],
 }
 
 pub struct Block {
@@ -48,6 +53,7 @@ pub struct Block {
     pub tx_hashes: Vec<B256>,
     pub senders: Vec<Address>,
     pub receipts: Vec<Receipt>,
+    pub withdrawals: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,12 +86,31 @@ impl Extent {
 }
 
 pub enum Shape {
-    Block { number: u64, extent: Extent },
+    Block { number: u64, extent: Extent, list: u32 },
     Cut { from: u64 },
 }
 
 pub fn padded(len: usize) -> usize {
     len.wrapping_add(7) & !7
+}
+
+pub fn span(extent: &Extent, list: u32) -> usize {
+    let whole = padded(extent.len as usize);
+    if list == 0 { whole } else { whole + SUM + padded(list as usize) }
+}
+
+fn list_sum(record: &[u8], list: &[u8], seed: u64) -> u64 {
+    sum(sum(seed, &record[RECORD..RECORD + 32]), list)
+}
+
+pub fn list_holds(record: &[u8], extent: &Extent, list: u32, seed: u64) -> bool {
+    if list == 0 {
+        return true;
+    }
+    let at = padded(extent.len as usize);
+    let start = at + SUM;
+    let end = start + list as usize;
+    record.len() >= end && get_u64(record, at) == list_sum(record, &record[start..end], seed)
 }
 
 fn receipts_size(receipts: &[Receipt]) -> usize {
@@ -105,13 +130,25 @@ impl<'a> Draft<'a> {
         for raw in self.transactions.iter() {
             bodies += 4 + raw.len();
         }
-        RECORD + 32 + self.header.len() + 52 * self.transactions.len() + receipts_size(self.receipts) + bodies
+        RECORD + 32 + self.header.len() + 52 * self.transactions.len() + receipts_size(self.receipts) + bodies + self.withdrawals.len()
+    }
+
+    pub fn span(&self) -> usize {
+        let whole = padded(self.size());
+        if self.access_list.is_empty() { whole } else { whole + SUM + padded(self.access_list.len()) }
+    }
+
+    fn is_extended(&self) -> bool {
+        !self.withdrawals.is_empty() || !self.access_list.is_empty()
     }
 
     pub fn fits(&self) -> bool {
         let count = self.transactions.len();
         let whole = self.tx_hashes.len() == count && self.senders.len() == count && self.receipts.len() == count;
-        if !whole || count > MOST_TRANSACTIONS || self.header.len() > MOST_HEADER || self.size() > MOST_SECTION {
+        if !whole || count > MOST_TRANSACTIONS || self.header.len() > MOST_HEADER || self.size() > MOST_SECTION || self.access_list.len() > MOST_SECTION {
+            return false;
+        }
+        if self.is_extended() && self.timestamp_millis.is_some() {
             return false;
         }
         for receipt in self.receipts {
@@ -181,21 +218,31 @@ pub fn append_block(out: &mut Vec<u8>, seed: u64, draft: &Draft) -> Extent {
         push_u32(out, raw.len() as u32);
         out.extend_from_slice(raw);
     }
-    let len = out.len() - at;
     let bodies_len = out.len() - bodies_at;
+    out.extend_from_slice(draft.withdrawals);
+    let len = out.len() - at;
+    if !draft.access_list.is_empty() {
+        out.resize(at + padded(len) + SUM, 0);
+        out.extend_from_slice(draft.access_list);
+    }
     let whole = out.len();
     let record = &mut out[at..whole];
     put_u32(record, 0, MAGIC);
     record[4] = KIND_BLOCK;
-    record[5] = if draft.timestamp_millis.is_some() { STAMPED } else { 0 };
+    record[5] = if draft.timestamp_millis.is_some() { STAMPED } else if draft.is_extended() { EXTENDED } else { 0 };
     put_u64(record, 8, draft.number);
     put_u32(record, 16, draft.header.len() as u32);
     put_u32(record, 20, draft.transactions.len() as u32);
     put_u32(record, 24, receipts_len as u32);
     put_u32(record, 28, bodies_len as u32);
-    put_u64(record, 32, draft.timestamp_millis.unwrap_or(0));
+    if record[5] == EXTENDED {
+        put_u32(record, 32, draft.withdrawals.len() as u32);
+        put_u32(record, 36, draft.access_list.len() as u32);
+    } else {
+        put_u64(record, 32, draft.timestamp_millis.unwrap_or(0));
+    }
     seal(record, seed);
-    out.resize(at + padded(len), 0);
+    out.resize(at + draft.span(), 0);
     Extent { header_end: header_end as u32, logs_end: logs_end as u32, len: len as u32, transactions: draft.transactions.len() as u32 }
 }
 
@@ -218,7 +265,7 @@ pub fn seal(record: &mut [u8], seed: u64) {
     let Some(shape) = shape_of(record) else { return };
     let header_end = match shape {
         Shape::Cut { .. } => RECORD,
-        Shape::Block { extent, .. } => {
+        Shape::Block { extent, list, .. } => {
             if record.len() < extent.len as usize {
                 return;
             }
@@ -226,6 +273,12 @@ pub fn seal(record: &mut [u8], seed: u64) {
             let rest = sum(seed, &record[extent.logs_end as usize..extent.len as usize]);
             put_u64(record, 40, logs);
             put_u64(record, 48, rest);
+            let list_at = padded(extent.len as usize);
+            let list_end = list_at + SUM + list as usize;
+            if list != 0 && record.len() >= list_end {
+                let held = list_sum(record, &record[list_at + SUM..list_end], seed);
+                put_u64(record, list_at, held);
+            }
             extent.header_end as usize
         }
     };
@@ -252,7 +305,12 @@ pub fn shape_of(record: &[u8]) -> Option<Shape> {
         return if record[5] == 0 { Some(Shape::Cut { from: number }) } else { None };
     }
     let stamped = record[5] == STAMPED;
-    if record[4] != KIND_BLOCK || (!stamped && (record[5] != 0 || get_u64(record, 32) != 0)) {
+    let extended = record[5] == EXTENDED;
+    if record[4] != KIND_BLOCK || (!stamped && !extended && (record[5] != 0 || get_u64(record, 32) != 0)) {
+        return None;
+    }
+    let (withdrawals, list) = if extended { (get_u32(record, 32) as usize, get_u32(record, 36)) } else { (0, 0) };
+    if extended && (withdrawals > MOST_SECTION || list as usize > MOST_SECTION || (withdrawals == 0 && list == 0)) {
         return None;
     }
     let header = get_u32(record, 16) as usize;
@@ -264,11 +322,11 @@ pub fn shape_of(record: &[u8]) -> Option<Shape> {
     }
     let header_end = RECORD + 32 + header;
     let logs_end = header_end + 32 * count + receipts;
-    let len = logs_end + 20 * count + bodies;
+    let len = logs_end + 20 * count + bodies + withdrawals;
     if len > MOST_SECTION {
         return None;
     }
-    Some(Shape::Block { number, extent: Extent { header_end: header_end as u32, logs_end: logs_end as u32, len: len as u32, transactions: count as u32 } })
+    Some(Shape::Block { number, extent: Extent { header_end: header_end as u32, logs_end: logs_end as u32, len: len as u32, transactions: count as u32 }, list })
 }
 
 pub fn head_holds(record: &[u8], header_end: usize, seed: u64) -> bool {
@@ -328,8 +386,23 @@ fn read_receipt(reader: &mut Reader) -> Option<Receipt> {
     Some(Receipt { type_byte, success: flags & SUCCESS != 0, gas_used, cumulative_gas_used, logs, deposit_nonce, deposit_receipt_version })
 }
 
+pub fn list_of(record: &[u8], seed: u64) -> Option<(usize, usize)> {
+    let Some(Shape::Block { extent, list, .. }) = shape_of(record) else { return None };
+    if record.len() < extent.header_end as usize || !head_holds(record, extent.header_end as usize, seed) {
+        return None;
+    }
+    Some((padded(extent.len as usize), list as usize))
+}
+
+pub fn list_in(section: &[u8], hash: &B256, seed: u64) -> Option<Vec<u8>> {
+    if section.len() < SUM || get_u64(section, 0) != sum(sum(seed, hash.as_slice()), &section[SUM..]) {
+        return None;
+    }
+    Some(section[SUM..].to_vec())
+}
+
 pub fn decode(record: &[u8], seed: u64, depth: Depth) -> Option<Block> {
-    let Some(Shape::Block { number, extent }) = shape_of(record) else { return None };
+    let Some(Shape::Block { number, extent, .. }) = shape_of(record) else { return None };
     let header_end = extent.header_end as usize;
     let logs_end = extent.logs_end as usize;
     let len = extent.len as usize;
@@ -346,6 +419,7 @@ pub fn decode(record: &[u8], seed: u64, depth: Depth) -> Option<Block> {
         tx_hashes: Vec::new(),
         senders: Vec::new(),
         receipts: Vec::new(),
+        withdrawals: Vec::new(),
     };
     if depth == Depth::Header {
         return Some(block);
@@ -387,6 +461,8 @@ pub fn decode(record: &[u8], seed: u64, depth: Depth) -> Option<Block> {
         let raw = reader.u32()? as usize;
         block.transactions.push(reader.take(raw)?.to_vec());
     }
+    let withdrawals = if record[5] == EXTENDED { get_u32(record, 32) as usize } else { 0 };
+    block.withdrawals = reader.take(withdrawals)?.to_vec();
     if reader.left() != 0 {
         return None;
     }

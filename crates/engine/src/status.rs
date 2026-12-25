@@ -9,6 +9,7 @@ pub const INVALID_FORKCHOICE_STATE: i32 = -38002;
 pub const INVALID_PAYLOAD_ATTRIBUTES: i32 = -38003;
 pub const TOO_LARGE_REQUEST: i32 = -38004;
 pub const UNSUPPORTED_FORK: i32 = -38005;
+pub const TOO_DEEP_REORG: i32 = -38006;
 
 pub fn message_for(code: i32) -> &'static [u8] {
     if code == UNKNOWN_PAYLOAD {
@@ -26,6 +27,9 @@ pub fn message_for(code: i32) -> &'static [u8] {
     if code == UNSUPPORTED_FORK {
         return b"Unsupported fork";
     }
+    if code == TOO_DEEP_REORG {
+        return b"Too deep reorg";
+    }
     b"Server error"
 }
 
@@ -37,6 +41,24 @@ pub const CAPABILITIES: [&[u8]; 7] = [
     b"engine_getPayloadV5",
     b"engine_newPayloadV3",
     b"engine_newPayloadV4",
+];
+
+pub const ETHEREUM_CAPABILITIES: [&[u8]; 15] = [
+    b"engine_forkchoiceUpdatedV3",
+    b"engine_forkchoiceUpdatedV4",
+    b"engine_getBlobsV2",
+    b"engine_getBlobsV3",
+    b"engine_getBlobsV4",
+    b"engine_getClientVersionV1",
+    b"engine_getPayloadBodiesByHashV1",
+    b"engine_getPayloadBodiesByHashV2",
+    b"engine_getPayloadBodiesByRangeV1",
+    b"engine_getPayloadBodiesByRangeV2",
+    b"engine_getPayloadV4",
+    b"engine_getPayloadV5",
+    b"engine_getPayloadV6",
+    b"engine_newPayloadV4",
+    b"engine_newPayloadV5",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,14 +191,22 @@ pub fn decode_exchange_capabilities(params: Value) -> Result<usize, Error> {
     Ok(list.len())
 }
 
-pub fn write_capabilities(writer: &mut Writer) {
+fn write_names(writer: &mut Writer, names: &[&[u8]]) {
     writer.begin_array();
     let mut index: usize = 0;
-    while index < CAPABILITIES.len() {
-        writer.string(CAPABILITIES[index]);
+    while index < names.len() {
+        writer.string(names[index]);
         index += 1;
     }
     writer.end_array();
+}
+
+pub fn write_capabilities(writer: &mut Writer) {
+    write_names(writer, CAPABILITIES.as_slice());
+}
+
+pub fn write_ethereum_capabilities(writer: &mut Writer) {
+    write_names(writer, ETHEREUM_CAPABILITIES.as_slice());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

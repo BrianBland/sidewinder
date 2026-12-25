@@ -20,9 +20,11 @@ use u256::U256;
 use crate::archive::{self, Archive};
 use crate::berth::{Berth, Berths};
 use crate::past::{self, Keeper, Kind, Past};
-use crate::history::{self, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
+use crate::history::{self, Beyond, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
+use crate::network::Network;
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
+const CLIENT: engine::ClientVersion<'static> = engine::ClientVersion { code: b"SW", name: b"sidewinder", version: b"0", commit: [0u8; 4] };
 const SUGGESTED_TIP: u64 = 1_000_000;
 const MOST_LOG_BLOCKS: u64 = 10_000;
 const MOST_LOGS: usize = 10_000;
@@ -33,6 +35,9 @@ const MOST_BEHIND: usize = 2048;
 const MOST_BYTES_BEHIND: usize = 256 << 20;
 const MOST_MEMORY: usize = 256 << 20;
 const MOST_CALL_BYTES: usize = 128 << 20;
+const ENGINE_CONNECTIONS: usize = 32;
+const ENGINE_MEMORY: usize = 512 << 20;
+const ENGINE_BODY: usize = 128 << 20;
 const MOST_LOST_WORKERS: usize = 8;
 const STOP_LIMIT: Duration = Duration::from_secs(2);
 const HISTORY_STOP_LIMIT: Duration = Duration::from_secs(20);
@@ -74,6 +79,7 @@ pub struct CommittedBlock {
     pub header: ExecHeader,
     pub header_rlp: Vec<u8>,
     pub body_rlp: Vec<u8>,
+    pub access_list: Vec<u8>,
     pub receipts: Vec<Receipt>,
     pub senders: Option<Vec<Address>>,
     pub changes: BlockChanges,
@@ -91,7 +97,7 @@ fn olds_bytes(olds: &Olds) -> usize {
 impl CommittedBlock {
     fn bytes(&self) -> usize {
         let logs: usize = self.receipts.iter().flat_map(|receipt| receipt.logs.iter()).map(|log| log.data.len() + size_of::<evm::Log>()).sum();
-        self.header_rlp.len() + self.body_rlp.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes() + self.record.len() + olds_bytes(&self.olds)
+        self.header_rlp.len() + self.body_rlp.len() + self.access_list.len() + self.receipts.len() * size_of::<Receipt>() + logs + self.changes.bytes() + self.record.len() + olds_bytes(&self.olds)
     }
 }
 
@@ -115,6 +121,7 @@ enum Update {
     Rewind(Box<Rewind>),
     Meta { safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState> },
     Checkpoint(coil::CheckpointEvent),
+    Answer(EngineAnswer),
     Shutdown,
 }
 
@@ -589,7 +596,7 @@ struct Published {
 }
 
 struct Shared {
-    chain: &'static chainspec::ChainConfig,
+    network: Network,
     reader: TailReader,
     lookout: Lookout,
     published: RwLock<Arc<Published>>,
@@ -747,6 +754,10 @@ impl<'a> node::Backing for Backing<'a> {
     }
 }
 
+fn refused(code: i32) -> Answer {
+    Answer::Plain(Reply::Error { code, message: engine::message_for(code) })
+}
+
 fn rejection(error: executor::TxError) -> &'static [u8] {
     match error {
         executor::TxError::InsufficientFunds => b"insufficient funds for gas * price + value",
@@ -794,6 +805,11 @@ impl From<Refusal> for Trouble {
     fn from(refusal: Refusal) -> Trouble {
         Trouble::Refusal(refusal)
     }
+}
+
+struct Scene {
+    blob_price: U256,
+    slot_number: u64,
 }
 
 struct Worker {
@@ -873,9 +889,25 @@ impl Worker {
         }
     }
 
+    fn scene_at(&self, view: &Published, moment: Option<&Moment>) -> Result<Scene, Trouble> {
+        if !self.shared.network.is_ethereum() {
+            return Ok(Scene { blob_price: U256::ONE, slot_number: 0 });
+        }
+        let number = moment.map_or(view.number, |moment| moment.number);
+        let Some(scene) = self.shared.chronicle(view).with_header(number, |header| Scene {
+            blob_price: self.shared.network.blob_fees(header).map_or(U256::ONE, |fees| fees.price),
+            slot_number: header.slot_number.unwrap_or(0),
+        })?
+        else {
+            return Ok(history::pruned()?);
+        };
+        Ok(scene)
+    }
+
     fn simulate(&mut self, view: &Published, call: &rpc::CallRequest, tag: BlockTag, estimate: bool) -> Result<Answer, Trouble> {
         let moment = self.moment(view, tag)?;
         let head = self.header_at(view, moment.as_ref())?;
+        let scene = self.scene_at(view, moment.as_ref())?;
         let basefee = head.base_fee;
         let gas_price = match (call.gas_price, call.max_fee_per_gas) {
             (Some(price), _) => U256::from_be_bytes(&price),
@@ -901,13 +933,23 @@ impl Worker {
             gas_limit: head.gas_limit,
             basefee,
             prevrandao: head.prevrandao,
-            blob_basefee: U256::ONE,
-            slot_number: 0,
+            blob_basefee: scene.blob_price,
+            slot_number: scene.slot_number,
         };
-        let natives = native::BaseNatives::for_chain(self.shared.chain, head.timestamp);
+        let natives = match self.shared.network {
+            Network::Base(chain) => native::BaseNatives::for_chain(chain, head.timestamp),
+            Network::Ethereum(_) => native::BaseNatives::new(chainspec::Fork::Bedrock, None),
+        };
         let cache = std::mem::replace(&mut self.codes, node::CodeCache::new(0));
         let overlay = node::Overlay::with_cache(Backing { header: Some(&head), ..Backing::new(&self.shared, view, moment) }, cache);
-        let mut simulator = match executor::Simulator::new(self.shared.chain, overlay, &natives, block) {
+        let simulator = match self.shared.network {
+            Network::Base(chain) => executor::Simulator::new(chain, overlay, &natives, block),
+            Network::Ethereum(config) => match ethereum::Rules::at(config, head.timestamp) {
+                Ok(rules) => Ok(executor::Simulator::over(executor::BlockContext::ethereum(config.chain_id, rules.spec, block), overlay, &natives)),
+                Err(_) => Err(executor::TxError::UnsupportedFork),
+            },
+        };
+        let mut simulator = match simulator {
             Ok(simulator) => simulator.without_memo(),
             Err(_) => return Ok(refuse(SERVER_ERROR, "unsupported fork")?),
         };
@@ -1031,7 +1073,7 @@ impl Worker {
             Err(refusal) => return Some(Err(refusal)),
         };
         let mut pages = Pages { disk: chronicle.disk, rest: &mut || self.give_way() };
-        Some(history::render(shared.chain, request, gathered, MOST_LOGS, shared.most_bytes, &mut pages))
+        Some(history::render(&shared.network, request, gathered, MOST_LOGS, shared.most_bytes, &mut pages))
     }
 
     fn attempt(&mut self, view: &Published, request: &Request, deadline: Instant) -> Result<Answer, Trouble> {
@@ -1044,8 +1086,8 @@ impl Worker {
         }
         Ok(match request {
             Request::ClientVersion => Answer::Plain(Reply::ClientVersion(CLIENT_VERSION)),
-            Request::ChainId => Answer::Plain(Reply::ChainId(self.shared.chain.chain_id)),
-            Request::NetVersion => Answer::Json(format!("\"{}\"", self.shared.chain.chain_id).into_bytes()),
+            Request::ChainId => Answer::Plain(Reply::ChainId(self.shared.network.chain_id())),
+            Request::NetVersion => Answer::Json(format!("\"{}\"", self.shared.network.chain_id()).into_bytes()),
             Request::BlockNumber => Answer::Plain(Reply::BlockNumber(view.number)),
             Request::MaxPriorityFeePerGas => Answer::Plain(Reply::Quantity(SUGGESTED_TIP)),
             Request::GasPrice => match view.header.as_ref() {
@@ -1098,6 +1140,24 @@ impl Worker {
                 }
             }
             Request::Subscribe(_) | Request::Unsubscribe(_) => refuse(SERVER_ERROR, "notifications not supported")?,
+            Request::GetClientVersion(_) => Answer::Plain(Reply::ClientVersions(CLIENT)),
+            Request::GetPayload { .. } => refused(engine::UNKNOWN_PAYLOAD),
+            Request::GetBlobs { hashes: None, .. } | Request::PayloadBodiesByHash { hashes: None, .. } => refused(engine::TOO_LARGE_REQUEST),
+            Request::PayloadBodiesByRange { count, .. } if *count > engine::MOST_BODIES as u64 => refused(engine::TOO_LARGE_REQUEST),
+            Request::GetBlobs { first_version: true, .. } => refused(engine::UNSUPPORTED_FORK),
+            Request::GetBlobs { .. } => Answer::Plain(Reply::Null),
+            Request::PayloadBodiesByHash { hashes: Some(hashes), lists } => {
+                let shared = Arc::clone(&self.shared);
+                let chronicle = shared.chronicle(view);
+                let found = hashes.iter().map(|hash| chronicle.body_of(hash)).collect::<Result<Vec<_>, Refusal>>()?;
+                Answer::Json(history::render_bodies(found.as_slice(), *lists, shared.most_bytes, &mut Pages { disk: chronicle.disk, rest: &mut || self.give_way() })?)
+            }
+            Request::PayloadBodiesByRange { start, count, lists } => {
+                let shared = Arc::clone(&self.shared);
+                let chronicle = shared.chronicle(view);
+                let found = chronicle.bodies(*start, *count)?;
+                Answer::Json(history::render_bodies(found.as_slice(), *lists, shared.most_bytes, &mut Pages { disk: chronicle.disk, rest: &mut || self.give_way() })?)
+            }
             _ => Answer::Plain(Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) }),
         })
     }
@@ -1133,6 +1193,94 @@ struct WorkItem {
     batch: bool,
     calls: Vec<Call>,
     arrived: Instant,
+}
+
+#[derive(Clone)]
+pub struct Blocks {
+    shared: Arc<Shared>,
+}
+
+impl Blocks {
+    pub fn newest(&self) -> u64 {
+        self.shared.published().number
+    }
+
+    pub fn is_final(&self, number: u64) -> bool {
+        self.shared.published().finalized.is_some_and(|last| number <= last)
+    }
+
+    pub fn entry(&self, number: u64, depth: ledger::Depth) -> Option<Arc<Entry>> {
+        self.shared.chronicle(&self.shared.published()).entry_at(number, depth)
+    }
+}
+
+pub struct EngineCalls {
+    client: u64,
+    batch: bool,
+    calls: Vec<Call>,
+    completed: Arc<CompletedQueue>,
+}
+
+pub type Door = Box<dyn Fn(EngineCalls) + Send>;
+
+pub struct Standing {
+    pub status: engine::Status,
+    pub latest: Option<B256>,
+    pub reason: Option<String>,
+}
+
+impl Standing {
+    fn view(&self) -> engine::PayloadStatus<'_> {
+        engine::PayloadStatus { status: self.status, latest_valid_hash: self.latest, validation_error: self.reason.as_ref().map(|reason| reason.as_bytes()) }
+    }
+}
+
+pub enum Told {
+    Payload(Standing),
+    Forkchoice(Standing),
+    Error(i32),
+    Elsewhere,
+}
+
+fn is_for_the_chain(call: &Call) -> bool {
+    matches!(call, Call::Open { request: Request::NewEthereumPayload(_) | Request::EthereumForkchoice(_), .. })
+}
+
+pub struct EngineAnswer {
+    client: u64,
+    text: Vec<u8>,
+    completed: Arc<CompletedQueue>,
+}
+
+impl EngineAnswer {
+    fn give(self) {
+        hold(&self.completed.items).push_back((self.client, self.text));
+        self.completed.bell.ring();
+    }
+}
+
+impl EngineCalls {
+    pub fn answer(self, mut decide: impl FnMut(Request) -> Told) -> EngineAnswer {
+        let mut replies: Vec<Vec<u8>> = Vec::with_capacity(self.calls.len());
+        for call in self.calls {
+            replies.push(match call {
+                Call::Settled(bytes) => bytes,
+                Call::Open { id, silent, request } => {
+                    let told = decide(request);
+                    let reply = match &told {
+                        Told::Payload(standing) => Reply::PayloadStatus(standing.view()),
+                        Told::Forkchoice(standing) => Reply::ForkchoiceUpdated { status: standing.view(), payload_id: None },
+                        Told::Error(code) => Reply::Error { code: *code, message: engine::message_for(*code) },
+                        Told::Elsewhere => Reply::Error { code: LIMIT_EXCEEDED, message: b"ask for this in a call of its own" },
+                    };
+                    rpc::render_reply(id.as_slice(), silent, &reply)
+                }
+            });
+        }
+        let mut text = Vec::new();
+        rpc::join_replies(self.batch, replies.as_slice(), &mut text);
+        EngineAnswer { client: self.client, text, completed: self.completed }
+    }
 }
 
 struct WorkQueue {
@@ -1243,6 +1391,7 @@ impl CurrentEvent {
 }
 
 struct RpcDesk {
+    door: Option<Door>,
     queue: Arc<WorkQueue>,
     forwards: Option<Arc<WorkQueue>>,
     completed: Arc<CompletedQueue>,
@@ -1528,6 +1677,10 @@ impl Desk for RpcDesk {
         if decoded.calls.iter().all(|call| matches!(call, Call::Settled(_))) {
             return settled(decoded.batch, decoded.calls);
         }
+        if let Some(door) = self.door.as_ref().filter(|_| decoded.calls.iter().any(is_for_the_chain)) {
+            door(EngineCalls { client, batch: decoded.batch, calls: decoded.calls, completed: Arc::clone(&self.completed) });
+            return Submitted::Later;
+        }
         let sends = decoded.calls.iter().any(|call| matches!(call, Call::Open { request: Request::SendRawTransaction(_), .. }));
         let queue = self.forwards.as_ref().filter(|_| sends).unwrap_or(&self.queue);
         match queue.offer(WorkItem { client, batch: decoded.batch, calls: decoded.calls, arrived: Instant::now() }) {
@@ -1681,6 +1834,7 @@ impl Updater {
         let mut tx_hashes = vec![[0u8; 32]; views.len()];
         keccak::keccak256_many(views.as_slice(), tx_hashes.as_mut_slice());
         let transactions = types::Bundle::gather(views);
+        let beyond = Beyond { withdrawals: history::withdrawals_of(block.body_rlp.as_slice()), access_list: block.access_list };
         self.tail.push(block.lsn, Layer::of_block(block.lsn, block.changes));
         if let Some(past) = &self.shared.past {
             past.add(follow::state_step(&block.record), block.number, &block.hash);
@@ -1693,7 +1847,7 @@ impl Updater {
             self.hashes.pop_first();
         }
         let hashes = seen_hashes(&self.hashes, block.number);
-        let Inserted { removed, added, ticket } = write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders);
+        let Inserted { removed, added, ticket } = write(&self.shared.history).insert(block.number, block.hash, block.header_rlp, transactions, tx_hashes, block.receipts, block.senders, beyond);
         if let Some(archive) = &self.shared.archive {
             match &added {
                 Some(entry) => archive.keep(ticket, Arc::clone(entry)),
@@ -1766,6 +1920,7 @@ impl Updater {
                 }
                 Update::Rewind(rewind) => self.rewind(*rewind),
                 Update::Meta { safe, finalized, syncing } => self.change(|next| (next.safe, next.finalized, next.syncing) = (safe, finalized, syncing)),
+                Update::Answer(answer) => answer.give(),
                 Update::Checkpoint(coil::CheckpointEvent::Starting(state)) => {
                     if self.shared.reader.advance_code(state.code_len) {
                         self.tail.rebase(state);
@@ -1817,7 +1972,7 @@ fn keep(kind: &'static Kind, thread: &str, past: Arc<Past>, keeper: Keeper) -> R
 }
 
 impl RpcService {
-    pub fn start(store: &mut coil::Store, lookout: Lookout, chain: &'static chainspec::ChainConfig, initial: InitialBlock, config: RpcConfig) -> Result<RpcService, String> {
+    pub fn start(store: &mut coil::Store, lookout: Lookout, network: Network, initial: InitialBlock, config: RpcConfig) -> Result<RpcService, String> {
         let sequencer = if config.sequencer_url.is_empty() { None } else { Some(Sequencer::parse(config.sequencer_url.as_str())?) };
         store.checkpoint().map_err(|error| format!("rpc checkpoint {:?}", error))?;
         let (snapshot, checkpoint) = store.snapshot().map_err(|error| format!("rpc snapshot {:?}", error))?;
@@ -1829,7 +1984,7 @@ impl RpcService {
         let shelves = if config.history_directory.is_empty() || config.history_disk_bytes == 0 {
             None
         } else {
-            match Archive::open(&config.history_directory, chain.chain_id, config.history_disk_bytes, store.lull(), initial.number, &known) {
+            match Archive::open(&config.history_directory, network.chain_id(), config.history_disk_bytes, store.lull(), initial.number, &known) {
                 Ok(opened) => Some(opened),
                 Err(reason) => {
                     crate::halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", config.history_directory, reason));
@@ -1841,7 +1996,7 @@ impl RpcService {
             None
         } else {
             let (head, lull) = (store.head(), store.lull());
-            match Past::open(&past::STATE, &config.state_directory, chain.chain_id, config.state_disk_bytes, config.state_flush_blocks, head, lull, past::from_log(store)) {
+            match Past::open(&past::STATE, &config.state_directory, network.chain_id(), config.state_disk_bytes, config.state_flush_blocks, head, lull, past::from_log(store)) {
                 Ok(opened) => Some(opened),
                 Err(reason) => {
                     crate::halt::say(&format!("E\tstate_history\t{} cannot be used, state is kept for the head block only: {}", config.state_directory, reason));
@@ -1853,7 +2008,7 @@ impl RpcService {
         let proofs = if past.is_none() || config.proof_directory.is_empty() || config.proof_disk_bytes == 0 {
             None
         } else {
-            match Past::open(&past::PROOFS, &config.proof_directory, chain.chain_id, config.proof_disk_bytes, config.state_flush_blocks, store.head(), store.lull(), || None) {
+            match Past::open(&past::PROOFS, &config.proof_directory, network.chain_id(), config.proof_disk_bytes, config.state_flush_blocks, store.head(), store.lull(), || None) {
                 Ok(opened) => Some(opened),
                 Err(reason) => {
                     crate::halt::say(&format!("E\tproof_history\t{} cannot be used, proofs exist for the head block only: {}", config.proof_directory, reason));
@@ -1869,7 +2024,7 @@ impl RpcService {
             head = head.or(stored.as_ref().and_then(|header| node::parse_header(header.as_slice())));
         }
         if let Some(header) = initial.header_rlp.filter(|_| stored.is_none()) {
-            let Inserted { added, ticket, .. } = history.insert(initial.number, initial.hash, header, types::Bundle::default(), Vec::new(), Vec::new(), None);
+            let Inserted { added, ticket, .. } = history.insert(initial.number, initial.hash, header, types::Bundle::default(), Vec::new(), Vec::new(), None, Beyond::default());
             if let (Some((archive, _)), Some(entry)) = (&shelves, added) {
                 archive.keep(ticket, entry);
             }
@@ -1892,7 +2047,7 @@ impl RpcService {
         let forwards = sequencer.is_some();
         let (archive, shelves) = shelves.map_or((None, None), |(archive, shelves)| (Some(archive), Some(shelves)));
         let shared = Arc::new(Shared {
-            chain,
+            network,
             reader: TailReader::new(snapshot),
             lookout,
             published: RwLock::new(Arc::new(published)),
@@ -1911,6 +2066,9 @@ impl RpcService {
         server.set_memory_limit(serving_memory(&config));
         let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: config.max_body_bytes, ..rpc::PUBLIC_LIMITS });
         policy.cors = config.cors;
+        if network.is_ethereum() {
+            policy.scope = Scope::Ethereum;
+        }
         let endpoint = server.listen(config.listen_ip, config.listen_port, policy).map_err(|errno| format!("--rpc-listen Io({})", errno.0))?;
         server.set_patience(endpoint, config.idle_timeout_secs.saturating_mul(1000));
         let port = server.port(endpoint).unwrap_or(config.listen_port);
@@ -1973,6 +2131,7 @@ impl RpcService {
         }
 
         let mut desk = RpcDesk {
+            door: None,
             queue,
             forwards,
             completed: Arc::clone(&completed),
@@ -2010,6 +2169,45 @@ impl RpcService {
         self.port
     }
 
+    pub fn open_engine(&mut self, ip: [u8; 4], port: u16, secret: [u8; 32], door: Door) -> Result<u16, String> {
+        let mut server = rpcserver::Server::new(ENGINE_CONNECTIONS);
+        server.set_memory_limit(ENGINE_MEMORY);
+        let mut policy = rpc::Policy::engine(Some(secret), http::Limits { max_body_bytes: ENGINE_BODY, ..http::DEFAULT_LIMITS });
+        policy.scope = Scope::EthereumEngine;
+        let endpoint = server.listen(ip, port, policy).map_err(|errno| format!("--engine-port Io({})", errno.0))?;
+        let port = server.port(endpoint).unwrap_or(port);
+        let bell = front::Bell::new().map_err(|errno| format!("engine bell Io({})", errno.0))?;
+        let completed = Arc::new(CompletedQueue { items: Mutex::new(VecDeque::new()), bell });
+        let failing = Arc::new(Failing { stopping: Arc::clone(&self.stopping), lost_workers: AtomicUsize::new(0) });
+        let queue = WorkQueue::new(MOST_QUEUED);
+        self.queues.push(Arc::clone(&queue));
+        let crew = Crew { shared: Arc::clone(&self.shared), queue: Arc::clone(&queue), completed: Arc::clone(&completed), failing: Arc::clone(&failing) };
+        self.threads.push(spawn(String::from("engine-reads"), move || run_worker(crew))?);
+        let mut desk = RpcDesk {
+            door: Some(door),
+            queue,
+            forwards: None,
+            completed,
+            sub_feed: SubFeed::new(),
+            subscriptions: Vec::new(),
+            next_serial: 1,
+            pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
+            current: None,
+            clients_to_drop: VecDeque::new(),
+            max_batch_calls: rpc::MAX_BATCH_CALLS,
+        };
+        let stopping = Arc::clone(&self.stopping);
+        self.threads.push(spawn(String::from("engine-io"), move || {
+            crate::halt::survive(Box::new(move |reason| failing.give_up(reason)));
+            while !stopping.load(Ordering::Acquire) {
+                let _ = server.poll_desk(&mut desk, 200);
+            }
+            server.shutdown();
+        })?);
+        Ok(port)
+    }
+
     pub fn block_running(&self, running: bool) {
         self.shared.block_running.store(running, Ordering::Relaxed);
     }
@@ -2023,6 +2221,22 @@ impl RpcService {
         behind.blocks.fetch_add(1, Ordering::AcqRel);
         behind.bytes.fetch_add(bytes, Ordering::AcqRel);
         self.send(Update::Block(Box::new(block), bytes));
+    }
+
+    pub fn blocks(&self) -> Blocks {
+        Blocks { shared: Arc::clone(&self.shared) }
+    }
+
+    pub fn number_by_hash(&self, hash: &B256) -> Option<u64> {
+        self.shared.chronicle(&self.shared.published()).number_by_hash(hash)
+    }
+
+    pub fn hash_at(&self, number: u64) -> Option<B256> {
+        self.shared.chronicle(&self.shared.published()).hash_of(number).ok()?
+    }
+
+    pub fn header_bytes(&self, number: u64, hash: &B256) -> Option<Vec<u8>> {
+        self.shared.chronicle(&self.shared.published()).header_bytes(number, hash)
     }
 
     pub fn keeps_state(&self) -> bool {
@@ -2054,6 +2268,10 @@ impl RpcService {
 
     pub fn update_meta(&self, safe: Option<u64>, finalized: Option<u64>, syncing: Option<SyncState>) {
         self.send(Update::Meta { safe, finalized, syncing });
+    }
+
+    pub fn answer_when_shown(&self, answer: EngineAnswer) {
+        self.send(Update::Answer(answer));
     }
 
     pub fn shutdown(self) {
@@ -2133,13 +2351,14 @@ pub mod tests {
                 }],
             )
         };
-        let added = history.insert(number, hash, header, txs, tx_hashes, receipts, None).added;
+        let added = history.insert(number, hash, header, txs, tx_hashes, receipts, None, Beyond::default()).added;
         added.expect("test entry")
     }
 
     fn test_desk(sub_feed: Arc<SubFeed>) -> RpcDesk {
         let bell = front::Bell::new().expect("bell");
         RpcDesk {
+            door: None,
             queue: WorkQueue::new(16),
             forwards: None,
             completed: Arc::new(CompletedQueue { items: Mutex::new(VecDeque::new()), bell }),

@@ -3,7 +3,7 @@ use crate::bytes::tag_of;
 use crate::error::{Error, Flaw};
 use crate::file::File;
 use crate::ledger::Active;
-use crate::record::{bloom_of, hash_in, head_holds, logs_hold, padded, rest_holds, shape_of, Shape, RECORD};
+use crate::record::{bloom_of, hash_in, head_holds, list_holds, logs_hold, padded, rest_holds, shape_of, span, Shape, RECORD, SUM};
 
 const STEP: usize = 4_194_304;
 
@@ -59,7 +59,7 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
         return Ok(false);
     }
     let Some(shape) = shape_of(window.ahead(RECORD)) else { return Ok(false) };
-    let (number, extent) = match shape {
+    let (number, extent, list) = match shape {
         Shape::Cut { from } => {
             if !head_holds(window.ahead(RECORD), RECORD, seed) {
                 return Ok(false);
@@ -68,22 +68,24 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
             window.used += RECORD;
             return Ok(true);
         }
-        Shape::Block { number, extent } => (number, extent),
+        Shape::Block { number, extent, list } => (number, extent, list),
     };
     let header_end = extent.header_end as usize;
     if !window.holds(header_end)? || !head_holds(window.ahead(header_end), header_end, seed) {
         return Ok(false);
     }
     let len = extent.len as usize;
-    if !window.holds(padded(len))? {
+    let whole = span(&extent, list);
+    if !window.holds(whole)? {
         return Ok(false);
     }
     let offset = window.at();
-    let record = window.ahead(len);
-    if window.ahead(padded(len))[len..].iter().any(|byte| *byte != 0) {
+    let record = window.ahead(whole);
+    let list_end = if list == 0 { padded(len) } else { padded(len) + SUM + list as usize };
+    if record[len..padded(len)].iter().any(|byte| *byte != 0) || record[list_end..].iter().any(|byte| *byte != 0) {
         return Ok(false);
     }
-    if !logs_hold(record, &extent, seed) || !rest_holds(record, &extent, seed) {
+    if !logs_hold(record, &extent, seed) || !rest_holds(record, &extent, seed) || !list_holds(record, &extent, list, seed) {
         return Ok(false);
     }
     let count = extent.transactions as usize;
@@ -96,7 +98,7 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
     }
     let row = Row { offset, extent, hash: hash_in(record), bloom: bloom_of(&record[RECORD + 32..header_end]) };
     active.add(number, row, tags.as_slice());
-    window.used += padded(len);
+    window.used += whole;
     Ok(true)
 }
 

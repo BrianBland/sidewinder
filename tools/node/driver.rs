@@ -14,19 +14,38 @@ macro_rules! eprintln {
 }
 
 mod aides;
+mod block_fetch;
+mod beacon_api;
+mod blobs;
+mod chain;
+mod fees;
 mod berth;
+#[cfg(engine_fixtures)]
+mod block_speed;
+mod consensus;
 mod engine;
+#[cfg(engine_fixtures)]
+mod engine_fixtures;
+mod ethereum;
 mod guide;
 mod halt;
 mod archive;
 mod past;
+mod peers;
 mod history;
 mod keeper;
 mod l1;
+#[cfg(engine_fixtures)]
+mod l1_feed;
+#[cfg(engine_fixtures)]
+mod rpc_compare;
 mod memory;
 mod metrics;
+mod network;
 mod rpc_service;
+mod snap_sync;
 mod run;
+mod blob_fetch;
 mod stride;
 
 #[cfg(not(feature = "rattle"))]
@@ -310,58 +329,7 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let genesis = genesis::decode(text.as_slice()).expect("genesis json");
     let header = genesis.encoded_header();
     let hash = keccak::keccak256(header.as_slice());
-    let base = format!("{}/base", datadir);
-    let overlay = format!("{}/live", datadir);
-    let roots = format!("{}/roots", datadir);
-    let hashes = format!("{}/hashes", datadir);
-    let chain_file = format!("{}/chain_id", datadir);
-    if !std::path::Path::new(&hashes).exists() {
-        clear_unfinished(datadir);
-        let mut config = coil::Config::new();
-        config.pool_pages = 1 << 14;
-        config.backing = sysraw::PageBacking::Transparent;
-        let mut store = coil::Store::create(base.as_bytes(), config).expect("genesis store");
-        let mut changes = coil::ChangeSet::new();
-        for account in genesis.accounts.iter() {
-            let code_hash = if account.code.is_empty() { KECCAK_EMPTY } else { keccak::keccak256(account.code.as_slice()) };
-            if !account.code.is_empty() {
-                changes.add_code(&code_hash, account.code.as_slice());
-            }
-            changes.set_account(&account.address, &coil::AccountValue { nonce: account.nonce, balance: account.balance, code_hash, storage_root: coil::EMPTY_STORAGE_ROOT });
-            for (slot, value) in account.storage.iter() {
-                changes.set_slot(&account.address, slot, U256::from_be_bytes(value));
-            }
-        }
-        let mut root_config = rootd::Config::new();
-        root_config.arena_bytes = 1 << 30;
-        root_config.backing = sysraw::PageBacking::Transparent;
-        let mut roots_state = rootd::RootState::empty(root_config).expect("genesis rootd");
-        let root = roots_state.apply(&mut store, &mut changes, 0).expect("genesis root");
-        assert_eq!(root, genesis::state_root(genesis.accounts.as_slice()), "rootd genesis root disagrees with the trie");
-        store.commit(&coil::BlockInfo { number: 0, hash, parent_hash: [0u8; 32] }, &mut changes).expect("genesis commit");
-        store.checkpoint().expect("genesis checkpoint");
-        roots_state.save(roots.as_bytes()).expect("genesis rootd save");
-        drop(store);
-        write_atomic(&chain_file, format!("{}\n", genesis.config.chain_id).as_bytes()).expect("chain_id file");
-        write_atomic(&hashes, format!("0 {} {}\n", hex(&hash), genesis.timestamp).as_bytes()).expect("hashes file");
-        println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(&hash), hex(&root), genesis.accounts.len());
-    } else {
-        let saved = std::fs::read_to_string(&hashes).unwrap_or_else(|error| halt::stop(&format!("{} cannot be read: {}", hashes, error)));
-        let found = saved.lines().find(|line| line.split_whitespace().next() == Some("0")).and_then(|line| line.split_whitespace().nth(1)).map(unhex32);
-        match found {
-            Some(existing) if existing == hash => {}
-            Some(existing) => halt::stop(&format!("{} belongs to genesis 0x{}, not 0x{}", datadir, hex(&existing), hex(&hash))),
-            None => halt::stop(&format!("{} has no genesis line", hashes)),
-        }
-        if std::path::Path::new(&chain_file).exists() {
-            let saved_chain = std::fs::read_to_string(&chain_file).ok().and_then(|text| text.trim().parse::<u64>().ok());
-            match saved_chain {
-                Some(existing) if existing == genesis.config.chain_id => {}
-                Some(existing) => halt::stop(&format!("{} belongs to chain {}, not {}", datadir, existing, genesis.config.chain_id)),
-                None => halt::stop(&format!("{} cannot be parsed", chain_file)),
-            }
-        }
-    }
+    let Planted { base, overlay, roots, hashes } = plant(datadir, &genesis.accounts, &hash, genesis.timestamp, genesis.config.chain_id, coil::Config::new().account_bits);
     let chain = match chainspec::chain_config_by_id(genesis.config.chain_id) {
         Some(known) => {
             assert_eq!(hash, known.genesis_l2_hash, "the genesis file does not hash to this chain's genesis block");
@@ -1638,7 +1606,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let lagging = |number: u64, times: u64| (drill.safe_lag > 0).then(|| number.saturating_sub(times * drill.safe_lag).max(anchor_number));
 
     let start_serving = |store: &mut coil::Store, roots: &mut rootd::RootState, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
-        let svc = rpc_service::RpcService::start(store, roots.lookout(), chain, initial, serving).expect("replay rpc");
+        let svc = rpc_service::RpcService::start(store, roots.lookout(), network::Network::Base(chain), initial, serving).expect("replay rpc");
         if svc.proof_files().is_some() {
             roots.keep_olds();
         }
@@ -1801,6 +1769,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                 header: final_header,
                 header_rlp,
                 body_rlp,
+                access_list: Vec::new(),
                 receipts,
                 senders: Some(block.senders.clone()),
                 changes: follow::tail::BlockChanges::new(diff),
@@ -1886,6 +1855,25 @@ fn refuse(block: &Item, reason: &str, follow: bool, guide: &mut Guide, net: &mut
 
 fn main() {
     halt::install();
+    if std::env::args().nth(1).as_deref() == Some("ethereum") {
+        return ethereum::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("engine_fixtures") {
+        return engine_fixtures::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("block_speed") {
+        return block_speed::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("l1_feed") {
+        return l1_feed::main(std::env::args().skip(2).collect());
+    }
+    #[cfg(engine_fixtures)]
+    if std::env::args().nth(1).as_deref() == Some("rpc_compare") {
+        return rpc_compare::main(std::env::args().skip(2).collect());
+    }
     let wide = memory::widen_code();
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
@@ -2279,7 +2267,6 @@ fn main() {
     };
     let sepolia = chain.chain_id == elnet::node::BASE_SEPOLIA_CHAIN_ID;
     if sepolia {
-        assert!(l1_url.is_empty(), "--l1 needs the blob schedule of the L1 chain, and only Ethereum mainnet's is built in");
         let identity = Config::base_sepolia(&secret, &seed);
         config.network_id = identity.network_id;
         config.genesis_hash = identity.genesis_hash;
@@ -2312,6 +2299,7 @@ fn main() {
             fetches: engine_port == 0,
             rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
+            blocks_kept: 0,
             may_use: memory_mb << 20,
         };
         let plan = memory::check(&wants).unwrap_or_else(|reason| halt::stop(&reason));
@@ -2565,7 +2553,7 @@ fn main() {
             hashes: run.hashes.clone(),
         };
         let ip = serving.listen_ip;
-        let svc = rpc_service::RpcService::start(&mut run.store, run.roots.lookout(), chain, initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
+        let svc = rpc_service::RpcService::start(&mut run.store, run.roots.lookout(), network::Network::Base(chain), initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
         run.proof_files = svc.proof_files();
         if run.proof_files.is_some() {
             run.roots.keep_olds();
@@ -3161,6 +3149,7 @@ fn main() {
                                 header: header.clone(),
                                 header_rlp: block.header,
                                 body_rlp: block.body,
+                                access_list: Vec::new(),
                                 receipts,
                                 senders,
                                 changes,

@@ -1,6 +1,9 @@
 use engine::ClientVersion;
 use engine::Envelope;
 use engine::EnvelopeVersion;
+use engine::Era;
+use engine::EthereumForkchoice;
+use engine::EthereumPayload;
 use engine::ForkchoiceUpdatedRequest;
 use engine::NewPayloadRequest;
 use engine::PayloadStatus;
@@ -27,6 +30,18 @@ pub const PUBLIC_MAX_BATCH_CALLS: usize = 100;
 pub enum Scope {
     Public,
     Engine,
+    Ethereum,
+    EthereumEngine,
+}
+
+impl Scope {
+    fn is_engine(self) -> bool {
+        self == Scope::Engine || self == Scope::EthereumEngine
+    }
+
+    fn is_ethereum(self) -> bool {
+        self == Scope::Ethereum || self == Scope::EthereumEngine
+    }
 }
 
 pub enum Request<'a> {
@@ -68,6 +83,22 @@ pub enum Request<'a> {
     GetFilterLogs(Vec<u8>),
     UninstallFilter(Vec<u8>),
     NetVersion,
+    BaseFee,
+    BlobBaseFee,
+    HeaderByNumber(BlockTag),
+    HeaderByHash([u8; 32]),
+    BlockAccessList(BlockTag),
+    UncleCount(BlockTag),
+    RawHeader(BlockTag),
+    RawBlock(BlockTag),
+    RawTransaction([u8; 32]),
+    RawReceipts(BlockTag),
+    RawBlockAccessList(BlockTag),
+    NewEthereumPayload(EthereumPayload),
+    EthereumForkchoice(EthereumForkchoice),
+    PayloadBodiesByHash { hashes: Option<Vec<[u8; 32]>>, lists: bool },
+    PayloadBodiesByRange { start: u64, count: u64, lists: bool },
+    GetBlobs { hashes: Option<Vec<[u8; 32]>>, first_version: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +107,7 @@ pub enum Reply<'a> {
     ChainId(u64),
     BlockNumber(u64),
     Capabilities,
+    EthereumCapabilities,
     ClientVersions(ClientVersion<'a>),
     ForkchoiceUpdated { status: PayloadStatus<'a>, payload_id: Option<[u8; 8]> },
     PayloadStatus(PayloadStatus<'a>),
@@ -151,12 +183,50 @@ fn send_raw_transaction<'a>(call: &jsonrpc::Call<'a>) -> Result<Request<'a>, i32
     }
 }
 
+fn ethereum_payload<'a>(call: &jsonrpc::Call<'a>, era: Era) -> Result<Request<'a>, i32> {
+    match engine::decode_ethereum_payload(positional(call)?, era) {
+        Ok(payload) => Ok(Request::NewEthereumPayload(payload)),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
+fn ethereum_forkchoice<'a>(call: &jsonrpc::Call<'a>, era: Era) -> Result<Request<'a>, i32> {
+    match engine::decode_ethereum_forkchoice(positional(call)?, era) {
+        Ok(update) => Ok(Request::EthereumForkchoice(update)),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
+fn bodies_by_hash<'a>(call: &jsonrpc::Call<'a>, lists: bool) -> Result<Request<'a>, i32> {
+    match engine::decode_bodies_by_hash(positional(call)?) {
+        Ok(hashes) => Ok(Request::PayloadBodiesByHash { hashes, lists }),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
+fn bodies_by_range<'a>(call: &jsonrpc::Call<'a>, lists: bool) -> Result<Request<'a>, i32> {
+    match engine::decode_bodies_by_range(positional(call)?) {
+        Ok((start, count)) => Ok(Request::PayloadBodiesByRange { start, count, lists }),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
+fn get_blobs<'a>(call: &jsonrpc::Call<'a>, custody: bool, first_version: bool) -> Result<Request<'a>, i32> {
+    match engine::decode_get_blobs(positional(call)?, custody) {
+        Ok(hashes) => Ok(Request::GetBlobs { hashes, first_version }),
+        Err(_) => Err(jsonrpc::INVALID_PARAMS),
+    }
+}
+
 pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Request<'a>, i32> {
     let method = match Method::from_value(call.method) {
         Some(method) => method,
         None => return Err(jsonrpc::METHOD_NOT_FOUND),
     };
-    if method.namespace() == Namespace::Engine && scope != Scope::Engine {
+    if method.namespace() == Namespace::Engine && !scope.is_engine() {
+        return Err(jsonrpc::METHOD_NOT_FOUND);
+    }
+    if method.only_on_ethereum() && !scope.is_ethereum() {
         return Err(jsonrpc::METHOD_NOT_FOUND);
     }
     match method {
@@ -234,6 +304,7 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
             Ok(version) => Ok(Request::GetClientVersion(version)),
             Err(_) => Err(jsonrpc::INVALID_PARAMS),
         },
+        Method::EngineForkchoiceUpdatedV3 if scope.is_ethereum() => ethereum_forkchoice(call, Era::Prague),
         Method::EngineForkchoiceUpdatedV3 => match engine::decode_forkchoice_updated(positional(call)?) {
             Ok(request) => Ok(Request::ForkchoiceUpdated(request)),
             Err(_) => Err(jsonrpc::INVALID_PARAMS),
@@ -241,8 +312,33 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
         Method::EngineGetPayloadV3 => get_payload(call, EnvelopeVersion::V3),
         Method::EngineGetPayloadV4 => get_payload(call, EnvelopeVersion::V4),
         Method::EngineGetPayloadV5 => get_payload(call, EnvelopeVersion::V5),
+        Method::EngineNewPayloadV3 if scope.is_ethereum() => Err(jsonrpc::METHOD_NOT_FOUND),
         Method::EngineNewPayloadV3 => new_payload(call, Version::V3),
+        Method::EngineNewPayloadV4 if scope.is_ethereum() => ethereum_payload(call, Era::Prague),
         Method::EngineNewPayloadV4 => new_payload(call, Version::V4),
+        Method::EthBaseFee => without_params(call, Request::BaseFee),
+        Method::EthBlobBaseFee => without_params(call, Request::BlobBaseFee),
+        Method::EthGetHeaderByNumber => Ok(Request::HeaderByNumber(eth::block_tag_only(call)?)),
+        Method::EthGetHeaderByHash => Ok(Request::HeaderByHash(eth::block_hash_only(call)?)),
+        Method::EthGetBlockAccessList => Ok(Request::BlockAccessList(eth::block_id_only(call)?)),
+        Method::DebugGetRawHeader => Ok(Request::RawHeader(eth::block_id_only(call)?)),
+        Method::DebugGetRawBlock => Ok(Request::RawBlock(eth::block_id_only(call)?)),
+        Method::EthGetUncleCountByBlockHash => Ok(Request::UncleCount(BlockTag::Hash(eth::block_hash_only(call)?))),
+        Method::EthGetUncleCountByBlockNumber => Ok(Request::UncleCount(eth::block_tag_only(call)?)),
+        Method::EthGetRawTransactionByHash | Method::DebugGetRawTransaction => Ok(Request::RawTransaction(eth::transaction_hash(call)?)),
+        Method::DebugGetRawReceipts => Ok(Request::RawReceipts(eth::block_id_only(call)?)),
+        Method::DebugGetRawBlockAccessList => Ok(Request::RawBlockAccessList(eth::block_id_only(call)?)),
+        Method::EngineForkchoiceUpdatedV4 => ethereum_forkchoice(call, Era::Amsterdam),
+        Method::EngineGetPayloadV6 => get_payload(call, EnvelopeVersion::V5),
+        Method::EngineNewPayloadV5 => ethereum_payload(call, Era::Amsterdam),
+        Method::EngineGetPayloadBodiesByHashV1 => bodies_by_hash(call, false),
+        Method::EngineGetPayloadBodiesByHashV2 => bodies_by_hash(call, true),
+        Method::EngineGetPayloadBodiesByRangeV1 => bodies_by_range(call, false),
+        Method::EngineGetPayloadBodiesByRangeV2 => bodies_by_range(call, true),
+        Method::EngineGetBlobsV1 => get_blobs(call, false, true),
+        Method::EngineGetBlobsV2 => get_blobs(call, false, false),
+        Method::EngineGetBlobsV3 => get_blobs(call, false, false),
+        Method::EngineGetBlobsV4 => get_blobs(call, true, false),
     }
 }
 
@@ -268,6 +364,7 @@ pub fn write_reply(writer: &mut Writer, id: &[u8], reply: &Reply) {
         Reply::ChainId(chain_id) => writer.quantity_u64(chain_id),
         Reply::BlockNumber(number) => writer.quantity_u64(number),
         Reply::Capabilities => engine::write_capabilities(writer),
+        Reply::EthereumCapabilities => engine::write_ethereum_capabilities(writer),
         Reply::ClientVersions(version) => engine::write_client_versions(writer, &version),
         Reply::ForkchoiceUpdated { status, payload_id } => {
             engine::write_forkchoice_updated_result(writer, &status, payload_id)
@@ -338,6 +435,22 @@ fn detached(request: Request) -> Request<'static> {
         Request::GetFilterLogs(id) => Request::GetFilterLogs(id),
         Request::UninstallFilter(id) => Request::UninstallFilter(id),
         Request::NetVersion => Request::NetVersion,
+        Request::BaseFee => Request::BaseFee,
+        Request::BlobBaseFee => Request::BlobBaseFee,
+        Request::HeaderByNumber(tag) => Request::HeaderByNumber(tag),
+        Request::HeaderByHash(hash) => Request::HeaderByHash(hash),
+        Request::BlockAccessList(tag) => Request::BlockAccessList(tag),
+        Request::UncleCount(tag) => Request::UncleCount(tag),
+        Request::RawHeader(tag) => Request::RawHeader(tag),
+        Request::RawBlock(tag) => Request::RawBlock(tag),
+        Request::RawTransaction(hash) => Request::RawTransaction(hash),
+        Request::RawReceipts(tag) => Request::RawReceipts(tag),
+        Request::RawBlockAccessList(tag) => Request::RawBlockAccessList(tag),
+        Request::NewEthereumPayload(payload) => Request::NewEthereumPayload(payload),
+        Request::EthereumForkchoice(update) => Request::EthereumForkchoice(update),
+        Request::PayloadBodiesByHash { hashes, lists } => Request::PayloadBodiesByHash { hashes, lists },
+        Request::PayloadBodiesByRange { start, count, lists } => Request::PayloadBodiesByRange { start, count, lists },
+        Request::GetBlobs { hashes, first_version } => Request::GetBlobs { hashes, first_version },
     }
 }
 
@@ -362,7 +475,10 @@ fn decode_call(scope: Scope, value: Value) -> Call {
     let id = call.id.raw_or_null();
     let silent = call.id.is_notification();
     match decode_request(scope, &call) {
-        Ok(Request::ExchangeCapabilities { offered: _ }) => Call::Settled(render_reply(id, silent, &Reply::Capabilities)),
+        Ok(Request::ExchangeCapabilities { offered: _ }) => {
+            let known = if scope.is_ethereum() { Reply::EthereumCapabilities } else { Reply::Capabilities };
+            Call::Settled(render_reply(id, silent, &known))
+        }
         Ok(request) => Call::Open { id: id.to_vec(), silent, request: detached(request) },
         Err(code) => Call::Settled(render_reply(id, silent, &Reply::Error { code, message: jsonrpc::message_for(code) })),
     }
