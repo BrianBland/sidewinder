@@ -245,3 +245,32 @@ fn an_estimate_pays_for_new_state_and_little_more() {
         other => panic!("{:?}", other),
     }
 }
+
+#[test]
+fn a_result_holds_only_while_every_field_it_read_is_the_same() {
+    let base = context(Spec::prague(), [7; 20]);
+    let changed = |change: fn(&mut BlockEnv)| {
+        let mut other = base.clone();
+        change(&mut other.block);
+        other
+    };
+    let read: [(u8, BlockContext); 4] = [
+        (evm::ENV_NUMBER, changed(|block| block.number += 1)),
+        (evm::ENV_TIMESTAMP, changed(|block| block.timestamp += 12)),
+        (evm::ENV_PREVRANDAO, changed(|block| block.prevrandao[31] ^= 1)),
+        (evm::ENV_BLOB_BASEFEE, changed(|block| block.blob_basefee = U256::from_u64(2))),
+    ];
+    for (field, other) in read.iter() {
+        assert!(crate::ContextStamp::of(&base, 0xff).admits(&base));
+        assert!(!crate::ContextStamp::of(&base, *field).admits(other), "field {field}");
+        assert!(crate::ContextStamp::of(&base, !*field).admits(other), "field {field}");
+    }
+    let always = [
+        changed(|block| block.basefee = U256::from_u64(BASE_FEE + 1)),
+        changed(|block| block.coinbase = [8; 20]),
+        changed(|block| block.gas_limit += 1),
+        changed(|block| block.slot_number += 1),
+        context(Spec::amsterdam(), [7; 20]),
+    ];
+    assert!(always.iter().all(|other| !crate::ContextStamp::of(&base, 0).admits(other)));
+}
