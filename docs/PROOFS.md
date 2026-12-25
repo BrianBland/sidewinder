@@ -2,7 +2,7 @@
 
 Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## Memory safety: proved, for 79 of 87 crates
+## Memory safety: proved, for 85 of 93 crates
 - `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour in the portable build, whatever input it is given. Eight of the proved crates also hold code for one processor family that the verifier never reads (see the last section). One of them is `evm`.
 - That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; fuzzing (`tools/fuzz`) is what checks this.
 - Eight crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`, `forge`, `granary`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store, the state-root engine, the part of the JIT that runs compiled code and the heap, so the proofs do not cover how state is stored, nor anything the JIT's machine code does. Of `granary`, the heap, the verifier reads only the size classes: Rattle has another interface for allocators, so the rest is built by rustc alone.
