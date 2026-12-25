@@ -116,11 +116,17 @@ CHECKPOINT_ROOM_MB = 2048
 REST_MB = 512 + 1024 + CHECKPOINT_ROOM_MB
 EACH_BLOCK_AHEAD_MB = 48
 LEAST_TRIE_MB = 64
+BLOCKS_KEPT_MB = 128
 RPC_WORKER_MB = 64 + 128 + 16
 
 
 def checkpoint_mb(pool_gb):
     return min(pool_gb * 640, 1280) + 1
+
+
+def beside_mb(megabytes, memo_mb):
+    margin, idle, queue = min(megabytes // 16, 4096), clamp(megabytes // 32, 64, 512), clamp(megabytes // 64, 128, 512)
+    return 512 + BLOCKS_KEPT_MB + margin + idle + 3 * queue + memo_mb
 
 
 def rpc_mb(sizes):
@@ -130,10 +136,11 @@ def rpc_mb(sizes):
     return serving + blocks + states
 
 
-def sizing(cores, memory_bytes, rpc=False):
+def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB):
     megabytes = memory_bytes >> 20
     budget = megabytes // 2
     sizes = {
+        "trie_mb": trie_mb,
         "pool_gb": clamp(megabytes // 4096, 1, 16),
         "value_mb": clamp(megabytes // 16, 64, 2048),
         "sieve_mb": clamp(megabytes // 16, 0, 4096),
@@ -151,7 +158,8 @@ def sizing(cores, memory_bytes, rpc=False):
         return sizes["pool_gb"] * 1024 + sizes["value_mb"] + sizes["sieve_mb"] + sizes["jit_mb"] + CODE_CACHE_MB
 
     def need():
-        fixed = LEAST_TRIE_MB + checkpoint_mb(sizes["pool_gb"]) + sizes["rest_mb"] - CHECKPOINT_ROOM_MB
+        beside = max(sizes["rest_mb"] - CHECKPOINT_ROOM_MB, beside_mb(megabytes, sizes["memo_mb"]))
+        fixed = trie_mb + checkpoint_mb(sizes["pool_gb"]) + beside
         return total() + fixed + (rpc_mb(sizes) if rpc else 0)
 
     def tight():
@@ -169,7 +177,7 @@ def sizing(cores, memory_bytes, rpc=False):
     sizes["fits"] = not tight()
     sizes["parallel"] = clamp(cores // 4, 2, 8)
     sizes["recover_threads"] = clamp(cores // 8, 1, 4)
-    sizes["arena_gb"] = clamp((megabytes - sizes["cache_mb"] - sizes["rest_mb"] - sizes["rpc_mb"]) // 1024, 1, 48)
+    sizes["arena_gb"] = clamp((megabytes - sizes["cache_mb"] - sizes["rest_mb"] - sizes["rpc_mb"]) // 1024, trie_mb // 1024 + 1, 48)
     sizes["root_lanes"] = clamp(cores // 2, 1, 8)
     return sizes
 
@@ -234,11 +242,11 @@ def lock(datadir):
     return handle
 
 
-def machine(rpc=False, share=None):
+def machine(rpc=False, share=None, trie_mb=LEAST_TRIE_MB):
     memory, bounded = total_memory()
     memory = share(memory) if share else memory
     cores = core_count()
-    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc)}
+    return {"memory": memory, "bounded": bounded, "cores": cores, "sizes": sizing(cores, memory, rpc, trie_mb)}
 
 
 def serves(argv):
@@ -462,7 +470,7 @@ def run_ethereum(own, rest, run):
         sys.exit("sidewinder: run needs --datadir DIR (a new or existing directory for the chain state)\n\n" + USAGE)
     with_checkpoint(own)
     home = os.path.abspath(os.path.expanduser(own.datadir))
-    given, choice = machine(True), driver_of(own, run)
+    given, choice = l1_launch.machine(own.network, home, own.genesis), driver_of(own, run)
     checked(own, [(home, own.network, given, choice)])
     held = l1_launch.prepare(home, own.network)
     driver = choice.get("path") or choice.get("given") or build(run, own.work, own.target_cpu)
@@ -483,7 +491,7 @@ def run_with_l1(own, argv, run):
     with_checkpoint(own)
     share = lambda which: lambda memory: l1_launch.shares(memory)[which]
     homes, choice = l1_launch.homes(own.datadir, own.network), driver_of(own, run)
-    given = machine(True, share(1))
+    given = l1_launch.machine(l1_launch.L1_OF[own.network], homes[1], "", share(1))
     checked(own, [(homes[0], own.network, machine(serves(argv), share(0)), choice), (homes[1], l1_launch.L1_OF[own.network], given, choice)])
     held = [l1_launch.prepare(homes[0], own.network), l1_launch.prepare(homes[1], l1_launch.L1_OF[own.network])]
     own, args, home, _ = plan_run(argv + ["--datadir", homes[0]], run, share(0))
@@ -567,15 +575,18 @@ def command_check(argv):
     args = parser.parse_args(argv)
     choice = binary_choice(args.build, args.target_cpu)
     place = os.path.expanduser(args.datadir)
-    if not args.with_l1:
-        return 0 if preflight.report(preflight.preflight(place, args.network, machine(), choice)) else 1
     import l1_launch
+    if not args.with_l1:
+        given = l1_launch.machine(args.network, place) if args.network in l1_launch.NETWORKS else machine()
+        return 0 if preflight.report(preflight.preflight(place, args.network, given, choice)) else 1
     if args.network not in l1_launch.L1_OF:
         sys.exit("sidewinder: --with-l1 needs --network base-mainnet or base-sepolia")
     good = True
-    for which, network in enumerate((args.network, l1_launch.L1_OF[args.network])):
+    share = lambda which: lambda memory: l1_launch.shares(memory)[which]
+    l1, homes = l1_launch.L1_OF[args.network], l1_launch.homes(args.datadir, args.network)
+    for network, home, given in ((args.network, homes[0], machine(False, share(0))), (l1, homes[1], l1_launch.machine(l1, homes[1], "", share(1)))):
         print("%s, with its share of this machine's memory:" % network)
-        good &= preflight.report(preflight.preflight(place, network, machine(which == 1, lambda memory: l1_launch.shares(memory)[which]), choice))
+        good &= preflight.report(preflight.preflight(home, network, given, choice))
     return 0 if good else 1
 
 

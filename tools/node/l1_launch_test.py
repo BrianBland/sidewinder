@@ -125,6 +125,20 @@ class Planned(unittest.TestCase):
             self.assertLessEqual(l1, 48 << 30)
             self.assertGreater(l1, memory // 16)
 
+    def test_a_state_that_is_there_counts_with_its_own_size(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(l1_launch.trie_mb("sepolia", home), l1_launch.TRIE_MB["sepolia"])
+            with open(os.path.join(home, "roots.frontier"), "w") as file:
+                file.truncate(700 << 20)
+            self.assertEqual(l1_launch.trie_mb("sepolia", home), l1_launch.TRIE_MB["sepolia"])
+            launch.write(os.path.join(home, "anchor"), "")
+            self.assertEqual(l1_launch.trie_mb("sepolia", home), 701)
+            with open(os.path.join(home, "head.fpages1"), "w") as file:
+                file.truncate(3000 << 20)
+            sizes = l1_launch.machine("sepolia", home, "", lambda memory: 12 << 30)["sizes"]
+            self.assertEqual((sizes["trie_mb"], sizes["arena_gb"]), (3001, 3))
+            self.assertEqual(l1_launch.machine("sepolia", home, "genesis.json")["sizes"]["trie_mb"], launch.LEAST_TRIE_MB)
+
     def test_a_taken_port_is_passed_over(self):
         with socket.socket() as other:
             other.bind(("127.0.0.1", 0))

@@ -16,6 +16,7 @@ L1_OF = {"base-mainnet": "ethereum", "base-sepolia": "sepolia"}
 PORTS = {"rpc": 18545, "beacon": 15052, "p2p": 30303, "gossip": 9000}
 PORTS_TRIED = 200
 PEERS = 50
+TRIE_MB = {"ethereum": 6000, "sepolia": 2500, "hoodi": 900}
 QUICK_SECONDS = 60
 MOST_QUICK_ENDS = 5
 LONGEST_REST = 60
@@ -25,6 +26,21 @@ GIGABYTE = 1 << 30
 def shares(memory):
     l1 = launch.clamp(memory * 2 // 5, 0, 48 * GIGABYTE)
     return memory - l1, l1
+
+
+def has_state(home):
+    return os.path.exists(os.path.join(home, "anchor"))
+
+
+def trie_mb(network, home):
+    if not has_state(home):
+        return TRIE_MB[network]
+    held = [os.path.join(home, name) for name in ("head.fpages", "head.fpages1", "roots.frontier")]
+    return (max([os.path.getsize(path) for path in held if os.path.exists(path)], default=0) >> 20) + 1
+
+
+def machine(network, home, genesis="", share=None):
+    return launch.machine(True, share, launch.LEAST_TRIE_MB if genesis else trie_mb(network, home))
 
 
 def is_free(host, port, kinds=(socket.SOCK_STREAM,)):
@@ -79,8 +95,8 @@ def command(driver, network, home, genesis, asked, rest, machine):
         "--pool-gb", sizes["pool_gb"], "--arena-gb", sizes["arena_gb"], "--value-mb", sizes["value_mb"], "--sieve-mb", sizes["sieve_mb"],
         "--jit", 16, "--jit-mb", sizes["jit_mb"], "--root-memo-mb", sizes["memo_mb"], "--root-lanes", sizes["root_lanes"],
         "--parallel", launch.clamp(machine["cores"] // 2, 2, 16), "--rpc-workers", sizes["rpc_workers"],
-        "--rpc-history-gb", sizes["rpc_history_gb"], "--state-history-gb", sizes["state_history_gb"],
-        "--memory-mb", machine["memory"] >> 20, "--peers", asked.peers,
+        "--rpc-history-mb", sizes["rpc_history_mb"], "--rpc-history-gb", sizes["rpc_history_gb"], "--state-history-gb", sizes["state_history_gb"],
+        "--memory-mb", machine["memory"] >> 20, "--state-trie-mb", sizes["trie_mb"], "--peers", asked.peers,
         "--p2p-port", asked.p2p_port or free_port("p2p", "0.0.0.0", taken, both),
         "--beacon-port", asked.beacon_port or free_port("gossip", "0.0.0.0", taken, both),
     ]

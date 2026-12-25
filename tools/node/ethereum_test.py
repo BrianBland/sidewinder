@@ -18,6 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
+import l1_launch
+import launch
 from engine_test import SECRET, ZERO, Node, free_port
 from ws_test import node_binary
 
@@ -303,6 +305,24 @@ class EthereumEndToEnd(unittest.TestCase):
                 return walk.done, str(reason), None
             except Exception as error:
                 return walk.done, None, "%s: %s %s" % (title, type(error).__name__, error)
+
+    def test_too_little_memory_is_said_before_anything_is_fetched(self):
+        def said(network, gigabytes, *extra):
+            with tempfile.TemporaryDirectory() as home:
+                asked = l1_launch.parser().parse_args(["--rpc-listen", "1", "--peers", "0"])
+                machine = {"memory": gigabytes << 30, "cores": 16, "sizes": launch.sizing(16, gigabytes << 30, True, l1_launch.trie_mb(network, home))}
+                words = l1_launch.command(self.binary, network, home, "", asked, list(extra), machine)
+                ended = subprocess.run(words, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(ended.returncode, 0)
+                return machine["sizes"]["fits"], ended.stdout + ended.stderr
+
+        for network, least in (("hoodi", 8), ("sepolia", 10), ("ethereum", 14)):
+            for gigabytes in (6, 8, 10, 12, 14, 16, 24, 32, 48, 125):
+                fits, told = said(network, gigabytes)
+                self.assertEqual(fits, gigabytes >= least, (network, gigabytes))
+                if fits:
+                    self.assertIn("holds no state of " + network, told)
+            self.assertIn("the node may need", said(network, 64, "--memory-mb", "6000")[1])
 
     def test_forks_and_forkchoice(self):
         given = os.environ.get("SW_ETHEREUM_FORKS", "")

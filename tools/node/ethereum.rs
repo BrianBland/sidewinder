@@ -51,11 +51,13 @@ pub struct Options {
     pub jit: u16,
     pub jit_mb: usize,
     pub undo_blocks: usize,
+    pub state_trie_mb: usize,
     pub persist_every: u64,
     pub rpc_listen: String,
     pub rpc_workers: usize,
     pub rpc_cors: String,
     pub rpc_history_gb: u64,
+    pub rpc_history_mb: usize,
     pub rpc_max_response_mb: usize,
     pub state_history_gb: u64,
     pub proof_history_gb: u64,
@@ -89,11 +91,13 @@ impl Default for Options {
             jit: 0,
             jit_mb: 256,
             undo_blocks: UNDO_BLOCKS,
+            state_trie_mb: 0,
             persist_every: PERSIST_EVERY,
             rpc_listen: String::new(),
             rpc_workers: 4,
             rpc_cors: String::new(),
             rpc_history_gb: 64,
+            rpc_history_mb: 512,
             rpc_max_response_mb: 64,
             state_history_gb: 32,
             proof_history_gb: 0,
@@ -151,11 +155,13 @@ impl Options {
                 "--jit" => options.jit = number(&name, value()),
                 "--jit-mb" => options.jit_mb = number(&name, value()),
                 "--undo-blocks" => options.undo_blocks = number(&name, value()),
+                "--state-trie-mb" => options.state_trie_mb = number(&name, value()),
                 "--persist-every" => options.persist_every = number(&name, value()),
                 "--rpc-listen" => options.rpc_listen = value(),
                 "--rpc-workers" => options.rpc_workers = number(&name, value()),
                 "--rpc-cors" => options.rpc_cors = value(),
                 "--rpc-history-gb" => options.rpc_history_gb = number(&name, value()),
+                "--rpc-history-mb" => options.rpc_history_mb = number(&name, value()),
                 "--rpc-max-response-mb" => options.rpc_max_response_mb = number(&name, value()),
                 "--state-history-gb" => options.state_history_gb = number(&name, value()),
                 "--proof-history-gb" => options.proof_history_gb = number(&name, value()),
@@ -290,7 +296,7 @@ pub fn rpc_config(options: &Options) -> RpcConfig {
         listen_port,
         workers: options.rpc_workers.max(1),
         history_blocks: 1 << 12,
-        history_bytes: 512 << 20,
+        history_bytes: options.rpc_history_mb << 20,
         history_directory: beside("rpc-history"),
         history_disk_bytes: options.rpc_history_gb << 30,
         state_directory: beside("state-history"),
@@ -405,14 +411,18 @@ pub fn start_jit(threshold: u16, megabytes: usize) {
     }
 }
 
-fn plan(options: &Options, start: &Start, serving: Option<&RpcConfig>) -> memory::Plan {
+fn roots_on_disk(options: &Options, start: &Start) -> u64 {
     let size_of = |name: String| std::fs::metadata(name).map_or(0, |file| file.len());
     let persist = persist_of(&options.datadir);
+    size_of(format!("{}.fpages", persist)).max(size_of(format!("{}.fpages1", persist))).max(size_of(format!("{}.frontier", start.planted.roots)))
+}
+
+fn plan(options: &Options, roots: u64, serving: Option<&RpcConfig>) -> memory::Plan {
     let wants = memory::Wants {
         pool: (options.pool_mb as u64) << 20,
         checkpoint: coil::checkpoint_bytes(options.pool_mb << 20, 0) as u64,
         arena: (options.arena_mb as u64) << 20,
-        roots_on_disk: size_of(format!("{}.fpages", persist)).max(size_of(format!("{}.fpages1", persist))).max(size_of(format!("{}.frontier", start.planted.roots))),
+        roots_on_disk: roots,
         values: (options.value_mb as u64) << 20,
         sieve: (options.sieve_mb as u64) << 20,
         code: CODE_CACHE as u64,
@@ -844,7 +854,9 @@ pub fn main(args: Vec<String>) {
     let (orders, asked) = channel();
     let mut asked = trusted(&mut options).map(|trust| (trust, asked));
     let mut consensus = None;
+    let serving = if options.rpc_listen.is_empty() { None } else { Some(rpc_config(&options)) };
     if options.genesis.is_empty() && snap_sync::is_needed(&options.datadir) {
+        plan(&options, (options.state_trie_mb as u64) << 20, serving.as_ref());
         if asked.is_none() || options.peers == 0 {
             halt::stop(&format!("{} holds no state of {} yet. Snap sync fetches it from peers, and needs --checkpoint to know which chain to follow", options.datadir, options.network));
         }
@@ -852,8 +864,7 @@ pub fn main(args: Vec<String>) {
         snap_sync_first(&options, &inbox);
     }
     let start = start_of(&options);
-    let serving = if options.rpc_listen.is_empty() { None } else { Some(rpc_config(&options)) };
-    let plan = plan(&options, &start, serving.as_ref());
+    let plan = plan(&options, roots_on_disk(&options, &start), serving.as_ref());
     println!("{}\tcode_pages={}", plan.line, memory::widen_code());
     options.arena_mb = (plan.arena >> 20) as usize;
     granary::allow_idle(plan.idle as usize);

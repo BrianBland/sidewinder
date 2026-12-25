@@ -1,6 +1,6 @@
 # Status
 
-What works, what does not and what is next, on 22 December 2026. Change a line here when it stops being true. Measurements are not kept here: [MEASURED.md](MEASURED.md) has the older ones and each design document has its own.
+What works, what does not and what is next, on 25 December 2026. Change a line here when it stops being true. Measurements are not kept here: [MEASURED.md](MEASURED.md) has the older ones and each design document has its own.
 
 ## Works
 
@@ -14,6 +14,14 @@ What works, what does not and what is next, on 22 December 2026. Change a line h
 - With `--metrics` it serves its numbers to Prometheus ([METRICS.md](METRICS.md)).
 
 Details: [NODE.md](NODE.md).
+
+### Ethereum
+- `--network sepolia` and `--network hoodi` run an Ethereum node: snap sync from public peers, then every block executed and compared with its header, with its own light client or a consensus client over the Engine API. Both networks were synced and followed, and every block and receipt compared with a public node was the same.
+- `--network ethereum` works from the Amsterdam fork on (2027-01-26): snap sync needs the access lists it brings.
+- `--with-l1` starts Base and the Ethereum node it reads L1 from. Tested end to end with a chain of our own, not yet on the public networks.
+- All 61,621 engine tests of the release v21.0.3 for Prague, Osaka and Amsterdam pass, each with a store of its own.
+
+Details: [ETHEREUM.md](ETHEREUM.md), [SNAPSYNC.md](SNAPSYNC.md).
 
 ### Syncing
 - From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
@@ -51,7 +59,7 @@ Details: [STORE.md](STORE.md).
 ### Networking
 - Consensus layer (`clnet`): discv5, noise, yamux, gossipsub. Execution layer (`elnet`): discv4, RLPx, eth/68 and 69.
 - Both run against Base mainnet and Base Sepolia.
-- A light client of Ethereum's beacon chain (`beacon`, `lightclient`) follows Ethereum mainnet, Sepolia and Hoodi from a checkpoint and fetches blobs from the data columns of its peers, without a beacon node ([BEACON.md](BEACON.md)). The node does not use it yet: L1 derivation still asks a beacon node.
+- A light client of Ethereum's beacon chain (`beacon`, `lightclient`) follows Ethereum mainnet, Sepolia and Hoodi from a checkpoint and fetches blobs from the data columns of its peers, without a beacon node ([BEACON.md](BEACON.md)). The Ethereum node uses it to know which chain to follow.
 
 Details: [NET.md](NET.md).
 
@@ -73,9 +81,13 @@ Details: [NET.md](NET.md).
 - JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), and `eth_getProof` for the head block, or with `--proof-history-gb` (off by default) for a window as well. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go.
 - Without `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
 - A sync from genesis trusts a table of block hashes in this repository, one every 131,072 blocks, for which chain it is on. Every block is executed. An incorrect intermediate state root can go undetected in a stride if the final state and per-block receipt, gas and bloom checks agree.
-- L1 derivation covers Holocene and later rules. It needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs.
+- L1 derivation covers Holocene and later rules. With `--l1` it needs an L1 execution node, which is trusted about which chain is canonical, and a beacon node that still has the blobs. With `--with-l1` it needs neither.
 - A workflow packs binaries when a version tag is pushed ([NODE.md](NODE.md), "Releases"); it has passed a dry run on GitHub and has not packed a release yet. The hosted CI job runs the rustc build and the unit tests only: no proofs, no state tests, no fuzzing.
 - Linux on x86-64 only, developed on one machine with AVX-512 and NVMe. The portable paths are tested but not tuned.
+
+### Ethereum
+- No transaction pool, no block building, no answers to peers that ask for blocks or state, no blocks before Prague, no `debug_trace*`.
+- It has followed public networks for hours, not for weeks.
 
 ### Execution and building
 - The builder's speculation is slower than serial execution where one sender's transactions follow each other.
@@ -83,9 +95,8 @@ Details: [NET.md](NET.md).
 - The streaming state root is not wired into the executor's commit of each transaction.
 
 ### Store
-- `coil` takes two to three times the disk space of its design target.
-- Segments grow by doubling, synchronously. There is one writer.
-- A checkpoint writes each changed page once, copy-on-write. Pages do not leave the pool before their checkpoint, so all pages changed between two checkpoints must fit it. Growth by splitting is designed, not finished ([STORE.md](STORE.md)).
+- There is one writer.
+- A checkpoint writes each changed page once, copy-on-write. Pages do not leave the pool before their checkpoint, so all pages changed between two checkpoints must fit it.
 
 ### Proofs and toolchain
 - The node that runs is built by rustc. Rattle builds it as well (`bazel build //tools/node:node_driver`), unproved as a whole program and with portable code only, and the gate replays 200 mainnet blocks through a Rattle build of the same engine. Nobody has run the Rattle-built node for longer than its tests take.
@@ -98,6 +109,6 @@ Details: [NET.md](NET.md).
 1. Reads that depend on each other inside one transaction: wake waiters per key, warm during the state-root window, feed predicted values into speculation, prewarm at transaction intake for the builder.
 2. Runahead: keep running after the awaited read lands, and predict an account's code hash so the copy can enter the call.
 3. State root: feed each transaction's changes to `rootd` as it commits, and fold on a lane while execution continues.
-4. Store: pages that leave the pool before their checkpoint, and growth by splitting.
+4. Store: pages that leave the pool before their checkpoint.
 5. JIT: loops through memory, counters kept between runs, compiling ahead of need.
 6. Proofs: the exit plans in [UNPROVED.md](UNPROVED.md).

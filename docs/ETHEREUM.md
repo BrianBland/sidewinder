@@ -47,7 +47,17 @@ Nothing else has to be installed: no consensus client, no other execution client
 
 **The first start: snap sync** (`tools/node/snap_sync.rs`). The node has no state yet and asks peers for it. It takes a head that the light client has confirmed, two blocks back, fetches every account, slot and code of that state with proofs, then the access lists of the blocks that came meanwhile, and compares the resulting root with the header. A peer that sends anything a header does not vouch for is dropped. With it come the last 8,192 blocks with their receipts, which RPC and a Base node need. A stopped or killed sync goes on from what is on the disk. It needs access lists, so it works from Amsterdam on: on `ethereum` from 2027-01-26.
 
-Run twice on Hoodi, on 25 December 2026, from public peers: 57.9 million accounts, 283 million slots and 5.1 million codes, 34 GB on the disk. The first time it took about 20 minutes; the node was killed while it built the state root, went on by itself and had its first head 159 seconds later. The second time it was killed after 7 minutes with 70% of the state fetched, and had its first head 6 minutes after the restart. Every block compared with a public node was the same. Sepolia has been fetched only in part, `ethereum` not at all.
+Run twice on Hoodi, on 25 December 2026, from public peers: 57.9 million accounts, 283 million slots and 5.1 million codes, 34 GB on the disk. The first time it took about 20 minutes; the node was killed while it built the state root, went on by itself and had its first head 159 seconds later. The second time it was killed after 7 minutes with 70% of the state fetched, and had its first head 6 minutes after the restart. Every block compared with a public node was the same.
+
+Sepolia the same day: 160.9 million accounts, 1.05 billion slots and 21 million codes in 51 minutes from the start of the process to the proved root, 144 GB on the disk, while other jobs kept the machine busy. `ethereum` has not been fetched yet.
+
+| network | memory at least | plan for | disk for the state | plan for |
+|---|---|---|---|---|
+| `hoodi` | 8 GB | 16 GB | 34 GB | 100 GB |
+| `sepolia` | 10 GB | 16 GB | 144 GB | 300 GB |
+| `ethereum` | 14 GB (estimated) | 32 GB | 350 GB (estimated) | 600 GB |
+
+The least memory is computed from the sizes of all parts. Tried so far: Sepolia with 12.5 GB, Hoodi with 14 GB. The tops of the state trie have to fit in memory ([STORE.md](STORE.md)). How big they will be is known only after the sync, so the launcher sizes the caches for what it expects (`TRIE_MB` in `tools/node/l1_launch.py`) and passes that on as `--state-trie-mb`; a machine that is too small is refused before anything is fetched. With `--with-l1` the Ethereum node gets two fifths of the memory, so 32 GB is the least for Base Sepolia with Sepolia.
 
 **A block, from the wire to the disk** (`tools/node/ethereum.rs`, `tools/node/chain.rs`). It is executed as soon as it arrives, before anything confirms it. With an access list (Amsterdam) three things run side by side: the store reads what the list names, the state root is computed from the list, and all processors execute transactions. It is valid when execution agrees with the header and the root is the header's. Then it goes to the store, log first. Head, safe and finalized move only when the light client or `engine_forkchoiceUpdated` says so, and RPC shows no block before that. From Amsterdam on the light client proves a block one slot after it came.
 
@@ -72,6 +82,7 @@ Run twice on Hoodi, on 25 December 2026, from public peers: 57.9 million account
 | `--blob-gb N`, `--all-blobs` | 256, off | what is kept of blobs |
 | `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |
 | `--peers N` | 50 | execution peers wanted |
+| `--state-trie-mb N` | set by the launcher | how big the tops of the state trie will be after the first sync, for the check of the memory before it |
 | `--genesis FILE` | none | start a network of your own from its genesis file, from Prague on |
 
 **Missing:** a first sync of Ethereum mainnet before Amsterdam, payload building, a transaction pool (`eth_sendRawTransaction` is refused), blocks before Prague, answering peers' requests for blocks and state, `debug_trace*`.

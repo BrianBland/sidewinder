@@ -37,7 +37,7 @@ Height, how far the highest block any peer has named is ahead, speed since the l
 - The whole chain: expect days for Base Sepolia (75 million blocks) and weeks for Base mainnet (74 million). That is worked out from the rates over the first 19.1 million blocks of Sepolia and 12.9 million of mainnet. For mainnet the quick way is a snapshot (below).
 - At the tip: blocks arrive by gossip, and the line reads `at the tip` instead of `behind`. That is how the authors' node runs, which was started from a snapshot. On Base Sepolia gossip is scarce: most gossip peers closed our connections right after accepting them, as a peer does that has no room for another. The status line stayed at `peers N+0` in most trials and showed one gossip peer (`peers N+1`) in some, while on mainnet gossip connects within a minute. With little or no gossip the node still asks its block-serving peers for new blocks every few seconds.
 
-Memory and disk grow with the chain's state. With 8 GB, the first 400,000 blocks of mainnet took 2.6 GB of memory and under 1 GB of disk. Mainnet's state today is another matter: 1.5 TB of disk and 64 GB of memory; `check` warns when the machine is short of that.
+Memory and disk grow with the chain's state. With 8 GB, the first 400,000 blocks of mainnet took 2.6 GB of memory and under 1 GB of disk. Mainnet's state today is another matter: 0.75 TB of disk, and growing, and 64 GB of memory; `check` warns when the machine is short of that.
 
 ## Stopping and starting again
 - Ctrl-C once: the node finishes the block it is on, writes its state and says `stopped cleanly at block N`. A second Ctrl-C kills it at once.
@@ -53,12 +53,26 @@ git pull
 `run` rebuilds what changed. The format of the data directory is not frozen yet: after an update an old directory may have to be deleted and synced again.
 
 ## Asking it questions
-`--rpc-listen 8545` answers JSON-RPC on 127.0.0.1 while the node syncs or follows. State is served for the newest block only. Methods, limits and other flags: [RPC.md](RPC.md).
+`--rpc-listen 8545` answers JSON-RPC on 127.0.0.1 while the node syncs or follows. State is served for the newest blocks, as many as fit a budget on the disk. Methods, limits and other flags: [RPC.md](RPC.md).
 
 `--metrics 9100` serves metrics for Prometheus on 127.0.0.1:9100/metrics. The list is in [METRICS.md](METRICS.md).
 
+## An Ethereum node
+```
+./sidewinder run --network sepolia --datadir ~/sidewinder-sepolia --checkpoint ROOT --rpc-listen 8545
+```
+The networks are `sepolia`, `hoodi` and, once the Amsterdam fork is active there (2027-01-26), `ethereum`. Hoodi is the smallest: 8 GB of memory, 100 GB of disk, and about 20 minutes to the first block when it was tried. Sepolia wants 16 GB and 300 GB, and took 51 minutes.
+
+`ROOT` is the root of a finalized beacon block at most four days old. It decides which chain the node follows, so take it from a source you trust, better from two that agree. Any beacon node tells it:
+```
+curl -s https://YOUR-BEACON-NODE/eth/v1/beacon/states/head/finality_checkpoints        data.finalized.root
+```
+Nothing else is needed: no consensus client and no second execution client. The state comes from public peers and is checked against the block that the light client has confirmed; from then on every block is executed here.
+
+`./sidewinder run --network base-sepolia --with-l1 --datadir DIR --checkpoint ROOT` starts Base Sepolia and the Sepolia node it reads L1 from together, and wants 32 GB. What this can and cannot do yet is in [ETHEREUM.md](ETHEREUM.md).
+
 ## Following from L1, starting from a snapshot
-- `--l1 URL --l1-beacon URL` (Base mainnet only) makes the node read Ethereum L1 itself, so that it knows which blocks are safe and finalized. It needs an L1 execution RPC and a beacon API. [NODE.md](NODE.md) describes it; it was not tried through this command, only through the flags underneath it.
+- `--l1 URL --l1-beacon URL` makes the node read Ethereum L1 itself, so that it knows which blocks are safe and finalized. It needs an L1 execution RPC and a beacon API. [NODE.md](NODE.md) describes it; it was not tried through this command, only through the flags underneath it.
 - If you have a reth database of Base, for example the snapshot Base publishes, the state can be imported from it instead of executing the whole chain: `./sidewinder import`, `./sidewinder frontier`, then `./sidewinder run --coil ... --overlay ... --roots ...`. The steps, and what they cost in disk and time, are in [NODE.md](NODE.md) under Snapshots.
 - Every flag of the node passes through `run` and wins over the defaults it chose from your machine; `./sidewinder run --help` lists the ones that matter and NODE.md the rest.
 

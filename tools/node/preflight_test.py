@@ -109,6 +109,24 @@ class Preflight(unittest.TestCase):
             preflight.tool_version = kept
             shutil.rmtree(directory)
 
+    def test_a_state_that_cannot_fit_is_refused_before_it_is_fetched(self):
+        directory, usage = tempfile.mkdtemp(dir=os.environ.get("SW_TEST_DIR")), shutil.disk_usage
+        free = lambda gigabytes: lambda place: usage(place)._replace(free=gigabytes << 30)
+
+        def levels(gigabytes, trie_mb):
+            machine = {"memory": gigabytes << 30, "bounded": False, "cores": 8, "sizes": launch.sizing(8, gigabytes << 30, True, trie_mb)}
+            return {name: level for level, name, _ in preflight.preflight(directory, "sepolia", machine)}
+
+        try:
+            shutil.disk_usage = free(preflight.FETCHED_GB["sepolia"] - 1)
+            self.assertEqual([levels(gigabytes, 2500)["memory"] for gigabytes in (8, 12)], [preflight.FAIL, preflight.OK])
+            self.assertEqual(levels(12, 2500)["disk"], preflight.FAIL)
+            launch.write(os.path.join(directory, "anchor"), "")
+            self.assertEqual(levels(12, 2500)["disk"], preflight.WARN)
+        finally:
+            shutil.disk_usage = usage
+            shutil.rmtree(directory)
+
     def test_a_place_without_direct_io_is_refused(self):
         if not os.path.isdir("/dev/shm") or preflight.direct_refused("/dev/shm") is None:
             self.skipTest("no tmpfs that refuses direct I/O here")

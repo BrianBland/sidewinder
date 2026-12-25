@@ -128,6 +128,7 @@ def mount_of(place):
 OK, WARN, FAIL = "ok", "warn", "FAIL"
 TOPS_TODAY_GB = 20
 STATE_GB = {"ethereum": 600, "sepolia": 300, "hoodi": 100}
+FETCHED_GB = {"ethereum": 350, "sepolia": 170, "hoodi": 40}
 
 
 def preflight(datadir, network, machine, binary=None):
@@ -184,6 +185,8 @@ def preflight(datadir, network, machine, binary=None):
     source = " (limit of this container or cgroup)" if bounded else ""
     if gigabytes < 3.5:
         say(FAIL, "memory", "%.1f GB%s: too little. 8 GB starts a sync, Base mainnet's state today needs 64 GB." % (gigabytes, source))
+    elif not sizes["fits"] and network in FETCHED_GB:
+        say(FAIL, "memory", "%.1f GB%s: too little for %s. With its smallest caches the node needs %.1f GB, %.1f of them for the tops of the state trie." % (gigabytes, source, network, sizes["need_mb"] / 1024, sizes["trie_mb"] / 1024))
     elif not sizes["fits"]:
         say(WARN, "memory", "%.1f GB%s: the smallest sizes come to %d MB, so the node may refuse to start or swap. 8 GB or more is better." % (gigabytes, source, sizes["need_mb"]))
     elif sizes["arena_gb"] < 2 * TOPS_TODAY_GB and network == "base-mainnet":
@@ -198,10 +201,12 @@ def preflight(datadir, network, machine, binary=None):
             say(FAIL, "disk", "%s: cannot open a file for direct I/O (%s). Put --datadir on ext4 or xfs on a local disk, not tmpfs or a network share." % (place, refusal))
         elif free < 20:
             say(FAIL, "disk", "%.0f GB free in %s: too little to begin. Free space or choose another --datadir." % (free, place))
+        elif free < FETCHED_GB.get(network, 0) and not os.path.exists(os.path.join(datadir, "anchor")):
+            say(FAIL, "disk", "%.0f GB free in %s: the state of %s alone takes about %d GB, and snap sync fetches all of it at once. Choose another --datadir." % (free, place, network, FETCHED_GB[network]))
         elif free < STATE_GB.get(network, 0) and network != "base-mainnet":
             say(WARN, "disk", "%.0f GB free in %s: plan for %d GB for %s, its history and the blobs." % (free, place, STATE_GB[network], network))
         elif free < 2000 and network == "base-mainnet":
-            say(WARN, "disk", "%.0f GB free in %s: enough to begin, not for all of Base mainnet. Its state at block 72 million takes 1.4 TB in our store; plan for 2 TB of NVMe." % (free, place))
+            say(WARN, "disk", "%.0f GB free in %s: enough to begin, not for all of Base mainnet. Its state at block 75 million takes 0.75 TB in our store and grows; plan for 1.5 TB of NVMe." % (free, place))
         else:
             say(OK, "disk", "%.0f GB free in %s, direct I/O works" % (free, place))
         written = untrimmed_drive(place)
