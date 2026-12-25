@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use chainspec::EthereumConfig;
 use ethereum::Intent;
+use evm::Address;
 use evm::NativeSet;
 use evm::B256;
 use gas::TX_MAX_GAS;
@@ -26,6 +27,7 @@ use crate::ground::Ground;
 use crate::ground::Lost;
 use crate::plan::plan;
 use crate::plan::Item;
+use crate::plan::Pick;
 use crate::plan::Plan;
 use crate::plan::Space;
 use crate::scene::held;
@@ -339,7 +341,16 @@ impl<G: Ground, N: NativeSet> Inner<G, N> {
     }
 }
 
+struct Sketch {
+    lines: Arc<Vec<Line>>,
+    picks: Vec<Pick>,
+    fee_recipient: Address,
+    gas_limit: u64,
+    slot_number: Option<u64>,
+}
+
 struct Bencher<'i, G, N> {
+    sketch: Option<Sketch>,
     inner: &'i Inner<G, N>,
     scene: Option<Arc<Scene<G>>>,
     job: Option<Arc<Job>>,
@@ -353,7 +364,7 @@ struct Bencher<'i, G, N> {
 
 impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     fn new(inner: &'i Inner<G, N>) -> Bencher<'i, G, N> {
-        Bencher { inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0 }
+        Bencher { sketch: None, inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0 }
     }
 
     fn run(mut self) {
@@ -417,6 +428,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         if is_new {
             let root = site.parent().map_or([0; 32], |parent| parent.state_root);
             self.trunk = Trunk::new(root);
+            self.sketch = None;
         }
         if is_new || was_dropped || !was_ours {
             let intent = ours.as_ref().map(|job| job.intent.clone()).or_else(|| self.expected(&site, habit));
@@ -568,6 +580,16 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         let (rules, header) = scene.draft().map_err(Halt::Block)?;
         let context = rules.context(&header);
         let is_first = job.is_some_and(|job| !held(&job.state).tried);
+        let fits = |sketch: &Sketch| sketch.fee_recipient == header.beneficiary && sketch.gas_limit == header.gas_limit && sketch.slot_number == header.slot_number;
+        let sketch = if is_first { self.sketch.take() } else { None };
+        if let Some(sketch) = sketch.filter(fits) {
+            self.changes = None;
+            let built = compose(scene, &self.inner.natives, sketch.lines.as_slice(), sketch.picks.as_slice(), &mut self.trunk, true);
+            match built {
+                Err(halt) if halt.is_large_list() => {}
+                built => return built.map(Some),
+            }
+        }
         let lines = Arc::new(self.lines(scene, header.number - 1, if is_first { GAS_AT_ONCE } else { GAS_AHEAD }));
         let mut wanted: Vec<usize> = Vec::new();
         for (at, (line, known)) in lines.iter().zip(scene.site.known(lines.as_slice())).enumerate() {
@@ -600,6 +622,9 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
                 Err(halt) => return Err(halt),
                 Ok(mut built) => {
                     (built.times.read, built.times.run, built.times.plan) = (read, ran - read, planned - ran);
+                    if job.is_none() {
+                        self.sketch = Some(Sketch { lines, picks, fee_recipient: header.beneficiary, gas_limit: header.gas_limit, slot_number: header.slot_number });
+                    }
                     return Ok(Some(built));
                 }
             }
