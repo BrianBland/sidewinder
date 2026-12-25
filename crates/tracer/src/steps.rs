@@ -1,6 +1,7 @@
 use evm::Address;
 use evm::Database;
 use evm::ExitStatus;
+use evm::Fault;
 use evm::Journal;
 use evm::Left;
 use evm::Sight;
@@ -11,6 +12,7 @@ use u256::U256;
 use crate::run::Settled;
 use crate::texts::put_fault;
 use crate::texts::put_name;
+use crate::texts::put_undefined;
 use crate::words::put_decimal;
 use crate::words::put_quantity;
 use crate::words::put_signed;
@@ -176,14 +178,17 @@ impl Steps {
             return;
         };
         let text = &mut self.text;
-        let start = text.len();
         if self.count > 0 {
             text.push(b',');
         }
+        let start = text.len();
         text.extend_from_slice(b"{\"pc\":");
         put_decimal(text, pending.pc as u64);
         text.extend_from_slice(b",\"op\":\"");
-        put_name(text, pending.op);
+        match &stepped.fault {
+            Some(Fault::Undefined { op, operand: None }) if *op != 0xfe => put_undefined(text, *op),
+            _ => put_name(text, pending.op),
+        }
         text.extend_from_slice(b"\",\"gas\":");
         put_decimal(text, pending.gas);
         text.extend_from_slice(b",\"gasCost\":");

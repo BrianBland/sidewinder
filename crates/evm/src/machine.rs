@@ -830,7 +830,7 @@ impl Machine {
                 let logs = if W::FRAMES { journal.logs().len() } else { 0 };
                 let begin = self.begin_call(journal, env, precompiles, natives, &parent, &request);
                 if W::FRAMES {
-                    let native = precompiles.contains(&to) || natives.contains(&to);
+                    let native = precompiles.contains(&to) || natives.prewarmed(&to);
                     self.tell_call(watch, journal, &parent, &request, native, logs, &begin);
                 }
                 begin
@@ -1151,7 +1151,10 @@ impl Machine {
             match begin {
                 Begin::Broke | Begin::Astray => return,
                 Begin::Finished(Outcome { status: ExitStatus::Halt(HaltReason::CreateCollision), .. }) | Begin::Started => {}
-                Begin::Finished(_) => return,
+                Begin::Finished(_) => {
+                    watch.unfounded(&target);
+                    return;
+                }
             }
             let after = frame.meter();
             gas = (before.gas - after.gas).saturating_sub(after.reserve.spilled.saturating_sub(before.reserve.spilled));
@@ -1346,7 +1349,7 @@ impl Machine {
                     let begin = self.begin_call(journal, env, precompiles, natives, &parent, request);
                     if W::FRAMES {
                         let native =
-                            precompiles.contains(&request.target) || (!self.spec.amsterdam && natives.contains(&request.target));
+                            precompiles.contains(&request.target) || (!self.spec.amsterdam && natives.prewarmed(&request.target));
                         self.tell_call(watch, journal, &parent, request, native, logs, &begin);
                     }
                     match begin {

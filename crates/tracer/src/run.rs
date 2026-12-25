@@ -22,6 +22,7 @@ use executor::TxError;
 use json::Writer;
 use sched::StateReader;
 use types::Transaction;
+use types::TxType;
 use u256::U256;
 
 use crate::after::write_prestate;
@@ -42,6 +43,8 @@ use crate::ops::Ops;
 use crate::options::Families;
 use crate::options::Tracer;
 use crate::steps::Steps;
+
+const HALF_ORDER: U256 = U256([0xdfe9_2f46_681b_20a0, 0x5d57_6e73_57a4_501d, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]);
 
 const MOST_CODE_BYTES: usize = 8 << 20;
 
@@ -150,7 +153,7 @@ fn delegate_of<D: Database>(journal: &mut Journal<D>, address: &Address) -> Opti
     journal.code(account).delegation_target()
 }
 
-fn begin<D: Database>(lookups: &mut Lookups, journal: &mut Journal<D>, context: &BlockContext, from: &Address, to: Option<Address>) {
+fn begin<D: Database>(lookups: &mut Lookups, journal: &mut Journal<D>, from: &Address, to: Option<Address>) {
     match to {
         Some(to) => {
             if let Some(target) = delegate_of(journal, &to) {
@@ -164,12 +167,26 @@ fn begin<D: Database>(lookups: &mut Lookups, journal: &mut Journal<D>, context: 
         }
     }
     lookups.account(from);
+}
+
+fn payees(lookups: &mut Lookups, context: &BlockContext, tx: &Transaction) {
+    if tx.tx_type == TxType::Deposit {
+        return;
+    }
     lookups.account(&context.block.coinbase);
+    if !context.ethereum {
+        for vault in [&chainspec::BASE_FEE_VAULT, &chainspec::L1_FEE_VAULT, &chainspec::OPERATOR_FEE_VAULT] {
+            lookups.account(vault);
+        }
+    }
 }
 
 fn authorities(lookups: &mut Lookups, tx: &Transaction) {
     let mut items = tx.authorizations();
     while let Some(item) = items.next() {
+        if U256::from_be_bytes(&item.s).gt(HALF_ORDER) {
+            continue;
+        }
         let digest = evm::authorization_digest(item.chain_id, &item.address, item.nonce);
         if let Some(authority) = SignatureRecoverer.recover(&digest, item.y_parity, &U256::from_be_bytes(&item.r), &U256::from_be_bytes(&item.s)) {
             lookups.account(&authority);
@@ -296,11 +313,15 @@ impl<'b, N: NativeSet, P: Pulse> Bench<'b, N, P> {
         let mut journal = Journal::new(UnitDb::new(reader, &mut self.codes));
         let mut parts = parts;
         if let Some(lookups) = &mut parts.lookups {
-            begin(lookups, &mut journal, self.context, &unit.sender, unit.tx.to);
+            begin(lookups, &mut journal, &unit.sender, unit.tx.to);
+            payees(lookups, self.context, &unit.tx);
             authorities(lookups, &unit.tx);
         }
         let mut lens = Lens::<P, STEPS>::new(parts, self.pulse, unit.tx.gas_limit);
         let ran = run_unit(&mut self.machine, &mut journal, self.context, self.natives, &unit.tx, &unit.sender, &mut lens);
+        if let Some(lookups) = &mut lens.parts.lookups {
+            lookups.natives(&journal, self.natives);
+        }
         if lens.late || !self.pulse.beat() {
             return Err(Trouble::Late);
         }
@@ -377,10 +398,14 @@ impl<'b, N: NativeSet, P: Pulse> Bench<'b, N, P> {
         let mut simulator = Simulator::over(self.context.clone(), db, self.natives).without_memo();
         let mut parts = parts;
         if let Some(lookups) = &mut parts.lookups {
-            begin(lookups, simulator.journal(), self.context, &call.call.from, call.call.to);
+            begin(lookups, simulator.journal(), &call.call.from, call.call.to);
+            lookups.account(&self.context.block.coinbase);
         }
         let mut lens = Lens::<P, STEPS>::new(parts, self.pulse, call.gas_limit);
         let kept = simulator.run_kept(call.call, call.gas_limit, call.list, &mut lens);
+        if let Some(lookups) = &mut lens.parts.lookups {
+            lookups.natives(simulator.journal(), self.natives);
+        }
         if lens.late || !self.pulse.beat() {
             return Err(Trouble::Late);
         }

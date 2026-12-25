@@ -3,6 +3,7 @@ use evm::Database;
 use evm::Entered;
 use evm::FrameKind;
 use evm::Journal;
+use evm::NativeSet;
 use evm::Sight;
 use evm::Stepped;
 use keyed::HashMap;
@@ -73,6 +74,18 @@ impl Lookups {
         if let Some(place) = self.places.get(address) {
             self.accounts[*place].1.push(key);
             self.slots.insert((*address, key.0));
+        }
+    }
+
+    pub fn natives<D: Database, N: NativeSet>(&mut self, journal: &Journal<D>, natives: &N) {
+        for read in journal.read_set().storage.iter() {
+            if natives.contains(&read.address) {
+                if self.storage {
+                    self.slot(&read.address, read.slot);
+                } else {
+                    self.account(&read.address);
+                }
+            }
         }
     }
 

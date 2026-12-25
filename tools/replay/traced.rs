@@ -210,7 +210,8 @@ pub fn show<N: NativeSet + Sync>(
         let done = if asked.is_null() {
             tracer::frames_of_all(&plan, &job, None, &[], &[], true)
         } else {
-            let tracer = Tracer::parse(Some(&asked)).map_err(|text| String::from_utf8_lossy(&text).to_string())?;
+            let parsed = if asked.kind() == json::Kind::Array { Tracer::families(&asked).map(Tracer::Parity) } else { Tracer::parse(Some(&asked)) };
+            let tracer = parsed.map_err(|text| String::from_utf8_lossy(&text).to_string())?;
             tracer::trace_all(&plan, &job, None, &tracer)
         };
         let (pieces, _) = done.map_err(|trouble| format!("tracer {}: {:?}", place, trouble))?;

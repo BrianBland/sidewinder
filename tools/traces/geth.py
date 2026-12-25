@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -35,6 +36,9 @@ OPTIONS = [
     {},
     {"enableMemory": True, "enableReturnData": True, "disableStorage": True, "limit": 300},
 ]
+MOST_EXECUTION_GAS = 1 << 24
+MOST_REQUEST = 4 << 20
+OTHER_ERRORS = ("out of gas", "execution reverted", "max call depth exceeded", "insufficient balance for transfer", "write protection", "Out of gas", "Reverted")
 PLACES = ("blockHash", "blockNumber", "transactionHash", "transactionPosition")
 
 
@@ -172,6 +176,24 @@ def first_difference(ours, theirs, path=""):
     return None if ours == theirs else f"{path} is {str(ours)[:160]}, not {str(theirs)[:160]}"
 
 
+def beyond_calls(test, fork, post):
+    """Whether debug_traceCall runs another case: an override switches a precompile off, and a call has no limit for execution gas."""
+    if any(int(address, 16) <= 0x11 or int(address, 16) == 0x100 for address in test["pre"]):
+        return True
+    return fork == "Amsterdam" and number(test["transaction"]["gasLimit"][post["indexes"]["gas"]]) > MOST_EXECUTION_GAS
+
+
+def alike(ours, theirs):
+    """Our traces name every failure of a precompile alike, go-ethereum has a text for each."""
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        if ours.get("error") in ("precompiled failed", "Built-in failed") and isinstance(theirs.get("error"), str) and theirs["error"] not in OTHER_ERRORS:
+            theirs = {**theirs, "error": ours["error"]}
+        return {name: alike(ours.get(name), held) for name, held in theirs.items()}
+    if isinstance(ours, list) and isinstance(theirs, list) and len(ours) == len(theirs):
+        return [alike(left, right) for left, right in zip(ours, theirs)]
+    return theirs
+
+
 def compare(job):
     driver, nodes, path, most, seed, forks = job
     found, notes = collections.Counter(), []
@@ -179,6 +201,10 @@ def compare(job):
         tests = json.load(file)
     cases = [(name, fork, post) for name, test in tests.items() for fork, posts in test["post"].items() if fork in FORKS for post in posts]
     chosen = [at for at, (_, fork, post) in enumerate(cases) if fork in forks and not post.get("expectException")]
+    kept = [at for at in chosen if not beyond_calls(tests[cases[at][0]], *cases[at][1:])]
+    if len(kept) < len(chosen):
+        found["cases left out, another case for a call"] += len(chosen) - len(kept)
+    chosen = kept
     if len(chosen) > most:
         chosen = sorted(random.Random(seed).sample(chosen, most))
     if not chosen:
@@ -201,10 +227,16 @@ def compare(job):
         call, overrides = request_of(tests[name], fork, post)
         calls = [{"jsonrpc": "2.0", "id": at, "method": "debug_traceCall", "params": [call, "0x0", {**options, **overrides}]} for at, options in enumerate(OPTIONS)]
         try:
-            answers = sorted(nodes[fork].ask(calls), key=lambda answer: answer["id"])
+            if len(json.dumps(calls)) > MOST_REQUEST:
+                answers = [nodes[fork].ask([one])[0] for one in calls]
+            else:
+                answers = sorted(nodes[fork].ask(calls), key=lambda answer: answer["id"])
         except OSError as error:
             found["not answered"] += 1
             notes.append(f"{name}: {error}")
+            continue
+        if any(step["op"] == "BLOCKHASH" for step in ours["answers"][5]["structLogs"]):
+            found["cases left out, the node has no such blocks"] += 1
             continue
         wrong, compared = False, False
         for at, answer in enumerate(answers):
@@ -212,7 +244,7 @@ def compare(job):
                 found[f"refused by go-ethereum {fork}: {answer['error']['message'][:80]}"] += 1
                 continue
             compared = True
-            difference = first_difference(bare(ours["answers"][at]), bare(answer["result"]))
+            difference = first_difference(bare(ours["answers"][at]), alike(bare(ours["answers"][at]), bare(answer["result"])))
             found[f"{'different' if difference else 'same'} {at}"] += 1
             if difference:
                 wrong = True
@@ -234,6 +266,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=6)
     args = parser.parse_args()
+    sys.setrecursionlimit(20000)
+    threading.stack_size(256 << 20)
     files = []
     for top in args.fixtures:
         for directory, _, names in os.walk(top):

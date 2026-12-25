@@ -135,6 +135,21 @@ CASES = {
     "the sender calls itself": ({}, {"to": SENDER, "value": 2}),
     "a tip for the block's author": ({A: account(0, 1, SETTER, s2=8)}, {"to": A, "price": 19}),
     "before selfdestruct changed": ({A: account(5, 1, call("CALL", B) + code("STOP")), B: account(9, 1, code(E, "SELFDESTRUCT"), s1=4)}, {"to": A, "fork": "Shanghai"}),
+    "creations without code": ({A: account(5, 1, code(0, 0, 2, "CREATE", "EXTCODEHASH") + code(7, 0, 0, 0, "CREATE2", "BALANCE", "STOP"))}, {"to": A}),
+    "an operation of a later fork": ({A: account(0, 1, call("CALL", B) + code(1, bytes([0xF9]))), B: account(0, 1, code(9, bytes([0x1E])))}, {"to": A, "fork": "Prague"}),
+    "calls that cannot be paid": (
+        {
+            A: account(5, 1, call("CALL", B, gas=2300) + call("CALL", C, gas=3000) + call("CALL", D, gas=5000) + call("CALL", E, gas=15000) + code("STOP")),
+            B: account(0, 1, call("STATICCALL", "0x" + "70" * 20)),
+            C: account(0, 1, call("STATICCALL", "0x" + "71" * 20, taken=(0, 10000))),
+            D: account(0, 1, call("CALL", "0x" + "72" * 20, value=1)),
+            E: account(5, 1, call("CALL", "0x" + "73" * 20, value=1)),
+        },
+        {"to": A, "fork": "Shanghai"},
+    ),
+    "four steps of 299 bytes": ({A: account(0, 1, code(0, 0, 0, 0, 0, 0, "STOP"))}, {"to": A, "gas": 121003}),
+    "a transaction that creates without code": ({}, {"value": 1}),
+    "creations in Amsterdam": ({A: account(50, 3, create(deploy(code(1, 2, "ADD", "STOP")), 4) + create(b"\x00", 1 << 70) + code(0, 0, 0, "CREATE") + SETTER, s2=8)}, {"to": A, "gas": 900000, "fork": "Amsterdam"}),
 }
 
 
@@ -154,7 +169,7 @@ def main():
         for name, (accounts, sent) in CASES.items():
             fork = sent.get("fork", "Osaka")
             if fork not in nodes:
-                nodes[fork] = geth.Node(binary, work, fork, 28645 + len(nodes))
+                nodes[fork] = geth.Node(binary, work, fork)
             whole = {SENDER: account(10**20, 6), **accounts}
             gas, price = sent.get("gas", 300000), sent.get("price", 7)
             asked = {"from": SENDER, "gas": hex(gas), "gasPrice": hex(price), "value": hex(sent.get("value", 0)), "input": sent.get("input", "0x")}
@@ -163,7 +178,7 @@ def main():
             listed = sent.get("list", [])
             if listed:
                 asked["accessList"] = [{"address": address, "storageKeys": ["0x" + key.to_bytes(32, "big").hex() for key in keys]} for address, keys in listed]
-            _, overrides = geth.request_of({"transaction": {"sender": SENDER, "gasLimit": ["0x0"], "value": ["0x0"], "data": ["0x"], "nonce": "0x0"}, "env": {"currentNumber": "", "currentTimestamp": "", "currentGasLimit": "", "currentCoinbase": "", "currentBaseFee": ""}, "pre": whole}, "Paris", {"indexes": {"gas": 0, "value": 0, "data": 0}})
+            _, overrides = geth.request_of({"transaction": {"sender": SENDER, "gasLimit": ["0x0"], "value": ["0x0"], "data": ["0x"], "nonce": "0x0"}, "env": {"currentNumber": "0x0", "currentTimestamp": "0x0", "currentGasLimit": "0x0", "currentCoinbase": COINBASE, "currentBaseFee": "0x0"}, "pre": whole}, "Paris", {"indexes": {"gas": 0, "value": 0, "data": 0}})
             overrides["blockOverrides"] = block
             answers = nodes[fork].ask([{"jsonrpc": "2.0", "id": at, "method": "debug_traceCall", "params": [asked, "0x0", {**options, **overrides}]} for at, options in enumerate(geth.OPTIONS)])
             texts = []

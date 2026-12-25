@@ -1,3 +1,4 @@
+use evm::Address;
 use evm::Database;
 use evm::Entered;
 use evm::Journal;
@@ -118,6 +119,12 @@ impl<P: Pulse, const STEPS: bool> Watch for Lens<'_, P, STEPS> {
         }
         if let Some(part) = &mut self.parts.ops {
             part.stepped(stepped);
+        }
+    }
+
+    fn unfounded(&mut self, address: &Address) {
+        if let Some(part) = &mut self.parts.lookups {
+            part.founded(address);
         }
     }
 

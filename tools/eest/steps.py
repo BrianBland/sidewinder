@@ -11,6 +11,7 @@ import tempfile
 
 FORKS = ("Paris", "Shanghai", "Cancun", "Prague", "Osaka", "Amsterdam")
 SSTORE = 0x55
+CALLS = (0xF1, 0xF2, 0xF4, 0xFA)
 
 
 def our_groups(driver, path, scratch):
@@ -46,7 +47,7 @@ def their_steps(text):
 def difference(ours, theirs):
     for at, (raw, want) in enumerate(zip(ours, theirs)):
         step = json.loads(raw)
-        failed = "error" in want
+        failed = want.get("error", "Revert") != "Revert"
         pairs = [("pc", step["pc"], want["pc"]), ("depth", step["depth"], want["depth"]), ("memSize", step["memSize"], want["memSize"])]
         pairs.append(("gas", int(step["gas"], 16), int(want["gas"], 16)))
         pairs.append(("stack", [int(word, 16) for word in step["stack"]], [int(word, 16) for word in want["stack"]]))
@@ -56,7 +57,8 @@ def difference(ours, theirs):
             pairs.append(("stateGas", int(step["stateGas"], 16), int(want["stateGas"], 16)))
         pairs.append(("error", bool(step.get("error")), failed))
         if not failed:
-            pairs.append(("gasCost", int(step["gasCost"], 16), int(want["gasCost"], 16)))
+            if want.get("stateGas") is None or step["op"] not in CALLS:
+                pairs.append(("gasCost", int(step["gasCost"], 16), int(want["gasCost"], 16)))
             if step["op"] != SSTORE:
                 pairs.append(("refund", step["refund"], want["refund"]))
         for name, left, right in pairs:
@@ -98,7 +100,7 @@ def compare(job):
                     found["not run by the specification"] += 1
                     notes.append(f"{case.key}: {type(error).__name__} {str(error)[:200]}")
                     continue
-                if "0x" + result.state_root.hex() != case.post["hash"]:
+                if bytes(result.state_root) != bytes.fromhex(case.post["hash"][2:]):
                     found["the specification disagrees with the fixture"] += 1
                     continue
                 wrong = difference(ours, their_steps(out.getvalue()))

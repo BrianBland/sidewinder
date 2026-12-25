@@ -105,6 +105,8 @@ pub trait Watch {
 
     fn stepped<D: Database>(&mut self, _journal: &mut Journal<D>, _stepped: &Stepped) {}
 
+    fn unfounded(&mut self, _address: &Address) {}
+
     fn granted(&mut self, _refund: i64) {}
 
     fn settled(&mut self, _left: u64, _refund: i64) {}

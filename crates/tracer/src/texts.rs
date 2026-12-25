@@ -43,7 +43,7 @@ const NAMES: [&str; 256] = [
 
 const HEX: [u8; 16] = *b"0123456789abcdef";
 
-fn put_undefined(out: &mut Vec<u8>, op: u8) {
+pub fn put_undefined(out: &mut Vec<u8>, op: u8) {
     out.extend_from_slice(b"opcode 0x");
     if op >= 16 {
         out.push(HEX[op as usize >> 4]);

@@ -67,6 +67,7 @@ fn context_of(case: &Case) -> BlockContext {
     let spec = match case.fork {
         "Shanghai" => Spec::shanghai(),
         "Prague" => Spec::prague(),
+        "Amsterdam" => Spec::amsterdam(),
         _ => Spec::osaka(),
     };
     let block = BlockEnv {
@@ -192,6 +193,51 @@ fn an_answer_never_grows_past_its_bound() {
         }
     }
     assert!(refused >= CASES.len() * OPTIONS.len());
+}
+
+struct Two;
+
+impl evm::NativeSet for Two {
+    fn contains(&self, address: &Address) -> bool {
+        address[0] == 0xb2
+    }
+
+    fn prewarmed(&self, address: &Address) -> bool {
+        *address == [0xb2; 20]
+    }
+
+    fn run<D: evm::Database>(&self, _journal: &mut evm::Journal<D>, _env: &evm::Env, _spec: &Spec, _call: &evm::NativeCall, _input: &[u8]) -> evm::PrecompileResult {
+        evm::PrecompileResult { status: evm::PrecompileStatus::Success, gas_used: 9, output: vec![1] }
+    }
+}
+
+#[test]
+fn a_native_contract_that_is_not_warm_from_the_start_has_a_frame_of_its_own() {
+    let case = &CASES[0];
+    let (context, mut world, mut simulation) = (context_of(case), world_of(case), simulation_of(case));
+    let mut other = [0xb2; 20];
+    other[19] = 1;
+    let mut code = Vec::new();
+    for (place, value) in [(&[0xb2; 20], 0), (&other, 0), (&[0xb2; 20], 1)] {
+        code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x60, value, 0x73]);
+        code.extend_from_slice(place);
+        code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+    }
+    let code_hash = keccak::keccak256(&code);
+    let place = [0x77; 20];
+    world.accounts.insert(place, AccountInfo { balance: U256::from_u64(5), nonce: 1, code_hash });
+    world.codes.insert(code_hash, code);
+    simulation.to = Some(place);
+    let mut bench = Bench::new(&context, &Two, &Steady, 1 << 20);
+    let call = Call { call: &simulation, gas_limit: 200_000, list: &[] };
+    let mut count = |options: &str, name: &[u8], tracer: Option<Tracer>| {
+        let (_, text) = bench.trace_call(&world, &call, &tracer.unwrap_or_else(|| tracer_of(options)), &NOWHERE).unwrap();
+        let document = Document::parse(&text).unwrap();
+        if name.is_empty() { document.root().len() } else { document.root().get(name).unwrap().len() }
+    };
+    assert_eq!(count("{\"tracer\":\"callTracer\"}", b"calls", None), 3);
+    assert_eq!(count("{\"tracer\":\"flatCallTracer\"}", b"", None), 2);
+    assert_eq!(count("", b"trace", Some(Tracer::Parity(crate::Families { trace: true, state_diff: false, vm_trace: false }))), 3);
 }
 
 struct Never;

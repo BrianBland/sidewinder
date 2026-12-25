@@ -30,7 +30,7 @@ impl Watch for Steps {
     const STEPS: bool = true;
 
     fn step<D: Database>(&mut self, _journal: &mut Journal<D>, sight: &Sight) -> bool {
-        let _ = write!(self.text, "{{\"pc\":{},\"op\":{},\"gas\":\"{:#x}\",\"stateGas\":\"{:#x}\",\"depth\":{},\"refund\":{},\"memSize\":{},\"stack\":[", sight.pc, sight.op, sight.gas, sight.state_gas, sight.depth + 1, sight.refund, sight.memory.len());
+        let _ = write!(self.text, "{{\"pc\":{},\"op\":{},\"gas\":\"{:#x}\",\"stateGas\":\"{:#x}\",\"depth\":{},\"refund\":{},\"memSize\":{},\"stack\":[", sight.pc, sight.op, sight.gas, sight.state_gas, sight.depth, sight.refund, sight.memory.len());
         for (at, word) in sight.stack.iter().enumerate() {
             let [low, second, third, high] = word.0;
             let comma = if at == 0 { "" } else { "," };

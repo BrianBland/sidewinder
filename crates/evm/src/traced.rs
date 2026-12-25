@@ -3,7 +3,7 @@ use u256::U256;
 
 use crate::amsterdam::{is_outer, moves_of, shuffle};
 use crate::control::land;
-use crate::gas::{memory_cost, word_count, Meter, Reserve, COLD_ACCOUNT, COLD_ACCOUNT_ACCESS, NEW_ACCOUNT_STATE, SSTORE_SENTRY, WARM_ACCESS};
+use crate::gas::{memory_cost, word_count, Meter, Reserve, CALL_VALUE, COLD_ACCOUNT, COLD_ACCOUNT_ACCESS, NEW_ACCOUNT_STATE, SSTORE_SENTRY, WARM_ACCESS};
 use crate::host::{CreateRequest, Frame, Step, CALL_DEPTH_LIMIT, STACK_LIMIT, STACK_ROOM};
 use crate::interpreter::Around;
 use crate::journal::Journal;
@@ -116,7 +116,14 @@ fn blame(spec: &Spec, accused: &Accused) -> Fault {
         0xf0 | 0xf5 if reason == HaltReason::InitcodeSizeLimit => {
             Fault::Metering(Metering::InitcodeSize { size: peek(stack, sp, 3).low_u64(), limit: spec.max_initcode_size as u64 })
         }
-        0xf1 | 0xf2 | 0xf4 | 0xfa => Fault::Metering(Metering::OutOfGas),
+        0xf1 | 0xf2 | 0xf4 | 0xfa => {
+            let mut ahead = (COLD_ACCOUNT_ACCESS - WARM_ACCESS) as u128;
+            if op == 0xf1 {
+                let transfer = if peek(stack, sp, 3).is_zero() { 0 } else { CALL_VALUE };
+                ahead = ahead.saturating_add(growth).saturating_add(transfer as u128);
+            }
+            if spec.eip7702_delegation || ((gas - WARM_ACCESS) as u128) < ahead { Fault::Metering(Metering::OutOfGas) } else { Fault::OutOfGas }
+        }
         0xff if gas - SELFDESTRUCT < if spec.amsterdam { COLD_ACCOUNT } else { COLD_ACCOUNT_ACCESS } => Fault::Metering(Metering::OutOfGas),
         0xa0..=0xa4 if short(info.gas as u128 + (LOG_BYTE as u128) * peek(stack, sp, 2).low_u64() as u128) => Fault::OutOfGas,
         0x3e if short(info.gas as u128 + 3 * word_count(peek(stack, sp, 3).low_u64()) as u128) => Fault::OutOfGas,
@@ -207,6 +214,10 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
         earlier += parent.refund;
     }
     let (mut pc, mut sp, mut gas) = (frame.pc, frame.sp, frame.gas);
+    if code_handle.len() == 0 {
+        frame.pc = 1;
+        return (Step::Stop, None);
+    }
     let mut around = Around::<D, P, N, true> {
         frame, code: &code_handle, return_data, journal, env, spec, table, precompiles, natives, backdrop, way: Step::Stop,
     };

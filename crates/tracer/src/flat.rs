@@ -227,7 +227,7 @@ impl Wanted<'_> {
 }
 
 pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settled: &Settled, location: &Location, ends: &mut Vec<usize>) {
-    let walk = walk(frames, |frame| frame.native && (!frame.moves_value() || frame.value.is_zero()));
+    let walk = walk(frames, |frame| frame.native && frame.value.is_zero());
     let mut path: Vec<u32> = Vec::new();
     for (at, frame) in frames.all.iter().enumerate() {
         if walk.hidden[at] {
