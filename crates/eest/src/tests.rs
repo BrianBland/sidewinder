@@ -26,7 +26,7 @@ fn embedded_fixture_posts_match_expected_roots() {
                     let hazed = run_post(test, &test.posts[entry], haze, &evm::NoNatives);
                     assert!(hazed.passed, "{} case {} post {} haze {}", FIXTURES[index].0, at, entry, haze);
                 }
-                for way in [Way::Absolute, Way::Committed] {
+                for way in [Way::Absolute, Way::Committed, Way::Traced] {
                     let apart = run_post_by(way, test, &test.posts[entry], 0, &evm::NoNatives);
                     assert!(apart.passed, "{} case {} post {} {:?}", FIXTURES[index].0, at, entry, way);
                 }

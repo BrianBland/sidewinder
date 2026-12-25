@@ -183,6 +183,23 @@ impl<'a> Bal<'a> {
         entry.reads.within(self.reads.as_slice())
     }
 
+    pub fn values_of(&self, slot: &SlotEntry) -> &[(u32, U256)] {
+        slot.values.within(self.values.as_slice())
+    }
+
+    pub fn balances_of(&self, entry: &AccountEntry) -> &[(u32, U256)] {
+        entry.balances.within(self.balances.as_slice())
+    }
+
+    pub fn nonces_of(&self, entry: &AccountEntry) -> &[(u32, u64)] {
+        entry.nonces.within(self.nonces.as_slice())
+    }
+
+    pub fn code_of(&self, entry: &AccountEntry, at: usize) -> Option<(u32, B256, &'a [u8])> {
+        let codes = entry.codes.within(self.codes.as_slice());
+        if at < codes.len() { Some((codes[at].index, codes[at].hash, codes[at].bytes)) } else { None }
+    }
+
     pub fn items(&self) -> usize {
         self.accounts.len() + self.slots.len() + self.reads.len()
     }

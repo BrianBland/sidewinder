@@ -56,6 +56,7 @@ use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
 use crate::transaction::SignatureRecoverer;
+use crate::watching::Driver;
 use crate::transaction::TxError;
 
 pub const SYSTEM_ADDRESS: Address = [
@@ -102,8 +103,8 @@ pub struct BlockError {
     pub error: TxError,
 }
 
-pub fn system_call<D: Database, N: NativeSet>(
-    machine: &mut Machine,
+pub fn system_call<M: Driver, D: Database, N: NativeSet>(
+    machine: &mut M,
     journal: &mut Journal<D>,
     context: &BlockContext,
     natives: &N,
@@ -131,7 +132,7 @@ pub fn system_call<D: Database, N: NativeSet>(
     let result = if context.spec.amsterdam {
         let start = journal.checkpoint();
         let opening = Opening { state_gas: SYSTEM_CALL_STATE_GAS, authorizations: &[] };
-        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening, &SignatureRecoverer);
+        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening);
         journal.bury();
         if result.impossible {
             journal.revert(start);
@@ -154,6 +155,28 @@ fn deploy_create2_deployer<D: Database>(journal: &mut Journal<D>) {
     journal.touch(account);
     journal.set_code(account, CREATE2_DEPLOYER_CODE_HASH, Rc::new(Bytecode::new(CREATE2_DEPLOYER_CODE.as_slice())));
     journal.end_tx();
+}
+
+pub(crate) fn begin_block<D: Database, N: NativeSet>(
+    machine: &mut Machine,
+    journal: &mut Journal<D>,
+    context: &BlockContext,
+    natives: &N,
+    config: &ChainConfig,
+    block: &BlockInput,
+) {
+    if block.number == 0 {
+        return;
+    }
+    if block.timestamp == config.canyon_timestamp {
+        deploy_create2_deployer(journal);
+    }
+    if context.fork.has(Feature::HistoryStorage) {
+        let _ = system_call(machine, journal, context, natives, &HISTORY_STORAGE_ADDRESS, block.parent_hash.as_slice());
+    }
+    if let (true, Some(root)) = (context.fork.has(Feature::BeaconRoots), &block.parent_beacon_block_root) {
+        let _ = system_call(machine, journal, context, natives, &BEACON_ROOTS_ADDRESS, root.as_slice());
+    }
 }
 
 pub struct BlockExecutor<'a, D, N> {
@@ -275,7 +298,6 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         l1_info: Option<L1BlockInfo>,
     ) -> Result<BlockExecutor<'a, D, N>, TxError> {
         let context = block_context(config, block, l1_info)?;
-        let fork = context.fork;
         let spec = context.spec;
         let mut executor = BlockExecutor {
             room: Room::whole(&context),
@@ -293,34 +315,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             logs_bloom: [0u8; 256],
             lane: Lane::new(),
         };
-        if block.timestamp == config.canyon_timestamp && block.number != 0 {
-            deploy_create2_deployer(&mut executor.journal);
-        }
-        if fork.has(Feature::HistoryStorage) && block.number != 0 {
-            let _ = system_call(
-                &mut executor.machine,
-                &mut executor.journal,
-                &executor.context,
-                natives,
-                &HISTORY_STORAGE_ADDRESS,
-                block.parent_hash.as_slice(),
-            );
-        }
-        if fork.has(Feature::BeaconRoots) && block.number != 0 {
-            match &block.parent_beacon_block_root {
-                Some(root) => {
-                    let _ = system_call(
-                        &mut executor.machine,
-                        &mut executor.journal,
-                        &executor.context,
-                        natives,
-                        &BEACON_ROOTS_ADDRESS,
-                        root.as_slice(),
-                    );
-                }
-                None => {}
-            }
-        }
+        begin_block(&mut executor.machine, &mut executor.journal, &executor.context, natives, config, block);
         Ok(executor)
     }
 

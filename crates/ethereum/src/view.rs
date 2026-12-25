@@ -16,25 +16,35 @@ use sched::StateReader;
 use sched::Wait;
 use u256::U256;
 
-pub(crate) struct Codes {
+pub struct Codes {
     pub(crate) held: HashMap<B256, Rc<Bytecode>>,
     empty: Rc<Bytecode>,
 }
 
 impl Codes {
-    pub(crate) fn new() -> Codes {
+    pub fn new() -> Codes {
         Codes { held: HashMap::default(), empty: Rc::new(Bytecode::empty()) }
+    }
+
+    pub fn trim(&mut self, most_bytes: usize) {
+        let mut size = 0usize;
+        for code in self.held.values() {
+            size = size.saturating_add(code.len());
+        }
+        if size > most_bytes {
+            self.held.clear();
+        }
     }
 }
 
-pub(crate) struct UnitDb<'r, R> {
+pub struct UnitDb<'r, R> {
     reader: &'r R,
     codes: &'r mut Codes,
-    pub(crate) missing: u32,
+    pub missing: u32,
 }
 
 impl<'r, R: StateReader> UnitDb<'r, R> {
-    pub(crate) fn new(reader: &'r R, codes: &'r mut Codes) -> UnitDb<'r, R> {
+    pub fn new(reader: &'r R, codes: &'r mut Codes) -> UnitDb<'r, R> {
         UnitDb { reader, codes, missing: 0 }
     }
 

@@ -14,7 +14,9 @@ use crate::opcode::{build_table, OpInfo};
 use crate::precompile::{NativeCall, NativeSet, PrecompileResult, PrecompileSet, PrecompileStatus};
 use crate::errand::Errand;
 use crate::runahead::{Backdrop, Ghost};
+use crate::traced::{create_target, run_traced};
 use crate::types::{address_to_word, Address, Bytecode, Database, Env, ExitStatus, HaltReason, Spec, B256};
+use crate::watch::{Entered, Fault, FrameKind, Left, Unwatched, Watch};
 
 pub struct Message<'a> {
     pub caller: Address,
@@ -766,9 +768,21 @@ impl Machine {
         natives: &N,
         message: &Message,
     ) -> FrameResult {
+        self.transact_watched(journal, env, precompiles, natives, message, &mut Unwatched)
+    }
+
+    pub fn transact_watched<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        watch: &mut W,
+    ) -> FrameResult {
         if self.spec.amsterdam {
             let opening = Opening { state_gas: 0, authorizations: &[] };
-            let result = self.open(journal, env, precompiles, natives, message, &opening, &Known(None));
+            let result = self.open_watched(journal, env, precompiles, natives, message, &opening, &Known(None), watch);
             journal.bury();
             return result;
         }
@@ -813,7 +827,13 @@ impl Machine {
                     return_len: 0,
                     founds: false,
                 };
-                self.begin_call(journal, env, precompiles, natives, &parent, &request)
+                let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+                let begin = self.begin_call(journal, env, precompiles, natives, &parent, &request);
+                if W::FRAMES {
+                    let native = precompiles.contains(&to) || natives.contains(&to);
+                    self.tell_call(watch, journal, &parent, &request, native, logs, &begin);
+                }
+                begin
             }
             None => {
                 let request = CreateRequest {
@@ -823,12 +843,18 @@ impl Machine {
                     initcode_len: message.input.len(),
                     salt: None,
                 };
-                self.begin_create(journal, &parent, &request)
+                let target = if W::FRAMES { create_address(&message.caller, journal.nonce(caller_account)) } else { [0u8; 20] };
+                let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+                let begin = self.begin_create(journal, &parent, &request);
+                if W::FRAMES {
+                    self.tell_create(watch, journal, &parent, &request, target, message.gas_limit, logs, &begin);
+                }
+                begin
             }
         };
         let outcome = match begin {
             Begin::Finished(outcome) => outcome,
-            Begin::Started => self.drive(journal, env, precompiles, natives),
+            Begin::Started => self.drive(journal, env, precompiles, natives, watch),
             Begin::Broke | Begin::Astray => dropped(),
         };
         self.result(journal, outcome)
@@ -843,6 +869,20 @@ impl Machine {
         message: &Message,
         opening: &Opening,
         recoverer: &R,
+    ) -> FrameResult {
+        self.open_watched(journal, env, precompiles, natives, message, opening, recoverer, &mut Unwatched)
+    }
+
+    pub fn open_watched<D: Database, P: PrecompileSet, N: NativeSet, R: RecoverAuthority, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        opening: &Opening,
+        recoverer: &R,
+        watch: &mut W,
     ) -> FrameResult {
         self.clear(message.input);
         let (caller, _) = journal.warm_address(&message.caller);
@@ -861,14 +901,14 @@ impl Machine {
             true => {
                 kept = meter.reserve.spilled;
                 meter.reserve = Reserve::of(meter.reserve.left);
-                self.dispatch(journal, env, precompiles, natives, message, caller, &target, &mut meter)
+                self.dispatch(journal, env, precompiles, natives, message, caller, &target, &mut meter, watch)
             }
             false => Err(HaltReason::OutOfGas),
         };
         let mut outcome = match begin {
             Ok(Begin::Started) => {
                 self.frames[0].put_meter(meter);
-                self.drive(journal, env, precompiles, natives)
+                self.drive(journal, env, precompiles, natives, watch)
             }
             Ok(Begin::Finished(outcome)) => {
                 let after = Meter { gas: outcome.gas_left, reserve: meter.reserve };
@@ -886,6 +926,9 @@ impl Machine {
             Err(reason) => {
                 journal.revert(start);
                 kept = 0;
+                if W::FRAMES {
+                    self.tell_refused(watch, journal, message, &target, &meter, reason);
+                }
                 Outcome { status: ExitStatus::Halt(reason), reserve: Reserve::of(opening.state_gas), ..dropped() }
             }
         };
@@ -899,7 +942,7 @@ impl Machine {
         result
     }
 
-    fn dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn dispatch<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -909,6 +952,7 @@ impl Machine {
         caller: usize,
         target: &Address,
         meter: &mut Meter,
+        watch: &mut W,
     ) -> Result<Begin, HaltReason> {
         let _ = journal.warm_address(&env.block.coinbase);
         let (account, _) = journal.warm_address(target);
@@ -938,7 +982,13 @@ impl Machine {
                 return Ok(Begin::Astray);
             }
             let initcode = Rc::new(Bytecode::new(message.input));
+            let logs = if W::FRAMES { journal.logs().len() } else { 0 };
             self.launch(journal, &parent, initcode, *target, account, message.value, meter.gas, false);
+            if W::FRAMES {
+                let request =
+                    CreateRequest { gas_limit: meter.gas, value: message.value, initcode_offset: 0, initcode_len: message.input.len(), salt: None };
+                self.tell_create(watch, journal, &parent, &request, *target, meter.gas, logs, &Begin::Started);
+            }
             return Ok(Begin::Started);
         }
         let mut code_address = *target;
@@ -962,7 +1012,13 @@ impl Machine {
             return_len: 0,
             founds: false,
         };
-        Ok(self.begin_call(journal, env, precompiles, natives, &parent, &request))
+        let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+        let begin = self.begin_call(journal, env, precompiles, natives, &parent, &request);
+        if W::FRAMES {
+            let native = precompiles.contains(target);
+            self.tell_call(watch, journal, &parent, &request, native, logs, &begin);
+        }
+        Ok(begin)
     }
 
     pub fn scout<D: Database, P: PrecompileSet, N: NativeSet>(
@@ -1001,7 +1057,7 @@ impl Machine {
         };
         match self.begin_call(journal, env, precompiles, natives, &parent, &request) {
             Begin::Finished(outcome) => outcome.status,
-            Begin::Started => self.drive(journal, env, precompiles, natives).status,
+            Begin::Started => self.drive(journal, env, precompiles, natives, &mut Unwatched).status,
             Begin::Broke | Begin::Astray => dropped().status,
         }
     }
@@ -1015,8 +1071,188 @@ impl Machine {
         self.memory.extend_from_slice(input);
     }
 
-    fn close<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, step: &Step) -> Option<Outcome> {
+    fn tell_call<D: Database, W: Watch>(
+        &self,
+        watch: &mut W,
+        journal: &mut Journal<D>,
+        parent: &Parent,
+        request: &CallRequest,
+        native: bool,
+        logs: usize,
+        begin: &Begin,
+    ) {
+        let kind = match request.kind {
+            CallKind::Call => FrameKind::Call,
+            CallKind::CallCode => FrameKind::CallCode,
+            CallKind::DelegateCall => FrameKind::DelegateCall,
+            CallKind::StaticCall => FrameKind::StaticCall,
+        };
+        let entered = Entered {
+            kind,
+            depth: parent.child_depth,
+            from: parent.address,
+            to: request.target,
+            input: &self.memory[request.input_offset..request.input_offset + request.input_len],
+            value: if request.kind == CallKind::DelegateCall { parent.value } else { request.value },
+            gas: request.gas_limit,
+            state_gas: parent.state_gas,
+            native,
+            logs,
+        };
+        watch.enter(journal, &entered);
+        if let Begin::Finished(outcome) = begin {
+            self.tell_left(watch, journal, parent.child_depth, outcome, None, false);
+        }
+    }
+
+    fn tell_create<D: Database, W: Watch>(
+        &self,
+        watch: &mut W,
+        journal: &mut Journal<D>,
+        parent: &Parent,
+        request: &CreateRequest,
+        target: Address,
+        gas: u64,
+        logs: usize,
+        begin: &Begin,
+    ) {
+        let entered = Entered {
+            kind: if request.salt.is_some() { FrameKind::Create2 } else { FrameKind::Create },
+            depth: parent.child_depth,
+            from: parent.address,
+            to: target,
+            input: &self.memory[request.initcode_offset..request.initcode_offset + request.initcode_len],
+            value: request.value,
+            gas,
+            state_gas: parent.state_gas,
+            native: false,
+            logs,
+        };
+        watch.enter(journal, &entered);
+        if let Begin::Finished(outcome) = begin {
+            self.tell_left(watch, journal, parent.child_depth, outcome, None, false);
+        }
+    }
+
+    fn tell_created<D: Database, W: Watch>(
+        &self,
+        watch: &mut W,
+        journal: &mut Journal<D>,
+        at: usize,
+        request: &CreateRequest,
+        target: Address,
+        logs: usize,
+        before: &Meter,
+        begin: &Begin,
+    ) {
+        let frame = &self.frames[at];
+        let mut gas = request.gas_limit;
+        if self.spec.amsterdam {
+            match begin {
+                Begin::Broke | Begin::Astray => return,
+                Begin::Finished(Outcome { status: ExitStatus::Halt(HaltReason::CreateCollision), .. }) | Begin::Started => {}
+                Begin::Finished(_) => return,
+            }
+            let after = frame.meter();
+            gas = (before.gas - after.gas).saturating_sub(after.reserve.spilled.saturating_sub(before.reserve.spilled));
+        }
+        self.tell_create(watch, journal, &parent_of(frame), request, target, gas, logs, begin);
+    }
+
+    fn tell_refused<D: Database, W: Watch>(
+        &self,
+        watch: &mut W,
+        journal: &mut Journal<D>,
+        message: &Message,
+        target: &Address,
+        meter: &Meter,
+        reason: HaltReason,
+    ) {
+        let entered = Entered {
+            kind: if message.to.is_none() { FrameKind::Create } else { FrameKind::Call },
+            depth: 0,
+            from: message.caller,
+            to: *target,
+            input: message.input,
+            value: message.value,
+            gas: meter.gas,
+            state_gas: meter.reserve.left,
+            native: false,
+            logs: journal.logs().len(),
+        };
+        watch.enter(journal, &entered);
+        let outcome = Outcome { status: ExitStatus::Halt(reason), ..dropped() };
+        self.tell_left(watch, journal, 0, &outcome, None, false);
+    }
+
+    fn tell_left<D: Database, W: Watch>(
+        &self,
+        watch: &mut W,
+        journal: &mut Journal<D>,
+        depth: usize,
+        outcome: &Outcome,
+        verdict: Option<Fault>,
+        may_end_itself: bool,
+    ) {
+        let fault = match (outcome.status, verdict) {
+            (ExitStatus::Halt(_), Some(fault)) => Some(fault),
+            (ExitStatus::Halt(reason), None) => Some(match reason {
+                HaltReason::OutOfGas => Fault::OutOfGas,
+                HaltReason::CallDepth => Fault::CallDepth,
+                HaltReason::InsufficientBalance => Fault::InsufficientBalance,
+                HaltReason::NonceOverflow => Fault::NonceOverflow,
+                HaltReason::CreateCollision => Fault::Collision,
+                HaltReason::PrecompileFailure => Fault::Precompile,
+                reason => Fault::Halt(reason),
+            }),
+            _ => None,
+        };
+        let deployed = match outcome.created {
+            Some(address) => {
+                let account = journal.load_account(&address);
+                Some(journal.code(account))
+            }
+            None => None,
+        };
+        let output = match &deployed {
+            Some(code) => code.bytes(),
+            None => self.return_data.as_slice(),
+        };
+        let left = Left { depth, output, gas: outcome.gas_left, reserve: outcome.reserve, status: outcome.status, fault, may_end_itself };
+        watch.leave(journal, &left);
+    }
+
+    fn verdict(&self, at: usize, step: &Step, fault: Option<Fault>) -> Option<Fault> {
+        let (offset, len) = match step {
+            Step::Halt(reason) => return Some(fault.unwrap_or(Fault::Halt(*reason))),
+            Step::Return { offset, len } if self.frames[at].is_create => (*offset, *len),
+            _ => return None,
+        };
+        if len > 0 && self.memory[offset] == 0xef {
+            return Some(Fault::CodePrefix);
+        }
+        let deposit = if self.spec.amsterdam { 0 } else { CODE_DEPOSIT_BYTE * (len as u64) };
+        if len > self.spec.max_code_size && deposit <= self.frames[at].gas {
+            return Some(Fault::CodeSize { size: len as u64, limit: self.spec.max_code_size as u64 });
+        }
+        Some(Fault::CodeDeposit)
+    }
+
+    fn close<D: Database, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        at: usize,
+        step: &Step,
+        watch: &mut W,
+        fault: Option<Fault>,
+    ) -> Option<Outcome> {
+        let verdict = if W::FRAMES { self.verdict(at, step, fault) } else { None };
         let outcome = self.finish(journal, at, step);
+        if W::FRAMES {
+            let frame = &self.frames[at];
+            let may_end_itself = matches!(step, Step::Stop) && frame.pc > 0 && frame.pc <= frame.code.len() && frame.code.bytes()[frame.pc - 1] == 0xff;
+            self.tell_left(watch, journal, frame.depth, &outcome, verdict, may_end_itself);
+        }
         if at == 0 {
             return Some(outcome);
         }
@@ -1027,14 +1263,16 @@ impl Machine {
         None
     }
 
-    fn drive<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn drive<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
         precompiles: &P,
         natives: &N,
+        watch: &mut W,
     ) -> Outcome {
         let mut learning = false;
+        let mut fault = None;
         loop {
             let at = self.open - 1;
             let (parents, rest) = self.frames.split_at_mut(at);
@@ -1047,7 +1285,24 @@ impl Machine {
             let mut backdrop = Backdrop { parents, below: words(below), ghost: &mut self.ghost, stalled: learning };
             let step = match room(rest) {
                 Some(room) => {
-                    if learning {
+                    if W::STEPS {
+                        let (step, reason) = run_traced(
+                            current,
+                            room,
+                            &mut self.memory,
+                            self.return_data.as_slice(),
+                            journal,
+                            env,
+                            &self.spec,
+                            &self.table,
+                            precompiles,
+                            natives,
+                            &mut backdrop,
+                            watch,
+                        );
+                        fault = reason;
+                        step
+                    } else if learning {
                         run::<D, P, N, true>(
                             current,
                             room,
@@ -1087,7 +1342,14 @@ impl Machine {
                 Step::Resume => {}
                 Step::Call(request) => {
                     let parent = parent_of(&self.frames[at]);
-                    match self.begin_call(journal, env, precompiles, natives, &parent, request) {
+                    let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+                    let begin = self.begin_call(journal, env, precompiles, natives, &parent, request);
+                    if W::FRAMES {
+                        let native =
+                            precompiles.contains(&request.target) || (!self.spec.amsterdam && natives.contains(&request.target));
+                        self.tell_call(watch, journal, &parent, request, native, logs, &begin);
+                    }
+                    match begin {
                         Begin::Finished(outcome) => {
                             self.deliver(at, false, request.return_offset, request.return_len, request.founds, &outcome);
                         }
@@ -1099,17 +1361,26 @@ impl Machine {
                     }
                 }
                 Step::Create(request) => {
+                    let mut told = None;
+                    if W::FRAMES {
+                        let frame = &self.frames[at];
+                        let target = create_target(&frame.address, journal.nonce(frame.account), request, &self.memory);
+                        told = Some((target, journal.logs().len(), frame.meter()));
+                    }
                     let begin = if self.spec.amsterdam {
                         self.begin_create_amsterdam(journal, at, request)
                     } else {
                         let parent = parent_of(&self.frames[at]);
                         self.begin_create(journal, &parent, request)
                     };
+                    if let Some((target, logs, before)) = told {
+                        self.tell_created(watch, journal, at, request, target, logs, &before, &begin);
+                    }
                     match begin {
                         Begin::Finished(outcome) => self.deliver(at, true, 0, 0, false, &outcome),
                         Begin::Started => {}
                         Begin::Broke => {
-                            if let Some(outcome) = self.close(journal, at, &Step::Halt(HaltReason::OutOfGas)) {
+                            if let Some(outcome) = self.close(journal, at, &Step::Halt(HaltReason::OutOfGas), watch, Some(Fault::OutOfGas)) {
                                 return outcome;
                             }
                         }
@@ -1124,7 +1395,7 @@ impl Machine {
                     return dropped();
                 }
                 finished => {
-                    if let Some(outcome) = self.close(journal, at, finished) {
+                    if let Some(outcome) = self.close(journal, at, finished, watch, fault) {
                         return outcome;
                     }
                 }

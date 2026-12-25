@@ -170,18 +170,18 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Ahead<D> for Behind<'a
     }
 }
 
-struct Around<'a, 'b, D, P, N, const LEARN: bool> {
-    frame: &'a mut Frame,
-    code: &'a Bytecode,
-    return_data: &'a [u8],
-    journal: &'a mut Journal<D>,
-    env: &'a Env,
-    spec: &'a Spec,
-    table: &'a [OpInfo; 256],
-    precompiles: &'a P,
-    natives: &'a N,
-    backdrop: &'a mut Backdrop<'b>,
-    way: Step,
+pub(crate) struct Around<'a, 'b, D, P, N, const LEARN: bool> {
+    pub(crate) frame: &'a mut Frame,
+    pub(crate) code: &'a Bytecode,
+    pub(crate) return_data: &'a [u8],
+    pub(crate) journal: &'a mut Journal<D>,
+    pub(crate) env: &'a Env,
+    pub(crate) spec: &'a Spec,
+    pub(crate) table: &'a [OpInfo; 256],
+    pub(crate) precompiles: &'a P,
+    pub(crate) natives: &'a N,
+    pub(crate) backdrop: &'a mut Backdrop<'b>,
+    pub(crate) way: Step,
 }
 
 impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Outside for Around<'a, 'b, D, P, N, LEARN> {

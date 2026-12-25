@@ -8,6 +8,9 @@ use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
 use evm::PrecompileSet;
+use evm::Watch;
+
+use crate::watching::Watched;
 
 pub(crate) trait Engine {
     ghost does: { specs.Spec → specs.Run } = { λ _ _ _ _ _ _ _. ⊤ };
@@ -41,5 +44,18 @@ impl Engine for Machine {
         message: &Message,
     ) -> FrameResult {
         self.transact(journal, env, precompiles, natives, message)
+    }
+}
+
+impl<'a, W: Watch> Engine for Watched<'a, W> {
+    fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+    ) -> FrameResult {
+        self.machine.transact_watched(journal, env, precompiles, natives, message, self.watch)
     }
 }

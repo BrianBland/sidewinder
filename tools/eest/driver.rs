@@ -1,7 +1,9 @@
+mod steps;
+
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use eest::{decode_fixture_file, explain_state, run_post_by, ForkName, PostEntry, StateTest, Way};
+use eest::{decode_fixture_file, explain_state, run_post_by, watch_post, ForkName, PostEntry, StateTest, Way};
 use evm::NoNatives;
 use forge::{Compiled, Engine};
 
@@ -14,8 +16,14 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn run_one(way: Way, test: &StateTest, post: &PostEntry, explain: bool, haze: u64, engine: Option<&'static Engine>) -> (bool, String) {
+fn run_one(way: Way, test: &StateTest, post: &PostEntry, explain: bool, haze: u64, engine: Option<&'static Engine>, steps: Option<&str>) -> (bool, String) {
     let outcome = match engine {
+        _ if steps.is_some() => {
+            let mut watch = steps::Steps::new();
+            let outcome = watch_post(test, post, &NoNatives, &mut watch);
+            watch.append(steps.unwrap_or(""), &outcome.state_root);
+            outcome
+        }
         Some(engine) => run_post_by(way, test, post, haze, &Compiled { inner: NoNatives, engine: Some(engine) }),
         None => run_post_by(way, test, post, haze, &NoNatives),
     };
@@ -54,6 +62,7 @@ fn main() {
     let mut way = Way::Direct;
     let mut engine: Option<&'static Engine> = None;
     let mut only: Option<String> = None;
+    let mut steps: Option<String> = None;
     let mut fork_filter: Option<ForkName> = None;
     let mut files: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -67,11 +76,14 @@ fn main() {
                 Some("direct") => Way::Direct,
                 Some("absolute") => Way::Absolute,
                 Some("committed") => Way::Committed,
-                other => panic!("--way {other:?}: not one of direct, absolute, committed"),
+                Some("traced") => Way::Traced,
+                other => panic!("--way {other:?}: not one of direct, absolute, committed, traced"),
             };
         } else if arg == "--jit" {
             let threshold = args.next().and_then(|text| text.parse().ok()).unwrap();
             engine = Engine::new(512 << 20, threshold).map(|engine| &*Box::leak(Box::new(engine)));
+        } else if arg == "--steps" {
+            steps = args.next();
         } else if arg == "--only" {
             only = args.next();
         } else if arg == "--fork" {
@@ -126,7 +138,7 @@ fn main() {
                         continue;
                     }
                 }
-                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(way, test, post, explain, haze, engine)));
+                let attempt = catch_unwind(AssertUnwindSafe(|| run_one(way, test, post, explain, haze, engine, steps.as_deref())));
                 let (passed, detail) = match attempt {
                     Ok(found) => found,
                     Err(payload) => {

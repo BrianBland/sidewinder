@@ -20,6 +20,7 @@ mod simulate;
 mod speculative;
 mod transaction;
 mod validity;
+mod watching;
 
 #[cfg(test)]
 mod amsterdam_tests;
@@ -39,7 +40,7 @@ pub use gas::GasUse;
 pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPLOYER_CODE_HASH};
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
 pub use roll::{Prepared, Roll, Senders};
-pub use simulate::{Estimate, Simulated, Simulation, Simulator, TRANSFER_GAS};
+pub use simulate::{most_call_gas, Estimate, Kept, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use folding::{fold_symbols, same_address};
 pub use holding::{account_read_holds, blank, guard_holds, guards_hold, has_code, reads_hold};
 pub use capturing::capture_writes;
@@ -51,3 +52,4 @@ pub use transaction::{
     SignatureRecoverer, TxError, TxOutcome,
     DEPOSIT_RECEIPT_VERSION, TX_GAS_LIMIT_CAP,
 };
+pub use watching::{open_base_block, run_unit, written, Driver, Watched};

@@ -7,7 +7,6 @@ use evm::ExitStatus;
 use evm::Fork;
 use evm::IntrinsicGas;
 use evm::Journal;
-use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
 use evm::Opening;
@@ -32,7 +31,7 @@ use crate::listing::apply_authorizations;
 use crate::listing::warm_access_list;
 use crate::paying::settle_gas;
 use crate::transaction::BlockContext;
-use crate::transaction::SignatureRecoverer;
+use crate::watching::Driver;
 use crate::transaction::TxOutcome;
 use crate::transaction::TX_GAS_LIMIT_CAP;
 use crate::validity::sender_fault;
@@ -163,8 +162,8 @@ pub fn most_cost(tx: &Transaction) -> Option<U256> {
     Some(compute_required(blobs, U256::ZERO, tx.max_fee_per_gas, tx.gas_limit, tx.value)?.required)
 }
 
-pub fn execute_ethereum<D: Database, N: NativeSet>(
-    machine: &mut Machine,
+pub fn execute_ethereum<M: Driver, D: Database, N: NativeSet>(
+    machine: &mut M,
     journal: &mut Journal<D>,
     context: &BlockContext,
     natives: &N,
@@ -209,12 +208,13 @@ pub fn execute_ethereum<D: Database, N: NativeSet>(
         message.gas_limit = grant.execution;
         let authorizations = authorizations_of(tx);
         let opening = Opening { state_gas: grant.state, authorizations: authorizations.as_slice() };
-        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening, &SignatureRecoverer);
+        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening);
         let gas = settle(tx.gas_limit, intrinsic.floor, result.gas_left, result.state_gas_left, result.state_gas_used, result.gas_refund);
         (result, gas)
     } else {
         warm_access_list(journal, tx);
         let given_back = if tx.tx_type == TxType::Eip7702 { apply_authorizations(journal, context.chain_id, tx) } else { 0 };
+        machine.granted(given_back as i64);
         let result = machine.transact(journal, &env, &context.precompiles, natives, &message);
         let refund = given_back as i64 + if result.status == ExitStatus::Success { result.gas_refund } else { 0 };
         let gas = GasUse::plain(settle_gas(tx.gas_limit, result.gas_left, refund, intrinsic.floor));

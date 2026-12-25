@@ -7,14 +7,19 @@ use evm::Env;
 use evm::ExitStatus;
 use evm::HaltReason;
 use evm::Journal;
+use evm::Log;
 use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
 use evm::Opening;
 use evm::TxEnv;
+use evm::Unwatched;
+use evm::Watch;
+use evm::B256;
 use gas::amsterdam_intrinsic;
 use gas::grant;
 use gas::settle;
+use gas::GasUse;
 use gas::Shape;
 use gas::TX_MAX_TOTAL_GAS;
 use precompiles::BasePrecompiles;
@@ -29,6 +34,9 @@ use crate::transaction::SignatureRecoverer;
 use crate::transaction::TxError;
 use crate::transaction::TX_GAS_LIMIT_CAP;
 
+use crate::speculative::AccountWrite;
+use crate::watching::written;
+
 const CALL_STIPEND: u64 = 2_300;
 
 pub struct Simulation {
@@ -37,6 +45,16 @@ pub struct Simulation {
     pub value: U256,
     pub input: Vec<u8>,
     pub gas_price: U256,
+}
+
+#[derive(Default)]
+pub struct Kept {
+    pub success: bool,
+    pub gas: GasUse,
+    pub output: Vec<u8>,
+    pub logs: Vec<Log>,
+    pub writes: Vec<AccountWrite>,
+    pub codes: Vec<(B256, Vec<u8>)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -74,6 +92,17 @@ fn charged(gas_limit: u64, gas_left: u64, refund_counter: i64, floor: u64) -> (u
     }
 }
 
+pub fn most_call_gas(context: &BlockContext) -> u64 {
+    let limit = context.block.gas_limit;
+    if context.spec.eip7825_tx_gas_cap && limit > TX_GAS_LIMIT_CAP {
+        TX_GAS_LIMIT_CAP
+    } else if context.spec.amsterdam && limit > TX_MAX_TOTAL_GAS {
+        TX_MAX_TOTAL_GAS
+    } else {
+        limit
+    }
+}
+
 impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     pub fn new(config: &ChainConfig, db: D, natives: &'a N, block: BlockEnv) -> Result<Simulator<'a, D, N>, TxError> {
         let fork = config.fork_at(block.timestamp);
@@ -100,33 +129,74 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     }
 
     pub fn gas_cap(&self) -> u64 {
-        let limit = self.context.block.gas_limit;
-        if self.context.spec.eip7825_tx_gas_cap && limit > TX_GAS_LIMIT_CAP {
-            TX_GAS_LIMIT_CAP
-        } else if self.context.spec.amsterdam && limit > TX_MAX_TOTAL_GAS {
-            TX_MAX_TOTAL_GAS
-        } else {
-            limit
-        }
+        most_call_gas(&self.context)
     }
 
     pub fn run(&mut self, call: &Simulation, gas_limit: u64) -> Result<Simulated, TxError> {
-        self.execute(call, gas_limit, &[], None)
+        self.execute(call, gas_limit, &[], None, &mut Unwatched, None)
+    }
+
+    pub fn journal(&mut self) -> &mut Journal<D> {
+        &mut self.journal
+    }
+
+    pub fn run_kept<W: Watch>(&mut self, call: &Simulation, gas_limit: u64, list: &[(Address, Vec<U256>)], watch: &mut W) -> Result<Kept, TxError> {
+        let mut kept = Kept::default();
+        let ran = self.execute(call, gas_limit, &[], None, watch, Some((list, &mut kept)))?;
+        match ran {
+            Simulated::Success { output, .. } => {
+                kept.success = true;
+                kept.output = output;
+            }
+            Simulated::Revert { output, .. } => kept.output = output,
+            Simulated::Halt { .. } => {}
+        }
+        Ok(kept)
+    }
+
+    fn keep(&mut self, call: &Simulation, gas_limit: u64, sender: usize, gas: GasUse, kept: &mut Kept) {
+        let base_fee = self.context.block.basefee;
+        let unspent = call.gas_price.mul_u64(gas_limit - gas.charged).0;
+        self.journal.credit(sender, unspent);
+        if base_fee.lt(call.gas_price) {
+            let coinbase = self.journal.load_account(&self.context.block.coinbase);
+            self.journal.credit(coinbase, call.gas_price.sub(base_fee).mul_u64(gas.charged).0);
+        }
+        kept.gas = gas;
+        kept.logs = self.journal.take_logs();
+        self.journal.end_tx();
+        let (writes, codes) = written(&self.journal);
+        kept.writes = writes;
+        kept.codes = codes;
     }
 
     pub fn run_assuming(&mut self, call: &Simulation, gas_limit: u64, assume: &[(Address, U256, U256)], writes: &mut Vec<(Address, U256, U256, U256)>) -> Result<Simulated, TxError> {
-        self.execute(call, gas_limit, assume, Some(writes))
+        self.execute(call, gas_limit, assume, Some(writes), &mut Unwatched, None)
     }
 
-    fn execute(&mut self, call: &Simulation, gas_limit: u64, assume: &[(Address, U256, U256)], writes: Option<&mut Vec<(Address, U256, U256, U256)>>) -> Result<Simulated, TxError> {
+    fn execute<W: Watch>(
+        &mut self,
+        call: &Simulation,
+        gas_limit: u64,
+        assume: &[(Address, U256, U256)],
+        writes: Option<&mut Vec<(Address, U256, U256, U256)>>,
+        watch: &mut W,
+        kept: Option<(&[(Address, Vec<U256>)], &mut Kept)>,
+    ) -> Result<Simulated, TxError> {
         let input = call.input.as_slice();
         let create = call.to.is_none();
         let amsterdam = self.context.spec.amsterdam;
+        let list: &[(Address, Vec<U256>)] = match &kept {
+            Some((list, _)) => list,
+            None => &[],
+        };
+        let addresses = list.len() as u64;
+        let slots = list.iter().map(|(_, keys)| keys.len() as u64).sum();
         let intrinsic = if amsterdam {
-            let shape = Shape { is_create: create, to_self: call.to == Some(call.from), moves_value: !call.value.is_zero(), addresses: 0, slots: 0, authorizations: 0 };
+            let shape = Shape { is_create: create, to_self: call.to == Some(call.from), moves_value: !call.value.is_zero(), addresses, slots, authorizations: 0 };
             amsterdam_intrinsic(input, &shape)
         } else {
-            intrinsic_gas(&self.context.spec, input, create, 0, 0, 0)
+            intrinsic_gas(&self.context.spec, input, create, addresses, slots, 0)
         };
         if gas_limit < intrinsic.standard || gas_limit < intrinsic.floor {
             return Err(TxError::IntrinsicGasAboveLimit);
@@ -165,6 +235,16 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         if !create {
             self.journal.set_nonce(sender, nonce + 1);
         }
+        for (address, keys) in list.iter() {
+            let _ = self.journal.warm_address(address);
+            for key in keys.iter() {
+                if amsterdam {
+                    self.journal.list_slot(address, *key);
+                } else {
+                    self.journal.warm_slot(address, *key);
+                }
+            }
+        }
         let env = Env {
             chain_id: self.context.chain_id,
             block: self.context.block.clone(),
@@ -175,9 +255,9 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
             let grant = grant(gas_limit, intrinsic.standard);
             message.gas_limit = grant.execution;
             let opening = Opening { state_gas: grant.state, authorizations: &[] };
-            self.machine.open(&mut self.journal, &env, &self.context.precompiles, self.natives, &message, &opening, &SignatureRecoverer)
+            self.machine.open_watched(&mut self.journal, &env, &self.context.precompiles, self.natives, &message, &opening, &SignatureRecoverer, watch)
         } else {
-            self.machine.transact(&mut self.journal, &env, &self.context.precompiles, self.natives, &message)
+            self.machine.transact_watched(&mut self.journal, &env, &self.context.precompiles, self.natives, &message, watch)
         };
         let spent = |refund: i64| {
             if amsterdam {
@@ -191,8 +271,19 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         if let Some(writes) = writes {
             self.journal.written_since(own, writes);
         }
-        self.journal.revert(start);
-        self.journal.end_tx();
+        if let Some((_, kept)) = kept {
+            let refund = if result.status == ExitStatus::Success { result.gas_refund } else { 0 };
+            let gas = if amsterdam {
+                watch.settled(result.gas_left + result.state_gas_left, result.gas_refund);
+                settle(gas_limit, intrinsic.floor, result.gas_left, result.state_gas_left, result.state_gas_used, result.gas_refund)
+            } else {
+                GasUse::plain(charged(gas_limit, result.gas_left, refund, intrinsic.floor).0)
+            };
+            self.keep(call, gas_limit, sender, gas, kept);
+        } else {
+            self.journal.revert(start);
+            self.journal.end_tx();
+        }
         Ok(match result.status {
             ExitStatus::Success => {
                 let (gas_used, refund) = spent(result.gas_refund);

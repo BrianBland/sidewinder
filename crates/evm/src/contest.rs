@@ -6,7 +6,8 @@ use crate::interpreter::{Choice, CHOICE};
 use crate::precompile::{IdentityOnly, NoNatives};
 use crate::types::{AccountInfo, Address, BlockEnv, Bytecode, Database, Env, Glimpse, Spec, TxEnv, Vision, B256};
 use crate::amsterdam_tests::Nobody;
-use crate::{InMemoryDb, Journal, Machine, Message, Opening};
+use crate::watch_tests::traced_apart;
+use crate::{InMemoryDb, Journal, Machine, Message, Opening, Unwatched, Watch};
 
 const WORLDS: usize = if cfg!(debug_assertions) { 1000 } else { 4000 };
 
@@ -162,6 +163,10 @@ pub fn env() -> Env {
 }
 
 pub fn run_case(case: &Case, mode: Choice, stall_pct: u64) -> Obs {
+    run_watched(case, mode, stall_pct, &mut Unwatched)
+}
+
+pub fn run_watched<W: Watch>(case: &Case, mode: Choice, stall_pct: u64, watch: &mut W) -> Obs {
     let db = StallDb { inner: build_db(case), stall_pct, seed: 0x5eed };
     let env = env();
     let pre = IdentityOnly { warm_low_addresses: 9, warm_p256: false };
@@ -174,11 +179,11 @@ pub fn run_case(case: &Case, mode: Choice, stall_pct: u64) -> Obs {
     let res = if case.spec.amsterdam {
         journal.record_touches(true);
         let opening = Opening { state_gas: case.state_gas, authorizations: &[] };
-        let res = machine.open(&mut journal, &env, &pre, &NoNatives, &msg, &opening, &Nobody);
+        let res = machine.open_watched(&mut journal, &env, &pre, &NoNatives, &msg, &opening, &Nobody, watch);
         journal.bury();
         res
     } else {
-        machine.transact(&mut journal, &env, &pre, &NoNatives, &msg)
+        machine.transact_watched(&mut journal, &env, &pre, &NoNatives, &msg, watch)
     };
     CHOICE.set(Choice::Natural);
     let touches = format!("{:?}", journal.take_touches());
@@ -236,7 +241,7 @@ fn describe(case: &Case) -> String {
     s
 }
 
-fn first_diff(a: &Obs, b: &Obs) -> String {
+pub fn first_diff(a: &Obs, b: &Obs) -> String {
     let mut out = String::new();
     macro_rules! f {
         ($name:ident) => {
@@ -278,6 +283,9 @@ pub fn check_case(case: &Case, with_stalls: bool) -> Vec<String> {
         if got != reference {
             bad.push(format!("{}\n{}", name, first_diff(&reference, &got)));
         }
+    }
+    if let Some(told) = traced_apart(case, &reference) {
+        bad.push(format!("traced\n{told}"));
     }
     bad
 }

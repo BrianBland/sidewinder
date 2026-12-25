@@ -199,8 +199,8 @@ fn state_gas_comes_back_when_a_frame_fails() {
 #[test]
 fn a_contract_that_ends_in_its_first_transaction_keeps_its_balance() {
     let born = create_address(&CALLER, 0);
-    let ends_itself = [0x60, 1, 0x60, 1, 0x55, 0x30, 0xff];
-    let ran = run(None, &ends_itself, &[], word(0), 7, (1_000_000, 0));
+    let may_end_itself = [0x60, 1, 0x60, 1, 0x55, 0x30, 0xff];
+    let ran = run(None, &may_end_itself, &[], word(0), 7, (1_000_000, 0));
     assert_eq!(ran.result.status, ExitStatus::Success);
     let left = ran.diff.accounts.iter().find(|account| account.address == born).unwrap();
     assert_eq!((left.info.balance, left.info.nonce, left.info.code_hash), (word(7), 0, crate::KECCAK_EMPTY));

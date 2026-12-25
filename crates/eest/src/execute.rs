@@ -1,11 +1,12 @@
 use u256::U256;
 
-use evm::{Address, BlockEnv, Journal, Log, Machine, NativeSet, Spec, B256};
-use executor::{BlockContext, BlockExecutor, GasUse, Room, TxError, GAS_PER_BLOB};
+use evm::{Address, BlockEnv, Journal, Log, Machine, NativeSet, Spec, Watch, B256};
+use executor::{BlockContext, BlockExecutor, GasUse, Room, TxError, Watched, GAS_PER_BLOB};
 
 use crate::fixture::{BlobSchedule, ForkName, PostEntry, StateTest, TxTemplate};
 use crate::root::{logs_hash, state_root};
 use crate::state::MemoryState;
+use crate::tally::Tally;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rejection {
@@ -275,6 +276,7 @@ pub enum Way {
     Direct,
     Absolute,
     Committed,
+    Traced,
 }
 
 pub fn block_context(test: &StateTest, fork: ForkName) -> (BlockContext, Room) {
@@ -318,6 +320,16 @@ fn unsigned(template: &TxTemplate, post: &PostEntry) -> Option<Vec<u8>> {
 }
 
 pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &PostEntry, natives: &N, way: Way) -> Result<Receipt, Rejection> {
+    if way != Way::Traced {
+        return execute_watched(state, test, post, natives, way, &mut evm::Unwatched);
+    }
+    let mut tally = Tally::default();
+    let done = execute_watched(state, test, post, natives, way, &mut tally);
+    assert!(tally.balanced());
+    done
+}
+
+fn execute_watched<N: NativeSet, W: Watch>(state: &mut MemoryState, test: &StateTest, post: &PostEntry, natives: &N, way: Way, watch: &mut W) -> Result<Receipt, Rejection> {
     let template = &test.transaction;
     let built = if post.tx_bytes.is_none() { unsigned(template, post) } else { None };
     let raw = match post.tx_bytes.as_ref().or(built.as_ref()) {
@@ -346,6 +358,15 @@ pub fn execute<N: NativeSet>(state: &mut MemoryState, test: &StateTest, post: &P
         Way::Direct => {
             let mut journal = Journal::new(taken);
             let done = executor::execute_ethereum(&mut machine, &mut journal, &context, natives, &tx, &sender, &room, true);
+            let diff = journal.finalize();
+            let mut settled = journal.into_db();
+            settled.apply(&diff);
+            (done.map(|(outcome, gas, _)| (outcome, gas)), settled)
+        }
+        Way::Traced => {
+            let mut journal = Journal::new(taken);
+            let mut driver = Watched { machine: &mut machine, watch };
+            let done = executor::execute_ethereum(&mut driver, &mut journal, &context, natives, &tx, &sender, &room, true);
             let diff = journal.finalize();
             let mut settled = journal.into_db();
             settled.apply(&diff);
@@ -393,6 +414,16 @@ pub fn run_post_by<N: NativeSet>(way: Way, test: &StateTest, post: &PostEntry, h
     let mut state = MemoryState::from_accounts(test.pre.as_slice());
     state.haze = haze;
     let result = execute(&mut state, test, post, natives, way);
+    judged(post, state, result)
+}
+
+pub fn watch_post<N: NativeSet, W: Watch>(test: &StateTest, post: &PostEntry, natives: &N, watch: &mut W) -> PostOutcome {
+    let mut state = MemoryState::from_accounts(test.pre.as_slice());
+    let result = execute_watched(&mut state, test, post, natives, Way::Traced, watch);
+    judged(post, state, result)
+}
+
+fn judged(post: &PostEntry, state: MemoryState, result: Result<Receipt, Rejection>) -> PostOutcome {
     let root = state_root(&state);
     let logs = match &result {
         Ok(receipt) => logs_hash(receipt.logs.as_slice()),

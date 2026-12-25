@@ -28,6 +28,7 @@ mod program;
 mod runahead;
 mod shade;
 mod touches;
+mod traced;
 #[cfg(all(
     not(any(feature = "rattle", debug_assertions)),
     target_arch = "x86_64",
@@ -41,6 +42,7 @@ mod looking;
 mod storing;
 mod answering;
 mod walk;
+mod watch;
 
 #[cfg(not(all(
     not(any(feature = "rattle", debug_assertions)),
@@ -71,6 +73,8 @@ mod runahead_tests;
 mod tests;
 #[cfg(test)]
 mod vectors;
+#[cfg(all(test, not(feature = "rattle")))]
+mod watch_tests;
 
 pub use amsterdam::{moves_of, FIRST_OUTER, OPERAND};
 pub use analysis::{Analysis, GAS_MASK as BLOCK_GAS_MASK, GROWTH_SHIFT as BLOCK_GROWTH_SHIFT, HEIGHT_MASK as BLOCK_HEIGHT_MASK, REQUIRED_SHIFT as BLOCK_REQUIRED_SHIFT};
@@ -94,3 +98,4 @@ pub use types::{
     address_to_word, delegation_of, word_to_address, AccountInfo, Address, BlockEnv, Bytecode, Database, Env, ExitStatus, Fork, FrozenCode, Glimpse,
     HaltReason, Log, Spec, TxEnv, Vision, VisionEnd, B256, KECCAK_EMPTY,
 };
+pub use watch::{Entered, Fault, FrameKind, Left, Metering, Sight, Stepped, Unwatched, Watch};
