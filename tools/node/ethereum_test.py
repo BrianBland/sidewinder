@@ -300,6 +300,14 @@ def refused_in(steps):
     return out
 
 
+def wait_until(holds, seconds=20):
+    deadline = time.time() + seconds
+    while not holds():
+        if time.time() > deadline:
+            raise AssertionError("it did not come to be in %d seconds" % seconds)
+        time.sleep(0.01)
+
+
 def line_of(test):
     blocks, refused = test["blocks"], refused_in(test["steps"])
     longest = []
@@ -476,8 +484,38 @@ class EthereumEndToEnd(unittest.TestCase):
             self.assertEqual(node.call("engine_newPayloadV4", answer["executionPayload"], [], ZERO, answer["executionRequests"])["status"], "VALID")
             other = walk.choose(way[0], attributes=wish)["result"]["payloadId"]
             self.assertNotEqual(other, told["payloadId"])
-            late = node.call("engine_getPayloadV5", other)["executionPayload"]
+            answer_late = node.call("engine_getPayloadV5", other)
+            late = answer_late["executionPayload"]
+            self.assertEqual(node.call("engine_newPayloadV4", late, [], ZERO, answer_late["executionRequests"])["status"], "VALID")
             self.assertEqual((late["parentHash"], late["timestamp"]), (walk.hashes[way[0]], wish["timestamp"]))
+            walk.hashes["built"] = answer["executionPayload"]["blockHash"]
+            self.assertEqual(walk.choose("built", "built", "built")["result"]["payloadStatus"]["status"], "VALID")
+            wish["timestamp"] = hex(int(payload["timestamp"], 16) + 9)
+            behind = walk.choose(way[0], "built", "built", attributes=wish)["result"]
+            self.assertEqual((behind["payloadStatus"]["status"], behind["payloadId"]), ("VALID", None))
+            self.assertEqual(self.head(node)["hash"], walk.hashes["built"])
+
+    def test_a_reorg_brings_a_transaction_back_into_the_pool_and_the_next_block(self):
+        test = next(test for _, test in self.tests if test["network"] == "Osaka")
+        way = line_of(test)
+        name = way[-1]
+        payload = test["blocks"][name]["payload"]["params"][0]
+        parent = test["blocks"][name]["parent"]
+        with Room(self.binary, test) as node:
+            walk = Walk(node, test)
+            for each in way:
+                self.assertEqual(walk.block(each)["result"]["status"], "VALID")
+                self.assertEqual(walk.choose(each)["result"]["payloadStatus"]["status"], "VALID")
+            pending = lambda: int(node.call("txpool_status", public=True)["pending"], 16)
+            self.assertEqual((pending(), len(payload["transactions"])), (0, 1))
+            wish = {"timestamp": payload["timestamp"], "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 20, "withdrawals": [], "parentBeaconBlockRoot": ZERO}
+            told = walk.choose(parent, attributes=wish)["result"]
+            self.assertEqual(told["payloadStatus"]["status"], "VALID")
+            wait_until(lambda: pending() == len(payload["transactions"]))
+            built = node.call("engine_getPayloadV5", told["payloadId"])["executionPayload"]
+            self.assertEqual(sorted(built["transactions"]), sorted(payload["transactions"]))
+            self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID")
+            wait_until(lambda: pending() == 0)
 
 
 if __name__ == "__main__":
