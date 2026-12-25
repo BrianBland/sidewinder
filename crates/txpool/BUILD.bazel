@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "txpool",
+    deps = [
+        "@rattle//library/std",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/gas",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/kzg",
+        "//crates/rlp",
+        "//crates/secp256k1",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "txpool_test",
+    size = "medium",
+    crate = ":txpool",
+)
