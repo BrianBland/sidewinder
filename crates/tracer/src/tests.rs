@@ -6,7 +6,7 @@ use sched::StateReader;
 use u256::U256;
 
 use crate::vectors::{cases, Case, COINBASE, OPTIONS, SENDER};
-use crate::{list_accesses, write_list, Bench, Call, Location, Pulse, Seeing, Seen, Steady, Tracer, Trouble, Versions};
+use crate::{list_accesses, write_list, Bench, Call, Location, Pulse, Seeing, Seen, Steady, Tracer, Trouble, Unit, Versions};
 
 const NOWHERE: Location = Location { block: None, transaction: None };
 
@@ -104,6 +104,11 @@ fn tracer_of(text: &str) -> Tracer {
 fn traced(case: &Case, tracer: &Tracer, most_bytes: usize) -> Result<Vec<u8>, Trouble> {
     let (context, world, simulation, list) = (context_of(case), world_of(case), simulation_of(case), list_of(case));
     let mut bench = Bench::new(&context, &NoNatives, &Steady, most_bytes);
+    if case.raw.len() > 2 {
+        let raw = bytes(case.raw);
+        let unit = Unit { tx: types::decode(&raw).unwrap(), sender: simulation.from, hash: [0; 32] };
+        return bench.trace(&world, &unit, tracer, 0, &NOWHERE).map(|(_, text)| text);
+    }
     let call = Call { call: &simulation, gas_limit: case.gas, list: &list };
     bench.trace_call(&world, &call, tracer, &NOWHERE).map(|(_, text)| text)
 }
@@ -274,7 +279,7 @@ fn a_late_trace_stops() {
 
 #[test]
 fn an_access_list_makes_a_second_run_find_nothing_new() {
-    for case in &cases() {
+    for case in cases().iter().filter(|case| case.raw.len() == 2) {
         let (context, world, simulation) = (context_of(case), world_of(case), simulation_of(case));
         let listed = list_accesses(&context, &world, &NoNatives, &Steady, &simulation, 1_000_000, &[]).unwrap();
         let again = list_accesses(&context, &world, &NoNatives, &Steady, &simulation, 1_000_000, &listed.list).unwrap();

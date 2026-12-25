@@ -5,6 +5,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -76,6 +77,24 @@ SETTER = code(5, 1, "SSTORE", 0, 2, "SSTORE", 7, 3, "SSTORE", 0, 3, "SSTORE", 4,
 PANIC = store(bytes.fromhex("4e487b71") + (0x11).to_bytes(32, "big")) + code(36, 0, "REVERT")
 LOGGER = code("0x" + "77" * 32, 0, "MSTORE", 9, 8, 32, 0, "LOG2")
 HASHER = call("STATICCALL", 2, given=(0, 40), taken=(0, 32))
+
+
+
+def cast(*words):
+    return subprocess.run(["cast", *words], check=True, capture_output=True, text=True).stdout.strip()
+
+
+KEY, OTHER_KEY = "0x" + "%064x" % 7, "0x" + "%064x" % 9
+AUTHORITY = cast("wallet", "address", KEY).lower()
+
+
+def delegation(target):
+    """The authorization as cast signs it, and the same as an argument of a call."""
+    signed = cast("wallet", "sign-auth", target, "--private-key", KEY, "--nonce", "0", "--chain", "1")
+    chain, address, nonce, parity, r, s = json.loads(cast("from-rlp", signed))
+    whole = lambda text: "0x" + (text[2:].lstrip("0") or "0")
+    return signed, {"chainId": whole(chain), "address": address, "nonce": whole(nonce), "yParity": whole(parity), "r": whole(r), "s": whole(s)}
+
 
 CASES = {
     "a plain transfer": ({}, {"to": A, "value": 5}),
@@ -149,6 +168,8 @@ CASES = {
     ),
     "a creation in Amsterdam that cannot pay for its account": ({A: account(50, 3, call("CALL", B, gas=30000) + code("STOP")), B: account(0, 1, code(0, 0, 0, "CREATE"))}, {"to": A, "fork": "Amsterdam"}),
     "a pairing that cannot be paid": ({A: account(0, 1, call("CALL", 15, gas=1000, given=(0, 384)) + call("CALL", 15, gas=1000, given=(0, 100)) + code(255, 28, "MSTORE8") + call("CALL", 5, gas=1000, given=(0, 96)) + code("STOP"))}, {"to": A}),
+    "a transaction that delegates an account and gets gas back": ({AUTHORITY: account(5, 0, s1=5), B: account(0, 1, code(0, 1, "SSTORE", "ADDRESS", "BALANCE", "STOP"))}, {"to": AUTHORITY, "input": "0x11223344", "delegate": B}),
+    "stores at the edge of a stipend": ({A: account(0, 1, call("CALL", B, gas=2306) + call("CALL", B, gas=2307) + code("STOP")), B: account(0, 1, code(1, 1, "SSTORE"), s1=1)}, {"to": A}),
     "four steps of 299 bytes": ({A: account(0, 1, code(0, 0, 0, 0, 0, 0, "STOP"))}, {"to": A, "gas": 121003}),
     "logs before, between and after calls": ({A: account(0, 1, LOGGER + call("CALL", B) + LOGGER + call("CALL", C) + call("CALL", B) + LOGGER + code("STOP")), B: account(0, 1, call("CALL", D) + LOGGER)}, {"to": A}),
     "a creation that looks at itself": ({}, {"input": "0x" + code("ADDRESS", "BALANCE", "STOP").hex(), "value": 3}),
@@ -165,7 +186,7 @@ def main():
     binary, work = sys.argv[1:3]
     nodes, lines = {}, []
     block = {"number": "0x10", "time": "0x3e8", "gasLimit": "0x1c9c380", "feeRecipient": COINBASE, "prevRandao": "0x" + "5a" * 32, "baseFeePerGas": "0x7", "blobBaseFee": "0x1"}
-    lines.append("pub struct Case {\n    pub name: &'static str,\n    pub fork: &'static str,\n    pub accounts: &'static str,\n    pub to: &'static str,\n    pub gas: u64,\n    pub gas_price: u64,\n    pub value: u64,\n    pub input: &'static str,\n    pub list: &'static str,\n    pub answers: [&'static str; 7],\n}\n")
+    lines.append("pub struct Case {\n    pub name: &'static str,\n    pub fork: &'static str,\n    pub accounts: &'static str,\n    pub to: &'static str,\n    pub gas: u64,\n    pub gas_price: u64,\n    pub value: u64,\n    pub input: &'static str,\n    pub list: &'static str,\n    pub raw: &'static str,\n    pub answers: [&'static str; 7],\n}\n")
     lines.append(f'pub const SENDER: &str = "{SENDER}";\npub const COINBASE: &str = "{COINBASE}";\n')
     lines.append("pub const OPTIONS: &[&str] = &[\n" + "".join(f"    {rust(json.dumps(options))},\n" for options in geth.OPTIONS) + "];\n")
     try:
@@ -181,6 +202,11 @@ def main():
             listed = sent.get("list", [])
             if listed:
                 asked["accessList"] = [{"address": address, "storageKeys": ["0x" + key.to_bytes(32, "big").hex() for key in keys]} for address, keys in listed]
+            raw = "0x"
+            if "delegate" in sent:
+                signed, item = delegation(sent["delegate"])
+                asked["authorizationList"] = [item]
+                raw = cast("mktx", sent["to"], asked["input"], "--auth", signed, "--private-key", OTHER_KEY, "--nonce", "6", "--gas-limit", str(gas), "--gas-price", str(price), "--priority-gas-price", "0", "--chain", "1")
             _, overrides = geth.request_of({"transaction": {"sender": SENDER, "gasLimit": ["0x0"], "value": ["0x0"], "data": ["0x"], "nonce": "0x0"}, "env": {"currentNumber": "0x0", "currentTimestamp": "0x0", "currentGasLimit": "0x0", "currentCoinbase": COINBASE, "currentBaseFee": "0x0"}, "pre": whole}, "Paris", {"indexes": {"gas": 0, "value": 0, "data": 0}})
             overrides["blockOverrides"] = block
             answers = nodes[fork].ask([{"jsonrpc": "2.0", "id": at, "method": "debug_traceCall", "params": [asked, "0x0", {**options, **overrides}]} for at, options in enumerate(geth.OPTIONS)])
@@ -192,7 +218,7 @@ def main():
             lines.append(f"fn case_{place}() -> Case {{\n    Case {{\n        name: {rust(name)},\n        fork: {rust(fork)},")
             held = "\n".join(" ".join([address, one["balance"], one["nonce"], one["code"], *(f"{slot}={value}" for slot, value in one["storage"].items())]) for address, one in whole.items())
             keys = "\n".join(" ".join([address, *map(hex, keys)]) for address, keys in listed)
-            lines.append(f'        accounts: {rust(held)},\n        to: "{sent.get("to", "")}",\n        gas: {gas},\n        gas_price: {price},\n        value: {sent.get("value", 0)},\n        input: "{sent.get("input", "0x")}",\n        list: {rust(keys)},\n        answers: [')
+            lines.append(f'        accounts: {rust(held)},\n        to: "{sent.get("to", "")}",\n        gas: {gas},\n        gas_price: {price},\n        value: {sent.get("value", 0)},\n        input: "{sent.get("input", "0x")}",\n        list: {rust(keys)},\n        raw: "{raw}",\n        answers: [')
             lines += [f"            {rust(text)}," for text in texts]
             lines.append("        ],\n    }\n}\n")
     finally:
