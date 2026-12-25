@@ -9,12 +9,11 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+pub use crate::beacon::decode_blobs;
 pub use crate::beacon::decode_genesis_time;
 pub use crate::beacon::decode_seconds_per_slot;
-pub use crate::beacon::decode_sidecars;
 pub use crate::beacon::missing_blob;
 pub use crate::beacon::slot_at;
-pub use crate::beacon::Sidecar;
 pub use crate::block::decode_block;
 pub use crate::block::decode_block_id;
 pub use crate::block::encode_transaction;

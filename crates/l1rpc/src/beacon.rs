@@ -2,12 +2,6 @@ use crate::block::BlobClaim;
 use crate::field;
 use crate::field::Fault;
 
-pub struct Sidecar {
-    pub index: u64,
-    pub commitment: [u8; 48],
-    pub blob: Vec<u8>,
-}
-
 fn data<'a>(document: &'a json::Document<'a>) -> Result<json::Value<'a>, Fault> {
     field::required(&document.root(), "data")
 }
@@ -37,13 +31,13 @@ pub fn slot_at(genesis_time: u64, seconds_per_slot: u64, timestamp: u64) -> Opti
     Some(elapsed / seconds_per_slot)
 }
 
-pub fn decode_sidecars(reply: &[u8]) -> Result<Vec<Sidecar>, Fault> {
+pub fn decode_blobs(reply: &[u8]) -> Result<Vec<Vec<u8>>, Fault> {
     let document = field::parse(reply)?;
     let list = data(&document)?;
     if list.kind() != json::Kind::Array {
         return Err(Fault::Invalid("data"));
     }
-    let mut sidecars: Vec<Sidecar> = Vec::with_capacity(list.len());
+    let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut items = list.iter_array();
     loop {
         let item = match items.next() {
@@ -51,27 +45,23 @@ pub fn decode_sidecars(reply: &[u8]) -> Result<Vec<Sidecar>, Fault> {
             None => break,
         };
         let mut blob: Vec<u8> = Vec::with_capacity(derive::BYTES_PER_BLOB);
-        field::bytes(&item, "blob", &mut blob)?;
+        field::bytes_of(&item, "blob", &mut blob)?;
         if blob.len() != derive::BYTES_PER_BLOB {
             return Err(Fault::Invalid("blob"));
         }
-        sidecars.push(Sidecar {
-            index: field::decimal_of(&field::required(&item, "index")?, "index")?,
-            commitment: field::fixed::<48>(&item, "kzg_commitment")?,
-            blob: blob,
-        });
+        blobs.push(blob);
     }
-    Ok(sidecars)
+    Ok(blobs)
 }
 
-pub fn missing_blob(claims: &[BlobClaim], sidecars: &[Sidecar]) -> Option<BlobClaim> {
+pub fn missing_blob(claims: &[BlobClaim], commitments: &[[u8; 48]]) -> Option<BlobClaim> {
     let mut index: usize = 0;
     while index < claims.len() {
         let claim = claims[index];
         let mut found = false;
         let mut at: usize = 0;
-        while at < sidecars.len() {
-            if derive::commitment_matches_versioned_hash(&sidecars[at].commitment, &claim.versioned_hash) {
+        while at < commitments.len() {
+            if derive::commitment_matches_versioned_hash(&commitments[at], &claim.versioned_hash) {
                 found = true;
             }
             at += 1;

@@ -117,26 +117,26 @@ impl L1 {
         };
         let inbox = &self.cfg.batch_inbox_address;
         let claims = block.blobs_sent_to(inbox);
-        let mut sidecars = Vec::new();
+        let (mut blobs, mut commitments) = (Vec::new(), Vec::new());
         if !claims.is_empty() {
             let slot = l1rpc::slot_at(self.genesis_time, self.seconds_per_slot, block.header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
             let (status, reply) = self.beacon_get(&l1rpc::blobs_target(slot, &claims))?;
             if status == 200 {
-                sidecars = l1rpc::decode_sidecars(&reply).map_err(|fault| format!("blobs of L1 block {}: {:?}", number, fault))?;
+                blobs = l1rpc::decode_blobs(&reply).map_err(|fault| format!("blobs of L1 block {}: {:?}", number, fault))?;
+                commitments = blobs.iter().map(|blob| self.ceremony.commit(blob).unwrap_or([0u8; 48])).collect();
             }
-            if let Some(claim) = l1rpc::missing_blob(&claims, &sidecars) {
+            if let Some(claim) = l1rpc::missing_blob(&claims, &commitments) {
+                if blobs.len() >= claims.len() {
+                    return Err(format!("the beacon node gave the wrong contents for blob {} of L1 block {}", claim.index, number));
+                }
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
                 if now > block.header.timestamp + SLOTS_BLOBS_ARE_KEPT * self.seconds_per_slot {
                     return Err(format!("the beacon node no longer keeps blob {} of L1 block {}", claim.index, number));
                 }
                 return Ok(None);
             }
-            let held: Vec<kzg::BlobClaim> = sidecars.iter().map(|sidecar| kzg::BlobClaim { commitment: &sidecar.commitment, blob: &sidecar.blob }).collect();
-            if let Some(wrong) = self.ceremony.first_wrong(&held) {
-                return Err(format!("the beacon node gave the wrong contents for blob {} of L1 block {}", sidecars[wrong].index, number));
-            }
         }
-        let views: Vec<BlobSidecar> = sidecars.iter().map(|sidecar| BlobSidecar { commitment: &sidecar.commitment, blob: &sidecar.blob }).collect();
+        let views: Vec<BlobSidecar> = commitments.iter().zip(&blobs).map(|(commitment, blob)| BlobSidecar { commitment, blob }).collect();
         let items = derive::collect_inbox_data(&block.raw_transactions(), inbox, true, &views);
         if items.iter().any(|item| item.kind == InboxKind::MissingBlob) {
             return Ok(None);

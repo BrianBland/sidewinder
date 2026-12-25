@@ -20,7 +20,7 @@ use crate::constants::{
     VERSIONED_HASH_VERSION_KZG,
 };
 
-pub use crate::blob::{BlobClaim, Committer, BYTES_PER_BLOB};
+pub use crate::blob::{Committer, BYTES_PER_BLOB};
 
 pub const POINT_EVALUATION_ADDRESS: u8 = 0x0a;
 

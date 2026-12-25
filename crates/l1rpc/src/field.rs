@@ -132,7 +132,11 @@ pub fn uint(object: &Value, name: &'static str) -> Result<U256, Fault> {
 }
 
 pub fn bytes(object: &Value, name: &'static str, out: &mut Vec<u8>) -> Result<(), Fault> {
-    let text = prefixed(&required(object, name)?, name)?;
+    bytes_of(&required(object, name)?, name, out)
+}
+
+pub fn bytes_of(value: &Value, name: &'static str, out: &mut Vec<u8>) -> Result<(), Fault> {
+    let text = prefixed(value, name)?;
     match hex::decode_into(text, out) {
         Ok(()) => Ok(()),
         Err(_) => Err(Fault::Invalid(name)),

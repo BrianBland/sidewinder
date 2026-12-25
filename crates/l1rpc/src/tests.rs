@@ -109,27 +109,52 @@ fn blob_claims_count_every_blob_before_ours() {
     assert!(claims[0].index == each);
     assert!(claims[0].versioned_hash == tx.blob_versioned_hash(0).unwrap());
     let target = blobs_target(12, claims.as_slice());
-    assert!(target.as_slice().starts_with(b"/eth/v1/beacon/blob_sidecars/12?indices="));
+    let mut wanted = b"/eth/v1/beacon/blobs/12".to_vec();
+    for (at, claim) in claims.iter().enumerate() {
+        wanted.extend_from_slice(if at == 0 { b"?versioned_hashes=" } else { b"&versioned_hashes=" });
+        hex::encode_prefixed(claim.versioned_hash.as_slice(), &mut wanted);
+    }
+    assert!(target == wanted);
 }
 
-fn sidecar_reply(blob: &[u8]) -> Vec<u8> {
+fn blobs_reply(blobs: &[Vec<u8>]) -> Vec<u8> {
     let mut reply: Vec<u8> = Vec::new();
-    reply.extend_from_slice(b"{\"data\":[{\"index\":\"4\",\"kzg_commitment\":\"0x");
-    hex::encode_into(&[0xc0u8; 48], &mut reply);
-    reply.extend_from_slice(b"\",\"blob\":\"0x");
-    hex::encode_into(blob, &mut reply);
-    reply.extend_from_slice(b"\"}]}");
+    reply.extend_from_slice(b"{\"execution_optimistic\":false,\"finalized\":false,\"data\":[");
+    for (at, blob) in blobs.iter().enumerate() {
+        reply.extend_from_slice(if at == 0 { b"\"0x" } else { b",\"0x" });
+        hex::encode_into(blob, &mut reply);
+        reply.push(b'"');
+    }
+    reply.extend_from_slice(b"]}");
     reply
 }
 
 #[test]
-fn sidecars_must_hold_whole_blobs_that_match_the_claims() {
-    let sidecars = decode_sidecars(sidecar_reply(vec![1u8; derive::BYTES_PER_BLOB].as_slice()).as_slice()).unwrap();
-    assert!(sidecars.len() == 1 && sidecars[0].index == 4 && sidecars[0].commitment == [0xc0u8; 48]);
-    assert!(decode_sidecars(sidecar_reply(vec![1u8; derive::BYTES_PER_BLOB - 1].as_slice()).as_slice()).err() == Some(Fault::Invalid("blob")));
-    let claim = BlobClaim { index: 4, versioned_hash: [1u8; 32] };
-    assert!(missing_blob(&[claim], sidecars.as_slice()) == Some(claim));
-    assert!(missing_blob(&[], sidecars.as_slice()).is_none());
+fn blobs_must_be_whole_and_match_the_claims() {
+    let blobs = vec![vec![1u8; derive::BYTES_PER_BLOB], vec![2u8; derive::BYTES_PER_BLOB]];
+    assert!(decode_blobs(blobs_reply(&blobs).as_slice()).unwrap() == blobs);
+    assert!(decode_blobs(blobs_reply(&[]).as_slice()).unwrap().is_empty());
+    assert!(decode_blobs(blobs_reply(&[vec![1u8; derive::BYTES_PER_BLOB - 1]]).as_slice()).err() == Some(Fault::Invalid("blob")));
+    let claims = [[1u8; 48], [2u8; 48]].map(|commitment| BlobClaim { index: commitment[0] as u64, versioned_hash: kzg::kzg_to_versioned_hash(&commitment) });
+    assert!(missing_blob(&claims, &[[2u8; 48], [1u8; 48]]).is_none());
+    assert!(missing_blob(&claims, &[[1u8; 48]]) == Some(claims[1]));
+    assert!(missing_blob(&[], &[]).is_none());
+}
+
+#[test]
+fn a_block_with_the_hash_of_its_access_list_and_its_slot_gives_its_hash_and_receipts() {
+    let block = decode_block(vectors::HOODI_4281484.as_bytes()).unwrap();
+    assert!(block.header.number == 4281484 && block.transactions.len() == 3);
+    let fault = |from: &str, to: &str| {
+        let bent = vectors::HOODI_4281484.replacen(from, to, 1);
+        assert!(bent != vectors::HOODI_4281484);
+        decode_block(bent.as_bytes()).err()
+    };
+    assert!(fault("\"slotNumber\":\"0x", "\"slotNumber\":\"0x1") == Some(Fault::HeaderHash));
+    assert!(fault("\"slotNumber\"", "\"slot\"") == Some(Fault::HeaderHash));
+    assert!(fault("\"blockAccessListHash\"", "\"accessListHash\"") == Some(Fault::HeaderHash));
+    assert!(fault("\"requestsHash\"", "\"requests\"") == Some(Fault::HeaderHash));
+    assert!(decode_epoch(vectors::HOODI_4281484_RECEIPTS.as_bytes(), &block, &chainspec::BASE_MAINNET).is_ok());
 }
 
 #[test]

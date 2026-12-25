@@ -3,7 +3,7 @@ use crate::constants::{
     SEED_MAGNITUDE,
 };
 use crate::fp::{
-    fp_add, fp_add_loose, fp_mul_loose, reduce_once, sub_mod, fp_double, fp_half, fp_eq, fp_from_be_bytes, fp_inv, fp_is_lexicographically_largest,
+    fp_add, fp_add_loose, fp_mul_loose, reduce_once, sub_mod, fp_double, fp_half, fp_eq, fp_from_be_bytes, fp_to_be_bytes, fp_inv, fp_is_lexicographically_largest,
     fp_is_zero, fp_mul, fp_neg, fp_sqrt, fp_square, fp_sub, Fp, FP_ZERO,
 };
 use crate::scalar::{booth, msm_window_width, scalar_is_zero, seed_digits, signed_window, MSM_BUCKET_THRESHOLD};
@@ -384,6 +384,17 @@ pub fn g1_affine_in_subgroup(point: &G1Affine) -> bool {
 
 pub fn g1_clear_cofactor(point: &G1Projective) -> G1Projective {
     g1_mul_u64(point, G1_COFACTOR_EFFECTIVE)
+}
+
+pub fn g1_affine_to_compressed(point: &G1Affine) -> [u8; 48] {
+    if point.infinity {
+        let mut bytes = [0u8; 48];
+        bytes[0] = 0xc0;
+        return bytes;
+    }
+    let mut bytes = fp_to_be_bytes(&point.x);
+    bytes[0] |= if fp_is_lexicographically_largest(&point.y) { 0xa0 } else { 0x80 };
+    bytes
 }
 
 pub fn g1_affine_from_compressed(bytes: &[u8; 48]) -> Option<G1Affine> {

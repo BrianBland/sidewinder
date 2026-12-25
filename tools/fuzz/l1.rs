@@ -47,8 +47,8 @@ pub fn replies(input: &[u8]) -> u64 {
             Ok(epoch) => digest.bytes(&epoch.header.hash),
             Err(fault) => digest.text(&fault),
         },
-        3 => match l1rpc::decode_sidecars(reply) {
-            Ok(sidecars) => digest.word(sidecars.iter().map(|sidecar| sidecar.index.wrapping_add(sidecar.blob.len() as u64)).sum()),
+        3 => match l1rpc::decode_blobs(reply) {
+            Ok(blobs) => digest.word(blobs.iter().map(|blob| blob.len() as u64).sum()),
             Err(fault) => digest.text(&fault),
         },
         4 => digest.text(&l1rpc::decode_genesis_time(reply)),
@@ -70,7 +70,7 @@ pub fn reply_seeds() -> Vec<Vec<u8>> {
         seed(0, l1_vectors::BLOCK_26683061),
         seed(1, l1_vectors::BLOCK_26683061),
         seed(2, l1_vectors::RECEIPTS_26683061),
-        seed(3, &format!("{{\"data\":[{{\"index\":\"0\",\"kzg_commitment\":\"0x{}\",\"blob\":\"0x{}\"}}]}}", "ab".repeat(48), "00".repeat(64))),
+        seed(1, l1_vectors::HOODI_4281484),
         seed(3, &format!("{{\"data\":[\"0x{}\"]}}", "00".repeat(64))),
         seed(4, "{\"data\":{\"genesis_time\":\"1606824023\"}}"),
         seed(5, "{\"data\":{\"SECONDS_PER_SLOT\":\"12\"}}"),

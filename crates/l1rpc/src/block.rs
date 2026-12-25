@@ -221,6 +221,24 @@ pub fn decode_block_id(reply: &[u8]) -> Result<BlockId, Fault> {
     })
 }
 
+fn header_hash(header: &types::Header, accesses: Option<[u8; 32]>, slot: Option<u64>) -> Option<[u8; 32]> {
+    let (accesses, slot) = match (accesses, slot) {
+        (None, None) => return Some(header.hash()),
+        (Some(accesses), Some(slot)) if header.requests_hash.is_some() => (accesses, slot),
+        _ => return None,
+    };
+    let mut short: Vec<u8> = Vec::with_capacity(648);
+    header.encode(&mut short);
+    let fields = rlp::decode_exact(short.as_slice()).ok()?;
+    let mut whole: Vec<u8> = Vec::with_capacity(696);
+    let marker = rlp::begin_list(&mut whole);
+    whole.extend_from_slice(fields.payload());
+    rlp::encode_bytes(&mut whole, accesses.as_slice());
+    rlp::encode_u64(&mut whole, slot);
+    rlp::end_list(&mut whole, marker);
+    Some(keccak::keccak256(whole.as_slice()))
+}
+
 pub fn decode_block(reply: &[u8]) -> Result<Block, Fault> {
     let document = field::parse(reply)?;
     let block = field::result(&document)?;
@@ -250,8 +268,10 @@ pub fn decode_block(reply: &[u8]) -> Result<Block, Fault> {
         parent_beacon_block_root: field::optional_fixed::<32>(&block, "parentBeaconBlockRoot")?,
         requests_hash: field::optional_fixed::<32>(&block, "requestsHash")?,
     };
+    let accesses = field::optional_fixed::<32>(&block, "blockAccessListHash")?;
+    let slot = field::optional_number(&block, "slotNumber")?;
     let hash = field::fixed::<32>(&block, "hash")?;
-    if !header.optional_fields_form_prefix() || header.hash() != hash {
+    if !header.optional_fields_form_prefix() || header_hash(&header, accesses, slot) != Some(hash) {
         return Err(Fault::HeaderHash);
     }
     let list = field::required(&block, "transactions")?;

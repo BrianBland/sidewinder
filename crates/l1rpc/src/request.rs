@@ -60,16 +60,13 @@ fn put_decimal(value: u64, out: &mut Vec<u8>) {
 
 pub fn blobs_target(slot: u64, claims: &[BlobClaim]) -> Vec<u8> {
     let mut target: Vec<u8> = Vec::new();
-    target.extend_from_slice(b"/eth/v1/beacon/blob_sidecars/");
+    target.extend_from_slice(b"/eth/v1/beacon/blobs/");
     put_decimal(slot, &mut target);
     let mut index: usize = 0;
     while index < claims.len() {
-        if index == 0 {
-            target.extend_from_slice(b"?indices=");
-        } else {
-            target.push(b',');
-        }
-        put_decimal(claims[index].index, &mut target);
+        target.push(if index == 0 { b'?' } else { b'&' });
+        target.extend_from_slice(b"versioned_hashes=");
+        hex::encode_prefixed(claims[index].versioned_hash.as_slice(), &mut target);
         index += 1;
     }
     target
