@@ -159,7 +159,8 @@ fn memoized_results_match_fresh_computation_and_respect_the_gas_limit() {
 fn a_set_without_memo_neither_stores_nor_needs_results() {
     crate::memo::enable();
     let fork = Fork::Jovian;
-    let input = unhex("0000000000000000000000000000000002c23f3db7c3f38fc1d6017c21cae530c0df0164fb6945a3148d65deca22eb0e26b81cbaeeb2cf68c34ebb9c325b35f500000000000000000000000000000000035fa55df26d4e73184555d011eea6824962e9a0a540c1ad4f5e87d5f3b0d8cc32f6e92239bcdeba72ea0fbf86c3e215");
+    let mut input = unhex("0000000000000000000000000000000002c23f3db7c3f38fc1d6017c21cae530c0df0164fb6945a3148d65deca22eb0e26b81cbaeeb2cf68c34ebb9c325b35f500000000000000000000000000000000035fa55df26d4e73184555d011eea6824962e9a0a540c1ad4f5e87d5f3b0d8cc32f6e92239bcdeba72ea0fbf86c3e215");
+    input[100] ^= 1;
     let apart = BasePrecompiles::new(fork).without_memo().run_index(0x11, input.as_slice(), 1_000_000);
     assert!(crate::memo::lookup(0x11, fork.rank(), input.as_slice(), 1_000_000).is_none());
     let kept = BasePrecompiles::new(fork).run_index(0x11, input.as_slice(), 1_000_000);
