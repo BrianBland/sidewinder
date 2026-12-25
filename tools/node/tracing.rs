@@ -24,9 +24,9 @@ use crate::rpc_service::{refuse, rejection, Answer, Backing, Heir, Moment, Publi
 const ONE_LIMIT: Duration = Duration::from_secs(5);
 const BLOCK_LIMIT: Duration = Duration::from_secs(60);
 const MOST_KEPT: usize = 8;
-const MOST_KEPT_BYTES: usize = 128 << 20;
+const MOST_KEPT_BYTES: usize = 64 << 20;
 const MOST_FILTERED: u64 = 100;
-const MOST_CODE_BYTES: u64 = 64 << 20;
+const MOST_CODE_BYTES: u64 = 8 << 20;
 
 pub fn most_memory(workers: usize, most_bytes: usize) -> u64 {
     (workers.max(1) as u64).saturating_mul(MOST_CODE_BYTES.saturating_add(most_bytes as u64)).saturating_add(MOST_KEPT_BYTES as u64)

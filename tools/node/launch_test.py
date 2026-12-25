@@ -158,7 +158,7 @@ class Sizing(unittest.TestCase):
         large = {"pool_gb": 2, "rpc_history_mb": 1024, "rpc_workers": 4, "rpc_history_gb": 64, "state_history_gb": 32, "rpc_answer_mb": 16}
         small = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 2, "rpc_history_gb": 1, "state_history_gb": 1, "rpc_answer_mb": 16}
         ethereum = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 4, "rpc_history_gb": 13, "state_history_gb": 6, "rpc_answer_mb": 64}
-        for sizes, rpc, checkpoint in ((large, 3619, 1280), (small, 1586, 640), (ethereum, 2305, 640)):
+        for sizes, rpc, checkpoint in ((large, 3779, 1280), (small, 1698, 640), (ethereum, 2657, 640)):
             self.assertTrue(rpc <= launch.rpc_mb(sizes) <= rpc + 2, launch.rpc_mb(sizes))
             self.assertTrue(checkpoint <= launch.checkpoint_mb(sizes["pool_gb"]) <= checkpoint + 1)
 

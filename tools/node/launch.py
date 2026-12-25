@@ -122,6 +122,8 @@ BLOCKS_KEPT_MB = 128
 RPC_WORKER_MB = 64 + 128
 L1_NET_MB = 384
 CHECKPOINT_LASTS_S = 1024 * 32 * 12
+TRACES_KEPT_MB = 64
+TRACE_HELPER_MB = 8
 
 
 def checkpoint_mb(pool_gb):
@@ -137,7 +139,8 @@ def rpc_mb(sizes):
     serving = 256 + 256 + sizes["rpc_history_mb"] + sizes["rpc_workers"] * (RPC_WORKER_MB + sizes["rpc_answer_mb"])
     blocks = 256 + sizes["rpc_history_gb"] * 1024 // 400 + 1
     states = 320 + sizes["state_history_gb"] * 16
-    return serving + blocks + states
+    traces = TRACES_KEPT_MB + sizes["rpc_workers"] * (TRACE_HELPER_MB + sizes["rpc_answer_mb"])
+    return serving + blocks + states + traces
 
 
 def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False, l1_net=False):
@@ -172,7 +175,7 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False
     def tight():
         return total() > budget or need() > megabytes
 
-    shrinkable = [("sieve_mb", 0), ("value_mb", 64), ("jit_mb", 64)] + ([("rpc_history_mb", 64)] if rpc else [])
+    shrinkable = [("sieve_mb", 0), ("value_mb", 64), ("jit_mb", 64)] + ([("rpc_history_mb", 64), ("rpc_workers", 2)] if rpc else [])
     for name, floor in shrinkable:
         while tight() and sizes[name] > floor:
             sizes[name] = max(floor, sizes[name] // 2)
