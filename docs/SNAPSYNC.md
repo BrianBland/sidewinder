@@ -1,0 +1,83 @@
+# SNAPSYNC
+
+Machine-oriented. Snap sync of Ethereum: from an empty directory to the state of a recent block, proved against that block's state root, without executing a block. Crates: `snap` (messages, range proofs, the engine), `elnet` (connections, the last blocks), `import` (pages of `coil`), `rootd` (cells). Tool: `tools/snapsync`.
+
+## What it does
+
+1. Ranges. The account trie is cut into 256 shards by the first byte of the hashed address. Each shard is asked from one peer at a time as `GetAccountRange` at the newest pivot the peer serves; storage follows as `GetStorageRanges` at the pivot of its accounts, codes as `GetByteCodes` by hash, once each. A contract of more than 600,000 slots is fetched in parts by several peers at once, each part a range of its storage trie.
+2. Lists. The block access lists of every block after the first pivot are fetched (`snap/2` or `eth/71`) and each is compared with the hash in its header.
+3. Replay. The store holds, for every key, its value at some pivot between the first and the last. All lists from the first pivot on are applied in order through the store's normal commit path; the last writer of a field wins, so the result is the state of the last pivot. The root that `rootd` computes from the changed cells is compared with the header of the last pivot, also when no list was left to apply. Only then is the sync done. The manifest keeps the newest pivot any kept range was asked at; a sync that is started again is not finished before it has the lists up to a block at or after that one, even when every range is already there.
+4. Last blocks. The 8,192 headers, bodies and receipts before the first pivot, and those up to the last, are fetched beside the ranges (`elnet::tail`). A body waits in memory for its receipts, and receipts for their body, up to 64 MiB together; past that only what completes a waiting block is asked for. After a restart the blocks already in `PREFIX.blocks` are kept when they are a whole range, and only the newer ones are fetched.
+
+A pivot is a block hash the caller trusts. The engine fetches the headers back to the pivot before it, checks every parent hash, and takes state roots and list hashes from those headers only. It never follows what a peer calls the head. A pivot that does not descend from the first one is `Fault::Fork`: a reorganisation across a pivot already used is not healed, the sync starts again.
+
+## What acceptance implies
+
+`snap::range::Verifier::verify(root, origin, leaves, proof)` returning `Ok(outcome)` means, for the trie with that root: `leaves` are exactly its leaves with keys from `origin` up to the last key given, in order, with these values; `outcome.more` is true exactly when the trie has a leaf after the last key. With an empty `proof` the leaves are the whole trie; no leaves and no proof are accepted for the empty root only. The proof is checked by rebuilding the root from the leaves and from the nodes that hang off the two boundary paths, so nothing of a peer's answer is believed that the root does not bind. Nodes in a proof that the check does not need are ignored, as other clients send them. This is tested, not yet stated as a Rattle contract: `tools/snapsync/planted.py` plants 49 bugs, 35 in the verifier and the engine (crate `snap`) and 14 in the store's side (crate `import`: manifest, page runs, code records, the checks before a sync counts as done), and each is caught by a test of its crate.
+
+Cells come out of the same pass: the hash of every subtrie at the depth `rootd` keeps (`rootd::depth_for`), so the root state is planted from them and no scan of the store follows (`RootState::plant`, `plant_cell`, `plant_accounts`, `plant_storage`). A storage trie is checked against the storage root of its account as stored.
+
+## Peers
+
+- `elnet::Config::hoodi`, `sepolia`, `mainnet`: fork ids over block numbers and times (`elnet::networks`, written by `crates/elnet/vectors/ethereum.py`), eth/69 to eth/71 with snap/1 and snap/2 on one connection, discv5 and discv4 on one UDP port. A node found by either is dialed only when the `eth` entry of its record names our fork. Agent string `sidewinder`.
+- The engine keeps, per peer, a reply size learned from its answers (16 KiB to 2 MiB asked) and a speed. A peer that answers a lie (a range that does not prove, a code or a list or a header with another hash) is dropped and banned, and its range is asked again elsewhere; nothing it sent was stored. A peer that is late three times, empty twelve times or eight times slower than the median is dropped unless three or fewer are left.
+- Limits asked of a peer: 2 MiB a reply, 256 codes, 64 lists, 1,024 headers, 128 bodies or receipts.
+
+## Files while a sync runs
+
+| File | Holds |
+|---|---|
+| `PREFIX.pages`, `.code` | the store: final pages written once, appended in the order they arrive |
+| `PREFIX.sync` | the manifest: one checksummed record per plan, sealed shard, large contract and finished part, each after the runs of pages (page number, place in the file, count) written since the last one |
+| `PREFIX.cells` | the cells of sealed shards and finished parts |
+| `PREFIX.chain` | headers and lists from the first pivot on |
+| `PREFIX.blocks` | the last blocks: number, hash, three lengths, header, body, receipts |
+
+A kill costs the shards and parts not yet sealed; the next start reads the manifest, lays the recorded runs back into the page table and goes on (`import::Shared::open`). The table itself (`.tab0`, `.gen0`, `.meta`) and the index of the code file (`.cidx`) are written once, by `finish`; the codes are appended to `.code` as coil's records without coil's table in memory. A kill during replay, or after the root was proved and before the last checkpoint, costs a scan of the accounts. The store layout is the one `coil` has: a contract fetched in parts gets an extent sized from an estimate and `finish` writes its true byte count into the locator, on a new copy of the account's page.
+
+## Tool
+
+```
+tool_snapsync --network hoodi|sepolia|mainnet --store PREFIX [--hash TRUSTED_BLOCK_HASH] [--blocks 8192] [--keep]
+tool_snapsync --store PREFIX --check STATE_ROOT
+```
+
+Without `--hash` the first pivot is the head most peers announce, which is good for a measurement and not for a node: a node feeds confirmed heads. Lines: `P` progress, `T` every 5 s, `D` a dropped peer and why, `S` the summary with a table of where the time went, `X` why connections ended, by client. `T` lines end with the resident memory, the leaves held back for storage still on its way, and the codes known and not yet fetched. `--check` scans the whole store, hashes every trie and compares the root. `P memory` lines give the resident memory after each step of the last phase. `--pool-gb` and `--arena-gb` bound the memory of the store and of the root state in the last phase; a storage trie that finds no room in the arena is hashed from the store when a block touches it.
+
+## Measured
+
+Public networks, 2026-12-25, 8 proving threads and 4 store threads, run as a background job under a memory limit of 8 GB, so the times are upper bounds. Hoodi is one run without a stop. Sepolia was stopped five times (the memory limit, before the two fixes below, and other jobs of the machine) and went on from its manifest each time; its last phase is from the last start.
+
+| | Hoodi | Sepolia |
+|---|---|---|
+| accounts, slots, codes | 57.9 M, 283.6 M, 5.08 M | about 167 M, about 1.1 G, 21.3 M |
+| bytes in | 15.2 GB | about 81 GB |
+| peers that served | 3 to 5 | 8 to 11 |
+| leaves a second, average | 482,000 | 507,000 |
+| ranges, codes and lists | 708 s | about 2,860 s |
+| of that: waiting for answers | 693 s | |
+| proving, summed over threads | 235 s | |
+| storing, summed over threads | 352 s | |
+| locators, page table, code index | 17.1 s | 57.0 s |
+| opening the store | 6.0 s | 7.6 s |
+| cells into the root state | 18.9 s for 25.5 M | 127.8 s for 55.7 M |
+| lists through the store | 0.2 s for 55 | 52.6 s for 748 |
+| checkpoint, root state saved | 1.4 s | 8.2 s |
+| to a proved root | 755 s | |
+| last blocks | 8,247, 117 MB | 8,940, 2.4 GB |
+| store: pages, codes | 26 GB, 4.9 GB | 104 GB, 49 GB |
+| most memory | 3.4 GB, in the last phase | 4.6 GB in the last phase; a whole fetch was not measured with the present code |
+
+An earlier Hoodi run took 570 s to a proved root with the same counts; the time is what the peers give. In both networks the state root of the last pivot was equal to the header's and to what a public RPC answers for that block.
+
+Two things the Sepolia run found. The table of coil's code store, which the first version wrote codes through, needs 3.2 GB for 21 M codes; codes are now appended as records and indexed once at the end. And a sync started again with every range already stored ended at its first pivot, with ranges of later pivots in the store and no lists applied; the root was not compared then. Now the manifest's newest pivot must be reached and `replay` always compares.
+
+## Open
+
+- No Rattle contract yet states what acceptance implies; crate `snap` is proved safe only.
+- A reorganisation across a used pivot is a fault, not healed.
+- A list that changes storage of an account the store lacks, without changing the account, is refused by `rootd` (`OrphanStorage`); it cannot happen while accounts cannot disappear.
+- A storage trie that spans several replies and is not fetched in parts is hashed twice, once for the proofs and once for its cells.
+- Page numbers and places in the file granted to a shard that was not sealed before a kill are not reused.
+- Memory grows with the number of codes: the engine keeps about 50 bytes per distinct code hash, and the manifest lists every stored hash.
+- The tool takes its pivots from what most peers announce. A node gives it confirmed heads.

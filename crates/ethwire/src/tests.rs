@@ -539,3 +539,44 @@ fn every_truncation_of_real_messages_is_rejected() {
         index += 1;
     }
 }
+
+#[test]
+fn receipts_of_eth70_say_where_they_start_and_whether_the_last_block_is_whole() {
+    let hashes = [[1u8; 32], [2u8; 32]];
+    let mut out: Vec<u8> = Vec::new();
+    message::encode_get_receipts70(7, 3, &hashes, &mut out);
+    let request = message::decode_get_receipts70(out.as_slice()).unwrap();
+    assert_eq!((request.request_id, request.first_receipt), (7, 3));
+    let mut cursor = request.hashes;
+    assert_eq!(cursor.next().unwrap().unwrap(), hashes[0]);
+    assert_eq!(cursor.next().unwrap().unwrap(), hashes[1]);
+    assert!(cursor.next().is_none());
+    assert!(message::decode_hash_request(out.as_slice()).is_err());
+
+    let block = [0xc0u8];
+    let mut reply: Vec<u8> = Vec::new();
+    message::encode_receipts70(9, true, &[&block, &block], &mut reply);
+    let decoded = message::decode_receipts(reply.as_slice(), message::ETH70).unwrap();
+    assert!(decoded.last_incomplete && decoded.request_id == 9);
+    assert_eq!(decoded.blocks.count().unwrap(), 2);
+    assert!(message::decode_receipts(reply.as_slice(), message::ETH69).is_err());
+    let mut whole: Vec<u8> = Vec::new();
+    message::encode_receipts70(9, false, &[&block], &mut whole);
+    assert!(!message::decode_receipts(whole.as_slice(), message::ETH71).unwrap().last_incomplete);
+    let mut plain: Vec<u8> = Vec::new();
+    message::encode_response(9, &[&block], &mut plain);
+    let decoded = message::decode_receipts(plain.as_slice(), message::ETH69).unwrap();
+    assert!(!decoded.last_incomplete && decoded.blocks.count().unwrap() == 1);
+    assert!(message::decode_receipts(plain.as_slice(), message::ETH70).is_err());
+    let twice = [0xc4u8, 0x09, 0x02, 0xc1, 0xc0];
+    assert!(message::decode_receipts(&twice, message::ETH70).is_err());
+
+    assert_eq!(message::message_count(message::ETH68), 17);
+    assert_eq!(message::message_count(message::ETH69), 18);
+    assert_eq!(message::message_count(message::ETH70), 18);
+    assert_eq!(message::message_count(message::ETH71), 20);
+    let wrapped = [0x83u8, 0xc2, 0x01, 0x02];
+    let list = [0xc2u8, 0x01, 0x02];
+    assert_eq!(message::access_list_of(&rlp::decode_exact(&wrapped).unwrap()), &list);
+    assert_eq!(message::access_list_of(&rlp::decode_exact(&list).unwrap()), &list);
+}

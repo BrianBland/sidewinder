@@ -17,6 +17,7 @@ use crate::sched::Scheduler;
 use crate::spine::Spine;
 use crate::store;
 use crate::store::Store;
+use crate::networks;
 use discv5::entropy::Entropy;
 use discv5::Contact;
 use discv5::Discv5;
@@ -49,6 +50,14 @@ const FIRST_WALK_ID: u64 = 1 << 48;
 const CRAWL_INTERVAL_MS: u64 = 100;
 const CRAWL_QUERIES_PER_ROUND: usize = 8;
 const CRAWL_DISTANCES: [u16; 4] = [256, 255, 254, 253];
+pub const FIRST_RELAYED_ID: u64 = 1 << 62;
+
+pub struct Reply {
+    pub peer: u64,
+    pub snap: bool,
+    pub code: u64,
+    pub data: Vec<u8>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DropReason {
@@ -83,8 +92,10 @@ pub struct PeerInfo {
     pub outbound: bool,
     pub ready: bool,
     pub version: u64,
+    pub snap: u64,
     pub earliest: u64,
     pub latest: u64,
+    pub latest_hash: [u8; 32],
     pub fork_id: Option<ForkId>,
     pub bytes_in: u64,
     pub bytes_out: u64,
@@ -99,6 +110,8 @@ pub struct Stats {
     pub dial_failures: u64,
     pub handshakes: u64,
     pub discovered: u64,
+    pub discv4_records: u64,
+    pub discv4_discovered: u64,
     pub table: usize,
     pub sessions: usize,
     pub datagrams_in: u64,
@@ -118,7 +131,14 @@ pub struct Config {
     pub network_id: u64,
     pub genesis_hash: [u8; 32],
     pub genesis_timestamp: u64,
+    pub block_forks: Vec<u64>,
     pub time_forks: Vec<u64>,
+    pub snap_versions: Vec<u64>,
+    pub require_snap: bool,
+    pub relay: bool,
+    pub advertise_fork: bool,
+    pub discv4: bool,
+    pub fork_head: Option<(u64, u64)>,
     pub head_number: u64,
     pub head_hash: [u8; 32],
     pub head_timestamp: u64,
@@ -141,6 +161,47 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn ethereum(secret: &[u8; 32], seed: &[u8; 32], chain_id: u64, genesis_hash: &[u8; 32], genesis_timestamp: u64, block_forks: &[u64], time_forks: &[u64], now: u64) -> Config {
+        let mut config = Config::base_mainnet(secret, seed);
+        config.identity = discv5::DISCV5;
+        config.network_id = chain_id;
+        config.genesis_hash = *genesis_hash;
+        config.genesis_timestamp = genesis_timestamp;
+        config.block_forks = Vec::new();
+        config.block_forks.extend_from_slice(block_forks);
+        config.time_forks = Vec::new();
+        config.time_forks.extend_from_slice(time_forks);
+        config.head_number = 0;
+        config.head_hash = *genesis_hash;
+        config.head_timestamp = genesis_timestamp;
+        config.fork_head = Some((u64::MAX, now));
+        config.adopt_peer_fork_id = false;
+        config.advertise_fork = true;
+        config.discv4 = true;
+        config.versions = Vec::new();
+        config.versions.push(message::ETH69);
+        config.versions.push(message::ETH70);
+        config.versions.push(message::ETH71);
+        config.snap_versions = Vec::new();
+        config.snap_versions.push(snap::message::SNAP1);
+        config.snap_versions.push(snap::message::SNAP2);
+        config.client_id = Vec::new();
+        config.client_id.extend_from_slice(b"sidewinder");
+        config
+    }
+
+    pub fn mainnet(secret: &[u8; 32], seed: &[u8; 32], now: u64) -> Config {
+        Config::ethereum(secret, seed, networks::MAINNET_CHAIN_ID, &networks::MAINNET_GENESIS_HASH, networks::MAINNET_GENESIS_TIMESTAMP, &networks::MAINNET_BLOCK_FORKS, &networks::MAINNET_TIME_FORKS, now)
+    }
+
+    pub fn sepolia(secret: &[u8; 32], seed: &[u8; 32], now: u64) -> Config {
+        Config::ethereum(secret, seed, networks::SEPOLIA_CHAIN_ID, &networks::SEPOLIA_GENESIS_HASH, networks::SEPOLIA_GENESIS_TIMESTAMP, &networks::SEPOLIA_BLOCK_FORKS, &networks::SEPOLIA_TIME_FORKS, now)
+    }
+
+    pub fn hoodi(secret: &[u8; 32], seed: &[u8; 32], now: u64) -> Config {
+        Config::ethereum(secret, seed, networks::HOODI_CHAIN_ID, &networks::HOODI_GENESIS_HASH, networks::HOODI_GENESIS_TIMESTAMP, &networks::HOODI_BLOCK_FORKS, &networks::HOODI_TIME_FORKS, now)
+    }
+
     pub fn base_mainnet(secret: &[u8; 32], seed: &[u8; 32]) -> Config {
         let mut time_forks: Vec<u64> = Vec::new();
         time_forks.extend_from_slice(&forkid::BASE_MAINNET_TIME_FORKS);
@@ -159,7 +220,14 @@ impl Config {
             network_id: forkid::BASE_MAINNET_CHAIN_ID,
             genesis_hash: forkid::BASE_MAINNET_GENESIS_HASH,
             genesis_timestamp: forkid::BASE_MAINNET_GENESIS_TIMESTAMP,
+            block_forks: Vec::new(),
             time_forks: time_forks,
+            snap_versions: Vec::new(),
+            require_snap: false,
+            relay: false,
+            advertise_fork: false,
+            discv4: false,
+            fork_head: None,
             head_number: 0,
             head_hash: forkid::BASE_MAINNET_GENESIS_HASH,
             head_timestamp: forkid::BASE_MAINNET_GENESIS_TIMESTAMP,
@@ -262,6 +330,9 @@ pub struct Node {
     last_bootstrap: u64,
     last_lookup: u64,
     lookup_active: bool,
+    v4: Option<discv4::Engine>,
+    v4_bootstrap: u64,
+    v4_lookup: u64,
     crawl_seen: Vec<[u8; 32]>,
     crawl_queue: Vec<Enr>,
     last_crawl: u64,
@@ -281,6 +352,7 @@ pub struct Node {
     ceiling: u64,
     store: Store,
     events: Vec<Event>,
+    replies: Vec<Reply>,
     stats: Stats,
     closed_bytes_in: u64,
     closed_bytes_out: u64,
@@ -395,6 +467,7 @@ impl Node {
             None => return Err(sys::Errno(EINVAL)),
         };
         let mut entropy = Entropy::new(&config.seed);
+        let mut record_raw: Vec<u8> = Vec::new();
         let mut udp_fd: Option<i32> = None;
         let mut udp_port: u16 = 0;
         let mut discovery: Option<Discv5> = None;
@@ -403,12 +476,35 @@ impl Node {
                 let fd = open_socket(SOCK_DGRAM, config.bind_ip, port)?;
                 udp_port = bound_port(fd);
                 udp_fd = Some(fd);
-                let record = match Enr::sign(&config.secret, 1, &[]) {
+                let mut fork_entry: Vec<u8> = Vec::new();
+                if config.advertise_fork {
+                    let schedule = forkid::Schedule {
+                        genesis_hash: config.genesis_hash,
+                        genesis_timestamp: config.genesis_timestamp,
+                        block_forks: config.block_forks.as_slice(),
+                        time_forks: config.time_forks.as_slice(),
+                    };
+                    let (number, timestamp) = match config.fork_head {
+                        Some(head) => head,
+                        None => (config.head_number, config.head_timestamp),
+                    };
+                    let ours = forkid::fork_id(&schedule, number, timestamp);
+                    let outer = rlp::begin_list(&mut fork_entry);
+                    let inner = rlp::begin_list(&mut fork_entry);
+                    rlp::encode_bytes(&mut fork_entry, &ours.hash);
+                    rlp::encode_u64(&mut fork_entry, ours.next);
+                    rlp::end_list(&mut fork_entry, inner);
+                    rlp::end_list(&mut fork_entry, outer);
+                }
+                let fork_pair: [(&[u8], &[u8]); 1] = [(b"eth".as_slice(), fork_entry.as_slice())];
+                let entries: &[(&[u8], &[u8])] = if config.advertise_fork { &fork_pair } else { &[] };
+                let record = match Enr::sign(&config.secret, 1, entries) {
                     Ok(record) => record,
                     Err(_) => return Err(sys::Errno(EINVAL)),
                 };
                 let mut seed = [0u8; 32];
                 entropy.fill(seed.as_mut_slice());
+                record_raw.extend_from_slice(record.raw());
                 discovery = Discv5::new(&config.secret, record, discv5::Config::new(config.identity), &seed);
             }
             None => {}
@@ -430,6 +526,16 @@ impl Node {
             }
             None => {}
         }
+        let mut v4: Option<discv4::Engine> = None;
+        if config.discv4 && udp_fd.is_some() {
+            match discv4::Engine::new(config.secret, discv4::Endpoint::v4(config.bind_ip, udp_port, tcp_port), discv4::Config::standard()) {
+                Some(mut engine) => {
+                    engine.set_record(record_raw.as_slice(), 1);
+                    v4 = Some(engine);
+                }
+                None => {}
+            }
+        }
         let mut read_buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
         let mut filled: usize = 0;
         while filled < READ_CHUNK_BYTES {
@@ -449,6 +555,9 @@ impl Node {
             last_bootstrap: 0,
             last_lookup: 0,
             lookup_active: false,
+            v4: v4,
+            v4_bootstrap: 0,
+            v4_lookup: 0,
             crawl_seen: Vec::new(),
             crawl_queue: Vec::new(),
             last_crawl: 0,
@@ -468,6 +577,7 @@ impl Node {
             ceiling: u64::MAX,
             store: Store::new(),
             events: Vec::new(),
+            replies: Vec::new(),
             stats: Stats {
                 peers: 0,
                 ready: 0,
@@ -476,6 +586,8 @@ impl Node {
                 dial_failures: 0,
                 handshakes: 0,
                 discovered: 0,
+                discv4_records: 0,
+                discv4_discovered: 0,
                 table: 0,
                 sessions: 0,
                 datagrams_in: 0,
@@ -510,10 +622,18 @@ impl Node {
         let schedule = forkid::Schedule {
             genesis_hash: self.config.genesis_hash,
             genesis_timestamp: self.config.genesis_timestamp,
-            block_forks: &[],
+            block_forks: self.config.block_forks.as_slice(),
             time_forks: self.config.time_forks.as_slice(),
         };
-        forkid::fork_id(&schedule, self.config.head_number, self.config.head_timestamp)
+        let (number, timestamp) = self.fork_head();
+        forkid::fork_id(&schedule, number, timestamp)
+    }
+
+    fn fork_head(&self) -> (u64, u64) {
+        match self.config.fork_head {
+            Some(head) => head,
+            None => (self.config.head_number, self.config.head_timestamp),
+        }
     }
 
     pub fn add_bootnode(&mut self, contact: Contact) {
@@ -996,8 +1116,14 @@ impl Node {
                 outbound: peer.conn.outbound,
                 ready: peer.ready,
                 version: peer.conn.eth_version,
+                snap: peer.conn.snap_version,
                 earliest: earliest,
                 latest: latest,
+                latest_hash: match &peer.remote {
+                    Some(Status::WithBlockRange(status)) => status.latest_hash,
+                    Some(Status::WithTotalDifficulty(status)) => status.head_hash,
+                    None => [0u8; 32],
+                },
                 fork_id: fork_id,
                 bytes_in: peer.conn.bytes_in,
                 bytes_out: peer.conn.bytes_out,
@@ -1031,20 +1157,41 @@ impl Node {
         self.discovery = None;
     }
 
-    fn consider(&mut self, record: &Enr) {
-        let ip = match record.ip4() {
-            Some(ip) => ip,
-            None => return,
+    fn consider(&mut self, record: &Enr) -> bool {
+        self.consider_at(record, None)
+    }
+
+    fn consider_at(&mut self, record: &Enr, seen_at: Option<([u8; 4], u16)>) -> bool {
+        let ip = match (record.ip4(), seen_at) {
+            (Some(ip), _) => ip,
+            (None, Some((ip, _))) => ip,
+            (None, None) => return false,
         };
-        let port = match record.tcp4() {
-            Some(port) => port,
-            None => return,
+        let port = match (record.tcp4(), seen_at) {
+            (Some(port), _) => port,
+            (None, Some((_, port))) => port,
+            (None, None) => return false,
         };
+        if port == 0 {
+            return false;
+        }
         let key = *record.public_key();
+        if self.config.advertise_fork {
+            match enr_fork_id(record) {
+                Some(theirs) => {
+                    if theirs.hash != self.local_fork_id().hash {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
         if self.add_candidate(&key, ip, port, false) {
             self.stats.discovered += 1;
             self.events.push(Event::Discovered { public_key: key, ip: ip, port: port, fork_id: enr_fork_id(record) });
+            return true;
         }
+        false
     }
 
     fn drive_discovery(&mut self, now: u64) {
@@ -1054,6 +1201,8 @@ impl Node {
         };
         let mut found: Vec<Enr> = Vec::new();
         let wanted = self.seated_count() < self.config.target_peers;
+        let mut v4_out: Vec<discv4::Datagram> = Vec::new();
+        let mut v4_events: Vec<discv4::Event> = Vec::new();
         match &mut self.discovery {
             Some(discovery) => {
                 let mut address = [0u8; SOCKADDR_IN_SIZE];
@@ -1069,7 +1218,13 @@ impl Node {
                         None => 0,
                     };
                     let from = Endpoint::v4(address_ip(address.as_slice()), port);
-                    discovery.handle_datagram(from, &self.read_buffer.as_slice()[0..count], now);
+                    let taken = match &mut self.v4 {
+                        Some(v4) => v4.handle(&address_ip(address.as_slice()), port, &self.read_buffer.as_slice()[0..count], now, &mut v4_out, &mut v4_events).is_ok(),
+                        None => false,
+                    };
+                    if !taken {
+                        discovery.handle_datagram(from, &self.read_buffer.as_slice()[0..count], now);
+                    }
                 }
                 discovery.tick(now);
                 if wanted && discovery.table().len() == 0 && now.saturating_sub(self.last_bootstrap) >= 2000 {
@@ -1167,6 +1322,72 @@ impl Node {
         let mut index: usize = 0;
         while index < found.len() {
             self.consider(&found[index]);
+            index += 1;
+        }
+        let mut met: Vec<(Enr, [u8; 4], u16)> = Vec::new();
+        match &mut self.v4 {
+            Some(v4) => {
+                v4.poll(now, &mut v4_out, &mut v4_events);
+                if wanted && v4.table().len() == 0 && now.saturating_sub(self.v4_bootstrap) >= 2000 {
+                    self.v4_bootstrap = now;
+                    index = 0;
+                    while index < self.bootnodes.len() {
+                        match self.bootnodes[index].endpoint.ip {
+                            Ip::V4(ip) => {
+                                let port = self.bootnodes[index].endpoint.port;
+                                v4.ping(&discv4::Node { endpoint: discv4::Endpoint::v4(ip, port, port), key: self.bootnodes[index].public_key }, now, &mut v4_out);
+                            }
+                            Ip::V6(_) => {}
+                        }
+                        index += 1;
+                    }
+                }
+                if wanted && !v4.lookup_active() && v4.table().len() > 0 && now.saturating_sub(self.v4_lookup) >= self.config.lookup_interval_ms {
+                    self.v4_lookup = now;
+                    let mut target = [0u8; 64];
+                    self.entropy.fill(target.as_mut_slice());
+                    v4.start_lookup(target, now, &mut v4_out, &mut v4_events);
+                }
+                index = 0;
+                while index < v4_events.len() {
+                    match &v4_events[index] {
+                        discv4::Event::Bonded(node) => {
+                            v4.request_record(&node.id(), now, &mut v4_out);
+                        }
+                        discv4::Event::Record { id, raw } => match (Enr::decode(raw.as_slice()), v4.table().get(id)) {
+                            (Ok(record), Some(entry)) => {
+                                if entry.node.endpoint.ip_len == 4 {
+                                    let ip = [entry.node.endpoint.ip[0], entry.node.endpoint.ip[1], entry.node.endpoint.ip[2], entry.node.endpoint.ip[3]];
+                                    met.push((record, ip, entry.node.endpoint.tcp));
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                index = 0;
+                while index < v4_out.len() {
+                    if v4_out[index].to.ip_len == 4 {
+                        let ip = [v4_out[index].to.ip[0], v4_out[index].to.ip[1], v4_out[index].to.ip[2], v4_out[index].to.ip[3]];
+                        let to = sys::net::sockaddr_in(ip, v4_out[index].to.udp);
+                        match sys::net::sendto(fd, v4_out[index].bytes.as_slice(), MSG_DONTWAIT | MSG_NOSIGNAL, to.as_slice()) {
+                            Ok(_) => self.stats.datagrams_out += 1,
+                            Err(_) => {}
+                        }
+                    }
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        index = 0;
+        while index < met.len() {
+            self.stats.discv4_records += 1;
+            if self.consider_at(&met[index].0, Some((met[index].1, met[index].2))) {
+                self.stats.discv4_discovered += 1;
+            }
             index += 1;
         }
     }
@@ -1421,10 +1642,11 @@ impl Node {
             let schedule = forkid::Schedule {
                 genesis_hash: self.config.genesis_hash,
                 genesis_timestamp: self.config.genesis_timestamp,
-                block_forks: &[],
+                block_forks: self.config.block_forks.as_slice(),
                 time_forks: self.config.time_forks.as_slice(),
             };
-            forkid::validate(&schedule, self.config.head_number, self.config.head_timestamp, &remote_fork)
+            let (number, timestamp) = self.fork_head();
+            forkid::validate(&schedule, number, timestamp, &remote_fork)
         };
         let rejected = verdict.is_err() && !self.config.adopt_peer_fork_id;
         if !rejected && self.peers[index].status_sent.is_none() {
@@ -1476,6 +1698,24 @@ impl Node {
                 }
                 Err(_) => {}
             }
+        } else if code == message::GET_RECEIPTS && version >= message::ETH70 {
+            match message::decode_get_receipts70(data) {
+                Ok(request) => {
+                    message::encode_receipts70(request.request_id, false, &[], &mut reply);
+                    self.peers[index].conn.send_eth(message::RECEIPTS, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+        } else if code == message::GET_BLOCK_ACCESS_LISTS && version >= message::ETH71 {
+            match message::decode_hash_request(data) {
+                Ok(request) => {
+                    store::empty_response(request.request_id, &mut reply);
+                    self.peers[index].conn.send_eth(message::BLOCK_ACCESS_LISTS, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+        } else if code == message::RECEIPTS || (code == message::BLOCK_ACCESS_LISTS && version >= message::ETH71) {
+            self.relayed(index, false, code, data);
         } else if code == message::GET_RECEIPTS {
             match message::decode_hash_request(data) {
                 Ok(request) => {
@@ -1516,6 +1756,9 @@ impl Node {
                 Err(_) => {}
             }
         } else if code == message::BLOCK_HEADERS || code == message::BLOCK_BODIES {
+            if self.relayed(index, false, code, data) {
+                return;
+            }
             let id = self.peers[index].conn.id;
             let mut commands: Vec<Command> = Vec::new();
             let mut taken = match &mut self.spine {
@@ -1536,6 +1779,93 @@ impl Node {
             }
             self.apply(commands);
         }
+    }
+
+    fn relayed(&mut self, index: usize, snap: bool, code: u64, data: &[u8]) -> bool {
+        if !self.config.relay {
+            return false;
+        }
+        let id = match rlp::decode_exact(data) {
+            Ok(outer) => match outer.items() {
+                Ok(mut fields) => match fields.next() {
+                    Some(Ok(item)) => match item.as_u64() {
+                        Ok(id) => id,
+                        Err(_) => return false,
+                    },
+                    _ => return false,
+                },
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        if id < FIRST_RELAYED_ID {
+            return false;
+        }
+        let mut copy: Vec<u8> = Vec::with_capacity(data.len());
+        copy.extend_from_slice(data);
+        self.replies.push(Reply { peer: self.peers[index].conn.id, snap: snap, code: code, data: copy });
+        true
+    }
+
+    fn on_snap(&mut self, index: usize, code: u64, data: &[u8]) {
+        if self.peers[index].remote.is_none() {
+            self.peers[index].dead = Some(DropReason::BadStatus);
+            return;
+        }
+        let asks = code == snap::message::GET_ACCOUNT_RANGE
+            || code == snap::message::GET_STORAGE_RANGES
+            || code == snap::message::GET_BYTE_CODES
+            || code == snap::message::GET_TRIE_NODES
+            || code == snap::message::GET_BLOCK_ACCESS_LISTS;
+        if asks {
+            match snap::message::request_id_of(data) {
+                Ok(id) => {
+                    let mut reply: Vec<u8> = Vec::new();
+                    snap::message::encode_empty_reply(code + 1, id, &mut reply);
+                    self.peers[index].conn.send_snap(code + 1, reply.as_slice());
+                }
+                Err(_) => {}
+            }
+            return;
+        }
+        self.relayed(index, true, code, data);
+    }
+
+    pub fn take_replies(&mut self) -> Vec<Reply> {
+        core::mem::replace(&mut self.replies, Vec::new())
+    }
+
+    pub fn request(&mut self, peer: u64, snap: bool, code: u64, payload: &[u8]) -> bool {
+        match self.peer_index(peer) {
+            Some(index) => {
+                if self.peers[index].dead.is_some() || !self.peers[index].ready {
+                    return false;
+                }
+                if snap { self.peers[index].conn.send_snap(code, payload) } else { self.peers[index].conn.send_eth(code, payload) }
+            }
+            None => false,
+        }
+    }
+
+    pub fn drop_peer(&mut self, peer: u64, lied: bool) {
+        if lied {
+            self.ban(peer);
+        }
+        match self.peer_index(peer) {
+            Some(index) => {
+                if self.peers[index].dead.is_none() || lied {
+                    self.peers[index].conn.send_disconnect(if lied { p2p::DISCONNECT_PROTOCOL_BREACH } else { p2p::DISCONNECT_USELESS_PEER });
+                    self.peers[index].dead = Some(if lied { DropReason::Banned } else { DropReason::Useless });
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub fn set_head(&mut self, number: u64, hash: [u8; 32], timestamp: u64) {
+        self.config.head_number = number;
+        self.config.head_hash = hash;
+        self.config.head_timestamp = timestamp;
     }
 
     fn peer_index(&self, id: u64) -> Option<usize> {
@@ -1624,6 +1954,7 @@ impl Node {
                 client_id: self.config.client_id.as_slice(),
                 listen_port: self.tcp_port,
                 versions: self.config.versions.as_slice(),
+                snap_versions: self.config.snap_versions.as_slice(),
             };
             match self.peers[index].conn.start(&local) {
                 Ok(()) => {}
@@ -1662,6 +1993,7 @@ impl Node {
                 client_id: self.config.client_id.as_slice(),
                 listen_port: self.tcp_port,
                 versions: self.config.versions.as_slice(),
+                snap_versions: self.config.snap_versions.as_slice(),
             };
             self.peers[index].conn.advance(&local, &mut events);
         }
@@ -1682,12 +2014,16 @@ impl Node {
                         client_id: client_id,
                         version: *version,
                     });
-                    if !self.peers[index].conn.outbound || !self.config.adopt_peer_fork_id {
+                    if self.config.require_snap && self.peers[index].conn.snap_version == 0 {
+                        self.peers[index].conn.send_disconnect(p2p::DISCONNECT_USELESS_PEER);
+                        self.peers[index].dead = Some(DropReason::Useless);
+                    } else if !self.peers[index].conn.outbound || !self.config.adopt_peer_fork_id {
                         let ours = self.local_fork_id();
                         self.send_status(index, ours);
                     }
                 }
                 ConnEvent::Eth { code, data } => self.on_eth(index, *code, data.as_slice(), now),
+                ConnEvent::Snap { code, data } => self.on_snap(index, *code, data.as_slice()),
                 ConnEvent::Disconnected { reason } => self.peers[index].dead = Some(DropReason::Remote(*reason)),
                 ConnEvent::Failed { fault } => self.peers[index].dead = Some(DropReason::Conn(*fault)),
             }

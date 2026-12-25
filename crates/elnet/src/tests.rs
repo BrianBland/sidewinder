@@ -1008,3 +1008,110 @@ fn peers_without_the_blocks_we_need_make_room_for_one_that_has_them() {
     assert_blocks_match(&seen.blocks);
     assert!(seen.faults.is_empty());
 }
+
+fn ethereum_config(tag: u8, sepolia: bool) -> Config {
+    let secret = [tag; 32];
+    let seed = [tag ^ 0x5a; 32];
+    let mut config = if sepolia { Config::sepolia(&secret, &seed, 1_800_000_000) } else { Config::hoodi(&secret, &seed, 1_800_000_000) };
+    config.bind_ip = [127, 0, 0, 1];
+    config.tcp_port = Some(0);
+    config.status_wait_ms = 400;
+    config
+}
+
+fn relayed(client: &mut Node, servers: &mut Vec<Node>, seen: &mut Seen) -> crate::node::Reply {
+    let start = now();
+    loop {
+        assert!(now() - start < DEADLINE_MS);
+        step(client, servers, seen);
+        let mut replies = client.take_replies();
+        if replies.len() > 0 {
+            assert_eq!(replies.len(), 1);
+            return replies.remove(0);
+        }
+    }
+}
+
+#[test]
+fn eth_and_snap_share_a_connection_and_relayed_answers_come_back() {
+    let mut server = Node::new(ethereum_config(0x31, false)).unwrap();
+    let mut index: usize = 0;
+    while index < BLOCKS.len() {
+        server.store_mut().insert(stored(index));
+        index += 1;
+    }
+    let mut config = ethereum_config(0x32, false);
+    config.relay = true;
+    config.require_snap = true;
+    let mut client = Node::new(config).unwrap();
+    connect(&mut client, &server);
+    let mut servers = vec![server];
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    let peers = client.peers();
+    let peer = peers.iter().find(|peer| peer.ready).unwrap();
+    assert_eq!((peer.version, peer.snap), (71, 2));
+    assert_eq!(client.local_fork_id(), servers[0].local_fork_id());
+
+    let first = crate::node::FIRST_RELAYED_ID + 5;
+    let mut payload: Vec<u8> = Vec::new();
+    snap::message::encode_get_account_range(&snap::message::GetAccountRange { request_id: first, root: [1u8; 32], origin: [0u8; 32], limit: [0xffu8; 32], bytes: 1000 }, &mut payload);
+    assert!(client.request(peer.id, true, snap::message::GET_ACCOUNT_RANGE, payload.as_slice()));
+    let reply = relayed(&mut client, &mut servers, &mut seen);
+    assert!(reply.snap && reply.peer == peer.id && reply.code == snap::message::ACCOUNT_RANGE);
+    assert_eq!(snap::message::request_id_of(reply.data.as_slice()).unwrap(), first);
+
+    let mut payload: Vec<u8> = Vec::new();
+    message::encode_get_block_headers(&message::GetBlockHeaders { request_id: first + 1, start: message::BlockId::Hash(last_hash()), limit: 2, skip: 0, reverse: true }, &mut payload);
+    assert!(client.request(peer.id, false, message::GET_BLOCK_HEADERS, payload.as_slice()));
+    let reply = relayed(&mut client, &mut servers, &mut seen);
+    assert!(!reply.snap && reply.code == message::BLOCK_HEADERS);
+    let response = message::decode_response(reply.data.as_slice()).unwrap();
+    assert_eq!(response.request_id, first + 1);
+    let mut items = response.items;
+    assert_eq!(items.count().unwrap(), 2);
+    assert_eq!(keccak::keccak256(items.next().unwrap().unwrap().raw()), last_hash());
+
+    let mut payload: Vec<u8> = Vec::new();
+    message::encode_get_block_headers(&message::GetBlockHeaders { request_id: 77, start: message::BlockId::Hash(last_hash()), limit: 1, skip: 0, reverse: true }, &mut payload);
+    assert!(client.request(peer.id, false, message::GET_BLOCK_HEADERS, payload.as_slice()));
+    let start = now();
+    while now() - start < 300 {
+        step(&mut client, &mut servers, &mut seen);
+        assert_eq!(client.take_replies().len(), 0);
+    }
+    assert!(!client.request(peer.id + 1000, true, snap::message::GET_ACCOUNT_RANGE, payload.as_slice()));
+}
+
+#[test]
+fn a_node_met_over_discv4_is_dialed_only_when_its_eth_record_names_our_fork() {
+    let mut same = ethereum_config(0x41, false);
+    same.udp_port = Some(0);
+    let mut other = ethereum_config(0x42, true);
+    other.udp_port = Some(0);
+    let same = Node::new(same).unwrap();
+    let other = Node::new(other).unwrap();
+    let mut config = ethereum_config(0x43, false);
+    config.udp_port = Some(0);
+    let mut client = Node::new(config).unwrap();
+    client.add_bootnode(discv5::Contact::new(same.public_key(), discv5::Endpoint::v4([127, 0, 0, 1], same.udp_port())).unwrap());
+    client.add_bootnode(discv5::Contact::new(other.public_key(), discv5::Endpoint::v4([127, 0, 0, 1], other.udp_port())).unwrap());
+    let key = *same.public_key();
+    let mut servers = vec![same, other];
+    let mut seen = seen();
+    let start = now();
+    while client.stats().discv4_records < 2 {
+        assert!(now() - start < DEADLINE_MS);
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert_eq!(client.stats().discv4_discovered, 1);
+    assert_eq!(client.stats().discovered, 1);
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    let peers = client.peers();
+    let dialed: Vec<&crate::node::PeerInfo> = peers.iter().filter(|peer| peer.ready && peer.outbound).collect();
+    assert_eq!(dialed.len(), 1);
+    assert_eq!(dialed[0].port, servers[0].tcp_port());
+    assert!(*servers[0].public_key() == key);
+    assert_eq!(servers[1].peers().iter().filter(|peer| peer.ready).count(), 0);
+    assert_eq!(client.stats().discv4_discovered, 1);
+}

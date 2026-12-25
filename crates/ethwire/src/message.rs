@@ -17,10 +17,26 @@ pub const GET_RECEIPTS: u64 = 0x0f;
 pub const RECEIPTS: u64 = 0x10;
 pub const BLOCK_RANGE_UPDATE: u64 = 0x11;
 
+pub const GET_BLOCK_ACCESS_LISTS: u64 = 0x12;
+pub const BLOCK_ACCESS_LISTS: u64 = 0x13;
+
 pub const ETH68: u64 = 68;
 pub const ETH69: u64 = 69;
+pub const ETH70: u64 = 70;
+pub const ETH71: u64 = 71;
 pub const ETH68_MESSAGE_COUNT: u64 = 17;
 pub const ETH69_MESSAGE_COUNT: u64 = 18;
+pub const ETH71_MESSAGE_COUNT: u64 = 20;
+
+pub fn message_count(version: u64) -> u64 {
+    if version >= ETH71 {
+        ETH71_MESSAGE_COUNT
+    } else if version >= ETH69 {
+        ETH69_MESSAGE_COUNT
+    } else {
+        ETH68_MESSAGE_COUNT
+    }
+}
 pub const CAPABILITY_NAME: &[u8] = b"eth";
 
 pub const MAX_HEADERS_PER_REQUEST: u64 = 1024;
@@ -707,4 +723,77 @@ pub fn decode_block_range_update(data: &[u8]) -> Result<BlockRangeUpdate, Error>
 
 pub fn block_hash(encoded_header: &[u8]) -> [u8; 32] {
     keccak::keccak256(encoded_header)
+}
+
+pub fn encode_get_receipts70(request_id: u64, first_receipt: u64, hashes: &[[u8; 32]], out: &mut Vec<u8>) {
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    rlp::encode_u64(out, first_receipt);
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < hashes.len() {
+        rlp::encode_bytes(out, &hashes[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    rlp::end_list(out, marker);
+}
+
+#[derive(Clone, Copy)]
+pub struct ReceiptRequest<'a> {
+    pub request_id: u64,
+    pub first_receipt: u64,
+    pub hashes: HashCursor<'a>,
+}
+
+pub fn decode_get_receipts70<'a>(data: &'a [u8]) -> Result<ReceiptRequest<'a>, Error> {
+    let mut fields = outer(data)?;
+    let request_id = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+    let first_receipt = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+    let list = required(&mut fields)?;
+    let hashes = HashCursor { items: ItemCursor::over(list_payload(&list)?) };
+    hashes.count()?;
+    Ok(ReceiptRequest { request_id: request_id, first_receipt: first_receipt, hashes: hashes })
+}
+
+#[derive(Clone, Copy)]
+pub struct Receipts<'a> {
+    pub request_id: u64,
+    pub last_incomplete: bool,
+    pub blocks: ItemCursor<'a>,
+}
+
+pub fn decode_receipts<'a>(data: &'a [u8], version: u64) -> Result<Receipts<'a>, Error> {
+    let mut fields = outer(data)?;
+    let request_id = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+    let mut last_incomplete = false;
+    if version >= ETH70 {
+        let flag = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+        if flag > 1 {
+            return Err(Error::Rlp(rlp::Error::IntegerTooLarge));
+        }
+        last_incomplete = flag == 1;
+    }
+    let list = required(&mut fields)?;
+    let blocks = ItemCursor::over(list_payload(&list)?);
+    blocks.count()?;
+    Ok(Receipts { request_id: request_id, last_incomplete: last_incomplete, blocks: blocks })
+}
+
+pub fn encode_receipts70(request_id: u64, last_incomplete: bool, encoded_blocks: &[&[u8]], out: &mut Vec<u8>) {
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    rlp::encode_u64(out, if last_incomplete { 1 } else { 0 });
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < encoded_blocks.len() {
+        out.extend_from_slice(encoded_blocks[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    rlp::end_list(out, marker);
+}
+
+pub fn access_list_of<'a>(item: &Rlp<'a>) -> &'a [u8] {
+    if item.is_list() { item.raw() } else { item.payload() }
 }

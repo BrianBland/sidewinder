@@ -2830,3 +2830,80 @@ fn streamed_wipe_and_recreate_is_rejected_only_when_storage_existed() {
     assert!(harness.state.apply(&mut harness.store, &mut truth, harness.block + 1) == Err(Error::InvalidChange));
     harness.finish();
 }
+
+fn plant_leaves(state: &mut RootState, fold: &mut Fold, depth: usize, leaves: &Leaves, skew: usize) -> crate::state::Planting {
+    let mut planting = state.plant(depth).unwrap().unwrap();
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    let mut values: Vec<&[u8]> = Vec::new();
+    let mut planted = 0usize;
+    let mut open: Option<usize> = None;
+    for (key, value) in leaves.iter() {
+        let prefix = crate::subtrie::prefix_of(key, depth);
+        if open.is_some() && open != Some(prefix) {
+            let sub = subtrie_ref(fold, depth, keys.as_slice(), values.as_slice()).unwrap().unwrap();
+            if planted != skew {
+                assert!(state.plant_cell(&mut planting, sub.prefix, &sub.node, sub.branch, sub.leaves));
+                assert!(!state.plant_cell(&mut planting, sub.prefix, &sub.node, sub.branch, sub.leaves));
+            }
+            planted += 1;
+            keys.clear();
+            values.clear();
+        }
+        open = Some(prefix);
+        keys.push(*key);
+        values.push(value.as_slice());
+    }
+    if keys.len() > 0 {
+        let sub = subtrie_ref(fold, depth, keys.as_slice(), values.as_slice()).unwrap().unwrap();
+        assert!(state.plant_cell(&mut planting, sub.prefix, &sub.node, sub.branch, sub.leaves));
+    }
+    planting
+}
+
+#[test]
+fn cells_planted_from_proved_ranges_stand_in_for_a_scan_of_the_store() {
+    let mut harness = Harness::new(2400, 0x51de_2400, 1, 2);
+    let mut round = 0u64;
+    while round < 12 {
+        harness.block(60, 4, 1, 30, 220, 0);
+        round += 1;
+    }
+    let (expected, roots) = oracle_root(&harness.model);
+    let heavy = harness.heavy.clone();
+    let (accounts, storages) = leaves_of(&harness.model, &roots, heavy.as_slice());
+    let mut fold = Fold::new();
+    let mut planted = RootState::empty(harness.config).unwrap();
+    let mut tracked = 0usize;
+    for (key, slots) in storages.iter() {
+        let depth = crate::subtrie::depth_for(slots.len() as u64, harness.config.storage_leaves);
+        if depth == 0 {
+            continue;
+        }
+        let planting = plant_leaves(&mut planted, &mut fold, depth, slots, usize::MAX);
+        assert!(planted.plant_storage(&mut harness.store, key, planting).unwrap() == roots[key]);
+        tracked += 1;
+    }
+    assert!(tracked >= 1);
+    let depth = crate::subtrie::depth_for(accounts.len() as u64, harness.config.account_leaves);
+    assert!(depth >= 2);
+    let wrong = plant_leaves(&mut planted, &mut fold, depth, &accounts, 3);
+    let mut other = RootState::empty(harness.config).unwrap();
+    let skewed = plant_leaves(&mut other, &mut fold, depth, &accounts, 3);
+    assert!(other.plant_accounts(&mut harness.store, skewed, harness.block).unwrap() != expected);
+    planted.plant_drop(wrong);
+    let planting = plant_leaves(&mut planted, &mut fold, depth, &accounts, usize::MAX);
+    assert!(planted.plant_accounts(&mut harness.store, planting, harness.block).unwrap() == expected);
+    assert!(planted.account_trie().count == harness.model.accounts.len() as u64);
+    assert!(planted.plant(crate::subtrie::MAX_DEPTH + 1).unwrap().is_none());
+    harness.adopt(planted);
+    harness.rebuild_matches();
+    round = 0;
+    while round < 10 {
+        harness.block(20, 8, 6, 40, 60, 30);
+        round += 1;
+    }
+    harness.rebuild_matches();
+    harness.reload();
+    harness.block(5, 5, 5, 20, 10, 10);
+    harness.finish();
+}

@@ -1,8 +1,8 @@
 use crate::plan::Plan;
 use crate::{Error, from_coil};
 use coil::alloc::Allocator;
-use coil::code::CodeStore;
-use coil::codec::push_u64;
+use coil::code::{CodeStore, MAX_CODE};
+use coil::codec::{checksum, push_u64};
 use crate::arena::Pages;
 use coil::io::{io, path, sync_directory, write_all};
 use coil::map;
@@ -13,6 +13,7 @@ use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR, O_TRU
 
 const CHECKPOINT_SEQ: u64 = 1;
 const WAL_FIRST: u64 = 1;
+const CODE_HEADER: usize = 48;
 
 pub fn open_pages(prefix: &[u8], direct: bool) -> Result<Pages, Error> {
     let meta = truncate_file(prefix, b".meta".as_slice())?;
@@ -21,6 +22,22 @@ pub fn open_pages(prefix: &[u8], direct: bool) -> Result<Pages, Error> {
     from_coil(io(synced))?;
     let name = path(prefix, b".pages".as_slice());
     let flags = O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC;
+    if direct {
+        match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
+            Ok(fd) => return Pages::new(fd),
+            Err(errno) => {
+                if errno.0 != EINVAL {
+                    return Err(Error::Coil(coil::Error::Io(errno.0)));
+                }
+            }
+        }
+    }
+    Pages::new(from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644)))?)
+}
+
+pub fn reopen_pages(prefix: &[u8], direct: bool) -> Result<Pages, Error> {
+    let name = path(prefix, b".pages".as_slice());
+    let flags = O_RDWR | O_CLOEXEC;
     if direct {
         match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
             Ok(fd) => return Pages::new(fd),
@@ -69,6 +86,60 @@ impl CodeSink {
         let _ = sys::file::close(self.fd);
         from_coil(io(synced))?;
         Ok(self.store.len())
+    }
+}
+
+pub struct CodeLog {
+    fd: i32,
+    len: u64,
+    scratch: Vec<u8>,
+}
+
+impl CodeLog {
+    pub fn create(prefix: &[u8]) -> Result<CodeLog, Error> {
+        let fd = truncate_file(prefix, b".code".as_slice())?;
+        Ok(CodeLog { fd, len: 0, scratch: Vec::new() })
+    }
+
+    pub fn open(prefix: &[u8], durable_len: u64) -> Result<CodeLog, Error> {
+        let name = path(prefix, b".code".as_slice());
+        let fd = from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0o644)))?;
+        match sys::file::ftruncate(fd, durable_len) {
+            Ok(()) => Ok(CodeLog { fd, len: durable_len, scratch: Vec::new() }),
+            Err(errno) => {
+                let _ = sys::file::close(fd);
+                Err(Error::Coil(coil::Error::Io(errno.0)))
+            }
+        }
+    }
+
+    pub fn put(&mut self, hash: &[u8; 32], code: &[u8]) -> Result<(), Error> {
+        if code.len() > MAX_CODE {
+            return Err(Error::Coil(coil::Error::TooLarge));
+        }
+        let total = (CODE_HEADER + code.len() + 7) & !7;
+        self.scratch.clear();
+        self.scratch.resize(total, 0);
+        self.scratch[0..32].copy_from_slice(hash.as_slice());
+        self.scratch[32..36].copy_from_slice((code.len() as u32).to_le_bytes().as_slice());
+        let sum = checksum(&self.scratch[0..36]);
+        self.scratch[40..48].copy_from_slice(sum.to_le_bytes().as_slice());
+        self.scratch[CODE_HEADER..CODE_HEADER + code.len()].copy_from_slice(code);
+        from_coil(write_all(self.fd, self.scratch.as_slice(), self.len))?;
+        self.len += total as u64;
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<u64, Error> {
+        from_coil(io(sys::file::fsync(self.fd)))?;
+        Ok(self.len)
+    }
+
+    pub fn finish(self) -> Result<u64, Error> {
+        let synced = sys::file::fsync(self.fd);
+        let _ = sys::file::close(self.fd);
+        from_coil(io(synced))?;
+        Ok(self.len)
     }
 }
 

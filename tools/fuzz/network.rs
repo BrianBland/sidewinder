@@ -249,7 +249,7 @@ pub fn rlpx_peer(input: &[u8]) -> u64 {
     let Some((kind, data)) = input.split_first() else { return 0 };
     let node_secret = secret(4);
     let public_key = secp256k1::public_key(&node_secret).unwrap();
-    let local = elnet::conn::Local { secret: &node_secret, public_key: &public_key, client_id: b"fuzz", listen_port: 1, versions: &[69, 68] };
+    let local = elnet::conn::Local { secret: &node_secret, public_key: &public_key, client_id: b"fuzz", listen_port: 1, versions: &[69, 68], snap_versions: &[] };
     let mut peer = rlpx_pair(&local);
     let mut wire = Vec::new();
     if kind & 0x80 != 0 {
@@ -270,6 +270,10 @@ pub fn rlpx_peer(input: &[u8]) -> u64 {
         match event {
             elnet::conn::ConnEvent::Hello { version } => digest.word(*version),
             elnet::conn::ConnEvent::Eth { code, data } => {
+                digest.word(*code);
+                digest.bytes(data);
+            }
+            elnet::conn::ConnEvent::Snap { code, data } => {
                 digest.word(*code);
                 digest.bytes(data);
             }

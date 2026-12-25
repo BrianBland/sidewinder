@@ -1563,6 +1563,13 @@ struct AccountPlan {
     met: bool,
 }
 
+pub struct Planting {
+    id: u32,
+    depth: usize,
+    next: usize,
+    leaves: u64,
+}
+
 pub struct RootState {
     pub(crate) config: Config,
     core: Core,
@@ -1769,6 +1776,70 @@ impl RootState {
             slot += 1;
         }
         Ok(())
+    }
+
+    pub fn plant(&mut self, depth: usize) -> Result<Option<Planting>, Error> {
+        if depth == 0 || depth > MAX_DEPTH || !self.core.fits(depth) {
+            return Ok(None);
+        }
+        let id = self.core.alloc(depth)?;
+        Ok(Some(Planting { id, depth, next: 0, leaves: 0 }))
+    }
+
+    pub fn plant_cell(&mut self, planting: &mut Planting, prefix: usize, node: &NodeRef, branch: bool, leaves: u64) -> bool {
+        if prefix < planting.next || prefix >> (4 * planting.depth) as u32 != 0 || node.is_empty() {
+            return false;
+        }
+        let nothing: &[u8] = &[];
+        while planting.next < prefix {
+            self.core.frontier.set(planting.id, planting.depth, planting.next, TAG_EMPTY, nothing);
+            planting.next += 1;
+        }
+        store_ref(&mut self.core.frontier, planting.id, planting.depth, prefix, node, branch);
+        planting.next = prefix + 1;
+        planting.leaves += leaves;
+        true
+    }
+
+    fn plant_close(&mut self, store: &mut dyn Leaves, source: &mut Source, planting: &mut Planting) -> Result<[u8; 32], Error> {
+        let nothing: &[u8] = &[];
+        let slots = 1usize << (4 * planting.depth) as u32;
+        while planting.next < slots {
+            self.core.frontier.set(planting.id, planting.depth, planting.next, TAG_EMPTY, nothing);
+            planting.next += 1;
+        }
+        self.core.propagate(store, source, planting.id, planting.depth, true)?;
+        Ok(self.core.root_at(planting.id))
+    }
+
+    pub fn plant_accounts(&mut self, store: &mut dyn Leaves, mut planting: Planting, block: u64) -> Result<[u8; 32], Error> {
+        self.poisoned = true;
+        let mut nothing: Vec<AccountOverlay> = Vec::new();
+        let mut source = Source::Accounts(nothing.as_mut_slice());
+        let root = self.plant_close(store, &mut source, &mut planting)?;
+        self.core.release(self.accounts);
+        self.track_accounts(TrieState { depth: planting.depth, id: planting.id, count: planting.leaves });
+        self.root = root;
+        self.block = block;
+        self.poisoned = false;
+        Ok(root)
+    }
+
+    pub fn plant_storage(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32], mut planting: Planting) -> Result<[u8; 32], Error> {
+        let nothing: Vec<SlotChange> = Vec::new();
+        let mut source = Source::Storage(account_key, nothing.as_slice());
+        let root = self.plant_close(store, &mut source, &mut planting)?;
+        if let Some(old) = self.storage.remove(account_key) {
+            self.core.release(old);
+        }
+        self.core.small_memo.remove(account_key);
+        let state = TrieState { depth: planting.depth, id: planting.id, count: planting.leaves };
+        self.storage.put(account_key, state, self.core.frontier.place(state.id));
+        Ok(root)
+    }
+
+    pub fn plant_drop(&mut self, planting: Planting) {
+        self.core.release(TrieState { depth: planting.depth, id: planting.id, count: 0 });
     }
 
     pub(crate) fn place(&self, id: u32) -> Place {

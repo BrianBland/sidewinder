@@ -12,6 +12,8 @@ Machine-oriented. Live networking state of `clnet` (libp2p CL) and `elnet` (devp
 | CL gossip | topic `/optimism/<chain>/3/blocks` (V4 envelope), snappy, op-stack message id, StrictNoSign | signature recovered against the unsafe block signer per block |
 | EL discovery | discv5 with protocol id `basev0`, fork id under ENR key `opel` | bootnodes UDP 9200 |
 | EL wire | RLPx, eth/68 + eth/69: Status, GetBlockHeaders, GetBlockBodies; answers GetReceipts but does not ask for receipts | backfill only |
+| EL discovery, Ethereum | discv5 (stock id) and discv4 on one UDP port, fork id under ENR key `eth` | `elnet::Config::mainnet`, `sepolia`, `hoodi`; a node is dialed only when its record names our fork |
+| EL wire, Ethereum | eth/69 to eth/71 with snap/1 and snap/2 on one connection; the requests of a sync engine are relayed (`Node::request`, `take_replies`); `elnet::tail` asks for the last headers, bodies and receipts, eth/70 partial receipts included | [SNAPSYNC.md](SNAPSYNC.md); Base's configs offer none of this |
 
 Not implemented: `/opstack/req/payload_by_number/<chain>/0` (see below), identify push, outbound ping, inbound reachability (NAT), elnet tip-follow, IDONTWANT send.
 

@@ -26,6 +26,7 @@ pub enum ConnFault {
 pub enum ConnEvent {
     Hello { version: u64 },
     Eth { code: u64, data: Vec<u8> },
+    Snap { code: u64, data: Vec<u8> },
     Disconnected { reason: u8 },
     Failed { fault: ConnFault },
 }
@@ -36,6 +37,7 @@ pub struct Local<'a> {
     pub client_id: &'a [u8],
     pub listen_port: u16,
     pub versions: &'a [u64],
+    pub snap_versions: &'a [u64],
 }
 
 pub struct Conn {
@@ -48,10 +50,12 @@ pub struct Conn {
     pub port: u16,
     pub client_id: Vec<u8>,
     pub eth_version: u64,
+    pub snap_version: u64,
     pub opened_at: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     eth_offset: u64,
+    snap_offset: u64,
     random: handshake::Random,
     auth_wire: Vec<u8>,
     session: Option<p2p::Session>,
@@ -75,7 +79,7 @@ fn fresh_random(entropy: &mut Entropy) -> handshake::Random {
 }
 
 fn version_count(version: u64) -> u64 {
-    if version >= message::ETH69 { message::ETH69_MESSAGE_COUNT } else { message::ETH68_MESSAGE_COUNT }
+    message::message_count(version)
 }
 
 impl Conn {
@@ -90,10 +94,12 @@ impl Conn {
             port: port,
             client_id: Vec::new(),
             eth_version: 0,
+            snap_version: 0,
             opened_at: now,
             bytes_in: 0,
             bytes_out: 0,
             eth_offset: p2p::RESERVED_MESSAGE_IDS,
+            snap_offset: 0,
             random: fresh_random(entropy),
             auth_wire: Vec::new(),
             session: None,
@@ -152,6 +158,14 @@ impl Conn {
         self.send(message_id, payload)
     }
 
+    pub fn send_snap(&mut self, code: u64, payload: &[u8]) -> bool {
+        if self.snap_version == 0 {
+            return false;
+        }
+        let message_id = self.snap_offset + code;
+        self.send(message_id, payload)
+    }
+
     pub fn send_disconnect(&mut self, reason: u8) {
         let mut payload: Vec<u8> = Vec::new();
         p2p::encode_disconnect(reason, &mut payload);
@@ -164,10 +178,15 @@ impl Conn {
     }
 
     fn send_hello<'a>(&mut self, local: &Local<'a>) {
-        let mut capabilities: Vec<p2p::Capability> = Vec::with_capacity(local.versions.len());
+        let mut capabilities: Vec<p2p::Capability> = Vec::with_capacity(local.versions.len() + local.snap_versions.len());
         let mut index: usize = 0;
         while index < local.versions.len() {
             capabilities.push(p2p::Capability { name: message::CAPABILITY_NAME, version: local.versions[index] });
+            index += 1;
+        }
+        index = 0;
+        while index < local.snap_versions.len() {
+            capabilities.push(p2p::Capability { name: snap::message::CAPABILITY_NAME, version: local.snap_versions[index] });
             index += 1;
         }
         let mut payload: Vec<u8> = Vec::new();
@@ -274,13 +293,35 @@ impl Conn {
             });
             index += 1;
         }
+        let eth_offers = offered.len();
+        index = 0;
+        while index < local.snap_versions.len() {
+            offered.push(p2p::LocalCapability {
+                name: snap::message::CAPABILITY_NAME,
+                version: local.snap_versions[index],
+                message_count: snap::message::message_count(local.snap_versions[index]),
+            });
+            index += 1;
+        }
         let mut shared: Vec<p2p::SharedCapability> = Vec::new();
         p2p::negotiate(offered.as_slice(), hello.capabilities, &mut shared);
-        if shared.len() == 0 {
+        let mut found_eth = false;
+        index = 0;
+        while index < shared.len() {
+            if shared[index].local_index < eth_offers {
+                self.eth_version = shared[index].version;
+                self.eth_offset = shared[index].offset;
+                found_eth = true;
+            } else {
+                self.snap_version = shared[index].version;
+                self.snap_offset = shared[index].offset;
+            }
+            index += 1;
+        }
+        if !found_eth {
+            self.snap_version = 0;
             return Err(ConnFault::NoSharedCapability);
         }
-        self.eth_version = shared[0].version;
-        self.eth_offset = shared[0].offset;
         self.client_id = Vec::with_capacity(hello.client_id.len());
         self.client_id.extend_from_slice(hello.client_id);
         if hello.protocol_version >= p2p::PROTOCOL_VERSION {
@@ -392,6 +433,8 @@ impl Conn {
                 self.send(p2p::PONG, &payload);
             } else if message_id >= self.eth_offset && message_id - self.eth_offset < version_count(self.eth_version) {
                 events.push(ConnEvent::Eth { code: message_id - self.eth_offset, data: data });
+            } else if self.snap_version != 0 && message_id >= self.snap_offset && message_id - self.snap_offset < snap::message::message_count(self.snap_version) {
+                events.push(ConnEvent::Snap { code: message_id - self.snap_offset, data: data });
             }
         }
         self.compact();

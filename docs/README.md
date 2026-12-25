@@ -30,6 +30,7 @@ A map. Most of these were written by and for the agents that build sidewinder, s
 | [JIT.md](JIT.md) | The block-analysed interpreter and the compiler to x86-64 |
 | [NET.md](NET.md) | The consensus-layer and execution-layer network stacks |
 | [BEACON.md](BEACON.md) | The beacon chain as a light client: what one has to trust, heads, blobs, the network |
+| [SNAPSYNC.md](SNAPSYNC.md) | Snap sync of Ethereum's state into `coil`: what is proved on arrival, the files, the tool, what a kill costs |
 | [IFMA.md](IFMA.md) | Design of eight-lane signature recovery with AVX-512 IFMA |
 
 ## Testing and proofs

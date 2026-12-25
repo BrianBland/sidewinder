@@ -4,6 +4,7 @@ rattle_library(
     name = "elnet",
     deps = [
         "@rattle//library/std",
+        "//crates/discv4",
         "//crates/discv5",
         "//crates/ethwire",
         "//crates/hex",
@@ -11,6 +12,7 @@ rattle_library(
         "//crates/rlp",
         "//crates/rlpx",
         "//crates/secp256k1",
+        "//crates/snap",
         "//crates/sys",
         "//crates/types",
     ],
