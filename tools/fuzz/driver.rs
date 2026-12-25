@@ -1,11 +1,20 @@
+#[path = "../../crates/bal/src/vectors.rs"]
+mod bal_vectors;
+mod beacon;
+#[path = "../../crates/beacon/src/vectors.rs"]
+mod beacon_vectors;
 mod blocks;
 mod chain;
 mod compiled;
+mod eth;
+#[path = "../../crates/kzg/src/vectors.rs"]
+mod kzg_vectors;
 mod l1;
 #[path = "../../crates/l1rpc/src/vectors.rs"]
 mod l1_vectors;
 mod network;
 mod serve;
+mod world;
 
 use forge::{Compiled, Engine, Lent};
 use fuzz_engine::{Meter, Shape, Target};
@@ -60,6 +69,13 @@ static TARGETS: &[Target] = &[
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("blocks-vault", blocks::shared_vault, blocks::vault_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("transfers", blocks::token_transfers, blocks::transfer_seeds) },
     Target { words: blocks::WORDS, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("natives", blocks::native_calls, blocks::native_seeds) },
+    Target { max_len: 65536, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("beacon-ssz", beacon::ssz_containers, beacon::ssz_seeds) },
+    Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("light-client", beacon::light_client, beacon::light_client_seeds) },
+    Target { max_len: 65536, peak_bytes: 32 * MIB, cpu_ms: 500, ..bytes("beacon-wire", beacon::beacon_wire, beacon::beacon_wire_seeds) },
+    Target { max_len: 65536, peak_bytes: 128 * MIB, cpu_ms: 2500, ..bytes("columns", beacon::data_columns, beacon::column_seeds) },
+    Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("access-list", 4, eth::access_list, eth::access_list_seeds) },
+    Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("ethereum-block", 1, eth::eth_block, eth::eth_block_seeds) },
+    Target { words: world::WORDS, max_len: 8192, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("ethereum-blocks", eth::eth_blocks, eth::eth_blocks_seeds) },
 ];
 
 fn main() {

@@ -191,7 +191,7 @@ pub fn rows_of(commitments: &[u8], versioned: &[[u8; 32]]) -> Option<Vec<usize>>
 
 pub struct Assembler {
     pub cells: Cells,
-    committer: Committer,
+    pub committer: Committer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

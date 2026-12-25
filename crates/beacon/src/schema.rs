@@ -186,6 +186,10 @@ impl Schema {
         if self.sizes[id] == VARIABLE { None } else { Some(self.sizes[id]) }
     }
 
+    pub fn kind(&self, id: TypeId) -> &Kind {
+        &self.kinds[id]
+    }
+
     fn fields_of(&self, id: TypeId) -> Option<&Vec<TypeId>> {
         match &self.kinds[id] {
             Kind::Container(fields) => Some(fields),

@@ -27,11 +27,14 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 | clients | `http` `ws-frame` `rpc-body` `json` `jwt` | as above |
 | your L1 node | `l1-reply` | as above; blocks, receipts, blobs and transactions of every type, starting from real replies |
 | chain data | `transaction` `header` `compression` `derive-frames` `derive-batch` | as above |
+| consensus layer of Ethereum | `beacon-ssz` `light-client` `beacon-wire` `columns` | `beacon-ssz`: every container of every fork, for both presets, encodes back to the same bytes and each branch proves its field against the root. `light-client`: invented updates with real signatures; no head or finalized block without two thirds of the committee, none after a contradiction. `beacon-wire`: requests and replies cut anywhere give what the whole message gives. `columns`: only cells that belong to the commitments are taken, and a blob put together from them commits to its commitment |
+| blocks and access lists of Ethereum | `access-list` `ethereum-block` | `access-list`: an accepted list encodes back to itself, a builder fed with its contents writes the same bytes, and every lookup equals a plain scan. `ethereum-block`: a header, block or payload read from bytes gives the same hash by a second way |
 | files of the RPC history | `history-record` | as above, with checksums made right first so mutations reach the parser |
 | files of the state history | `state-history` | chunks and indexes behind the checksum: what is accepted is written again byte for byte, and each entry is found by a search |
 | execution | `evm` `precompiles` `natives` | no panic, bounded cost, native build equals portable build |
 | interpreter against JIT | `compiled` | an invented set of contracts gives the same result, gas, logs, storage and read set interpreted and compiled, at five gas limits (`crates/forge/src/weave.rs`) |
 | serial against parallel | `blocks` `blocks-vault` `transfers` | an invented block gives the same result executed in order and executed speculatively by 2 to 5 workers with random read delays |
+| ways to run a block of Ethereum | `ethereum-blocks` | an invented block with all five kinds of transaction, withdrawals and system contracts gives the same receipts, requests and state in order, along its access list, with values that arrive late, and through the scheduler; a list changed in one place is refused |
 
 ## The store
 ```
@@ -41,7 +44,7 @@ python3 -I tools/coilfuzz/run.py --seeds 16 --crowded                 many accou
 Each seed commits invented blocks and strides to an overlay of a small store and keeps the same state in ordered maps. Contracts grow to 20,000 slots, some lose most of theirs again, checkpoints are cut at four stages, blocks are unwound and committed anew, and the store is closed and opened with and without its saved filters and values. Before every commit the old values of all touched accounts and slots, and some that do not exist, are read the way the node reads them (`poke_account`, `poke_storage`, or a `Lens` while the store is lent), so filters come into use; the budget, the heat they need and the pace at which they are built depend on the seed. The last line of a seed counts filters built, filters restored and reads they answered. A seed that builds filters and never gets an answer from one fails.
 
 ## Does it find bugs
-A fuzzer that reports nothing may be blind, so bugs were planted on purpose and each had to be found within 40 to 60 seconds:
+A fuzzer that reports nothing may be blind, so bugs were planted on purpose and each had to be found within about a minute:
 | planted bug | target | caught by |
 |---|---|---|
 | snappy: a copy may start one byte before the output | `snappy` | overflow panic |
@@ -50,7 +53,23 @@ A fuzzer that reports nothing may be blind, so bugs were planted on purpose and 
 | yamux: receive window checked only on the last frame of a stream | `yamux` | overflow panic |
 | keccak: one wrong rotation in the AVX-512 version | `--compare` | digests differ |
 | sched and executor: a stale balance guard is accepted unless the balance is zero | `transfers` | parallel block differs from serial |
+| beacon: the first field with a variable length may start one byte late | `beacon-ssz` | container does not encode back to itself |
+| beacon: a byte list has no longest length | `beacon-ssz` | as above |
+| beacon: half of the committee is enough | `light-client` | head signed by fewer than two thirds |
+| beacon: updates are taken after a contradiction | `light-client` | update accepted by a halted follower |
+| lightclient: a request may be longer than its limit | `beacon-wire` | limit exceeded |
+| snappy: the count of skipped chunks starts anew with each piece | `beacon-wire` | pieces and whole message differ |
+| beacon: columns that need no recovery are not compared with their commitment | `columns` | blob does not commit to its commitment |
+| beacon: a column index one past the last | `columns` | column with index 128 accepted |
+| bal: a search in the changes takes the wrong side of an equal index | `access-list` | the writes of the list itself are refused |
+| bal: no limit on the number of items | `access-list` | list accepted beyond its gas |
+| ethereum: bytes after the end of a block are ignored | `ethereum-block` | block does not encode back to itself |
+| beacon: the block hash of a payload is not compared | `ethereum-block` | second hash differs |
+| bal: a list may hold more writes than the block made | `ethereum-blocks` | false list accepted |
+| sched and executor: a stale read of a zero slot is accepted | `ethereum-blocks` | parallel block differs from serial |
 
-The last one was missed at first, for two reasons worth remembering: no invented transaction ever recorded a guard, and the first version of `transfers` wrote its balances to the wrong storage slots, so every transfer failed. Coverage did not show either. Check that a target reaches the state it is meant to test.
+The stale balance guard was missed at first, for two reasons worth remembering: no invented transaction ever recorded a guard, and the first version of `transfers` wrote its balances to the wrong storage slots, so every transfer failed. Coverage did not show either. Check that a target reaches the state it is meant to test.
+
+Three of the fourteen bugs planted for Ethereum were missed at first too. All transactions of an invented block had one sender, so the scheduler ran them in order. The gas limit of an access list was drawn at random and never lay just below what the list needs. And one slow kind of input took nearly all the time of `columns`.
 
 The store's fuzzer was blind in the same way: filters were switched on, but it read by hash only, and no filter is built for such reads. A filter that missed slots written while its extent widened got past it. Now that bug is found within 20 seconds, and so are a filter that leaves out one page in seven of a widening extent, slots written during a background scan that are not passed on, and slots that are passed on but forgotten when the scan ends.

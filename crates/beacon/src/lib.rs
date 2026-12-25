@@ -10,14 +10,13 @@ pub mod rules;
 pub mod schema;
 pub mod signature;
 pub mod store;
+pub mod synthetic;
 pub mod types;
 
 pub use config::Fork;
 pub use config::ForkId;
 pub use config::Network;
 
-#[cfg(test)]
-mod synthetic;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
