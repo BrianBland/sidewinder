@@ -743,7 +743,7 @@ impl Store {
                         wal_floor = get_u64(older.as_slice(), META_WAL).min(wal_first);
                     }
                 }
-                wal = Wal::open(prefix, wal_first, config.wal_segment_bytes)?;
+                wal = need(Wal::open(prefix, wal_first, config.wal_segment_bytes)?, CORRUPT_WAL)?;
                 store_id = id;
                 epoch = recovered.epoch;
                 generation_end = recovered.end;

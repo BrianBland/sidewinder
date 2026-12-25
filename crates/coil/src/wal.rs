@@ -245,11 +245,8 @@ impl Wal {
         Ok(Wal::start(prefix, seq, fd, limit))
     }
 
-    pub fn open(prefix: &[u8], seq: u64, limit: u64) -> Result<Wal, Error> {
-        match open_segment(prefix, seq)? {
-            Some(fd) => Ok(Wal::start(prefix, seq, fd, limit)),
-            None => Wal::create(prefix, seq, limit),
-        }
+    pub fn open(prefix: &[u8], seq: u64, limit: u64) -> Result<Option<Wal>, Error> {
+        Ok(open_segment(prefix, seq)?.map(|fd| Wal::start(prefix, seq, fd, limit)))
     }
 
     fn quiet(&self) -> Result<MutexGuard<'_, Desk>, Error> {

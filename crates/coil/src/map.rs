@@ -630,6 +630,37 @@ pub fn read_record(fd: i32, at: u64, store: u64, epoch: u64, seq: u64) -> Result
     Ok(Some((head, body)))
 }
 
+fn begun(prefix: &[u8], store: u64, epoch: u64) -> Result<bool, Error> {
+    let fd = match open_plain(prefix, generation_file(epoch), false)? {
+        Some(fd) => Closing(fd),
+        None => return Ok(false),
+    };
+    let mut first = [0u8; HEAD];
+    if read_full(fd.0, first.as_mut_slice(), 0)? != HEAD {
+        return Ok(false);
+    }
+    match decode_head(first.as_slice()) {
+        Some(head) if head.store == store && head.epoch == epoch => Ok(read_record(fd.0, 0, store, epoch, head.seq)?.is_some()),
+        _ => Ok(false),
+    }
+}
+
+fn goes_on(fd: i32, from: u64, store: u64, epoch: u64, seq: u64) -> Result<bool, Error> {
+    let end = io(sysraw::file::size(fd))?;
+    let mut at = from + pagemap::number::BLOCK;
+    let mut first = [0u8; HEAD];
+    while at < end {
+        if read_full(fd, first.as_mut_slice(), at)? != HEAD {
+            return Ok(false);
+        }
+        if decode_head(first.as_slice()).is_some_and(|head| head.store == store && head.epoch == epoch && head.seq > seq) {
+            return Ok(true);
+        }
+        at += pagemap::number::BLOCK;
+    }
+    Ok(false)
+}
+
 pub fn fixes_for(runs: &[Run], out: &mut Vec<u8>) {
     for run in runs.iter() {
         let mut step = 0u32;
@@ -678,7 +709,12 @@ fn load_epoch(prefix: &[u8], store: u64, epoch: u64, most: usize) -> Result<Opti
         let seq = head.seq + loaded.records.len() as u64 + 1;
         let (record, bytes) = match read_record(fd.0, at, store, epoch, seq)? {
             Some(read) => read,
-            None => break,
+            None => {
+                if goes_on(fd.0, at, store, epoch, seq)? {
+                    return Err(Error::Corrupt(CORRUPT_META));
+                }
+                break;
+            }
         };
         let body = match Body::of(&record, bytes.as_slice()) {
             Some(body) => body,
@@ -829,6 +865,7 @@ pub fn recover(prefix: &[u8], store: u64, pages: i32, base: i32, read_only: bool
     let mut fell_back = false;
     let mut at = 0usize;
     let mut most = usize::MAX;
+    let mut emptied: Option<u64> = None;
     let mut cuts: Vec<(&'static [u8], u64)> = Vec::new();
     loop {
         if at >= epochs.len() {
@@ -865,7 +902,13 @@ pub fn recover(prefix: &[u8], store: u64, pages: i32, base: i32, read_only: bool
             let (cut, _) = loaded.records[loaded.records.len() - 1];
             cuts.push((generation_file(epoch), cut));
             most = loaded.records.len() - 1;
+            if most == 0 {
+                emptied = Some(epoch);
+            }
             continue;
+        }
+        if emptied != Some(epoch + 1) && begun(prefix, store, epoch + 1)? {
+            return Err(Error::Corrupt(damaged));
         }
         let meta = meta_of(&record, bytes.as_slice())?;
         let kept_from = older_meta(prefix, store, &loaded, epoch)?;

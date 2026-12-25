@@ -6828,6 +6828,70 @@ fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_a
 }
 
 #[test]
+fn damage_that_no_crash_leaves_is_an_error_and_never_an_older_state() {
+    for case in 0u64..4 {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let mut config = small_config();
+        config.fold_bytes = if case < 2 { 1 } else { 1 << 30 };
+        let universe = universe(97, 200);
+        let mut rng = Rng(2500 + case);
+        let mut model = empty_model();
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut number = 1u64;
+        let mut starts: Vec<u64> = Vec::new();
+        while starts.len() < 5 {
+            commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 4);
+            starts.push(store.generation().3);
+            store.checkpoint().unwrap();
+        }
+        let (epoch, _, records, _) = store.generation();
+        drop(store);
+        let (suffix, at): (&[u8], u64) = match case {
+            0 => (crate::map::table_file(epoch), 0),
+            1 => (crate::map::table_file(epoch), PAGE_SIZE as u64),
+            _ => (b".gen0", starts[3] + if case == 2 { 8 } else { 200 }),
+        };
+        assert!(if case < 2 { epoch > 0 && records > 0 } else { epoch == 0 && records == 6 }, "{} {}", epoch, records);
+        let byte = file_bytes(prefix.as_slice(), suffix)[at as usize];
+        overwrite(prefix.as_slice(), suffix, at, &[byte ^ 1]);
+        let files = |suffix: &[u8]| file_bytes(prefix.as_slice(), suffix);
+        let before = [files(b".pages"), files(b".gen0"), files(b".gen1"), files(b".tab0"), files(b".tab1")];
+        assert_eq!(Store::open(prefix.as_slice(), config).err(), Some(Error::Corrupt(crate::io::CORRUPT_META)), "case {}", case);
+        assert!(before == [files(b".pages"), files(b".gen0"), files(b".gen1"), files(b".tab0"), files(b".tab1")], "case {}", case);
+        overwrite(prefix.as_slice(), suffix, at, &[byte]);
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        assert_eq!(store.lsn(), 20);
+        check(&mut store, &model, &universe, &mut rng);
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+}
+
+#[test]
+fn a_store_whose_log_is_gone_does_not_open_at_its_checkpoint() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let config = small_config();
+    let universe = universe(101, 200);
+    let mut rng = Rng(2600);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 4);
+    store.checkpoint().unwrap();
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 4);
+    drop(store);
+    let mut seq = 1u64;
+    while wal::remove_segment(prefix.as_slice(), seq) {
+        seq += 1;
+    }
+    assert!(seq > 1);
+    assert_eq!(Store::open(prefix.as_slice(), config).err(), Some(Error::Corrupt(crate::io::CORRUPT_WAL)));
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn every_slot_has_one_owner_and_the_table_reads_back_word_for_word() {
     for fold in [0u64, 1] {
         let prefix = fresh_prefix();
