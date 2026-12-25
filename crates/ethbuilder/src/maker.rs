@@ -44,6 +44,8 @@ const CREW_PATIENCE: Duration = Duration::from_millis(250);
 const FETCH_PATIENCE: Duration = Duration::from_millis(1_500);
 const FULL_PATIENCE: Duration = Duration::from_millis(100);
 const JOB_LIFE: Duration = Duration::from_secs(12);
+const ATTIC_REST: Duration = Duration::from_millis(300);
+const ATTIC_MOST: usize = 16;
 const SKETCH_LEAST: usize = 16;
 const SLACK_MOST: u128 = 600;
 const GAS_AHEAD: u64 = 3;
@@ -103,9 +105,28 @@ struct Task<G> {
     at: usize,
 }
 
+enum Old<G> {
+    Site(Arc<Site<G>>),
+    Scene(Arc<Scene<G>>),
+    Trunk(Trunk),
+    Job(Arc<Job>),
+}
+
+impl<G> Old<G> {
+    fn free(self) {
+        match self {
+            Old::Site(site) => drop(site),
+            Old::Scene(scene) => drop(scene),
+            Old::Trunk(trunk) => drop(trunk),
+            Old::Job(job) => drop(job),
+        }
+    }
+}
+
 struct Tasks<G> {
     queue: VecDeque<Task<G>>,
     running: usize,
+    attic: VecDeque<(Instant, Old<G>)>,
 }
 
 struct Inner<G, N> {
@@ -181,7 +202,7 @@ impl<G: Ground + 'static, N: NativeSet + Send + Sync + 'static> Maker<G, N> {
                 natives,
                 bench: Mutex::new(Bench { site: None, jobs: VecDeque::new(), current: None, habit: None, scene: None }),
                 bell: Condvar::new(),
-                tasks: Mutex::new(Tasks { queue: VecDeque::new(), running: 0 }),
+                tasks: Mutex::new(Tasks { queue: VecDeque::new(), running: 0, attic: VecDeque::new() }),
                 work: Condvar::new(),
                 rest: Condvar::new(),
                 closed: AtomicBool::new(false),
@@ -202,6 +223,7 @@ impl<G: Ground + 'static, N: NativeSet + Send + Sync + 'static> Maker<G, N> {
         let old = held(&self.inner.bench).site.replace(site);
         if let Some(old) = old {
             old.leave();
+            self.inner.put_away(Old::Site(old));
         }
         self.inner.bell.notify_all();
     }
@@ -218,18 +240,25 @@ impl<G: Ground + 'static, N: NativeSet + Send + Sync + 'static> Maker<G, N> {
         bench.habit = Some(intent.clone());
         let job = Arc::new(Job { id, parent, intent, asked: Instant::now(), state: Mutex::new(State { best: None, planned: 0, tried: false, over: false }), bell: Condvar::new(), fetched: AtomicBool::new(false) });
         bench.jobs.push_back(Arc::clone(&job));
+        let mut past: Vec<Arc<Job>> = Vec::new();
         while bench.jobs.len() > JOBS_KEPT {
-            if let Some(old) = bench.jobs.pop_front() {
-                old.end();
-            }
+            past.extend(bench.jobs.pop_front());
         }
         bench.current = Some(job);
-        if let Some(scene) = bench.scene.take() {
+        let scene = bench.scene.take();
+        if let Some(scene) = &scene {
             scene.drop_it();
         }
         self.inner.counts.jobs.fetch_add(1, Ordering::Relaxed);
         drop(bench);
         self.inner.bell.notify_all();
+        if let Some(scene) = scene {
+            self.inner.put_away(Old::Scene(scene));
+        }
+        for old in past {
+            old.end();
+            self.inner.put_away(Old::Job(old));
+        }
     }
 
     pub fn payload(&self, id: &[u8; 8]) -> Option<Arc<Built>> {
@@ -287,6 +316,16 @@ impl<G: Ground, N: NativeSet> Inner<G, N> {
                         tasks.running += 1;
                         break task;
                     }
+                    let is_calm = tasks.running == 0 || tasks.attic.len() > ATTIC_MOST;
+                    if is_calm && tasks.attic.front().is_some_and(|(since, _)| since.elapsed() > ATTIC_REST) {
+                        let old = tasks.attic.pop_front();
+                        drop(tasks);
+                        if let Some((_, old)) = old {
+                            old.free();
+                        }
+                        tasks = held(&self.tasks);
+                        continue;
+                    }
                     tasks = self.work.wait_timeout(tasks, Duration::from_millis(500)).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
                 }
             };
@@ -304,6 +343,10 @@ impl<G: Ground, N: NativeSet> Inner<G, N> {
             drop(tasks);
             self.rest.notify_all();
         }
+    }
+
+    fn put_away(&self, old: Old<G>) {
+        held(&self.tasks).attic.push_back((Instant::now(), old));
     }
 
     fn hand_out(&self, scene: &Arc<Scene<G>>, lines: &Arc<Vec<Line>>, wanted: Vec<usize>) {
@@ -439,7 +482,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         let was_dropped = self.scene.as_ref().is_some_and(|scene| scene.is_over());
         if is_new {
             let root = site.parent().map_or([0; 32], |parent| parent.state_root);
-            self.trunk = Trunk::new(root);
+            self.inner.put_away(Old::Trunk(std::mem::replace(&mut self.trunk, Trunk::new(root))));
             self.sketch = None;
         }
         if is_new || was_dropped || !was_ours {
@@ -447,6 +490,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
             let Some(intent) = intent else { return false };
             if let Some(old) = self.scene.replace(Arc::new(Scene::new(Arc::clone(&site), intent))) {
                 old.drop_it();
+                self.inner.put_away(Old::Scene(old));
             }
             self.tried.clear();
             (self.changes, self.effort, self.misses) = (None, 0, 0);
