@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ethbuilder::Built;
 use ethsim::{Chain, Era, Mood, World};
 use json::Writer;
-use stage::{until, Stage, RECIPIENT};
+use stage::{until, within, Stage, RECIPIENT};
 
 fn millis(time: Duration) -> f64 {
     time.as_secs_f64() * 1e3
@@ -24,8 +24,8 @@ fn speed(era: Era, megagas: u64, rounds: usize, workers: usize, pool: usize) {
     let (taken, spent) = stage.fill(first);
     println!("pool\ttaken={}\tus_each={:.2}", taken, spent.as_secs_f64() * 1e6 / first as f64);
     for ahead in [Duration::ZERO, Duration::from_millis(1_500)] {
-        let mut columns: Vec<Vec<f64>> = vec![Vec::new(); 13];
-        let (mut gas, mut count) = (0, 0);
+        let mut columns: Vec<Vec<f64>> = vec![Vec::new(); 15];
+        let (mut gas, mut count, mut value) = (0, 0, 0);
         for _ in 0..rounds {
             stage.stand();
             std::thread::sleep(ahead);
@@ -35,24 +35,28 @@ fn speed(era: Era, megagas: u64, rounds: usize, workers: usize, pool: usize) {
             let (first, _) = until(&stage.maker, &id, |built| !built.transactions.is_empty());
             let full = began.elapsed();
             let known = first.value;
-            let (_, _) = stage.fill(each / 50);
-            let (better, _) = until(&stage.maker, &id, |built| known.lt(built.value));
+            let better = loop {
+                let _ = stage.fill(each / 50);
+                if let Some((better, _)) = within(&stage.maker, &id, Duration::from_millis(400), |built| known.lt(built.value)) {
+                    break better;
+                }
+            };
             let improved = stage.maker.counts().improve_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
             let asked = Instant::now();
             let fetched = stage.maker.payload(&id).expect("a payload");
             let fetch = asked.elapsed();
-            let parts = [first.times.read, first.times.run, first.times.plan, first.times.commit, first.times.close, first.times.root];
+            let parts = [first.times.read, first.times.run, first.times.plan, first.times.open, first.times.commit, first.times.close, first.times.root, first.times.seal];
             let again = better.times.commit + better.times.close + better.times.root;
             for (column, value) in columns.iter_mut().zip([millis(empty), millis(full), improved, millis(fetch) * 1e3].into_iter().chain(parts.map(millis)).chain([first.times.again as f64, millis(again)])) {
                 column.push(value);
             }
             let verdict = stage.judge(&fetched, &RECIPIENT);
-            (gas, count) = (gas + fetched.gas_used / 1_000_000, count + fetched.transactions.len());
+            (gas, count, value) = (gas + fetched.gas_used / 1_000_000, count + fetched.transactions.len(), value + fetched.value.low_u128() / 1_000_000_000_000);
             stage.go_on(&fetched, verdict.chain);
             let _ = stage.fill(each);
         }
-        let names = ["empty_ms", "full_ms", "improve_ms", "get_us", "read", "run", "plan", "commit", "close", "root", "again", "improved_parts_ms"];
-        print!("build\t{era:?}\tgas={megagas}M\tahead_ms={}\tfilled={}M\ttxs={}", ahead.as_millis(), gas / rounds as u64, count / rounds);
+        let names = ["empty_ms", "full_ms", "improve_ms", "get_us", "read", "run", "plan", "open", "commit", "close", "root", "seal", "again", "improved_parts_ms"];
+        print!("build\t{era:?}\tgas={megagas}M\tahead_ms={}\tfilled={}M\ttxs={}\tvalue={}", ahead.as_millis(), gas / rounds as u64, count / rounds, value / rounds as u128);
         names.iter().zip(columns).for_each(|(name, times)| print!("\t{name}={:.2}/{:.2}", times.iter().copied().fold(f64::INFINITY, f64::min), middle(times)));
         println!();
     }

@@ -185,13 +185,20 @@ impl Drop for Stage {
     }
 }
 
+#[track_caller]
 pub fn until(maker: &Maker<Plot, NoNatives>, id: &[u8; 8], enough: impl Fn(&Built) -> bool) -> (Arc<Built>, Duration) {
+    within(maker, id, Duration::from_secs(20), enough).expect("no block came")
+}
+
+pub fn within(maker: &Maker<Plot, NoNatives>, id: &[u8; 8], most: Duration, enough: impl Fn(&Built) -> bool) -> Option<(Arc<Built>, Duration)> {
     let began = Instant::now();
     loop {
         if let Some(best) = maker.best(id).filter(|best| enough(best)) {
-            return (best, began.elapsed());
+            return Some((best, began.elapsed()));
         }
-        assert!(began.elapsed() < Duration::from_secs(20), "no block came");
+        if began.elapsed() > most {
+            return None;
+        }
         std::thread::sleep(Duration::from_micros(50));
     }
 }

@@ -171,8 +171,8 @@ fn drafts(shop: &Shop) -> u64 {
     shop.counts().drafts.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn opened(workers: usize) -> (Chain, Door, Shop, Crowd) {
-    let chain = Chain::begin(Era::Osaka, 30_000_000, Chain::people(20, 1));
+fn opened(workers: usize, gas_limit: u64) -> (Chain, Door, Shop, Crowd) {
+    let chain = Chain::begin(Era::Osaka, gas_limit, Chain::people(40, 1));
     let door = Door::new(law_after(&chain), Limits::usual());
     follow(&door, &World::default(), &chain, Vec::new());
     door.set_follows(true);
@@ -187,7 +187,7 @@ fn opened(workers: usize) -> (Chain, Door, Shop, Crowd) {
 
 #[test]
 fn drafts_go_on_after_an_order_for_another_parent() {
-    let (chain, door, shop, mut crowd) = opened(1);
+    let (chain, door, shop, mut crowd) = opened(1, 30_000_000);
     shop.order([1; 8], [9; 32], intent_after(&chain, Era::Osaka, 1));
     let before = drafts(&shop);
     let began = Instant::now();
@@ -200,8 +200,68 @@ fn drafts_go_on_after_an_order_for_another_parent() {
 }
 
 #[test]
+fn a_better_transaction_gets_into_a_block_that_came_from_a_draft() {
+    let (chain, door, shop, _) = opened(2, 1_000_000);
+    let mut intent = intent_after(&chain, Era::Osaka, 0);
+    for turn in 0..6u8 {
+        let before = drafts(&shop);
+        let began = Instant::now();
+        while turn > 0 && drafts(&shop) == before && began.elapsed() < Duration::from_millis(600) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        intent.prev_randao = [turn; 32];
+        shop.order([turn + 1; 8], chain.hash, intent.clone());
+        let first = wait_for(&shop, &[turn + 1; 8], |built| !built.transactions.is_empty());
+        let mut fields = ethsim::Fields::plain(0);
+        (fields.to, fields.gas, fields.tip) = (Some(address_of(1)), 21_000, 2_100_000_000 * (turn as u64 + 1));
+        let who = (20..40).find(|who| door.next_nonce(&address_of(*who)).is_none()).unwrap();
+        let hash = door.submit(&mut Ledger(Arc::clone(&chain.world)), fields.sign(who)).unwrap();
+        let better = wait_for(&shop, &[turn + 1; 8], |built| built.transactions.iter().any(|tx| tx.hash == hash));
+        assert!(better.transactions.iter().any(|tx| tx.hash == hash), "turn {turn}: {} then {}", first.transactions.len(), better.transactions.len());
+        judged(&chain, &better);
+        shop.payload(&[turn + 1; 8]).unwrap();
+    }
+    shop.close();
+}
+
+fn settled(shop: &Shop, id: &[u8; 8]) -> U256 {
+    let (mut value, mut since) = (U256::ZERO, Instant::now());
+    while since.elapsed() < Duration::from_millis(250) {
+        let now = shop.best(id).map_or(U256::ZERO, |best| best.value);
+        if now != value {
+            (value, since) = (now, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    value
+}
+
+#[test]
+fn a_block_improved_in_steps_is_worth_as_much_as_one_built_at_once() {
+    let (chain, door, shop, mut crowd) = opened(2, 1_000_000);
+    let intent = intent_after(&chain, Era::Osaka, 0);
+    let (mut steps, mut once) = (0.0, 0.0);
+    for turn in 0..8u8 {
+        shop.order([turn; 8], chain.hash, intent.clone());
+        for _ in 0..5 {
+            fill(&door, &chain.world, &mut crowd, 2);
+            settled(&shop, &[turn; 8]);
+        }
+        let improved = settled(&shop, &[turn; 8]).low_u128() as f64;
+        let mut other = intent.clone();
+        other.fee_recipient = [turn; 20];
+        shop.order([turn + 100; 8], chain.hash, other);
+        let whole = settled(&shop, &[turn + 100; 8]).low_u128() as f64;
+        assert!(improved >= whole * 0.95, "turn {turn}: {improved} in steps, {whole} at once");
+        (steps, once) = (steps + improved, once + whole);
+    }
+    assert!(steps >= once * 0.99, "{steps} in steps, {once} at once");
+    shop.close();
+}
+
+#[test]
 fn without_workers_nothing_is_done_before_the_order() {
-    let (chain, _, shop, _) = opened(0);
+    let (chain, _, shop, _) = opened(0, 30_000_000);
     std::thread::sleep(Duration::from_millis(100));
     assert!(drafts(&shop) == 0);
     shop.order([2; 8], chain.hash, intent_after(&chain, Era::Osaka, 1));

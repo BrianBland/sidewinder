@@ -44,6 +44,8 @@ const CREW_PATIENCE: Duration = Duration::from_millis(250);
 const FETCH_PATIENCE: Duration = Duration::from_millis(1_500);
 const FULL_PATIENCE: Duration = Duration::from_millis(100);
 const JOB_LIFE: Duration = Duration::from_secs(12);
+const SKETCH_LEAST: usize = 16;
+const SLACK_MOST: u128 = 600;
 const GAS_AHEAD: u64 = 3;
 const GAS_AT_ONCE: u64 = 2;
 const EFFORT: usize = 400;
@@ -72,6 +74,7 @@ pub struct Counts {
 
 struct State {
     best: Option<Arc<Built>>,
+    planned: u128,
     tried: bool,
     over: bool,
 }
@@ -213,7 +216,7 @@ impl<G: Ground + 'static, N: NativeSet + Send + Sync + 'static> Maker<G, N> {
             intent.gas_target = target;
         }
         bench.habit = Some(intent.clone());
-        let job = Arc::new(Job { id, parent, intent, asked: Instant::now(), state: Mutex::new(State { best: None, tried: false, over: false }), bell: Condvar::new(), fetched: AtomicBool::new(false) });
+        let job = Arc::new(Job { id, parent, intent, asked: Instant::now(), state: Mutex::new(State { best: None, planned: 0, tried: false, over: false }), bell: Condvar::new(), fetched: AtomicBool::new(false) });
         bench.jobs.push_back(Arc::clone(&job));
         while bench.jobs.len() > JOBS_KEPT {
             if let Some(old) = bench.jobs.pop_front() {
@@ -341,9 +344,17 @@ impl<G: Ground, N: NativeSet> Inner<G, N> {
     }
 }
 
+fn slack_of(chains: &[Vec<Item>]) -> u64 {
+    let (limits, used) = chains.iter().flatten().fold((0u128, 0u128), |(limits, used), item| {
+        (limits + item.execution_limit.max(item.state_limit) as u128, used + item.execution.max(item.state) as u128)
+    });
+    if used == 0 { 100 } else { (limits * 100 / used).clamp(100, SLACK_MOST) as u64 }
+}
+
 struct Sketch {
     lines: Arc<Vec<Line>>,
     picks: Vec<Pick>,
+    planned: u128,
     fee_recipient: Address,
     gas_limit: u64,
     slot_number: Option<u64>,
@@ -360,11 +371,12 @@ struct Bencher<'i, G, N> {
     effort: usize,
     worked: Instant,
     misses: u32,
+    slack: u64,
 }
 
 impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     fn new(inner: &'i Inner<G, N>) -> Bencher<'i, G, N> {
-        Bencher { sketch: None, inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0 }
+        Bencher { sketch: None, inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0, slack: 100 }
     }
 
     fn run(mut self) {
@@ -474,7 +486,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     }
 
     fn lines(&mut self, scene: &Scene<G>, number: u64, blocks: u64) -> Vec<Line> {
-        let most = scene.site.parent().map_or(0, |parent| parent.gas_limit).saturating_mul(blocks);
+        let most = scene.site.parent().map_or(0, |parent| parent.gas_limit).saturating_mul(blocks) / 100 * self.slack;
         let began = Instant::now();
         loop {
             let (changes, height, lines) = self.inner.door.lines(most);
@@ -580,14 +592,19 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         let (rules, header) = scene.draft().map_err(Halt::Block)?;
         let context = rules.context(&header);
         let is_first = job.is_some_and(|job| !held(&job.state).tried);
-        let fits = |sketch: &Sketch| sketch.fee_recipient == header.beneficiary && sketch.gas_limit == header.gas_limit && sketch.slot_number == header.slot_number;
+        let fits = |sketch: &Sketch| sketch.picks.len() >= SKETCH_LEAST && sketch.fee_recipient == header.beneficiary && sketch.gas_limit == header.gas_limit && sketch.slot_number == header.slot_number;
         let sketch = if is_first { self.sketch.take() } else { None };
         if let Some(sketch) = sketch.filter(fits) {
             self.changes = None;
             let built = compose(scene, &self.inner.natives, sketch.lines.as_slice(), sketch.picks.as_slice(), &mut self.trunk, true);
             match built {
                 Err(halt) if halt.is_large_list() => {}
-                built => return built.map(Some),
+                built => {
+                    if let Some(job) = job.filter(|_| built.is_ok()) {
+                        held(&job.state).planned = sketch.planned;
+                    }
+                    return built.map(Some);
+                }
             }
         }
         let lines = Arc::new(self.lines(scene, header.number - 1, if is_first { GAS_AT_ONCE } else { GAS_AHEAD }));
@@ -608,11 +625,12 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         }
         let base_fee = header.base_fee.unwrap_or(U256::ZERO).low_u128();
         let chains = self.items(scene, lines.as_slice(), rules.has_list(), base_fee);
+        self.slack = slack_of(chains.as_slice());
         let mut space = Space { execution: header.gas_limit, state: header.gas_limit, blobs: rules.blobs.max };
         for _ in 0..12 {
             let Plan { mut picks, spare, value, .. } = plan(chains.as_slice(), &space, self.effort);
-            let best = job.and_then(|job| held(&job.state).best.as_ref().map(|best| best.value));
-            if best.is_some_and(|best| !best.lt(U256::from_u128(value))) {
+            let is_known = |state: &State| state.best.is_some() && value <= state.planned;
+            if job.is_some_and(|job| is_known(&held(&job.state))) {
                 return Ok(None);
             }
             picks.extend(spare);
@@ -622,8 +640,10 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
                 Err(halt) => return Err(halt),
                 Ok(mut built) => {
                     (built.times.read, built.times.run, built.times.plan) = (read, ran - read, planned - ran);
-                    if job.is_none() {
-                        self.sketch = Some(Sketch { lines, picks, fee_recipient: header.beneficiary, gas_limit: header.gas_limit, slot_number: header.slot_number });
+                    if let Some(job) = job {
+                        held(&job.state).planned = value;
+                    } else {
+                        self.sketch = Some(Sketch { lines, picks, planned: value, fee_recipient: header.beneficiary, gas_limit: header.gas_limit, slot_number: header.slot_number });
                     }
                     return Ok(Some(built));
                 }
