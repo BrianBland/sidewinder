@@ -220,7 +220,7 @@ def settle(path, text):
 
 
 def build_driver():
-    members = closure(["executor", "native", "sched", "forge"])
+    members = closure(["executor", "native", "sched", "forge", "json", "tracer"])
     os.makedirs(WORK, exist_ok=True)
     for name in members:
         directory = os.path.join(WORK, name)
@@ -236,7 +236,7 @@ def build_driver():
              'name = "replay_driver"', 'path = "%s"' % os.path.join(HERE, "driver.rs"), "",
              "[dependencies]"]
     lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "keyed", "types", "l1fee", "native", "sched", "forge"]]
+              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "keyed", "types", "l1fee", "native", "sched", "forge", "json", "tracer"]]
     settle(os.path.join(directory, "Cargo.toml"), "\n".join(lines) + "\n")
     workspace = ["[workspace]", 'resolver = "2"',
                  "members = [" + ", ".join('"%s"' % member for member in members + ["replay_driver"]) + "]", "",
@@ -344,6 +344,8 @@ def parse_output(text):
             result["parallel"] = {"match": fields[1] == "1"}
         elif kind == "time":
             result["parallel"].update(serial_ns=int(fields[1]), parallel_ns=int(fields[2]), repeat=int(fields[3]))
+        elif kind == "traced":
+            result["parallel"].setdefault("traced", {})[fields[1]] = (int(fields[2]), int(fields[3]))
         elif kind == "sched":
             result["parallel"].update(zip(SCHED_FIELDS, (int(field) for field in fields[1:])))
         elif kind == "ahead":
@@ -373,7 +375,11 @@ def parse_output(text):
 
 
 def run_driver(driver, text, parallel=None):
-    command = [driver] if parallel is None else [driver, "--parallel", str(parallel[0]), str(parallel[1])]
+    command = [driver]
+    if parallel == "traced":
+        command.append("--traced")
+    elif parallel is not None:
+        command += ["--parallel", str(parallel[0]), str(parallel[1])]
     done = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if os.environ.get('SW_NATIVE_TRACE'):
         open(os.environ['SW_NATIVE_TRACE'], 'ab').write(done.stderr)
@@ -725,6 +731,19 @@ def parallel_summary(workers, measurements):
     return lines
 
 
+def traced_summary(measurements):
+    gas = sum(measured["gas_used"] for measured in measurements)
+    lines = ["traced %d blocks, %d gas; milliseconds a block and bytes a block by tracer" % (len(measurements), gas)]
+    unrecorded = [measured["traced"].pop("unrecorded")[1] for measured in measurements]
+    lines.append("  reads of absent accounts that only the prestate tracers make: %d in %d blocks" % (sum(unrecorded), sum(map(bool, unrecorded))))
+    for name in measurements[0]["traced"]:
+        nanos = [measured["traced"][name][0] for measured in measurements]
+        size = [measured["traced"][name][1] for measured in measurements]
+        lines.append("  %-8s mean %9.3f  p99 %9.3f  bytes %d" % (
+            name, sum(nanos) / len(nanos) / 1e6, quantile(nanos, 0.99) / 1e6, sum(size) // len(size)))
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--from", dest="first", type=int, required=True)
@@ -735,6 +754,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--verbose", type=int, default=12)
     parser.add_argument("--parallel", type=int)
+    parser.add_argument("--traced", action="store_true")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--driver")
     arguments = parser.parse_args()
@@ -761,6 +781,7 @@ def main():
             continue
         jobs.append((driver, index[number], number, arguments.offline, not arguments.no_state_check,
                      arguments.refresh, use_overlay,
+                     "traced" if arguments.traced else
                      (arguments.parallel, arguments.repeat) if arguments.parallel else None))
     matched = 0
     failed = []
@@ -795,7 +816,9 @@ def main():
         matched, len(jobs), len(native), failed))
     print("transactions matched %d of %d; mismatched transactions without a native precompile touch: %s" % (
         matched_transactions, total_transactions, unexplained[:40]))
-    if measurements:
+    if measurements and arguments.traced:
+        print("\n".join(traced_summary(measurements)))
+    elif measurements:
         print("\n".join(parallel_summary(arguments.parallel, measurements)))
     if not arguments.offline and stage_blocks() != stages:
         print("node sync stages moved during the run; prestate fetched in this run is unreliable")

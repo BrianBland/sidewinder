@@ -22,6 +22,8 @@ use executor::BlockInput;
 use executor::Senders;
 use u256::U256;
 
+mod traced;
+
 enum Miss {
     Account(Address),
     Storage(Address, U256),
@@ -438,7 +440,7 @@ fn serial_reference(
     Ok((output, db.missing))
 }
 
-fn run_parallel(text: &str, workers: usize, repeat: usize) {
+fn run_parallel(text: &str, workers: usize, repeat: usize, tracing: bool) {
     let mut state =
         SharedState { accounts: HashMap::default(), codes: HashMap::default(), storage: HashMap::default(), hashes: HashMap::default() };
     let mut raw_transactions: Vec<Vec<u8>> = Vec::new();
@@ -501,6 +503,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
     let mut serial_ns = u128::MAX;
     let mut serial_text = String::new();
     let mut gas_used: u64 = 0;
+    let mut last = None;
     for _ in 0..repeat {
         let started = std::time::Instant::now();
         let done = serial_reference(config, &state, &natives, &input);
@@ -514,12 +517,34 @@ fn run_parallel(text: &str, workers: usize, repeat: usize) {
                 serial_ns = serial_ns.min(elapsed);
                 serial_text = render(&output);
                 gas_used = output.gas_used;
+                last = Some(output);
             }
             Err(error) => {
                 writeln!(out, "error {}", error).unwrap();
                 return;
             }
         }
+    }
+    if let (true, Ok(options)) = (tracing, std::env::var("SW_REPLAY_TRACERS")) {
+        match traced::show(config, &state, &natives, &input, senders.as_deref().unwrap_or(&[]), &options) {
+            Ok(lines) => lines.iter().for_each(|line| writeln!(out, "{}", line).unwrap()),
+            Err(trouble) => writeln!(out, "error {}", trouble).unwrap(),
+        }
+        return;
+    }
+    if let (true, Some(output)) = (tracing, &last) {
+        out.write_all(serial_text.as_bytes()).unwrap();
+        match traced::check(config, &state, &natives, &input, senders.as_deref().unwrap_or(&[]), output) {
+            Ok(timings) => {
+                writeln!(out, "parallel_match 1").unwrap();
+                writeln!(out, "traced serial {} 0", serial_ns).unwrap();
+                for timing in timings.iter() {
+                    writeln!(out, "traced {} {} {}", timing.name, timing.nanos, timing.bytes).unwrap();
+                }
+            }
+            Err(difference) => writeln!(out, "parallel_match 0\nparallel_error {}", difference).unwrap(),
+        }
+        return;
     }
     let mut parallel_ns = u128::MAX;
     let mut matches = true;
@@ -608,7 +633,11 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() >= 3 && arguments[1] == "--parallel" {
         let repeat = if arguments.len() >= 4 { arguments[3].parse().unwrap() } else { 1 };
-        run_parallel(&text, arguments[2].parse().unwrap(), repeat);
+        run_parallel(&text, arguments[2].parse().unwrap(), repeat, false);
+        return;
+    }
+    if arguments.len() == 2 && arguments[1] == "--traced" {
+        run_parallel(&text, 1, 1, true);
         return;
     }
     let misses: Rc<RefCell<Vec<Miss>>> = Rc::new(RefCell::new(Vec::new()));

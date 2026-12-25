@@ -86,6 +86,7 @@ staticfile
 step
 sys
 sysraw
+tracer
 trie
 txpool
 types

@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "tracer",
+    const_eval = True,
+    deps = [
+        "@rattle//library/std",
+        "//crates/bal",
+        "//crates/chainspec",
+        "//crates/ethereum",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/gas",
+        "//crates/hex",
+        "//crates/json",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/precompiles",
+        "//crates/sched",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "tracer_test",
+    size = "small",
+    crate = ":tracer",
+)

@@ -1,0 +1,191 @@
+"""Writes src/vectors.rs: small contracts of our own and what go-ethereum's tracers say about calls to them.
+
+  python3 -I crates/tracer/vectors/gen.py GETH DIRECTORY
+"""
+import importlib.util
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+spec = importlib.util.spec_from_file_location("traces_geth", os.path.join(root, "tools", "traces", "geth.py"))
+geth = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(geth)
+
+OPS = {name: code for code, name in {
+    0x00: "STOP", 0x01: "ADD", 0x08: "ADDMOD", 0x20: "KECCAK256", 0x30: "ADDRESS", 0x31: "BALANCE", 0x33: "CALLER", 0x35: "CALLDATALOAD", 0x37: "CALLDATACOPY",
+    0x3D: "RETURNDATASIZE", 0x3E: "RETURNDATACOPY", 0x3F: "EXTCODEHASH", 0x44: "PREVRANDAO", 0x47: "SELFBALANCE", 0x50: "POP", 0x51: "MLOAD", 0x52: "MSTORE", 0x53: "MSTORE8", 0x54: "SLOAD",
+    0x55: "SSTORE", 0x56: "JUMP", 0x57: "JUMPI", 0x58: "PC", 0x59: "MSIZE", 0x5A: "GAS", 0x5B: "JUMPDEST", 0x5C: "TLOAD", 0x5D: "TSTORE", 0x5E: "MCOPY", 0x5F: "PUSH0", 0x80: "DUP1", 0x81: "DUP2", 0x90: "SWAP1",
+    0xA0: "LOG0", 0xA1: "LOG1", 0xA2: "LOG2", 0xF0: "CREATE", 0xF1: "CALL", 0xF2: "CALLCODE", 0xF3: "RETURN", 0xF4: "DELEGATECALL", 0xF5: "CREATE2", 0xFA: "STATICCALL", 0xFD: "REVERT", 0xFE: "INVALID", 0xFF: "SELFDESTRUCT",
+}.items()}
+
+SENDER = "0x" + "a1" * 20
+COINBASE = "0x" + "c0" * 20
+A, B, C, D, E = ("0x" + pair * 20 for pair in ("1a", "2b", "3c", "4d", "5e"))
+
+
+def code(*parts):
+    out = bytearray()
+    for part in parts:
+        if isinstance(part, bytes):
+            out += part
+        elif isinstance(part, str) and part.startswith("0x"):
+            raw = bytes.fromhex(part[2:])
+            out += bytes([0x5F + len(raw)]) + raw
+        elif isinstance(part, str):
+            out.append(OPS[part])
+        else:
+            raw = part.to_bytes(max(1, (part.bit_length() + 7) // 8), "big")
+            out += bytes([0x5F + len(raw)]) + raw
+    return bytes(out)
+
+
+def call(kind, to, gas=50000, value=0, given=(0, 0), taken=(0, 0)):
+    words = [taken[1], taken[0], given[1], given[0]] + ([value] if kind in ("CALL", "CALLCODE") else []) + [to, gas, kind]
+    return code(*words)
+
+
+def store(text):
+    out = b""
+    padded = text + bytes(-len(text) % 32)
+    for at in range(0, len(padded), 32):
+        out += code("0x" + padded[at : at + 32].hex(), at, "MSTORE")
+    return out
+
+
+def reason(text):
+    raw = bytes.fromhex("08c379a0") + (32).to_bytes(32, "big") + len(text).to_bytes(32, "big") + text + bytes(-len(text) % 32)
+    return store(raw) + code(len(raw), 0, "REVERT")
+
+
+def deploy(runtime):
+    return store(runtime) + code(len(runtime), 0, "RETURN")
+
+
+def create(init, value=0, salt=None):
+    tail = code(len(init), 0, value, "CREATE") if salt is None else code(salt, len(init), 0, value, "CREATE2")
+    return store(init) + tail
+
+
+def account(balance=0, nonce=1, text=b"", **slots):
+    return {"balance": hex(balance), "nonce": hex(nonce), "code": "0x" + text.hex(), "storage": {hex(int(name[1:])): hex(value) for name, value in slots.items()}}
+
+
+SETTER = code(5, 1, "SSTORE", 0, 2, "SSTORE", 7, 3, "SSTORE", 0, 3, "SSTORE", 4, "SLOAD", "POP", 9, 1, "TSTORE", 1, "TLOAD", "POP", "STOP")
+PANIC = store(bytes.fromhex("4e487b71") + (0x11).to_bytes(32, "big")) + code(36, 0, "REVERT")
+LOGGER = code("0x" + "77" * 32, 0, "MSTORE", 9, 8, 32, 0, "LOG2")
+HASHER = call("STATICCALL", 2, given=(0, 40), taken=(0, 32))
+
+CASES = {
+    "a plain transfer": ({}, {"to": A, "value": 5}),
+    "an empty call with data": ({}, {"to": A, "input": "0x11223344"}),
+    "nested calls of every kind": (
+        {
+            A: account(100, 1, LOGGER + call("CALL", B, value=3, given=(0, 36), taken=(0, 8)) + call("STATICCALL", C, given=(0, 4)) + call("DELEGATECALL", D, given=(0, 40)) + call("CALLCODE", E, value=1) + code("RETURNDATASIZE", 0, "MSTORE", 32, 0, "RETURN")),
+            B: account(0, 1, LOGGER + call("CALL", C, value=2) + call("STATICCALL", 4, given=(0, 40), taken=(0, 40)) + code(32, 0, "RETURN")),
+            C: account(0, 1, HASHER + code(32, 0, "RETURN")),
+            D: account(0, 1, LOGGER + call("CALL", E, value=1) + code("STOP"), s1=1),
+            E: account(7, 0, code("CALLER", "BALANCE", "SELFBALANCE", "ADDRESS", "EXTCODEHASH", "STOP")),
+        },
+        {"to": A, "value": 9, "input": "0xaabbccdd" + "00" * 32},
+    ),
+    "a revert with a reason inside": (
+        {A: account(0, 1, LOGGER + call("CALL", B, value=0) + code("RETURNDATASIZE", 0, 0, "RETURNDATACOPY", "RETURNDATASIZE", 0, "RETURN")), B: account(0, 1, LOGGER + call("CALL", C) + reason(b"not \"today\", caf\xc3\xa9")), C: account(0, 1, LOGGER + SETTER, s2=8)},
+        {"to": A},
+    ),
+    "a panic at the top": ({A: account(0, 1, SETTER[:-1] + PANIC, s2=8, s4=6)}, {"to": A}),
+    "a revert without a reason": ({A: account(0, 1, code(3, 0, "REVERT"))}, {"to": A, "value": 1}),
+    "storage and refunds": ({A: account(0, 1, SETTER, s2=8, s4=6), B: account()}, {"to": A, "list": [[B, [1]], [A, [2, 9]]]}),
+    "every fault of a frame": (
+        {
+            A: account(1, 1, call("CALL", B) + call("CALL", C) + call("CALL", D) + call("CALL", E) + call("CALL", B, given=(0, 1)) + call("STATICCALL", "0x" + "6f" * 20) + call("CALL", C, value=5) + call("CALL", "0x" + "7a" * 20, gas=30) + call("CALL", 6, gas=10, given=(0, 128)) + code("STOP")),
+            B: account(0, 1, code("ADD")),
+            C: account(0, 1, code(3, "JUMP")),
+            D: account(0, 1, code("INVALID")),
+            E: account(0, 1, code(1, 0, 0, "RETURNDATACOPY")),
+            "0x" + "6f" * 20: account(0, 1, code(1, 1, "SSTORE")),
+            "0x" + "7a" * 20: account(0, 1, code("JUMPDEST", 0, "JUMP")),
+        },
+        {"to": A, "gas": 900000},
+    ),
+    "an undefined operation at the top": ({A: account(0, 1, code(1, bytes([0x0C])))}, {"to": A, "gas": 40000}),
+    "out of gas in the middle of a block": ({A: account(0, 1, code(1, 2, "ADD", "POP", 1, 1, "SSTORE", 3, "POP"))}, {"to": A, "gas": 21020}),
+    "memory that costs too much": ({A: account(0, 1, code(1, 1 << 40, "MSTORE"))}, {"to": A}),
+    "contracts that create contracts": (
+        {A: account(50, 3, create(deploy(code(1, 2, "ADD", "STOP")), 4) + create(deploy(b"\x00\x01"), 0, 0x99) + create(deploy(b"\x00\x01"), 0, 0x99) + create(code(1, 1, "SSTORE") + reason(b"no")) + create(deploy(b"\xef\x00")) + create(code("INVALID")) + create(b"\x00", 1 << 70) + code("STOP"))},
+        {"to": A, "gas": 900000},
+    ),
+    "a transaction that creates": ({B: account(0, 1, SETTER)}, {"input": "0x" + (code(1, 0, "SSTORE") + call("CALL", B) + deploy(code(9, "POP"))).hex(), "value": 3}),
+    "a creation that fails": ({}, {"input": "0x" + (code(1, 0, "SSTORE") + reason(b"never")).hex(), "value": 3}),
+    "contracts that end themselves": (
+        {
+            A: account(5, 1, call("CALL", B) + call("DELEGATECALL", C) + create(code(E, "SELFDESTRUCT"), 2) + code("STOP")),
+            B: account(9, 1, LOGGER + code(E, "SELFDESTRUCT"), s1=4),
+            C: account(0, 1, code(D, "SELFDESTRUCT")),
+        },
+        {"to": A, "value": 1, "gas": 400000},
+    ),
+    "a delegated account": (
+        {A: account(5, 1, bytes.fromhex("ef0100") + bytes.fromhex(B[2:])), B: account(0, 1, LOGGER + call("CALL", C) + code(1, 1, "SSTORE")), C: account(0, 2, bytes.fromhex("ef0100") + bytes.fromhex(D[2:])), D: account(0, 1, code("ADDRESS", "BALANCE", "STOP"))},
+        {"to": A, "fork": "Prague"},
+    ),
+    "a call of itself until the gas is gone": ({A: account(0, 1, call("CALL", A, gas=1 << 40) + code("STOP"))}, {"to": A, "gas": 60000}),
+    "a precompile that is called itself": ({}, {"to": "0x" + "00" * 19 + "04", "input": "0x0102"}),
+    "the sender calls itself": ({}, {"to": SENDER, "value": 2}),
+    "a tip for the block's author": ({A: account(0, 1, SETTER, s2=8)}, {"to": A, "price": 19}),
+    "before selfdestruct changed": ({A: account(5, 1, call("CALL", B) + code("STOP")), B: account(9, 1, code(E, "SELFDESTRUCT"), s1=4)}, {"to": A, "fork": "Shanghai"}),
+}
+
+
+def rust(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
+def main():
+    binary, work = sys.argv[1:3]
+    nodes, lines = {}, []
+    block = {"number": "0x10", "time": "0x3e8", "gasLimit": "0x1c9c380", "feeRecipient": COINBASE, "prevRandao": "0x" + "5a" * 32, "baseFeePerGas": "0x7", "blobBaseFee": "0x1"}
+    lines.append("pub struct Case {\n    pub name: &'static str,\n    pub fork: &'static str,\n    pub accounts: &'static [(&'static str, &'static str, &'static str, &'static str, &'static [(&'static str, &'static str)])],\n    pub to: &'static str,\n    pub gas: u64,\n    pub gas_price: u64,\n    pub value: u64,\n    pub input: &'static str,\n    pub list: &'static [(&'static str, &'static [u64])],\n    pub answers: &'static [&'static str],\n}\n")
+    lines.append(f'pub const SENDER: &str = "{SENDER}";\npub const COINBASE: &str = "{COINBASE}";\n')
+    lines.append("pub const OPTIONS: &[&str] = &[\n" + "".join(f"    {rust(json.dumps(options))},\n" for options in geth.OPTIONS) + "];\n")
+    lines.append("pub const CASES: &[Case] = &[")
+    try:
+        for name, (accounts, sent) in CASES.items():
+            fork = sent.get("fork", "Osaka")
+            if fork not in nodes:
+                nodes[fork] = geth.Node(binary, work, fork, 28645 + len(nodes))
+            whole = {SENDER: account(10**20, 6), **accounts}
+            gas, price = sent.get("gas", 300000), sent.get("price", 7)
+            asked = {"from": SENDER, "gas": hex(gas), "gasPrice": hex(price), "value": hex(sent.get("value", 0)), "input": sent.get("input", "0x")}
+            if "to" in sent:
+                asked["to"] = sent["to"]
+            listed = sent.get("list", [])
+            if listed:
+                asked["accessList"] = [{"address": address, "storageKeys": ["0x" + key.to_bytes(32, "big").hex() for key in keys]} for address, keys in listed]
+            _, overrides = geth.request_of({"transaction": {"sender": SENDER, "gasLimit": ["0x0"], "value": ["0x0"], "data": ["0x"], "nonce": "0x0"}, "env": {"currentNumber": "", "currentTimestamp": "", "currentGasLimit": "", "currentCoinbase": "", "currentBaseFee": ""}, "pre": whole}, "Paris", {"indexes": {"gas": 0, "value": 0, "data": 0}})
+            overrides["blockOverrides"] = block
+            answers = nodes[fork].ask([{"jsonrpc": "2.0", "id": at, "method": "debug_traceCall", "params": [asked, "0x0", {**options, **overrides}]} for at, options in enumerate(geth.OPTIONS)])
+            texts = []
+            for answer in sorted(answers, key=lambda answer: answer["id"]):
+                if "error" in answer:
+                    raise SystemExit(f"{name}: {answer['error']}")
+                texts.append(json.dumps(geth.bare(answer["result"]), separators=(",", ":"), ensure_ascii=False))
+            lines.append("    Case {\n" + f"        name: {rust(name)},\n        fork: {rust(fork)},\n        accounts: &[")
+            for address, held in whole.items():
+                slots = ", ".join(f'("{slot}", "{value}")' for slot, value in held["storage"].items())
+                lines.append(f'            ("{address}", "{held["balance"]}", "{held["nonce"]}", "{held["code"]}", &[{slots}]),')
+            keys = ", ".join(f'("{address}", &{keys})' for address, keys in listed)
+            lines.append(f'        ],\n        to: "{sent.get("to", "")}",\n        gas: {gas},\n        gas_price: {price},\n        value: {sent.get("value", 0)},\n        input: "{sent.get("input", "0x")}",\n        list: &[{keys}],\n        answers: &[')
+            lines += [f"            {rust(text)}," for text in texts]
+            lines.append("        ],\n    },")
+    finally:
+        for node in nodes.values():
+            node.stop()
+    lines.append("];")
+    with open(os.path.join(os.path.dirname(here), "src", "vectors.rs"), "w") as out:
+        out.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()
