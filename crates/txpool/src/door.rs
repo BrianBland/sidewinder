@@ -397,6 +397,10 @@ impl Door {
         out
     }
 
+    pub fn senders(&self) -> Vec<Address> {
+        held(&self.inner.pool).senders()
+    }
+
     pub fn status(&self) -> Status {
         let mut status = Status { waiting: (self.inner.plain.len() + self.inner.blobs.len()) as u64, ..Status::default() };
         {

@@ -1,0 +1,174 @@
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use evm::Address;
+use evm::NoNatives;
+use evm::B256;
+use ethsim::address_of;
+use ethsim::Chain;
+use ethsim::Crowd;
+use ethsim::Era;
+use ethsim::Mood;
+use ethsim::World;
+use sched::StateReader;
+use txpool::Door;
+use txpool::Limits;
+use txpool::Step;
+use u256::U256;
+
+use crate::compose::Built;
+use crate::maker::Maker;
+use crate::maker::Settings;
+use crate::sim::intent_after;
+use crate::sim::law_after;
+use crate::sim::Ledger;
+use crate::sim::Plot;
+
+type Shop = Maker<Plot, NoNatives>;
+
+fn settings(chain: &Chain) -> Settings {
+    Settings { config: chain.config, workers: 2, slot_seconds: 12, extra_data: b"test".to_vec(), gas_target: None, least_tip: 0, nice: 0, render: |_| Vec::new() }
+}
+
+fn fill(door: &Door, world: &Arc<World>, crowd: &mut Crowd, count: usize) -> usize {
+    let mut ledger = Ledger(Arc::clone(world));
+    let mut taken = 0;
+    for _ in 0..count {
+        let who = crowd.someone();
+        let address = address_of(who);
+        let nonce = door.next_nonce(&address).unwrap_or_else(|| world.info(&address).map_or(0, |info| info.nonce));
+        let raw = crowd.draw(who, nonce);
+        taken += door.submit(&mut ledger, raw).is_ok() as usize;
+    }
+    taken
+}
+
+fn wait_for(shop: &Shop, id: &[u8; 8], enough: impl Fn(&Built) -> bool) -> Arc<Built> {
+    let began = Instant::now();
+    loop {
+        if let Some(best) = shop.best(id).filter(|best| enough(best) || began.elapsed() > Duration::from_millis(1_500)) {
+            return best;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "no block came");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn judged(chain: &Chain, built: &Built) -> ethsim::Verdict {
+    let raws: Vec<&[u8]> = built.transactions.iter().map(|tx| tx.raw.as_slice()).collect();
+    let senders: Vec<Address> = built.transactions.iter().map(|tx| tx.sender).collect();
+    let verdict = chain.judge(&built.header, &raws, &senders, &built.withdrawals, built.list.as_deref(), &[0xfe; 20]).unwrap();
+    assert!(verdict.paid == built.value, "the value is not what the fee recipient got");
+    assert!(verdict.chain.hash == built.hash && verdict.gas_used == built.gas_used);
+    verdict
+}
+
+fn touched(before: &World, after: &World) -> Vec<Address> {
+    let mut out: Vec<Address> = Vec::new();
+    after.each(|address, info, _, _| {
+        if before.info(address) != Some(*info) {
+            out.push(*address);
+        }
+    });
+    before.each(|address, _, _, _| {
+        if after.info(address).is_none() {
+            out.push(*address);
+        }
+    });
+    out
+}
+
+fn follow(door: &Door, before: &World, chain: &Chain, included: Vec<B256>) {
+    let step = Step { law: law_after(chain), height: chain.number, finalized: chain.number - 1, included, touched: touched(before, &chain.world), returned: Vec::new() };
+    door.follow(&mut Ledger(Arc::clone(&chain.world)), step);
+}
+
+fn run(era: Era, mood: Mood, seed: u64, gas_limit: u64, blocks: usize, each: usize) -> (usize, usize) {
+    let mut chain = Chain::begin(era, gas_limit, Chain::people(60, 2));
+    let mut crowd = Crowd::new(seed, 60, 2, mood);
+    crowd.with_cells = era != Era::Prague;
+    let door = Door::new(law_after(&chain), Limits::usual());
+    follow(&door, &World::default(), &chain, Vec::new());
+    door.set_follows(true);
+    let shop: Shop = Maker::start(settings(&chain), door.clone(), NoNatives).unwrap();
+    let (mut count, mut blobs) = (0, 0);
+    for turn in 0..blocks {
+        shop.stand(Arc::new(Plot(Arc::clone(&chain.world))), chain.header.clone(), chain.hash);
+        fill(&door, &chain.world, &mut crowd, each);
+        if turn % 2 == 0 {
+            std::thread::sleep(Duration::from_millis(crowd.dice.below(30)));
+        }
+        let id = (turn as u64 + 1).to_be_bytes();
+        shop.order(id, chain.hash, intent_after(&chain, era, turn as u8));
+        let first = wait_for(&shop, &id, |built| !built.transactions.is_empty());
+        let mut best = Arc::clone(&first);
+        for _ in 0..3 {
+            fill(&door, &chain.world, &mut crowd, each / 10);
+            let before = best.value;
+            std::thread::sleep(Duration::from_millis(crowd.dice.below(25)));
+            best = shop.best(&id).unwrap();
+            assert!(!best.value.lt(before), "a worse block took the place of a better one");
+        }
+        let fetched = shop.payload(&id).unwrap();
+        assert!(!fetched.value.lt(best.value));
+        judged(&chain, &first);
+        let verdict = judged(&chain, &fetched);
+        count += fetched.transactions.len();
+        blobs += fetched.blobs;
+        let included: Vec<B256> = fetched.transactions.iter().map(|tx| tx.hash).collect();
+        let before = Arc::clone(&chain.world);
+        chain = verdict.chain;
+        follow(&door, &before, &chain, included);
+    }
+    shop.close();
+    (count, blobs)
+}
+
+#[test]
+fn calm_blocks_are_valid_and_full() {
+    for era in Era::ALL {
+        let (count, _) = run(era, Mood::Calm, 11 + era.time(), 10_000_000, 4, 150);
+        assert!(count > 100, "{count} in {era:?}");
+    }
+}
+
+#[test]
+fn hostile_pools_give_valid_blocks() {
+    for (seed, era) in [(1, Era::Prague), (2, Era::Osaka), (3, Era::Amsterdam), (4, Era::Amsterdam), (5, Era::Osaka)] {
+        let (count, blobs) = run(era, Mood::Hostile, seed, 30_000_000, 6, 120);
+        assert!(count > 50 && blobs > 0, "{count} with {blobs} blobs in {era:?}");
+    }
+}
+
+#[test]
+fn a_block_is_there_before_the_pool_has_anything() {
+    let chain = Chain::begin(Era::Amsterdam, 30_000_000, Chain::people(3, 1));
+    let door = Door::new(law_after(&chain), Limits::usual());
+    let shop: Shop = Maker::start(settings(&chain), door, NoNatives).unwrap();
+    let id = [7; 8];
+    shop.order(id, chain.hash, intent_after(&chain, Era::Amsterdam, 1));
+    shop.stand(Arc::new(Plot(Arc::clone(&chain.world))), chain.header.clone(), chain.hash);
+    let built = shop.payload(&id).unwrap();
+    assert!(built.transactions.is_empty() && built.value == U256::ZERO && built.requests.len() == 2);
+    judged(&chain, &built);
+    assert!(shop.payload(&[8; 8]).is_none());
+    shop.close();
+}
+
+#[test]
+fn an_order_for_an_unknown_parent_ends_without_a_block() {
+    let chain = Chain::begin(Era::Osaka, 30_000_000, Chain::people(3, 1));
+    let door = Door::new(law_after(&chain), Limits::usual());
+    let shop: Shop = Maker::start(settings(&chain), door, NoNatives).unwrap();
+    shop.stand(Arc::new(Plot(Arc::clone(&chain.world))), chain.header.clone(), chain.hash);
+    shop.order([1; 8], [9; 32], intent_after(&chain, Era::Osaka, 1));
+    assert!(shop.payload(&[1; 8]).is_none());
+    shop.close();
+}
+
+#[test]
+fn a_world_reads_as_the_pool_sees_it() {
+    let world = Arc::new(Chain::people(3, 1));
+    assert!(Plot(Arc::clone(&world)).account(&address_of(1)).unwrap().unwrap().nonce == 0);
+}

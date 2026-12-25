@@ -194,6 +194,10 @@ impl Pool {
         chain.at(*nonce).ok().map(|at| &chain.held[at])
     }
 
+    pub fn senders(&self) -> Vec<Address> {
+        self.chains.keys().copied().collect()
+    }
+
     pub fn next_nonce(&self, sender: &Address) -> Option<u64> {
         self.chains.get(sender).map(|chain| chain.account.nonce + chain.ready() as u64)
     }

@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ethbuilder",
+    deps = [
+        "@rattle//library/std",
+        "//crates/bal",
+        "//crates/chainspec",
+        "//crates/ethereum",
+        "//crates/ethsim",
+        "//crates/evm",
+        "//crates/executor",
+        "//crates/gas",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/payload",
+        "//crates/rlp",
+        "//crates/sched",
+        "//crates/sysraw",
+        "//crates/trie",
+        "//crates/txpool",
+        "//crates/types",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "ethbuilder_test",
+    size = "medium",
+    crate = ":ethbuilder",
+)
