@@ -898,6 +898,36 @@ fn slots_posted(db: &StallDb) -> Vec<u64> {
     out
 }
 
+fn payout(last_payee: u8, offset: [u8; 3]) -> InMemoryDb {
+    let mut code: Vec<u8> = Vec::new();
+    for payee in 0..3u8 {
+        code.extend_from_slice(&[0x60, last_payee + payee, 0x62, offset[0], offset[1], offset[2] + 32 * payee, 0x52]);
+    }
+    for payee in 0..3u8 {
+        code.extend_from_slice(&[0x5f, 0x5f, 0x60, 32, 0x62, offset[0], offset[1], offset[2] + 32 * payee, 0x5f, 0x73]);
+        code.extend_from_slice(&party(1));
+        code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+    }
+    code.push(0x00);
+    let mut db = stage(&code);
+    db.set_account(&party(1), U256::ZERO, 1);
+    db.set_code(&party(1), &[0x5f, 0x35, 0x54, 0x50, 0x00]);
+    db
+}
+
+#[test]
+fn a_copy_starts_below_callers_with_much_memory_and_reads_it_when_it_gets_back() {
+    let run = |offset: [u8; 3], pending: u64| play(StallDb::new(payout(7, offset), pending, 3), &[], 50_000_000);
+    let (ending, db) = run([6, 0, 0], 0);
+    assert_eq!(ending.status, ExitStatus::Success);
+    assert_eq!(db.visions.len(), 3);
+    for vision in db.visions.iter() {
+        assert_eq!((vision.guesses, vision.ending.as_ref().map(|end| (end.success, end.gas_left))), (0, Some((true, ending.gas_left))));
+    }
+    assert_eq!(slots_posted(&run([6, 0, 0], 100).1), vec![7, 8, 9]);
+    assert!(run([64, 0, 0], 100).1.visions.is_empty());
+}
+
 #[test]
 fn a_read_whose_key_is_missing_is_not_posted() {
     let independent = [0x60, 1, 0x54, 0x50, 0x60, 2, 0x54, 0x50, 0x60, 3, 0x54, 0x00];

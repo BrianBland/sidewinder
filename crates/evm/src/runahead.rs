@@ -32,6 +32,7 @@ const GLIMPSE_WORK: u32 = 8;
 const UNDO_WORK: usize = 8;
 const PRECOMPILE_CEILING: u64 = 6000;
 const START_CEILING: usize = 256 << 10;
+const MEMORY_CEILING: usize = 4 << 20;
 const REPEAT_LIMIT: u32 = 64;
 const UNKNOWN_RETURN: usize = 32;
 const UNKNOWN_CODE: U256 = U256([64, 0, 0, 0]);
@@ -355,6 +356,14 @@ impl Ghost {
         self.stack[at] = value;
         self.marks[at] = unknown;
         level.sp += 1;
+    }
+
+    fn reflect(&mut self, real: &[u8], level: &Level, end: usize) -> u32 {
+        let start = level.memory_base;
+        let input = level.input_offset..level.input_offset + level.input_len;
+        self.memory[start..end].copy_from_slice(&real[start..end]);
+        self.memory[input.clone()].copy_from_slice(&real[input]);
+        ((end - start + level.input_len) / 64) as u32
     }
 
     fn capture(&mut self, offset: usize, len: usize) {
@@ -1600,6 +1609,7 @@ struct Flight<'a, D, P, N> {
     rules: Rules<'a, P, N>,
     parents: &'a [Frame],
     below: &'a [U256],
+    real: &'a [u8],
 }
 
 impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
@@ -1903,7 +1913,7 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
         )
     }
 
-    fn above(&mut self, remaining: &mut usize) -> Option<Level> {
+    fn above(&mut self, remaining: &mut usize, end: usize) -> Option<Level> {
         match self.ghost.levels.pop() {
             Some(level) => return Some(level),
             None => {}
@@ -1914,9 +1924,10 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
         *remaining -= 1;
         let frame = &self.parents[*remaining];
         let from = frame.stack_base;
-        let _ = self.scene.labour(frame.sp / 2);
+        let level = level_of(frame);
         self.ghost.adopt_stack(from, &self.below[from..from + frame.sp]);
-        Some(level_of(frame))
+        self.scene.work += (frame.sp / 2) as u32 + self.ghost.reflect(self.real, &level, end);
+        Some(level)
     }
 
     fn regrets(&mut self, level: &Level, ended: &Turn) -> bool {
@@ -1948,7 +1959,7 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
                     if self.regrets(&level, &ended) {
                         return true;
                     }
-                    let above = self.above(&mut remaining);
+                    let above = self.above(&mut remaining, level.memory_base);
                     let landing = self.finish(&mut level, ended, above.is_none());
                     if self.scene.work >= self.scene.most {
                         return false;
@@ -2083,7 +2094,8 @@ fn send_scouts<D: Database, P: PrecompileSet, N: NativeSet>(
         let mut tries: u32 = 0;
         loop {
             hunches.begin(tries < TRIES);
-            let level = set_level(stall, backdrop, depth - 1);
+            let (level, copied) = set_level(stall, backdrop, depth - 1);
+            work += copied;
             let ghost = &mut *backdrop.ghost;
             let mut world = std::mem::replace(&mut ghost.world, unmapped());
             let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
@@ -2094,6 +2106,7 @@ fn send_scouts<D: Database, P: PrecompileSet, N: NativeSet>(
                 rules: Rules { env: rules.env, spec: rules.spec, table: rules.table, precompiles: rules.precompiles, natives: rules.natives },
                 parents: &[],
                 below: &[],
+                real: &[],
             };
             let calling = own && matches!(frame.code.bytes().get(stall.pc), Some(0xf1 | 0xf2 | 0xf4 | 0xfa));
             let survey = flight.survey(level, &mut vision, &mut errands, calling);
@@ -2118,23 +2131,23 @@ fn send_scouts<D: Database, P: PrecompileSet, N: NativeSet>(
     }
 }
 
-fn set_level(stall: &Stall, backdrop: &mut Backdrop, depth: usize) -> Level {
+fn set_level(stall: &Stall, backdrop: &mut Backdrop, depth: usize) -> (Level, u32) {
     let ghost = &mut *backdrop.ghost;
-    ghost.memory.clear();
     ghost.shade.clear();
     ghost.returned.clear();
     ghost.levels.clear();
     ghost.world.clear();
     if depth == backdrop.parents.len() {
         let mut level = level_of(stall.frame);
-        ghost.memory.extend_from_slice(stall.memory);
+        ghost.memory.resize(stall.memory.len(), 0u8);
+        let copied = ghost.reflect(stall.memory, &level, stall.memory.len());
         ghost.returned.bytes.extend_from_slice(stall.return_data);
         level.pc = stall.pc;
         level.sp = stall.sp;
         level.gas = stall.gas;
         level.entered = true;
         ghost.adopt_stack(level.stack_base, &stall.stack[0..stall.sp]);
-        return level;
+        return (level, copied);
     }
     let frame = &backdrop.parents[depth];
     let child = match backdrop.parents.get(depth + 1) {
@@ -2142,14 +2155,15 @@ fn set_level(stall: &Stall, backdrop: &mut Backdrop, depth: usize) -> Level {
         None => stall.frame,
     };
     let mut level = level_of(frame);
-    ghost.memory.extend_from_slice(&stall.memory[0..child.memory_base]);
+    ghost.memory.resize(child.memory_base, 0u8);
+    let copied = ghost.reflect(stall.memory, &level, child.memory_base);
     ghost.adopt_stack(level.stack_base, &backdrop.below[frame.stack_base..frame.stack_base + frame.sp]);
     ghost.returned.expect(child.return_len);
     ghost.hand_over(child.return_offset, child.return_len);
     ghost.push(&mut level, U256::ONE, false);
     let deeper: u64 = backdrop.parents[depth + 1..].iter().map(|frame| frame.gas).sum();
     level.gas = level.gas.saturating_add(deeper).saturating_add(stall.gas);
-    level
+    (level, copied)
 }
 
 #[cold]
@@ -2161,7 +2175,8 @@ pub fn run_ahead<D: Database, P: PrecompileSet, N: NativeSet>(
     backdrop: &mut Backdrop,
 ) {
     backdrop.stalled = true;
-    if stall.memory.len() > START_CEILING {
+    let own = stall.memory.len() - stall.frame.memory_base + stall.frame.input_len;
+    if own > START_CEILING || stall.memory.len() > MEMORY_CEILING {
         return;
     }
     if journal.db.scouts() {
@@ -2175,7 +2190,7 @@ pub fn run_ahead<D: Database, P: PrecompileSet, N: NativeSet>(
     let mut tries: u32 = 0;
     loop {
         hunches.begin(tries < TRIES);
-        let level = set_level(&stall, backdrop, backdrop.parents.len());
+        let (level, _) = set_level(&stall, backdrop, backdrop.parents.len());
         let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
         let (db, past) = journal.past();
         let ghost = &mut *backdrop.ghost;
@@ -2186,6 +2201,7 @@ pub fn run_ahead<D: Database, P: PrecompileSet, N: NativeSet>(
             rules: Rules { env: rules.env, spec: rules.spec, table: rules.table, precompiles: rules.precompiles, natives: rules.natives },
             parents: backdrop.parents,
             below: backdrop.below,
+            real: stall.memory,
         };
         let regretted = flight.fly(level, &mut vision);
         work = flight.scene.work;
