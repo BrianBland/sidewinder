@@ -148,7 +148,8 @@ fn every_kind_is_vetted_and_comes_out_as_it_went_in() {
     bent.truncate(last);
     assert!(door.submit(&mut state, bent).err() == Some(Refusal::Malformed));
     door.set_follows(false);
-    assert!(door.submit(&mut state, signed(7, &Fields::plain(4))).err() == Some(Refusal::Syncing));
+    assert!(door.offer(vec![Arrival { peer: 1, raw: signed(8, &Fields::plain(4)), cells: None }]) == 0);
+    assert!(door.submit(&mut state, signed(7, &Fields::plain(4))).is_ok());
 }
 
 #[test]

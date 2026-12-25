@@ -423,9 +423,6 @@ impl Door {
     }
 
     pub fn submit(&self, accounts: &mut dyn Accounts, raw: Vec<u8>) -> Result<B256, Refusal> {
-        if !self.follows() {
-            return Err(Refusal::Syncing);
-        }
         let mut results = self.admit(accounts, vec![(Arrival { peer: 0, raw, cells: None }, None)], true);
         results.pop().unwrap_or(Err(Refusal::Malformed))
     }

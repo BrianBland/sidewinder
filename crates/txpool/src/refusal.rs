@@ -32,7 +32,6 @@ pub enum Refusal {
     InFlight,
     AuthorityInFlight,
     StateMissing,
-    Syncing,
 }
 
 impl Refusal {
@@ -77,7 +76,6 @@ impl Refusal {
             Refusal::InFlight => "in-flight transaction limit reached for delegated accounts",
             Refusal::AuthorityInFlight => "authority already has several transactions in flight",
             Refusal::StateMissing => "state is not available yet",
-            Refusal::Syncing => "the node is syncing",
         }
     }
 }
