@@ -30,18 +30,27 @@ def write_tools(names):
     out = []
     for tool in sorted(os.listdir(tools_dir)):
         driver = os.path.join(tools_dir, tool, "driver.rs")
-        if tool == "fuzz" or not os.path.exists(driver):
+        if not os.path.exists(driver):
             continue
         name = f"tool_{tool}"
         d = os.path.join(work, name)
         os.makedirs(d, exist_ok=True)
         lines = ["[package]", f'name = "{name}"', 'version = "0.0.0"', 'edition = "2024"', "",
                  "[[bin]]", f'name = "{name}"', f'path = "{driver}"', "", "[dependencies]"]
-        lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in names]
+        lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in names + (["fuzz_engine"] if tool == "fuzz" else [])]
         lines += ["", "[lints.rust]", 'warnings = "allow"']
         open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
         out.append(name)
     return out
+
+
+def write_fuzz_engine():
+    d = os.path.join(work, "fuzz_engine")
+    os.makedirs(d, exist_ok=True)
+    lines = ["[package]", 'name = "fuzz_engine"', 'version = "0.0.0"', 'edition = "2024"', "",
+             "[lib]", f'path = "{os.path.join(tools_dir, "fuzz", "engine.rs")}"', "", "[lints.rust]", 'warnings = "allow"']
+    open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
+    return ["fuzz_engine"]
 
 
 def tested(tool):
@@ -74,7 +83,7 @@ def main():
         open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
         members.append(name)
     tools = [] if sys.argv[1:] else write_tools(names)
-    members += tools
+    members += tools + (write_fuzz_engine() if tools else [])
     ws = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{m}"' for m in members) + "]", "",
           "[profile.test]", "opt-level = 1", ""]
     open(os.path.join(work, "Cargo.toml"), "w").write("\n".join(ws))
