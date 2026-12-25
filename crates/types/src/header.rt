@@ -27,6 +27,8 @@ pub struct Header<'a> {
     pub excess_blob_gas: Option<u64>,
     pub parent_beacon_block_root: Option<[u8; 32]>,
     pub requests_hash: Option<[u8; 32]>,
+    pub block_access_list_hash: Option<[u8; 32]>,
+    pub slot_number: Option<u64>,
 }
 
 impl<'a> Header<'a> {
@@ -52,7 +54,13 @@ impl<'a> Header<'a> {
         if self.requests_hash.is_none() {
             return 5;
         }
-        6
+        if self.block_access_list_hash.is_none() {
+            return 6;
+        }
+        if self.slot_number.is_none() {
+            return 7;
+        }
+        8
     }
 
     #[total]
@@ -77,6 +85,12 @@ impl<'a> Header<'a> {
             present += 1;
         }
         if self.requests_hash.is_some() {
+            present += 1;
+        }
+        if self.block_access_list_hash.is_some() {
+            present += 1;
+        }
+        if self.slot_number.is_some() {
             present += 1;
         }
         present == self.optional_field_count()
@@ -134,13 +148,29 @@ impl<'a> Header<'a> {
                 deps::put_bytes(payload, hash.as_slice());
             }
         }
+        match self.block_access_list_hash {
+            None => {
+                return;
+            }
+            Some(hash) => {
+                deps::put_bytes(payload, hash.as_slice());
+            }
+        }
+        match self.slot_number {
+            None => {
+                return;
+            }
+            Some(slot) => {
+                deps::put_u64(payload, slot);
+            }
+        }
     }
 
     #[total]
     pub fn encode(&self, out: &mut Vec<u8>)
         ensures { out.new ≡ out.old ++ specs.header_wire (specs.header_of self.now) }
     {
-        let mut payload: Vec<u8> = Vec::with_capacity(640);
+        let mut payload: Vec<u8> = Vec::with_capacity(696);
         deps::put_bytes(&mut payload, self.parent_hash.as_slice());
         deps::put_bytes(&mut payload, self.ommers_hash.as_slice());
         deps::put_bytes(&mut payload, self.beneficiary.as_slice());
@@ -161,7 +191,7 @@ impl<'a> Header<'a> {
     }
 
     pub fn hash(&self) -> [u8; 32] {
-        let mut encoded: Vec<u8> = Vec::with_capacity(648);
+        let mut encoded: Vec<u8> = Vec::with_capacity(704);
         self.encode(&mut encoded);
         deps::keccak256(encoded.as_slice())
     }
@@ -246,6 +276,8 @@ pub fn decode_header<'a>(raw: &'a [u8]) -> Result<Header<'a>, Error>
     let excess_blob_gas = later_u64(&mut fields)?;
     let parent_beacon_block_root = later_hash(&mut fields)?;
     let requests_hash = later_hash(&mut fields)?;
+    let block_access_list_hash = later_hash(&mut fields)?;
+    let slot_number = later_u64(&mut fields)?;
     fields.finish()?;
     Ok(Header {
         parent_hash,
@@ -269,5 +301,7 @@ pub fn decode_header<'a>(raw: &'a [u8]) -> Result<Header<'a>, Error>
         excess_blob_gas,
         parent_beacon_block_root,
         requests_hash,
+        block_access_list_hash,
+        slot_number,
     })
 }

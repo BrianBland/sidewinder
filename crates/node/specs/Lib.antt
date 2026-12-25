@@ -124,6 +124,9 @@ pub record Sound (c : ChainConfig) (h : Header) : Type 0 where
   pub blob_gas : BlobFields c h
   pub beacon_root : BeaconField c h
   pub requests_hash : RequestsField c h
+  -- EIP-7928 and EIP-7843 are not part of Base.
+  pub block_access_list_hash : h.block_access_list_hash ≡ None
+  pub slot_number : h.slot_number ≡ None
 
 -- What it must be as the child of `parent`.
 pub record Follows (c : ChainConfig) (parent : Above) (h : Header) : Type 0 where

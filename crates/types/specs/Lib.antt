@@ -137,6 +137,7 @@ header_of h = record {
   extra_data = h.extra_data.now; mix_hash = h.mix_hash; nonce = h.nonce; base_fee = amount h.base_fee;
   withdrawals_root = h.withdrawals_root; blob_gas_used = h.blob_gas_used; excess_blob_gas = h.excess_blob_gas;
   beacon_root = h.parent_beacon_block_root; requests_hash = h.requests_hash;
+  block_access_list_hash = h.block_access_list_hash; slot_number = h.slot_number;
 }
 
 abbrev pub log_of : receipt-Log → Log

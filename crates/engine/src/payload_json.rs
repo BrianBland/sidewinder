@@ -103,6 +103,8 @@ pub fn decode_execution_payload(value: Value, version: Version, ssz: &mut Vec<u8
         excess_blob_gas: Some(field::quantity(field::member(value, b"excessBlobGas")?)?),
         parent_beacon_block_root: Some([0u8; 32]),
         requests_hash,
+        block_access_list_hash: None,
+        slot_number: None,
     };
     let start = ssz.len();
     ssz.reserve(value.raw().len() / 2);

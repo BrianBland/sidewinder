@@ -22,9 +22,6 @@ pub fn decode_header<'a>(compact: &'a [u8]) -> Result<Header<'a>, Error> {
         Some(stored) => stored,
         None => return Err(Error::Compact),
     };
-    if stored.block_access_list_hash.is_some() || stored.slot_number.is_some() {
-        return Err(Error::UnsupportedHeaderField);
-    }
     if stored.logs_bloom.len() != 256 {
         return Err(Error::Compact);
     }
@@ -55,6 +52,8 @@ pub fn decode_header<'a>(compact: &'a [u8]) -> Result<Header<'a>, Error> {
         excess_blob_gas: stored.excess_blob_gas,
         parent_beacon_block_root: stored.parent_beacon_block_root,
         requests_hash: stored.requests_hash,
+        block_access_list_hash: stored.block_access_list_hash,
+        slot_number: stored.slot_number,
     };
     if !header.optional_fields_form_prefix() {
         return Err(Error::UnsupportedHeaderField);

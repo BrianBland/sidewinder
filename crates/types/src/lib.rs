@@ -53,4 +53,6 @@ pub use trie::sorted_trie_root;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod amsterdam;
+#[cfg(test)]
 mod vectors;

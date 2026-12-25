@@ -61,6 +61,8 @@ fn header_of(number: u64, gas_used: u64) -> types::Header<'static> {
         excess_blob_gas: Some(0),
         parent_beacon_block_root: Some([10u8; 32]),
         requests_hash: Some(payload::EMPTY_REQUESTS_HASH),
+        block_access_list_hash: None,
+        slot_number: None,
     }
 }
 

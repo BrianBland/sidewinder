@@ -347,6 +347,8 @@ fn unsigned_header<'a>(extra: &'a [u8]) -> types::Header<'a> {
         excess_blob_gas: Some(0),
         parent_beacon_block_root: Some([7u8; 32]),
         requests_hash: Some(payload::EMPTY_REQUESTS_HASH),
+        block_access_list_hash: None,
+        slot_number: None,
     }
 }
 

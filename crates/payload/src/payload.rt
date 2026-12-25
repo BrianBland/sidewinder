@@ -598,6 +598,8 @@ impl<'a> Payload<'a> {
             excess_blob_gas: self.excess_blob_gas(),
             parent_beacon_block_root,
             requests_hash,
+            block_access_list_hash: None,
+            slot_number: None,
         })
     }
 
@@ -757,6 +759,8 @@ pub fn encode_written_payload<E: From<Error>>(
         || header.excess_blob_gas.is_some() != version.has_blob_gas()
         || header.parent_beacon_block_root.is_some() != version.has_parent_beacon_block_root()
         || header.requests_hash.is_some() != version.has_requests_hash()
+        || header.block_access_list_hash.is_some()
+        || header.slot_number.is_some()
     {
         return Err(Error::HeaderShapeMismatch.into());
     }

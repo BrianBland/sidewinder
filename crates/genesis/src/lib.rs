@@ -110,6 +110,8 @@ impl Genesis {
             excess_blob_gas: if cancun { Some(self.excess_blob_gas.unwrap_or(0)) } else { None },
             parent_beacon_block_root: if cancun { Some([0u8; 32]) } else { None },
             requests_hash: if prague { Some(sha256::sha256(&[])) } else { None },
+            block_access_list_hash: None,
+            slot_number: None,
         }
     }
 

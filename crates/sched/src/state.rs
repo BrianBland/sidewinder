@@ -48,6 +48,9 @@ pub trait StateReader {
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256>;
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&self, number: u64) -> Option<B256>;
+    fn has_storage(&self, _address: &Address) -> bool {
+        false
+    }
     fn leave(&self) {}
     fn executed(&self) {}
     fn waited(&self, _raw: &[u8], _nanos: u64) {}

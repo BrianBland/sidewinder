@@ -100,6 +100,8 @@ payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound kno
   excess_blob_gas = grind;
   beacon_root = grind;
   requests_hash = grind;
+  block_access_list_hash = grind;
+  slot_number = grind;
 }
 
 onto : {A : Type 0} {mid piece new rest final : List A} → new ≡ mid ++ piece → final ≡ new ++ rest → final ≡ mid ++ (piece ++ rest)

@@ -1,6 +1,7 @@
 aes
 aesgcm
 annals
+bal
 blake2f
 bls12_381
 bn254

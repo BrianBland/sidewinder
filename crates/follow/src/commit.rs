@@ -50,6 +50,32 @@ pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) {
     }
 }
 
+struct Written<'c> {
+    changes: &'c mut ChangeSet,
+}
+
+impl bal::Sink for Written<'_> {
+    fn account(&mut self, address: &[u8; 20], value: Option<&AccountValue>) {
+        match value {
+            Some(value) => self.changes.set_account(address, value),
+            None => self.changes.delete_account(address),
+        }
+    }
+
+    fn slot(&mut self, address: &[u8; 20], key: &u256::U256, value: u256::U256) {
+        self.changes.set_slot(address, &key.to_be_bytes(), value);
+    }
+
+    fn code(&mut self, hash: &[u8; 32], code: &[u8]) {
+        self.changes.add_code(hash, code);
+    }
+}
+
+pub fn changes_from_list<F: FnMut(&[u8; 20]) -> Option<AccountValue>>(list: &bal::Bal, old: F, changes: &mut ChangeSet) {
+    changes.clear();
+    list.changes(old, &mut Written { changes });
+}
+
 pub fn adopt_storage_roots(changes: &mut ChangeSet, places: &keyed::HashMap<[u8; 32], [u8; 32]>) -> bool {
     changes.seal();
     changes.accounts.iter_mut().all(|change| match (&mut change.value, places.get(&change.key)) {

@@ -2,7 +2,8 @@ from Rattle.rlp.specs use bytes, header, scalar, sequence, string
 from Rattle.rlp.specs.Lemmas.Frames use is_single
 from Rattle.rlp.specs.Lemmas.Unique use frame-unique, scalar-same
 from Rattle.types.specs use Header, InOrder, IsHeader, Sized, Within, header_wire, later, num, number
-from Rattle.types.specs.Lemmas.Headers use Ends, header-cut, header_front, order-ends, some-bytes, tail_0, tail_1, tail_2, tail_3, tail_4, tail_5
+from Rattle.types.specs.Lemmas.Headers use Ends, header-cut, header_front, order-ends, some-bytes, tail_0, tail_1, tail_2, tail_3, tail_4, tail_5,
+    tail_6, tail_7
 from Rattle.types.specs.Lemmas.Values use scalar-few
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], false, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
@@ -101,6 +102,8 @@ pub record Alike (h t : Header) : Type 0 where
   pub excess_blob_gas : h.excess_blob_gas ≡ t.excess_blob_gas
   pub beacon_root : h.beacon_root ≡ t.beacon_root
   pub requests_hash : h.requests_hash ≡ t.requests_hash
+  pub block_access_list_hash : h.block_access_list_hash ≡ t.block_access_list_hash
+  pub slot_number : h.slot_number ≡ t.slot_number
 
 pub front-same : (h t : Header) → IsHeader h → IsHeader t → InOrder h → InOrder t → length h.extra_data < 2 ^ 64 → length t.extra_data < 2 ^ 64
     → header_front h (tail_0 h) ≡ header_front t (tail_0 t) → Alike h t
@@ -147,8 +150,12 @@ front-same h t is other order order_t few few_t same =
           = peel-later-number h.excess_blob_gas t.excess_blob_gas (tail_4 h) (tail_4 t) (wider h.excess_blob_gas is.excess_blob_gas) (wider t.excess_blob_gas other.excess_blob_gas) ends.excess_blob_gas ends_t.excess_blob_gas s17.1 in
     let s19 : (h.beacon_root ≡ t.beacon_root) × (tail_5 h ≡ tail_5 t)
           = peel-later-hash h.beacon_root t.beacon_root (tail_5 h) (tail_5 t) is.beacon_root other.beacon_root ends.beacon_root ends_t.beacon_root s18.1 in
-    let s20 : (h.requests_hash ≡ t.requests_hash) × ([] ≡ [])
-          = peel-later-hash h.requests_hash t.requests_hash [] [] is.requests_hash other.requests_hash (λ _. refl) (λ _. refl) s19.1 in
+    let s20 : (h.requests_hash ≡ t.requests_hash) × (tail_6 h ≡ tail_6 t)
+          = peel-later-hash h.requests_hash t.requests_hash (tail_6 h) (tail_6 t) is.requests_hash other.requests_hash ends.requests_hash ends_t.requests_hash s19.1 in
+    let s21 : (h.block_access_list_hash ≡ t.block_access_list_hash) × (tail_7 h ≡ tail_7 t)
+          = peel-later-hash h.block_access_list_hash t.block_access_list_hash (tail_7 h) (tail_7 t) is.block_access_list_hash other.block_access_list_hash ends.block_access_list_hash ends_t.block_access_list_hash s20.1 in
+    let s22 : (h.slot_number ≡ t.slot_number) × ([] ≡ [])
+          = peel-later-number h.slot_number t.slot_number [] [] (wider h.slot_number is.slot_number) (wider t.slot_number other.slot_number) (λ _. refl) (λ _. refl) s21.1 in
     record {
       parent_hash = s0.0;
       ommers_hash = s1.0;
@@ -171,6 +178,8 @@ front-same h t is other order order_t few few_t same =
       excess_blob_gas = s18.0;
       beacon_root = s19.0;
       requests_hash = s20.0;
+      block_access_list_hash = s21.0;
+      slot_number = s22.0;
     }
 
 pub wire-same : (h t : Header) → IsHeader h → IsHeader t → InOrder h → InOrder t → length (header_wire h) < 2 ^ 64
@@ -209,4 +218,6 @@ one-header h t same = λ i. record {
   excess_blob_gas = same.excess_blob_gas i;
   beacon_root = same.beacon_root i;
   requests_hash = same.requests_hash i;
+  block_access_list_hash = same.block_access_list_hash i;
+  slot_number = same.slot_number i;
 }

@@ -40,6 +40,15 @@ fn number(value: u64) -> Vec<u8> {
     out
 }
 
+fn longer(raw: &[u8], more: &[Vec<u8>]) -> Vec<u8> {
+    let mut payload = rlp::decode_exact(raw).unwrap().payload().to_vec();
+    more.iter().for_each(|field| payload.extend_from_slice(field));
+    let mut out: Vec<u8> = Vec::new();
+    rlp::encode_list_header(&mut out, payload.len());
+    out.extend_from_slice(&payload);
+    out
+}
+
 fn cut_to(raw: &[u8], count: usize) -> Vec<u8> {
     let list = rlp::decode_exact(raw).unwrap();
     let mut fields = list.items().unwrap();
@@ -81,6 +90,9 @@ fn each_broken_rule_is_named() {
     assert!(verdict(&with_field(raw, 18, &number(1))) == Some(HeaderFault::BlobGas));
     assert!(verdict(&with_field(raw, 20, &string(&[7; 32]))) == Some(HeaderFault::Requests));
     assert!(verdict(&cut_to(raw, 20)) == Some(HeaderFault::Requests));
+    assert!(verdict(&longer(raw, &[string(&[7; 32])])) == Some(HeaderFault::Amsterdam));
+    assert!(verdict(&longer(raw, &[string(&[7; 32]), number(9)])) == Some(HeaderFault::Amsterdam));
+    assert!(verdict(&longer(raw, &[string(&[7; 32]), number(9), number(9)])) == Some(HeaderFault::Undecodable));
     assert!(verdict(&cut_to(raw, 19)) == Some(HeaderFault::BeaconRoot));
     assert!(verdict(&cut_to(raw, 16)) == Some(HeaderFault::Withdrawals));
     assert!(verdict(&cut_to(raw, 14)) == Some(HeaderFault::Undecodable));

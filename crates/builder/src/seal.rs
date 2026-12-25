@@ -74,6 +74,8 @@ impl BuiltHeader {
             excess_blob_gas: Some(0),
             parent_beacon_block_root: self.parent_beacon_block_root,
             requests_hash: Some(EMPTY_REQUESTS_HASH),
+            block_access_list_hash: None,
+            slot_number: None,
         }
     }
 

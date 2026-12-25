@@ -6,9 +6,9 @@ from Rattle.types.specs.Transactions use all, bit, each, num, strings
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ◌&&◌, ◌||◌, ◌%◌, ◌-◌, ◌/◌, ◌*◌, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 
--- Yellow Paper 4.4: the header of a block. The last six fields came later and a block has them from some fork on:
+-- Yellow Paper 4.4: the header of a block. The last eight fields came later and a block has them from some fork on:
 -- EIP-1559 (base_fee), EIP-4895 (withdrawals_root), EIP-4844 (blob_gas_used, excess_blob_gas), EIP-4788
--- (beacon_root), EIP-7685 (requests_hash).
+-- (beacon_root), EIP-7685 (requests_hash), EIP-7928 (block_access_list_hash), EIP-7843 (slot_number).
 pub record Header : Type 0 where
   pub parent_hash : List ℕ
   pub ommers_hash : List ℕ
@@ -31,6 +31,8 @@ pub record Header : Type 0 where
   pub excess_blob_gas : Option ℕ
   pub beacon_root : Option (List ℕ)
   pub requests_hash : Option (List ℕ)
+  pub block_access_list_hash : Option (List ℕ)
+  pub slot_number : Option ℕ
 
 -- YP (45): the fields in their order.
 abbrev pub first_fields : Header → List Item
@@ -47,7 +49,8 @@ further item (Some x) rest = item x ∷ rest
 abbrev pub later_fields : Header → List Item
 later_fields h =
     further num h.base_fee (further bytes h.withdrawals_root (further num h.blob_gas_used (further num h.excess_blob_gas
-        (further bytes h.beacon_root (further bytes h.requests_hash [])))))
+        (further bytes h.beacon_root (further bytes h.requests_hash (further bytes h.block_access_list_hash
+            (further num h.slot_number [])))))))
 
 abbrev pub header_wire : Header → List ℕ
 header_wire h = rlp (list (all (first_fields h ++ later_fields h)))
@@ -59,6 +62,8 @@ pub record InOrder (h : Header) : Type 0 where
   pub excess_blob_gas : h.blob_gas_used ≡ None → h.excess_blob_gas ≡ None
   pub beacon_root : h.excess_blob_gas ≡ None → h.beacon_root ≡ None
   pub requests_hash : h.beacon_root ≡ None → h.requests_hash ≡ None
+  pub block_access_list_hash : h.requests_hash ≡ None → h.block_access_list_hash ≡ None
+  pub slot_number : h.block_access_list_hash ≡ None → h.slot_number ≡ None
 
 abbrev pub Within : ℕ → Option ℕ → Type 0
 Within _ None = ⊤
@@ -90,6 +95,8 @@ pub record IsHeader (h : Header) : Type 0 where
   pub excess_blob_gas : Within (2 ^ 64) h.excess_blob_gas
   pub beacon_root : Sized 32 h.beacon_root
   pub requests_hash : Sized 32 h.requests_hash
+  pub block_access_list_hash : Sized 32 h.block_access_list_hash
+  pub slot_number : Within (2 ^ 64) h.slot_number
 
 -- Yellow Paper 4.4.1: a log `(address, topics, data)`.
 pub record Log : Type 0 where

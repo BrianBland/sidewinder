@@ -133,6 +133,8 @@ pub record Carried (it : Payload) (beacon : Option (List ℕ)) (transactions : L
   pub excess_blob_gas : h.excess_blob_gas ≡ given (has_blob_gas it.version) (uint it.raw.now 520 8)
   pub beacon_root : h.beacon_root ≡ beacon
   pub requests_hash : h.requests_hash ≡ given (has_withdrawals_root it.version) NO_REQUESTS
+  pub block_access_list_hash : h.block_access_list_hash ≡ None
+  pub slot_number : h.slot_number ≡ None
 
 -- Nothing else is refused: the beacon root is there exactly from Ecotone on, at most 32 bytes of extra data, and a base
 -- fee that the node can hold.

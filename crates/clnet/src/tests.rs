@@ -75,6 +75,8 @@ fn signed_block_at(signer: &[u8; 32], number: u64, timestamp: u64) -> (Vec<u8>, 
         excess_blob_gas: Some(0),
         parent_beacon_block_root: Some(beacon_root),
         requests_hash: Some(payload::EMPTY_REQUESTS_HASH),
+        block_access_list_hash: None,
+        slot_number: None,
     };
     let mut draft: Vec<u8> = Vec::new();
     payload::encode_payload(Version::V4, &header, &[0u8; 32], &[], &mut draft).unwrap();

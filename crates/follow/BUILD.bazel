@@ -6,6 +6,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "//crates/annals",
+        "//crates/bal",
         "//crates/keyed",
         "//crates/builder",
         "//crates/chainspec",

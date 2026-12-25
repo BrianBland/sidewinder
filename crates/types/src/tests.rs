@@ -177,6 +177,8 @@ fn build_header<'a>(case: &HeaderCase, extra_data: &'a [u8]) -> Header<'a> {
         excess_blob_gas: case.excess_blob_gas,
         parent_beacon_block_root: optional_hash(case.parent_beacon_block_root),
         requests_hash: optional_hash(case.requests_hash),
+        block_access_list_hash: None,
+        slot_number: None,
     }
 }
 
@@ -223,6 +225,25 @@ fn decoded_headers_reencode_to_the_block_hash() {
         let cut = encoded.len() - 1;
         assert!(crate::decode_header(&encoded[0..cut]).is_err());
         i += 1;
+    }
+}
+
+#[test]
+fn headers_of_amsterdam_are_read_and_written_with_their_access_list_and_slot() {
+    for (raw, hash, accesses, slot) in crate::amsterdam::AMSTERDAM_HEADERS.iter() {
+        let header = crate::decode_header(raw).unwrap();
+        assert!(header.block_access_list_hash == Some(*accesses) && header.slot_number == Some(*slot));
+        assert!(header.optional_field_count() == 8 && header.optional_fields_form_prefix());
+        assert!(header.hash() == *hash);
+        let mut encoded: Vec<u8> = Vec::new();
+        header.encode(&mut encoded);
+        assert!(encoded == *raw);
+        let mut bent = crate::decode_header(raw).unwrap();
+        bent.requests_hash = None;
+        assert!(!bent.optional_fields_form_prefix());
+        bent = crate::decode_header(raw).unwrap();
+        bent.block_access_list_hash = None;
+        assert!(!bent.optional_fields_form_prefix());
     }
 }
 

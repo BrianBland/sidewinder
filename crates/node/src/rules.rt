@@ -25,6 +25,7 @@ pub enum HeaderFault {
     BlobGas,
     BeaconRoot,
     Requests,
+    Amsterdam,
     Withdrawals,
 }
 
@@ -167,6 +168,9 @@ fn own_fault(chain: &ChainConfig, header: &Header) -> Option<HeaderFault>
     }
     if !requests_hold(chain, header) {
         return Some(HeaderFault::Requests);
+    }
+    if header.block_access_list_hash.is_some() || header.slot_number.is_some() {
+        return Some(HeaderFault::Amsterdam);
     }
     None
 }

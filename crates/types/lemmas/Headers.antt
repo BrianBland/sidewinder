@@ -30,8 +30,12 @@ both-none : (a b : List ℕ) → a ≡ [] → b ≡ [] → a ++ b ≡ []
 both-none a b one two = ap (λ x. x ++ b) one ∙ two
 
 -- The bytes of the later fields in the pieces in which they are read, and that nothing follows a missing one.
+abbrev pub tail_7 : Header → List ℕ
+tail_7 h = later num h.slot_number ++ []
+abbrev pub tail_6 : Header → List ℕ
+tail_6 h = later bytes h.block_access_list_hash ++ tail_7 h
 abbrev pub tail_5 : Header → List ℕ
-tail_5 h = later bytes h.requests_hash ++ []
+tail_5 h = later bytes h.requests_hash ++ tail_6 h
 abbrev pub tail_4 : Header → List ℕ
 tail_4 h = later bytes h.beacon_root ++ tail_5 h
 abbrev pub tail_3 : Header → List ℕ
@@ -49,11 +53,19 @@ pub record Ends (h : Header) : Type 0 where
   pub blob_gas_used : h.blob_gas_used ≡ None → tail_3 h ≡ []
   pub excess_blob_gas : h.excess_blob_gas ≡ None → tail_4 h ≡ []
   pub beacon_root : h.beacon_root ≡ None → tail_5 h ≡ []
+  pub requests_hash : h.requests_hash ≡ None → tail_6 h ≡ []
+  pub block_access_list_hash : h.block_access_list_hash ≡ None → tail_7 h ≡ []
 
 pub order-ends : (h : Header) → InOrder h → Ends h
 order-ends h order =
+    let seven : h.block_access_list_hash ≡ None → tail_7 h ≡ [] = λ none.
+          both-none (later num h.slot_number) [] (ap (later num) (order.slot_number none)) refl in
+    let six : h.requests_hash ≡ None → tail_6 h ≡ [] = λ none.
+          let next : h.block_access_list_hash ≡ None = order.block_access_list_hash none in
+          both-none (later bytes h.block_access_list_hash) (tail_7 h) (ap (later bytes) next) (seven next) in
     let five : h.beacon_root ≡ None → tail_5 h ≡ [] = λ none.
-          both-none (later bytes h.requests_hash) [] (ap (later bytes) (order.requests_hash none)) refl in
+          let next : h.requests_hash ≡ None = order.requests_hash none in
+          both-none (later bytes h.requests_hash) (tail_6 h) (ap (later bytes) next) (six next) in
     let four : h.excess_blob_gas ≡ None → tail_4 h ≡ [] = λ none.
           let next : h.beacon_root ≡ None = order.beacon_root none in
           both-none (later bytes h.beacon_root) (tail_5 h) (ap (later bytes) next) (five next) in
@@ -68,6 +80,7 @@ order-ends h order =
           let next : h.withdrawals_root ≡ None = order.withdrawals_root none in
           both-none (later bytes h.withdrawals_root) (tail_2 h) (ap (later bytes) next) (two next);
       withdrawals_root = two; blob_gas_used = three; excess_blob_gas = four; beacon_root = five;
+      requests_hash = six; block_access_list_hash = seven;
     }
 
 pub ends-order : (h : Header) → Ends h → InOrder h
@@ -76,7 +89,9 @@ ends-order h ends = record {
   blob_gas_used = λ none. nothing-later num h.blob_gas_used (tail_3 h) (ends.withdrawals_root none);
   excess_blob_gas = λ none. nothing-later num h.excess_blob_gas (tail_4 h) (ends.blob_gas_used none);
   beacon_root = λ none. nothing-later bytes h.beacon_root (tail_5 h) (ends.excess_blob_gas none);
-  requests_hash = λ none. nothing-later bytes h.requests_hash [] (ends.beacon_root none);
+  requests_hash = λ none. nothing-later bytes h.requests_hash (tail_6 h) (ends.beacon_root none);
+  block_access_list_hash = λ none. nothing-later bytes h.block_access_list_hash (tail_7 h) (ends.requests_hash none);
+  slot_number = λ none. nothing-later num h.slot_number [] (ends.block_access_list_hash none);
 }
 
 pub later-bytes : (h : Header) → Ends h → joined (all (later_fields h)) ≡ tail_0 h
@@ -86,7 +101,11 @@ later-bytes h ends =
             (further-cut num h.blob_gas_used _ (tail_3 h)
                 (further-cut num h.excess_blob_gas _ (tail_4 h)
                     (further-cut bytes h.beacon_root _ (tail_5 h)
-                        (further-cut bytes h.requests_hash [] [] refl (λ _. refl))
+                        (further-cut bytes h.requests_hash _ (tail_6 h)
+                            (further-cut bytes h.block_access_list_hash _ (tail_7 h)
+                                (further-cut num h.slot_number [] [] refl (λ _. refl))
+                                ends.block_access_list_hash)
+                            ends.requests_hash)
                         ends.beacon_root)
                     ends.excess_blob_gas)
                 ends.blob_gas_used)
