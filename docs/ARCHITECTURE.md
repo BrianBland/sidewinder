@@ -65,13 +65,13 @@ flowchart TD
 | curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `aes`, `aesgcm`, `chacha20poly1305` |
 | codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
 | chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `l1rpc` (reads and checks L1 blocks, receipts and blobs), `derive` (L1 data to L2 blocks), `safehead` (safe and finalized heads from derived blocks) |
-| execution | `evm`, `step` (the instructions that touch only stack, memory and code), `gas` (prices), `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `bal` (block access lists), `ethereum` (blocks of Ethereum itself), `builder`, `poolsim` |
+| execution | `evm`, `step` (the instructions that touch only stack, memory and code), `gas` (prices), `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `bal` (block access lists), `ethereum` (blocks of Ethereum itself), `builder`, `poolsim`, `txpool` (Ethereum transactions and blobs that wait), `ethbuilder` (blocks of Ethereum out of that pool) |
 | state | `page` (a page of the store as a sorted map), `record` (the bytes of accounts, small storages and the log's records), `pagemap` (which slot of the pages file a page gets, and the records of a checkpoint), `coil` (store), `rootd` (state root), `trie`, `stateroot`, `follow` (glue: store, root and execution) |
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
 | consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet`; `beacon` (light client rules, blobs from columns) and `lightclient` (its service) |
 | RPC | `http`, `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `annals` (old state values on disk), `meter` (metrics) |
-| testing | `eest`, `evmbench` |
+| testing | `eest`, `evmbench`, `ethsim` (a small Ethereum chain with hostile users) |
 
 `node` holds the pieces the driver shares: header parsing, sender recovery, code cache, block checks.
 

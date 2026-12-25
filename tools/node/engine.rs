@@ -2527,7 +2527,11 @@ impl<'r> Handler for Engine<'r> {
             | Request::EthereumForkchoice(_)
             | Request::PayloadBodiesByHash { .. }
             | Request::PayloadBodiesByRange { .. }
-            | Request::GetBlobs { .. } => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
+            | Request::GetBlobs { .. }
+            | Request::PoolStatus
+            | Request::PoolContent
+            | Request::PoolContentFrom(_)
+            | Request::PoolInspect => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
             Request::NewPayload(submitted) => {
                 let arrived = crate::now_ns();
                 let roll = self.roll.take();

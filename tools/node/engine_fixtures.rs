@@ -174,10 +174,10 @@ fn ask(chain: &mut Chain, version: &str, params: &[u8]) -> Result<Heard, String>
 }
 
 fn choose(chain: &mut Chain, head: B256) -> Result<(), String> {
-    let wish = EthereumForkchoice { era: Era::Amsterdam, state: engine::ForkchoiceState { head_block_hash: head, safe_block_hash: [0; 32], finalized_block_hash: [0; 32] }, attributes: None };
-    match ethereum::forkchoice(chain, wish)? {
-        Told::Forkchoice(standing) if standing.status == Status::Valid && standing.latest == Some(head) => Ok(()),
-        Told::Forkchoice(standing) => Err(format!("the head was not taken: {:?} {:?}", standing.status, standing.reason)),
+    let wish = EthereumForkchoice { era: Era::Amsterdam, state: engine::ForkchoiceState { head_block_hash: head, safe_block_hash: [0; 32], finalized_block_hash: [0; 32] }, attributes: None, custody: None };
+    match ethereum::forkchoice(chain, wish, None)? {
+        Told::Forkchoice(standing, _) if standing.status == Status::Valid && standing.latest == Some(head) => Ok(()),
+        Told::Forkchoice(standing, _) => Err(format!("the head was not taken: {:?} {:?}", standing.status, standing.reason)),
         _ => Err(String::from("the head was refused")),
     }
 }

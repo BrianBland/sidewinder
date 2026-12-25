@@ -67,17 +67,41 @@ The least memory is computed from the sizes of all parts. Tried so far: Sepolia 
 
 **A verdict and a fault are two things.** A block that breaks a rule gets `INVALID` and the node goes on. A store that cannot be read stops the node: it says nothing about the block.
 
-**A consensus client instead of the light client:** pass `--engine-listen 8551`, and after the first sync, which needs it, leave `--checkpoint` out. The secret is written to `D/jwt.hex`, or name one with `--engine-jwt`. `engine_newPayloadV4/V5`, `forkchoiceUpdatedV3/V4`, `getPayloadBodiesByHash/Range`, `exchangeCapabilities` and `getClientVersionV1` are answered. This node does not build blocks: `payloadId` is always `null` and `engine_getPayload` answers -38001, so do not validate with it. `engine_getBlobs` finds nothing, because there is no transaction pool.
+**A consensus client instead of the light client:** pass `--engine-listen 8551`, and after the first sync, which needs it, leave `--checkpoint` out. The secret is written to `D/jwt.hex`, or name one with `--engine-jwt`. `engine_newPayloadV4/V5`, `forkchoiceUpdatedV3/V4`, `getPayloadBodiesByHash/Range`, `exchangeCapabilities` and `getClientVersionV1` are answered. Attributes start a build, `engine_getPayloadV4/V5/V6` hands the block out, and `engine_getBlobsV1` to `V4` finds the blobs of the pool: see [Validating](#validating).
 
 **Blobs** (`tools/node/beacon_api.rs`, `blobs.rs`, `blob_fetch.rs`). `--beacon-listen` opens the three routes that a Base node asks: `/eth/v1/beacon/genesis`, `/eth/v1/config/spec` and `/eth/v1/beacon/blobs/{slot}` with `versioned_hashes`. Blobs sent to the inboxes of Base and Base Sepolia are fetched when their block is confirmed and kept for 18 days in `D/blobs`, at most `--blob-gb` (256). Others are fetched when somebody asks. `--all-blobs` keeps every one. 404 means that the slot has none of them, 503 that they could not be found in time.
 
 **Both nodes (`--with-l1`).** Two processes of one binary, each with its own directory (`D/base-mainnet`, `D/ethereum`), log and status line. Base gets three fifths of the memory, the Ethereum node the rest and at most 48 GB. Ports are chosen free, from 18545 (RPC), 15052 (blobs), 30303 and 9000 (peers) on. One Ctrl-C stops Base first and its L1 last. If one dies the other goes on and the launcher starts it again, unless it dies five times within a minute of its start. Flags for the Ethereum node go into `--l1-flags "..."`.
+
+### Validating
+Experimental and unaudited. Nobody has proposed a block of a public network with this node. A wrong block or a late one costs you the proposal. Try it on a test network, and keep a second client for the validators that matter.
+
+- **What you need:** a consensus client with your validator keys, `--rpc-listen`, `--engine-listen`, and an answer of `VALID` to the first `forkchoiceUpdated`. Before that the pool takes transactions over RPC only, and none from peers. The keys stay with your validator client; this node never sees one.
+- **What you set there:** the fee recipient and, from Amsterdam on, the gas limit come with each request from the consensus client. Before Amsterdam `--gas-limit` names the limit to move to; without it the parent's stays.
+- **What the block pays:** `blockValue` is the sum of the tips. If you also use an external builder through your consensus client, it compares that number with the bid. `shouldOverrideBuilder` is always `false`: the node does not look for signs of censorship.
+- **Where transactions come from:** clients that send them to `eth_sendRawTransaction`, and peers. With an empty pool the block is empty, and valid.
+- **What is lost at a restart:** the pool. It is held in memory only.
+
+How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
+
+**The pool** (`crates/txpool`) takes every type: legacy, 2930, 1559, blobs and 7702.
+- Checked at the door: signature, chain, nonce, gas limits, fees, balance, code of the sender. Blobs are proved against their commitments, many at a time. From Osaka on they come with cell proofs, before with one proof each; the other form is refused.
+- A sender may have 64 transactions. Those with blobs may leave no gap in the nonces. It may have one if it has delegated its code (EIP-7702) or somebody holds a delegation signed by it. A sender uses either blob transactions or others at one time.
+- A replacement must pay 10% more in every fee, one with blobs twice as much.
+- It holds at most 65,536 transactions and 256 MB, and beside them 4,096 with blobs and 1 GB. When it is full, the one that pays least goes, always the last one of its sender, and those behind a gap in the nonces go first. A gap that stays for 900 blocks costs the sender what is behind it.
+- A block takes out what it included, and what its senders can no longer pay for. A reorg brings the transactions of the blocks it undid back, with their blobs, which are kept until the block that included them is final.
 
 | flag | default | meaning |
 |---|---|---|
 | `--checkpoint ROOT[,ROOT]` | none | roots of finalized beacon blocks: turns the light client on |
 | `--rpc-listen`, `--rpc-cors`, `--metrics` | off | as for Base ([RPC.md](RPC.md), [METRICS.md](METRICS.md)) |
 | `--engine-listen [ADDR:]PORT`, `--engine-jwt FILE` | off | Engine API for a consensus client |
+| `--txpool-mb N`, `--txpool-blob-mb N`, `--txpool-count N` | 256, 1024, 65536 | most that the pool holds. On a machine with less than 16 GB the default is less: a 32nd and a 16th of its memory |
+| `--min-tip WEI` | 1000000 | the pool takes, and a block includes, nothing that tips less for a unit of gas |
+| `--gas-limit N` | the parent's | gas limit that blocks move to, before Amsterdam |
+| `--extra-data TEXT` | `sidewinder` | extra data of a built block, 32 bytes at most |
+| `--build-workers N` | a quarter of the cores, 8 at most | threads that run pool transactions ahead of time, at low priority. 0: nothing is done before a payload is asked for |
+| `--slot-seconds N` | 12 | used to guess the timestamp of the next block |
 | `--beacon-listen [ADDR:]PORT` | off, on with `--with-l1` | the beacon routes above |
 | `--blob-gb N`, `--all-blobs` | 256, off | what is kept of blobs |
 | `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |
@@ -85,7 +109,7 @@ The least memory is computed from the sizes of all parts. Tried so far: Sepolia 
 | `--state-trie-mb N` | set by the launcher | how big the tops of the state trie will be after the first sync, for the check of the memory before it |
 | `--genesis FILE` | none | start a network of your own from its genesis file, from Prague on |
 
-**Missing:** a first sync of Ethereum mainnet before Amsterdam, payload building, a transaction pool (`eth_sendRawTransaction` is refused), blocks before Prague, answering peers' requests for blocks and state, `debug_trace*`.
+**Missing:** a first sync of Ethereum mainnet before Amsterdam, blocks before Prague, answering peers' requests for blocks and state, `debug_trace*`.
 
 ### Tests
 ```

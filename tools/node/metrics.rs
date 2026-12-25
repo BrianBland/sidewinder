@@ -40,6 +40,17 @@ static JIT_CODE_BYTES: Gauge = Gauge::new();
 static JIT_SWAPS: Counter = Counter::new();
 static POOL_TRANSACTIONS: Gauge = Gauge::new();
 pub static PAYLOADS_BUILT: Counter = Counter::new();
+static PAYLOAD_JOBS: Counter = Counter::new();
+static PAYLOADS_FETCHED: Counter = Counter::new();
+static PAYLOAD_FIRST: Gauge = Gauge::new();
+static PAYLOAD_IMPROVE: Gauge = Gauge::new();
+static POOL_QUEUED: Gauge = Gauge::new();
+static POOL_BLOBS: Gauge = Gauge::new();
+static POOL_BYTES: Gauge = Gauge::new();
+static POOL_ACCEPTED: Counter = Counter::new();
+static POOL_REFUSED: Counter = Counter::new();
+static POOL_REPLACED: Counter = Counter::new();
+static POOL_EVICTED: Counter = Counter::new();
 static RPC_WS_SUBSCRIPTIONS: Gauge = Gauge::new();
 static RPC_WS_SLOW_DROPS: Counter = Counter::new();
 static RPC_HISTORY_OLDEST: Gauge = Gauge::new();
@@ -98,6 +109,24 @@ pub fn compiled(tally: &forge::Tally) {
 
 pub fn pooled(transactions: usize) {
     POOL_TRANSACTIONS.set(Some(transactions as u64));
+}
+
+pub fn pool(status: &txpool::Status, counts: &ethbuilder::Counts) {
+    let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+    let nanos = |counter: &std::sync::atomic::AtomicU64| Some(load(counter)).filter(|nanos| *nanos > 0);
+    pooled((status.pending + status.queued) as usize);
+    POOL_QUEUED.set(Some(status.queued));
+    POOL_BLOBS.set(Some(status.blobs));
+    POOL_BYTES.set(Some(status.bytes + status.blob_bytes));
+    POOL_ACCEPTED.set_total(status.accepted);
+    POOL_REFUSED.set_total(status.refused);
+    POOL_REPLACED.set_total(status.replaced);
+    POOL_EVICTED.set_total(status.evicted);
+    PAYLOADS_BUILT.set_total(load(&counts.blocks));
+    PAYLOAD_JOBS.set_total(load(&counts.jobs));
+    PAYLOADS_FETCHED.set_total(load(&counts.fetched));
+    PAYLOAD_FIRST.set(nanos(&counts.full_nanos));
+    PAYLOAD_IMPROVE.set(nanos(&counts.improve_nanos));
 }
 
 pub fn rpc_ws_subscriptions(count: usize) {
@@ -172,7 +201,20 @@ fn render() -> Vec<u8> {
     page.gauge(b"sidewinder_jit_code_bytes", b"Bytes of the code arena in use.", JIT_CODE_BYTES.value());
     page.counter(b"sidewinder_jit_engine_swaps_total", b"Times a full code arena was replaced by a new one.", JIT_SWAPS.total());
     page.gauge(b"sidewinder_pool_transactions", b"Transactions waiting in the pool, in Engine API mode.", POOL_TRANSACTIONS.value());
+    page.gauge(b"sidewinder_pool_queued_transactions", b"Transactions of the pool that wait for an earlier nonce or for funds. Ethereum only.", POOL_QUEUED.value());
+    page.gauge(b"sidewinder_pool_blobs", b"Blobs the pool can answer engine_getBlobs with. Ethereum only.", POOL_BLOBS.value());
+    page.gauge(b"sidewinder_pool_bytes", b"Size of the transactions and blobs in the pool. Ethereum only.", POOL_BYTES.value());
+    page.counter(b"sidewinder_pool_accepted_total", b"Transactions the pool has taken. Ethereum only.", POOL_ACCEPTED.total());
+    page.counter(b"sidewinder_pool_refused_total", b"Transactions the pool has refused. Ethereum only.", POOL_REFUSED.total());
+    page.counter(b"sidewinder_pool_replaced_total", b"Transactions replaced by one that pays more. Ethereum only.", POOL_REPLACED.total());
+    page.counter(b"sidewinder_pool_evicted_total", b"Transactions dropped because the pool was full. Ethereum only.", POOL_EVICTED.total());
     page.counter(b"sidewinder_payloads_built_total", b"Payloads built, in Engine API mode.", PAYLOADS_BUILT.total());
+    page.counter(b"sidewinder_payload_jobs_total", b"Times the consensus client has asked for a payload. Ethereum only.", PAYLOAD_JOBS.total());
+    page.counter(b"sidewinder_payloads_fetched_total", b"Payloads the consensus client has fetched. Ethereum only.", PAYLOADS_FETCHED.total());
+    page.family(b"sidewinder_payload_first_seconds", Kind::Gauge, b"From the last forkchoiceUpdated with attributes to the first full payload. Ethereum only.");
+    page.seconds(b"sidewinder_payload_first_seconds", &[], PAYLOAD_FIRST.value().unwrap_or(0));
+    page.family(b"sidewinder_payload_improve_seconds", Kind::Gauge, b"Time of the last build that made a payload better. Ethereum only.");
+    page.seconds(b"sidewinder_payload_improve_seconds", &[], PAYLOAD_IMPROVE.value().unwrap_or(0));
     page.gauge(b"sidewinder_rpc_ws_subscriptions", b"Active WebSocket subscriptions on the JSON-RPC server.", RPC_WS_SUBSCRIPTIONS.value());
     page.counter(b"sidewinder_rpc_ws_slow_drops_total", b"WebSocket connections closed because their outbound queue overflowed.", RPC_WS_SLOW_DROPS.total());
     page.gauge(b"sidewinder_rpc_history_oldest_block", b"Oldest block the JSON-RPC history has on disk.", RPC_HISTORY_OLDEST.value());

@@ -265,6 +265,10 @@ impl Chain {
         types::decode_header(&self.header_of(hash)?).ok().map(|header| header.timestamp)
     }
 
+    pub fn gas_limit_of(&self, hash: &B256) -> Option<u64> {
+        types::decode_header(&self.header_of(hash)?).ok().map(|header| header.gas_limit)
+    }
+
     fn is_valid(&self, hash: &B256) -> bool {
         match self.blocks.get(hash) {
             Some(known) => known.executed.is_some(),
@@ -403,10 +407,19 @@ impl Chain {
         !self.ready.is_empty()
     }
 
+    fn block_running(&self, running: bool) {
+        if let Some(rpc) = &self.rpc {
+            rpc.block_running(running);
+        }
+    }
+
     fn judge(&mut self, payload: Payload) -> Result<Verdict, String> {
         let (hash, number, parent) = (payload.hash, payload.number, payload.parent);
         let began = now_ns();
-        match self.execute(&payload) {
+        self.block_running(true);
+        let outcome = self.execute(&payload);
+        self.block_running(false);
+        match outcome {
             Ok(None) => {
                 self.shelve(payload);
                 Ok(Verdict::Syncing)
@@ -766,6 +779,18 @@ impl Chain {
         Ok(true)
     }
 
+    pub fn stand_on_head(&mut self) -> Result<bool, String> {
+        let shown = self.shown;
+        if !self.drifted && self.run.store.head().hash == shown.hash {
+            return Ok(true);
+        }
+        if !self.go_to(&shown.hash)? || (self.run.store.head().number != shown.number && !self.rewind(&shown)?) {
+            return Ok(false);
+        }
+        self.show_undone(shown)?;
+        Ok(true)
+    }
+
     fn show_undone(&mut self, base: Mark) -> Result<(), String> {
         let undone = std::mem::replace(&mut self.drift, UndoneChanges::new());
         let last_lsn = self.run.store.lsn();
@@ -780,6 +805,7 @@ impl Chain {
                     number: base.number,
                     hash: base.hash,
                     header,
+                    header_rlp: raw,
                     undone,
                     version,
                     hashes: self.run.hashes.clone(),

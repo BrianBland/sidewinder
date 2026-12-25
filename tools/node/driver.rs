@@ -27,11 +27,13 @@ mod engine;
 #[cfg(engine_fixtures)]
 mod engine_fixtures;
 mod ethereum;
+mod ground;
 mod guide;
 mod halt;
 mod archive;
 mod past;
 mod peers;
+mod pool;
 mod history;
 mod keeper;
 mod l1;
@@ -1326,7 +1328,7 @@ fn rewind_served(run: &mut CoilRun, keeper: &mut keeper::Keeper, number: u64, ha
     if let (Some(svc), Some(undone)) = (rpc, undone) {
         let (safe, finalized) = keeper.proven();
         let version = run.roots.take_olds().version;
-        svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: run.store.lsn(), number, hash: *hash, header: header.clone(), undone, version, hashes: run.hashes.clone(), safe, finalized });
+        svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: run.store.lsn(), number, hash: *hash, header: header.clone(), header_rlp: Vec::new(), undone, version, hashes: run.hashes.clone(), safe, finalized });
     }
     Ok(())
 }
@@ -1682,7 +1684,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             let (hash, header) = &heads[target];
             if let Some(svc) = rpc_svc.as_ref() {
                 let version = roots.take_olds().version;
-                svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: store.lsn(), number: blocks[target].number, hash: *hash, header: header.clone(), undone, version, hashes: hashes.clone(), safe: None, finalized: None });
+                svc.rewind(rpc_service::Rewind { first_lsn, last_lsn: store.lsn(), number: blocks[target].number, hash: *hash, header: header.clone(), header_rlp: Vec::new(), undone, version, hashes: hashes.clone(), safe: None, finalized: None });
             }
             at = target + 1;
         }
@@ -2297,6 +2299,7 @@ fn main() {
             jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
             memo: (memo_mb as u64) << 20,
             fetches: engine_port == 0,
+            txpool: 0,
             rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             blocks_kept: 0,

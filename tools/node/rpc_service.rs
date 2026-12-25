@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use evm::{AccountInfo, Address, B256};
 use follow::tail::{BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
 use follow::{Route, Then};
 use json::Writer;
-use keyed::HashMap;
+use keyed::{HashMap, HashSet};
 use node::ExecHeader;
 use rootd::{Lookout, Olds};
 use rpc::{BlockTag, Call, Chunk, Desk, ProofKey, Reply, Request, Scope, Submitted, SubscriptionKind};
@@ -22,6 +22,7 @@ use crate::berth::{Berth, Berths};
 use crate::past::{self, Keeper, Kind, Past};
 use crate::history::{self, Beyond, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
 use crate::network::Network;
+use crate::pool::{self, Move, PoolSide, Touched};
 
 const CLIENT_VERSION: &[u8] = b"sidewinder";
 const CLIENT: engine::ClientVersion<'static> = engine::ClientVersion { code: b"SW", name: b"sidewinder", version: b"0", commit: [0u8; 4] };
@@ -36,6 +37,7 @@ const MOST_BYTES_BEHIND: usize = 256 << 20;
 const MOST_MEMORY: usize = 256 << 20;
 const MOST_CALL_BYTES: usize = 128 << 20;
 const ENGINE_CONNECTIONS: usize = 32;
+const ENGINE_READERS: usize = 2;
 const ENGINE_MEMORY: usize = 512 << 20;
 const ENGINE_BODY: usize = 128 << 20;
 const MOST_LOST_WORKERS: usize = 8;
@@ -107,6 +109,7 @@ pub struct Rewind {
     pub number: u64,
     pub hash: B256,
     pub header: ExecHeader,
+    pub header_rlp: Vec<u8>,
     pub undone: UndoneChanges,
     pub version: u64,
     pub hashes: HashMap<u64, B256>,
@@ -575,30 +578,30 @@ pub fn parse_listen(spec: &str) -> ([u8; 4], u16) {
     ([parts[0], parts[1], parts[2], parts[3]], port)
 }
 
-struct Hashes {
-    first: u64,
-    list: Vec<B256>,
+pub struct Hashes {
+    pub first: u64,
+    pub list: Vec<B256>,
 }
 
 #[derive(Clone)]
-struct Published {
-    number: u64,
-    hash: B256,
-    header: Option<Arc<ExecHeader>>,
+pub struct Published {
+    pub number: u64,
+    pub hash: B256,
+    pub header: Option<Arc<ExecHeader>>,
     safe: Option<u64>,
     finalized: Option<u64>,
     syncing: Option<SyncState>,
-    state: View,
+    pub state: View,
     chart: Option<Arc<Chart>>,
     references: Option<Arc<Chart>>,
     version: u64,
-    hashes: Arc<Hashes>,
+    pub hashes: Arc<Hashes>,
 }
 
-struct Shared {
+pub struct Shared {
     network: Network,
-    reader: TailReader,
-    lookout: Lookout,
+    pub reader: TailReader,
+    pub lookout: Lookout,
     published: RwLock<Arc<Published>>,
     history: RwLock<History>,
     archive: Option<Arc<Archive>>,
@@ -607,8 +610,9 @@ struct Shared {
     filters: Mutex<FilterStore>,
     sequencer: Option<Sequencer>,
     most_bytes: usize,
-    block_running: AtomicBool,
+    pub block_running: AtomicBool,
     berths: Berths,
+    pool: OnceLock<Arc<PoolSide>>,
 }
 
 impl Shared {
@@ -619,7 +623,7 @@ impl Shared {
         Fault::Failed
     }
 
-    fn published(&self) -> Arc<Published> {
+    pub fn published(&self) -> Arc<Published> {
         Arc::clone(&read(&self.published))
     }
 
@@ -628,15 +632,15 @@ impl Shared {
         Chronicle { history: &self.history, disk: self.archive.as_ref().and_then(|archive| archive.disk()), marks }
     }
 
-    fn checkpoint(&self) -> Arc<coil::CheckpointState> {
+    pub fn checkpoint(&self) -> Arc<coil::CheckpointState> {
         Arc::clone(read(&self.published).state.checkpoint())
     }
 
-    fn account(&self, view: &Published, address: &Address) -> Result<Option<AccountInfo>, Fault> {
+    pub fn account(&self, view: &Published, address: &Address) -> Result<Option<AccountInfo>, Fault> {
         self.reader.account(&view.state, address, &|| self.checkpoint())
     }
 
-    fn slot(&self, view: &Published, address: &Address, slot: &[u8; 32]) -> Result<U256, Fault> {
+    pub fn slot(&self, view: &Published, address: &Address, slot: &[u8; 32]) -> Result<U256, Fault> {
         self.reader.slot(&view.state, address, slot, &|| self.checkpoint())
     }
 }
@@ -774,6 +778,7 @@ enum Answer {
     Text(Vec<u8>),
     Reverted(Vec<u8>),
     Json(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
     Refused(Refusal),
 }
 
@@ -785,6 +790,7 @@ impl Answer {
             Answer::Text(bytes) => Reply::Text(bytes.as_slice()),
             Answer::Reverted(bytes) => Reply::Reverted(bytes.as_slice()),
             Answer::Json(bytes) => Reply::Json(bytes.as_slice()),
+            Answer::Shared(bytes) => Reply::Json(bytes.as_slice()),
             Answer::Refused(refusal) => Reply::Error { code: refusal.code, message: refusal.message.as_bytes() },
         }
     }
@@ -1029,6 +1035,10 @@ impl Worker {
     }
 
     fn forward(&self, raw: &[u8], deadline: Instant) -> Result<Answer, Trouble> {
+        if let Some(pool) = self.shared.pool.get() {
+            let hash = pool.submit(&self.shared, raw.to_vec()).map_err(|refusal| Refusal { code: SERVER_ERROR, message: String::from(refusal.text()) })?;
+            return Ok(Answer::Plain(Reply::TransactionHash(hash)));
+        }
         let Some(sequencer) = self.shared.sequencer.as_ref() else { return Ok(refuse(SERVER_ERROR, "no sequencer is configured")?) };
         match types::decode(raw) {
             Ok(tx) if !tx.is_deposit() => Ok(Answer::Plain(Reply::TransactionHash(sequencer.forward(raw, deadline)?))),
@@ -1065,6 +1075,40 @@ impl Worker {
         Answer::Plain(Reply::Error { code: SERVER_ERROR, message: b"state is moving, try again" })
     }
 
+    fn waiting(&self, request: &Request) -> Option<Answer> {
+        let (Request::TransactionByHash(hash) | Request::RawTransaction(hash)) = request else { return None };
+        let tx = self.shared.pool.get()?.door.get(hash)?;
+        if matches!(request, Request::RawTransaction(_)) {
+            return Some(Answer::Data(tx.raw.clone()));
+        }
+        let mut out = Writer::new();
+        pool::write_waiting(&mut out, &tx);
+        Some(Answer::Json(out.into_bytes()))
+    }
+
+    fn ask_pool(&self, request: &Request) -> Option<Result<Answer, Refusal>> {
+        let pool = self.shared.pool.get()?;
+        let most = self.shared.most_bytes;
+        let bounded = |text: Option<Vec<u8>>| match text {
+            Some(text) => Ok(Answer::Json(text)),
+            None => refuse(LIMIT_EXCEEDED, "response too large"),
+        };
+        Some(match request {
+            Request::GetPayload { version, id } => Ok(pool.payload(*version, id).map_or_else(refused, Answer::Shared)),
+            Request::GetBlobs { wanted, version } => Ok(match pool.blobs(wanted, *version) {
+                Ok(Some(text)) => Answer::Json(text),
+                Ok(None) => Answer::Plain(Reply::Null),
+                Err(code) => refused(code),
+            }),
+            Request::TransactionCount { address, tag: BlockTag::Pending } => Ok(Answer::Plain(Reply::Quantity(pool.door.next_nonce(address)?))),
+            Request::PoolStatus => Ok(Answer::Json(pool::status(&pool.door))),
+            Request::PoolContent => bounded(pool::content(&pool.door, None, most)),
+            Request::PoolContentFrom(address) => bounded(pool::content(&pool.door, Some(address), most)),
+            Request::PoolInspect => bounded(pool::inspect(&pool.door, most)),
+            _ => return None,
+        })
+    }
+
     fn recall(&mut self, view: &Published, request: &Request) -> Option<Result<Found, Refusal>> {
         let shared = Arc::clone(&self.shared);
         let chronicle = shared.chronicle(view);
@@ -1077,9 +1121,12 @@ impl Worker {
     }
 
     fn attempt(&mut self, view: &Published, request: &Request, deadline: Instant) -> Result<Answer, Trouble> {
+        if let Some(answer) = self.ask_pool(request) {
+            return Ok(answer?);
+        }
         if let Some(found) = self.recall(view, request) {
             return Ok(match found? {
-                Found::Nothing => Answer::Plain(Reply::Null),
+                Found::Nothing => self.waiting(request).unwrap_or(Answer::Plain(Reply::Null)),
                 Found::Count(count) => Answer::Plain(Reply::Quantity(count)),
                 Found::Json(json) => Answer::Json(json),
             });
@@ -1142,9 +1189,9 @@ impl Worker {
             Request::Subscribe(_) | Request::Unsubscribe(_) => refuse(SERVER_ERROR, "notifications not supported")?,
             Request::GetClientVersion(_) => Answer::Plain(Reply::ClientVersions(CLIENT)),
             Request::GetPayload { .. } => refused(engine::UNKNOWN_PAYLOAD),
-            Request::GetBlobs { hashes: None, .. } | Request::PayloadBodiesByHash { hashes: None, .. } => refused(engine::TOO_LARGE_REQUEST),
+            Request::GetBlobs { wanted: engine::BlobsWanted { hashes: None, .. }, .. } | Request::PayloadBodiesByHash { hashes: None, .. } => refused(engine::TOO_LARGE_REQUEST),
             Request::PayloadBodiesByRange { count, .. } if *count > engine::MOST_BODIES as u64 => refused(engine::TOO_LARGE_REQUEST),
-            Request::GetBlobs { first_version: true, .. } => refused(engine::UNSUPPORTED_FORK),
+            Request::GetBlobs { version: 1, .. } => refused(engine::UNSUPPORTED_FORK),
             Request::GetBlobs { .. } => Answer::Plain(Reply::Null),
             Request::PayloadBodiesByHash { hashes: Some(hashes), lists } => {
                 let shared = Arc::clone(&self.shared);
@@ -1162,16 +1209,23 @@ impl Worker {
         })
     }
 
-    fn work(&mut self, item: WorkItem) -> Vec<u8> {
+    fn work(&mut self, item: WorkItem) -> Vec<Chunk> {
         let deadline = item.arrived + FORWARD_LIMIT;
         let most = self.shared.most_bytes;
+        if let ([Call::Open { id, silent: false, request: request @ (Request::GetPayload { .. } | Request::GetBlobs { .. }) }], false) = (item.calls.as_slice(), item.batch) {
+            return match self.answer(request, deadline) {
+                Answer::Json(text) => around(id, Chunk::Owned(text)),
+                Answer::Shared(text) => around(id, Chunk::Shared(text)),
+                answer => vec![Chunk::Owned(rpc::render_reply(id.as_slice(), false, &answer.reply()))],
+            };
+        }
         let mut replies: Vec<Vec<u8>> = Vec::with_capacity(item.calls.len());
         let mut total: usize = 0;
         for call in item.calls {
             let reply = match call {
                 Call::Settled(bytes) => bytes,
                 Call::Open { id, silent, request } => {
-                    if !matches!(request, Request::SendRawTransaction(_)) {
+                    if !matches!(request, Request::SendRawTransaction(_) | Request::GetPayload { .. } | Request::GetBlobs { .. }) {
                         self.give_way();
                     }
                     let too_large = Reply::Error { code: LIMIT_EXCEEDED, message: b"response too large" };
@@ -1184,8 +1238,19 @@ impl Worker {
         }
         let mut out = Vec::new();
         rpc::join_replies(item.batch, replies.as_slice(), &mut out);
-        out
+        vec![Chunk::Owned(out)]
     }
+}
+
+fn around(id: &[u8], text: Chunk) -> Vec<Chunk> {
+    let mut frame = Writer::new();
+    jsonrpc::begin_result(&mut frame, id);
+    let front = frame.as_slice().len();
+    frame.raw(b"");
+    jsonrpc::end_result(&mut frame);
+    let mut front_and_back = frame.into_bytes();
+    let back = front_and_back.split_off(front);
+    vec![Chunk::Owned(front_and_back), text, Chunk::Owned(back)]
 }
 
 struct WorkItem {
@@ -1237,7 +1302,7 @@ impl Standing {
 
 pub enum Told {
     Payload(Standing),
-    Forkchoice(Standing),
+    Forkchoice(Standing, Option<[u8; 8]>),
     Error(i32),
     Elsewhere,
 }
@@ -1254,7 +1319,7 @@ pub struct EngineAnswer {
 
 impl EngineAnswer {
     fn give(self) {
-        hold(&self.completed.items).push_back((self.client, self.text));
+        hold(&self.completed.items).push_back((self.client, vec![Chunk::Owned(self.text)]));
         self.completed.bell.ring();
     }
 }
@@ -1269,7 +1334,7 @@ impl EngineCalls {
                     let told = decide(request);
                     let reply = match &told {
                         Told::Payload(standing) => Reply::PayloadStatus(standing.view()),
-                        Told::Forkchoice(standing) => Reply::ForkchoiceUpdated { status: standing.view(), payload_id: None },
+                        Told::Forkchoice(standing, payload_id) => Reply::ForkchoiceUpdated { status: standing.view(), payload_id: *payload_id },
                         Told::Error(code) => Reply::Error { code: *code, message: engine::message_for(*code) },
                         Told::Elsewhere => Reply::Error { code: LIMIT_EXCEEDED, message: b"ask for this in a call of its own" },
                     };
@@ -1328,7 +1393,7 @@ impl WorkQueue {
 }
 
 struct CompletedQueue {
-    items: Mutex<VecDeque<(u64, Vec<u8>)>>,
+    items: Mutex<VecDeque<(u64, Vec<Chunk>)>>,
     bell: front::Bell,
 }
 
@@ -1695,7 +1760,7 @@ impl Desk for RpcDesk {
     fn settle(&mut self) -> Option<(u64, Vec<Chunk>)> {
         let (client, body) = hold(&self.completed.items).pop_front()?;
         self.activate_client(client);
-        Some((client, vec![Chunk::Owned(body)]))
+        Some((client, body))
     }
 
     fn push(&mut self) -> Option<(u64, Vec<Chunk>)> {
@@ -1734,6 +1799,7 @@ impl Desk for RpcDesk {
 
 #[derive(Clone)]
 struct Crew {
+    nice: i32,
     shared: Arc<Shared>,
     queue: Arc<WorkQueue>,
     completed: Arc<CompletedQueue>,
@@ -1758,7 +1824,7 @@ thread_local! {
 
 fn replace_worker(crew: Crew, reason: &str) {
     let client = SERVED.with(|served| served.get());
-    hold(&crew.completed.items).push_back((client, LOST_ANSWER.to_vec()));
+    hold(&crew.completed.items).push_back((client, vec![Chunk::Owned(LOST_ANSWER.to_vec())]));
     crew.completed.bell.ring();
     let failing = Arc::clone(&crew.failing);
     if failing.lost_workers.fetch_add(1, Ordering::AcqRel) + 1 >= MOST_LOST_WORKERS {
@@ -1771,7 +1837,7 @@ fn replace_worker(crew: Crew, reason: &str) {
 }
 
 fn run_worker(crew: Crew) {
-    let _ = sysraw::thread::set_nice(0, SERVING_NICE);
+    let _ = sysraw::thread::set_nice(0, crew.nice);
     let successor = crew.clone();
     crate::halt::survive(Box::new(move |reason| replace_worker(successor, reason)));
     let mut worker = Worker::new(crew.shared);
@@ -1791,6 +1857,7 @@ struct Updater {
     behind: Arc<Behind>,
     sub_feed: Arc<SubFeed>,
     completed: Arc<CompletedQueue>,
+    skipped: bool,
 }
 
 #[derive(Default)]
@@ -1835,6 +1902,7 @@ impl Updater {
         keccak::keccak256_many(views.as_slice(), tx_hashes.as_mut_slice());
         let transactions = types::Bundle::gather(views);
         let beyond = Beyond { withdrawals: history::withdrawals_of(block.body_rlp.as_slice()), access_list: block.access_list };
+        let step = self.shared.pool.get().map(|_| (block.header_rlp.clone(), if std::mem::replace(&mut self.skipped, false) { Touched::All } else { Touched::These(block.changes.touched()) }, tx_hashes.clone()));
         self.tail.push(block.lsn, Layer::of_block(block.lsn, block.changes));
         if let Some(past) = &self.shared.past {
             past.add(follow::state_step(&block.record), block.number, &block.hash);
@@ -1860,6 +1928,10 @@ impl Updater {
             next.version = block.olds.version;
             next.hashes = hashes;
         });
+        if let (Some((header, touched, included)), Some(pool)) = (step, self.shared.pool.get()) {
+            pool.stand(&self.shared, self.shared.published(), header.clone());
+            pool.moved(Move { header, height: block.number, finalized: block.finalized, included, touched, returned: removed.iter().map(|entry| entry.raw_transactions().clone()).collect() });
+        }
         for old in removed {
             self.publish_event(ChainEvent::Removed(old));
         }
@@ -1869,6 +1941,7 @@ impl Updater {
     }
 
     fn rewind(&mut self, rewind: Rewind) {
+        let keys: HashSet<B256> = if self.shared.pool.get().is_some() { rewind.undone.touched().into_iter().collect() } else { HashSet::default() };
         self.tail.push(rewind.first_lsn, Layer::of_rewind(rewind.last_lsn, rewind.undone));
         for past in self.shared.past.iter().chain(self.shared.proofs.iter()) {
             past.rewind(rewind.number, &rewind.hash);
@@ -1883,6 +1956,11 @@ impl Updater {
             next.hashes = hashes;
         });
         let removed = write(&self.shared.history).truncate_from(rewind.number + 1);
+        if let Some(pool) = self.shared.pool.get() {
+            let touched = if self.skipped { Touched::All } else { Touched::Keys(keys) };
+            pool.stand(&self.shared, self.shared.published(), rewind.header_rlp.clone());
+            pool.moved(Move { header: rewind.header_rlp, height: rewind.number, finalized: rewind.finalized, included: Vec::new(), touched, returned: removed.iter().map(|entry| entry.raw_transactions().clone()).collect() });
+        }
         for old in removed {
             self.publish_event(ChainEvent::Removed(old));
         }
@@ -1901,6 +1979,7 @@ impl Updater {
                     self.behind.bytes.fetch_sub(bytes, Ordering::AcqRel);
                 }
                 Update::Skipped(number, hash) => {
+                    self.skipped = true;
                     self.hashes.insert(number, hash);
                     for past in self.shared.past.iter().chain(self.shared.proofs.iter()) {
                         past.restart(number, &hash);
@@ -2060,6 +2139,7 @@ impl RpcService {
             most_bytes: config.max_response_bytes,
             block_running: AtomicBool::new(false),
             berths: Berths::beside_this_thread(),
+            pool: OnceLock::new(),
         });
 
         let mut server = rpcserver::Server::new(config.max_connections);
@@ -2089,6 +2169,7 @@ impl RpcService {
             behind: Arc::clone(&behind),
             sub_feed: Arc::clone(&sub_feed),
             completed: Arc::clone(&completed),
+            skipped: false,
         };
         let (updater_stopping, updater_failing) = (Arc::clone(&stopping), Arc::clone(&failing));
         threads.push(spawn(String::from("rpc-updater"), move || {
@@ -2117,7 +2198,7 @@ impl RpcService {
 
         let queue = WorkQueue::new(MOST_QUEUED);
         for index in 0..config.workers.max(1) {
-            let crew = Crew { shared: Arc::clone(&shared), queue: Arc::clone(&queue), completed: Arc::clone(&completed), failing: Arc::clone(&failing) };
+            let crew = Crew { shared: Arc::clone(&shared), queue: Arc::clone(&queue), completed: Arc::clone(&completed), failing: Arc::clone(&failing), nice: SERVING_NICE };
             threads.push(spawn(format!("rpc-worker-{}", index), move || run_worker(crew))?);
         }
         let mut queues = vec![Arc::clone(&queue)];
@@ -2125,7 +2206,7 @@ impl RpcService {
         if let Some(forwards) = &forwards {
             queues.push(Arc::clone(forwards));
             for index in 0..FORWARDERS {
-                let crew = Crew { shared: Arc::clone(&shared), queue: Arc::clone(forwards), completed: Arc::clone(&completed), failing: Arc::clone(&failing) };
+                let crew = Crew { shared: Arc::clone(&shared), queue: Arc::clone(forwards), completed: Arc::clone(&completed), failing: Arc::clone(&failing), nice: SERVING_NICE };
                 spawn(format!("rpc-forward-{}", index), move || run_worker(crew))?;
             }
         }
@@ -2181,8 +2262,10 @@ impl RpcService {
         let failing = Arc::new(Failing { stopping: Arc::clone(&self.stopping), lost_workers: AtomicUsize::new(0) });
         let queue = WorkQueue::new(MOST_QUEUED);
         self.queues.push(Arc::clone(&queue));
-        let crew = Crew { shared: Arc::clone(&self.shared), queue: Arc::clone(&queue), completed: Arc::clone(&completed), failing: Arc::clone(&failing) };
-        self.threads.push(spawn(String::from("engine-reads"), move || run_worker(crew))?);
+        for index in 0..ENGINE_READERS {
+            let crew = Crew { shared: Arc::clone(&self.shared), queue: Arc::clone(&queue), completed: Arc::clone(&completed), failing: Arc::clone(&failing), nice: 0 };
+            self.threads.push(spawn(format!("engine-reads-{}", index), move || run_worker(crew))?);
+        }
         let mut desk = RpcDesk {
             door: Some(door),
             queue,
@@ -2206,6 +2289,12 @@ impl RpcService {
             server.shutdown();
         })?);
         Ok(port)
+    }
+
+    pub fn open_pool(&mut self, config: &'static chainspec::EthereumConfig, options: pool::Options, header: Vec<u8>) -> Result<Arc<PoolSide>, String> {
+        let side = PoolSide::start(&self.shared, config, options, header)?;
+        self.shared.pool.set(Arc::clone(&side)).map_err(|_| String::from("the pool is open already"))?;
+        Ok(side)
     }
 
     pub fn block_running(&self, running: bool) {
@@ -2277,6 +2366,9 @@ impl RpcService {
     pub fn shutdown(self) {
         self.stopping.store(true, Ordering::Release);
         let _ = self.updates.send(Update::Shutdown);
+        if let Some(pool) = self.shared.pool.get() {
+            pool.close();
+        }
         self.completed.bell.ring();
         for queue in self.queues.iter() {
             queue.stop();

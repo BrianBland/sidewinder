@@ -48,18 +48,21 @@ Off unless `--rpc-listen` is given. A port alone, `:PORT` and `localhost:PORT` b
 Not served for Base: `debug_*`, `trace_*`.
 
 ### On an Ethereum node
-`./sidewinder run --network ethereum|sepolia|hoodi --rpc-listen 8545` ([ETHEREUM.md](ETHEREUM.md)) serves the methods above except `eth_sendRawTransaction`, and these:
+`./sidewinder run --network ethereum|sepolia|hoodi --rpc-listen 8545` ([ETHEREUM.md](ETHEREUM.md)) serves the methods above, and these:
 
 | method | answered from |
 |---|---|
 | `eth_baseFee` `eth_blobBaseFee` | the prices of the next block, from the head's header |
 | `eth_getHeaderByNumber` `eth_getHeaderByHash` | history |
+| `eth_sendRawTransaction` | the node's own pool ([ETHEREUM.md](ETHEREUM.md#validating)). A refusal is -32000 with the reason. Blob transactions carry their sidecar |
+| `txpool_status` `txpool_content` `txpool_contentFrom` `txpool_inspect` | the pool: `pending` could run now, `queued` waits for an earlier nonce or for funds |
 | `eth_getUncleCountByBlockNumber` `eth_getUncleCountByBlockHash` | always 0: the node knows no block from before proof of stake |
 | `eth_getBlockAccessList` `debug_getRawBlockAccessList` | history, from Amsterdam on. -32001 for a block before it |
 | `debug_getRawHeader` `debug_getRawBlock` `debug_getRawReceipts` `debug_getRawTransaction` `eth_getRawTransactionByHash` | history, the bytes as they are hashed |
 
 - Blocks have `withdrawals`, `withdrawalsRoot`, `blobGasUsed`, `excessBlobGas`, `parentBeaconBlockRoot`, `requestsHash` and from Amsterdam `blockAccessListHash` and `slotNumber`. Transactions of types 0 to 4 have the fields of execution-apis, receipts of blob transactions `blobGasUsed` and `blobGasPrice`.
 - `eth_feeHistory` has `baseFeePerBlobGas` and `blobGasUsedRatio`. Its rewards follow the specification: percentiles of the gas in the receipts, which from Amsterdam on is not the header's `gasUsed`.
+- `eth_getTransactionCount` with `pending` counts what the pool holds of the sender, and `eth_getTransactionByHash` finds a waiting transaction, with null for its block. Everything else reads `pending` as the head.
 - `safe` and `finalized` are what the light client or the consensus client named last. Before that they give an error, as the specification asks.
 - From Amsterdam on `eth_estimateGas` counts the gas for new state.
 - `eth_getBlockByNumber` with whole transactions and `eth_getBlockReceipts` are what a Base node reads from its L1.

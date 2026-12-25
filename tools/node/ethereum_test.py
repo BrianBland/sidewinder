@@ -96,7 +96,7 @@ class EthereumNode(Node):
             self.binary, "ethereum", "--genesis", os.path.join(self.directory, self.genesis), "--datadir", os.path.join(self.directory, self.name),
             "--engine-listen", "127.0.0.1:%d" % engine_port, "--rpc-listen", "127.0.0.1:%d" % http_port, "--engine-jwt", os.path.join(self.directory, "jwt"),
             "--pool-mb", "64", "--arena-mb", "512", "--value-mb", "1", "--root-memo-mb", "1", "--root-lanes", "1", "--parallel", "2", "--rpc-workers", "2",
-            "--rpc-history-gb", "1", "--state-history-gb", "1",
+            "--rpc-history-gb", "1", "--state-history-gb", "1", "--txpool-mb", "16", "--txpool-blob-mb", "32", "--min-tip", "1",
         ] + (self.extra if extra is None else list(extra))
 
     def start(self):
@@ -118,7 +118,8 @@ class Unsupported(Exception):
 
 class Walk:
     def __init__(self, node, test):
-        self.node, self.test, self.done = node, test, 0
+        self.node, self.test, self.done, self.payload_id, self.beacon_root = node, test, 0, None, None
+        self.built = {}
         self.hashes = {"zero": ZERO, "genesis": test["genesisBlockHeader"]["hash"], "null": None}
         for name, block in test["blocks"].items():
             self.hashes[name] = block["payload"]["params"][0]["blockHash"]
@@ -127,7 +128,7 @@ class Walk:
         raise AssertionError("%s: heard %s" % (json.dumps({key: value for key, value in step.items() if key != "branches"})[:600], json.dumps(heard)[:400]))
 
     def block(self, name):
-        payload = self.test["blocks"][name]["payload"]
+        payload = self.built.get(name) or self.test["blocks"][name]["payload"]
         return self.node.raw_call("engine_newPayloadV" + payload["newPayloadVersion"], *payload["params"])
 
     def choose(self, head, safe="zero", finalized="zero", version=None, attributes=None):
@@ -146,10 +147,26 @@ class Walk:
             status = result.get("payloadStatus", result)
             if status["status"] != wanted["status"] or status["latestValidHash"] != self.hashes[wanted["latestValidHash"]]:
                 continue
-            if wanted.get("payloadId") == "nonNull" and result["payloadId"] is None:
-                raise Unsupported("payload building")
+            if (wanted.get("payloadId") == "nonNull") != (result.get("payloadId") is not None):
+                continue
+            self.payload_id = result.get("payloadId")
             return wanted
         self.fail(step, reply)
+
+    def fetch(self, step):
+        reply = self.node.raw_call("engine_getPayloadV" + step["version"], self.payload_id)
+        if "result" not in reply:
+            self.fail(step, reply)
+        answer = reply["result"]
+        payload = answer["executionPayload"]
+        hashes = {"0x" + keccak(bytes.fromhex(raw[2:])).hex() for raw in payload["transactions"]}
+        wanted = {self.transaction(place) for place in step["transactionsInclude"]}
+        unwanted = {self.transaction(place) for place in step["transactionsExclude"]}
+        if payload["parentHash"] != self.hashes[step["parent"]] or not wanted <= hashes or unwanted & hashes:
+            self.fail(step, [payload["parentHash"], sorted(hashes)])
+        self.hashes[step["bind"]] = payload["blockHash"]
+        version = {"3": "3", "4": "4", "5": "4", "6": "5"}[step["version"]]
+        self.built[step["bind"]] = {"newPayloadVersion": version, "params": [payload, [], self.beacon_root, answer["executionRequests"]]}
 
     def tag(self, tag):
         block = self.node.raw_call("eth_getBlockByNumber", tag, False, public=True).get("result")
@@ -166,9 +183,18 @@ class Walk:
             if kind == "newPayload":
                 reply = self.block(step["block"])
             else:
+                self.beacon_root = (step.get("payloadAttributes") or {}).get("parentBeaconBlockRoot")
                 reply = self.choose(step["head"], step["safe"], step["finalized"], step["version"], step.get("payloadAttributes"))
             wanted = self.answered(step, reply)
             self.walk((step.get("branches") or {}).get(wanted["id"], []))
+        elif kind == "getPayload":
+            self.fetch(step)
+        elif kind == "sendRawTransaction":
+            place = step["tx"]
+            raw = self.test["blocks"][place["block"]]["payload"]["params"][0]["transactions"][int(place["index"], 16)]
+            reply = self.node.raw_call("eth_sendRawTransaction", raw, public=True)
+            if step["expect"] != ["accepted"] or reply.get("result") != self.transaction(place):
+                self.fail(step, reply)
         elif kind == "assertHead":
             heard = {tag: self.tag(tag) for tag in ("latest", "safe", "finalized") if tag in step}
             if any(heard[tag] != (None if step[tag] == "zero" else self.hashes[step[tag]]) for tag in heard):
@@ -200,8 +226,8 @@ class Walk:
                 self.fail(step, heard)
         elif kind == "assertTxStatus":
             heard = call("eth_getTransactionByHash", self.transaction(step["tx"]))
-            if heard is None and "pending" in step["expect"] and "dropped" not in step["expect"]:
-                raise Unsupported("a transaction pool")
+            if heard is None and "dropped" not in step["expect"]:
+                self.fail(step, heard)
             if (heard and heard["blockHash"]) != self.hashes.get(step.get("includedIn")):
                 self.fail(step, heard)
         elif kind == "assertLogs":
@@ -434,7 +460,24 @@ class EthereumEndToEnd(unittest.TestCase):
             self.assertEqual(self.head(node)["hash"], walk.hashes[way[0]])
             wish["timestamp"] = hex(int(payload["timestamp"], 16) + 1)
             told = walk.choose(way[0], attributes=wish)["result"]
-            self.assertEqual((told["payloadStatus"]["status"], told["payloadId"]), ("VALID", None))
+            self.assertEqual(told["payloadStatus"]["status"], "VALID")
+            self.assertEqual(node.raw_call("engine_getPayloadV6", told["payloadId"])["error"]["code"], -38005)
+            self.assertEqual(node.raw_call("engine_getPayloadV5", "0x0000000000000001")["error"]["code"], -38001)
+            answer = node.call("engine_getPayloadV5", told["payloadId"])
+            self.assertEqual((answer["executionPayload"]["parentHash"], answer["executionPayload"]["transactions"]), (walk.hashes[way[0]], []))
+            self.assertEqual((answer["blockValue"], answer["shouldOverrideBuilder"]), ("0x0", False))
+            self.assertEqual(answer["blobsBundle"], {"commitments": [], "proofs": [], "blobs": []})
+            again = node.call("engine_newPayloadV4", answer["executionPayload"], [], ZERO, answer["executionRequests"])
+            self.assertEqual(again["status"], "VALID")
+            self.assertEqual(node.raw_call("engine_getBlobsV1", [])["error"]["code"], -38005)
+            self.assertEqual(node.call("engine_getBlobsV3", ["0x01" + "22" * 31]), [None])
+            self.assertEqual(node.call("txpool_status", public=True), {"pending": "0x0", "queued": "0x0"})
+            wish["timestamp"] = hex(int(payload["timestamp"], 16) + 2)
+            self.assertEqual(node.call("engine_newPayloadV4", answer["executionPayload"], [], ZERO, answer["executionRequests"])["status"], "VALID")
+            other = walk.choose(way[0], attributes=wish)["result"]["payloadId"]
+            self.assertNotEqual(other, told["payloadId"])
+            late = node.call("engine_getPayloadV5", other)["executionPayload"]
+            self.assertEqual((late["parentHash"], late["timestamp"]), (walk.hashes[way[0]], wish["timestamp"]))
 
 
 if __name__ == "__main__":

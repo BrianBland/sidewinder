@@ -13,6 +13,7 @@ use crate::blobs::BlobStore;
 use crate::chain::{Blame, Chain, Choice, Payload, Verdict};
 use crate::consensus::{Consensus, Sight, Trust};
 use crate::network::Network;
+use crate::pool::{self, PoolSide};
 use crate::peers::{self, Found, Peers};
 use crate::rpc_service::{self, EngineCalls, InitialBlock, RpcConfig, RpcService, Standing, Told};
 use crate::run::*;
@@ -72,6 +73,11 @@ pub struct Options {
     pub beacon_peers: usize,
     pub p2p_port: u16,
     pub peers: usize,
+    pub txpool: txpool::Limits,
+    pub gas_limit: u64,
+    pub extra_data: Vec<u8>,
+    pub build_workers: usize,
+    pub slot_seconds: u64,
 }
 
 impl Default for Options {
@@ -112,6 +118,11 @@ impl Default for Options {
             beacon_peers: 30,
             p2p_port: 30303,
             peers: 0,
+            txpool: pool::limits_for(memory::available()),
+            gas_limit: 0,
+            extra_data: b"sidewinder".to_vec(),
+            build_workers: std::thread::available_parallelism().map_or(1, |count| count.get()).div_ceil(4).min(8),
+            slot_seconds: 12,
         }
     }
 }
@@ -128,7 +139,22 @@ fn root(name: &str, text: &str) -> B256 {
     unhex32(digits)
 }
 
+fn extra_data(text: String) -> Vec<u8> {
+    if text.len() > 32 {
+        halt::stop("--extra-data takes at most 32 bytes");
+    }
+    text.into_bytes()
+}
+
 impl Options {
+    fn has_pool(&self) -> bool {
+        !self.rpc_listen.is_empty()
+    }
+
+    fn pool(&self) -> pool::Options {
+        pool::Options { limits: self.txpool, gas_limit: Some(self.gas_limit).filter(|limit| *limit > 0), extra_data: self.extra_data.clone(), workers: self.build_workers, slot_seconds: self.slot_seconds.max(1) }
+    }
+
     pub fn read(args: Vec<String>) -> Options {
         let mut options = Options::default();
         let mut args = args.into_iter();
@@ -175,6 +201,14 @@ impl Options {
                 "--beacon-peers" => options.beacon_peers = number(&name, value()),
                 "--p2p-port" => options.p2p_port = number(&name, value()),
                 "--peers" => options.peers = number(&name, value()),
+                "--txpool-mb" => options.txpool.bytes = number::<usize>(&name, value()) << 20,
+                "--txpool-blob-mb" => options.txpool.blob_bytes = number::<usize>(&name, value()) << 20,
+                "--txpool-count" => options.txpool.count = number(&name, value()),
+                "--min-tip" => options.txpool.least_tip = number(&name, value()),
+                "--gas-limit" => options.gas_limit = number(&name, value()),
+                "--extra-data" => options.extra_data = extra_data(value()),
+                "--build-workers" => options.build_workers = number(&name, value()),
+                "--slot-seconds" => options.slot_seconds = number(&name, value()),
                 other => halt::stop(&format!("unknown argument {}", other)),
             }
         }
@@ -354,8 +388,11 @@ pub fn new_payload(chain: &mut Chain, payload: EthereumPayload) -> Result<Told, 
     Ok(Told::Payload(standing(verdict, hash)))
 }
 
-pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice) -> Result<Told, String> {
+pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice, pool: Option<&PoolSide>) -> Result<Told, String> {
     let state = &wish.state;
+    if let (Some(pool), Some(columns)) = (pool, wish.custody) {
+        pool.door.set_custody(columns);
+    }
     let verdict = match chain.choose(&state.head_block_hash, &state.safe_block_hash, &state.finalized_block_hash)? {
         Choice::Valid => Verdict::Valid,
         Choice::Syncing => Verdict::Syncing,
@@ -363,8 +400,12 @@ pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice) -> Result<Told, S
         Choice::Apart => return Ok(Told::Error(engine::INVALID_FORKCHOICE_STATE)),
         Choice::TooDeep => return Ok(Told::Error(engine::TOO_DEEP_REORG)),
     };
+    let mut payload_id = None;
+    if let Some(pool) = pool {
+        pool.follows(verdict == Verdict::Valid);
+    }
     if verdict == Verdict::Valid {
-        if let Some(attributes) = &wish.attributes {
+        if let Some(attributes) = wish.attributes {
             let Some(attributes) = attributes else { return Ok(Told::Error(engine::INVALID_PAYLOAD_ATTRIBUTES)) };
             let is_amsterdam = chain.config().fork_at(attributes.timestamp) == chainspec::EthereumFork::Amsterdam;
             if is_amsterdam != (wish.era == Era::Amsterdam) {
@@ -373,9 +414,14 @@ pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice) -> Result<Told, S
             if chain.time_of(&state.head_block_hash).is_some_and(|time| attributes.timestamp <= time) {
                 return Ok(Told::Error(engine::INVALID_PAYLOAD_ATTRIBUTES));
             }
+            if let Some(pool) = pool.filter(|_| chain.head().hash == state.head_block_hash) {
+                let version = if is_amsterdam { 4 } else { 3 };
+                let _ = chain.stand_on_head()?;
+                payload_id = Some(pool.order(state.head_block_hash, attributes, version, chain.gas_limit_of(&state.head_block_hash).unwrap_or(0)));
+            }
         }
     }
-    Ok(Told::Forkchoice(standing(verdict, state.head_block_hash)))
+    Ok(Told::Forkchoice(standing(verdict, state.head_block_hash), payload_id))
 }
 
 fn chores(run: &mut CoilRun) -> bool {
@@ -430,6 +476,7 @@ fn plan(options: &Options, roots: u64, serving: Option<&RpcConfig>) -> memory::P
         memo: (options.memo_mb as u64) << 20,
         fetches: true,
         rpc: serving.map_or(0, rpc_service::most_memory),
+        txpool: if options.has_pool() { options.pool().most_memory() } else { 0 },
         blocks_ahead: 0,
         blocks_kept: crate::chain::MOST_BYTES_KEPT as u64,
         may_use: options.memory_mb << 20,
@@ -583,6 +630,7 @@ struct Aim {
 
 struct Runner {
     chain: Chain,
+    pool: Option<Arc<PoolSide>>,
     peers: Option<Peers>,
     aim: Aim,
     counts: (usize, usize),
@@ -607,7 +655,11 @@ impl Runner {
         let Some(head) = self.aim.head else { return Ok(()) };
         let finalized = self.aim.finalized.filter(|hash| self.chain.holds(hash)).unwrap_or(ZERO);
         let before = self.chain.head();
-        match self.chain.choose(&head, &finalized, &finalized)? {
+        let choice = self.chain.choose(&head, &finalized, &finalized)?;
+        if let (Some(pool), Choice::Valid | Choice::Syncing) = (&self.pool, &choice) {
+            pool.follows(choice == Choice::Valid);
+        }
+        match choice {
             Choice::Valid => self.moved(before.number),
             Choice::Syncing => self.seek(&head),
             Choice::Apart => {
@@ -739,13 +791,14 @@ impl Runner {
         let mut unknown = None;
         let mut failed = None;
         let chain = &mut self.chain;
+        let pool = self.pool.as_deref();
         let answer = calls.answer(|request| {
             let told = match request {
                 Request::NewEthereumPayload(payload) => new_payload(chain, payload),
                 Request::EthereumForkchoice(wish) => {
                     let head = wish.state.head_block_hash;
-                    let told = forkchoice(chain, wish);
-                    if matches!(&told, Ok(Told::Forkchoice(standing)) if standing.status == Status::Syncing) {
+                    let told = forkchoice(chain, wish, pool);
+                    if matches!(&told, Ok(Told::Forkchoice(standing, _)) if standing.status == Status::Syncing) {
                         unknown = Some(head);
                     }
                     told
@@ -799,6 +852,9 @@ impl Runner {
             return;
         }
         self.told_at = now;
+        if let Some(pool) = &self.pool {
+            metrics::pool(&pool.door.status(), pool.maker.counts());
+        }
         let (head, (safe, finalized)) = (self.chain.head(), self.chain.proven());
         let number = |mark: Option<crate::chain::Mark>| mark.map_or(String::from("-"), |mark| mark.number.to_string());
         let line = format!(
@@ -869,6 +925,7 @@ pub fn main(args: Vec<String>) {
     options.arena_mb = (plan.arena >> 20) as usize;
     granary::allow_idle(plan.idle as usize);
     let mut run = open(&options, &start);
+    let mut pool = None;
     let rpc = serving.map(|serving| {
         let ip = serving.listen_ip;
         let mut rpc = serve(&mut run, &start, serving);
@@ -876,6 +933,7 @@ pub fn main(args: Vec<String>) {
         if run.proof_files.is_some() {
             run.roots.keep_olds();
         }
+        pool = Some(rpc.open_pool(start.config, options.pool(), start.header.clone()).unwrap_or_else(|reason| halt::stop(&reason)));
         println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], rpc.port());
         if !options.engine_listen.is_empty() {
             let (ip, port) = rpc_service::parse_listen(&options.engine_listen);
@@ -917,7 +975,7 @@ pub fn main(args: Vec<String>) {
         chain.serve(rpc);
     }
     println!("I\tready\t{}\t0x{}", start.number, hex(&start.head));
-    let mut runner = Runner { chain, peers, aim: Aim::default(), counts: (0, 0), filled, told_at: 0, told: String::new() };
+    let mut runner = Runner { chain, pool, peers, aim: Aim::default(), counts: (0, 0), filled, told_at: 0, told: String::new() };
     let mut busy = true;
     loop {
         if let Some(signal) = sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") {

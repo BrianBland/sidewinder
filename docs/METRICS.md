@@ -46,6 +46,14 @@ scrape_configs:
 | `sidewinder_jit_traces_total` | counter | traces | traces compiled to machine code |
 | `sidewinder_jit_code_bytes` | gauge | bytes | part of the code arena in use |
 | `sidewinder_jit_engine_swaps_total` | counter | swaps | times a full arena was replaced by a new one |
+| `sidewinder_pool_queued_transactions` | gauge | transactions | those of the pool that wait for an earlier nonce or for funds. This and the rest up to `payload_improve` on an Ethereum node only |
+| `sidewinder_pool_blobs` | gauge | blobs | what `engine_getBlobs` can be answered with |
+| `sidewinder_pool_bytes` | gauge | bytes | transactions and blobs in the pool |
+| `sidewinder_pool_accepted_total` `_refused_total` `_replaced_total` `_evicted_total` | counter | transactions | taken, refused, replaced by one that pays more, dropped because the pool was full |
+| `sidewinder_payload_jobs_total` | counter | requests | `forkchoiceUpdated` calls that asked for a payload |
+| `sidewinder_payloads_fetched_total` | counter | payloads | handed out by `getPayload` |
+| `sidewinder_payload_first_seconds` | gauge | seconds | from the last such call to the first payload with transactions |
+| `sidewinder_payload_improve_seconds` | gauge | seconds | time of the last build that made a payload better |
 | `sidewinder_rpc_history_oldest_block` | gauge | block number | oldest block the RPC history has on disk |
 | `sidewinder_rpc_history_disk_bytes` | gauge | bytes | size of the RPC history on disk, against `--rpc-history-gb` |
 | `sidewinder_rpc_history_dropped_blocks_total` | counter | blocks | blocks left out of it because writing fell behind or failed |
