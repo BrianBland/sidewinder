@@ -89,7 +89,7 @@ A trace needs the block in the history and the state of its parent, so the windo
 - Tracers written in JavaScript are refused.
 - `debug_traceCall` runs on the state after the block it names. `txIndex` in its options puts it before that transaction of the block instead. State and block overrides are refused, as `eth_call` has none.
 - `timeout` in the options is a duration such as `10s`. Without it a transaction or a call has 5 s and a block 60 s, which is also the most. Afterwards: -32000 `execution timeout`.
-- An answer stops at `--rpc-max-response-mb` with -32005 `response too large`. Struct logs of a full block are larger than the default allows (117 MB for a mainnet block on average, against 0.3 MB from `callTracer`): trace single transactions, use `limit`, or raise it.
+- An answer stops at `--rpc-max-response-mb` with -32005 `response too large`. Struct logs of a full block are larger than the default allows (135 MB for a mainnet block on average, against 0.3 MB from `callTracer`): trace single transactions, use `limit`, or raise it.
 - `trace_filter` takes at most 100 blocks a query, the latest one if none are named. With both `fromAddress` and `toAddress` a frame matches if either does, unless `mode` is `intersection`.
 - `trace_call`, `trace_callMany` and the `trace_replay*` methods take `trace`, `stateDiff` and `vmTrace`. `trace_callMany` takes at most 256 calls, each on what the ones before it wrote. In `vmTrace` an operation that fails has cost 0.
 - An unknown block or transaction is an error for `debug_*` and `trace_replayTransaction`, and null for the other `trace_*` methods, as an unknown path is for `trace_get`.
