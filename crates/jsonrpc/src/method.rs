@@ -5,6 +5,7 @@ pub enum Namespace {
     Eth,
     Engine,
     Debug,
+    Txpool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,9 +75,13 @@ pub enum Method {
     EngineGetBlobsV2,
     EngineGetBlobsV3,
     EngineGetBlobsV4,
+    TxpoolStatus,
+    TxpoolContent,
+    TxpoolContentFrom,
+    TxpoolInspect,
 }
 
-pub const METHODS: [Method; 65] = [
+pub const METHODS: [Method; 69] = [
     Method::Web3ClientVersion,
     Method::EthChainId,
     Method::EthBlockNumber,
@@ -142,6 +147,10 @@ pub const METHODS: [Method; 65] = [
     Method::EngineGetBlobsV2,
     Method::EngineGetBlobsV3,
     Method::EngineGetBlobsV4,
+    Method::TxpoolStatus,
+    Method::TxpoolContent,
+    Method::TxpoolContentFrom,
+    Method::TxpoolInspect,
 ];
 
 fn same(left: &[u8], right: &[u8]) -> bool {
@@ -226,6 +235,10 @@ impl Method {
             Method::EngineGetBlobsV2 => b"engine_getBlobsV2",
             Method::EngineGetBlobsV3 => b"engine_getBlobsV3",
             Method::EngineGetBlobsV4 => b"engine_getBlobsV4",
+            Method::TxpoolStatus => b"txpool_status",
+            Method::TxpoolContent => b"txpool_content",
+            Method::TxpoolContentFrom => b"txpool_contentFrom",
+            Method::TxpoolInspect => b"txpool_inspect",
         }
     }
 
@@ -277,6 +290,10 @@ impl Method {
             Method::DebugGetRawTransaction => Namespace::Debug,
             Method::DebugGetRawReceipts => Namespace::Debug,
             Method::DebugGetRawBlockAccessList => Namespace::Debug,
+            Method::TxpoolStatus => Namespace::Txpool,
+            Method::TxpoolContent => Namespace::Txpool,
+            Method::TxpoolContentFrom => Namespace::Txpool,
+            Method::TxpoolInspect => Namespace::Txpool,
             _ => Namespace::Engine,
         }
     }
@@ -307,6 +324,10 @@ impl Method {
             Method::EngineGetBlobsV2 => true,
             Method::EngineGetBlobsV3 => true,
             Method::EngineGetBlobsV4 => true,
+            Method::TxpoolStatus => true,
+            Method::TxpoolContent => true,
+            Method::TxpoolContentFrom => true,
+            Method::TxpoolInspect => true,
             _ => false,
         }
     }

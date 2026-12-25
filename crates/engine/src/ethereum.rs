@@ -37,15 +37,27 @@ pub struct EthereumPayload {
     pub flaw: Option<Flaw>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EthereumAttributes {
     pub timestamp: u64,
+    pub prev_randao: [u8; 32],
+    pub suggested_fee_recipient: [u8; 20],
+    pub withdrawals: Vec<Withdrawal>,
+    pub parent_beacon_block_root: [u8; 32],
+    pub slot_number: Option<u64>,
+    pub target_gas_limit: Option<u64>,
+}
+
+pub struct BlobsWanted {
+    pub hashes: Option<Vec<[u8; 32]>>,
+    pub columns: u128,
 }
 
 pub struct EthereumForkchoice {
     pub era: Era,
     pub state: ForkchoiceState,
     pub attributes: Option<Option<EthereumAttributes>>,
+    pub custody: Option<u128>,
 }
 
 fn is_legacy(raw: &[u8]) -> bool {
@@ -277,24 +289,62 @@ pub fn decode_ethereum_payload(params: Value, era: Era) -> Result<EthereumPayloa
 
 fn decode_attributes(value: Value, era: Era) -> Result<EthereumAttributes, Error> {
     field::object(value)?;
-    field::fixed::<32>(field::member(value, b"prevRandao")?)?;
-    field::fixed::<20>(field::member(value, b"suggestedFeeRecipient")?)?;
-    field::fixed::<32>(field::member(value, b"parentBeaconBlockRoot")?)?;
-    gather_withdrawals(field::member(value, b"withdrawals")?)?;
-    let extended = [b"slotNumber".as_slice(), b"targetGasLimit".as_slice()];
-    let mut index: usize = 0;
-    while index < extended.len() {
-        match (era, field::optional(value, extended[index])) {
-            (Era::Prague, Some(_)) => return Err(Error::UnsupportedVersion),
-            (Era::Prague, None) => {}
-            (Era::Amsterdam, Some(number)) => {
-                field::quantity(number)?;
-            }
-            (Era::Amsterdam, None) => return Err(Error::MissingField),
+    let mut withdrawals: Vec<Withdrawal> = Vec::new();
+    let mut cursor = elements(field::member(value, b"withdrawals")?)?.iter_array();
+    loop {
+        match cursor.next() {
+            Some(item) => withdrawals.push(decode_withdrawal(item)?),
+            None => break,
         }
+    }
+    let mut extended: [Option<u64>; 2] = [None, None];
+    let names = [b"slotNumber".as_slice(), b"targetGasLimit".as_slice()];
+    let mut index: usize = 0;
+    while index < names.len() {
+        extended[index] = match (era, field::optional(value, names[index])) {
+            (Era::Prague, Some(_)) => return Err(Error::UnsupportedVersion),
+            (Era::Prague, None) => None,
+            (Era::Amsterdam, Some(number)) => Some(field::quantity(number)?),
+            (Era::Amsterdam, None) => return Err(Error::MissingField),
+        };
         index += 1;
     }
-    Ok(EthereumAttributes { timestamp: field::quantity(field::member(value, b"timestamp")?)? })
+    Ok(EthereumAttributes {
+        timestamp: field::quantity(field::member(value, b"timestamp")?)?,
+        prev_randao: field::fixed::<32>(field::member(value, b"prevRandao")?)?,
+        suggested_fee_recipient: field::fixed::<20>(field::member(value, b"suggestedFeeRecipient")?)?,
+        withdrawals,
+        parent_beacon_block_root: field::fixed::<32>(field::member(value, b"parentBeaconBlockRoot")?)?,
+        slot_number: extended[0],
+        target_gas_limit: extended[1],
+    })
+}
+
+pub fn ethereum_payload_id(parent: &[u8; 32], attributes: &EthereumAttributes, version: u8) -> [u8; 8] {
+    let mut listed: Vec<u8> = Vec::with_capacity(attributes.withdrawals.len() * 48);
+    let mut index: usize = 0;
+    while index < attributes.withdrawals.len() {
+        put_withdrawal(&mut listed, &attributes.withdrawals[index]);
+        index += 1;
+    }
+    let mut hasher = sha256::Sha256::new();
+    hasher.update(parent.as_slice());
+    hasher.update(attributes.timestamp.to_be_bytes().as_slice());
+    hasher.update(attributes.prev_randao.as_slice());
+    hasher.update(attributes.suggested_fee_recipient.as_slice());
+    hasher.update(attributes.parent_beacon_block_root.as_slice());
+    hasher.update(attributes.slot_number.unwrap_or(0).to_be_bytes().as_slice());
+    hasher.update(attributes.target_gas_limit.unwrap_or(0).to_be_bytes().as_slice());
+    hasher.update(listed.as_slice());
+    let digest = hasher.finalize();
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&digest[..8]);
+    id[0] = version;
+    id
+}
+
+fn columns_of(value: Value) -> Result<u128, Error> {
+    Ok(u128::from_le_bytes(field::fixed::<16>(value)?))
 }
 
 pub fn decode_ethereum_forkchoice(params: Value, era: Era) -> Result<EthereumForkchoice, Error> {
@@ -304,17 +354,15 @@ pub fn decode_ethereum_forkchoice(params: Value, era: Era) -> Result<EthereumFor
     };
     let params = field::params(params, 1, most)?;
     let state = decode_forkchoice_state(field::element(params, 0)?)?;
-    match params.index(2) {
-        Some(columns) if !columns.is_null() => {
-            field::fixed::<16>(columns)?;
-        }
-        _ => {}
-    }
+    let custody = match params.index(2) {
+        Some(columns) if !columns.is_null() => Some(columns_of(columns)?),
+        _ => None,
+    };
     let attributes = match params.index(1) {
         Some(value) if !value.is_null() => Some(decode_attributes(value, era).ok()),
         _ => None,
     };
-    Ok(EthereumForkchoice { era, state, attributes })
+    Ok(EthereumForkchoice { era, state, attributes, custody })
 }
 
 pub fn decode_bodies_by_hash(params: Value) -> Result<Option<Vec<[u8; 32]>>, Error> {
@@ -332,11 +380,9 @@ pub fn decode_bodies_by_range(params: Value) -> Result<(u64, u64), Error> {
     Ok((start, count))
 }
 
-pub fn decode_get_blobs(params: Value, custody: bool) -> Result<Option<Vec<[u8; 32]>>, Error> {
-    let count = if custody { 2 } else { 1 };
+pub fn decode_get_blobs(params: Value, by_column: bool) -> Result<BlobsWanted, Error> {
+    let count = if by_column { 2 } else { 1 };
     let params = field::params(params, count, count)?;
-    if custody {
-        field::fixed::<16>(field::element(params, 1)?)?;
-    }
-    decode_hashes(field::element(params, 0)?, MOST_BLOB_HASHES)
+    let columns = if by_column { columns_of(field::element(params, 1)?)? } else { u128::MAX };
+    Ok(BlobsWanted { hashes: decode_hashes(field::element(params, 0)?, MOST_BLOB_HASHES)?, columns })
 }

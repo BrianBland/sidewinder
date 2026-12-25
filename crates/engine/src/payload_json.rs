@@ -17,6 +17,7 @@ pub enum EnvelopeVersion {
     V3,
     V4,
     V5,
+    V6,
 }
 
 impl EnvelopeVersion {
@@ -24,13 +25,13 @@ impl EnvelopeVersion {
         match self {
             EnvelopeVersion::V3 => Version::V3,
             EnvelopeVersion::V4 => Version::V4,
-            EnvelopeVersion::V5 => Version::V4,
+            EnvelopeVersion::V5 | EnvelopeVersion::V6 => Version::V4,
         }
     }
 
     pub fn has_parent_beacon_block_root(self) -> bool {
         match self {
-            EnvelopeVersion::V5 => false,
+            EnvelopeVersion::V5 | EnvelopeVersion::V6 => false,
             _ => true,
         }
     }

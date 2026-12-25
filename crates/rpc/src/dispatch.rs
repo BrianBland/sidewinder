@@ -2,6 +2,7 @@ use engine::ClientVersion;
 use engine::Envelope;
 use engine::EnvelopeVersion;
 use engine::Era;
+use engine::BlobsWanted;
 use engine::EthereumForkchoice;
 use engine::EthereumPayload;
 use engine::ForkchoiceUpdatedRequest;
@@ -98,7 +99,11 @@ pub enum Request<'a> {
     EthereumForkchoice(EthereumForkchoice),
     PayloadBodiesByHash { hashes: Option<Vec<[u8; 32]>>, lists: bool },
     PayloadBodiesByRange { start: u64, count: u64, lists: bool },
-    GetBlobs { hashes: Option<Vec<[u8; 32]>>, first_version: bool },
+    GetBlobs { wanted: BlobsWanted, version: u8 },
+    PoolStatus,
+    PoolContent,
+    PoolContentFrom([u8; 20]),
+    PoolInspect,
 }
 
 #[derive(Clone, Copy)]
@@ -211,9 +216,9 @@ fn bodies_by_range<'a>(call: &jsonrpc::Call<'a>, lists: bool) -> Result<Request<
     }
 }
 
-fn get_blobs<'a>(call: &jsonrpc::Call<'a>, custody: bool, first_version: bool) -> Result<Request<'a>, i32> {
-    match engine::decode_get_blobs(positional(call)?, custody) {
-        Ok(hashes) => Ok(Request::GetBlobs { hashes, first_version }),
+fn get_blobs<'a>(call: &jsonrpc::Call<'a>, version: u8) -> Result<Request<'a>, i32> {
+    match engine::decode_get_blobs(positional(call)?, version == 4) {
+        Ok(wanted) => Ok(Request::GetBlobs { wanted, version }),
         Err(_) => Err(jsonrpc::INVALID_PARAMS),
     }
 }
@@ -329,16 +334,20 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
         Method::DebugGetRawReceipts => Ok(Request::RawReceipts(eth::block_id_only(call)?)),
         Method::DebugGetRawBlockAccessList => Ok(Request::RawBlockAccessList(eth::block_id_only(call)?)),
         Method::EngineForkchoiceUpdatedV4 => ethereum_forkchoice(call, Era::Amsterdam),
-        Method::EngineGetPayloadV6 => get_payload(call, EnvelopeVersion::V5),
+        Method::EngineGetPayloadV6 => get_payload(call, EnvelopeVersion::V6),
         Method::EngineNewPayloadV5 => ethereum_payload(call, Era::Amsterdam),
         Method::EngineGetPayloadBodiesByHashV1 => bodies_by_hash(call, false),
         Method::EngineGetPayloadBodiesByHashV2 => bodies_by_hash(call, true),
         Method::EngineGetPayloadBodiesByRangeV1 => bodies_by_range(call, false),
         Method::EngineGetPayloadBodiesByRangeV2 => bodies_by_range(call, true),
-        Method::EngineGetBlobsV1 => get_blobs(call, false, true),
-        Method::EngineGetBlobsV2 => get_blobs(call, false, false),
-        Method::EngineGetBlobsV3 => get_blobs(call, false, false),
-        Method::EngineGetBlobsV4 => get_blobs(call, true, false),
+        Method::EngineGetBlobsV1 => get_blobs(call, 1),
+        Method::EngineGetBlobsV2 => get_blobs(call, 2),
+        Method::EngineGetBlobsV3 => get_blobs(call, 3),
+        Method::EngineGetBlobsV4 => get_blobs(call, 4),
+        Method::TxpoolStatus => without_params(call, Request::PoolStatus),
+        Method::TxpoolContent => without_params(call, Request::PoolContent),
+        Method::TxpoolContentFrom => Ok(Request::PoolContentFrom(eth::address_only(call)?)),
+        Method::TxpoolInspect => without_params(call, Request::PoolInspect),
     }
 }
 
@@ -450,7 +459,11 @@ fn detached(request: Request) -> Request<'static> {
         Request::EthereumForkchoice(update) => Request::EthereumForkchoice(update),
         Request::PayloadBodiesByHash { hashes, lists } => Request::PayloadBodiesByHash { hashes, lists },
         Request::PayloadBodiesByRange { start, count, lists } => Request::PayloadBodiesByRange { start, count, lists },
-        Request::GetBlobs { hashes, first_version } => Request::GetBlobs { hashes, first_version },
+        Request::GetBlobs { wanted, version } => Request::GetBlobs { wanted, version },
+        Request::PoolStatus => Request::PoolStatus,
+        Request::PoolContent => Request::PoolContent,
+        Request::PoolContentFrom(address) => Request::PoolContentFrom(address),
+        Request::PoolInspect => Request::PoolInspect,
     }
 }
 

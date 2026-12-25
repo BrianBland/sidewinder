@@ -43,9 +43,10 @@ pub const CAPABILITIES: [&[u8]; 7] = [
     b"engine_newPayloadV4",
 ];
 
-pub const ETHEREUM_CAPABILITIES: [&[u8]; 15] = [
+pub const ETHEREUM_CAPABILITIES: [&[u8]; 16] = [
     b"engine_forkchoiceUpdatedV3",
     b"engine_forkchoiceUpdatedV4",
+    b"engine_getBlobsV1",
     b"engine_getBlobsV2",
     b"engine_getBlobsV3",
     b"engine_getBlobsV4",

@@ -139,6 +139,11 @@ pub fn account_at(call: &Call) -> Result<([u8; 20], BlockTag), i32> {
     Ok((fixed::<20>(params.index(0))?, tag_param(params.index(1))?))
 }
 
+pub fn address_only(call: &Call) -> Result<[u8; 20], i32> {
+    let params = params(call, 1, 1)?;
+    fixed::<20>(params.index(0))
+}
+
 pub fn storage_at(call: &Call) -> Result<([u8; 20], [u8; 32], BlockTag), i32> {
     let params = params(call, 2, 3)?;
     Ok((fixed::<20>(params.index(0))?, word_param(params.index(1))?, tag_param(params.index(2))?))
