@@ -30,7 +30,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-pub use block::{execute_block, execute_block_crewed, execute_block_served, serial_prefix};
+pub use block::{execute_block, execute_block_crewed, execute_block_served, execute_framed, execute_framed_crewed, execute_framed_served, serial_prefix, Frame};
 pub use cast::{purpose_of, Cast};
 pub use climbers::{Climb, Climber, Climbers, Steps};
 pub use crew::Crew;
@@ -44,6 +44,6 @@ pub use scouts::{Mission, ScoutStats};
 pub use checking::{Check, Conflict};
 pub use shared::{Memory, View};
 pub use solo::Habit;
-pub use state::{Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader};
+pub use state::{load_code, publish_codes, Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader, Wait};
 pub use stride::{execute_stride, Plan, Stride, StrideError, STRIDE_TRANSACTIONS};
 pub use versions::{Entry, Landed, Versions};

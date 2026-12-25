@@ -1,6 +1,9 @@
 mod decode;
+mod ethereum;
 mod root;
 
+#[cfg(test)]
+mod sepolia;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -10,6 +13,8 @@ use chainspec::ChainConfig;
 use u256::U256;
 
 pub use crate::decode::decode;
+pub use crate::ethereum::decode_ethereum;
+pub use crate::ethereum::EthereumGenesis;
 pub use crate::root::state_root;
 pub use crate::root::storage_root;
 
@@ -51,7 +56,7 @@ pub struct Genesis {
 pub const INITIAL_BASE_FEE: u64 = 1_000_000_000;
 pub const DEFAULT_GAS_LIMIT: u64 = 5000;
 
-fn ommers_hash() -> [u8; 32] {
+pub(crate) fn ommers_hash() -> [u8; 32] {
     keccak::keccak256(&[0xc0u8])
 }
 

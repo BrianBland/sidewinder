@@ -25,6 +25,7 @@ A map. Most of these were written by and for the agents that build sidewinder, s
 |---|---|
 | [STORE.md](STORE.md) | `coil`, the state store, and how `rootd` persists its frontier |
 | [SCHED.md](SCHED.md) | `sched`, speculative parallel execution |
+| [ETHEREUM.md](ETHEREUM.md) | Blocks of Ethereum itself: the block rules, execution along an access list, and its runner |
 | [EVM.md](EVM.md) | The interpreter and the execution design around it |
 | [JIT.md](JIT.md) | The block-analysed interpreter and the compiler to x86-64 |
 | [NET.md](NET.md) | The consensus-layer and execution-layer network stacks |

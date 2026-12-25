@@ -463,6 +463,10 @@ impl<'a, S: StateReader> Ground<'a, S> {
 }
 
 impl<S: StateReader> StateReader for Ground<'_, S> {
+    fn has_storage(&self, address: &Address) -> bool {
+        self.base.has_storage(address)
+    }
+
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         self.account_within(address, &mut Wait::patient())
     }
@@ -739,8 +743,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         }
     }
 
-    fn has_storage(&mut self, _address: &Address) -> bool {
-        false
+    fn has_storage(&mut self, address: &Address) -> bool {
+        self.base.has_storage(address)
     }
 
     fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool {

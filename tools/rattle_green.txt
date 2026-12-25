@@ -19,6 +19,7 @@ eest
 elnet
 engine
 enr
+ethereum
 ethwire
 evm
 evmbench

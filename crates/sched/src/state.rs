@@ -359,8 +359,8 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
         }
     }
 
-    fn has_storage(&mut self, _address: &Address) -> bool {
-        false
+    fn has_storage(&mut self, address: &Address) -> bool {
+        self.base.has_storage(address)
     }
 
     fn basic_since(&mut self, _address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {

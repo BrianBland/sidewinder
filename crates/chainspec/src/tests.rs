@@ -730,3 +730,30 @@ fn milestones_start_at_the_genesis_block_and_belong_to_their_chain() {
         assert!(last > 70_000_000);
     }
 }
+
+#[test]
+fn ethereum_networks_change_forks_and_blobs_at_their_times() {
+    use crate::EthereumConfig;
+    use crate::EthereumFork;
+    let networks = [EthereumConfig::mainnet(), EthereumConfig::sepolia(), EthereumConfig::hoodi()];
+    for config in networks.iter() {
+        assert_eq!(EthereumConfig::by_chain_id(config.chain_id).as_ref(), Some(config));
+        let amsterdam = config.amsterdam.unwrap();
+        let osaka = config.osaka.unwrap();
+        assert_eq!(config.fork_at(amsterdam), EthereumFork::Amsterdam);
+        assert_eq!(config.fork_at(amsterdam - 1), EthereumFork::Osaka);
+        assert_eq!(config.fork_at(osaka - 1), EthereumFork::Prague);
+        assert_eq!(config.fork_at(config.prague.unwrap() - 1), EthereumFork::Cancun);
+        assert_eq!(config.blobs_at(osaka), Some(crate::PRAGUE_BLOBS));
+        assert_eq!(config.blobs_at(amsterdam), Some(crate::BPO2_BLOBS));
+        let times = config.time_forks();
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(times.len(), 7 - (config.genesis_time > 1_700_000_000) as usize);
+        assert_eq!(config.blobs_at(times[times.len() - 3]), Some(crate::BPO1_BLOBS));
+    }
+    let mainnet = &networks[0];
+    assert_eq!(mainnet.fork_at(1_681_338_454), EthereumFork::Paris);
+    assert_eq!(mainnet.fork_at(1_681_338_455), EthereumFork::Shanghai);
+    assert_eq!(mainnet.blobs_at(1_681_338_455), None);
+    assert!(EthereumConfig::by_chain_id(8453).is_none());
+}

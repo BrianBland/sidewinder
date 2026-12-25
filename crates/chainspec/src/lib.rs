@@ -1,6 +1,7 @@
 mod basefee;
 mod config;
 mod denim;
+mod ethereum;
 mod fork;
 mod milestones;
 
@@ -66,6 +67,13 @@ pub use crate::denim::denim_scaled_denominator;
 pub use crate::denim::denim_scaled_gas_limit;
 pub use crate::denim::encode_base_time_calldata;
 pub use crate::denim::is_valid_timestamp_millis_part;
+pub use crate::ethereum::BlobParams;
+pub use crate::ethereum::EthereumConfig;
+pub use crate::ethereum::EthereumFork;
+pub use crate::ethereum::BPO1_BLOBS;
+pub use crate::ethereum::BPO2_BLOBS;
+pub use crate::ethereum::CANCUN_BLOBS;
+pub use crate::ethereum::PRAGUE_BLOBS;
 pub use crate::fork::EvmSpec;
 pub use crate::fork::FEATURE_COUNT;
 pub use crate::fork::FORK_COUNT;

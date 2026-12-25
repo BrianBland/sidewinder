@@ -1,7 +1,7 @@
 use chainspec::Fork;
 
 use crate::vectors::CASES;
-use crate::{decode, state_root, Error};
+use crate::{decode, decode_ethereum, state_root, Error};
 
 fn case(name: &str) -> &'static str {
     let mut index: usize = 0;
@@ -73,4 +73,15 @@ fn malformed_genesis_is_rejected() {
     let largest = b"{\"config\":{\"chainId\":1},\"alloc\":{\"0x1111111111111111111111111111111111111111\":{\"balance\":\"115792089237316195423570985008687907853269984665640564039457584007913129639935\"}}}";
     let genesis = decode(largest).unwrap();
     assert!(genesis.accounts[0].balance.to_be_bytes() == [0xffu8; 32]);
+}
+
+#[test]
+fn the_genesis_file_of_sepolia_gives_its_built_in_configuration() {
+    let genesis = decode_ethereum(crate::sepolia::SEPOLIA.as_bytes()).unwrap();
+    assert!(genesis.accounts.len() == 15);
+    assert_eq!(genesis.config, chainspec::EthereumConfig::sepolia());
+    let without = crate::sepolia::SEPOLIA.replace("\"chainId\"", "\"chain\"");
+    assert!(decode_ethereum(without.as_bytes()).err() == Some(Error::MissingField("chainId")));
+    let blobless = crate::sepolia::SEPOLIA.replace("\"max\":9", "\"max\":0");
+    assert!(decode_ethereum(blobless.as_bytes()).err() == Some(Error::BadField("blobSchedule")));
 }

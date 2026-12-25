@@ -86,7 +86,7 @@ fn word_from_decimal(digits: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn word_of(value: &Value) -> Option<[u8; 32]> {
+pub(crate) fn word_of(value: &Value) -> Option<[u8; 32]> {
     let raw = match value.kind() {
         Kind::String => match value.as_str_raw() {
             Some(raw) => raw,
@@ -126,7 +126,7 @@ fn u64_of(value: &Value) -> Option<u64> {
     Some(u64::from_be_bytes(low))
 }
 
-fn bytes_of(value: &Value) -> Option<Vec<u8>> {
+pub(crate) fn bytes_of(value: &Value) -> Option<Vec<u8>> {
     let raw = match value.as_str_raw() {
         Some(raw) => raw,
         None => return None,
@@ -165,7 +165,7 @@ fn fixed_of<const N: usize>(value: &Value) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn present<'a>(object: &Value<'a>, key: &[u8]) -> Option<Value<'a>> {
+pub(crate) fn present<'a>(object: &Value<'a>, key: &[u8]) -> Option<Value<'a>> {
     match object.get(key) {
         Some(value) => {
             if value.is_null() {
@@ -178,7 +178,7 @@ fn present<'a>(object: &Value<'a>, key: &[u8]) -> Option<Value<'a>> {
     }
 }
 
-fn optional_u64(object: &Value, key: &'static str) -> Result<Option<u64>, Error> {
+pub(crate) fn optional_u64(object: &Value, key: &'static str) -> Result<Option<u64>, Error> {
     match present(object, key.as_bytes()) {
         Some(value) => match u64_of(&value) {
             Some(number) => Ok(Some(number)),
@@ -188,14 +188,14 @@ fn optional_u64(object: &Value, key: &'static str) -> Result<Option<u64>, Error>
     }
 }
 
-fn u64_or(object: &Value, key: &'static str, default: u64) -> Result<u64, Error> {
+pub(crate) fn u64_or(object: &Value, key: &'static str, default: u64) -> Result<u64, Error> {
     match optional_u64(object, key)? {
         Some(number) => Ok(number),
         None => Ok(default),
     }
 }
 
-fn word_or_zero(object: &Value, key: &'static str) -> Result<[u8; 32], Error> {
+pub(crate) fn word_or_zero(object: &Value, key: &'static str) -> Result<[u8; 32], Error> {
     match present(object, key.as_bytes()) {
         Some(value) => match word_of(&value) {
             Some(word) => Ok(word),
@@ -205,7 +205,7 @@ fn word_or_zero(object: &Value, key: &'static str) -> Result<[u8; 32], Error> {
     }
 }
 
-fn hash_or_zero(object: &Value, key: &'static str) -> Result<[u8; 32], Error> {
+pub(crate) fn hash_or_zero(object: &Value, key: &'static str) -> Result<[u8; 32], Error> {
     match present(object, key.as_bytes()) {
         Some(value) => match fixed_of::<32>(&value) {
             Some(hash) => Ok(hash),
@@ -215,7 +215,7 @@ fn hash_or_zero(object: &Value, key: &'static str) -> Result<[u8; 32], Error> {
     }
 }
 
-fn address_or_zero(object: &Value, key: &'static str) -> Result<[u8; 20], Error> {
+pub(crate) fn address_or_zero(object: &Value, key: &'static str) -> Result<[u8; 20], Error> {
     match present(object, key.as_bytes()) {
         Some(value) => match fixed_of::<20>(&value) {
             Some(address) => Ok(address),
@@ -362,6 +362,32 @@ fn chain_config(config: &Value, timestamp: u64, gas_limit: u64) -> Result<ChainC
     })
 }
 
+pub(crate) fn accounts_of(root: &Value) -> Result<Vec<Account>, Error> {
+    let mut accounts: Vec<Account> = Vec::new();
+    if let Some(alloc) = present(root, b"alloc") {
+        if alloc.kind() != Kind::Object {
+            return Err(Error::BadField("alloc"));
+        }
+        let mut cursor = alloc.iter_object();
+        loop {
+            match cursor.next() {
+                Some((key, value)) => {
+                    let address = match key.as_str_raw() {
+                        Some(raw) => match address_key(raw) {
+                            Some(address) => address,
+                            None => return Err(Error::BadAddress),
+                        },
+                        None => return Err(Error::BadAddress),
+                    };
+                    accounts.push(decode_account(address, &value)?);
+                }
+                None => break,
+            }
+        }
+    }
+    Ok(accounts)
+}
+
 pub fn decode(input: &[u8]) -> Result<Genesis, Error> {
     let document = match Document::parse_with_max_depth(input, 16) {
         Ok(document) => document,
@@ -391,31 +417,9 @@ pub fn decode(input: &[u8]) -> Result<Genesis, Error> {
         },
         None => None,
     };
-    let mut accounts: Vec<Account> = Vec::new();
-    if let Some(alloc) = present(&root, b"alloc") {
-        if alloc.kind() != Kind::Object {
-            return Err(Error::BadField("alloc"));
-        }
-        let mut cursor = alloc.iter_object();
-        loop {
-            match cursor.next() {
-                Some((key, value)) => {
-                    let address = match key.as_str_raw() {
-                        Some(raw) => match address_key(raw) {
-                            Some(address) => address,
-                            None => return Err(Error::BadAddress),
-                        },
-                        None => return Err(Error::BadAddress),
-                    };
-                    accounts.push(decode_account(address, &value)?);
-                }
-                None => break,
-            }
-        }
-    }
     Ok(Genesis {
         config: chain_config(&config, timestamp, gas_limit)?,
-        accounts,
+        accounts: accounts_of(&root)?,
         nonce: u64_or(&root, "nonce", 0)?,
         timestamp,
         extra_data,

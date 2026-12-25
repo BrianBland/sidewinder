@@ -71,6 +71,8 @@ Block-STM: `execution_index`, `validation_index`, `active`, `kept`, per-tx `Stat
 
 ## The caller takes part (`engine.rs` `settle_next`, `block.rs` `Front`)
 The thread that calls `execute_block_crewed` owns the serial journal and the store. Between IO it settles transactions in order, so the commit runs beside the workers and not after them. For the next transaction in line:
+
+Everything that is particular to a kind of block sits in a `Frame`: `open` makes the serial executor and runs what comes before the first transaction, `close` runs what comes after the last. `execute_block*` use the frame of a Base block; `execute_framed*` take any other (crate `ethereum` has one).
 1. A finished speculation whose reads hold by value is committed.
 2. If it does not hold, or an earlier run was suspended or is being repeated, the caller executes the transaction itself, directly on the serial journal. Its reads are in memory, because the earlier run asked for them. The journal keeps a trail of what the transaction changed (`Journal::set_trailing`, `trail_changes`), and the trail is published to multi-version memory for the workers. So a chain of conflicting transactions advances at the pace of serial execution, whatever the workers do.
 3. If no worker has started it, the caller runs it as a speculation over a reader that never blocks (`Glance`). A read that is not in memory is posted, and the transaction goes back to the workers.

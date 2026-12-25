@@ -811,6 +811,22 @@ impl Parked {
         let _ = source.progress(false);
     }
 
+    pub fn ask_for<'n, S: Source>(
+        &self,
+        source: &RefCell<S>,
+        accounts: impl Iterator<Item = &'n Address>,
+        slots: impl Iterator<Item = (&'n Address, &'n U256)>,
+    ) {
+        let mut source = source.borrow_mut();
+        for address in accounts {
+            self.request(&mut *source, Key::Account(*address));
+        }
+        for (address, slot) in slots {
+            self.request(&mut *source, Key::Slot(*address, slot.0));
+        }
+        let _ = source.progress(false);
+    }
+
     fn request<S: Source>(&self, source: &mut S, key: Key) {
         let mut next = Some(key);
         let mut hops: u32 = 0;

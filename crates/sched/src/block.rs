@@ -1,6 +1,7 @@
 use chainspec::ChainConfig;
 use evm::Address;
 use evm::Bytecode;
+use evm::Database;
 use evm::Machine;
 use evm::NativeSet;
 use evm::B256;
@@ -14,6 +15,7 @@ use executor::BlockOutput;
 use executor::Changes;
 use executor::Senders;
 use executor::Speculation;
+use executor::TxError;
 use l1fee::L1BlockInfo;
 
 use keyed::HashMap;
@@ -42,6 +44,27 @@ use crate::state::Lane;
 use crate::state::Lanes;
 use crate::state::ReaderDb;
 use crate::state::StateReader;
+
+pub trait Frame {
+    fn open<'n, D: Database, N: NativeSet>(&mut self, db: D, natives: &'n N) -> Result<BlockExecutor<'n, D, N>, TxError>;
+
+    fn close<D: Database, N: NativeSet>(&mut self, _executor: &mut BlockExecutor<'_, D, N>) -> Result<(), TxError> {
+        Ok(())
+    }
+
+    fn missed(&mut self, _missing: u32) {}
+}
+
+struct BaseFrame<'f> {
+    config: &'f ChainConfig,
+    block: &'f BlockInput<'f>,
+}
+
+impl Frame for BaseFrame<'_> {
+    fn open<'n, D: Database, N: NativeSet>(&mut self, db: D, natives: &'n N) -> Result<BlockExecutor<'n, D, N>, TxError> {
+        BlockExecutor::new(self.config, db, natives, self.block, l1_info_of(self.block.transactions))
+    }
+}
 
 const LEAD_GAS: u64 = 3_000_000;
 const TRANSFER_GAS: u64 = 21_000;
@@ -118,7 +141,18 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     block: &BlockInput,
     workers: usize,
 ) -> Result<(BlockOutput, Report), BlockError> {
-    run(config, base, natives, block, 0, |context, overlay, codes, rest, senders, _, _| {
+    execute_framed(&mut BaseFrame { config, block }, base, natives, lanes, block, workers)
+}
+
+pub fn execute_framed<F: Frame, S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
+    frame: &mut F,
+    base: &S,
+    natives: &N,
+    lanes: &L,
+    block: &BlockInput,
+    workers: usize,
+) -> Result<(BlockOutput, Report), BlockError> {
+    run(frame, base, natives, block, 0, |context, overlay, codes, rest, senders, _, _| {
         let (speculations, report) =
             speculate_served::<S, L, Unserved>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, None, None);
         (speculations, report, 0)
@@ -135,11 +169,24 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     workers: usize,
     probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
+    execute_framed_served(&mut BaseFrame { config, block }, parked, source, natives, lanes, block, workers, probe_rounds)
+}
+
+pub fn execute_framed_served<F: Frame, S: Source, N: NativeSet, L: Lanes + Sync>(
+    frame: &mut F,
+    parked: &Parked,
+    source: &RefCell<S>,
+    natives: &N,
+    lanes: &L,
+    block: &BlockInput,
+    workers: usize,
+    probe_rounds: u32,
+) -> Result<(BlockOutput, Report), BlockError> {
     let busy = busy_end(block);
     parked.expect(source, &block.transactions[..busy], block.senders);
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
-    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
+    run(frame, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
         server.probe(probing);
         server.report(overlay);
         let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
@@ -322,13 +369,26 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     workers: usize,
     probe_rounds: u32,
 ) -> Result<(BlockOutput, Report), BlockError> {
+    execute_framed_crewed(&mut BaseFrame { config, block }, crew, source, natives, lanes, block, workers, probe_rounds)
+}
+
+pub fn execute_framed_crewed<F: Frame, S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
+    frame: &mut F,
+    crew: &Crew<Parked, L>,
+    source: &RefCell<S>,
+    natives: &N,
+    lanes: &L,
+    block: &BlockInput,
+    workers: usize,
+    probe_rounds: u32,
+) -> Result<(BlockOutput, Report), BlockError> {
     let parked = crew.base();
     let busy = busy_end(block);
     parked.expect(source, &block.transactions[..busy], block.senders);
     let settled = parked.settled(source);
     let mut server = Server { parked, source };
     let mut bodies: Option<Arc<Vec<Vec<u8>>>> = None;
-    run(config, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
+    run(frame, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
         if bodies.is_none() {
             bodies = Some(Arc::new(rest.iter().map(|body| body.to_vec()).collect()));
         }
@@ -350,8 +410,8 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     })
 }
 
-fn run<C: StateReader, N: NativeSet, F>(
-    config: &ChainConfig,
+fn run<R: Frame, C: StateReader, N: NativeSet, F>(
+    frame: &mut R,
     serial: &C,
     natives: &N,
     block: &BlockInput,
@@ -362,9 +422,8 @@ where
     F: FnMut(&BlockContext, &[AccountWrite], &[(B256, Vec<u8>)], &[&[u8]], Option<&[Address]>, bool, &mut dyn Settler) -> (Vec<Option<Speculation>>, Report, u64),
 {
     let began = sys::time::monotonic_nanos();
-    let l1_info = l1_info_of(block.transactions);
     let db = ReaderDb::new(serial);
-    let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
+    let mut executor = match frame.open(db, natives) {
         Ok(executor) => executor,
         Err(error) => return Err(BlockError { transaction_index: 0, error }),
     };
@@ -374,7 +433,10 @@ where
     while index < prefix {
         match executor.execute(block.transactions[index], block.senders.get(index).as_ref()) {
             Ok(()) => {}
-            Err(error) => return Err(BlockError { transaction_index: index, error }),
+            Err(error) => {
+                frame.missed(executor.base().missing);
+                return Err(BlockError { transaction_index: index, error });
+            }
         }
         index += 1;
     }
@@ -443,13 +505,21 @@ where
             }
             match executor.execute_prepared(rest[position], sender.as_ref(), block.senders.prepared(prefix + position)) {
                 Ok(()) => {}
-                Err(error) => return Err(BlockError { transaction_index: prefix + position, error }),
+                Err(error) => {
+                    frame.missed(executor.base().missing);
+                    return Err(BlockError { transaction_index: prefix + position, error });
+                }
             }
         }
         position += 1;
     }
     let committed = sys::time::monotonic_nanos();
+    if let Err(error) = frame.close(&mut executor) {
+        frame.missed(executor.base().missing);
+        return Err(BlockError { transaction_index: total, error });
+    }
     let (output, db) = executor.finish();
+    frame.missed(db.missing);
     db.publish();
     report.phase_nanos = [prepared - began, speculated - prepared, committed - speculated, sys::time::monotonic_nanos() - committed];
     Ok((output, report))
