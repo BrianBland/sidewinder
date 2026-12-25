@@ -27,12 +27,16 @@ The service starts from the root of a finalized beacon block, the checkpoint. Ev
 
 ## Heads
 
-Four sources, all through the same check:
+Five sources, all through the same check:
 
-1. `sync_committee_contribution_and_proof`: the votes of the committee for a block, as they are collected for the next proposer. The committee is split into four parts, and each contribution carries the joint signature of some members of one part. `votes.rs` checks each against the keys of its part, keeps the one with the most signers per part, and as soon as the four together reach two thirds it adds the signatures up and makes the same update that the next block would carry. So a block is confirmed in its own slot: contributions are sent 8 seconds after the slot began, from Gloas on 6 seconds.
-2. The gossip topics `light_client_finality_update` and `light_client_optimistic_update`.
-3. `beacon_block`: each block carries the committee's signature over its parent. Header, state root and signature are in the two blocks, so no light client server is needed.
-4. Requests, when nothing newer came for two slots.
+1. `sync_committee_0` to `sync_committee_3`: the votes of the committee's members, one by one, as each sends its own when it has seen the block. `roll.rs` adds the signatures up, and with two thirds of the committee it makes the same update that the next block would carry. So a block is confirmed about 3 seconds after its slot began.
+   - A vote names its validator by number, but a light client knows the members only by their keys. The signature shows which key it belongs to: it fits exactly one key of the committee. That takes two pairings for each member, once in 27 hours. From then on a vote costs one addition.
+   - The sum is checked, not each vote. If the sum is wrong, each vote is checked alone, the false ones are left out, and whoever sent one gets a strike. All later votes for that block are then checked one by one.
+   - Peers that carry these topics (`syncnets` in their record) are dialled first, until there are five for each of the four. On a network with few of them this can take long. Until then the next source confirms the blocks.
+2. `sync_committee_contribution_and_proof`: the same votes, collected for the next proposer. The committee is split into four parts, and each contribution carries the joint signature of some members of one part. `votes.rs` checks each against the keys of its part, keeps the one with the most signers per part, and makes the update as soon as the four together reach two thirds. Contributions are sent 8 seconds after the slot began, from Gloas on 6 seconds.
+3. The gossip topics `light_client_finality_update` and `light_client_optimistic_update`.
+4. `beacon_block`: each block carries the committee's signature over its parent. Header, state root and signature are in the two blocks, so no light client server is needed.
+5. Requests, when nothing newer came for two slots.
 
 With `payloads`, the execution block is handed out as soon as it arrives (from `beacon_block`, since Gloas from `execution_payload`), before anybody confirmed it. It is rebuilt as an execution header and body, and only passed on if the header has the hash that the payload names.
 
@@ -55,7 +59,7 @@ Nodes delete columns after 4,096 epochs, 18 days.
 | transport | TCP, noise, yamux. **No QUIC**: peers that offer only QUIC are not reached |
 | requests | `status` 1 and 2, `metadata` 1 to 3, `ping`, `goodbye`, `light_client_bootstrap`, `light_client_updates_by_range`, `light_client_finality_update`, `light_client_optimistic_update`, `data_column_sidecars_by_root`, `beacon_blocks_by_root`; SSZ in snappy frames |
 | answers | `status`, `metadata`, `ping`, `goodbye`. Requests for blocks and columns get "resource unavailable" (3): this node keeps none and says so, with `cgc` 0 and an earliest slot of now. consensus-specs allows a node to refuse peers with a `cgc` below 4, and Lighthouse does so about 20 seconds after connecting (goodbye 3). Such peers are left alone for an hour |
-| gossip | mesh 8 (6 to 12), heartbeat 700 ms. Light client updates are passed on once they have been checked. **Blocks, payloads and contributions are not passed on**: this node does not have the state it takes to check them (for a contribution, whether its sender was drawn to collect), and passing on what it cannot vouch for would get it banned |
+| gossip | mesh 8 (6 to 12), heartbeat 700 ms. Light client updates are passed on once they have been checked. **Blocks, payloads, votes and contributions are not passed on**: this node does not have the state it takes to check them (for a contribution, whether its sender was drawn to collect), or has not checked them alone (votes), and passing on what it cannot vouch for would get it banned |
 
 A peer may make 30 requests in ten seconds. Three wrong answers end the connection, one wrong cell does so at once.
 
@@ -65,13 +69,17 @@ A peer may make 30 requests in ten seconds. Three wrong answers end the connecti
 
 | | mainnet (Fulu) | Sepolia (Gloas) | Hoodi (Gloas) |
 |---|---|---|---|
-| heads that agree | 74 of 74 | 66 of 66 | 72 of 72 |
-| slots with a block, but without a head here | 0 | 0 | 0 |
-| head after the start of its slot, p10 / p50 / p90 | 8.09 / 8.12 / 8.15 s | 6.10 / 6.13 / 6.17 s | 6.12 / 6.15 / 6.19 s |
-| payloads of the slot itself that agree, and that the next block built on | | 65 of 65 | 70 of 70 |
-| such a payload after the start of its slot, p50 / p90 | | 6.13 / 6.21 s | 6.15 / 6.19 s |
+| heads that agree | 77 of 77 | 67 of 67 | 71 of 71 |
+| slots with a block, but without a head here | 0 | 0 | 1, the second of the run |
+| heads confirmed by single votes / by contributions / otherwise | 74 / 1 / 2 | 0 / 64 / 3 | 66 / 4 / 1 |
+| head after the start of its slot, p10 / p50 / p90 | 2.35 / 2.97 / 4.17 s | 6.09 / 6.13 / 7.23 s | 2.54 / 3.11 / 4.63 s |
+| payloads of the slot itself that agree, and that the next block built on | | 66 of 66 | 70 of 70 |
+| such a payload after the start of its slot, p50 / p90 | | 6.13 / 6.91 s | 3.14 / 4.63 s |
+| peers at the end | 25 | 7 | 21 |
 
-The slowest ones, up to 21 s, are the first of each run, when no peer had sent anything yet. The payload itself was there after 1 to 3 seconds; what the head waits for are the contributions.
+- The slowest ones, up to 25 s, are the first of each run, when no peer had sent anything yet.
+- On Sepolia no peer that carried single votes let this node in. Few do: 37 of the 547 nodes that can be dialled there name `syncnets` in their record, 173 of 717 on Hoodi and 809 of 8,430 on mainnet, and most of them have no seat left. In a shorter run on the same day one did, and the votes of two thirds were there after 3.2 seconds.
+- With contributions alone, in 15 minutes earlier that day: p50 8.12 s on mainnet, 6.13 s on Sepolia, 6.15 s on Hoodi, 212 of 212 heads agreed and no slot was without one.
 
 The day before, without contributions, two checkpoints (the newest one, and one 300 epochs older), 30 minutes on each network. Every head and final block was compared afterwards with a beacon node: our own for mainnet, a public API for the others.
 

@@ -510,18 +510,82 @@ fn sent_block(types: &Types, slot: u64, builds_on: [u8; 32], offers: [u8; 32]) -
     Sent { bytes, root }
 }
 
+fn at(slot: u64) -> Now {
+    Now { mono_ms: 1_000_000 + 12_000 * slot, wall_ms: synthetic::network().slot_start_ms(slot) + 6_000 }
+}
+
+fn topic(name: &[u8]) -> Vec<u8> {
+    wire::topic(synthetic::network().digest_at(5), name)
+}
+
+fn head(hash: u8, slot: u64, beacon_root: [u8; 32], signers: u16) -> Confirmed {
+    Confirmed { hash: [hash; 32], slot, beacon_root, signers }
+}
+
+fn client_at_40(network: &Network, types: &Types) -> LightClient {
+    let (bootstrap, checkpoint) = synthetic::bootstrap(types, 16, 1);
+    let settings = Settings { network: network.clone(), checkpoints: vec![checkpoint], bootnodes: Vec::new(), target_peers: 0, payloads: true, discovery: false };
+    let mut client = LightClient::new(settings, &[4; 32], at(41)).unwrap();
+    client.follower.on_bootstrap(&light::bootstrap_of(network, types, &bootstrap).unwrap()).unwrap();
+    let first = synthetic::update(network, types, &synthetic::plan(40, 24));
+    client.follower.on_update(&light::update_of(network, types, &first.update).unwrap(), 41).unwrap();
+    client
+}
+
+#[test]
+fn single_votes_make_a_block_the_head_before_anybody_adds_them_up() {
+    let network = synthetic::network();
+    let types = Types::new(MINIMAL_PRESET, Fork::Gloas);
+    let mut client = client_at_40(&network, &types);
+    let (blocks, votes) = (topic(b"beacon_block"), topic(b"sync_committee_contribution_and_proof"));
+    let subnet = |seat: usize| topic(format!("sync_committee_{}", seat / 8).as_bytes());
+    let blocks_sent: Vec<Sent> = (41..45u64).map(|slot| sent_block(&types, slot, [slot as u8 - 1; 32], [slot as u8; 32])).collect();
+    let single = |slot: u64, root: &[u8; 32], seat: usize| synthetic::single(&network, slot, root, seat, 900 - seat as u64);
+
+    let one = &blocks_sent[0];
+    for seat in 0..12 {
+        client.on_message(1, &subnet(seat), &single(41, &one.root, seat), at(41));
+    }
+    client.on_message(1, &blocks, &one.bytes, at(41));
+    for seat in 11..21 {
+        client.on_message(1, &subnet(seat), &single(41, &one.root, seat), at(41));
+    }
+    assert!(client.take_heads().is_empty());
+    for seat in 21..30 {
+        client.on_message(1, &subnet(seat), &single(41, &one.root, seat), at(41));
+    }
+    assert!(client.take_heads() == [HeadEvent::Confirmed(head(40, 41, one.root, 22))]);
+    client.on_message(1, &votes, &synthetic::vote(&network, 41, &one.root, 0, 8), at(41));
+
+    let two = &blocks_sent[1];
+    client.on_message(1, &blocks, &two.bytes, at(42));
+    for seat in 0..22 {
+        let told = if seat == 3 { single(42, &[9; 32], seat) } else { single(42, &two.root, seat) };
+        let mut renamed = told.clone();
+        renamed[8..40].copy_from_slice(&two.root);
+        client.on_message(1, &subnet(seat), &renamed, at(42));
+    }
+    assert!(client.take_heads().is_empty() && client.tally.false_votes == 1);
+    client.on_message(1, &subnet(29), &single(42, &two.root, 29), at(42));
+    assert!(client.take_heads() == [HeadEvent::Confirmed(head(41, 42, two.root, 22))]);
+    assert!(client.tally.single_heads == 2 && client.tally.vote_heads == 0);
+    assert!(client.on_message(1, &subnet(0), &single(42, &two.root, 0)[1..], at(42)) == Validation::Reject);
+
+    for sent in &blocks_sent[2..] {
+        let slot = light::number(&sent.bytes[100..108]);
+        client.on_message(1, &blocks, &sent.bytes, at(slot));
+        for part in 0..4 {
+            client.on_message(1, &votes, &synthetic::vote(&network, slot, &sent.root, part, 8), at(slot));
+        }
+        assert!(client.take_heads() == [HeadEvent::Confirmed(head(slot as u8 - 1, slot, sent.root, 24))]);
+    }
+}
+
 #[test]
 fn a_block_is_the_head_in_its_own_slot_once_two_thirds_have_voted() {
     let network = synthetic::network();
     let types = Types::new(MINIMAL_PRESET, Fork::Gloas);
-    let (bootstrap, checkpoint) = synthetic::bootstrap(&types, 16, 1);
-    let at = |slot: u64| Now { mono_ms: 1_000_000 + 12_000 * slot, wall_ms: network.slot_start_ms(slot) + 6_000 };
-    let settings = Settings { network: network.clone(), checkpoints: vec![checkpoint], bootnodes: Vec::new(), target_peers: 0, payloads: true, discovery: false };
-    let mut client = LightClient::new(settings, &[4; 32], at(41)).unwrap();
-    client.follower.on_bootstrap(&light::bootstrap_of(&network, &types, &bootstrap).unwrap()).unwrap();
-    let first = synthetic::update(&network, &types, &synthetic::plan(40, 24));
-    client.follower.on_update(&light::update_of(&network, &types, &first.update).unwrap(), 41).unwrap();
-    let topic = |name: &[u8]| wire::topic(network.digest_at(5), name);
+    let mut client = client_at_40(&network, &types);
     let (blocks, votes) = (topic(b"beacon_block"), topic(b"sync_committee_contribution_and_proof"));
     let payload = |hash: [u8; 32]| Some(Execution { hash, header: Vec::new(), body: Vec::new(), access_list: Vec::new() });
     let one = sent_block(&types, 41, [40; 32], [41; 32]);
@@ -541,7 +605,6 @@ fn a_block_is_the_head_in_its_own_slot_once_two_thirds_have_voted() {
     assert!(client.take_heads().is_empty() && client.tally.vote_heads == 0);
     client.on_message(1, &votes, &vote(41, &one.root, 3, 1), at(41));
     client.on_stream(1, &[], at(41));
-    let head = |hash: u8, slot: u64, beacon_root: [u8; 32], signers: u16| Confirmed { hash: [hash; 32], slot, beacon_root, signers };
     assert!(client.take_heads() == [HeadEvent::Confirmed(head(40, 41, one.root, 22))]);
     client.on_execution(41, payload([41; 32]));
     client.on_stream(1, &[], at(41));

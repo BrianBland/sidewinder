@@ -6,6 +6,7 @@ pub mod execution;
 pub mod follow;
 pub mod hash;
 pub mod light;
+pub mod roll;
 pub mod rules;
 pub mod schema;
 pub mod signature;

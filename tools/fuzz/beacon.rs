@@ -6,6 +6,7 @@ use beacon::config::{Fork, Network, MAINNET_PRESET, MINIMAL_PRESET};
 use beacon::follow::{Follower, Need, Notice, Refusal};
 use beacon::hash::{branch_root, hash_pair};
 use beacon::light::{self, Bootstrap, Committee, Update};
+use beacon::roll::{point_of, single_of, Roll, Singles};
 use beacon::rules::Fault;
 use beacon::schema::{Kind, Schema, Span, TypeId};
 use beacon::signature::aggregate_holds;
@@ -747,6 +748,46 @@ fn voted(follower: &Follower, slot: u64, salt: u8, choices: [u8; 4]) -> Option<U
     votes.update(network, &light::header_of(network, types, &made.header)?)
 }
 
+fn singly_voted(follower: &Follower, slot: u64, salt: u8, choices: [u8; 4]) -> Option<Update> {
+    let (network, types) = (synthetic_network(), types_for(0, 7));
+    let made = make_header(types, slot, salt, None);
+    let seated = follower.seated_at(slot + 1)?;
+    let known = synthetic::single(network, slot, &made.root, 0, 0);
+    if seated.keys.is_empty() || !aggregate_holds(&seated.keys[..1], &message_of(network, slot, &made.root), &single_of(&known)?.signature) {
+        return None;
+    }
+    let mut roll = Roll::new(seated);
+    let mut lesson = Singles::new(network, slot, &made.root);
+    let mut singles = Singles::new(network, slot, &made.root);
+    let taught = u32::from_le_bytes(choices);
+    let bent = taught.rotate_right(13) & taught.rotate_left(7);
+    let mut honest = 0;
+    let mut liars = Vec::new();
+    for seat in 0..synthetic::SIZE {
+        let single = single_of(&synthetic::single(network, slot, &made.root, seat, 7 * seat as u64)).expect("a single vote");
+        let point = point_of(&single.signature).expect("a signature");
+        if taught >> seat & 1 == 1 {
+            assert_eq!(roll.name(&lesson, single.validator, &point), Some(seat), "a key was given to another validator");
+            assert!(roll.name(&lesson, single.validator + 1, &point).is_none(), "one key for two validators");
+            assert!(lesson.take(&roll, seat, point, 0));
+            let lies = bent >> seat & 1 == 1;
+            let told = if lies { point_of(&single_of(&synthetic::single(network, slot, &[seat as u8; 32], seat, 0))?.signature)? } else { point };
+            assert!(singles.take(&roll, roll.member(single.validator).expect("a named validator"), told, seat as u64));
+            if lies { liars.push(seat as u64) } else { honest += 1 }
+        }
+    }
+    assert!(lesson.weed(&roll).is_empty(), "true votes were weeded out");
+    if singles.signers() > 0 {
+        assert_eq!(singles.weed(&roll), liars, "the wrong votes were weeded out");
+    }
+    assert_eq!(singles.signers(), honest);
+    if honest == 0 { None } else { Some(singles.update(&roll, &light::header_of(network, types, &made.header)?)) }
+}
+
+fn message_of(network: &Network, slot: u64, root: &[u8; 32]) -> [u8; 32] {
+    hash_pair(root, &network.domain([7, 0, 0, 0], network.version_at(network.epoch_of(slot))))
+}
+
 pub fn light_client(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let mut take = Take(input);
@@ -835,10 +876,11 @@ pub fn light_client(input: &[u8]) -> u64 {
         let extra = take.byte();
         let mut_op = take.byte();
 
-        let by_votes = (cmd & 15) == 14;
+        let by_votes = matches!(cmd & 15, 13 | 14);
         let (update, now) = if by_votes {
             let slot = cur_slot + 1 + (a_delta % 72);
-            let Some(update) = voted(&follower, slot, if cmd & 64 == 0 { salt0 } else { salt0.wrapping_add(1) }, [f_delta as u8, s_delta as u8, extra, mut_op]) else { continue };
+            let votes = if cmd & 15 == 13 { singly_voted } else { voted };
+            let Some(update) = votes(&follower, slot, if cmd & 64 == 0 { salt0 } else { salt0.wrapping_add(1) }, [f_delta as u8, s_delta as u8, extra, mut_op]) else { continue };
             (update, slot + 1)
         } else if (cmd & 15) == 15 && !history.is_empty() {
             let picked = history[(a_delta as usize) % history.len()].clone();
@@ -981,6 +1023,9 @@ pub fn light_client_seeds() -> Vec<Vec<u8>> {
         14, 5, 0xc8, 8, 0xd5, 0,
         78, 36, 8, 0xe8, 8, 0xb8,
         78, 0, 8, 8, 8, 8,
+        13, 3, 0xff, 0xff, 0x7f, 0xff,
+        77, 9, 0xff, 0xef, 0xff, 0x3f,
+        13, 1, 0x35, 0xf2, 0xff, 0xff,
     ]);
     seeds
 }

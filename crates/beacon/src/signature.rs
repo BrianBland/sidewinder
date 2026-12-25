@@ -6,6 +6,7 @@ use bls12_381::fp::fp_mul;
 use bls12_381::fp::fp_to_be_bytes;
 use bls12_381::fp::Fp;
 use bls12_381::fp::FP_ZERO;
+use bls12_381::fp12::Fp12;
 use bls12_381::fp2::Fp2;
 use bls12_381::g1::g1_add_affine;
 use bls12_381::g1::g1_affine_from_compressed;
@@ -24,6 +25,8 @@ use bls12_381::g2::g2_to_affine;
 use bls12_381::g2::G2Affine;
 use bls12_381::g2::G2_INFINITY;
 use bls12_381::map::map_fp2_to_g2;
+use bls12_381::pairing::final_exponentiation;
+use bls12_381::pairing::miller_loop;
 use bls12_381::pairing::pairing_product_is_one;
 
 use crate::hash::hash_bytes;
@@ -125,11 +128,18 @@ pub fn joined(signatures: &[[u8; 96]]) -> Option<[u8; 96]> {
 }
 
 pub fn aggregate_holds(keys: &[G1Affine], message: &[u8], signature: &[u8; 96]) -> bool {
-    let signed = match g2_affine_from_compressed(signature) {
-        Some(point) => point,
-        None => return false,
-    };
-    if signed.infinity || !g2_affine_in_subgroup(&signed) {
+    match g2_affine_from_compressed(signature) {
+        Some(signed) => holds(keys, &hash_to_curve(message), &signed),
+        None => false,
+    }
+}
+
+pub fn paired(key: &G1Affine, point: &G2Affine) -> Fp12 {
+    final_exponentiation(&miller_loop(&[*key], &[*point]))
+}
+
+pub fn holds(keys: &[G1Affine], message: &G2Affine, signed: &G2Affine) -> bool {
+    if signed.infinity || !g2_affine_in_subgroup(signed) {
         return false;
     }
     let mut total = G1_INFINITY;
@@ -142,6 +152,6 @@ pub fn aggregate_holds(keys: &[G1Affine], message: &[u8], signature: &[u8; 96]) 
         return false;
     }
     let left = [g1_to_affine(&total), g1_affine_neg(&G1_GENERATOR)];
-    let right = [hash_to_curve(message), signed];
+    let right = [*message, *signed];
     pairing_product_is_one(left.as_slice(), right.as_slice())
 }

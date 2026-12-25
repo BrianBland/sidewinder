@@ -125,6 +125,16 @@ pub fn vote(network: &Network, slot: u64, root: &[u8; 32], part: usize, count: u
     out
 }
 
+pub fn single(network: &Network, slot: u64, root: &[u8; 32], seat: usize, validator: u64) -> Vec<u8> {
+    let version = network.version_at(network.epoch_of(slot));
+    let message = hash_pair(root, &network.domain([7, 0, 0, 0], version));
+    let mut out = slot.to_le_bytes().to_vec();
+    out.extend_from_slice(root);
+    out.extend_from_slice(&validator.to_le_bytes());
+    out.extend_from_slice(&sign_as(1 + (slot + 1) / 64, seat..seat + 1, &message).1);
+    out
+}
+
 pub fn blank(schema: &Schema, id: TypeId) -> Vec<u8> {
     if let Some(size) = schema.fixed_size(id) {
         return vec![0; size];

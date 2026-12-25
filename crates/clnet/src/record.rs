@@ -8,6 +8,7 @@ pub const NEXT_FORK_KEY: &[u8] = b"nfd";
 pub const CUSTODY_KEY: &[u8] = b"cgc";
 pub const ATTESTATION_KEY: &[u8] = b"attnets";
 pub const SYNC_KEY: &[u8] = b"syncnets";
+pub const ALL_SYNC_NETS: u8 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpStack {
@@ -86,6 +87,13 @@ pub fn weight(record: &Enr) -> u64 {
             total
         }
         None => 0,
+    }
+}
+
+pub fn sync_nets(record: &Enr) -> u8 {
+    match record.get_bytes(SYNC_KEY) {
+        Some(value) if value.len() == 1 => value[0] & ALL_SYNC_NETS,
+        _ => 0,
     }
 }
 

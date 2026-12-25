@@ -13,10 +13,12 @@ use crate::node::Verdict;
 use crate::node::Now;
 use crate::reactor::Reactor;
 use crate::record;
+use crate::record::BeaconChain;
 use crate::record::Chain;
 use crate::swarm::full_backoff_ms;
 use crate::swarm::full_dialing_paused;
 use crate::swarm::DialBudget;
+use crate::swarm::Swarm;
 use multiaddr::PeerId;
 use payload::Version;
 
@@ -704,4 +706,44 @@ fn one_address_range_cannot_fill_the_table_or_the_seats() {
         knock += 1;
     }
     assert!(seated <= 25);
+}
+
+#[test]
+fn a_node_that_lacks_carriers_of_a_sync_net_dials_them_beyond_its_target() {
+    let beacon = BeaconChain { fork_id: [7; 16], next_digest: [0; 4], custody: 0 };
+    let mut limits = test_config(&secret(1)).limits();
+    limits.chain = Chain::Beacon(beacon);
+    limits.target_peers = 2;
+    limits.max_peers = 5;
+    limits.least_per_sync_net = 1;
+    let mut swarm = Swarm::new(limits, &[46; 32]).unwrap();
+    let nets: [u8; 7] = [0, 0, 0, 0, 0b0011, 0b0110, 0b0001];
+    for (index, nets) in nets.iter().enumerate() {
+        let tag = 60 + index as u8;
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        for plain in [&[7; 16][..], &[tag, 1, 1, 1], &[*nets], &[35, 40]] {
+            let mut entry: Vec<u8> = Vec::new();
+            rlp::encode_bytes(&mut entry, plain);
+            entries.push(entry);
+        }
+        let record = discv5::Enr::sign(
+            &secret(tag),
+            1,
+            &[(b"eth2", &entries[0]), (b"ip", &entries[1]), (record::SYNC_KEY, &entries[2]), (b"tcp", &entries[3]), (b"udp", &entries[3])],
+        );
+        assert!(swarm.add_record(&record.unwrap()));
+    }
+    let mut now = Now { mono_ms: 1_000_000, wall_ms: BLOCK_TIMESTAMP * 1000 };
+    let mut dialed: Vec<u8> = Vec::new();
+    for _ in 0..40 {
+        swarm.tick(now);
+        for action in swarm.take_actions() {
+            if let crate::node::Action::Dial { ip, .. } = action {
+                dialed.push(ip[0] - 60);
+            }
+        }
+        now.mono_ms += 100;
+    }
+    assert_eq!(swarm.thin_sync_nets(), 0b1111);
+    assert_eq!(dialed, [4, 5, 6]);
 }

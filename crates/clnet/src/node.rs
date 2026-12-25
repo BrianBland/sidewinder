@@ -126,6 +126,7 @@ impl Config {
             advertise_tcp_port: self.advertise_tcp_port,
             served: &[],
             heavy_first: false,
+            least_per_sync_net: 0,
         }
     }
 }

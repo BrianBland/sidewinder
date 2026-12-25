@@ -12,6 +12,11 @@ use crate::rules;
 use crate::rules::Facts;
 use crate::rules::Fault;
 use crate::rules::Signer;
+use crate::roll::point_of;
+use crate::roll::single_of;
+use crate::roll::Roll;
+use crate::roll::Singles;
+use crate::store::Seated;
 use crate::store::Store;
 use crate::synthetic;
 use crate::synthetic::plan;
@@ -270,6 +275,81 @@ fn a_bent_vote_is_refused() {
     }
     assert!(follower.vote_holds(&vote_of(&network, &synthetic::vote(&network, 63, &root, 0, 8)).unwrap()) == Some(true));
     assert!(follower.vote_holds(&vote_of(&network, &synthetic::vote(&network, 127, &root, 0, 8)).unwrap()).is_none());
+}
+
+fn vote_for(roll: &mut Roll, singles: &mut Singles, bytes: &[u8], from: u64) -> Option<bool> {
+    let single = single_of(bytes).unwrap();
+    let point = point_of(&single.signature).unwrap();
+    let member = match roll.member(single.validator) {
+        Some(member) => member,
+        None => roll.name(singles, single.validator, &point)?,
+    };
+    Some(singles.take(roll, member, point, from))
+}
+
+#[test]
+fn a_roll_learns_from_the_votes_whose_key_is_whose() {
+    let network = synthetic::network();
+    let mut bytes = synthetic::committee(1);
+    for seat in [5, 31] {
+        bytes.copy_within(0..48, 48 * seat);
+    }
+    let committee = light::Committee { bytes, root: [3; 32] };
+    let seated = Seated { keys: committee.keys().unwrap(), committee };
+    let root = [8; 32];
+    let mut roll = Roll::new(&seated);
+    let mut singles = Singles::new(&network, 41, &root);
+    let validator = |seat: usize| 2_000 - 37 * seat as u64;
+    let vote = |seat: usize, validator: u64| synthetic::single(&network, 41, &root, seat, validator);
+    assert!(vote_for(&mut roll, &mut singles, &synthetic::single(&network, 41, &[9; 32], 0, 1), 0).is_none());
+    for seat in (1..31).rev().filter(|seat| *seat != 5) {
+        assert!(vote_for(&mut roll, &mut singles, &vote(seat, validator(seat)), 0) == Some(true));
+        assert!(vote_for(&mut roll, &mut singles, &vote(seat, 5_000), 0).is_none());
+    }
+    assert!(singles.signers() == 29 && roll.named() == 29 && roll.member(2_000).is_none());
+    assert!(vote_for(&mut roll, &mut singles, &vote(0, 2_000), 0) == Some(true));
+    assert!(vote_for(&mut roll, &mut singles, &vote(0, 2_000), 0) == Some(true));
+    assert!(singles.signers() == 32 && roll.named() == 30 && singles.weed(&roll).is_empty());
+    for seat in 1..5 {
+        assert!(roll.member(validator(seat)) == Some(seat));
+    }
+    let (_, types) = forms();
+    let header = light::header_of(&network, &types, &synthetic::header(&types, 41, 1, None).header).unwrap();
+    let update = singles.update(&roll, &header);
+    assert!(update.bits == [255; 4] && update.signature_slot == 42);
+    let message = crate::hash::hash_pair(&root, &network.domain([7, 0, 0, 0], network.version_at(5)));
+    assert!(crate::signature::aggregate_holds(&seated.keys, &message, &update.signature));
+}
+
+#[test]
+fn single_votes_confirm_a_block_whatever_a_few_of_them_say() {
+    let (network, types, mut follower) = follower(&[(16, 1)]);
+    give(&mut follower, &types, &plan(40, 24), 41).unwrap();
+    let mut roll = Roll::new(follower.seated_at(42).unwrap());
+    let before = [1; 32];
+    let mut learnt = Singles::new(&network, 40, &before);
+    for seat in 0..32 {
+        assert!(vote_for(&mut roll, &mut learnt, &synthetic::single(&network, 40, &before, seat, 70 + seat as u64), 0) == Some(true));
+    }
+    let block = synthetic::header(&types, 41, 1, None);
+    let header = light::header_of(&network, &types, &block.header).unwrap();
+    let mut singles = Singles::new(&network, 41, &block.root);
+    for seat in 0..24 {
+        let mut bytes = synthetic::single(&network, 41, &block.root, seat, 70 + seat as u64);
+        if seat == 7 || seat == 9 {
+            bytes = synthetic::single(&network, 41, &[2; 32], seat, 70 + seat as u64);
+        }
+        assert!(vote_for(&mut roll, &mut singles, &bytes, 100 + seat as u64) == Some(true));
+    }
+    assert!(singles.signers() == 24 && singles.weed(&roll) == [107, 109] && singles.signers() == 22);
+    let late = synthetic::single(&network, 41, &[2; 32], 30, 100);
+    assert!(vote_for(&mut roll, &mut singles, &late, 0) == Some(false) && singles.signers() == 22);
+    let update = singles.update(&roll, &header);
+    match follower.on_update(&update, 42).unwrap().as_slice() {
+        [Notice::Head(head)] => assert!(head.slot == 41 && head.beacon_root == block.root && head.signers == 22),
+        other => panic!("{other:?}"),
+    }
+    assert!(roll.is_of(follower.seated_at(42).unwrap()) && !roll.is_of(follower.seated_at(64).unwrap()));
 }
 
 #[test]

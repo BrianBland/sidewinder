@@ -58,6 +58,7 @@ pub struct Limits {
     pub advertise_tcp_port: Option<u16>,
     pub served: &'static [&'static [u8]],
     pub heavy_first: bool,
+    pub least_per_sync_net: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +199,7 @@ struct Candidate {
     active: bool,
     queried: bool,
     weight: u64,
+    sync_nets: u8,
 }
 
 pub trait Machine {
@@ -577,6 +579,7 @@ impl Swarm {
                     self.candidates[index].ip = found.ip;
                     self.candidates[index].port = found.port;
                     self.candidates[index].weight = record::weight(enr);
+                    self.candidates[index].sync_nets = record::sync_nets(enr);
                     self.candidates[index].record = Some(enr.clone());
                 }
                 false
@@ -600,6 +603,7 @@ impl Swarm {
                     active: false,
                     queried: false,
                     weight: record::weight(enr),
+                    sync_nets: record::sync_nets(enr),
                 };
                 if place < self.candidates.len() {
                     self.candidate_ids.remove(&self.candidates[place].node_id);
@@ -629,6 +633,7 @@ impl Swarm {
             active: false,
             queried: true,
             weight: 0,
+            sync_nets: 0,
         });
         self.stats.candidates += 1;
     }
@@ -834,24 +839,49 @@ impl Swarm {
             self.limits.full_high_water,
             self.limits.full_low_water,
         );
-        if self.limits.heavy_first {
-            dialing = self.dial_round(dialing, HEAVY_WEIGHT, now);
+        let thin = self.thin_sync_nets();
+        if thin != 0 {
+            dialing = self.dial_round(dialing, 0, thin, now);
         }
-        self.dial_round(dialing, 0, now);
+        if self.limits.heavy_first {
+            dialing = self.dial_round(dialing, HEAVY_WEIGHT, 0, now);
+        }
+        self.dial_round(dialing, 0, 0, now);
     }
 
-    fn dial_round(&mut self, before: usize, least: u64, now: Now) -> usize {
+    pub fn thin_sync_nets(&self) -> u8 {
+        let mut carriers = [0usize; 4];
+        for peer in self.peers.iter() {
+            let nets = match peer.candidate {
+                Some(index) if peer.state == PeerState::Established => self.candidates[index].sync_nets,
+                _ => 0,
+            };
+            for net in 0..4 {
+                carriers[net] += (nets >> net & 1) as usize;
+            }
+        }
+        let mut thin: u8 = 0;
+        for net in 0..4 {
+            if carriers[net] < self.limits.least_per_sync_net {
+                thin |= 1 << net;
+            }
+        }
+        thin
+    }
+
+    fn dial_round(&mut self, before: usize, least: u64, sync_nets: u8, now: Now) -> usize {
         let mut dialing = before;
         let burst = self.limits.max_dials as u64;
         let mut index: usize = 0;
         while index < self.candidates.len() {
             let dialed = self.peers.len() - self.inbound_count();
-            let enough = self.peers.len() >= self.limits.target_peers && dialed >= self.limits.target_peers / 2;
+            let enough = sync_nets == 0 && self.peers.len() >= self.limits.target_peers && dialed >= self.limits.target_peers / 2;
             if dialing >= self.limits.max_dials || enough || self.peers.len() >= self.limits.max_peers {
                 return dialing;
             }
             let eligible = !self.candidates[index].active
                 && self.candidates[index].weight >= least
+                && (sync_nets == 0 || self.candidates[index].sync_nets & sync_nets != 0)
                 && self.candidates[index].next_dial_ms <= now.mono_ms
                 && !(self.full_paused && self.candidates[index].full > 0)
                 && (self.candidates[index].record.is_none() || self.peers_near(self.candidates[index].ip) < MAX_PEERS_PER_RANGE);
