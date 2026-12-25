@@ -284,3 +284,34 @@ fn a_fork_drops_old_sidecars() {
     door.follow(&mut state, Step { law: law(), height: 1, finalized: 0, included: Vec::new(), touched: Vec::new(), returned: Vec::new() });
     assert!(door.all().len() == 1 && door.status().blobs == 0 && door.status().dropped == 2);
 }
+
+#[test]
+fn every_blob_of_a_transaction_is_proved_in_both_forms() {
+    let mut before = law();
+    before.spec = evm::Spec::prague();
+    before.cell_proofs = false;
+    for (rules, cells) in [(before, false), (law(), true)] {
+        let door = open(rules);
+        let mut state = state(0);
+        let parts = [3u8, 4, 5].map(|seed| blob_tx(1, 0, seed, cells));
+        let mut fields = Fields::plain(0);
+        fields.kind = 3;
+        fields.blobs = parts.iter().map(|part| kzg::kzg_to_versioned_hash(&part.commitment)).collect();
+        let plain = signed(1, &fields);
+        let commitments = [0, 1, 2].map(|at| parts[at].commitment);
+        let version = if cells { Some(1) } else { None };
+        let each = parts[0].proofs.len();
+        for bent in 0..3 {
+            let blobs = [0, 1, 2].map(|at| if at == bent { blob_of(9) } else { parts[at].blob.clone() });
+            let proofs: Vec<[u8; 48]> = parts.iter().flat_map(|part| part.proofs.iter().copied()).collect();
+            assert!(door.submit(&mut state, wrap(plain.as_slice(), version, &blobs, &commitments, proofs.as_slice())).err() == Some(Refusal::SidecarProof), "blob {bent}");
+            let blobs = [0, 1, 2].map(|at| parts[at].blob.clone());
+            let mut proofs = proofs;
+            proofs[bent * each + each - 1] = commitments[bent];
+            assert!(door.submit(&mut state, wrap(plain.as_slice(), version, &blobs, &commitments, proofs.as_slice())).err() == Some(Refusal::SidecarProof), "proof {bent}");
+        }
+        let proofs: Vec<[u8; 48]> = parts.iter().flat_map(|part| part.proofs.iter().copied()).collect();
+        let blobs = [0, 1, 2].map(|at| parts[at].blob.clone());
+        assert!(door.submit(&mut state, wrap(plain.as_slice(), version, &blobs, &commitments, proofs.as_slice())).is_ok());
+    }
+}
