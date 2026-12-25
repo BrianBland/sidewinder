@@ -17,12 +17,15 @@ use beacon::hash::same_bytes;
 use beacon::light;
 use beacon::light::Header;
 use beacon::light::Update;
+use beacon::rules;
 use beacon::rules::Fault;
 use beacon::types::Types;
 use beacon::types::BODY_PAYLOAD;
 use beacon::types::BODY_REQUESTS;
 use beacon::types::BODY_SYNC_AGGREGATE;
 use beacon::types::COLUMNS;
+use beacon::votes;
+use beacon::votes::Votes;
 use clnet::connection::ConnEvent;
 use clnet::record::BeaconChain;
 use clnet::record::Chain;
@@ -71,6 +74,7 @@ const TOPIC_BLOCK: &[u8] = b"beacon_block";
 const TOPIC_PAYLOAD: &[u8] = b"execution_payload";
 const TOPIC_FINALITY: &[u8] = b"light_client_finality_update";
 const TOPIC_OPTIMISTIC: &[u8] = b"light_client_optimistic_update";
+const TOPIC_VOTES: &[u8] = b"sync_committee_contribution_and_proof";
 
 #[derive(Clone)]
 pub struct Settings {
@@ -102,6 +106,7 @@ enum TopicKind {
     Payload,
     Finality,
     Optimistic,
+    Votes,
 }
 
 struct Topic {
@@ -154,7 +159,9 @@ struct KnownBlock {
     root: [u8; 32],
     slot: u64,
     header: Header,
+    offered: Option<[u8; 32]>,
     commitments: Vec<u8>,
+    votes: Votes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +173,7 @@ pub struct Tally {
     pub bad_payloads: u64,
     pub block_heads: u64,
     pub polled_heads: u64,
+    pub vote_heads: u64,
     pub requests_in: u64,
     pub asks: u64,
     pub asks_failed: u64,
@@ -175,7 +183,7 @@ pub struct Tally {
 
 pub struct LightClient {
     network: Network,
-    follower: Follower,
+    pub(crate) follower: Follower,
     swarm: Swarm,
     forms: Vec<Types>,
     assembler: Option<Assembler>,
@@ -184,6 +192,7 @@ pub struct LightClient {
     topics: Vec<Topic>,
     known: Vec<KnownBlock>,
     seen_payloads: Vec<(u64, [u8; 32])>,
+    revealed: Option<[u8; 32]>,
     heads: Vec<HeadEvent>,
     notes: Vec<Note>,
     job: Option<Job>,
@@ -285,6 +294,7 @@ impl LightClient {
             topics: Vec::new(),
             known: Vec::new(),
             seen_payloads: Vec::new(),
+            revealed: None,
             heads: Vec::new(),
             notes: Vec::new(),
             job: None,
@@ -305,6 +315,7 @@ impl LightClient {
                 bad_payloads: 0,
                 block_heads: 0,
                 polled_heads: 0,
+                vote_heads: 0,
                 requests_in: 0,
                 asks: 0,
                 asks_failed: 0,
@@ -368,10 +379,11 @@ impl LightClient {
     fn follow_topics(&mut self, epoch: u64, now: Now) {
         let digest = self.network.digest_at(epoch);
         let fork = self.network.fork_at(epoch);
-        let names: [(&[u8], TopicKind); 4] = [
+        let names: [(&[u8], TopicKind); 5] = [
             (TOPIC_FINALITY, TopicKind::Finality),
             (TOPIC_OPTIMISTIC, TopicKind::Optimistic),
             (TOPIC_BLOCK, TopicKind::Block),
+            (TOPIC_VOTES, TopicKind::Votes),
             (TOPIC_PAYLOAD, TopicKind::Payload),
         ];
         let mut index: usize = 0;
@@ -932,10 +944,14 @@ impl LightClient {
     }
 
     fn take_update(&mut self, conn: u64, update: &Update, now: Now) -> Validation {
+        self.take_update_by(conn, update, self.latest_slot(now), now)
+    }
+
+    fn take_update_by(&mut self, conn: u64, update: &Update, slot: u64, now: Now) -> Validation {
         if self.follower.is_stale(update) {
             return Validation::Ignore;
         }
-        match self.follower.on_update(update, self.latest_slot(now)) {
+        match self.follower.on_update(update, slot) {
             Ok(notices) => {
                 self.announce(notices.as_slice(), now);
                 Validation::Accept
@@ -994,10 +1010,13 @@ impl LightClient {
         if self.network.fork_of_slot(header.beacon.slot) != fork {
             return None;
         }
-        let commitments = columns::commitments_of(types, blocks::body_of(types, block)?)?;
+        let body = blocks::body_of(types, block)?;
+        let commitments = columns::commitments_of(types, body)?;
+        let offered = columns::offered_hash(types, body);
         let mut copy: Vec<u8> = Vec::with_capacity(block.len());
         copy.extend_from_slice(block);
-        Some((KnownBlock { root: header.beacon.root, slot: header.beacon.slot, header: header, commitments: commitments }, copy))
+        let (root, slot) = (header.beacon.root, header.beacon.slot);
+        Some((KnownBlock { root: root, slot: slot, header: header, offered: offered, commitments: commitments, votes: Votes::new() }, copy))
     }
 
     fn known_block(&self, root: &[u8; 32]) -> Option<usize> {
@@ -1067,6 +1086,68 @@ impl LightClient {
         Validation::Ignore
     }
 
+    fn on_vote(&mut self, conn: u64, plain: &[u8], now: Now) -> Validation {
+        let vote = match votes::vote_of(&self.network, plain) {
+            Some(vote) => vote,
+            None => return Validation::Reject,
+        };
+        let present = self.latest_slot(now);
+        if vote.slot > present || vote.slot + 1 < present {
+            return Validation::Ignore;
+        }
+        let at = match self.known_block(&vote.root) {
+            Some(at) => at,
+            None => return Validation::Ignore,
+        };
+        let block = &self.known[at];
+        let settled = match self.follower.head() {
+            Some(head) => block.slot <= head.slot,
+            None => false,
+        };
+        if settled || vote.slot < block.slot || !block.votes.improves(&vote) {
+            return Validation::Ignore;
+        }
+        match self.follower.vote_holds(&vote) {
+            Some(true) => {}
+            Some(false) => {
+                self.blame(conn, "a vote that nobody signed", now);
+                return Validation::Reject;
+            }
+            None => return Validation::Ignore,
+        }
+        let block = &mut self.known[at];
+        let next_slot = vote.slot + 1;
+        block.votes.take(vote);
+        if rules::is_strong(block.votes.signers(), self.network.preset.committee_size as u64) {
+            if let Some(update) = block.votes.update(&self.network, &block.header) {
+                if self.take_update_by(conn, &update, next_slot, now) == Validation::Accept {
+                    self.tally.vote_heads += 1;
+                }
+            }
+        }
+        Validation::Ignore
+    }
+
+    fn reveal(&mut self) {
+        let head = match self.follower.head() {
+            Some(head) => head,
+            None => return,
+        };
+        let offered = match self.known_block(&head.beacon_root) {
+            Some(at) => self.known[at].offered,
+            None => return,
+        };
+        if offered.is_none() || offered == self.revealed || self.disputed || self.follower.halted().is_some() {
+            return;
+        }
+        if let Some(hash) = offered {
+            if self.seen_payloads.iter().any(|seen| same_bytes(seen.1.as_slice(), hash.as_slice())) {
+                self.revealed = offered;
+                self.heads.push(HeadEvent::Revealed(Confirmed { hash: hash, ..head }));
+            }
+        }
+    }
+
     fn update_from(&self, fork: Fork, parent: usize, body: &[u8], slot: u64) -> Option<Update> {
         let types = self.form(fork);
         let place = blocks::field_of(types, body, BODY_SYNC_AGGREGATE)?;
@@ -1093,7 +1174,7 @@ impl LightClient {
         })
     }
 
-    fn on_execution(&mut self, slot: u64, read: Option<execution::Execution>) {
+    pub(crate) fn on_execution(&mut self, slot: u64, read: Option<execution::Execution>) {
         let found = match read {
             Some(found) => found,
             None => {
@@ -1175,7 +1256,7 @@ impl LightClient {
         self.swarm.apply_penalties(rpc.events.as_slice(), now);
     }
 
-    fn on_message(&mut self, conn: u64, topic: &[u8], plain: &[u8], now: Now) -> Validation {
+    pub(crate) fn on_message(&mut self, conn: u64, topic: &[u8], plain: &[u8], now: Now) -> Validation {
         let index = match self.topic_of(topic) {
             Some(index) => index,
             None => return Validation::Ignore,
@@ -1184,6 +1265,7 @@ impl LightClient {
         match self.topics[index].kind {
             TopicKind::Block => self.on_gossip_block(conn, fork, plain, now),
             TopicKind::Payload => self.on_gossip_payload(fork, plain, now),
+            TopicKind::Votes => self.on_vote(conn, plain, now),
             TopicKind::Finality => {
                 self.tally.finality_updates += 1;
                 match light::finality_update_of(&self.network, self.form(fork), plain) {
@@ -1550,6 +1632,7 @@ impl Machine for LightClient {
             }
             index += 1;
         }
+        self.reveal();
         self.swarm.route_gossip();
         self.step_job(now);
     }

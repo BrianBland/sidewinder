@@ -725,7 +725,7 @@ impl Runner {
                     self.pursue()?;
                 }
             }
-            Sight::Head(lightclient::HeadEvent::Confirmed(head)) => {
+            Sight::Head(lightclient::HeadEvent::Confirmed(head) | lightclient::HeadEvent::Revealed(head)) => {
                 self.aim.head = Some(head.hash);
                 self.pursue()?;
             }

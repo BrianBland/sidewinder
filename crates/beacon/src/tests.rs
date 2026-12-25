@@ -18,6 +18,8 @@ use crate::synthetic::plan;
 use crate::synthetic::Plan;
 use crate::types::Types;
 use crate::vectors::*;
+use crate::votes::vote_of;
+use crate::votes::Votes;
 
 fn forms() -> (Network, Types) {
     (synthetic::network(), Types::new(MINIMAL_PRESET, Fork::Gloas))
@@ -211,6 +213,63 @@ fn a_bent_update_changes_nothing() {
     assert!(follower.on_update(&update, 42) == Err(Refusal::Fault(Fault::FinalityBranch)));
     assert!(follower.head().is_none() && follower.finalized().is_none() && follower.halted().is_none());
     assert!(give(&mut follower, &types, &good, 42).unwrap().len() == 2);
+}
+
+#[test]
+fn votes_of_two_thirds_confirm_a_block_in_its_own_slot() {
+    let (network, types, mut follower) = follower(&[(16, 1)]);
+    let read = |slot: u64, root: &[u8; 32], part: usize, count: usize| vote_of(&network, &synthetic::vote(&network, slot, root, part, count)).unwrap();
+    let block = synthetic::header(&types, 41, 1, None);
+    assert!(follower.vote_holds(&read(41, &block.root, 0, 8)) == Some(true));
+    give(&mut follower, &types, &plan(40, 24), 41).unwrap();
+    let header = light::header_of(&network, &types, &block.header).unwrap();
+    let mut votes = Votes::new();
+    for (part, count, takes) in [(0, 4, true), (0, 7, true), (0, 7, false), (0, 3, false), (3, 8, true), (1, 6, true)] {
+        let vote = read(41, &block.root, part, count);
+        assert!(votes.improves(&vote) == takes);
+        if takes {
+            assert!(follower.vote_holds(&vote) == Some(true));
+            votes.take(vote);
+        }
+    }
+    assert!(votes.signers() == 21);
+    assert!(follower.on_update(&votes.update(&network, &header).unwrap(), 42) == Err(Refusal::Weak));
+    votes.take(read(41, &block.root, 1, 7));
+    let update = votes.update(&network, &header).unwrap();
+    assert!(update.bits == [127, 127, 0, 255] && follower.on_update(&update, 41) == Err(Refusal::Fault(Fault::Slots)));
+    match follower.on_update(&update, 42).unwrap().as_slice() {
+        [Notice::Head(head)] => assert!(head.slot == 41 && head.beacon_root == block.root && head.hash == block.hash && head.signers == 22),
+        other => panic!("{other:?}"),
+    }
+    assert!(!votes.improves(&read(40, &block.root, 2, 8)) && votes.improves(&read(42, &block.root, 0, 1)));
+    votes.take(read(42, &block.root, 0, 1));
+    assert!(votes.signers() == 1);
+}
+
+#[test]
+fn a_bent_vote_is_refused() {
+    let (network, types, mut follower) = follower(&[(16, 1)]);
+    give(&mut follower, &types, &plan(40, 24), 41).unwrap();
+    let root = [5; 32];
+    let good = synthetic::vote(&network, 41, &root, 2, 8);
+    assert!(follower.vote_holds(&vote_of(&network, &good).unwrap()) == Some(true));
+    for (what, at, change) in [("slot of another period", 8, 361u64 ^ 41), ("root", 16, 1), ("part", 48, 1), ("bits", 56, 1), ("signature", 57 + 95, 1)] {
+        let mut bent = good.clone();
+        for (index, byte) in change.to_le_bytes().iter().enumerate().take(if at == 8 { 8 } else { 1 }) {
+            bent[at + index] ^= byte;
+        }
+        let vote = vote_of(&network, &bent).unwrap();
+        assert!(follower.vote_holds(&vote) != Some(true), "{what}");
+    }
+    let mut outside = good.clone();
+    outside[48] = 4;
+    let mut nobody = good.clone();
+    nobody[56] = 0;
+    for bytes in [&outside, &nobody, &good[..good.len() - 1].to_vec()] {
+        assert!(vote_of(&network, bytes).is_none());
+    }
+    assert!(follower.vote_holds(&vote_of(&network, &synthetic::vote(&network, 63, &root, 0, 8)).unwrap()) == Some(true));
+    assert!(follower.vote_holds(&vote_of(&network, &synthetic::vote(&network, 127, &root, 0, 8)).unwrap()).is_none());
 }
 
 #[test]

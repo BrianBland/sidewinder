@@ -71,7 +71,7 @@ impl Heads {
                     let _ = self.numbers.insert(hash, fields.number);
                 }
             }
-            Event::Sight(Sight::Head(HeadEvent::Confirmed(head))) => {
+            Event::Sight(Sight::Head(HeadEvent::Confirmed(head) | HeadEvent::Revealed(head))) => {
                 let Some(number) = self.numbers.get(&head.hash).copied() else { return };
                 self.confirmed.retain(|known| known.number < number);
                 self.confirmed.push_back(Pivot { number, hash: head.hash });

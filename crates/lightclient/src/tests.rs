@@ -5,8 +5,16 @@ use beacon::config::Network;
 use beacon::config::Scheduled;
 use beacon::config::FAR_FUTURE_EPOCH;
 use beacon::config::MINIMAL_PRESET;
+use beacon::execution::Execution;
+use beacon::follow::Confirmed;
 use beacon::hash::branch_root;
+use beacon::light;
+use beacon::schema::TypeId;
+use beacon::synthetic;
 use beacon::types::Types;
+use beacon::types::BID_BLOCK_HASH;
+use beacon::types::BID_PARENT_HASH;
+use beacon::types::BODY_BID;
 use bls12_381::g1::g1_affine_to_compressed;
 use bls12_381::g1::g1_from_affine;
 use bls12_381::g1::g1_mul_u64;
@@ -18,6 +26,7 @@ use clnet::connection::Keys;
 use clnet::swarm::Action;
 use clnet::swarm::Machine;
 use clnet::swarm::Now;
+use gossipsub::Validation;
 
 use crate::blobs::BlobFault;
 use crate::blobs::Helper;
@@ -473,4 +482,81 @@ fn many_peers_on_another_chain_stop_the_head() {
         calm.turn();
     }
     assert!(!calm.client.is_disputed() && !calm.heads.is_empty());
+}
+
+fn put(types: &Types, bytes: &mut [u8], path: &[(TypeId, usize)], value: &[u8]) {
+    let (mut start, mut end) = (0, bytes.len());
+    for (id, field) in path {
+        let place = types.schema.fields(*id, &bytes[start..end]).unwrap()[*field];
+        (start, end) = (start + place.start, start + place.end);
+    }
+    bytes[start..end].copy_from_slice(value);
+}
+
+struct Sent {
+    bytes: Vec<u8>,
+    root: [u8; 32],
+}
+
+fn sent_block(types: &Types, slot: u64, builds_on: [u8; 32], offers: [u8; 32]) -> Sent {
+    let (whole, block, body) = (types.signed_block.unwrap(), types.block.unwrap(), types.body.unwrap());
+    let mut bytes = synthetic::blank(&types.schema, whole);
+    put(types, &mut bytes, &[(whole, 0), (block, 0)], &slot.to_le_bytes());
+    for (field, value) in [(BID_PARENT_HASH, builds_on), (BID_BLOCK_HASH, offers)] {
+        put(types, &mut bytes, &[(whole, 0), (block, 4), (body, BODY_BID), (types.signed_bid.unwrap(), 0), (types.bid.unwrap(), field)], &value);
+    }
+    let place = types.schema.fields(whole, &bytes).unwrap()[0];
+    let root = types.schema.root(block, place.of(&bytes)).unwrap();
+    Sent { bytes, root }
+}
+
+#[test]
+fn a_block_is_the_head_in_its_own_slot_once_two_thirds_have_voted() {
+    let network = synthetic::network();
+    let types = Types::new(MINIMAL_PRESET, Fork::Gloas);
+    let (bootstrap, checkpoint) = synthetic::bootstrap(&types, 16, 1);
+    let at = |slot: u64| Now { mono_ms: 1_000_000 + 12_000 * slot, wall_ms: network.slot_start_ms(slot) + 6_000 };
+    let settings = Settings { network: network.clone(), checkpoints: vec![checkpoint], bootnodes: Vec::new(), target_peers: 0, payloads: true, discovery: false };
+    let mut client = LightClient::new(settings, &[4; 32], at(41)).unwrap();
+    client.follower.on_bootstrap(&light::bootstrap_of(&network, &types, &bootstrap).unwrap()).unwrap();
+    let first = synthetic::update(&network, &types, &synthetic::plan(40, 24));
+    client.follower.on_update(&light::update_of(&network, &types, &first.update).unwrap(), 41).unwrap();
+    let topic = |name: &[u8]| wire::topic(network.digest_at(5), name);
+    let (blocks, votes) = (topic(b"beacon_block"), topic(b"sync_committee_contribution_and_proof"));
+    let payload = |hash: [u8; 32]| Some(Execution { hash, header: Vec::new(), body: Vec::new(), access_list: Vec::new() });
+    let one = sent_block(&types, 41, [40; 32], [41; 32]);
+    let two = sent_block(&types, 42, [41; 32], [42; 32]);
+    let vote = |slot: u64, root: &[u8; 32], part: usize, count: usize| synthetic::vote(&network, slot, root, part, count);
+
+    assert!(client.on_message(1, &votes, &vote(41, &one.root, 0, 8), at(41)) == Validation::Ignore);
+    client.on_message(1, &blocks, &one.bytes, at(41));
+    assert!(client.on_message(1, &votes, &vote(42, &one.root, 0, 8), at(41)) == Validation::Ignore);
+    let mut forged = vote(41, &one.root, 0, 7);
+    forged[56] = 0xff;
+    assert!(client.on_message(1, &votes, &forged, at(41)) == Validation::Reject);
+    assert!(client.on_message(1, &votes, &forged[1..], at(41)) == Validation::Reject);
+    for (part, count) in [(0, 8), (1, 8), (2, 5)] {
+        client.on_message(1, &votes, &vote(41, &one.root, part, count), at(41));
+    }
+    assert!(client.take_heads().is_empty() && client.tally.vote_heads == 0);
+    client.on_message(1, &votes, &vote(41, &one.root, 3, 1), at(41));
+    client.on_stream(1, &[], at(41));
+    let head = |hash: u8, slot: u64, beacon_root: [u8; 32], signers: u16| Confirmed { hash: [hash; 32], slot, beacon_root, signers };
+    assert!(client.take_heads() == [HeadEvent::Confirmed(head(40, 41, one.root, 22))]);
+    client.on_execution(41, payload([41; 32]));
+    client.on_stream(1, &[], at(41));
+    client.on_stream(1, &[], at(41));
+    let told = client.take_heads();
+    assert!(told.len() == 2 && told[1] == HeadEvent::Revealed(head(41, 41, one.root, 22)));
+
+    client.on_message(1, &blocks, &two.bytes, at(42));
+    client.on_execution(42, payload([42; 32]));
+    client.on_stream(1, &[], at(42));
+    assert!(client.take_heads().len() == 1);
+    for part in 0..4 {
+        client.on_message(1, &votes, &vote(42, &two.root, part, 8), at(42));
+    }
+    client.on_stream(1, &[], at(42));
+    assert!(client.take_heads() == [HeadEvent::Confirmed(head(41, 42, two.root, 24)), HeadEvent::Revealed(head(42, 42, two.root, 24))]);
+    assert!(client.tally.vote_heads == 2);
 }

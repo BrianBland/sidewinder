@@ -19,7 +19,7 @@ use crate::rules::Signer;
 use crate::rules::Step;
 use crate::signature::aggregate_holds;
 
-const DOMAIN_SYNC_COMMITTEE: [u8; 4] = [7, 0, 0, 0];
+pub const DOMAIN_SYNC_COMMITTEE: [u8; 4] = [7, 0, 0, 0];
 
 pub struct Seated {
     pub committee: Committee,

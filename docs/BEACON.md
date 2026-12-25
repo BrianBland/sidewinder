@@ -15,23 +15,24 @@ The service starts from the root of a finalized beacon block, the checkpoint. Ev
 - **Two thirds of a sync committee.** A committee has 512 validators, drawn at random from all, and sits for 256 epochs (27 hours 18 minutes). If two thirds of one, 342, sign together against the rules, they can make this node believe any head, any final block and any next committee, and with the next committee everything that follows. **Nothing is taken from a validator for such a signature: the protocol punishes double votes, not this.** The node executes the blocks itself, so a false head must still be a valid block with a valid state; it cannot create money out of nothing. It can be a chain that nobody else follows.
 - **The checkpoint.** It must come from somebody one trusts. A checkpoint from long ago is weak: those who sat in its committee may have left since and have nothing to lose. consensus-specs calls the time after which this matters the weak subjectivity period; with 33 million ETH at stake it is about 1,566 epochs, 7 days. It must also be a block in the first slot of an epoch: other nodes keep what a light client needs to start only for those. If that slot was empty, the checkpoint before it has to do; `Note::NoBootstrap` says that nobody had it for two minutes. **A checkpoint is good for 1,024 epochs, 4 days and 13 hours, after its block.** The service warns when it starts from an older one (`Note::StaleCheckpoint`), and a program that has a checkpoint built in must ask its user for a newer one from then on. Once it follows the chain, the age of the checkpoint does not matter any more.
 - **Two checkpoints are better than one.** With several, each is followed on its own, and nothing is handed out before all have led to the present. If they lead to different chains, the service stops.
-- **What the head says.** A confirmed head is one slot old at best and can be reorganized. Only a final block is final.
-- **Until Gloas** the execution block of a light client header is the one inside the beacon block. **From Gloas on it is the block that the beacon block builds on**, because the payload of a slot is published after the block. The newest confirmed execution block is then one block behind the newest payload.
+- **What the head says.** A confirmed head can be reorganized. Only a final block is final.
+- **Until Gloas** the execution block of a light client header is the one inside the beacon block. **From Gloas on it is the block that the beacon block builds on**, because the payload of a slot is published after the block. The beacon block names the hash of the payload to come. If that payload has arrived and the beacon block is confirmed, the service hands it out too, as `Revealed`: two thirds have signed for its hash, but not yet for its having come in time. If the validators find that it came late, the next block builds on the one before it, and the head goes back by one block. A consensus client that shows the newest payload has the same uncertainty.
 
 ## When the updates contradict each other
 
 - Two blocks for the same slot, both signed by two thirds; two final blocks for one slot; two committees for one period: a third of the committee has signed both, or two checkpoints belong to different chains. The service does not choose. It reports `Note::Contradiction` with both roots, gives out no head and no final block any more, and stays that way until it is started again with a checkpoint that somebody has looked at. A message only counts as a contradiction when its signature and its proofs hold, so a single peer cannot cause this.
 - Peers say in their Status which block they hold final. When peers in at least three networks (the first two bytes of the address), and more networks than agree, name another block than ours for the same epoch, the service reports `Note::Disputed` and gives out nothing until that ends.
 - An update that is signed by less than two thirds is ignored, always. consensus-specs lets a client that has waited a whole period take the best such update; `Store::force` does it for the test vectors, the service never calls it. If the chain has no two thirds, the head stands still.
-- An update signed for a slot in the future is refused. 500 ms are allowed for clocks that differ.
+- An update signed for a slot in the future is refused, and so is a contribution. 500 ms are allowed for clocks that differ.
 
 ## Heads
 
-Three sources, all through the same check:
+Four sources, all through the same check:
 
-1. The gossip topics `light_client_finality_update` and `light_client_optimistic_update`.
-2. `beacon_block`: each block carries the committee's signature over its parent. Header, state root and signature are in the two blocks, so no light client server is needed.
-3. Requests, when nothing newer came for two slots.
+1. `sync_committee_contribution_and_proof`: the votes of the committee for a block, as they are collected for the next proposer. The committee is split into four parts, and each contribution carries the joint signature of some members of one part. `votes.rs` checks each against the keys of its part, keeps the one with the most signers per part, and as soon as the four together reach two thirds it adds the signatures up and makes the same update that the next block would carry. So a block is confirmed in its own slot: contributions are sent 8 seconds after the slot began, from Gloas on 6 seconds.
+2. The gossip topics `light_client_finality_update` and `light_client_optimistic_update`.
+3. `beacon_block`: each block carries the committee's signature over its parent. Header, state root and signature are in the two blocks, so no light client server is needed.
+4. Requests, when nothing newer came for two slots.
 
 With `payloads`, the execution block is handed out as soon as it arrives (from `beacon_block`, since Gloas from `execution_payload`), before anybody confirmed it. It is rebuilt as an execution header and body, and only passed on if the header has the hash that the payload names.
 
@@ -54,13 +55,25 @@ Nodes delete columns after 4,096 epochs, 18 days.
 | transport | TCP, noise, yamux. **No QUIC**: peers that offer only QUIC are not reached |
 | requests | `status` 1 and 2, `metadata` 1 to 3, `ping`, `goodbye`, `light_client_bootstrap`, `light_client_updates_by_range`, `light_client_finality_update`, `light_client_optimistic_update`, `data_column_sidecars_by_root`, `beacon_blocks_by_root`; SSZ in snappy frames |
 | answers | `status`, `metadata`, `ping`, `goodbye`. Requests for blocks and columns get "resource unavailable" (3): this node keeps none and says so, with `cgc` 0 and an earliest slot of now. consensus-specs allows a node to refuse peers with a `cgc` below 4, and Lighthouse does so about 20 seconds after connecting (goodbye 3). Such peers are left alone for an hour |
-| gossip | mesh 8 (6 to 12), heartbeat 700 ms. Light client updates are passed on once they have been checked. **Blocks and payloads are not passed on**: this node does not have the state it takes to check them, and passing on what it cannot vouch for would get it banned |
+| gossip | mesh 8 (6 to 12), heartbeat 700 ms. Light client updates are passed on once they have been checked. **Blocks, payloads and contributions are not passed on**: this node does not have the state it takes to check them (for a contribution, whether its sender was drawn to collect), and passing on what it cannot vouch for would get it banned |
 
 A peer may make 30 requests in ten seconds. Three wrong answers end the connection, one wrong cell does so at once.
 
 ## Measured
 
-2026-12-24, public internet, no inbound port, two checkpoints (the newest one, and one 300 epochs older), 30 minutes on each network. Every head and final block was compared afterwards with a beacon node: our own for mainnet, a public API for the others.
+2026-12-25, 15 minutes on all three networks at once, public internet, no inbound port, compared afterwards with a public beacon node:
+
+| | mainnet (Fulu) | Sepolia (Gloas) | Hoodi (Gloas) |
+|---|---|---|---|
+| heads that agree | 74 of 74 | 66 of 66 | 72 of 72 |
+| slots with a block, but without a head here | 0 | 0 | 0 |
+| head after the start of its slot, p10 / p50 / p90 | 8.09 / 8.12 / 8.15 s | 6.10 / 6.13 / 6.17 s | 6.12 / 6.15 / 6.19 s |
+| payloads of the slot itself that agree, and that the next block built on | | 65 of 65 | 70 of 70 |
+| such a payload after the start of its slot, p50 / p90 | | 6.13 / 6.21 s | 6.15 / 6.19 s |
+
+The slowest ones, up to 21 s, are the first of each run, when no peer had sent anything yet. The payload itself was there after 1 to 3 seconds; what the head waits for are the contributions.
+
+The day before, without contributions, two checkpoints (the newest one, and one 300 epochs older), 30 minutes on each network. Every head and final block was compared afterwards with a beacon node: our own for mainnet, a public API for the others.
 
 | | mainnet | Sepolia | Hoodi |
 |---|---|---|---|
@@ -71,7 +84,7 @@ A peer may make 30 requests in ten seconds. Three wrong answers end the connecti
 | time from the start to the first head | 8 s | 413 s | 81 s |
 | peers, p50 | 23 | 9 | 14 |
 
-- A head cannot come much sooner than 12 seconds after its slot began: the signatures over a block are in the block after it.
+- Without contributions a head cannot come much sooner than 12 seconds after its slot began: the signatures over a block are in the block after it. Since Gloas it was 24 seconds for the payload of the slot.
 - The start can take minutes where peers are few. In this Sepolia run 2 to 7 peers were connected at a time, and about 35 refused `light_client_bootstrap` or did not answer before both bootstraps were there; two shorter runs took 35 and 206 seconds. Once it follows the chain this does not matter any more.
 - In a shorter run one mainnet slot, 15946400, had no head. 282 of 512 had signed it, less than two thirds; the next slot confirmed both.
 
@@ -98,6 +111,6 @@ A walk of the DHT over ten minutes found this many nodes that can be dialled, by
 ## Tools
 
 - `tools/beacon/run.py census`: walks the DHT and counts what peers offer.
-- `tools/beacon/run.py follow --network mainnet --checkpoint ROOT[,ROOT] --seconds N [--peers N] [--no-payloads] [--blobs LIST --blob-out DIR]`: follows a chain and prints each head (`H`), final block (`F`), payload (`P`), note (`N`) and blob job (`B`).
+- `tools/beacon/run.py follow --network mainnet --checkpoint ROOT[,ROOT] --seconds N [--peers N] [--no-payloads] [--blobs LIST --blob-out DIR]`: follows a chain and prints each head (`H`), the payload of a head's own slot (`R`), final block (`F`), payload (`P`), note (`N`) and blob job (`B`).
 - `tools/beacon/run.py vectors --root DIR [--only KIND]`: runs the consensus-spec vectors and counts them by kind, with those that do not apply and why.
 - `tools/beacon/compare.py --api URL heads LOG`, `pick LIST`, `blobs LIST DIR`: compares a log, or fetched blobs, with a beacon node.

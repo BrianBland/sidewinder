@@ -6,10 +6,12 @@ use beacon::config::{Fork, Network, MAINNET_PRESET, MINIMAL_PRESET};
 use beacon::follow::{Follower, Need, Notice, Refusal};
 use beacon::hash::{branch_root, hash_pair};
 use beacon::light::{self, Bootstrap, Committee, Update};
+use beacon::rules::Fault;
 use beacon::schema::{Kind, Schema, Span, TypeId};
 use beacon::signature::aggregate_holds;
 use beacon::synthetic;
 use beacon::types::Types;
+use beacon::votes::{vote_of, Votes};
 use bls12_381::constants::SCALAR_MODULUS_BE;
 use bls12_381::g1::G1Affine;
 use fuzz_engine::Digest;
@@ -714,6 +716,37 @@ fn mutate_bytes(bytes: &mut [u8], kind: u8, pos_byte: u8) {
     }
 }
 
+fn voted(follower: &Follower, slot: u64, salt: u8, choices: [u8; 4]) -> Option<Update> {
+    let (network, types) = (synthetic_network(), types_for(0, 7));
+    let made = make_header(types, slot, salt, None);
+    let mut votes = Votes::new();
+    let mut signers = 0;
+    for (part, choice) in choices.into_iter().enumerate() {
+        let count = (choice & 15).min(8) as usize;
+        if count == 0 {
+            continue;
+        }
+        let bytes = synthetic::vote(network, slot, &made.root, part, count);
+        let vote = vote_of(network, &bytes).expect("a vote in the right form");
+        if choice & 0x80 != 0 {
+            let mut bent = bytes.clone();
+            let at = 8 + (choice as usize >> 4) * 17 % 145;
+            bent[at] ^= 1 | choice << 1;
+            if let Some(bent) = vote_of(network, &bent) {
+                let same = bent.root == vote.root && bent.part == vote.part && bent.bits == vote.bits && bent.signature == vote.signature;
+                assert!(same || follower.vote_holds(&bent) != Some(true), "a vote nobody signed was taken");
+            }
+        }
+        if follower.vote_holds(&vote) == Some(true) {
+            assert!(votes.improves(&vote));
+            votes.take(vote);
+            signers += count as u64;
+        }
+    }
+    assert_eq!(votes.signers(), signers);
+    votes.update(network, &light::header_of(network, types, &made.header)?)
+}
+
 pub fn light_client(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let mut take = Take(input);
@@ -802,7 +835,12 @@ pub fn light_client(input: &[u8]) -> u64 {
         let extra = take.byte();
         let mut_op = take.byte();
 
-        let (update, now) = if (cmd & 15) == 15 && !history.is_empty() {
+        let by_votes = (cmd & 15) == 14;
+        let (update, now) = if by_votes {
+            let slot = cur_slot + 1 + (a_delta % 72);
+            let Some(update) = voted(&follower, slot, if cmd & 64 == 0 { salt0 } else { salt0.wrapping_add(1) }, [f_delta as u8, s_delta as u8, extra, mut_op]) else { continue };
+            (update, slot + 1)
+        } else if (cmd & 15) == 15 && !history.is_empty() {
             let picked = history[(a_delta as usize) % history.len()].clone();
             let now = cur_slot + 1 + (s_delta % 128);
             (picked, now)
@@ -869,6 +907,7 @@ pub fn light_client(input: &[u8]) -> u64 {
         digest.word(follower.is_stale(&update) as u64);
         model.verify_update(&update, now);
         let result = follower.on_update(&update, now);
+        assert!(!by_votes || result != Err(Refusal::Fault(Fault::Signature)), "votes that hold one by one do not hold together");
         model.check_after(&follower, &result, now);
         if model.halted {
             let extra_boot = make_bootstrap(types, slot0 + 64, salt0).0;
@@ -934,6 +973,14 @@ pub fn light_client_seeds() -> Vec<Vec<u8>> {
         5, 8, 0, 56, 1, 0, 0,
         0, 24, 16, 0, 0, 0,
         0, 60, 12, 0, 0, 0,
+    ]);
+    seeds.push(vec![
+        1, 8, 0, 0,
+        0, 24, 16, 0, 0, 0,
+        14, 5, 0x98, 0xa8, 0, 0xf6,
+        14, 5, 0xc8, 8, 0xd5, 0,
+        78, 36, 8, 0xe8, 8, 0xb8,
+        78, 0, 8, 8, 8, 8,
     ]);
     seeds
 }

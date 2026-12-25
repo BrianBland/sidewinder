@@ -46,6 +46,10 @@ fn say(service: &mut Service, network: &Network, events: Vec<HeadEvent>) {
                 let late = now as i64 - network.slot_start_ms(head.slot) as i64;
                 writeln!(out, "H\t{now}\t{}\t{}\t{}\t{}\t{late}", head.slot, hex(&head.beacon_root), hex(&head.hash), head.signers).unwrap();
             }
+            HeadEvent::Revealed(head) => {
+                let late = now as i64 - network.slot_start_ms(head.slot) as i64;
+                writeln!(out, "R\t{now}\t{}\t{}\t{}\t{}\t{late}", head.slot, hex(&head.beacon_root), hex(&head.hash), head.signers).unwrap();
+            }
             HeadEvent::Finalized(last) => {
                 writeln!(out, "F\t{now}\t{}\t{}\t{}\t{}", last.slot, hex(&last.beacon_root), hex(&last.hash), last.signers).unwrap();
             }

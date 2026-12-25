@@ -27,32 +27,62 @@ def get(api, path):
 def block_at(api, slot):
     header = get(api, f"/eth/v1/beacon/headers/{slot}")
     if header is None:
-        return slot, None, None
+        return slot, None, None, None
     block = get(api, f"/eth/v2/beacon/blocks/{slot}")["data"]["message"]["body"]
     if "execution_payload" in block:
-        execution = block["execution_payload"]["block_hash"]
+        execution = offered = block["execution_payload"]["block_hash"]
     else:
-        execution = block["signed_execution_payload_bid"]["message"]["parent_block_hash"]
-    return slot, header["data"]["root"], execution
+        bid = block["signed_execution_payload_bid"]["message"]
+        execution, offered = bid["parent_block_hash"], bid["block_hash"]
+    return slot, header["data"]["root"], execution, offered
+
+
+def plain(parts):
+    return tuple(None if part is None else part.removeprefix("0x") for part in parts)
+
+
+def delays(name, late):
+    late.sort()
+    print(f"{name} after the start of its slot, ms: " + ", ".join(f"p{part} {late[len(late) * part // 100]}" for part in (10, 50, 90, 99)))
+
+
+def revealed(args, said, late):
+    slots = sorted({slot + ahead for slot in said for ahead in range(5)})
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        truth = {found[0]: plain(found[1:]) for found in pool.map(lambda slot: block_at(args.api, slot), slots)}
+    wrong, kept, left = 0, 0, []
+    for slot, pairs in sorted(said.items()):
+        root, _, offered = truth[slot]
+        if pairs != {(root, offered)}:
+            wrong += 1
+            print(f"payload {slot}: said {sorted(pairs)}, the API says {(root, offered)}")
+        after = next((truth[later] for later in range(slot + 1, slot + 5) if truth[later][0]), None)
+        if after and after[1] == offered:
+            kept += 1
+        elif after:
+            left.append(slot)
+    print(f"payload: {len(said) - wrong} of {len(said)} slots agree, {kept} were built on, {len(left)} were not {left[:12]}")
+    delays("payload", late)
+    return wrong
 
 
 def heads(args):
     lines = [line.rstrip("\n").split("\t") for line in open(args.log)]
-    said = {"H": {}, "F": {}}
-    late = []
+    said = {"H": {}, "F": {}, "R": {}}
+    late = {"H": [], "R": []}
     for line in lines:
         if line[0] in said and len(line) >= 6:
             said[line[0]].setdefault(int(line[2]), set()).add((line[3], line[4]))
-        if line[0] == "H" and int(line[6]) < 60_000:
-            late.append(int(line[6]))
+        if line[0] in late and int(line[6]) < 60_000:
+            late[line[0]].append(int(line[6]))
     slots = sorted(set(said["H"]) | set(said["F"]))
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        truth = {slot: (root, execution) for slot, root, execution in pool.map(lambda slot: block_at(args.api, slot), slots)}
+        truth = {found[0]: plain(found[1:3]) for found in pool.map(lambda slot: block_at(args.api, slot), slots)}
     wrong = 0
     for kind, name in (("H", "head"), ("F", "final")):
         good = 0
         for slot, pairs in sorted(said[kind].items()):
-            right = tuple(None if part is None else part.removeprefix("0x") for part in truth[slot])
+            right = truth[slot]
             if pairs == {right}:
                 good += 1
             else:
@@ -66,8 +96,9 @@ def heads(args):
             real = [slot for slot, header in zip(full, pool.map(lambda slot: get(args.api, f"/eth/v1/beacon/headers/{slot}"), full)) if header]
         missed = [slot for slot in real if slot not in said["H"]]
         print(f"slots with a block from {full[0]} to {last}: {len(real)}, without a head here: {len(missed)} {missed[:12]}")
-        late.sort()
-        print("head after the start of its slot, ms: " + ", ".join(f"p{part} {late[len(late) * part // 100]}" for part in (10, 50, 90, 99)))
+        delays("head", late["H"])
+    if said["R"]:
+        wrong += revealed(args, said["R"], late["R"])
     if args.now:
         point = get(args.api, "/eth/v1/beacon/states/head/finality_checkpoints")["data"]["finalized"]
         print(f"final here: slot {max(said['F'], default=None)}; the API now: epoch {point['epoch']} {point['root']}")

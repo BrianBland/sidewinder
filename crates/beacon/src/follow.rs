@@ -5,6 +5,7 @@ use crate::light::Header;
 use crate::light::Update;
 use crate::rules;
 use crate::rules::Fault;
+use crate::store::Seated;
 use crate::store::Store;
 
 const REMEMBERED: usize = 256;
@@ -275,6 +276,20 @@ impl Follower {
             Some(next) => if period == own + 1 { Some(next.committee.root) } else { None },
             None => None,
         }
+    }
+
+    pub fn seated_at(&self, slot: u64) -> Option<&Seated> {
+        let period = self.network.period_of(slot);
+        for store in self.stores.iter().flatten() {
+            let own = store.period(&self.network);
+            if period == own {
+                return Some(&store.current);
+            }
+            if period == own + 1 && store.next.is_some() {
+                return store.next.as_ref();
+            }
+        }
+        None
     }
 
     fn quarrel(&self, one: &Store, two: &Store) -> Option<Contradiction> {

@@ -6,9 +6,6 @@ use bls12_381::g1::G1_GENERATOR;
 use bls12_381::g2::g2_from_affine;
 use bls12_381::g2::g2_mul_u64;
 use bls12_381::g2::g2_to_affine;
-use bls12_381::fp::fp_is_lexicographically_largest;
-use bls12_381::fp::fp_is_zero;
-use bls12_381::fp::fp_to_be_bytes;
 
 use crate::config::BlobLimit;
 use crate::config::Fork;
@@ -17,8 +14,13 @@ use crate::config::Scheduled;
 use crate::config::MINIMAL_PRESET;
 use crate::hash::hash_pair;
 use crate::light::beacon_of;
+use crate::schema::Kind;
+use crate::schema::Schema;
+use crate::schema::TypeId;
+use crate::signature::compressed;
 use crate::signature::hash_to_curve;
 use crate::types::Types;
+use crate::votes::PARTS;
 
 pub const SIZE: usize = 32;
 
@@ -94,19 +96,59 @@ pub fn committee(tag: u64) -> Vec<u8> {
 }
 
 pub fn sign(tag: u64, count: usize, message: &[u8; 32]) -> (Vec<u8>, [u8; 96]) {
+    sign_as(tag, 0..count, message)
+}
+
+fn sign_as(tag: u64, signers: core::ops::Range<usize>, message: &[u8; 32]) -> (Vec<u8>, [u8; 96]) {
     let mut bits = vec![0u8; SIZE / 8];
     let mut secret: u64 = 0;
-    for index in 0..count {
+    for index in signers {
         bits[index / 8] |= 1 << (index % 8);
         secret += tag * 1000 + index as u64 + 1;
     }
     let point = g2_to_affine(&g2_mul_u64(&g2_from_affine(&hash_to_curve(message)), secret));
-    let mut out = [0u8; 96];
-    out[0..48].copy_from_slice(&fp_to_be_bytes(&point.x.c1));
-    out[48..96].copy_from_slice(&fp_to_be_bytes(&point.x.c0));
-    let leading = if fp_is_zero(&point.y.c1) { &point.y.c0 } else { &point.y.c1 };
-    out[0] |= if fp_is_lexicographically_largest(leading) { 0xa0 } else { 0x80 };
-    (bits, out)
+    (bits, compressed(&point))
+}
+
+pub fn vote(network: &Network, slot: u64, root: &[u8; 32], part: usize, count: usize) -> Vec<u8> {
+    let version = network.version_at(network.epoch_of(slot));
+    let message = hash_pair(root, &network.domain([7, 0, 0, 0], version));
+    let each = SIZE / PARTS;
+    let (bits, signature) = sign_as(1 + (slot + 1) / 64, part * each..part * each + count, &message);
+    let mut out = vec![9u8; 8];
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(root);
+    out.extend_from_slice(&(part as u64).to_le_bytes());
+    out.extend_from_slice(&bits[part * each / 8..(part + 1) * each / 8]);
+    out.extend_from_slice(&signature);
+    out.extend_from_slice(&[0; 192]);
+    out
+}
+
+pub fn blank(schema: &Schema, id: TypeId) -> Vec<u8> {
+    if let Some(size) = schema.fixed_size(id) {
+        return vec![0; size];
+    }
+    match schema.kind(id) {
+        Kind::BitList(_) | Kind::ProgressiveBitList(_) => vec![1],
+        Kind::Container(fields) | Kind::ProgressiveContainer(fields) => {
+            let start: usize = fields.iter().map(|field| schema.fixed_size(*field).unwrap_or(4)).sum();
+            let mut fixed: Vec<u8> = Vec::new();
+            let mut variable: Vec<u8> = Vec::new();
+            for field in fields {
+                let one = blank(schema, *field);
+                if schema.fixed_size(*field).is_some() {
+                    fixed.extend_from_slice(&one);
+                } else {
+                    fixed.extend_from_slice(&((start + variable.len()) as u32).to_le_bytes());
+                    variable.extend_from_slice(&one);
+                }
+            }
+            fixed.extend_from_slice(&variable);
+            fixed
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Clone)]

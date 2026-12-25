@@ -14,6 +14,7 @@ use crate::light::nodes;
 use crate::light::number;
 use crate::schema::Span;
 use crate::types::Types;
+use crate::types::BID_BLOCK_HASH;
 use crate::types::BID_COMMITMENTS;
 use crate::types::BODY_BID;
 use crate::types::BODY_COMMITMENTS;
@@ -137,21 +138,22 @@ pub fn read(network: &Network, types: &Types, bytes: &[u8]) -> Result<Column, Co
     Ok(Column { index: index as usize, slot: slot, block_root: block_root, cells: copy(cells), proofs: copy(proofs), commitments: commitments })
 }
 
+fn offered(types: &Types, body: &[u8], field: usize) -> Option<Span> {
+    let whole = field_of(types, body, BODY_BID)?;
+    let signed = whole.of(body);
+    let offer = types.schema.fields(types.signed_bid?, signed)?[0];
+    let found = types.schema.fields(types.bid?, offer.of(signed))?[field];
+    let start = whole.start + offer.start;
+    Some(Span { start: start + found.start, end: start + found.end })
+}
+
+pub fn offered_hash(types: &Types, body: &[u8]) -> Option<[u8; 32]> {
+    if types.fork.at_least(Fork::Gloas) { Some(array32(offered(types, body, BID_BLOCK_HASH)?.of(body))) } else { None }
+}
+
 pub fn commitments_of(types: &Types, body: &[u8]) -> Option<Vec<u8>> {
-    let whole: Span;
-    let inner: &[u8];
-    if types.fork.at_least(Fork::Gloas) {
-        whole = field_of(types, body, BODY_BID)?;
-        let signed = whole.of(body);
-        let id = types.signed_bid?;
-        let parts = types.schema.fields(id, signed)?;
-        let offer = parts[0].of(signed);
-        let fields = types.schema.fields(types.bid?, offer)?;
-        inner = fields[BID_COMMITMENTS].of(offer);
-    } else {
-        whole = field_of(types, body, BODY_COMMITMENTS)?;
-        inner = whole.of(body);
-    }
+    let place = if types.fork.at_least(Fork::Gloas) { offered(types, body, BID_COMMITMENTS)? } else { field_of(types, body, BODY_COMMITMENTS)? };
+    let inner = place.of(body);
     if inner.len() % COMMITMENT_BYTES == 0 { Some(copy(inner)) } else { None }
 }
 

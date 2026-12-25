@@ -1,6 +1,9 @@
 use bls12_381::fp::fp_add;
 use bls12_381::fp::fp_from_be_bytes;
+use bls12_381::fp::fp_is_lexicographically_largest;
+use bls12_381::fp::fp_is_zero;
 use bls12_381::fp::fp_mul;
+use bls12_381::fp::fp_to_be_bytes;
 use bls12_381::fp::Fp;
 use bls12_381::fp::FP_ZERO;
 use bls12_381::fp2::Fp2;
@@ -19,6 +22,7 @@ use bls12_381::g2::g2_affine_in_subgroup;
 use bls12_381::g2::g2_from_affine;
 use bls12_381::g2::g2_to_affine;
 use bls12_381::g2::G2Affine;
+use bls12_381::g2::G2_INFINITY;
 use bls12_381::map::map_fp2_to_g2;
 use bls12_381::pairing::pairing_product_is_one;
 
@@ -100,6 +104,24 @@ pub fn public_key(bytes: &[u8]) -> Option<G1Affine> {
     }
     let point = g1_affine_from_compressed(&plain)?;
     if point.infinity || !g1_affine_in_subgroup(&point) { None } else { Some(point) }
+}
+
+pub fn compressed(point: &G2Affine) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    out[0..48].copy_from_slice(&fp_to_be_bytes(&point.x.c1));
+    out[48..96].copy_from_slice(&fp_to_be_bytes(&point.x.c0));
+    let leading = if fp_is_zero(&point.y.c1) { &point.y.c0 } else { &point.y.c1 };
+    out[0] |= if fp_is_lexicographically_largest(leading) { 0xa0 } else { 0x80 };
+    out
+}
+
+pub fn joined(signatures: &[[u8; 96]]) -> Option<[u8; 96]> {
+    let mut total = G2_INFINITY;
+    for signature in signatures {
+        total = g2_add_affine(&total, &g2_affine_from_compressed(signature)?);
+    }
+    let sum = g2_to_affine(&total);
+    if sum.infinity { None } else { Some(compressed(&sum)) }
 }
 
 pub fn aggregate_holds(keys: &[G1Affine], message: &[u8], signature: &[u8; 96]) -> bool {

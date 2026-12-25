@@ -12,6 +12,7 @@ pub mod signature;
 pub mod store;
 pub mod synthetic;
 pub mod types;
+pub mod votes;
 
 pub use config::Fork;
 pub use config::ForkId;

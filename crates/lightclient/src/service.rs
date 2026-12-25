@@ -12,6 +12,7 @@ use crate::node::Note;
 pub enum HeadEvent {
     Payload { hash: [u8; 32], header: Vec<u8>, body: Vec<u8>, bal: Vec<u8> },
     Confirmed(Confirmed),
+    Revealed(Confirmed),
     Finalized(Confirmed),
 }
 

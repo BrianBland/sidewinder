@@ -106,8 +106,9 @@ impl Consensus {
                         Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
                     }
                     while let Some(event) = service.poll() {
-                        if let HeadEvent::Confirmed(head) = &event {
-                            crate::halt::say(&format!("I\tconfirmed\tslot={}\t0x{}\tsigners={}", head.slot, hex(&head.hash), head.signers));
+                        if let HeadEvent::Confirmed(head) | HeadEvent::Revealed(head) = &event {
+                            let word = if matches!(event, HeadEvent::Revealed(_)) { "revealed" } else { "confirmed" };
+                            crate::halt::say(&format!("I\t{}\tslot={}\t0x{}\tsigners={}", word, head.slot, hex(&head.hash), head.signers));
                         }
                         tell(Sight::Head(event));
                     }
