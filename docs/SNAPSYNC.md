@@ -13,9 +13,9 @@ A pivot is a block hash the caller trusts. The engine fetches the headers back t
 
 ## What acceptance implies
 
-`snap::range::Verifier::verify(root, origin, leaves, proof)` returning `Ok(outcome)` means, for the trie with that root: `leaves` are exactly its leaves with keys from `origin` up to the last key given, in order, with these values; `outcome.more` is true exactly when the trie has a leaf after the last key. With an empty `proof` the leaves are the whole trie; no leaves and no proof are accepted for the empty root only. The proof is checked by rebuilding the root from the leaves and from the nodes that hang off the two boundary paths, so nothing of a peer's answer is believed that the root does not bind. Nodes in a proof that the check does not need are ignored, as other clients send them. What the hashes of the leaves come to, the case of an empty proof, and that no reply can make the check panic are proved (`docs/PROOFS.md`); that the walk along the two boundary paths misses no leaf is tested, not yet proved: `tools/snapsync/planted.py` plants 51 bugs, 36 in the verifier and the engine (crate `snap`) and 15 in the store's side (crate `import`: manifest, page runs, code records, the checks before a sync counts as done), and each is caught by a test of its crate.
+`snap::range::Verifier::verify(root, origin, leaves, proof)` returning `Ok(outcome)` means, for the trie with that root: `leaves` are exactly its leaves with keys from `origin` up to the last key given, in order, with these values; `outcome.more` is true exactly when the trie has a leaf after the last key. With an empty `proof` the leaves are the whole trie; no leaves and no proof are accepted for the empty root only. The proof is checked by rebuilding the root from the leaves and from the nodes that hang off the two boundary paths, so nothing of a peer's answer is believed that the root does not bind. Nodes in a proof that the check does not need are ignored, as other clients send them. All of this is proved, for every reply and every trie, as long as no two nodes have one Keccak-256 hash, and so is that no reply can make the check panic (`docs/PROOFS.md`). That honest replies with a proof are accepted is tested. `tools/snapsync/planted.py` plants 51 bugs, 36 in the verifier and the engine (crate `snap`) and 15 in the store's side (crate `import`: manifest, page runs, code records, the checks before a sync counts as done), and each is caught by a test of its crate.
 
-Cells come out of the same pass: the hash of every subtrie at the depth `rootd` keeps (`rootd::depth_for`), so the root state is planted from them and no scan of the store follows (`RootState::plant`, `plant_cell`, `plant_accounts`, `plant_storage`). A storage trie is checked against the storage root of its account as stored.
+Cells come out of the same pass, and each is proved to be the node over all leaves below its prefix: the hash of every subtrie at the depth `rootd` keeps (`rootd::depth_for`), so the root state is planted from them and no scan of the store follows (`RootState::plant`, `plant_cell`, `plant_accounts`, `plant_storage`). A storage trie is checked against the storage root of its account as stored.
 
 ## Peers
 
@@ -89,7 +89,7 @@ Serving, measured (the rows of [NET.md](NET.md)): every answer of the checks pro
 ## Open
 
 - Serving: an answer is copied once into its frame; pages do not go to the socket as they are. The state of a block older than 192, or older than the node's start, is not served.
-- No Rattle contract yet states what acceptance implies; crate `snap` is proved safe only.
+- That the cells of several replies are joined right (`Stream::absorb`), and that an honest reply with a proof is always accepted, are tested, not proved.
 - A reorganisation across a used pivot is a fault, not healed.
 - A list that changes storage of an account the store lacks, without changing the account, is refused by `rootd` (`OrphanStorage`); it cannot happen while accounts cannot disappear.
 - A storage trie that spans several replies and is not fetched in parts is hashed twice, once for the proofs and once for its cells.
