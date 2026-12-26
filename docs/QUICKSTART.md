@@ -75,7 +75,7 @@ Nothing else is needed: no consensus client and no second execution client. The 
 ```
 ./sidewinder run --network base-sepolia --datadir DIR --engine-listen 8551 --rpc-listen 8545
 ```
-With `--engine-listen` the node takes its orders from a consensus client such as op-node, as a sequencer or as a validator, and does not look for peers. The client finds the Engine API at `http://127.0.0.1:8551` and signs its calls with the secret in `DIR/jwt.hex`, which the node writes on its first start (`--engine-jwt FILE` names another one). For a client on another machine give an address of this one, `--engine-listen ADDR:8551`, on a network that only the two of them share: the secret keeps others from giving orders, but nothing is encrypted.
+With `--engine-listen` the node takes its orders from a consensus client such as op-node, as a sequencer or as a validator, and does not look for peers. A directory that has followed the chain before goes on from its last block. The client finds the Engine API at `http://127.0.0.1:8551` and signs its calls with the secret in `DIR/jwt.hex`, which the node writes on its first start (`--engine-jwt FILE` names another one). For a client on another machine give an address of this one, `--engine-listen ADDR:8551`, on a network that only the two of them share: the secret keeps others from giving orders, but nothing is encrypted.
 
 Transactions sent to port 8545 are executed as they arrive, on several cores, so that a finished block is always ready: `engine_getPayload` hands out the newest one within a millisecond, best tips first. The flags that change this are in [BUILDER.md](BUILDER.md).
 

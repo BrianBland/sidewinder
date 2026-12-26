@@ -63,6 +63,7 @@ pub struct Entry {
     receipts: Vec<Receipt>,
     tx_hashes: Vec<B256>,
     senders: OnceLock<Vec<Address>>,
+    bodied: bool,
     whole: bool,
     timestamp_millis: Option<u64>,
     beyond: Beyond,
@@ -89,6 +90,7 @@ impl Entry {
             receipts: block.receipts,
             tx_hashes: block.tx_hashes,
             senders: known,
+            bodied: true,
             whole: true,
             timestamp_millis: block.timestamp_millis,
             beyond: Beyond { withdrawals: block.withdrawals, access_list: Vec::new() },
@@ -500,12 +502,13 @@ impl History {
         if let Some(senders) = senders.filter(|senders| senders.len() == transactions.len()) {
             let _ = known.set(senders);
         }
-        let mut entry = Entry { hash, header, transactions, receipts, tx_hashes, senders: known, whole: false, timestamp_millis: None, beyond };
+        let mut entry = Entry { hash, header, transactions, receipts, tx_hashes, senders: known, bodied: false, whole: false, timestamp_millis: None, beyond };
         let (rootless, timestamp) = match types::decode_header(entry.header.as_slice()) {
             Ok(fields) => (fields.transactions_root == coil::EMPTY_STORAGE_ROOT, fields.timestamp),
             Err(_) => return Inserted { removed, added: None, ticket },
         };
-        entry.whole = entry.transactions.len() == entry.tx_hashes.len() && entry.transactions.len() == entry.receipts.len() && rootless == entry.transactions.is_empty();
+        entry.bodied = entry.transactions.len() == entry.tx_hashes.len() && rootless == entry.transactions.is_empty();
+        entry.whole = entry.bodied && entry.transactions.len() == entry.receipts.len();
         entry.timestamp_millis = rpc::timestamp_millis(timestamp, &entry.transactions.iter().take(2).collect::<Vec<&[u8]>>());
         for (index, tx_hash) in entry.tx_hashes.iter().enumerate() {
             self.located.insert(*tx_hash, (number, index as u32));
@@ -592,6 +595,13 @@ impl Held {
         match self {
             Held::Memory(entry) => entry.transactions.len(),
             Held::Disk(place) => place.transactions(),
+        }
+    }
+
+    fn has_body(&self) -> bool {
+        match self {
+            Held::Memory(entry) => entry.bodied,
+            Held::Disk(_) => true,
         }
     }
 
@@ -728,6 +738,13 @@ impl<'a> Chronicle<'a> {
         }
     }
 
+    fn find_body(&self, tag: rpc::BlockTag) -> Result<Option<Held>, Refusal> {
+        match self.find(tag)? {
+            Some(held) if !held.has_body() => pruned(),
+            found => Ok(found),
+        }
+    }
+
     fn find_whole(&self, tag: rpc::BlockTag) -> Result<Option<Held>, Refusal> {
         match self.find(tag)? {
             Some(held) if !held.is_whole() => pruned(),
@@ -778,29 +795,31 @@ impl<'a> Chronicle<'a> {
     }
 
     fn placed(&self, tag: rpc::BlockTag, index: u64) -> Result<Gathered, Refusal> {
-        Ok(match self.find_whole(tag)? {
+        Ok(match self.find_body(tag)? {
             Some(held) if index < held.transactions() as u64 => Gathered::Transaction(held, index as usize),
             _ => Gathered::Nothing,
         })
     }
 
     fn count(&self, tag: rpc::BlockTag) -> Result<Gathered, Refusal> {
-        Ok(self.find_whole(tag)?.map_or(Gathered::Nothing, |held| Gathered::Count(held.transactions() as u64)))
+        Ok(self.find_body(tag)?.map_or(Gathered::Nothing, |held| Gathered::Count(held.transactions() as u64)))
     }
 
     pub fn gather(&self, request: &rpc::Request, most_blocks: u64) -> Option<Result<Gathered, Refusal>> {
         let block = |tag: rpc::BlockTag| Ok(self.find(tag)?.map_or(Gathered::Nothing, Gathered::Block));
+        let body = |tag: rpc::BlockTag| Ok(self.find_body(tag)?.map_or(Gathered::Nothing, Gathered::Block));
         let whole = |tag: rpc::BlockTag| Ok(self.find_whole(tag)?.map_or(Gathered::Nothing, Gathered::Block));
         Some(match request {
-            rpc::Request::BlockByNumber { tag, .. } | rpc::Request::BlockReceipts(tag) => whole(*tag),
-            rpc::Request::BlockByHash { hash, .. } => whole(rpc::BlockTag::Hash(*hash)),
+            rpc::Request::BlockByNumber { tag, .. } | rpc::Request::RawBlock(tag) => body(*tag),
+            rpc::Request::BlockByHash { hash, .. } => body(rpc::BlockTag::Hash(*hash)),
             rpc::Request::BlockTransactionCountByNumber(tag) => self.count(*tag),
             rpc::Request::BlockTransactionCountByHash(hash) => self.count(rpc::BlockTag::Hash(*hash)),
             rpc::Request::TransactionByBlockNumberAndIndex { tag, index } => self.placed(*tag, *index),
             rpc::Request::TransactionByBlockHashAndIndex { hash, index } => self.placed(rpc::BlockTag::Hash(*hash), *index),
-            rpc::Request::TransactionByHash(hash) | rpc::Request::TransactionReceipt(hash) => {
-                self.located(hash).map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index)))
-            }
+            rpc::Request::TransactionReceipt(hash) => match self.located(hash) {
+                Ok(Some((held, _))) if !held.is_whole() => pruned(),
+                found => found.map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index))),
+            },
             rpc::Request::GetLogs(filter) => self.logs(filter, most_blocks),
             rpc::Request::FeeHistory(asked) => self.fees(asked),
             rpc::Request::HeaderByNumber(tag) | rpc::Request::RawHeader(tag) => block(*tag),
@@ -808,8 +827,10 @@ impl<'a> Chronicle<'a> {
             rpc::Request::UncleCount(tag) => self.find(*tag).map(|found| found.map_or(Gathered::Nothing, |_| Gathered::Count(0))),
             rpc::Request::BaseFee | rpc::Request::BlobBaseFee => block(rpc::BlockTag::Latest),
             rpc::Request::BlockAccessList(rpc::BlockTag::Pending) => Ok(Gathered::Nothing),
-            rpc::Request::RawBlock(tag) | rpc::Request::RawReceipts(tag) | rpc::Request::BlockAccessList(tag) | rpc::Request::RawBlockAccessList(tag) => whole(*tag),
-            rpc::Request::RawTransaction(hash) => self.located(hash).map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index))),
+            rpc::Request::BlockReceipts(tag) | rpc::Request::RawReceipts(tag) | rpc::Request::BlockAccessList(tag) | rpc::Request::RawBlockAccessList(tag) => whole(*tag),
+            rpc::Request::TransactionByHash(hash) | rpc::Request::RawTransaction(hash) => {
+                self.located(hash).map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index)))
+            }
             _ => return None,
         })
     }

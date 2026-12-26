@@ -315,7 +315,7 @@ struct Item {
     hash: B256,
     parent_hash: B256,
     header: Vec<u8>,
-    body: Vec<u8>,
+    body: std::sync::Arc<Vec<u8>>,
     transaction_count: usize,
     received_ms: u64,
     slot_ms: u64,
@@ -636,7 +636,7 @@ fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &saf
         hash: keccak::keccak256(raw.as_slice()),
         parent_hash: parent.hash,
         header: raw,
-        body: engine::block_body(transactions.as_slice()),
+        body: std::sync::Arc::new(engine::block_body(transactions.as_slice())),
         transaction_count: transactions.len(),
         received_ms: 0,
         slot_ms: 0,
@@ -2479,9 +2479,11 @@ fn main() {
         let (archive, shelves) = shelves.take().map_or((None, None), |(archive, shelves)| (Some(archive), Some(shelves)));
         let (past, keeper) = past_opened.map_or((None, None), |(past, keeper)| (Some(past), Some(keeper)));
         let from_archive = archive.as_ref().and_then(|archive| archive.header_of(anchor_number, &anchor_hash));
+        let saved = if persist.is_empty() { None } else { persisted_block(&persist, anchor_number, &anchor_hash) };
+        let (saved, saved_body) = saved.map_or((None, None), |saved| (Some(saved.header), saved.body));
         let raw = from_archive
             .clone()
-            .or_else(|| if persist.is_empty() { None } else { persisted_header(&persist, anchor_number, &anchor_hash) })
+            .or(saved)
             .or_else(|| if engine_parent.is_empty() { None } else { Some(unhex(&engine_parent)).filter(|bytes| keccak::keccak256(bytes.as_slice()) == anchor_hash) })
             .unwrap_or_else(|| halt::stop(&format!("engine head header for block {} 0x{} is not on disk", anchor_number, hex(&anchor_hash))));
         let head = node::parse_header(&raw).unwrap_or_else(|| halt::stop("engine head header cannot be decoded"));
@@ -2533,7 +2535,7 @@ fn main() {
         println!("I\tengine\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], server.port(private).unwrap_or(port));
         let engine_workers = engine_workers.unwrap_or(if parallel > 0 { parallel } else { ENGINE_WORKERS });
         let settings = engine::Settings { workers: engine_workers, budget_percent: engine_budget, order: engine_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
-        let storage = engine::Storage { archive: archive.clone(), head_on_disk: from_archive.is_some(), past: past.clone(), history_blocks: rpc_history, history_bytes: rpc_history_mb << 20 };
+        let storage = engine::Storage { archive: archive.clone(), head_on_disk: from_archive.is_some(), head_body: saved_body.unwrap_or_default(), past: past.clone(), history_blocks: rpc_history, history_bytes: rpc_history_mb << 20 };
         let parked = std::sync::Arc::clone(&run.parked);
         let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");
         let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 2).clamp(1, 32)).unwrap_or(1);
@@ -2617,6 +2619,9 @@ fn main() {
         println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], svc.port());
         svc
     });
+    if let Some(run) = coil_run.as_mut() {
+        run.keeps_bodies = rpc_svc.is_none() && !persist.is_empty();
+    }
     let queue = memory::queue(memory_mb << 20) as usize;
     config.sched.buffer_bytes = queue;
     let mut net = Node::new(config).expect("node");
@@ -2819,7 +2824,7 @@ fn main() {
                             hash: block.hash,
                             parent_hash: block.parent_hash,
                             header: block.header,
-                            body: block.body,
+                            body: std::sync::Arc::new(block.body),
                             transaction_count: gossip.transaction_count,
                             received_ms: gossip.received_wall_ms,
                             slot_ms,
@@ -2869,7 +2874,7 @@ fn main() {
                 hash: block.hash,
                 parent_hash,
                 header: block.header,
-                body: block.body,
+                body: std::sync::Arc::new(block.body),
                 transaction_count: block.transaction_count,
                 received_ms: 0,
                 slot_ms: 0,
@@ -3136,6 +3141,10 @@ fn main() {
             if let Some(svc) = rpc_svc.as_ref() {
                 svc.block_running(true);
             }
+            if let Some(run) = coil_run.as_mut() {
+                let body = run.keeps_bodies.then(|| std::sync::Arc::clone(&block.body));
+                keep_block(run, block.number, &block.header, body);
+            }
             let committed = coil_run.as_mut().map(|run| coil_block(run, chain, &natives, &header, &block.hash, node::Body::Encoded(block.body.as_slice()), Senders::of(senders.as_deref()), rpc_svc.is_some()));
             if let Some(svc) = rpc_svc.as_ref() {
                 svc.block_running(false);
@@ -3204,7 +3213,7 @@ fn main() {
                                 hash: block.hash,
                                 header: header.clone(),
                                 header_rlp: block.header,
-                                body_rlp: block.body,
+                                body_rlp: std::sync::Arc::unwrap_or_clone(block.body),
                                 access_list: Vec::new(),
                                 receipts,
                                 senders,

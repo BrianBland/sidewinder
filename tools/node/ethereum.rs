@@ -250,7 +250,7 @@ fn begin(datadir: &str, config: &'static EthereumConfig, planted: Planted, first
     let persist = persist_of(datadir);
     match persisted_head(&persist) {
         Some((number, head, time)) => {
-            let header = persisted_header(&persist, number, &head).unwrap_or_else(|| halt::stop(&format!("the header of block {} 0x{} is missing from {}.head", number, hex(&head), persist)));
+            let header = persisted_block(&persist, number, &head).map(|kept| kept.header).unwrap_or_else(|| halt::stop(&format!("the header of block {} 0x{} is missing from {}.head", number, hex(&head), persist)));
             Start { config, planted, head, number, time, header, hashes: format!("{}.hashes", persist) }
         }
         None => {

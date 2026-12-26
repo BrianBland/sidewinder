@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::Arc;
 
 use evm::Address;
 use evm::B256;
@@ -26,7 +27,8 @@ pub fn scrub_on(run: &CoilRun, number: u64) -> bool {
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push_str(&format!("{:02x}", byte));
+        out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+        out.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
     }
     out
 }
@@ -44,7 +46,7 @@ pub fn unhex(text: &str) -> Vec<u8> {
     out
 }
 
-pub type Natives = forge::Compiled<native::BaseNatives, std::sync::Arc<forge::Engine>>;
+pub type Natives = forge::Compiled<native::BaseNatives, Arc<forge::Engine>>;
 
 pub static FORGE: std::sync::OnceLock<forge::Forge> = std::sync::OnceLock::new();
 
@@ -140,6 +142,8 @@ pub struct CoilRun {
     pub hashes: HashMap<u64, B256>,
     pub stamps: HashMap<u64, u64>,
     pub headers: HashMap<u64, Vec<u8>>,
+    pub bodies: HashMap<u64, Arc<Vec<u8>>>,
+    pub keeps_bodies: bool,
     pub engine: bool,
     pub persist: String,
     pub persist_every: u64,
@@ -154,7 +158,7 @@ pub struct CoilRun {
     pub persist_background_nanos: u64,
     pub persist_rate: u64,
     pub persist_alternate: bool,
-    pub persist_hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub persist_hurry: Arc<std::sync::atomic::AtomicBool>,
     pub persist_join_nanos: u64,
     pub persist_split: [u64; 3],
     pub persist_step_nanos: u64,
@@ -225,9 +229,9 @@ pub struct CoilRun {
     pub root_settle_nanos: u64,
     pub codes: node::CodeCache,
     pub parallel: usize,
-    pub parked: std::sync::Arc<sched::Parked>,
+    pub parked: Arc<sched::Parked>,
     pub crew: sched::Crew<sched::Parked, sched::OwnedNatives<Natives>>,
-    pub warm_head: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub warm_head: Arc<std::sync::atomic::AtomicU64>,
     pub outriders: usize,
     pub warm_jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
     pub warm_sent: u64,
@@ -241,7 +245,7 @@ pub struct CoilRun {
     pub overlap: bool,
     pub split_caches: bool,
     pub quarters: Option<berth::Quarters>,
-    pub beside: Option<std::sync::Arc<follow::Beside>>,
+    pub beside: Option<Arc<follow::Beside>>,
     pub beside_nanos: u64,
     pub idle_roots: Option<rootd::RootState>,
     pub par_fallbacks: u64,
@@ -263,8 +267,8 @@ pub struct CoilRun {
     pub profile: MissProfile,
     pub divergences: u64,
     pub roots_dirty: bool,
-    pub proof_files: Option<std::sync::Arc<past::Past>>,
-    pub block_files: Option<std::sync::Arc<Archive>>,
+    pub proof_files: Option<Arc<past::Past>>,
+    pub block_files: Option<Arc<Archive>>,
     pub relaid: follow::RelaidCheck,
     pub relaid_nanos: u64,
     pub relaid_segments: u64,
@@ -297,7 +301,12 @@ pub fn persisted_head(persist: &str) -> Option<(u64, B256, u64)> {
     Some((number, unhex32(hash), stamp))
 }
 
-pub fn persisted_header(persist: &str, number: u64, hash: &B256) -> Option<Vec<u8>> {
+pub struct Kept {
+    pub header: Vec<u8>,
+    pub body: Option<Vec<u8>>,
+}
+
+pub fn persisted_block(persist: &str, number: u64, hash: &B256) -> Option<Kept> {
     let text = std::fs::read_to_string(format!("{}.head", persist)).ok()?;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -306,9 +315,9 @@ pub fn persisted_header(persist: &str, number: u64, hash: &B256) -> Option<Vec<u
             continue;
         }
         let Some(encoded) = parts.next() else { continue };
-        let raw = unhex(encoded);
-        if keccak::keccak256(raw.as_slice()) == *hash {
-            return Some(raw);
+        let header = unhex(encoded);
+        if keccak::keccak256(header.as_slice()) == *hash {
+            return Some(Kept { header, body: parts.next().map(unhex) });
         }
     }
     None
@@ -521,13 +530,16 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
     println!("I\topen_cpu_ms\tuser={} sys={} minflt={} majflt={}", user, system, minor, major);
     let block = roots.block();
     let persisted_lsn = store.lsn();
-    let parked = std::sync::Arc::new(sched::Parked::new());
+    let parked = Arc::new(sched::Parked::new());
+    let kept = if persist.is_empty() { None } else { persisted_block(persist, block, &store.head().hash) };
     CoilRun {
         store,
         roots,
         hashes: HashMap::default(),
         stamps: HashMap::default(),
-        headers: HashMap::default(),
+        bodies: kept.iter().filter_map(|kept| kept.body.clone()).map(|body| (block, Arc::new(body))).collect(),
+        headers: kept.into_iter().map(|kept| (block, kept.header)).collect(),
+        keeps_bodies: false,
         engine: false,
         persist: persist.to_string(),
         rewind_crash: 0,
@@ -541,7 +553,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         persist_thread: None,
         persist_rate: 0,
         persist_alternate: false,
-        persist_hurry: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        persist_hurry: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         persist_background_nanos: 0,
         persist_join_nanos: 0,
         persist_split: [0u64; 3],
@@ -614,7 +626,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         parallel: 0,
         parked: parked.clone(),
         crew: sched::Crew::new(parked),
-        warm_head: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        warm_head: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         outriders: 0,
         warm_jobs: None,
         warm_sent: 0,
@@ -729,44 +741,36 @@ pub fn coil_persist(run: &mut CoilRun, background: bool) {
     persist_join(run);
     let began = now_ns();
     let block = run.roots.block();
-    let mut numbers: Vec<u64> = run.hashes.keys().copied().collect();
-    numbers.sort();
-    let mut text = String::new();
-    for number in numbers {
-        text.push_str(&format!("{} 0x{} {}\n", number, hex(&run.hashes[&number]), run.stamps.get(&number).copied().unwrap_or(0)));
-    }
-    let mut head_text = String::new();
-    for number in [run.saved_whole, block] {
-        if number == block && block == run.saved_whole && !head_text.is_empty() {
-            continue;
-        }
-        if let Some(raw) = run.headers.get(&number) {
-            head_text.push_str(&format!("{} {}\n", number, hex(raw.as_slice())));
-        }
-    }
+    let mut lines: Vec<(u64, B256, u64)> = run.hashes.iter().map(|(number, hash)| (*number, *hash, run.stamps.get(number).copied().unwrap_or(0))).collect();
+    let mut whole = vec![run.saved_whole, block];
+    whole.dedup();
+    let blocks: Vec<_> = whole.iter().filter_map(|number| Some((*number, run.headers.get(number)?.clone(), run.bodies.get(number).cloned()))).collect();
     let name = format!("{}.hashes", run.persist);
     let head_name = format!("{}.head", run.persist);
-    let text_done = now_ns();
+    let listed = now_ns();
     let wal = run.store.wal_handle();
     let synced = now_ns();
-    let safe_on_disk = move || -> Result<(), String> {
+    let mut safe_on_disk = move || -> Result<(), String> {
         wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
+        lines.sort_unstable();
+        let text: String = lines.iter().map(|(number, hash, stamp)| format!("{} 0x{} {}\n", number, hex(hash), stamp)).collect();
         write_atomic(&name, text.as_bytes()).map_err(|error| format!("hashes file {}", error))?;
-        if !head_text.is_empty() {
-            write_atomic(&head_name, head_text.as_bytes()).map_err(|error| format!("head file {}", error))?;
+        if !blocks.is_empty() {
+            let text: String = blocks.iter().map(|(number, header, body)| format!("{} {} {}\n", number, hex(header), body.as_ref().map_or(String::new(), |body| hex(body)))).collect();
+            write_atomic(&head_name, text.as_bytes()).map_err(|error| format!("head file {}", error))?;
         }
         Ok(())
     };
     let mut job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
-    run.persist_split[0] += text_done - began;
-    run.persist_split[1] += synced - text_done;
+    run.persist_split[0] += listed - began;
+    run.persist_split[1] += synced - listed;
     run.persist_split[2] += now_ns() - synced;
     let rate = if background && (!run.persist_alternate || run.persists % 2 == 0) { run.persist_rate } else { 0 };
-    let hurry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(run.far_behind));
+    let hurry = Arc::new(std::sync::atomic::AtomicBool::new(run.far_behind));
     run.persist_hurry = hurry.clone();
     let lull = run.store.lull();
     run.persist_begin_longest = run.persist_begin_longest.max(now_ns() - began);
-    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_us={}\trate_mb_s={}", block, job.pages(), (synced - text_done) / 1_000_000, (now_ns() - synced) / 1_000, rate >> 20);
+    eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_us={}\trate_mb_s={}", block, job.pages(), (synced - listed) / 1_000_000, (now_ns() - synced) / 1_000, rate >> 20);
     run.last_persist = run.roots.block();
     run.persist_block = block;
     run.persisted_lsn = run.store.lsn();
@@ -874,7 +878,7 @@ pub fn poll_failed(told_at: &mut u64, error: sys::Errno) {
 pub struct WarmJob {
     pub number: u64,
     pub header: ExecHeader,
-    pub body: Vec<u8>,
+    pub body: Arc<Vec<u8>>,
     pub senders: Option<Vec<Address>>,
 }
 
@@ -939,10 +943,10 @@ pub fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256, mut u
 
 pub type Known = (B256, Vec<u8>, node::ExecHeader);
 
-pub fn open_history(run: &mut CoilRun, directory: &str, chain: u64, budget: u64) -> (Option<(std::sync::Arc<Archive>, Shelves)>, Option<Known>) {
+pub fn open_history(run: &mut CoilRun, directory: &str, chain: u64, budget: u64) -> (Option<(Arc<Archive>, Shelves)>, Option<Known>) {
     let shelves = archive::open_history(directory, chain, budget, &run.store, &run.hashes);
     let back = shelves.as_ref().and_then(|(archive, _)| return_to_history(run, archive).unwrap_or_else(|reason| halt::stop(&reason)));
-    run.block_files = shelves.as_ref().map(|(archive, _)| std::sync::Arc::clone(archive));
+    run.block_files = shelves.as_ref().map(|(archive, _)| Arc::clone(archive));
     (shelves, back)
 }
 
@@ -1271,6 +1275,20 @@ pub fn remember(run: &mut CoilRun, header: &ExecHeader, hash: B256) {
     run.hashes.insert(header.number, hash);
     run.stamps.insert(header.number, header.timestamp);
     forget_hashes(&mut run.hashes, &mut run.stamps, &mut run.hashes_from, header.number, run.saved_whole);
+}
+
+pub const RECENT_HEADERS: u64 = 256;
+
+pub fn keep_block(run: &mut CoilRun, number: u64, header: &[u8], body: Option<Arc<Vec<u8>>>) {
+    let kept = [run.saved_whole, run.persist_block, run.store.head().number];
+    if let Some(body) = body {
+        run.bodies.retain(|at, _| kept.contains(at));
+        run.bodies.insert(number, body);
+    }
+    run.headers.insert(number, header.to_vec());
+    if run.headers.len() as u64 > 2 * RECENT_HEADERS {
+        run.headers.retain(|at, _| *at + RECENT_HEADERS > number || kept.contains(at));
+    }
 }
 
 pub fn forget_hashes(hashes: &mut HashMap<u64, B256>, stamps: &mut HashMap<u64, u64>, from: &mut u64, head: u64, saved: u64) {

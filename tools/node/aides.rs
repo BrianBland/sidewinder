@@ -175,6 +175,7 @@ fn keep_layer(notes: Receiver<Note>, fronts: Sender<Arc<Writes>>) {
 pub struct Input<'a> {
     pub header: ExecHeader,
     pub hash: B256,
+    pub raw: &'a [u8],
     pub body: &'a [u8],
 }
 

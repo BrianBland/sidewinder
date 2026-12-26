@@ -595,6 +595,7 @@ pub struct Settings {
 pub struct Storage {
     pub archive: Option<std::sync::Arc<crate::archive::Archive>>,
     pub head_on_disk: bool,
+    pub head_body: Vec<u8>,
     pub past: Option<std::sync::Arc<crate::past::Past>>,
     pub history_blocks: usize,
     pub history_bytes: usize,
@@ -903,7 +904,11 @@ impl<'r> Engine<'r> {
             history.above_disk(std::sync::Arc::clone(&archive.settled), head.number);
         }
         if !storage.head_on_disk {
-            let inserted = history.insert(head.number, head_hash, head_rlp, types::Bundle::default(), Vec::new(), Vec::new(), None, crate::history::Beyond::default());
+            let raws = node::transactions_of(&storage.head_body).unwrap_or_default();
+            let mut tx_hashes = vec![[0u8; 32]; raws.len()];
+            keccak::keccak256_many(raws.as_slice(), tx_hashes.as_mut_slice());
+            let beyond = crate::history::Beyond { withdrawals: crate::history::withdrawals_of(&storage.head_body), access_list: Vec::new() };
+            let inserted = history.insert(head.number, head_hash, head_rlp, types::Bundle::gather(raws.iter().copied()), tx_hashes, Vec::new(), None, beyond);
             if let (Some(archive), Some(entry)) = (&storage.archive, inserted.added) {
                 if entry.is_whole() {
                     archive.keep(inserted.ticket, entry);

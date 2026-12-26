@@ -148,7 +148,7 @@ pub fn candidates<'a>(pending: &'a Shelf, chain: &chainspec::ChainConfig, mut pa
             return Vec::new();
         }
         parent = block.hash;
-        inputs.push(Input { header, hash: block.hash, body: &block.body });
+        inputs.push(Input { header, hash: block.hash, raw: &block.header, body: &block.body });
     }
     inputs
 }
@@ -256,7 +256,7 @@ fn window(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], s
         let out = match aides.group(run, at, prepare)? {
             Some(group) => many(run, chain, inputs, group, &layer, aides)?,
             None => {
-                let Input { header, hash, body } = &inputs[at];
+                let Input { header, hash, body, .. } = &inputs[at];
                 let senders = prepare(run, at, header.number, hash);
                 let natives = natives_for(chain, header.timestamp);
                 let (report, diff) = coil_execute(run, chain, &natives, header, node::Body::Encoded(body), Senders::of(senders.as_deref()), Some(&layer))?;
@@ -273,7 +273,7 @@ fn window(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], s
         };
         let elapsed = (now_ns() - entered) / out.touched.len() as u64;
         layer.weight += out.weight;
-        for (touched, Input { header, hash, body }) in out.touched.into_iter().zip(&inputs[at..]) {
+        for (touched, Input { header, hash, body, .. }) in out.touched.into_iter().zip(&inputs[at..]) {
             withdrawn |= touched;
             if !withdrawn && chain.is_active(chainspec::Fork::Isthmus, header.timestamp) {
                 if let Some(claimed) = header.withdrawals_root {
@@ -388,6 +388,9 @@ fn advance(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], 
             return Err(stop);
         }
         let writes = Arc::clone(&window.layer.writes);
+        let last = &inputs[done.len() + window.checked.len() - 1];
+        let body = run.keeps_bodies.then(|| Arc::new(last.body.to_vec()));
+        keep_block(run, last.header.number, last.raw, body);
         done.extend(settle(run, chain, window, worked)?);
         aides.discard(writes);
         Ok(committed(run))
@@ -467,7 +470,7 @@ impl Replay {
         let head = self.run.store.head().hash;
         let root = self.run.roots.root();
         for bad in 0..blocks.len() {
-            let mut inputs: Vec<_> = blocks.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, body }).collect();
+            let mut inputs: Vec<_> = blocks.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, raw: &[], body }).collect();
             assert_eq!(batch(&self.run, &inputs).unwrap().len(), blocks.len());
             let header = &mut inputs[bad].header;
             match bad % 3 {
@@ -485,7 +488,7 @@ impl Replay {
     }
 
     fn stride(&mut self, chain: &chainspec::ChainConfig, batch: &[(B256, ExecHeader, Vec<u8>, Vec<Address>)]) -> usize {
-        let mut inputs: Vec<_> = batch.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, body }).collect();
+        let mut inputs: Vec<_> = batch.iter().map(|(hash, header, body, _)| Input { header: header.clone(), hash: *hash, raw: &[], body }).collect();
         self.turns += 1;
         self.run.window_slots = if self.turns % 3 == 1 { 1 << 16 } else { 1 };
         let bad = (self.turns % 3 == 0).then_some(batch.len() * 2 / 3);

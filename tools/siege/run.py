@@ -16,9 +16,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import clauses
 
 here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(here, "..", "node"))
+sys.path[:0] = [os.path.join(here, "..", "node"), os.path.join(here, "..", "engine")]
 sys.dont_write_bytecode = True
+import drive
 import run as node
+from engine_test import SECRET, l1_info
+from serve_verify import keccak256, rlp, rlp_decode
 
 WORK = os.environ.get("SW_SIEGE_BUILD", "/tmp/sw-siege-build")
 DATA = os.environ.get("SW_SIEGE_DIR", "/var/tmp/sw-siege")
@@ -733,6 +736,45 @@ def asked_to_stop(siege):
     expect(opened and opened.groups() == (str(BLOCKS), "0"), "the next start did not go on at the last block")
 
 
+def last_transactions(path):
+    with open(path, "rb") as file:
+        blocks, at = file.read(), 0
+    while at < len(blocks):
+        at, parts = at + 40, []
+        while len(parts) < 3:
+            size = int.from_bytes(blocks[at:at + 4], "little")
+            parts.append(blocks[at + 4:at + 4 + size])
+            at += 4 + size
+    return [rlp(one) if isinstance(one, list) else one for one in rlp_decode(parts[1])[0]]
+
+
+def builds_after_following(siege):
+    honest, digest = siege.chain("honest", BLOCKS)
+    enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
+    child, log = siege.node(enodes)
+    reaches(siege, child, log, BLOCKS, 60)
+    expect(siege.exit_of(child, log, 30) == 0, "the node did not stop in order")
+    raws = last_transactions(honest)
+    with open(siege.path("jwt"), "w") as out:
+        out.write(SECRET.hex())
+    for number in range(BLOCKS + 1, BLOCKS + 4):
+        child, log = siege.node([], extra=["--engine-listen", "127.0.0.1:0", "--engine-jwt", siege.path("jwt")])
+        found = siege.wait_for(log, r"^I\tengine\tlistening\t[\d.]+:(\d+)$", 40)
+        expect(found, "the engine does not listen:\n" + open(log, errors="replace").read()[-1500:])
+        engine = drive.Engine(int(found.group(1)), SECRET)
+        head = engine.call("eth_getBlockByNumber", ["latest", False])[0]
+        expect((head["number"], head["hash"]) == (hex(number - 1), digest), "the builder stands at %s %s" % (head["number"], head["hash"]))
+        expect(raws and head["transactions"] == ["0x" + keccak256(raw).hex() for raw in raws], "the last block came back with other transactions: %s" % head["transactions"])
+        slot = dict(drive.attributes(dict(head, raw=[l1_info(number)]), True), timestamp=hex(int(head["timestamp"], 16) + 1))
+        answer = drive.forkchoice(engine, digest, "0x" + "00" * 32, slot)[0]
+        built = engine.call("engine_getPayloadV4", [answer["payloadId"]])[0]["executionPayload"]
+        status = engine.call("engine_newPayloadV4", [built, [], slot["parentBeaconBlockRoot"], []])[0]
+        expect((status["status"], built["parentHash"]) == ("VALID", digest), "a block of its own on the chain is not good: %s" % status)
+        digest, raws = built["blockHash"], [bytes.fromhex(raw[2:]) for raw in built["transactions"]]
+        child.terminate()
+        expect(siege.exit_of(child, log, 20) == 0, "the builder did not stop in order")
+
+
 def two_on_one_directory(siege):
     honest, digest = siege.chain("honest", KILLED)
     enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, KILLED, KILLED)])
@@ -948,7 +990,7 @@ def history_forgets_a_fork(siege):
 
 
 CASES = [plain, follows, asked_while_following, rpc_port_taken, clock_two_hours_fast, clock_two_hours_slow, orphans_replayed, wrong_root, wrong_withdrawals, wrong_gas, wrong_limit, wrong_time, wrong_root_while_following, invented_short, milestones, invented_long, invented_until_signed, invented_until_outvoted, invented_beyond_undo, claims_too_much, claims_the_impossible,
-         wrong_credit, stride_stop, killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, history_through_kills, history_forgets_a_fork, asked_to_stop, two_on_one_directory, too_little_memory]
+         wrong_credit, stride_stop, killed_often, killed_with_torn_writes, failing_maps, power_cut_at_first_start, power_cut_while_running, failing_writes, failing_syncs, failing_opens, full_disk, few_files, history_through_kills, history_forgets_a_fork, asked_to_stop, builds_after_following, two_on_one_directory, too_little_memory]
 
 
 def main():
