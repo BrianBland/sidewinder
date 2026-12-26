@@ -1651,7 +1651,9 @@ fn poke_absent_account(store: &mut Store, address: &[u8; 20]) -> bool {
 fn sift(store: &mut Store, pages: u64) -> usize {
     let scans = store.sieve_plan(pages).unwrap();
     let scans = crate::sieve::scan_all(scans, &std::sync::atomic::AtomicBool::new(false)).unwrap();
-    store.sieve_settle(scans).unwrap()
+    let pages = store.sieve_settle(scans).unwrap();
+    assert!(store.sieve_open.iter().all(|scan| scan.again.is_empty()));
+    pages
 }
 
 fn sieve_value(value: u64) -> U256 {
@@ -1936,6 +1938,7 @@ fn poke_all(store: &mut Store, wanted: &[([u8; 32], Option<Vec<u8>>)]) -> u64 {
     let mut left: Vec<usize> = (0..wanted.len()).collect();
     let mut out = Vec::new();
     let mut polls = 0u64;
+    let start = std::time::Instant::now();
     while left.len() > 0 {
         left.retain(|at| match store.poke_code(&wanted[*at].0, &mut out).unwrap() {
             Some(found) => {
@@ -1946,7 +1949,8 @@ fn poke_all(store: &mut Store, wanted: &[([u8; 32], Option<Vec<u8>>)]) -> u64 {
         });
         store.prefetch_poll(false).unwrap();
         polls += 1;
-        assert!(polls < 1_000_000);
+        assert!(start.elapsed().as_secs() < 40, "{} codes never came", left.len());
+        std::thread::yield_now();
     }
     polls
 }
@@ -5673,6 +5677,42 @@ fn a_scan_that_was_stopped_or_whose_extent_was_laid_anew_leaves_no_filter() {
         drop(store);
         remove_files(&path);
     }
+}
+
+#[test]
+fn a_scan_begun_before_its_extent_was_laid_anew_does_not_go_on_beside_the_next_one() {
+    let mut rng = Rng(0x5ca9);
+    let mut config = small_config();
+    config.pool_pages = 4096;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    let address = [0x72u8; 20];
+    let path = fresh_prefix();
+    let mut model = BTreeMap::new();
+    let mut store = Store::create(&path, config).unwrap();
+    let first: Vec<(u64, u64)> = (0..900u64).map(|slot| (slot * 2, slot + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
+    store.missed_slot(&address);
+    let scans = store.sieve_plan(3).unwrap();
+    let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
+    assert!(scans.len() == 1 && !scans[0].covered());
+    store.sieve_settle(scans).unwrap();
+    let rebuilds = store.stats().rebuilds;
+    let more: Vec<(u64, u64)> = (1000..2400u64).map(|slot| (slot * 2, slot + 1)).collect();
+    store.sieve.budget = 1;
+    sieve_commit(&mut store, 2, &address, &mut rng, &more, &mut model);
+    store.sieve.budget = config.sieve_bytes;
+    assert!(store.stats().rebuilds > rebuilds);
+    let scans = store.sieve_plan(1 << 20).unwrap();
+    assert_eq!(scans.len(), 1);
+    let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
+    store.sieve_settle(scans).unwrap();
+    while sift(&mut store, 1 << 20) > 0 {}
+    assert_eq!(store.sieve_stats().filters, 1);
+    sieve_check(&mut store, &address, &model, 12_000);
+    drop(store);
+    remove_files(&path);
 }
 
 #[test]
