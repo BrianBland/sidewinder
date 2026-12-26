@@ -1,9 +1,13 @@
 use crate::page;
 use crate::pool::Pool;
-use crate::segment::{self, Segment};
+use crate::segment::{self, Layout, Segment};
 use crate::codec::{PAGE_SIZE, get_u64, put_u64, wide_sum};
 use crate::io::{Error, io, path, read_full, write_all};
 use keyed::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
 pub const ACCOUNTS: [u8; 32] = [0xff; 32];
@@ -28,13 +32,23 @@ pub struct Filter {
     strays: u32,
 }
 
-fn block_of(key: &[u8; 32], blocks: u64) -> usize {
-    let head = u64::from_le_bytes([key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15]]);
-    ((head as u128 * blocks as u128) >> 64) as usize
+#[derive(Clone, Copy)]
+pub struct Ticket {
+    place: u64,
+    mix: u32,
 }
 
-fn mix_of(key: &[u8; 32]) -> u32 {
-    u32::from_le_bytes([key[28], key[29], key[30], key[31]])
+impl Ticket {
+    #[inline(always)]
+    pub fn of(key: &[u8]) -> Ticket {
+        let from = key.len() - 24;
+        Ticket { place: get_u64(key, from), mix: crate::codec::get_u32(key, from + 20) }
+    }
+
+    #[inline(always)]
+    fn block(&self, blocks: u64) -> usize {
+        ((self.place as u128 * blocks as u128) >> 64) as usize
+    }
 }
 
 impl Filter {
@@ -67,7 +81,11 @@ impl Filter {
     }
 
     pub fn insert(&mut self, key: &[u8; 32]) {
-        self.mark(block_of(key, self.blocks) * 8, mix_of(key));
+        self.admit(Ticket::of(key.as_slice()));
+    }
+
+    pub fn admit(&mut self, ticket: Ticket) {
+        self.mark(ticket.block(self.blocks) * 8, ticket.mix);
     }
 
     #[inline]
@@ -80,8 +98,8 @@ impl Filter {
     }
 
     pub fn contains(&self, key: &[u8; 32]) -> bool {
-        let at = block_of(key, self.blocks) * 8;
-        let mix = mix_of(key);
+        let Ticket { mix, .. } = Ticket::of(key.as_slice());
+        let at = Ticket::of(key.as_slice()).block(self.blocks) * 8;
         let mut lane = 0usize;
         while lane < 8 {
             if self.words[at + lane] & (1u32 << (mix.wrapping_mul(SALTS[lane]) >> 27)) == 0 {
@@ -106,8 +124,11 @@ impl Filter {
 }
 
 const SOWING: usize = 16;
-const BATCH_PAGES: u64 = 8192;
-const READ_PAGES: usize = 256;
+const READ_PAGES: usize = 512;
+const GAP_PAGES: usize = 8;
+const READERS: usize = 4;
+const SCAN_PAGES: u64 = 1 << 20;
+const SCAN_ACCOUNTS: usize = 256;
 
 pub struct Sower {
     filter: Filter,
@@ -121,21 +142,21 @@ impl Sower {
     }
 
     #[inline]
-    pub fn sow(&mut self, key: &[u8; 32]) {
+    pub fn sow(&mut self, ticket: Ticket) {
         let place = self.count % SOWING;
         if self.count >= SOWING {
             let (at, mix) = self.waiting[place];
             self.filter.mark(at, mix);
         }
-        let at = block_of(key, self.filter.blocks) * 8;
+        let at = ticket.block(self.filter.blocks) * 8;
         crate::approach::touch(&self.filter.words[at]);
-        self.waiting[place] = (at, mix_of(key));
+        self.waiting[place] = (at, ticket.mix);
         self.count += 1;
     }
 
-    pub(crate) fn page(&mut self, segment: &Segment, bucket: u64, bytes: &[u8]) {
+    pub(crate) fn page(&mut self, bytes: &[u8]) {
         for entry in 0..page::count(bytes) {
-            self.sow(&segment::full_key(segment.size, bucket, page::key_at(bytes, entry)));
+            self.sow(Ticket::of(page::key_at(bytes, entry)));
         }
     }
 
@@ -147,70 +168,201 @@ impl Sower {
     }
 }
 
-pub(crate) struct Batch {
-    sources: Vec<(i32, u64)>,
-    held: Vec<u8>,
-    segment: Segment,
-    lsn: u64,
+struct Piece {
+    fd: i32,
+    place: u64,
+    id: u64,
+    bucket: u64,
+    count: usize,
+    scan: usize,
+    size: u8,
+    kind: u8,
 }
 
-const HELD: i32 = -1;
-const NOWHERE: i32 = -2;
+struct Span {
+    pages: usize,
+    first: usize,
+    end: usize,
+}
 
-impl Batch {
-    pub fn capture(pool: &Pool, segment: Segment, bucket: u64, lsn: u64) -> Batch {
-        let count = (segment.buckets() - bucket).min(BATCH_PAGES) as usize;
-        let mut sources = Vec::with_capacity(count);
-        let mut held = Vec::new();
-        for index in 0..count {
-            let id = segment.base + bucket + index as u64;
-            if let Some(frame) = pool.standing(id) {
-                held.extend_from_slice(pool.page(frame));
-                sources.push((HELD, 0));
-            } else {
-                sources.push(pool.source(id).unwrap_or((NOWHERE, 0)));
-            }
+struct Yield {
+    tickets: Vec<Ticket>,
+    shares: Vec<(usize, usize)>,
+    again: Vec<(usize, u8, u64)>,
+}
+
+pub(crate) struct Scan {
+    pub account: [u8; 32],
+    pub sower: Sower,
+    pub again: Vec<(u8, u64)>,
+    pub pages: usize,
+    pub whole: bool,
+    kind: u8,
+    pieces: Vec<Piece>,
+}
+
+impl Scan {
+    pub fn plan(pool: &Pool, segment: &Segment, account: &[u8; 32], filter: Filter) -> Scan {
+        let mut scan = Scan { account: *account, sower: Sower::new(filter), again: Vec::new(), pages: 0, whole: false, kind: segment.kind, pieces: Vec::new() };
+        for (layout, first, end) in segment.spans() {
+            scan.cover(pool, layout, first, end);
         }
-        Batch { sources, held, segment, lsn }
+        scan
     }
 
-    pub fn scan(self, mut build: Build) -> Result<(Build, usize), Error> {
-        let mut scratch = vec![0u8; (READ_PAGES + 1) * PAGE_SIZE];
-        let offset = (PAGE_SIZE - scratch.as_ptr() as usize % PAGE_SIZE) % PAGE_SIZE;
-        let mut sower = Sower::new(build.filter);
-        let mut held = 0usize;
-        let mut at = 0usize;
-        while at < self.sources.len() {
-            let (fd, place) = self.sources[at];
-            let mut end = at + 1;
-            while end < self.sources.len() && end - at < READ_PAGES && self.sources[end].0 == fd && (fd < 0 || self.sources[end].1 == place + ((end - at) * PAGE_SIZE) as u64) {
-                end += 1;
-            }
-            let len = (end - at) * PAGE_SIZE;
-            let bytes = if fd == HELD {
-                held += len;
-                &self.held[held - len..held]
-            } else {
-                let buf = &mut scratch[offset..offset + len];
-                let got = if fd == NOWHERE { 0 } else { read_full(fd, buf, place)? };
-                buf[got..].fill(0);
-                &buf[..]
-            };
-            for page in bytes.chunks_exact(PAGE_SIZE) {
-                let id = self.segment.base + build.bucket;
-                if (fd != HELD && (!page::verify(page, id) || page::lsn(page) > self.lsn))
-                    || page::kind(page) != self.segment.kind || page::skip(page) != self.segment.skip() || page::next(page) != 0 {
-                    build.overflow.push((id, build.bucket));
-                } else {
-                    sower.page(&self.segment, build.bucket, page);
+    fn cover(&mut self, pool: &Pool, layout: Layout, first: u64, end: u64) {
+        self.pages += (end - first) as usize;
+        for bucket in first..end {
+            let id = layout.base + bucket;
+            pool.call(id + SOWING as u64);
+            if let Some(frame) = pool.unsaved(id) {
+                let bytes = pool.page(frame);
+                if belongs(bytes, layout.kind, layout.skip()) {
+                    self.sower.page(bytes);
                 }
-                build.bucket += 1;
+                if !belongs(bytes, layout.kind, layout.skip()) || page::next(bytes) != 0 {
+                    self.again.push((layout.size, bucket));
+                }
+                continue;
             }
-            at = end;
+            let Some((fd, place)) = pool.source(id) else {
+                self.again.push((layout.size, bucket));
+                continue;
+            };
+            match self.pieces.last_mut() {
+                Some(piece) if piece.count < READ_PAGES && piece.fd == fd && piece.size == layout.size && piece.bucket + piece.count as u64 == bucket && piece.place + (piece.count * PAGE_SIZE) as u64 == place => piece.count += 1,
+                _ => self.pieces.push(Piece { fd, place, id, bucket, count: 1, scan: 0, size: layout.size, kind: layout.kind }),
+            }
         }
-        build.filter = sower.finish();
-        Ok((build, at))
     }
+}
+
+pub(crate) fn belongs(bytes: &[u8], kind: u8, skip: usize) -> bool {
+    page::kind(bytes) == kind && page::skip(bytes) == skip
+}
+
+fn spans_of(pieces: &[Piece]) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        if let Some(span) = spans.last_mut() {
+            let from = &pieces[span.first];
+            let reach = ((piece.place - if piece.fd == from.fd { from.place } else { piece.place }) as usize) / PAGE_SIZE;
+            if piece.fd == from.fd && reach <= span.pages + GAP_PAGES && reach + piece.count <= READ_PAGES {
+                span.pages = span.pages.max(reach + piece.count);
+                span.end = index + 1;
+                continue;
+            }
+        }
+        spans.push(Span { pages: piece.count, first: index, end: index + 1 });
+    }
+    spans
+}
+
+fn glean(pieces: &[Piece], span: &Span, room: &mut [u8]) -> Result<Yield, Error> {
+    let from = &pieces[span.first];
+    let bytes = &mut room[..span.pages * PAGE_SIZE];
+    let got = read_full(from.fd, bytes, from.place)?;
+    bytes[got..].fill(0);
+    let mut found = Yield { tickets: Vec::with_capacity(span.pages * 80), shares: Vec::new(), again: Vec::new() };
+    for piece in pieces[span.first..span.end].iter() {
+        let at = (piece.place - from.place) as usize;
+        for (index, page) in bytes[at..at + piece.count * PAGE_SIZE].chunks_exact(PAGE_SIZE).enumerate() {
+            let sound = page::verify(page, piece.id + index as u64) && belongs(page, piece.kind, segment::skip(piece.size));
+            if sound {
+                for entry in 0..page::count(page) {
+                    found.tickets.push(Ticket::of(page::key_at(page, entry)));
+                }
+            }
+            if !sound || page::next(page) != 0 {
+                found.again.push((piece.scan, piece.size, piece.bucket + index as u64));
+            }
+        }
+        match found.shares.last_mut() {
+            Some((scan, end)) if *scan == piece.scan => *end = found.tickets.len(),
+            _ => found.shares.push((piece.scan, found.tickets.len())),
+        }
+    }
+    Ok(found)
+}
+
+fn reader(pieces: &[Piece], spans: &[Span], next: &AtomicUsize, stop: &AtomicBool, out: SyncSender<Result<Yield, Error>>) {
+    let mut room = vec![0u8; (READ_PAGES + 1) * PAGE_SIZE];
+    let offset = (PAGE_SIZE - room.as_ptr() as usize % PAGE_SIZE) % PAGE_SIZE;
+    while !stop.load(Ordering::Acquire) {
+        let Some(span) = spans.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
+        let found = glean(pieces, span, &mut room[offset..]);
+        let failed = found.is_err();
+        if out.send(found).is_err() || failed {
+            return;
+        }
+    }
+}
+
+pub(crate) fn scan_all(mut scans: Vec<Scan>, stop: &AtomicBool) -> Result<Vec<Scan>, Error> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (index, scan) in scans.iter_mut().enumerate() {
+        pieces.extend(std::mem::take(&mut scan.pieces).into_iter().map(|piece| Piece { scan: index, ..piece }));
+    }
+    pieces.sort_unstable_by_key(|piece| (piece.fd, piece.place));
+    let spans = spans_of(pieces.as_slice());
+    let next = AtomicUsize::new(0);
+    let read = std::thread::scope(|scope| -> Result<usize, Error> {
+        let (sender, receiver) = sync_channel(READERS * 2);
+        for _ in 0..READERS.min(spans.len()) {
+            let (sender, pieces, spans, next) = (sender.clone(), pieces.as_slice(), spans.as_slice(), &next);
+            scope.spawn(move || reader(pieces, spans, next, stop, sender));
+        }
+        drop(sender);
+        let mut read = 0usize;
+        for found in receiver {
+            let found = found?;
+            let mut from = 0usize;
+            for (scan, end) in found.shares.iter() {
+                for ticket in found.tickets[from..*end].iter() {
+                    scans[*scan].sower.sow(*ticket);
+                }
+                from = *end;
+            }
+            for (scan, size, bucket) in found.again {
+                scans[scan].again.push((size, bucket));
+            }
+            read += 1;
+        }
+        Ok(read)
+    })?;
+    for scan in scans.iter_mut() {
+        scan.whole = read == spans.len();
+    }
+    Ok(scans)
+}
+
+pub(crate) struct Sift {
+    handle: JoinHandle<Result<Vec<Scan>, Error>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Sift {
+    pub fn start(scans: Vec<Scan>) -> Sift {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stop);
+        Sift { handle: std::thread::spawn(move || scan_all(scans, &seen)), stop }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn join(self) -> Result<Vec<Scan>, Error> {
+        self.handle.join().map_err(|_| Error::Io(EIO))?
+    }
+}
+
+pub(crate) fn enough(pages: u64, accounts: usize) -> bool {
+    pages >= SCAN_PAGES || accounts >= SCAN_ACCOUNTS
 }
 
 pub struct Build {
@@ -257,7 +409,7 @@ pub struct Sieve {
     filters: Filters,
     riding: Filters,
     pub building: Option<Build>,
-    pub(crate) pending: Option<([u8; 32], Vec<[u8; 32]>)>,
+    scanning: HashMap<[u8; 32], Vec<Ticket>>,
     heat: HashMap<[u8; 32], u32>,
     floor: u32,
     ready: Vec<[u8; 32]>,
@@ -276,7 +428,7 @@ impl Sieve {
             filters: HashMap::default(),
             riding: HashMap::default(),
             building: None,
-            pending: None,
+            scanning: HashMap::default(),
             heat: HashMap::default(),
             floor: if floor == 0 { 1 } else { floor },
             ready: Vec::new(),
@@ -304,29 +456,34 @@ impl Sieve {
     pub fn follows(&self, account: &[u8; 32]) -> bool {
         self.filters.contains_key(account)
             || self.riding.contains_key(account)
-            || self.pending.as_ref().is_some_and(|(target, _)| target == account)
+            || self.scanning.contains_key(account)
             || self.building.as_ref().is_some_and(|build| build.account == *account)
     }
 
     pub fn insert(&mut self, account: &[u8; 32], slot: &[u8; 32], fresh: bool) {
         if let Some(filter) = self.filters.get_mut(account) {
-            if fresh && filter.crowded_by(slot) && !self.outgrown.contains(account) {
-                self.outgrown.push(*account);
-            }
+            let crowded = fresh && filter.crowded_by(slot);
             filter.insert(slot);
+            if crowded {
+                self.outgrow(account);
+            }
         }
         if let Some(filter) = self.riding.get_mut(account) {
             filter.insert(slot);
         }
-        if let Some((target, inserts)) = self.pending.as_mut() {
-            if target == account {
-                inserts.push(*slot);
-            }
+        if let Some(notes) = self.scanning.get_mut(account) {
+            notes.push(Ticket::of(slot.as_slice()));
         }
         if let Some(build) = self.building.as_mut() {
             if build.account == *account {
                 build.filter.insert(slot);
             }
+        }
+    }
+
+    pub fn outgrow(&mut self, account: &[u8; 32]) {
+        if !self.outgrown.contains(account) {
+            self.outgrown.push(*account);
         }
     }
 
@@ -347,8 +504,26 @@ impl Sieve {
         }
     }
 
-    pub fn riding(&mut self, account: &[u8; 32]) -> Option<&mut Filter> {
-        self.riding.get_mut(account)
+    pub fn moved<F: FnMut(&mut dyn FnMut(&[u8; 32]))>(&mut self, account: &[u8; 32], mut each: F) {
+        if let Some(filter) = self.riding.get_mut(account) {
+            each(&mut |key| filter.insert(key));
+        }
+        if let Some(notes) = self.scanning.get_mut(account) {
+            each(&mut |key| notes.push(Ticket::of(key.as_slice())));
+        }
+    }
+
+    pub fn scanning(&self, account: &[u8; 32]) -> bool {
+        self.scanning.contains_key(account)
+    }
+
+    pub fn scan(&mut self, account: &[u8; 32]) {
+        self.cancel(account);
+        self.scanning.insert(*account, Vec::new());
+    }
+
+    pub fn scanned(&mut self, account: &[u8; 32]) -> Option<Vec<Ticket>> {
+        self.scanning.remove(account)
     }
 
     pub fn arrive(&mut self, account: &[u8; 32]) {
@@ -363,18 +538,14 @@ impl Sieve {
         }
     }
 
-    fn cancel(&mut self, account: &[u8; 32]) {
+    pub fn cancel(&mut self, account: &[u8; 32]) {
         self.riding.remove(account);
         if let Some(build) = &self.building {
             if build.account == *account {
                 self.building = None;
             }
         }
-        if let Some((target, _)) = &self.pending {
-            if target == account {
-                self.pending = None;
-            }
-        }
+        self.scanning.remove(account);
     }
 
     pub fn warm(&mut self, account: &[u8; 32]) {
@@ -402,6 +573,15 @@ impl Sieve {
         self.pressure /= 2;
         let floor = if replacing && least < PAGES_REPLACING { PAGES_REPLACING } else { least };
         if wanted > floor { wanted } else { floor }
+    }
+
+    pub fn queue(&mut self) -> Vec<[u8; 32]> {
+        let (heat, filters, floor) = (&self.heat, &self.filters, self.floor);
+        self.outgrown.retain(|account| filters.contains_key(account));
+        self.ready.retain(|account| heat.get(account).is_some_and(|heat| *heat >= floor) && !filters.contains_key(account));
+        self.ready.sort_unstable_by_key(|account| (std::cmp::Reverse(heat.get(account).copied()), *account));
+        self.ready.dedup();
+        self.outgrown.iter().chain(self.ready.iter()).copied().collect()
     }
 
     pub fn hottest(&mut self) -> Option<[u8; 32]> {

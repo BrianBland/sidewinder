@@ -165,6 +165,7 @@ impl Reads {
             while got.is_none() {
                 got = store.poke_account(&address).unwrap();
                 if got.is_none() {
+                    store.missed_account();
                     store.prefetch_poll(true).unwrap();
                 }
             }
@@ -179,6 +180,7 @@ impl Reads {
             while got.is_none() {
                 got = store.poke_storage(&address, &name).unwrap();
                 if got.is_none() {
+                    store.missed_slot(&address);
                     store.prefetch_poll(true).unwrap();
                 }
             }

@@ -1630,6 +1630,24 @@ fn sieve_slot(index: u64) -> [u8; 32] {
     slot
 }
 
+fn poke_absent_slot(store: &mut Store, address: &[u8; 20], slot: &[u8; 32]) -> bool {
+    let found = store.poke_storage(address, slot).unwrap();
+    if found.is_none() {
+        store.missed_slot(address);
+    }
+    assert_eq!(found.unwrap_or(U256::ZERO), U256::ZERO);
+    found.is_none()
+}
+
+fn poke_absent_account(store: &mut Store, address: &[u8; 20]) -> bool {
+    let found = store.poke_account(address).unwrap();
+    if found.is_none() {
+        store.missed_account();
+    }
+    assert_eq!(found.unwrap_or(None), None);
+    found.is_none()
+}
+
 fn sieve_value(value: u64) -> U256 {
     if value >= 1 << 40 { U256([value, value, value, value]) } else { U256::from_u64(value) }
 }
@@ -1680,7 +1698,7 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     let mut probe = 1u64;
     let mut deferred = false;
     while !deferred && probe < 8001 {
-        deferred = store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_none();
+        deferred = poke_absent_slot(&mut store, &address, &sieve_slot(probe));
         probe += 2;
     }
     assert!(deferred);
@@ -1720,7 +1738,7 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     let mut probe = 2u64;
     let mut deferred = false;
     while !deferred && probe < 6200 {
-        deferred = store.poke_storage(&crowded, &sieve_slot(probe)).unwrap().is_none();
+        deferred = poke_absent_slot(&mut store, &crowded, &sieve_slot(probe));
         probe += 3;
     }
     assert!(deferred);
@@ -1754,7 +1772,7 @@ fn sieved_account(prefix: &[u8], slots: u64) -> (Store, [u8; 20], BTreeMap<u64, 
     sieve_commit(&mut store, 1, &address, &mut rng, first.as_slice(), &mut model);
     store.checkpoint().unwrap();
     let mut probe = 1u64;
-    while store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_some() {
+    while !poke_absent_slot(&mut store, &address, &sieve_slot(probe)) {
         probe += 2;
     }
     store.prefetch_poll(true).unwrap();
@@ -1849,7 +1867,7 @@ fn absent_accounts_are_answered_without_reading_until_they_exist() {
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     let mut probe = 1 << 20;
-    while store.poke_account(&address(probe)).unwrap().is_some() {
+    while !poke_absent_account(&mut store, &address(probe)) {
         probe += 1;
     }
     store.prefetch_poll(true).unwrap();
@@ -3542,6 +3560,7 @@ fn sieve_build_all(store: &mut Store, addresses: &[[u8; 20]], span: u64) {
         let mut probe = 1u64;
         while probe < span {
             let _ = store.poke_storage(address, &sieve_slot(probe)).unwrap();
+            store.missed_slot(address);
             probe += 2;
         }
         store.prefetch_poll(true).unwrap();
@@ -4640,6 +4659,8 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
                 if let Some(value) = store.poke_storage(&town.addresses[at], &sieve_slot(slot)).unwrap() {
                     assert_eq!(value, town.word(at, slot));
                     landed += 1;
+                } else if town.word(at, slot).is_zero() {
+                    store.missed_slot(&town.addresses[at]);
                 }
                 store.prefetch_poll(false).unwrap();
                 if store.starving() {
@@ -5152,8 +5173,8 @@ fn slots_and_accounts_written_by_four_threads_pass_the_filters() {
             store = Store::open(&path, config).unwrap();
             store.share_strides(4, 8);
             for absent in 0..8u64 {
-                let _ = store.poke_storage(&wide, &sieve_slot(absent * 2 + 1)).unwrap();
-                let _ = store.poke_account(&holder((1 << 41) + absent)).unwrap();
+                poke_absent_slot(&mut store, &wide, &sieve_slot(absent * 2 + 1));
+                poke_absent_account(&mut store, &holder((1 << 41) + absent));
             }
             store.prefetch_poll(true).unwrap();
         }
@@ -5200,8 +5221,8 @@ fn a_filter_sown_while_its_extent_widens_holds_what_was_written_meanwhile() {
             store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
             store.checkpoint().unwrap();
             for absent in 0..40u64 {
-                let _ = store.poke_storage(&wide, &sieve_slot(rng.below(1 << 30) * 2 + 1)).unwrap();
-                let _ = store.poke_account(&holder((1 << 33) + absent)).unwrap();
+                poke_absent_slot(&mut store, &wide, &sieve_slot(rng.below(1 << 30) * 2 + 1));
+                poke_absent_account(&mut store, &holder((1 << 33) + absent));
                 store.prefetch_poll(true).unwrap();
             }
             if store.sieve_stats().built == built && round != 99 {
@@ -5354,7 +5375,7 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
         let mut model = model.clone();
         let mut store = Store::open_overlay(&base, &top, config).unwrap();
         let mut probe = 2u64;
-        while store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_some() {
+        while !poke_absent_slot(&mut store, &address, &sieve_slot(probe)) {
             probe += 3;
             assert!(probe < 10000);
         }
@@ -5400,6 +5421,91 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
 }
 
 #[test]
+fn a_scan_read_late_holds_every_slot_of_extents_that_grew_meanwhile() {
+    let mut rng = Rng(0x5ca7);
+    let mut config = small_config();
+    config.pool_pages = 2048;
+    config.hot_slot_sets = 1;
+    config.hot_account_sets = 1;
+    config.sieve_bytes = 1 << 22;
+    config.sieve_heat = 1;
+    let holders: Vec<[u8; 20]> = (0..6u8).map(|tag| [0x60 + tag; 20]).collect();
+    let mut late = [0u64; 3];
+    for round in 0..24u64 {
+        let path = fresh_prefix();
+        let mut store = Store::create(&path, config).unwrap();
+        let mut models: Vec<BTreeMap<u64, U256>> = vec![BTreeMap::new(); holders.len()];
+        let mut write = |store: &mut Store, rng: &mut Rng, models: &mut [BTreeMap<u64, U256>], count: u64, dropped: u64| {
+            let mut changes = ChangeSet::new();
+            for (at, holder) in holders.iter().enumerate() {
+                changes.set_account(holder, &random_account(rng, false));
+                for _ in 0..(count >> at) + 1 {
+                    let (slot, value) = (rng.below(1 << 30) * 2, U256([1 + rng.next(), rng.next(), rng.next(), rng.next()]));
+                    changes.set_slot(holder, &sieve_slot(slot), value);
+                    models[at].insert(slot, value);
+                }
+                let gone: Vec<u64> = models[at].keys().take((dropped >> at) as usize).copied().collect();
+                for slot in gone {
+                    changes.set_slot(holder, &sieve_slot(slot), U256::ZERO);
+                    models[at].remove(&slot);
+                }
+            }
+            let number = store.head().number + 1;
+            store.commit(&block_info(number), &mut changes).unwrap();
+        };
+        write(&mut store, &mut rng, &mut models, 3000 + 700 * (round % 8), 0);
+        store.checkpoint().unwrap();
+        for _ in 0..round % 3 * 60 {
+            write(&mut store, &mut rng, &mut models, 60, 0);
+            if !store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0.settled() {
+                break;
+            }
+        }
+        for holder in holders.iter() {
+            store.missed_slot(holder);
+        }
+        let scans = store.sieve_plan().unwrap();
+        assert!(scans.len() >= 4);
+        let front = store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0;
+        for turn in 0..round % 5 * 4 {
+            write(&mut store, &mut rng, &mut models, 60 << (round % 6), if round % 2 == 0 { 40 } else { 0 });
+            if turn % 2 == 0 {
+                store.checkpoint().unwrap();
+            }
+        }
+        let after = store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0;
+        late[0] += (!front.settled()) as u64;
+        late[1] += (after.size != front.size) as u64;
+        let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
+        late[2] += scans.iter().map(|scan| scan.again.len() as u64).sum::<u64>();
+        assert!(store.sieve_settle(scans).unwrap() > 0);
+        assert!(store.sieve_stats().filters >= 3, "{:?}", store.sieve_stats());
+        write(&mut store, &mut rng, &mut models, 50, 0);
+        for (holder, model) in holders.iter().zip(models.iter()) {
+            for (slot, value) in model.iter() {
+                assert_eq!(store.storage(holder, &sieve_slot(*slot)).unwrap(), *value, "slot {} in round {}", slot, round);
+            }
+        }
+        loop {
+            let scans = store.sieve_plan().unwrap();
+            if scans.is_empty() {
+                break;
+            }
+            let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
+            store.sieve_settle(scans).unwrap();
+        }
+        let before = store.sieve_stats().answered;
+        for absent in 0..500u64 {
+            assert_eq!(store.storage(&holders[0], &sieve_slot(absent * 2 + 1)).unwrap(), U256::ZERO);
+        }
+        assert!(store.sieve_stats().answered - before > 450, "{:?}", store.sieve_stats());
+        drop(store);
+        remove_files(&path);
+    }
+    assert!(late[0] >= 3 && late[1] >= 3 && late[2] >= 20, "{:?}", late);
+}
+
+#[test]
 fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
     let prefix = fresh_prefix();
     let mut config = small_config();
@@ -5416,7 +5522,7 @@ fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
     drop(store);
     let ask = |store: &mut Store| {
         let mut probe = 1u64;
-        while store.poke_storage(&address, &sieve_slot(probe)).unwrap().is_some() {
+        while !poke_absent_slot(store, &address, &sieve_slot(probe)) {
             probe += 2;
         }
         store.prefetch_poll(true).unwrap();
@@ -5428,12 +5534,10 @@ fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
     }
     let whole = store.sieve_stats().pages;
     drop(store);
-    for by_worker in [false, true] {
+    for steps in [1, 2] {
         let mut store = Store::open(&prefix, config).unwrap();
         ask(&mut store);
-        if by_worker {
-            store.sieve_backfill().unwrap();
-        } else {
+        for _ in 0..steps {
             store.sieve_step(7).unwrap();
         }
         assert_eq!(store.save_sieve().unwrap(), 0);
@@ -6384,7 +6488,7 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
                 }
                 for _ in 0..40 {
                     let absent = sieve_slot(rng.below(1 << 30) * 2 + 1);
-                    assert_eq!(store.poke_storage(&owner, &absent).unwrap().unwrap_or(U256::ZERO), U256::ZERO);
+                    poke_absent_slot(&mut store, &owner, &absent);
                     store.prefetch_poll(true).unwrap();
                     assert_eq!(store.storage(&owner, &absent).unwrap(), U256::ZERO);
                 }

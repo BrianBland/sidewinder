@@ -1093,6 +1093,10 @@ impl Pool {
         self.valid_frame(page)
     }
 
+    pub fn unsaved(&self, page: u64) -> Option<usize> {
+        self.valid_frame(page).filter(|frame| self.is_dirty(*frame))
+    }
+
     pub fn read_run(&mut self, first: u64, count: usize, out: &mut [u8]) -> Result<bool, Error> {
         let mut held = [None; RUN_PAGES];
         if count > RUN_PAGES {

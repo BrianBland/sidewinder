@@ -210,6 +210,18 @@ impl Segment {
         }
     }
 
+    pub fn spans(&self) -> Vec<(Layout, u64, u64)> {
+        match self.edge() {
+            Some(0) => vec![(self.layout(), 0, self.buckets())],
+            Some(edge) => vec![(self.older(), 0, sizes::bucket(self.from_size, edge - 1) + 1), (self.layout(), self.front, self.buckets())],
+            None => vec![(self.older(), 0, self.older().buckets())],
+        }
+    }
+
+    pub fn lying(&self, size: u8, bucket: u64) -> Option<u64> {
+        self.spans().iter().find(|(layout, first, end)| layout.size == size && bucket >= *first && bucket < *end).map(|(layout, _, _)| layout.base + bucket)
+    }
+
     pub fn halves(&self, start: &[u8; 32], end: Option<&[u8; 32]>) -> Halves {
         let edge = match self.edge() {
             Some(0) => return Halves { old: None, new: Some((self.layout(), *start, end.copied())), whole: false },

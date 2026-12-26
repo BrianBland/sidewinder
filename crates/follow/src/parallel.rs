@@ -146,6 +146,7 @@ impl<'a> Source for CoilSource<'a> {
             Ok(Some(None)) => {
                 if self.waiting.remove(&(*address, [0u64; 4], false)) {
                     self.missed.push((*address, MISS_ACCOUNT_ABSENT));
+                    self.store.missed_account();
                 }
                 Fetch::Ready(Some(None))
             }
@@ -168,6 +169,9 @@ impl<'a> Source for CoilSource<'a> {
             Ok(Some(value)) => {
                 if self.waiting.remove(&(*address, slot.0, true)) {
                     self.missed.push((*address, if value == U256::ZERO { MISS_SLOT_ZERO } else { MISS_SLOT }));
+                    if value == U256::ZERO {
+                        self.store.missed_slot(address);
+                    }
                 }
                 Fetch::Ready(Some(value))
             }
