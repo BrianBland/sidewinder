@@ -3316,6 +3316,28 @@ fn a_filter_takes_the_place_of_others_only_when_it_spares_twice_as_many_reads() 
 }
 
 #[test]
+fn a_filter_that_is_being_made_anew_stays_and_one_that_left_competes_with_what_it_spared() {
+    let (old, new, third) = ([1u8; 32], [9u8; 32], [8u8; 32]);
+    let mut sieve = sieve_with(4096, &[(1, 320, 4096)]);
+    for _ in 0..1000 {
+        sieve.warm(&new);
+    }
+    sieve.scan(&old);
+    assert!(!sieve.admits(&new, 1024) && sieve.follows(&old));
+    sieve.scanned(&old);
+    assert!(sieve.admits(&new, 1024) && !sieve.follows(&old));
+    sieve.install(new, crate::sieve::Filter::of_bytes(4096));
+    for _ in 0..159 {
+        sieve.warm(&third);
+    }
+    assert_eq!(sieve.queue(), [third]);
+    sieve.drop_account(&new);
+    assert_eq!(sieve.queue(), [old, third]);
+    sieve.install(third, crate::sieve::Filter::of_bytes(4096));
+    assert!(sieve.admits(&old, 4096) && !sieve.follows(&third));
+}
+
+#[test]
 fn a_refused_filter_is_tried_again_when_room_is_made_or_the_counts_were_halved() {
     let (built, large) = ([1u8; 32], [2u8; 32]);
     let mut sieve = sieve_with(4096, &[(1, 160, 3072)]);
@@ -4792,7 +4814,7 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
             assert_eq!(store.storage(&town.addresses[at], &sieve_slot(slot)).unwrap(), town.word(at, slot));
             assert_eq!(store.account(&town.addresses[at]).unwrap(), town.accounts[at]);
         }
-        store.sieve_step(64).unwrap();
+        sift(&mut store, 64);
     }
     assert!(loans > 20 && landed > 1_000, "loans {} landed {}", loans, landed);
     assert!(held[0].load(Ordering::Relaxed) > 1_000 && held[1].load(Ordering::Relaxed) > 1_000 && away.load(Ordering::Relaxed) > 1_000);
@@ -5284,7 +5306,7 @@ fn slots_and_accounts_written_by_four_threads_pass_the_filters() {
             }
             store.prefetch_poll(true).unwrap();
         }
-        store.sieve_step(1 + rng.below(4)).unwrap();
+        sift(&mut store, 1 + rng.below(4));
     }
     assert!(store.sieve_stats().built >= 2, "{:?}", store.sieve_stats());
     drop(store);
@@ -6571,7 +6593,7 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
                     store.prefetch_poll(true).unwrap();
                     assert_eq!(store.storage(&owner, &absent).unwrap(), U256::ZERO);
                 }
-                store.sieve_step(64).unwrap();
+                sift(&mut store, 64);
             }
         }
         let stats = store.sieve_stats();
