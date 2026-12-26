@@ -384,8 +384,16 @@ pub fn new_payload(chain: &mut Chain, payload: EthereumPayload) -> Result<Told, 
         return refused("versioned hashes mismatch");
     }
     let hash = payload.claimed;
+    let (arrived, known) = (now_ns(), chain.holds(&hash));
     let verdict = chain.take(Payload { number: payload.number, hash, parent: payload.parent_hash, header: payload.header, body: payload.body, list: payload.access_list })?;
+    committed(arrived, known, &verdict);
     Ok(Told::Payload(standing(verdict, hash)))
+}
+
+fn committed(arrived: u64, known: bool, verdict: &Verdict) {
+    if !known && *verdict == Verdict::Valid {
+        metrics::RECEIVE_TO_COMMIT.observe(now_ns() - arrived);
+    }
 }
 
 pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice, pool: Option<&PoolSide>) -> Result<Told, String> {
@@ -589,6 +597,7 @@ struct Runner {
     peers: Option<Peers>,
     aim: Aim,
     counts: (usize, usize),
+    heard: (u64, u64),
     filled: Option<Sender<(u64, u64)>>,
     told_at: u64,
     told: String,
@@ -675,7 +684,10 @@ impl Runner {
             Sight::Head(lightclient::HeadEvent::Payload { hash, header, body, bal }) => {
                 let Ok(fields) = types::decode_header(&header).map(|header| (header.number, header.parent_hash)) else { return Ok(()) };
                 let list = if bal.is_empty() { None } else { Some(bal) };
-                let _ = self.take(Payload { number: fields.0, hash, parent: fields.1, header, body, list })?;
+                self.heard.1 += 1;
+                let (arrived, known) = (now_ns(), self.chain.holds(&hash));
+                let verdict = self.take(Payload { number: fields.0, hash, parent: fields.1, header, body, list })?;
+                committed(arrived, known, &verdict);
                 if self.aim.head == Some(hash) {
                     self.pursue()?;
                 }
@@ -698,6 +710,7 @@ impl Runner {
         match found {
             Found::Blocks(blocks) => {
                 let count = blocks.len();
+                self.heard.0 += count as u64;
                 let mut last = None;
                 for block in blocks {
                     let hash = block.hash;
@@ -809,6 +822,11 @@ impl Runner {
         self.told_at = now;
         if let Some(pool) = &self.pool {
             metrics::pool(&pool.door.status(), pool.maker.counts());
+        }
+        metrics::compiled();
+        metrics::fetched(self.heard.0);
+        if self.aim.head.is_some() || self.counts.1 > 0 {
+            metrics::gossip(self.counts.1, self.heard.1);
         }
         let (head, (safe, finalized)) = (self.chain.head(), self.chain.proven());
         let number = |mark: Option<crate::chain::Mark>| mark.map_or(String::from("-"), |mark| mark.number.to_string());
@@ -930,7 +948,7 @@ pub fn main(args: Vec<String>) {
         chain.serve(rpc);
     }
     println!("I\tready\t{}\t0x{}", start.number, hex(&start.head));
-    let mut runner = Runner { chain, pool, peers, aim: Aim::default(), counts: (0, 0), filled, told_at: 0, told: String::new() };
+    let mut runner = Runner { chain, pool, peers, aim: Aim::default(), counts: (0, 0), heard: (0, 0), filled, told_at: 0, told: String::new() };
     let mut busy = true;
     loop {
         if let Some(signal) = sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") {

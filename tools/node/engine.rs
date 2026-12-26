@@ -1221,9 +1221,7 @@ impl<'r> Engine<'r> {
         }
         self.forget_payloads();
         crate::metrics::pooled(self.pending.len());
-        if let Some(tally) = crate::FORGE.get().and_then(forge::Forge::engine).and_then(|engine| engine.tally_if_free()) {
-            crate::metrics::compiled(&tally);
-        }
+        crate::metrics::compiled();
         let total = admitted - started + crate::now_ns() - landing;
         crate::metrics::RECEIVE_TO_COMMIT.observe(total);
         println!(

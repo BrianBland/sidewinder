@@ -106,10 +106,18 @@ pub fn committed(header: &ExecHeader, phase: [u64; 3], prebuilt: bool, store: &c
     CHECKPOINT_NANOS.set_total(store.background_checkpoint_nanos);
 }
 
-pub fn downloads(peers: &elnet::Stats, blocks: u64, highest: u64) {
+pub fn line(peers: &elnet::Stats) {
     ETH_PEERS.set(Some(peers.ready as u64));
     ETH_BYTES.set_total(peers.bytes_in);
+}
+
+pub fn fetched(blocks: u64) {
     ETH_BLOCKS.set_total(blocks);
+}
+
+pub fn downloads(peers: &elnet::Stats, blocks: u64, highest: u64) {
+    line(peers);
+    fetched(blocks);
     PEER_HEAD_BLOCK.set(Some(highest).filter(|highest| *highest > 0));
 }
 
@@ -168,10 +176,12 @@ pub fn gossip(peers: usize, blocks: u64) {
     GOSSIP_BLOCKS.set_total(blocks);
 }
 
-pub fn compiled(tally: &forge::Tally) {
-    JIT_TRACES.set_total(tally.traces as u64);
-    JIT_CODE_BYTES.set(Some(tally.used as u64));
-    JIT_SWAPS.set_total(tally.swaps as u64);
+pub fn compiled() {
+    if let Some(tally) = crate::FORGE.get().and_then(forge::Forge::engine).and_then(|engine| engine.tally_if_free()) {
+        JIT_TRACES.set_total(tally.traces as u64);
+        JIT_CODE_BYTES.set(Some(tally.used as u64));
+        JIT_SWAPS.set_total(tally.swaps as u64);
+    }
 }
 
 pub fn pooled(transactions: usize) {

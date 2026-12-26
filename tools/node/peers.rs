@@ -147,6 +147,7 @@ struct Line {
     gossip: Option<Gossip>,
     mates: keyed::HashMap<u64, Mate>,
     held_at: u64,
+    told_at: u64,
 }
 
 struct Mate {
@@ -157,6 +158,7 @@ struct Mate {
 }
 
 const HELD_EVERY_MS: u64 = 600_000;
+const TOLD_EVERY_MS: u64 = 1_000;
 
 fn client_of(id: &[u8]) -> String {
     let text: String = id.iter().take(48).map(|byte| if byte.is_ascii_alphanumeric() || b"/.-_".contains(byte) { *byte as char } else { '_' }).collect();
@@ -255,6 +257,10 @@ impl Line {
                 quest.lost(peer);
             }
         }
+        if now >= self.told_at + TOLD_EVERY_MS {
+            self.told_at = now;
+            crate::metrics::line(&self.node.stats());
+        }
         if now >= self.held_at + HELD_EVERY_MS {
             self.held_at = now;
             let held: Vec<String> = self.mates.values().filter_map(|mate| mate.since.map(|since| format!("{}:{}of{}:{}", mate.client, mate.version, mate.offered, (now - since) / 1000))).collect();
@@ -341,7 +347,7 @@ impl Peers {
         let (orders, inbox): (Sender<Order>, Receiver<Order>) = channel();
         let (stopping, on_the_way) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
         let told = Arc::clone(&stopping);
-        let mut line = Line { node, known, tell, on_the_way: Arc::clone(&on_the_way), quest: None, next_id: elnet::node::FIRST_RELAYED_ID, ready: 0, serving: settings.serving, crew, gossip: settings.pool.map(|pool| Gossip::new(pool, seed)), mates: keyed::HashMap::default(), held_at: now_ns() / 1_000_000 };
+        let mut line = Line { node, known, tell, on_the_way: Arc::clone(&on_the_way), quest: None, next_id: elnet::node::FIRST_RELAYED_ID, ready: 0, serving: settings.serving, crew, gossip: settings.pool.map(|pool| Gossip::new(pool, seed)), mates: keyed::HashMap::default(), held_at: now_ns() / 1_000_000, told_at: 0 };
         let thread = std::thread::Builder::new()
             .name(String::from("peers"))
             .spawn(move || {

@@ -29,7 +29,7 @@ scrape_configs:
 | `sidewinder_peer_head_block` | gauge | block number | highest block an execution-layer peer has announced |
 | `sidewinder_blocks_executed_total` | counter | blocks | blocks committed. A block committed again after a reorg counts again |
 | `sidewinder_gas_executed_total` | counter | gas | gas used by those blocks |
-| `sidewinder_block_receive_to_commit_seconds` | histogram | seconds | from the arrival of a gossiped block to its commit, in whole milliseconds. In Engine API mode: the work on one `newPayload`, commit included. Backfilled blocks are not in it |
+| `sidewinder_block_receive_to_commit_seconds` | histogram | seconds | from the arrival of a gossiped block to its commit, in whole milliseconds. In Engine API mode and on the Ethereum node: the work on one block that arrives, commit included. Backfilled blocks are not in it |
 | `sidewinder_block_execution_seconds` | histogram | seconds | executing a block, with prewarming if that is on |
 | `sidewinder_block_state_root_seconds` | histogram | seconds | computing the state root, with the reads it needs |
 | `sidewinder_block_commit_seconds` | histogram | seconds | writing the block to the log and the store |

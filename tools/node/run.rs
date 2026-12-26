@@ -51,7 +51,7 @@ pub static FORGE: std::sync::OnceLock<forge::Forge> = std::sync::OnceLock::new()
 pub fn report_engine() {
     if let Some(engine) = FORGE.get().and_then(forge::Forge::engine) {
         let tally = engine.tally();
-        metrics::compiled(&tally);
+        metrics::compiled();
         eprintln!("J\tcontracts={}\tfurnished={}\ttraces={}\tbytes={}\trefused={}\tcrowded={}\tused={}\tcompile_us={}\tswaps={}\tkept={}\twakes={}", tally.contracts, tally.furnished, tally.traces, tally.bytes, tally.refused, tally.crowded, tally.used, tally.nanos / 1000, tally.swaps, tally.kept, tally.wakes);
     }
 }

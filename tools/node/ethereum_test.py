@@ -7,6 +7,7 @@ fixtures/ethereum/forks.json.gz, SW_ETHEREUM_FORKS names a directory with all of
 import gzip
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -111,6 +113,11 @@ class EthereumNode(Node):
 
     def since_start(self):
         return super().since_start().replace("engine\tlistening\t127.0.0.1:", "engine\tlistening=")
+
+    def metrics(self):
+        place = re.search(r"metrics\tlistening\t(\S+)", self.since_start()).group(1)
+        with urllib.request.urlopen("http://%s/metrics" % place, timeout=10) as page:
+            return dict(line.rsplit(" ", 1) for line in page.read().decode().splitlines() if not line.startswith("#"))
 
 
 class Unsupported(Exception):
@@ -542,6 +549,17 @@ class EthereumEndToEnd(unittest.TestCase):
             self.assertEqual(sorted(built["transactions"]), sorted(payload["transactions"]))
             self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID")
             wait_until(lambda: pending() == 0)
+
+    def test_the_metrics_time_each_block_that_arrives_once(self):
+        test = next(test for _, test in self.tests if test["network"] == "Osaka")
+        with Room(self.binary, test) as node:
+            walk = Walk(node, test)
+            for name in line_of(test) + line_of(test)[-1:]:
+                self.assertEqual(walk.block(name)["result"]["status"], "VALID")
+            page = node.metrics()
+            for name in ("sidewinder_block_receive_to_commit_seconds_count", "sidewinder_block_execution_seconds_count"):
+                self.assertEqual(int(page[name]), len(line_of(test)), name)
+            self.assertIn("sidewinder_jit_code_bytes", page)
 
     def test_a_transaction_reaches_the_pool_and_the_block_of_another_node(self):
         test = next(test for _, test in self.tests if test["network"] == "Osaka")
