@@ -86,7 +86,7 @@ struct Span {
 }
 
 enum Kind {
-    Headers,
+    Headers([u8; 32]),
     Bodies(Vec<u64>),
     Receipts(Vec<u64>, u64),
 }
@@ -95,6 +95,7 @@ struct Flight {
     id: u64,
     sent: u64,
     kind: Kind,
+    let_go: bool,
 }
 
 struct Peer {
@@ -107,6 +108,7 @@ struct Peer {
 pub struct Tail {
     count: u64,
     timeout_ms: u64,
+    patience_ms: u64,
     bodies_at_once: usize,
     receipts_at_once: usize,
     next_id: u64,
@@ -233,6 +235,7 @@ impl Tail {
         Tail {
             count: if count == 0 { 1 } else { count },
             timeout_ms: timeout_ms,
+            patience_ms: timeout_ms,
             bodies_at_once: BODIES_PER_REQUEST,
             receipts_at_once: RECEIPTS_PER_REQUEST,
             next_id: first_id,
@@ -256,6 +259,10 @@ impl Tail {
     pub fn set_batches(&mut self, bodies: usize, receipts: usize) {
         self.bodies_at_once = if bodies == 0 { 1 } else if bodies > BODIES_PER_REQUEST { BODIES_PER_REQUEST } else { bodies };
         self.receipts_at_once = if receipts == 0 { 1 } else if receipts > RECEIPTS_PER_REQUEST { RECEIPTS_PER_REQUEST } else { receipts };
+    }
+
+    pub fn set_patience(&mut self, ms: u64) {
+        self.patience_ms = ms;
     }
 
     pub fn adopt(&mut self, base: u64, top: u64, hash: [u8; 32]) -> bool {
@@ -413,13 +420,36 @@ impl Tail {
     }
 
     fn release(&mut self, peer: usize) {
-        let flight = match self.peers[peer].flight.take() {
+        match self.peers[peer].flight.take() {
+            Some(flight) => {
+                if !flight.let_go {
+                    self.open_again(&flight.kind);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn let_go(&mut self, peer: usize) {
+        let mut flight = match self.peers[peer].flight.take() {
             Some(flight) => flight,
             None => return,
         };
-        match flight.kind {
-            Kind::Headers => match self.span.as_mut() {
-                Some(span) => span.asked = false,
+        if !flight.let_go {
+            self.open_again(&flight.kind);
+            flight.let_go = true;
+        }
+        self.peers[peer].flight = Some(flight);
+    }
+
+    fn open_again(&mut self, kind: &Kind) {
+        match kind {
+            Kind::Headers(cursor) => match self.span.as_mut() {
+                Some(span) => {
+                    if span.cursor == *cursor {
+                        span.asked = false;
+                    }
+                }
                 None => {}
             },
             Kind::Bodies(numbers) => {
@@ -493,7 +523,7 @@ impl Tail {
     fn launch(&mut self, peer: usize, now: u64, code: u64, payload: Vec<u8>, id: u64, kind: Kind) {
         self.stats.requests += 1;
         self.asks.push(Ask { peer: self.peers[peer].id, code: code, payload: payload });
-        self.peers[peer].flight = Some(Flight { id: id, sent: now, kind: kind });
+        self.peers[peer].flight = Some(Flight { id: id, sent: now, kind: kind, let_go: false });
     }
 
     fn fresh_id(&mut self) -> u64 {
@@ -522,7 +552,7 @@ impl Tail {
                     Some(span) => span.asked = true,
                     None => {}
                 }
-                self.launch(peer, now, wire::GET_BLOCK_HEADERS, payload, id, Kind::Headers);
+                self.launch(peer, now, wire::GET_BLOCK_HEADERS, payload, id, Kind::Headers(cursor));
                 return;
             }
             None => {}
@@ -603,10 +633,14 @@ impl Tail {
         self.open_span();
         let mut peer: usize = 0;
         while peer < self.peers.len() {
-            let late = match &self.peers[peer].flight {
-                Some(flight) => now >= flight.sent + self.timeout_ms,
-                None => false,
+            let out = match &self.peers[peer].flight {
+                Some(flight) => now.saturating_sub(flight.sent),
+                None => 0,
             };
+            let late = out >= self.timeout_ms;
+            if out >= self.patience_ms {
+                self.let_go(peer);
+            }
             if late {
                 self.stats.timeouts += 1;
                 let before = self.peers.len();
@@ -641,7 +675,7 @@ impl Tail {
         let matches = match &self.peers[index].flight {
             Some(flight) => {
                 let expected = match flight.kind {
-                    Kind::Headers => wire::BLOCK_HEADERS,
+                    Kind::Headers(_) => wire::BLOCK_HEADERS,
                     Kind::Bodies(_) => wire::BLOCK_BODIES,
                     Kind::Receipts(_, _) => wire::RECEIPTS,
                 };
@@ -659,7 +693,7 @@ impl Tail {
         };
         let version = self.peers[index].eth;
         let outcome = match &flight.kind {
-            Kind::Headers => self.headers(response.blocks),
+            Kind::Headers(cursor) => self.headers(cursor, response.blocks),
             Kind::Bodies(numbers) => self.bodies(numbers.as_slice(), response.blocks),
             Kind::Receipts(numbers, first) => self.receipts(numbers.as_slice(), *first, response.blocks, response.last_incomplete, version),
         };
@@ -678,8 +712,16 @@ impl Tail {
         }
     }
 
-    fn headers<'a>(&mut self, mut items: wire::ItemCursor<'a>) -> Result<usize, Fault> {
+    fn headers<'a>(&mut self, asked: &[u8; 32], mut items: wire::ItemCursor<'a>) -> Result<usize, Fault> {
         let mut taken: usize = 0;
+        match self.span.as_ref() {
+            Some(span) => {
+                if span.cursor != *asked {
+                    return Ok(1);
+                }
+            }
+            None => {}
+        }
         loop {
             let (cursor, next, floor, link) = match self.span.as_ref() {
                 Some(span) => (span.cursor, span.next, span.floor, span.link),
@@ -722,6 +764,7 @@ impl Tail {
                 Some(span) => {
                     span.cursor = header.parent_hash;
                     span.next = next - 1;
+                    span.asked = false;
                 }
                 None => {}
             }
@@ -766,7 +809,7 @@ impl Tail {
                 };
                 match check_body(&slot.roots, &item) {
                     Ok(()) => {
-                        if slot.body.is_none() {
+                        if slot.body.is_none() && !slot.given {
                             let raw = item.raw().to_vec();
                             more = raw.len();
                             slot.body = Some(raw);
@@ -777,7 +820,7 @@ impl Tail {
                     Err(_) => {}
                 }
                 self.held += more;
-                if matched {
+                if more > 0 {
                     self.stats.bodies += 1;
                     self.settle(number);
                 }
@@ -827,7 +870,7 @@ impl Tail {
                     Some(slot) => slot,
                     None => return Ok(taken + 1),
                 };
-                if slot.partial_count != first {
+                if slot.partial_count != first || slot.receipts.is_some() || slot.given {
                     return Ok(taken + 1);
                 }
                 slot.partial.extend_from_slice(item.payload());
@@ -874,7 +917,7 @@ impl Tail {
                 };
                 match check_receipts(&slot.roots, &item, version) {
                     Ok(compact) => {
-                        if slot.receipts.is_none() {
+                        if slot.receipts.is_none() && !slot.given {
                             more = compact.len();
                             slot.receipts = Some(compact);
                         }
@@ -884,7 +927,7 @@ impl Tail {
                     Err(_) => {}
                 }
                 self.held += more;
-                if matched {
+                if more > 0 {
                     self.stats.receipts += 1;
                     self.settle(number);
                 }

@@ -44,8 +44,10 @@ use multiaddr::PeerId;
 
 use crate::blobs::BlobFault;
 use crate::blobs::Helper;
+use crate::blobs::Fetched;
 use crate::blobs::Job;
 use crate::blobs::JobReport;
+use crate::blobs::Parts;
 use crate::blobs::JOB_MS;
 use crate::service::HeadEvent;
 use crate::wire;
@@ -134,7 +136,7 @@ enum Purpose {
     Finality,
     Optimistic,
     Block([u8; 32]),
-    Columns([u8; 32]),
+    Columns(u64, [u8; 32]),
     Goodbye,
 }
 
@@ -199,6 +201,8 @@ pub struct LightClient {
     swarm: Swarm,
     forms: Vec<Types>,
     assembler: Option<Assembler>,
+    outside: bool,
+    parts: Vec<Parts>,
     friends: Vec<Friend>,
     asks: Vec<Ask>,
     topics: Vec<Topic>,
@@ -210,7 +214,8 @@ pub struct LightClient {
     revealed: Option<[u8; 32]>,
     heads: Vec<HeadEvent>,
     notes: Vec<Note>,
-    job: Option<Job>,
+    jobs: Vec<Job>,
+    next_job: u64,
     payloads: bool,
     digest: [u8; 4],
     following: bool,
@@ -307,6 +312,8 @@ impl LightClient {
             swarm: swarm,
             forms: forms,
             assembler: None,
+            outside: false,
+            parts: Vec::new(),
             friends: Vec::new(),
             asks: Vec::new(),
             topics: Vec::new(),
@@ -318,7 +325,8 @@ impl LightClient {
             revealed: None,
             heads: Vec::new(),
             notes: Vec::new(),
-            job: None,
+            jobs: Vec::new(),
+            next_job: 0,
             payloads: settings.payloads,
             following: false,
             disputed: false,
@@ -636,8 +644,10 @@ impl LightClient {
                 index += 1;
             }
         }
-        if let Some(job) = &mut self.job {
-            job.fail_helper(conn);
+        index = 0;
+        while index < self.jobs.len() {
+            self.jobs[index].fail_helper(conn);
+            index += 1;
         }
     }
 
@@ -841,13 +851,14 @@ impl LightClient {
                     }
                 }
             }
-            Purpose::Columns(root) => {
-                if let Some(job) = &mut self.job {
+            Purpose::Columns(id, root) => {
+                if let Some(at) = self.job_index(*id) {
+                    let job = &mut self.jobs[at];
                     if same_bytes(job.root.as_slice(), root.as_slice()) {
                         let mut left = false;
                         let mut at: usize = 0;
                         while at < job.waiting.len() {
-                            left = left || job.waiting[at].1 == ask.conn;
+                            left = left || job.waiting[at].conn == ask.conn;
                             at += 1;
                         }
                         if left {
@@ -950,20 +961,23 @@ impl LightClient {
                 match known {
                     Some((known, _)) if same_bytes(known.root.as_slice(), root.as_slice()) => {
                         self.place_checkpoint(&known, now);
-                        if let Some(job) = &mut self.job {
+                        let mut at: usize = 0;
+                        while at < self.jobs.len() {
+                            let job = &mut self.jobs[at];
                             if same_bytes(job.root.as_slice(), root.as_slice()) && job.commitments.is_none() {
                                 if known.slot > job.slot {
                                     job.look_in(known.header.beacon.parent_root);
                                 } else {
-                                    job.commitments = Some(known.commitments);
+                                    job.commitments = Some(known.commitments.clone());
                                 }
                             }
+                            at += 1;
                         }
                     }
                     _ => self.blame(conn, "block", now),
                 }
             }
-            Purpose::Columns(root) => self.on_column(conn, root, fork, plain, now),
+            Purpose::Columns(id, root) => self.on_column(conn, *id, root, fork, plain, now),
             _ => {}
         }
     }
@@ -1460,7 +1474,7 @@ impl LightClient {
         let mut index: usize = 0;
         while index < self.asks.len() {
             let limit = match self.asks[index].purpose {
-                Purpose::Columns(_) => COLUMNS_MS,
+                Purpose::Columns(..) => COLUMNS_MS,
                 _ => ASK_MS,
             };
             if now.mono_ms.saturating_sub(self.asks[index].started_ms) > limit {
@@ -1576,8 +1590,10 @@ impl LightClient {
         }
     }
 
-    pub fn want_blobs(&mut self, slot: u64, root: [u8; 32], versioned: &[[u8; 32]], now: Now) {
-        let mut job = Job::new(slot, root, versioned, now.mono_ms);
+    pub fn want_blobs(&mut self, slot: u64, root: [u8; 32], versioned: &[[u8; 32]], now: Now) -> u64 {
+        let id = self.next_job;
+        self.next_job += 1;
+        let mut job = Job::new(id, slot, root, versioned, now.mono_ms);
         while job.commitments.is_none() {
             match self.known_block(&job.root) {
                 Some(index) if self.known[index].slot > slot => job.look_in(self.known[index].header.beacon.parent_root),
@@ -1585,35 +1601,44 @@ impl LightClient {
                 None => break,
             }
         }
-        if self.assembler.is_none() {
-            self.assembler = Some(Assembler::new());
-        }
-        self.job = Some(job);
-        self.step_job(now);
+        self.jobs.push(job);
+        self.step_jobs(now);
+        id
     }
 
-    pub fn take_blobs(&mut self, now: Now) -> Option<(Result<Vec<Vec<u8>>, BlobFault>, JobReport)> {
-        let done = match &self.job {
-            Some(job) => job.result.is_some(),
-            None => return Some((Err(BlobFault::Stopped), Job::new(0, [0; 32], &[], now.mono_ms).report(now.mono_ms))),
-        };
-        if !done {
-            return None;
+    pub fn take_blobs(&mut self, now: Now) -> Option<Fetched> {
+        let mut index: usize = 0;
+        while index < self.jobs.len() {
+            if self.jobs[index].result.is_some() {
+                let mut job = self.jobs.remove(index);
+                let report = job.report(now.mono_ms);
+                return Some(Fetched { id: job.id, result: job.result.take()?, report: report });
+            }
+            index += 1;
         }
-        let mut job = self.job.take()?;
-        let report = job.report(now.mono_ms);
-        Some((job.result.take()?, report))
+        None
     }
 
-    fn on_column(&mut self, conn: u64, root: &[u8; 32], fork: Fork, plain: &[u8], now: Now) {
-        let mut job = match self.job.take() {
-            Some(job) => job,
+    fn job_index(&self, id: u64) -> Option<usize> {
+        let mut index: usize = 0;
+        while index < self.jobs.len() {
+            if self.jobs[index].id == id {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn on_column(&mut self, conn: u64, id: u64, root: &[u8; 32], fork: Fork, plain: &[u8], now: Now) {
+        let place = match self.job_index(id) {
+            Some(place) => place,
             None => return,
         };
-        if !same_bytes(job.root.as_slice(), root.as_slice()) || job.result.is_some() {
-            self.job = Some(job);
+        if !same_bytes(self.jobs[place].root.as_slice(), root.as_slice()) || self.jobs[place].result.is_some() {
             return;
         }
+        let mut job = self.jobs.remove(place);
         let verdict = match columns::read(&self.network, self.form(fork), plain) {
             Ok(column) => {
                 if !same_bytes(column.block_root.as_slice(), root.as_slice()) || column.slot != job.slot {
@@ -1638,37 +1663,76 @@ impl LightClient {
                 job.fail_helper(conn);
             }
         }
-        self.job = Some(job);
+        self.jobs.insert(place, job);
         if lied {
             self.blame(conn, "column", now);
         }
     }
 
-    fn step_job(&mut self, now: Now) {
-        let mut job = match self.job.take() {
-            Some(job) => job,
-            None => return,
-        };
-        if job.result.is_none() {
-            self.advance_job(&mut job, now);
-        }
-        self.job = Some(job);
-    }
-
-    fn join_columns(&self, job: &mut Job, rows: &[usize]) -> Assembled {
-        let mut chosen: Vec<&columns::Column> = Vec::with_capacity(columns::NEEDED);
+    fn step_jobs(&mut self, now: Now) {
         let mut index: usize = 0;
-        while index < columns::NEEDED {
-            chosen.push(&job.held[index].0);
+        while index < self.jobs.len() {
+            if self.jobs[index].result.is_none() {
+                let mut job = self.jobs.remove(index);
+                self.advance_job(&mut job, now);
+                if index > 0 && job.waits_its_turn() {
+                    job.started_ms = now.mono_ms;
+                }
+                self.jobs.insert(index, job);
+            }
             index += 1;
         }
-        let recovered = chosen[columns::NEEDED - 1].index != columns::NEEDED - 1;
-        let outcome = match (&self.assembler, &job.commitments) {
-            (Some(assembler), Some(commitments)) => assembler.assemble(chosen.as_slice(), commitments.as_slice(), rows),
-            _ => Assembled::Unusable,
+    }
+
+    pub fn hand_out_parts(&mut self) {
+        self.outside = true;
+    }
+
+    pub fn take_parts(&mut self) -> Option<Parts> {
+        if self.parts.is_empty() {
+            None
+        } else {
+            Some(self.parts.remove(0))
+        }
+    }
+
+    pub fn give_back(&mut self, id: u64, outcome: Assembled, now: Now) {
+        if let Some(place) = self.job_index(id) {
+            let mut job = self.jobs.remove(place);
+            if job.joining && job.result.is_none() {
+                job.joining = false;
+                self.joined(&mut job, outcome, now);
+            }
+            self.jobs.insert(place, job);
+        }
+    }
+
+    fn join_columns(&mut self, job: &mut Job, rows: Vec<usize>, now: Now) {
+        let parts = match job.parts(rows) {
+            Some(parts) => parts,
+            None => return,
         };
-        job.recovered = recovered;
-        outcome
+        if self.outside {
+            job.joining = true;
+            self.parts.push(parts);
+            return;
+        }
+        if self.assembler.is_none() {
+            self.assembler = Some(Assembler::new());
+        }
+        let outcome = match &self.assembler {
+            Some(assembler) => parts.join(assembler),
+            None => Assembled::Unusable,
+        };
+        self.joined(job, outcome, now);
+    }
+
+    fn joined(&mut self, job: &mut Job, outcome: Assembled, now: Now) {
+        match outcome {
+            Assembled::Blobs(blobs) => job.result = Some(Ok(blobs)),
+            Assembled::Bad(liars) => self.punish(job, liars.as_slice(), now),
+            Assembled::Unusable => job.result = Some(Err(BlobFault::Stopped)),
+        }
     }
 
     fn punish(&mut self, job: &mut Job, liars: &[usize], now: Now) {
@@ -1691,6 +1755,9 @@ impl LightClient {
             job.result = Some(Err(BlobFault::Timeout { held: job.held.len() }));
             return;
         }
+        if job.joining {
+            return;
+        }
         let mut rows: Option<Vec<usize>> = None;
         if let Some(commitments) = &job.commitments {
             if commitments.is_empty() {
@@ -1707,11 +1774,7 @@ impl LightClient {
         }
         if job.held.len() >= columns::NEEDED {
             if let Some(rows) = rows {
-                match self.join_columns(job, rows.as_slice()) {
-                    Assembled::Blobs(blobs) => job.result = Some(Ok(blobs)),
-                    Assembled::Bad(liars) => self.punish(job, liars.as_slice(), now),
-                    Assembled::Unusable => job.result = Some(Err(BlobFault::Stopped)),
-                }
+                self.join_columns(job, rows, now);
             }
             return;
         }
@@ -1729,13 +1792,13 @@ impl LightClient {
             }
             index += 1;
         }
-        let plan = job.assign(helpers.as_slice());
+        let plan = job.assign(helpers.as_slice(), now.mono_ms);
         index = 0;
         while index < plan.len() {
             let (conn, wanted) = &plan[index];
             let plain = wire::columns_request(&job.root, wanted.as_slice());
             let most = 1024 + self.network.most_blobs() as usize * 2144;
-            if !self.ask_one(*conn, Purpose::Columns(job.root), wire::COLUMNS_BY_ROOT, plain.as_slice(), true, most, now) {
+            if !self.ask_one(*conn, Purpose::Columns(job.id, job.root), wire::COLUMNS_BY_ROOT, plain.as_slice(), true, most, now) {
                 job.fail_helper(*conn);
             }
             index += 1;
@@ -1757,7 +1820,7 @@ impl LightClient {
         let mut index: usize = 0;
         while index < self.asks.len() {
             if self.asks[index].conn == conn {
-                if let Purpose::Columns(_) = self.asks[index].purpose {
+                if let Purpose::Columns(..) = self.asks[index].purpose {
                     count += 1;
                 }
             }
@@ -1788,7 +1851,7 @@ impl Machine for LightClient {
         self.follow_forks(now);
         self.expire(now);
         self.seek_light(now);
-        self.step_job(now);
+        self.step_jobs(now);
         self.drain_swarm(now);
     }
 
@@ -1810,6 +1873,6 @@ impl Machine for LightClient {
         }
         self.reveal();
         self.swarm.route_gossip();
-        self.step_job(now);
+        self.step_jobs(now);
     }
 }

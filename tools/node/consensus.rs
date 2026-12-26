@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use lightclient::{BlobFault, BlobSource, LightClient, HeadEvent, HeadSource, Note, Service, Settings};
+use beacon::columns::{Assembled, Assembler};
+use lightclient::{BlobFault, LightClient, HeadEvent, HeadSource, Note, Parts, Service, Settings};
 use evm::B256;
 
 use crate::run::{hex, unhex32, write_atomic};
@@ -21,6 +22,8 @@ pub enum Sight {
 }
 
 const MOST_EPOCHS_OLD: u64 = 1_024;
+const MOST_ORDERS: usize = 16;
+const MOST_JOINERS: usize = 8;
 
 pub struct Trust {
     path: String,
@@ -108,13 +111,61 @@ fn line_of(note: &Note) -> Option<String> {
     })
 }
 
-fn serve(service: &mut Service, order: Order) {
-    let answer = service.blobs(order.slot, &order.beacon_root, &order.versioned).map_err(|fault| match fault {
-        BlobFault::UnknownHash | BlobFault::NoBlobs => Lack::Unknown,
-        BlobFault::Timeout { held } => Lack::Late(format!("only {} columns of slot {} were found in time", held, order.slot)),
-        BlobFault::Stopped => Lack::Late(String::from("the light client has stopped")),
-    });
-    let _ = order.reply.send(answer);
+struct Joiners {
+    parts: Sender<Parts>,
+    done: Receiver<(u64, Assembled)>,
+}
+
+impl Joiners {
+    fn start() -> std::io::Result<Joiners> {
+        let (parts, waiting) = channel::<Parts>();
+        let (tell, done) = channel();
+        let waiting = Arc::new(Mutex::new(waiting));
+        let assembler = Arc::new(OnceLock::new());
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        for number in 0..(cores / 2).clamp(1, MOST_JOINERS) {
+            let (waiting, assembler, tell) = (Arc::clone(&waiting), Arc::clone(&assembler), tell.clone());
+            std::thread::Builder::new().name(format!("blobs-{}", number)).spawn(move || loop {
+                let next = waiting.lock().map(|waiting| waiting.recv());
+                let Ok(Ok(parts)) = next else { return };
+                let outcome = parts.join(assembler.get_or_init(Assembler::new));
+                if tell.send((parts.id, outcome)).is_err() {
+                    return;
+                }
+            })?;
+        }
+        Ok(Joiners { parts, done })
+    }
+
+    fn serve(&self, service: &mut Service) {
+        while let Ok((id, outcome)) = self.done.try_recv() {
+            service.give_back(id, outcome);
+        }
+        while let Some(parts) = service.take_parts() {
+            let _ = self.parts.send(parts);
+        }
+    }
+}
+
+fn serve(service: &mut Service, orders: &Receiver<Order>, open: &mut Vec<(u64, Order)>) {
+    while let Some(done) = service.take_blobs() {
+        let Some(at) = open.iter().position(|(id, _)| *id == done.id) else { continue };
+        let (_, order) = open.remove(at);
+        let answer = done.result.map_err(|fault| match fault {
+            BlobFault::UnknownHash | BlobFault::NoBlobs => Lack::Unknown,
+            BlobFault::Timeout { held } => Lack::Late(format!("only {} columns of slot {} were found in time", held, order.slot)),
+            BlobFault::Stopped => Lack::Late(String::from("the light client has stopped")),
+        });
+        let _ = order.reply.send(answer);
+    }
+    while open.len() < MOST_ORDERS {
+        let Ok(order) = orders.try_recv() else { return };
+        if order.versioned.is_empty() {
+            let _ = order.reply.send(Ok(Vec::new()));
+        } else {
+            open.push((service.want_blobs(order.slot, &order.beacon_root, &order.versioned), order));
+        }
+    }
 }
 
 impl Consensus {
@@ -126,17 +177,18 @@ impl Consensus {
         let node = LightClient::new(settings, &seed, clnet::reactor::clock()).ok_or("the light client needs --checkpoint")?;
         let any = [0; 4];
         let mut service = Service::new(node, (any, port), Some((any, port))).map_err(|error| format!("--beacon-port {}: {:?}", port, error))?;
+        let joiners = Joiners::start().map_err(|error| format!("blob threads {}", error))?;
+        service.hand_out_parts();
         let stopping = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&stopping);
         let thread = std::thread::Builder::new()
             .name(String::from("light-client"))
             .spawn(move || {
                 let mut peers = 0;
+                let mut open = Vec::new();
                 while !told.load(Ordering::Acquire) {
-                    match orders.try_recv() {
-                        Ok(order) => serve(&mut service, order),
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
-                    }
+                    joiners.serve(&mut service);
+                    serve(&mut service, &orders, &mut open);
                     while let Some(event) = service.poll() {
                         if let HeadEvent::Confirmed(head) | HeadEvent::Revealed(head) = &event {
                             let word = if matches!(event, HeadEvent::Revealed(_)) { "revealed" } else { "confirmed" };

@@ -10,6 +10,7 @@ mod vectors;
 
 pub use beacon::follow::Confirmed;
 pub use blobs::BlobFault;
+pub use blobs::Parts;
 pub use node::LightClient;
 pub use node::Note;
 pub use node::Settings;

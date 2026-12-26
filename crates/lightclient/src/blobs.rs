@@ -1,9 +1,12 @@
+use beacon::columns::Assembled;
+use beacon::columns::Assembler;
 use beacon::columns::Column;
 use beacon::columns::NEEDED;
 use beacon::types::COLUMNS;
 
 pub const JOB_MS: u64 = 20_000;
 const MOST_HELPERS: usize = 4;
+const LATE_MS: u64 = 750;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobFault {
@@ -24,13 +27,45 @@ pub struct JobReport {
     pub recovered: bool,
 }
 
+pub struct Fetched {
+    pub id: u64,
+    pub result: Result<Vec<Vec<u8>>, BlobFault>,
+    pub report: JobReport,
+}
+
+pub struct Parts {
+    pub id: u64,
+    columns: Vec<Column>,
+    commitments: Vec<u8>,
+    rows: Vec<usize>,
+}
+
+impl Parts {
+    pub fn join(&self, assembler: &Assembler) -> Assembled {
+        let mut columns: Vec<&Column> = Vec::with_capacity(self.columns.len());
+        let mut index: usize = 0;
+        while index < self.columns.len() {
+            columns.push(&self.columns[index]);
+            index += 1;
+        }
+        assembler.assemble(columns.as_slice(), self.commitments.as_slice(), self.rows.as_slice())
+    }
+}
+
+pub struct Awaited {
+    pub column: usize,
+    pub conn: u64,
+    pub since_ms: u64,
+}
+
 pub struct Job {
+    pub id: u64,
     pub root: [u8; 32],
     pub slot: u64,
     pub versioned: Vec<[u8; 32]>,
     pub commitments: Option<Vec<u8>>,
     pub held: Vec<(Column, u64)>,
-    pub waiting: Vec<(usize, u64)>,
+    pub waiting: Vec<Awaited>,
     pub failed: Vec<u64>,
     pub helpers: Vec<u64>,
     pub started_ms: u64,
@@ -39,6 +74,7 @@ pub struct Job {
     pub refused: usize,
     pub liars: usize,
     pub recovered: bool,
+    pub joining: bool,
     pub result: Option<Result<Vec<Vec<u8>>, BlobFault>>,
 }
 
@@ -62,10 +98,11 @@ fn holds(list: &[u64], value: u64) -> bool {
 }
 
 impl Job {
-    pub fn new(slot: u64, root: [u8; 32], versioned: &[[u8; 32]], now_ms: u64) -> Job {
+    pub fn new(id: u64, slot: u64, root: [u8; 32], versioned: &[[u8; 32]], now_ms: u64) -> Job {
         let mut wanted: Vec<[u8; 32]> = Vec::with_capacity(versioned.len());
         wanted.extend_from_slice(versioned);
         Job {
+            id: id,
             root: root,
             slot: slot,
             versioned: wanted,
@@ -80,6 +117,7 @@ impl Job {
             refused: 0,
             liars: 0,
             recovered: false,
+            joining: false,
             result: None,
         }
     }
@@ -96,6 +134,10 @@ impl Job {
         }
     }
 
+    pub fn waits_its_turn(&self) -> bool {
+        self.asks == 0 && self.block_asked_ms == 0 && self.result.is_none()
+    }
+
     pub fn has(&self, column: usize) -> bool {
         let mut index: usize = 0;
         while index < self.held.len() {
@@ -110,7 +152,7 @@ impl Job {
     fn awaits(&self, column: usize) -> bool {
         let mut index: usize = 0;
         while index < self.waiting.len() {
-            if self.waiting[index].0 == column {
+            if self.waiting[index].column == column {
                 return true;
             }
             index += 1;
@@ -136,7 +178,7 @@ impl Job {
     pub fn release(&mut self, conn: u64) {
         let mut index: usize = 0;
         while index < self.waiting.len() {
-            if self.waiting[index].1 == conn {
+            if self.waiting[index].conn == conn {
                 self.waiting.swap_remove(index);
             } else {
                 index += 1;
@@ -147,7 +189,7 @@ impl Job {
     pub fn accept(&mut self, column: Column, conn: u64) -> bool {
         let mut index: usize = 0;
         while index < self.waiting.len() {
-            if self.waiting[index].0 == column.index && self.waiting[index].1 == conn {
+            if self.waiting[index].column == column.index && self.waiting[index].conn == conn {
                 self.waiting.swap_remove(index);
                 if !self.has(column.index) {
                     let mut place = self.held.len();
@@ -163,6 +205,17 @@ impl Job {
         false
     }
 
+    pub fn parts(&mut self, rows: Vec<usize>) -> Option<Parts> {
+        let mut columns: Vec<Column> = Vec::with_capacity(NEEDED);
+        let mut index: usize = 0;
+        while index < NEEDED {
+            columns.push(self.held.get(index)?.0.clone());
+            index += 1;
+        }
+        self.recovered = columns[NEEDED - 1].index != NEEDED - 1;
+        Some(Parts { id: self.id, columns: columns, commitments: self.commitments.clone()?, rows: rows })
+    }
+
     pub fn drop_column(&mut self, column: usize) -> Option<u64> {
         let mut index: usize = 0;
         while index < self.held.len() {
@@ -176,9 +229,21 @@ impl Job {
         None
     }
 
-    pub fn assign(&mut self, helpers: &[Helper]) -> Vec<(u64, Vec<usize>)> {
+    fn soon(&self, now_ms: u64) -> usize {
+        let mut count: usize = 0;
+        let mut index: usize = 0;
+        while index < self.waiting.len() {
+            if now_ms.saturating_sub(self.waiting[index].since_ms) < LATE_MS {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    }
+
+    pub fn assign(&mut self, helpers: &[Helper], now_ms: u64) -> Vec<(u64, Vec<usize>)> {
         let mut plan: Vec<(u64, Vec<usize>)> = Vec::new();
-        let covered = self.held.len() + self.waiting.len();
+        let covered = self.held.len() + self.soon(now_ms);
         if covered >= NEEDED {
             return plan;
         }
@@ -234,7 +299,7 @@ impl Job {
             while index < open.len() && asked.len() < share && missing > 0 {
                 if !self.awaits(open[index]) {
                     asked.push(open[index]);
-                    self.waiting.push((open[index], conn));
+                    self.waiting.push(Awaited { column: open[index], conn: conn, since_ms: now_ms });
                     missing -= 1;
                 }
                 index += 1;

@@ -154,7 +154,8 @@ fn compare(args: &[String]) {
     let settings = l1_net::Settings { directory: directory.clone(), checkpoints: vec![unhex32(checkpoint)], peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
     let connected = Net::start(chain, &settings).and_then(|net| {
         let node = Access::Node { execution: execution.clone(), beacon: beacon.clone() };
-        Ok((L1::connect(chain, &Access::Network(std::sync::Arc::new(net)))?, L1::connect(chain, &node)?))
+        let node = if execution == "-" { None } else { Some(L1::connect(chain, &node)?) };
+        Ok((L1::connect(chain, &Access::Network(std::sync::Arc::new(net)))?, node))
     });
     let (network, node) = connected.unwrap_or_else(|reason| halt::stop(&reason));
     let (first, count): (u64, u64) = (first.parse().expect("first"), count.parse().expect("count"));
@@ -174,12 +175,13 @@ fn compare(args: &[String]) {
             }
         };
         let took = (now_ns() - asked) / 1_000_000;
-        let right = node.input(number).ok().flatten().is_some_and(|other| other.epoch == input.epoch && other.inbox == input.inbox);
-        same += right as u64;
-        say(&format!("block\t{}\t0x{}\tms={}\tinbox={}\tat={}\t{}", number, hex(&input.epoch.header.hash), took, input.inbox.len(), (now_ns() - began) / 1_000_000, if right { "same" } else { "DIFFERENT" }));
+        let other = node.as_ref().map(|node| node.input(number).ok().flatten());
+        let right = other.map(|other| other.is_some_and(|other| other.epoch == input.epoch && other.inbox == input.inbox));
+        same += right.unwrap_or(false) as u64;
+        say(&format!("block\t{}\t0x{}\tms={}\tinbox={}\tat={}\t{}", number, hex(&input.epoch.header.hash), took, input.inbox.len(), (now_ns() - began) / 1_000_000, match right { Some(true) => "same", Some(false) => "DIFFERENT", None => "read" }));
         number += 1;
     }
-    say(&format!("final\t{:?}\tand\t{:?}", network.finalized().ok().flatten().map(|id| id.number), node.finalized().ok().flatten().map(|id| id.number)));
+    say(&format!("final\t{:?}\tand\t{:?}", network.finalized().ok().flatten().map(|id| id.number), node.as_ref().and_then(|node| node.finalized().ok().flatten()).map(|id| id.number)));
     say(&format!("{} of {} the same", same, count));
 }
 

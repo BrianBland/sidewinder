@@ -1,4 +1,6 @@
 use beacon::columns;
+use beacon::columns::Assembled;
+use beacon::columns::Assembler;
 use beacon::config::BlobLimit;
 use beacon::config::Fork;
 use beacon::config::Network;
@@ -31,7 +33,9 @@ use gossipsub::Validation;
 use crate::blobs::BlobFault;
 use crate::blobs::Helper;
 use crate::blobs::Job;
+use crate::blobs::Fetched;
 use crate::blobs::JobReport;
+use crate::blobs::JOB_MS;
 use crate::node::LightClient;
 use crate::node::Note;
 use crate::node::Settings;
@@ -100,21 +104,25 @@ fn requests_are_exact() {
 fn columns_are_shared_out_once() {
     let all: Vec<u64> = (0..128).collect();
     let helper = |conn: u64, columns: Vec<u64>, speed_ms: u64| Helper { conn, columns, busy: 0, speed_ms };
-    let mut job = Job::new(1, [0; 32], &[[1; 32]], 0);
-    let plan = job.assign(&[helper(1, all.clone(), 100), helper(2, all.clone(), 50), helper(3, vec![3, 4], 1)]);
+    let mut job = Job::new(0, 1, [0; 32], &[[1; 32]], 0);
+    let plan = job.assign(&[helper(1, all.clone(), 100), helper(2, all.clone(), 50), helper(3, vec![3, 4], 1)], 0);
     let mut asked: Vec<usize> = plan.iter().flat_map(|part| part.1.clone()).collect();
     asked.sort();
     assert!(asked == (0..64).collect::<Vec<usize>>() && plan[0].0 == 2 && plan.len() == 2);
-    assert!(job.assign(&[helper(4, all.clone(), 1)]).is_empty());
+    assert!(job.assign(&[helper(4, all.clone(), 1)], 749).is_empty());
     job.fail_helper(2);
-    let again = job.assign(&[helper(2, all.clone(), 1), helper(1, all.clone(), 1)]);
+    let again = job.assign(&[helper(2, all.clone(), 1), helper(1, all.clone(), 1)], 9);
     assert!(again.len() == 1 && again[0].0 == 1 && again[0].1 == plan[0].1);
-    let mut thin = Job::new(1, [0; 32], &[[1; 32]], 0);
+    let late = job.assign(&[helper(4, all.clone(), 1)], 750);
+    assert!(late.len() == 1 && late[0].1 == (64..96).collect::<Vec<usize>>());
+    assert!(job.assign(&[helper(5, all.clone(), 1)], 758).is_empty() && job.assign(&[helper(5, all.clone(), 1)], 759)[0].1.len() == 32);
+    assert!(job.assign(&[helper(6, all.clone(), 1)], 9_000).is_empty());
+    let mut thin = Job::new(0, 1, [0; 32], &[[1; 32]], 0);
     let odd = all.iter().copied().filter(|column| column % 2 == 1).collect::<Vec<u64>>();
     let few = all.iter().copied().filter(|column| column % 4 == 0).collect::<Vec<u64>>();
-    let plan = thin.assign(&[helper(1, few.clone(), 1), helper(2, few, 1)]);
+    let plan = thin.assign(&[helper(1, few.clone(), 1), helper(2, few, 1)], 0);
     assert!(plan.len() == 1 && plan[0].1.len() == 32);
-    let plan = thin.assign(&[helper(3, odd, 1)]);
+    let plan = thin.assign(&[helper(3, odd, 1)], 0);
     assert!(plan.len() == 1 && plan[0].1.len() == 32);
 }
 
@@ -412,6 +420,11 @@ impl World {
         }
         let versioned = columns::versioned_hashes(&self.commitments);
         self.client.want_blobs(SLOT, self.root, &[versioned[1], versioned[0]], self.now);
+        let done = self.wait();
+        (done.result, done.report)
+    }
+
+    fn wait(&mut self) -> Fetched {
         loop {
             self.turn();
             if let Some(done) = self.client.take_blobs(self.now) {
@@ -438,14 +451,14 @@ fn blobs_come_back_whatever_one_peer_does() {
         ("a wrong inclusion proof", vec![(WrongProof, 128), (Honest, 128)], false, true, 3),
         ("another block", vec![(WrongBlock, 128), (Honest, 128)], false, true, 3),
         ("a cut answer", vec![(Truncated, 128), (Honest, 128)], false, true, 3),
-        ("a silent peer", vec![(Silent, 128), (Honest, 128)], false, true, 3),
+        ("a silent peer", vec![(Silent, 128), (Honest, 128)], false, false, 3),
         ("an empty answer", vec![(Empty, 128), (Honest, 128)], false, true, 3),
     ] {
         let mut world = world(Fork::Fulu, SLOT + 1, &manners);
         let (result, report) = world.fetch();
         assert!(right(&result.unwrap()), "{what}");
         assert!((report.liars > 0) == liars && (report.refused > 0) == refused && report.asks <= second, "{what} {report:?}");
-        assert!(report.ms < 7_000, "{what} {report:?}");
+        assert!(report.ms < 1_000, "{what} {report:?}");
     }
 }
 
@@ -460,6 +473,75 @@ fn half_the_columns_from_many_peers_are_enough() {
 }
 
 #[test]
+fn blobs_of_several_blocks_are_fetched_side_by_side() {
+    let mut world = world(Fork::Fulu, SLOT + 1, &[(Manner::Honest, 128); 3]);
+    for _ in 0..20 {
+        world.turn();
+    }
+    let hashes = columns::versioned_hashes(&world.commitments);
+    let asked = [vec![hashes[1], hashes[0]], vec![[1; 32]], vec![hashes[0]], vec![hashes[1]], vec![hashes[1], hashes[0]]];
+    let ids: Vec<u64> = asked.iter().map(|wanted| world.client.want_blobs(SLOT, world.root, wanted, world.now)).collect();
+    let mut done: Vec<Fetched> = asked.iter().map(|_| world.wait()).collect();
+    done.sort_by_key(|done| done.id);
+    assert!(done.iter().map(|done| done.id).eq(ids));
+    let blobs = |value: usize| element(VALUES[value]).repeat(4_096);
+    assert!(done[0].result == Ok(vec![blobs(1), blobs(0)]) && done[4].result == done[0].result);
+    assert!(done[1].result == Err(BlobFault::UnknownHash));
+    assert!(done[2].result == Ok(vec![blobs(0)]) && done[3].result == Ok(vec![blobs(1)]));
+    assert!(world.client.take_blobs(world.now).is_none());
+}
+
+#[test]
+fn columns_are_joined_outside_when_that_is_asked_for() {
+    let mut world = world(Fork::Fulu, SLOT + 1, &[(Manner::Honest, 128), (Manner::Honest, 128)]);
+    for _ in 0..20 {
+        world.turn();
+    }
+    world.client.hand_out_parts();
+    let hash = columns::versioned_hashes(&world.commitments)[0];
+    let ids = [(); 2].map(|_| world.client.want_blobs(SLOT, world.root, &[hash], world.now));
+    let (assembler, mut parts) = (Assembler::new(), Vec::new());
+    for _ in 0..40 {
+        world.turn();
+        parts.extend(std::iter::from_fn(|| world.client.take_parts()));
+    }
+    assert!(parts.iter().map(|parts| parts.id).eq(ids) && world.client.take_blobs(world.now).is_none());
+    world.client.give_back(ids[1], parts[1].join(&assembler), world.now);
+    let first = world.client.take_blobs(world.now).unwrap();
+    assert!(first.id == ids[1] && first.result == Ok(vec![element(VALUES[0]).repeat(4_096)]));
+    world.client.give_back(ids[1], Assembled::Unusable, world.now);
+    world.client.give_back(ids[0], Assembled::Bad(vec![0, 5]), world.now);
+    assert!(world.client.take_blobs(world.now).is_none());
+    let again = (0..40).find_map(|_| {
+        world.turn();
+        world.client.take_parts()
+    });
+    let again = again.unwrap();
+    assert!(again.id == ids[0]);
+    world.client.give_back(again.id, again.join(&assembler), world.now);
+    let second = world.client.take_blobs(world.now).unwrap();
+    assert!(second.id == ids[0] && second.result == first.result && second.report.liars == 2);
+}
+
+#[test]
+fn the_clock_of_a_block_starts_with_its_first_question() {
+    let mut world = world(Fork::Fulu, SLOT + 1, &[(Manner::Silent, 128)]);
+    for _ in 0..20 {
+        world.turn();
+    }
+    let (began, hash) = (world.now.mono_ms, columns::versioned_hashes(&world.commitments)[0]);
+    let ids: Vec<u64> = (0..3).map(|_| world.client.want_blobs(SLOT, world.root, &[hash], world.now)).collect();
+    let mut ends = Vec::new();
+    for id in ids {
+        let done = world.wait();
+        assert!(done.id == id && done.result == Err(BlobFault::Timeout { held: 0 }) && done.report.asks > 0);
+        assert!(done.report.ms > JOB_MS && done.report.ms < JOB_MS + 1_000);
+        ends.push(world.now.mono_ms - began);
+    }
+    assert!(ends[1] >= ends[0] + 4_000 && ends[2] >= ends[1] + 4_000, "{ends:?}");
+}
+
+#[test]
 fn a_hash_outside_the_block_is_refused() {
     let mut world = world(Fork::Fulu, SLOT + 1, &[(Manner::Honest, 128)]);
     for _ in 0..20 {
@@ -469,7 +551,7 @@ fn a_hash_outside_the_block_is_refused() {
     for _ in 0..10 {
         world.turn();
     }
-    assert!(world.client.take_blobs(world.now).unwrap().0 == Err(BlobFault::UnknownHash));
+    assert!(world.client.take_blobs(world.now).unwrap().result == Err(BlobFault::UnknownHash));
 }
 
 #[test]
@@ -521,12 +603,7 @@ fn blobs_are_looked_for_in_the_ancestor_that_stands_in_their_slot() {
         }
         world.block_asks.clear();
         world.client.want_blobs(slot, roots[from], &[[1; 32]], world.now);
-        let mut done = None;
-        while done.is_none() {
-            world.turn();
-            done = world.client.take_blobs(world.now);
-        }
-        assert!(done.unwrap().0 == Err(BlobFault::NoBlobs));
+        assert!(world.wait().result == Err(BlobFault::NoBlobs));
         world.block_asks.retain(|root| *root != CHAIN_ROOT);
         assert!(world.block_asks == asked);
     }

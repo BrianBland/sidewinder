@@ -1,10 +1,13 @@
+use beacon::columns::Assembled;
 use beacon::follow::Confirmed;
 use clnet::reactor::clock;
 use clnet::reactor::Wires;
 use sys::Errno;
 
 use crate::blobs::BlobFault;
+use crate::blobs::Fetched;
 use crate::blobs::JobReport;
+use crate::blobs::Parts;
 use crate::node::LightClient;
 use crate::node::Note;
 
@@ -50,6 +53,26 @@ impl Service {
         self.wires.node_mut().take_notes()
     }
 
+    pub fn want_blobs(&mut self, slot: u64, beacon_root: &[u8; 32], versioned: &[[u8; 32]]) -> u64 {
+        self.wires.node_mut().want_blobs(slot, *beacon_root, versioned, clock())
+    }
+
+    pub fn take_blobs(&mut self) -> Option<Fetched> {
+        self.wires.node_mut().take_blobs(clock())
+    }
+
+    pub fn hand_out_parts(&mut self) {
+        self.wires.node_mut().hand_out_parts();
+    }
+
+    pub fn take_parts(&mut self) -> Option<Parts> {
+        self.wires.node_mut().take_parts()
+    }
+
+    pub fn give_back(&mut self, id: u64, outcome: Assembled) {
+        self.wires.node_mut().give_back(id, outcome, clock());
+    }
+
     pub fn last_report(&self) -> Option<JobReport> {
         self.report
     }
@@ -83,12 +106,14 @@ impl BlobSource for Service {
         if versioned.is_empty() {
             return Ok(Vec::new());
         }
-        self.wires.node_mut().want_blobs(slot, *beacon_root, versioned, clock());
+        let id = self.want_blobs(slot, beacon_root, versioned);
         loop {
             self.step(20);
-            if let Some((result, report)) = self.wires.node_mut().take_blobs(clock()) {
-                self.report = Some(report);
-                return result;
+            while let Some(done) = self.take_blobs() {
+                if done.id == id {
+                    self.report = Some(done.report);
+                    return done.result;
+                }
             }
         }
     }

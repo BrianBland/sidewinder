@@ -175,7 +175,10 @@ impl L1 {
         let Some((block, epoch, blobs)) = self.origin.block(self.cfg, number)? else { return Ok(None) };
         let inbox = &self.cfg.batch_inbox_address;
         let claims = block.blobs_sent_to(inbox);
-        let commitments: Vec<[u8; 48]> = blobs.iter().map(|blob| self.ceremony.commit(blob).unwrap_or([0u8; 48])).collect();
+        let commitments: Vec<[u8; 48]> = std::thread::scope(|scope| {
+            let parts: Vec<_> = blobs.iter().map(|blob| scope.spawn(|| self.ceremony.commit(blob))).collect();
+            parts.into_iter().map(|part| part.join().ok().flatten().unwrap_or([0u8; 48])).collect()
+        });
         if let Some(claim) = l1rpc::missing_blob(&claims, &commitments) {
             if blobs.len() >= claims.len() {
                 return Err(format!("the contents given for blob {} of L1 block {} are wrong", claim.index, number));

@@ -18,18 +18,22 @@ use crate::peers;
 use crate::run::{now_ns, random, unix_seconds};
 
 pub const MOST_MEMORY: u64 = 384 << 20;
-const WINDOW: u64 = 32;
-const HELD_BYTES: usize = 32 << 20;
+const WINDOW: u64 = 64;
+const BYTES_AT_ONCE: usize = 32 << 20;
+const MOST_BYTES_KEPT: usize = 160 << 20;
+const MOST_FROM_ONE_TAIL: u64 = 4096;
 const KEPT_BELOW_TIP: u64 = 128;
 const BLOCKS_KEPT_BEHIND: u64 = 2;
 const LINKS_KEPT_BEHIND: u64 = 4096;
 const HEADERS_AT_ONCE: u64 = 512;
 const HEADERS_AT_FIRST: u64 = 8;
 const TIMEOUT_MS: u64 = 5_000;
+const PATIENCE_MS: u64 = 750;
 const AGAIN_MS: u64 = 250;
 const POLL_MS: i32 = 10;
 const PATIENCE: Duration = Duration::from_secs(20);
 const BLOB_PATIENCE: Duration = Duration::from_secs(30);
+const BLOBS_AHEAD: usize = 16;
 const IDS_IN_A_WINDOW: u64 = 1 << 20;
 const FRESH_SECONDS: u64 = 300;
 
@@ -111,9 +115,25 @@ impl Board {
         self.blocks.get(&number).filter(|block| self.line.holds(number, &block.hash))
     }
 
+    fn full(&self) -> bool {
+        let bytes: usize = self.blocks.values().map(|block| block.body.len() + block.receipts.len()).sum();
+        bytes > MOST_BYTES_KEPT && self.wanted.is_some_and(|wanted| self.block(wanted).is_some())
+    }
+
+    fn end(&self) -> Option<u64> {
+        Some(self.line.tip()?.min(self.wanted?.saturating_add(WINDOW - 1)))
+    }
+
+    fn more(&self, last: u64, done: bool) -> Option<(u64, B256)> {
+        let end = self.end().filter(|end| *end > last && (done || *end >= last + WINDOW / 4))?;
+        self.line.at(end).map(|link| (end, link.hash))
+    }
+
     fn gap(&self) -> Option<(u64, u64, B256)> {
-        let (wanted, tip) = (self.wanted?, self.line.tip()?);
-        let end = tip.min(wanted.saturating_add(WINDOW - 1));
+        if self.full() {
+            return None;
+        }
+        let (wanted, end) = (self.wanted?, self.end()?);
         let first = (wanted.max(self.line.base)..=end).find(|number| self.block(*number).is_none())?;
         let last = (first..=end).take_while(|number| self.block(*number).is_none()).last()?;
         self.line.at(last).map(|link| (first, last, link.hash))
@@ -280,6 +300,7 @@ struct Asked {
 
 struct Window {
     tail: Tail,
+    first: u64,
     last: u64,
     hash: B256,
 }
@@ -414,9 +435,16 @@ impl Courier {
                 come.into_iter().for_each(|block| board.keep(block));
                 self.shared.changed.notify_all();
             }
-            let stale = |window: &Window| window.tail.done() || window.tail.fault().is_some() || !board.line.holds(window.last, &window.hash) || board.wanted.is_none_or(|wanted| wanted > window.last);
+            let left_out = |window: &Window| window.tail.done() && (window.last - window.first >= MOST_FROM_ONE_TAIL || board.gap().is_some_and(|(first, _, _)| first <= window.last));
+            let stale = |window: &Window| window.tail.fault().is_some() || !board.line.holds(window.last, &window.hash) || board.wanted.is_none_or(|wanted| wanted > window.last) || board.full() || left_out(window);
             if self.window.as_ref().is_some_and(stale) {
                 self.window = None;
+            }
+            if let Some(window) = &mut self.window {
+                if let Some((last, hash)) = board.more(window.last, window.tail.done()) {
+                    window.tail.anchor(last, hash);
+                    (window.last, window.hash) = (last, hash);
+                }
             }
             if self.window.is_some() { None } else { board.gap() }
         };
@@ -424,13 +452,14 @@ impl Courier {
             self.next_id += IDS_IN_A_WINDOW;
             let mut tail = Tail::new(last - first + 1, self.next_id, TIMEOUT_MS);
             self.next_id += IDS_IN_A_WINDOW;
-            tail.set_held(HELD_BYTES);
+            tail.set_held(BYTES_AT_ONCE);
             tail.set_batches(8, 4);
+            tail.set_patience(PATIENCE_MS);
             tail.anchor(last, hash);
             for (peer, version) in ready {
                 tail.peer_ready(*peer, *version);
             }
-            self.window = Some(Window { tail, last, hash });
+            self.window = Some(Window { tail, first, last, hash });
         }
         let Some(window) = &mut self.window else { return };
         window.tail.poll(now);
@@ -475,8 +504,15 @@ pub struct Settings {
     pub beacon_port: u16,
 }
 
+struct Early {
+    number: u64,
+    hash: B256,
+    blobs: Option<Receiver<Result<Vec<Vec<u8>>, Lack>>>,
+}
+
 pub struct Net {
     shared: Arc<Shared>,
+    early: Mutex<VecDeque<Early>>,
     orders: Sender<Order>,
     genesis_time: u64,
     seconds_per_slot: u64,
@@ -521,21 +557,50 @@ impl Net {
             told: 0,
         };
         let _ = std::thread::Builder::new().name(String::from("l1-net")).spawn(move || courier.run()).map_err(|error| format!("l1-net thread {}", error))?;
-        Ok(Net { shared, orders, genesis_time, seconds_per_slot, _consensus: consensus })
+        Ok(Net { shared, early: Mutex::default(), orders, genesis_time, seconds_per_slot, _consensus: consensus })
     }
 
-    fn blobs(&self, number: u64, time: u64, versioned: Vec<B256>) -> Result<Option<Vec<Vec<u8>>>, String> {
-        let Some(beacon_root) = self.shared.lock().line.at(number + 1).and_then(|next| next.beacon_parent) else { return Ok(None) };
-        let slot = l1rpc::slot_at(self.genesis_time, self.seconds_per_slot, time).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
-        let (reply, answer) = sync_channel(1);
-        self.orders.send(Order { slot, beacon_root, versioned, reply }).map_err(|_| String::from("the light client has stopped"))?;
-        match answer.recv_timeout(BLOB_PATIENCE) {
-            Ok(Ok(blobs)) => Ok(Some(blobs)),
-            Ok(Err(Lack::Unknown)) => Err(format!("the beacon block of slot {} does not carry the blobs of L1 block {}", slot, number)),
-            Ok(Err(Lack::Late(reason))) => Err(format!("blobs of L1 block {}: {}", number, reason)),
-            Err(_) => Err(format!("blobs of L1 block {}: no answer", number)),
+    fn ask(&self, cfg: &ChainConfig, number: u64, raw: &Raw, beacon_root: Option<B256>) -> Result<Option<Early>, String> {
+        let block = block_of(raw).ok_or_else(|| unreadable(number))?;
+        let versioned: Vec<B256> = block.blobs_sent_to(&cfg.batch_inbox_address).iter().map(|claim| claim.versioned_hash).collect();
+        let mut blobs = None;
+        if !versioned.is_empty() {
+            let Some(beacon_root) = beacon_root else { return Ok(None) };
+            let slot = l1rpc::slot_at(self.genesis_time, self.seconds_per_slot, block.header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
+            let (reply, answer) = sync_channel(1);
+            self.orders.send(Order { slot, beacon_root, versioned, reply }).map_err(|_| String::from("the light client has stopped"))?;
+            blobs = Some(answer);
+        }
+        Ok(Some(Early { number, hash: raw.hash, blobs }))
+    }
+}
+
+fn unreadable(number: u64) -> String {
+    format!("L1 block {} cannot be read", number)
+}
+
+fn ask_ahead(shared: &Shared, early: &mut VecDeque<Early>, number: u64, ask: impl Fn(u64, &Raw, Option<B256>) -> Result<Option<Early>, String>) -> Result<(), String> {
+    let board = shared.lock();
+    early.retain(|early| early.number >= number && board.line.holds(early.number, &early.hash));
+    drop(board);
+    for at in number..number + WINDOW {
+        if early.iter().any(|early| early.number == at) {
+            continue;
+        }
+        if early.iter().filter(|early| early.blobs.is_some()).count() >= BLOBS_AHEAD {
+            break;
+        }
+        let board = shared.lock();
+        let Some(raw) = board.block(at).map(Arc::clone) else { break };
+        let beacon_root = board.line.at(at + 1).and_then(|next| next.beacon_parent);
+        drop(board);
+        match ask(at, &raw, beacon_root) {
+            Ok(Some(asked)) => early.push_back(asked),
+            Err(reason) if at == number => return Err(reason),
+            Ok(None) | Err(_) => break,
         }
     }
+    Ok(())
 }
 
 impl Origin for Net {
@@ -551,13 +616,21 @@ impl Origin for Net {
     fn block(&self, cfg: &ChainConfig, number: u64) -> Result<Found, String> {
         self.shared.lock().wanted = Some(number);
         let Some(raw) = self.shared.wait(number, |board| board.block(number).map(Arc::clone))? else { return Ok(None) };
-        let unreadable = || format!("L1 block {} cannot be read", number);
-        let block = block_of(&raw).ok_or_else(unreadable)?;
-        let epoch = epoch_of(cfg, block.header, &raw.receipts).ok_or_else(unreadable)?;
-        let versioned: Vec<B256> = block.blobs_sent_to(&cfg.batch_inbox_address).iter().map(|claim| claim.versioned_hash).collect();
-        let blobs = if versioned.is_empty() { Ok(Some(Vec::new())) } else { self.blobs(number, block.header.timestamp, versioned) };
-        let blobs = blobs.map_err(|reason| if too_old_for_blobs(&block) { format!("nobody keeps the blobs of L1 block {} any more", number) } else { reason })?;
-        Ok(blobs.map(|blobs| (block, epoch, blobs)))
+        let mut early = self.early.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let asked = ask_ahead(&self.shared, &mut early, number, |at, raw, beacon_root| self.ask(cfg, at, raw, beacon_root));
+        let Some(Early { blobs, .. }) = early.iter().position(|early| early.number == number && early.hash == raw.hash).and_then(|at| early.remove(at)) else { return asked.map(|_| None) };
+        drop(early);
+        let block = block_of(&raw).ok_or_else(|| unreadable(number))?;
+        let epoch = epoch_of(cfg, block.header, &raw.receipts).ok_or_else(|| unreadable(number))?;
+        let answer = blobs.map_or(Ok(Ok(Vec::new())), |answer| answer.recv_timeout(BLOB_PATIENCE));
+        let lacking = match answer {
+            Ok(Ok(blobs)) => return Ok(Some((block, epoch, blobs))),
+            _ if too_old_for_blobs(&block) => return Err(format!("nobody keeps the blobs of L1 block {} any more", number)),
+            Ok(Err(Lack::Unknown)) => String::from("its beacon block does not carry them"),
+            Ok(Err(Lack::Late(reason))) => reason,
+            Err(_) => String::from("no answer"),
+        };
+        Err(format!("blobs of L1 block {}: {}", number, lacking))
     }
 }
 
@@ -838,6 +911,12 @@ mod tests {
         assert_eq!(board.gap(), None);
         board.wanted = Some(4_100);
         assert_eq!(board.gap(), Some((4_100, 4_100 + WINDOW - 1, name(4_100 + WINDOW - 1, 0))));
+        assert_eq!((board.more(4_163, false), board.more(4_163, true)), (None, None));
+        board.wanted = Some(4_115);
+        assert_eq!((board.more(4_163, false), board.more(4_163, true)), (None, Some((4_178, name(4_178, 0)))));
+        board.wanted = Some(4_116);
+        assert_eq!(board.more(4_163, false), Some((4_179, name(4_179, 0))));
+        board.wanted = Some(4_100);
         (4_100..4_104).for_each(|number| board.keep(raw(number, 0)));
         board.keep(raw(4_110, 0));
         board.keep(raw(4_120, 1));
@@ -847,9 +926,46 @@ mod tests {
         assert_eq!(board.gap(), Some((5_000, 5_000, name(5_000, 0))));
         board.keep(raw(5_000, 0));
         assert_eq!((board.gap(), board.blocks.len()), (None, 1));
+        board.wanted = Some(4_990);
+        board.keep(Raw { receipts: vec![0; MOST_BYTES_KEPT + 1], ..raw(4_991, 0) });
+        assert_eq!(board.gap(), Some((4_990, 4_990, name(4_990, 0))));
+        board.keep(raw(4_990, 0));
+        assert_eq!(board.gap(), None);
+        board.wanted = Some(4_992);
+        assert_eq!(board.gap(), Some((4_992, 4_999, name(4_999, 0))));
+        board.wanted = Some(5_000);
         walk(&mut board, 5_001, 1, 4_999);
         assert!(board.block(5_000).is_none());
         assert_eq!(board.gap(), Some((5_000, 5_001, name(5_001, 1))));
+    }
+
+    #[test]
+    fn blobs_are_asked_for_ahead_of_the_block_that_is_read() {
+        let shared = Shared::default();
+        *shared.lock() = line(100..=140);
+        (100..130).for_each(|number| shared.lock().keep(raw(number, 0)));
+        let (asked, mut early) = (std::cell::RefCell::new(Vec::new()), VecDeque::new());
+        let ask = |number: u64, raw: &Raw, _: Option<B256>| {
+            asked.borrow_mut().push(number);
+            let blobs = (number % 3 != 0).then(|| sync_channel(1).1);
+            if number == 128 { Err(String::from("unreadable")) } else { Ok(Some(Early { number, hash: raw.hash, blobs })) }
+        };
+        let mut read = |early: &mut VecDeque<Early>, number: u64| {
+            let result = ask_ahead(&shared, early, number, ask);
+            (result, std::mem::take(&mut *asked.borrow_mut()))
+        };
+        assert_eq!(read(&mut early, 100), (Ok(()), (100..123).collect::<Vec<u64>>()));
+        assert_eq!(read(&mut early, 100), (Ok(()), vec![]));
+        assert_eq!(read(&mut early, 102), (Ok(()), vec![123, 124, 125]));
+        early.retain(|early| early.number != 107);
+        assert_eq!(read(&mut early, 107), (Ok(()), vec![107, 126, 127, 128]));
+        assert_eq!(read(&mut early, 125), (Ok(()), vec![128]));
+        assert_eq!(read(&mut early, 128), (Err(String::from("unreadable")), vec![128]));
+        walk(&mut shared.lock(), 141, 1, 119);
+        assert_eq!(read(&mut early, 110), (Ok(()), (110..120).collect()));
+        assert!(early.iter().all(|early| early.hash == name(early.number, 0)));
+        assert_eq!(read(&mut early, 120), (Ok(()), vec![]));
+        assert!(early.is_empty());
     }
 
     #[test]

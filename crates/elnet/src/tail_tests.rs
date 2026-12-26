@@ -631,6 +631,43 @@ fn a_body_and_its_receipts_answer_to_the_roots_of_their_header() {
     assert!(shapes.0 > 0 && shapes.1 > 0);
 }
 
+fn time_with_patience(ms: u64) -> (u64, u64) {
+    let mut dice = Dice(0xb0d1_0006);
+    let mut world: Vec<Made> = Vec::new();
+    chain(&mut dice, &mut world, [6u8; 32], 7000, 300);
+    let mocks = [
+        Mock { id: 1, eth: 69, kind: FAIR, delay: 900 },
+        Mock { id: 2, eth: 70, kind: PIECES, delay: 700 },
+        Mock { id: 3, eth: 69, kind: SILENT, delay: 0 },
+        Mock { id: 4, eth: 70, kind: PIECES, delay: 20 },
+        Mock { id: 5, eth: 69, kind: SHORT, delay: 300 },
+        Mock { id: 6, eth: 69, kind: FAIR, delay: 10 },
+    ];
+    let mut bench = bench(200);
+    bench.tail.set_batches(4, 4);
+    bench.tail.set_patience(ms);
+    for mock in mocks.iter() {
+        bench.tail.peer_ready(mock.id, mock.eth);
+    }
+    for last in [7199, 7239, 7299] {
+        bench.tail.anchor(last, world[last as usize - 7000].hash);
+        turn(&mut bench, world.as_slice(), &mocks, false);
+    }
+    assert!(bench.tail.done() && bench.tail.held() == 0);
+    assert_blocks(world.as_slice(), bench.blocks.as_slice(), 7000, 7299);
+    assert!(bench.drops.iter().all(|dropped| dropped.peer == 3 && !dropped.lied));
+    let stats = bench.tail.stats();
+    assert_eq!((stats.headers, stats.bodies, stats.receipts), (300, 300, 300));
+    (bench.now, stats.requests)
+}
+
+#[test]
+fn what_a_slow_peer_was_asked_for_is_asked_of_another() {
+    let (patient, asked) = time_with_patience(1000);
+    let (time, more) = time_with_patience(60);
+    assert!(time * 3 < patient && more < 3 * asked, "{} {} {} {}", patient, time, asked, more);
+}
+
 fn held_at_most(limit: usize) -> (usize, usize, usize) {
     let mut dice = Dice(0xb0d1_0004);
     let mut world: Vec<Made> = Vec::new();
