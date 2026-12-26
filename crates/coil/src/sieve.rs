@@ -522,6 +522,10 @@ impl Sieve {
         self.scanning.insert(*account, Vec::new());
     }
 
+    pub fn abandon(&mut self) {
+        self.scanning.clear();
+    }
+
     pub fn scanned(&mut self, account: &[u8; 32]) -> Option<Vec<Ticket>> {
         self.scanning.remove(account)
     }

@@ -3131,7 +3131,9 @@ impl Store {
         if let Some(job) = &self.sieve_job {
             job.stop();
         }
-        self.sieve_reap()?;
+        if self.sieve_reap().is_err() {
+            self.sieve.abandon();
+        }
         self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
     }
 
