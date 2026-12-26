@@ -10,10 +10,11 @@ pub from Rattle.snap.specs.Leaves use Begun, Climb, Filled, Formed, Orderly, Ris
 pub from Rattle.snap.specs.Messages use
     AccountsAsked, HashesAsked, HeadersAsked, One, SlotsAsked, Two, Whole, accounts_asked, bound, entry, hashes_asked, headers_asked, held,
     numbered, readies, ready, slots_asked, texts
+pub from Rattle.snap.specs.Progress use Below
 pub from Rattle.snap.specs.Ranges use Behind, Collides, Exact, Forks, Pairs, Ready, Rooted, Stored, hang, hung, pairs, run
 pub from Rattle.snap.specs.Reading use Bytes, Kept, Left, Shown, Took, no_code, no_storage, number, rest, shown_as, text
 pub from Rattle.snap.specs.Walks use Buildable, Edges, Grown, Low, Placed, Same, Shallow, Spans, Task, Tasks, Valid, Walking, weight
-pub from Rattle.trie.specs use Tidy, all_embedded, before, branch, common_prefix, embedded, extension, leaf, node, root_of, starts, stored_for, unpack
+pub from Rattle.trie.specs use Mem, Tidy, all_embedded, before, branch, common_prefix, embedded, extension, leaf, node, root_of, starts, stored_for, unpack
 
 pub mod Accounts
 pub mod Cells
@@ -22,6 +23,7 @@ pub mod Lanes
 pub mod Leaves
 pub mod Lemmas
 pub mod Messages
+pub mod Progress
 pub mod Ranges
 pub mod Reading
 pub mod Walks

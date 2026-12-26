@@ -27,7 +27,7 @@ Wide [] = ⊤
 Wide (key ∷ keys) = ((length key ≡ 32) × all_bytes key) × Wide keys
 
 -- The order of the numbers is that of the nibbles.
-hexed-order : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → hexed xs < hexed ys → before xs ys ≡ true
+pub hexed-order : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → hexed xs < hexed ys → before xs ys ≡ true
 hexed-order [] [] same _ _ less = absurd (omega less)
 hexed-order [] (y ∷ ys) same _ _ less = absurd (omega same)
 hexed-order (x ∷ xs) [] same _ _ less = absurd (omega same)

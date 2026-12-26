@@ -11,6 +11,7 @@ pub mod Keys
 pub mod Lanes
 pub mod Leaves
 pub mod Orders
+pub mod Progress
 pub mod Rows
 pub mod Runs
 pub mod Tops

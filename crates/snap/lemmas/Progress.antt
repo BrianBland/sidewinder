@@ -1,0 +1,132 @@
+-- How far a range of leaves carries a lane. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.snap.specs.Follow use Words
+from Rattle.snap.specs.Leaves use Climb, Formed, values
+from Rattle.snap.specs.Progress use Below
+from Rattle.snap.specs.Ranges use Exact, Stored, pairs, path_at, run
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.specs.Lemmas.Answers use before-less, climb-least, get-or-some, place, placed
+from Rattle.snap.specs.Lemmas.Keys use Small, hexed, hexed-below, hexed-unpack, unpack-length, unpack-small
+from Rattle.snap.specs.Lemmas.Rows use hexed-order, pairs-length, path-is, run-at, run-length
+from Rattle.snap.specs.Lemmas.Runs use level
+from Rattle.snap.specs.Lemmas.Covers use path-of-mem
+from Rattle.snap.types use leaves-Leaves as Leaves
+from Rattle.rlp.specs use all_bytes
+from Rattle.trie.specs use Mem, Pair, before, is_nibbles, unpack
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from native.Nat use mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The keys before the n-th are no higher than those from there on.
+pub climb-far : (least : ℕ) (keys : List Bytes) (i j : ℕ) → Climb least keys → i < j → j < length keys → of_big_endian (get_or keys i []) < of_big_endian (get_or keys j [])
+climb-far least [] i j climb less inside = absurd (omega inside)
+climb-far least (k ∷ keys) i zero climb less inside = absurd (omega less)
+climb-far least (k ∷ keys) zero (suc j) climb less inside = omega (climb-least (of_big_endian k + 1) keys j climb.1 (omega inside))
+climb-far least (k ∷ keys) (suc i) (suc j) climb less inside = climb-far (of_big_endian k + 1) keys i j climb.1 (omega less) (omega inside)
+
+pub byte-order : (a b : Bytes) → (length a ≡ 32) × all_bytes a → (length b ≡ 32) × all_bytes b → of_big_endian a < of_big_endian b → before (unpack a) (unpack b) ≡ true
+byte-order a b (size-a, each-a) (size-b, each-b) less =
+    hexed-order (unpack a) (unpack b) (omega (unpack-length a, unpack-length b, size-a, size-b)) (unpack-small a each-a) (unpack-small b each-b)
+      (omega only (less, hexed-unpack a, hexed-unpack b))
+
+-- The number of a word is the only one whose lane holds the key.
+pub one-lane : (a b w key : ℕ) → a * w ≤ key → key < (a + 1) * w → b * w ≤ key → key < (b + 1) * w → a ≡ b
+one-lane a b w key low high low' high' =
+    let cases : (a ≡ b) ⊎ ((a + 1 ≤ b) ⊎ (b + 1 ≤ a)) = omega in
+    elim cases [
+      inl same ↦ same
+    | inr rest ↦ elim rest [
+        inl less ↦ absurd (omega (mul-le-mul_right w less, high, low'))
+      | inr more ↦ absurd (omega (mul-le-mul_right w more, high', low))
+      ]
+    ]
+
+small-of : (xs : List ℕ) → is_nibbles xs ≡ true → Small xs
+small-of [] all = tt
+small-of (x ∷ xs) all = (grind only all, small-of xs (grind only all))
+
+-- What the end of a lane is known to be, and which leaves lie behind it.
+abbrev pub Ending : (keys : List Bytes) (kept : ℕ) (end : Option Bytes) → Type 0
+Ending keys kept None = kept ≡ length keys
+Ending keys kept (Some end) = ((length end ≡ 32) × all_bytes end) × ((i : ℕ) → kept ≤ i → i < length keys → of_big_endian end ≤ of_big_endian (get_or keys i []))
+
+-- Why a lane is called done: a leaf at its end or behind it, no leaf behind the last one, or no key between that and the end.
+abbrev pub Over : (keys : List Bytes) (more : Bool) (kept : ℕ) (end : Option Bytes) → Type 0
+Over keys more kept end =
+  (kept < length keys) ⊎ ((more ≡ false) ⊎ ((length keys ≡ 0) ⊎ ((2 ^ 256 ≤ of_big_endian (get_or keys (length keys - 1) []) + 1)
+    ⊎ ((last : Bytes) × (end ≡ Some last) × (of_big_endian last ≤ of_big_endian (get_or keys (length keys - 1) []) + 1)))))
+
+abbrev Onto : (keys : List Bytes) (next : Bytes) → Type 0
+Onto keys next = ((length next ≡ 32) × all_bytes next) × (of_big_endian next ≡ of_big_endian (get_or keys (length keys - 1) []) + 1)
+
+number-before : (K : List ℕ) (b : Bytes) → (length K ≡ 64) × Small K → (length b ≡ 32) × all_bytes b → before K (unpack b) ≡ true → hexed K < of_big_endian b
+number-before K b (long, small) (size, each) less = omega (hexed-unpack b, before-less K (unpack b) (omega (unpack-length b, size, long)) small (unpack-small b each) less)
+
+number-behind : (K : List ℕ) (b : Bytes) → (length K ≡ 64) × Small K → (length b ≡ 32) × all_bytes b → before (unpack b) K ≡ true → of_big_endian b < hexed K
+number-behind K b (long, small) (size, each) less = omega (hexed-unpack b, before-less (unpack b) K (omega (unpack-length b, size, long)) (unpack-small b each) small less)
+
+-- Every row of the trie from `origin` on and before the end of the lane is one of the leaves kept, if the lane is done or the row comes before `next`.
+pub carried : (origin next : Bytes) (leaves : Leaves) (more done : Bool) (kept : ℕ) (end : Option Bytes) (J : List Pair) → Formed leaves → Words leaves.keys → Stored J → Exact origin leaves more J
+    → Ending leaves.keys kept end → kept ≤ length leaves.keys
+    → (done ≡ true → Over leaves.keys more kept end) → (done ≡ false → (kept ≡ length leaves.keys) × Onto leaves.keys next)
+    → (I : Pair) → Mem I J → before I.0 (unpack origin) ≡ false → Below end I.0 → (done ≡ true) ⊎ (before I.0 (unpack next) ≡ true) → Mem I (run (pairs leaves) 0 kept)
+carried origin next leaves more done kept end J formed words stored exact ending least over onto I mem from below how =
+  elim (exact.all I mem from) [
+    inl given ↦
+      let (i, inside, is) = place L I given in
+      let less : i < length keys = omega (inside, size) in
+      let cases : (i < kept) ⊎ (kept ≤ i) = omega in
+      elim cases [
+        inl low ↦
+          let plain : 0 + i ≡ i = omega in
+          let at : get_or (run L 0 kept) i ([], []) ≡ I = run-at L 0 kept i (omega low) ∙ (ap (λ n. get_or L n ([], [])) plain ∙ is) in
+          subst (λ (p : Pair). Mem p (run L 0 kept)) at (placed (run L 0 kept) i (omega (run-length L 0 kept (omega (least, size)), low)))
+      | inr high ↦
+          let at : of_big_endian (get_or keys i []) ≡ hexed I.0 = sym (hexed-unpack (get_or keys i [])) ∙ ap hexed (sym (key-of i less) ∙ ap (λ (p : Pair). p.0) is) in
+          absurd (past end ending below i high less (omega at))
+      ]
+  | inr (some, behind) ↦
+      let last = get_or keys (length keys - 1) [] in
+      let last-in : length keys - 1 < length keys = omega some in
+      let beyond : of_big_endian last < hexed I.0 = number-behind I.0 last path (words _ last (get-or-some keys _ last-in)) (subst (λ k. before k I.0 ≡ true) (key-of _ last-in) behind) in
+      let top : hexed I.0 < 2 ^ 256 = subst (λ n. hexed I.0 < 2 ^ (4 * n)) path.0 (hexed-below I.0 path.1) in
+      let states : (done ≡ true) ⊎ (done ≡ false) = grind in
+      elim states [
+        inl is ↦ elim (over is) [
+            inl short ↦ absurd (past end ending below (length keys - 1) (omega short) last-in (omega beyond))
+          | inr rest ↦ elim rest [
+              inl none ↦ absurd (grind only (none, exact.last I mem (some, behind)))
+            | inr rest ↦ elim rest [
+                inl empty ↦ absurd (omega (empty, some))
+              | inr rest ↦ elim rest [
+                  inl highest ↦ absurd (omega (highest, beyond, top))
+                | inr (stop, end-is, close) ↦
+                    let known = subst (Ending keys kept) end-is ending in
+                    let before-stop = number-before I.0 stop path known.0 (subst (λ e. Below e I.0) end-is below) in
+                    absurd (omega (before-stop, close, beyond))
+                ]
+              ]
+            ]
+          ]
+      | inr not ↦
+          let (_, (wide, next-is)) = onto not in
+          let low : before I.0 (unpack next) ≡ true = elim how [ inl yet ↦ absurd (grind only (yet, not)) | inr low ↦ low ] in
+          absurd (omega (number-before I.0 next path wide low, next-is, beyond))
+      ]
+  ]
+  where
+    keys : List Bytes
+    keys = leaves.keys
+    L : List Pair
+    L = pairs leaves
+    size : length L ≡ length keys
+    size = pairs-length keys (values leaves) (level leaves formed)
+    path : (length I.0 ≡ 64) × Small I.0
+    path = (stored.long I mem, small-of I.0 (path-of-mem J I stored.nibs mem))
+    key-of : (i : ℕ) → i < length keys → path_at L i ≡ unpack (get_or keys i [])
+    key-of i less = path-is keys (values leaves) i (get_or keys i []) (level leaves formed) (get-or-some keys i less)
+    past : (end : Option Bytes) → Ending keys kept end → Below end I.0 → (i : ℕ) → kept ≤ i → i < length keys → of_big_endian (get_or keys i []) ≤ hexed I.0 → ⊥
+    past None ending below i high less at = omega (ending, high, less)
+    past (Some stop) ending below i high less at = omega (number-before I.0 stop path ending.0 below, ending.1 i high less, at)

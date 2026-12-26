@@ -6,8 +6,11 @@ from Rattle.snap.crate.given use
     account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
     message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given, range-hangs-given,
     range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-edges-given, range-impl-Verifier-prepare-given,
-    range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given
+    range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given,
+    progress-depth_for-given, progress-kept_below-given
+from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.keccak.specs use keccak
+from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.specs use
     Alone, Climb, Edges, Formed, Going, Grown, Laid, Low, Orderly, Path, Ready, Same, Shallow, Tasks, Tiled, Unmarked, Walking, weight, Rising, common_prefix, cut, hang, hung, key_at, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
 from Rattle.snap.specs.Lemmas.Answers use Children
@@ -238,4 +241,21 @@ range-impl-Verifier-verify = record {
       → Readied (pairs now.args.leaves.now) now.self-initial.old.fork now.self-initial.old.refs now.self-initial.old.jobs → now.args.cut < 64
       → Strip now.args.leaves.now (unpack now.self-initial.old.last) now.self-initial.old.jobs now.args.cut (weight (take now.job now.self-initial.old.jobs))
           now.self.old.cell_first now.self.old.cell_end now.args.cells.old now.cells.old);
+}
+
+abbrev pub progress-depth_for {𝓁} : progress-depth_for-given {𝓁, _}
+progress-depth_for = record {
+  cells = λ now.
+    (now.depth ≤ now.args.deepest) × (now.wanted ≡ now.args.leaves_per_cell * 16 ^ (now.depth + 1))
+    × (0 < now.depth → now.args.leaves_per_cell * 16 ^ now.depth ≤ now.args.count);
+  cells-measure = λ now. now.args.deepest - now.depth;
+}
+
+abbrev pub progress-kept_below {𝓁} : progress-kept_below-given {𝓁, _}
+progress-kept_below = record {
+  leaves = λ now.
+    (now.kept ≤ length now.args.leaves.now.keys)
+    × (Climb 0 now.args.leaves.now.keys → (last : Bytes) → now.args.end.now ≡ Some last
+        → (i : ℕ) → now.kept ≤ i → i < length now.args.leaves.now.keys → of_big_endian last ≤ of_big_endian (get_or now.args.leaves.now.keys i []));
+  leaves-measure = λ now. now.kept;
 }

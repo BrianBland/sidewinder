@@ -1,0 +1,8 @@
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.trie.specs use before, unpack
+from RattleGenerated.Prelude use List, None, Option, Some, true, ℕ, ⊤, ◌≡◌
+
+-- The key lies before the end of its lane, and the last lane has none.
+abbrev pub Below : Option Bytes → (K : List ℕ) → Type 0
+Below None K = ⊤
+Below (Some end) K = before K (unpack end) ≡ true

@@ -1,0 +1,167 @@
+-- How far a range of leaves carries its lane.
+from RattleGenerated.Prelude use ThisTarget
+mod Progress ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use all_bytes
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.snap.crate.needs use
+    progress-kept_below-returns-goal, progress-progress-returns-clause-kept-goal, progress-progress-returns-clause-open-goal, progress-progress-returns-clause-whole-goal
+from Rattle.snap.specs use Below, Climb, Words, before, unpack
+from Rattle.snap.specs.Lemmas.Answers use get-or-some
+from Rattle.snap.specs.Lemmas.Progress use Ending, Over, byte-order, carried, climb-far
+from Rattle.snap.specs.Lemmas.Runs use at-ref
+from Rattle.snap.specs.Reading use Bytes
+from RattleGenerated.Prelude use List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What `kept_below` answers.
+abbrev Told : (keys : List Bytes) (end : Option Bytes) (kept : ℕ) → Type 0
+Told keys end kept =
+  (kept ≤ length keys) × (end ≡ None → kept ≡ length keys)
+    × (Climb 0 keys → (last : Bytes) → end ≡ Some last
+        → ((i : ℕ) → i < kept → of_big_endian (get_or keys i []) < of_big_endian last)
+          × ((i : ℕ) → kept ≤ i → i < length keys → of_big_endian last ≤ of_big_endian (get_or keys i [])))
+
+abbrev Sized : Option Bytes → Type 0
+Sized end = (last : Bytes) → end ≡ Some last → (length last ≡ 32) × all_bytes last
+
+ending : (keys : List Bytes) (end : Option Bytes) (kept : ℕ) → Told keys end kept → Sized end → Climb 0 keys → Ending keys kept end
+ending keys None kept told sized climb = told.1 refl
+ending keys (Some last) kept told sized climb = (sized last refl, (told.2 climb last refl).1)
+
+inside : (keys : List Bytes) (end : Option Bytes) (kept i : ℕ) → Told keys end kept → Sized end → Words keys → Climb 0 keys → i < kept → Below end (unpack (get_or keys i []))
+inside keys None kept i told sized words climb less = tt
+inside keys (Some last) kept i told sized words climb less =
+    let key = get_or keys i [] in
+    byte-order key last (words i key (get-or-some keys i (omega (less, told.0)))) (sized last refl) ((told.2 climb last refl).0 i less)
+
+pub progress-kept_below-returns {𝓁} : progress-kept_below-returns-goal {𝓁}
+progress-kept_below-returns known =
+    let keys = known.args.leaves.now.keys in
+    let end = known.args.end.now in
+    let kept = known.match-end.kept in
+    let size = known.len-kept.ensures.value in
+    elim known.match-end.branch [
+      inr way ↦ (omega (way.kept-is, size), λ _. way.kept-is ∙ size, λ climb last is. absurd (grind only (is, way.in-None.is)))
+    | inl way ↦
+        let same = way.kept-is in
+        let (least, after) = way.leaves.invariant in
+        let low : Climb 0 keys → (last : Bytes) → end ≡ Some last → (i : ℕ) → i < kept → of_big_endian (get_or keys i []) < of_big_endian last = λ climb last is i less.
+          elim way.not-then-kept-gt0.branch [
+            inl none ↦ absurd (omega (none.if-kept-gt0.is, same, less))
+          | inr some ↦
+              let top = way.leaves.kept - 1 in
+              let key-at : get_elem? keys top ≡ Some some.element-value.value = ap (λ l. get_elem? l top) (sym some.deref.ensures.value) ∙ some.element-value.is in
+              let key-is = at-ref keys top some.element-value.value key-at in
+              let stop : last ≡ way.in-Some.field-0 = some-injective _ _ (sym is ∙ way.in-Some.is) in
+              let high : of_big_endian some.element-value.value < of_big_endian way.in-Some.field-0 = grind only (some.below.ensures.value, some.if-not-below.is) in
+              let cases : (i < top) ⊎ (i ≡ top) = omega (same, less, some.if-kept-gt0.is) in
+              elim cases [
+                inl far ↦ omega (climb-far 0 keys i top climb far (omega (least, some.if-kept-gt0.is)), high, ap of_big_endian key-is, ap of_big_endian stop)
+              | inr here ↦ omega (ap (λ n. of_big_endian (get_or keys n [])) here, high, ap of_big_endian key-is, ap of_big_endian stop)
+              ]
+          ] in
+        (omega (least, same), λ none. absurd (grind only (none, way.in-Some.is)),
+         λ climb last is. (low climb last is, λ i past inside. after climb last is i (omega (past, same)) inside))
+    ]
+
+pub progress-progress-returns-clause-kept {𝓁} : progress-progress-returns-clause-kept-goal {𝓁}
+progress-progress-returns-clause-kept known =
+    let keys = known.args.leaves.now.keys in
+    let words : Words keys = λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1) in
+    let sized : Sized known.args.end.now = λ last is. let fact = known.ranges.end-variants.Some last is in (fact.0, each_byte last fact.1) in
+    let told : Told keys known.args.end.now known.kept_below-kept.result = known.kept_below-kept.ensures.value in
+    (told.0, λ climb i less. inside keys known.args.end.now known.kept_below-kept.result i told sized words climb less)
+
+pub progress-progress-returns-clause-open {𝓁} : progress-progress-returns-clause-open-goal {𝓁}
+progress-progress-returns-clause-open known is =
+    let keys = known.args.leaves.now.keys in
+    let kept = known.kept_below-kept.result in
+    let end = known.args.end.now in
+    let next = known.if-not-finished.next in
+    let least : kept ≤ length keys = known.kept_below-kept.ensures.value.0 in
+    elim known.if-not-finished.branch [
+      inr way ↦ absurd (grind only (is, way.finished-is, way.if-not-finished.is))
+    | inl way ↦ elim known.after-if-kept-len.branch [
+        inl early ↦ absurd (grind only (early.finished-is, way.if-not-finished.is))
+      | inr late ↦
+          let full : kept ≡ length keys = omega (late.if-kept-len.is, known.len.ensures.value, least) in
+          let some : 0 < kept = omega (late.if-len-eq0.is, late.len-else-not-more.ensures.value, full) in
+          let key-at : get_elem? keys (kept - 1) ≡ Some way.element-value.value = ap (λ l. get_elem? l (kept - 1)) (sym way.deref.ensures.value) ∙ way.element-value.is in
+          let key-is : get_or keys (length keys - 1) [] ≡ way.element-value.value = ap (λ n. get_or keys (n - 1) []) (sym full) ∙ at-ref keys (kept - 1) way.element-value.value key-at in
+          elim way.match-successor.branch [
+            inr none ↦ absurd (grind only (is, way.finished-is, none.finished-is))
+          | inl a ↦
+              let key = a.in-Some.field-0 in
+              let next-is : next ≡ key = way.next-is ∙ a.next-is in
+              let number : of_big_endian next ≡ of_big_endian (get_or keys (length keys - 1) []) + 1 =
+                ap of_big_endian next-is ∙ (way.successor.ensures.steps key a.in-Some.is ∙ ap (λ k. of_big_endian k + 1) (sym key-is)) in
+              let under : Below end (unpack next) = elim a.match-end.branch [
+                  inl b ↦ elim b.if-not-below.branch [
+                      inl c ↦ absurd (grind only (is, way.finished-is, a.finished-is, b.finished-is, c.finished-is))
+                    | inr c ↦
+                        let stop = b.in-Some-end.field-0 in
+                        let less : of_big_endian key < of_big_endian stop = grind only (b.below.ensures.value, c.if-not-below.is) in
+                        subst (λ e. Below e (unpack next)) (sym b.in-Some-end.is) (subst (λ k. before (unpack k) (unpack stop) ≡ true) (sym next-is)
+                          (byte-order key stop (a.ranges-key.key-length, each_byte key a.ranges-key.key-items) (b.ranges-end.end-length, each_byte stop b.ranges-end.end-items) less))
+                    ]
+                | inr b ↦ subst (λ e. Below e (unpack next)) (sym b.in-None.is) tt
+                ] in
+              (full, some, late.if-not-more.is, under, number)
+          ]
+      ]
+    ]
+
+pub progress-progress-returns-clause-whole {𝓁} : progress-progress-returns-clause-whole-goal {𝓁}
+progress-progress-returns-clause-whole known origin J formed climb stored exact I mem from below how =
+    let keys = known.args.leaves.now.keys in
+    let kept = known.kept_below-kept.result in
+    let end = known.args.end.now in
+    let next = known.if-not-finished.next in
+    let words : Words keys = λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1) in
+    let sized : Sized end = λ last is. let fact = known.ranges.end-variants.Some last is in (fact.0, each_byte last fact.1) in
+    let told : Told keys end kept = known.kept_below-kept.ensures.value in
+    let size = known.len.ensures.value in
+    let last-key = of_big_endian (get_or keys (length keys - 1) []) in
+    let over : known.if-not-finished.finished ≡ true → Over keys known.args.more kept end = λ is.
+      elim known.if-not-finished.branch [
+        inr way ↦ elim known.after-if-kept-len.branch [
+            inr late ↦ absurd (grind only (late.finished-is, way.if-not-finished.is))
+          | inl early ↦ elim early.after-if-kept-len-2.branch [
+              inl two ↦ elim two.after-if-kept-len-3.branch [
+                  inl short ↦ inl (omega (short.if-kept-len.is, size))
+                | inr none ↦ inr (inl none.if-not-more.is)
+                ]
+            | inr two ↦ inr (inr (inl (omega (two.if-len-eq0.is, two.len-else-not-more.ensures.value))))
+            ]
+          ]
+      | inl way ↦ elim known.after-if-kept-len.branch [
+          inl early ↦ absurd (grind only (early.finished-is, way.if-not-finished.is))
+        | inr late ↦
+            let full : kept ≡ length keys = omega (late.if-kept-len.is, size, told.0) in
+            let key-at : get_elem? keys (kept - 1) ≡ Some way.element-value.value = ap (λ l. get_elem? l (kept - 1)) (sym way.deref.ensures.value) ∙ way.element-value.is in
+            let key-is : last-key ≡ of_big_endian way.element-value.value =
+              ap of_big_endian (ap (λ n. get_or keys (n - 1) []) (sym full) ∙ at-ref keys (kept - 1) way.element-value.value key-at) in
+            elim way.match-successor.branch [
+              inr none ↦ inr (inr (inr (inl (omega (way.successor.ensures.ends none.in-None-successor.is, key-is)))))
+            | inl a ↦ elim a.match-end.branch [
+                inr b ↦ absurd (grind only (is, way.finished-is, a.finished-is, b.finished-is, way.if-not-finished.is))
+              | inl b ↦ elim b.if-not-below.branch [
+                  inr c ↦ absurd (grind only (is, way.finished-is, a.finished-is, b.finished-is, c.finished-is, way.if-not-finished.is))
+                | inl c ↦
+                    let stop = b.in-Some-end.field-0 in
+                    let high : of_big_endian stop ≤ of_big_endian a.in-Some.field-0 = grind only (b.below.ensures.value, c.if-not-below.is) in
+                    inr (inr (inr (inr (stop, b.in-Some-end.is, omega (high, way.successor.ensures.steps a.in-Some.field-0 a.in-Some.is, key-is)))))
+                ]
+              ]
+            ]
+        ]
+      ] in
+    let onto : known.if-not-finished.finished ≡ false → (kept ≡ length keys) × (((length next ≡ 32) × all_bytes next) × (of_big_endian next ≡ last-key + 1)) = λ is.
+      let (full, _, _, _, number) = progress-progress-returns-clause-open known is in
+      (full, ((known.ranges-if-not-finished.next-length, each_byte next known.ranges-if-not-finished.next-items), number)) in
+    carried origin next known.args.leaves.now known.args.more known.if-not-finished.finished kept end J formed words stored exact (ending keys end kept told sized climb) told.0 over onto I mem from below how

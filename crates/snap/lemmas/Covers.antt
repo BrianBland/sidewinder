@@ -129,7 +129,7 @@ every-job C P (one ∷ jobs) each = elim (each 0 one refl) [
     split here rest zero job there = subst P (some-injective _ _ there) here
     split here rest (suc i) job there = rest i job there
 
-path-of-mem : (J : List Pair) (I : Pair) → nibble_keys J ≡ true → Mem I J → is_nibbles I.0 ≡ true
+pub path-of-mem : (J : List Pair) (I : Pair) → nibble_keys J ≡ true → Mem I J → is_nibbles I.0 ≡ true
 path-of-mem [] I all there = absurd there
 path-of-mem (pair ∷ J) I all (inl is) = ap (λ p. is_nibbles p.0) is ∙ grind only all
 path-of-mem (pair ∷ J) I all (inr later) = path-of-mem J I (grind only all) later

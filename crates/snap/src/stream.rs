@@ -6,69 +6,13 @@ use crate::range::Verifier;
 use crate::Error;
 
 pub use crate::keys::{below, lane_end, lane_last, lane_of, lane_start, successor};
-
-pub fn estimate(count: u64, last: &[u8; 32]) -> u64 {
-    let word = u64::from_be_bytes([last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7]]);
-    let covered = word as u128 + 1;
-    let scaled = ((count as u128) << 64) / covered;
-    if scaled > u64::MAX as u128 { u64::MAX } else { scaled as u64 }
-}
-
-pub fn depth_for(count: u64, leaves_per_cell: u64, deepest: usize) -> usize {
-    let mut depth: usize = 0;
-    while depth < deepest && count as u128 >= (leaves_per_cell as u128) << (4 * (depth + 1)) as u32 {
-        depth += 1;
-    }
-    depth
-}
-
-pub struct Absorbed {
-    pub kept: usize,
-    pub finished: bool,
-    pub next: [u8; 32],
-}
+pub use crate::progress::{depth_for, estimate, progress, Absorbed};
 
 pub struct Stream {
     depth: usize,
     end: Option<[u8; 32]>,
     carry: Leaves,
     carry_prefix: u64,
-}
-
-pub fn kept_below(leaves: &Leaves, end: &Option<[u8; 32]>) -> usize {
-    let mut kept = leaves.len();
-    match end {
-        Some(end) => {
-            while kept > 0 && !below(&leaves.keys[kept - 1], end) {
-                kept -= 1;
-            }
-        }
-        None => {}
-    }
-    kept
-}
-
-pub fn progress(leaves: &Leaves, more: bool, end: &Option<[u8; 32]>) -> Absorbed {
-    let kept = kept_below(leaves, end);
-    let mut finished = kept < leaves.len() || !more || leaves.len() == 0;
-    let mut next = [0u8; 32];
-    if !finished {
-        match successor(&leaves.keys[kept - 1]) {
-            Some(key) => {
-                next = key;
-                match end {
-                    Some(end) => {
-                        if !below(&next, end) {
-                            finished = true;
-                        }
-                    }
-                    None => {}
-                }
-            }
-            None => finished = true,
-        }
-    }
-    Absorbed { kept: kept, finished: finished, next: next }
 }
 
 impl Stream {

@@ -5,6 +5,7 @@ pub mod keys;
 pub mod leaves;
 pub mod message;
 pub mod mock;
+mod progress;
 pub mod range;
 pub mod stream;
 pub mod sync;

@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_or };
+
+use crate::keys::{below, lane_of, successor};
+use crate::leaves::Leaves;
+
+pub struct Absorbed {
+    pub kept: usize,
+    pub finished: bool,
+    pub next: [u8; 32],
+}
+
+#[total]
+pub fn estimate(count: u64, last: &[u8; 32]) -> u64
+    ensures {
+        (word : ℕ) → specs.lane_edge word 64 ≤ specs.of_big_endian last.now → specs.of_big_endian last.now < specs.lane_edge (word + 1) 64
+            → result ≡ min (2 ^ 64 - 1) (count * 2 ^ 64 / (word + 1))
+    }
+{
+    let covered = lane_of(last, 64) as u128 + 1;
+    let scaled = count as u128 * (1 << 64) / covered;
+    if scaled > u64::MAX as u128 { u64::MAX } else { scaled as u64 }
+}
+
+#[total]
+pub fn depth_for(count: u64, leaves_per_cell: u64, deepest: usize) -> usize
+    ensures {
+        (result ≤ deepest) × (0 < result → leaves_per_cell * 16 ^ result ≤ count) × (result < deepest → count < leaves_per_cell * 16 ^ (result + 1))
+    }
+{
+    let mut depth: usize = 0;
+    let mut wanted = leaves_per_cell as u128 * 16;
+    'cells: while depth < deepest && count as u128 >= wanted {
+        depth += 1;
+        wanted *= 16;
+    }
+    depth
+}
+
+#[total]
+pub(crate) fn kept_below(leaves: &Leaves, end: &Option<[u8; 32]>) -> usize
+    ensures {
+        (result ≤ length leaves.now.keys) × (end.now ≡ None → result ≡ length leaves.now.keys)
+            × (specs.Climb 0 leaves.now.keys → (last : specs.Bytes) → end.now ≡ Some last
+                → ((i : ℕ) → i < result → specs.of_big_endian (get_or leaves.now.keys i []) < specs.of_big_endian last)
+                  × ((i : ℕ) → result ≤ i → i < length leaves.now.keys → specs.of_big_endian last ≤ specs.of_big_endian (get_or leaves.now.keys i [])))
+    }
+{
+    let mut kept = leaves.len();
+    match end {
+        Some(end) => {
+            'leaves: while kept > 0 && !below(&leaves.keys[kept - 1], end) {
+                kept -= 1;
+            }
+        }
+        None => {}
+    }
+    kept
+}
+
+#[total]
+pub fn progress(leaves: &Leaves, more: bool, end: &Option<[u8; 32]>) -> Absorbed
+    ensures kept {
+        (result.kept ≤ length leaves.now.keys)
+            × (specs.Climb 0 leaves.now.keys → (i : ℕ) → i < result.kept → specs.Below end.now (specs.unpack (get_or leaves.now.keys i [])))
+    }
+    ensures open {
+        result.finished ≡ false → (result.kept ≡ length leaves.now.keys) × (0 < result.kept) × (more ≡ true) × specs.Below end.now (specs.unpack result.next)
+            × (specs.of_big_endian result.next ≡ specs.of_big_endian (get_or leaves.now.keys (length leaves.now.keys - 1) []) + 1)
+    }
+    ensures whole {
+        (origin : specs.Bytes) (J : specs.Pairs) → specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → specs.Stored J → specs.Exact origin leaves.now more J
+            → (I : _) → specs.Mem I J → specs.before I.0 (specs.unpack origin) ≡ false → specs.Below end.now I.0
+            → (result.finished ≡ true) ⊎ (specs.before I.0 (specs.unpack result.next) ≡ true) → specs.Mem I (specs.run (specs.pairs leaves.now) 0 result.kept)
+    }
+{
+    let kept = kept_below(leaves, end);
+    let mut finished = kept < leaves.len() || !more || leaves.len() == 0;
+    let mut next = [0u8; 32];
+    if !finished {
+        match successor(&leaves.keys[kept - 1]) {
+            Some(key) => {
+                next = key;
+                match end {
+                    Some(end) => {
+                        if !below(&next, end) {
+                            finished = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => finished = true,
+        }
+    }
+    Absorbed { kept: kept, finished: finished, next: next }
+}
