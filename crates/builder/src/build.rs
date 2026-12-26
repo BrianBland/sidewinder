@@ -363,8 +363,11 @@ fn absorb(stats: &mut BuildStats, counters: &ScanCounters) {
 }
 
 
-fn worth_speculating(pool: &Pool, plan: Vec<u32>) -> Vec<u32> {
-    plan.into_iter().filter(|id| pool.candidate(*id).gas_limit > MIN_TRANSACTION_GAS).collect()
+fn worth_speculating(pool: &Pool, mut plan: Vec<u32>, inclusion: Inclusion) -> Vec<u32> {
+    if inclusion == Inclusion::Exact {
+        plan.retain(|id| pool.candidate(*id).gas_limit > MIN_TRANSACTION_GAS);
+    }
+    plan
 }
 
 struct FillParams<'c> {
@@ -700,7 +703,7 @@ pub fn build_inclusion<D: Database, N: NativeSet, G: CommitGate, R: RootHook, C:
     let mut speculation_of: Vec<u32> = Vec::new();
     let budget = if use_pool { speculator.budget(gas_limit.saturating_sub(block_executor.gas_used())) } else { 0 };
     if budget != 0 {
-        let plan = worth_speculating(pool, pool.plan(&context, budget));
+        let plan = worth_speculating(pool, pool.plan(&context, budget), inclusion);
         if plan.len() != 0 {
             let mut raws: Vec<&[u8]> = Vec::with_capacity(plan.len());
             let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
@@ -975,10 +978,7 @@ pub fn extend_with<D: Database, N: NativeSet, C: Clock, P: Speculator<D, N>>(
     let mut speculation_of: Vec<u32> = Vec::new();
     let budget = speculator.budget(gas_limit.saturating_sub(block_executor.gas_used()));
     if budget != 0 {
-        let mut plan = pool.plan(&context, budget);
-        if inclusion != Inclusion::Covered {
-            plan = worth_speculating(pool, plan);
-        }
+        let plan = worth_speculating(pool, pool.plan(&context, budget), inclusion);
         if plan.len() != 0 {
             let mut raws: Vec<&[u8]> = Vec::with_capacity(plan.len());
             let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
