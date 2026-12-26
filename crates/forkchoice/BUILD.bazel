@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "forkchoice",
+    unproved_tests = ["history", "maker", "model", "tests", "world"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/keyed",
+    ],
+)
+
+rattle_test(
+    name = "forkchoice_test",
+    size = "small",
+    crate = ":forkchoice",
+    proved = False,
+)

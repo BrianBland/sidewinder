@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.forkchoice.crate.needs use units-fraction-mul-allowed-goal
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Nat use div-le_self, mul-le-mul
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- With an increment of at most 2 ^ 40 Gwei and at most 2 ^ 14 percent, the share of a slot fits 128 bits.
+pub bounded : (whole increment slots percent : ℕ) → whole < 2 ^ 64 → increment ≤ 2 ^ 40 → percent ≤ 2 ^ 14
+    → whole * increment / slots * percent < 2 ^ 128
+bounded whole increment slots percent small fits few =
+  let most : whole ≤ 2 ^ 64 = omega only (small) in
+  let gwei : whole * increment ≤ 2 ^ 64 * 2 ^ 40 = mul-le-mul most fits in
+  let part : whole * increment / slots ≤ whole * increment = div-le_self (whole * increment) slots in
+  let share : whole * increment / slots ≤ 2 ^ 64 * 2 ^ 40 = omega only (gwei, part) in
+  let product : whole * increment / slots * percent ≤ 2 ^ 64 * 2 ^ 40 * 2 ^ 14 = mul-le-mul share few in
+  omega only (product)
+
+pub units-fraction-mul-allowed {𝓁} : units-fraction-mul-allowed-goal {𝓁}
+units-fraction-mul-allowed known over =
+  let fits = bounded known.if-total-eq0.whole known.args.increment known.args.slots known.args.percent
+    known.ranges-if-total-eq0.whole in
+  grind (fits, over, known.mul-gwei.ensures.value, known.div.ensures.value)
