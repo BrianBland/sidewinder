@@ -45,6 +45,7 @@ pub struct Archive {
     desk: Mutex<Desk>,
     bell: Condvar,
     hurry: AtomicBool,
+    urgent: AtomicBool,
     lost: AtomicBool,
     lull: Arc<coil::Lull>,
 }
@@ -58,12 +59,13 @@ pub struct Shelves {
 struct Quiet<'a> {
     lull: &'a coil::Lull,
     hurry: &'a AtomicBool,
+    urgent: &'a AtomicBool,
     unsent: &'a Cell<u64>,
 }
 
 impl ledger::Gate for Quiet<'_> {
     fn wait(&self) {
-        self.lull.wait(self.hurry);
+        self.lull.wait_either(self.hurry, self.urgent);
     }
 
     fn written(&self, fd: i32, _offset: u64, len: u64) {
@@ -155,7 +157,7 @@ impl Archive {
         let handle = std::fs::File::open(directory).map_err(|error| error.to_string())?;
         let hurry = AtomicBool::new(true);
         let unsent = Cell::new(0);
-        let gate = Quiet { lull: &lull, hurry: &hurry, unsent: &unsent };
+        let gate = Quiet { lull: &lull, hurry: &hurry, urgent: &hurry, unsent: &unsent };
         let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
         let Opened { ledger, mut writer, refused, torn, scanned } = ledger::open(settings, &present, &gate).map_err(explain)?;
         for (seq, flaw) in refused {
@@ -181,6 +183,7 @@ impl Archive {
             desk: Mutex::new(Desk { tasks: VecDeque::new(), waiting: 0, shedding: false, closed: false, given: (0, 0) }),
             bell: Condvar::new(),
             hurry: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             lull,
         };
@@ -247,7 +250,20 @@ impl Archive {
     }
 
     pub fn settle(&self, number: u64, hash: &B256, patience: Duration) -> bool {
-        let until = Instant::now() + patience;
+        self.press(true);
+        let kept = self.settles(number, hash, Instant::now() + patience);
+        self.press(false);
+        kept
+    }
+
+    fn press(&self, urgent: bool) {
+        let desk = self.hold();
+        self.urgent.store(urgent, Ordering::Release);
+        drop(desk);
+        self.bell.notify_one();
+    }
+
+    fn settles(&self, number: u64, hash: &B256, until: Instant) -> bool {
         loop {
             if matches!(self.ledger.by_number(number), Ok(Some(place)) if place.hash == *hash) {
                 return true;
@@ -289,7 +305,7 @@ impl Archive {
                 None => self.bell.wait(desk).unwrap_or_else(|poisoned| poisoned.into_inner()),
                 Some(ends) => {
                     let left = ends.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
+                    if left.is_zero() || self.urgent.load(Ordering::Acquire) {
                         return Next::Late;
                     }
                     self.bell.wait_timeout(desk, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0
@@ -327,7 +343,7 @@ pub fn fill(directory: &str, chain: u64, budget: u64, blocks: impl Iterator<Item
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let present = sequences(directory, SUFFIX)?;
     let (lull, hurry, unsent) = (coil::Lull::new(), AtomicBool::new(true), Cell::new(0));
-    let gate = Quiet { lull: &lull, hurry: &hurry, unsent: &unsent };
+    let gate = Quiet { lull: &lull, hurry: &hurry, urgent: &hurry, unsent: &unsent };
     let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
     let Opened { mut writer, .. } = ledger::open(settings, &present, &gate).map_err(explain)?;
     let mut kept = 0;
@@ -402,7 +418,7 @@ impl Scribe<'_> {
         if self.resting.is_some_and(|until| Instant::now() < until) {
             return self.missed(number, number);
         }
-        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, unsent: &self.unsent };
+        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, urgent: &self.archive.urgent, unsent: &self.unsent };
         match self.shelves.writer.put(&entry.draft(), &gate) {
             Ok(true) => {
                 self.resting = None;
@@ -426,7 +442,7 @@ impl Scribe<'_> {
                 self.trouble(format!("less than {} GB are free, and the state needs them", LEAST_FREE >> 30));
             }
         }
-        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, unsent: &self.unsent };
+        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, urgent: &self.archive.urgent, unsent: &self.unsent };
         if let Err(error) = self.shelves.writer.flush(&gate) {
             self.trouble(explain(error));
         }
@@ -489,6 +505,25 @@ mod tests {
         assert_eq!(held(&reopen(6, &known(&[3, 4, 6], 6)).0)[4..], [wanted[4], None, None, None]);
         assert_eq!(held(&reopen(3, &known(&[2, 3, 4], 9)).0)[3..], [wanted[3], None, None, None, None]);
         assert!(held(&reopen(9, &known(&[2, 3], 0)).0).iter().all(|hash| hash.is_none()));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_block_that_waits_for_its_save_does_not_hold_up_what_the_save_waits_for() {
+        let directory = format!("{}/sw-archive-reading-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        let lull = coil::Lull::new();
+        let (archive, shelves) = Archive::open(&directory, 8453, 1 << 30, Arc::clone(&lull), 0, &HashMap::default()).unwrap();
+        let entry = test_entry(1, 1, 10);
+        std::thread::scope(|scope| {
+            scope.spawn(|| archive.run(shelves));
+            let reading = lull.read();
+            archive.keep(1, Arc::clone(&entry));
+            let kept = archive.settle(1, &entry.hash(), Duration::from_secs(20));
+            drop(reading);
+            archive.close();
+            assert!(kept);
+        });
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

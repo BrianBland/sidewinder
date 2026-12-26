@@ -68,9 +68,7 @@ struct Quiet<'a> {
 
 impl annals::Gate for Quiet<'_> {
     fn wait(&self) -> bool {
-        if !self.urgent.load(Ordering::Acquire) {
-            self.lull.wait(self.hurry);
-        }
+        self.lull.wait_either(self.hurry, self.urgent);
         self.to_the_end || !self.hurry.load(Ordering::Acquire)
     }
 
@@ -618,6 +616,25 @@ mod tests {
             assert!(!past.settle(number + 1, &hash, long));
             assert!(!past.settle(number, &hash, long));
             assert!(began.elapsed() < long);
+        });
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_block_that_waits_for_its_save_does_not_hold_up_what_the_save_waits_for() {
+        let directory = format!("{}/sw-settle-reading-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut table = Table::new(&directory, 78);
+        let (past, keeper) = Past::open(&PROOFS, &format!("{}/kept", directory), 8453, 1 << 30, 1, table.store.head(), table.store.lull(), || None).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| past.run(keeper));
+            let _closing = Closing(&past);
+            let _reading = table.store.lull().read();
+            let (number, hash) = table.deal(0);
+            past.add(follow::state_step(table.store.last_record()), number, &hash);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(past.settle(number, &hash, Duration::from_secs(20)));
         });
         std::fs::remove_dir_all(&directory).unwrap();
     }
