@@ -517,6 +517,7 @@ impl Verifier {
 
     fn hung(&mut self, leaves: &Leaves, index: usize, depth: usize) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
+        ensures still { specs.Unmarked self.old self.new }
         panics_only_if { ¬ (specs.Formed leaves.now × (index < length leaves.now.keys) × (depth ≤ 64)) }
         ensures value {
             specs.Formed leaves.now → index < length leaves.now.keys → depth ≤ 64
@@ -532,6 +533,7 @@ impl Verifier {
 
     fn extended(&mut self, key: &[u8; 32], from: usize, to: usize, child: &NodeRef) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
+        ensures still { specs.Unmarked self.old self.new }
         panics_only_if { ¬ ((from ≤ to) × (to ≤ 64)) }
         ensures value {
             result ≡ specs.stored_for keccak (specs.extension (take (to - from) (drop from (specs.unpack key.now))) (specs.embedded child.now))
@@ -546,6 +548,7 @@ impl Verifier {
 
     fn joined(&mut self, children: &[NodeRef; 16]) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
+        ensures still { specs.Unmarked self.old self.new }
         panics_only_if { ⊥ }
         ensures value { result ≡ specs.stored_for keccak (specs.branch (specs.all_embedded children.now) []) }
     {
@@ -557,6 +560,7 @@ impl Verifier {
 
     fn emit(&mut self, cells: &mut Vec<Cell>, leaves: &Leaves, first: usize, end: usize, cut: usize, node: &NodeRef, branch: bool)
         ensures keeps { specs.Same self.old self.new }
+        ensures marks { specs.Marked first end self.old self.new }
         panics_only_if { ¬ ((first ≤ end) × (first < length leaves.now.keys)) }
         ensures gives {
             (cell : _) × (cells.new ≡ cells.old ++ [ cell ]) × (cell.node ≡ node.now) × (cell.branch ≡ branch) × (cell.leaves ≡ (end - first) % 2 ^ 32)
@@ -574,6 +578,10 @@ impl Verifier {
     }
 
     fn edges(&self, leaves: &Leaves, cut: usize) -> (usize, usize)
+        ensures {
+            (0 < self.now.cell_end → (result.0 ≡ self.now.cell_first) × (result.1 ≡ self.now.cell_end))
+                × (self.now.cell_end ≡ 0 → (result.0 ≡ result.1) × (result.1 ≤ length leaves.now.keys))
+        }
         panics_only_if { ⊥ }
     {
         let count = leaves.len();
@@ -593,7 +601,7 @@ impl Verifier {
     fn build(&mut self, leaves: &Leaves, first: usize, end: usize, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
         panics_only_if { ¬ (specs.Buildable self.old leaves.now first end depth) }
-        ensures none { end ≡ first → (result ≡ []) × (cells.new ≡ cells.old) }
+        ensures none { end ≡ first → (result ≡ []) × (cells.new ≡ cells.old) × specs.Unmarked self.old self.new }
         ensures value {
             specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → first < end
                 → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth
@@ -603,11 +611,12 @@ impl Verifier {
             specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → length leaves.now.keys < 2 ^ 32
                 → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth → specs.Alone (specs.pairs leaves.now) depth first end
                 → depth ≤ cut → cut < 64
-                → (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut first end found
+                → specs.Marked first end self.old self.new × (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut first end found
         }
         ensures bare {
             specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → first < end
-                → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth → (cut < depth) ⊎ (64 < cut) → cells.new ≡ cells.old
+                → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth → (cut < depth) ⊎ (64 < cut)
+                → specs.Unmarked self.old self.new × (cells.new ≡ cells.old)
         }
     {
         if end == first {
@@ -645,6 +654,7 @@ impl Verifier {
 
     fn assemble(&mut self, slot: &Slot) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
+        ensures still { specs.Unmarked self.old self.new }
         ensures answers {
             (leaves : types.leaves-Leaves) → specs.Laid leaves self.old → specs.Edges (length self.old.jobs) self.old.spine
                 → specs.Valid (length self.old.spine) (length self.old.jobs) slot.now
@@ -682,7 +692,8 @@ impl Verifier {
         }
         ensures cells {
             (node : specs.Bytes) → specs.Formed leaves.now → length leaves.now.keys < 2 ^ 32 → result ≡ Ok node → depth ≤ cut → cut < 64
-                → (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
+                → (self.new.cell_end ≡ length leaves.now.keys) × (0 < length leaves.now.keys → self.new.cell_first ≡ 0)
+                  × (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
         }
         panics_only_if { ¬ (specs.Formed leaves.now × (depth ≤ 64)) }
     {
@@ -691,12 +702,12 @@ impl Verifier {
         if count > 1 && shared(&leaves.keys[0], &leaves.keys[count - 1]) < depth {
             return Err(Error::Stray);
         }
-        self.cell_first = usize::MAX;
-        self.cell_end = 0;
         forks(leaves, &mut self.fork);
         self.hang.clear();
         hangs(self.fork.as_slice(), 0, count, depth as u8, &mut self.hang);
         self.finish(leaves);
+        self.cell_first = usize::MAX;
+        self.cell_end = 0;
         Ok(self.build(leaves, 0, count, depth, cut, cells))
     }
 
@@ -707,11 +718,14 @@ impl Verifier {
         }
         ensures cells {
             specs.Formed leaves.now → length leaves.now.keys < 2 ^ 32 → result ≡ Ok tt → cut < 64
-                → (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
+                → (self.new.cell_end ≡ length leaves.now.keys) × (0 < length leaves.now.keys → self.new.cell_first ≡ 0)
+                  × (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
         }
         panics_only_if { ¬ (specs.Formed leaves.now) }
     {
         if leaves.len() == 0 {
+            self.cell_first = 0;
+            self.cell_end = 0;
             return if same_hash(root, &EMPTY_ROOT) { Ok(()) } else { Err(Error::Root) };
         }
         let before_cells = cells.len();
@@ -737,7 +751,9 @@ impl Verifier {
         ensures exact {
             (outcome : _) → specs.Formed leaves.now → result ≡ Ok outcome
                 → (J : specs.Pairs) → specs.Stored J → root.now ≡ specs.root_of keccak J
-                → specs.Collides J ⊎ specs.Exact origin.now leaves.now outcome.more J
+                → specs.Collides J
+                  ⊎ (specs.Exact origin.now leaves.now outcome.more J
+                    × (cut < 64 → specs.Covered leaves.now cut outcome.head outcome.tail J cells.old cells.new))
         }
         panics_only_if { ¬ (specs.Formed leaves.now × (length leaves.now.keys < 2 ^ 32)) }
     {
@@ -758,8 +774,6 @@ impl Verifier {
         self.jobs.clear();
         self.covered = 0;
         self.more = false;
-        self.cell_first = usize::MAX;
-        self.cell_end = 0;
         let mut index: usize = 0;
         'hashes: while index < proof.len() {
             self.hashes.push(keccak256(proof[index]));
@@ -770,6 +784,8 @@ impl Verifier {
             return Err(Error::Stray);
         }
         self.prepare(leaves);
+        self.cell_first = usize::MAX;
+        self.cell_end = 0;
         let before_cells = cells.len();
         let mut job: usize = 0;
         'jobs: while job < self.jobs.len() {

@@ -3,11 +3,11 @@ from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.rlp.specs use all_bytes, sequence
-from Rattle.snap.specs.Follow use Answer, Answers, Laid, Lands, Later, Missing, Path, Quest, Stands, Told, Within, Words, Worked, edge, key_at, quest
+from Rattle.snap.specs.Follow use Answer, Answers, Laid, Lands, Later, Path, Stands, Told, Words, Worked, edge, key_at, quest
 from Rattle.snap.specs.Leaves use Climb, Filled, Formed, Orderly, cut, values
-from Rattle.snap.specs.Lemmas.Follow use before-fork, nibble-low
+from Rattle.snap.specs.Lemmas.Follow use nibble-low
 from Rattle.snap.specs.Lemmas.Keys use Small, hexed, hexed-below, hexed-unpack, unpack-length, unpack-small
-from Rattle.snap.specs.Lemmas.Rows use Row, pairs-length, path-is, row-of, run-at, run-length
+from Rattle.snap.specs.Lemmas.Rows use Row, pairs-length, row-of, run-at, run-length
 from Rattle.snap.specs.Lemmas.Runs use level, wide-keys
 from Rattle.snap.specs.Ranges use Behind, Collides, Exact, Stored, pairs, pairs_of, path_at, run, value_of
 from Rattle.snap.specs.Reading use Bytes
@@ -16,13 +16,12 @@ from Rattle.trie.specs use
     Apart, Mem, Met, Pair, Points, Tidies, Tidy, all_embedded, before, branch, common_prefix, embedded, extension, frames, held, is_nibbles, near, nibble_keys, node, same_key, starts, stored_for, unpack
 from Rattle.trie.specs.Lemmas.Hash use keccak_sized
 from Rattle.trie.specs.Lemmas.Meets use Brief, meets, points_node, settle_branch, settle_ext, stored_tidy
-from Rattle.trie.specs.Lemmas.Prefix use before_cp, cp_self, cp_sym
+from Rattle.trie.specs.Lemmas.Prefix use before_cp
 from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
 from Rattle.trie.specs.Lemmas.Walk use listed, same_key_is, same_key_self
 from RattleGenerated.Prelude use
     Bool, List, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.Bool use eqb-eq-true_iff, ltb-eq-false_iff
-from native.List use get_elem?, get_or, length-append, length-drop, length-take
+from native.List use get_elem?, get_or, length-drop, length-take
 from native.Nat use mul-le-mul_right
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
@@ -160,6 +159,20 @@ job-tidy leaves v at job worked there =
     of [] d some = absurd (omega some)
     of (pair ∷ M) d some = let (y, is) = listed keccak pair M d in stored_tidy keccak (node keccak (pair ∷ M) d) y keccak_sized is
 
+-- The reference of a job that has leaves is no empty one.
+pub job-some : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → Laid leaves v → get_elem? v.jobs at ≡ Some job → job.first < job.end → 0 < length job.node
+job-some leaves v at job laid there busy =
+  let (inside, none, some) = laid.worked at job there in
+  subst (λ r. 0 < length r) (sym (some busy)) (of (run (pairs leaves) job.first job.end) job.depth (omega (run-length (pairs leaves) job.first job.end inside, busy)))
+  where
+    sequence-long : (y : List ℕ) → 0 < length (sequence y)
+    sequence-long y = grind
+    long : (c : List ℕ) → 0 < length c → 0 < length (stored_for keccak c)
+    long c full = grind (full, keccak_sized c)
+    of : (M : List Pair) (d : ℕ) → 0 < length M → 0 < length (stored_for keccak (node keccak M d))
+    of [] d some = absurd (omega some)
+    of (pair ∷ M) d some = let (y, is) = listed keccak pair M d in long (node keccak (pair ∷ M) d) (subst (λ c. 0 < length c) (sym is) (sequence-long y))
+
 -- A key that is none of the leaves' has nothing among the leaves.
 told-answer : (leaves : Leaves) (v : Verifier) (K : List ℕ) (past : Bool) (J : List Pair) → Laid leaves v → Told (quest v leaves.keys K past) v.more J
     → Answer (quest v leaves.keys K past) (pairs leaves) v.more J
@@ -204,7 +217,7 @@ tidies : (children : List (List ℕ)) → ((i : ℕ) → i < length children →
 tidies [] each = tt
 tidies (c ∷ children) each = (each 0 omega, tidies children (λ i less. each (suc i) (omega less)))
 
-get-some : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ Some x)
+pub get-some : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ Some x)
 get-some [] i less = absurd (omega less)
 get-some (x ∷ xs) zero less = (x, refl)
 get-some (x ∷ xs) (suc i) less = get-some xs i (omega less)
@@ -287,7 +300,7 @@ ext-answers leaves v at spine slot child r laid there kind short first tidy each
       ]
 
 -- From single keys to the whole range.
-every : (C : Type 0) (P : Pair → Type 0) (L : List Pair) → ((I : Pair) → Mem I L → C ⊎ P I) → C ⊎ ((I : Pair) → Mem I L → P I)
+pub every : (C : Type 0) (P : Pair → Type 0) (L : List Pair) → ((I : Pair) → Mem I L → C ⊎ P I) → C ⊎ ((I : Pair) → Mem I L → P I)
 every C P [] each = inr (λ I there. absurd there)
 every C P (pair ∷ L) each = elim (each pair (inl refl)) [
     inl c ↦ inl c
@@ -297,7 +310,7 @@ every C P (pair ∷ L) each = elim (each pair (inl refl)) [
     ]
   ]
 
-mem-held : (J : List Pair) (I : Pair) → Apart J → Mem I J → held I.0 J ≡ I.1
+pub mem-held : (J : List Pair) (I : Pair) → Apart J → Mem I J → held I.0 J ≡ I.1
 mem-held [] I apart there = absurd there
 mem-held (pair ∷ J) I apart (inl is) = grind (ap (λ p. p.0) is, ap (λ p. p.1) is, same_key_self pair.0)
 mem-held (pair ∷ J) I apart (inr later) =
@@ -307,7 +320,7 @@ mem-held (pair ∷ J) I apart (inr later) =
   | inr differ ↦ grind (differ, mem-held J I apart.1 later)
   ]
 
-held-mem : (J : List Pair) (I : Pair) → I.1 ≢ [] → held I.0 J ≡ I.1 → Mem I J
+pub held-mem : (J : List Pair) (I : Pair) → I.1 ≢ [] → held I.0 J ≡ I.1 → Mem I J
 held-mem [] I some is = absurd (some (sym is))
 held-mem (pair ∷ J) I some is =
   let ways : (same_key I.0 pair.0 ≡ true) ⊎ (same_key I.0 pair.0 ≡ false) = grind in
@@ -319,17 +332,17 @@ held-mem (pair ∷ J) I some is =
   | inr differ ↦ inr (held-mem J I some (grind (is, differ)))
   ]
 
-place : (L : List Pair) (I : Pair) → Mem I L → (i : ℕ) × (i < length L) × (get_or L i ([], []) ≡ I)
+pub place : (L : List Pair) (I : Pair) → Mem I L → (i : ℕ) × (i < length L) × (get_or L i ([], []) ≡ I)
 place [] I there = absurd there
 place (pair ∷ L) I (inl is) = (0, omega, sym is)
 place (pair ∷ L) I (inr later) = let (i, less, at) = place L I later in (suc i, omega less, at)
 
-placed : (L : List Pair) (i : ℕ) → i < length L → Mem (get_or L i ([], [])) L
+pub placed : (L : List Pair) (i : ℕ) → i < length L → Mem (get_or L i ([], [])) L
 placed [] i less = absurd (omega less)
 placed (pair ∷ L) zero less = inl refl
 placed (pair ∷ L) (suc i) less = inr (placed L i (omega less))
 
-before-same : (K : List ℕ) → before K K ≡ false
+pub before-same : (K : List ℕ) → before K K ≡ false
 before-same [] = refl
 before-same (x ∷ K) = grind (before-same K)
 
@@ -366,7 +379,7 @@ climb-least least [] i up less = absurd (omega less)
 climb-least least (k ∷ keys) zero up less = up.0
 climb-least least (k ∷ keys) (suc i) up less = omega (up.0, climb-least (of_big_endian k + 1) keys i up.1 (omega less))
 
-get-or-some : (keys : List Bytes) (i : ℕ) → i < length keys → get_elem? keys i ≡ Some (get_or keys i [])
+pub get-or-some : (keys : List Bytes) (i : ℕ) → i < length keys → get_elem? keys i ≡ Some (get_or keys i [])
 get-or-some [] i less = absurd (omega less)
 get-or-some (k ∷ keys) zero less = refl
 get-or-some (k ∷ keys) (suc i) less = get-or-some keys i (omega less)
@@ -375,6 +388,19 @@ filled-at : (vals : List Bytes) (i : ℕ) → Filled vals → i < length vals �
 filled-at [] i all less = absurd (omega less)
 filled-at (v ∷ vals) zero all less = all.0
 filled-at (v ∷ vals) (suc i) all less = filled-at vals i all.1 (omega less)
+
+-- No key lies below the origin.
+pub no-lower : (origin : Bytes) (keys : List Bytes) → Words keys → Climb (of_big_endian origin) keys → (length origin ≡ 32) × all_bytes origin
+    → (i : ℕ) → i < length keys → before (key_at keys i) (unpack origin) ≡ false
+no-lower origin keys words climb origin-is i less =
+  let key = get_or keys i [] in
+  let fact = words i key (get-or-some keys i less) in
+  let ways : (before (unpack key) (unpack origin) ≡ false) ⊎ (before (unpack key) (unpack origin) ≡ true) = grind in
+  elim ways [
+    inl ok ↦ ok
+  | inr low ↦ absurd (omega (climb-least (of_big_endian origin) keys i climb less, hexed-unpack key, hexed-unpack origin,
+      before-less (unpack key) (unpack origin) (omega (unpack-length key, unpack-length origin, fact.0, origin-is.0)) (unpack-small key fact.1) (unpack-small origin origin-is.1) low))
+  ]
 
 -- What is known of each key makes up what is known of the range.
 pub exactly : (origin : Bytes) (leaves : Leaves) (says : Bool) (Z : List ℕ) (J : List Pair) → Formed leaves → Words leaves.keys → Orderly origin leaves
@@ -430,15 +456,7 @@ exactly origin leaves says Z J formed words orderly origin-is stored last none e
       | inr some ↦ (some, ap (λ z. before z K) (last-is some) ∙ less)
       ]
     up : (i : ℕ) → i < length leaves.keys → before (key_at leaves.keys i) (unpack origin) ≡ false
-    up i less =
-      let key = get_or leaves.keys i [] in
-      let fact = words i key (get-or-some leaves.keys i less) in
-      let ways : (before (unpack key) (unpack origin) ≡ false) ⊎ (before (unpack key) (unpack origin) ≡ true) = grind in
-      elim ways [
-        inl ok ↦ ok
-      | inr low ↦ absurd (omega (climb-least (of_big_endian origin) leaves.keys i orderly.0 less, hexed-unpack key, hexed-unpack origin,
-          before-less (unpack key) (unpack origin) (omega (unpack-length key, unpack-length origin, fact.0, origin-is.0)) (unpack-small key fact.1) (unpack-small origin origin-is.1) low))
-      ]
+    up = no-lower origin leaves.keys words orderly.0 origin-is
     not-behind : (i : ℕ) → i < length leaves.keys → before Z (key_at leaves.keys i) ≡ true → ⊥
     not-behind i less far =
       let some : 0 < length leaves.keys = omega less in

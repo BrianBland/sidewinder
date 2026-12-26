@@ -2,8 +2,8 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
 from Rattle.rlp.specs use sequence
-from Rattle.snap.specs.Follow use Close, Followed, Going, Keeps, Mine, Missing, Near, Path, Quest, Settles, Stands, Told, Within, edge, key_at, quest
-from Rattle.snap.specs.Lemmas.Edges use found-set, found-snoc
+from Rattle.snap.specs.Follow use Close, Followed, Going, Keeps, Missing, Near, Path, Quest, Settles, Stands, Told, Within, edge, key_at, quest
+from Rattle.snap.specs.Lemmas.Edges use found-snoc
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
 from Rattle.trie.specs use Framed, Mem, Met, On, Pair, Points, before, common_prefix, frames, held, hp, is_nibbles, nibble_keys, starts, stored_for, unpack
@@ -14,7 +14,7 @@ from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
 from Rattle.trie.specs.Lemmas.Walk use on_frames, read_ext, read_leaf, starts_shared, walk_frames
 from RattleGenerated.Prelude use
     Bool, List, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use get_elem?, get_or, length-append, length-set, set
+from native.List use get_elem?, get_or, length-set, set
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -217,7 +217,7 @@ to-last left a b K d meet low = elim (side-ways left a b) [
   | inr (_, side) ↦ subst (λ s. d ≤ common_prefix s K) side low
   ]
 
-close-same : (keys : List Bytes) (old new : Verifier) → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last → Close keys old → Close keys new
+pub close-same : (keys : List Bytes) (old new : Verifier) → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last → Close keys old → Close keys new
 close-same keys old new jobs origin last all i job at =
   let (shares, hangs) = all i job (ap (λ l. get_elem? l i) (sym jobs) ∙ at) in
   (shares, λ some. subst (λ o. Near (unpack o) (unpack new.last) job.depth (key_at keys job.first)) (sym origin)

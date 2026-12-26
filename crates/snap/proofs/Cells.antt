@@ -10,14 +10,13 @@ from Rattle.snap.crate.needs use
     range-impl-Verifier-subtree-returns-clause-cells-goal, range-impl-Verifier-whole-returns-clause-cells-goal
 from Rattle.snap.crate.proofs.Ranges use closing, parted, prepared, range-impl-Verifier-build-returns, range-impl-Verifier-build-returns-then-sub-eq1, row
 from Prim.Native.Nat use suc, zero
-from Rattle.snap.specs use Alone, Tiled, embedded, extension, leaf, node, pairs, run, stored_for, unpack, values
+from Rattle.snap.specs use Alone, Marked, Tiled, Unmarked, embedded, extension, leaf, node, pairs, run, stored_for, unpack, values
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.specs.Lemmas.Groups use Grouped
-from Rattle.snap.specs.Lemmas.Cells use alone-deeper, alone-of, laying-one, leaf-at, node-at
+from Rattle.snap.specs.Lemmas.Cells use alone-deeper, alone-of, laying-one, leaf-at, marked-on, marked-same, node-at, unmarked-on
 from Rattle.snap.specs.Lemmas.Rows use cp-less, pairs-length, path-is, value-is
 from Rattle.snap.specs.Lemmas.Runs use at-ref, level
 from Rattle.snap.specs.Ranges use path_at, value_of
-from Rattle.snap.types use range-Cell as Cell
 from Rattle.trie.specs use common_prefix
 from Rattle.trie.specs.Lemmas.Prefix use cp_self
 from RattleGenerated.Prelude use Bool, List, Some, [], drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
@@ -45,7 +44,7 @@ range-impl-Verifier-build-returns-then-sub-eq1-clause-bare known formed climb le
     inl way ↦ absurd (elim ways [ inl a ↦ omega only (a, way.if-depth-cut.is) | inr a ↦ omega only (a, way.if-depth-cut.is, shallow) ])
   | inr way ↦ elim way.after-if-depth-cut.branch [
       inl low ↦ absurd (elim ways [ inl a ↦ omega only (a, low.if-depth-cut-else-depth-cut.is) | inr a ↦ omega only (a, low.if-cut-lt64.is) ])
-    | inr none ↦ none.end-cells
+    | inr none ↦ (marked-same known.args.self.old known.args.self.new none.end-self, none.end-cells)
     ]
   ]
 
@@ -65,8 +64,10 @@ range-impl-Verifier-build-returns-then-sub-eq1-clause-cells known formed climb s
     let one = range-impl-Verifier-build-returns-then-sub-eq1 known formed climb alone.some ready in
     let lone = alone-deeper J depth cut first end rows alone under (omega top) (λ two. absurd (omega (two, single))) in
     elim known.if-depth-cut.branch [
-      inl way ↦ laying-one leaves.keys J cut first end known.element-value.value false known.args.cells.old known.args.cells.new lone few
-          (one ∙ ap (λ n. stored_for keccak (node keccak (run J first end) n)) way.if-depth-cut.is) (inr (refl, inl single)) way.emit.ensures.gives
+      inl way ↦
+        let (found, found-is, tiles) = laying-one leaves.keys J cut first end known.element-value.value false known.args.cells.old known.args.cells.new lone few
+            (one ∙ ap (λ n. stored_for keccak (node keccak (run J first end) n)) way.if-depth-cut.is) (inr (refl, inl single)) way.emit.ensures.gives in
+        (way.emit.ensures.marks, found, found-is, tiles)
     | inr way ↦ elim way.after-if-depth-cut.branch [
         inl low ↦
           let inside : first < length leaves.keys = omega (alone.some, alone.inside, size) in
@@ -74,10 +75,11 @@ range-impl-Verifier-build-returns-then-sub-eq1-clause-cells known formed climb s
           let (value, value-at) = there (values leaves) first (omega (inside, same)) in
           let path : unpack (get_or leaves.keys first []) ≡ path_at J first = ap unpack (at-ref leaves.keys first key key-at) ∙ sym (path-is leaves.keys (values leaves) first key same key-at) in
           let held : get_or (values leaves) first [] ≡ value_of J first = at-ref (values leaves) first value value-at ∙ sym (value-is leaves.keys (values leaves) first value same value-at) in
-          laying-one leaves.keys J cut first end low.hung-lower.result false known.args.cells.old known.args.cells.new lone few
-            (leaf-at J first end cut low.hung-lower.result single alone.inside
-              (low.hung-lower.ensures.value formed inside (omega top) ∙ ap (stored_for keccak) (ap (λ p. leaf (drop cut p) (get_or (values leaves) first [])) path ∙ ap (leaf (drop cut (path_at J first))) held)))
-            (inr (refl, inl single)) low.emit-then-cut-lt64.ensures.gives
+          let (found, found-is, tiles) = laying-one leaves.keys J cut first end low.hung-lower.result false known.args.cells.old known.args.cells.new lone few
+              (leaf-at J first end cut low.hung-lower.result single alone.inside
+                (low.hung-lower.ensures.value formed inside (omega top) ∙ ap (stored_for keccak) (ap (λ p. leaf (drop cut p) (get_or (values leaves) first [])) path ∙ ap (leaf (drop cut (path_at J first))) held)))
+              (inr (refl, inl single)) low.emit-then-cut-lt64.ensures.gives in
+          (marked-on first end known.args.self.old low.borrow-hung.new known.args.self.new low.hung-lower.ensures.still low.emit-then-cut-lt64.ensures.marks, found, found-is, tiles)
       | inr none ↦ absurd (elim none.not-then-depth-cut.branch [
             inl deep ↦ omega only (deep.if-depth-cut-else-depth-cut.is, way.if-depth-cut.is, under)
           | inr far ↦ omega only (far.if-cut-lt64.is, top)
@@ -104,7 +106,17 @@ range-impl-Verifier-build-returns-clause-bare known formed climb less ready ways
       inl way ↦ absurd (elim ways [ inl a ↦ omega only (a, way.if-depth-cut-2.is) | inr a ↦ omega only (a, way.if-depth-cut-2.is, deep, shallow) ])
     | inr way ↦ elim way.after-if-depth-cut-else-depth-cut.branch [
         inl low ↦ absurd (elim ways [ inl a ↦ omega only (a, low.if-depth-cut-else-depth-cut-2.is) | inr a ↦ omega only (a, low.if-cut-fork.is, shallow) ])
-      | inr none ↦ none.end-cells ∙ kept formed climb some ready (elim ways [ inl a ↦ inl (omega only (a, deep)) | inr a ↦ inr a ])
+      | inr none ↦
+          let (before, held) = kept formed climb some ready (elim ways [ inl a ↦ inl (omega only (a, deep)) | inr a ↦ inr a ]) in
+          let last = marked-same known.if-fork-depth.self known.args.self.new none.end-self in
+          let joined = known.joined-branch.ensures.still in
+          let step : Unmarked known.borrow-joined.new known.if-fork-depth.self = elim known.if-fork-depth.branch [
+              inl up ↦ unmarked-on known.borrow-joined.new up.borrow-extended.new known.if-fork-depth.self up.extended-node.ensures.still (marked-same up.borrow-extended.new known.if-fork-depth.self up.self-is)
+            | inr up ↦ marked-same known.borrow-joined.new known.if-fork-depth.self up.self-is
+            ] in
+          (unmarked-on known.args.self.old known.groups.self known.args.self.new before
+            (unmarked-on known.groups.self known.borrow-joined.new known.args.self.new joined (unmarked-on known.borrow-joined.new known.if-fork-depth.self known.args.self.new step last)),
+           none.end-cells ∙ held)
       ]
     ]
 
@@ -128,7 +140,15 @@ range-impl-Verifier-build-returns-clause-cells known formed climb small ready al
     let deep : depth ≤ fork = omega only (fork-is, ready.close alone.some) in
     let last : known.groups.at ≡ end = omega (inside, known.groups-test.is) in
     let lone : cut ≤ fork → Alone J cut first end = λ low. alone-deeper J depth cut first end rows alone under (omega top) (λ _. omega only (low, fork-is)) in
-    let old : cut ≤ fork → known.groups.cells ≡ known.args.cells.old = λ low. kept formed climb some ready (inl low) in
+    let old : cut ≤ fork → known.groups.cells ≡ known.args.cells.old = λ low. (kept formed climb some ready (inl low)).1 in
+    let joined = known.joined-branch.ensures.still in
+    let step : Unmarked known.borrow-joined.new known.if-fork-depth.self = elim known.if-fork-depth.branch [
+        inl up ↦ unmarked-on known.borrow-joined.new up.borrow-extended.new known.if-fork-depth.self up.extended-node.ensures.still (marked-same up.borrow-extended.new known.if-fork-depth.self up.self-is)
+      | inr up ↦ marked-same known.borrow-joined.new known.if-fork-depth.self up.self-is
+      ] in
+    let up-to = unmarked-on known.groups.self known.borrow-joined.new known.if-fork-depth.self joined step in
+    let so-far : cut ≤ fork → Unmarked known.args.self.old known.if-fork-depth.self = λ low.
+        unmarked-on known.args.self.old known.groups.self known.if-fork-depth.self (kept formed climb some ready (inl low)).0 up-to in
     let forked : cut ≤ fork → (forks : Bool) → forks ≡ eqb cut fork
         → ((forks ≡ true) × (first + 1 < end) × (common_prefix (path_at J first) (path_at J (end - 1)) ≡ cut))
           ⊎ ((forks ≡ false) × ((end ≡ first + 1) ⊎ (cut < common_prefix (path_at J first) (path_at J (end - 1))))) = λ low forks forks-is.
@@ -141,31 +161,40 @@ range-impl-Verifier-build-returns-clause-cells known formed climb small ready al
       inl way ↦
         let is = way.if-depth-cut-2.is in
         let low : cut ≤ fork = omega only (is, deep) in
-        laying-one leaves.keys J cut first end known.if-fork-depth.node (eqb fork depth) known.args.cells.old known.args.cells.new (lone low) few
-          (range-impl-Verifier-build-returns known formed climb alone.some ready ∙ ap (λ n. stored_for keccak (node keccak (run J first end) n)) is)
-          (forked low (eqb fork depth) (grind only (is, eqb-eq-true_iff fork depth, eqb-eq-true_iff cut fork, eqb-eq-false_iff fork depth, eqb-eq-false_iff cut fork)))
-          (let (cell, new-is, node-is, branch-is, leaves-is, place) = way.emit-then-depth-cut.ensures.gives in (cell, new-is ∙ ap (λ l. l ++ [ cell ]) (old low), node-is, branch-is, leaves-is, place))
+        let (found, found-is, tiles) = laying-one leaves.keys J cut first end known.if-fork-depth.node (eqb fork depth) known.args.cells.old known.args.cells.new (lone low) few
+            (range-impl-Verifier-build-returns known formed climb alone.some ready ∙ ap (λ n. stored_for keccak (node keccak (run J first end) n)) is)
+            (forked low (eqb fork depth) (grind only (is, eqb-eq-true_iff fork depth, eqb-eq-true_iff cut fork, eqb-eq-false_iff fork depth, eqb-eq-false_iff cut fork)))
+            (let (cell, new-is, node-is, branch-is, leaves-is, place) = way.emit-then-depth-cut.ensures.gives in (cell, new-is ∙ ap (λ l. l ++ [ cell ]) (old low), node-is, branch-is, leaves-is, place)) in
+        (marked-on first end known.args.self.old known.if-fork-depth.self known.args.self.new (so-far low) way.emit-then-depth-cut.ensures.marks, found, found-is, tiles)
     | inr way ↦ elim way.after-if-depth-cut-else-depth-cut.branch [
         inl far ↦
           let low = far.if-cut-fork.is in
-          laying-one leaves.keys J cut first end far.if-cut-fork-then-cut-fork.lower (eqb cut fork) known.args.cells.old known.args.cells.new (lone low) few
-            (node-at J first end cut fork known.groups.children known.joined-branch.result far.if-cut-fork-then-cut-fork.lower (unpack known.element-value.value) rows some ready.inside fork-is
-              (subst (λ n. Grouped J fork first end n known.groups.children) last (now formed climb some ready).0)
-              (sym (path-is leaves.keys (values leaves) first known.element-value.value same one)) known.joined-branch.ensures.value
-              (elim far.if-cut-fork-then-cut-fork.branch [
-                  inl even ↦ inr (even.if-cut-fork-then-cut-fork.is, even.lower-is)
-                | inr odd ↦
-                  let again = some-injective _ _ (sym (ap (λ l. get_elem? l first) (sym odd.deref-else-cut-fork.ensures.value) ∙ odd.element-value-3.is) ∙ one) in
-                  inl (omega only (low, odd.if-cut-fork-then-cut-fork.is), odd.lower-is ∙ (odd.extended-lower.ensures.value
-                    ∙ ap (λ k. stored_for keccak (extension (take (fork - cut) (drop cut (unpack k))) (embedded known.joined-branch.result))) again))
-                ]))
-            (forked low (eqb cut fork) refl)
-            (let (cell, new-is, node-is, branch-is, leaves-is, place) = far.emit-then-cut-fork.ensures.gives in (cell, new-is ∙ ap (λ l. l ++ [ cell ]) (old low), node-is, branch-is, leaves-is, place))
+          let mid = far.if-cut-fork-then-cut-fork.self in
+          let lowered : Unmarked known.if-fork-depth.self mid = elim far.if-cut-fork-then-cut-fork.branch [
+              inl even ↦ marked-same known.if-fork-depth.self mid even.self-is
+            | inr odd ↦ unmarked-on known.if-fork-depth.self odd.borrow-extended-else-cut-fork.new mid odd.extended-lower.ensures.still (marked-same odd.borrow-extended-else-cut-fork.new mid odd.self-is)
+            ] in
+          let (found, found-is, tiles) = laying-one leaves.keys J cut first end far.if-cut-fork-then-cut-fork.lower (eqb cut fork) known.args.cells.old known.args.cells.new (lone low) few
+              (node-at J first end cut fork known.groups.children known.joined-branch.result far.if-cut-fork-then-cut-fork.lower (unpack known.element-value.value) rows some ready.inside fork-is
+                (subst (λ n. Grouped J fork first end n known.groups.children) last (now formed climb some ready).0)
+                (sym (path-is leaves.keys (values leaves) first known.element-value.value same one)) known.joined-branch.ensures.value
+                (elim far.if-cut-fork-then-cut-fork.branch [
+                    inl even ↦ inr (even.if-cut-fork-then-cut-fork.is, even.lower-is)
+                  | inr odd ↦
+                    let again = some-injective _ _ (sym (ap (λ l. get_elem? l first) (sym odd.deref-else-cut-fork.ensures.value) ∙ odd.element-value-3.is) ∙ one) in
+                    inl (omega only (low, odd.if-cut-fork-then-cut-fork.is), odd.lower-is ∙ (odd.extended-lower.ensures.value
+                      ∙ ap (λ k. stored_for keccak (extension (take (fork - cut) (drop cut (unpack k))) (embedded known.joined-branch.result))) again))
+                  ]))
+              (forked low (eqb cut fork) refl)
+              (let (cell, new-is, node-is, branch-is, leaves-is, place) = far.emit-then-cut-fork.ensures.gives in (cell, new-is ∙ ap (λ l. l ++ [ cell ]) (old low), node-is, branch-is, leaves-is, place)) in
+          (marked-on first end known.args.self.old mid known.args.self.new (unmarked-on known.args.self.old known.if-fork-depth.self mid (so-far low) lowered) far.emit-then-cut-fork.ensures.marks, found, found-is, tiles)
       | inr none ↦ elim none.not-then-depth-cut-else-depth-cut.branch [
             inl high ↦ absurd (omega only (high.if-depth-cut-else-depth-cut-2.is, way.if-depth-cut-2.is, under))
           | inr past ↦
-              let (found, found-is, tiles) = laid formed climb some small ready alone past.if-cut-fork.is top in
-              (found, none.end-cells ∙ found-is, subst (λ n. Tiled leaves.keys J cut first n found) last tiles)
+              let (marks, found, found-is, tiles) = laid formed climb some small ready alone past.if-cut-fork.is top in
+              let marked : Marked first end known.args.self.old known.groups.self = subst (λ n. Marked first n known.args.self.old known.groups.self) last (marks.0 (omega (last, alone.some))) in
+              let (a, b) = unmarked-on known.groups.self known.if-fork-depth.self known.args.self.new up-to (marked-same known.if-fork-depth.self known.args.self.new none.end-self) in
+              ((a ∙ marked.0, b ∙ marked.1), found, none.end-cells ∙ found-is, subst (λ n. Tiled leaves.keys J cut first n found) last tiles)
           ]
       ]
     ]
@@ -194,7 +223,10 @@ range-impl-Verifier-subtree-returns-clause-cells known out formed few is under t
         (known.forks.ensures.value formed) clear hangs-size all small known.as_slice.ensures.value known.hangs.ensures.each (known.finish.ensures.value formed (hangs-size ∙ count-is)) close in
     let ends : (count ≡ 0) ⊎ (0 < count) = omega in
     elim ends [
-        inl none ↦ ([], (known.build.ensures.none none).1 ∙ sym (append-nil known.args.cells.old), sym none ∙ count-is)
-      | inr some ↦ subst (λ n. (found : List Cell) × (known.args.cells.new ≡ known.args.cells.old ++ found) × Tiled leaves.keys J cut 0 n found) count-is
-          (known.build.ensures.cells formed climb few ready (alone-of J depth count rows some all (close some)) under top)
+        inl none ↦
+          let (_, same-cells, (_, end-is)) = known.build.ensures.none none in
+          (end-is ∙ (sym none ∙ count-is), (λ some. absurd (omega (some, none, count-is))), [], same-cells ∙ sym (append-nil known.args.cells.old), sym none ∙ count-is)
+      | inr some ↦
+          let ((first-is, end-is), found, found-is, tiles) = known.build.ensures.cells formed climb few ready (alone-of J depth count rows some all (close some)) under top in
+          (omega (end-is, count-is), (λ _. omega first-is), found, found-is, subst (λ n. Tiled leaves.keys J cut 0 n found) count-is tiles)
       ]

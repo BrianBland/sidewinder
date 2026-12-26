@@ -1,0 +1,451 @@
+-- The cells of a checked range: each has all leaves of the trie below its prefix, and they lie side by side.
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.snap.specs.Cells use Alone, Covered, Tiled
+from Rattle.snap.specs.Follow use Close, Laid, Lands, Near, Path, key_at, quest
+from Rattle.snap.specs.Lemmas.Answers use before-same, every, held-mem, job-holds, job-some, laid-row, mem-held, path-same, place, placed
+from Rattle.snap.specs.Lemmas.Cells use Laying, laying-more
+from Rattle.snap.specs.Lemmas.Edges use weight-next
+from Rattle.snap.specs.Lemmas.Follow use back-way, by-way, get-inside
+from Rattle.snap.specs.Lemmas.Rows use Row, cp-narrow, pairs-length, run-at, run-length
+from Rattle.snap.specs.Lemmas.Runs use level
+from Rattle.snap.specs.Lemmas.Tops use Alike, job-there
+from Rattle.snap.specs.Leaves use Formed, values
+from Rattle.snap.specs.Ranges use Collides, Stored, pairs, path_at, run
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.specs.Walks use Placed, Tasks, weight
+from Rattle.snap.types use leaves-Leaves as Leaves, range-Cell as Cell, range-Job as Job, range-Verifier as Verifier
+from Rattle.trie.specs use Mem, Met, On, Pair, Points, before, common_prefix, held, is_nibbles, near, nibble_keys, node, unpack
+from Rattle.trie.specs.Lemmas.Prefix use before_cp, cp_sym, near_switch
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
+from RattleGenerated.Prelude use List, Some, [], drop, false, inl, inr, length, max, min, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.List use append-nil
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Whoever shares the way so far has the same node below it.
+pub points-turn : (J : List Pair) (K N : List ℕ) (d : ℕ) (r : List ℕ) → 0 < length r → d ≤ length N → d ≤ common_prefix K N → Points keccak J K d r → Points keccak J N d r
+points-turn J K N d r some long shares points =
+  let same : near N d J ≡ near K d J = near_switch K N d J shares in
+  let turn : (raw : List ℕ) → On keccak J K d raw → On keccak J N d raw = λ raw on.
+      (on.0 ∙ ap (λ M. node keccak M d) (sym same), subst (λ M. M ≢ []) (sym same) on.1, long) in
+  ((λ none. absurd (omega (none, some))),
+   (λ full. let (raw, is, ways) = points.1 full in (raw, is, elim ways [ inl blank ↦ inl blank | inr on ↦ inr (turn raw on) ])),
+   (λ _ short. turn r (points.2 some short)),
+   λ deep _. subst (λ M. M ≢ []) (sym same) (points.3 deep some))
+
+-- A key that is no lower than the origin lies closer to a higher one than the origin does.
+pub edge-under : (O a b : List ℕ) → before a O ≡ false → before a b ≡ true → common_prefix O b ≤ common_prefix a b
+edge-under [] a b low less = omega
+edge-under (o ∷ O) [] b low less = absurd (grind only low)
+edge-under (o ∷ O) (a ∷ A) [] low less = absurd (grind only less)
+edge-under (o ∷ O) (a ∷ A) (b ∷ B) low less = grind (low, less, edge-under O A B)
+
+mem-drop : (n : ℕ) (L : List Pair) (I : Pair) → Mem I (drop n L) → Mem I L
+mem-drop zero L I there = there
+mem-drop (suc n) [] I there = there
+mem-drop (suc n) (pair ∷ L) I there = inr (mem-drop n L I there)
+
+mem-take : (n : ℕ) (L : List Pair) (I : Pair) → Mem I (take n L) → Mem I L
+mem-take zero L I there = absurd there
+mem-take (suc n) [] I there = there
+mem-take (suc n) (pair ∷ L) I there = elim there [ inl is ↦ inl is | inr later ↦ inr (mem-take n L I later) ]
+
+pub mem-run : (L : List Pair) (first end : ℕ) (I : Pair) → Mem I (run L first end) → Mem I L
+mem-run L first end I there = mem-drop first L I (mem-take (end - first) (drop first L) I there)
+
+row-one : (L : List Pair) (i j : ℕ) → Row L → i < length L → j < length L → path_at L i ≡ path_at L j → i ≡ j
+row-one L i j row a b same =
+  let ways : (i ≡ j) ⊎ ((i < j) ⊎ (j < i)) = omega in
+  elim ways [
+    inl is ↦ is
+  | inr other ↦ elim other [
+      inl less ↦ absurd (grind only (row.rise i j less b, ap (before (path_at L i)) (sym same), before-same (path_at L i)))
+    | inr more ↦ absurd (grind only (row.rise j i more a, ap (before (path_at L j)) same, before-same (path_at L j)))
+    ]
+  ]
+
+-- All that the trie has below the first d nibbles of the leaf `first` is among the leaves from `first` up to `end`.
+abbrev pub Owns : (J L : List Pair) (d first end : ℕ) → Type 0
+Owns J L d first end = (I : Pair) → Mem I J → d ≤ common_prefix (path_at L first) I.0 → Mem I (run L first end)
+
+pub owned-alone : (J L : List Pair) (d first end : ℕ) → Row L → first < end → end ≤ length L → ((I : Pair) → Mem I L → Mem I J)
+    → ((i : ℕ) → first ≤ i → i < end → d ≤ common_prefix (path_at L first) (path_at L i)) → Owns J L d first end → Alone L d first end
+owned-alone J L d first end row some inside among shares owns = record {
+    some = some;
+    inside = inside;
+    shares = shares;
+    only = λ i less close.
+      let (j, small, at) = place (run L first end) (get_or L i ([], [])) (owns (get_or L i ([], [])) (among (get_or L i ([], [])) (placed L i less)) close) in
+      let size = run-length L first end inside in
+      let same : path_at L i ≡ path_at L (first + j) = ap (λ p. p.0) (sym at ∙ run-at L first end j (omega (small, size))) in
+      let is = row-one L i (first + j) row less (omega (small, size, inside)) same in
+      (omega is, omega (is, small, size));
+  }
+
+pub placed-less : (jobs : List Job) (n i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → i < n → weight (take i jobs) + (job.end - job.first) ≤ weight (take n jobs)
+placed-less jobs zero i job there less = absurd (omega less)
+placed-less jobs (suc n) i job there less =
+  let ways : (i ≡ n) ⊎ (i < n) = omega less in
+  elim ways [
+    inl is ↦ omega (weight-next jobs i job there, ap (λ m. weight (take (suc m) jobs)) is)
+  | inr early ↦ omega (placed-less jobs n i job there early, step jobs n)
+  ]
+  where
+    step : (jobs : List Job) (n : ℕ) → weight (take n jobs) ≤ weight (take (suc n) jobs)
+    step [] zero = omega
+    step [] (suc n) = omega
+    step (job ∷ jobs) zero = omega
+    step (job ∷ jobs) (suc n) = omega (step jobs n)
+
+-- Two jobs with one leaf are the same.
+pub same-job : (jobs : List Job) (i j : ℕ) (one two : Job) (k : ℕ) → Placed jobs → get_elem? jobs i ≡ Some one → get_elem? jobs j ≡ Some two
+    → one.first ≤ k → k < one.end → two.first ≤ k → k < two.end → one ≡ two
+same-job jobs i j one two k placed at-one at-two a b c d =
+  let one-is = placed i one at-one (omega (a, b)) in
+  let two-is = placed j two at-two (omega (c, d)) in
+  let ways : (i ≡ j) ⊎ ((i < j) ⊎ (j < i)) = omega in
+  elim ways [
+    inl is ↦ some-injective _ _ (sym at-one ∙ (ap (get_elem? jobs) is ∙ at-two))
+  | inr other ↦ elim other [
+      inl less ↦ absurd (omega (placed-less jobs j i one at-one less, one-is, two-is, a, b, c, d))
+    | inr more ↦ absurd (omega (placed-less jobs i j two at-two more, one-is, two-is, a, b, c, d))
+    ]
+  ]
+
+every-job : (C : Type 0) (P : Job → Type 0) (jobs : List Job) → ((i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → C ⊎ P job)
+    → C ⊎ ((i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → P job)
+every-job C P [] each = inr (λ i job there. absurd (grind only there))
+every-job C P (one ∷ jobs) each = elim (each 0 one refl) [
+    inl c ↦ inl c
+  | inr here ↦ elim (every-job C P jobs (λ i job there. each (suc i) job there)) [
+      inl c ↦ inl c
+    | inr rest ↦ inr (split here rest)
+    ]
+  ]
+  where
+    split : P one → ((i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → P job) → (i : ℕ) (job : Job) → get_elem? (one ∷ jobs) i ≡ Some job → P job
+    split here rest zero job there = subst P (some-injective _ _ there) here
+    split here rest (suc i) job there = rest i job there
+
+path-of-mem : (J : List Pair) (I : Pair) → nibble_keys J ≡ true → Mem I J → is_nibbles I.0 ≡ true
+path-of-mem [] I all there = absurd there
+path-of-mem (pair ∷ J) I all (inl is) = ap (λ p. is_nibbles p.0) is ∙ grind only all
+path-of-mem (pair ∷ J) I all (inr later) = path-of-mem J I (grind only all) later
+
+-- Each job has all that the trie has below its place.
+pub jobs-own : (leaves : Leaves) (v : Verifier) (J : List Pair) → Laid leaves v → Stored J → Placed v.jobs → Close leaves.keys v
+    → ((i : ℕ) → i < length leaves.keys → Met keccak J (key_at leaves.keys i) ⊎ Lands (quest v leaves.keys (key_at leaves.keys i) false) v J)
+    → ((i : ℕ) → i < length leaves.keys → before (unpack v.last) (key_at leaves.keys i) ≡ false)
+    → Collides J ⊎ ((i : ℕ) (job : Job) → get_elem? v.jobs i ≡ Some job → job.first < job.end → Owns J (pairs leaves) job.depth job.first job.end)
+jobs-own leaves v J laid stored placed close lands under = every-job (Collides J) (λ job. job.first < job.end → Owns J L job.depth job.first job.end) v.jobs one
+  where
+    L : List Pair
+    L = pairs leaves
+    same : length leaves.keys ≡ length (values leaves)
+    same = level leaves laid.formed
+    one : (i : ℕ) (job : Job) → get_elem? v.jobs i ≡ Some job → Collides J ⊎ (job.first < job.end → Owns J (pairs leaves) job.depth job.first job.end)
+    one i job there =
+      let cases : (job.end ≤ job.first) ⊎ (job.first < job.end) = omega in
+      elim cases [
+        inl blank ↦ inr (λ some. absurd (omega (blank, some)))
+      | inr some ↦
+          let (inside, _, node-is) = laid.worked i job there in
+          let size = pairs-length leaves.keys (values leaves) same in
+          let first-in : job.first < length leaves.keys = omega (some, inside, size) in
+          elim (lands job.first first-in) [
+            inl met ↦ inl (key_at leaves.keys job.first, met)
+          | inr ways ↦ elim ways [
+              inl told ↦ absurd (elim told [
+                  inl (past, _) ↦ grind only past
+                | inr (_, inl (_, missing)) ↦ missing job.first first-in refl
+                | inr (_, inr (far, _)) ↦ grind only (far, under job.first first-in)
+                ])
+            | inr (_, at, other, found, (_, within, _), points) ↦
+                let (low, high) = within job.first first-in refl in
+                let is : other ≡ job = same-job v.jobs at i other job job.first placed found there low high omega some in
+                let here : Points keccak J (key_at leaves.keys job.first) job.depth job.node = subst (λ (j : Job). Points keccak J (key_at leaves.keys job.first) j.depth j.node) is points in
+                elim (every (Collides J) (λ I. job.depth ≤ common_prefix (key_at leaves.keys job.first) I.0 → Mem I (run L job.first job.end)) J (λ I mem.
+                  let near-ways : (job.depth ≤ common_prefix (key_at leaves.keys job.first) I.0) ⊎ (common_prefix (key_at leaves.keys job.first) I.0 < job.depth) = omega in
+                  elim near-ways [
+                    inr far ↦ inr (λ close. absurd (omega (far, close)))
+                  | inl shares ↦
+                      let path : Path I.0 = (path-of-mem J I stored.nibs mem, stored.long I mem) in
+                      let long : job.depth ≤ length I.0 = omega (shares, cp_sym (key_at leaves.keys job.first) I.0, common_prefix_le I.0 (key_at leaves.keys job.first)) in
+                      let mine = points-turn J (key_at leaves.keys job.first) I.0 job.depth job.node (job-some leaves v i job laid there some) long shares here in
+                      elim (job-holds leaves v i job laid there some I.0 path
+                          (λ k k-low k-high. by-way I.0 (key_at leaves.keys job.first) (key_at leaves.keys k) job.depth (back-way (key_at leaves.keys job.first) I.0 job.depth shares) ((close i job there).0 k k-low k-high))
+                          J stored.nibs mine) [
+                        inl met ↦ inl (I.0, met)
+                      | inr equal ↦ inr (λ _. held-mem (run L job.first job.end) I (stored.full I mem) (sym equal ∙ mem-held J I stored.apart mem))
+                      ]
+                  ])) [
+                  inl c ↦ inl c
+                | inr all ↦ inr (λ _ I mem shares. all I mem (subst (λ k. job.depth ≤ common_prefix k I.0) (path-same leaves.keys (values leaves) job.first same) shares))
+                ]
+            ]
+          ]
+      ]
+
+-- What is known of a reply before its cells are made: O and Z are its origin and its last key.
+pub record Fair (leaves : Leaves) (O Z : List ℕ) (jobs : List Job) : Type 0 where
+  pub few : length leaves.keys < 2 ^ 32
+  pub row : Row (pairs leaves)
+  pub low : (i : ℕ) → i < length (pairs leaves) → before (path_at (pairs leaves) i) O ≡ false
+  pub last : 0 < length (pairs leaves) → Z ≡ path_at (pairs leaves) (length (pairs leaves) - 1)
+  pub placed : Placed jobs
+  pub tasks : Tasks (length leaves.keys) jobs
+  pub alone : (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → job.first < job.end → Alone (pairs leaves) job.depth job.first job.end
+  pub near : (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → job.first < job.end → Near O Z job.depth (path_at (pairs leaves) job.first)
+
+-- A job that gave cells has the leaf.
+abbrev pub Given : (jobs : List Job) (cut i : ℕ) → Type 0
+Given jobs cut i = (at : ℕ) × (job : Job) × (get_elem? jobs at ≡ Some job) × (job.depth ≤ cut) × (job.first ≤ i) × (i < job.end)
+
+-- The cells of the jobs that have the leaves up to `at`. If there are leaves without a cell behind them, no more cells can come.
+abbrev pub Strip : (leaves : Leaves) (Z : List ℕ) (jobs : List Job) (cut at cell_first cell_end : ℕ) (old new : List Cell) → Type 0
+Strip leaves Z jobs cut at cell_first cell_end old new =
+  ((new ≡ old) × (cell_end ≡ 0) × (length leaves.keys ≤ cell_first))
+  ⊎ ((cell_first < cell_end) × (cell_end ≤ at) × Laying leaves.keys (pairs leaves) cut cell_first cell_end old new
+     × ((i : ℕ) → cell_first ≤ i → i < cell_end → Given jobs cut i)
+     × (cell_end < at → cut ≤ common_prefix Z (path_at (pairs leaves) cell_end)))
+
+-- One more job, with its cells or without.
+pub strip-next : (leaves : Leaves) (O Z : List ℕ) (jobs : List Job) (cut i : ℕ) (job : Job) (first end first' end' : ℕ) (old mid new : List Cell) → Formed leaves → Fair leaves O Z jobs
+    → get_elem? jobs i ≡ Some job → job.first < job.end
+    → ((job.depth ≤ cut) × Laying leaves.keys (pairs leaves) cut job.first job.end mid new × (first' ≡ min job.first first) × (end' ≡ max job.end end))
+      ⊎ ((cut < job.depth) × (new ≡ mid) × (first' ≡ first) × (end' ≡ end))
+    → Strip leaves Z jobs cut job.first first end old mid → Strip leaves Z jobs cut job.end first' end' old new
+strip-next leaves O Z jobs cut i job first end first' end' old mid new formed fair there some (inl (low, laid, first-is, end-is)) (inl (none, end-none, far)) =
+  let task = fair.tasks i job there in
+  let a : first' ≡ job.first = omega (first-is, far, some, task.1) in
+  let b : end' ≡ job.end = omega (end-is, end-none) in
+  inr (omega (a, b, some), omega b,
+    subst (λ x. Laying leaves.keys (pairs leaves) cut x end' old new) (sym a) (subst (λ y. Laying leaves.keys (pairs leaves) cut job.first y old new) (sym b)
+      (subst (λ c. Laying leaves.keys (pairs leaves) cut job.first job.end c new) none laid)),
+    (λ k k-low k-high. (i, job, there, low, omega (k-low, a), omega (k-high, b))),
+    λ more. absurd (omega (more, b)))
+strip-next leaves O Z jobs cut i job first end first' end' old mid new formed fair there some (inl (low, laid, first-is, end-is)) (inr (less, under, before-it, given, beyond)) =
+  let L = pairs leaves in
+  let task = fair.tasks i job there in
+  let size = pairs-length leaves.keys (values leaves) (level leaves formed) in
+  let alone = fair.alone i job there some in
+  let ways : (end ≡ job.first) ⊎ (end < job.first) = omega under in
+  elim ways [
+    inr gap ↦
+      let e = length L - 1 in
+      let close = beyond gap in
+      let near-last = subst (λ z. cut ≤ common_prefix z (path_at L end)) (fair.last (omega (some, task.1, size))) close in
+      let turn = (cp-narrow L end job.first e fair.row (omega gap) (omega (some, task.1, size)) (omega (some, task.1, size))).0 in
+      let hit = alone.only end (omega (gap, some, task.1, size)) (omega (low, near-last, turn, cp_sym (path_at L e) (path_at L end), cp_sym (path_at L end) (path_at L job.first))) in
+      absurd (omega (hit.0, gap))
+  | inl is ↦
+      let a : first' ≡ first = omega (first-is, less, is) in
+      let b : end' ≡ job.end = omega (end-is, is, some) in
+      inr (omega (a, b, less, is, some), omega b,
+        subst (λ x. Laying leaves.keys L cut x end' old new) (sym a) (subst (λ y. Laying leaves.keys L cut first y old new) (sym b)
+          (laying-more leaves.keys L cut first job.first job.end old mid new (subst (λ y. Laying leaves.keys L cut first y old mid) is before-it) laid)),
+        (λ k k-low k-high.
+          let which : (k < end) ⊎ (end ≤ k) = omega in
+          elim which [
+            inl early ↦ given k (omega (k-low, a)) early
+          | inr late ↦ (i, job, there, low, omega (late, is), omega (k-high, b))
+          ]),
+        λ more. absurd (omega (more, b)))
+  ]
+strip-next leaves O Z jobs cut i job first end first' end' old mid new formed fair there some (inr (deep, same, first-is, end-is)) (inl (none, end-none, far)) =
+  inl (same ∙ none, end-is ∙ end-none, omega (first-is, far))
+strip-next leaves O Z jobs cut i job first end first' end' old mid new formed fair there some (inr (deep, same, first-is, end-is)) (inr (less, under, before-it, given, beyond)) =
+  let L = pairs leaves in
+  let task = fair.tasks i job there in
+  let size = pairs-length leaves.keys (values leaves) (level leaves formed) in
+  let edge : end < job.end → cut ≤ common_prefix Z (path_at L end) = λ _.
+      let ways : (end < job.first) ⊎ (end ≡ job.first) = omega under in
+      elim ways [
+        inl gap ↦ beyond gap
+      | inr is ↦ elim (fair.near i job there some) [
+          inr last ↦ subst (λ k. cut ≤ common_prefix Z (path_at L k)) (sym is) (omega (last, deep))
+        | inl first-edge ↦
+            let (at, other, found, low, from, upto) = given (end - 1) (omega less) (omega less) in
+            let busy : other.first < other.end = omega (from, upto) in
+            let mine = fair.alone at other found busy in
+            let place-is : end - 1 < job.first = omega (is, less) in
+            let inside : job.first < length L = omega (some, task.1, size) in
+            let shares = edge-under O (path_at L (end - 1)) (path_at L job.first) (fair.low (end - 1) (omega (place-is, inside))) (fair.row.rise (end - 1) job.first place-is inside) in
+            let hit = mine.only job.first inside (by-way (path_at L other.first) (path_at L (end - 1)) (path_at L job.first) other.depth (mine.shares (end - 1) from upto) (omega (shares, first-edge, deep, low))) in
+            let last-of = placed-less jobs i at other found (order at other found (omega (place-is, from)) hit.1) in
+            absurd (omega (last-of, fair.placed at other found busy, fair.placed i job there some, hit.1, busy))
+        ]
+      ] in
+  inr (omega (less, first-is, end-is), omega (end-is, under, some),
+    subst (λ x. Laying leaves.keys L cut x end' old new) (sym first-is) (subst (λ y. Laying leaves.keys L cut first y old new) (sym end-is)
+      (subst (λ c. Laying leaves.keys L cut first end old c) (sym same) before-it)),
+    (λ k k-low k-high. given k (omega (k-low, first-is)) (omega (k-high, end-is))),
+    λ more. subst (λ k. cut ≤ common_prefix Z (path_at L k)) (sym end-is) (edge (omega (more, end-is))))
+  where
+    order : (at : ℕ) (other : Job) → get_elem? jobs at ≡ Some other → other.first < job.first → job.first < other.end → at < i
+    order at other found before-first behind =
+      let ways : (at < i) ⊎ ((at ≡ i) ⊎ (i < at)) = omega in
+      elim ways [
+        inl ok ↦ ok
+      | inr rest ↦ elim rest [
+          inl is ↦ (let same-one : other ≡ job = some-injective _ _ (sym found ∙ (ap (get_elem? jobs) is ∙ there)) in absurd (omega (ap (λ (j : Job). j.first) same-one, before-first)))
+        | inr later ↦ absurd (omega (placed-less jobs at i job there later, fair.placed at other found (omega (before-first, behind)), fair.placed i job there some, before-first))
+        ]
+      ]
+
+-- A job without leaves changes nothing.
+pub strip-same : (leaves : Leaves) (Z : List ℕ) (jobs : List Job) (cut at first end first' end' : ℕ) (old mid new : List Cell) → new ≡ mid → first' ≡ first → end' ≡ end
+    → Strip leaves Z jobs cut at first end old mid → Strip leaves Z jobs cut at first' end' old new
+strip-same leaves Z jobs cut at first end first' end' old mid new same first-is end-is strip =
+  subst (λ c. Strip leaves Z jobs cut at first' end' old c) (sym same)
+    (subst (λ x. Strip leaves Z jobs cut at x end' old mid) (sym first-is) (subst (λ y. Strip leaves Z jobs cut at first y old mid) (sym end-is) strip))
+
+-- What the cells of all jobs say in the end.
+pub covered : (leaves : Leaves) (O Z : List ℕ) (jobs : List Job) (cut at first end head tail : ℕ) (J : List Pair) (old new : List Cell) → Formed leaves → Fair leaves O Z jobs
+    → at ≤ length leaves.keys → ((I : Pair) → Mem I (pairs leaves) → Mem I J)
+    → ((i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → job.first < job.end → Owns J (pairs leaves) job.depth job.first job.end)
+    → (0 < end → (head ≡ first) × (tail ≡ end)) × (end ≡ 0 → (head ≡ tail) × (tail ≤ length leaves.keys))
+    → Strip leaves Z jobs cut at first end old new → Covered leaves cut head tail J old new
+covered leaves O Z jobs cut at first end head tail J old new formed fair most among owns ends (inl (none, end-none, _)) =
+  let (same, small) = ends.1 end-none in
+  record { found = []; more = none ∙ sym (append-nil old); tiled = same; inside = small; whole = λ i low high. absurd (omega (low, high, same)) }
+covered leaves O Z jobs cut at first end head tail J old new formed fair most among owns ends (inr (less, under, (found, more, tiled), given, _)) =
+  let L = pairs leaves in
+  let (head-is, tail-is) = ends.0 (omega less) in
+  record {
+    found = found;
+    more = more;
+    tiled = subst (λ x. Tiled leaves.keys L cut x tail found) (sym head-is) (subst (λ y. Tiled leaves.keys L cut first y found) (sym tail-is) tiled);
+    inside = omega (tail-is, under, most);
+    whole = λ i low high I there close.
+      let (k, job, found-it, small, from, upto) = given i (omega (low, head-is)) (omega (high, tail-is)) in
+      let busy : job.first < job.end = omega (from, upto) in
+      let mine = fair.alone k job found-it busy in
+      mem-run L job.first job.end I (owns k job found-it busy I there
+        (by-way (path_at L job.first) (path_at L i) I.0 job.depth (mine.shares i from upto) (omega (small, close))));
+  }
+
+weight-alike : (jobs others : List Job) (n : ℕ) → length jobs ≡ length others → Alike jobs others → weight (take n others) ≡ weight (take n jobs)
+weight-alike jobs others zero same alike = refl
+weight-alike [] [] (suc n) same alike = refl
+weight-alike [] (x ∷ others) (suc n) same alike = absurd (omega same)
+weight-alike (x ∷ jobs) [] (suc n) same alike = absurd (omega same)
+weight-alike (x ∷ jobs) (y ∷ others) (suc n) same alike =
+  let (now, there, first, end, _) = alike 0 x refl in
+  let is : y ≡ now = some-injective _ _ there in
+  omega (weight-alike jobs others n (omega same) (λ i job found. alike (suc i) job found), first, end, ap (λ (j : Job). j.first) is, ap (λ (j : Job). j.end) is)
+
+-- For a job of the second list that of the first one.
+back : (jobs others : List Job) (i : ℕ) (now : Job) → length jobs ≡ length others → Alike jobs others → get_elem? others i ≡ Some now
+    → (job : Job) × (get_elem? jobs i ≡ Some job) × (now.first ≡ job.first) × (now.end ≡ job.end) × (now.depth ≡ job.depth)
+back jobs others i now same alike there =
+  let (job, found) = job-there jobs i (omega (same, get-inside others i now there)) in
+  let (other, at, first, end, depth) = alike i job found in
+  let is : other ≡ now = some-injective _ _ (sym at ∙ there) in
+  (job, found, sym (ap (λ (j : Job). j.first) is) ∙ first, sym (ap (λ (j : Job). j.end) is) ∙ end, sym (ap (λ (j : Job). j.depth) is) ∙ depth)
+
+-- What `verify` knows of the jobs w before it builds them, and of the jobs v when it is done.
+pub fair-cells : (leaves : Leaves) (w v : Verifier) (J : List Pair) → Laid leaves v → Stored J → length leaves.keys < 2 ^ 32 → Placed w.jobs → Tasks (length leaves.keys) w.jobs
+    → Close leaves.keys w → length w.jobs ≡ length v.jobs → Alike w.jobs v.jobs → v.origin ≡ w.origin → v.last ≡ w.last
+    → ((i : ℕ) → i < length leaves.keys → before (key_at leaves.keys i) (unpack w.origin) ≡ false)
+    → (0 < length leaves.keys → unpack w.last ≡ key_at leaves.keys (length leaves.keys - 1))
+    → ((i : ℕ) → i < length leaves.keys → Met keccak J (key_at leaves.keys i) ⊎ Lands (quest v leaves.keys (key_at leaves.keys i) false) v J)
+    → ((I : Pair) → Mem I (pairs leaves) → Mem I J)
+    → Collides J ⊎ (Fair leaves (unpack w.origin) (unpack w.last) w.jobs
+        × ((i : ℕ) (job : Job) → get_elem? w.jobs i ≡ Some job → job.first < job.end → Owns J (pairs leaves) job.depth job.first job.end))
+fair-cells leaves w v J laid stored few order tasks close many alike origin last low last-is lands among =
+  elim (jobs-own leaves v J laid stored placed-v close-v lands (λ i less. subst (λ z. before (unpack z) (key_at leaves.keys i) ≡ false) (sym last) (under i less))) [
+    inl c ↦ inl c
+  | inr owned ↦
+      let owns : (i : ℕ) (job : Job) → get_elem? w.jobs i ≡ Some job → job.first < job.end → Owns J (pairs leaves) job.depth job.first job.end = λ i job there some.
+          let (now, found, first, end, depth) = alike i job there in
+          subst (λ n. Owns J (pairs leaves) n job.first job.end) depth (subst (λ n. Owns J (pairs leaves) now.depth n job.end) first
+            (subst (λ n. Owns J (pairs leaves) now.depth now.first n) end (owned i now found (omega (some, first, end))))) in
+      inr (record {
+          few = few;
+          row = row;
+          low = λ i less. ap (λ k. before k (unpack w.origin)) (path-same leaves.keys (values leaves) i same) ∙ low i (omega (less, size));
+          last = λ some. last-is (omega (some, size)) ∙ (sym (path-same leaves.keys (values leaves) (length leaves.keys - 1) same) ∙ ap (λ n. path_at (pairs leaves) (n - 1)) (sym size));
+          placed = order;
+          tasks = tasks;
+          alone = λ i job there some. owned-alone J (pairs leaves) job.depth job.first job.end row some (omega ((tasks i job there).1, size)) among
+            (λ k from upto. subst (λ a. job.depth ≤ common_prefix a (path_at (pairs leaves) k)) (sym (path-same leaves.keys (values leaves) job.first same))
+              (subst (λ b. job.depth ≤ common_prefix (key_at leaves.keys job.first) b) (sym (path-same leaves.keys (values leaves) k same)) ((close i job there).0 k from upto)))
+            (owns i job there some);
+          near = λ i job there some. subst (Near (unpack w.origin) (unpack w.last) job.depth) (sym (path-same leaves.keys (values leaves) job.first same)) ((close i job there).1 some);
+        }, owns)
+  ]
+  where
+    same : length leaves.keys ≡ length (values leaves)
+    same = level leaves laid.formed
+    size : length (pairs leaves) ≡ length leaves.keys
+    size = pairs-length leaves.keys (values leaves) (level leaves laid.formed)
+    row : Row (pairs leaves)
+    row = laid-row leaves v laid
+    not-both : (a b : List ℕ) → before a b ≡ true → before b a ≡ false
+    not-both a b less =
+      let ways : (before b a ≡ false) ⊎ (before b a ≡ true) = grind in
+      elim ways [ inl no-way ↦ no-way | inr back-too ↦ absurd (grind only (before-same a, (before_cp a b a less back-too).1)) ]
+    under : (i : ℕ) → i < length leaves.keys → before (unpack w.last) (key_at leaves.keys i) ≡ false
+    under i less =
+      let e = length leaves.keys - 1 in
+      let ways : (i ≡ e) ⊎ (i < e) = omega less in
+      let here = path-same leaves.keys (values leaves) i same in
+      let there = path-same leaves.keys (values leaves) e same in
+      ap (λ z. before z (key_at leaves.keys i)) (last-is (omega less)) ∙ elim ways [
+        inl is ↦ ap (λ n. before (key_at leaves.keys n) (key_at leaves.keys i)) (sym is) ∙ before-same (key_at leaves.keys i)
+      | inr early ↦ not-both (key_at leaves.keys i) (key_at leaves.keys e)
+          (ap (λ a. before a (key_at leaves.keys e)) (sym here) ∙ (ap (before (path_at (pairs leaves) i)) (sym there) ∙ row.rise i e early (omega (less, size))))
+      ]
+    placed-v : Placed v.jobs
+    placed-v i now there some =
+      let (job, found, first, end, _) = back w.jobs v.jobs i now many alike there in
+      first ∙ (order i job found (omega (some, first, end)) ∙ sym (weight-alike w.jobs v.jobs i many alike))
+    close-v : Close leaves.keys v
+    close-v i now there =
+      let (job, found, first, end, depth) = back w.jobs v.jobs i now many alike there in
+      let (shares, hangs) = close i job found in
+      ((λ k from upto. subst (λ n. n ≤ common_prefix (key_at leaves.keys now.first) (key_at leaves.keys k)) (sym depth)
+          (subst (λ n. job.depth ≤ common_prefix (key_at leaves.keys n) (key_at leaves.keys k)) (sym first) (shares k (omega (from, first)) (omega (upto, end))))),
+       λ some. subst (λ o. Near (unpack o) (unpack v.last) now.depth (key_at leaves.keys now.first)) (sym origin)
+         (subst (λ z. Near (unpack w.origin) (unpack z) now.depth (key_at leaves.keys now.first)) (sym last)
+           (subst (λ n. Near (unpack w.origin) (unpack w.last) n (key_at leaves.keys now.first)) (sym depth)
+             (subst (λ n. Near (unpack w.origin) (unpack w.last) job.depth (key_at leaves.keys n)) (sym first) (hangs (omega (some, first, end)))))))
+
+-- The cells of a whole trie.
+pub covered-whole : (root : Bytes) (leaves : Leaves) (cut head tail first end : ℕ) (J : List Pair) (old new : List Cell) → Formed leaves → Row (pairs leaves)
+    → ((K : List ℕ) → Path K → Met keccak J K ⊎ (held K J ≡ held K (pairs leaves))) → Stored J
+    → (end ≡ length leaves.keys) → (0 < length leaves.keys → first ≡ 0)
+    → (found : List Cell) × (new ≡ old ++ found) × Tiled leaves.keys (pairs leaves) cut 0 (length leaves.keys) found
+    → (0 < end → (head ≡ first) × (tail ≡ end)) × (end ≡ 0 → (head ≡ tail) × (tail ≤ length leaves.keys))
+    → Collides J ⊎ Covered leaves cut head tail J old new
+covered-whole root leaves cut head tail first end J old new formed row agrees stored end-is first-is (found, more, tiled) ends =
+  elim (every (Collides J) (λ I. Mem I (pairs leaves)) J (λ I mem. elim (agrees I.0 (path-of-mem J I stored.nibs mem, stored.long I mem)) [
+      inl met ↦ inl (I.0, met)
+    | inr equal ↦ inr (held-mem (pairs leaves) I (stored.full I mem) (sym equal ∙ mem-held J I stored.apart mem))
+    ])) [
+    inl c ↦ inl c
+  | inr all ↦
+      let ways : (end ≡ 0) ⊎ (0 < end) = omega in
+      elim ways [
+        inl none ↦
+          let (same, small) = ends.1 none in
+          inr (record { found = found; more = more; tiled = turn found tiled (omega (none, end-is)) same; inside = small; whole = λ i low high I mem close. all I mem })
+      | inr some ↦
+          let (head-is, tail-is) = ends.0 some in
+          inr (record {
+            found = found;
+            more = more;
+            tiled = subst (λ x. Tiled leaves.keys (pairs leaves) cut x tail found) (sym (head-is ∙ first-is (omega (some, end-is))))
+              (subst (λ y. Tiled leaves.keys (pairs leaves) cut 0 y found) (sym (tail-is ∙ end-is)) tiled);
+            inside = omega (tail-is, end-is);
+            whole = λ i low high I mem close. all I mem;
+          })
+      ]
+  ]
+  where
+    turn : (found : List Cell) → Tiled leaves.keys (pairs leaves) cut 0 (length leaves.keys) found → length leaves.keys ≡ 0 → head ≡ tail → Tiled leaves.keys (pairs leaves) cut head tail found
+    turn [] tiled none same = same
+    turn (cell ∷ found) (stop, alone, _, _) none same = absurd (omega (alone.some, alone.inside, pairs-length leaves.keys (values leaves) (level leaves formed), none))

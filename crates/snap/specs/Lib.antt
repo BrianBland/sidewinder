@@ -2,7 +2,7 @@ pub from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 pub from Rattle.keyed.specs use same_bytes
 pub from Rattle.rlp.specs use header, string, trimmed
 pub from Rattle.snap.specs.Accounts use Body, account_bytes, body
-pub from Rattle.snap.specs.Cells use Alone, Celled, Tiled
+pub from Rattle.snap.specs.Cells use Alone, Celled, Covered, Marked, Tiled, Unmarked
 pub from Rattle.snap.specs.Follow use
     Answer, Answers, Close, Followed, Going, Keeps, Laid, Lands, Near, Path, Told, Words, Worked, key_at, quest
 pub from Rattle.snap.specs.Lanes use lane_edge

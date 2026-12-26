@@ -632,6 +632,22 @@ fn a_whole_trie_from_key_zero_is_accepted_with_the_proofs_of_its_two_ends() {
 }
 
 #[test]
+fn an_empty_trie_after_a_range_with_cells_has_no_cells_at_no_place() {
+    let pairs = make_trie(300, RANDOM, false, 41);
+    let case = honest(pairs.as_slice(), &[0u8; 32], 200);
+    let proof: Vec<&[u8]> = case.proof.iter().map(|node| node.as_slice()).collect();
+    let mut verifier = Verifier::new();
+    let mut cells = Vec::new();
+    let outcome = verifier.verify(&case.root, &case.origin, &case.leaves, proof.as_slice(), 1, &mut cells).unwrap();
+    assert!(outcome.head < outcome.tail && !cells.is_empty());
+    let given = cells.len();
+    let (root, _) = prove(&[], &[[0u8; 32]]);
+    let outcome = verifier.verify(&root, &[0u8; 32], &Leaves::new(), &[], 1, &mut cells).unwrap();
+    assert!(!outcome.more && cells.len() == given);
+    assert_eq!((outcome.head, outcome.tail), (0, 0));
+}
+
+#[test]
 fn twice_the_same_node_is_tolerated_and_too_many_are_not() {
     let pairs = make_trie(300, RANDOM, true, 12);
     let case = honest(pairs.as_slice(), &pairs[100].0, 30);

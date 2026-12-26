@@ -13,7 +13,7 @@ from Rattle.snap.crate.needs use
     range-refer-refs-preserved-goal, range-refer-returns-goal
 from Rattle.snap.specs use
     Alone, Climb, Formed, Low, Ready, Rising, cut, embedded, extension, hang, hung, leaf, node, pairs, run, stored_for, unpack, values
-from Rattle.snap.specs.Lemmas.Cells use alone-below, laying-more
+from Rattle.snap.specs.Lemmas.Cells use alone-below, laying-more, marks-next, unmarked-on
 from Rattle.snap.specs.Lemmas.Follow use get-append
 from Rattle.snap.specs.Lemmas.Groups use forks-deep, going-done, going-next, nibs-same, ready-below, ready-part, single-ready
 from Rattle.snap.specs.Lemmas.Leaves use cut-length
@@ -294,11 +294,14 @@ range-impl-Verifier-build-groups-preserved known =
       let gone = nibs-same J fork depth at stop rows ready.forks ahead.0 (omega (ahead, ready.inside)) (narrow formed climb some ready) deep in
       let lone = alone-below J fork known.args.depth depth first end at stop rows ready.forks alone (omega only (shared-is formed, ready.close (omega some))) some (shared-is formed) low ahead.0 ahead.1
           (λ more. (now formed climb some ready).1 more (omega ahead)) (edge formed climb some ready) gone in
-      laying-more leaves.keys J known.args.cut first at stop known.args.cells.old known.groups.cells known.borrow-build.new
-        (laid formed climb some small ready alone under top)
-        (known.build-children.ensures.cells formed climb small (below formed climb some ready) (subst (λ n. Alone J n at stop) step lone) (omega under) top),
+      let (marks, one, one-is, one-tiles) = laid formed climb some small ready alone under top in
+      let (marked, two, two-is, two-tiles) = known.build-children.ensures.cells formed climb small (below formed climb some ready) (subst (λ n. Alone J n at stop) step lone) (omega under) top in
+      let (all, all-is, all-tiles) = laying-more leaves.keys J known.args.cut first at stop known.args.cells.old known.groups.cells known.borrow-build.new (one, one-is, one-tiles) (two, two-is, two-tiles) in
+      (marks-next first at stop known.args.self.old known.groups.self known.borrow-build-2.new low ahead.0 marks marked, all, all-is, all-tiles),
      λ formed climb some ready ways.
-      known.build-children.ensures.bare formed climb ahead.0 (below formed climb some ready) (elim ways [ inl way ↦ inl (omega way) | inr way ↦ inr way ]) ∙ kept formed climb some ready ways)
+      let (before, held) = kept formed climb some ready ways in
+      let (after, stays) = known.build-children.ensures.bare formed climb ahead.0 (below formed climb some ready) (elim ways [ inl way ↦ inl (omega way) | inr way ↦ inr way ]) in
+      (unmarked-on known.args.self.old known.groups.self known.borrow-build-2.new before after, stays ∙ held))
 
 pub range-impl-Verifier-build-returns {𝓁} : range-impl-Verifier-build-returns-goal {𝓁}
 range-impl-Verifier-build-returns known formed climb less ready =

@@ -1,11 +1,11 @@
 from Rattle.keccak.specs use keccak
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.snap.specs.Lanes use lane_edge
-from Rattle.snap.specs.Ranges use path_at, run
+from Rattle.snap.specs.Ranges use pairs, path_at, run
 from Rattle.snap.specs.Reading use Bytes
-from Rattle.snap.types use range-Cell as Cell
-from Rattle.trie.specs use Pair, common_prefix, node, stored_for
-from RattleGenerated.Prelude use List, [], false, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.snap.types use leaves-Leaves as Leaves, range-Cell as Cell, range-Verifier as Verifier
+from Rattle.trie.specs use Mem, Pair, common_prefix, node, stored_for
+from RattleGenerated.Prelude use List, [], false, length, max, min, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_or
 
 -- Of all leaves of L those from `first` up to `end`, and no other, share `depth` nibbles with the one at `first`.
@@ -27,3 +27,19 @@ pub record Celled (keys : List Bytes) (L : List Pair) (cut first end : ℕ) (cel
 abbrev pub Tiled : (keys : List Bytes) (L : List Pair) (cut at end : ℕ) → List Cell → Type 0
 Tiled keys L cut at end [] = at ≡ end
 Tiled keys L cut at end (cell ∷ cells) = (stop : ℕ) × Alone L cut at stop × Celled keys L cut at stop cell × Tiled keys L cut stop end cells
+
+-- The cells that came to those before hold the leaves from `head` up to `tail`. What the trie J has below the first `cut` nibbles of one of
+-- these leaves is among the leaves of the reply, so that a cell has all that J has there.
+pub record Covered (leaves : Leaves) (cut head tail : ℕ) (J : List Pair) (old new : List Cell) : Type 0 where
+  pub found : List Cell
+  pub more : new ≡ old ++ found
+  pub tiled : Tiled leaves.keys (pairs leaves) cut head tail found
+  pub inside : tail ≤ length leaves.keys
+  pub whole : (i : ℕ) → head ≤ i → i < tail → (I : Pair) → Mem I J → cut ≤ common_prefix (path_at (pairs leaves) i) I.0 → Mem I (pairs leaves)
+
+-- The first and the last place of the cells after a run of cells from `first` up to `end` was added, and when none was.
+abbrev pub Marked : (first end : ℕ) (old new : Verifier) → Type 0
+Marked first end old new = (new.cell_first ≡ min first old.cell_first) × (new.cell_end ≡ max end old.cell_end)
+
+abbrev pub Unmarked : (old new : Verifier) → Type 0
+Unmarked old new = (new.cell_first ≡ old.cell_first) × (new.cell_end ≡ old.cell_end)

@@ -2,17 +2,17 @@
 from Prim.Native.Nat use suc
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.keccak.specs use keccak
-from Rattle.snap.specs.Cells use Alone, Celled, Tiled
+from Rattle.snap.specs.Cells use Alone, Celled, Marked, Tiled, Unmarked
 from Rattle.snap.specs.Lanes use lane_edge
 from Rattle.snap.specs.Lemmas.Follow use by-way
 from Rattle.snap.specs.Lemmas.Groups use Grouped, embed-is, node-above, node-parts, node-single, sequence-some
 from Rattle.snap.specs.Lemmas.Rows use Row, cp-narrow
 from Rattle.snap.specs.Ranges use Forks, path_at, run, value_of
 from Rattle.snap.specs.Reading use Bytes
-from Rattle.snap.types use range-Cell as Cell
+from Rattle.snap.types use range-Cell as Cell, range-Verifier as Verifier
 from Rattle.trie.specs use Pair, all_embedded, branch, common_prefix, embedded, extension, leaf, node, reference, stored_for
 from Rattle.trie.specs.Lemmas.Prefix use cp_self, cp_sym
-from RattleGenerated.Prelude use Bool, List, [], drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, [], drop, false, inl, inr, length, max, min, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_or
 from native.Nat use mod-eq_of_lt
 from std.List use append_assoc
@@ -131,3 +131,24 @@ laying-one keys L cut first end one forked old new alone small one-is forks (cel
         | inr way ↦ inr (branch-is ∙ way.0, way.1)
         ];
     })
+
+-- The places of the cells while the runs of `build` go from `first` on up to `at`.
+abbrev pub Marks : (first at : ℕ) (old now : Verifier) → Type 0
+Marks first at old now = (first < at → Marked first at old now) × (at ≡ first → Unmarked old now)
+
+pub marks-next : (first at stop : ℕ) (old mid new : Verifier) → first ≤ at → at < stop → Marks first at old mid → Marked at stop mid new → Marks first stop old new
+marks-next first at stop old mid new low less marks (one, two) =
+  let ways : (at ≡ first) ⊎ (first < at) = omega low in
+  ((λ _. elim ways [
+      inl is ↦ (let (a, b) = marks.1 is in (omega (one, a, is), omega (two, b)))
+    | inr more ↦ (let (a, b) = marks.0 more in (omega (one, a, more, less), omega (two, b, less)))
+    ]), λ is. absurd (omega (is, low, less)))
+
+pub unmarked-on : (old mid new : Verifier) → Unmarked old mid → Unmarked mid new → Unmarked old new
+unmarked-on old mid new (a, b) (c, d) = (c ∙ a, d ∙ b)
+
+pub marked-on : (first end : ℕ) (old mid new : Verifier) → Unmarked old mid → Marked first end mid new → Marked first end old new
+marked-on first end old mid new (a, b) (c, d) = (c ∙ ap (min first) a, d ∙ ap (max end) b)
+
+pub marked-same : (old new : Verifier) → new ≡ old → Unmarked old new
+marked-same old new is = (ap (λ (v : Verifier). v.cell_first) is, ap (λ (v : Verifier). v.cell_end) is)

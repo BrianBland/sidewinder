@@ -14,7 +14,7 @@ from Rattle.snap.crate.needs use
     range-impl-Verifier-subtree-build-allowed-goal, range-impl-Verifier-subtree-finish-allowed-goal, range-impl-Verifier-subtree-hangs-allowed-goal,
     range-impl-Verifier-verify-build-node-allowed-goal, range-refer-checked_subslice-allowed-goal
 from Rattle.snap.crate.proofs.Ranges use Bytes32, parted, row
-from Rattle.snap.specs use Buildable, Climb, Edges, Forks, Formed, Grown, Low, Placed, Shallow, Tasks, Valid, Walking, common_prefix, hang, hung, last_end, pairs, stored_for, unpack, values, weight
+from Rattle.snap.specs use Buildable, Climb, Edges, Forks, Formed, Low, Shallow, Tasks, Valid, Walking, common_prefix, hang, hung, pairs, stored_for, unpack, values, weight
 from Rattle.keccak.specs use keccak
 from Rattle.snap.specs.Lemmas.Edges use
     begin-of, blank-sound, grown-same, grown-trans, job-pushed, node-pushed, node-set, shallow-of, span-in, tasks-set, weight-all, weight-next
@@ -25,11 +25,10 @@ from Rattle.snap.specs.Lemmas.Rows use cp-less, pairs-length, small-at
 from Rattle.snap.specs.Lemmas.Runs use at-or, hung-length, level, map-length
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use leaves-Leaves as Leaves, range-Slot as Slot, range-Verifier as Verifier
-from RattleGenerated.Prelude use List, Some, [], false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use List, Some, [], false, inl, inr, length, refl, take, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from RattleStatements.ThisTarget use usize_bits_cases
-from native.List use get_elem?, get_or, length-set, replicate, set
+from native.List use get_elem?, replicate, set
 from native.Nat use mod-eq_of_lt
-from std.List use map
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub leaves-impl-Leaves-value-checked_subslice-allowed {𝓁} : leaves-impl-Leaves-value-checked_subslice-allowed-goal {𝓁}
@@ -317,7 +316,7 @@ range-impl-Verifier-verify-build-node-allowed known bad (formed, few) =
     let top = known.resolve-top.ensures.value start (omega (size, le, known.hashes-test.is, known.len-3.ensures.value)) omega known.in_ok-top.field-0 known.in_ok-top.is in
     let walk : Walking known.borrow-resolve.new (length leaves.keys) = subst (Walking known.borrow-resolve.new) keys-is top.0.walking in
     let (refs, forks, jobs-same, spine-same) = known.prepare.ensures.value formed climb walk (known.if-covered-count.is ∙ known.len-count.ensures.value) in
-    let (at-most, refs-is, fork-is, _, _, tasks, _, _, _, _, _) = known.jobs.invariant in
+    let (at-most, refs-is, fork-is, _, _, tasks, _, _, _, _, _, _) = known.jobs.invariant in
     let task = tasks (subst (Tasks (length leaves.keys)) (sym jobs-same) walk.tasks) known.jobs.job known.element-value.value
         (ap (λ l. get_elem? l known.jobs.job) (sym known.deref-2.ensures.value) ∙ known.element-value.is) in
     bad (record {

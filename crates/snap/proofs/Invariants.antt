@@ -5,12 +5,14 @@ from Rattle.rlp.specs use encoded
 from Rattle.snap.crate.given use
     account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
     message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given, range-hangs-given,
-    range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-prepare-given,
+    range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-edges-given, range-impl-Verifier-prepare-given,
     range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given
 from Rattle.keccak.specs use keccak
 from Rattle.snap.specs use
-    Alone, Climb, Edges, Formed, Going, Grown, Laid, Low, Orderly, Path, Ready, Same, Shallow, Tasks, Tiled, Walking, weight, Rising, common_prefix, cut, hang, hung, key_at, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
+    Alone, Climb, Edges, Formed, Going, Grown, Laid, Low, Orderly, Path, Ready, Same, Shallow, Tasks, Tiled, Unmarked, Walking, weight, Rising, common_prefix, cut, hang, hung, key_at, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
 from Rattle.snap.specs.Lemmas.Answers use Children
+from Rattle.snap.specs.Lemmas.Cells use Marks
+from Rattle.snap.specs.Lemmas.Covers use Fair, Strip
 from Rattle.snap.specs.Lemmas.Groups use Grouped
 from Rattle.snap.specs.Lemmas.Leaves use Ahead
 from Rattle.snap.specs.Lemmas.Orders use Alongside, NotAbove, NotBelow
@@ -155,10 +157,15 @@ range-impl-Verifier-build = record {
     × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end → length now.args.leaves.now.keys < 2 ^ 32
       → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
       → Alone (pairs now.args.leaves.now) now.args.depth now.args.first now.args.end → now.fork < now.args.cut → now.args.cut < 64
-      → (found : _) × (now.cells.old ≡ now.args.cells.old ++ found) × Tiled now.args.leaves.now.keys (pairs now.args.leaves.now) now.args.cut now.args.first now.at found)
+      → Marks now.args.first now.at now.args.self.old now.self.old × (found : _) × (now.cells.old ≡ now.args.cells.old ++ found) × Tiled now.args.leaves.now.keys (pairs now.args.leaves.now) now.args.cut now.args.first now.at found)
     × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end
       → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
-      → (now.args.cut ≤ now.fork) ⊎ (64 < now.args.cut) → now.cells.old ≡ now.args.cells.old);
+      → (now.args.cut ≤ now.fork) ⊎ (64 < now.args.cut) → Unmarked now.args.self.old now.self.old × (now.cells.old ≡ now.args.cells.old));
+}
+
+abbrev pub range-impl-Verifier-edges {𝓁} : range-impl-Verifier-edges-given {𝓁, _}
+range-impl-Verifier-edges = record {
+  loop-head = λ now. now.head ≤ length now.args.leaves.now.keys;
 }
 
 abbrev pub range-order_of_path {𝓁} : range-order_of_path-given {𝓁, _}
@@ -206,7 +213,8 @@ abbrev pub range-impl-Verifier-assemble {𝓁} : range-impl-Verifier-assemble-gi
 range-impl-Verifier-assemble = record {
   children = λ now. (now.position ≤ 16) × Same now.args.self.old now.self.old
     × ((leaves : Leaves) → Laid leaves now.args.self.old → Edges (length now.args.self.old.jobs) now.args.self.old.spine
-      → Children leaves now.args.self.old now.spine.slots now.children now.position);
+      → Children leaves now.args.self.old now.spine.slots now.children now.position)
+    × Unmarked now.args.self.old now.self.old;
 }
 
 abbrev pub range-impl-Verifier-verify {𝓁} : range-impl-Verifier-verify-given {𝓁, _}
@@ -224,5 +232,10 @@ range-impl-Verifier-verify = record {
     × Alike now.self-initial.old.jobs now.self.old.jobs
     × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → Tasks (length now.args.leaves.now.keys) now.self-initial.old.jobs
       → Readied (pairs now.args.leaves.now) now.self-initial.old.fork now.self-initial.old.refs now.self-initial.old.jobs
-      → Done (pairs now.args.leaves.now) now.self.old.jobs now.job);
+      → Done (pairs now.args.leaves.now) now.self.old.jobs now.job)
+    × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys
+      → Fair now.args.leaves.now (unpack now.self-initial.old.origin) (unpack now.self-initial.old.last) now.self-initial.old.jobs
+      → Readied (pairs now.args.leaves.now) now.self-initial.old.fork now.self-initial.old.refs now.self-initial.old.jobs → now.args.cut < 64
+      → Strip now.args.leaves.now (unpack now.self-initial.old.last) now.self-initial.old.jobs now.args.cut (weight (take now.job now.self-initial.old.jobs))
+          now.self.old.cell_first now.self.old.cell_end now.args.cells.old now.cells.old);
 }

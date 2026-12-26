@@ -1,6 +1,7 @@
 pub mod Answers
 pub mod Bodies
 pub mod Cells
+pub mod Covers
 pub mod Cursors
 pub mod Edges
 pub mod Follow

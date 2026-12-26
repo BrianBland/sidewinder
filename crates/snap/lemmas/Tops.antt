@@ -2,18 +2,19 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
 from Rattle.rlp.specs use all_bytes
-from Rattle.snap.specs.Follow use Answer, Answers, Followed, Laid, Later, Path, Stands, Within, Words, key_at, quest
-from Rattle.snap.specs.Lemmas.Answers use brief-all, cut-short, exactly, laid-row, landed, nibs-all, path-same, value-same
-from Rattle.snap.specs.Lemmas.Edges use begin-of
+from Rattle.snap.specs.Follow use Answer, Answers, Followed, Laid, Lands, Path, Stands, Words, key_at, quest
+from Rattle.snap.specs.Lemmas.Answers use brief-all, cut-short, exactly, get-or-some, landed, nibs-all, no-lower, path-of, value-same
+from Rattle.snap.specs.Lemmas.Keys use unpack-small
+from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.snap.specs.Lemmas.Follow use get-inside, get-set-here, get-set-other, quest-same
-from Rattle.snap.specs.Lemmas.Rows use Row, pairs-length, row-of
+from Rattle.snap.specs.Lemmas.Rows use Row, row-of
 from Rattle.snap.specs.Lemmas.Runs use level, wide-keys
 from Rattle.snap.specs.Leaves use Climb, Filled, Formed, Orderly, Rising, cut, last_end, values
-from Rattle.snap.specs.Ranges use Behind, Collides, Exact, Ready, Rooted, Stored, hang, pairs, path_at, run, value_of
+from Rattle.snap.specs.Ranges use Behind, Collides, Exact, Ready, Rooted, Stored, hang, pairs, run
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.specs.Walks use Edges, Placed, Tasks, Walking, weight
 from Rattle.snap.types use leaves-Leaves as Leaves, range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
-from Rattle.trie.specs use Mem, Met, Pair, Points, before, common_prefix, empty_root, held, is_nibbles, nibble_keys, node, root_of, stored_for, trie_root, unpack
+from Rattle.trie.specs use Met, Pair, Points, before, empty_root, held, is_nibbles, nibble_keys, node, root_of, stored_for, unpack
 from Rattle.trie.specs.Lemmas.Hash use blank_hash, keccak_sized
 from Rattle.trie.specs.Lemmas.Meets use Brief, meets_root
 from Rattle.trie.specs.Lemmas.Walk use empty_proof, start_due
@@ -167,6 +168,22 @@ points-start : (J : List Pair) (K root : List ℕ) → length root ≡ 32 → ro
 points-start J K root full is =
   ((λ none. absurd (omega (none, full))), (λ _. start_due keccak J K root is), (λ _ few. absurd (omega (few, full))), λ no. absurd (omega no))
 
+-- In a trie with the root that was put together, the way of a key leads to what the walk says of it, or to a job whose node is there.
+pub top-lands : (root : Bytes) (leaves : Leaves) (start mid v : Verifier) (top : Slot) (J : List Pair) → v.spine ≡ mid.spine → Alike mid.jobs v.jobs
+    → v.origin ≡ start.origin → v.last ≡ start.last → v.more ≡ mid.more → Answers leaves v top root → length root ≡ 32 → root ≡ root_of keccak J → Stored J
+    → (K : List ℕ) (past : Bool) → Path K → (steps : ℕ) → Stands steps (quest start leaves.keys K past) mid.more mid.spine mid.jobs (length start.spine) 0 top
+    → Met keccak J K ⊎ Lands (quest v leaves.keys K past) v J
+top-lands root leaves start mid v top J spine alike v-origin v-last v-more answers full is stored K past path steps stands =
+  answers steps (length start.spine) 0 K past path (moved K past steps stands) J stored.nibs (points-start J K root full is)
+  where
+    moved : (K : List ℕ) (past : Bool) (steps : ℕ) → Stands steps (quest start leaves.keys K past) mid.more mid.spine mid.jobs (length start.spine) 0 top
+      → Stands steps (quest v leaves.keys K past) v.more v.spine v.jobs (length start.spine) 0 top
+    moved K past steps stands =
+      stands-alike steps v leaves.keys K past v.more v.spine mid.jobs v.jobs (length start.spine) 0 top alike
+        (subst (λ m. Stands steps (quest v leaves.keys K past) m v.spine mid.jobs (length start.spine) 0 top) (sym v-more)
+          (subst (λ s. Stands steps (quest v leaves.keys K past) mid.more s mid.jobs (length start.spine) 0 top) (sym spine)
+            (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length start.spine) 0 top) (sym (quest-same start v leaves.keys K past v-origin v-last)) stands)))
+
 -- The walk from the root found out what the trie holds, and the reference that was put together is the root.
 pub top-exact : (origin root : Bytes) (leaves : Leaves) (start mid v : Verifier) (top : Slot) (right : Bool) (J : List Pair)
     → Formed leaves → Words leaves.keys → Orderly origin leaves → (length origin ≡ 32) × all_bytes origin
@@ -201,28 +218,55 @@ top-exact origin root leaves start mid v top right J formed words orderly origin
           ]
       ])
   where
-    moved : (K : List ℕ) (past : Bool) (steps : ℕ) → Stands steps (quest start leaves.keys K past) mid.more mid.spine mid.jobs (length start.spine) 0 top
-      → Stands steps (quest v leaves.keys K past) v.more v.spine v.jobs (length start.spine) 0 top
-    moved K past steps stands =
-      stands-alike steps v leaves.keys K past v.more v.spine mid.jobs v.jobs (length start.spine) 0 top alike
-        (subst (λ m. Stands steps (quest v leaves.keys K past) m v.spine mid.jobs (length start.spine) 0 top) (sym v-more)
-          (subst (λ s. Stands steps (quest v leaves.keys K past) mid.more s mid.jobs (length start.spine) 0 top) (sym spine)
-            (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length start.spine) 0 top) (sym (quest-same start v leaves.keys K past v-origin v-last)) stands)))
     told : (K : List ℕ) (past : Bool) → Path K → (steps : ℕ) → Stands steps (quest start leaves.keys K past) mid.more mid.spine mid.jobs (length start.spine) 0 top
       → Met keccak J K ⊎ Answer (quest v leaves.keys K past) (pairs leaves) v.more J
     told K past path steps stands =
-      elim (answers steps (length start.spine) 0 K past path (moved K past steps stands) J stored.nibs (points-start J K root full is)) [
+      elim (top-lands root leaves start mid v top J spine alike v-origin v-last v-more answers full is stored K past path steps stands) [
         inl met ↦ inl met
       | inr lands ↦ landed leaves v K past J laid path stored.nibs lands
       ]
 
--- Without a proof the leaves are the whole trie.
+-- The way of a leaf's own key.
+pub leaf-lands : (origin root : Bytes) (leaves : Leaves) (start mid v : Verifier) (top : Slot) (right : Bool) (J : List Pair) → Words leaves.keys
+    → Climb (of_big_endian origin) leaves.keys → (length origin ≡ 32) × all_bytes origin
+    → start.origin ≡ origin → start.covered ≡ 0 → mid.covered ≡ length leaves.keys → Followed start mid leaves.keys 0 (unpack start.origin) 0 right top
+    → v.spine ≡ mid.spine → Alike mid.jobs v.jobs → v.origin ≡ start.origin → v.last ≡ start.last → v.more ≡ mid.more
+    → Answers leaves v top root → length root ≡ 32 → root ≡ root_of keccak J → Stored J
+    → (i : ℕ) → i < length leaves.keys → Met keccak J (key_at leaves.keys i) ⊎ Lands (quest v leaves.keys (key_at leaves.keys i) false) v J
+leaf-lands origin root leaves start mid v top right J words climb origin-is start-origin start-covered covered followed spine alike v-origin v-last v-more answers full is stored i less =
+  let K = key_at leaves.keys i in
+  let fact = words i _ (get-or-some leaves.keys i less) in
+  let path = path-of (get_or leaves.keys i []) fact.0 (unpack-small _ fact.1) in
+  let (steps, stands) = followed.finds K path (subst (λ o. before K (unpack o) ≡ false) (sym start-origin) (no-lower origin leaves.keys words climb origin-is i less)) omega
+      (λ k inside _. (omega start-covered, omega (covered, inside))) in
+  top-lands root leaves start mid v top J spine alike v-origin v-last v-more answers full is stored K false path steps stands
+
+-- Without a proof the leaves are the whole trie: it holds for every key what they hold.
+pub whole-agrees : (root : Bytes) (leaves : Leaves) (J : List Pair) → Formed leaves → Row (pairs leaves) → length leaves.bytes < 2 ^ 63 → Rooted root (pairs leaves)
+    → root ≡ root_of keccak J → Stored J → (K : List ℕ) → Path K → Met keccak J K ⊎ (held K J ≡ held K (pairs leaves))
+whole-agrees root leaves J formed row few rooted is stored K path = elim (empty-way (pairs leaves)) [
+    inr some ↦ meets_root keccak (pairs leaves) J K root keccak_sized brief nibs stored.nibs path.0 some (rooted.1 some) is
+  | inl gone ↦ elim (empty_proof keccak J K root empty_root is blank_hash (rooted.0 gone)) [
+      inl clash ↦ inl (128 ∷ [], clash)
+    | inr none ↦ inr (none ∙ sym (ap (held K) gone))
+    ]
+  ]
+  where
+    empty-way : (L : List Pair) → (L ≡ []) ⊎ (L ≢ [])
+    empty-way [] = inl refl
+    empty-way (p ∷ L) = inr (λ gone. absurd (grind only gone))
+    brief : Brief (pairs leaves)
+    brief = brief-all (pairs leaves) (λ i less. (omega (row.long i less), omega (ap length (value-same leaves.keys (values leaves) i (level leaves formed)), cut-short leaves.bytes 0 leaves.ends i, few)))
+    nibs : nibble_keys (pairs leaves) ≡ true
+    nibs = nibs-all (pairs leaves) (λ i less. row.small i less)
+
+-- So they are exactly those of the trie.
 pub whole-exact : (origin root : Bytes) (leaves : Leaves) (J : List Pair) → Formed leaves → Words leaves.keys → Orderly origin leaves
     → (length origin ≡ 32) × all_bytes origin → length leaves.bytes < 2 ^ 63 → Rooted root (pairs leaves) → root ≡ root_of keccak J → Stored J
     → Collides J ⊎ Exact origin leaves false J
 whole-exact origin root leaves J formed words orderly origin-is few rooted is stored =
   exactly origin leaves false (last-key leaves.keys) J formed words orderly origin-is stored (last-is leaves.keys) (λ empty K path. ap (λ z. before z K) (blank-last leaves.keys empty) ∙ high-most 64 K path.0 path.1)
-    (λ K path _. elim (agrees K path) [ inl met ↦ inl (K, met) | inr equal ↦ inr (inl equal) ])
+    (λ K path _. elim (whole-agrees root leaves J formed row few rooted is stored K path) [ inl met ↦ inl (K, met) | inr equal ↦ inr (inl equal) ])
     (λ no. absurd (grind only no))
   where
     last-key : List Bytes → List ℕ
@@ -234,24 +278,5 @@ whole-exact origin root leaves J formed words orderly origin-is few rooted is st
     blank-last : (keys : List Bytes) → length keys ≡ 0 → last-key keys ≡ replicate 64 15
     blank-last [] empty = refl
     blank-last (k ∷ keys) empty = absurd (omega empty)
-    same : length leaves.keys ≡ length (values leaves)
-    same = level leaves formed
-    size : length (pairs leaves) ≡ length leaves.keys
-    size = pairs-length leaves.keys (values leaves) (level leaves formed)
     row : Row (pairs leaves)
     row = row-of 0 leaves.keys (values leaves) (level leaves formed) (wide-keys leaves.keys words) (any-climb _ leaves.keys orderly.0)
-    brief : Brief (pairs leaves)
-    brief = brief-all (pairs leaves) (λ i less. (omega (row.long i less), omega (ap length (value-same leaves.keys (values leaves) i same), cut-short leaves.bytes 0 leaves.ends i, few)))
-    nibs : nibble_keys (pairs leaves) ≡ true
-    nibs = nibs-all (pairs leaves) (λ i less. row.small i less)
-    empty-way : (L : List Pair) → (L ≡ []) ⊎ (L ≢ [])
-    empty-way [] = inl refl
-    empty-way (p ∷ L) = inr (λ gone. absurd (grind only gone))
-    agrees : (K : List ℕ) → Path K → Met keccak J K ⊎ (held K J ≡ held K (pairs leaves))
-    agrees K path = elim (empty-way (pairs leaves)) [
-        inr some ↦ meets_root keccak (pairs leaves) J K root keccak_sized brief nibs stored.nibs path.0 some (rooted.1 some) is
-      | inl gone ↦ elim (empty_proof keccak J K root empty_root is blank_hash (rooted.0 gone)) [
-          inl clash ↦ inl (128 ∷ [], clash)
-        | inr none ↦ inr (none ∙ sym (ap (held K) gone))
-        ]
-      ]
