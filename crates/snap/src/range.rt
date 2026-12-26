@@ -695,6 +695,12 @@ impl Verifier {
                 → (self.new.cell_end ≡ length leaves.now.keys) × (0 < length leaves.now.keys → self.new.cell_first ≡ 0)
                   × (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
         }
+        ensures takes {
+            specs.Formed leaves.now → depth ≤ 64 → specs.Climb 0 leaves.now.keys → specs.Filled (specs.values leaves.now)
+                → (1 < length leaves.now.keys → depth ≤ specs.common_prefix (specs.unpack (get_or leaves.now.keys 0 []))
+                    (specs.unpack (get_or leaves.now.keys (length leaves.now.keys - 1) [])))
+                → (node : specs.Bytes) × (result ≡ Ok node)
+        }
         panics_only_if { ¬ (specs.Formed leaves.now × (depth ≤ 64)) }
     {
         check_order(&[0u8; 32], leaves)?;
@@ -720,6 +726,10 @@ impl Verifier {
             specs.Formed leaves.now → length leaves.now.keys < 2 ^ 32 → result ≡ Ok tt → cut < 64
                 → (self.new.cell_end ≡ length leaves.now.keys) × (0 < length leaves.now.keys → self.new.cell_first ≡ 0)
                   × (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
+        }
+        ensures takes {
+            specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → specs.Filled (specs.values leaves.now) → specs.Rooted root.now (specs.pairs leaves.now)
+                → result ≡ Ok tt
         }
         panics_only_if { ¬ (specs.Formed leaves.now) }
     {
@@ -754,6 +764,10 @@ impl Verifier {
                 → specs.Collides J
                   ⊎ (specs.Exact origin.now leaves.now outcome.more J
                     × (cut < 64 → specs.Covered leaves.now cut outcome.head outcome.tail J cells.old cells.new))
+        }
+        ensures takes {
+            specs.Formed leaves.now → specs.Orderly origin.now leaves.now → proof.now ≡ [] → specs.Rooted root.now (specs.pairs leaves.now)
+                → (outcome : _) × (result ≡ Ok outcome) × (outcome.more ≡ false)
         }
         panics_only_if { ¬ (specs.Formed leaves.now × (length leaves.now.keys < 2 ^ 32)) }
     {

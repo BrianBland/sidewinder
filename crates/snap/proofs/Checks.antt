@@ -4,12 +4,15 @@ mod Checks ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from Rattle.keyed.specs use same_bytes
 from Rattle.rlp.specs.Lemmas.Answers use each_byte
 from Rattle.snap.crate.needs use
     range-impl-Verifier-assemble-children-init-goal, range-impl-Verifier-assemble-children-preserved-goal, range-impl-Verifier-assemble-returns-clause-answers-goal,
     range-impl-Verifier-prepare-returns-clause-ready-goal, range-impl-Verifier-verify-assemble-rebuilt-allowed-goal, range-impl-Verifier-verify-hashes-preserved-goal,
     range-impl-Verifier-verify-jobs-init-goal, range-impl-Verifier-verify-jobs-preserved-goal, range-impl-Verifier-verify-prepare-allowed-goal,
-    range-impl-Verifier-verify-returns-then-len-eq0-clause-exact-goal, range-impl-Verifier-verify-returns-then-same_hash-clause-exact-goal
+    range-impl-Verifier-verify-returns-then-len-eq0-clause-exact-goal, range-impl-Verifier-verify-returns-then-same_hash-clause-exact-goal,
+    range-impl-Verifier-verify-returns-in_err-whole-clause-takes-goal, range-impl-Verifier-whole-returns-clause-takes-goal
 from Rattle.snap.crate.proofs.Ranges use row
 from Rattle.snap.specs use
     Alone, Answers, Climb, Close, Covered, Edges, Exact, Followed, Forks, Formed, Laid, Path, Placed, Ready, Tasks, Tidy, Tiled, Collides, Valid, Walking, Words, before, common_prefix, embedded, extension, key_at, node, pairs, run,
@@ -21,6 +24,7 @@ from Rattle.snap.specs.Lemmas.Covers use Strip, covered, covered-whole, fair-cel
 from Rattle.snap.specs.Lemmas.Edges use tasks-set, weight-all, weight-next
 from Rattle.snap.specs.Lemmas.Follow use close-same, get-inside, get-set-here, get-set-other
 from Rattle.snap.specs.Lemmas.Groups use ready-part
+from Rattle.snap.specs.Lemmas.Heavy use root-kept
 from Rattle.snap.specs.Lemmas.Keys use unpack-small
 from Rattle.snap.specs.Lemmas.Rows use pairs-length
 from Rattle.snap.specs.Lemmas.Runs use at-ref, level, map-append, took
@@ -443,3 +447,30 @@ range-impl-Verifier-verify-returns-then-same_hash-clause-exact known outcome for
     taken r h is = grind (is)
     more-than : (n : ℕ) → ltb 0 n ≡ true → 0 < n
     more-than n is = grind (is)
+
+-- The whole trie is taken when its root is right.
+pub range-impl-Verifier-whole-returns-clause-takes {𝓁} : range-impl-Verifier-whole-returns-clause-takes-goal {𝓁}
+range-impl-Verifier-whole-returns-clause-takes known formed climb filled rooted =
+    let leaves = known.args.leaves.now in
+    let J = pairs leaves in
+    let root = known.args.root.now in
+    let node = known.in_ok-node.field-0 in
+    let size = pairs-length leaves.keys (values leaves) (level leaves formed) in
+    let some : J ≢ [] = λ none. known.if-len-eq0.is (omega (known.len.ensures.value, size, ap length none)) in
+    let words : Words leaves.keys = λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1) in
+    let (_, _, _, built) = known.subtree-node.ensures.value node formed omega known.in_ok-node.is in
+    let (kept, wide) = root-kept J (row leaves formed climb words) some in
+    let is : node ≡ root = built some ∙ (kept ∙ sym (rooted.1 some)) in
+    let long : length node ≡ 32 = ap length (built some ∙ kept) ∙ wide in
+    let hash : known.as_hash.result ≡ Some node = grind only (known.as_hash.ensures.value, long) in
+    elim known.match-as_hash.branch [
+      inl way ↦
+        let same : way.in-Some.field-0 ≡ root = some-injective _ _ (sym way.in-Some.is ∙ hash) ∙ is in
+        let yet : same_bytes way.in-Some.field-0 root ≡ true = ap (λ l. same_bytes l root) same ∙ list_eq_itself eqb root (λ x. grind) in
+        absurd (grind only (yet, way.same_hash-in-Some.ensures.value, way.if-same_hash-in-Some.is))
+    | inr way ↦ absurd (grind only (hash, way.in-None.is))
+    ]
+
+pub range-impl-Verifier-verify-returns-in_err-whole-clause-takes {𝓁} : range-impl-Verifier-verify-returns-in_err-whole-clause-takes-goal {𝓁}
+range-impl-Verifier-verify-returns-in_err-whole-clause-takes known formed orderly bare rooted =
+    absurd (grind only (known.whole.ensures.takes formed (any-climb _ _ orderly.0) orderly.1 rooted, known.in_err-whole.is))

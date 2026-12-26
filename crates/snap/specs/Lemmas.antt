@@ -6,6 +6,7 @@ pub mod Cursors
 pub mod Edges
 pub mod Follow
 pub mod Groups
+pub mod Heavy
 pub mod Keys
 pub mod Lanes
 pub mod Leaves

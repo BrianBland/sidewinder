@@ -73,7 +73,7 @@ near-all : (K : List ℕ) (d : ℕ) (M : List Pair) → ((i : ℕ) → i < lengt
 near-all K d [] each = refl
 near-all K d (pair ∷ M) each = grind (each 0 omega, near-all K d M (λ i inside. each (suc i) (omega inside)))
 
-small-nibs : (xs : List ℕ) → Small xs → is_nibbles xs ≡ true
+pub small-nibs : (xs : List ℕ) → Small xs → is_nibbles xs ≡ true
 small-nibs [] all = refl
 small-nibs (x ∷ xs) (small, all) = grind (small, small-nibs xs all)
 
@@ -356,7 +356,7 @@ row-apart (pair ∷ L) row =
      rise = λ i j low less. row.rise (suc i) (suc j) (omega low) (omega less) }))
 
 -- The order of the nibbles is that of the numbers.
-before-less : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → before xs ys ≡ true → hexed xs < hexed ys
+pub before-less : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → before xs ys ≡ true → hexed xs < hexed ys
 before-less [] [] same _ _ less = absurd (grind only less)
 before-less [] (y ∷ ys) same _ _ less = absurd (omega same)
 before-less (x ∷ xs) [] same _ _ less = absurd (omega same)
@@ -374,7 +374,7 @@ before-less (x ∷ xs) (y ∷ ys) same (small-x, sx) (small-y, sy) less =
     ] in
   subst (λ n. x * 2 ^ (4 * n) + hexed xs < y * m + hexed ys) (sym sizes) goal
 
-climb-least : (least : ℕ) (keys : List Bytes) (i : ℕ) → Climb least keys → i < length keys → least ≤ of_big_endian (get_or keys i [])
+pub climb-least : (least : ℕ) (keys : List Bytes) (i : ℕ) → Climb least keys → i < length keys → least ≤ of_big_endian (get_or keys i [])
 climb-least least [] i up less = absurd (omega less)
 climb-least least (k ∷ keys) zero up less = up.0
 climb-least least (k ∷ keys) (suc i) up less = omega (up.0, climb-least (of_big_endian k + 1) keys i up.1 (omega less))

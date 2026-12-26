@@ -1,0 +1,122 @@
+-- The node of a whole trie is never kept as its own reference: with keys of 64 nibbles it has 32 bytes or more. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use header, sequence, string
+from Rattle.snap.specs.Lemmas.Answers use small-nibs
+from Rattle.snap.specs.Lemmas.Rows use Row
+from Rattle.snap.specs.Lemmas.Runs use stored-long
+from Rattle.trie.specs.Lemmas.Hash use keccak_sized
+from Rattle.trie.specs.Lemmas.Prefix use node_branch_cons, node_ext_cons, node_leaf
+from Rattle.trie.specs.Lemmas.Shapes use nibble_at
+from Rattle.trie.specs.Lemmas.Trie use shared_with_le
+from Rattle.trie.specs.Nodes use reference, stored_for
+from Rattle.trie.specs.Paths use hp, is_nibbles, pairs
+from Rattle.trie.specs.Root use node
+from Rattle.trie.specs.Trie use Pair, n_of, shared_with, sixteen, trie_root, under, value_at
+from Rattle.trie.specs.Lookup use Sized
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, length-append, length-drop, length-take
+from std.Path use ap
+
+sequence-more : (x : List ℕ) → length x + 1 ≤ length (sequence x)
+sequence-more x =
+    let head : 0 < length (header 192 (length x)) = grind in
+    omega (head, length-append (header 192 (length x)) x)
+
+string-more : (x : List ℕ) → length x ≤ length (string x)
+string-more x =
+    let ways : (string x ≡ x) ⊎ (string x ≡ header 128 (length x) ++ x) = grind in
+    elim ways [ inl same ↦ omega (ap length same) | inr framed ↦ omega (ap length framed, length-append (header 128 (length x)) x) ]
+
+pairs-even : (x : List ℕ) → length x % 2 ≡ 0 → length x ≤ 2 * length (pairs x)
+pairs-even [] even = omega
+pairs-even (a ∷ []) even = absurd (omega even)
+pairs-even (a ∷ b ∷ rest) even = omega (pairs-even rest (omega even))
+
+hp-more : (x : List ℕ) (t : Bool) → length x + 1 ≤ 2 * length (hp x t)
+hp-more [] t = grind
+hp-more (a ∷ rest) t =
+    let ways : ((length (a ∷ rest) % 2 ≡ 0) × (length (hp (a ∷ rest) t) ≡ suc (length (pairs (a ∷ rest))))) ⊎ ((length rest % 2 ≡ 0) × (length (hp (a ∷ rest) t) ≡ suc (length (pairs rest)))) = grind in
+    elim ways [ inl even ↦ omega (even.1, pairs-even (a ∷ rest) even.0) | inr odd ↦ omega (odd.1, pairs-even rest odd.0) ]
+
+one-more : (a b : List ℕ) (n : ℕ) → (n ≤ length a) ⊎ (n ≤ length b) → n ≤ length (a ++ b)
+one-more a b n one = omega (length-append a b, one)
+
+-- Each of the sixteen is a part of them all.
+front : (a b c : List ℕ) → length a ≤ length b → length a ≤ length (b ++ c)
+front a b c less = omega (less, length-append b c)
+
+back : (b c : List ℕ) → length c ≤ length (b ++ c)
+back b c = omega (length-append b c)
+
+sixteen-more : (u : ℕ → List ℕ) (x : ℕ) → x < 16 → length (u x) ≤ length (sixteen u)
+sixteen-more u zero small = front (u 0) _ (u 15) (front (u 0) _ (u 14) (front (u 0) _ (u 13) (front (u 0) _ (u 12) (front (u 0) _ (u 11) (front (u 0) _ (u 10) (front (u 0) _ (u 9) (front (u 0) _ (u 8) (front (u 0) _ (u 7) (front (u 0) _ (u 6) (front (u 0) _ (u 5) (front (u 0) _ (u 4) (front (u 0) _ (u 3) (front (u 0) _ (u 2) (front (u 0) _ (u 1) omega))))))))))))))
+sixteen-more u (suc zero) small = front (u 1) _ (u 15) (front (u 1) _ (u 14) (front (u 1) _ (u 13) (front (u 1) _ (u 12) (front (u 1) _ (u 11) (front (u 1) _ (u 10) (front (u 1) _ (u 9) (front (u 1) _ (u 8) (front (u 1) _ (u 7) (front (u 1) _ (u 6) (front (u 1) _ (u 5) (front (u 1) _ (u 4) (front (u 1) _ (u 3) (front (u 1) _ (u 2) (back _ (u 1)))))))))))))))
+sixteen-more u (suc (suc zero)) small = front (u 2) _ (u 15) (front (u 2) _ (u 14) (front (u 2) _ (u 13) (front (u 2) _ (u 12) (front (u 2) _ (u 11) (front (u 2) _ (u 10) (front (u 2) _ (u 9) (front (u 2) _ (u 8) (front (u 2) _ (u 7) (front (u 2) _ (u 6) (front (u 2) _ (u 5) (front (u 2) _ (u 4) (front (u 2) _ (u 3) (back _ (u 2))))))))))))))
+sixteen-more u (suc (suc (suc zero))) small = front (u 3) _ (u 15) (front (u 3) _ (u 14) (front (u 3) _ (u 13) (front (u 3) _ (u 12) (front (u 3) _ (u 11) (front (u 3) _ (u 10) (front (u 3) _ (u 9) (front (u 3) _ (u 8) (front (u 3) _ (u 7) (front (u 3) _ (u 6) (front (u 3) _ (u 5) (front (u 3) _ (u 4) (back _ (u 3)))))))))))))
+sixteen-more u (suc (suc (suc (suc zero)))) small = front (u 4) _ (u 15) (front (u 4) _ (u 14) (front (u 4) _ (u 13) (front (u 4) _ (u 12) (front (u 4) _ (u 11) (front (u 4) _ (u 10) (front (u 4) _ (u 9) (front (u 4) _ (u 8) (front (u 4) _ (u 7) (front (u 4) _ (u 6) (front (u 4) _ (u 5) (back _ (u 4))))))))))))
+sixteen-more u (suc (suc (suc (suc (suc zero))))) small = front (u 5) _ (u 15) (front (u 5) _ (u 14) (front (u 5) _ (u 13) (front (u 5) _ (u 12) (front (u 5) _ (u 11) (front (u 5) _ (u 10) (front (u 5) _ (u 9) (front (u 5) _ (u 8) (front (u 5) _ (u 7) (front (u 5) _ (u 6) (back _ (u 5)))))))))))
+sixteen-more u (suc (suc (suc (suc (suc (suc zero)))))) small = front (u 6) _ (u 15) (front (u 6) _ (u 14) (front (u 6) _ (u 13) (front (u 6) _ (u 12) (front (u 6) _ (u 11) (front (u 6) _ (u 10) (front (u 6) _ (u 9) (front (u 6) _ (u 8) (front (u 6) _ (u 7) (back _ (u 6))))))))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc zero))))))) small = front (u 7) _ (u 15) (front (u 7) _ (u 14) (front (u 7) _ (u 13) (front (u 7) _ (u 12) (front (u 7) _ (u 11) (front (u 7) _ (u 10) (front (u 7) _ (u 9) (front (u 7) _ (u 8) (back _ (u 7)))))))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) small = front (u 8) _ (u 15) (front (u 8) _ (u 14) (front (u 8) _ (u 13) (front (u 8) _ (u 12) (front (u 8) _ (u 11) (front (u 8) _ (u 10) (front (u 8) _ (u 9) (back _ (u 8))))))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) small = front (u 9) _ (u 15) (front (u 9) _ (u 14) (front (u 9) _ (u 13) (front (u 9) _ (u 12) (front (u 9) _ (u 11) (front (u 9) _ (u 10) (back _ (u 9)))))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) small = front (u 10) _ (u 15) (front (u 10) _ (u 14) (front (u 10) _ (u 13) (front (u 10) _ (u 12) (front (u 10) _ (u 11) (back _ (u 10))))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) small = front (u 11) _ (u 15) (front (u 11) _ (u 14) (front (u 11) _ (u 13) (front (u 11) _ (u 12) (back _ (u 11)))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) small = front (u 12) _ (u 15) (front (u 12) _ (u 14) (front (u 12) _ (u 13) (back _ (u 12))))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) small = front (u 13) _ (u 15) (front (u 13) _ (u 14) (back _ (u 13)))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) small = front (u 14) _ (u 15) (back _ (u 14))
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) small = back _ (u 15)
+sixteen-more u (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc x)))))))))))))))) small = absurd (omega small)
+
+abbrev Heavy : (at size : ℕ) → Type 0
+Heavy at size = (32 ≤ size) ⊎ (64 ≤ at + 2 * size)
+
+reference-heavy : (H : List ℕ → List ℕ) (x : List ℕ) (at : ℕ) → Sized H → Heavy at (length x) → Heavy at (length (reference H x))
+reference-heavy H x at sized heavy =
+    let ways : (reference H x ≡ x) ⊎ (reference H x ≡ string (H x)) = grind in
+    elim ways [ inl few ↦ omega (ap length few, heavy) | inr many ↦ omega (ap length many, string-more (H x), sized x) ]
+
+-- The bytes that a key has still to give are in the node, half a byte for each nibble.
+node-heavy : (n : ℕ) (H : List ℕ → List ℕ) (p : Pair) (rest : List Pair) (at : ℕ) → 64 ≤ at + n → Sized H → length p.0 ≡ 64 → is_nibbles p.0 ≡ true
+    → Heavy at (length (node H (p ∷ rest) at))
+node-heavy zero H p rest at far sized long nibs = inr (omega far)
+node-heavy (suc n) H p [] at far sized long nibs =
+    let path = drop at p.0 in
+    let body = string (hp path true) ++ string p.1 in
+    omega (ap length (node_leaf H p.0 p.1 at), sequence-more body, length-append (string (hp path true)) (string p.1), string-more (hp path true), hp-more path true, length-drop at p.0, long)
+node-heavy (suc n) H p (q ∷ rest) at far sized long nibs =
+    let M : List Pair = p ∷ q ∷ rest in
+    let s = shared_with p.0 (q ∷ rest) in
+    let cases : (at < s) ⊎ (s ≤ at) = omega in
+    elim cases [
+      inl low ↦
+        let path = take (s - at) (drop at p.0) in
+        let child = reference H (node H M s) in
+        let below = reference-heavy H (node H M s) s sized (node-heavy n H p (q ∷ rest) s (omega (far, low)) sized long nibs) in
+        omega (ap length (node_ext_cons H p q rest at low), sequence-more (string (hp path false) ++ child), length-append (string (hp path false)) child, string-more (hp path false), hp-more path false,
+          length-take (s - at) (drop at p.0), length-drop at p.0, shared_with_le p.0 (q ∷ rest), long, below, low)
+    | inr high ↦
+        let end : (64 ≤ at) ⊎ (at < 64) = omega in
+        elim end [
+          inl past ↦ inr (omega past)
+        | inr less ↦
+            let x = get_or p.0 at 16 in
+            let small : x < 16 = nibble_at p.0 at nibs (omega (less, long)) in
+            let u = λ (x : ℕ). n_of H (under at x M) (node H (under at x M) (suc at)) in
+            let kept : under at x M ≡ p ∷ under at x (q ∷ rest) = grind in
+            let is : u x ≡ reference H (node H (p ∷ under at x (q ∷ rest)) (suc at)) = ap (λ S. n_of H S (node H S (suc at))) kept in
+            let below = reference-heavy H (node H (p ∷ under at x (q ∷ rest)) (suc at)) (suc at) sized (node-heavy n H p (under at x (q ∷ rest)) (suc at) (omega far) sized long nibs) in
+            omega (ap length (node_branch_cons H p q rest at high), sequence-more (sixteen u ++ string (value_at at M)), length-append (sixteen u) (string (value_at at M)), sixteen-more u x small, ap length is, below)
+        ]
+    ]
+
+root-heavy : (H : List ℕ → List ℕ) (p : Pair) (rest : List Pair) → Sized H → length p.0 ≡ 64 → is_nibbles p.0 ≡ true → 32 ≤ length (node H (p ∷ rest) 0)
+root-heavy H p rest sized long nibs = omega (node-heavy 64 H p rest 0 omega sized long nibs)
+
+-- So what is kept of the trie of some leaves is its root.
+pub root-kept : (J : List Pair) → Row J → J ≢ [] → (stored_for keccak (node keccak J 0) ≡ trie_root keccak J) × (length (trie_root keccak J) ≡ 32)
+root-kept [] rows some = absurd (some refl)
+root-kept (p ∷ rest) rows some =
+    (stored-long (node keccak (p ∷ rest) 0) (root-heavy keccak p rest keccak_sized (rows.long 0 omega) (small-nibs p.0 (rows.small 0 omega))),
+     keccak_sized (node keccak (p ∷ rest) 0))
