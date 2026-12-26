@@ -48,7 +48,7 @@ pub use speculative::{
     scout, speculate, speculate_absolute, trail_changes, AccountWrite, Changes, ContextStamp, SlotDelta, SlotGuard, SlotWrite, Speculation,
 };
 pub use transaction::{
-    credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, BlockContext, FeeCredits,
+    credit_fees, evm_spec_for, execute_transaction, execute_with_fees, recover_sender, recover_senders, rollup_standing, BlockContext, FeeCredits,
     SignatureRecoverer, TxError, TxOutcome,
     DEPOSIT_RECEIPT_VERSION, TX_GAS_LIMIT_CAP,
 };

@@ -3,14 +3,14 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use builder::Ticket;
 use executor::Roll;
+use txpool::Vetted;
 
 use crate::bell::Bell;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone)]
 pub struct Admitted {
-    pub ticket: Ticket,
+    pub tx: Arc<Vetted>,
     pub sender_key: [u8; 32],
     pub target_key: Option<[u8; 32]>,
 }

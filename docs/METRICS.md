@@ -62,10 +62,13 @@ scrape_configs:
 | `sidewinder_jit_traces_total` | counter | traces | traces compiled to machine code |
 | `sidewinder_jit_code_bytes` | gauge | bytes | part of the code arena in use |
 | `sidewinder_jit_engine_swaps_total` | counter | swaps | times a full arena was replaced by a new one |
-| `sidewinder_pool_queued_transactions` | gauge | transactions | those of the pool that wait for an earlier nonce or for funds. This and the rest up to `payload_improve` on an Ethereum node only |
-| `sidewinder_pool_blobs` | gauge | blobs | what `engine_getBlobs` can be answered with |
-| `sidewinder_pool_bytes` | gauge | bytes | transactions and blobs in the pool |
-| `sidewinder_pool_accepted_total` `_refused_total` `_replaced_total` `_evicted_total` | counter | transactions | taken, refused, replaced by one that pays more, dropped because the pool was full |
+| `sidewinder_pool_queued_transactions` | gauge | transactions | those of the pool that wait for an earlier nonce or for funds. On an Ethereum node and on a Base node in Engine API mode |
+| `sidewinder_pool_blobs` | gauge | blobs | what `engine_getBlobs` can be answered with. This and the payload series up to `payload_improve` on an Ethereum node only |
+| `sidewinder_pool_bytes` | gauge | bytes | transactions and blobs in the pool. Both kinds of node |
+| `sidewinder_pool_accepted_total` `_refused_total` `_replaced_total` `_evicted_total` | counter | transactions | taken, refused, replaced by one that pays more, dropped because the pool was full. Both kinds of node |
+| `sidewinder_pool_dropped_total{cause}` | counter | transactions | Base, Engine API mode: transactions that have left the pool, by cause: `included` in a block, `replaced`, `evicted` (pool full), `stale` (nonce used up by another transaction), `unlawful` (a fork changed the rules), `gapped` (blob senders of an Ethereum node only), `old` (waited longer than `--txpool-hours`), `invalid` (could never run when the builder tried it) |
+| `sidewinder_pool_unread_transactions` | gauge | transactions | Base, Engine API mode: transactions that wait for their sender's account to be read from disk before the pool decides |
+| `sidewinder_pool_unread_refused_total` | counter | transactions | Base, Engine API mode: refused because that read did not land within 2 s |
 | `sidewinder_payload_jobs_total` | counter | requests | `forkchoiceUpdated` calls that asked for a payload |
 | `sidewinder_payloads_fetched_total` | counter | payloads | handed out by `getPayload` |
 | `sidewinder_payload_first_seconds` | gauge | seconds | from the last such call to the first payload with transactions |
@@ -79,7 +82,7 @@ scrape_configs:
 | `sidewinder_proof_history_oldest_block` | gauge | block number | oldest block `eth_getProof` can answer for, if its state is kept too |
 | `sidewinder_proof_history_disk_bytes` | gauge | bytes | size of the proof history on disk, against `--proof-history-gb` |
 | `sidewinder_proof_history_gaps_total` | counter | gaps | times its window was cut short, as for the state |
-| `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool, Engine API mode only |
+| `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool |
 | `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
 | `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |
 | `sidewinder_process_swapped_memory_bytes` | gauge | bytes | memory the system has moved to swap; anything but a few megabytes makes blocks slower ([NODE.md](NODE.md), "Swap") |

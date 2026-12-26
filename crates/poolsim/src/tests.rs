@@ -193,7 +193,7 @@ fn user_hash(index: usize) -> B256 {
     hash(vectors::TRANSACTIONS[vectors::SEQUENCER_COUNT + index].2)
 }
 
-fn run(fixture: &Fixture, extra: &[&Prestate], pool: &mut Pool, settings: &BuildSettings) -> SimOutcome {
+fn run<S: builder::Source>(fixture: &Fixture, extra: &[&Prestate], pool: &mut S, settings: &BuildSettings) -> SimOutcome {
     let slices = slices_of(&fixture);
     let block = block_of(&vectors::ANCHOR, fixture.extra_data.as_slice(), slices.as_slice(), fixture.senders.as_slice());
     let none: Vec<&[u8]> = Vec::new();
@@ -223,7 +223,7 @@ fn sealed(outcome: &SimOutcome) -> &BuiltBlock {
     }
 }
 
-fn insert_user(fixture: &Fixture, pool: &mut Pool, index: usize, arrival: u64) -> u32 {
+fn insert_user(fixture: &Fixture, pool: &mut Pool, index: usize, arrival: u64) -> B256 {
     let at = vectors::SEQUENCER_COUNT + index;
     match pool.insert_recovered(fixture.transactions[at].as_slice(), &fixture.senders[at], arrival) {
         Ok(id) => id,
@@ -231,10 +231,10 @@ fn insert_user(fixture: &Fixture, pool: &mut Pool, index: usize, arrival: u64) -
     }
 }
 
-fn position_of(built: &BuiltBlock, pool: &Pool, wanted: &B256) -> Option<usize> {
+fn position_of(built: &BuiltBlock, _pool: &Pool, wanted: &B256) -> Option<usize> {
     let mut index: usize = 0;
     while index < built.included.len() {
-        if pool.candidate(built.included[index]).hash == *wanted {
+        if built.included[index].hash == *wanted {
             return Some(index);
         }
         index += 1;
@@ -248,6 +248,8 @@ fn tip_settings() -> BuildSettings {
         visible_until: 0xffff_ffff_ffff_ffff,
         gas_limit_cap: None,
         max_uncompressed_block_size: None,
+        max_da_tx_size: None,
+        max_da_block_size: None,
     }
 }
 
@@ -322,9 +324,9 @@ fn tip_order_keeps_each_sender_in_nonce_order() {
     }
     let mut at: usize = 1;
     while at < built.included.len() {
-        let before = builder::effective_tip(pool.candidate(built.included[at - 1]), U256::from_u64(vectors::ANCHOR.7));
-        let after = builder::effective_tip(pool.candidate(built.included[at]), U256::from_u64(vectors::ANCHOR.7));
-        let same_sender = pool.candidate(built.included[at - 1]).sender == pool.candidate(built.included[at]).sender;
+        let before = builder::effective_tip(&built.included[at - 1], U256::from_u64(vectors::ANCHOR.7));
+        let after = builder::effective_tip(&built.included[at], U256::from_u64(vectors::ANCHOR.7));
+        let same_sender = built.included[at - 1].sender == built.included[at].sender;
         match (before, after) {
             (Some(before), Some(after)) => assert!(same_sender || !before.lt(after)),
             _ => assert!(false),
@@ -352,12 +354,13 @@ fn missing_chain_head_leaves_the_successor_out_as_a_gap() {
     let outcome = run(&fixture, &[], &mut pool, &replay_settings());
     let built = sealed(&outcome);
     let stats = &outcome.result.stats;
-    assert!(stats.rejected_for(RejectReason::NonceGap) == 1);
-    assert!(stats.rejected_total() == 1);
+    assert!(stats.rejected_total() == 0);
+    assert!(stats.unreached == 1);
     assert!(stats.included as usize == user_count() - 2);
     assert!(stats.executed == stats.included);
     assert!(position_of(built, &pool, &user_hash(second)).is_none());
-    assert!(!pool.rejections().contains(&user_hash(second)));
+    assert!(pool.holds(&user_hash(second)) && pool.refused(&user_hash(second)).is_none());
+    assert!(!pool.inner().is_ready(&user_hash(second)));
 }
 
 #[test]
@@ -373,22 +376,23 @@ fn rejected_chain_head_drops_its_tail() {
         sequencer_bytes += fixture.transactions[index].len();
         index += 1;
     }
-    assert!(pool.candidate(tail).raw_len < pool.candidate(head).raw_len);
+    let head_len = fixture.transactions[vectors::SEQUENCER_COUNT + first].len();
+    assert!(fixture.transactions[vectors::SEQUENCER_COUNT + second].len() < head_len);
     let mut settings = replay_settings();
-    settings.max_uncompressed_block_size = Some((sequencer_bytes + pool.candidate(head).raw_len - 1) as u64);
+    settings.max_uncompressed_block_size = Some((sequencer_bytes + head_len - 1) as u64);
     let outcome = run(&fixture, &[], &mut pool, &settings);
     let built = sealed(&outcome);
     let stats = &outcome.result.stats;
     assert!(stats.rejected_for(RejectReason::UncompressedSizeLimit) == 1);
-    assert!(stats.rejected_for(RejectReason::ChainDropped) == 1);
+    assert!(stats.rejected_total() == 1 && stats.unreached == 1);
     assert!(stats.included == 0 && stats.executed == 0);
     assert!(built.header.gas_used == vectors::SEQUENCER_GAS_USED);
-    assert!(pool.rejections().len() == 0);
-    settings.max_uncompressed_block_size = Some((sequencer_bytes + pool.candidate(head).raw_len) as u64);
+    assert!(pool.holds(&head) && pool.holds(&tail));
+    settings.max_uncompressed_block_size = Some((sequencer_bytes + head_len) as u64);
     let roomier = run(&fixture, &[], &mut pool, &settings);
     assert!(roomier.result.stats.included == 1);
     assert!(roomier.result.stats.rejected_for(RejectReason::UncompressedSizeLimit) == 1);
-    assert!(sealed(&roomier).included[0] == head);
+    assert!(sealed(&roomier).included[0].hash == head);
 }
 
 #[test]
@@ -408,12 +412,11 @@ fn gas_cap_skips_what_does_not_fit_and_stops_when_full() {
     assert!(built.included.len() == vectors::GAS_CAP_INCLUDED.len());
     index = 0;
     while index < built.included.len() {
-        assert!(built.included[index] as usize == vectors::GAS_CAP_INCLUDED[index]);
+        assert!(built.included[index].hash == user_hash(vectors::GAS_CAP_INCLUDED[index]));
         index += 1;
     }
-    assert!(stats.rejected_for(RejectReason::BlockGasLimit) == vectors::GAS_CAP_OVER_LIMIT);
-    assert!(stats.rejected_for(RejectReason::ChainDropped) == vectors::GAS_CAP_CHAIN_DROPPED);
-    assert!(stats.unreached == vectors::GAS_CAP_UNREACHED);
+    assert!(stats.rejected_for(RejectReason::BlockGasLimit) == 0);
+    assert!(stats.unreached == vectors::GAS_CAP_UNREACHED + vectors::GAS_CAP_CHAIN_DROPPED + vectors::GAS_CAP_OVER_LIMIT);
     assert!(built.header.gas_used == vectors::GAS_CAP_GAS_USED);
     assert!(built.header.gas_used <= vectors::GAS_CAP);
     match outcome.reexecution {
@@ -431,7 +434,7 @@ fn stale_nonce_is_rejected_once_then_served_from_the_cache() {
         Ok(id) => id,
         Err(_) => panic!("stale transaction refused"),
     };
-    assert!(pool.candidate(stale).sender == address(vectors::STALE.1));
+    assert!(stale == hash(vectors::STALE.2));
     let mut index: usize = 0;
     while index < user_count() {
         let _ = insert_user(&fixture, &mut pool, index, 0);
@@ -442,10 +445,9 @@ fn stale_nonce_is_rejected_once_then_served_from_the_cache() {
     assert!(first.result.stats.rejected_total() == 1);
     assert!(first.result.stats.included as usize == user_count());
     assert!(first.result.stats.executed as usize == user_count());
-    assert!(pool.rejections().reason(&hash(vectors::STALE.2)) == Some(RejectReason::NonceTooLow));
+    assert!(pool.refused(&hash(vectors::STALE.2)) == Some(RejectReason::NonceTooLow) && !pool.holds(&stale));
     let second = run(&fixture, &[], &mut pool, &tip_settings());
-    assert!(second.result.stats.rejected_for(RejectReason::Cached) == 1);
-    assert!(second.result.stats.rejected_for(RejectReason::NonceTooLow) == 0);
+    assert!(second.result.stats.rejected_total() == 0);
     assert!(second.result.stats.included as usize == user_count());
     assert!(sealed(&first).header.receipts_root == sealed(&second).header.receipts_root);
 }
@@ -467,9 +469,8 @@ fn sender_funded_in_a_later_block_cannot_pay_yet() {
         Ok(id) => id,
         Err(_) => panic!("unfunded transaction refused"),
     };
-    assert!(pool.candidate(id).sender == address(sender));
-    assert!(pool.candidate(id).nonce == nonce);
     let outcome = run(&fixture, &[&later], &mut pool, &tip_settings());
+    assert!(pool.get(&id).is_some_and(|tx| tx.sender == address(sender) && tx.nonce == nonce));
     let built = sealed(&outcome);
     let stats = &outcome.result.stats;
     assert!(stats.rejected_for(RejectReason::InsufficientFunds) == 1);
@@ -477,7 +478,7 @@ fn sender_funded_in_a_later_block_cannot_pay_yet() {
     assert!(stats.included == 0 && stats.executed == 0);
     assert!(outcome.state_misses == 0);
     assert!(built.header.gas_used == vectors::SEQUENCER_GAS_USED);
-    assert!(pool.rejections().len() == 0);
+    assert!(pool.refused(&id).is_none());
 }
 
 #[test]
@@ -581,7 +582,7 @@ fn transactions_of_the_next_slot_are_visible_only_if_they_arrived_before_sealing
     let built = sealed(&outcome);
     index = 0;
     while index < built.included.len() {
-        assert!(pool.candidate(built.included[index]).arrival <= settings.visible_until);
+        assert!(pool.arrival(&built.included[index].hash).unwrap() <= settings.visible_until);
         index += 1;
     }
 }
@@ -1031,4 +1032,72 @@ fn covered_reseals_tell_an_invalid_transaction_from_an_unfinished_one() {
     assert_eq!(reseal.deferred, vec![1, 1, 0]);
     assert_eq!(reseal.stale, vec![1, 0, 0]);
     assert_eq!(reseal.unfinished, vec![0, 1, 0]);
+}
+
+fn hashes_of(outcome: &SimOutcome) -> Vec<B256> {
+    sealed(outcome).included.iter().map(|tx| tx.hash).collect()
+}
+
+#[test]
+fn the_live_pool_gives_a_second_block_what_it_gave_the_first() {
+    let fixture = fixture();
+    let mut pool = user_pool(&fixture, 0, user_count());
+    let settings = tip_settings();
+    let first = hashes_of(&run(&fixture, &[], &mut pool, &settings));
+    assert!(!first.is_empty());
+    let again = hashes_of(&run(&fixture, &[], pool.live(), &settings));
+    assert_eq!(again, first);
+}
+
+#[test]
+fn a_transaction_that_can_never_run_leaves_the_live_pool() {
+    let fixture = fixture();
+    let mut pool = user_pool(&fixture, 0, user_count());
+    let settings = tip_settings();
+    let first = hashes_of(&run(&fixture, &[], &mut pool, &settings));
+    let model = pool.get(&first[0]).unwrap();
+    let broken = txpool::Vetted {
+        raw: vec![2, 0xc0],
+        hash: [7u8; 32],
+        sender: [9u8; 20],
+        kind: model.kind,
+        nonce: 0,
+        gas_limit: model.gas_limit,
+        least_gas: model.least_gas,
+        fee: model.fee.saturating_mul(1000),
+        tip: model.fee.saturating_mul(1000),
+        blob_fee: 0,
+        blobs: 0,
+        cost: U256::from_u64(1),
+        leaf: None,
+        authorities: Vec::new(),
+        sidecar: None,
+        size: 2,
+        transfer: None,
+    };
+    let rich = txpool::Account { nonce: 0, balance: U256::MAX, code: txpool::Code::Empty };
+    assert!(pool.live().insert(std::sync::Arc::new(broken), Some(rich), false).is_ok());
+    assert!(pool.live().holds(&[7u8; 32]));
+    let again = hashes_of(&run(&fixture, &[], pool.live(), &settings));
+    assert_eq!(again, first);
+    assert!(!pool.live().holds(&[7u8; 32]));
+}
+
+#[test]
+fn data_limits_keep_transactions_out_of_a_block_and_in_the_pool() {
+    let fixture = fixture();
+    let mut pool = user_pool(&fixture, 0, user_count());
+    let whole = hashes_of(&run(&fixture, &[], &mut pool, &tip_settings()));
+    assert!(whole.len() > 2);
+    let mut small = tip_settings();
+    small.max_da_tx_size = Some(1);
+    let mut pool = user_pool(&fixture, 0, user_count());
+    assert!(hashes_of(&run(&fixture, &[], &mut pool, &small)).is_empty());
+    assert!(pool.holds(&whole[0]));
+    let mut short = tip_settings();
+    short.max_da_block_size = Some(250);
+    let mut pool = user_pool(&fixture, 0, user_count());
+    let some = hashes_of(&run(&fixture, &[], &mut pool, &short));
+    assert!(!some.is_empty() && some.len() < whole.len());
+    assert!(whole.iter().all(|hash| pool.holds(hash)));
 }

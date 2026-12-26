@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+from Rattle.u256.types use U256
+pub from Rattle.u256.specs use value
+
+abbrev pub pay : ℕ → ℕ → ℕ → Option ℕ
+pay tip fee base = cond (ltb fee base) None (Some (min tip (fee - base)))
+
+abbrev pub bumped : ℕ → ℕ → ℕ → Bool
+bumped old new percent = ltb old new && leb (old * percent / 100) new
+
+abbrev pub funded : ℕ → ℕ → ℕ → Option ℕ
+funded sum cost balance = cond (leb (sum + cost) balance) (Some (sum + cost)) None
+
+abbrev pub amount : Option U256 → Option ℕ
+amount None = None
+amount (Some word) = Some (value word)
+
+abbrev pub first : ℕ → ℕ → ℕ → ℕ → Bool
+first worth seq other other_seq = ltb other worth || (eqb worth other && ltb seq other_seq)
+
+abbrev pub last : ℕ → ℕ → ℕ → ℕ → Bool
+last worth seq other other_seq = ltb worth other || (eqb worth other && leb other_seq seq)

@@ -93,9 +93,9 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 
 **The pool** (`crates/txpool`) takes every type: legacy, 2930, 1559, blobs and 7702.
 - Checked at the door: signature, chain, nonce, gas limits, fees, balance, code of the sender. Blobs are proved against their commitments, many at a time. From Osaka on they come with cell proofs, before with one proof each; the other form is refused.
-- A sender may have 64 transactions. Those with blobs may leave no gap in the nonces. It may have one if it has delegated its code (EIP-7702) or somebody holds a delegation signed by it. A sender uses either blob transactions or others at one time.
+- A sender's transactions have nonces less than 64 above the account's. Those with blobs may leave no gap in the nonces. It may have one if it has delegated its code (EIP-7702) or somebody holds a delegation signed by it. A sender uses either blob transactions or others at one time.
 - A replacement must pay 10% more in every fee, one with blobs twice as much.
-- It holds at most 65,536 transactions and 256 MB, and beside them 4,096 with blobs and 1 GB. When it is full, the one that pays least goes, always the last one of its sender, and those behind a gap in the nonces go first. A gap that stays for 900 blocks costs the sender what is behind it.
+- It holds at most 65,536 transactions and 256 MB, and beside them 4,096 with blobs and 1 GB. When it is full, the one that pays least goes, always the last one of its sender, and those behind a gap in the nonces go first. A transaction that could not run for three hours, behind a gap or beyond what the balance pays, leaves.
 - A block takes out what it included, and what its senders can no longer pay for. A reorg brings the transactions of the blocks it undid back, with their blobs, which are kept until the block that included them is final.
 
 | flag | default | meaning |

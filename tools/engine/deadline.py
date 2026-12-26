@@ -245,7 +245,7 @@ def replay(args):
             if status["status"] != "VALID" or landed["payloadStatus"]["status"] != "VALID":
                 break
     finally:
-        drive.stop(process)
+        drive.stop(process, args.kill)
     measured = rows[args.skip:] if len(rows) > args.skip else rows
     valid = sum(1 for row in rows if row["status"] == "VALID")
     times = [row["new_ms"] for row in measured]
@@ -281,6 +281,7 @@ def main():
     parser.add_argument("--save-payloads", default="")
     parser.add_argument("--replay-payloads", default="")
     parser.add_argument("--replay-rounds", type=int, default=1)
+    parser.add_argument("--kill", action="store_true")
     parser.add_argument("node", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     sys.setswitchinterval(0.0001)
@@ -378,7 +379,7 @@ def main():
             start = start + args.slot_ms / 1000.0
         senders.finish()
     finally:
-        drive.stop(process)
+        drive.stop(process, args.kill)
     reseals, gets, builds = parse_log(args.log)
     measured = [slot for slot in slots if slot["position"] >= args.skip]
     first = measured[0]["position"] if measured else len(slots)
@@ -429,6 +430,11 @@ def main():
         print("deadline\tearly_included\t%.4f\tof\t%d" % (sum(1 for record in early if record["delay"] == 0) / len(early), len(early)))
     rejected = [record for record in sent if record.get("status") not in (None, "ok")]
     print("deadline\tsend_rejected\t%d\tsend_lag_p99_ms\t%.3f" % (len(rejected), percentile([record["sent_offset"] - record["offset"] for record in sent if "sent" in record], 0.99)))
+    reasons = {}
+    for record in rejected:
+        reasons[record["status"]] = reasons.get(record["status"], 0) + 1
+    for reason, count in sorted(reasons.items(), key=lambda item: -item[1])[:8]:
+        print("deadline\trefused\t%d\t%s" % (count, reason))
 
 
 if __name__ == "__main__":

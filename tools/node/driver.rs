@@ -23,6 +23,7 @@ mod berth;
 #[cfg(engine_fixtures)]
 mod block_speed;
 mod consensus;
+mod base_pool;
 mod engine;
 #[cfg(engine_fixtures)]
 mod engine_fixtures;
@@ -618,7 +619,7 @@ fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &saf
         sequencer_transactions: transactions.as_slice(),
         no_tx_pool: true,
     };
-    let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+    let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: None, max_da_block_size: None };
     let (outcome, _) = shadow_run(run, chain, &natives, &builder::NoClock, &parent_header, &wanted, &mut builder::Pool::new(), &settings, workers, 100, ShadowMode::Speculate, &ShadowStash::new(), 0, 0)?;
     let built = match outcome {
         builder::Outcome::Sealed(built) => built,
@@ -839,7 +840,7 @@ impl<'a, D: evm::Database, N: evm::NativeSet> builder::Speculator<D, N> for Repl
     }
 }
 
-fn shadow_run<C: builder::Clock>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash, late_percent: u8, budget_ns: u64) -> Result<(builder::Outcome, builder::BuildStats), String> {
+fn shadow_run<C: builder::Clock, S: builder::Source>(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Natives, clock: &C, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut S, settings: &builder::BuildSettings, workers: usize, budget_percent: u64, mode: ShadowMode, stash: &ShadowStash, late_percent: u8, budget_ns: u64) -> Result<(builder::Outcome, builder::BuildStats), String> {
     if workers > 0 {
         run.parked.wake();
         run.parked.clear();
@@ -947,7 +948,7 @@ fn shadow_build(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nat
         sequencer_transactions: &own[0..sequencer],
         no_tx_pool: false,
     };
-    let settings = builder::BuildSettings { order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+    let settings = builder::BuildSettings { order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: None, max_da_block_size: None };
     let mut warm_nanos: u64 = 0;
     let stash = ShadowStash::new();
     if warm {
@@ -2020,6 +2021,10 @@ fn main() {
     let mut engine_reseal_ms: u64 = 0;
     let mut engine_reseal_txs: u64 = 1;
     let mut engine_reseal_budget_us: u64 = 3000;
+    let mut pool_count: usize = base_pool::USUAL_COUNT;
+    let mut pool_bytes: usize = base_pool::USUAL_BYTES;
+    let mut pool_least_tip: u128 = 0;
+    let mut pool_lifetime: u64 = base_pool::USUAL_LIFETIME;
     let mut scrub_cap: u64 = 64;
     let mut scrub_window_ms: u64 = 60;
     let mut sieve_toggle_s: u64 = 0;
@@ -2181,6 +2186,10 @@ fn main() {
             "--engine-reseal-txs" => engine_reseal_txs = value().parse().expect("engine reseal txs"),
             "--engine-reseal-budget-us" => engine_reseal_budget_us = value().parse().expect("engine reseal budget"),
             "--shadow-order" => shadow_order = plan_order(&value()),
+            "--txpool-count" => pool_count = value().parse().expect("txpool count"),
+            "--txpool-mb" => pool_bytes = value().parse::<usize>().expect("txpool mb") << 20,
+            "--min-tip" => pool_least_tip = value().parse().expect("min tip"),
+            "--txpool-hours" => pool_lifetime = value().parse::<u64>().expect("txpool hours").saturating_mul(3600),
             "--scrub-extent-cap" => scrub_cap = value().parse().expect("scrub extent cap"),
             "--scrub-window-ms" => scrub_window_ms = value().parse().expect("scrub window ms"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
@@ -2538,14 +2547,19 @@ fn main() {
         let private = server.listen(ip, port, rpc::Policy::engine(Some(secret), http::DEFAULT_LIMITS)).unwrap_or_else(|errno| halt::stop(&format!("--engine-listen {}: errno {}", engine_listen, errno.0)));
         println!("I\tengine\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], server.port(private).unwrap_or(port));
         let engine_workers = engine_workers.unwrap_or(if parallel > 0 { parallel } else { ENGINE_WORKERS });
-        let settings = engine::Settings { workers: engine_workers, budget_percent: engine_budget, order: engine_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
+        let settings = engine::Settings { workers: engine_workers, budget_percent: engine_budget, order: engine_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us, pool: base_pool::limits(pool_count, pool_bytes, pool_least_tip, pool_lifetime) };
         let storage = engine::Storage { archive: archive.clone(), head_on_disk: from_archive.is_some(), head_body: saved_body.unwrap_or_default(), past: past.clone(), history_blocks: rpc_history, history_bytes: rpc_history_mb << 20 };
         let parked = std::sync::Arc::clone(&run.parked);
         let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");
         let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 2).clamp(1, 32)).unwrap_or(1);
-        let desk = front::Front::new(ends, engine::Recoverer, recoverers);
+        let pool_law = std::sync::Arc::new(std::sync::Mutex::new(engine::law_after(chain, &head)));
+        let desk = front::Front::new(ends, engine::Recoverer::new(std::sync::Arc::clone(&pool_law)), recoverers);
         let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).expect("front thread");
-        let mut serving = engine::Engine::new(run, chain, settings, storage, head, anchor_hash, raw.clone(), outbox, inbox.asked());
+        let mut serving = engine::Engine::new(run, chain, settings, storage, head, anchor_hash, raw.clone(), outbox, inbox.asked(), pool_law);
+        #[cfg(engine_fixtures)]
+        if let Some(count) = std::env::var("SW_POOL_FILL").ok().and_then(|text| text.parse::<usize>().ok()) {
+            serving.fill_pool(count);
+        }
         let began = now_ns();
         while now_ns() - began < duration_ms.saturating_mul(1_000_000) && !serving.unsound() && !halt::asked() {
             if let Some(signal) = stop_signal() {
@@ -2563,16 +2577,17 @@ fn main() {
                     break;
                 }
             }
+            serving.flush();
             if serving.unsound() {
                 break;
             }
             serving.background();
-            if !engine_warm {
-                continue;
+            if engine_warm {
+                if let Err(error) = serving.idle(ready) {
+                    println!("E\twarm_error\t{}", error);
+                }
             }
-            if let Err(error) = serving.idle(ready) {
-                println!("E\twarm_error\t{}", error);
-            }
+            serving.flush();
         }
         let lost = serving.unsound();
         if lost {

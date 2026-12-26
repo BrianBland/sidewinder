@@ -39,6 +39,10 @@ pub fn recover_sender(tx: &Transaction) -> Option<Address> {
     sender_of(tx, &SignatureRecoverer)
 }
 
+pub fn rollup_standing(spec: &Spec, chain_id: u64, most_gas: u64, tx: &Transaction) -> Result<evm::IntrinsicGas, TxError> {
+    crate::validity::terms_of(spec, chain_id, U256::ZERO, most_gas, tx, tx.input()).map(|terms| terms.intrinsic)
+}
+
 pub fn recover_senders(raws: &[&[u8]]) -> Vec<Option<Address>> {
     let mut out: Vec<Option<Address>> = Vec::with_capacity(raws.len());
     let mut inputs: Vec<secp256k1::RecoverInput> = Vec::with_capacity(raws.len());

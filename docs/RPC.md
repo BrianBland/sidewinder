@@ -72,7 +72,14 @@ Not served for Base: `debug_getRaw*`, `eth_simulateV1`.
 - `eth_getBlockByNumber` with whole transactions and `eth_getBlockReceipts` are what a Base node reads from its L1.
 - Not served: `eth_simulateV1`, `eth_config`, `eth_capabilities`.
 
-The Engine API mode (`--engine-listen`, with `--rpc-listen` for the port without a secret) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
+The Engine API mode (`--engine-listen`, with `--rpc-listen` for the port without a secret) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query. As a Base sequencer it has a pool of its own ([BUILDER.md](BUILDER.md#the-pool)):
+
+| method | answered from |
+|---|---|
+| `eth_sendRawTransaction` | the pool's verdict: the hash, or -32000 with the reason in geth's words (`nonce too low`, `insufficient funds for gas * price + value`, `replacement transaction underpriced`, `already known`, `txpool is full`, ...). If the sender's account is on disk the answer comes after that read, at most 2 s later |
+| `txpool_status` `txpool_content` `txpool_contentFrom` `txpool_inspect` | the pool: `pending` could run now, `queued` waits for an earlier nonce or for funds |
+| `eth_getTransactionCount` with `pending`, `eth_getTransactionByHash` | the pool first: the next nonce after what waits without a gap, and a waiting transaction with null for its block |
+| `miner_setMaxDASize(maxTxSize, maxBlockSize)` | `true`. Sets the largest estimated compressed size, in bytes, of one transaction and of all pool transactions of a block; 0 is no limit. Also on the engine port |
 
 ## Traces
 A trace needs the block in the history and the state of its parent, so the window of `--state-history-gb` says how far back it goes. The answers are those of go-ethereum (`debug_*`, `eth_createAccessList`) and of Parity's `trace_*` as today's nodes give them.

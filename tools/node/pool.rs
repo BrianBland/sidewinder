@@ -130,11 +130,12 @@ pub fn law_after(config: &EthereumConfig, parent: &types::Header, slot_seconds: 
         gas_limit: parent.gas_limit,
         base_fee: if base_fee.bit_len() > 100 { 1 << 100 } else { base_fee.low_u128() },
         blob_fee: if blob_fee.bit_len() > 100 { 1 << 100 } else { blob_fee.low_u128() },
+        rollup: false,
     })
 }
 
 fn no_law(config: &EthereumConfig) -> Law {
-    Law { chain_id: config.chain_id, spec: evm::Spec::prague(), most_blobs: 0, cell_proofs: false, gas_limit: 0, base_fee: 1 << 100, blob_fee: 1 << 100 }
+    Law { chain_id: config.chain_id, spec: evm::Spec::prague(), most_blobs: 0, cell_proofs: false, gas_limit: 0, base_fee: 1 << 100, blob_fee: 1 << 100, rollup: false }
 }
 
 fn keep_serving(name: &str, door: &Door, serve: impl Fn(&Door, &mut Ledger) + Send + 'static, shared: &Arc<Shared>) -> Result<(), String> {
@@ -384,9 +385,13 @@ pub fn write_waiting(out: &mut Writer, tx: &Vetted) {
 
 pub fn status(door: &Door) -> Vec<u8> {
     let status = door.status();
+    status_of(status.pending, status.queued)
+}
+
+pub fn status_of(pending: u64, queued: u64) -> Vec<u8> {
     let mut out = Writer::new();
     out.begin_object();
-    for (name, count) in [(&b"pending"[..], status.pending), (b"queued", status.queued)] {
+    for (name, count) in [(&b"pending"[..], pending), (b"queued", queued)] {
         out.key(name);
         out.quantity_u64(count);
     }
@@ -401,14 +406,22 @@ pub fn content(door: &Door, sender: Option<&Address>, most: usize) -> Option<Vec
     }
 }
 
+pub fn content_of(txs: Vec<(Arc<Vetted>, bool)>, by_sender: bool, most: usize) -> Option<Vec<u8>> {
+    write_sides(txs, by_sender, write_waiting, most)
+}
+
 pub fn inspect(door: &Door, most: usize) -> Option<Vec<u8>> {
+    inspect_of(door.all(), most)
+}
+
+pub fn inspect_of(txs: Vec<(Arc<Vetted>, bool)>, most: usize) -> Option<Vec<u8>> {
     let write = |out: &mut Writer, tx: &Vetted| {
         let decoded = types::decode(&tx.raw).ok();
         let (to, value) = decoded.map_or((None, u256::U256::ZERO), |tx| (tx.to, tx.value));
         let to = to.map_or(String::from("contract creation"), |to| checksummed(&to));
         out.string(format!("{}: {} wei + {} gas × {} wei", to, decimal(value), tx.gas_limit, tx.fee).as_bytes());
     };
-    write_sides(door.all(), true, write, most)
+    write_sides(txs, true, write, most)
 }
 
 fn decimal(mut value: u256::U256) -> String {

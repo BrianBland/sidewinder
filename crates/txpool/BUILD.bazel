@@ -6,6 +6,7 @@ rattle_library(
         "@rattle//library/std",
         "//crates/evm",
         "//crates/executor",
+        "//crates/fastlz",
         "//crates/gas",
         "//crates/keccak",
         "//crates/keyed",

@@ -6,6 +6,7 @@ rattle_library(
         "@rattle//library/std",
         "//crates/keyed",
         "//crates/builder",
+        "//crates/txpool",
         "//crates/sched",
         "//crates/executor",
         "//crates/evm",

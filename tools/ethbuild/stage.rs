@@ -68,7 +68,7 @@ fn law_after(chain: &Chain) -> Law {
     let (base_fee, blob_fee) = chain.next_fees().expect("fees");
     let rules = ethereum::Rules::at(chain.config, chain.timestamp + 12).expect("rules");
     let gas_limit = types::decode_header(&chain.header).expect("header").gas_limit;
-    Law { chain_id: chain.config.chain_id, spec: rules.spec, most_blobs: rules.blobs.max as usize, cell_proofs: rules.fork >= chainspec::EthereumFork::Osaka, gas_limit, base_fee, blob_fee }
+    Law { chain_id: chain.config.chain_id, spec: rules.spec, most_blobs: rules.blobs.max as usize, cell_proofs: rules.fork >= chainspec::EthereumFork::Osaka, gas_limit, base_fee, blob_fee, rollup: false }
 }
 
 pub fn door_of(chain: &Chain) -> Door {

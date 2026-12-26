@@ -90,6 +90,7 @@ static TARGETS: &[Target] = &[
     Target { words: world::WORDS, max_len: 8192, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("ethereum-blocks", eth::eth_blocks, eth::eth_blocks_seeds) },
     Target { peak_bytes: 64 * MIB, cpu_ms: 500, ..items("pool-transaction", 2, building::pool_transaction, building::pool_seeds) },
     Target { max_len: 64, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("pool-sidecar", building::pool_sidecar, building::sidecar_seeds) },
+    Target { max_len: 4096, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("pool-model", building::pool_model, building::pool_model_seeds) },
     Target { max_len: 64, peak_bytes: 1024 * MIB, cpu_ms: 6000, ..bytes("block-building", building::block_building, building::building_seeds) },
 ];
 

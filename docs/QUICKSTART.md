@@ -79,7 +79,7 @@ With `--engine-listen` the node takes its orders from a consensus client such as
 
 Transactions sent to port 8545 are executed as they arrive, on several cores, so that a finished block is always ready: `engine_getPayload` hands out the newest one within a millisecond, best tips first. The flags that change this are in [BUILDER.md](BUILDER.md).
 
-This part has built blocks in tests and benchmarks, never yet for a public chain. The waiting transactions have no limits yet: do not open the port to strangers.
+This part has built blocks in tests and benchmarks, never yet for a public chain. The waiting transactions have limits (`--txpool-count`, `--txpool-mb`, `--min-tip`, `--txpool-hours`), and one is kept only if its sender's nonce and balance allow it ([BUILDER.md](BUILDER.md#the-pool)). There is no limit for one client address: put the port behind something that has one before strangers use it.
 
 ## Following from L1, starting from a snapshot
 - `--checkpoint ROOT` makes a Base node read Ethereum itself, straight from Ethereum's own network, so that it knows which blocks are safe and finalized and does not have to trust the sequencer. No Ethereum node is needed. `ROOT` is the root of a finalized block of Ethereum's beacon chain (Sepolia's for Base Sepolia), found as above. Later starts go on without the flag.

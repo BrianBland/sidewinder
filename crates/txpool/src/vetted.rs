@@ -3,10 +3,13 @@ use std::sync::Arc;
 use evm::Address;
 use evm::B256;
 use executor::most_cost;
+use executor::rollup_standing;
 use executor::standing;
+use evm::IntrinsicGas;
 use gas::TX_MAX_GAS;
 use secp256k1::RecoverInput;
 use types::Transaction;
+use types::Transfer;
 use types::TxType;
 use u256::U256;
 
@@ -39,6 +42,8 @@ pub struct Vetted {
     pub leaf: Option<B256>,
     pub authorities: Vec<Address>,
     pub sidecar: Option<Arc<Sidecar>>,
+    pub size: u32,
+    pub transfer: Option<Transfer>,
 }
 
 pub fn earns(fee: u128, tip: u128, base_fee: u128) -> i128 {
@@ -108,8 +113,25 @@ fn unwrapped(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::Cells) -
     Ok(Draft { raw: plain, sidecar: Some(sidecar) })
 }
 
+fn stands(law: &Law, tx: &Transaction, sender: &Address) -> Result<IntrinsicGas, Refusal> {
+    if law.rollup {
+        return match rollup_standing(&law.spec, law.chain_id, law.gas_limit, tx) {
+            Ok(intrinsic) => Ok(intrinsic),
+            Err(executor::TxError::GasLimitAboveBlockRemainder) => Err(Refusal::AboveBlockGas),
+            Err(fault) => Err(Refusal::Rule(fault)),
+        };
+    }
+    match standing(&law.spec, law.chain_id, tx, sender) {
+        Ok((intrinsic, _)) => Ok(intrinsic),
+        Err(fault) => Err(Refusal::Rule(fault)),
+    }
+}
+
 pub(crate) fn lawful(raw: &[u8], sender: &Address, sidecar: Option<&Sidecar>, law: &Law) -> Result<(), Refusal> {
     let tx = types::decode(raw).map_err(|_| Refusal::Malformed)?;
+    if law.rollup {
+        return stands(law, &tx, sender).map(|_| ());
+    }
     if tx.blob_versioned_hash_count > law.most_blobs {
         return Err(Refusal::Rule(executor::TxError::TooManyBlobs));
     }
@@ -135,7 +157,7 @@ fn price(value: U256) -> Option<u128> {
 
 fn finish(draft: Draft, sender: Address, authorities: Vec<Address>, law: &Law) -> Result<Vetted, Refusal> {
     let tx = types::decode(draft.raw.as_slice()).map_err(|_| Refusal::Malformed)?;
-    let (intrinsic, _) = standing(&law.spec, law.chain_id, &tx, &sender).map_err(Refusal::Rule)?;
+    let intrinsic = stands(law, &tx, &sender)?;
     if tx.blob_versioned_hash_count > law.most_blobs {
         return Err(Refusal::Rule(executor::TxError::TooManyBlobs));
     }
@@ -168,7 +190,42 @@ fn finish(draft: Draft, sender: Address, authorities: Vec<Address>, law: &Law) -
         leaf,
         authorities,
         sidecar: draft.sidecar.map(Arc::new),
+        size: 0,
+        transfer: None,
     })
+}
+
+pub fn vet_rollup(raw: Vec<u8>, sender: Option<Address>, law: &Law) -> Result<Vetted, Refusal> {
+    if raw.len() > LARGEST_PLAIN {
+        return Err(Refusal::TooLarge);
+    }
+    let (sender, authorities) = match types::decode(raw.as_slice()) {
+        Ok(tx) if tx.is_deposit() || tx.tx_type == TxType::Eip4844 => return Err(Refusal::Rule(executor::TxError::UnsupportedType)),
+        Ok(tx) => {
+            let sender = match sender {
+                Some(sender) => sender,
+                None => executor::recover_sender(&tx).ok_or(Refusal::Signature)?,
+            };
+            let mut inputs: Vec<RecoverInput> = Vec::new();
+            if tx.tx_type == TxType::Eip7702 {
+                authority_inputs(&tx, law, &mut inputs);
+            }
+            let mut authorities: Vec<Address> = Vec::new();
+            for authority in secp256k1::recover_many(inputs.as_slice()).iter().flatten() {
+                if !authorities.contains(authority) {
+                    authorities.push(*authority);
+                }
+            }
+            (sender, authorities)
+        }
+        Err(_) => return Err(Refusal::Malformed),
+    };
+    let size = fastlz::flz_compress_len(raw.as_slice());
+    let transfer = types::transfer_of(raw.as_slice());
+    let mut vetted = finish(Draft { raw, sidecar: None }, sender, authorities, law)?;
+    vetted.size = size;
+    vetted.transfer = transfer;
+    Ok(vetted)
 }
 
 fn authority_inputs(tx: &Transaction, law: &Law, out: &mut Vec<RecoverInput>) {

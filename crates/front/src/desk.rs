@@ -274,9 +274,11 @@ impl<I: Intake> Front<I> {
             let body = match &admitted[index] {
                 Ok(_) if self.halted => refusal(&to, SERVER_ERROR, b"engine stopped"),
                 Ok(admitted) => {
-                    self.known.remember(slice.hashes[index], admitted.ticket.sender);
-                    self.ends.jobs.push(Job::Transaction { raw: slice.raws[index].clone(), admitted: *admitted });
-                    whole(rpc::render_reply(to.id.as_slice(), to.silent, &Reply::TransactionHash(slice.hashes[index])))
+                    self.known.remember(slice.hashes[index], admitted.tx.sender);
+                    self.ends.jobs.push(Job::Transaction { admitted: admitted.clone(), client: to.client, part: to.part });
+                    self.asked.insert((to.client, to.part), to);
+                    index += 1;
+                    continue;
                 }
                 Err(message) => refusal(&to, SERVER_ERROR, message.as_bytes()),
             };
@@ -320,6 +322,15 @@ impl<I: Intake> Front<I> {
                 Some(Note::Answer { client, part, body }) => {
                     self.asked.remove(&(*client, *part));
                     self.complete(*client, *part, vec![Chunk::Shared(body.clone())]);
+                }
+                Some(Note::Verdict { client, part, hash, refusal: refused }) => {
+                    if let Some(to) = self.asked.remove(&(*client, *part)) {
+                        let body = match refused {
+                            Some(text) => refusal(&to, SERVER_ERROR, text.as_bytes()),
+                            None => whole(rpc::render_reply(to.id.as_slice(), to.silent, &Reply::TransactionHash(*hash))),
+                        };
+                        self.complete(*client, *part, body);
+                    }
                 }
                 None => {}
             }

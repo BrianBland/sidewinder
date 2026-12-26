@@ -607,6 +607,8 @@ fn main() {
             visible_until: poolsim::visible_until_ms(&options.model, record.timestamp_ms),
             gas_limit_cap: options.gas_limit_cap,
             max_uncompressed_block_size: None,
+        max_da_tx_size: None,
+        max_da_block_size: None,
         };
         let mut sim_stats: Option<BuildStats> = None;
         let mut sim_status = String::new();
@@ -655,13 +657,13 @@ fn main() {
                 }
             };
             if round == 0 {
-                let own_count = (record.transactions.len() - sequencer) as u32;
+                let own_raws: keyed::HashSet<&[u8]> = record.transactions[sequencer..].iter().map(|raw| raw.as_slice()).collect();
                 let (gas, transactions, digest, own) = match &outcome.result.outcome {
                     Outcome::Sealed(built) => (
                         built.header.gas_used,
                         built.transaction_count(),
                         hex(&built.header.transactions_root[0..8]),
-                        built.included.iter().filter(|id| **id < own_count).count(),
+                        built.included.iter().filter(|tx| own_raws.contains(tx.raw.as_slice())).count(),
                     ),
                     _ => (0, 0, String::new(), 0),
                 };

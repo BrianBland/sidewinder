@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.txpool.crate.needs use order-funded-returns-goal
+from Rattle.u256.specs use number, value
+from RattleGenerated.Prelude use List, Some, ℕ, [], length, refl, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?, lengths
+
+pub ruleset default_tactic = (auto)
+
+number_below : (limbs : List ℕ) → length limbs ≡ 4
+    → ((index item : ℕ) → get_elem? limbs index ≡ Some item → item < 2 ^ 64) → number limbs < 2 ^ 256
+number_below (a ∷ b ∷ c ∷ d ∷ []) _ small =
+    omega (small 0 a refl, small 1 b refl, small 2 c refl, small 3 d refl)
+number_below [] size _ = absurd omega
+number_below (_ ∷ []) size _ = absurd omega
+number_below (_ ∷ _ ∷ []) size _ = absurd omega
+number_below (_ ∷ _ ∷ _ ∷ []) size _ = absurd omega
+number_below (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) size _ = absurd (omega (lengths))
+
+pub order-funded-returns {𝓁} : order-funded-returns-goal {𝓁}
+order-funded-returns known =
+    let balance_lt : value known.args.balance < 2 ^ 256 =
+        number_below known.args.balance.field-0 known.ranges.balance-field-0-length known.ranges.balance-field-0-items in
+    let next_lt : value known.overflowing_add-next.result.0 < 2 ^ 256 =
+        number_below known.overflowing_add-next.result.0.field-0
+            known.overflowing_add-next.range-field-0-field-0-length
+            known.overflowing_add-next.range-field-0-field-0-items in
+    grind only (auto, balance_lt, next_lt, known.overflowing_add-next.ensures.value, known.after-if-over.branch)

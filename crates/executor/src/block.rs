@@ -530,6 +530,14 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.holds_checked(speculation, false)
     }
 
+    pub fn refused(&mut self, speculation: &Speculation) -> Option<TxError> {
+        self.settle();
+        match &speculation.result {
+            Err(error) if speculation.stamp.admits(&self.context) => Some(*error),
+            _ => None,
+        }
+    }
+
     pub fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
         self.holds_checked(speculation, true)
     }

@@ -83,6 +83,7 @@ pub(crate) fn law_after(chain: &Chain) -> Law {
         gas_limit: types::decode_header(&chain.header).unwrap().gas_limit,
         base_fee,
         blob_fee,
+        rollup: false,
     }
 }
 

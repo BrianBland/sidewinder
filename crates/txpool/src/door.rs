@@ -144,6 +144,7 @@ struct Inner {
     ears: Mutex<Vec<Arc<Ear>>>,
     complaints: Mutex<Vec<Arc<Complaints>>>,
     custody: Mutex<u128>,
+    started: std::time::Instant,
     epoch: AtomicU64,
     follows: AtomicBool,
     closed: AtomicBool,
@@ -240,6 +241,7 @@ impl Door {
                 ears: Mutex::new(Vec::new()),
                 complaints: Mutex::new(Vec::new()),
                 custody: Mutex::new(0),
+                started: std::time::Instant::now(),
                 epoch: AtomicU64::new(0),
                 follows: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
@@ -298,7 +300,7 @@ impl Door {
     }
 
     pub fn get(&self, hash: &B256) -> Option<Arc<Vetted>> {
-        held(&self.inner.pool).get(hash).map(|seen| seen.tx.clone())
+        held(&self.inner.pool).get(hash).map(|seen| seen.tx)
     }
 
     pub fn cells(&self, hash: &B256, mask: u128) -> Option<(u128, Vec<u8>)> {
@@ -386,7 +388,7 @@ impl Door {
 
     pub fn lines(&self, most_gas: u64) -> (u64, B256, Vec<Line>) {
         let changes = self.changes();
-        let pool = held(&self.inner.pool);
+        let mut pool = held(&self.inner.pool);
         (changes, *held(&self.inner.head), pool.lines(most_gas))
     }
 
@@ -620,7 +622,7 @@ impl Door {
         {
             let mut pool = held(&self.inner.pool);
             has_other_rules = !pool.law().same_rules(&step.law);
-            pool.follow(step.law, step.height, step.included.as_slice(), touched.as_slice(), returned);
+            pool.advance(step.law, step.height, self.inner.started.elapsed().as_secs(), step.included.as_slice(), touched.as_slice(), returned);
             *held(&self.inner.head) = step.head;
             self.settle(&mut pool, back.iter());
         }

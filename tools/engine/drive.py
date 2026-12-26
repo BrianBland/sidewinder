@@ -140,9 +140,9 @@ def wait_ready(path, port, process, seconds):
     return False
 
 
-def stop(process):
+def stop(process, kill=False):
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process.pid, signal.SIGKILL if kill else signal.SIGTERM)
     except ProcessLookupError:
         return
     deadline = time.time() + 120

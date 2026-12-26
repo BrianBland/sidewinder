@@ -107,6 +107,7 @@ pub enum Request<'a> {
     PoolContentFrom([u8; 20]),
     PoolInspect,
     Trace(TraceRequest),
+    SetMaxDaSize { transaction: u64, block: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +238,9 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
     if method.only_on_ethereum() && !scope.is_ethereum() {
         return Err(jsonrpc::METHOD_NOT_FOUND);
     }
+    if method.only_on_rollup() && scope.is_ethereum() {
+        return Err(jsonrpc::METHOD_NOT_FOUND);
+    }
     match method {
         Method::Web3ClientVersion => without_params(call, Request::ClientVersion),
         Method::EthChainId => without_params(call, Request::ChainId),
@@ -351,6 +355,10 @@ pub fn decode_request<'a>(scope: Scope, call: &jsonrpc::Call<'a>) -> Result<Requ
         Method::TxpoolContent => without_params(call, Request::PoolContent),
         Method::TxpoolContentFrom => Ok(Request::PoolContentFrom(eth::address_only(call)?)),
         Method::TxpoolInspect => without_params(call, Request::PoolInspect),
+        Method::MinerSetMaxDaSize => {
+            let params = eth::params(call, 2, 2)?;
+            Ok(Request::SetMaxDaSize { transaction: eth::quantity_or_u64(params.index(0))?, block: eth::quantity_or_u64(params.index(1))? })
+        }
         Method::EthCreateAccessList => Ok(Request::Trace(trace::access_list(call)?)),
         Method::DebugTraceTransaction => Ok(Request::Trace(trace::transaction(call)?)),
         Method::DebugTraceBlockByNumber => Ok(Request::Trace(trace::block_by_number(call)?)),
@@ -481,6 +489,7 @@ fn detached(request: Request) -> Request<'static> {
         Request::PoolContent => Request::PoolContent,
         Request::PoolContentFrom(address) => Request::PoolContentFrom(address),
         Request::PoolInspect => Request::PoolInspect,
+        Request::SetMaxDaSize { transaction, block } => Request::SetMaxDaSize { transaction, block },
         Request::Trace(request) => Request::Trace(request),
     }
 }

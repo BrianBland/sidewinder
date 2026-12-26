@@ -17,7 +17,7 @@ use crate::track::Publisher;
 use crate::track::Track;
 
 pub enum Job {
-    Transaction { raw: Vec<u8>, admitted: Admitted },
+    Transaction { admitted: Admitted, client: u64, part: usize },
     Call { client: u64, part: usize, id: Vec<u8>, silent: bool, request: rpc::Request<'static>, roll: Option<Arc<Roll>> },
     Served { id: [u8; 8], track: Arc<Track>, count: u32, transactions: usize, arrived: u64, claimed: u64, rendered: u64 },
 }
@@ -26,6 +26,7 @@ pub enum Note {
     Opened { id: [u8; 8], track: Arc<Track> },
     Cleared,
     Answer { client: u64, part: usize, body: Arc<Vec<u8>> },
+    Verdict { client: u64, part: usize, hash: [u8; 32], refusal: Option<&'static str> },
 }
 
 pub struct Asked {
@@ -57,6 +58,7 @@ pub struct Inbox {
 
 pub struct Outbox {
     notes: Writer<Note>,
+    unrung: bool,
     bell: Arc<Bell>,
     stopped: Arc<AtomicBool>,
     alarm: Alarm,
@@ -72,7 +74,7 @@ pub fn link(alarm: Alarm) -> Result<(Ends, Inbox, Outbox), Errno> {
     Ok((
         Ends { jobs: jobs_in, notes: notes_out, engine_bell: engine_bell.clone(), front_bell: front_bell.clone(), stopped: stopped.clone(), asked: asked.clone(), alarm: alarm.clone() },
         Inbox { jobs: jobs_out, bell: engine_bell, asked },
-        Outbox { notes: notes_in, bell: front_bell, stopped, alarm },
+        Outbox { notes: notes_in, unrung: false, bell: front_bell, stopped, alarm },
     ))
 }
 
@@ -116,7 +118,20 @@ impl Outbox {
 
     pub fn answer(&mut self, client: u64, part: usize, body: Vec<u8>) {
         self.notes.push(Note::Answer { client, part, body: Arc::new(body) });
+        self.unrung = false;
         self.bell.ring();
+    }
+
+    pub fn verdict(&mut self, client: u64, part: usize, hash: [u8; 32], refusal: Option<&'static str>) {
+        self.notes.push(Note::Verdict { client, part, hash, refusal });
+        self.unrung = true;
+    }
+
+    pub fn flush(&mut self) {
+        if self.unrung {
+            self.unrung = false;
+            self.bell.ring();
+        }
     }
 }
 

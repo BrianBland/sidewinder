@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use builder::Ticket;
+use txpool::Vetted;
 use engine::EnvelopeVersion;
 use payload::Payload;
 use payload::Version;
@@ -322,8 +322,8 @@ impl Intake for Uneven {
 }
 
 fn admitted(raw: &[u8], hash: &[u8; 32], sender: [u8; 20]) -> Admitted {
-    let ticket = Ticket { hash: *hash, sender, nonce: raw.len() as u64, gas_limit: 21_000, max_fee: U256([1, 0, 0, 0]), max_priority_fee: U256([1, 0, 0, 0]), fee_market: true, chain_id: None, fastlz_size: 0, transfer: None, leaf: None };
-    Admitted { ticket, sender_key: keccak::keccak256(&sender), target_key: None }
+    let tx = Vetted { raw: raw.to_vec(), hash: *hash, sender, kind: types::TxType::Eip1559, nonce: raw.len() as u64, gas_limit: 21_000, least_gas: 21_000, fee: 1, tip: 1, blob_fee: 0, blobs: 0, cost: U256([1, 0, 0, 0]), leaf: None, authorities: Vec::new(), sidecar: None, size: 0, transfer: None };
+    Admitted { tx: Arc::new(tx), sender_key: keccak::keccak256(&sender), target_key: None }
 }
 
 fn sender_of(raw: &[u8]) -> [u8; 20] {
@@ -433,9 +433,11 @@ fn random_call(state: &mut u64, sent: &mut Vec<Vec<u8>>, id: u64) -> String {
 fn answer_jobs(inbox: &mut Inbox, outbox: &mut Outbox, ledger: &mut Ledger) {
     while let Some(node) = inbox.next() {
         match node.value() {
-            Some(Job::Transaction { raw, admitted: found }) => {
-                assert!(*found == admitted(raw, &keccak::keccak256(raw.as_slice()), sender_of(raw.as_slice())));
-                ledger.pool.push(found.ticket.hash);
+            Some(Job::Transaction { admitted: found, client, part }) => {
+                let raw = found.tx.raw.as_slice();
+                assert!(found.tx.hash == keccak::keccak256(raw) && found.tx.sender == sender_of(raw) && found.sender_key == keccak::keccak256(&found.tx.sender));
+                ledger.pool.push(found.tx.hash);
+                outbox.verdict(*client, *part, found.tx.hash, None);
             }
             Some(Job::Call { client, part, id, silent, request, roll: _ }) => {
                 let body = rpc::render_reply(id.as_slice(), *silent, &ledger.handle(request));
@@ -444,6 +446,7 @@ fn answer_jobs(inbox: &mut Inbox, outbox: &mut Outbox, ledger: &mut Ledger) {
             _ => {}
         }
     }
+    outbox.flush();
 }
 
 #[test]
@@ -537,7 +540,7 @@ fn get_payload_is_served_while_the_engine_is_stuck_and_after_it_is_gone() {
 fn a_call_is_waiting_until_the_engine_takes_it_and_transactions_never_count() {
     let (mut ends, mut inbox, _outbox) = link(Arc::new(|| {})).unwrap();
     let asked = inbox.asked();
-    ends.jobs.push(Job::Transaction { raw: vec![1], admitted: admitted(&[1], &[1u8; 32], [2u8; 20]) });
+    ends.jobs.push(Job::Transaction { admitted: admitted(&[1], &[1u8; 32], [2u8; 20]), client: 1, part: 0 });
     assert!(!asked.waiting());
     ends.call(Job::Call { client: 1, part: 0, id: Vec::new(), silent: false, request: Request::ChainId, roll: None });
     assert!(asked.waiting());

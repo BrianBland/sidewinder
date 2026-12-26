@@ -126,10 +126,10 @@ pub fn transactions(input: &[u8]) -> u64 {
     }
     let mut pool = builder::Pool::new();
     match pool.insert(raw, 1) {
-        Ok(id) => {
+        Ok(hash) => {
             assert!(canonical.is_ok());
-            assert_eq!(pool.raw(id), raw);
-            digest.word(id as u64);
+            assert!(pool.holds(&hash));
+            digest.word(0);
         }
         Err(error) => digest.text(&error),
     }

@@ -19,7 +19,6 @@ use crate::CoilRun;
 const CLIENT: &[u8] = b"sidewinder";
 const CANYON_DENOMINATOR: u32 = 250;
 const CANYON_ELASTICITY: u32 = 6;
-const PENDING_BLOCKS: u64 = 64;
 const SERVER_ERROR: i32 = -32000;
 const STATE_LOST: &[u8] = b"state root store failed";
 
@@ -92,7 +91,7 @@ struct Built {
     ssz: Vec<u8>,
     rendered: Vec<u8>,
     rendered_hash: Option<B256>,
-    continuation: Option<(builder::Continuation, builder::Pool)>,
+    continuation: Option<builder::Continuation>,
     reseals: u32,
     count: usize,
     publisher: Option<front::Publisher>,
@@ -105,7 +104,7 @@ impl Built {
         }
         let (bytes, spans) = match (&self.body, &self.continuation) {
             (Some((bytes, spans)), _) => (bytes, spans),
-            (None, Some((continuation, _))) => (&continuation.transaction_bytes, &continuation.transaction_spans),
+            (None, Some(continuation)) => (&continuation.transaction_bytes, &continuation.transaction_spans),
             (None, None) => return Err("payload has no body".to_string()),
         };
         let mut transactions: Vec<&[u8]> = Vec::with_capacity(spans.len());
@@ -133,7 +132,7 @@ impl Built {
     fn holds(&self, payload: &Payload) -> bool {
         let (bytes, spans) = match (&self.body, &self.continuation) {
             (Some((bytes, spans)), _) => (bytes, spans),
-            (None, Some((continuation, _))) => (&continuation.transaction_bytes, &continuation.transaction_spans),
+            (None, Some(continuation)) => (&continuation.transaction_bytes, &continuation.transaction_spans),
             (None, None) => return false,
         };
         spans.len() == payload.transaction_count() && spans.iter().enumerate().all(|(index, (at, len))| payload.transaction(index) == Some(&bytes[*at..*at + *len]))
@@ -475,34 +474,52 @@ fn seal_of(header: &builder::BuiltHeader, hash: B256, block_value: [u8; 32], res
     }
 }
 
-fn admission(raw: &[u8], hash: &B256, sender: Option<Address>) -> front::Admission {
-    let vetted = match sender {
-        Some(sender) => builder::Ticket::of(raw, hash, &sender),
-        None => Err(match types::decode(raw) {
-            Ok(tx) if tx.is_deposit() || tx.tx_type == types::TxType::Eip4844 => builder::PoolError::UnsupportedType,
-            Ok(_) => builder::PoolError::InvalidSignature,
-            Err(_) => builder::PoolError::Malformed,
-        }),
-    };
-    match vetted {
-        Ok(ticket) => {
+fn admission(raw: &[u8], sender: Option<Address>, law: &txpool::Law) -> front::Admission {
+    match txpool::vet_rollup(raw.to_vec(), sender, law) {
+        Ok(tx) => {
             let target = types::decode(raw).ok().and_then(|tx| tx.to);
             let mut keys = [[0u8; 32]; 2];
-            keccak::keccak256_many(&[ticket.sender.as_slice(), target.unwrap_or_default().as_slice()], &mut keys);
-            Ok(front::Admitted { ticket, sender_key: keys[0], target_key: target.map(|_| keys[1]) })
+            keccak::keccak256_many(&[tx.sender.as_slice(), target.unwrap_or_default().as_slice()], &mut keys);
+            Ok(front::Admitted { tx: std::sync::Arc::new(tx), sender_key: keys[0], target_key: target.map(|_| keys[1]) })
         }
-        Err(error) => Err(format!("rejected {:?}", error)),
+        Err(refusal) => Err(refusal.text().to_string()),
     }
 }
 
-pub struct Recoverer;
+pub struct Recoverer {
+    law: std::sync::Arc<std::sync::Mutex<txpool::Law>>,
+}
+
+impl Recoverer {
+    pub fn new(law: std::sync::Arc<std::sync::Mutex<txpool::Law>>) -> Recoverer {
+        Recoverer { law }
+    }
+}
 
 impl front::Intake for Recoverer {
-    fn admit(&self, raws: &[&[u8]], hashes: &[B256], known: &[Option<Address>]) -> Vec<front::Admission> {
+    fn admit(&self, raws: &[&[u8]], _hashes: &[B256], known: &[Option<Address>]) -> Vec<front::Admission> {
+        let law = *self.law.lock().unwrap();
         let unknown: Vec<&[u8]> = raws.iter().zip(known.iter()).filter(|(_, sender)| sender.is_none()).map(|(raw, _)| *raw).collect();
         let mut recovered = executor::recover_senders(unknown.as_slice()).into_iter();
-        raws.iter().zip(hashes.iter()).zip(known.iter()).map(|((raw, hash), sender)| admission(raw, hash, sender.or_else(|| recovered.next().flatten()))).collect()
+        raws.iter().zip(known.iter()).map(|(raw, sender)| admission(raw, sender.or_else(|| recovered.next().flatten()), &law)).collect()
     }
+}
+
+pub fn law_after(chain: &chainspec::ChainConfig, head: &ExecHeader) -> txpool::Law {
+    let timestamp = match chain.denim_schedule() {
+        Some(schedule) => schedule.timestamp_parts_for_block(head.number + 1).0,
+        None => head.timestamp + chain.block_time,
+    };
+    let fields = chainspec::HeaderFields {
+        timestamp: head.timestamp,
+        gas_limit: head.gas_limit,
+        gas_used: head.gas_used,
+        base_fee_per_gas: Some(head.base_fee.low_u64()),
+        blob_gas_used: head.blob_gas_used,
+        extra_data: head.extra_data.as_slice(),
+    };
+    let base_fee = chain.next_base_fee(&fields, timestamp).unwrap_or(head.base_fee.low_u64());
+    crate::base_pool::law_for(chain, timestamp, head.gas_limit, base_fee)
 }
 
 pub fn attend(mut server: rpcserver::Server, mut desk: front::Front<Recoverer>) {
@@ -564,7 +581,6 @@ struct Landing {
 struct Open {
     id: [u8; 8],
     attributes: engine::PayloadAttributes,
-    held: Vec<u64>,
     retry: builder::Retry,
 }
 
@@ -575,13 +591,6 @@ struct Block {
     transactions: types::Bundle,
 }
 
-struct Pending {
-    raw: Vec<u8>,
-    ticket: builder::Ticket,
-    arrival: u64,
-    height: u64,
-}
-
 pub struct Settings {
     pub workers: usize,
     pub budget_percent: u64,
@@ -590,6 +599,7 @@ pub struct Settings {
     pub reseal_ms: u64,
     pub reseal_txs: u64,
     pub reseal_budget_us: u64,
+    pub pool: txpool::Limits,
 }
 
 pub struct Storage {
@@ -725,8 +735,7 @@ pub struct Engine<'r> {
     head: ExecHeader,
     head_hash: B256,
     payloads: HashMap<[u8; 8], Built>,
-    pending: Vec<Pending>,
-    arrivals: u64,
+    pool: crate::base_pool::Rollup,
     warmed: u64,
     system: Vec<u8>,
     error: Vec<u8>,
@@ -748,11 +757,9 @@ pub struct Engine<'r> {
     hold_until: u64,
     interrupted: &'static str,
     retreat_nanos: u64,
-    pending_hashes: keyed::HashSet<B256>,
     layer: Option<node::Overlay<Detached>>,
     warm_started: u64,
     roll: Option<std::sync::Arc<executor::Roll>>,
-    standing: Option<(builder::Pool, usize)>,
 }
 
 fn roll_over(transactions: &types::Bundle, gas_used: u64) -> executor::Roll {
@@ -832,10 +839,6 @@ fn slot_attributes<'a>(head: &ExecHeader, attributes: &engine::PayloadAttributes
     }
 }
 
-fn resident(store: &mut coil::Store, address: &Address) -> bool {
-    !matches!(store.poke_account(address), Ok(None))
-}
-
 fn status<'a>(status: Status, latest_valid_hash: Option<[u8; 32]>, validation_error: Option<&'a [u8]>) -> PayloadStatus<'a> {
     PayloadStatus { status, latest_valid_hash, validation_error }
 }
@@ -846,7 +849,7 @@ struct Budget {
     nanos: u64,
 }
 
-fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats, usize), String> {
+fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut txpool::Pool, settings: &builder::BuildSettings) -> Result<(builder::Outcome, builder::BuildStats, usize), String> {
     let _reading = run.store.read_undisturbed();
     run.parked.wake();
     run.parked.clear();
@@ -874,7 +877,7 @@ fn covered_run(run: &mut CoilRun, warmth: &mut follow::Warmth, chain: &'static c
     Ok((outcome, stats, cold))
 }
 
-fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut builder::Pool, settings: &builder::BuildSettings, stop: &Stop) -> Result<builder::BuildStats, String> {
+fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: Budget, stash: &crate::ShadowStash, natives: &crate::Natives, clock: &crate::ShadowClock, parent: &builder::ParentHeader, attributes: &builder::PayloadAttributes, pool: &mut txpool::Pool, settings: &builder::BuildSettings, stop: &Stop) -> Result<builder::BuildStats, String> {
     run.parked.wake();
     run.parked.clear();
     let source = std::cell::RefCell::new(Watched::new(follow::CoilSource::new(&mut run.store, &run.hashes), stop, &run.parked));
@@ -895,7 +898,7 @@ fn warm_run(run: &mut CoilRun, chain: &'static chainspec::ChainConfig, budget: B
 }
 
 impl<'r> Engine<'r> {
-    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, storage: Storage, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>) -> Engine<'r> {
+    pub fn new(run: &'r mut CoilRun, chain: &'static chainspec::ChainConfig, settings: Settings, storage: Storage, head: ExecHeader, head_hash: B256, head_rlp: Vec<u8>, outbox: front::Outbox, asked: std::sync::Arc<front::Asked>, law: std::sync::Arc<std::sync::Mutex<txpool::Law>>) -> Engine<'r> {
         run.parked.set_ahead(run.runahead);
         run.parked.set_scouts(run.scouts > 0);
         let base = (head_hash, head.clone());
@@ -915,6 +918,7 @@ impl<'r> Engine<'r> {
                 }
             }
         }
+        let pool = crate::base_pool::Rollup::new(law, settings.pool, chain.fork_at(head.timestamp));
         Engine {
             run,
             chain,
@@ -922,8 +926,7 @@ impl<'r> Engine<'r> {
             head,
             head_hash,
             payloads: HashMap::default(),
-            pending: Vec::new(),
-            arrivals: 0,
+            pool,
             warmed: 0,
             system: Vec::new(),
             error: Vec::new(),
@@ -945,11 +948,9 @@ impl<'r> Engine<'r> {
             hold_until: 0,
             interrupted: "",
             retreat_nanos: 0,
-            pending_hashes: keyed::HashSet::default(),
             layer: None,
             warm_started: 0,
             roll: None,
-            standing: None,
         }
     }
 
@@ -965,15 +966,6 @@ impl<'r> Engine<'r> {
         }
     }
 
-    fn stand(&mut self) -> (builder::Pool, usize) {
-        let (mut pool, stood) = self.standing.take().unwrap_or_else(|| (builder::Pool::new(), 0));
-        for entry in self.pending[stood..].iter() {
-            let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
-        }
-        pool.forget_rejections();
-        (pool, self.pending.len())
-    }
-
     fn inclusion(&self) -> builder::Inclusion {
         if self.settings.workers == 0 {
             builder::Inclusion::Exact
@@ -984,13 +976,13 @@ impl<'r> Engine<'r> {
 
     fn build(&mut self, attributes: &engine::PayloadAttributes, cause: &str, publisher: Option<front::Publisher>, restart: bool) -> Result<([u8; 8], bool), String> {
         let started = crate::now_ns();
-        let arrivals = self.arrivals;
         self.unseal()?;
         self.harvest()?;
+        let arrivals = self.pool.arrivals;
+        self.pool.session = None;
         let sequencer = sequencer_list(attributes)?;
         let filled = !attributes.no_tx_pool.unwrap_or(false);
         let covered = self.inclusion() == builder::Inclusion::Covered && filled;
-        let mut pool = if filled && !covered { self.stand().0 } else { builder::Pool::new() };
         let parent = builder::ParentHeader {
             hash: self.head_hash,
             number: self.head.number,
@@ -1002,17 +994,8 @@ impl<'r> Engine<'r> {
             extra_data: self.head.extra_data.as_slice(),
         };
         let build_attributes = slot_attributes(&self.head, attributes, sequencer.as_slice());
-        let build_settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
-        let mut held: Vec<u64> = Vec::new();
-        if covered {
-            for entry in self.pending.iter() {
-                if resident(&mut self.run.store, &entry.ticket.sender) {
-                    let _ = pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival);
-                } else {
-                    held.push(entry.arrival);
-                }
-            }
-        }
+        let (da_tx, da_block) = self.pool.da();
+        let build_settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: da_tx, max_da_block_size: da_block };
         self.stash.hits.set(0);
         self.stash.unstamped.set(0);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
@@ -1020,11 +1003,11 @@ impl<'r> Engine<'r> {
         let mut cold = 0;
         let (outcome, stats) = if covered {
             let budget = Budget { workers: self.settings.workers, percent: self.settings.budget_percent, nanos: self.settings.reseal_budget_us * 1000 };
-            let (outcome, stats, skipped) = covered_run(self.run, &mut self.warmth, self.chain, budget, &self.stash, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings)?;
+            let (outcome, stats, skipped) = covered_run(self.run, &mut self.warmth, self.chain, budget, &self.stash, &natives, &clock, &parent, &build_attributes, &mut self.pool.pool, &build_settings)?;
             cold = skipped;
             (outcome, stats)
         } else {
-            crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut pool, &build_settings, self.settings.workers, self.settings.budget_percent, if build_attributes.no_tx_pool { crate::ShadowMode::Reuse } else { crate::ShadowMode::Extend }, &self.stash, 0, 0)?
+            crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, &build_attributes, &mut self.pool.pool, &build_settings, self.settings.workers, self.settings.budget_percent, if build_attributes.no_tx_pool { crate::ShadowMode::Reuse } else { crate::ShadowMode::Extend }, &self.stash, 0, 0)?
         };
         let mut built = match outcome {
             builder::Outcome::Sealed(built) => built,
@@ -1035,15 +1018,16 @@ impl<'r> Engine<'r> {
         let (state_root, withdrawals_root, rooted, prior, changes) = crate::seal_roots_applied(self.run, &built.state, self.head.number + 1)?;
         let mut sealed = built.header;
         let receipts: Vec<crate::history::Receipt> = built.receipts.iter().map(crate::history::receipt_from_executed).collect();
-        let pooled = pool.len();
-        let deferred = pool.deferred_chains() + held.len();
-        let holding = held.len();
+        let pooled = self.pool.pool.len();
+        let holding = self.pool.waiting();
+        let deferred = self.pool.pool.deferred() + holding;
+        self.pool.doubted.extend(stats.doubted.iter().copied());
         sealed.state_root = state_root;
         sealed.withdrawals_root = withdrawals_root;
         built.header = sealed;
         let hash = sealed.hash();
         let count = built.transaction_count();
-        let continuation = if build_attributes.no_tx_pool { None } else { Some((builder::Continuation::start(&mut built, stats.fees), pool)) };
+        let continuation = if build_attributes.no_tx_pool { None } else { Some(builder::Continuation::start(&mut built, stats.fees)) };
         built.receipts.clear();
         let body = if continuation.is_none() { Some((std::mem::take(&mut built.transaction_bytes), std::mem::take(&mut built.transaction_spans))) } else { None };
         let state = Some(Cumulative::new(built.state));
@@ -1057,7 +1041,7 @@ impl<'r> Engine<'r> {
         if let Some(publisher) = publisher.as_mut() {
             let (bytes, spans) = match (&body, &continuation) {
                 (Some((bytes, spans)), _) => (bytes, spans.as_slice()),
-                (None, Some((continuation, _))) => (&continuation.transaction_bytes, continuation.transaction_spans.as_slice()),
+                (None, Some(continuation)) => (&continuation.transaction_bytes, continuation.transaction_spans.as_slice()),
                 (None, None) => return Err("payload has no body".to_string()),
             };
             let seal = seal_of(&sealed, hash, block_value, restart, 0, bytes, spans)?;
@@ -1070,7 +1054,8 @@ impl<'r> Engine<'r> {
         self.sealed = Some(seal);
         let now = crate::now_ns();
         let attempt = builder::Attempt { arrivals, deferred, unfinished: holding > 0 || stats.speculation.unfinished > 0, reads: self.run.store.reads_completed(), progressed: true };
-        self.open = if open { Some(Open { id, attributes: attributes.clone(), held, retry: builder::Retry::after_first(now, &attempt) }) } else { None };
+        self.open = if open { Some(Open { id, attributes: attributes.clone(), retry: builder::Retry::after_first(now, &attempt) }) } else { None };
+        self.pool.session = if open { Some(id) } else { None };
         println!(
             "E\tbuild\t{}\t0x{}\tcause\t{}\tpool\t{}\ttxs\t{}\tgas\t{}\texec\t{:.3}\troot\t{:.3}\ttotal\t{:.3}\treused\t{}\tplanned\t{}\tcommitted\t{}\tstale\t{}\tunstamped\t{}\tdeferred\t{}\theld\t{}\tcold\t{}",
             sealed.number,
@@ -1168,13 +1153,32 @@ impl<'r> Engine<'r> {
         };
         let landing = crate::now_ns();
         self.run.headers.insert(block.header.number, block.header_rlp.clone());
+        let mut touched: Vec<(Address, txpool::Account)> = Vec::new();
         let (mode, stored) = match checked {
             Checked::Built(state, sealed) => {
+                let diff = state.diff();
+                for account in diff.accounts.iter() {
+                    if self.pool.pool.sender_of(&account.address).is_some() {
+                        touched.push((account.address, crate::base_pool::account_from(&account.info)));
+                    }
+                }
+                for address in diff.destroyed.iter() {
+                    if self.pool.pool.sender_of(address).is_some() {
+                        touched.push((*address, crate::base_pool::account_of(None)));
+                    }
+                }
                 let natives = crate::natives_for(self.chain, block.header.timestamp);
                 let sealed = Some(crate::Rooted::Places { prior: sealed.prior, root: sealed.root, places: sealed.places });
                 ("sealed", crate::coil_commit(self.run, self.chain, &natives, &block.header, &block.hash, node::Body::Listed(&[]), executor::Senders::Unknown, &crate::aides::Diff::Ready(&state.diff()), false, landing, sealed, &[]))
             }
-            Checked::Executed(matched) => ("executed", crate::coil_store(self.run, &block.header, &block.hash, matched, &[])),
+            Checked::Executed(matched) => {
+                for change in matched.changes.accounts.iter() {
+                    if change.plain && self.pool.pool.sender_of(&change.address).is_some() {
+                        touched.push((change.address, crate::base_pool::account_of(change.value.as_ref())));
+                    }
+                }
+                ("executed", crate::coil_store(self.run, &block.header, &block.hash, matched, &[]))
+            }
         };
         if let Err(error) = stored {
             self.run.headers.remove(&block.header.number);
@@ -1203,20 +1207,14 @@ impl<'r> Engine<'r> {
             tx_hashes = vec![[0u8; 32]; raws.len()];
             keccak::keccak256_many(raws.as_slice(), tx_hashes.as_mut_slice());
         }
-        let included: keyed::HashSet<B256> = tx_hashes.iter().copied().collect();
         self.system.clear();
         if let Some(first) = block.transactions.iter().next() {
             self.system.extend_from_slice(first);
         }
-        let waiting = self.pending.len();
-        self.pending.retain(|entry| !included.contains(&entry.ticket.hash) && entry.height + PENDING_BLOCKS > number);
-        if self.pending.len() != waiting {
-            self.standing = None;
-        }
-        self.pending_hashes.clear();
-        for entry in self.pending.iter() {
-            self.pending_hashes.insert(entry.ticket.hash);
-        }
+        let pool_started = crate::now_ns();
+        self.pool.system(self.system.as_slice(), self.chain.fork_at(block.header.timestamp));
+        self.pool.landed(&mut self.run.store, law_after(self.chain, &block.header), number, tx_hashes.as_slice(), touched);
+        let pool_nanos = crate::now_ns() - pool_started;
         let inserted = self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None, crate::history::Beyond::default());
         if let Some(archive) = &self.archive {
             match inserted.added {
@@ -1225,12 +1223,12 @@ impl<'r> Engine<'r> {
             }
         }
         self.forget_payloads();
-        crate::metrics::pooled(self.pending.len());
+        self.gauge();
         crate::metrics::compiled();
         let total = admitted - started + crate::now_ns() - landing;
         crate::metrics::RECEIVE_TO_COMMIT.observe(total);
         println!(
-            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tled\t{}\twork\t{:.3}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}",
+            "E\timport\t{}\t0x{}\t{}\ttxs\t{}\tgas\t{}\ttotal\t{:.3}\trecover\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}\tguess\t{}\twindow\t{}\tphases\t{:.3}/{:.3}/{:.3}/{:.3}\texecs\t{}\taborts\t{}\tled\t{}\twork\t{:.3}\tanswer\t{:.3}\tstore\t{:.3}\tbooks\t{:.3}\tpool\t{:.3}",
             number,
             crate::hex(&block.hash),
             mode,
@@ -1253,7 +1251,8 @@ impl<'r> Engine<'r> {
             self.run.block_work[6] as f64 / 1e6,
             (admitted - started) as f64 / 1e6,
             (committed - landing) as f64 / 1e6,
-            (crate::now_ns() - committed) as f64 / 1e6
+            (crate::now_ns() - committed) as f64 / 1e6,
+            pool_nanos as f64 / 1e6
         );
         self.canon.push(block);
         if self.canon.len() > REORG_DEPTH {
@@ -1328,11 +1327,9 @@ impl<'r> Engine<'r> {
         self.head_hash = parent_hash;
         self.forget_payloads();
         println!("E\tunwind\t{}\t0x{}", block.header.number, crate::hex(&block.hash));
-        for raw in block.transactions.iter() {
-            if !raw.is_empty() && raw[0] != types::DEPOSIT_TX_TYPE {
-                let _ = self.ingest(raw);
-            }
-        }
+        self.pool.system(self.system.as_slice(), self.chain.fork_at(self.head.timestamp));
+        self.pool.unwound(&mut self.run.store, law_after(self.chain, &self.head), self.head.number, &block.transactions);
+        self.gauge();
         self.side.insert(block.hash, block);
         Ok(())
     }
@@ -1425,7 +1422,7 @@ impl<'r> Engine<'r> {
 
     fn extend(&mut self, id: &[u8; 8], cause: &str) -> Result<(), String> {
         let (attributes, since) = match &self.open {
-            Some(open) if open.id == *id && !open.retry.idle(self.arrivals) => (open.attributes.clone(), open.retry.seen()),
+            Some(open) if open.id == *id && !open.retry.idle(self.pool.arrivals) => (open.attributes.clone(), open.retry.seen()),
             _ => return Ok(()),
         };
         let outcome = self.reseal(id, &attributes, since, cause);
@@ -1476,7 +1473,7 @@ impl<'r> Engine<'r> {
         }
     }
 
-    fn restore(&mut self, id: &[u8; 8], state: Cumulative, continuation: (builder::Continuation, builder::Pool)) {
+    fn restore(&mut self, id: &[u8; 8], state: Cumulative, continuation: builder::Continuation) {
         if let Some(built) = self.payloads.get_mut(id) {
             built.state = Some(state);
             built.continuation = Some(continuation);
@@ -1516,10 +1513,40 @@ impl<'r> Engine<'r> {
     }
 
     fn harvest(&mut self) -> Result<(), String> {
-        match self.run.store.prefetch_poll(false) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(format!("prefetch {:?}", error)),
+        if let Err(error) = self.run.store.prefetch_poll(false) {
+            return Err(format!("prefetch {:?}", error));
         }
+        self.usher();
+        Ok(())
+    }
+
+    fn usher(&mut self) -> usize {
+        if self.pool.waiting() == 0 {
+            return 0;
+        }
+        let now = crate::now_ns();
+        let before = self.pool.arrivals;
+        let outbox = &mut self.outbox;
+        let entered = self.pool.usher(&mut self.run.store, now, |asker, hash, refusal| {
+            if let Some((client, part)) = asker {
+                outbox.verdict(client, part, *hash, refusal.map(txpool::Refusal::text));
+            }
+        });
+        if entered > 0 {
+            if let Some(open) = self.open.as_mut() {
+                open.retry.arrived(now, before);
+            }
+            self.gauge();
+        }
+        entered
+    }
+
+    fn gauge(&self) {
+        crate::metrics::rollup_pool(&self.pool);
+    }
+
+    pub fn flush(&mut self) {
+        self.outbox.flush();
     }
 
     fn retreat(&mut self, state: &mut Cumulative, number: u64, prior: &B256, want: &B256) -> Result<bool, String> {
@@ -1541,48 +1568,27 @@ impl<'r> Engine<'r> {
 
     fn reseal(&mut self, id: &[u8; 8], attributes: &engine::PayloadAttributes, since: u64, cause: &str) -> Result<Resealed, String> {
         let started = crate::now_ns();
-        let arrivals = self.arrivals;
+        let arrivals = self.pool.arrivals;
         let prior = match &self.sealed {
-            Some(sealed) if sealed.id == *id => sealed.prior,
+            Some(sealed) if sealed.id == *id && self.pool.session == Some(*id) => sealed.prior,
             _ => return Ok(Resealed::Rebuild),
         };
         let track = self.payloads.get(id).and_then(|built| built.track());
         if closed(&track) {
             return Ok(Resealed::Closed("before"));
         }
-        let (mut continuation, mut pool, mut state) = match self.payloads.get_mut(id) {
-            Some(built) if built.continuation.is_some() && built.state.as_ref().map(|state| state.simple()).unwrap_or(false) => {
-                let (continuation, pool) = built.continuation.take().unwrap();
-                (continuation, pool, built.state.take().unwrap())
-            }
+        let (mut continuation, mut state) = match self.payloads.get_mut(id) {
+            Some(built) if built.continuation.is_some() && built.state.as_ref().map(|state| state.simple()).unwrap_or(false) => (built.continuation.take().unwrap(), built.state.take().unwrap()),
             _ => return Ok(Resealed::Rebuild),
         };
         let inclusion = self.inclusion();
-        let waiting = match self.open.as_mut() {
-            Some(open) => std::mem::take(&mut open.held),
-            None => Vec::new(),
-        };
-        let mut held: Vec<u64> = Vec::new();
-        let mut fresh = 0usize;
-        let first = self.pending.partition_point(|entry| entry.arrival <= since && waiting.first().map(|oldest| entry.arrival < *oldest).unwrap_or(true));
-        for entry in self.pending[first..].iter() {
-            if entry.arrival <= since && waiting.binary_search(&entry.arrival).is_err() {
-                continue;
-            }
-            if inclusion == builder::Inclusion::Covered && !resident(&mut self.run.store, &entry.ticket.sender) {
-                held.push(entry.arrival);
-                continue;
-            }
-            if pool.insert_vetted(entry.raw.as_slice(), &entry.ticket, entry.arrival).is_ok() {
-                fresh += 1;
-            }
-        }
+        let holding = self.pool.waiting();
+        let fresh = arrivals.saturating_sub(since) as usize;
         let landed = self.run.store.reads_completed();
-        if fresh == 0 && !held.is_empty() && pool.deferred_chains() == 0 {
-            self.restore(id, state, (continuation, pool));
+        if fresh == 0 && holding > 0 && self.pool.pool.deferred() == 0 {
+            self.restore(id, state, continuation);
             if let Some(open) = self.open.as_mut() {
-                open.retry.after(crate::now_ns(), &builder::Attempt { arrivals, deferred: held.len(), unfinished: true, reads: landed, progressed: false });
-                open.held = held;
+                open.retry.after(crate::now_ns(), &builder::Attempt { arrivals, deferred: holding, unfinished: true, reads: landed, progressed: false });
             }
             return Ok(Resealed::Done);
         }
@@ -1598,7 +1604,8 @@ impl<'r> Engine<'r> {
             extra_data: self.head.extra_data.as_slice(),
         };
         let build_attributes = slot_attributes(&self.head, attributes, sequencer.as_slice());
-        let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+        let (da_tx, da_block) = self.pool.da();
+        let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: da_tx, max_da_block_size: da_block };
         let layer = match self.layer.take() {
             Some(layer) => layer,
             None => {
@@ -1635,11 +1642,11 @@ impl<'r> Engine<'r> {
                         budget_ns,
                         cold: std::cell::Cell::new(0),
                     };
-                    let result = builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings, &speculator, inclusion);
+                    let result = builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut self.pool.pool, &settings, &speculator, inclusion);
                     cold = speculator.cold.get();
                     result
                 } else {
-                    builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings, &speculator, inclusion)
+                    builder::extend_with(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut self.pool.pool, &settings, &speculator, inclusion)
                 };
                 match result.db {
                     Some(db) => {
@@ -1659,7 +1666,7 @@ impl<'r> Engine<'r> {
             (outcome, stats, layer, failure)
         } else {
             let (db, _) = layer.rebind(follow::CoilBacking::new(&mut self.run.store, &self.run.hashes));
-            let result = builder::extend(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut pool, &settings);
+            let result = builder::extend(self.chain, db, &natives, &clock, &parent, &build_attributes, &mut continuation, &mut self.pool.pool, &settings);
             match result.db {
                 Some(mut db) => {
                     let failure = db.backing_mut().failure.take().map(|error| format!("reseal store read {:?}", error));
@@ -1684,7 +1691,7 @@ impl<'r> Engine<'r> {
         let (delta, appended, mut layer) = match (outcome, layer) {
             (builder::Extension::Extended { state: delta, appended }, Some(layer)) if delta.simple() => (delta, appended, layer),
             _ => {
-                self.restore(id, state, (continuation, pool));
+                self.restore(id, state, continuation);
                 return Ok(Resealed::Rebuild);
             }
         };
@@ -1723,8 +1730,8 @@ impl<'r> Engine<'r> {
         let hash = header.hash();
         let count = continuation.transaction_count();
         let block_value = continuation.fees.priority.to_be_bytes();
-        let holding = held.len();
-        let deferred = pool.deferred_chains() + holding;
+        let deferred = self.pool.pool.deferred() + holding;
+        self.pool.doubted.extend(stats.doubted.iter().copied());
         let built = match self.payloads.get_mut(id) {
             Some(built) => built,
             None => return Err("reseal lost its payload".to_string()),
@@ -1766,7 +1773,7 @@ impl<'r> Engine<'r> {
         built.block_value = block_value;
         built.hash = hash;
         built.state = Some(state);
-        built.continuation = Some((continuation, pool));
+        built.continuation = Some(continuation);
         built.reseals += 1;
         let reseals = built.reseals;
         if let Some(sealed) = self.sealed.as_mut() {
@@ -1779,7 +1786,6 @@ impl<'r> Engine<'r> {
         let finished = crate::now_ns();
         if let Some(open) = self.open.as_mut() {
             open.retry.after(finished, &builder::Attempt { arrivals, deferred, unfinished: holding > 0 || stats.speculation.unfinished > 0, reads: landed, progressed: appended > 0 });
-            open.held = held;
         }
         self.layer = Some(layer);
         println!(
@@ -1810,7 +1816,7 @@ impl<'r> Engine<'r> {
 
     fn due_in(&self, now: u64) -> Option<u64> {
         let open = self.open.as_ref()?;
-        open.retry.due_in(now, self.arrivals, self.run.store.reads_completed(), self.settings.reseal_txs, self.settings.reseal_ms * 1_000_000)
+        open.retry.due_in(now, self.pool.arrivals, self.run.store.reads_completed(), self.settings.reseal_txs, self.settings.reseal_ms * 1_000_000)
     }
 
     fn reading(&self) -> bool {
@@ -1818,7 +1824,7 @@ impl<'r> Engine<'r> {
     }
 
     pub fn poll_timeout(&self) -> i32 {
-        if self.reading() {
+        if self.reading() || self.pool.waiting() > 0 {
             return 0;
         }
         if self.landing.is_some() {
@@ -1865,7 +1871,7 @@ impl<'r> Engine<'r> {
         if ready > 0 && now.saturating_sub(self.warm_started) < WARM_INTERVAL_NS {
             return Ok(());
         }
-        if self.pending.is_empty() || self.warmed == self.arrivals || self.system.is_empty() {
+        if self.pool.pool.len() == 0 || self.warmed == self.pool.arrivals || self.system.is_empty() {
             return Ok(());
         }
         self.warm_started = now;
@@ -1888,7 +1894,7 @@ impl<'r> Engine<'r> {
             sequencer_transactions: &system,
             no_tx_pool: false,
         };
-        let arrivals = self.arrivals;
+        let arrivals = self.pool.arrivals;
         let (covered, executions) = self.warm(&attributes)?;
         if covered || executions == 0 {
             self.warmed = arrivals;
@@ -1898,7 +1904,8 @@ impl<'r> Engine<'r> {
 
     fn warm(&mut self, attributes: &builder::PayloadAttributes) -> Result<(bool, u32), String> {
         let started = crate::now_ns();
-        let (mut pool, stood) = self.stand();
+        self.pool.session = None;
+        let (da_tx, da_block) = self.pool.da();
         let parent = builder::ParentHeader {
             hash: self.head_hash,
             number: self.head.number,
@@ -1909,16 +1916,17 @@ impl<'r> Engine<'r> {
             blob_gas_used: self.head.blob_gas_used,
             extra_data: self.head.extra_data.as_slice(),
         };
-        let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+        let settings = builder::BuildSettings { order: self.settings.order, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: da_tx, max_da_block_size: da_block };
         let natives = crate::natives_for(self.chain, attributes.timestamp);
         let clock = crate::ShadowClock { origin: std::time::Instant::now() };
         let stop = if self.settings.workers > 0 { Stop::Asked(self.asked.clone()) } else { Stop::Never };
         let warm_stats = if self.settings.workers > 0 {
             let budget = Budget { workers: self.settings.workers, percent: self.settings.budget_percent, nanos: IDLE_BUDGET_NS };
-            warm_run(self.run, self.chain, budget, &self.stash, &natives, &clock, &parent, attributes, &mut pool, &settings, &stop)?
+            warm_run(self.run, self.chain, budget, &self.stash, &natives, &clock, &parent, attributes, &mut self.pool.pool, &settings, &stop)?
         } else {
-            crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, attributes, &mut pool, &settings, 0, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0, IDLE_BUDGET_NS)?.1
+            crate::shadow_run(self.run, self.chain, &natives, &clock, &parent, attributes, &mut self.pool.pool, &settings, 0, self.settings.budget_percent, crate::ShadowMode::Keep, &self.stash, 0, IDLE_BUDGET_NS)?.1
         };
+        self.pool.pool.rewind();
         let kept = self.stash.hits.get();
         let speculated = crate::now_ns();
         let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
@@ -1942,7 +1950,7 @@ impl<'r> Engine<'r> {
         println!(
             "E\twarm\t{}\tpool\t{}\tkept\t{}\texecuted\t{}\ttouches\t{}\tspeculate\t{:.3}\thint\t{:.3}\tdrain\t{:.3}\ttotal\t{:.3}\tstopped\t{}",
             self.head.number + 1,
-            pool.len(),
+            self.pool.pool.len(),
             kept,
             warm_stats.speculation.executions,
             touches.len(),
@@ -1952,8 +1960,7 @@ impl<'r> Engine<'r> {
             (drained - started) as f64 / 1e6,
             stopped
         );
-        let whole = covered >= pool.len();
-        self.standing = Some((pool, stood));
+        let whole = covered >= self.pool.pool.len();
         Ok((whole, warm_stats.speculation.executions.max(stopped as u32)))
     }
 
@@ -2057,14 +2064,7 @@ impl<'r> Engine<'r> {
     }
 
     fn pending_nonce(&self, address: &[u8; 20], floor: u64) -> u64 {
-        let mut next = floor;
-        loop {
-            let found = self.pending.iter().any(|entry| entry.ticket.sender == *address && entry.ticket.nonce == next);
-            if !found {
-                return next;
-            }
-            next += 1;
-        }
+        self.pool.pool.next_nonce(address).map_or(floor, |next| next.max(floor))
     }
 
     fn simulate<'a>(&'a mut self, call: &rpc::CallRequest, tag: rpc::BlockTag, estimate: bool) -> Reply<'a> {
@@ -2228,29 +2228,38 @@ impl<'r> Engine<'r> {
         }
     }
 
-    fn ingest(&mut self, raw: &[u8]) -> Result<B256, String> {
-        let hash = keccak::keccak256(raw);
-        if self.pending_hashes.contains(&hash) {
-            return Ok(hash);
-        }
-        let admitted = front::Intake::admit(&Recoverer, &[raw], &[hash], &[None]).remove(0)?;
-        self.accept(raw, &admitted);
+    fn ingest(&mut self, raw: &[u8]) -> Result<B256, &'static str> {
+        let law = *self.pool.pool.law();
+        let tx = txpool::vet_rollup(raw.to_vec(), None, &law).map_err(txpool::Refusal::text)?;
+        let hash = tx.hash;
+        let before = self.pool.arrivals;
+        self.pool.offer_now(&mut self.run.store, std::sync::Arc::new(tx)).map_err(txpool::Refusal::text)?;
+        self.arrived(crate::now_ns(), before);
         Ok(hash)
     }
 
-    fn accept(&mut self, raw: &[u8], admitted: &front::Admitted) {
-        if !self.pending_hashes.insert(admitted.ticket.hash) {
-            return;
-        }
+    fn arrived(&mut self, now: u64, before: u64) {
         if let Some(open) = self.open.as_mut() {
-            open.retry.arrived(crate::now_ns(), self.arrivals);
+            open.retry.arrived(now, before);
         }
-        self.arrivals += 1;
-        for key in std::iter::once(admitted.sender_key).chain(admitted.target_key) {
-            self.warmth.warm(&mut self.run.store, &self.run.roots, &[(key, None)]);
+        crate::metrics::pooled(self.pool.pool.len());
+    }
+
+    fn accept(&mut self, admitted: &front::Admitted, client: u64, part: usize) {
+        let now = crate::now_ns();
+        let before = self.pool.arrivals;
+        let hash = admitted.tx.hash;
+        match self.pool.offer(&mut self.run.store, admitted.tx.clone(), Some((client, part)), now) {
+            crate::base_pool::Offer::Taken => {
+                self.arrived(now, before);
+                for key in std::iter::once(admitted.sender_key).chain(admitted.target_key) {
+                    self.warmth.warm(&mut self.run.store, &self.run.roots, &[(key, None)]);
+                }
+                self.outbox.verdict(client, part, hash, None);
+            }
+            crate::base_pool::Offer::Refused(refusal) => self.outbox.verdict(client, part, hash, Some(refusal.text())),
+            crate::base_pool::Offer::Waits => {}
         }
-        self.pending.push(Pending { raw: raw.to_vec(), ticket: admitted.ticket, arrival: self.arrivals, height: self.head.number });
-        crate::metrics::pooled(self.pending.len());
     }
 
     fn landed(&mut self) -> bool {
@@ -2283,7 +2292,7 @@ impl<'r> Engine<'r> {
 
     pub fn take(&mut self, job: &front::Job) {
         match job {
-            front::Job::Transaction { raw, admitted } => self.accept(raw.as_slice(), admitted),
+            front::Job::Transaction { admitted, client, part } => self.accept(admitted, *client, *part),
             front::Job::Call { client, part, id, silent, request, roll } => {
                 self.roll.clone_from(roll);
                 let body = rpc::render_reply(id.as_slice(), *silent, &self.handle(request));
@@ -2298,7 +2307,7 @@ impl<'r> Engine<'r> {
                 let now = crate::now_ns();
                 let current = self.payloads.get(id).and_then(Built::track).map(|open| std::sync::Arc::ptr_eq(&open, track)).unwrap_or(false);
                 let (unsealed, deferred) = match &self.open {
-                    Some(open) if current && open.id == *id => (self.arrivals - open.retry.seen(), open.retry.deferred()),
+                    Some(open) if current && open.id == *id => (self.pool.arrivals - open.retry.seen(), open.retry.deferred()),
                     _ => (0, 0),
                 };
                 if current && self.open.as_ref().map(|open| open.id == *id).unwrap_or(false) {
@@ -2325,6 +2334,12 @@ impl<'r> Engine<'r> {
         }
     }
 
+    #[cfg(engine_fixtures)]
+    pub fn fill_pool(&mut self, count: usize) {
+        let entered = self.pool.fill(count);
+        println!("E\tpool_filled\t{}\twaiting\t{}", entered, self.pool.pool.len());
+    }
+
     pub fn unsound(&self) -> bool {
         self.run.roots_dirty
     }
@@ -2340,6 +2355,15 @@ impl<'r> Engine<'r> {
     }
 
     pub fn background(&mut self) {
+        if self.pool.waiting() > 0 {
+            match self.harvest() {
+                Ok(()) => {}
+                Err(error) => println!("E\tpool_error\t{}", error),
+            }
+            if self.pool.waiting() > 0 && self.run.store.reads_inflight() > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(20));
+            }
+        }
         if self.forkchoice_may_follow() {
             return;
         }
@@ -2423,7 +2447,7 @@ impl<'r> Handler for Engine<'r> {
                     let _ = track.close();
                 }
                 let (unsealed, deferred) = match &self.open {
-                    Some(open) if open.id == *id => (self.arrivals - open.retry.seen(), open.retry.deferred()),
+                    Some(open) if open.id == *id => (self.pool.arrivals - open.retry.seen(), open.retry.deferred()),
                     _ => (0, 0),
                 };
 
@@ -2482,11 +2506,49 @@ impl<'r> Handler for Engine<'r> {
             }
             Request::SendRawTransaction(raw) => match self.ingest(raw.as_slice()) {
                 Ok(hash) => Reply::TransactionHash(hash),
-                Err(error) => {
-                    self.error = error.into_bytes();
-                    Reply::Error { code: SERVER_ERROR, message: self.error.as_slice() }
-                }
+                Err(error) => Reply::Error { code: SERVER_ERROR, message: error.as_bytes() },
             },
+            Request::TransactionByHash(hash) | Request::RawTransaction(hash) if self.pool.pool.holds(hash) => {
+                let raw = matches!(request, Request::RawTransaction(_));
+                self.error = match self.pool.pool.get(hash) {
+                    Some(seen) if raw => seen.tx.raw.clone(),
+                    Some(seen) => {
+                        let mut out = json::Writer::new();
+                        crate::pool::write_waiting(&mut out, &seen.tx);
+                        out.into_bytes()
+                    }
+                    None => Vec::new(),
+                };
+                if raw {
+                    Reply::Data(self.error.as_slice())
+                } else {
+                    Reply::Json(self.error.as_slice())
+                }
+            }
+            Request::SetMaxDaSize { transaction, block } => {
+                self.pool.set_da(*transaction, *block);
+                println!("E\tda_limits\ttx\t{}\tblock\t{}", transaction, block);
+                Reply::Flag(true)
+            }
+            Request::PoolStatus => {
+                let counts = self.pool.pool.counts();
+                self.error = crate::pool::status_of(counts.pending as u64, counts.queued as u64);
+                Reply::Json(self.error.as_slice())
+            }
+            Request::PoolContent | Request::PoolContentFrom(_) | Request::PoolInspect => {
+                let rendered = match request {
+                    Request::PoolContentFrom(address) => crate::pool::content_of(self.pool.listed(Some(address)), false, rpc::DEFAULT_MAX_RESPONSE_BYTES),
+                    Request::PoolInspect => crate::pool::inspect_of(self.pool.listed(None), rpc::DEFAULT_MAX_RESPONSE_BYTES),
+                    _ => crate::pool::content_of(self.pool.listed(None), true, rpc::DEFAULT_MAX_RESPONSE_BYTES),
+                };
+                match rendered {
+                    Some(text) => {
+                        self.error = text;
+                        Reply::Json(self.error.as_slice())
+                    }
+                    None => Reply::Error { code: crate::history::LIMIT_EXCEEDED, message: b"response too large" },
+                }
+            }
             Request::BlockByNumber { .. }
             | Request::BlockByHash { .. }
             | Request::Balance { .. }
@@ -2531,11 +2593,7 @@ impl<'r> Handler for Engine<'r> {
             | Request::PayloadBodiesByHash { .. }
             | Request::PayloadBodiesByRange { .. }
             | Request::GetBlobs { .. }
-            | Request::Trace(_)
-            | Request::PoolStatus
-            | Request::PoolContent
-            | Request::PoolContentFrom(_)
-            | Request::PoolInspect => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
+            | Request::Trace(_) => Reply::Error { code: jsonrpc::METHOD_NOT_FOUND, message: jsonrpc::message_for(jsonrpc::METHOD_NOT_FOUND) },
             Request::NewPayload(submitted) => {
                 let arrived = crate::now_ns();
                 let roll = self.roll.take();

@@ -7,6 +7,7 @@ pub enum Namespace {
     Debug,
     Txpool,
     Trace,
+    Miner,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,9 +95,10 @@ pub enum Method {
     TraceReplayTransaction,
     TraceReplayBlockTransactions,
     TraceFilter,
+    MinerSetMaxDaSize,
 }
 
-pub const METHODS: [Method; 83] = [
+pub const METHODS: [Method; 84] = [
     Method::Web3ClientVersion,
     Method::EthChainId,
     Method::EthBlockNumber,
@@ -180,6 +182,7 @@ pub const METHODS: [Method; 83] = [
     Method::TraceReplayTransaction,
     Method::TraceReplayBlockTransactions,
     Method::TraceFilter,
+    Method::MinerSetMaxDaSize,
 ];
 
 fn same(left: &[u8], right: &[u8]) -> bool {
@@ -282,6 +285,7 @@ impl Method {
             Method::TraceReplayTransaction => b"trace_replayTransaction",
             Method::TraceReplayBlockTransactions => b"trace_replayBlockTransactions",
             Method::TraceFilter => b"trace_filter",
+            Method::MinerSetMaxDaSize => b"miner_setMaxDASize",
         }
     }
 
@@ -351,6 +355,7 @@ impl Method {
             Method::TraceReplayTransaction => Namespace::Trace,
             Method::TraceReplayBlockTransactions => Namespace::Trace,
             Method::TraceFilter => Namespace::Trace,
+            Method::MinerSetMaxDaSize => Namespace::Miner,
             _ => Namespace::Engine,
         }
     }
@@ -381,10 +386,13 @@ impl Method {
             Method::EngineGetBlobsV2 => true,
             Method::EngineGetBlobsV3 => true,
             Method::EngineGetBlobsV4 => true,
-            Method::TxpoolStatus => true,
-            Method::TxpoolContent => true,
-            Method::TxpoolContentFrom => true,
-            Method::TxpoolInspect => true,
+            _ => false,
+        }
+    }
+
+    pub fn only_on_rollup(self) -> bool {
+        match self {
+            Method::MinerSetMaxDaSize => true,
             _ => false,
         }
     }

@@ -248,6 +248,22 @@ fn a_method_is_answered_only_where_it_belongs() {
     for scope in [Scope::Public, Scope::Engine, Scope::Ethereum, Scope::EthereumEngine] {
         assert!(outcome(scope, number) == Ok(true));
     }
+    let limits = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"miner_setMaxDASize\",\"params\":[\"0x1f4\",\"0x0\"]}";
+    let one_limit = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"miner_setMaxDASize\",\"params\":[\"0x1f4\"]}";
+    let waiting = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"txpool_status\",\"params\":[]}";
+    for scope in [Scope::Public, Scope::Engine] {
+        assert!(outcome(scope, limits) == Ok(true));
+        assert!(outcome(scope, one_limit) == Err(jsonrpc::INVALID_PARAMS));
+    }
+    for scope in [Scope::Ethereum, Scope::EthereumEngine] {
+        assert!(outcome(scope, limits) == Err(jsonrpc::METHOD_NOT_FOUND));
+    }
+    for scope in [Scope::Public, Scope::Engine, Scope::Ethereum, Scope::EthereumEngine] {
+        assert!(outcome(scope, waiting) == Ok(true));
+    }
+    let document = Document::parse(limits).unwrap();
+    let call = jsonrpc::parse_call(document.root()).ok().unwrap();
+    assert!(matches!(crate::decode_request(Scope::Engine, &call), Ok(Request::SetMaxDaSize { transaction: 500, block: 0 })));
 }
 
 #[test]

@@ -302,7 +302,7 @@ pub fn make(args: &[String]) {
         let refs: Vec<&[u8]> = list.iter().map(|raw| raw.as_slice()).collect();
         let parent_header = builder::ParentHeader { hash: parent, number: above.number, timestamp: above.timestamp, gas_limit: above.gas_limit, gas_used: above.gas_used, base_fee: Some(above.base_fee.low_u64()), blob_gas_used: above.blob_gas_used, extra_data: above.extra_data.as_slice() };
         let wanted = builder::PayloadAttributes { timestamp, prev_randao: keccak::keccak256(&at.to_be_bytes()), fee_recipient: chain.sequencer_fee_vault, gas_limit: above.gas_limit, eip1559_denominator: 250, eip1559_elasticity: 6, min_base_fee: 0, parent_beacon_block_root: Some(keccak::keccak256(&(at / 6).to_be_bytes())), sequencer_transactions: refs.as_slice(), no_tx_pool: true };
-        let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None };
+        let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: None, max_da_block_size: None };
         let natives = native::BaseNatives::for_chain(chain, timestamp);
         let result = builder::build(chain, state, &natives, &builder::OpenGate, &mut builder::NoRoots, &builder::NoClock, &parent_header, &wanted, &mut builder::Pool::new(), &settings);
         let mut built = match result.outcome {

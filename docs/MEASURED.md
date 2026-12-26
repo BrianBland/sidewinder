@@ -96,6 +96,14 @@ Measurements of our own code, with their method, moved out of the status page on
 - Tip A/B harness: `--parallel-toggle-s` (G tag pw) alternates parallel and sequential execution; H tag ck marks blocks overlapping a background checkpoint.
 - Start of a node with a page pool of 1 GB on a machine that has been up for days and has no free block of 2 MiB left, eight starts each in turn: 1.7 to 5.7 s when the arenas ask for large pages in any case, 0.4 to 1.3 s when they ask only where the kernel can make them (NODE.md). The blocks after it take the same time.
 
+## Transaction pool (docs/BUILDER.md, `tools/poolbench`)
+
+- 26 December 2026, the pool alone, no execution. 200,000 transactions wait from 50,000 senders: the plan and the picks of a first block of 300 take 48 us, the picks for 10 new arrivals at a reseal 0.5 us, the pool's part of importing a block of 310 with 900 changed accounts 27 us. Admission takes 0.35 us for a new sender and 0.28 us for a known one; when the pool is full and one must leave first it takes 1.6 us, most of it the cache misses on the sender that leaves. Memory: 691 bytes a transaction beside its own bytes.
+- What waits does not set the cost. 5,000 picks from senders with eight transactions each: 76 ns a pick with 10,000 waiting, 123 with 50,000, 93 with 100,000, 73 with 200,000. With one transaction a sender every pick meets another sender: 450 to 790 ns. A pool in which nothing can pay the base fee answers in 0.1 us at every size.
+- A block that is nearly full: 99 in 100 heads need more gas than is left, and the 302 that fit are found in 17 us with 200,000 waiting (100 in 5 us with 10,000). The same when the large ones need only a little more than is left. When nothing fits the answer takes 0.1 us.
+- What still grows with what waits: a head that the builder picks and then sets aside for this block costs 0.8 us, so a pool in which every head turns out that way costs 164 ms for 200,000 heads. The pool keeps out what it can foresee (nonce, balance, fee, room); this is the rest.
+- 26 December 2026, a sequencer on a mainnet store (`tools/engine/deadline.py`): 100 slots of 200 ms, the transactions of the mainnet blocks arriving through each slot, other work running beside it, four runs in turn without and with 200,000 more transactions waiting under the base fee. getPayload p50 0.72 and 0.79 ms without them, 0.68 and 0.72 ms with them (p99 3.1 and 3.9, 2.3 and 2.5). forkchoiceUpdated p50 0.87 and 1.07 ms without, 0.81 and 0.73 ms with. newPayload of the block just built p50 0.68 and 0.80 ms without, 0.49 and 0.53 ms with. The same 120 blocks imported again from a file: newPayload p50 20.5 ms without, 19.9 ms with. The differences between runs of one kind are larger than those between the kinds.
+
 ## EVM
 
 - Block-analysed interpreter: instr/gas 8.26 -> 5.55 (Rattle O3).

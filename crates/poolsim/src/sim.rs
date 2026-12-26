@@ -135,6 +135,8 @@ pub fn replay_settings() -> BuildSettings {
         visible_until: 0xffff_ffff_ffff_ffff,
         gas_limit_cap: None,
         max_uncompressed_block_size: None,
+        max_da_tx_size: None,
+        max_da_block_size: None,
     }
 }
 
@@ -316,7 +318,7 @@ pub struct SimOutcome {
     pub reexecution: Option<Reexecution>,
 }
 
-pub fn simulate<R: RootHook, C: Clock>(
+pub fn simulate<R: RootHook, C: Clock, S: builder::Source>(
     config: &ChainConfig,
     db: WindowDb,
     probe: &SimProbe,
@@ -324,13 +326,13 @@ pub fn simulate<R: RootHook, C: Clock>(
     clock: &C,
     parent: &ParentHeader,
     attributes: &PayloadAttributes,
-    pool: &mut Pool,
+    pool: &mut S,
     settings: &BuildSettings,
 ) -> SimOutcome {
     simulate_with(config, db, probe, roots, clock, parent, attributes, pool, settings, &builder::NoSpeculation)
 }
 
-pub fn simulate_with<R: RootHook, C: Clock, P: builder::Speculator<WindowDb, SimProbe>>(
+pub fn simulate_with<R: RootHook, C: Clock, P: builder::Speculator<WindowDb, SimProbe>, S: builder::Source>(
     config: &ChainConfig,
     db: WindowDb,
     probe: &SimProbe,
@@ -338,7 +340,7 @@ pub fn simulate_with<R: RootHook, C: Clock, P: builder::Speculator<WindowDb, Sim
     clock: &C,
     parent: &ParentHeader,
     attributes: &PayloadAttributes,
-    pool: &mut Pool,
+    pool: &mut S,
     settings: &BuildSettings,
     speculator: &P,
 ) -> SimOutcome {

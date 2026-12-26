@@ -20,9 +20,10 @@ pub enum RejectReason {
     Unexecutable,
     NativeUnsupported,
     StateUnavailable,
+    DaSizeLimit,
 }
 
-pub const REJECT_REASON_COUNT: usize = 20;
+pub const REJECT_REASON_COUNT: usize = 21;
 
 impl RejectReason {
     pub fn ordinal(self) -> usize {
@@ -47,6 +48,7 @@ impl RejectReason {
             RejectReason::Unexecutable => 17,
             RejectReason::NativeUnsupported => 18,
             RejectReason::StateUnavailable => 19,
+            RejectReason::DaSizeLimit => 20,
         }
     }
 
@@ -72,6 +74,7 @@ impl RejectReason {
             17 => Some(RejectReason::Unexecutable),
             18 => Some(RejectReason::NativeUnsupported),
             19 => Some(RejectReason::StateUnavailable),
+            20 => Some(RejectReason::DaSizeLimit),
             _ => None,
         }
     }
@@ -98,6 +101,7 @@ impl RejectReason {
             RejectReason::Unexecutable => "unexecutable",
             RejectReason::NativeUnsupported => "native_unsupported",
             RejectReason::StateUnavailable => "state_unavailable",
+            RejectReason::DaSizeLimit => "da_size_limit",
         }
     }
 

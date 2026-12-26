@@ -18,7 +18,7 @@ use crate::pool::Account;
 use crate::pool::Accounts;
 use crate::pool::Code;
 use crate::pool::Limits;
-use crate::pool_tests::law;
+use crate::model::law;
 use crate::refusal::Fault;
 use crate::refusal::Refusal;
 use crate::sidecar::Cells;

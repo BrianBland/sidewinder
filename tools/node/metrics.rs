@@ -68,6 +68,9 @@ static POOL_ACCEPTED: Counter = Counter::new();
 static POOL_REFUSED: Counter = Counter::new();
 static POOL_REPLACED: Counter = Counter::new();
 static POOL_EVICTED: Counter = Counter::new();
+static POOL_DROPPED: [Counter; txpool::CAUSES] = [const { Counter::new() }; txpool::CAUSES];
+static POOL_UNREAD: Gauge = Gauge::new();
+static POOL_UNREAD_REFUSED: Counter = Counter::new();
 static RPC_WS_SUBSCRIPTIONS: Gauge = Gauge::new();
 static RPC_WS_SLOW_DROPS: Counter = Counter::new();
 static RPC_HISTORY_OLDEST: Gauge = Gauge::new();
@@ -186,6 +189,24 @@ pub fn compiled() {
 
 pub fn pooled(transactions: usize) {
     POOL_TRANSACTIONS.set(Some(transactions as u64));
+}
+
+pub fn rollup_pool(pool: &crate::base_pool::Rollup) {
+    let counts = pool.pool.counts();
+    let (count, bytes, _, _) = pool.pool.size();
+    pooled(count);
+    POOL_QUEUED.set(Some(counts.queued as u64));
+    POOL_BYTES.set(Some(bytes as u64));
+    POOL_ACCEPTED.set_total(pool.accepted);
+    POOL_REFUSED.set_total(pool.refused);
+    let left = pool.pool.left();
+    POOL_REPLACED.set_total(left[txpool::Cause::Replaced.ordinal()]);
+    POOL_EVICTED.set_total(left[txpool::Cause::Evicted.ordinal()]);
+    for cause in 0..txpool::CAUSES {
+        POOL_DROPPED[cause].set_total(left[cause]);
+    }
+    POOL_UNREAD.set(Some(pool.waiting() as u64));
+    POOL_UNREAD_REFUSED.set_total(pool.timed_out);
 }
 
 pub fn pool(status: &txpool::Status, counts: &ethbuilder::Counts) {
@@ -321,13 +342,21 @@ fn render() -> Vec<u8> {
     page.gauge(b"sidewinder_jit_code_bytes", b"Bytes of the code arena in use.", JIT_CODE_BYTES.value());
     page.counter(b"sidewinder_jit_engine_swaps_total", b"Times a full code arena was replaced by a new one.", JIT_SWAPS.total());
     page.gauge(b"sidewinder_pool_transactions", b"Transactions waiting in the pool, in Engine API mode.", POOL_TRANSACTIONS.value());
-    page.gauge(b"sidewinder_pool_queued_transactions", b"Transactions of the pool that wait for an earlier nonce or for funds. Ethereum only.", POOL_QUEUED.value());
+    page.gauge(b"sidewinder_pool_queued_transactions", b"Transactions of the pool that wait for an earlier nonce or for funds.", POOL_QUEUED.value());
     page.gauge(b"sidewinder_pool_blobs", b"Blobs the pool can answer engine_getBlobs with. Ethereum only.", POOL_BLOBS.value());
-    page.gauge(b"sidewinder_pool_bytes", b"Size of the transactions and blobs in the pool. Ethereum only.", POOL_BYTES.value());
-    page.counter(b"sidewinder_pool_accepted_total", b"Transactions the pool has taken. Ethereum only.", POOL_ACCEPTED.total());
-    page.counter(b"sidewinder_pool_refused_total", b"Transactions the pool has refused. Ethereum only.", POOL_REFUSED.total());
-    page.counter(b"sidewinder_pool_replaced_total", b"Transactions replaced by one that pays more. Ethereum only.", POOL_REPLACED.total());
-    page.counter(b"sidewinder_pool_evicted_total", b"Transactions dropped because the pool was full. Ethereum only.", POOL_EVICTED.total());
+    page.gauge(b"sidewinder_pool_bytes", b"Size of the transactions and blobs in the pool.", POOL_BYTES.value());
+    page.counter(b"sidewinder_pool_accepted_total", b"Transactions the pool has taken.", POOL_ACCEPTED.total());
+    page.counter(b"sidewinder_pool_refused_total", b"Transactions the pool has refused.", POOL_REFUSED.total());
+    page.counter(b"sidewinder_pool_replaced_total", b"Transactions replaced by one that pays more.", POOL_REPLACED.total());
+    page.counter(b"sidewinder_pool_evicted_total", b"Transactions dropped because the pool was full.", POOL_EVICTED.total());
+    if POOL_UNREAD.value().is_some() {
+        page.family(b"sidewinder_pool_dropped_total", Kind::Counter, b"Transactions that have left the pool, by cause. Base only.");
+        for cause in [txpool::Cause::Included, txpool::Cause::Replaced, txpool::Cause::Evicted, txpool::Cause::Stale, txpool::Cause::Unlawful, txpool::Cause::Gapped, txpool::Cause::Old, txpool::Cause::Invalid] {
+            page.sample(b"sidewinder_pool_dropped_total", &[(b"cause", cause.name().as_bytes())], POOL_DROPPED[cause.ordinal()].total());
+        }
+        page.gauge(b"sidewinder_pool_unread_transactions", b"Transactions that wait for the account of their sender to be read from disk before the pool decides. Base only.", POOL_UNREAD.value());
+        page.counter(b"sidewinder_pool_unread_refused_total", b"Transactions refused because the account of their sender could not be read in time. Base only.", POOL_UNREAD_REFUSED.total());
+    }
     page.counter(b"sidewinder_payloads_built_total", b"Payloads built, in Engine API mode.", PAYLOADS_BUILT.total());
     page.counter(b"sidewinder_payload_jobs_total", b"Times the consensus client has asked for a payload. Ethereum only.", PAYLOAD_JOBS.total());
     page.counter(b"sidewinder_payloads_fetched_total", b"Payloads the consensus client has fetched. Ethereum only.", PAYLOADS_FETCHED.total());

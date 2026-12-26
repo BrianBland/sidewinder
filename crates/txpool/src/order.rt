@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+use u256::U256;
+
+#[total]
+pub fn bumped(old: u128, new: u128, percent: u32) -> bool
+    ensures { result ≡ specs.bumped old new percent }
+{
+    if new <= old {
+        return false;
+    }
+    let share = percent as u128;
+    let whole = match (old / 100).checked_mul(share) {
+        Some(whole) => whole,
+        None => return false,
+    };
+    match whole.checked_add(old % 100 * share / 100) {
+        Some(least) => new >= least,
+        None => false,
+    }
+}
+
+#[total]
+pub fn tip_bound(tip: u128, fee: u128, base: u128) -> bool
+    ensures { tip ≤ fee → result ≡ leb (base + tip) fee }
+{
+    fee.saturating_sub(tip) >= base
+}
+
+#[total]
+pub fn pay(tip: u128, fee: u128, base: u128) -> Option<u128>
+    ensures { result ≡ specs.pay tip fee base }
+{
+    if fee < base {
+        return None;
+    }
+    let room = fee - base;
+    Some(if tip < room { tip } else { room })
+}
+
+#[total]
+pub fn funded(sum: U256, cost: U256, balance: U256) -> Option<U256>
+    ensures { specs.amount result ≡ specs.funded (specs.value sum) (specs.value cost) (specs.value balance) }
+{
+    let (next, over) = sum.overflowing_add(cost);
+    if over || balance.lt(next) { None } else { Some(next) }
+}
+
+#[total]
+pub fn tips_first(tip: u128, tip_seq: u64, cap: u128, cap_seq: u64, base: u128) -> bool
+    ensures { result ≡ specs.first (tip + base) tip_seq cap cap_seq }
+{
+    if cap < base {
+        return true;
+    }
+    let room = cap - base;
+    tip > room || (tip == room && tip_seq < cap_seq)
+}
+
+#[total]
+pub fn worse_of(tip_key: u128, tip_seq: u64, cap_key: u128, cap_seq: u64, base: u128) -> bool
+    ensures loose { tip_key ≡ 0 → result ≡ true }
+    ensures other_loose { 0 < tip_key → cap_key ≡ 0 → result ≡ false }
+    ensures least { 0 < tip_key → 0 < cap_key → result ≡ specs.last (tip_key - 1 + base) tip_seq (cap_key - 1) cap_seq }
+{
+    if tip_key == 0 || cap_key == 0 {
+        return tip_key == 0;
+    }
+    let cap = cap_key - 1;
+    if cap < base {
+        return false;
+    }
+    let room = cap - base;
+    let tip = tip_key - 1;
+    tip < room || (tip == room && tip_seq >= cap_seq)
+}
