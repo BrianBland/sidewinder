@@ -126,5 +126,5 @@ SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py               every re
 python3 -I tools/node/engine_fixtures.py --fixtures DIR                every engine test, each with a store of its own
 python3 tools/node/l1_launch_test.py                                    two processes under one launcher
 python3 -I tools/node/peers_test.py                                     what peers are answered, proved twice; transactions between four nodes; a second node that snap syncs from the first
-SW_FIXTURES_BIN=FILE python3 tools/node/l1_follow_test.py               a Base follower that reads batches, blobs, deposits and a reorg from this node
+SW_FIXTURES_BIN=FILE python3 tools/node/l1_follow_test.py               a Base follower that reads batches, blobs, deposits and a reorg from this node, over RPC and as a peer
 ```

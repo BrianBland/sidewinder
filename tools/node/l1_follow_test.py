@@ -1,5 +1,7 @@
 """A Base follower that reads L1 only from the Ethereum node: batches in calldata and blobs, a deposit, a reorg, finality.
 
+It reads once over RPC and the beacon routes, and once as a peer over devp2p, where the test says which blocks are confirmed.
+
 The L1 chain is made here, block by block, with its own roots, so the node checks all of it.
 The L2 blocks are stand-ins without execution (tools/node/l1_feed.rs); reading and deriving is the code of the Base node.
 Needs a node built with "--cfg engine_fixtures" in SW_FIXTURES_BIN; engine_fixtures.py --build-only builds one.
@@ -20,7 +22,7 @@ import zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 from engine_test import SECRET, ZERO, free_port
-from ethereum_test import EthereumNode, keccak
+from ethereum_test import EthereumNode, keccak, public_key
 from ws_test import rlp_bytes, rlp_list, rlp_uint
 
 CHAIN = 1337
@@ -271,7 +273,7 @@ class Layer2:
 
 class Feed:
     def __init__(self, binary, *args):
-        self.process = subprocess.Popen([binary, "l1_feed", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.process = subprocess.Popen([binary, "l1_feed", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.lines, self.heard, self.built = queue.Queue(), [], {}
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
@@ -296,10 +298,15 @@ class Feed:
             if line[0] in ("halted", "ended"):
                 raise AssertionError("waited for %s, heard %s" % (wanted, self.heard[-12:]))
 
+    def tell(self, word, block):
+        self.process.stdin.write("%s %s\n" % (word, text(block.hash)))
+        self.process.stdin.flush()
+
     def stop(self):
         self.process.kill()
         self.process.wait()
         self.reader.join()
+        self.process.stdin.close()
         self.process.stdout.close()
 
 
@@ -338,9 +345,22 @@ class BaseReadsTheEthereumNode(unittest.TestCase):
                 self.assertIn(b"a deposit on the private chain", sent[1])
                 self.assertIn(USER, sent[1])
 
-    def test_safe_and_final_blocks_come_from_our_l1_alone(self):
+    def over_rpc(self):
+        beacon = free_port()
+        self.node = EthereumNode(self.binary, self.directory, "node", ["--beacon-listen", "127.0.0.1:%d" % beacon])
+        return lambda: ["--l1", "http://127.0.0.1:%d" % self.node.http, "--l1-beacon", "http://127.0.0.1:%d" % beacon]
+
+    def over_the_network(self):
+        port, own = free_port(), os.path.join(self.directory, "follower")
+        self.node = EthereumNode(self.binary, self.directory, "node", ["--peers", "2", "--p2p-port", str(port)])
+        os.mkdir(own)
+        with open(os.path.join(self.directory, "node", "p2p-secret")) as kept, open(os.path.join(own, "peers"), "w") as out:
+            out.write("enode://%s@127.0.0.1:%d\n" % (public_key(int(kept.read(), 16)), port))
+        return lambda: ["--l1", "network", "--l1-genesis", os.path.join(self.directory, "genesis.json"), "--directory", own]
+
+    def follow(self, age, connect, tell, keep):
         now = int(time.time())
-        maker = Maker(now - now % SLOT - 5000)
+        maker = Maker(now - now % SLOT - age)
         first = maker.start()
         l1 = [first]
         l1.append(maker.next(l1[-1], b"a", []))
@@ -360,18 +380,17 @@ class BaseReadsTheEthereumNode(unittest.TestCase):
             json.dump(maker.genesis(), out)
         with open(os.path.join(self.directory, "jwt"), "w") as out:
             out.write(SECRET.hex())
-        beacon = free_port()
-        self.node = EthereumNode(self.binary, self.directory, "node", ["--beacon-listen", "127.0.0.1:%d" % beacon])
+        told = connect()
         self.addCleanup(self.node.stop)
+        keep(6, l1[7].beacon_root, name, blob)
         self.assertEqual(self.node.call("eth_getBlockByNumber", "0x0", False, public=True)["hash"], text(first.hash))
         for block in l1[1:]:
             self.give(block)
         self.choose(l1[8], l1[5])
-        self.feed = Feed(
-            self.binary, "--l1", "http://127.0.0.1:%d" % self.node.http, "--l1-beacon", "http://127.0.0.1:%d" % beacon,
-            "--inbox", text(INBOX), "--batcher", text(maker.key.address), "--portal", text(PORTAL),
-        )
+        self.feed = Feed(self.binary, *told(), "--inbox", text(INBOX), "--batcher", text(maker.key.address), "--portal", text(PORTAL))
         self.addCleanup(self.feed.stop)
+        tell("final", l1[5])
+        tell("head", l1[8])
         self.feed.until("safe", "29", text(layer.names[29]), "6")
         self.feed.until("seen", "8")
         self.compare(layer, range(1, 30), l1)
@@ -385,13 +404,26 @@ class BaseReadsTheEthereumNode(unittest.TestCase):
         for block in shared[6:]:
             self.give(block)
         self.choose(shared[9], shared[5])
+        tell("head", shared[9])
         self.feed.until("rewound", "17")
         self.feed.until("safe", "38", text(other.names[38]), "8")
         self.feed.until("seen", "9")
         self.compare(other, range(1, 39), shared)
         self.choose(shared[9], shared[9])
+        tell("final", shared[9])
         self.feed.until("finalized", "38", text(other.names[38]), patience=90)
         self.assertFalse([line for line in self.feed.heard if line[0] == "note"], self.feed.heard)
+
+    def test_safe_and_final_blocks_come_from_our_l1_alone(self):
+        self.follow(5000, self.over_rpc, lambda word, block: None, lambda slot, root, name, blob: None)
+
+    def test_safe_and_final_blocks_come_from_a_peer_and_what_is_confirmed(self):
+        def keep(slot, root, name, blob):
+            kept = os.path.join(self.directory, "follower", "blobs")
+            os.mkdir(kept)
+            with open(os.path.join(kept, "%d-%s-%s" % (slot, root.hex(), name.hex())), "wb") as out:
+                out.write(blob)
+        self.follow(9 * SLOT, self.over_the_network, lambda word, block: self.feed.tell(word, block), keep)
 
 
 if __name__ == "__main__":

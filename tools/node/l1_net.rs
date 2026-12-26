@@ -11,7 +11,7 @@ use evm::B256;
 use l1rpc::BlockId;
 use lightclient::HeadEvent;
 
-use crate::blob_fetch::{Lack, Order};
+use crate::blob_fetch::{Clock, Lack, Order};
 use crate::consensus::{self, Consensus, Sight, Trust};
 use crate::l1::{too_old_for_blobs, Found, Origin};
 use crate::peers;
@@ -514,9 +514,8 @@ pub struct Net {
     shared: Arc<Shared>,
     early: Mutex<VecDeque<Early>>,
     orders: Sender<Order>,
-    genesis_time: u64,
-    seconds_per_slot: u64,
-    _consensus: Consensus,
+    clock: Clock,
+    _consensus: Option<Consensus>,
 }
 
 pub fn l1_of(chain: &ChainConfig) -> Option<EthereumConfig> {
@@ -528,19 +527,23 @@ impl Net {
         let config = l1_of(chain).ok_or("the L1 of this chain has no public network that is known here")?;
         std::fs::create_dir_all(&asked.directory).map_err(|error| format!("{}: {}", asked.directory, error))?;
         let (network, _) = consensus::network_of(config.chain_id).ok_or("the beacon chain of this L1 is not known")?;
-        let (genesis_time, seconds_per_slot) = (network.genesis_time, network.slot_ms / 1000);
+        let clock = Clock { genesis_time: network.genesis_time, seconds_per_slot: network.slot_ms / 1000 };
         let (trust, checkpoints) = Trust::read(&asked.directory, &asked.checkpoints, network.preset.slots_per_epoch, network.slot_at(unix_seconds() * 1000))?;
         if checkpoints.is_empty() {
             return Err(String::from("reading L1 from its network needs a checkpoint: the root of a finalized beacon block that you trust"));
         }
-        let wires = peers::Settings::of(&config, &asked.directory, asked.p2p_port, asked.peers);
-        let mut node = elnet::Node::new(wires.config).map_err(|error| format!("the port for L1's peers: {:?}", error))?;
-        let known = peers::Known::offered(&wires.directory, &mut node);
-        wires.bootnodes.into_iter().for_each(|contact| node.add_bootnode(contact));
         let (orders, desk) = channel();
         let (tell, sights) = channel();
         let light = lightclient::Settings { network, checkpoints, bootnodes: consensus::bootnodes_of(config.chain_id), target_peers: asked.beacon_peers, payloads: false, discovery: true };
         let consensus = Consensus::start(light, random(), asked.beacon_port, desk, trust, Box::new(move |sight| drop(tell.send(sight))))?;
+        Ok(Net { _consensus: Some(consensus), ..Net::told_by(sights, orders, clock, &config, asked)? })
+    }
+
+    pub fn told_by(sights: Receiver<Sight>, orders: Sender<Order>, clock: Clock, config: &EthereumConfig, asked: &Settings) -> Result<Net, String> {
+        let wires = peers::Settings::of(config, &asked.directory, asked.p2p_port, asked.peers);
+        let mut node = elnet::Node::new(wires.config).map_err(|error| format!("the port for L1's peers: {:?}", error))?;
+        let known = peers::Known::offered(&wires.directory, &mut node);
+        wires.bootnodes.into_iter().for_each(|contact| node.add_bootnode(contact));
         let shared = Arc::new(Shared::default());
         let courier = Courier {
             node,
@@ -557,7 +560,7 @@ impl Net {
             told: 0,
         };
         let _ = std::thread::Builder::new().name(String::from("l1-net")).spawn(move || courier.run()).map_err(|error| format!("l1-net thread {}", error))?;
-        Ok(Net { shared, early: Mutex::default(), orders, genesis_time, seconds_per_slot, _consensus: consensus })
+        Ok(Net { shared, early: Mutex::default(), orders, clock, _consensus: None })
     }
 
     fn ask(&self, cfg: &ChainConfig, number: u64, raw: &Raw, beacon_root: Option<B256>) -> Result<Option<Early>, String> {
@@ -566,7 +569,7 @@ impl Net {
         let mut blobs = None;
         if !versioned.is_empty() {
             let Some(beacon_root) = beacon_root else { return Ok(None) };
-            let slot = l1rpc::slot_at(self.genesis_time, self.seconds_per_slot, block.header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
+            let slot = l1rpc::slot_at(self.clock.genesis_time, self.clock.seconds_per_slot, block.header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
             let (reply, answer) = sync_channel(1);
             self.orders.send(Order { slot, beacon_root, versioned, reply }).map_err(|_| String::from("the light client has stopped"))?;
             blobs = Some(answer);

@@ -1,12 +1,17 @@
 use std::io::Write;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
 use chainspec::{ChainConfig, Fork, BASE_MAINNET};
 use derive::{L2BlockRef, PayloadAttributes, SystemConfig};
 use evm::B256;
+use lightclient::{Confirmed, HeadEvent};
 use safehead::Step;
 use types::Header;
 use u256::U256;
 
+use crate::blob_fetch::{Clock, Lack, Order};
+use crate::consensus::Sight;
 use crate::halt;
 use crate::l1::{self, Access, Doubt, Told, Verdict, L1};
 use crate::l1_net::{self, Net};
@@ -19,6 +24,8 @@ struct Asked {
     batcher: [u8; 20],
     portal: [u8; 20],
     origin: u64,
+    genesis: String,
+    directory: String,
 }
 
 fn address(text: &str) -> [u8; 20] {
@@ -27,7 +34,7 @@ fn address(text: &str) -> [u8; 20] {
 
 impl Asked {
     fn read(args: Vec<String>) -> Asked {
-        let mut asked = Asked { l1: String::new(), beacon: String::new(), inbox: [0; 20], batcher: [0; 20], portal: [0; 20], origin: 0 };
+        let mut asked = Asked { l1: String::new(), beacon: String::new(), inbox: [0; 20], batcher: [0; 20], portal: [0; 20], origin: 0, genesis: String::new(), directory: String::new() };
         let mut args = args.into_iter();
         while let Some(name) = args.next() {
             let value = args.next().unwrap_or_else(|| halt::stop(&format!("{} needs a value", name)));
@@ -37,6 +44,8 @@ impl Asked {
                 "--inbox" => asked.inbox = address(&value),
                 "--batcher" => asked.batcher = address(&value),
                 "--portal" => asked.portal = address(&value),
+                "--l1-genesis" => asked.genesis = value,
+                "--directory" => asked.directory = value,
                 "--origin" => asked.origin = value.parse().unwrap_or_else(|_| halt::stop("--origin takes a number")),
                 _ => halt::stop(&format!("unknown argument {}", name)),
             }
@@ -70,6 +79,40 @@ impl Asked {
         chain.deposit_contract_address = self.portal;
         chain
     }
+}
+
+fn told_what_is_confirmed(tell: Sender<Sight>) {
+    for line in std::io::stdin().lines().map_while(Result::ok) {
+        let (word, hash) = line.split_once(' ').unwrap_or((&line, ""));
+        let block = Confirmed { hash: unhex32(hash), slot: 0, beacon_root: [0; 32], signers: 512 };
+        let sight = match word {
+            "head" => Sight::Head(HeadEvent::Confirmed(block)),
+            "final" => Sight::Head(HeadEvent::Finalized(block)),
+            _ => halt::stop(&format!("told {}", line)),
+        };
+        let _ = tell.send(sight);
+    }
+    std::thread::park();
+}
+
+fn blobs_from(directory: String, desk: Receiver<Order>) {
+    for order in desk {
+        let read = |name: &B256| std::fs::read(format!("{}/{}-{}-{}", directory, order.slot, hex(&order.beacon_root), hex(name))).ok();
+        let blobs: Option<Vec<Vec<u8>>> = order.versioned.iter().map(read).collect();
+        let _ = order.reply.send(blobs.ok_or(Lack::Unknown));
+    }
+}
+
+fn private_network(asked: &Asked) -> Result<Net, String> {
+    let text = std::fs::read(&asked.genesis).map_err(|error| format!("{}: {}", asked.genesis, error))?;
+    let config = genesis::decode_ethereum(&text).map_err(|error| format!("{}: {:?}", asked.genesis, error))?.config;
+    let (tell, sights) = channel();
+    let (orders, desk) = channel();
+    let blobs = format!("{}/blobs", asked.directory);
+    let _ = std::thread::spawn(move || told_what_is_confirmed(tell));
+    let _ = std::thread::spawn(move || blobs_from(blobs, desk));
+    let settings = l1_net::Settings { directory: asked.directory.clone(), checkpoints: Vec::new(), peers: 2, beacon_peers: 0, p2p_port: 0, beacon_port: 0 };
+    Net::told_by(sights, orders, Clock { genesis_time: config.genesis_time, seconds_per_slot: 12 }, &config, &settings)
 }
 
 fn name_of(parent: &B256, number: u64, origin: &B256) -> B256 {
@@ -155,7 +198,7 @@ fn compare(args: &[String]) {
     let connected = Net::start(chain, &settings).and_then(|net| {
         let node = Access::Node { execution: execution.clone(), beacon: beacon.clone() };
         let node = if execution == "-" { None } else { Some(L1::connect(chain, &node)?) };
-        Ok((L1::connect(chain, &Access::Network(std::sync::Arc::new(net)))?, node))
+        Ok((L1::connect(chain, &Access::Network(Arc::new(net)))?, node))
     });
     let (network, node) = connected.unwrap_or_else(|reason| halt::stop(&reason));
     let (first, count): (u64, u64) = (first.parse().expect("first"), count.parse().expect("count"));
@@ -196,7 +239,10 @@ pub fn main(args: Vec<String>) {
     }
     let asked = Asked::read(args);
     let mut chain = asked.chain();
-    let access = Access::Node { execution: asked.l1.clone(), beacon: asked.beacon.clone() };
+    let access = match asked.l1.as_str() {
+        "network" => Access::Network(Arc::new(private_network(&asked).unwrap_or_else(|reason| halt::stop(&reason)))),
+        _ => Access::Node { execution: asked.l1.clone(), beacon: asked.beacon.clone() },
+    };
     let input = L1::connect(chain.clone().leak(), &access).and_then(|source| source.input(asked.origin));
     let first = match input {
         Ok(Some(input)) => input.epoch,
