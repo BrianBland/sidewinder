@@ -109,6 +109,9 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 | `--extra-data TEXT` | `sidewinder` | extra data of a built block, 32 bytes at most |
 | `--build-workers N` | a quarter of the cores, 8 at most | threads that run pool transactions ahead of time, at low priority. 0: nothing is done before a payload is asked for |
 | `--slot-seconds N` | 12 | used to guess the timestamp of the next block |
+| `--consensus light\|full` | `light` | `full`: the node checks the whole beacon chain and chooses the head itself ([CONSENSUS_CLIENT.md](CONSENSUS_CLIENT.md)); `light`: it follows the sync committee |
+| `--checkpoint-state URL` | public checkpoint servers | where `--consensus full` takes its first beacon state from, any number of times; what comes must hash to the state root of a block that the checkpoint vouches for |
+| `--chain-port`, `--chain-peers` | 9010, 60 | port and peers of the full consensus client |
 | `--beacon-listen [ADDR:]PORT` | off, on with `--with-l1` | the beacon routes above |
 | `--blob-gb N`, `--all-blobs` | 256, off | what is kept of blobs |
 | `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |

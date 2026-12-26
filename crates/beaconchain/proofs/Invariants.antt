@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beaconchain.crate.given use
+    gossip-pending_of-given, walker-impl-Walker-height_of-given
+from RattleGenerated.Prelude use length, ⊤, ◌≡◌, ◌≤◌
+
+abbrev pub gossip-pending_of {𝓁} : gossip-pending_of-given {𝓁, _}
+gossip-pending_of = record {
+  loop-width = λ now. now.at ≤ length now.args.bytes.now;
+}
+
+abbrev pub walker-impl-Walker-height_of {𝓁} : walker-impl-Walker-height_of-given {𝓁, _}
+walker-impl-Walker-height_of = record {
+  loop-height = λ now. now.height ≤ length now.args.self.now.steps;
+}

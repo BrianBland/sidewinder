@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+use beaconstate::BeaconState;
+use beaconstate::Config;
+use statetransition::Checks;
+use statetransition::Context;
+use statetransition::Refusal;
+use statetransition::access;
+use statetransition::block_transition;
+use statetransition::parsed_transition;
+use statetransition::process_slots;
+use statetransition::slots::slot_of;
+use statetransition::state_transition;
+use statetransition::views::Block;
+
+use crate::Root;
+use crate::anchor::Anchor;
+
+const AGAIN: Checks = Checks { signatures: false, state_root: false, execution_valid: true };
+
+pub trait Route {
+    fn parent(&self, root: &Root) -> Option<Root>;
+    fn body(&self, root: &Root) -> Option<Vec<u8>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Halt {
+    Unknown(Root),
+    NoBody(Root),
+    Refused(Root, Refusal),
+}
+
+struct Step {
+    root: Root,
+    before: usize,
+}
+
+pub struct Walker {
+    state: BeaconState,
+    context: Context,
+    anchor: Root,
+    steps: Vec<Step>,
+    ahead: Option<usize>,
+}
+
+impl Walker {
+    pub fn new(anchor: Anchor, config: &Config, seed: &[u8; 32]) -> Walker {
+        let mut context = Context::new(config);
+        context.set_seed(*seed);
+        Walker { state: anchor.state, context: context, anchor: anchor.root, steps: Vec::new(), ahead: None }
+    }
+
+    pub fn root(&self) -> Root {
+        match self.steps.last() {
+            Some(step) => step.root,
+            None => self.anchor,
+        }
+    }
+
+    pub fn anchor(&self) -> Root {
+        self.anchor
+    }
+
+    pub fn state(&self) -> &BeaconState {
+        &self.state
+    }
+
+    pub fn parts(&mut self) -> (&mut BeaconState, &mut Context) {
+        (&mut self.state, &mut self.context)
+    }
+
+    pub fn slot(&self) -> u64 {
+        access::slot(&self.state)
+    }
+
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    fn height_of(&self, root: &Root) -> Option<usize>
+        ensures { (height : ℕ) → result ≡ Some height → height ≤ length self.now.steps }
+    {
+        let mut height = self.steps.len();
+        while height > 0 {
+            if self.steps[height - 1].root == *root {
+                return Some(height);
+            }
+            height -= 1;
+        }
+        if self.anchor == *root { Some(0) } else { None }
+    }
+
+    pub fn knows(&self, root: &Root) -> bool {
+        self.height_of(root).is_some()
+    }
+
+    pub fn come_back(&mut self) {
+        if let Some(mark) = self.ahead.take() {
+            self.state.undo_to(mark);
+            self.context.refresh(&self.state);
+        }
+    }
+
+    pub fn settle(&mut self, root: &Root) -> bool {
+        let height = match self.height_of(root) {
+            Some(height) => height,
+            None => return false,
+        };
+        let mark = if height < self.steps.len() {
+            self.steps[height].before
+        } else {
+            match self.ahead {
+                Some(mark) => mark,
+                None => self.state.mark(),
+            }
+        };
+        self.state.forget_before(mark);
+        self.steps.drain(..height);
+        self.anchor = *root;
+        true
+    }
+
+    pub fn keep_steps(&mut self, most: usize) {
+        if self.steps.len() > most {
+            let root = self.steps[self.steps.len() - most - 1].root;
+            self.settle(&root);
+        }
+    }
+
+    fn step_down_to(&mut self, height: usize) {
+        if height < self.steps.len() {
+            self.ahead = None;
+            self.state.undo_to(self.steps[height].before);
+            self.steps.truncate(height);
+            self.context.refresh(&self.state);
+        }
+    }
+
+    pub fn go_ahead(&mut self, slot: u64) -> Result<bool, Refusal> {
+        if slot <= self.slot() {
+            return Ok(false);
+        }
+        let mark = self.state.mark();
+        match process_slots(&mut self.context, &mut self.state, slot) {
+            Ok(()) => {
+                if self.ahead.is_none() {
+                    self.ahead = Some(mark);
+                }
+                self.state.root();
+                Ok(true)
+            }
+            Err(refusal) => {
+                self.state.undo_to(mark);
+                self.context.refresh(&self.state);
+                Err(refusal)
+            }
+        }
+    }
+
+    pub fn apply(&mut self, root: &Root, signed: &[u8], checks: &Checks) -> Result<(), Refusal> {
+        let slot = slot_of(&self.state, signed);
+        if self.ahead.is_some() && slot < Some(self.slot()) {
+            self.come_back();
+        }
+        let before = match self.ahead {
+            Some(mark) => mark,
+            None => self.state.mark(),
+        };
+        if self.ahead.is_some() && slot == Some(self.slot()) {
+            block_transition(&mut self.context, &mut self.state, signed, checks)?;
+        } else {
+            state_transition(&mut self.context, &mut self.state, signed, checks)?;
+        }
+        self.ahead = None;
+        self.steps.push(Step { root: *root, before: before });
+        Ok(())
+    }
+
+    pub fn collect_votes(&mut self) {
+        self.context.collect_votes(true);
+    }
+
+    pub fn apply_parsed(&mut self, root: &Root, block: &Block, signature: &[u8; 96], checks: &Checks) -> Result<(), Refusal> {
+        if self.ahead.is_some() && block.slot < self.slot() {
+            self.come_back();
+        }
+        let before = match self.ahead {
+            Some(mark) => mark,
+            None => self.state.mark(),
+        };
+        parsed_transition(&mut self.context, &mut self.state, block, signature, checks)?;
+        self.ahead = None;
+        self.steps.push(Step { root: *root, before: before });
+        Ok(())
+    }
+
+    pub fn go_to<R: Route>(&mut self, target: &Root, route: &R) -> Result<usize, Halt> {
+        let mut missing: Vec<Root> = Vec::new();
+        let mut root = *target;
+        let height = loop {
+            match self.height_of(&root) {
+                Some(height) => break height,
+                None => {
+                    missing.push(root);
+                    root = match route.parent(&root) {
+                        Some(parent) => parent,
+                        None => return Err(Halt::Unknown(root)),
+                    };
+                }
+            }
+        };
+        let mut bodies: Vec<(Root, Vec<u8>)> = Vec::with_capacity(missing.len());
+        while let Some(next) = missing.pop() {
+            match route.body(&next) {
+                Some(body) => bodies.push((next, body)),
+                None => return Err(Halt::NoBody(next)),
+            }
+        }
+        self.step_down_to(height);
+        let mut done: usize = 0;
+        while done < bodies.len() {
+            let next = bodies[done].0;
+            if let Err(refusal) = self.apply(&next, bodies[done].1.as_slice(), &AGAIN) {
+                return Err(Halt::Refused(next, refusal));
+            }
+            done += 1;
+        }
+        Ok(done)
+    }
+}

@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beaconstore.crate.given use
+    segment-impl-Segment-read-given, segment-stored-given, snapshot-read-given, store-impl-Store-segment_at-given
+from RattleGenerated.Prelude use length, ⊤, ◌≡◌, ◌≤◌
+
+abbrev pub segment-stored {𝓁} : segment-stored-given {𝓁, _}
+segment-stored = record {
+  loop-at = λ now. (now.at ≤ length now.args.rows.now) × (now.whole ≤ length now.args.rows.now);
+}
+
+abbrev pub segment-impl-Segment-read {𝓁} : segment-impl-Segment-read-given {𝓁, _}
+segment-impl-Segment-read = record {
+  loop-bytes = λ now. now.at ≤ length now.bytes;
+  loop-at = λ now. now.whole ≤ length now.rows;
+}
+
+abbrev pub store-impl-Store-segment_at {𝓁} : store-impl-Store-segment_at-given {𝓁, _}
+store-impl-Store-segment_at = record {
+  loop-low = λ now. (now.low ≤ now.high) × (now.high ≤ length now.args.self.now.segments);
+}
+
+abbrev pub snapshot-read {𝓁} : snapshot-read-given {𝓁, _}
+snapshot-read = record {
+  loop-out = λ now. length now.piece ≡ 4194304;
+}

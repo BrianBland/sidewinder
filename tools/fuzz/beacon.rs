@@ -131,7 +131,7 @@ fn reencode_items(schema: &Schema, element: TypeId, spans: &[Span], bytes: &[u8]
     fixed
 }
 
-fn canonical_encode(schema: &Schema, id: TypeId, bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn canonical_encode(schema: &Schema, id: TypeId, bytes: &[u8]) -> Option<Vec<u8>> {
     match schema.kind(id) {
         Kind::Uint(size) | Kind::Bytes(size) => (bytes.len() == *size).then(|| bytes.to_vec()),
         Kind::Bool => (bytes.len() == 1 && bytes[0] <= 1).then(|| vec![bytes[0]]),
@@ -306,7 +306,7 @@ pub fn ssz_containers(input: &[u8]) -> u64 {
     digest.finish()
 }
 
-fn sample_ssz(schema: &Schema, id: TypeId, items: usize, fill: u8) -> Vec<u8> {
+pub fn sample_ssz(schema: &Schema, id: TypeId, items: usize, fill: u8) -> Vec<u8> {
     match schema.kind(id) {
         Kind::Uint(size) | Kind::Bytes(size) => vec![fill; *size],
         Kind::Bool => vec![fill & 1],

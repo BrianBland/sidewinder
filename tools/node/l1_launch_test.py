@@ -194,6 +194,10 @@ class Lines(unittest.TestCase):
         line = seen.line(4096)
         for part in ("block 1,234  at the tip", "peers 9+30", "finalized 1,200", "memory 4.0 GB"):
             self.assertIn(part, line)
+        for told in ("I\tready\tms=31", "H\t11880949\t0xab\tblock\tsafe=0xcd", "I\tanchor\tslot=11880864\troot=0xab\tvouched"):
+            seen.take("B\t" + told + "\n")
+        self.assertIn("slot 11,880,949", seen.line(0))
+        self.assertEqual((seen.head, seen.events[-1]), (1234, "beacon chain: starts at slot 11880864"))
         seen.take("T\thead=1234\ttime=5\tsafe=-\tfinalized=-\tpeers=9\tbeacon_peers=0\twaiting=0\tsyncing=0\n")
         self.assertIn("looking for beacon peers", seen.line(0))
         told = len(seen.events)

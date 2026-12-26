@@ -2,12 +2,23 @@
 
 Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## Memory safety: proved, for 88 of 96 crates
+## Memory safety: proved, for 101 of 109 crates
 - `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour in the portable build, whatever input it is given. Eight of the proved crates also hold code for one processor family that the verifier never reads (see the last section). One of them is `evm`.
-- That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; fuzzing (`tools/fuzz`) is what checks this.
+- That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; for the crates of the next section that is proved, for the others fuzzing (`tools/fuzz`) checks it.
 - Eight crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`, `forge`, `granary`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store, the state-root engine, the part of the JIT that runs compiled code and the heap, so the proofs do not cover how state is stored, nor anything the JIT's machine code does. Of `granary`, the heap, the verifier reads only the size classes: Rattle has another interface for allocators, so the rest is built by rustc alone.
 - `sys` proves its wrappers over `std::os::linux` with two `.antt` files (`crates/sys/proofs`).
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
+
+## No panic: begun, for 18 crates
+A crate whose root says `#![never_panics]` has a proof that no input makes it panic: no index out of bounds, no sum that overflows, no `unwrap` that fails, whatever bytes, numbers or sequences of calls it is given. `tools/never_panics.txt` lists them, and the gate fails if a crate loses the mark or its proof: `beaconjson`, `forkchoice`, `hashtree`, `hex`, `http`, `identify`, `inflate`, `json`, `jsonrpc`, `keyed`, `multiaddr`, `multistream`, `protobuf`, `rlp`, `sha256`, `snappy`, `types`, `yamux`. The crates that read bytes from strangers come first; the rest of them follow.
+
+What the mark does not say:
+- Memory. A process that runs out of it ends, so every length that comes from outside is limited in the code, and the fuzz targets have a limit of memory each.
+- That it ends. A few functions are `#[total]`, which includes it; the mark alone does not.
+- Functions that say themselves when they may panic. In these crates they are: `hashtree` with more than one thread, because the library's threads may refuse to start; `multiaddr`'s two ways to a peer id and `beaconjson`'s plan of the types at the start, which call crates without the mark; `keyed`'s adapter for the library's own map; and in `types`, what reads a field of a transaction through a span that does not lie in its bytes, which decoding never gives.
+- The processor-specific versions, and code outside the crates (`tools/node`).
+
+A crate that never panics may still give up. The consensus client meets a state that should not exist by starting its chain again from its own folder, not by ending the process ([CONSENSUS_CLIENT.md](CONSENSUS_CLIENT.md)).
 
 ## Functional correctness: begun
 A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 1,558 of 10,269 functions have a contract.
@@ -50,6 +61,7 @@ A contract beside a function (`ensures`, in files that end in `.rt`) says what t
 | `chainspec`: Denim's schedule | first block, times of blocks, calldata of BaseTime | vectors of Base | |
 | `chainspec`: Ethereum's networks (`ethereum.rt`) | for mainnet, Sepolia and Hoodi the fork and the blob parameters at every time are those of the schedule; for any configuration the fork is the last one reached and the parameters are those of the last entry reached | EIP-7569, EIP-7600, EIP-7607, EIP-7773, EIP-7840, EIP-7892; the tables in `specs/Ethereum.antt` are written by hand | chain ids, genesis hashes, the blocks of old forks |
 | `fastlz` | the length that the reference compressor gives, step for step with its hash table, for data of any size (modulo 2^32) | OP Stack specification, Fjord | |
+| `statetransition`: the arithmetic of the beacon state transition (`math.rt`) | the integer square root is the largest number whose square fits; the churn limit and the step of the exit and consolidation queues; base reward, reward and penalty of a flag, inactivity and slashing penalty; the band of the effective balance and where it moves; who is counted in an epoch; two thirds; the partner of an index in the shuffle, without overflow, and that any sequence of shuffle rounds can be taken back, so it is a permutation | consensus-specs v1.7.3: phase0, altair, electra and gloas `beacon-chain.md` | the passes over the state that call these functions; that the shuffle's loop is such a sequence of rounds, whose bits come from SHA-256; `shuffle_list` |
 | `l1fee`: fees | data fee, operator fee with its refund, and footprint of each fork, saturating at 256 bits; two L1 blocks that `same_fees` calls equal give every transaction the same fees | OP Stack specification | |
 | `l1fee`: L1 attributes | each field comes from its offset; any other selector or length is refused | OP Stack specification | |
 | `derive`: frames and channels | cutting L1 data into frames takes exactly the encodings of the format, and writing one reads back; the pruning of Holocene leaves only frames of channels that begin at zero and follow each other; a channel is ready exactly when it is closed and has every frame, and its data is theirs in order | OP Stack derivation specification, with Holocene | adding a frame may panic on a channel that the caller has corrupted; decompression |

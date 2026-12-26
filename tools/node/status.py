@@ -151,6 +151,7 @@ class EthereumStatus:
         self.stopping = False
         self.last_error = None
         self.events = []
+        self.slot = None
 
     def take(self, line):
         kind, parts = line[:2], line.rstrip("\n").split("\t")
@@ -166,6 +167,8 @@ class EthereumStatus:
         elif kind == "F\t":
             head = fields_of(line).get("head", "")
             self.head = int(head) if head.isdigit() else self.head
+        elif kind == "B\t":
+            self.beacon(parts[1:])
         elif kind == "I\t":
             if parts[1] == "ready":
                 self.events.append("state on disk is at block %s" % grouped(parts[2]))
@@ -176,6 +179,16 @@ class EthereumStatus:
                 self.events.append("light client: " + " ".join(parts[2:]))
             elif parts[1] == "stopping":
                 self.stopping = True
+
+    def beacon(self, parts):
+        if parts[0] == "H" and parts[1:2] and parts[1].isdigit():
+            self.slot = int(parts[1])
+        elif parts[:2] == ["I", "anchor"]:
+            self.events.append("beacon chain: starts at %s" % " ".join(parts[2:3]).replace("=", " "))
+        elif parts[:2] == ["I", "replayed"]:
+            self.events.append("beacon chain: %s from the own disk" % " ".join(parts[2:4]).replace("=", " "))
+        elif parts[:2] == ["W", "refused"]:
+            self.events.append("beacon chain: refused the block %s: %s" % (parts[2], " ".join(parts[3:])))
 
     def line(self, resident_mb):
         clock, fields = time.strftime("%H:%M:%S"), self.fields
@@ -197,6 +210,8 @@ class EthereumStatus:
             text += "  peers %s+%s" % (fields.get("peers", "0"), fields.get("beacon_peers", "0"))
             if fields.get("finalized", "-").isdigit():
                 text += "  finalized %s" % grouped(fields["finalized"])
+        if self.slot is not None:
+            text += "  slot %s" % grouped(self.slot)
         if resident_mb:
             text += "  memory %.1f GB" % (resident_mb / 1024)
         return text

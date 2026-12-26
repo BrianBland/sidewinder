@@ -1,6 +1,8 @@
+mod api;
 #[path = "../../crates/bal/src/vectors.rs"]
 mod bal_vectors;
 mod beacon;
+mod beaconnode;
 #[path = "../../crates/beacon/src/vectors.rs"]
 mod beacon_vectors;
 mod blocks;
@@ -8,6 +10,7 @@ mod building;
 mod chain;
 mod compiled;
 mod eth;
+mod gossip;
 #[path = "../../crates/kzg/src/vectors.rs"]
 mod kzg_vectors;
 mod l1;
@@ -18,6 +21,9 @@ mod peers;
 mod serve;
 #[path = "../ethbuild/stage.rs"]
 mod stage;
+#[allow(dead_code)]
+#[path = "../../crates/tls/src/vectors.rs"]
+mod tls_vectors;
 mod traces;
 mod world;
 
@@ -60,6 +66,8 @@ static TARGETS: &[Target] = &[
     Target { max_len: 1536, peak_bytes: 8 * MIB, ..bytes("peer-desk", peers::peer_desk, peers::peer_desk_seeds) },
     Target { max_len: 4096, peak_bytes: 8 * MIB, ..bytes("packed-frames", peers::packed_frames, peers::packed_seeds) },
     Target { words: serve::WORDS, ..bytes("http", serve::http_connection, serve::http_seeds) },
+    Target { words: serve::WORDS, ..bytes("download", serve::downloads, serve::download_seeds) },
+    bytes("tls", serve::tls_server, serve::tls_seeds),
     Target { words: serve::WORDS, ..bytes("ws-frame", serve::ws_frames, serve::ws_seeds) },
     Target { words: serve::WORDS, max_len: 16384, ..bytes("rpc-body", serve::rpc_body, serve::rpc_seeds) },
     Target { words: serve::WORDS, ..bytes("json", serve::json_document, serve::rpc_seeds) },
@@ -85,6 +93,11 @@ static TARGETS: &[Target] = &[
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("light-client", beacon::light_client, beacon::light_client_seeds) },
     Target { max_len: 65536, peak_bytes: 32 * MIB, cpu_ms: 500, ..bytes("beacon-wire", beacon::beacon_wire, beacon::beacon_wire_seeds) },
     Target { max_len: 65536, peak_bytes: 128 * MIB, cpu_ms: 2500, ..bytes("columns", beacon::data_columns, beacon::column_seeds) },
+    Target { words: api::WORDS, max_len: 8192, ..bytes("beacon-api-request", api::requests, api::request_seeds) },
+    Target { words: api::WORDS, max_len: 131072, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("beacon-api-json", api::json_forms, api::json_seeds) },
+    Target { max_len: 8192, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("gossip-rules", gossip::gossip_rules, gossip::gossip_rules_seeds) },
+    Target { max_len: 16384, peak_bytes: 32 * MIB, cpu_ms: 500, ..bytes("beacon-requests", beaconnode::beacon_requests, beaconnode::beacon_request_seeds) },
+    Target { max_len: 1024, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("range-sync", beaconnode::range_sync, beaconnode::range_sync_seeds) },
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("access-list", 4, eth::access_list, eth::access_list_seeds) },
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("ethereum-block", 1, eth::eth_block, eth::eth_block_seeds) },
     Target { words: world::WORDS, max_len: 8192, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("ethereum-blocks", eth::eth_blocks, eth::eth_blocks_seeds) },

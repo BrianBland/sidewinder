@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "beaconstore",
+    deps = [
+        "@rattle//library/std",
+        "//crates/keyed",
+        "//crates/ledger",
+        "//crates/sys",
+    ],
+)
+
+rattle_test(
+    name = "beaconstore_test",
+    size = "small",
+    crate = ":beaconstore",
+)

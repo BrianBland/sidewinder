@@ -62,6 +62,8 @@ Details: [STORE.md](STORE.md).
 - Consensus layer (`clnet`): discv5, noise, yamux, gossipsub. Execution layer (`elnet`): discv4, RLPx, eth/68 and 69.
 - Both run against Base mainnet and Base Sepolia.
 - A light client of Ethereum's beacon chain (`beacon`, `lightclient`) follows Ethereum mainnet, Sepolia and Hoodi from a checkpoint and fetches blobs from the data columns of its peers, without a beacon node ([BEACON.md](BEACON.md)). The Ethereum node uses it to know which chain to follow.
+- The network side of a full beacon node (`beaconnet`, `beaconwire`): gossip on every topic with size limits and held verdicts, all requests asked and answered within their limits, range sync from several peers.
+- With `--consensus full` the Ethereum node is its own consensus client: it keeps the beacon state, imports every beacon block and chooses the head itself ([CONSENSUS_CLIENT.md](CONSENSUS_CLIENT.md)). New: it has synced Sepolia from nothing and followed it for hours, mainnet and Hoodi for two hours at a time. No validator duties.
 
 Details: [NET.md](NET.md).
 
@@ -73,9 +75,9 @@ Details: [NET.md](NET.md).
 
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
-- 88 of 96 crates are proved memory-safe ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 101 of 109 crates are proved memory-safe, and 18 of them never to panic ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
-- 51 fuzz targets with no open findings. Twenty-five bugs planted on purpose are all found; six were missed until the inputs were improved ([FUZZING.md](FUZZING.md)).
+- 58 fuzz targets with no open findings. Twenty-five bugs planted on purpose are all found; six were missed until the inputs were improved ([FUZZING.md](FUZZING.md)).
 
 ## Does not work yet
 

@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+use beacon::schema::Kind;
+use beacon::schema::Schema;
+use beacon::schema::TypeId;
+
+use crate::names::Form;
+use crate::write::offset_at;
+
+pub const NONE: usize = usize::MAX;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub name: &'static str,
+    pub key: Vec<u8>,
+    pub form: TypeId,
+    pub size: usize,
+    pub at: usize,
+    pub next: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Unknown,
+    Number(usize),
+    Wide(usize),
+    Flag,
+    Bytes(usize),
+    ByteList(u64),
+    Bits(usize),
+    BitList(u64),
+    Sequence { element: TypeId, size: usize, count: usize, limit: u64 },
+    Record { name: &'static str, fields: Vec<Field>, fixed: usize, size: usize },
+}
+
+pub struct Plan {
+    shapes: Vec<Shape>,
+    unknown: Shape,
+}
+
+fn form_of<'a>(forms: &'a [Form], name: &str, fields: usize) -> Option<&'a Form> {
+    let mut at: usize = 0;
+    while at < forms.len() {
+        if forms[at].name == name && forms[at].fields.len() == fields {
+            return Some(&forms[at]);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn key_of(name: &str) -> Vec<u8> {
+    let mut key: Vec<u8> = Vec::with_capacity(name.len() + 3);
+    key.push(b'"');
+    key.extend_from_slice(name.as_bytes());
+    key.push(b'"');
+    key.push(b':');
+    key
+}
+
+impl Plan {
+    pub fn new() -> Plan {
+        Plan { shapes: Vec::new(), unknown: Shape::Unknown }
+    }
+
+    pub fn shape(&self, id: TypeId) -> &Shape {
+        if id < self.shapes.len() { &self.shapes[id] } else { &self.unknown }
+    }
+
+    pub fn size(&self, id: TypeId) -> usize {
+        match self.shape(id) {
+            Shape::Number(width) => *width,
+            Shape::Wide(width) => *width,
+            Shape::Flag => 1,
+            Shape::Bytes(length) => *length,
+            Shape::Bits(count) => count.div_ceil(8),
+            Shape::Sequence { size, count, .. } => if *count == NONE { 0 } else { size.saturating_mul(*count) },
+            Shape::Record { size, .. } => *size,
+            _ => 0,
+        }
+    }
+
+    pub fn part<'a>(&self, id: TypeId, bytes: &'a [u8], name: &str) -> Option<(TypeId, &'a [u8])> {
+        let (fields, fixed) = match self.shape(id) {
+            Shape::Record { fields, fixed, .. } => (fields, *fixed),
+            _ => return None,
+        };
+        if bytes.len() < fixed {
+            return None;
+        }
+        let mut index: usize = 0;
+        while index < fields.len() {
+            let field = &fields[index];
+            if field.name == name {
+                if field.size != 0 {
+                    return match bytes.get(field.at..field.at.wrapping_add(field.size)) {
+                        Some(part) => Some((field.form, part)),
+                        None => None,
+                    };
+                }
+                let start = offset_at(bytes, field.at)?;
+                let end = if field.next == NONE { bytes.len() } else { offset_at(bytes, field.next)? };
+                if start < fixed || end < start || end > bytes.len() {
+                    return None;
+                }
+                return Some((field.form, &bytes[start..end]));
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn put(&mut self, id: TypeId, shape: Shape) {
+        while self.shapes.len() <= id {
+            self.shapes.push(Shape::Unknown);
+        }
+        self.shapes[id] = shape;
+    }
+
+    fn record(&mut self, schema: &Schema, id: TypeId, parts: &[TypeId], name: &str, forms: &[Form]) -> bool
+        panics_only_if { ⊤ }
+    {
+        let form = match form_of(forms, name, parts.len()) {
+            Some(form) => form,
+            None => return false,
+        };
+        let mut fields: Vec<Field> = Vec::with_capacity(parts.len());
+        let mut at: usize = 0;
+        let mut whole = true;
+        let mut index: usize = 0;
+        while index < parts.len() {
+            let (label, inner) = match form.fields.get(index) {
+                Some(pair) => *pair,
+                None => return false,
+            };
+            if parts[index] >= id || !self.cover(schema, parts[index], inner, forms) {
+                return false;
+            }
+            let size = schema.fixed_size(parts[index]).unwrap_or(0);
+            fields.push(Field { name: label, key: key_of(label), form: parts[index], size: size, at: at, next: NONE });
+            whole = whole && size != 0;
+            at = match at.checked_add(if size == 0 { 4 } else { size }) {
+                Some(at) => at,
+                None => return false,
+            };
+            index += 1;
+        }
+        let mut later = NONE;
+        index = fields.len();
+        while index > 0 {
+            index -= 1;
+            if let Some(field) = fields.get_mut(index) {
+                if field.size == 0 {
+                    field.next = later;
+                    later = field.at;
+                }
+            }
+        }
+        self.put(id, Shape::Record { name: form.name, fields: fields, fixed: at, size: if whole { at } else { 0 } });
+        true
+    }
+
+    pub fn cover(&mut self, schema: &Schema, id: TypeId, name: &str, forms: &[Form]) -> bool
+        panics_only_if { ⊤ }
+    {
+        match self.shape(id) {
+            Shape::Unknown => {}
+            Shape::Record { name: held, .. } => return *held == name,
+            _ => return true,
+        }
+        let shape = match schema.kind(id) {
+            Kind::Uint(width) => match *width {
+                1 | 2 | 4 | 8 => Shape::Number(*width),
+                16 | 32 => Shape::Wide(*width),
+                _ => return false,
+            },
+            Kind::Bool => Shape::Flag,
+            Kind::Bytes(length) => Shape::Bytes(*length),
+            Kind::ByteList(limit) => Shape::ByteList(*limit),
+            Kind::ProgressiveBytes(limit) => Shape::ByteList(*limit),
+            Kind::BitVector(count) => Shape::Bits(*count),
+            Kind::BitList(limit) => Shape::BitList(*limit),
+            Kind::ProgressiveBitList(limit) => Shape::BitList(*limit),
+            Kind::Vector(element, count) => {
+                let (element, count) = (*element, *count);
+                if element >= id || !self.cover(schema, element, name, forms) {
+                    return false;
+                }
+                Shape::Sequence { element: element, size: schema.fixed_size(element).unwrap_or(0), count: count, limit: count as u64 }
+            }
+            Kind::List(element, limit) => {
+                let (element, limit) = (*element, *limit);
+                if element >= id || !self.cover(schema, element, name, forms) {
+                    return false;
+                }
+                Shape::Sequence { element: element, size: schema.fixed_size(element).unwrap_or(0), count: NONE, limit: limit }
+            }
+            Kind::ProgressiveList(element, limit) => {
+                let (element, limit) = (*element, *limit);
+                if element >= id || !self.cover(schema, element, name, forms) {
+                    return false;
+                }
+                Shape::Sequence { element: element, size: schema.fixed_size(element).unwrap_or(0), count: NONE, limit: limit }
+            }
+            Kind::Container(parts) => {
+                let parts = parts.clone();
+                return self.record(schema, id, parts.as_slice(), name, forms);
+            }
+            Kind::ProgressiveContainer(parts) => {
+                let parts = parts.clone();
+                return self.record(schema, id, parts.as_slice(), name, forms);
+            }
+        };
+        self.put(id, shape);
+        true
+    }
+}

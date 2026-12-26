@@ -1,0 +1,515 @@
+#![dialect(Rust)]
+use std::sync::Arc;
+
+use beaconstate::BeaconState;
+use beaconstate::Preset;
+use forkchoice::Balances;
+use forkchoice::Checkpoint;
+use gossiprules::chain::After;
+use gossiprules::chain::Bid;
+use gossiprules::chain::BuilderFacts;
+use gossiprules::chain::Payload;
+use gossiprules::chain::Status;
+use gossiprules::epochs::Committees;
+use keyed::HashMap;
+use statetransition::Refusal;
+use statetransition::access;
+
+use crate::Root;
+use crate::asked::Envelope;
+
+const MOST_BALANCES: usize = 12;
+const MOST_COMMITTEES: usize = 12;
+const MOST_FAILED: usize = 1_024;
+const PINNED: usize = 2;
+
+pub struct Record {
+    pub slot: u64,
+    pub parent: Root,
+    pub hash: Root,
+    pub parent_hash: Root,
+    pub decisions: [Root; 3],
+    pub slashed: Vec<u32>,
+    pub status: Status,
+    pub payload: Payload,
+    pub offer: Option<Offer>,
+}
+
+pub struct Offer {
+    pub bid: Bid,
+    pub after: After,
+    pub commitments: Vec<u8>,
+    pub payload_gas_limit: Option<u64>,
+    pub exits: Option<Vec<u8>>,
+    pub payload_seen: bool,
+    pub builder: Option<BuilderFacts>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeadFacts {
+    pub slot: u64,
+    pub late: bool,
+    pub twice: bool,
+    pub full: bool,
+    pub full_next: bool,
+}
+
+pub struct Facts {
+    slots_per_epoch: u64,
+    records: HashMap<Root, Record>,
+    failed: Vec<Root>,
+    balances: Vec<(Checkpoint, Balances)>,
+    committees: Vec<Arc<Committees>>,
+    pub wanted: Option<Checkpoint>,
+    pub wanted_committees: Option<(Root, u64)>,
+    pub pinned: [Checkpoint; PINNED],
+    pub finalized: Checkpoint,
+    pub head: Root,
+    pub head_facts: HeadFacts,
+    ghost spans: { 0 < slots_per_epoch },
+}
+
+fn first_slot(slots_per_epoch: u64, epoch: u64) -> u64 {
+    epoch.saturating_mul(slots_per_epoch)
+}
+
+fn decision_slot(slots_per_epoch: u64, epoch: u64) -> u64 {
+    first_slot(slots_per_epoch, epoch.saturating_sub(1)).saturating_sub(1)
+}
+
+pub fn decisions_of(preset: &Preset, state: &BeaconState, epoch: u64, own: &Root) -> Result<[Root; 3], Refusal> {
+    let mut found = [*own; 3];
+    let mut at: usize = 0;
+    while at < 3 {
+        let slot = decision_slot(preset.slots_per_epoch, epoch.saturating_add(at as u64).saturating_sub(1));
+        if slot < access::slot(state) {
+            found[at] = access::block_root_at_slot(preset, state, slot)?;
+        }
+        at += 1;
+    }
+    Ok(found)
+}
+
+pub fn balances_of(preset: &Preset, state: &BeaconState, epoch: u64) -> Balances {
+    let effective = state.effective_balances();
+    let slashed = state.slashed();
+    Balances::filled(preset.effective_balance_increment, effective.len(), |index: usize| match (effective.get(index), slashed.get(index)) {
+        (Some(balance), Some(mark)) => (*balance, access::is_active(state, index, epoch), *mark != 0),
+        _ => (0, false, false),
+    })
+}
+
+impl Facts {
+    pub fn new(slots_per_epoch: u64, finalized: Checkpoint) -> Facts {
+        Facts {
+            slots_per_epoch: if slots_per_epoch == 0 { 1 } else { slots_per_epoch },
+            records: HashMap::default(),
+            failed: Vec::new(),
+            balances: Vec::new(),
+            committees: Vec::new(),
+            wanted: None,
+            wanted_committees: None,
+            pinned: [finalized; PINNED],
+            finalized: finalized,
+            head: finalized.root,
+            head_facts: HeadFacts::default(),
+        }
+    }
+
+    pub fn epoch_of(&self, slot: u64) -> u64 {
+        slot / self.slots_per_epoch
+    }
+
+    pub fn first_slot(&self, epoch: u64) -> u64 {
+        first_slot(self.slots_per_epoch, epoch)
+    }
+
+    pub fn decision_slot(&self, epoch: u64) -> u64 {
+        decision_slot(self.slots_per_epoch, epoch)
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn find(&self, root: &Root) -> Option<&Record> {
+        self.records.get(root)
+    }
+
+    pub fn put(&mut self, root: Root, record: Record) {
+        self.records.insert(root, record);
+    }
+
+    pub fn has_failed(&self, root: &Root) -> bool {
+        self.failed.contains(root)
+    }
+
+    pub fn fail(&mut self, root: &Root) {
+        self.records.remove(root);
+        if !self.has_failed(root) {
+            if self.failed.len() >= MOST_FAILED {
+                self.failed.remove(0);
+            }
+            self.failed.push(*root);
+        }
+    }
+
+    pub fn imported(&mut self, root: &Root) {
+        if let Some(record) = self.records.get_mut(root) {
+            record.status = Status::Imported;
+        }
+    }
+
+    pub fn valid_from(&mut self, root: &Root) {
+        let mut at = *root;
+        let mut proved = match self.records.get(root) {
+            Some(record) => record.hash,
+            None => return,
+        };
+        while let Some(record) = self.records.get_mut(&at) {
+            if record.hash == proved {
+                if record.payload == Payload::Valid {
+                    return;
+                }
+                record.payload = Payload::Valid;
+                proved = record.parent_hash;
+            }
+            at = record.parent;
+        }
+    }
+
+    pub fn invalid(&mut self, root: &Root) {
+        if let Some(record) = self.records.get_mut(root) {
+            record.payload = Payload::Invalidated;
+        }
+    }
+
+    fn offer_of(&self, root: &Root) -> Option<&Offer> {
+        match self.records.get(root) {
+            Some(record) => match &record.offer {
+                Some(offer) => Some(offer),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn payload_came(&mut self, root: &Root, sent: Option<&Envelope>) {
+        if let Some(record) = self.records.get_mut(root) {
+            if let Some(offer) = &mut record.offer {
+                offer.payload_seen = true;
+                if let Some(envelope) = sent {
+                    offer.payload_gas_limit = Some(envelope.gas_limit);
+                    offer.exits = Some(envelope.exits.clone());
+                }
+            }
+        }
+    }
+
+    pub fn with_hash(&self, hash: &Root) -> Vec<Root> {
+        let mut found: Vec<Root> = Vec::new();
+        for (root, record) in self.records.iter() {
+            if record.hash == *hash {
+                found.push(*root);
+            }
+        }
+        found
+    }
+
+    pub fn dropped<F: Fn(&Root) -> bool>(&mut self, held: F) -> Vec<(u64, Root)> {
+        let mut gone: Vec<(u64, Root)> = Vec::new();
+        for (root, record) in self.records.iter() {
+            if record.status == Status::Imported && !held(root) {
+                gone.push((record.slot, *root));
+            }
+        }
+        for (_, root) in gone.iter() {
+            self.records.remove(root);
+        }
+        gone
+    }
+
+    pub fn forget(&mut self, root: &Root) {
+        self.records.remove(root);
+    }
+
+    pub fn holds_balances(&self, checkpoint: &Checkpoint) -> bool {
+        self.place_of(checkpoint).is_some()
+    }
+
+    fn place_of(&self, checkpoint: &Checkpoint) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.balances }
+    {
+        let mut at: usize = 0;
+        while at < self.balances.len() {
+            if self.balances[at].0 == *checkpoint {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn loose(&self) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.balances }
+    {
+        let mut at: usize = 0;
+        while at < self.balances.len() {
+            if at + 1 == self.balances.len() || !self.pinned.contains(&self.balances[at].0) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    pub fn put_balances(&mut self, checkpoint: Checkpoint, balances: Balances) {
+        if let Some(at) = self.place_of(&checkpoint) {
+            self.balances.remove(at);
+        }
+        if self.balances.len() >= MOST_BALANCES {
+            if let Some(at) = self.loose() {
+                self.balances.remove(at);
+            }
+        }
+        self.balances.push((checkpoint, balances));
+    }
+
+    pub fn copy_balances(&mut self, from: &Checkpoint, to: Checkpoint) -> bool {
+        let copy = match self.place_of(from) {
+            Some(at) => self.balances[at].1.clone(),
+            None => return false,
+        };
+        self.put_balances(to, copy);
+        true
+    }
+
+    pub fn put_committees(&mut self, made: &[Arc<Committees>]) {
+        let mut at: usize = 0;
+        while at < made.len() {
+            let mut held = false;
+            let mut place: usize = 0;
+            while place < self.committees.len() {
+                if self.committees[place].epoch == made[at].epoch && self.committees[place].decision == made[at].decision {
+                    self.committees[place] = made[at].clone();
+                    held = true;
+                }
+                place += 1;
+            }
+            if !held {
+                if self.committees.len() >= MOST_COMMITTEES {
+                    self.committees.remove(0);
+                }
+                self.committees.push(made[at].clone());
+            }
+            at += 1;
+        }
+    }
+
+    pub fn committees_of(&self, root: &Root, epoch: u64) -> Option<&Arc<Committees>> {
+        let decision = gossiprules::Chain::decision(self, root, self.decision_slot(epoch));
+        let mut at: usize = 0;
+        while at < self.committees.len() {
+            if self.committees[at].epoch == epoch && self.committees[at].decision == decision {
+                return Some(&self.committees[at]);
+            }
+            at += 1;
+        }
+        None
+    }
+
+    pub fn slashed_before(&self, parent: &Root, epoch: u64) -> Vec<u32> {
+        match self.records.get(parent) {
+            Some(record) => if self.epoch_of(record.slot) == epoch { record.slashed.clone() } else { Vec::new() },
+            None => Vec::new(),
+        }
+    }
+}
+
+impl gossiprules::Chain for Facts {
+    fn status(&self, root: &Root) -> Status {
+        match self.records.get(root) {
+            Some(record) => record.status,
+            None => if self.has_failed(root) { Status::Failed } else { Status::Unknown },
+        }
+    }
+
+    fn slot(&self, root: &Root) -> Option<u64> {
+        match self.records.get(root) {
+            Some(record) => Some(record.slot),
+            None => None,
+        }
+    }
+
+    fn parent(&self, root: &Root) -> Option<Root> {
+        match self.records.get(root) {
+            Some(record) => Some(record.parent),
+            None => None,
+        }
+    }
+
+    fn payload(&self, root: &Root) -> Payload {
+        match self.records.get(root) {
+            Some(record) => record.payload,
+            None => Payload::NotValidated,
+        }
+    }
+
+    fn payload_seen(&self, root: &Root) -> bool {
+        match self.offer_of(root) {
+            Some(offer) => offer.payload_seen,
+            None => false,
+        }
+    }
+
+    fn bid(&self, root: &Root) -> Option<Bid> {
+        Some(self.offer_of(root)?.bid)
+    }
+
+    fn commitments(&self, root: &Root) -> Option<&[u8]> {
+        Some(self.offer_of(root)?.commitments.as_slice())
+    }
+
+    fn after(&self, root: &Root) -> Option<After> {
+        Some(self.offer_of(root)?.after)
+    }
+
+    fn child_after(&self, root: &Root, slot: u64) -> bool {
+        for (_, record) in self.records.iter() {
+            if record.parent == *root && record.slot > slot {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn payload_gas_limit_before(&self, root: &Root) -> Option<u64> {
+        let mut at = *root;
+        let mut steps: usize = 0;
+        while steps < self.records.len() {
+            let record = self.records.get(&at)?;
+            let parent = self.records.get(&record.parent)?;
+            if record.parent_hash == parent.hash {
+                return match &parent.offer {
+                    Some(offer) => offer.payload_gas_limit,
+                    None => None,
+                };
+            }
+            at = record.parent;
+            steps += 1;
+        }
+        None
+    }
+
+    fn builder_exits(&self, root: &Root) -> Option<&[u8]> {
+        match &self.offer_of(root)?.exits {
+            Some(exits) => Some(exits.as_slice()),
+            None => None,
+        }
+    }
+
+    fn head_late(&self) -> bool {
+        self.head_facts.late
+    }
+
+    fn head_equivocation(&self) -> bool {
+        self.head_facts.twice
+    }
+
+    fn head_builds_on_full(&self, slot: u64) -> bool {
+        if slot > 0 && slot - 1 == self.head_facts.slot { self.head_facts.full_next } else { self.head_facts.full }
+    }
+
+    fn ancestor(&self, root: &Root, slot: u64) -> Option<Root> {
+        let mut at = *root;
+        let mut steps: usize = 0;
+        while steps < self.records.len() {
+            let record = self.records.get(&at)?;
+            if record.slot <= slot {
+                return Some(at);
+            }
+            at = record.parent;
+            steps += 1;
+        }
+        None
+    }
+
+    fn decision(&self, root: &Root, slot: u64) -> Root {
+        let record = match self.records.get(root) {
+            Some(record) => record,
+            None => return *root,
+        };
+        if record.slot <= slot {
+            return *root;
+        }
+        let epoch = self.epoch_of(record.slot);
+        let mut at: usize = 0;
+        while at < 3 {
+            if self.decision_slot(epoch.saturating_add(at as u64).saturating_sub(1)) == slot {
+                return record.decisions[at];
+            }
+            at += 1;
+        }
+        match gossiprules::Chain::ancestor(self, root, slot) {
+            Some(found) => found,
+            None => [0u8; 32],
+        }
+    }
+
+    fn finalized(&self) -> (u64, Root) {
+        (self.finalized.epoch, self.finalized.root)
+    }
+
+    fn head(&self) -> Root {
+        self.head
+    }
+}
+
+impl forkchoice::Chain for Facts {
+    fn balances(&mut self, checkpoint: &Checkpoint) -> Option<Balances> {
+        match self.place_of(checkpoint) {
+            Some(at) => Some(self.balances[at].1.clone()),
+            None => {
+                self.wanted = Some(*checkpoint);
+                None
+            }
+        }
+    }
+
+    fn committees(&mut self, state: &Root, slot: u64, members: &mut Vec<u32>) -> bool {
+        let epoch = self.epoch_of(slot);
+        let into = slot % self.slots_per_epoch;
+        match self.committees_of(state, epoch) {
+            Some(found) => {
+                let per_slot = found.per_slot();
+                let mut index: u64 = 0;
+                while index < per_slot {
+                    match found.committee(self.slots_per_epoch, into, index) {
+                        Some(part) => members.extend_from_slice(part),
+                        None => return false,
+                    }
+                    index += 1;
+                }
+                true
+            }
+            None => {
+                self.wanted_committees = Some((*state, slot));
+                false
+            }
+        }
+    }
+
+    fn slashed_since_epoch_start(&mut self, state: &Root, slashed: &mut Vec<u32>) -> bool {
+        match self.records.get(state) {
+            Some(record) => {
+                slashed.extend_from_slice(record.slashed.as_slice());
+                true
+            }
+            None => false,
+        }
+    }
+}

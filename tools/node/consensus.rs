@@ -19,6 +19,7 @@ pub struct Consensus {
 
 pub enum Sight {
     Head(HeadEvent),
+    Chosen { head: B256, safe: B256, finalized: B256 },
     Peers(usize),
     Contradiction,
 }

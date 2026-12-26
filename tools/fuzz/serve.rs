@@ -265,6 +265,80 @@ pub fn http_connection(input: &[u8]) -> u64 {
     digest.finish()
 }
 
+fn download(data: &[u8], at_once: usize, most: usize) -> (Result<(), http::Error>, Option<u16>, bool, Vec<u8>) {
+    let mut download = http::Download::new(http::Limits { max_body_bytes: most, ..http::DEFAULT_LIMITS });
+    let mut body = Vec::new();
+    for part in data.chunks(at_once) {
+        if let Err(fault) = download.receive(part, &mut body) {
+            return (Err(fault), None, false, Vec::new());
+        }
+    }
+    (Ok(()), download.status(), download.is_done(), body)
+}
+
+pub fn downloads(input: &[u8]) -> u64 {
+    let Some((kind, data)) = input.split_first() else { return 0 };
+    let most = if kind & 1 == 0 { 1 << 20 } else { 40 };
+    let whole = download(data, usize::MAX, most);
+    assert!(whole == download(data, 1 + (*kind as usize >> 1), most) && whole.3.len() <= most.min(data.len()));
+    if let Ok(Some(response)) = http::parse_response(data, &http::DEFAULT_LIMITS) {
+        if response.status >= 200 && response.body.len() <= most {
+            assert!(whole.0.is_ok() && whole.2 && whole.3 == response.body.of(data) && whole.1 == Some(response.status));
+        }
+    }
+    let mut digest = Digest::new();
+    digest.word(whole.0.is_ok() as u64 | (whole.2 as u64) << 1 | (whole.1.unwrap_or(0) as u64) << 2);
+    digest.bytes(&whole.3);
+    digest.finish()
+}
+
+pub fn download_seeds() -> Vec<Vec<u8>> {
+    let mut seeds: Vec<Vec<u8>> = [
+        b"\x04HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;a=b\r\nWiki\r\n5\r\npedia\r\n0\r\nA: b\r\n\r\n".as_slice(),
+        b"\x0bHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nWikipedia",
+        b"\x08HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nuntil the end",
+        b"\x02HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n",
+    ]
+    .iter()
+    .map(|seed| seed.to_vec())
+    .collect();
+    seeds.push([b"\x81HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), b"1\r\nx\r\n".repeat(39), b"0\r\n\r\n".to_vec()].concat());
+    seeds
+}
+
+fn hear(data: &[u8], at_once: usize) -> (Result<(), tls::Error>, Vec<u8>, Vec<u8>) {
+    let mut client = tls::Client::without_identity_check(b"localhost", &[1; 32], &[2; 32], &[3; 32]);
+    client.send(b"GET / HTTP/1.1\r\n\r\n");
+    let (mut plain, mut outcome) = (Vec::new(), Ok(()));
+    for part in data.chunks(at_once) {
+        outcome = client.receive(part, &mut plain);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    (outcome, plain, client.take_output())
+}
+
+pub fn tls_server(input: &[u8]) -> u64 {
+    let Some((cut, data)) = input.split_first() else { return 0 };
+    let whole = hear(data, usize::MAX);
+    assert!(whole == hear(data, 1 + *cut as usize));
+    let mut digest = Digest::new();
+    digest.word(whole.0.is_ok() as u64);
+    digest.bytes(&whole.1);
+    digest.bytes(&whole.2);
+    digest.finish()
+}
+
+pub fn tls_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for recorded in [crate::tls_vectors::OPENSSL_CHACHA_WITH_NEW_KEYS.as_slice(), &crate::tls_vectors::OPENSSL_AES_WITH_REQUEST] {
+        seeds.push([&[60], recorded].concat());
+        seeds.push([&[9], &recorded[..133]].concat());
+    }
+    seeds
+}
+
 pub fn ws_frames(input: &[u8]) -> u64 {
     let Some((kind, data)) = input.split_first() else { return 0 };
     let mut digest = Digest::new();

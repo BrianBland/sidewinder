@@ -84,6 +84,16 @@ scrape_configs:
 | `sidewinder_proof_history_gaps_total` | counter | gaps | times its window was cut short, as for the state |
 | `sidewinder_pool_transactions` | gauge | transactions | transactions waiting in the pool |
 | `sidewinder_payloads_built_total` | counter | payloads | payloads built, Engine API mode only. Improving a payload already built does not count |
+| `sidewinder_beacon_slot{of}` | gauge | slot | the beacon chain with `--consensus full`, as all `sidewinder_beacon_*`: the slot of the `clock`, of the `head`, the first slot of the `justified` and of the `finalized` epoch |
+| `sidewinder_beacon_head_optimistic` | gauge | 0 or 1 | 1 while the head's payload has not been executed yet |
+| `sidewinder_beacon_peers` | gauge | peers | connected peers of the consensus client |
+| `sidewinder_beacon_block_import_seconds` | histogram | seconds | state transition, signatures and fork choice of one beacon block |
+| `sidewinder_beacon_block_delay_seconds` | histogram | seconds | from the start of the slot to the import, for blocks imported within their slot |
+| `sidewinder_beacon_blocks_refused_total` | counter | blocks | blocks that break the rules |
+| `sidewinder_beacon_reorgs_total` | counter | reorgs | times the head moved to another branch |
+| `sidewinder_beacon_messages_received_total{topic}` | counter | messages | gossip, each message once |
+| `sidewinder_beacon_requests_sent_total`, `sidewinder_beacon_requests_failed_total` | counter | requests | what this node asked beacon peers, and what brought no usable answer |
+| `sidewinder_beacon_requests_answered_total`, `sidewinder_beacon_served_bytes_total` | counter | requests, bytes | what beacon peers asked of this node, and what was sent to them |
 | `sidewinder_process_resident_memory_bytes` | gauge | bytes | resident memory, read from `/proc` when scraped |
 | `sidewinder_process_swapped_memory_bytes` | gauge | bytes | memory the system has moved to swap; anything but a few megabytes makes blocks slower ([NODE.md](NODE.md), "Swap") |
 | `sidewinder_heap_small_bytes` | gauge | bytes | what the heap has set aside for blocks up to 32 KiB; it stays with the process |

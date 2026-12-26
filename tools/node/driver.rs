@@ -15,7 +15,30 @@ macro_rules! eprintln {
 
 mod aides;
 mod block_fetch;
+#[macro_use]
+mod beacon_say;
 mod beacon_api;
+mod beacon_chain;
+mod beacon_checks;
+mod beacon_blobs;
+mod beacon_door;
+mod beacon_events;
+mod beacon_exec;
+mod beacon_full;
+mod beacon_http;
+mod beacon_metrics;
+mod beacon_net;
+mod beacon_node;
+mod beacon_pool;
+mod beacon_routes;
+mod beacon_serve;
+mod beacon_spec;
+mod beacon_states;
+#[cfg(test)]
+mod beacon_tests;
+mod beacon_view;
+mod checkpoint;
+mod fetch;
 mod blobs;
 mod chain;
 mod fees;
@@ -1880,6 +1903,9 @@ fn main() {
     halt::install();
     if std::env::args().nth(1).as_deref() == Some("ethereum") {
         return ethereum::main(std::env::args().skip(2).collect());
+    }
+    if std::env::args().nth(1).as_deref() == Some("consensus") {
+        return beacon_node::main(std::env::args().skip(2).collect());
     }
     #[cfg(engine_fixtures)]
     if std::env::args().nth(1).as_deref() == Some("engine_fixtures") {

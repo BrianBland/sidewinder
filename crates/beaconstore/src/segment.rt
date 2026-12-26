@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+use ledger::Error;
+use ledger::bytes::fold;
+use ledger::bytes::sum;
+use ledger::file::File;
+use ledger::file::named;
+use ledger::file::open;
+use sys::numbers::AT_FDCWD;
+use sys::numbers::O_CREAT;
+use sys::numbers::O_RDONLY;
+use sys::numbers::O_RDWR;
+
+use crate::entry::ENTRY;
+use crate::entry::Entry;
+use crate::entry::Kind;
+use crate::entry::Mark;
+use crate::store::Place;
+
+const DATA: &[u8] = b".data";
+pub const INDEX: &[u8] = b".index";
+const LOAD: usize = 1 << 18;
+
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub entry: Entry,
+    pub dead: bool,
+}
+
+pub struct Segment {
+    pub seq: u64,
+    pub rows: Vec<Row>,
+    pub end: u64,
+    seed: u64,
+    data: Option<File>,
+    index: Option<File>,
+    dirty: bool,
+    stale: bool,
+}
+
+fn seed_of(chain: u64, seq: u64) -> u64 {
+    fold(chain ^ 0xa076_1d64_78bd_642f, seq.wrapping_add(1).wrapping_mul(0xe703_7ed1_a0b4_28db))
+}
+
+pub struct Reader {
+    prefix: Vec<u8>,
+    chain: u64,
+    open: Option<(u64, File)>,
+}
+
+impl Reader {
+    pub fn new(prefix: &[u8], chain: u64) -> Reader {
+        let mut held: Vec<u8> = Vec::with_capacity(prefix.len());
+        held.extend_from_slice(prefix);
+        Reader { prefix: held, chain: chain, open: None }
+    }
+
+    pub fn read(&mut self, place: &Place, out: &mut Vec<u8>) -> Result<bool, Error> {
+        let ready = match &self.open {
+            Some((seq, _)) => *seq == place.file,
+            None => false,
+        };
+        if !ready {
+            self.open = Some((place.file, open(named(self.prefix.as_slice(), place.file, DATA).as_slice(), O_RDONLY)?));
+        }
+        out.clear();
+        out.resize(place.len, 0);
+        let read = match &self.open {
+            Some((_, data)) => data.read_some(out.as_mut_slice(), place.offset)?,
+            None => 0,
+        };
+        Ok(read == out.len() && sum(seed_of(self.chain, place.file) ^ place.offset, out.as_slice()) == place.sum)
+    }
+}
+
+fn stored(prefix: &[u8], seq: u64, rows: &[Entry]) -> usize
+    ensures { result ≤ length rows.now }
+{
+    let data = open(named(prefix, seq, DATA).as_slice(), O_RDONLY);
+    let mut whole = rows.len();
+    let mut at = rows.len();
+    while at > 0 {
+        at -= 1;
+        if rows[at].len == 0 {
+            continue;
+        }
+        let last = rows[at].at.saturating_add(rows[at].len as u64 - 1);
+        let mut byte = [0u8; 1];
+        let there = match &data {
+            Ok(data) => data.read_some(&mut byte, last) == Ok(1),
+            Err(_) => false,
+        };
+        if there {
+            break;
+        }
+        whole = at;
+    }
+    whole
+}
+
+fn load(file: &File) -> Result<Vec<u8>, Error> {
+    let mut all: Vec<u8> = Vec::new();
+    let mut piece = vec![0u8; LOAD];
+    loop {
+        let got = file.read_some(piece.as_mut_slice(), all.len() as u64)?;
+        match piece.get(..got) {
+            Some(read) => all.extend_from_slice(read),
+            None => return Err(Error::Damaged),
+        }
+        if got < LOAD {
+            return Ok(all);
+        }
+    }
+}
+
+impl Segment {
+    pub fn new(chain: u64, seq: u64) -> Segment {
+        Segment { seq: seq, rows: Vec::new(), end: 0, seed: seed_of(chain, seq), data: None, index: None, dirty: false, stale: false }
+    }
+
+    pub fn read(prefix: &[u8], chain: u64, seq: u64) -> Result<Segment, Error> {
+        let mut segment = Segment::new(chain, seq);
+        let bytes = load(&open(named(prefix, seq, INDEX).as_slice(), O_RDONLY)?)?;
+        let mut rows: Vec<Entry> = Vec::new();
+        let mut at: usize = 0;
+        while bytes.len() - at >= ENTRY {
+            match Entry::read(&bytes[at..at + ENTRY], segment.place_seed(at as u64)) {
+                Some(entry) => rows.push(entry),
+                None => break,
+            }
+            at += ENTRY;
+        }
+        let whole = stored(prefix, seq, rows.as_slice());
+        segment.stale = (whole as u64).saturating_mul(ENTRY as u64) < bytes.len() as u64;
+        at = 0;
+        while at < whole {
+            segment.note(rows[at]);
+            at += 1;
+        }
+        Ok(segment)
+    }
+
+    fn place_seed(&self, at: u64) -> u64 {
+        self.seed ^ at.wrapping_mul(0x9fb2_1c65_1e98_df25)
+    }
+
+    fn note(&mut self, entry: Entry) {
+        if entry.mark == Mark::Orphaned {
+            self.kill(&entry.root);
+        }
+        let end = entry.at.saturating_add(entry.len as u64);
+        if end > self.end {
+            self.end = end;
+        }
+        self.rows.push(Row { entry: entry, dead: entry.mark == Mark::Orphaned });
+    }
+
+    fn kill(&mut self, root: &[u8; 32]) -> bool {
+        let mut found = false;
+        let mut at: usize = 0;
+        while at < self.rows.len() {
+            if self.rows[at].entry.root == *root && !self.rows[at].dead {
+                self.rows[at].dead = true;
+                found = true;
+            }
+            at += 1;
+        }
+        found
+    }
+
+    pub fn holds(&self, root: &[u8; 32]) -> bool {
+        let mut found = false;
+        let mut at: usize = 0;
+        while at < self.rows.len() {
+            found = found || (self.rows[at].entry.root == *root && !self.rows[at].dead);
+            at += 1;
+        }
+        found
+    }
+
+    pub fn alive(&self, at: usize) -> Option<(Entry, Kind)> {
+        let row = self.rows.get(at)?;
+        match row.entry.mark {
+            Mark::Kept(kind) if !row.dead => Some((row.entry, kind)),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.end.saturating_add(self.index_end())
+    }
+
+    fn index_end(&self) -> u64 {
+        (self.rows.len() as u64).saturating_mul(ENTRY as u64)
+    }
+
+    fn write(&mut self, prefix: &[u8], entry: Entry, bytes: &[u8]) -> Result<(), Error> {
+        if self.data.is_none() || self.index.is_none() {
+            self.data = Some(open(named(prefix, self.seq, DATA).as_slice(), O_RDWR | O_CREAT)?);
+            self.index = Some(open(named(prefix, self.seq, INDEX).as_slice(), O_RDWR | O_CREAT)?);
+        }
+        let at = self.index_end();
+        let row = entry.write(self.place_seed(at));
+        if let (Some(data), Some(index)) = (&self.data, &self.index) {
+            if self.stale {
+                index.truncate(at)?;
+                self.stale = false;
+            }
+            data.write_all(bytes, entry.at)?;
+            index.write_all(row.as_slice(), at)?;
+        }
+        self.dirty = true;
+        self.note(entry);
+        Ok(())
+    }
+
+    pub fn put(&mut self, prefix: &[u8], slot: u64, root: &[u8; 32], mark: Mark, bytes: &[u8]) -> Result<(), Error> {
+        let at = self.end;
+        let entry = Entry { slot: slot, root: *root, at: at, len: bytes.len() as u32, mark: mark, sum: sum(self.seed ^ at, bytes) };
+        self.write(prefix, entry, bytes)
+    }
+
+    pub fn get(&self, prefix: &[u8], at: usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+        out.clear();
+        let entry = match self.rows.get(at) {
+            Some(row) => row.entry,
+            None => return Ok(false),
+        };
+        out.resize(entry.len as usize, 0);
+        let read = match &self.data {
+            Some(data) => data.read_some(out.as_mut_slice(), entry.at)?,
+            None => open(named(prefix, self.seq, DATA).as_slice(), O_RDONLY)?.read_some(out.as_mut_slice(), entry.at)?,
+        };
+        Ok(read == out.len() && sum(self.seed ^ entry.at, out.as_slice()) == entry.sum)
+    }
+
+    pub fn sync(&mut self) -> Result<bool, Error> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        if let (Some(data), Some(index)) = (&self.data, &self.index) {
+            data.sync()?;
+            index.sync()?;
+        }
+        self.dirty = false;
+        Ok(true)
+    }
+
+    pub fn rest(&mut self) {
+        if !self.dirty {
+            self.data = None;
+            self.index = None;
+        }
+    }
+
+    pub fn remove(self, prefix: &[u8]) {
+        let _ = sys::file::unlinkat(AT_FDCWD, named(prefix, self.seq, INDEX).as_slice(), 0);
+        let _ = sys::file::unlinkat(AT_FDCWD, named(prefix, self.seq, DATA).as_slice(), 0);
+    }
+}

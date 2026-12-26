@@ -9,6 +9,7 @@ use rpc::Request;
 
 use crate::block_fetch::Fate;
 use crate::beacon_api::{Beacon, Constants};
+use crate::beacon_full::{Full, Wish};
 use crate::blobs::BlobStore;
 use crate::chain::{Blame, Chain, Choice, Payload, Verdict};
 use crate::consensus::{self, Consensus, Sight, Trust};
@@ -18,7 +19,7 @@ use crate::peers::{self, Found, Peers};
 use crate::rpc_service::{self, EngineCalls, InitialBlock, RpcConfig, RpcService, Standing, Told};
 use crate::run::*;
 use crate::blob_fetch::{self, blob_hashes, BlobFetch};
-use crate::{halt, memory, metrics, snap_sync, tx_gossip};
+use crate::{beacon_chain, halt, memory, metrics, snap_sync, tx_gossip};
 
 const IDLE_MS: u64 = 20;
 const UNDO_BLOCKS: usize = 1 << 10;
@@ -28,6 +29,7 @@ const SNAP_BLOCKS: u64 = 1 << 13;
 const TELL_EVERY_NS: u64 = 1_000_000_000;
 const TRY_AGAIN_NS: u64 = 15_000_000_000;
 const ZERO: B256 = [0; 32];
+const LED_NS: u64 = 60_000_000_000;
 
 pub enum Event {
     Engine(EngineCalls),
@@ -71,6 +73,10 @@ pub struct Options {
     pub checkpoints: Vec<B256>,
     pub beacon_port: u16,
     pub beacon_peers: usize,
+    pub full_consensus: bool,
+    pub checkpoint_states: Vec<String>,
+    pub chain_port: u16,
+    pub chain_peers: usize,
     pub p2p_port: u16,
     pub peers: usize,
     pub txpool: txpool::Limits,
@@ -118,6 +124,10 @@ impl Default for Options {
             checkpoints: Vec::new(),
             beacon_port: 9000,
             beacon_peers: 30,
+            full_consensus: false,
+            checkpoint_states: Vec::new(),
+            chain_port: 9_010,
+            chain_peers: 60,
             p2p_port: 30303,
             peers: 0,
             txpool: pool::limits_for(memory::available()),
@@ -195,6 +205,14 @@ impl Options {
                 "--checkpoint" => options.checkpoints = value().split(',').map(|text| consensus::root(&name, text)).collect(),
                 "--beacon-port" => options.beacon_port = number(&name, value()),
                 "--beacon-peers" => options.beacon_peers = number(&name, value()),
+                "--consensus" => options.full_consensus = match value().as_str() {
+                    "full" => true,
+                    "light" => false,
+                    _ => halt::stop("--consensus takes light or full"),
+                },
+                "--checkpoint-state" => options.checkpoint_states.push(value()),
+                "--chain-port" => options.chain_port = number(&name, value()),
+                "--chain-peers" => options.chain_peers = number(&name, value()),
                 "--p2p-port" => options.p2p_port = number(&name, value()),
                 "--peers" => options.peers = number(&name, value()),
                 "--txpool-mb" => options.txpool.bytes = number::<usize>(&name, value()) << 20,
@@ -547,10 +565,23 @@ fn trusted(options: &mut Options) -> Option<Trust> {
     if options.checkpoints.is_empty() { None } else { Some(trust) }
 }
 
-fn start_consensus(options: &Options, config: &EthereumConfig, trust: Trust, orders: Receiver<blob_fetch::Order>, events: Sender<Event>) -> Consensus {
+fn start_full(options: &Options, config: &EthereumConfig, events: &Sender<Event>) -> Option<Arc<Full>> {
+    let (network, name) = consensus::network_of(config.chain_id).filter(|_| options.full_consensus)?;
+    let wish = Wish { network, name, chain_id: config.chain_id, folder: format!("{}/beacon", options.datadir), sources: options.checkpoint_states.clone(), blocks_from: String::new(), port: options.chain_port, peers: options.chain_peers, api: None };
+    let events = events.clone();
+    Some(Arc::new(Full::start(wish, Some(Box::new(move |sight| drop(events.send(Event::Sight(sight)))))).unwrap_or_else(|reason| halt::stop(&reason))))
+}
+
+fn start_consensus(options: &Options, config: &EthereumConfig, trust: Trust, orders: Receiver<blob_fetch::Order>, events: Sender<Event>, full: Option<Arc<Full>>) -> Consensus {
     let Some((network, _)) = consensus::network_of(config.chain_id) else { halt::stop("--checkpoint: the beacon chain of this network is not known") };
     let settings = lightclient::Settings { network, checkpoints: options.checkpoints.clone(), bootnodes: consensus::bootnodes_of(config.chain_id), target_peers: options.beacon_peers, payloads: true, discovery: true };
-    Consensus::start(settings, random(), options.beacon_port, orders, trust, Box::new(move |sight| drop(events.send(Event::Sight(sight))))).unwrap_or_else(|reason| halt::stop(&reason))
+    Consensus::start(settings, random(), options.beacon_port, orders, trust, Box::new(move |sight| {
+        if let Some(full) = &full {
+            full.hear(&sight);
+        }
+        drop(events.send(Event::Sight(sight)));
+    }))
+    .unwrap_or_else(|reason| halt::stop(&reason))
 }
 
 fn peer_settings(options: &Options, config: &EthereumConfig) -> peers::Settings {
@@ -585,7 +616,9 @@ fn snap_sync_first(options: &Options, inbox: &Receiver<Event>) {
 #[derive(Default)]
 struct Aim {
     head: Option<B256>,
+    safe: Option<B256>,
     finalized: Option<B256>,
+    chosen_at: u64,
     quest: Option<B256>,
     quest_ended: u64,
     refused: Option<B256>,
@@ -599,6 +632,7 @@ struct Runner {
     counts: (usize, usize),
     heard: (u64, u64),
     filled: Option<Sender<(u64, u64)>>,
+    full: Option<Sender<beacon_chain::Event>>,
     told_at: u64,
     told: String,
 }
@@ -618,19 +652,24 @@ impl Runner {
     fn pursue(&mut self) -> Result<(), String> {
         let Some(head) = self.aim.head else { return Ok(()) };
         let finalized = self.aim.finalized.filter(|hash| self.chain.holds(hash)).unwrap_or(ZERO);
+        let safe = self.aim.safe.filter(|hash| self.chain.holds(hash)).unwrap_or(finalized);
         let before = self.chain.head();
-        let choice = self.chain.choose(&head, &finalized, &finalized)?;
+        let choice = self.chain.choose(&head, &safe, &finalized)?;
         if let (Some(pool), Choice::Valid | Choice::Syncing) = (&self.pool, &choice) {
             pool.follows(choice == Choice::Valid);
         }
         match choice {
-            Choice::Valid => self.moved(before.number),
+            Choice::Valid => {
+                self.judge(head, forkchoice::Verdict::Valid);
+                self.moved(before.number);
+            }
             Choice::Syncing => self.seek(&head),
             Choice::Apart => {
                 let _ = self.chain.choose(&head, &ZERO, &ZERO)?;
                 self.moved(before.number);
             }
             Choice::Invalid(blame) => {
+                self.judge(head, forkchoice::Verdict::Invalid(blame.latest));
                 if self.aim.refused.replace(head) != Some(head) {
                     halt::say(&format!("E\tconfirmed_block_refused\t0x{}\t{}\tthe validators follow a block that this node finds wrong", hex(&head), blame.reason));
                 }
@@ -642,6 +681,12 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    fn judge(&self, hash: B256, verdict: forkchoice::Verdict) {
+        if let Some(full) = &self.full {
+            let _ = full.send(beacon_chain::Event::Judged(hash, verdict));
+        }
     }
 
     fn moved(&mut self, from: u64) {
@@ -676,7 +721,16 @@ impl Runner {
             Verdict::Invalid(blame) => halt::say(&format!("E\tinvalid_block\t{}\t0x{}\t{}", number, hex(&hash), blame.reason)),
             _ => {}
         }
+        match &verdict {
+            Verdict::Valid => self.judge(hash, forkchoice::Verdict::Valid),
+            Verdict::Invalid(blame) => self.judge(hash, forkchoice::Verdict::Invalid(blame.latest)),
+            Verdict::Syncing => {}
+        }
         Ok(verdict)
+    }
+
+    fn is_led(&self) -> bool {
+        self.aim.chosen_at != 0 && now_ns() < self.aim.chosen_at + LED_NS
     }
 
     fn see(&mut self, sight: Sight) -> Result<(), String> {
@@ -692,6 +746,13 @@ impl Runner {
                     self.pursue()?;
                 }
             }
+            Sight::Chosen { head, safe, finalized } => {
+                let known = |hash: B256| Some(hash).filter(|hash| *hash != ZERO);
+                self.aim.chosen_at = now_ns();
+                (self.aim.head, self.aim.safe, self.aim.finalized) = (known(head), known(safe), known(finalized));
+                self.pursue()?;
+            }
+            Sight::Head(lightclient::HeadEvent::Confirmed(_) | lightclient::HeadEvent::Revealed(_) | lightclient::HeadEvent::Finalized(_)) if self.is_led() => {}
             Sight::Head(lightclient::HeadEvent::Confirmed(head) | lightclient::HeadEvent::Revealed(head)) => {
                 self.aim.head = Some(head.hash);
                 self.pursue()?;
@@ -700,6 +761,7 @@ impl Runner {
                 self.aim.finalized = Some(last.hash);
                 self.pursue()?;
             }
+            Sight::Contradiction if self.is_led() => {}
             Sight::Contradiction => self.aim = Aim::default(),
             Sight::Peers(count) => self.counts.1 = count,
         }
@@ -882,14 +944,15 @@ pub fn main(args: Vec<String>) {
     let (events, inbox): (Sender<Event>, Receiver<Event>) = channel();
     let (orders, asked) = channel();
     let mut asked = trusted(&mut options).map(|trust| (trust, asked));
-    let mut consensus = None;
+    let (mut consensus, mut full) = (None, None);
     let serving = if options.rpc_listen.is_empty() { None } else { Some(rpc_config(&options)) };
     if options.genesis.is_empty() && snap_sync::is_needed(&options.datadir) {
         plan(&options, (options.state_trie_mb as u64) << 20, serving.as_ref());
         if asked.is_none() || options.peers == 0 {
             halt::stop(&format!("{} holds no state of {} yet. Snap sync fetches it from peers, and needs --checkpoint to know which chain to follow", options.datadir, options.network));
         }
-        consensus = asked.take().map(|(trust, asked)| start_consensus(&options, &config_of(&options.network), trust, asked, events.clone()));
+        full = start_full(&options, &config_of(&options.network), &events);
+        consensus = asked.take().map(|(trust, asked)| start_consensus(&options, &config_of(&options.network), trust, asked, events.clone(), full.clone()));
         snap_sync_first(&options, &inbox);
     }
     let mut start = start_of(&options);
@@ -940,7 +1003,8 @@ pub fn main(args: Vec<String>) {
         beacon = Some(door);
     }
     if let Some((trust, asked)) = asked {
-        consensus = Some(start_consensus(&options, start.config, trust, asked, events.clone()));
+        full = start_full(&options, start.config, &events);
+        consensus = Some(start_consensus(&options, start.config, trust, asked, events.clone(), full.clone()));
     }
     let peers = if options.peers == 0 { None } else { Some(start_peers(&options, start.config, events.clone(), rpc.as_ref().map(|rpc| rpc.serving()), pool.as_deref())) };
     let mut chain = Chain::new(run, start.config, start.header.clone(), options.workers);
@@ -948,7 +1012,7 @@ pub fn main(args: Vec<String>) {
         chain.serve(rpc);
     }
     println!("I\tready\t{}\t0x{}", start.number, hex(&start.head));
-    let mut runner = Runner { chain, pool, peers, aim: Aim::default(), counts: (0, 0), heard: (0, 0), filled, told_at: 0, told: String::new() };
+    let mut runner = Runner { chain, pool, peers, aim: Aim::default(), counts: (0, 0), heard: (0, 0), filled, full: full.as_ref().map(|full| full.events.clone()), told_at: 0, told: String::new() };
     let mut busy = true;
     loop {
         if let Some(signal) = sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") {
@@ -965,6 +1029,9 @@ pub fn main(args: Vec<String>) {
     }
     if let Some(consensus) = consensus.as_mut() {
         consensus.stop();
+    }
+    if let Some(full) = &full {
+        full.stop();
     }
     if let Some(peers) = runner.peers.as_mut() {
         peers.stop();

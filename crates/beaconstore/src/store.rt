@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+
+use keyed::HashMap;
+use ledger::Error;
+
+use crate::entry::Kind;
+use crate::entry::Mark;
+use crate::entry::key_of;
+use crate::segment::Segment;
+
+const MOST_BYTES: usize = 1 << 28;
+
+pub struct Settings<'a> {
+    pub prefix: &'a [u8],
+    pub chain: u64,
+    pub slots_per_file: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub slot: u64,
+    pub root: [u8; 32],
+    pub kind: Kind,
+    pub len: usize,
+    pub(crate) file: u64,
+    pub(crate) offset: u64,
+    pub(crate) sum: u64,
+    at: usize,
+}
+
+pub struct Store {
+    prefix: Vec<u8>,
+    chain: u64,
+    span: u64,
+    segments: Vec<Segment>,
+    known: HashMap<u64, (u64, u32)>,
+    ghost spans: { 0 < span },
+}
+
+impl Store {
+    pub fn open(settings: Settings, present: &[u64]) -> Result<Store, Error> {
+        let mut seqs = present.to_vec();
+        seqs.sort_unstable();
+        seqs.dedup();
+        let mut store = Store {
+            prefix: settings.prefix.to_vec(),
+            chain: settings.chain,
+            span: if settings.slots_per_file < 1 { 1 } else { settings.slots_per_file },
+            segments: Vec::with_capacity(seqs.len()),
+            known: HashMap::default(),
+        };
+        let mut next: usize = 0;
+        while next < seqs.len() {
+            let segment = Segment::read(store.prefix.as_slice(), store.chain, seqs[next])?;
+            let mut at: usize = 0;
+            while at < segment.rows.len() {
+                if let Some((entry, kind)) = segment.alive(at) {
+                    store.known.insert(key_of(&entry.root, kind), (segment.seq, at as u32));
+                }
+                at += 1;
+            }
+            store.segments.push(segment);
+            next += 1;
+        }
+        Ok(store)
+    }
+
+    fn segment_at(&self, seq: u64) -> Result<usize, usize>
+        ensures found { (at : ℕ) → result ≡ Ok at → at < length self.now.segments }
+        ensures missing { (at : ℕ) → result ≡ Err at → at ≤ length self.now.segments }
+    {
+        let mut low: usize = 0;
+        let mut high: usize = self.segments.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let held = self.segments[middle].seq;
+            if held == seq {
+                return Ok(middle);
+            }
+            if held < seq {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Err(low)
+    }
+
+    fn place(&self, segment: usize, at: usize) -> Option<Place>
+        requires { segment < length self.now.segments }
+    {
+        let held = &self.segments[segment];
+        let (entry, kind) = held.alive(at)?;
+        Some(Place { slot: entry.slot, root: entry.root, kind: kind, len: entry.len as usize, file: held.seq, offset: entry.at, sum: entry.sum, at: at })
+    }
+
+    pub fn find(&self, root: &[u8; 32], kind: Kind) -> Option<Place> {
+        let (seq, at) = *self.known.get(&key_of(root, kind))?;
+        let segment = self.segment_at(seq).ok()?;
+        let place = self.place(segment, at as usize)?;
+        if place.root == *root && place.kind == kind { Some(place) } else { None }
+    }
+
+    pub fn put(&mut self, slot: u64, root: &[u8; 32], kind: Kind, bytes: &[u8]) -> Result<bool, Error> {
+        if bytes.len() > MOST_BYTES || self.find(root, kind).is_some() {
+            return Ok(false);
+        }
+        let segment = self.room(slot);
+        let at = self.segments[segment].rows.len();
+        self.segments[segment].put(self.prefix.as_slice(), slot, root, Mark::Kept(kind), bytes)?;
+        self.known.insert(key_of(root, kind), (self.segments[segment].seq, at as u32));
+        Ok(true)
+    }
+
+    fn room(&mut self, slot: u64) -> usize
+        ensures { result < length self.new.segments }
+    {
+        let seq = slot / self.span;
+        match self.segment_at(seq) {
+            Ok(at) => at,
+            Err(at) => {
+                self.segments.insert(at, Segment::new(self.chain, seq));
+                at
+            }
+        }
+    }
+
+    pub fn orphan(&mut self, slot: u64, root: &[u8; 32]) -> Result<bool, Error> {
+        let segment = match self.segment_at(slot / self.span) {
+            Ok(at) => at,
+            Err(_) => return Ok(false),
+        };
+        let alive = self.segments[segment].holds(root);
+        if alive {
+            self.segments[segment].put(self.prefix.as_slice(), slot, root, Mark::Orphaned, &[])?;
+        }
+        Ok(alive)
+    }
+
+    pub fn read(&self, place: &Place, out: &mut Vec<u8>) -> Result<bool, Error> {
+        match self.segment_at(place.file) {
+            Ok(segment) => self.segments[segment].get(self.prefix.as_slice(), place.at, out),
+            _ => {
+                out.clear();
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn range(&self, from: u64, count: u64, kind: Kind) -> Vec<Place> {
+        let to = from.saturating_add(count);
+        let mut out: Vec<Place> = Vec::new();
+        let mut segment = match self.segment_at(from / self.span) {
+            Ok(at) => at,
+            Err(at) => at,
+        };
+        while segment < self.segments.len() && self.segments[segment].seq.saturating_mul(self.span) < to {
+            let mut at: usize = 0;
+            while at < self.segments[segment].rows.len() {
+                if let Some(place) = self.place(segment, at) {
+                    if place.kind == kind && place.slot >= from && place.slot < to {
+                        out.push(place);
+                    }
+                }
+                at += 1;
+            }
+            segment += 1;
+        }
+        out.sort_by_key(|place| place.slot);
+        out
+    }
+
+    pub fn sync(&mut self) -> Result<(), Error> {
+        let mut wrote = false;
+        let mut at: usize = 0;
+        while at < self.segments.len() {
+            wrote = self.segments[at].sync()? || wrote;
+            if at + 1 < self.segments.len() {
+                self.segments[at].rest();
+            }
+            at += 1;
+        }
+        if wrote {
+            ledger::file::sync_directory(self.prefix.as_slice())?;
+        }
+        Ok(())
+    }
+
+    pub fn drop_before(&mut self, slot: u64) -> usize {
+        let keep = slot / self.span;
+        let mut dropped: usize = 0;
+        while !self.segments.is_empty() && self.segments[0].seq < keep {
+            let old = self.segments.remove(0);
+            let mut at: usize = 0;
+            while at < old.rows.len() {
+                if let Mark::Kept(kind) = old.rows[at].entry.mark {
+                    let key = key_of(&old.rows[at].entry.root, kind);
+                    let here = match self.known.get(&key) {
+                        Some((seq, _)) => *seq == old.seq,
+                        None => false,
+                    };
+                    if here {
+                        self.known.remove(&key);
+                    }
+                }
+                at += 1;
+            }
+            old.remove(self.prefix.as_slice());
+            dropped = dropped.saturating_add(1);
+        }
+        dropped
+    }
+
+    pub fn bytes(&self) -> u64 {
+        let mut total: u64 = 0;
+        let mut at: usize = 0;
+        while at < self.segments.len() {
+            total = total.saturating_add(self.segments[at].bytes());
+            at += 1;
+        }
+        total
+    }
+
+    pub fn len(&self) -> usize {
+        self.known.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+}

@@ -326,7 +326,7 @@ impl Courier {
             match self.sights.try_recv() {
                 Ok(Sight::Head(HeadEvent::Confirmed(head))) => self.aim = Some(head.hash),
                 Ok(Sight::Head(HeadEvent::Finalized(last))) => self.shared.lock().finalized = Some(last.hash),
-                Ok(Sight::Head(HeadEvent::Revealed(_) | HeadEvent::Payload { .. })) => {}
+                Ok(Sight::Head(HeadEvent::Revealed(_) | HeadEvent::Payload { .. }) | Sight::Chosen { .. }) => {}
                 Ok(Sight::Peers(count)) => self.shared.lock().consensus_peers = count,
                 Ok(Sight::Contradiction) => self.shared.fail("the light client has stopped: what it was told contradicts itself. Start again with a checkpoint that you trust"),
                 Err(TryRecvError::Disconnected) => return self.shared.fail("the light client has stopped"),

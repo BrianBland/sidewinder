@@ -889,7 +889,14 @@ fn topic() -> Vec<u8> {
 
 pub fn gossip_rpc(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
-    let mut router = gossipsub::Router::new(gossipsub::Config::OP_STACK, 7);
+    let tight = input.len() % 2 == 1;
+    let wide = gossipsub::Config::OP_STACK;
+    let config = if tight {
+        gossipsub::Config { max_seen: 3, max_pending_validation: 2, idontwant_bytes: 16, max_idontwant: 2, max_messages_per_heartbeat: 2, reject_penalty: 4, ..wide }
+    } else {
+        wide
+    };
+    let mut router = gossipsub::Router::new(config, 7);
     let mut events = Vec::new();
     router.subscribe(&topic(), 0);
     for key in 1..=3 {
@@ -916,6 +923,7 @@ pub fn gossip_rpc(input: &[u8]) -> u64 {
                 router.report_validation(&id, topic, message.data.of(body), verdict, now, &mut events);
             }
         }
+        assert!(router.seen_count() <= config.max_seen && router.held_count() <= config.max_pending_validation, "what is remembered and what is held stay bounded");
         router.heartbeat(now + 500, &mut events);
     }
     let mut frames = Vec::new();
