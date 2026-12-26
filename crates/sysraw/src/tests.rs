@@ -179,6 +179,26 @@ fn huge_arena_fallback_tiers_report_what_they_are() {
 }
 
 #[test]
+fn free_large_blocks_are_added_up_over_all_zones() {
+    let text = "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      2\nNode 0, zone   Normal  35352  61975  42486  30865  35590  29198  19307   8724     64      3      0\n";
+    assert!(memory::free_large_bytes(text) == PAGE_2M + 2 * 2 * PAGE_2M + 3 * PAGE_2M);
+    assert!(memory::free_large_bytes("Node 0, zone   Normal  7 7 7 7 7 7 7 7 7\n") == 0);
+    assert!(memory::free_large_bytes("") == 0);
+    let own = std::fs::read_to_string("/proc/buddyinfo").unwrap();
+    assert!(own.lines().all(|line| line.split_whitespace().count() == 15));
+}
+
+#[test]
+fn a_kernel_that_mostly_fails_to_make_large_pages_is_known_by_its_counters() {
+    let text = |made: u64, failed: u64| format!("compact_stall 9\ncompact_fail {}\ncompact_success {}\ncompact_daemon_wake 5\n", failed, made);
+    assert!(memory::rarely_makes_large_pages(&text(7_489_996, 52_240_037)));
+    assert!(memory::rarely_makes_large_pages(&text(249, 751)));
+    assert!(!memory::rarely_makes_large_pages(&text(250, 750)));
+    assert!(!memory::rarely_makes_large_pages(&text(0, 999)));
+    assert!(!memory::rarely_makes_large_pages(""));
+}
+
+#[test]
 fn collapsing_keeps_every_byte() {
     let mut arena = HugeArena::starting_at(2 * PAGE_2M, PageBacking::Base).unwrap();
     let head = arena.as_ptr() as usize % PAGE_2M;

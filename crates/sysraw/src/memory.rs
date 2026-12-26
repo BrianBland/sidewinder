@@ -8,6 +8,11 @@ pub const PAGE_2M: usize = 1 << 21;
 pub const PAGE_1G: usize = 1 << 30;
 pub const LARGEST_ARENA: usize = 1 << 46;
 
+const FIRST_ORDER_COLUMN: usize = 4;
+const LARGE_ORDER: usize = 9;
+const LARGEST_ORDER: usize = 10;
+const ENOUGH_ATTEMPTS: u64 = 1000;
+
 pub unsafe fn mmap(address: usize, len: usize, protection: i64, flags: i64, fd: i32, offset: u64) -> Result<usize, Errno> {
     let result = unsafe {
         raw::syscall6(SYS_MMAP, address as i64, len as i64, protection, flags, fd as i64, offset as i64)
@@ -142,6 +147,23 @@ fn round_up(len: usize, page: usize) -> usize {
     (len + page - 1) & !(page - 1)
 }
 
+pub fn free_large_bytes(buddyinfo: &str) -> usize {
+    let blocks = |line: &str, order: usize| line.split_whitespace().nth(FIRST_ORDER_COLUMN + order).and_then(|count| count.parse::<usize>().ok()).unwrap_or(0);
+    let of_zone = |line: &str| (LARGE_ORDER..=LARGEST_ORDER).map(|order| blocks(line, order) * (PAGE_4K << order)).sum::<usize>();
+    buddyinfo.lines().map(of_zone).sum()
+}
+
+pub fn rarely_makes_large_pages(vmstat: &str) -> bool {
+    let count = |name: &str| vmstat.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok()).unwrap_or(0);
+    let (made, failed) = (count("compact_success "), count("compact_fail "));
+    made + failed >= ENOUGH_ATTEMPTS && made * 4 < made + failed
+}
+
+fn has_large_pages_for(len: usize) -> bool {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    free_large_bytes(&read("/proc/buddyinfo")) >= len || !rarely_makes_large_pages(&read("/proc/vmstat"))
+}
+
 fn transparent_arena(min_len: usize) -> Result<HugeArena, Errno> {
     let len = round_up(min_len, PAGE_2M);
     let mut mapping = match Mapping::anonymous(len + PAGE_2M, 0) {
@@ -150,6 +172,9 @@ fn transparent_arena(min_len: usize) -> Result<HugeArena, Errno> {
     };
     let head = round_up(mapping.address, PAGE_2M) - mapping.address;
     mapping.trim(head, PAGE_2M - head);
+    if !has_large_pages_for(len) {
+        return Ok(HugeArena { mapping, backing: PageBacking::Base });
+    }
     let backing = match mapping.advise(MADV_HUGEPAGE) {
         Ok(()) => PageBacking::Transparent,
         Err(_) => PageBacking::Base,
