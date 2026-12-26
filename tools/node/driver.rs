@@ -87,6 +87,14 @@ use u256::U256;
 use guide::{Guide, Shelf, Stop, View};
 use run::*;
 
+fn plan_order(name: &str) -> builder::PlanOrder {
+    match name {
+        "tip" => builder::PlanOrder::TipDescending,
+        "insertion" => builder::PlanOrder::Insertion,
+        other => panic!("unknown order {}, there is tip and insertion", other),
+    }
+}
+
 fn natives_for(config: &chainspec::ChainConfig, timestamp: u64) -> Natives {
     forge::Compiled { inner: native::BaseNatives::for_chain(config, timestamp), engine: FORGE.get().and_then(forge::Forge::engine) }
 }
@@ -95,6 +103,7 @@ pub const FAR_GOSSIP: u64 = 4096;
 
 const INDEPENDENT: usize = 3;
 const PUBLIC_PATIENCE_MS: u64 = 30_000;
+const ENGINE_WORKERS: usize = 4;
 
 const STRIDE_SPARES: usize = 1 << 16;
 const STRIDE_GRAIN: usize = 1024;
@@ -1979,8 +1988,7 @@ fn main() {
     let mut shadow_warm_root: u8 = 0;
     let mut shadow_gas_limit: u64 = 0;
     let mut shadow_late: u8 = 0;
-    let mut engine_port: u16 = 0;
-    let mut http_port: u16 = 0;
+    let mut engine_listen = String::new();
     let mut rpc_listen = String::new();
     let mut metrics_listen = String::new();
     let mut rpc_workers: usize = 4;
@@ -2004,7 +2012,10 @@ fn main() {
     let mut engine_jwt = String::new();
     let mut engine_parent = String::new();
     let mut engine_warm = true;
-    let mut engine_inclusion = builder::Inclusion::Exact;
+    let mut engine_workers: Option<usize> = None;
+    let mut engine_order = builder::PlanOrder::TipDescending;
+    let mut engine_budget: u64 = 1000;
+    let mut engine_inclusion = builder::Inclusion::Covered;
     let mut engine_reseal_ms: u64 = 0;
     let mut engine_reseal_txs: u64 = 1;
     let mut engine_reseal_budget_us: u64 = 3000;
@@ -2121,8 +2132,7 @@ fn main() {
             "--shadow-warm-root" => shadow_warm_root = value().parse().expect("shadow warm root"),
             "--shadow-gas-limit" => shadow_gas_limit = value().parse().expect("shadow gas limit"),
             "--shadow-late" => shadow_late = value().parse().expect("shadow late"),
-            "--engine-port" => engine_port = value().parse().expect("engine port"),
-            "--http-port" => http_port = value().parse().expect("http port"),
+            "--engine-listen" => engine_listen = value(),
             "--rpc-listen" => rpc_listen = value(),
             "--metrics-listen" => metrics_listen = value(),
             "--rpc-workers" => rpc_workers = value().parse().expect("rpc workers"),
@@ -2155,17 +2165,20 @@ fn main() {
             "--engine-jwt" => engine_jwt = value(),
             "--engine-parent" => engine_parent = value(),
             "--engine-warm" => engine_warm = value() == "1",
-            "--engine-inclusion" => engine_inclusion = if value() == "covered" { builder::Inclusion::Covered } else { builder::Inclusion::Exact },
+            "--engine-workers" => engine_workers = Some(value().parse().expect("engine workers")),
+            "--engine-order" => engine_order = plan_order(&value()),
+            "--engine-budget" => engine_budget = value().parse().expect("engine budget"),
+            "--engine-inclusion" => {
+                engine_inclusion = match value().as_str() {
+                    "covered" => builder::Inclusion::Covered,
+                    "exact" => builder::Inclusion::Exact,
+                    other => panic!("unknown engine inclusion {}", other),
+                }
+            }
             "--engine-reseal-ms" => engine_reseal_ms = value().parse().expect("engine reseal ms"),
             "--engine-reseal-txs" => engine_reseal_txs = value().parse().expect("engine reseal txs"),
             "--engine-reseal-budget-us" => engine_reseal_budget_us = value().parse().expect("engine reseal budget"),
-            "--shadow-order" => {
-                shadow_order = match value().as_str() {
-                    "insertion" => builder::PlanOrder::Insertion,
-                    "tip" => builder::PlanOrder::TipDescending,
-                    other => panic!("unknown shadow order {}", other),
-                }
-            }
+            "--shadow-order" => shadow_order = plan_order(&value()),
             "--scrub-extent-cap" => scrub_cap = value().parse().expect("scrub extent cap"),
             "--scrub-window-ms" => scrub_window_ms = value().parse().expect("scrub window ms"),
             "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
@@ -2187,7 +2200,8 @@ fn main() {
     if follow && undo_blocks == 0 {
         undo_blocks = 1 << 14;
     }
-    let serving = if rpc_listen.is_empty() {
+    let engine_mode = !engine_listen.is_empty();
+    let serving = if rpc_listen.is_empty() || engine_mode {
         None
     } else {
         let (listen_ip, listen_port) = rpc_service::parse_listen(&rpc_listen);
@@ -2316,7 +2330,7 @@ fn main() {
         None
     } else {
         let size_of = |name: String| std::fs::metadata(name).map_or(0, |file| file.len());
-        let engine_rpc = if engine_port > 0 && engine_home.is_some() {
+        let engine_rpc = if engine_mode && engine_home.is_some() {
             archive::most_memory(rpc_history_gb << 30) + past::most_memory(state_history_gb << 30)
         } else {
             0
@@ -2331,10 +2345,10 @@ fn main() {
             code: CODE_CACHE as u64,
             jit: if jit > 0 { (jit_mb as u64) << 20 } else { 0 },
             memo: (memo_mb as u64) << 20,
-            fetches: engine_port == 0,
+            fetches: !engine_mode,
             txpool: 0,
             peers: 0,
-            rpc: if engine_port == 0 { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
+            rpc: if !engine_mode { serving.as_ref().map_or(0, rpc_service::most_memory) } else { engine_rpc },
             l1: if matches!(l1_access, Some(l1::Access::Network(_))) { l1_net::MOST_MEMORY } else { 0 },
             blocks_ahead: if parallel > 0 { lookahead } else { 0 },
             blocks_kept: 0,
@@ -2436,7 +2450,7 @@ fn main() {
         run.rewind_crash = rewind_crash;
         Some(run)
     };
-    let history = if engine_port > 0 { Some((beside(engine_home, "rpc-history"), rpc_history_gb << 30)) } else { serving.as_ref().map(|serving| (serving.history_directory.clone(), serving.history_disk_bytes)) };
+    let history = if engine_mode { Some((beside(engine_home, "rpc-history"), rpc_history_gb << 30)) } else { serving.as_ref().map(|serving| (serving.history_directory.clone(), serving.history_disk_bytes)) };
     let mut shelves = None;
     if let (Some(run), Some((directory, budget))) = (coil_run.as_mut(), history) {
         let (opened, back) = open_history(run, &directory, chain.chain_id, budget);
@@ -2446,7 +2460,7 @@ fn main() {
             (config.head_number, config.head_hash, config.head_timestamp) = (header.number, hash, header.timestamp);
         }
     }
-    if engine_port > 0 {
+    if engine_mode {
         let run = coil_run.as_mut().expect("engine mode needs --coil");
         run.engine = true;
         let state_dir = beside(engine_home, "state-history");
@@ -2503,16 +2517,22 @@ fn main() {
                     .expect("state-history thread"),
             );
         }
-        let secret = jwt::parse_secret(std::fs::read(&engine_jwt).expect("engine jwt file").as_slice()).expect("engine jwt secret");
+        let secret = std::fs::read(&engine_jwt).unwrap_or_else(|error| halt::stop(&format!("--engine-jwt {}: {}", engine_jwt, error)));
+        let secret = jwt::parse_secret(&secret).unwrap_or_else(|_| halt::stop("--engine-jwt: the file must hold 32 bytes in hex"));
         let mut server = rpcserver::Server::new(16);
-        server.listen([127, 0, 0, 1], engine_port, rpc::Policy::engine(Some(secret), http::DEFAULT_LIMITS)).expect("engine listen");
-        println!("I\tengine\tlistening={}", engine_port);
-        if http_port > 0 {
-            let public = server.listen([127, 0, 0, 1], http_port, rpc::Policy::public(rpc::PUBLIC_LIMITS)).expect("http listen");
+        if !rpc_listen.is_empty() {
+            let (ip, port) = rpc_service::parse_listen(&rpc_listen);
+            let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: rpc_max_body_mb.max(1) << 20, ..rpc::PUBLIC_LIMITS });
+            policy.cors = rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *");
+            let public = server.listen(ip, port, policy).unwrap_or_else(|errno| halt::stop(&format!("--rpc-listen {}: errno {}", rpc_listen, errno.0)));
             server.set_patience(public, PUBLIC_PATIENCE_MS);
-            println!("I\thttp\tlistening={}", http_port);
+            println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], server.port(public).unwrap_or(port));
         }
-        let settings = engine::Settings { workers: shadow_parallel, budget_percent: shadow_budget, order: shadow_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
+        let (ip, port) = rpc_service::parse_listen(&engine_listen);
+        let private = server.listen(ip, port, rpc::Policy::engine(Some(secret), http::DEFAULT_LIMITS)).unwrap_or_else(|errno| halt::stop(&format!("--engine-listen {}: errno {}", engine_listen, errno.0)));
+        println!("I\tengine\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], server.port(private).unwrap_or(port));
+        let engine_workers = engine_workers.unwrap_or(if parallel > 0 { parallel } else { ENGINE_WORKERS });
+        let settings = engine::Settings { workers: engine_workers, budget_percent: engine_budget, order: engine_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us };
         let storage = engine::Storage { archive: archive.clone(), head_on_disk: from_archive.is_some(), past: past.clone(), history_blocks: rpc_history, history_bytes: rpc_history_mb << 20 };
         let parked = std::sync::Arc::clone(&run.parked);
         let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");

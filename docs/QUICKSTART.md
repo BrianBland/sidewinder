@@ -71,6 +71,16 @@ Nothing else is needed: no consensus client and no second execution client. The 
 
 `./sidewinder run --network base-sepolia --with-l1 --datadir DIR --checkpoint ROOT` starts Base Sepolia and the Sepolia node it reads L1 from together, and wants 32 GB. What this can and cannot do yet is in [ETHEREUM.md](ETHEREUM.md).
 
+## Building blocks
+```
+./sidewinder run --network base-sepolia --datadir DIR --engine-listen 8551 --rpc-listen 8545
+```
+With `--engine-listen` the node takes its orders from a consensus client such as op-node, as a sequencer or as a validator, and does not look for peers. The client finds the Engine API at `http://127.0.0.1:8551` and signs its calls with the secret in `DIR/jwt.hex`, which the node writes on its first start (`--engine-jwt FILE` names another one). For a client on another machine give an address of this one, `--engine-listen ADDR:8551`, on a network that only the two of them share: the secret keeps others from giving orders, but nothing is encrypted.
+
+Transactions sent to port 8545 are executed as they arrive, on several cores, so that a finished block is always ready: `engine_getPayload` hands out the newest one within a millisecond, best tips first. The flags that change this are in [BUILDER.md](BUILDER.md).
+
+This part has built blocks in tests and benchmarks, never yet for a public chain. The waiting transactions have no limits yet: do not open the port to strangers.
+
 ## Following from L1, starting from a snapshot
 - `--checkpoint ROOT` makes a Base node read Ethereum itself, straight from Ethereum's own network, so that it knows which blocks are safe and finalized and does not have to trust the sequencer. No Ethereum node is needed. `ROOT` is the root of a finalized block of Ethereum's beacon chain (Sepolia's for Base Sepolia), found as above. Later starts go on without the flag.
 - `--l1 URL --l1-beacon URL` does the same with an Ethereum node and a beacon node of yours. [NODE.md](NODE.md) describes both.

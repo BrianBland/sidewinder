@@ -22,7 +22,8 @@ import zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 from engine_test import SECRET, ZERO, free_port
-from ethereum_test import EthereumNode, keccak, public_key
+from ethereum_test import EthereumNode
+from keys import keccak, public_key
 from ws_test import rlp_bytes, rlp_list, rlp_uint
 
 CHAIN = 1337

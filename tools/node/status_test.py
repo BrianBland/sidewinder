@@ -81,6 +81,19 @@ class Following(unittest.TestCase):
         self.assertIn("safe 900  finalized 650", line)
         self.assertIn("memory 2.0 GB", line)
 
+    def test_a_builder_says_what_it_built_and_what_waits(self):
+        seen = status.EngineStatus()
+        for line in ("I\tcoil\thead\t41\troots_block\t41", "I\tengine\tlistening\t127.0.0.1:8551", "E\twarm\t42\tpool\t7\tkept\t0",
+                     "E\tbuild\t42\t0xaa\tcause\tattributes\tpool\t9\ttxs\t3", "E\timport\t42\t0xaa\tsealed\ttxs\t3\tgas\t63000\ttotal\t0.412\trecover\t0.001",
+                     "E\timport\t43\t0xbb\texecuted\ttxs\t3\tgas\t63000\ttotal\t2.250\trecover\t0.001"):
+            seen.take(line + "\n")
+        self.assertEqual(seen.events, ["block 41. Waiting for the consensus client at http://127.0.0.1:8551"])
+        self.assertIn("block 43  1 built here, 1 from elsewhere, the slowest checked in 2.2 ms  9 transactions waiting", seen.line(0))
+        self.assertIn("block 43  0 built here, 0 from elsewhere", seen.line(0))
+        seen.take("E\tunwind\t43\t0xbb\n")
+        seen.take("E\timport_error\t42\tstate root\n")
+        self.assertEqual((seen.head, seen.last_error, len(seen.events)), (42, "import_error 42 state root", 3))
+
     def test_before_the_first_report_it_says_it_is_starting(self):
         self.assertIn("starting, looking for peers", status.Status().line(0))
 

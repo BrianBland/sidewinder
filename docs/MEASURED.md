@@ -90,6 +90,7 @@ Measurements of our own code, with their method, moved out of the status page on
 ## Following the tip
 
 - 24 December 2026, an hour live, builds and a sync from genesis beside it: 18,013 blocks, from received to committed p50 4 ms, p90 14 ms, p99 52 ms. On 20 December it had been p50 16 ms, p90 61 ms.
+- 25 December 2026, fifteen minutes live with the machine to itself: 4,400 blocks, from received to committed p50 3 ms, p90 5 ms, p99 11 ms, max 51 ms. Execution p50 1.5 ms and p99 8.3 ms, state root 0.45 and 1.9, commit 0.15 and 0.9. The slowest blocks hold one transaction that makes ten swaps in a row and waits for the disk about 225 times.
 - Tip A/B harness: `--parallel-toggle-s` (G tag pw) alternates parallel and sequential execution; H tag ck marks blocks overlapping a background checkpoint.
 
 ## EVM

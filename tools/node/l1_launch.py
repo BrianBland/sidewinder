@@ -1,6 +1,5 @@
 import argparse
 import os
-import secrets
 import shlex
 import signal
 import socket
@@ -79,14 +78,6 @@ def parser():
     return own
 
 
-def jwt_file(home):
-    path = os.path.join(home, "jwt.hex")
-    if not os.path.exists(path):
-        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
-            handle.write(secrets.token_hex(32) + "\n")
-    return path
-
-
 def command(driver, network, home, genesis, asked, rest, machine):
     sizes, taken = machine["sizes"], set()
     both = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
@@ -112,7 +103,7 @@ def command(driver, network, home, genesis, asked, rest, machine):
         if value:
             words += [flag, value]
     if asked.engine_listen:
-        words += ["--engine-jwt", asked.engine_jwt or jwt_file(home)]
+        words += ["--engine-jwt", asked.engine_jwt or launch.jwt_file(home)]
     if asked.blob_gb:
         words += ["--blob-gb", asked.blob_gb]
     if asked.all_blobs:

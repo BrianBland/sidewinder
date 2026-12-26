@@ -130,7 +130,7 @@ def attributes(block, pool):
 
 def wait_ready(path, port, process, seconds):
     deadline = time.time() + seconds
-    marker = "engine\tlistening=%d" % port
+    marker = "engine\tlistening\t127.0.0.1:%d\n" % port
     while time.time() < deadline:
         if process.poll() is not None:
             return False
@@ -248,7 +248,8 @@ def main():
     os.close(descriptor)
     passthrough = [item for item in args.node if item != "--"]
     command = [sys.executable, "-I", os.path.join(ROOT, "tools", "node", "run.py"), "--work", args.work, "--rpc", args.rpc,
-               "--anchor", str(args.anchor), "--count", "1", "--engine-port", str(args.port), "--engine-jwt", jwt_path] + passthrough
+               "--anchor", str(args.anchor), "--count", "1", "--engine-listen", str(args.port), "--engine-jwt", jwt_path,
+               "--engine-order", "insertion", "--engine-inclusion", "exact"] + passthrough
     log = open(args.log, "w")
     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:

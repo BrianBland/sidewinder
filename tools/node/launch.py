@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import resource
+import secrets
 import signal
 import subprocess
 import sys
@@ -267,7 +268,7 @@ def machine(rpc=False, share=None, trie_mb=LEAST_TRIE_MB, ethereum=False, l1_net
 
 
 def serves(argv):
-    return any(word.split("=", 1)[0] in ("--rpc-listen", "--engine-port") for word in argv)
+    return any(word.split("=", 1)[0] in ("--rpc-listen", "--engine-listen") for word in argv)
 
 
 def raise_open_files():
@@ -458,6 +459,14 @@ def keep_root(home, root):
     os.replace(path + ".new", path)
 
 
+def jwt_file(home):
+    path = os.path.join(home, "jwt.hex")
+    if not os.path.exists(path):
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+            handle.write(secrets.token_hex(32) + "\n")
+    return path
+
+
 def passed(rest, name):
     found = ""
     for word, after in zip(rest, rest[1:] + [""]):
@@ -498,7 +507,7 @@ def plan_run(argv, run, share=None):
     l1_net = reads_l1_network(own, rest, home)
     given = machine(serves(rest), share, l1_net=l1_net)
     flags = default_flags(given["sizes"]) + (["--memory-mb", str(given["memory"] >> 20)] if share else [])
-    if "--until" not in rest and "--engine-port" not in rest:
+    if "--until" not in rest and not passed(rest, "--engine-listen"):
         flags.append("--follow")
     flags += ["--network", own.network, "--work", own.work]
     if l1_net:
@@ -614,6 +623,8 @@ def command_run(argv):
         keep_root(home, own.checkpoint)
     if not snapshot:
         args.genesis = own.genesis or genesis_file(own.network, home)
+    if args.engine_listen and not args.engine_jwt:
+        args.engine_jwt = jwt_file(home)
     if "path" in choice:
         driver = choice["path"]
         sys.stdout.write("using the packed %s binary of commit %s (%s)\n" % (choice["level"], choice["commit"], choice["why"]))
@@ -631,7 +642,7 @@ def command_run(argv):
         view = Raw()
     else:
         import status
-        view = status.Readable(own.status_every)
+        view = (status.ReadableEngine if args.engine_listen else status.Readable)(own.status_every)
     code = supervise(command, log, view, sys.stdout)
     log.close()
     held.close()

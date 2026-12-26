@@ -212,7 +212,7 @@ def start_engine(args, extra):
     os.close(descriptor)
     passthrough = [item for item in args.node if item != "--"]
     command = [sys.executable, "-I", os.path.join(ROOT, "tools", "node", "run.py"), "--work", args.work, "--rpc", args.rpc,
-               "--anchor", str(args.anchor), "--count", "1", "--engine-port", str(args.port), "--engine-jwt", jwt_path] + extra + passthrough
+               "--anchor", str(args.anchor), "--count", "1", "--engine-listen", str(args.port), "--engine-jwt", jwt_path] + extra + passthrough
     log = open(args.log, "w")
     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     return secret, process

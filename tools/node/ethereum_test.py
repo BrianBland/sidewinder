@@ -23,6 +23,7 @@ sys.path.insert(0, here)
 import l1_launch
 import launch
 from engine_test import SECRET, ZERO, Node, free_port
+from keys import keccak
 from ws_test import node_binary
 
 KEPT = os.path.join(os.path.dirname(os.path.dirname(here)), "fixtures", "ethereum", "forks.json.gz")
@@ -36,41 +37,6 @@ PICKED = [
 NETWORKS = ("Prague", "Osaka", "Amsterdam", "BPO")
 TRANSITION = 15_000
 BLOCK_FORKS = ["homestead", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "berlin", "london"]
-MASK = (1 << 64) - 1
-ROUNDS = [
-    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000, 0x000000000000808B, 0x0000000080000001,
-    0x8000000080008081, 0x8000000000008009, 0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
-    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
-    0x000000000000800A, 0x800000008000000A, 0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
-]
-
-
-def turned(word, by):
-    return ((word << by) | (word >> (64 - by))) & MASK if by else word
-
-
-def keccak(data):
-    lanes = [[0] * 5 for _ in range(5)]
-    padded = bytearray(data) + b"\x01" + bytes(-(len(data) + 1) % 136)
-    padded[-1] |= 0x80
-    for start in range(0, len(padded), 136):
-        for at in range(17):
-            lanes[at % 5][at // 5] ^= int.from_bytes(padded[start + 8 * at:start + 8 * at + 8], "little")
-        for constant in ROUNDS:
-            sums = [lanes[x][0] ^ lanes[x][1] ^ lanes[x][2] ^ lanes[x][3] ^ lanes[x][4] for x in range(5)]
-            for x in range(5):
-                mixed = sums[(x + 4) % 5] ^ turned(sums[(x + 1) % 5], 1)
-                lanes[x] = [lane ^ mixed for lane in lanes[x]]
-            x, y, held = 1, 0, lanes[1][0]
-            for step in range(24):
-                x, y = y, (2 * x + 3 * y) % 5
-                held, lanes[x][y] = lanes[x][y], turned(held, (step + 1) * (step + 2) // 2 % 64)
-            for y in range(5):
-                row = [lanes[x][y] for x in range(5)]
-                for x in range(5):
-                    lanes[x][y] = row[x] ^ (~row[(x + 1) % 5] & MASK & row[(x + 2) % 5])
-            lanes[0][0] ^= constant
-    return b"".join(lanes[at % 5][at // 5].to_bytes(8, "little") for at in range(4))
 
 
 def genesis_of(test):
@@ -110,9 +76,6 @@ class EthereumNode(Node):
                 if "another program uses that port" not in str(error):
                     raise
         return super().start()
-
-    def since_start(self):
-        return super().since_start().replace("engine\tlistening\t127.0.0.1:", "engine\tlistening=")
 
     def metrics(self):
         place = re.search(r"metrics\tlistening\t(\S+)", self.since_start()).group(1)
@@ -259,27 +222,6 @@ def tests_of(directory):
                 with open(os.path.join(place, name)) as handle:
                     out += [(title, test) for title, test in json.load(handle).items() if test["network"].startswith(NETWORKS)]
     return out
-
-
-def public_key(secret):
-    prime, order_bits = 2 ** 256 - 2 ** 32 - 977, 256
-
-    def add(a, b):
-        if a is None or b is None:
-            return a or b
-        if a[0] == b[0] and (a[1] + b[1]) % prime == 0:
-            return None
-        slope = 3 * a[0] * a[0] * pow(2 * a[1], -1, prime) if a == b else (b[1] - a[1]) * pow(b[0] - a[0], -1, prime)
-        x = (slope * slope - a[0] - b[0]) % prime
-        return x, (slope * (a[0] - x) - a[1]) % prime
-
-    power = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798, 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
-    total = None
-    for bit in range(order_bits):
-        if secret >> bit & 1:
-            total = add(total, power)
-        power = add(power, power)
-    return "%064x%064x" % total
 
 
 def kept():

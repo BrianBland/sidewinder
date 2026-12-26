@@ -200,6 +200,51 @@ class EthereumStatus:
         return text
 
 
+class EngineStatus:
+    def __init__(self):
+        self.head = None
+        self.waiting = 0
+        self.imported = {"sealed": 0, "executed": 0}
+        self.slowest_ms = 0.0
+        self.halted = None
+        self.stopping = False
+        self.last_error = None
+        self.events = []
+
+    def take(self, line):
+        kind, parts = line[:2], line.rstrip("\n").split("\t")
+        name = parts[1] if len(parts) > 1 else ""
+        if kind == "E\t" and name == "import" and len(parts) > 10:
+            self.head = int(parts[2])
+            self.imported[parts[4]] = self.imported.get(parts[4], 0) + 1
+            self.slowest_ms = max(self.slowest_ms, float(parts[10]))
+        elif kind == "E\t" and name in ("build", "warm") and "pool" in parts:
+            self.waiting = int(parts[parts.index("pool") + 1])
+        elif kind == "E\t" and name == "unwind":
+            self.head = int(parts[2]) - 1
+            self.events.append("change of course: block %s %s is taken back" % (grouped(parts[2]), parts[3]))
+        elif kind == "E\t" and (name.endswith("_error") or name == "state_lost"):
+            self.last_error = " ".join(parts[1:])
+            self.events.append("error: " + self.last_error)
+        elif kind == "I\t" and name == "engine" and parts[2:3] == ["listening"]:
+            self.events.append("block %s. Waiting for the consensus client at http://%s" % (grouped(self.head or 0), parts[3]))
+        elif kind == "I\t" and name == "rpc" and parts[2:3] == ["listening"]:
+            self.events.append("JSON-RPC at http://%s" % parts[3])
+        elif kind == "I\t" and name == "coil" and parts[2:3] == ["head"] and parts[3].isdigit():
+            self.head = int(parts[3])
+        elif kind == "I\t" and name == "stopping":
+            self.stopping = True
+
+    def line(self, resident_mb):
+        own, others = self.imported["sealed"], sum(self.imported.values()) - self.imported["sealed"]
+        text = "%s  block %s  %d built here, %d from elsewhere, the slowest checked in %.1f ms  %s transactions waiting" % (
+            time.strftime("%H:%M:%S"), grouped(self.head or 0), own, others, self.slowest_ms, grouped(self.waiting))
+        self.imported, self.slowest_ms = {"sealed": 0, "executed": 0}, 0.0
+        if resident_mb:
+            text += "  memory %.1f GB" % (resident_mb / 1024)
+        return text
+
+
 SWAP_WORTH_TELLING_MB = 256
 SWAP_NOTE = "          The system has moved memory of the node to swap, and blocks wait for it to come back. docs/NODE.md, \"Swap\", says how to forbid that.\n"
 
@@ -270,6 +315,13 @@ class Readable:
             out.write("  " + line.rstrip("\n")[:300] + "\n")
         out.write("The next start resumes from the last checkpoint on disk. Full log: %s\n" % log.path)
         return 1
+
+
+class ReadableEngine(Readable):
+    beats = ("E\timport\t",)
+
+    def __init__(self, every):
+        super().__init__(every, EngineStatus())
 
 
 class ReadableEthereum(Readable):

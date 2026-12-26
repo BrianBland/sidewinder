@@ -21,7 +21,7 @@ import urllib.request
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-from ethereum_test import keccak
+from keys import keccak
 from ws_test import rlp_bytes, rlp_list, rlp_uint
 
 HEADER = [

@@ -72,7 +72,7 @@ Not served for Base: `debug_getRaw*`, `eth_simulateV1`.
 - `eth_getBlockByNumber` with whole transactions and `eth_getBlockReceipts` are what a Base node reads from its L1.
 - Not served: `eth_simulateV1`, `eth_config`, `eth_capabilities`.
 
-The Engine API mode (driver flag `--http-port`) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
+The Engine API mode (`--engine-listen`, with `--rpc-listen` for the port without a secret) answers the same methods except `eth_getProof` (-32601, and `--proof-history-gb` does nothing) on the engine thread, from its own state and pool, with at most 1,000 blocks a log query.
 
 ## Traces
 A trace needs the block in the history and the state of its parent, so the window of `--state-history-gb` says how far back it goes. The answers are those of go-ethereum (`debug_*`, `eth_createAccessList`) and of Parity's `trace_*` as today's nodes give them.

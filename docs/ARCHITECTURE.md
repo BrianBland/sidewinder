@@ -10,7 +10,7 @@ sidewinder is a Base node: it follows the chain, checks every block completely, 
 - It runs in one of four ways:
   - sync: fetch blocks from execution-layer peers and execute them, from a state snapshot or from genesis (`--genesis`);
   - follow (`--follow`): take new blocks from consensus-layer gossip, fill gaps from execution-layer peers, stay at the tip; with `--checkpoint` or `--l1` it also reads L1, derives the chain from the batches there, and knows by itself which blocks are safe and finalized (docs/NODE.md);
-  - Engine API (`--engine-port`): a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) or a validator (`newPayload`) driven by a consensus client, with JSON-RPC on the same process;
+  - Engine API (`--engine-listen`): a sequencer (`forkchoiceUpdated` with attributes, `getPayload`) or a validator (`newPayload`) driven by a consensus client, with JSON-RPC on the same process;
   - oracle modes for testing, which read state from another node's RPC.
 
 ## Life of a block, following the chain
@@ -92,7 +92,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 ## Not there yet
 - L1 derivation covers Holocene and later rules, and the blobs must still be there (about 18 days). With `--checkpoint` or `--with-l1` a light client decides which L1 chain is canonical. An L1 execution node given with `--l1 URL` is trusted about that.
 - Without `--checkpoint` or `--l1`, the node trusts the sequencer's signature and notices no reorg of L1. It goes back only if a signed block contradicts one of its own.
-- JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), and `eth_getProof` for the head block, or with `--proof-history-gb` (off by default) for a window as well. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT, and without authentication on `--http-port` if one is given.
+- JSON-RPC answers state for a window of older blocks up to a budget (`--state-history-gb`), and `eth_getProof` for the head block, or with `--proof-history-gb` (off by default) for a window as well. Blocks, logs and receipts are kept on disk from the block the node was first started at with RPC on, up to a budget (`--rpc-history-gb`), after which the oldest go. In Engine API mode it is answered on the Engine port behind its JWT, and without authentication on `--rpc-listen` if one is given.
 - The JIT keeps nothing between runs.
 - No packaged binary.
 - One machine profile: x86-64 with AVX-512, NVMe and enough memory for the caches. The portable code paths are tested but not tuned.

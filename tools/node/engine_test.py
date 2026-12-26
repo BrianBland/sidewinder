@@ -16,6 +16,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from keys import address_of, signed
 from ws_test import node_binary, rlp_bytes, rlp_list, rlp_uint
 
 SECRET = bytes(range(32))
@@ -51,7 +52,7 @@ def record(slot, value, tag=0):
     return deposit(hashlib.sha256(b"log" + tag.to_bytes(8, "big") + data).digest(), SENDER, LOGGER, 500, data)
 
 
-def write_genesis(path, chain_id=13371337, timestamp=1_750_000_000):
+def write_genesis(path, chain_id=13371337, timestamp=1_750_000_000, funded=()):
     forks = ["homestead", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "muirGlacier", "berlin", "london", "arrowGlacier", "grayGlacier", "mergeNetsplit", "bedrock"]
     times = ["shanghai", "cancun", "prague", "regolith", "canyon", "ecotone", "fjord", "granite", "holocene", "isthmus", "jovian"]
     config = {"chainId": chain_id, "terminalTotalDifficulty": 1, "depositContractAddress": "0x" + "00" * 20}
@@ -64,6 +65,7 @@ def write_genesis(path, chain_id=13371337, timestamp=1_750_000_000):
         "alloc": {
             KEEPER: {"balance": "0x0", "code": "0x" + KEEPS_WORD_AT_WORD},
             LOGGER: {"balance": "0x0", "code": "0x" + LOGS_AND_READS},
+            **{address: {"balance": hex(10 ** 18)} for address in funded},
         },
         "number": "0x0", "gasUsed": "0x0", "parentHash": ZERO, "baseFeePerGas": "0x1", "excessBlobGas": "0x0", "blobGasUsed": "0x0",
     }
@@ -87,7 +89,7 @@ class Node:
     def command(self, engine_port, http_port, genesis=None, extra=None):
         return [
             self.binary, "--genesis", os.path.join(self.directory, genesis or self.genesis), "--datadir", os.path.join(self.directory, self.name),
-            "--block-time", "2", "--engine-port", str(engine_port), "--http-port", str(http_port), "--engine-jwt", os.path.join(self.directory, "jwt"),
+            "--block-time", "2", "--engine-listen", str(engine_port), "--rpc-listen", str(http_port), "--engine-jwt", os.path.join(self.directory, "jwt"),
             "--pool-mb", "64", "--arena-gb", "1", "--duration-ms", "600000",
         ] + (self.extra if extra is None else list(extra))
 
@@ -102,7 +104,7 @@ class Node:
         text = ""
         while time.time() < deadline:
             text = self.since_start()
-            if "engine\tlistening=%d" % self.engine in text:
+            if "engine\tlistening\t127.0.0.1:%d\n" % self.engine in text:
                 return
             if self.process.poll() is not None:
                 break
@@ -182,14 +184,34 @@ class Node:
         return self.call("eth_getBlockByNumber", "latest", False)
 
 
+class Wallets:
+    def __init__(self, addresses, seed):
+        self.addresses, self.random = addresses, random.Random(seed)
+        self.nonces = [0] * len(addresses)
+        self.sent, self.tips = {}, {}
+
+    def next(self, who, kind=None):
+        to, value, data, gas = [
+            ("%040x" % (0xEE << 100 | self.random.randrange(4)), 1 + self.random.randrange(1000), b"", 21_000),
+            (KEEPER, 0, self.random.randrange(6).to_bytes(32, "big") + self.random.randrange(1, 1 << 64).to_bytes(32, "big"), 200_000),
+            (self.addresses[self.random.randrange(len(self.addresses))], 5, b"", 21_000),
+        ][self.random.randrange(3) if kind is None else kind]
+        tip = 1 + self.random.randrange(10 ** 6)
+        raw, name = signed(who + 1, 13371337, self.nonces[who], tip, 10 ** 9, gas, to, value, data)
+        self.sent[raw], self.tips[raw] = name, tip
+        self.nonces[who] += 1
+        return raw
+
+
 class EngineEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.binary = node_binary()
+        cls.addresses = [address_of(secret) for secret in range(1, 21)]
 
     def setUp(self):
         self.directory = tempfile.mkdtemp(prefix="sw-engine-test-")
-        write_genesis(os.path.join(self.directory, "genesis.json"))
+        write_genesis(os.path.join(self.directory, "genesis.json"), funded=self.addresses)
         with open(os.path.join(self.directory, "jwt"), "w") as out:
             out.write(SECRET.hex())
         self.nodes = []
@@ -275,6 +297,122 @@ class EngineEndToEnd(unittest.TestCase):
                 call = {"to": "0x" + LOGGER, "data": "0x" + slot.to_bytes(32, "big").hex()}
                 self.assertEqual(node.call("eth_call", call, tag), oracle.call("eth_call", call, tag), ("call", slot, tag))
                 self.assertEqual(node.call("eth_estimateGas", call, tag), oracle.call("eth_estimateGas", call, tag), ("estimate", slot, tag))
+
+    def open_slot(self, node, parent, number):
+        attributes = self.attributes(int(self.genesis["timestamp"], 16) + 2 * number, number, [(number % 5, number)])
+        answer = node.forkchoice(parent, dict(attributes, noTxPool=False), settled=ZERO)
+        self.assertEqual(answer["payloadStatus"]["status"], "VALID")
+        return answer["payloadId"]
+
+    def send(self, node, raws):
+        for at in range(0, len(raws), 7):
+            batch = [{"jsonrpc": "2.0", "id": raw, "method": "eth_sendRawTransaction", "params": [raw]} for raw in raws[at:at + 7]]
+            for reply in node.post(node.http if at % 2 else node.engine, batch):
+                self.assertIn("result", reply, reply)
+
+    def from_pool(self, envelope):
+        return envelope["executionPayload"]["transactions"][2:]
+
+    def close_slot(self, builder, followers, name):
+        envelope = builder.call("engine_getPayloadV4", name)
+        self.assertEqual(builder.new_payload(envelope), "VALID")
+        for follower in followers:
+            self.assertIn(follower.new_payload(envelope), ("VALID", "ACCEPTED"))
+            self.assertEqual(follower.forkchoice(self.hash(envelope))["payloadStatus"]["status"], "VALID")
+        return envelope
+
+    def drain(self, builder, followers, parent, number, wallets, included):
+        for _ in range(40):
+            if len(included) == len(wallets.sent):
+                return parent, number
+            name = self.open_slot(builder, parent, number)
+            time.sleep(0.05)
+            envelope = self.close_slot(builder, followers, name)
+            included += self.from_pool(envelope)
+            parent, number = self.hash(envelope), number + 1
+        self.fail("%d of %d transactions are still out" % (len(wallets.sent) - len(included), len(wallets.sent)))
+
+    def settled(self, nodes, wallets, included):
+        self.assertEqual(sorted(included), sorted(wallets.sent))
+        for node in nodes:
+            replies = node.post(node.http, [{"jsonrpc": "2.0", "id": at, "method": "eth_getTransactionCount", "params": ["0x" + address, "latest"]} for at, address in enumerate(self.addresses)])
+            self.assertEqual([int(reply["result"], 16) for reply in sorted(replies, key=lambda reply: reply["id"])], wallets.nonces)
+            self.assertEqual(node.head()["hash"], nodes[0].head()["hash"])
+
+    def test_the_builder_fills_blocks_from_what_users_send(self):
+        followers = [self.node("serial"), self.node("parallel", "--parallel", "4", "--jit", "1", "--jit-mb", "64")]
+        for turn, words in enumerate(([], ["--engine-workers", "0"], ["--engine-inclusion", "exact"], ["--engine-order", "insertion"])):
+            with self.subTest(" ".join(words) or "defaults"):
+                builder, wallets, included = self.node("sequencer%d" % turn, *words), Wallets(self.addresses, turn), []
+                envelope = self.close_slot(builder, followers, self.open_slot(builder, self.genesis["hash"], 1))
+                in_order = []
+                for number in range(2, 7):
+                    sent = [wallets.next(who, 0) for who in range(len(self.addresses))]
+                    self.send(builder, sent)
+                    builder.wait_log(r"^E\twarm\t%d\tpool\t" % number)
+                    envelope = self.close_slot(builder, followers, self.open_slot(builder, self.hash(envelope), number))
+                    wanted = sent if "insertion" in words else sorted(sent, key=lambda raw: -wallets.tips[raw])
+                    in_order.append(self.from_pool(envelope) == wanted)
+                    included += self.from_pool(envelope)
+                self.assertIn(True, in_order)
+                for number in range(7, 16):
+                    name = self.open_slot(builder, self.hash(envelope), number)
+                    self.send(builder, [wallets.next(wallets.random.randrange(len(self.addresses))) for _ in range(wallets.random.randrange(30))])
+                    time.sleep(wallets.random.random() * 0.02)
+                    envelope = self.close_slot(builder, followers, name)
+                    included += self.from_pool(envelope)
+                self.drain(builder, followers, self.hash(envelope), 16, wallets, included)
+                self.settled([builder] + followers, wallets, included)
+                for follower in followers:
+                    self.assertEqual(follower.forkchoice(self.genesis["hash"])["payloadStatus"]["status"], "VALID")
+
+    def test_a_block_that_is_replaced_gives_its_transactions_back(self):
+        follower, wallets, included = self.node("validator"), Wallets(self.addresses, 9), []
+        parents = [self.genesis["hash"]]
+        number = 1
+        for turn in range(12):
+            self.send(self.builder, [wallets.next(wallets.random.randrange(len(self.addresses))) for _ in range(20)])
+            name = self.open_slot(self.builder, parents[-1], number)
+            time.sleep(0.02)
+            envelope = self.close_slot(self.builder, [follower], name)
+            if turn % 3 == 2:
+                self.assertEqual(self.builder.forkchoice(parents[-1])["payloadStatus"]["status"], "VALID")
+                self.assertEqual(self.builder.head()["hash"], parents[-1])
+                late = self.attributes(int(self.genesis["timestamp"], 16) + 2 * number + 1, number, [(4, 1000 + number)])
+                answer = self.builder.forkchoice(parents[-1], dict(late, noTxPool=False))
+                time.sleep(0.05)
+                other = self.close_slot(self.builder, [follower], answer["payloadId"])
+                self.assertNotEqual(self.hash(other), self.hash(envelope))
+                self.assertTrue(self.from_pool(other))
+                envelope = other
+            included += self.from_pool(envelope)
+            parents.append(self.hash(envelope))
+            number += 1
+        self.drain(self.builder, [follower], parents[-1], number, wallets, included)
+        self.settled([self.builder, follower], wallets, included)
+
+    def test_a_killed_builder_goes_on_with_the_next_block(self):
+        follower, wallets, included = self.node("validator"), Wallets(self.addresses, 5), []
+        blocks = []
+        parent = self.genesis["hash"]
+        for number in range(1, 13):
+            self.send(self.builder, [wallets.next(wallets.random.randrange(len(self.addresses))) for _ in range(12)])
+            name = self.open_slot(self.builder, parent, number)
+            time.sleep(wallets.random.random() * 0.01)
+            if number % 3 == 0:
+                self.builder.stop(signal.SIGKILL)
+                self.builder.start()
+                for envelope in blocks[int(self.builder.head()["number"], 16):]:
+                    self.assertEqual(self.builder.new_payload(envelope), "VALID")
+                self.assertEqual(self.builder.head()["hash"], parent)
+                self.send(self.builder, [raw for raw in wallets.sent if raw not in included])
+                name = self.open_slot(self.builder, parent, number)
+                time.sleep(0.02)
+            blocks.append(self.close_slot(self.builder, [follower], name))
+            included += self.from_pool(blocks[-1])
+            parent = self.hash(blocks[-1])
+        self.drain(self.builder, [follower], parent, 13, wallets, included)
+        self.settled([self.builder, follower], wallets, included)
 
     def test_every_call_after_the_answer_sees_the_block(self):
         validators = [self.node("serial"), self.node("parallel", "--parallel", "4", "--jit", "1", "--jit-mb", "64")]
@@ -542,7 +680,7 @@ class EngineEndToEnd(unittest.TestCase):
             self.assertEqual(validator.new_payload(envelope), "VALID")
         validator.stop(signal.SIGTERM)
         write_genesis(os.path.join(self.directory, "other_genesis.json"), chain_id=13371337, timestamp=1_750_000_123)
-        write_genesis(os.path.join(self.directory, "other_chain.json"), chain_id=13371338, timestamp=1_750_000_000)
+        write_genesis(os.path.join(self.directory, "other_chain.json"), chain_id=13371338, funded=self.addresses)
         for bad, phrase in (("other_genesis.json", "belongs to genesis"), ("other_chain.json", "belongs to chain")):
             run = subprocess.run(validator.command(free_port(), free_port(), genesis=bad), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
             self.assertNotEqual(run.returncode, 0, run.stdout)
