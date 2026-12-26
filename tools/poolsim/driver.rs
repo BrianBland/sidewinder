@@ -1,7 +1,9 @@
 use std::cell::Cell;
+use std::cell::RefCell;
 use keyed::HashMap;
 use std::io::Write;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use builder::BuildSettings;
@@ -21,8 +23,16 @@ use poolsim::ArrivalModel;
 use poolsim::CodeStore;
 use poolsim::KnownRoots;
 use poolsim::Prestate;
+use poolsim::ProbeLanes;
 use poolsim::SimProbe;
 use poolsim::WindowDb;
+use poolsim::WindowState;
+use sched::Crew;
+use sched::Fetch;
+use sched::Lens;
+use sched::Parked;
+use sched::Sight;
+use sched::StateReader;
 use u256::U256;
 
 struct WallClock {
@@ -32,6 +42,102 @@ struct WallClock {
 impl Clock for WallClock {
     fn nanos(&self) -> u64 {
         self.origin.elapsed().as_nanos() as u64
+    }
+}
+
+struct Held {
+    state: Arc<WindowState>,
+}
+
+impl sched::Source for Held {
+    fn account(&mut self, address: &Address) -> Fetch<Option<Option<evm::AccountInfo>>> {
+        Fetch::Ready(self.state.account(address))
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+        Fetch::Ready(self.state.storage(address, slot))
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+        Fetch::Ready(self.state.code(code_hash))
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.state.block_hash(number)
+    }
+
+    fn progress(&mut self, _wait: bool) -> bool {
+        true
+    }
+
+    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
+        Some(Arc::new(Pane { state: Arc::clone(&self.state) }))
+    }
+}
+
+struct Pane {
+    state: Arc<WindowState>,
+}
+
+fn seen<T>(found: Option<T>) -> Sight<T> {
+    match found {
+        Some(value) => Sight::Held(value),
+        None => Sight::Away,
+    }
+}
+
+impl Lens for Pane {
+    fn account(&self, _stripe: usize, address: &Address) -> Sight<Option<evm::AccountInfo>> {
+        seen(self.state.account(address))
+    }
+
+    fn storage(&self, _stripe: usize, address: &Address, slot: &U256) -> Sight<U256> {
+        seen(self.state.storage(address, slot))
+    }
+}
+
+struct Staff<'a> {
+    crew: &'a Crew<Parked, ProbeLanes>,
+    source: RefCell<Held>,
+    workers: usize,
+    budget_percent: u64,
+}
+
+impl<D: evm::Database, N: evm::NativeSet> builder::Speculator<D, N> for Staff<'_> {
+    fn budget(&self, gas_remaining: u64) -> u64 {
+        gas_remaining.saturating_mul(self.budget_percent) / 100
+    }
+
+    fn speculate(
+        &self,
+        executor: &mut executor::BlockExecutor<'_, D, N>,
+        transactions: &[&[u8]],
+        senders: &[Address],
+        stats: &mut builder::SpeculationStats,
+    ) -> Vec<Option<executor::Speculation>> {
+        let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
+        let overlay = executor.overlay(&mut codes);
+        let bodies: Arc<Vec<Vec<u8>>> = Arc::new(transactions.iter().map(|body| body.to_vec()).collect());
+        let mut server = sched::Server { parked: self.crew.base(), source: &self.source };
+        let (speculations, report) = self.crew.speculate(
+            executor.context(),
+            ProbeLanes,
+            overlay.as_slice(),
+            codes.as_slice(),
+            &bodies,
+            Some(senders),
+            Vec::new(),
+            0,
+            self.workers,
+            &mut server,
+            None,
+        );
+        stats.workers = report.workers;
+        stats.executions = report.executions;
+        stats.aborts = report.aborts;
+        stats.suspensions = report.suspensions;
+        stats.tainted = report.tainted;
+        speculations
     }
 }
 
@@ -352,7 +458,7 @@ fn main() {
         workers: if arguments.len() > 13 { arguments[13].parse().unwrap() } else { 0 },
         budget_percent: if arguments.len() > 14 { arguments[14].parse().unwrap() } else { 200 },
     };
-    let probe_lanes = poolsim::ProbeLanes;
+    let crew: Crew<Parked, ProbeLanes> = Crew::new(Arc::new(Parked::new()));
     let mut codes = Codes { directory: arguments[2].clone(), store: CodeStore::new(), named: HashMap::default() };
     let config = chainspec::chain_config_by_id(8453).unwrap();
     let clock = WallClock { origin: Instant::now() };
@@ -514,9 +620,11 @@ fn main() {
             let outcome = if options.workers == 0 {
                 poolsim::simulate(config, db, &probe, &mut NoRoots, &clock, &parent, &attributes, &mut pool, &settings)
             } else {
-                let speculator = builder::Parallel {
-                    base: &*shared,
-                    lanes: &probe_lanes,
+                crew.base().wake();
+                crew.base().clear();
+                let speculator = Staff {
+                    crew: &crew,
+                    source: RefCell::new(Held { state: shared }),
                     workers: options.workers,
                     budget_percent: options.budget_percent,
                 };

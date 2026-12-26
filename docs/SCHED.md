@@ -117,7 +117,7 @@ A kept transaction makes workers wait for the caller, so the caller must never w
 - After the pool heads are scheduled, `Pool::plan` dry-runs the pop order (nonce chains advance as if every candidate were included; no rejection-cache or counter side effects) until the sum of gas limits passes `budget_percent` of the remaining block gas.
 - The plan is speculated as one ordered list over the post-sequencer overlay. The selection loop is unchanged except that it tries `commit(speculation)` before `execute`. Order, limits, gates and rejections are the serial builder's, so the built block is the serial builder's block.
 - `BuildStats.speculation { planned, workers, executions, aborts, suspensions, tainted, committed, stale }`, `StageNanos.speculate` (inside `exec`).
-- poolsim: `WindowDb` holds an `Arc<WindowState>` (`StateReader`); `ProbeLanes` gives each worker a `SimProbe` whose native touches taint. `tools/poolsim/run.py --parallel N --budget-percent P`.
+- poolsim: `WindowDb` holds an `Arc<WindowState>`, which the crew's workers read through a lens; `ProbeLanes` gives each worker a `SimProbe` whose native touches taint. `tools/poolsim/run.py --parallel N --budget-percent P`.
 
 ## Limits
 - The views answer `has_storage` false: EIP-7610 collision checks are off on Base. With that spec flag on, the parallel path needs a per-account nonzero-slot index.
@@ -142,15 +142,17 @@ The 4-worker row was re-measured with two replay jobs running; every row was tak
 
 Abort causes at 8 workers: 99.9% contract storage or balance, 0.1% B-20 tokens, none on fee vaults. Share of aborts by account: `d201895832661482f3f0ac2300a5bf47d88bd34c` 17.2% (balance + code fields: value transfers into one contract), `e844701934d9c6085b292e428f41b911cc0b3872` 9.2%, WETH `4200..0006` 6.9%, `61040e143a77f165ba44543af4a079f2c809d14b` 5.1%, `66c4aa1fa656240acf941779272b6ba29038b432` 5.0% (slot 2), USDC `833589fc..2913` 4.8%. Slots 0, 2 and 6 of pool contracts lead the per-location list.
 
-Builder, `tools/poolsim/run.py --from 71989000 --to 71989040 --all-visible --lookahead 10 --repeat 3 [--parallel N]` (22 native-free blocks, 78.5% fill, 265 pool txs per block, re-execution identical 22/22 in every mode, same built gas):
+Builder, `tools/poolsim/run.py --from 71989000 --to 71989040 --all-visible --lookahead 10 --unchecked [--parallel N] [--budget-percent P]`: a whole block from a full pool in one go, on the node's crew and with state in memory. 22 native-free blocks, 265 pool transactions per block, 31 Mgas each, interpreter; best of 9 runs per block, the modes in turn on a busy host. Re-execution of every built block agrees.
 
-| mode | exec p50 / p99 (ms) | total p50 / p99 (ms) | speculate stage p50 (ms) | planned | committed / included | aborts / planned |
-|---|---|---|---|---|---|---|
-| serial | 28.3 / 79.5 | 30.7 / 82.2 | - | - | - | - |
-| 1 worker | 37.4 / 141.7 | 39.9 / 156.5 | 17.2 | 146 | 0.55 | 0 |
-| 8 workers | 106.5 / 469.8 | 108.2 / 501.5 | 38.8 | 146 | 0.55 | 0.197 |
+| mode | budget | exec p50 / p90 / max (ms) | sum of 22 blocks (ms) | speculate stage p50 (ms) | aborts / planned |
+|---|---|---|---|---|---|
+| serial | - | 10.5 / 13.9 / 15.9 | 228 | - | - |
+| 1 worker | 1000% | 16.7 / 20.8 / 28.5 | 365 | 15.6 | 0 |
+| 4 workers | 1000% | 7.5 / 8.8 / 12.4 | 148 | 5.8 | 0.12 |
+| 8 workers | 1000% | 7.2 / 10.3 / 15.2 | 153 | 5.2 | 0.20 |
+| 8 workers | 200% | 9.8 / 12.8 / 16.4 | 216 | 1.9 | 0.22 |
 
-The builder path is correct and currently slower than serial. With one worker the speculate-then-commit path costs 1.3x serial. With eight, on an overloaded host, the speculate stage alone took longer than the whole serial build; candidates from ten blocks contain long same-sender nonce chains, which ran as abort chains with a condvar wake per step (before nonces were foretold; not measured again since). 100% fill was not measured.
+Four workers are enough here: with eight, more runs are repeated. At a budget of 200%, more than half of the included transactions were not planned, because the budget counts gas limits. An open payload does not work this way: it speculates transactions as they arrive and keeps the results (BUILDER.md).
 
 In memory, no IO, interpreter and rustc release build, best of 200 runs (transfers: of 16), 8 workers and the caller, on a busy host (microseconds):
 
@@ -169,5 +171,5 @@ The fourth row was as slow as serial execution before climbing slots were foreto
 1. Wake latency: spin-then-futex and a lock-free task cursor (atomics for the two indices, a status word per tx) come next. They need `sysraw` futex and affinity, which makes that layer unproved: keep `scheduler.rs`, `versions.rs` and `memory.rs` proved and put only wait/wake and pinning behind a small trait.
 2. Persistent pinned worker pool, NUMA-local.
 3. MV memory layout: per-location version arrays in a `HugeArena`, cache-line aligned, locations pre-hashed once with `keyed`, batched AVX-512 compares for read-set validation. Not started. Measure shard-lock and HashMap cost on a quiet host first.
-4. The speculation budget is static (sum of gas limits); at 200%, 45% of included txs were not planned.
+4. The speculation budget is static (sum of gas limits); at 200%, 57% of included txs were not planned.
 5. Re-measure everything on an idle host, with 100% fill in particular.

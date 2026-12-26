@@ -93,7 +93,7 @@ Details: [NET.md](NET.md).
 - It has followed public networks for hours, not for weeks.
 
 ### Execution and building
-- The builder's speculation is slower than serial execution where one sender's transactions follow each other.
+- A whole block built from a full pool in one go is only 1.5 times faster with four workers than without. More workers do not help.
 - The JIT keeps nothing between runs. Loops through memory operations still pass their values through the stack.
 - The streaming state root is not wired into the executor's commit of each transaction.
 

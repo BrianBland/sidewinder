@@ -26,7 +26,7 @@ Measurements of our own code, with their method, moved out of the status page on
 - At the end of such a run its writes are published as ESTIMATE entries under a unique speculative round, it waits for every key it wanted at once (Parked fills them in one IO burst), and reruns; after MISS_ROUNDS=4 the next run blocks.
 - Converts intra-tx dependent misses into rounds of parallel IO. 700 mainnet blocks: exec 7.6-8.0 s -> 6.1-6.4 s, aborts -30%, fallbacks 0.
 - H lines: rounds, io_max (slowest page read), rq_main/rq_all (run-queue delay, from schedstat).
-- Builder speculation is slower than serial where one sender's transactions follow each other (aborts on the nonce chain).
+- Builder: a whole block from a full pool in one go takes 7.5 ms with four workers, 10.5 ms without (docs/SCHED.md).
 
 ## Runahead (docs/EVM.md, docs/SCHED.md)
 
