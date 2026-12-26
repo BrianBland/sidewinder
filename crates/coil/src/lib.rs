@@ -5,6 +5,7 @@ pub mod cidx;
 pub mod code;
 pub mod codec;
 pub mod directory;
+pub mod extents;
 pub mod frontier;
 mod hands;
 pub mod hot;

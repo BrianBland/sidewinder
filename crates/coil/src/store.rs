@@ -6,6 +6,7 @@ use crate::codec::{
     AccountValue, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare,
     decode_account, decode_word, encode_entry, encode_word, get_u64, inline_blob, key32, packed_blob, push_u32, push_u64, put_u32, put_u64,
 };
+use crate::extents::{Extents, Kernel};
 use crate::hands::{Cut, Editor, Halt, Order, Piece, Progress, Scribe, Section, Tally, cut_at, goes_on, join, share, starts_of};
 use crate::hot::{HotAccount, HotCache};
 use crate::lens::{Find, Lens, Stripe, stripes};
@@ -224,6 +225,7 @@ pub struct Store {
     wal: Wal,
     wal_first: u64,
     hot: HotCache,
+    extents: Option<Extents>,
     files: Files,
     lsn: u64,
     durable: (u64, u64),
@@ -797,6 +799,7 @@ impl Store {
             wal,
             wal_first,
             hot: HotCache::new(config.hot_account_sets, config.hot_slot_sets),
+            extents: None,
             files,
             lsn,
             durable: (wal_first, SEGMENT_HEADER),
@@ -1149,6 +1152,15 @@ impl Store {
             }
             None => self.sieve.absent(account_key, slot_key),
         }
+    }
+
+    pub fn hold_extents(&mut self, round: std::time::Duration) {
+        let files = vec![self.files.base_pages, self.files.pages, self.files.base_code, self.files.code];
+        self.extents = Extents::start(Kernel, files, round);
+    }
+
+    pub fn extents_held(&self) -> u64 {
+        self.extents.as_ref().map_or(0, Extents::held)
     }
 
     pub fn undo_ring(&self) -> usize {

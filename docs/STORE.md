@@ -53,6 +53,7 @@ An append-only file holds code. The code-hash-to-offset map lives in RAM: `Direc
 ## Caches
 - Hot plain-key cache in RAM, keyed by plain address and (address, slot) with keccak precomputed, holding about 32 GB of hottest state with CLOCK eviction. Prefetch fills it ahead of execution.
 - Page cache: our own buffer pool over `O_DIRECT` reads through io_uring, with registered buffers in hugepages. The kernel page cache is avoided for leaf pages.
+- The file system's own map. ext4 keeps where the pieces of a file lie in tree blocks of 4 KiB, about 340 pieces to a block. A store that was synced is in some hundred thousand pieces. When memory is short the kernel drops these blocks and what it knows from them, within a minute on a busy machine, and a page read then waits for a second read before it. `Store::hold_extents` starts a thread that loads the maps of the page and code files (`EXT4_IOC_PRECACHE_EXTENTS`) and then looks up every piece again every ten seconds, 256 MiB at a time, so that they stay in use. A million pieces take 40 MB of kernel memory and 2 % of one core. On other file systems the thread ends at once. `F coil_head` reports `extents`, the pieces of the last round.
 
 ## Sizes (estimates)
 - Accounts: about 10^9 × (key suffix 26 + value about 40 + locator 8) ≈ 80 GB.

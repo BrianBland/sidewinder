@@ -3,6 +3,7 @@ use crate::codec::{
     ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL,
     Locator, PAGE_SIZE, checksum, decode_account, decode_word, encode_account, encode_entry, encode_word, inline_blob, put_u64,
 };
+use crate::extents::{Extents, Maps, WINDOW};
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::hot::HotAccount;
 use crate::io::{CORRUPT_BASE, Error};
@@ -3316,6 +3317,50 @@ fn a_merger_that_rests_ends_when_it_is_dropped() {
     let began = Instant::now();
     drop(merger);
     assert!(began.elapsed() < Duration::from_secs(2));
+}
+
+struct Shelf {
+    looked: Arc<std::sync::Mutex<Vec<(i32, u64)>>>,
+}
+
+impl Maps for Shelf {
+    fn load(&self, file: i32) -> bool {
+        file > 0
+    }
+
+    fn size(&self, file: i32) -> u64 {
+        [0, 500 * WINDOW + 1, 0, 3 * WINDOW][file as usize]
+    }
+
+    fn count(&self, file: i32, at: u64, _: u64) -> u64 {
+        self.looked.lock().unwrap().push((file, at));
+        2
+    }
+}
+
+#[test]
+fn every_part_of_the_files_that_can_be_held_is_looked_up_in_each_round() {
+    let looked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let extents = Extents::start(Shelf { looked: Arc::clone(&looked) }, vec![-1, 0, 1, 2, 3], Duration::from_millis(50)).unwrap();
+    let every: Vec<(i32, u64)> = (0..501).map(|index| (1, index * WINDOW)).chain((0..3).map(|index| (3, index * WINDOW))).collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while looked.lock().unwrap().len() < 2 * every.len() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(extents.held(), 2 * every.len() as u64);
+    drop(extents);
+    let looked = looked.lock().unwrap();
+    assert_eq!((&looked[..every.len()], &looked[every.len()..2 * every.len()]), (every.as_slice(), every.as_slice()));
+}
+
+#[test]
+fn files_that_cannot_be_held_are_left_alone() {
+    let looked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let extents = Extents::start(Shelf { looked: Arc::clone(&looked) }, vec![-1, 0], Duration::from_secs(1000)).unwrap();
+    let began = Instant::now();
+    drop(extents);
+    assert!(looked.lock().unwrap().is_empty() && began.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
