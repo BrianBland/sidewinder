@@ -204,7 +204,7 @@ range-impl-Verifier-build-nibble-allowed known bad fit =
 
 pub range-impl-Verifier-build-group_end-stop-allowed {𝓁} : range-impl-Verifier-build-group_end-stop-allowed-goal {𝓁}
 range-impl-Verifier-build-group_end-stop-allowed known bad fit =
-    let (low, inside, refs-is, fork-is, _, _, _, _, _, now) = known.groups.invariant in
+    let (low, inside, refs-is, fork-is, _, _, _, _, _, now, _, _) = known.groups.invariant in
     let leaves = known.args.leaves.now in
     let size = pairs-length leaves.keys (values leaves) (level leaves fit.formed) in
     bad (known.groups-test.is, omega (fit.inside, fit.forks.0, size, ap length known.as_slice.ensures.value, ap length fork-is))
@@ -220,7 +220,7 @@ range-impl-Verifier-build-add-allowed known bad fit =
 
 pub range-impl-Verifier-build-build-children-allowed {𝓁} : range-impl-Verifier-build-build-children-allowed-goal {𝓁}
 range-impl-Verifier-build-build-children-allowed known bad fit =
-    let (low, inside, refs-is, fork-is, _, _, _, _, _, now) = known.groups.invariant in
+    let (low, inside, refs-is, fork-is, _, _, _, _, _, now, _, _) = known.groups.invariant in
     let ahead = known.group_end-stop.ensures.inside known.groups-test.is in
     
     let leaves = known.args.leaves.now in

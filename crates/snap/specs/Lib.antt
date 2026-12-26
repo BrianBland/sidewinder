@@ -2,6 +2,7 @@ pub from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 pub from Rattle.keyed.specs use same_bytes
 pub from Rattle.rlp.specs use header, string, trimmed
 pub from Rattle.snap.specs.Accounts use Body, account_bytes, body
+pub from Rattle.snap.specs.Cells use Alone, Celled, Tiled
 pub from Rattle.snap.specs.Follow use
     Answer, Answers, Close, Followed, Going, Keeps, Laid, Path, Told, Words, Worked, key_at, quest
 pub from Rattle.snap.specs.Lanes use lane_edge
@@ -15,6 +16,7 @@ pub from Rattle.snap.specs.Walks use Buildable, Edges, Grown, Low, Placed, Same,
 pub from Rattle.trie.specs use Tidy, all_embedded, before, branch, common_prefix, embedded, extension, leaf, node, root_of, starts, stored_for, unpack
 
 pub mod Accounts
+pub mod Cells
 pub mod Follow
 pub mod Lanes
 pub mod Leaves

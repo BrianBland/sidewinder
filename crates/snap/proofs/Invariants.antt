@@ -9,7 +9,7 @@ from Rattle.snap.crate.given use
     range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given
 from Rattle.keccak.specs use keccak
 from Rattle.snap.specs use
-    Climb, Edges, Formed, Going, Grown, Laid, Low, Orderly, Path, Ready, Same, Shallow, Tasks, Walking, weight, Rising, common_prefix, cut, hang, hung, key_at, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
+    Alone, Climb, Edges, Formed, Going, Grown, Laid, Low, Orderly, Path, Ready, Same, Shallow, Tasks, Tiled, Walking, weight, Rising, common_prefix, cut, hang, hung, key_at, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
 from Rattle.snap.specs.Lemmas.Answers use Children
 from Rattle.snap.specs.Lemmas.Groups use Grouped
 from Rattle.snap.specs.Lemmas.Leaves use Ahead
@@ -17,7 +17,7 @@ from Rattle.snap.specs.Lemmas.Orders use Alongside, NotAbove, NotBelow
 from Rattle.snap.specs.Lemmas.Runs use Known, Written
 from Rattle.snap.specs.Lemmas.Tops use Alike, Done, Hanging, Readied
 from Rattle.snap.types use leaves-Leaves as Leaves
-from RattleGenerated.Prelude use List, Some, [], cond, drop, length, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, [], cond, drop, length, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_or
 from std.List use map
 
@@ -151,7 +151,14 @@ range-impl-Verifier-build = record {
     × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end
       → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
       → Grouped (pairs now.args.leaves.now) now.fork now.args.first now.args.end now.at now.children
-        × (now.args.first < now.at → now.at < now.args.end → get_or now.args.self.old.fork (now.at - 1) 0 ≡ now.fork));
+        × (now.args.first < now.at → now.at < now.args.end → get_or now.args.self.old.fork (now.at - 1) 0 ≡ now.fork))
+    × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end → length now.args.leaves.now.keys < 2 ^ 32
+      → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
+      → Alone (pairs now.args.leaves.now) now.args.depth now.args.first now.args.end → now.fork < now.args.cut → now.args.cut < 64
+      → (found : _) × (now.cells.old ≡ now.args.cells.old ++ found) × Tiled now.args.leaves.now.keys (pairs now.args.leaves.now) now.args.cut now.args.first now.at found)
+    × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end
+      → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
+      → (now.args.cut ≤ now.fork) ⊎ (64 < now.args.cut) → now.cells.old ≡ now.args.cells.old);
 }
 
 abbrev pub range-order_of_path {𝓁} : range-order_of_path-given {𝓁, _}

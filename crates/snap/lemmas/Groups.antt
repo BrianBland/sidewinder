@@ -10,7 +10,7 @@ from Rattle.trie.specs use
 from Rattle.trie.specs.Lemmas.Hash use keccak_sized
 from Rattle.trie.specs.Lemmas.Trie use sixteen_same
 from Rattle.trie.specs.Lemmas.Prefix use before_step, cp_get, node_branch_cons, node_ext_cons, node_leaf, under_append
-from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, max, refl, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, Some, [], drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length-append, length-set, replicate, set
 from std.List use append-nil, append_assoc, map
@@ -300,19 +300,6 @@ ready-part J fork hangs refs first end depth forks size inside each is close = r
     forks = forks;
     inside = inside;
     hashed = λ i low less. ap (λ l. get_or l i []) is ∙ hung-at J hangs i (hang fork first end depth i) size (each i low less);
-    close = close;
-  }
-
--- What `prepare` leaves for one run over all leaves.
-pub ready-first : (J : List Pair) (fork hangs : List ℕ) (refs : List Bytes) (depth : ℕ) → Forks J fork → length hangs ≡ length J
-    → ((i : ℕ) → i < length J → get_elem? hangs i ≡ Some (hang fork 0 (length J) depth i))
-    → refs ≡ map (stored_for keccak) (hung J hangs)
-    → (0 < length J → depth ≤ common_prefix (path_at J 0) (path_at J (length J - 1)))
-    → Ready J fork refs 0 (length J) depth
-ready-first J fork hangs refs depth forks size each is close = record {
-    forks = forks;
-    inside = omega;
-    hashed = λ i _ less. ap (λ l. get_or l i []) is ∙ hung-at J hangs i (hang fork 0 (length J) depth i) size (each i less);
     close = close;
   }
 

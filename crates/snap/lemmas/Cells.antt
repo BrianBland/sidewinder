@@ -1,0 +1,133 @@
+-- The subtries of a run of leaves that begin at one depth.
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.keccak.specs use keccak
+from Rattle.snap.specs.Cells use Alone, Celled, Tiled
+from Rattle.snap.specs.Lanes use lane_edge
+from Rattle.snap.specs.Lemmas.Follow use by-way
+from Rattle.snap.specs.Lemmas.Groups use Grouped, embed-is, node-above, node-parts, node-single, sequence-some
+from Rattle.snap.specs.Lemmas.Rows use Row, cp-narrow
+from Rattle.snap.specs.Ranges use Forks, path_at, run, value_of
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use range-Cell as Cell
+from Rattle.trie.specs use Pair, all_embedded, branch, common_prefix, embedded, extension, leaf, node, reference, stored_for
+from Rattle.trie.specs.Lemmas.Prefix use cp_self, cp_sym
+from RattleGenerated.Prelude use Bool, List, [], drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub tiled-one : (keys : List Bytes) (L : List Pair) (cut first end : ℕ) (cell : Cell) → Alone L cut first end → Celled keys L cut first end cell → Tiled keys L cut first end (cell ∷ [])
+tiled-one keys L cut first end cell alone celled = (end, alone, celled, refl)
+
+pub tiled-more : (keys : List Bytes) (L : List Pair) (cut at mid end : ℕ) (one two : List Cell) → Tiled keys L cut at mid one → Tiled keys L cut mid end two → Tiled keys L cut at end (one ++ two)
+tiled-more keys L cut at mid end [] two before after = subst (λ n. Tiled keys L cut n end two) (sym before) after
+tiled-more keys L cut at mid end (cell ∷ one) two (stop, alone, celled, rest) after = (stop, alone, celled, tiled-more keys L cut stop mid end one two rest after)
+
+-- All leaves, when all share `depth` nibbles.
+pub alone-of : (L : List Pair) (depth count : ℕ) → Row L → 0 < count → count ≡ length L → depth ≤ common_prefix (path_at L 0) (path_at L (count - 1)) → Alone L depth 0 count
+alone-of L depth count row some all close = record {
+    some = some;
+    inside = omega all;
+    shares = λ i _ less. omega ((cp-narrow L 0 i (count - 1) row omega (omega less) (omega (all, some))).0, close);
+    only = λ i less _. (omega, omega (less, all));
+  }
+
+-- Deeper down it is the same run, as long as all its leaves share the nibbles on the way.
+pub alone-deeper : (L : List Pair) (depth cut first end : ℕ) → Row L → Alone L depth first end → depth ≤ cut → cut ≤ 64 → (first + 1 < end → cut ≤ common_prefix (path_at L first) (path_at L (end - 1)))
+    → Alone L cut first end
+alone-deeper L depth cut first end row alone deeper small shared = record {
+    some = alone.some;
+    inside = alone.inside;
+    shares = λ i low high.
+      let ways : (i ≡ first) ⊎ (first < i) = omega low in
+      elim ways [
+        inl is ↦ subst (λ n. cut ≤ common_prefix (path_at L first) (path_at L n)) (sym is) (omega (cp_self (path_at L first), row.long first (omega (alone.some, alone.inside)), small))
+      | inr more ↦ omega ((cp-narrow L first i (end - 1) row low (omega high) (omega (alone.inside, alone.some))).0, shared (omega (more, high)))
+      ];
+    only = λ i less close. alone.only i less (omega (deeper, close));
+  }
+
+-- The leaves below one nibble of a fork are all there are below it.
+pub alone-below : (L : List Pair) (fork : List ℕ) (depth deeper first end at stop : ℕ) → Row L → Forks L fork → Alone L depth first end → depth ≤ deeper → first + 1 < end
+    → deeper ≡ common_prefix (path_at L first) (path_at L (end - 1)) → first ≤ at → at < stop → stop ≤ end
+    → (first < at → get_or fork (at - 1) 0 ≡ deeper) → (stop < end → get_or fork (stop - 1) 0 ≡ deeper)
+    → ((j : ℕ) → at ≤ j → j < stop → suc deeper ≤ common_prefix (path_at L at) (path_at L j))
+    → Alone L (suc deeper) at stop
+alone-below L fork depth deeper first end at stop row forks alone low two deeper-is after less high left right shares = record {
+    some = less;
+    inside = omega (high, alone.inside);
+    shares = shares;
+    only = λ i there close.
+      let same = (cp-narrow L first at (end - 1) row after (omega (less, high)) (omega (alone.inside, two))).0 in
+      let (a, b) = alone.only i there (by-way (path_at L first) (path_at L at) (path_at L i) depth (omega (same, deeper-is, low)) (omega (close, low))) in
+      (let ways : (at ≤ i) ⊎ (i < at) = omega in elim ways [
+          inl ok ↦ ok
+        | inr early ↦
+            let edge = left (omega (a, early)) in
+            let is = forks.1 (at - 1) (omega (less, high, alone.inside)) in
+            let back : at - 1 + 1 ≡ at = omega early in
+            let near = (cp-narrow L i (at - 1) at row (omega early) omega (omega (less, high, alone.inside))).1 in
+            absurd (omega (close, cp_sym (path_at L at) (path_at L i), near, edge, is, ap (λ n. common_prefix (path_at L (at - 1)) (path_at L n)) back))
+        ],
+       let ways : (i < stop) ⊎ (stop ≤ i) = omega in elim ways [
+          inl ok ↦ ok
+        | inr late ↦
+            let edge = right (omega (b, late)) in
+            let is = forks.1 (stop - 1) (omega (late, there, less)) in
+            let back : stop - 1 + 1 ≡ stop = omega less in
+            let near = (cp-narrow L at (stop - 1) i row (omega less) (omega late) there).1 in
+            let next = (cp-narrow L (stop - 1) stop i row omega late there).0 in
+            absurd (omega (close, near, next, edge, is, ap (λ n. common_prefix (path_at L (stop - 1)) (path_at L n)) back))
+        ]);
+  }
+
+-- The node of a run `cut` nibbles below the root, from the branch where its leaves part.
+pub node-at : (L : List Pair) (first end cut depth : ℕ) (children : List Bytes) (branched one : Bytes) (path : List ℕ) → Row L → first + 1 < end → end ≤ length L
+    → depth ≡ common_prefix (path_at L first) (path_at L (end - 1)) → Grouped L depth first end end children → path ≡ path_at L first
+    → branched ≡ stored_for keccak (branch (all_embedded children) [])
+    → ((cut < depth) × (one ≡ stored_for keccak (extension (take (depth - cut) (drop cut path)) (embedded branched)))) ⊎ ((cut ≡ depth) × (one ≡ branched))
+    → one ≡ stored_for keccak (node keccak (run L first end) cut)
+node-at L first end cut depth children branched one path row two inside depth-is done path-is branched-is ways =
+  let parts = node-parts L first end depth children row two inside depth-is done in
+  elim ways [
+    inl (low, is) ↦
+      let held : embedded branched ≡ reference keccak (node keccak (run L first end) depth) =
+          ap embedded branched-is ∙ (embed-is (branch (all_embedded children) []) (sequence-some _) ∙ ap (reference keccak) (sym parts)) in
+      is ∙ ap (stored_for keccak) (ap (extension (take (depth - cut) (drop cut path))) held
+        ∙ (ap (λ p. extension (take (depth - cut) (drop cut p)) (reference keccak (node keccak (run L first end) depth))) path-is
+        ∙ sym (node-above L first end cut depth row two inside depth-is low)))
+  | inr (same, is) ↦ is ∙ (branched-is ∙ (ap (stored_for keccak) (sym parts) ∙ ap (λ n. stored_for keccak (node keccak (run L first end) n)) (sym same)))
+  ]
+
+pub leaf-at : (L : List Pair) (first end cut : ℕ) (one : Bytes) → end ≡ first + 1 → end ≤ length L → one ≡ stored_for keccak (leaf (drop cut (path_at L first)) (value_of L first))
+    → one ≡ stored_for keccak (node keccak (run L first end) cut)
+leaf-at L first end cut one single inside is = is ∙ ap (stored_for keccak) (sym (node-single L first end cut single inside))
+
+-- Between two states of the list of cells, those put on hold the leaves from `at` up to `end`.
+abbrev pub Laying : (keys : List Bytes) (L : List Pair) (cut at end : ℕ) (old new : List Cell) → Type 0
+Laying keys L cut at end old new = (found : List Cell) × (new ≡ old ++ found) × Tiled keys L cut at end found
+
+pub laying-more : (keys : List Bytes) (L : List Pair) (cut at mid end : ℕ) (old between new : List Cell) → Laying keys L cut at mid old between → Laying keys L cut mid end between new
+    → Laying keys L cut at end old new
+laying-more keys L cut at mid end old between new (one, one-is, before) (two, two-is, after) =
+    (one ++ two, two-is ∙ (ap (λ l. l ++ two) one-is ∙ append_assoc old one two), tiled-more keys L cut at mid end one two before after)
+
+pub laying-one : (keys : List Bytes) (L : List Pair) (cut first end : ℕ) (one : Bytes) (forked : Bool) (old new : List Cell) → Alone L cut first end → end < 2 ^ 32
+    → one ≡ stored_for keccak (node keccak (run L first end) cut)
+    → ((forked ≡ true) × (first + 1 < end) × (common_prefix (path_at L first) (path_at L (end - 1)) ≡ cut))
+      ⊎ ((forked ≡ false) × ((end ≡ first + 1) ⊎ (cut < common_prefix (path_at L first) (path_at L (end - 1)))))
+    → ((cell : Cell) × (new ≡ old ++ [ cell ]) × (cell.node ≡ one) × (cell.branch ≡ forked) × (cell.leaves ≡ (end - first) % 2 ^ 32)
+      × (cut ≤ 16 → (lane_edge cell.prefix (4 * cut) ≤ of_big_endian (get_or keys first [])) × (of_big_endian (get_or keys first []) < lane_edge (cell.prefix + 1) (4 * cut))))
+    → Laying keys L cut first end old new
+laying-one keys L cut first end one forked old new alone small one-is forks (cell, new-is, node-is, branch-is, leaves-is, place) =
+    (cell ∷ [], new-is, tiled-one keys L cut first end cell alone record {
+      node = node-is ∙ one-is;
+      leaves = leaves-is ∙ mod-eq_of_lt (omega small);
+      place = place;
+      forks = elim forks [
+          inl way ↦ inl (branch-is ∙ way.0, way.1, way.2)
+        | inr way ↦ inr (branch-is ∙ way.0, way.1)
+        ];
+    })

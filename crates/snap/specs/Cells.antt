@@ -1,0 +1,29 @@
+from Rattle.keccak.specs use keccak
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.snap.specs.Lanes use lane_edge
+from Rattle.snap.specs.Ranges use path_at, run
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use range-Cell as Cell
+from Rattle.trie.specs use Pair, common_prefix, node, stored_for
+from RattleGenerated.Prelude use List, [], false, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+
+-- Of all leaves of L those from `first` up to `end`, and no other, share `depth` nibbles with the one at `first`.
+pub record Alone (L : List Pair) (depth first end : ℕ) : Type 0 where
+  pub some : first < end
+  pub inside : end ≤ length L
+  pub shares : (i : ℕ) → first ≤ i → i < end → depth ≤ common_prefix (path_at L first) (path_at L i)
+  pub only : (i : ℕ) → i < length L → depth ≤ common_prefix (path_at L first) (path_at L i) → (first ≤ i) × (i < end)
+
+-- What a cell says of the leaves from `first` up to `end`: it has their node in the trie `cut` nibbles below the root.
+pub record Celled (keys : List Bytes) (L : List Pair) (cut first end : ℕ) (cell : Cell) : Type 0 where
+  pub node : cell.node ≡ stored_for keccak (node keccak (run L first end) cut)
+  pub leaves : cell.leaves ≡ end - first
+  pub place : cut ≤ 16 → (lane_edge cell.prefix (4 * cut) ≤ of_big_endian (get_or keys first [])) × (of_big_endian (get_or keys first []) < lane_edge (cell.prefix + 1) (4 * cut))
+  pub forks : ((cell.branch ≡ true) × (first + 1 < end) × (common_prefix (path_at L first) (path_at L (end - 1)) ≡ cut))
+    ⊎ ((cell.branch ≡ false) × ((end ≡ first + 1) ⊎ (cut < common_prefix (path_at L first) (path_at L (end - 1)))))
+
+-- The cells hold the leaves from `at` up to `end`, one after another, and each has all leaves of L with its first `cut` nibbles.
+abbrev pub Tiled : (keys : List Bytes) (L : List Pair) (cut at end : ℕ) → List Cell → Type 0
+Tiled keys L cut at end [] = at ≡ end
+Tiled keys L cut at end (cell ∷ cells) = (stop : ℕ) × Alone L cut at stop × Celled keys L cut at stop cell × Tiled keys L cut stop end cells

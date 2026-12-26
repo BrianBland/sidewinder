@@ -209,7 +209,7 @@ range-impl-Verifier-verify-jobs-preserved known =
               (ready at was was-there (omega (some, first, end, ap (λ (j : Job). j.first) is, ap (λ (j : Job). j.end) is))))) in
       let order = (tasks all at one here).0 in
       subst (Done L _) step (subst (λ l. Done L l (suc at)) (sym jobs) (done-next L old at one next (done formed climb all ready) here
-        ((λ none. known.build-node.ensures.none (omega (none, order, ap (λ (j : Job). j.first) same, ap (λ (j : Job). j.end) same))),
+        ((λ none. (known.build-node.ensures.none (omega (none, order, ap (λ (j : Job). j.first) same, ap (λ (j : Job). j.end) same))).0),
          λ some. subst (λ (j : Job). known.build-node.result ≡ stored_for keccak (node keccak (run L j.first j.end) j.depth)) same
            (let more : el.first < el.end = omega (some, ap (λ (j : Job). j.first) same, ap (λ (j : Job). j.end) same) in known.build-node.ensures.value formed climb more (fit more))))))
 

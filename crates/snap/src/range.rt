@@ -517,6 +517,10 @@ impl Verifier {
     fn hung(&mut self, leaves: &Leaves, index: usize, depth: usize) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
         panics_only_if { ¬ (specs.Formed leaves.now × (index < length leaves.now.keys) × (depth ≤ 64)) }
+        ensures value {
+            specs.Formed leaves.now → index < length leaves.now.keys → depth ≤ 64
+                → result ≡ specs.stored_for keccak (specs.leaf (drop depth (specs.unpack (get_or leaves.now.keys index []))) (get_or (specs.values leaves.now) index []))
+        }
     {
         let path = nibbles(&leaves.keys[index]);
         self.scratch.clear();
@@ -553,6 +557,11 @@ impl Verifier {
     fn emit(&mut self, cells: &mut Vec<Cell>, leaves: &Leaves, first: usize, end: usize, cut: usize, node: &NodeRef, branch: bool)
         ensures keeps { specs.Same self.old self.new }
         panics_only_if { ¬ ((first ≤ end) × (first < length leaves.now.keys)) }
+        ensures gives {
+            (cell : _) × (cells.new ≡ cells.old ++ [ cell ]) × (cell.node ≡ node.now) × (cell.branch ≡ branch) × (cell.leaves ≡ (end - first) % 2 ^ 32)
+                × (cut ≤ 16 → (specs.lane_edge cell.prefix (4 * cut) ≤ specs.of_big_endian (get_or leaves.now.keys first []))
+                    × (specs.of_big_endian (get_or leaves.now.keys first []) < specs.lane_edge (cell.prefix + 1) (4 * cut)))
+        }
     {
         if first < self.cell_first {
             self.cell_first = first;
@@ -583,11 +592,21 @@ impl Verifier {
     fn build(&mut self, leaves: &Leaves, first: usize, end: usize, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> NodeRef
         ensures keeps { specs.Same self.old self.new }
         panics_only_if { ¬ (specs.Buildable self.old leaves.now first end depth) }
-        ensures none { end ≡ first → result ≡ [] }
+        ensures none { end ≡ first → (result ≡ []) × (cells.new ≡ cells.old) }
         ensures value {
             specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → first < end
                 → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth
                 → result ≡ specs.stored_for keccak (specs.node keccak (specs.run (specs.pairs leaves.now) first end) depth)
+        }
+        ensures cells {
+            specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → length leaves.now.keys < 2 ^ 32
+                → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth → specs.Alone (specs.pairs leaves.now) depth first end
+                → depth ≤ cut → cut < 64
+                → (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut first end found
+        }
+        ensures bare {
+            specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → first < end
+                → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth → (cut < depth) ⊎ (64 < cut) → cells.new ≡ cells.old
         }
     {
         if end == first {
@@ -660,6 +679,10 @@ impl Verifier {
                 → (specs.Climb 0 leaves.now.keys) × (specs.Filled (specs.values leaves.now)) × (specs.pairs leaves.now ≡ [] → node ≡ [])
                   × (specs.pairs leaves.now ≢ [] → node ≡ specs.stored_for keccak (specs.node keccak (specs.pairs leaves.now) depth))
         }
+        ensures cells {
+            (node : specs.Bytes) → specs.Formed leaves.now → length leaves.now.keys < 2 ^ 32 → result ≡ Ok node → depth ≤ cut → cut < 64
+                → (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
+        }
         panics_only_if { ¬ (specs.Formed leaves.now × (depth ≤ 64)) }
     {
         check_order(&[0u8; 32], leaves)?;
@@ -677,9 +700,13 @@ impl Verifier {
     }
 
     pub fn whole(&mut self, root: &[u8; 32], leaves: &Leaves, cut: usize, cells: &mut Vec<Cell>) -> Result<(), Error>
-        ensures {
+        ensures value {
             specs.Formed leaves.now → result ≡ Ok tt
                 → (specs.Climb 0 leaves.now.keys) × (specs.Filled (specs.values leaves.now)) × (specs.Rooted root.now (specs.pairs leaves.now))
+        }
+        ensures cells {
+            specs.Formed leaves.now → length leaves.now.keys < 2 ^ 32 → result ≡ Ok tt → cut < 64
+                → (found : _) × (cells.new ≡ cells.old ++ found) × specs.Tiled leaves.now.keys (specs.pairs leaves.now) cut 0 (length leaves.now.keys) found
         }
         panics_only_if { ¬ (specs.Formed leaves.now) }
     {
