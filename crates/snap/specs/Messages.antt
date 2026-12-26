@@ -4,6 +4,11 @@ from Rattle.snap.types use message-GetAccountRange as GetAccountRange, message-H
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
 from native.List use replicate
 
+-- caps/snap.md: the ids of snap/1 go from 0 up to that of TrieNodes, those of snap/2 up to that of BlockAccessLists. The ids of the
+-- next protocol on the connection begin right behind them.
+abbrev pub last_message : (version : ℕ) → ℕ
+last_message version = cond (eqb version 1) 7 9
+
 -- A list that was opened: nothing of it is read, and every item of it is whole.
 pub record Whole (it : Reading) : Type 0 where
   pub start : it.at ≡ 0

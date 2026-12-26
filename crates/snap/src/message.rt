@@ -47,7 +47,10 @@ pub const ETH_GET_BLOCK_ACCESS_LISTS: u64 = 0x12;
 pub const ETH_BLOCK_ACCESS_LISTS: u64 = 0x13;
 pub const MAX_HEADERS_PER_REQUEST: u64 = 1024;
 
-pub fn message_count(version: u64) -> u64 {
+#[total]
+pub fn message_count(version: u64) -> u64
+    ensures { (version ≡ 1) ⊎ (version ≡ 2) → result ≡ specs.last_message version + 1 }
+{
     if version >= SNAP2 { SNAP2_MESSAGE_COUNT } else { SNAP1_MESSAGE_COUNT }
 }
 
