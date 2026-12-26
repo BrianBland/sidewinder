@@ -2249,12 +2249,15 @@ impl<'r> Engine<'r> {
         let now = crate::now_ns();
         let before = self.pool.arrivals;
         let hash = admitted.tx.hash;
-        match self.pool.offer(&mut self.run.store, admitted.tx.clone(), Some((client, part)), now) {
+        let offer = self.pool.offer(&mut self.run.store, admitted.tx.clone(), Some((client, part)), now);
+        if !matches!(offer, crate::base_pool::Offer::Refused(_)) {
+            for key in std::iter::once(admitted.sender_key).chain(admitted.target_key) {
+                self.warmth.warm(&mut self.run.store, &self.run.roots, &[(key, None)]);
+            }
+        }
+        match offer {
             crate::base_pool::Offer::Taken => {
                 self.arrived(now, before);
-                for key in std::iter::once(admitted.sender_key).chain(admitted.target_key) {
-                    self.warmth.warm(&mut self.run.store, &self.run.roots, &[(key, None)]);
-                }
                 self.outbox.verdict(client, part, hash, None);
             }
             crate::base_pool::Offer::Refused(refusal) => self.outbox.verdict(client, part, hash, Some(refusal.text())),
