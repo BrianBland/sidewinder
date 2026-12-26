@@ -27,7 +27,7 @@ Details: [ETHEREUM.md](ETHEREUM.md), [SNAPSYNC.md](SNAPSYNC.md).
 
 ### Syncing
 - From a snapshot: Base mainnet state at block 72,131,931 (733,423,175 accounts, 8,658,146,539 slots, 77,765,375 storage tries), imported in one pass from another node's database. The root of the imported state equals the header's.
-- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. Checked so far: 15.1 million blocks of Base mainnet, through the Canyon and Ecotone transitions, and 19.5 million of Base Sepolia, through Canyon, Ecotone, Fjord, Granite and Holocene.
+- From genesis (`--genesis`): blocks fetched from public peers and executed from the genesis allocation, with every receipts root checked. Distant trusted backfill groups blocks in strides, checking the final state root of each group before one commit. Near the tip or with `--stride 1`, every state root is checked. Checked so far: 24.2 million blocks of Base mainnet, through the Canyon, Ecotone, Fjord and Granite transitions, and 26.4 million of Base Sepolia, through Canyon, Ecotone, Fjord, Granite, Holocene and Isthmus.
 
 ### Execution
 - The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. So do those of the Amsterdam test release v21.0.3, 16,907 of 16,907. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.

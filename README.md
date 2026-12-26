@@ -29,7 +29,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Check | Size | Command |
 |---|---|---|
 | Every followed block reproduces its header: state root, receipts root, bloom, gas | Base mainnet since 19 December 2026, more than 2.4 million blocks | a node started from a snapshot and left running ([docs/NODE.md](docs/NODE.md)); it stops at a difference |
-| Sync from genesis with every receipts root checked, and a state root for every block or, far behind the tip, for every group of up to 4,096 blocks | more than 15.1 million blocks of Base mainnet and 19.5 million of Base Sepolia | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
+| Sync from genesis with every receipts root checked, and a state root for every block or, far behind the tip, for every group of up to 8,192 blocks | more than 24.2 million blocks of Base mainnet and 26.4 million of Base Sepolia | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
 | Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | The same for Amsterdam, from the test release v21.0.3 | 16,907 of 16,907 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Ethereum: every engine test of the test release v21.0.3 for Prague, Osaka and Amsterdam, each through the Engine API into a store of its own, every block undone again and every 16th store closed and opened | 61,621 tests, 75,311 blocks | `python3 -I tools/node/engine_fixtures.py --fixtures DIR` |
