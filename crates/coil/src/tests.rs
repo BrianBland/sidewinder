@@ -5506,6 +5506,39 @@ fn a_scan_read_late_holds_every_slot_of_extents_that_grew_meanwhile() {
 }
 
 #[test]
+fn a_scan_that_was_stopped_or_whose_extent_was_laid_anew_leaves_no_filter() {
+    let mut rng = Rng(0x5ca8);
+    let mut config = small_config();
+    config.pool_pages = 4096;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 2400;
+    config.sieve_heat = 1;
+    let address = [0x71u8; 20];
+    for stopped in [false, true] {
+        let path = fresh_prefix();
+        let mut model = BTreeMap::new();
+        let mut store = Store::create(&path, config).unwrap();
+        let first: Vec<(u64, u64)> = (0..900u64).map(|slot| (slot * 2, slot + 1)).collect();
+        sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
+        store.missed_slot(&address);
+        let scans = store.sieve_plan().unwrap();
+        assert_eq!(scans.len(), 1);
+        if !stopped {
+            let rebuilds = store.stats().rebuilds;
+            let more: Vec<(u64, u64)> = (1000..2400u64).map(|slot| (slot * 2, slot + 1)).collect();
+            sieve_commit(&mut store, 2, &address, &mut rng, &more, &mut model);
+            assert!(store.stats().rebuilds > rebuilds);
+        }
+        let scans = crate::sieve::scan_all(scans, &AtomicBool::new(stopped)).unwrap();
+        store.sieve_settle(scans).unwrap();
+        assert_eq!(store.sieve_stats().filters, 0);
+        sieve_check(&mut store, &address, &model, 12_000);
+        drop(store);
+        remove_files(&path);
+    }
+}
+
+#[test]
 fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
     let prefix = fresh_prefix();
     let mut config = small_config();
