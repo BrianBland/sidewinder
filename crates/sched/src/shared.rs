@@ -840,9 +840,9 @@ impl<'a, S: StateReader> Database for View<'a, S> {
 
     fn dispatch(&mut self, errands: Vec<Errand>, aside: Aside) {
         if let Some(board) = self.board {
-            let mission = Mission::new(self.tx, aside);
+            let mission = Mission::new(self.tx, aside, errands);
             self.missions.push(Arc::clone(&mission));
-            board.send(&mission, errands);
+            board.send(&mission);
         }
     }
 

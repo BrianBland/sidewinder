@@ -8,6 +8,7 @@ use evm::BlockEnv;
 use evm::Bytecode;
 use evm::Database;
 use evm::Errand;
+use evm::ExitStatus;
 use evm::Journal;
 use evm::Machine;
 use evm::NativeSet;
@@ -176,20 +177,20 @@ pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
     changes
 }
 
-pub fn scout<D: Database, N: NativeSet>(
+pub fn scout<'e, D: Database, N: NativeSet>(
     machine: &mut Machine,
     context: &BlockContext,
     natives: &N,
     db: D,
     aside: &Aside,
-    errand: &Errand,
-) -> D {
+    errands: impl Iterator<Item = &'e Errand>,
+) -> (D, ExitStatus) {
     let mut journal = Journal::new(db);
     for (address, key, value) in aside.transient.iter() {
         journal.tstore(address, U256(*key), *value);
     }
-    let _ = machine.scout(&mut journal, &aside.env, &context.precompiles, natives, errand);
-    journal.into_db()
+    let status = machine.scout(&mut journal, &aside.env, &context.precompiles, natives, errands);
+    (journal.into_db(), status)
 }
 
 fn refused(context: &BlockContext, sender: Option<Address>, error: TxError, type_byte: u8, gas_limit: u64) -> Speculation {

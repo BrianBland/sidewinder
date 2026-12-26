@@ -7,7 +7,6 @@ use std::sync::Mutex;
 
 use evm::Address;
 use evm::Database;
-use evm::Errand;
 use evm::Machine;
 use evm::NativeSet;
 use evm::B256;
@@ -391,9 +390,9 @@ fn scout<'a, S: StateReader, L: Lanes>(
     let began = sys::time::monotonic_nanos();
     lane.begin();
     view.set_out(&chore.mission, shared.board.errands.flits(&chore));
-    let mut view = executor::scout(machine, context, lane, view, &chore.mission.aside, &chore.errand);
+    let (mut view, status) = executor::scout(machine, context, lane, view, &chore.mission.aside, chore.errands());
     let absent = view.come_back();
-    shared.board.errands.done(chore, absent, sys::time::monotonic_nanos() - began);
+    shared.board.errands.done(chore, absent, status, sys::time::monotonic_nanos() - began);
     view
 }
 
@@ -890,8 +889,8 @@ impl Board {
         self.errands.wanted()
     }
 
-    pub(crate) fn send(&self, mission: &Arc<Mission>, errands: Vec<Errand>) {
-        self.errands.post(mission, errands);
+    pub(crate) fn send(&self, mission: &Arc<Mission>) {
+        self.errands.post(mission);
         drop(locked(&self.scheduler));
         self.wake.notify_all();
     }

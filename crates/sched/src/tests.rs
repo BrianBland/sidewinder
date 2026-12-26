@@ -2658,7 +2658,7 @@ fn play_ahead(stage: &Stage, parked: &Parked, source: &RefCell<JitterSource<'_>>
     }
 }
 
-fn calls_each(target: &Address, words: std::ops::Range<u8>) -> Vec<u8> {
+fn calls_each(target: &Address, words: impl Iterator<Item = u8>) -> Vec<u8> {
     let mut code: Vec<u8> = Vec::new();
     for word in words {
         code.extend_from_slice(&[0x60, word, 0x5f, 0x52, 0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73]);
@@ -2700,6 +2700,26 @@ fn idle_workers_run_the_calls_still_to_come_and_the_transaction_waits_for_fewer_
         let (_, report) = play_scouted(&stage, slow(), true);
         assert!(report.scouts.posted <= 7);
         alone.longest_stops >= 16 && report.scouts.run >= 5 && report.longest_stops <= alone.longest_stops * 2 / 3
+    });
+    assert!(helped);
+}
+
+#[test]
+fn a_call_that_fails_alone_is_run_again_after_the_calls_before_it() {
+    let (batch, vault, idle): (Address, Address, Address) = ([0xe3; 20], [0xe4; 20], [0xe5; 20]);
+    let links = (0..6u64).flat_map(|call| (0..6u64).map(move |link| (call + 20 * link, call + 20 * (link + 1)))).collect();
+    let code = vec![
+        0x5f, 0x35, 0x80, 0x60, 0x80, 0x16, 0x60, 0x1d, 0x57, 0x80, 0x60, 0x80, 0x01, 0x54, 0x60, 0x14, 0x57, 0x5f, 0x5f, 0xfd,
+        0x5b, 0x54, 0x54, 0x54, 0x54, 0x54, 0x54, 0x50, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x55, 0x00,
+    ];
+    let allowed_then_spent = (0..6u8).flat_map(|call| [0x80 + call, call]);
+    let stage = stage(&[(batch, calls_each(&vault, allowed_then_spent), Vec::new()), (vault, code, links), (idle, vec![0x00], Vec::new())], &[idle, idle, idle, idle, idle, idle, idle, batch]);
+    let slow = || SlowSource { inner: LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 } };
+    let helped = (0..60).any(|_| {
+        let (_, alone) = play_scouted(&stage, slow(), false);
+        let (_, report) = play_scouted(&stage, slow(), true);
+        assert!(report.scouts.mended <= report.scouts.again && report.scouts.again <= 2 * report.scouts.posted, "{:?}", report.scouts);
+        alone.longest_stops >= 18 && report.scouts.mended >= 4 && report.longest_stops <= alone.longest_stops * 2 / 3
     });
     assert!(helped);
 }

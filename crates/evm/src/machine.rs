@@ -1021,7 +1021,22 @@ impl Machine {
         Ok(begin)
     }
 
-    pub fn scout<D: Database, P: PrecompileSet, N: NativeSet>(
+    pub fn scout<'e, D: Database, P: PrecompileSet, N: NativeSet>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        errands: impl Iterator<Item = &'e Errand>,
+    ) -> ExitStatus {
+        let mut last = ExitStatus::Success;
+        for errand in errands {
+            last = self.run_errand(journal, env, precompiles, natives, errand);
+        }
+        last
+    }
+
+    fn run_errand<D: Database, P: PrecompileSet, N: NativeSet>(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,

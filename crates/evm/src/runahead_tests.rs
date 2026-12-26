@@ -604,7 +604,7 @@ fn fuzz(spec: Spec, seeds: std::ops::Range<u64>, wild: bool) -> (Tally, u64, u64
             assert_same_ending(seed, &plain, &stalled);
             for (errands, aside) in db.sent.iter() {
                 for errand in errands.iter() {
-                    let _ = walk_errand(arena(&mut Dice { state: start }, wild), aside, errand);
+                    let _ = walk_errand(arena(&mut Dice { state: start }, wild), aside, std::slice::from_ref(errand));
                     tally.errands += 1;
                 }
             }
@@ -664,7 +664,7 @@ fn a_copy_follows_deep_shuffles_and_the_slot_number() {
     }
 }
 
-fn walk_errand(mut db: InMemoryDb, aside: &Aside, errand: &Errand) -> (ExitStatus, HashSet<Read>) {
+fn walk_errand(mut db: InMemoryDb, aside: &Aside, errands: &[Errand]) -> (ExitStatus, HashSet<Read>) {
     for (address, info) in aside.accounts.iter() {
         db.set_account(address, info.balance, info.nonce);
         if let Some(code) = aside.codes.get(&info.code_hash) {
@@ -680,7 +680,7 @@ fn walk_errand(mut db: InMemoryDb, aside: &Aside, errand: &Errand) -> (ExitStatu
         journal.tstore(address, U256(*key), *value);
     }
     let precompiles = IdentityOnly { warm_low_addresses: 0x11, warm_p256: true };
-    let status = machine.scout(&mut journal, &aside.env, &precompiles, &NoNatives, errand);
+    let status = machine.scout(&mut journal, &aside.env, &precompiles, &NoNatives, errands.iter());
     let read = journal.read_set();
     let slots = read.storage.iter().map(|read| (read.address, Some(read.slot.0)));
     (status, read.accounts.iter().map(|read| (read.address, None)).chain(slots).collect())
@@ -729,7 +729,7 @@ fn a_survey_lists_the_calls_still_to_come_on_the_state_from_before_the_one_under
             assert_eq!((errand.kind, errand.address, errand.target), (CallKind::Call, party(0), party(1)));
             assert_eq!((errand.amount, errand.input.as_slice()), (U256::from_u64(call), U256::from_u64(10 + call).to_be_bytes().as_slice()));
             assert!(errand.gas_limit > 500_000, "{}", errand.gas_limit);
-            let (status, read) = walk_errand(batch_stage().0, aside, errand);
+            let (status, read) = walk_errand(batch_stage().0, aside, std::slice::from_ref(errand));
             assert_eq!(status, ExitStatus::Success, "from stop {from}");
             for wanted in [slot(0), slot(10 + call), slot(20 + call)] {
                 assert!(read.contains(&wanted) && db.real.contains(&wanted));
