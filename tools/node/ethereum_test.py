@@ -23,7 +23,7 @@ sys.path.insert(0, here)
 import l1_launch
 import launch
 from engine_test import SECRET, ZERO, Node, free_port
-from keys import keccak
+from keys import keccak, public_key
 from ws_test import node_binary
 
 KEPT = os.path.join(os.path.dirname(os.path.dirname(here)), "fixtures", "ethereum", "forks.json.gz")
