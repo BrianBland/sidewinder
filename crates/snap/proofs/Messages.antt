@@ -1,0 +1,937 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Messages ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rlp.specs use Framed, Reading, encoded, frame, sequence
+from Rattle.snap.crate.needs use
+    message-decode_get_account_range-returns-clause-complete-goal, message-decode_get_account_range-returns-clause-reads-goal,
+    message-decode_get_account_range-returns-in_err-bytes-clause-complete-goal,
+    message-decode_get_account_range-returns-in_err-finished-clause-complete-goal, message-decode_get_headers-returns-clause-complete-goal,
+    message-decode_get_headers-returns-clause-reads-goal, message-decode_get_headers-returns-in-Err-clause-complete-goal,
+    message-decode_get_headers-returns-in_err-count-clause-complete-goal,
+    message-decode_get_headers-returns-in_err-finished-2-clause-complete-goal,
+    message-decode_get_headers-returns-in_err-finished-clause-complete-goal,
+    message-decode_get_headers-returns-in_err-inner-clause-complete-goal,
+    message-decode_get_headers-returns-in_err-reverse-clause-complete-goal,
+    message-decode_get_headers-returns-in_err-skip-clause-complete-goal, message-decode_get_headers-returns-in_err-start-clause-complete-goal,
+    message-decode_get_storage_ranges-returns-clause-complete-goal, message-decode_get_storage_ranges-returns-clause-reads-goal,
+    message-decode_get_storage_ranges-returns-in_err-bytes-clause-complete-goal,
+    message-decode_get_storage_ranges-returns-in_err-finished-clause-complete-goal,
+    message-decode_get_storage_ranges-returns-in_err-limit-clause-complete-goal,
+    message-decode_get_storage_ranges-returns-in_err-origin-clause-complete-goal, message-decode_hash_request-returns-clause-complete-goal,
+    message-decode_hash_request-returns-clause-reads-goal, message-decode_hash_request-returns-in_err-bytes-clause-complete-goal,
+    message-decode_hash_request-returns-in_err-finished-clause-complete-goal, message-encode_blobs-returns-goal,
+    message-encode_block_access_lists-end_list-2-allowed-goal, message-encode_block_access_lists-loop-index-preserved-goal,
+    message-encode_block_access_lists-returns-goal, message-encode_empty_reply-returns-goal,
+    message-encode_get_account_range-returns-clause-writes-goal, message-encode_get_headers-returns-goal,
+    message-encode_get_lists-returns-goal, message-encode_get_storage_ranges-returns-goal, message-encode_hash_request-returns-goal,
+    message-entry-returns-clause-complete-goal, message-entry-returns-clause-reads-goal, message-entry-returns-in-Err-clause-complete-goal,
+    message-entry-returns-in_err-body-clause-complete-goal, message-entry-returns-in_err-finished-clause-complete-goal,
+    message-entry-returns-in_err-key-clause-complete-goal, message-impl-Blobs-a-collect-items-preserved-goal,
+    message-impl-Blobs-a-collect-returns-in-None-clause-reads-goal, message-impl-Entries-a-next-returns-clause-complete-goal,
+    message-impl-SlotLists-a-next-returns-clause-complete-goal, message-one-returns-clause-complete-goal,
+    message-one-returns-clause-reads-goal, message-one-returns-in_err-finished-clause-complete-goal,
+    message-one-returns-in_err-items-clause-complete-goal, message-put_account-returns-goal, message-put_blobs-loop-index-preserved-goal,
+    message-put_blobs-returns-goal, message-put_entry-returns-goal, message-put_hashes-loop-index-preserved-goal,
+    message-put_hashes-returns-goal, message-request_id_of-returns-clause-reads-goal, message-two-returns-clause-complete-goal,
+    message-two-returns-clause-reads-goal, message-two-returns-in_err-finished-clause-complete-goal,
+    message-two-returns-in_err-proof-clause-complete-goal
+from Rattle.snap.specs.Lemmas.Cursors use all-gone, front-small, inside-small, one-frame, took-both, whole-took
+from Rattle.snap.specs.Lemmas.Writing use closed, texts-more, wrote
+from Rattle.snap.specs.Messages use AccountsAsked, HashesAsked, HeadersAsked, One, SlotsAsked, Two, bound, entry, held, readies, ready, texts
+from Rattle.snap.specs.Reading use Kept, Left, number, rest, text
+from Rattle.snap.types use message-GetAccountRange as GetAccountRange, message-HashRequest as HashRequest, message-HeaderRequest as HeaderRequest, message-StorageRequest as StorageRequest
+from RattleGenerated.Prelude use Bool, List, Ok, Some, [], cond, drop, eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, length-append
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+
+same-accounts : (one two : GetAccountRange) → one.request_id ≡ two.request_id → one.root ≡ two.root → one.origin ≡ two.origin → one.limit ≡ two.limit → one.bytes ≡ two.bytes → one ≡ two
+same-accounts one two e0 e1 e2 e3 e4 = grind only (e0, e1, e2, e3, e4)
+
+same-slots : (one two : StorageRequest Reading) → one.request_id ≡ two.request_id → one.root ≡ two.root → one.accounts ≡ two.accounts → one.origin ≡ two.origin → one.limit ≡ two.limit → one.bytes ≡ two.bytes → one ≡ two
+same-slots one two e0 e1 e2 e3 e4 e5 = grind only (e0, e1, e2, e3, e4, e5)
+
+same-hashes : (one two : HashRequest Reading) → one.request_id ≡ two.request_id → one.hashes ≡ two.hashes → one.bytes ≡ two.bytes → one ≡ two
+same-hashes one two e0 e1 e2 = grind only (e0, e1, e2)
+
+same-headers : (one two : HeaderRequest) → one.request_id ≡ two.request_id → one.start ≡ two.start → one.count ≡ two.count → one.skip ≡ two.skip → one.reverse ≡ two.reverse → one ≡ two
+same-headers one two e0 e1 e2 e3 e4 = grind only (e0, e1, e2, e3, e4)
+
+listed-true : (b : Bool) → b ≡ b → (b ≡ false → ⊥) → b ≡ true
+listed-true true _ _ = refl
+listed-true false _ never = absurd (never refl)
+
+pub message-one-returns-in_err-items-clause-complete {𝓁} : message-one-returns-in_err-items-clause-complete-goal {𝓁}
+message-one-returns-in_err-items-clause-complete known id items it =
+    let inner = ((encoded (number id)) ++ (sequence items.payload)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete id (sequence items.payload) it.small kept here in
+    let (e1, s1) = known.list-items.ensures.complete items [] it.whole s0.0 (s0.1 ∙ sym (append-nil (sequence items.payload))) in
+    absurd (grind only (e1, known.in_err-items.is))
+
+pub message-one-returns-in_err-finished-clause-complete {𝓁} : message-one-returns-in_err-finished-clause-complete-goal {𝓁}
+message-one-returns-in_err-finished-clause-complete known id items it =
+    let inner = ((encoded (number id)) ++ (sequence items.payload)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete id (sequence items.payload) it.small kept here in
+    let (e1, s1) = known.list-items.ensures.complete items [] it.whole s0.0 (s0.1 ∙ sym (append-nil (sequence items.payload))) in
+    absurd (all-gone known.borrow-list.new s1 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-one-returns-clause-complete {𝓁} : message-one-returns-clause-complete-goal {𝓁}
+message-one-returns-clause-complete known id items it =
+    let inner = ((encoded (number id)) ++ (sequence items.payload)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete id (sequence items.payload) it.small kept here in
+    let (e1, s1) = known.list-items.ensures.complete items [] it.whole s0.0 (s0.1 ∙ sym (append-nil (sequence items.payload))) in
+    let v0 : known.in_ok-request_id.field-0 ≡ id = grind only (e0, known.in_ok-request_id.is) in
+    let v1 : known.in_ok-items.field-0 ≡ items = grind only (e1, known.in_ok-items.is) in
+    ap (λ i. Ok (i, known.in_ok-items.field-0)) v0 ∙ ap (λ x. Ok (id, x)) v1
+
+pub message-two-returns-in_err-proof-clause-complete {𝓁} : message-two-returns-in_err-proof-clause-complete-goal {𝓁}
+message-two-returns-in_err-proof-clause-complete known id items proof it =
+    let inner = ((encoded (number id)) ++ ((sequence items.payload) ++ (sequence proof.payload))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete id ((sequence items.payload) ++ (sequence proof.payload)) it.small kept here in
+    let (e1, s1) = known.list-items.ensures.complete items (sequence proof.payload) it.whole s0.0 s0.1 in
+    let (e2, s2) = known.list-proof.ensures.complete proof [] it.proved s1.0 (s1.1 ∙ sym (append-nil (sequence proof.payload))) in
+    absurd (grind only (e2, known.in_err-proof.is))
+
+pub message-two-returns-in_err-finished-clause-complete {𝓁} : message-two-returns-in_err-finished-clause-complete-goal {𝓁}
+message-two-returns-in_err-finished-clause-complete known id items proof it =
+    let inner = ((encoded (number id)) ++ ((sequence items.payload) ++ (sequence proof.payload))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete id ((sequence items.payload) ++ (sequence proof.payload)) it.small kept here in
+    let (e1, s1) = known.list-items.ensures.complete items (sequence proof.payload) it.whole s0.0 s0.1 in
+    let (e2, s2) = known.list-proof.ensures.complete proof [] it.proved s1.0 (s1.1 ∙ sym (append-nil (sequence proof.payload))) in
+    absurd (all-gone known.borrow-list-2.new s2 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-two-returns-clause-complete {𝓁} : message-two-returns-clause-complete-goal {𝓁}
+message-two-returns-clause-complete known id items proof it =
+    let inner = ((encoded (number id)) ++ ((sequence items.payload) ++ (sequence proof.payload))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete id ((sequence items.payload) ++ (sequence proof.payload)) it.small kept here in
+    let (e1, s1) = known.list-items.ensures.complete items (sequence proof.payload) it.whole s0.0 s0.1 in
+    let (e2, s2) = known.list-proof.ensures.complete proof [] it.proved s1.0 (s1.1 ∙ sym (append-nil (sequence proof.payload))) in
+    let v0 : known.in_ok-request_id.field-0 ≡ id = grind only (e0, known.in_ok-request_id.is) in
+    let v1 : known.in_ok-items.field-0 ≡ items = grind only (e1, known.in_ok-items.is) in
+    let v2 : known.in_ok-proof.field-0 ≡ proof = grind only (e2, known.in_ok-proof.is) in
+    ap (λ i. Ok (i, known.in_ok-items.field-0, known.in_ok-proof.field-0)) v0 ∙ (ap (λ x. Ok (id, x, known.in_ok-proof.field-0)) v1 ∙ ap (λ x. Ok (id, items, x)) v2)
+
+pub message-one-returns-clause-reads {𝓁} : message-one-returns-clause-reads-goal {𝓁}
+message-one-returns-clause-reads known id items is =
+    let c0 = known.in_ok-fields.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (p0, t0) = known.number-request_id.ensures.reads known.in_ok-request_id.field-0 known.in_ok-request_id.is in
+    let (p1, t1) = known.list-items.ensures.reads known.in_ok-items.field-0 known.in_ok-items.is in
+    let all = whole-took c0 known.borrow-list.new at (took-both t0 t1) (known.finished.ensures.done known.in_ok-finished.is) in
+    let id-is : known.in_ok-request_id.field-0 ≡ id = grind only is in
+    let items-is : known.in_ok-items.field-0 ≡ items = grind only is in
+    subst (λ i. One known.args.input.now i items) id-is (subst (One known.args.input.now known.in_ok-request_id.field-0) items-is
+        (record { small = p0; whole = p1; is = whole ∙ ap sequence all; }))
+
+pub message-two-returns-clause-reads {𝓁} : message-two-returns-clause-reads-goal {𝓁}
+message-two-returns-clause-reads known id items proof is =
+    let c0 = known.in_ok-fields.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (p0, t0) = known.number-request_id.ensures.reads known.in_ok-request_id.field-0 known.in_ok-request_id.is in
+    let (p1, t1) = known.list-items.ensures.reads known.in_ok-items.field-0 known.in_ok-items.is in
+    let (p2, t2) = known.list-proof.ensures.reads known.in_ok-proof.field-0 known.in_ok-proof.is in
+    let all = whole-took c0 known.borrow-list-2.new at (took-both t0 (took-both t1 t2)) (known.finished.ensures.done known.in_ok-finished.is) in
+    let id-is : known.in_ok-request_id.field-0 ≡ id = grind only is in
+    let items-is : known.in_ok-items.field-0 ≡ items = grind only is in
+    let proof-is : known.in_ok-proof.field-0 ≡ proof = grind only is in
+    subst (λ i. Two known.args.input.now i items proof) id-is (subst (λ x. Two known.args.input.now known.in_ok-request_id.field-0 x proof) items-is
+        (subst (Two known.args.input.now known.in_ok-request_id.field-0 known.in_ok-items.field-0) proof-is
+        (record { small = p0; whole = p1; proved = p2; is = whole ∙ ap sequence all; })))
+
+pub message-request_id_of-returns-clause-reads {𝓁} : message-request_id_of-returns-clause-reads-goal {𝓁}
+message-request_id_of-returns-clause-reads known id is =
+    let c0 = known.in_ok-fields.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (small, took) = known.number.ensures.reads id is in
+    let all = ap (λ n. drop n c0.payload) (sym at) ∙ took.before in
+    (small, rest known.borrow-number.new, whole ∙ ap sequence all)
+
+pub message-decode_get_account_range-returns-in_err-bytes-clause-complete {𝓁} : message-decode_get_account_range-returns-in_err-bytes-clause-complete-goal {𝓁}
+message-decode_get_account_range-returns-in_err-bytes-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes)))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes)))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.hash-origin.ensures.complete r.origin ((encoded (text r.limit)) ++ (encoded (number r.bytes))) it.origin_size s1.0 s1.1 in
+    let (e3, s3) = known.hash-limit.ensures.complete r.limit (encoded (number r.bytes)) it.limit_size s2.0 s2.1 in
+    let (e4, s4) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s3.0 (s3.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    absurd (grind only (e4, known.in_err-bytes.is))
+
+pub message-decode_get_account_range-returns-in_err-finished-clause-complete {𝓁} : message-decode_get_account_range-returns-in_err-finished-clause-complete-goal {𝓁}
+message-decode_get_account_range-returns-in_err-finished-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes)))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes)))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.hash-origin.ensures.complete r.origin ((encoded (text r.limit)) ++ (encoded (number r.bytes))) it.origin_size s1.0 s1.1 in
+    let (e3, s3) = known.hash-limit.ensures.complete r.limit (encoded (number r.bytes)) it.limit_size s2.0 s2.1 in
+    let (e4, s4) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s3.0 (s3.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    absurd (all-gone known.borrow-number-2.new s4 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-decode_get_account_range-returns-clause-complete {𝓁} : message-decode_get_account_range-returns-clause-complete-goal {𝓁}
+message-decode_get_account_range-returns-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes)))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((encoded (text r.origin)) ++ ((encoded (text r.limit)) ++ (encoded (number r.bytes)))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.hash-origin.ensures.complete r.origin ((encoded (text r.limit)) ++ (encoded (number r.bytes))) it.origin_size s1.0 s1.1 in
+    let (e3, s3) = known.hash-limit.ensures.complete r.limit (encoded (number r.bytes)) it.limit_size s2.0 s2.1 in
+    let (e4, s4) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s3.0 (s3.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    let v0 : known.in_ok-request_id.field-0 ≡ r.request_id = grind only (e0, known.in_ok-request_id.is) in
+    let v1 : known.in_ok-root.field-0 ≡ r.root = grind only (e1, known.in_ok-root.is) in
+    let v2 : known.in_ok-origin.field-0 ≡ r.origin = grind only (e2, known.in_ok-origin.is) in
+    let v3 : known.in_ok-limit.field-0 ≡ r.limit = grind only (e3, known.in_ok-limit.is) in
+    let v4 : known.in_ok-bytes.field-0 ≡ r.bytes = grind only (e4, known.in_ok-bytes.is) in
+    ap Ok (same-accounts _ r v0 v1 v2 v3 v4)
+
+pub message-decode_get_account_range-returns-clause-reads {𝓁} : message-decode_get_account_range-returns-clause-reads-goal {𝓁}
+message-decode_get_account_range-returns-clause-reads known r is =
+    let same : record { request_id = known.in_ok-request_id.field-0; root = known.in_ok-root.field-0; origin = known.in_ok-origin.field-0; limit = known.in_ok-limit.field-0; bytes = known.in_ok-bytes.field-0; } ≡ r = grind only is in
+    let c0 = known.in_ok-fields.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (p0, t0) = known.number-request_id.ensures.reads known.in_ok-request_id.field-0 known.in_ok-request_id.is in
+    let (p1, t1) = known.hash-root.ensures.reads known.in_ok-root.field-0 known.in_ok-root.is in
+    let (p2, t2) = known.hash-origin.ensures.reads known.in_ok-origin.field-0 known.in_ok-origin.is in
+    let (p3, t3) = known.hash-limit.ensures.reads known.in_ok-limit.field-0 known.in_ok-limit.is in
+    let (p4, t4) = known.number-bytes.ensures.reads known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let all = whole-took c0 known.borrow-number-2.new at (took-both t0 (took-both t1 (took-both t2 (took-both t3 t4)))) (known.finished.ensures.done known.in_ok-finished.is) in
+    subst (AccountsAsked known.args.input.now) same (record { id_small = p0; root_size = p1; origin_size = p2; limit_size = p3; bytes_small = p4; is = whole ∙ ap sequence all; })
+
+pub message-decode_get_storage_ranges-returns-in_err-origin-clause-complete {𝓁} : message-decode_get_storage_ranges-returns-in_err-origin-clause-complete-goal {𝓁}
+unfolding native.List.replicate
+message-decode_get_storage_ranges-returns-in_err-origin-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.list-cursor.ensures.complete r.accounts ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))) it.whole s1.0 s1.1 in
+    let (e3, s3) = known.hash_or-origin.ensures.complete r.origin it.origin ((encoded (text it.limit)) ++ (encoded (number r.bytes))) it.origin_is s2.0 s2.1 in
+    absurd (grind only (e3, known.in_err-origin.is))
+
+pub message-decode_get_storage_ranges-returns-in_err-limit-clause-complete {𝓁} : message-decode_get_storage_ranges-returns-in_err-limit-clause-complete-goal {𝓁}
+unfolding native.List.replicate
+message-decode_get_storage_ranges-returns-in_err-limit-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.list-cursor.ensures.complete r.accounts ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))) it.whole s1.0 s1.1 in
+    let (e3, s3) = known.hash_or-origin.ensures.complete r.origin it.origin ((encoded (text it.limit)) ++ (encoded (number r.bytes))) it.origin_is s2.0 s2.1 in
+    let (e4, s4) = known.hash_or-limit.ensures.complete r.limit it.limit (encoded (number r.bytes)) it.limit_is s3.0 s3.1 in
+    absurd (grind only (e4, known.in_err-limit.is))
+
+pub message-decode_get_storage_ranges-returns-in_err-bytes-clause-complete {𝓁} : message-decode_get_storage_ranges-returns-in_err-bytes-clause-complete-goal {𝓁}
+unfolding native.List.replicate
+message-decode_get_storage_ranges-returns-in_err-bytes-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.list-cursor.ensures.complete r.accounts ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))) it.whole s1.0 s1.1 in
+    let (e3, s3) = known.hash_or-origin.ensures.complete r.origin it.origin ((encoded (text it.limit)) ++ (encoded (number r.bytes))) it.origin_is s2.0 s2.1 in
+    let (e4, s4) = known.hash_or-limit.ensures.complete r.limit it.limit (encoded (number r.bytes)) it.limit_is s3.0 s3.1 in
+    let (e5, s5) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s4.0 (s4.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    absurd (grind only (e5, known.in_err-bytes.is))
+
+pub message-decode_get_storage_ranges-returns-in_err-finished-clause-complete {𝓁} : message-decode_get_storage_ranges-returns-in_err-finished-clause-complete-goal {𝓁}
+unfolding native.List.replicate
+message-decode_get_storage_ranges-returns-in_err-finished-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.list-cursor.ensures.complete r.accounts ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))) it.whole s1.0 s1.1 in
+    let (e3, s3) = known.hash_or-origin.ensures.complete r.origin it.origin ((encoded (text it.limit)) ++ (encoded (number r.bytes))) it.origin_is s2.0 s2.1 in
+    let (e4, s4) = known.hash_or-limit.ensures.complete r.limit it.limit (encoded (number r.bytes)) it.limit_is s3.0 s3.1 in
+    let (e5, s5) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s4.0 (s4.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    absurd (all-gone known.borrow-number-2.new s5 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-decode_get_storage_ranges-returns-clause-complete {𝓁} : message-decode_get_storage_ranges-returns-clause-complete-goal {𝓁}
+unfolding native.List.replicate
+message-decode_get_storage_ranges-returns-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((encoded (text r.root)) ++ ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))))) it.id_small kept here in
+    let (e1, s1) = known.hash-root.ensures.complete r.root ((sequence r.accounts.payload) ++ ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes))))) it.root_size s0.0 s0.1 in
+    let (e2, s2) = known.list-cursor.ensures.complete r.accounts ((encoded (text it.origin)) ++ ((encoded (text it.limit)) ++ (encoded (number r.bytes)))) it.whole s1.0 s1.1 in
+    let (e3, s3) = known.hash_or-origin.ensures.complete r.origin it.origin ((encoded (text it.limit)) ++ (encoded (number r.bytes))) it.origin_is s2.0 s2.1 in
+    let (e4, s4) = known.hash_or-limit.ensures.complete r.limit it.limit (encoded (number r.bytes)) it.limit_is s3.0 s3.1 in
+    let (e5, s5) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s4.0 (s4.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    let v0 : known.in_ok-request_id.field-0 ≡ r.request_id = grind only (e0, known.in_ok-request_id.is) in
+    let v1 : known.in_ok-root.field-0 ≡ r.root = grind only (e1, known.in_ok-root.is) in
+    let v2 : known.in_ok-cursor.field-0 ≡ r.accounts = grind only (e2, known.in_ok-cursor.is) in
+    let v3 : known.in_ok-origin.field-0 ≡ r.origin = grind only (e3, known.in_ok-origin.is) in
+    let v4 : known.in_ok-limit.field-0 ≡ r.limit = grind only (e4, known.in_ok-limit.is) in
+    let v5 : known.in_ok-bytes.field-0 ≡ r.bytes = grind only (e5, known.in_ok-bytes.is) in
+    ap Ok (same-slots _ r v0 v1 v2 v3 v4 v5)
+
+pub message-decode_get_storage_ranges-returns-clause-reads {𝓁} : message-decode_get_storage_ranges-returns-clause-reads-goal {𝓁}
+unfolding native.List.replicate
+message-decode_get_storage_ranges-returns-clause-reads known r is =
+    let same : record { request_id = known.in_ok-request_id.field-0; root = known.in_ok-root.field-0; accounts = known.in_ok-cursor.field-0; origin = known.in_ok-origin.field-0; limit = known.in_ok-limit.field-0; bytes = known.in_ok-bytes.field-0; } ≡ r = grind only is in
+    let c0 = known.in_ok-fields.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (p0, t0) = known.number-request_id.ensures.reads known.in_ok-request_id.field-0 known.in_ok-request_id.is in
+    let (p1, t1) = known.hash-root.ensures.reads known.in_ok-root.field-0 known.in_ok-root.is in
+    let (p2, t2) = known.list-cursor.ensures.reads known.in_ok-cursor.field-0 known.in_ok-cursor.is in
+    let (x3, p3, t3) = known.hash_or-origin.ensures.reads known.in_ok-origin.field-0 known.in_ok-origin.is in
+    let (x4, p4, t4) = known.hash_or-limit.ensures.reads known.in_ok-limit.field-0 known.in_ok-limit.is in
+    let (p5, t5) = known.number-bytes.ensures.reads known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let all = whole-took c0 known.borrow-number-2.new at (took-both t0 (took-both t1 (took-both t2 (took-both t3 (took-both t4 t5))))) (known.finished.ensures.done known.in_ok-finished.is) in
+    subst (SlotsAsked known.args.input.now) same (record { origin = x3; limit = x4; id_small = p0; root_size = p1; whole = p2; origin_is = p3; limit_is = p4; bytes_small = p5; is = whole ∙ ap sequence all; })
+
+pub message-decode_hash_request-returns-in_err-bytes-clause-complete {𝓁} : message-decode_hash_request-returns-in_err-bytes-clause-complete-goal {𝓁}
+message-decode_hash_request-returns-in_err-bytes-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((sequence r.hashes.payload) ++ (encoded (number r.bytes)))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((sequence r.hashes.payload) ++ (encoded (number r.bytes))) it.id_small kept here in
+    let (e1, s1) = known.list-cursor.ensures.complete r.hashes (encoded (number r.bytes)) it.whole s0.0 s0.1 in
+    let (e2, s2) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s1.0 (s1.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    absurd (grind only (e2, known.in_err-bytes.is))
+
+pub message-decode_hash_request-returns-in_err-finished-clause-complete {𝓁} : message-decode_hash_request-returns-in_err-finished-clause-complete-goal {𝓁}
+message-decode_hash_request-returns-in_err-finished-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((sequence r.hashes.payload) ++ (encoded (number r.bytes)))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((sequence r.hashes.payload) ++ (encoded (number r.bytes))) it.id_small kept here in
+    let (e1, s1) = known.list-cursor.ensures.complete r.hashes (encoded (number r.bytes)) it.whole s0.0 s0.1 in
+    let (e2, s2) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s1.0 (s1.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    absurd (all-gone known.borrow-number-2.new s2 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-decode_hash_request-returns-clause-complete {𝓁} : message-decode_hash_request-returns-clause-complete-goal {𝓁}
+message-decode_hash_request-returns-clause-complete known r it =
+    let inner = ((encoded (number r.request_id)) ++ ((sequence r.hashes.payload) ++ (encoded (number r.bytes)))) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (e0, s0) = known.number-request_id.ensures.complete r.request_id ((sequence r.hashes.payload) ++ (encoded (number r.bytes))) it.id_small kept here in
+    let (e1, s1) = known.list-cursor.ensures.complete r.hashes (encoded (number r.bytes)) it.whole s0.0 s0.1 in
+    let (e2, s2) = known.number-bytes.ensures.complete r.bytes [] it.bytes_small s1.0 (s1.1 ∙ sym (append-nil (encoded (number r.bytes)))) in
+    let v0 : known.in_ok-request_id.field-0 ≡ r.request_id = grind only (e0, known.in_ok-request_id.is) in
+    let v1 : known.in_ok-cursor.field-0 ≡ r.hashes = grind only (e1, known.in_ok-cursor.is) in
+    let v2 : known.in_ok-bytes.field-0 ≡ r.bytes = grind only (e2, known.in_ok-bytes.is) in
+    ap Ok (same-hashes _ r v0 v1 v2)
+
+pub message-decode_hash_request-returns-clause-reads {𝓁} : message-decode_hash_request-returns-clause-reads-goal {𝓁}
+message-decode_hash_request-returns-clause-reads known r is =
+    let same : record { request_id = known.in_ok-request_id.field-0; hashes = known.in_ok-cursor.field-0; bytes = known.in_ok-bytes.field-0; } ≡ r = grind only is in
+    let c0 = known.in_ok-fields.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (p0, t0) = known.number-request_id.ensures.reads known.in_ok-request_id.field-0 known.in_ok-request_id.is in
+    let (p1, t1) = known.list-cursor.ensures.reads known.in_ok-cursor.field-0 known.in_ok-cursor.is in
+    let (p2, t2) = known.number-bytes.ensures.reads known.in_ok-bytes.field-0 known.in_ok-bytes.is in
+    let all = whole-took c0 known.borrow-number-2.new at (took-both t0 (took-both t1 t2)) (known.finished.ensures.done known.in_ok-finished.is) in
+    subst (HashesAsked known.args.input.now) same (record { id_small = p0; whole = p1; bytes_small = p2; is = whole ∙ ap sequence all; })
+
+pub message-decode_get_headers-returns-in_err-inner-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-inner-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-inner-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    absurd (grind only (inner-is, known.in_err-inner.is))
+
+pub message-decode_get_headers-returns-in_err-finished-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-finished-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-finished-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    absurd (all-gone known.borrow-required.new i1 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-decode_get_headers-returns-in-Err-clause-complete {𝓁} : message-decode_get_headers-returns-in-Err-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in-Err-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    absurd (grind only (opened, known.in-Err.is))
+
+pub message-decode_get_headers-returns-in_err-start-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-start-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-start-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = wanted.payload; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) found) in
+    let small : length wanted.payload < 2 ^ 63 = inside-small wanted.payload (front-small known.borrow-number.new (encoded wanted) [] i0.0
+        (i0.1 ∙ sym (append-nil (encoded wanted)))) in
+    let kept-in : Kept known.in-Ok.field-0 = subst Kept (sym parts) (omega, small) in
+    let here-in : rest known.in-Ok.field-0 ≡ wanted.payload = ap rest parts in
+    let (e0, s0) = known.hash-start.ensures.complete r.start ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0))))) it.start_size kept-in here-in in
+    absurd (grind only (e0, known.in_err-start.is))
+
+pub message-decode_get_headers-returns-in_err-count-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-count-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-count-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = wanted.payload; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) found) in
+    let small : length wanted.payload < 2 ^ 63 = inside-small wanted.payload (front-small known.borrow-number.new (encoded wanted) [] i0.0
+        (i0.1 ∙ sym (append-nil (encoded wanted)))) in
+    let kept-in : Kept known.in-Ok.field-0 = subst Kept (sym parts) (omega, small) in
+    let here-in : rest known.in-Ok.field-0 ≡ wanted.payload = ap rest parts in
+    let (e0, s0) = known.hash-start.ensures.complete r.start ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0))))) it.start_size kept-in here-in in
+    let (e1, s1) = known.number-count.ensures.complete r.count ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))) it.count_small s0.0 s0.1 in
+    absurd (grind only (e1, known.in_err-count.is))
+
+pub message-decode_get_headers-returns-in_err-skip-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-skip-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-skip-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = wanted.payload; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) found) in
+    let small : length wanted.payload < 2 ^ 63 = inside-small wanted.payload (front-small known.borrow-number.new (encoded wanted) [] i0.0
+        (i0.1 ∙ sym (append-nil (encoded wanted)))) in
+    let kept-in : Kept known.in-Ok.field-0 = subst Kept (sym parts) (omega, small) in
+    let here-in : rest known.in-Ok.field-0 ≡ wanted.payload = ap rest parts in
+    let (e0, s0) = known.hash-start.ensures.complete r.start ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0))))) it.start_size kept-in here-in in
+    let (e1, s1) = known.number-count.ensures.complete r.count ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))) it.count_small s0.0 s0.1 in
+    let (e2, s2) = known.number-skip.ensures.complete r.skip (encoded (number (cond r.reverse 1 0))) it.skip_small s1.0 s1.1 in
+    absurd (grind only (e2, known.in_err-skip.is))
+
+pub message-decode_get_headers-returns-in_err-reverse-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-reverse-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-reverse-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = wanted.payload; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) found) in
+    let small : length wanted.payload < 2 ^ 63 = inside-small wanted.payload (front-small known.borrow-number.new (encoded wanted) [] i0.0
+        (i0.1 ∙ sym (append-nil (encoded wanted)))) in
+    let kept-in : Kept known.in-Ok.field-0 = subst Kept (sym parts) (omega, small) in
+    let here-in : rest known.in-Ok.field-0 ≡ wanted.payload = ap rest parts in
+    let (e0, s0) = known.hash-start.ensures.complete r.start ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0))))) it.start_size kept-in here-in in
+    let (e1, s1) = known.number-count.ensures.complete r.count ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))) it.count_small s0.0 s0.1 in
+    let (e2, s2) = known.number-skip.ensures.complete r.skip (encoded (number (cond r.reverse 1 0))) it.skip_small s1.0 s1.1 in
+    let (e3, s3) = known.flag-reverse.ensures.complete r.reverse []  s2.0 (s2.1 ∙ sym (append-nil (encoded (number (cond r.reverse 1 0))))) in
+    absurd (grind only (e3, known.in_err-reverse.is))
+
+pub message-decode_get_headers-returns-in_err-finished-2-clause-complete {𝓁} : message-decode_get_headers-returns-in_err-finished-2-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-in_err-finished-2-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = wanted.payload; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) found) in
+    let small : length wanted.payload < 2 ^ 63 = inside-small wanted.payload (front-small known.borrow-number.new (encoded wanted) [] i0.0
+        (i0.1 ∙ sym (append-nil (encoded wanted)))) in
+    let kept-in : Kept known.in-Ok.field-0 = subst Kept (sym parts) (omega, small) in
+    let here-in : rest known.in-Ok.field-0 ≡ wanted.payload = ap rest parts in
+    let (e0, s0) = known.hash-start.ensures.complete r.start ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0))))) it.start_size kept-in here-in in
+    let (e1, s1) = known.number-count.ensures.complete r.count ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))) it.count_small s0.0 s0.1 in
+    let (e2, s2) = known.number-skip.ensures.complete r.skip (encoded (number (cond r.reverse 1 0))) it.skip_small s1.0 s1.1 in
+    let (e3, s3) = known.flag-reverse.ensures.complete r.reverse []  s2.0 (s2.1 ∙ sym (append-nil (encoded (number (cond r.reverse 1 0))))) in
+    absurd (all-gone known.borrow-flag.new s3 (known.finished-2.ensures.more known.in_err-finished-2.field-0 known.in_err-finished-2.is))
+
+pub message-decode_get_headers-returns-clause-complete {𝓁} : message-decode_get_headers-returns-clause-complete-goal {𝓁}
+message-decode_get_headers-returns-clause-complete known r it =
+    let wanted : Framed = record { list = true; payload = ((encoded (text r.start)) ++ ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))))) } in
+    let inner = encoded (number r.request_id) ++ encoded wanted in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.is) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (id, i0) = known.number-request_id.ensures.complete r.request_id (encoded wanted) it.id_small kept here in
+    let (inner-is, i1) = known.required-inner.ensures.complete wanted [] i0.0 (i0.1 ∙ sym (append-nil (encoded wanted))) in
+    let found : known.in_ok-inner.field-0 ≡ wanted = grind only (inner-is, known.in_ok-inner.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) found) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = wanted.payload; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) found) in
+    let small : length wanted.payload < 2 ^ 63 = inside-small wanted.payload (front-small known.borrow-number.new (encoded wanted) [] i0.0
+        (i0.1 ∙ sym (append-nil (encoded wanted)))) in
+    let kept-in : Kept known.in-Ok.field-0 = subst Kept (sym parts) (omega, small) in
+    let here-in : rest known.in-Ok.field-0 ≡ wanted.payload = ap rest parts in
+    let (e0, s0) = known.hash-start.ensures.complete r.start ((encoded (number r.count)) ++ ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0))))) it.start_size kept-in here-in in
+    let (e1, s1) = known.number-count.ensures.complete r.count ((encoded (number r.skip)) ++ (encoded (number (cond r.reverse 1 0)))) it.count_small s0.0 s0.1 in
+    let (e2, s2) = known.number-skip.ensures.complete r.skip (encoded (number (cond r.reverse 1 0))) it.skip_small s1.0 s1.1 in
+    let (e3, s3) = known.flag-reverse.ensures.complete r.reverse []  s2.0 (s2.1 ∙ sym (append-nil (encoded (number (cond r.reverse 1 0))))) in
+    let v : known.in_ok-request_id.field-0 ≡ r.request_id = grind only (id, known.in_ok-request_id.is) in
+    let v0 : known.in_ok-start.field-0 ≡ r.start = grind only (e0, known.in_ok-start.is) in
+    let v1 : known.in_ok-count.field-0 ≡ r.count = grind only (e1, known.in_ok-count.is) in
+    let v2 : known.in_ok-skip.field-0 ≡ r.skip = grind only (e2, known.in_ok-skip.is) in
+    let v3 : known.in_ok-reverse.field-0 ≡ r.reverse = grind only (e3, known.in_ok-reverse.is) in
+    ap Ok (same-headers _ r v v0 v1 v2 v3)
+
+pub message-decode_get_headers-returns-clause-reads {𝓁} : message-decode_get_headers-returns-clause-reads-goal {𝓁}
+message-decode_get_headers-returns-clause-reads known r is =
+    let same : record { request_id = known.in_ok-request_id.field-0; start = known.in_ok-start.field-0; count = known.in_ok-count.field-0;
+          skip = known.in_ok-skip.field-0; reverse = known.in_ok-reverse.field-0; } ≡ r = grind only is in
+    let c0 = known.in_ok-fields.field-0 in
+    let item = known.in_ok-inner.field-0 in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (small, ti) = known.number-request_id.ensures.reads known.in_ok-request_id.field-0 known.in_ok-request_id.is in
+    let tl = known.required-inner.ensures.reads item known.in_ok-inner.is in
+    let outer = whole-took c0 known.borrow-required.new at (took-both ti tl) (known.finished.ensures.done known.in_ok-finished.is) in
+    let kind : item.list ≡ true = listed-true item.list refl (λ no. grind only (known.items.ensures.refuses no, known.in-Ok.is)) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = item.payload; at = 0 } = grind only (known.in-Ok.is, known.items.ensures.opens kind) in
+    let (p0, t0) = known.hash-start.ensures.reads known.in_ok-start.field-0 known.in_ok-start.is in
+    let (p1, t1) = known.number-count.ensures.reads known.in_ok-count.field-0 known.in_ok-count.is in
+    let (p2, t2) = known.number-skip.ensures.reads known.in_ok-skip.field-0 known.in_ok-skip.is in
+    let t3 = known.flag-reverse.ensures.reads known.in_ok-reverse.field-0 known.in_ok-reverse.is in
+    let all = whole-took known.in-Ok.field-0 known.borrow-flag.new (ap (λ (c : Reading). c.at) parts) (took-both t0 (took-both t1 (took-both t2 t3)))
+        (known.finished-2.ensures.done known.in_ok-finished-2.is) in
+    let framed : encoded item ≡ sequence item.payload = ap (λ b. frame b item.payload) kind in
+    subst (HeadersAsked known.args.input.now) same (record {
+      id_small = small; start_size = p0; count_small = p1; skip_small = p2;
+      is = whole ∙ (ap sequence outer ∙ ap (λ x. sequence (encoded (number known.in_ok-request_id.field-0) ++ x))
+          (framed ∙ ap sequence (sym (ap (λ (c : Reading). c.payload) parts) ∙ all)));
+    })
+
+pub message-entry-returns-in-Err-clause-complete {𝓁} : message-entry-returns-in-Err-clause-complete-goal {𝓁}
+message-entry-returns-in-Err-clause-complete known key it size is few =
+    let inner = encoded (text key) ++ encoded it in
+    let whole : known.args.item.now ≡ record { list = true; payload = inner } =
+        one-frame known.args.item.now (record { list = true; payload = inner }) is few in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) whole) in
+    absurd (grind only (opened, known.in-Err.is))
+
+pub message-entry-returns-in_err-key-clause-complete {𝓁} : message-entry-returns-in_err-key-clause-complete-goal {𝓁}
+message-entry-returns-in_err-key-clause-complete known key it size is few =
+    let inner = encoded (text key) ++ encoded it in
+    let whole : known.args.item.now ≡ record { list = true; payload = inner } =
+        one-frame known.args.item.now (record { list = true; payload = inner }) is few in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) whole) in
+    let first : known.in-Ok.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) whole) in
+    let small : length inner < 2 ^ 63 = inside-small inner (subst (λ b. length b < 2 ^ 63) is few) in
+    let kept : Kept known.in-Ok.field-0 = subst Kept (sym first) (omega, small) in
+    let (e0, s0) = known.hash-key.ensures.complete key (encoded it) size kept (ap rest first) in
+    absurd (grind only (e0, known.in_err-key.is))
+
+pub message-entry-returns-in_err-body-clause-complete {𝓁} : message-entry-returns-in_err-body-clause-complete-goal {𝓁}
+message-entry-returns-in_err-body-clause-complete known key it size is few =
+    let inner = encoded (text key) ++ encoded it in
+    let whole : known.args.item.now ≡ record { list = true; payload = inner } =
+        one-frame known.args.item.now (record { list = true; payload = inner }) is few in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) whole) in
+    let first : known.in-Ok.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) whole) in
+    let small : length inner < 2 ^ 63 = inside-small inner (subst (λ b. length b < 2 ^ 63) is few) in
+    let kept : Kept known.in-Ok.field-0 = subst Kept (sym first) (omega, small) in
+    let (e0, s0) = known.hash-key.ensures.complete key (encoded it) size kept (ap rest first) in
+    let (e1, s1) = known.required-body.ensures.complete it [] s0.0 (s0.1 ∙ sym (append-nil (encoded it))) in
+    absurd (grind only (e1, known.in_err-body.is))
+
+pub message-entry-returns-in_err-finished-clause-complete {𝓁} : message-entry-returns-in_err-finished-clause-complete-goal {𝓁}
+message-entry-returns-in_err-finished-clause-complete known key it size is few =
+    let inner = encoded (text key) ++ encoded it in
+    let whole : known.args.item.now ≡ record { list = true; payload = inner } =
+        one-frame known.args.item.now (record { list = true; payload = inner }) is few in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) whole) in
+    let first : known.in-Ok.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) whole) in
+    let small : length inner < 2 ^ 63 = inside-small inner (subst (λ b. length b < 2 ^ 63) is few) in
+    let kept : Kept known.in-Ok.field-0 = subst Kept (sym first) (omega, small) in
+    let (e0, s0) = known.hash-key.ensures.complete key (encoded it) size kept (ap rest first) in
+    let (e1, s1) = known.required-body.ensures.complete it [] s0.0 (s0.1 ∙ sym (append-nil (encoded it))) in
+    absurd (all-gone known.borrow-required.new s1 (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub message-entry-returns-clause-complete {𝓁} : message-entry-returns-clause-complete-goal {𝓁}
+message-entry-returns-clause-complete known key it size is few =
+    let inner = encoded (text key) ++ encoded it in
+    let whole : known.args.item.now ≡ record { list = true; payload = inner } =
+        one-frame known.args.item.now (record { list = true; payload = inner }) is few in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) whole) in
+    let first : known.in-Ok.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in-Ok.is, opened, ap (λ (i : Framed). i.payload) whole) in
+    let small : length inner < 2 ^ 63 = inside-small inner (subst (λ b. length b < 2 ^ 63) is few) in
+    let kept : Kept known.in-Ok.field-0 = subst Kept (sym first) (omega, small) in
+    let (e0, s0) = known.hash-key.ensures.complete key (encoded it) size kept (ap rest first) in
+    let (e1, s1) = known.required-body.ensures.complete it [] s0.0 (s0.1 ∙ sym (append-nil (encoded it))) in
+    let v0 : known.in_ok-key.field-0 ≡ key = grind only (e0, known.in_ok-key.is) in
+    let v1 : known.in_ok-body.field-0 ≡ it = grind only (e1, known.in_ok-body.is) in
+    (known.held.result, ap (λ k. Ok (k, known.held.result)) v0, known.held.ensures.value ∙ ap held v1)
+
+pub message-entry-returns-clause-reads {𝓁} : message-entry-returns-clause-reads-goal {𝓁}
+message-entry-returns-clause-reads known key body is =
+    let key-is : known.in_ok-key.field-0 ≡ key = grind only is in
+    let body-is : known.held.result ≡ body = grind only is in
+    let item = known.args.item.now in
+    let kind : item.list ≡ true = listed-true item.list refl (λ no. grind only (known.items.ensures.refuses no, known.in-Ok.is)) in
+    let parts : known.in-Ok.field-0 ≡ record { payload = item.payload; at = 0 } = grind only (known.in-Ok.is, known.items.ensures.opens kind) in
+    let (size, t0) = known.hash-key.ensures.reads known.in_ok-key.field-0 known.in_ok-key.is in
+    let t1 = known.required-body.ensures.reads known.in_ok-body.field-0 known.in_ok-body.is in
+    let all = whole-took known.in-Ok.field-0 known.borrow-required.new (ap (λ (c : Reading). c.at) parts) (took-both t0 t1)
+        (known.finished.ensures.done known.in_ok-finished.is) in
+    (subst (λ k. length k ≡ 32) key-is size, known.in_ok-body.field-0, ap (λ (b : _). b.now) (sym body-is) ∙ known.held.ensures.value,
+      ap (λ b. frame b item.payload) kind ∙ (ap sequence (sym (ap (λ (c : Reading). c.payload) parts) ∙ all)
+      ∙ ap (λ k. entry k (encoded known.in_ok-body.field-0)) key-is))
+
+pub message-impl-Entries-a-next-returns-clause-complete {𝓁} : message-impl-Entries-a-next-returns-clause-complete-goal {𝓁}
+message-impl-Entries-a-next-returns-clause-complete known key it more size kept is =
+    let wanted : Framed = record { list = true; payload = encoded (text key) ++ encoded it } in
+    let same : known.args.self.old ≡ known.fields_of-self.cursor = known.fields_of-self.is in
+    let (found, left) = known.next.ensures.complete wanted more (subst Kept same kept) (ap rest (sym same) ∙ is) in
+    let few = front-small known.args.self.old (encoded wanted) more kept is in
+    elim known.match-next.branch [
+        inl way ↦ absurd (grind only (found, way.in-None.is))
+      | inr way ↦
+          elim way.match-next-in-Some.branch [
+              inl at ↦ absurd (grind only (found, way.in-Some.is, at.in-Err.is))
+            | inr at ↦
+                let item : at.in-Ok.field-0 ≡ wanted = grind only (found, way.in-Some.is, at.in-Ok.is) in
+                let (body, shown, holds) = at.entry.ensures.complete key it size (ap encoded item)
+                    (subst (λ (i : Framed). length (encoded i) < 2 ^ 63) (sym item) few) in
+                (body, way.value-is ∙ (at.value-is ∙ ap Some shown), holds, subst (λ c. Left c more) (sym known.end-self) left)
+            ]
+      ]
+
+pub message-impl-SlotLists-a-next-returns-clause-complete {𝓁} : message-impl-SlotLists-a-next-returns-clause-complete-goal {𝓁}
+message-impl-SlotLists-a-next-returns-clause-complete known it more whole kept is =
+    let wanted : Framed = record { list = true; payload = it.payload } in
+    let same : known.args.self.old ≡ known.fields_of-self.cursor = known.fields_of-self.is in
+    let (found, left) = known.next.ensures.complete wanted more (subst Kept same kept) (ap rest (sym same) ∙ is) in
+    elim known.match-next.branch [
+        inl way ↦ absurd (grind only (found, way.in-None.is))
+      | inr way ↦
+          elim way.match-next-in-Some.branch [
+              inl at ↦ absurd (grind only (found, way.in-Some.is, at.in-Err.is))
+            | inr at ↦
+                let item : at.in-Ok.field-0 ≡ wanted = grind only (found, way.in-Some.is, at.in-Ok.is) in
+                let listed = at.list_in.ensures.complete it whole item in
+                elim at.match-list_in.branch [
+                    inl it-is ↦ (way.value-is ∙ (at.value-is ∙ (it-is.value-is ∙ ap Some (sym it-is.in-Ok-list_in.is ∙ listed))), subst (λ c. Left c more) (sym known.end-self) left)
+                  | inr none ↦ absurd (grind only (listed, none.in-Err-list_in.is))
+                  ]
+            ]
+      ]
+
+pub message-impl-Blobs-a-collect-returns-in-None-clause-reads {𝓁} : message-impl-Blobs-a-collect-returns-in-None-clause-reads-goal {𝓁}
+message-impl-Blobs-a-collect-returns-in-None-clause-reads known done inside =
+    let (at, found, grown, read) = known.items.invariant inside in
+    let ended = known.next.ensures.ends known.in-None.is in
+    (found, known.end-out ∙ grown, read
+      ∙ (ap (λ l. texts (map (λ it. it.now) found) ++ l) (drop_of_length-le known.items.cursor.payload ended) ∙ append-nil (texts (map (λ it. it.now) found))))
+
+pub message-impl-Blobs-a-collect-items-preserved {𝓁} : message-impl-Blobs-a-collect-items-preserved-goal {𝓁}
+message-impl-Blobs-a-collect-items-preserved known inside =
+    let (at, found, grown, read) = known.items.invariant inside in
+    let one = known.in-Ok.field-0 in
+    let took = known.next.ensures.reads one (known.in-Some.is ∙ ap Some known.in-Ok.is) in
+    let old = texts (map (λ it. it.now) found) in
+    (took.inside, found ++ [ one ],
+      known.push.ensures.value ∙ (ap (λ l. l ++ [ one ]) grown ∙ append_assoc known.args.out.old found [ one ]),
+       read ∙ (ap (λ l. old ++ l) took.before ∙ (sym (append_assoc old (encoded (text one.now)) (rest known.borrow-next.new))
+         ∙ ap (λ l. l ++ rest known.borrow-next.new) (sym (texts-more (λ it. it.now) found one)))))
+
+pub message-encode_get_account_range-returns-clause-writes {𝓁} : message-encode_get_account_range-returns-clause-writes-goal {𝓁}
+message-encode_get_account_range-returns-clause-writes known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-marker.ensures.keeps in
+    let w0 : known.borrow-encode_u64.new ≡ old ++ (encoded (number known.args.request.now.request_id)) = known.encode_u64.ensures.value ∙ ap (λ l. l ++ (encoded (number known.args.request.now.request_id))) begun in
+    let w1 : known.borrow-encode_bytes.new ≡ old ++ ((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) = wrote old (encoded (number known.args.request.now.request_id)) (encoded (text known.args.request.now.root)) _ _ w0 (known.encode_bytes.ensures.value) in
+    let w2 : known.borrow-encode_bytes-2.new ≡ old ++ (((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) = wrote old ((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) (encoded (text known.args.request.now.origin)) _ _ w1 (known.encode_bytes-2.ensures.value) in
+    let w3 : known.borrow-encode_bytes-3.new ≡ old ++ ((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) ++ (encoded (text known.args.request.now.limit))) = wrote old (((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) (encoded (text known.args.request.now.limit)) _ _ w2 (known.encode_bytes-3.ensures.value) in
+    let w4 : known.borrow-encode_u64-2.new ≡ old ++ (((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) ++ (encoded (text known.args.request.now.limit))) ++ (encoded (number known.args.request.now.bytes))) = wrote old ((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) ++ (encoded (text known.args.request.now.limit))) (encoded (number known.args.request.now.bytes)) _ _ w3 (known.encode_u64-2.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old (((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) ++ (encoded (text known.args.request.now.limit))) ++ (encoded (number known.args.request.now.bytes))) known.begin_list-marker.result known.begin_list-marker.ensures.marks w4
+    ∙ ap (λ l. old ++ sequence l) (append_assoc (((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (encoded (text known.args.request.now.origin))) (encoded (text known.args.request.now.limit)) (encoded (number known.args.request.now.bytes)) ∙ (append_assoc ((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) (encoded (text known.args.request.now.origin)) ((encoded (text known.args.request.now.limit)) ++ (encoded (number known.args.request.now.bytes))) ∙ (append_assoc (encoded (number known.args.request.now.request_id)) (encoded (text known.args.request.now.root)) ((encoded (text known.args.request.now.origin)) ++ ((encoded (text known.args.request.now.limit)) ++ (encoded (number known.args.request.now.bytes)))))))
+
+pub message-encode_get_storage_ranges-returns {𝓁} : message-encode_get_storage_ranges-returns-goal {𝓁}
+message-encode_get_storage_ranges-returns known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-marker.ensures.keeps in
+    let w0 : known.borrow-encode_u64.new ≡ old ++ (encoded (number known.args.request.now.request_id)) = known.encode_u64.ensures.value ∙ ap (λ l. l ++ (encoded (number known.args.request.now.request_id))) begun in
+    let w1 : known.borrow-encode_bytes.new ≡ old ++ ((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) = wrote old (encoded (number known.args.request.now.request_id)) (encoded (text known.args.request.now.root)) _ _ w0 (known.encode_bytes.ensures.value) in
+    let w2 : known.borrow-put_hashes.new ≡ old ++ (((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) = wrote old ((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) (sequence (texts known.args.request.now.accounts.now)) _ _ w1 (known.put_hashes.ensures.value) in
+    let w3 : known.borrow-put_bound.new ≡ old ++ ((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) = wrote old (((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) (encoded (text (bound known.args.request.now.origin))) _ _ w2 (known.put_bound.ensures.value) in
+    let w4 : known.borrow-put_bound-2.new ≡ old ++ (((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) ++ (encoded (text (bound known.args.request.now.limit)))) = wrote old ((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) (encoded (text (bound known.args.request.now.limit))) _ _ w3 (known.put_bound-2.ensures.value) in
+    let w5 : known.borrow-encode_u64-2.new ≡ old ++ ((((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) ++ (encoded (text (bound known.args.request.now.limit)))) ++ (encoded (number known.args.request.now.bytes))) = wrote old (((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) ++ (encoded (text (bound known.args.request.now.limit)))) (encoded (number known.args.request.now.bytes)) _ _ w4 (known.encode_u64-2.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old ((((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) ++ (encoded (text (bound known.args.request.now.limit)))) ++ (encoded (number known.args.request.now.bytes))) known.begin_list-marker.result known.begin_list-marker.ensures.marks w5
+    ∙ ap (λ l. old ++ sequence l) (append_assoc ((((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) ++ (encoded (text (bound known.args.request.now.origin)))) (encoded (text (bound known.args.request.now.limit))) (encoded (number known.args.request.now.bytes)) ∙ (append_assoc (((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) ++ (sequence (texts known.args.request.now.accounts.now))) (encoded (text (bound known.args.request.now.origin))) ((encoded (text (bound known.args.request.now.limit))) ++ (encoded (number known.args.request.now.bytes))) ∙ (append_assoc ((encoded (number known.args.request.now.request_id)) ++ (encoded (text known.args.request.now.root))) (sequence (texts known.args.request.now.accounts.now)) ((encoded (text (bound known.args.request.now.origin))) ++ ((encoded (text (bound known.args.request.now.limit))) ++ (encoded (number known.args.request.now.bytes)))) ∙ (append_assoc (encoded (number known.args.request.now.request_id)) (encoded (text known.args.request.now.root)) ((sequence (texts known.args.request.now.accounts.now)) ++ ((encoded (text (bound known.args.request.now.origin))) ++ ((encoded (text (bound known.args.request.now.limit))) ++ (encoded (number known.args.request.now.bytes)))))))))
+
+pub message-encode_hash_request-returns {𝓁} : message-encode_hash_request-returns-goal {𝓁}
+message-encode_hash_request-returns known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-marker.ensures.keeps in
+    let w0 : known.borrow-encode_u64.new ≡ old ++ (encoded (number known.args.request_id)) = known.encode_u64.ensures.value ∙ ap (λ l. l ++ (encoded (number known.args.request_id))) begun in
+    let w1 : known.borrow-put_hashes.new ≡ old ++ ((encoded (number known.args.request_id)) ++ (sequence (texts known.args.hashes.now))) = wrote old (encoded (number known.args.request_id)) (sequence (texts known.args.hashes.now)) _ _ w0 (known.put_hashes.ensures.value) in
+    let w2 : known.borrow-encode_u64-2.new ≡ old ++ (((encoded (number known.args.request_id)) ++ (sequence (texts known.args.hashes.now))) ++ (encoded (number known.args.bytes))) = wrote old ((encoded (number known.args.request_id)) ++ (sequence (texts known.args.hashes.now))) (encoded (number known.args.bytes)) _ _ w1 (known.encode_u64-2.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old (((encoded (number known.args.request_id)) ++ (sequence (texts known.args.hashes.now))) ++ (encoded (number known.args.bytes))) known.begin_list-marker.result known.begin_list-marker.ensures.marks w2
+    ∙ ap (λ l. old ++ sequence l) (append_assoc (encoded (number known.args.request_id)) (sequence (texts known.args.hashes.now)) (encoded (number known.args.bytes)))
+
+pub message-encode_get_lists-returns {𝓁} : message-encode_get_lists-returns-goal {𝓁}
+message-encode_get_lists-returns known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-marker.ensures.keeps in
+    let w0 : known.borrow-encode_u64.new ≡ old ++ (encoded (number known.args.request_id)) = known.encode_u64.ensures.value ∙ ap (λ l. l ++ (encoded (number known.args.request_id))) begun in
+    let w1 : known.borrow-put_hashes.new ≡ old ++ ((encoded (number known.args.request_id)) ++ (sequence (texts known.args.hashes.now))) = wrote old (encoded (number known.args.request_id)) (sequence (texts known.args.hashes.now)) _ _ w0 (known.put_hashes.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old ((encoded (number known.args.request_id)) ++ (sequence (texts known.args.hashes.now))) known.begin_list-marker.result known.begin_list-marker.ensures.marks w1
+
+pub message-encode_blobs-returns {𝓁} : message-encode_blobs-returns-goal {𝓁}
+message-encode_blobs-returns known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-marker.ensures.keeps in
+    let w0 : known.borrow-encode_u64.new ≡ old ++ (encoded (number known.args.request_id)) = known.encode_u64.ensures.value ∙ ap (λ l. l ++ (encoded (number known.args.request_id))) begun in
+    let w1 : known.borrow-put_blobs.new ≡ old ++ ((encoded (number known.args.request_id)) ++ (sequence (texts (map (λ it. it.now) known.args.blobs.now)))) = wrote old (encoded (number known.args.request_id)) (sequence (texts (map (λ it. it.now) known.args.blobs.now))) _ _ w0 (known.put_blobs.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old ((encoded (number known.args.request_id)) ++ (sequence (texts (map (λ it. it.now) known.args.blobs.now)))) known.begin_list-marker.result known.begin_list-marker.ensures.marks w1
+
+pub message-put_entry-returns {𝓁} : message-put_entry-returns-goal {𝓁}
+message-put_entry-returns known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-entry.ensures.keeps in
+    let w0 : known.borrow-encode_bytes.new ≡ old ++ (encoded (text known.args.hash.now)) = known.encode_bytes.ensures.value ∙ ap (λ l. l ++ (encoded (text known.args.hash.now))) begun in
+    let w1 : known.borrow-encode_bytes-2.new ≡ old ++ ((encoded (text known.args.hash.now)) ++ (encoded (text known.args.body.now))) = wrote old (encoded (text known.args.hash.now)) (encoded (text known.args.body.now)) _ _ w0 (known.encode_bytes-2.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old ((encoded (text known.args.hash.now)) ++ (encoded (text known.args.body.now))) known.begin_list-entry.result known.begin_list-entry.ensures.marks w1
+
+pub message-put_account-returns {𝓁} : message-put_account-returns-goal {𝓁}
+message-put_account-returns known =
+    let old = known.args.out.old in
+    let begun : known.borrow-begin_list.new ≡ old = known.begin_list-entry.ensures.keeps in
+    let w0 : known.borrow-encode_bytes.new ≡ old ++ (encoded (text known.args.hash.now)) = known.encode_bytes.ensures.value ∙ ap (λ l. l ++ (encoded (text known.args.hash.now))) begun in
+    let w1 : known.borrow-extend_from_slice.new ≡ old ++ ((encoded (text known.args.hash.now)) ++ known.args.slim.now) = wrote old (encoded (text known.args.hash.now)) known.args.slim.now _ _ w0 (equal_appends known.extend_from_slice.ensures.value) in
+    known.end_list.ensures.value ∙ closed _ old ((encoded (text known.args.hash.now)) ++ known.args.slim.now) known.begin_list-entry.result known.begin_list-entry.ensures.marks w1
+
+pub message-encode_get_headers-returns {𝓁} : message-encode_get_headers-returns-goal {𝓁}
+message-encode_get_headers-returns known =
+    let old = known.args.out.old in
+    let id = encoded (number known.args.request_id) in
+    let low = known.borrow-encode_u64.new in
+    let start : low ≡ old ++ id = known.encode_u64.ensures.value ∙ ap (λ l. l ++ id) known.begin_list-marker.ensures.keeps in
+    let begun : known.borrow-begin_list-2.new ≡ low = known.begin_list-inner.ensures.keeps in
+    let w0 : known.borrow-encode_bytes.new ≡ low ++ (encoded (text known.args.start.now)) = known.encode_bytes.ensures.value ∙ ap (λ l. l ++ (encoded (text known.args.start.now))) begun in
+    let w1 : known.borrow-encode_u64-2.new ≡ low ++ ((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) = wrote low (encoded (text known.args.start.now)) (encoded (number known.args.count)) _ _ w0 (known.encode_u64-2.ensures.value) in
+    let w2 : known.borrow-encode_u64-3.new ≡ low ++ (((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) ++ (encoded (number 0))) = wrote low ((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) (encoded (number 0)) _ _ w1 (known.encode_u64-3.ensures.value) in
+    let w3 : known.borrow-encode_bool.new ≡ low ++ ((((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) ++ (encoded (number 0))) ++ (encoded (number (cond known.args.reverse 1 0)))) = wrote low (((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) ++ (encoded (number 0))) (encoded (number (cond known.args.reverse 1 0))) _ _ w2 (known.encode_bool.ensures.value) in
+    let inner = ((((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) ++ (encoded (number 0))) ++ (encoded (number (cond known.args.reverse 1 0)))) in
+    let shut : known.borrow-end_list.new ≡ low ++ sequence inner =
+        known.end_list.ensures.value ∙ closed _ low inner known.begin_list-inner.result known.begin_list-inner.ensures.marks w3 in
+    known.end_list-2.ensures.value ∙ closed _ old (id ++ sequence inner) known.begin_list-marker.result known.begin_list-marker.ensures.marks
+        (wrote old id (sequence inner) _ _ start shut)
+    ∙ ap (λ l. old ++ sequence (id ++ sequence l)) (append_assoc ((encoded (text known.args.start.now)) ++ (encoded (number known.args.count))) (encoded (number 0)) (encoded (number (cond known.args.reverse 1 0))) ∙ (append_assoc (encoded (text known.args.start.now)) (encoded (number known.args.count)) ((encoded (number 0)) ++ (encoded (number (cond known.args.reverse 1 0))))))
+
+pub message-put_hashes-loop-index-preserved {𝓁} : message-put_hashes-loop-index-preserved-goal {𝓁}
+message-put_hashes-loop-index-preserved known =
+    let xs = known.args.hashes.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let x = known.element-hashes.value in
+    let new = known.borrow-encode_bytes.new in
+    let added : new ≡ out ++ (encoded (text x)) = known.encode_bytes.ensures.value in
+    let tail = texts (drop (i + 1) xs) in
+    (omega (known.index.is, known.loop-index-test.is, known.len.ensures.value),
+     ap (λ n. new ++ texts (drop n xs)) known.index.is
+     ∙ (ap (λ l. l ++ tail) added
+     ∙ (append_assoc out (encoded (text x)) tail
+     ∙ (ap (λ ys. out ++ texts ys) (sym (drop_next xs i known.element-hashes.is)) ∙ known.loop-index.invariant.1))))
+
+pub message-put_blobs-loop-index-preserved {𝓁} : message-put_blobs-loop-index-preserved-goal {𝓁}
+message-put_blobs-loop-index-preserved known =
+    let xs = known.args.blobs.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let x = known.element-blobs.value in
+    let new = known.borrow-encode_bytes.new in
+    let added : new ≡ out ++ (encoded (text x.now)) = known.encode_bytes.ensures.value in
+    let tail = texts (map (λ it. it.now) (drop (i + 1) xs)) in
+    (omega (known.index.is, known.loop-index-test.is, known.len.ensures.value),
+     ap (λ n. new ++ texts (map (λ it. it.now) (drop n xs))) known.index.is
+     ∙ (ap (λ l. l ++ tail) added
+     ∙ (append_assoc out (encoded (text x.now)) tail
+     ∙ (ap (λ ys. out ++ texts (map (λ it. it.now) ys)) (sym (drop_next xs i known.element-blobs.is)) ∙ known.loop-index.invariant.1))))
+
+pub message-put_hashes-returns {𝓁} : message-put_hashes-returns-goal {𝓁}
+message-put_hashes-returns known =
+    let xs = known.args.hashes.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let none : drop i xs ≡ [] = drop_of_length-le xs (omega (known.loop-index-test.is, known.len.ensures.value)) in
+    let all : out ≡ known.args.out.old ++ texts xs = sym (append-nil out) ∙ (ap (λ ys. out ++ texts ys) (sym none) ∙ known.loop-index.invariant.1) in
+    known.end_list.ensures.value ∙ closed _ known.args.out.old (texts xs) known.begin_list-list.result known.begin_list-list.ensures.marks all
+
+pub message-put_blobs-returns {𝓁} : message-put_blobs-returns-goal {𝓁}
+message-put_blobs-returns known =
+    let xs = known.args.blobs.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let none : drop i xs ≡ [] = drop_of_length-le xs (omega (known.loop-index-test.is, known.len.ensures.value)) in
+    let all : out ≡ known.args.out.old ++ texts (map (λ it. it.now) xs) = sym (append-nil out) ∙ (ap (λ ys. out ++ texts (map (λ it. it.now) ys)) (sym none) ∙ known.loop-index.invariant.1) in
+    known.end_list.ensures.value ∙ closed _ known.args.out.old (texts (map (λ it. it.now) xs)) known.begin_list-list.result known.begin_list-list.ensures.marks all
+
+pub message-encode_block_access_lists-loop-index-preserved {𝓁} : message-encode_block_access_lists-loop-index-preserved-goal {𝓁}
+message-encode_block_access_lists-loop-index-preserved known =
+    let xs = known.args.lists.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let x = known.element-lists.value in
+    let new = known.if-len-eq0.out in
+    let size = known.len-2.ensures.value in
+    let added : new ≡ out ++ ready x.now = elim known.if-len-eq0.branch [
+        inl way ↦
+          let none : eqb (length x.now) 0 ≡ true = grind only (size, way.if-len-eq0.is) in
+          way.out-is ∙ (way.push.ensures.value ∙ ap (λ b. out ++ cond b [ 128 ] x.now) (sym none))
+      | inr way ↦
+          let some : eqb (length x.now) 0 ≡ false = grind only (size, way.if-len-eq0.is) in
+          way.out-is ∙ (equal_appends way.extend_from_slice.ensures.value ∙ ap (λ b. out ++ cond b [ 128 ] x.now) (sym some))
+      ] in
+    let tail = readies (map (λ it. it.now) (drop (i + 1) xs)) in
+    (omega (known.index.is, known.loop-index-test.is, known.len.ensures.value),
+     ap (λ n. new ++ readies (map (λ it. it.now) (drop n xs))) known.index.is
+     ∙ (ap (λ l. l ++ tail) added
+     ∙ (append_assoc out (ready x.now) tail
+     ∙ (ap (λ ys. out ++ readies (map (λ it. it.now) ys)) (sym (drop_next xs i known.element-lists.is)) ∙ known.loop-index.invariant.1))))
+
+pub message-encode_block_access_lists-returns {𝓁} : message-encode_block_access_lists-returns-goal {𝓁}
+message-encode_block_access_lists-returns known =
+    let old = known.args.out.old in
+    let id = encoded (number known.args.request_id) in
+    let low = known.borrow-encode_u64.new in
+    let start : low ≡ old ++ id = known.encode_u64.ensures.value ∙ ap (λ l. l ++ id) known.begin_list-marker.ensures.keeps in
+    let xs = known.args.lists.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let none : drop i xs ≡ [] = drop_of_length-le xs (omega (known.loop-index-test.is, known.len.ensures.value)) in
+    let all : out ≡ low ++ readies (map (λ it. it.now) xs) = sym (append-nil out) ∙ (ap (λ ys. out ++ readies (map (λ it. it.now) ys)) (sym none) ∙ (known.loop-index.invariant.1 ∙ ap (λ l. l ++ readies (map (λ it. it.now) xs)) (sym start))) in
+    let inner = readies (map (λ it. it.now) xs) in
+    let shut : known.borrow-end_list.new ≡ low ++ sequence inner =
+        known.end_list.ensures.value ∙ closed _ low inner known.begin_list-list.result known.begin_list-list.ensures.marks all in
+    known.end_list-2.ensures.value ∙ closed _ old (id ++ sequence inner) known.begin_list-marker.result known.begin_list-marker.ensures.marks
+        (wrote old id (sequence inner) _ _ start shut)
+
+pub message-encode_block_access_lists-end_list-2-allowed {𝓁} : message-encode_block_access_lists-end_list-2-allowed-goal {𝓁}
+message-encode_block_access_lists-end_list-2-allowed known short =
+    let old = known.args.out.old in
+    let id = encoded (number known.args.request_id) in
+    let low = known.borrow-encode_u64.new in
+    let start : low ≡ old ++ id = known.encode_u64.ensures.value ∙ ap (λ l. l ++ id) known.begin_list-marker.ensures.keeps in
+    let xs = known.args.lists.now in
+    let i = known.loop-index.index in
+    let out = known.loop-index.out in
+    let none : drop i xs ≡ [] = drop_of_length-le xs (omega (known.loop-index-test.is, known.len.ensures.value)) in
+    let all : out ≡ low ++ readies (map (λ it. it.now) xs) = sym (append-nil out) ∙ (ap (λ ys. out ++ readies (map (λ it. it.now) ys)) (sym none) ∙ (known.loop-index.invariant.1 ∙ ap (λ l. l ++ readies (map (λ it. it.now) xs)) (sym start))) in
+    let inner = readies (map (λ it. it.now) xs) in
+    let shut : known.borrow-end_list.new ≡ low ++ sequence inner =
+        known.end_list.ensures.value ∙ closed _ low inner known.begin_list-list.result known.begin_list-list.ensures.marks all in
+    absurd (omega (short, known.begin_list-marker.ensures.marks, ap length (wrote old id (sequence inner) _ _ start shut), length-append old (id ++ sequence inner)))
+
+pub message-encode_empty_reply-returns {𝓁} : message-encode_empty_reply-returns-goal {𝓁}
+message-encode_empty_reply-returns known =
+    let old = known.args.out.old in
+    let code = known.args.code in
+    let id = encoded (number known.args.request_id) in
+    let none : List ℕ = sequence [] in
+    let more = cond (eqb code 1 || eqb code 3) none [] in
+    let start : known.borrow-encode_u64.new ≡ old ++ id = known.encode_u64.ensures.value ∙ ap (λ l. l ++ id) known.begin_list-marker.ensures.keeps in
+    let first : known.borrow-encode_list_header.new ≡ old ++ (id ++ none) = wrote old id none _ _ start known.encode_list_header.ensures.value in
+    let last : known.after-if-code-eq1.out ≡ old ++ ((id ++ none) ++ more) = elim known.after-if-code-eq1.branch [
+        inl way ↦
+          let so : eqb code 1 || eqb code 3 ≡ true = elim way.after-if-code-eq1-2.branch [
+              inl at ↦ grind only at.if-code-eq1.is
+            | inr at ↦ grind only at.if-code-eq3.is
+            ] in
+          way.out-is ∙ (wrote old (id ++ none) none _ _ first way.encode_list_header-then-code-eq3.ensures.value
+            ∙ ap (λ b. old ++ ((id ++ none) ++ cond b none [])) (sym so))
+      | inr way ↦
+          let so : eqb code 1 || eqb code 3 ≡ false = grind only (way.if-code-eq1.is, way.if-code-eq3.is) in
+          way.out-is ∙ (first ∙ (ap (λ l. old ++ l) (sym (append-nil (id ++ none))) ∙ ap (λ b. old ++ ((id ++ none) ++ cond b none [])) (sym so)))
+      ] in
+    known.end_list.ensures.value ∙ closed _ old ((id ++ none) ++ more) known.begin_list-marker.result known.begin_list-marker.ensures.marks last
+    ∙ ap (λ l. old ++ sequence l) (append_assoc id none more)

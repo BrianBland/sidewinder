@@ -1,0 +1,676 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.rlp.specs use Framed, Reading, encoded, sequence };
+ghost { from std.List use map };
+
+use std::marker::Model;
+
+use rlp::ListMarker;
+use rlp::Rlp;
+
+use crate::fields::fields_of;
+use crate::fields::finished;
+use crate::fields::flag;
+use crate::fields::hash;
+use crate::fields::hash_or;
+use crate::fields::list;
+use crate::fields::list_in;
+use crate::fields::number;
+use crate::fields::required;
+use crate::fields::Items;
+use crate::Error;
+
+pub const GET_ACCOUNT_RANGE: u64 = 0x00;
+pub const ACCOUNT_RANGE: u64 = 0x01;
+pub const GET_STORAGE_RANGES: u64 = 0x02;
+pub const STORAGE_RANGES: u64 = 0x03;
+pub const GET_BYTE_CODES: u64 = 0x04;
+pub const BYTE_CODES: u64 = 0x05;
+pub const GET_TRIE_NODES: u64 = 0x06;
+pub const TRIE_NODES: u64 = 0x07;
+pub const GET_BLOCK_ACCESS_LISTS: u64 = 0x08;
+pub const BLOCK_ACCESS_LISTS: u64 = 0x09;
+
+pub const SNAP1: u64 = 1;
+pub const SNAP2: u64 = 2;
+pub const SNAP1_MESSAGE_COUNT: u64 = 8;
+pub const SNAP2_MESSAGE_COUNT: u64 = 10;
+pub const CAPABILITY_NAME: &[u8] = b"snap";
+
+pub const SOFT_RESPONSE_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_CODES_PER_REQUEST: usize = 1024;
+pub const MAX_LISTS_PER_REQUEST: usize = 64;
+
+pub const ETH_GET_BLOCK_HEADERS: u64 = 0x03;
+pub const ETH_BLOCK_HEADERS: u64 = 0x04;
+pub const ETH_GET_BLOCK_ACCESS_LISTS: u64 = 0x12;
+pub const ETH_BLOCK_ACCESS_LISTS: u64 = 0x13;
+pub const MAX_HEADERS_PER_REQUEST: u64 = 1024;
+
+pub fn message_count(version: u64) -> u64 {
+    if version >= SNAP2 { SNAP2_MESSAGE_COUNT } else { SNAP1_MESSAGE_COUNT }
+}
+
+#[total]
+fn held<'a>(item: &Rlp<'a>) -> &'a [u8]
+    ensures { result.now ≡ specs.held item.now }
+{
+    if item.is_list() { item.raw() } else { item.payload() }
+}
+
+#[total]
+fn entry<'a>(item: &Rlp<'a>) -> Result<([u8; 32], &'a [u8]), Error>
+    ensures reads {
+        (key : specs.Bytes) (body : _) → result ≡ Ok (key, body)
+            → (length key ≡ 32) × (it : Framed) × (body.now ≡ specs.held it) × (encoded item.now ≡ specs.entry key (encoded it))
+    }
+    ensures complete {
+        (key : specs.Bytes) (it : Framed) → length key ≡ 32 → encoded item.now ≡ specs.entry key (encoded it) → length (encoded item.now) < 2 ^ 63
+            → (body : _) × (result ≡ Ok (key, body)) × (body.now ≡ specs.held it)
+    }
+{
+    let mut fields = match item.items() {
+        Ok(fields) => fields,
+        Err(error) => return Err(Error::Rlp(error)),
+    };
+    let key = hash(&mut fields)?;
+    let body = required(&mut fields)?;
+    finished(&fields)?;
+    Ok((key, held(&body)))
+}
+
+#[derive(Clone, Copy)]
+pub struct Entries<'a> {
+    cursor: Items<'a>,
+}
+
+impl<'a> Model for Entries<'a> {
+    ghost Value = { Reading };
+    ghost Entries = { λ cursor. cursor };
+}
+
+impl<'a> Entries<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<Result<([u8; 32], &'a [u8]), Error>>
+        ensures ends { result ≡ None → length self.old.payload ≤ self.old.at }
+        ensures reads {
+            (key : specs.Bytes) (body : _) → result ≡ Some (Ok (key, body))
+                → (length key ≡ 32) × (it : Framed) × (body.now ≡ specs.held it) × specs.Took (specs.entry key (encoded it)) self.old self.new
+        }
+        ensures complete {
+            (key : specs.Bytes) (it : Framed) (more : specs.Bytes) → length key ≡ 32 → specs.Kept self.old
+                → specs.rest self.old ≡ specs.entry key (encoded it) ++ more
+                → (body : _) × (result ≡ Some (Ok (key, body))) × (body.now ≡ specs.held it) × specs.Left self.new more
+        }
+    {
+        match self.cursor.next() {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(item)) => Some(entry(&item)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Blobs<'a> {
+    cursor: Items<'a>,
+}
+
+impl<'a> Model for Blobs<'a> {
+    ghost Value = { Reading };
+    ghost Blobs = { λ cursor. cursor };
+}
+
+impl<'a> Blobs<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<Result<&'a [u8], Error>>
+        ensures ends { result ≡ None → length self.old.payload ≤ self.old.at }
+        ensures reads {
+            (it : _) → result ≡ Some (Ok it) → specs.Took (encoded (specs.text it.now)) self.old self.new
+        }
+        ensures complete {
+            (it more : specs.Bytes) → specs.Kept self.old → specs.rest self.old ≡ encoded (specs.text it) ++ more
+                → (found : _) × (result ≡ Some (Ok found)) × (found.now ≡ it) × specs.Left self.new more
+        }
+    {
+        match self.cursor.next() {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(item)) => match item.as_bytes() {
+                Ok(bytes) => Some(Ok(bytes)),
+                Err(error) => Some(Err(Error::Rlp(error))),
+            },
+        }
+    }
+
+    pub fn collect(&self, out: &mut Vec<&'a [u8]>) -> Result<(), Error>
+        ensures reads {
+            result ≡ Ok tt → self.now.at ≤ length self.now.payload
+                → (found : _) × (out.new ≡ out.old ++ found) × (specs.rest self.now ≡ specs.texts (map (λ it. it.now) found))
+        }
+    {
+        let mut cursor = *self;
+        'items: loop {
+            match cursor.next() {
+                None => return Ok(()),
+                Some(Err(error)) => return Err(error),
+                Some(Ok(bytes)) => out.push(bytes),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Hashes<'a> {
+    cursor: Items<'a>,
+}
+
+impl<'a> Model for Hashes<'a> {
+    ghost Value = { Reading };
+    ghost Hashes = { λ cursor. cursor };
+}
+
+impl<'a> Hashes<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<Result<[u8; 32], Error>>
+        ensures ends { result ≡ None → length self.old.payload ≤ self.old.at }
+        ensures reads {
+            (it : specs.Bytes) → result ≡ Some (Ok it) → (length it ≡ 32) × specs.Took (encoded (specs.text it)) self.old self.new
+        }
+        ensures complete {
+            (it more : specs.Bytes) → length it ≡ 32 → specs.Kept self.old → specs.rest self.old ≡ encoded (specs.text it) ++ more
+                → (result ≡ Some (Ok it)) × specs.Left self.new more
+        }
+    {
+        match self.cursor.next() {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(item)) => match item.as_hash() {
+                Ok(hash) => Some(Ok(hash)),
+                Err(error) => Some(Err(Error::Rlp(error))),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SlotLists<'a> {
+    cursor: Items<'a>,
+}
+
+impl<'a> Model for SlotLists<'a> {
+    ghost Value = { Reading };
+    ghost SlotLists = { λ cursor. cursor };
+}
+
+impl<'a> SlotLists<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<Result<Entries<'a>, Error>>
+        ensures ends { result ≡ None → length self.old.payload ≤ self.old.at }
+        ensures reads {
+            (it : Reading) → result ≡ Some (Ok it) → specs.Whole it × specs.Took (sequence it.payload) self.old self.new
+        }
+        ensures complete {
+            (it : Reading) (more : specs.Bytes) → specs.Whole it → specs.Kept self.old → specs.rest self.old ≡ sequence it.payload ++ more
+                → (result ≡ Some (Ok it)) × specs.Left self.new more
+        }
+    {
+        match self.cursor.next() {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(item)) => match list_in(&item) {
+                Ok(cursor) => Some(Ok(Entries { cursor })),
+                Err(error) => Some(Err(error)),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Lists<'a> {
+    cursor: Items<'a>,
+}
+
+impl<'a> Model for Lists<'a> {
+    ghost Value = { Reading };
+    ghost Lists = { λ cursor. cursor };
+}
+
+impl<'a> Lists<'a> {
+    #[total]
+    pub fn next(&mut self) -> Option<Result<&'a [u8], Error>>
+        ensures ends { result ≡ None → length self.old.payload ≤ self.old.at }
+        ensures reads {
+            (it : _) → result ≡ Some (Ok it) → (item : Framed) × (it.now ≡ specs.held item) × specs.Took (encoded item) self.old self.new
+        }
+        ensures complete {
+            (item : Framed) (more : specs.Bytes) → specs.Kept self.old → specs.rest self.old ≡ encoded item ++ more
+                → (found : _) × (result ≡ Some (Ok found)) × (found.now ≡ specs.held item) × specs.Left self.new more
+        }
+    {
+        match self.cursor.next() {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(item)) => Some(Ok(held(&item))),
+        }
+    }
+}
+
+#[total]
+fn one<'a>(input: &'a [u8]) -> Result<(u64, Items<'a>), Error>
+    ensures reads { (id : ℕ) (items : Reading) → result ≡ Ok (id, items) → specs.One input.now id items }
+    ensures complete { (id : ℕ) (items : Reading) → specs.One input.now id items → result ≡ Ok (id, items) }
+{
+    let mut fields = fields_of(input)?;
+    let request_id = number(&mut fields)?;
+    let items = list(&mut fields)?;
+    finished(&fields)?;
+    Ok((request_id, items))
+}
+
+#[total]
+fn two<'a>(input: &'a [u8]) -> Result<(u64, Items<'a>, Items<'a>), Error>
+    ensures reads { (id : ℕ) (items proof : Reading) → result ≡ Ok (id, items, proof) → specs.Two input.now id items proof }
+    ensures complete { (id : ℕ) (items proof : Reading) → specs.Two input.now id items proof → result ≡ Ok (id, items, proof) }
+{
+    let mut fields = fields_of(input)?;
+    let request_id = number(&mut fields)?;
+    let items = list(&mut fields)?;
+    let proof = list(&mut fields)?;
+    finished(&fields)?;
+    Ok((request_id, items, proof))
+}
+
+#[derive(Clone, Copy)]
+pub struct AccountRange<'a> {
+    pub request_id: u64,
+    pub accounts: Entries<'a>,
+    pub proof: Blobs<'a>,
+}
+
+#[total]
+pub fn decode_account_range<'a>(input: &'a [u8]) -> Result<AccountRange<'a>, Error>
+    ensures reads { (it : types.message-AccountRange Reading Reading) → result ≡ Ok it → specs.Two input.now it.request_id it.accounts it.proof }
+    ensures complete { (it : types.message-AccountRange Reading Reading) → specs.Two input.now it.request_id it.accounts it.proof → result ≡ Ok it }
+{
+    let (request_id, cursor, proof) = two(input)?;
+    Ok(AccountRange { request_id, accounts: Entries { cursor }, proof: Blobs { cursor: proof } })
+}
+
+#[derive(Clone, Copy)]
+pub struct StorageRanges<'a> {
+    pub request_id: u64,
+    pub slots: SlotLists<'a>,
+    pub proof: Blobs<'a>,
+}
+
+#[total]
+pub fn decode_storage_ranges<'a>(input: &'a [u8]) -> Result<StorageRanges<'a>, Error>
+    ensures reads { (it : types.message-StorageRanges Reading Reading) → result ≡ Ok it → specs.Two input.now it.request_id it.slots it.proof }
+    ensures complete { (it : types.message-StorageRanges Reading Reading) → specs.Two input.now it.request_id it.slots it.proof → result ≡ Ok it }
+{
+    let (request_id, cursor, proof) = two(input)?;
+    Ok(StorageRanges { request_id, slots: SlotLists { cursor }, proof: Blobs { cursor: proof } })
+}
+
+#[derive(Clone, Copy)]
+pub struct ByteCodes<'a> {
+    pub request_id: u64,
+    pub codes: Blobs<'a>,
+}
+
+#[total]
+pub fn decode_byte_codes<'a>(input: &'a [u8]) -> Result<ByteCodes<'a>, Error>
+    ensures reads { (it : types.message-ByteCodes Reading) → result ≡ Ok it → specs.One input.now it.request_id it.codes }
+    ensures complete { (it : types.message-ByteCodes Reading) → specs.One input.now it.request_id it.codes → result ≡ Ok it }
+{
+    let (request_id, cursor) = one(input)?;
+    Ok(ByteCodes { request_id, codes: Blobs { cursor } })
+}
+
+#[derive(Clone, Copy)]
+pub struct BlockAccessLists<'a> {
+    pub request_id: u64,
+    pub lists: Lists<'a>,
+}
+
+#[total]
+pub fn decode_block_access_lists<'a>(input: &'a [u8]) -> Result<BlockAccessLists<'a>, Error>
+    ensures reads { (it : types.message-BlockAccessLists Reading) → result ≡ Ok it → specs.One input.now it.request_id it.lists }
+    ensures complete { (it : types.message-BlockAccessLists Reading) → specs.One input.now it.request_id it.lists → result ≡ Ok it }
+{
+    let (request_id, cursor) = one(input)?;
+    Ok(BlockAccessLists { request_id, lists: Lists { cursor } })
+}
+
+#[derive(Clone, Copy)]
+pub struct Headers<'a> {
+    pub request_id: u64,
+    pub headers: Lists<'a>,
+}
+
+#[total]
+pub fn decode_headers<'a>(input: &'a [u8]) -> Result<Headers<'a>, Error>
+    ensures reads { (it : types.message-Headers Reading) → result ≡ Ok it → specs.One input.now it.request_id it.headers }
+    ensures complete { (it : types.message-Headers Reading) → specs.One input.now it.request_id it.headers → result ≡ Ok it }
+{
+    let (request_id, cursor) = one(input)?;
+    Ok(Headers { request_id, headers: Lists { cursor } })
+}
+
+pub struct ListRequest<'a> {
+    pub request_id: u64,
+    pub hashes: Hashes<'a>,
+}
+
+#[total]
+pub fn decode_get_lists<'a>(input: &'a [u8]) -> Result<ListRequest<'a>, Error>
+    ensures reads { (it : types.message-ListRequest Reading) → result ≡ Ok it → specs.One input.now it.request_id it.hashes }
+    ensures complete { (it : types.message-ListRequest Reading) → specs.One input.now it.request_id it.hashes → result ≡ Ok it }
+{
+    let (request_id, cursor) = one(input)?;
+    Ok(ListRequest { request_id, hashes: Hashes { cursor } })
+}
+
+#[total]
+pub fn request_id_of(input: &[u8]) -> Result<u64, Error>
+    ensures reads { (id : ℕ) → result ≡ Ok id → (id < 2 ^ 64) × (more : specs.Bytes) × (input.now ≡ specs.numbered id more) }
+    ensures complete { (id : ℕ) (more : specs.Bytes) → id < 2 ^ 64 → input.now ≡ specs.numbered id more → result ≡ Ok id }
+{
+    let mut fields = fields_of(input)?;
+    number(&mut fields)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GetAccountRange {
+    pub request_id: u64,
+    pub root: [u8; 32],
+    pub origin: [u8; 32],
+    pub limit: [u8; 32],
+    pub bytes: u64,
+}
+
+#[total]
+pub fn encode_get_account_range(request: &GetAccountRange, out: &mut Vec<u8>)
+    ensures writes { out.new ≡ out.old ++ specs.accounts_asked request.now }
+    ensures reads_back { specs.AccountsAsked (specs.accounts_asked request.now) request.now }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request.request_id);
+    rlp::encode_bytes(out, &request.root);
+    rlp::encode_bytes(out, &request.origin);
+    rlp::encode_bytes(out, &request.limit);
+    rlp::encode_u64(out, request.bytes);
+    rlp::end_list(out, marker);
+}
+
+#[total]
+pub fn decode_get_account_range(input: &[u8]) -> Result<GetAccountRange, Error>
+    ensures reads { (it : types.message-GetAccountRange) → result ≡ Ok it → specs.AccountsAsked input.now it }
+    ensures complete { (it : types.message-GetAccountRange) → specs.AccountsAsked input.now it → result ≡ Ok it }
+{
+    let mut fields = fields_of(input)?;
+    let request_id = number(&mut fields)?;
+    let root = hash(&mut fields)?;
+    let origin = hash(&mut fields)?;
+    let limit = hash(&mut fields)?;
+    let bytes = number(&mut fields)?;
+    finished(&fields)?;
+    Ok(GetAccountRange { request_id, root, origin, limit, bytes })
+}
+
+pub struct GetStorageRanges<'a> {
+    pub request_id: u64,
+    pub root: [u8; 32],
+    pub accounts: &'a [[u8; 32]],
+    pub origin: Option<[u8; 32]>,
+    pub limit: Option<[u8; 32]>,
+    pub bytes: u64,
+}
+
+#[total]
+fn put_hashes(out: &mut Vec<u8>, hashes: &[[u8; 32]])
+    ensures { out.new ≡ out.old ++ sequence (specs.texts hashes.now) }
+{
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < hashes.len() {
+        rlp::encode_bytes(out, &hashes[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+}
+
+#[total]
+fn put_bound(out: &mut Vec<u8>, bound: &Option<[u8; 32]>)
+    ensures { out.new ≡ out.old ++ encoded (specs.text (specs.bound bound.now)) }
+{
+    match bound {
+        Some(bound) => rlp::encode_bytes(out, bound),
+        None => rlp::encode_bytes(out, &[]),
+    }
+}
+
+#[total]
+pub fn encode_get_storage_ranges<'a>(request: &GetStorageRanges<'a>, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ specs.slots_asked request.now.request_id request.now.root (specs.texts request.now.accounts.now)
+            (specs.bound request.now.origin) (specs.bound request.now.limit) request.now.bytes
+    }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request.request_id);
+    rlp::encode_bytes(out, &request.root);
+    put_hashes(out, request.accounts);
+    put_bound(out, &request.origin);
+    put_bound(out, &request.limit);
+    rlp::encode_u64(out, request.bytes);
+    rlp::end_list(out, marker);
+}
+
+#[derive(Clone, Copy)]
+pub struct StorageRequest<'a> {
+    pub request_id: u64,
+    pub root: [u8; 32],
+    pub accounts: Hashes<'a>,
+    pub origin: [u8; 32],
+    pub limit: [u8; 32],
+    pub bytes: u64,
+}
+
+#[total]
+pub fn decode_get_storage_ranges<'a>(input: &'a [u8]) -> Result<StorageRequest<'a>, Error>
+    ensures reads { (it : types.message-StorageRequest Reading) → result ≡ Ok it → specs.SlotsAsked input.now it }
+    ensures complete { (it : types.message-StorageRequest Reading) → specs.SlotsAsked input.now it → result ≡ Ok it }
+{
+    let mut fields = fields_of(input)?;
+    let request_id = number(&mut fields)?;
+    let root = hash(&mut fields)?;
+    let cursor = list(&mut fields)?;
+    let origin = hash_or(&mut fields, &[0x00; 32])?;
+    let limit = hash_or(&mut fields, &[0xff; 32])?;
+    let bytes = number(&mut fields)?;
+    finished(&fields)?;
+    Ok(StorageRequest { request_id, root, accounts: Hashes { cursor }, origin, limit, bytes })
+}
+
+#[total]
+pub fn encode_hash_request(request_id: u64, hashes: &[[u8; 32]], bytes: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.hashes_asked request_id (specs.texts hashes.now) bytes }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    put_hashes(out, hashes);
+    rlp::encode_u64(out, bytes);
+    rlp::end_list(out, marker);
+}
+
+#[derive(Clone, Copy)]
+pub struct HashRequest<'a> {
+    pub request_id: u64,
+    pub hashes: Hashes<'a>,
+    pub bytes: u64,
+}
+
+#[total]
+pub fn decode_hash_request<'a>(input: &'a [u8]) -> Result<HashRequest<'a>, Error>
+    ensures reads { (it : types.message-HashRequest Reading) → result ≡ Ok it → specs.HashesAsked input.now it }
+    ensures complete { (it : types.message-HashRequest Reading) → specs.HashesAsked input.now it → result ≡ Ok it }
+{
+    let mut fields = fields_of(input)?;
+    let request_id = number(&mut fields)?;
+    let cursor = list(&mut fields)?;
+    let bytes = number(&mut fields)?;
+    finished(&fields)?;
+    Ok(HashRequest { request_id, hashes: Hashes { cursor }, bytes })
+}
+
+#[total]
+pub fn encode_get_lists(request_id: u64, hashes: &[[u8; 32]], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence (specs.texts hashes.now)) }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    put_hashes(out, hashes);
+    rlp::end_list(out, marker);
+}
+
+#[total]
+pub fn encode_get_headers(request_id: u64, start: &[u8; 32], count: u64, reverse: bool, out: &mut Vec<u8>)
+    ensures {
+        out.new ≡ out.old ++ specs.headers_asked (record { request_id = request_id; start = start.now; count = count; skip = 0; reverse = reverse })
+    }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    let inner = rlp::begin_list(out);
+    rlp::encode_bytes(out, start);
+    rlp::encode_u64(out, count);
+    rlp::encode_u64(out, 0);
+    rlp::encode_bool(out, reverse);
+    rlp::end_list(out, inner);
+    rlp::end_list(out, marker);
+}
+
+pub struct HeaderRequest {
+    pub request_id: u64,
+    pub start: [u8; 32],
+    pub count: u64,
+    pub skip: u64,
+    pub reverse: bool,
+}
+
+#[total]
+pub fn decode_get_headers(input: &[u8]) -> Result<HeaderRequest, Error>
+    ensures reads { (it : types.message-HeaderRequest) → result ≡ Ok it → specs.HeadersAsked input.now it }
+    ensures complete { (it : types.message-HeaderRequest) → specs.HeadersAsked input.now it → result ≡ Ok it }
+{
+    let mut fields = fields_of(input)?;
+    let request_id = number(&mut fields)?;
+    let inner = required(&mut fields)?;
+    finished(&fields)?;
+    let mut parts = match inner.items() {
+        Ok(parts) => parts,
+        Err(error) => return Err(Error::Rlp(error)),
+    };
+    let start = hash(&mut parts)?;
+    let count = number(&mut parts)?;
+    let skip = number(&mut parts)?;
+    let reverse = flag(&mut parts)?;
+    finished(&parts)?;
+    Ok(HeaderRequest { request_id, start, count, skip, reverse })
+}
+
+#[total]
+pub fn begin_entries(request_id: u64, out: &mut Vec<u8>) -> (ListMarker, ListMarker)
+    ensures writes { out.new ≡ out.old ++ encoded (specs.number request_id) }
+    ensures marks { result ≡ (length out.old, length out.new) }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    let list = rlp::begin_list(out);
+    (marker, list)
+}
+
+#[total]
+pub fn put_entry(out: &mut Vec<u8>, hash: &[u8; 32], body: &[u8])
+    ensures { out.new ≡ out.old ++ specs.entry hash.now (encoded (specs.text body.now)) }
+{
+    let entry = rlp::begin_list(out);
+    rlp::encode_bytes(out, hash);
+    rlp::encode_bytes(out, body);
+    rlp::end_list(out, entry);
+}
+
+#[total]
+pub fn put_account(out: &mut Vec<u8>, hash: &[u8; 32], slim: &[u8])
+    ensures { out.new ≡ out.old ++ specs.entry hash.now slim.now }
+{
+    let entry = rlp::begin_list(out);
+    rlp::encode_bytes(out, hash);
+    out.extend_from_slice(slim);
+    rlp::end_list(out, entry);
+}
+
+#[total]
+pub fn put_blobs(out: &mut Vec<u8>, blobs: &[&[u8]])
+    ensures { out.new ≡ out.old ++ sequence (specs.texts (map (λ it. it.now) blobs.now)) }
+{
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < blobs.len() {
+        rlp::encode_bytes(out, blobs[index]);
+        index += 1;
+    }
+    rlp::end_list(out, list);
+}
+
+#[total]
+pub fn encode_blobs(request_id: u64, blobs: &[&[u8]], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence (specs.texts (map (λ it. it.now) blobs.now))) }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    put_blobs(out, blobs);
+    rlp::end_list(out, marker);
+}
+
+#[total]
+pub fn encode_block_access_lists(request_id: u64, lists: &[&[u8]], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence (specs.readies (map (λ it. it.now) lists.now))) }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    let list = rlp::begin_list(out);
+    let mut index: usize = 0;
+    while index < lists.len() {
+        if lists[index].len() == 0 {
+            out.push(0x80);
+        } else {
+            out.extend_from_slice(lists[index]);
+        }
+        index += 1;
+    }
+    rlp::end_list(out, list);
+    rlp::end_list(out, marker);
+}
+
+#[total]
+pub fn encode_headers(request_id: u64, headers: &[&[u8]], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence (specs.readies (map (λ it. it.now) headers.now))) }
+{
+    encode_block_access_lists(request_id, headers, out)
+}
+
+#[total]
+pub fn encode_empty_reply(code: u64, request_id: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence [] ++ cond (eqb code 1 || eqb code 3) (sequence []) []) }
+{
+    let marker = rlp::begin_list(out);
+    rlp::encode_u64(out, request_id);
+    rlp::encode_list_header(out, 0);
+    if code == ACCOUNT_RANGE || code == STORAGE_RANGES {
+        rlp::encode_list_header(out, 0);
+    }
+    rlp::end_list(out, marker);
+}

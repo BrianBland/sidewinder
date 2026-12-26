@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.rlp.specs use Framed, Reading, encoded, sequence };
+
+use std::marker::Model;
+
+use rlp::ListCursor;
+use rlp::Rlp;
+
+use crate::Error;
+
+#[total]
+pub(crate) fn fields_of<'a>(input: &'a [u8]) -> Result<ListCursor<'a>, Error>
+    ensures reads {
+        (inner : Reading) → result ≡ Ok inner → (inner.at ≡ 0) × specs.Kept inner × (input.now ≡ sequence inner.payload)
+    }
+    ensures complete { (payload : specs.Bytes) → input.now ≡ sequence payload → result ≡ Ok (record { payload = payload; at = 0 }) }
+{
+    let outer = match rlp::decode_exact(input) {
+        Ok(item) => item,
+        Err(error) => return Err(Error::Rlp(error)),
+    };
+    match outer.items() {
+        Ok(fields) => Ok(fields),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}
+
+#[total]
+pub(crate) fn required<'a>(cursor: &mut ListCursor<'a>) -> Result<Rlp<'a>, Error>
+    ensures reads { (item : Framed) → result ≡ Ok item → specs.Took (encoded item) cursor.old cursor.new }
+    ensures complete {
+        (item : Framed) (more : specs.Bytes) → specs.Kept cursor.old → specs.rest cursor.old ≡ encoded item ++ more
+            → (result ≡ Ok item) × specs.Left cursor.new more
+    }
+{
+    match cursor.next() {
+        None => Err(Error::MissingField),
+        Some(Err(error)) => Err(Error::Rlp(error)),
+        Some(Ok(item)) => Ok(item),
+    }
+}
+
+#[total]
+pub(crate) fn number(cursor: &mut ListCursor) -> Result<u64, Error>
+    ensures reads { (n : ℕ) → result ≡ Ok n → (n < 2 ^ 64) × specs.Took (encoded (specs.number n)) cursor.old cursor.new }
+    ensures complete {
+        (n : ℕ) (more : specs.Bytes) → n < 2 ^ 64 → specs.Kept cursor.old → specs.rest cursor.old ≡ encoded (specs.number n) ++ more
+            → (result ≡ Ok n) × specs.Left cursor.new more
+    }
+{
+    match required(cursor)?.as_u64() {
+        Ok(number) => Ok(number),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}
+
+#[total]
+pub(crate) fn word(cursor: &mut ListCursor) -> Result<[u8; 32], Error>
+    ensures reads {
+        (it : specs.Bytes) → result ≡ Ok it
+            → (n : ℕ) × (n < 2 ^ 256) × (it ≡ specs.big_endian 32 n) × specs.Took (encoded (specs.number n)) cursor.old cursor.new
+    }
+    ensures complete {
+        (n : ℕ) (more : specs.Bytes) → n < 2 ^ 256 → specs.Kept cursor.old → specs.rest cursor.old ≡ encoded (specs.number n) ++ more
+            → (result ≡ Ok (specs.big_endian 32 n)) × specs.Left cursor.new more
+    }
+{
+    match required(cursor)?.as_u256_bytes() {
+        Ok(word) => Ok(word),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}
+
+#[total]
+pub(crate) fn hash_or(cursor: &mut ListCursor, empty: &[u8; 32]) -> Result<[u8; 32], Error>
+    ensures reads {
+        (it : specs.Bytes) → result ≡ Ok it
+            → (shown : specs.Bytes) × specs.Shown empty.now it shown × specs.Took (encoded (specs.text shown)) cursor.old cursor.new
+    }
+    ensures complete {
+        (it shown more : specs.Bytes) → specs.Shown empty.now it shown → specs.Kept cursor.old
+            → specs.rest cursor.old ≡ encoded (specs.text shown) ++ more → (result ≡ Ok it) × specs.Left cursor.new more
+    }
+{
+    let bytes = match required(cursor)?.as_bytes() {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(Error::Rlp(error)),
+    };
+    if bytes.len() == 0 {
+        return Ok(*empty);
+    }
+    match bytes.as_array::<32>() {
+        Some(hash) => Ok(*hash),
+        None => Err(Error::HashLength),
+    }
+}
+
+#[total]
+pub(crate) fn finished(cursor: &ListCursor) -> Result<(), Error>
+    ensures done { result ≡ Ok tt → length cursor.now.payload ≤ cursor.now.at }
+    ensures more { (e : types.Error) → result ≡ Err e → cursor.now.at < length cursor.now.payload }
+{
+    if cursor.is_done() { Ok(()) } else { Err(Error::TrailingField) }
+}
+
+#[derive(Clone, Copy)]
+pub struct Items<'a> {
+    payload: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Model for Items<'a> {
+    ghost Value = { Reading };
+    ghost Items = { λ payload at. record { payload = payload.now; at = at } };
+}
+
+impl<'a> Items<'a> {
+    #[total]
+    pub(crate) fn next(&mut self) -> Option<Result<Rlp<'a>, Error>>
+        ensures ends { result ≡ None → length self.old.payload ≤ self.old.at }
+        ensures reads { (item : Framed) → result ≡ Some (Ok item) → specs.Took (encoded item) self.old self.new }
+        ensures complete {
+            (item : Framed) (more : specs.Bytes) → specs.Kept self.old → specs.rest self.old ≡ encoded item ++ more
+                → (result ≡ Some (Ok item)) × specs.Left self.new more
+        }
+    {
+        if self.at >= self.payload.len() {
+            return None;
+        }
+        match rlp::decode_prefix(self.payload, self.at) {
+            Ok((item, end)) => {
+                self.at = end;
+                Some(Ok(item))
+            }
+            Err(error) => {
+                self.at = self.payload.len();
+                Some(Err(Error::Rlp(error)))
+            }
+        }
+    }
+}
+
+#[total]
+pub(crate) fn list_in<'a>(item: &Rlp<'a>) -> Result<Items<'a>, Error>
+    ensures reads { (it : Reading) → result ≡ Ok it → specs.Whole it × (item.now ≡ record { list = true; payload = it.payload }) }
+    ensures complete { (it : Reading) → specs.Whole it → item.now ≡ record { list = true; payload = it.payload } → result ≡ Ok it }
+{
+    match item.item_count() {
+        Ok(_) => Ok(Items { payload: item.payload(), at: 0 }),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}
+
+#[total]
+pub(crate) fn list<'a>(cursor: &mut ListCursor<'a>) -> Result<Items<'a>, Error>
+    ensures reads { (it : Reading) → result ≡ Ok it → specs.Whole it × specs.Took (sequence it.payload) cursor.old cursor.new }
+    ensures complete {
+        (it : Reading) (more : specs.Bytes) → specs.Whole it → specs.Kept cursor.old → specs.rest cursor.old ≡ sequence it.payload ++ more
+            → (result ≡ Ok it) × specs.Left cursor.new more
+    }
+{
+    list_in(&required(cursor)?)
+}
+
+#[total]
+pub(crate) fn hash(cursor: &mut ListCursor) -> Result<[u8; 32], Error>
+    ensures reads { (it : specs.Bytes) → result ≡ Ok it → (length it ≡ 32) × specs.Took (encoded (specs.text it)) cursor.old cursor.new }
+    ensures complete {
+        (it more : specs.Bytes) → length it ≡ 32 → specs.Kept cursor.old → specs.rest cursor.old ≡ encoded (specs.text it) ++ more
+            → (result ≡ Ok it) × specs.Left cursor.new more
+    }
+{
+    match required(cursor)?.as_hash() {
+        Ok(hash) => Ok(hash),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}
+
+#[total]
+pub(crate) fn flag(cursor: &mut ListCursor) -> Result<bool, Error>
+    ensures reads { (b : Bool) → result ≡ Ok b → specs.Took (encoded (specs.number (cond b 1 0))) cursor.old cursor.new }
+    ensures complete {
+        (b : Bool) (more : specs.Bytes) → specs.Kept cursor.old → specs.rest cursor.old ≡ encoded (specs.number (cond b 1 0)) ++ more
+            → (result ≡ Ok b) × specs.Left cursor.new more
+    }
+{
+    match required(cursor)?.as_bool() {
+        Ok(flag) => Ok(flag),
+        Err(error) => Err(Error::Rlp(error)),
+    }
+}

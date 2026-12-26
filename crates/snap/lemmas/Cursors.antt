@@ -1,0 +1,96 @@
+from Rattle.rlp.specs use Framed, IsFrameAt, IsScalar, IsString, NoFrameAt, Reading, encoded, header, sequence
+from Rattle.rlp.specs.Lemmas.Decoding use fits-inside
+from Rattle.rlp.specs.Lemmas.Frames use frame-some
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+from Rattle.snap.specs.Reading use Kept, Left, Took, number, rest, text
+from RattleGenerated.Prelude use Bool, List, [], drop, length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub rest-small : (cursor : Reading) → Kept cursor → length (rest cursor) < 2 ^ 63
+rest-small cursor kept = omega (length-drop cursor.at cursor.payload, kept.1)
+
+pub took-kept : {taken : List ℕ} {old new : Reading} → Kept old → Took taken old new → Kept new
+took-kept kept it = (it.inside, omega (kept.1, ap length it.payload))
+
+pub frame-took : (old new : Reading) (item : Framed) → new.payload ≡ old.payload → IsFrameAt old.payload old.at item new.at
+    → Took (encoded item) old new
+frame-took old new item same it = record {
+  before = it.begins ∙ ap (λ bytes. encoded item ++ drop new.at bytes) (sym same);
+  payload = same;
+  at = it.ends;
+  inside = omega (it.inside, ap length same);
+}
+
+pub ended-never : (cursor : Reading) (item : Framed) (more : List ℕ) → length cursor.payload ≤ cursor.at → rest cursor ≡ encoded item ++ more → ⊥
+ended-never cursor item more ended same =
+    omega (ap length (sym (drop_of_length-le cursor.payload ended) ∙ same), length-append (encoded item) more, frame-some item.list item.payload)
+
+pub refused-never : (cursor : Reading) (item : Framed) (more : List ℕ) → NoFrameAt cursor.payload cursor.at → rest cursor ≡ encoded item ++ more → ⊥
+refused-never cursor item more never same = never item.list item.payload more same
+
+pub same-frame : (a b : Framed) → a.list ≡ b.list → a.payload ≡ b.payload → a ≡ b
+same-frame a b kind payload = grind only (kind, payload)
+
+-- The frame that was read is the only one that starts there.
+pub ahead : (old new : Reading) (item other : Framed) (more : List ℕ) → Kept old → Took (encoded item) old new
+    → rest old ≡ encoded other ++ more → (item ≡ other) × Left new more
+ahead old new item other more kept took same =
+    let small : length (rest old) < 2 ^ 64 = omega (rest-small old kept) in
+    let one = frame-unique item.list other.list item.payload other.payload (rest new) more
+        (fits-inside item.list (rest old) item.payload (rest new) (2 ^ 64) small took.before)
+        (fits-inside other.list (rest old) other.payload more (2 ^ 64) small same)
+        (sym took.before ∙ same) in
+    (same-frame item other one.0 one.1, (took-kept kept took, one.2))
+
+pub took-both : {a b : List ℕ} {x y z : Reading} → Took a x y → Took b y z → Took (a ++ b) x z
+took-both {a} {b} {x} {y} {z} one two = record {
+  before = one.before ∙ (ap (λ it. a ++ it) two.before ∙ sym (append_assoc a b (rest z)));
+  payload = two.payload ∙ one.payload;
+  at = omega (two.at, one.at, length-append a b);
+  inside = two.inside;
+}
+
+pub whole-took : {taken : List ℕ} (start end : Reading) → start.at ≡ 0 → Took taken start end → length end.payload ≤ end.at
+    → start.payload ≡ taken
+whole-took {taken} start end zero-at took ended =
+    ap (λ at. drop at start.payload) (sym zero-at)
+    ∙ (took.before ∙ (ap (λ it. taken ++ it) (drop_of_length-le end.payload ended) ∙ append-nil taken))
+
+pub number-is : (item : Framed) (n : ℕ) → IsScalar item n → item ≡ number n
+number-is item n (kind, payload) = same-frame item (number n) kind payload
+
+pub text-is : (item : Framed) (it : List ℕ) → IsString item it → item ≡ text it
+text-is item it (kind, payload) = same-frame item (text it) kind payload
+
+pub is-number : (item : Framed) (n : ℕ) → item ≡ number n → IsScalar item n
+is-number item n is = (ap (λ (i : Framed). i.list) is, ap (λ (i : Framed). i.payload) is)
+
+pub is-text : (item : Framed) (it : List ℕ) → item ≡ text it → IsString item it
+is-text item it is = (ap (λ (i : Framed). i.list) is, ap (λ (i : Framed). i.payload) is)
+
+pub took-same : (old new : Reading) (item other : Framed) → item ≡ other → Took (encoded item) old new → Took (encoded other) old new
+took-same old new item other is = subst (λ i. Took (encoded i) old new) is
+
+-- Nothing is left where a list that was read to its last item ends.
+pub all-gone : (cursor : Reading) → Left cursor [] → cursor.at < length cursor.payload → ⊥
+all-gone cursor (_, none) more = omega (ap length none, length-drop cursor.at cursor.payload, more)
+
+-- What holds one item holds no other.
+pub one-frame : (a b : Framed) → encoded a ≡ encoded b → length (encoded a) < 2 ^ 63 → a ≡ b
+one-frame a b same few =
+    let small : length (encoded a) < 2 ^ 64 = omega few in
+    let left : encoded a ≡ encoded a ++ [] = sym (append-nil (encoded a)) in
+    let right : encoded a ≡ encoded b ++ [] = same ∙ sym (append-nil (encoded b)) in
+    let both = frame-unique a.list b.list a.payload b.payload [] []
+        (fits-inside a.list (encoded a) a.payload [] (2 ^ 64) small left)
+        (fits-inside b.list (encoded a) b.payload [] (2 ^ 64) small right)
+        (sym left ∙ right) in
+    same-frame a b both.0 both.1
+
+pub inside-small : (payload : List ℕ) → length (sequence payload) < 2 ^ 63 → length payload < 2 ^ 63
+inside-small payload few = omega (few, length-append (header 192 (length payload)) payload)
+
+pub front-small : (cursor : Reading) (front more : List ℕ) → Kept cursor → rest cursor ≡ front ++ more → length front < 2 ^ 63
+front-small cursor front more kept is = omega (rest-small cursor kept, ap length is, length-append front more)

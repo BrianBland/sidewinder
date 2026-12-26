@@ -1,0 +1,108 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Fields ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.rlp.specs use Framed, IsFrameAt, NoFrameAt, Reading, encoded
+from Rattle.snap.crate.needs use
+    fields-impl-Items-a-next-returns-clause-complete-goal, fields-list-returns-clause-complete-goal,
+    fields-list-returns-in_err-required-clause-complete-goal,
+    fields-fields_of-returns-clause-complete-goal, fields-fields_of-returns-in-Err-clause-complete-goal, fields-hash_or-returns-clause-reads-goal,
+    fields-required-returns-clause-complete-goal, fields-word-returns-clause-reads-goal
+from Rattle.snap.specs.Lemmas.Cursors use ahead, ended-never, frame-took, number-is, refused-never, text-is, took-same
+from Rattle.snap.specs.Reading use number, text
+from RattleGenerated.Prelude use Ok, Some, inl, inr, length, refl, true, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub fields-fields_of-returns-in-Err-clause-complete {𝓁} : fields-fields_of-returns-in-Err-clause-complete-goal {𝓁}
+fields-fields_of-returns-in-Err-clause-complete known payload is =
+    absurd (grind only (known.decode_exact.ensures.complete (record { list = true; payload = payload }) is, known.in-Err.is))
+
+pub fields-fields_of-returns-clause-complete {𝓁} : fields-fields_of-returns-clause-complete-goal {𝓁}
+fields-fields_of-returns-clause-complete known payload is =
+    let item = known.in-Ok.field-0 in
+    let same : item ≡ record { list = true; payload = payload } =
+        grind only (known.decode_exact.ensures.complete (record { list = true; payload = payload }) is, known.in-Ok.is) in
+    let opened = known.items.ensures.opens (ap (λ (i : Framed). i.list) same)
+        ∙ ap (λ (i : Framed). Ok (record { payload = i.payload; at = 0 })) same in
+    elim known.match-items.branch [
+        inl way ↦ grind only (way.value-2-is, way.in-Ok-items.is, opened)
+      | inr way ↦ absurd (grind only (way.in-Err-items.is, opened))
+      ]
+
+pub fields-required-returns-clause-complete {𝓁} : fields-required-returns-clause-complete-goal {𝓁}
+fields-required-returns-clause-complete known item more kept at =
+    let old = known.args.cursor.old in
+    let new = known.args.cursor.new in
+    elim known.match-next.branch [
+        inl way ↦ absurd (ended-never old item more (known.next.ensures.ends way.in-None.is).0 at)
+      | inr way ↦
+          elim way.match-next-in-Some.branch [
+              inl it ↦ absurd (refused-never old item more (known.next.ensures.refuses it.in-Err.field-0 (way.in-Some.is ∙ ap Some it.in-Err.is)).2 at)
+            | inr it ↦
+                let yielded = known.next.ensures.yields it.in-Ok.field-0 (way.in-Some.is ∙ ap Some it.in-Ok.is) in
+                let took = frame-took old new it.in-Ok.field-0 known.next.ensures.keeps yielded.1 in
+                let (same, left) = ahead old new it.in-Ok.field-0 item more kept took at in
+                (way.value-is ∙ (it.value-is ∙ ap Ok same), left)
+            ]
+      ]
+
+pub fields-word-returns-clause-reads {𝓁} : fields-word-returns-clause-reads-goal {𝓁}
+fields-word-returns-clause-reads known it is =
+    let item = known.in_ok-required.field-0 in
+    elim known.match-as_u256_bytes.branch [
+        inl way ↦
+          (let (n, small, shape, scalar) = known.as_u256_bytes.ensures.sound way.in-Ok.field-0 way.in-Ok.is in
+           let same : it ≡ way.in-Ok.field-0 = grind only (way.value-is, is) in
+           (n, small, same ∙ shape,
+            took-same known.args.cursor.old known.args.cursor.new item (number n) (number-is item n scalar)
+                (known.required.ensures.reads item known.in_ok-required.is)))
+      | inr way ↦ absurd (grind only (way.value-is, is))
+      ]
+
+pub fields-hash_or-returns-clause-reads {𝓁} : fields-hash_or-returns-clause-reads-goal {𝓁}
+fields-hash_or-returns-clause-reads known it is =
+    let item = known.in_ok-required.field-0 in
+    let shown = known.in-Ok.field-0.now in
+    let took = took-same known.args.cursor.old known.args.cursor.new item (text shown)
+        (text-is item shown (known.as_bytes.ensures.sound known.in-Ok.field-0 known.in-Ok.is))
+        (known.required.ensures.reads item known.in_ok-required.is) in
+    elim known.match-as_array.branch [
+        inl way ↦
+          (let whole = subst (Gets (length shown ≡ 32) (λ x. x.now ≡ shown)) way.in-Some.is known.as_array.ensures.value in
+           let same : it ≡ way.in-Some.field-0.now = grind only (way.value-is, is) in
+           (shown, inr (whole.0, same ∙ whole.1), took))
+      | inr way ↦ absurd (grind only (way.value-is, is))
+      ]
+
+pub fields-impl-Items-a-next-returns-clause-complete {𝓁} : fields-impl-Items-a-next-returns-clause-complete-goal {𝓁}
+fields-impl-Items-a-next-returns-clause-complete known item more kept at =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    elim known.match-decode_prefix.branch [
+        inl way ↦
+          (let found = way.in-Ok.field-0.0 in
+           let end = way.in-Ok.field-0.1 in
+           let there : IsFrameAt old.payload old.at found end =
+               subst (λ (c : Reading). IsFrameAt c.payload c.at found end) (sym known.fields_of-self.is)
+                   (known.decode_prefix.ensures.sound found end way.in-Ok.is) in
+           let now : new ≡ record { payload = old.payload; at = end } =
+               known.end-self ∙ (ap (λ n. record { payload = known.fields_of-self.payload.now; at = n }) way.self-at-is
+               ∙ ap (λ (c : Reading). record { payload = c.payload; at = end }) (sym known.fields_of-self.is)) in
+           let took = frame-took old new found (ap (λ (c : Reading). c.payload) now)
+               (subst (IsFrameAt old.payload old.at found) (sym (ap (λ (c : Reading). c.at) now)) there) in
+           let (same, left) = ahead old new found item more kept took at in
+           (way.value-is ∙ ap (λ i. Some (Ok i)) same, left))
+      | inr way ↦
+          absurd (refused-never old item more
+              (subst (λ (c : Reading). NoFrameAt c.payload c.at) (sym known.fields_of-self.is) (known.decode_prefix.ensures.refuses way.in-Err.field-0 way.in-Err.is)) at)
+      ]
+
+pub fields-list-returns-in_err-required-clause-complete {𝓁} : fields-list-returns-in_err-required-clause-complete-goal {𝓁}
+fields-list-returns-in_err-required-clause-complete known it more whole kept at =
+    absurd (grind only ((known.required.ensures.complete (record { list = true; payload = it.payload }) more kept at).0, known.in_err-required.is))
+
+pub fields-list-returns-clause-complete {𝓁} : fields-list-returns-clause-complete-goal {𝓁}
+fields-list-returns-clause-complete known it more whole kept at =
+    let (found, left) = known.required.ensures.complete (record { list = true; payload = it.payload }) more kept at in
+    let item : known.in_ok-required.field-0 ≡ record { list = true; payload = it.payload } = grind only (found, known.in_ok-required.is) in
+    (known.list_in.ensures.complete it whole item, left)

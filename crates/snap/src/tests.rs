@@ -690,6 +690,81 @@ fn slim_accounts_round_trip_and_reject_what_is_not_one() {
     assert_eq!(account::decode(short.as_slice()), Err(Error::HashLength));
 }
 
+fn asked(fields: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let marker = rlp::begin_list(&mut wire);
+    fields(&mut wire);
+    rlp::end_list(&mut wire, marker);
+    wire
+}
+
+#[test]
+fn requests_hold_their_fields_and_no_more() {
+    let hash = [5u8; 32];
+    let accounts = |out: &mut Vec<u8>, more: bool| {
+        rlp::encode_u64(out, 7);
+        for _ in 0..3 {
+            rlp::encode_bytes(out, &hash);
+        }
+        rlp::encode_u64(out, 100);
+        if more {
+            rlp::encode_u64(out, 1);
+        }
+    };
+    assert!(message::decode_get_account_range(&asked(|out| accounts(out, false))).is_ok());
+    assert_eq!(message::decode_get_account_range(&asked(|out| accounts(out, true))).err(), Some(Error::TrailingField));
+    let slots = |out: &mut Vec<u8>, more: bool| {
+        rlp::encode_u64(out, 7);
+        rlp::encode_bytes(out, &hash);
+        let list = rlp::begin_list(out);
+        rlp::encode_bytes(out, &hash);
+        rlp::end_list(out, list);
+        rlp::encode_bytes(out, &[]);
+        rlp::encode_bytes(out, &[]);
+        rlp::encode_u64(out, 100);
+        if more {
+            rlp::encode_bytes(out, &[]);
+        }
+    };
+    assert!(message::decode_get_storage_ranges(&asked(|out| slots(out, false))).is_ok());
+    assert_eq!(message::decode_get_storage_ranges(&asked(|out| slots(out, true))).err(), Some(Error::TrailingField));
+    let codes = |out: &mut Vec<u8>, more: bool| {
+        rlp::encode_u64(out, 7);
+        let list = rlp::begin_list(out);
+        rlp::encode_bytes(out, &hash);
+        rlp::end_list(out, list);
+        rlp::encode_u64(out, 100);
+        if more {
+            rlp::encode_list_header(out, 0);
+        }
+    };
+    assert!(message::decode_hash_request(&asked(|out| codes(out, false))).is_ok());
+    assert_eq!(message::decode_hash_request(&asked(|out| codes(out, true))).err(), Some(Error::TrailingField));
+}
+
+#[test]
+fn a_header_request_says_its_skip_and_its_way() {
+    let headers = |skip: u64, way: u64| {
+        asked(|out| {
+            rlp::encode_u64(out, 7);
+            let inner = rlp::begin_list(out);
+            rlp::encode_bytes(out, &[5u8; 32]);
+            rlp::encode_u64(out, 9);
+            rlp::encode_u64(out, skip);
+            rlp::encode_u64(out, way);
+            rlp::end_list(out, inner);
+        })
+    };
+    for (skip, way) in [(0, 0), (0, 1), (3, 1)] {
+        let request = message::decode_get_headers(&headers(skip, way)).unwrap();
+        assert_eq!((request.request_id, request.count, request.skip, request.reverse), (7, 9, skip, way == 1));
+    }
+    assert!(message::decode_get_headers(&headers(0, 2)).is_err());
+    let mut wire = Vec::new();
+    message::encode_get_headers(7, &[5u8; 32], 9, true, &mut wire);
+    assert_eq!(wire, headers(0, 1));
+}
+
 #[test]
 fn messages_round_trip() {
     let request = message::GetAccountRange { request_id: 77, root: [1u8; 32], origin: [2u8; 32], limit: [0xffu8; 32], bytes: 524_288 };

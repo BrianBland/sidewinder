@@ -1,0 +1,25 @@
+from Rattle.rlp.specs use encoded, sequence
+from Rattle.snap.specs.Reading use text
+from Rattle.snap.specs.Messages use texts
+from RattleGenerated.Prelude use List, [], drop, length, take, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop_left, take_left
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, sym, ◌∙◌
+
+-- A list that is closed holds what was written since it was begun.
+pub closed : (before old inner : List ℕ) (mark : ℕ) → mark ≡ length old → before ≡ old ++ inner
+    → take mark before ++ sequence (drop mark before) ≡ old ++ sequence inner
+closed before old inner mark at is =
+    ap (λ m. take m before ++ sequence (drop m before)) at
+    ∙ (ap (λ b. take (length old) b ++ sequence (drop (length old) b)) is
+    ∙ (ap (λ it. it ++ sequence (drop (length old) (old ++ inner))) (take_left old inner)
+    ∙ ap (λ it. old ++ sequence it) (drop_left old inner)))
+
+pub wrote : (old a b now new : List ℕ) → now ≡ old ++ a → new ≡ now ++ b → new ≡ old ++ (a ++ b)
+wrote old a b now new is more = more ∙ (ap (λ l. l ++ b) is ∙ append_assoc old a b)
+
+pub texts-more : {A : Type 0} (bytes : A → List ℕ) (xs : List A) (x : A) → texts (map bytes (xs ++ [ x ])) ≡ texts (map bytes xs) ++ encoded (text (bytes x))
+texts-more bytes [] x = append-nil (encoded (text (bytes x)))
+texts-more bytes (y ∷ ys) x =
+    ap (λ it. encoded (text (bytes y)) ++ it) (texts-more bytes ys x)
+    ∙ sym (append_assoc (encoded (text (bytes y))) (texts (map bytes ys)) (encoded (text (bytes x))))

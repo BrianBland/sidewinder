@@ -1,0 +1,254 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Accounts ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rlp.specs use Reading, encoded, header, scalar, sequence, string, trimmed
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.rlp.specs.Lemmas.Digits use bytes-big_endian, value-big_endian
+from Rattle.snap.crate.contracts use account-EMPTY_CODE_HASH-value, account-EMPTY_ROOT-value
+from Rattle.keccak.specs use inject, keccak, permute, round
+from Rattle.snap.crate.needs use
+    account-decode-returns-clause-complete-goal, account-decode-returns-clause-reads-goal, account-decode-returns-in_err-code_hash-clause-complete-goal,
+    account-decode-returns-in_err-finished-clause-complete-goal, account-decode-returns-in_err-storage_root-clause-complete-goal,
+    account-encode-returns-goal, account-put_hash-returns-goal, account-put_header-returns-goal, account-trimmed-loop-start-preserved-goal,
+    account-trimmed-returns-goal, account-encode_full-returns-clause-reads_back-goal, account-encode_slim-returns-clause-reads_back-goal,
+    account-impl-Account-has_code-returns-goal, account-impl-Account-has_storage-returns-goal
+from Rattle.snap.specs.Accounts use Body
+from Rattle.keyed.specs use same_bytes
+from Rattle.snap.specs.Lemmas.Bodies use hash-size, hash-text, laid, long-header, reads-back, short-header, trimmed-front, trimmed-scalar, trimmed-stop
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.snap.specs.Lemmas.Cursors use all-gone, took-both, whole-took
+from Rattle.snap.specs.Reading use Kept, Left, Shown, no_code, no_storage, number, rest, shown_as, text
+from Rattle.snap.types use account-Account as Account
+from RattleGenerated.Prelude use Bool, List, Ok, Some, [], cond, drop, false, inl, inr, length, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop_of_length-le, get_elem?, replicate
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+empty-code {𝓁} : account-EMPTY_CODE_HASH-value {𝓁} ≡ no_code
+unfolding keccak inject permute round replicate
+empty-code = refl
+
+empty-root {𝓁} : account-EMPTY_ROOT-value {𝓁} ≡ no_storage
+unfolding keccak inject permute round replicate
+empty-root = refl
+
+pub account-impl-Account-has_storage-returns {𝓁} : account-impl-Account-has_storage-returns-goal {𝓁}
+account-impl-Account-has_storage-returns known =
+    ap not (known.same_hash.ensures.value ∙ ap (same_bytes known.args.self.now.storage_root) (empty-root {𝓁}))
+
+pub account-impl-Account-has_code-returns {𝓁} : account-impl-Account-has_code-returns-goal {𝓁}
+account-impl-Account-has_code-returns known =
+    ap not (known.same_hash.ensures.value ∙ ap (same_bytes known.args.self.now.code_hash) (empty-code {𝓁}))
+
+same-account : (one two : Account) → one.nonce ≡ two.nonce → one.balance ≡ two.balance → one.storage_root ≡ two.storage_root
+    → one.code_hash ≡ two.code_hash → one ≡ two
+same-account one two e1 e2 e3 e4 = grind only (e1, e2, e3, e4)
+
+pub account-decode-returns-in_err-storage_root-clause-complete {𝓁} : account-decode-returns-in_err-storage_root-clause-complete-goal {𝓁}
+account-decode-returns-in_err-storage_root-clause-complete known account it =
+    let r = encoded (text it.root) in
+    let c = encoded (text it.code) in
+    let b = encoded (number it.balance) in
+    let inner = encoded (number account.nonce) ++ (b ++ (r ++ c)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.whole) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (nonce, s1) = known.number-nonce.ensures.complete account.nonce (b ++ (r ++ c)) it.nonce_small kept here in
+    let (balance, s2) = known.word-balance.ensures.complete it.balance (r ++ c) it.balance_small s1.0 s1.1 in
+    let (root, s3) = known.hash_or-storage_root.ensures.complete account.storage_root it.root c
+        (subst (λ e. Shown e account.storage_root it.root) (sym (empty-root {𝓁})) it.root_is) s2.0 s2.1 in
+    absurd (grind only (root, known.in_err-storage_root.is))
+
+pub account-decode-returns-in_err-code_hash-clause-complete {𝓁} : account-decode-returns-in_err-code_hash-clause-complete-goal {𝓁}
+account-decode-returns-in_err-code_hash-clause-complete known account it =
+    let r = encoded (text it.root) in
+    let c = encoded (text it.code) in
+    let b = encoded (number it.balance) in
+    let inner = encoded (number account.nonce) ++ (b ++ (r ++ c)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.whole) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (nonce, s1) = known.number-nonce.ensures.complete account.nonce (b ++ (r ++ c)) it.nonce_small kept here in
+    let (balance, s2) = known.word-balance.ensures.complete it.balance (r ++ c) it.balance_small s1.0 s1.1 in
+    let (root, s3) = known.hash_or-storage_root.ensures.complete account.storage_root it.root c
+        (subst (λ e. Shown e account.storage_root it.root) (sym (empty-root {𝓁})) it.root_is) s2.0 s2.1 in
+    let (code, s4) = known.hash_or-code_hash.ensures.complete account.code_hash it.code []
+        (subst (λ e. Shown e account.code_hash it.code) (sym (empty-code {𝓁})) it.code_is) s3.0 (s3.1 ∙ sym (append-nil c)) in
+    absurd (grind only (code, known.in_err-code_hash.is))
+
+pub account-decode-returns-in_err-finished-clause-complete {𝓁} : account-decode-returns-in_err-finished-clause-complete-goal {𝓁}
+account-decode-returns-in_err-finished-clause-complete known account it =
+    let r = encoded (text it.root) in
+    let c = encoded (text it.code) in
+    let b = encoded (number it.balance) in
+    let inner = encoded (number account.nonce) ++ (b ++ (r ++ c)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.whole) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (nonce, s1) = known.number-nonce.ensures.complete account.nonce (b ++ (r ++ c)) it.nonce_small kept here in
+    let (balance, s2) = known.word-balance.ensures.complete it.balance (r ++ c) it.balance_small s1.0 s1.1 in
+    let (root, s3) = known.hash_or-storage_root.ensures.complete account.storage_root it.root c
+        (subst (λ e. Shown e account.storage_root it.root) (sym (empty-root {𝓁})) it.root_is) s2.0 s2.1 in
+    let (code, s4) = known.hash_or-code_hash.ensures.complete account.code_hash it.code []
+        (subst (λ e. Shown e account.code_hash it.code) (sym (empty-code {𝓁})) it.code_is) s3.0 (s3.1 ∙ sym (append-nil c)) in
+    absurd (all-gone known.borrow-hash_or-2.new (s4.0, s4.1)
+        (known.finished.ensures.more known.in_err-finished.field-0 known.in_err-finished.is))
+
+pub account-decode-returns-clause-complete {𝓁} : account-decode-returns-clause-complete-goal {𝓁}
+account-decode-returns-clause-complete known account it =
+    let r = encoded (text it.root) in
+    let c = encoded (text it.code) in
+    let b = encoded (number it.balance) in
+    let inner = encoded (number account.nonce) ++ (b ++ (r ++ c)) in
+    let (at, kept, _) = known.fields_of-fields.ensures.reads known.in_ok-fields.field-0 known.in_ok-fields.is in
+    let first : known.in_ok-fields.field-0 ≡ record { payload = inner; at = 0 } =
+        grind only (known.in_ok-fields.is, known.fields_of-fields.ensures.complete inner it.whole) in
+    let here : rest known.in_ok-fields.field-0 ≡ inner = ap rest first in
+    let (nonce, s1) = known.number-nonce.ensures.complete account.nonce (b ++ (r ++ c)) it.nonce_small kept here in
+    let (balance, s2) = known.word-balance.ensures.complete it.balance (r ++ c) it.balance_small s1.0 s1.1 in
+    let (root, s3) = known.hash_or-storage_root.ensures.complete account.storage_root it.root c
+        (subst (λ e. Shown e account.storage_root it.root) (sym (empty-root {𝓁})) it.root_is) s2.0 s2.1 in
+    let (code, s4) = known.hash_or-code_hash.ensures.complete account.code_hash it.code []
+        (subst (λ e. Shown e account.code_hash it.code) (sym (empty-code {𝓁})) it.code_is) s3.0 (s3.1 ∙ sym (append-nil c)) in
+    let e1 : known.in_ok-nonce.field-0 ≡ account.nonce = grind only (nonce, known.in_ok-nonce.is) in
+    let e2 : known.in_ok-balance.field-0 ≡ account.balance = grind only (balance, known.in_ok-balance.is, it.balance_is) in
+    let e3 : known.in_ok-storage_root.field-0 ≡ account.storage_root = grind only (root, known.in_ok-storage_root.is) in
+    let e4 : known.in_ok-code_hash.field-0 ≡ account.code_hash = grind only (code, known.in_ok-code_hash.is) in
+    ap Ok (same-account _ account e1 e2 e3 e4)
+
+pub account-decode-returns-clause-reads {𝓁} : account-decode-returns-clause-reads-goal {𝓁}
+account-decode-returns-clause-reads known account is =
+    let same : record {
+          nonce = known.in_ok-nonce.field-0; balance = known.in_ok-balance.field-0; storage_root = known.in_ok-storage_root.field-0;
+          code_hash = known.in_ok-code_hash.field-0;
+        } ≡ account = grind only is in
+    let c0 = known.in_ok-fields.field-0 in
+    let c4 = known.borrow-hash_or-2.new in
+    let (at, _, whole) = known.fields_of-fields.ensures.reads c0 known.in_ok-fields.is in
+    let (small, t1) = known.number-nonce.ensures.reads known.in_ok-nonce.field-0 known.in_ok-nonce.is in
+    let (balance, few, shape, t2) = known.word-balance.ensures.reads known.in_ok-balance.field-0 known.in_ok-balance.is in
+    let (root, root-is, t3) = known.hash_or-storage_root.ensures.reads known.in_ok-storage_root.field-0 known.in_ok-storage_root.is in
+    let (code, code-is, t4) = known.hash_or-code_hash.ensures.reads known.in_ok-code_hash.field-0 known.in_ok-code_hash.is in
+    let all = whole-took c0 c4 at (took-both t1 (took-both t2 (took-both t3 t4))) (known.finished.ensures.done known.in_ok-finished.is) in
+    subst (Body known.args.body.now) same (record {
+      balance = balance;
+      root = root;
+      code = code;
+      whole = whole ∙ ap sequence all;
+      nonce_small = small;
+      balance_small = few;
+      balance_is = shape;
+      root_is = subst (λ e. Shown e known.in_ok-storage_root.field-0 root) (empty-root {𝓁}) root-is;
+      code_is = subst (λ e. Shown e known.in_ok-code_hash.field-0 code) (empty-code {𝓁}) code-is;
+    })
+
+pub account-put_hash-returns {𝓁} : account-put_hash-returns-goal {𝓁}
+account-put_hash-returns known =
+    let old = known.args.out.old in
+    let hash = known.args.hash.now in
+    let out = known.args.left_out in
+    equal_appends known.extend_from_slice.ensures.value
+    ∙ (ap (λ l. l ++ hash) known.push-2.ensures.value
+    ∙ (append_assoc old [ 160 ] hash
+    ∙ (ap (λ h. old ++ h) (sym (hash-text hash known.ranges.hash-length))
+    ∙ ap (λ b. old ++ string (cond b [] hash)) (sym known.if-left_out.is))))
+
+pub account-trimmed-loop-start-preserved {𝓁} : account-trimmed-loop-start-preserved-goal {𝓁}
+account-trimmed-loop-start-preserved generics known =
+    let word = known.args.word.now in
+    let at = known.loop-start.start in
+    let here : get_elem? word at ≡ Some 0 = known.element-word.is ∙ ap Some known.if-word-eq0.is in
+    (omega (known.start.is, known.if-start.is, known.ranges.word-length),
+     ap (λ n. trimmed (drop n word)) known.start.is ∙ (sym (trimmed-front word at here) ∙ known.loop-start.invariant.1))
+
+pub account-trimmed-returns {𝓁} : account-trimmed-returns-goal {𝓁}
+account-trimmed-returns generics known =
+    let word = known.args.word.now in
+    let at = known.loop-start.start in
+    let stopped : trimmed (drop at word) ≡ drop at word = elim known.not-then-start.branch [
+        inl way ↦
+          (let none : drop at word ≡ [] = drop_of_length-le word (omega (way.if-start.is, known.ranges.word-length)) in
+           ap trimmed none ∙ sym none)
+      | inr way ↦ trimmed-stop word at way.element-word.value way.element-word.is way.if-word-eq0.is
+      ] in
+    known.checked_subslice.ensures.picks ∙ (sym stopped ∙ known.loop-start.invariant.1)
+
+pub account-put_header-returns {𝓁} : account-put_header-returns-goal {𝓁}
+account-put_header-returns known small =
+    let old = known.args.out.old in
+    let n = known.args.payload in
+    let same : n % 256 ≡ n = mod-eq_of_lt small in
+    elim known.if-payload-lt56.branch [
+        inl way ↦ way.push.ensures.value ∙ (ap (λ x. old ++ [ 192 + x ]) same ∙ ap (λ h. old ++ h) (sym (short-header n way.if-payload-lt56.is)))
+      | inr way ↦
+          way.push-else-payload-lt56-2.ensures.value
+          ∙ (ap (λ l. l ++ [ n % 256 ]) way.push-else-payload-lt56.ensures.value
+          ∙ (append_assoc old [ 248 ] [ n % 256 ]
+          ∙ (ap (λ x. old ++ [ 248, x ]) same ∙ ap (λ h. old ++ h) (sym (long-header n way.if-payload-lt56.is small)))))
+      ]
+
+pub account-encode-returns {𝓁} : account-encode-returns-goal {𝓁}
+account-encode-returns known =
+    let account = known.args.account.now in
+    let old = known.args.out.old in
+    let slim = known.args.slim in
+    let nonce = known.trimmed-nonce.result.now in
+    let balance = known.trimmed-balance.result.now in
+    let bare_root = known.left_out-no_root.result in
+    let bare_code = known.left_out-no_code.result in
+    let root = cond bare_root [] account.storage_root in
+    let code = cond bare_code [] account.code_hash in
+    let size = known.number_len.result + known.number_len-2.result + known.hash_len.result + known.hash_len-2.result in
+    let few : length nonce ≤ 8 = known.trimmed-nonce.ensures.inside in
+    let some : length balance ≤ 32 = known.trimmed-balance.ensures.inside in
+    let one : known.hash_len.result ≤ 33 = grind only known.hash_len.ensures.value in
+    let two : known.hash_len-2.result ≤ 33 = grind only known.hash_len-2.ensures.value in
+    let small : size < 256 = omega (few, some, one, two, known.number_len.ensures.most, known.number_len-2.ensures.most) in
+    let h = header 192 size in
+    let e1 : known.borrow-put_header.new ≡ old ++ h = known.put_header.ensures.value small in
+    let e2 : known.borrow-put_number.new ≡ (old ++ h) ++ string nonce = known.put_number.ensures.value omega ∙ ap (λ l. l ++ string nonce) e1 in
+    let e3 : known.borrow-put_number-2.new ≡ ((old ++ h) ++ string nonce) ++ string balance =
+        known.put_number-2.ensures.value omega ∙ ap (λ l. l ++ string balance) e2 in
+    let e4 : known.borrow-put_hash.new ≡ (((old ++ h) ++ string nonce) ++ string balance) ++ string root =
+        known.put_hash.ensures.value ∙ ap (λ l. l ++ string root) e3 in
+    let e5 : known.args.out.new ≡ ((((old ++ h) ++ string nonce) ++ string balance) ++ string root) ++ string code =
+        known.put_hash-2.ensures.value ∙ ap (λ l. l ++ string code) e4 in
+    let sum : size ≡ length (string nonce) + length (string balance) + length (string root) + length (string code) =
+        omega (known.number_len.ensures.value omega, known.number_len-2.ensures.value omega,
+            known.hash_len.ensures.value ∙ sym (hash-size bare_root account.storage_root known.ranges.account-storage_root-length),
+            known.hash_len-2.ensures.value ∙ sym (hash-size bare_code account.code_hash known.ranges.account-code_hash-length)) in
+    let nonce-is : nonce ≡ scalar account.nonce =
+        known.trimmed-nonce.ensures.value ∙ (ap trimmed known.to_be_bytes-nonce_bytes.ensures.value
+        ∙ (trimmed-scalar (big_endian 8 account.nonce) (bytes-big_endian 8 account.nonce)
+        ∙ ap scalar (value-big_endian 8 account.nonce known.ranges.account-nonce))) in
+    let balance-is : balance ≡ scalar (of_big_endian account.balance) =
+        known.trimmed-balance.ensures.value ∙ trimmed-scalar account.balance (each_byte account.balance known.ranges.account-balance-items) in
+    let root-is : root ≡ shown_as slim no_storage account.storage_root =
+        ap (λ b. cond b [] account.storage_root)
+            (known.left_out-no_root.ensures.value ∙ ap (λ e. slim && same_bytes account.storage_root e) (empty-root {𝓁})) in
+    let code-is : code ≡ shown_as slim no_code account.code_hash =
+        ap (λ b. cond b [] account.code_hash)
+            (known.left_out-no_code.ensures.value ∙ ap (λ e. slim && same_bytes account.code_hash e) (empty-code {𝓁})) in
+    e5 ∙ (laid old (string nonce) (string balance) (string root) (string code) size sum
+      ∙ (ap (λ x. old ++ sequence (string x ++ (string balance ++ (string root ++ string code)))) nonce-is
+      ∙ (ap (λ x. old ++ sequence (string (scalar account.nonce) ++ (string x ++ (string root ++ string code)))) balance-is
+      ∙ (ap (λ x. old ++ sequence (string (scalar account.nonce) ++ (string (scalar (of_big_endian account.balance)) ++ (string x ++ string code)))) root-is
+      ∙ ap (λ x. old ++ sequence (string (scalar account.nonce) ++ (string (scalar (of_big_endian account.balance))
+          ++ (string (shown_as slim no_storage account.storage_root) ++ string x)))) code-is))))
+
+pub account-encode_full-returns-clause-reads_back {𝓁} : account-encode_full-returns-clause-reads_back-goal {𝓁}
+account-encode_full-returns-clause-reads_back known =
+    let account = known.args.account.now in
+    reads-back false account known.ranges.account-nonce (each_byte account.balance known.ranges.account-balance-items) known.ranges.account-balance-length
+        known.ranges.account-storage_root-length known.ranges.account-code_hash-length
+
+pub account-encode_slim-returns-clause-reads_back {𝓁} : account-encode_slim-returns-clause-reads_back-goal {𝓁}
+account-encode_slim-returns-clause-reads_back known =
+    let account = known.args.account.now in
+    reads-back true account known.ranges.account-nonce (each_byte account.balance known.ranges.account-balance-items) known.ranges.account-balance-length
+        known.ranges.account-storage_root-length known.ranges.account-code_hash-length

@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use keyed::same_hash;
+
+use crate::fields::fields_of;
+use crate::fields::finished;
+use crate::fields::hash_or;
+use crate::fields::number;
+use crate::fields::word;
+use crate::Error;
+
+pub const EMPTY_CODE_HASH: [u8; 32] = [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82,
+    0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+];
+
+pub const EMPTY_ROOT: [u8; 32] = [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e, 0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c,
+    0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Account {
+    pub nonce: u64,
+    pub balance: [u8; 32],
+    pub storage_root: [u8; 32],
+    pub code_hash: [u8; 32],
+}
+
+impl Account {
+    #[total]
+    pub fn has_storage(&self) -> bool
+        ensures { result ≡ not (specs.same_bytes self.now.storage_root specs.no_storage) }
+    {
+        !same_hash(&self.storage_root, &EMPTY_ROOT)
+    }
+
+    #[total]
+    pub fn has_code(&self) -> bool
+        ensures { result ≡ not (specs.same_bytes self.now.code_hash specs.no_code) }
+    {
+        !same_hash(&self.code_hash, &EMPTY_CODE_HASH)
+    }
+}
+
+#[total]
+pub fn decode(body: &[u8]) -> Result<Account, Error>
+    ensures reads { (account : types.account-Account) → result ≡ Ok account → specs.Body body.now account }
+    ensures complete { (account : types.account-Account) → specs.Body body.now account → result ≡ Ok account }
+{
+    let mut fields = fields_of(body)?;
+    let nonce = number(&mut fields)?;
+    let balance = word(&mut fields)?;
+    let storage_root = hash_or(&mut fields, &EMPTY_ROOT)?;
+    let code_hash = hash_or(&mut fields, &EMPTY_CODE_HASH)?;
+    finished(&fields)?;
+    Ok(Account { nonce, balance, storage_root, code_hash })
+}
+
+#[total]
+fn trimmed<const N: usize>(word: &[u8; N]) -> &[u8]
+    ensures { result.now ≡ specs.trimmed word.now }
+    ensures inside { length result.now ≤ N }
+{
+    let mut start: usize = 0;
+    while start < N && word[start] == 0 {
+        start += 1;
+    }
+    &word[start..]
+}
+
+#[total]
+fn number_len(value: &[u8]) -> usize
+    ensures { length value.now < 56 → result ≡ length (specs.string value.now) }
+    ensures most { result ≤ 1 + length value.now }
+{
+    if value.len() == 1 && value[0] < 0x80 { 1 } else { 1 + value.len() }
+}
+
+fn put_number(out: &mut Vec<u8>, value: &[u8])
+    ensures { length value.now < 56 → out.new ≡ out.old ++ specs.string value.now }
+    total_if { length value.now < 56 }
+    panics_only_if { 56 ≤ length value.now }
+{
+    if value.len() == 1 && value[0] < 0x80 {
+        out.push(value[0]);
+    } else {
+        out.push(0x80 + value.len() as u8);
+        out.extend_from_slice(value);
+    }
+}
+
+#[total]
+fn put_hash(out: &mut Vec<u8>, hash: &[u8; 32], left_out: bool)
+    ensures { out.new ≡ out.old ++ specs.string (cond left_out [] hash.now) }
+{
+    if left_out {
+        out.push(0x80);
+        return;
+    }
+    out.push(0xa0);
+    out.extend_from_slice(hash);
+}
+
+#[total]
+fn left_out(hash: &[u8; 32], empty: &[u8; 32], slim: bool) -> bool
+    ensures { result ≡ slim && specs.same_bytes hash.now empty.now }
+{
+    slim && same_hash(hash, empty)
+}
+
+#[total]
+fn hash_len(left_out: bool) -> usize
+    ensures { result ≡ cond left_out 1 33 }
+{
+    if left_out { 1 } else { 33 }
+}
+
+fn put_header(out: &mut Vec<u8>, payload: usize)
+    ensures { payload < 256 → out.new ≡ out.old ++ specs.header 192 payload }
+    total_if { payload < 256 }
+    panics_only_if { 256 ≤ payload }
+{
+    if payload < 56 {
+        out.push(0xc0 + payload as u8);
+    } else {
+        out.push(0xf8);
+        out.push(payload as u8);
+    }
+}
+
+#[total]
+fn encode(account: &Account, slim: bool, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.body slim account.now }
+{
+    let nonce_bytes = account.nonce.to_be_bytes();
+    let nonce = trimmed(&nonce_bytes);
+    let balance = trimmed(&account.balance);
+    let no_root = left_out(&account.storage_root, &EMPTY_ROOT, slim);
+    let no_code = left_out(&account.code_hash, &EMPTY_CODE_HASH, slim);
+    put_header(out, number_len(nonce) + number_len(balance) + hash_len(no_root) + hash_len(no_code));
+    put_number(out, nonce);
+    put_number(out, balance);
+    put_hash(out, &account.storage_root, no_root);
+    put_hash(out, &account.code_hash, no_code);
+}
+
+#[total]
+pub fn encode_full(account: &Account, out: &mut Vec<u8>)
+    ensures writes { out.new ≡ out.old ++ specs.body false account.now }
+    ensures reads_back { specs.Body (specs.body false account.now) account.now }
+{
+    encode(account, false, out)
+}
+
+#[total]
+pub fn encode_slim(account: &Account, out: &mut Vec<u8>)
+    ensures writes { out.new ≡ out.old ++ specs.body true account.now }
+    ensures reads_back { specs.Body (specs.body true account.now) account.now }
+{
+    encode(account, true, out)
+}

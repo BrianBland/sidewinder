@@ -1,0 +1,27 @@
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use encoded, sequence
+from Rattle.snap.specs.Reading use Shown, no_code, no_storage, number, shown_as, text
+from Rattle.snap.types use account-Account as Account
+from RattleGenerated.Prelude use Bool, List, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌≡◌
+
+-- An account in RLP: [nonce, balance, storage root, code hash], Yellow Paper, section 4.1. The slim format of caps/snap.md writes an empty
+-- string for the root of an empty trie and for the hash of no code.
+abbrev pub account_bytes : (nonce balance : ℕ) (root code : List ℕ) → List ℕ
+account_bytes nonce balance root code =
+    sequence (encoded (number nonce) ++ (encoded (number balance) ++ (encoded (text root) ++ encoded (text code))))
+
+pub record Body (bytes : List ℕ) (account : Account) : Type 0 where
+  pub balance : ℕ
+  pub root : List ℕ
+  pub code : List ℕ
+  pub whole : bytes ≡ account_bytes account.nonce balance root code
+  pub nonce_small : account.nonce < 2 ^ 64
+  pub balance_small : balance < 2 ^ 256
+  pub balance_is : account.balance ≡ big_endian 32 balance
+  pub root_is : Shown no_storage account.storage_root root
+  pub code_is : Shown no_code account.code_hash code
+
+abbrev pub body : Bool → Account → List ℕ
+body slim account =
+    account_bytes account.nonce (of_big_endian account.balance) (shown_as slim no_storage account.storage_root)
+        (shown_as slim no_code account.code_hash)

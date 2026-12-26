@@ -1,0 +1,106 @@
+from Rattle.rlp.specs use Framed, Reading, all_encoded, encoded, sequence
+from Rattle.snap.specs.Reading use Shown, number, text
+from Rattle.snap.types use message-GetAccountRange as GetAccountRange, message-HashRequest as HashRequest, message-HeaderRequest as HeaderRequest, message-StorageRequest as StorageRequest
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.List use replicate
+
+-- A list that was opened: nothing of it is read, and every item of it is whole.
+pub record Whole (it : Reading) : Type 0 where
+  pub start : it.at ≡ 0
+  pub parts : List Framed
+  pub is : it.payload ≡ all_encoded parts
+
+abbrev pub listed : List ℕ → Reading
+listed payload = record { payload = payload; at = 0 }
+
+-- The messages of the devp2p documents caps/snap.md and caps/eth.md. Each is a list that begins with the number of the request.
+abbrev pub numbered : ℕ → List ℕ → List ℕ
+numbered id fields = sequence (encoded (number id) ++ fields)
+
+-- [request id, [item, …]]: byte codes, access lists and headers, and the request for access lists in eth.
+pub record One (bytes : List ℕ) (id : ℕ) (items : Reading) : Type 0 where
+  pub small : id < 2 ^ 64
+  pub whole : Whole items
+  pub is : bytes ≡ numbered id (sequence items.payload)
+
+-- [request id, [item, …], [node, …]]: accounts or slots, and the proof of their edges.
+pub record Two (bytes : List ℕ) (id : ℕ) (items proof : Reading) : Type 0 where
+  pub small : id < 2 ^ 64
+  pub whole : Whole items
+  pub proved : Whole proof
+  pub is : bytes ≡ numbered id (sequence items.payload ++ sequence proof.payload)
+
+abbrev pub texts : List (List ℕ) → List ℕ
+texts [] = []
+texts (x ∷ rest) = encoded (text x) ++ texts rest
+
+-- What is already RLP goes as it is; what the peer does not have is an empty string.
+abbrev pub ready : List ℕ → List ℕ
+ready x = cond (eqb (length x) 0) [ 128 ] x
+
+abbrev pub readies : List (List ℕ) → List ℕ
+readies [] = []
+readies (x ∷ rest) = ready x ++ readies rest
+
+-- [hash, body], where a body is a list or a string that holds its bytes.
+abbrev pub entry : List ℕ → List ℕ → List ℕ
+entry hash body = sequence (encoded (text hash) ++ body)
+
+abbrev pub held : Framed → List ℕ
+held item = cond item.list (encoded item) item.payload
+
+-- [request id, root, first hash, last hash, bytes]
+abbrev pub accounts_asked : GetAccountRange → List ℕ
+accounts_asked r = numbered r.request_id
+    (encoded (text r.root) ++ (encoded (text r.origin) ++ (encoded (text r.limit) ++ encoded (number r.bytes))))
+
+pub record AccountsAsked (bytes : List ℕ) (r : GetAccountRange) : Type 0 where
+  pub id_small : r.request_id < 2 ^ 64
+  pub root_size : length r.root ≡ 32
+  pub origin_size : length r.origin ≡ 32
+  pub limit_size : length r.limit ≡ 32
+  pub bytes_small : r.bytes < 2 ^ 64
+  pub is : bytes ≡ accounts_asked r
+
+-- [request id, root, [account, …], first slot, last slot, bytes], where a bound may be an empty string.
+abbrev pub slots_asked : (id : ℕ) (root accounts origin limit : List ℕ) (budget : ℕ) → List ℕ
+slots_asked id root accounts origin limit budget = numbered id
+    (encoded (text root) ++ (sequence accounts ++ (encoded (text origin) ++ (encoded (text limit) ++ encoded (number budget)))))
+
+pub record SlotsAsked (bytes : List ℕ) (r : StorageRequest Reading) : Type 0 where
+  pub origin : List ℕ
+  pub limit : List ℕ
+  pub id_small : r.request_id < 2 ^ 64
+  pub root_size : length r.root ≡ 32
+  pub whole : Whole r.accounts
+  pub origin_is : Shown (replicate 32 0) r.origin origin
+  pub limit_is : Shown (replicate 32 255) r.limit limit
+  pub bytes_small : r.bytes < 2 ^ 64
+  pub is : bytes ≡ slots_asked r.request_id r.root r.accounts.payload origin limit r.bytes
+
+-- [request id, [hash, …], bytes]
+abbrev pub hashes_asked : (id : ℕ) (hashes : List ℕ) (budget : ℕ) → List ℕ
+hashes_asked id hashes budget = numbered id (sequence hashes ++ encoded (number budget))
+
+pub record HashesAsked (bytes : List ℕ) (r : HashRequest Reading) : Type 0 where
+  pub id_small : r.request_id < 2 ^ 64
+  pub whole : Whole r.hashes
+  pub bytes_small : r.bytes < 2 ^ 64
+  pub is : bytes ≡ hashes_asked r.request_id r.hashes.payload r.bytes
+
+-- [request id, [first block, how many, how many to leave out between two, whether towards the first block]]
+abbrev pub headers_asked : HeaderRequest → List ℕ
+headers_asked r = numbered r.request_id
+    (sequence (encoded (text r.start) ++ (encoded (number r.count) ++ (encoded (number r.skip) ++ encoded (number (cond r.reverse 1 0))))))
+
+pub record HeadersAsked (bytes : List ℕ) (r : HeaderRequest) : Type 0 where
+  pub id_small : r.request_id < 2 ^ 64
+  pub start_size : length r.start ≡ 32
+  pub count_small : r.count < 2 ^ 64
+  pub skip_small : r.skip < 2 ^ 64
+  pub is : bytes ≡ headers_asked r
+
+-- A bound that is left out is an empty string.
+abbrev pub bound : Option (List ℕ) → List ℕ
+bound (Some it) = it
+bound None = []

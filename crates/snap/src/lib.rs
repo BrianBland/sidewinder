@@ -1,4 +1,5 @@
 pub mod account;
+mod fields;
 pub mod header;
 pub mod message;
 pub mod mock;

@@ -1,0 +1,46 @@
+from Rattle.keccak.specs use keccak
+from Rattle.keyed.specs use same_bytes
+from Rattle.rlp.specs use Framed, Reading, scalar
+from RattleGenerated.Prelude use Bool, List, [], cond, drop, false, length, ℕ, ◌&&◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- What a cursor over the items of a list has still to read.
+abbrev pub rest : Reading → List ℕ
+rest cursor = drop cursor.at cursor.payload
+
+-- A cursor whose bytes fit into the address space, which holds for all that `items` opens.
+abbrev pub Kept : Reading → Type 0
+Kept cursor = (cursor.at ≤ length cursor.payload) × (length cursor.payload < 2 ^ 63)
+
+-- The cursor read exactly these bytes.
+pub record Took (taken : List ℕ) (old new : Reading) : Type 0 where
+  pub before : rest old ≡ taken ++ rest new
+  pub payload : new.payload ≡ old.payload
+  pub at : new.at ≡ old.at + length taken
+  pub inside : new.at ≤ length new.payload
+
+-- The cursor stands before these bytes.
+abbrev pub Left : Reading → List ℕ → Type 0
+Left cursor more = Kept cursor × (rest cursor ≡ more)
+
+abbrev pub number : ℕ → Framed
+number n = record { list = false; payload = scalar n }
+
+abbrev pub text : List ℕ → Framed
+text it = record { list = false; payload = it }
+
+-- A hash of 32 bytes, for which an empty string may stand when it is that of nothing.
+abbrev pub Shown : (empty hash shown : List ℕ) → Type 0
+Shown empty hash shown = ((shown ≡ []) × (hash ≡ empty)) ⊎ ((length shown ≡ 32) × (hash ≡ shown))
+
+abbrev pub shown_as : Bool → (empty hash : List ℕ) → List ℕ
+shown_as slim empty hash = cond (slim && same_bytes hash empty) [] hash
+
+-- The code hash of an account without code, and the storage root of one without storage: that of a trie with no entry.
+abbrev pub no_code : List ℕ
+no_code = keccak []
+
+abbrev pub no_storage : List ℕ
+no_storage = keccak [ 128 ]

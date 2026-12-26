@@ -1,0 +1,91 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rlp.specs use all_bytes, encoded, header, prefixed, scalar, string, trimmed
+from Rattle.rlp.specs.Lemmas.Digits use below, digits_back, scalar_back
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-small, scalar-zero
+from Rattle.snap.specs.Accounts use Body, body
+from Rattle.snap.specs.Reading use Shown, no_code, no_storage, shown_as
+from Rattle.snap.types use account-Account as Account
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.Bool use eqb-eq-true_iff
+from native.List use get_elem?, get_or, length-append
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub bytes-same : (xs ys : List ℕ) → list_eq eqb xs ys ≡ true → xs ≡ ys
+bytes-same [] [] _ = refl
+bytes-same [] (y ∷ ys) is = absurd (grind only is)
+bytes-same (x ∷ xs) [] is = absurd (grind only is)
+bytes-same (x ∷ xs) (y ∷ ys) is = by (bytes-same xs ys) (eqb x y) refl is
+  where
+    by : (list_eq eqb xs ys ≡ true → xs ≡ ys) → (t : Bool) → eqb x y ≡ t → t && list_eq eqb xs ys ≡ true → x ∷ xs ≡ y ∷ ys
+    by tail true one rest = ap (λ z. z ∷ xs) ((eqb-eq-true_iff x y).0 one) ∙ ap (λ zs. y ∷ zs) (tail rest)
+    by _ false _ rest = absurd (grind only rest)
+
+pub shown-is : (slim : Bool) (empty hash : List ℕ) → length hash ≡ 32 → Shown empty hash (shown_as slim empty hash)
+shown-is false empty hash full = inr (full, refl)
+shown-is true empty hash full = by (list_eq eqb hash empty) refl
+  where
+    by : (t : Bool) → list_eq eqb hash empty ≡ t → Shown empty hash (cond t [] hash)
+    by true same = inl (refl, bytes-same hash empty same)
+    by false _ = inr (full, refl)
+
+pub trimmed-scalar : (digits : List ℕ) → all_bytes digits → trimmed digits ≡ scalar (of_big_endian digits)
+trimmed-scalar [] _ = sym scalar-zero
+trimmed-scalar (zero ∷ rest) each = trimmed-scalar rest each.1 ∙ ap scalar omega
+trimmed-scalar (suc x ∷ rest) each =
+    let some : eqb (suc x) 0 ≡ false = grind only in
+    ap (λ b. cond b (trimmed rest) (suc x ∷ rest)) some ∙ sym (scalar_back (suc x ∷ rest) each omega)
+
+-- What is written is read back as the same account.
+pub reads-back : (slim : Bool) (account : Account) → account.nonce < 2 ^ 64 → all_bytes account.balance → length account.balance ≡ 32
+    → length account.storage_root ≡ 32 → length account.code_hash ≡ 32 → Body (body slim account) account
+reads-back slim account small each full root code = record {
+  balance = of_big_endian account.balance;
+  root = shown_as slim no_storage account.storage_root;
+  code = shown_as slim no_code account.code_hash;
+  whole = refl;
+  nonce_small = small;
+  balance_small = subst (λ k. of_big_endian account.balance < 2 ^ (8 * k)) full (below account.balance each);
+  balance_is = sym (digits_back account.balance each) ∙ ap (λ k. big_endian k (of_big_endian account.balance)) full;
+  root_is = shown-is slim no_storage account.storage_root root;
+  code_is = shown-is slim no_code account.code_hash code;
+}
+
+-- The header and the four fields, one written behind the other.
+pub laid : (old a b c d : List ℕ) (size : ℕ) → size ≡ length a + length b + length c + length d
+    → ((((old ++ header 192 size) ++ a) ++ b) ++ c) ++ d ≡ old ++ (header 192 (length (a ++ (b ++ (c ++ d)))) ++ (a ++ (b ++ (c ++ d))))
+laid old a b c d size is =
+    let whole : size ≡ length (a ++ (b ++ (c ++ d))) =
+        omega (is, length-append a (b ++ (c ++ d)), length-append b (c ++ d), length-append c d) in
+    let h = header 192 size in
+    append_assoc (((old ++ h) ++ a) ++ b) c d ∙ (append_assoc ((old ++ h) ++ a) b (c ++ d) ∙ (append_assoc (old ++ h) a (b ++ (c ++ d))
+      ∙ (append_assoc old h (a ++ (b ++ (c ++ d))) ∙ ap (λ n. old ++ (header 192 n ++ (a ++ (b ++ (c ++ d))))) whole)))
+
+pub trimmed-front : (word : List ℕ) (at : ℕ) → get_elem? word at ≡ Some 0 → trimmed (drop at word) ≡ trimmed (drop (at + 1) word)
+trimmed-front word at here = ap trimmed (drop_next word at here)
+
+pub trimmed-stop : (word : List ℕ) (at x : ℕ) → get_elem? word at ≡ Some x → x ≢ 0 → trimmed (drop at word) ≡ drop at word
+trimmed-stop word at x here some =
+    let first : eqb x 0 ≡ false = grind only some in
+    ap trimmed (drop_next word at here) ∙ (ap (λ b. cond b (trimmed (drop (at + 1) word)) (x ∷ drop (at + 1) word)) first ∙ sym (drop_next word at here))
+
+pub short-header : (n : ℕ) → n < 56 → header 192 n ≡ [ 192 + n ]
+short-header n few = grind
+
+pub long-header : (n : ℕ) → 56 ≤ n → n < 256 → header 192 n ≡ [ 248, n ]
+long-header n many small =
+    let one : scalar n ≡ [ n ] = scalar-small n omega small in
+    let long : ltb n 56 ≡ false = grind in
+    ap (λ b. cond b [ 192 + n ] ((192 + 55 + length (scalar n)) ∷ scalar n)) long ∙ ap (λ s. (192 + 55 + length s) ∷ s) one
+
+pub hash-text : (hash : List ℕ) → length hash ≡ 32 → string hash ≡ 160 ∷ hash
+hash-text hash full =
+    let many : eqb (length hash) 1 ≡ false = grind only full in
+    ap (λ b. cond (b && ltb (get_or hash 0 0) 128) hash (prefixed 128 hash)) many ∙ ap (λ n. header 128 n ++ hash) full
+
+pub hash-size : (out : Bool) (hash : List ℕ) → length hash ≡ 32 → length (string (cond out [] hash)) ≡ cond out 1 33
+hash-size true hash full = refl
+hash-size false hash full = ap length (hash-text hash full) ∙ ap suc full

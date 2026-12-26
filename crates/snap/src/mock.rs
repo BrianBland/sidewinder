@@ -658,6 +658,9 @@ impl World {
             Ok(request) => request,
             Err(_) => return None,
         };
+        if request.skip != 0 {
+            return None;
+        }
         let mut found: Vec<&[u8]> = Vec::new();
         match self.by_hash(&request.start) {
             Some(start) => {

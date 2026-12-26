@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rlp.specs use encoded
+from Rattle.snap.crate.given use
+    account-trimmed-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given, message-put_blobs-given, message-put_hashes-given
+from Rattle.snap.specs use number, readies, rest, texts, trimmed
+from RattleGenerated.Prelude use drop, length, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
+from std.List use map
+
+abbrev pub message-put_hashes {𝓁} : message-put_hashes-given {𝓁, _}
+message-put_hashes = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.hashes.now)
+    × (now.out.old ++ texts (drop now.index now.args.hashes.now) ≡ now.args.out.old ++ texts now.args.hashes.now);
+  loop-index-measure = λ now. length now.hashes - now.index;
+}
+
+abbrev pub message-put_blobs {𝓁} : message-put_blobs-given {𝓁, _}
+message-put_blobs = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.blobs.now)
+    × (now.out.old ++ texts (map (λ it. it.now) (drop now.index now.args.blobs.now))
+        ≡ now.args.out.old ++ texts (map (λ it. it.now) now.args.blobs.now));
+  loop-index-measure = λ now. length now.blobs - now.index;
+}
+
+abbrev pub message-encode_block_access_lists {𝓁} : message-encode_block_access_lists-given {𝓁, _}
+message-encode_block_access_lists = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.lists.now)
+    × (now.out.old ++ readies (map (λ it. it.now) (drop now.index now.args.lists.now))
+        ≡ (now.args.out.old ++ encoded (number now.args.request_id)) ++ readies (map (λ it. it.now) now.args.lists.now));
+  loop-index-measure = λ now. length now.lists - now.index;
+}
+
+abbrev pub message-impl-Blobs-a-collect {𝓁} : message-impl-Blobs-a-collect-given {𝓁, _}
+message-impl-Blobs-a-collect = record {
+  items = λ now.
+    (now.args.self.now.at ≤ length now.args.self.now.payload
+      → (now.cursor.at ≤ length now.cursor.payload)
+        × (found : _) × (now.out.old ≡ now.args.out.old ++ found)
+        × (rest now.args.self.now ≡ texts (map (λ it. it.now) found) ++ rest now.cursor));
+}
+
+abbrev pub account-trimmed {𝓁} : (g : _) → account-trimmed-given {𝓁, _} g
+account-trimmed g = record {
+  loop-start = λ now. (now.start ≤ length now.args.word.now) × (trimmed (drop now.start now.args.word.now) ≡ trimmed now.args.word.now);
+  loop-start-measure = λ now. g.N - now.start;
+}
