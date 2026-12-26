@@ -160,7 +160,7 @@ class EthereumStatus:
                 self.head = int(self.fields["head"])
         elif kind == "Y\t":
             self.syncing = " ".join(part.replace("=", " ") for part in parts[1:])
-        elif kind == "E\t":
+        elif kind == "E\t" and parts[5:6] != ["ok"]:
             self.last_error = " ".join(parts[1:])
             self.events.append("error: " + self.last_error)
         elif kind == "F\t":

@@ -254,6 +254,27 @@ def tests_of(directory):
     return out
 
 
+def public_key(secret):
+    prime, order_bits = 2 ** 256 - 2 ** 32 - 977, 256
+
+    def add(a, b):
+        if a is None or b is None:
+            return a or b
+        if a[0] == b[0] and (a[1] + b[1]) % prime == 0:
+            return None
+        slope = 3 * a[0] * a[0] * pow(2 * a[1], -1, prime) if a == b else (b[1] - a[1]) * pow(b[0] - a[0], -1, prime)
+        x = (slope * slope - a[0] - b[0]) % prime
+        return x, (slope * (a[0] - x) - a[1]) % prime
+
+    power = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798, 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+    total = None
+    for bit in range(order_bits):
+        if secret >> bit & 1:
+            total = add(total, power)
+        power = add(power, power)
+    return "%064x%064x" % total
+
+
 def kept():
     with gzip.open(KEPT) as handle:
         return list(json.load(handle).items())
@@ -521,6 +542,35 @@ class EthereumEndToEnd(unittest.TestCase):
             self.assertEqual(sorted(built["transactions"]), sorted(payload["transactions"]))
             self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID")
             wait_until(lambda: pending() == 0)
+
+    def test_a_transaction_reaches_the_pool_and_the_block_of_another_node(self):
+        test = next(test for _, test in self.tests if test["network"] == "Osaka")
+        name = line_of(test)[-1]
+        payload, parent = test["blocks"][name]["payload"]["params"][0], test["blocks"][name]["parent"]
+        port = free_port()
+        with Room(self.binary, test, "--peers", "2", "--p2p-port", str(port)) as first:
+            with open(os.path.join(first.directory, "node", "p2p-secret")) as kept_secret:
+                key = public_key(int(kept_secret.read(), 16))
+            os.mkdir(os.path.join(first.directory, "other"))
+            with open(os.path.join(first.directory, "other", "peers"), "w") as out:
+                out.write("enode://%s@127.0.0.1:%d\n" % (key, port))
+            second = EthereumNode(self.binary, first.directory, "other", ["--peers", "2", "--p2p-port", str(free_port())])
+            try:
+                walks = [Walk(node, test) for node in (first, second)]
+                for walk in walks:
+                    for each in line_of(test)[:-1]:
+                        self.assertEqual(walk.block(each)["result"]["status"], "VALID")
+                    self.assertEqual(walk.choose(parent)["result"]["payloadStatus"]["status"], "VALID")
+                pending = lambda: int(second.call("txpool_status", public=True)["pending"], 16)
+                self.assertEqual((pending(), len(payload["transactions"])), (0, 1))
+                first.call("eth_sendRawTransaction", payload["transactions"][0], public=True)
+                wait_until(lambda: pending() == 1)
+                wish = {"timestamp": payload["timestamp"], "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 20, "withdrawals": [], "parentBeaconBlockRoot": ZERO}
+                told = walks[1].choose(parent, attributes=wish)["result"]
+                built = second.call("engine_getPayloadV5", told["payloadId"])["executionPayload"]
+                self.assertEqual(built["transactions"], payload["transactions"])
+            finally:
+                second.stop()
 
 
 if __name__ == "__main__":

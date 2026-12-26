@@ -183,6 +183,8 @@ def sizing(cores, memory_bytes, rpc=False, trie_mb=LEAST_TRIE_MB, ethereum=False
             sizes[name] = max(floor, sizes[name] // 2)
     while tight() and sizes["pool_gb"] > 1:
         sizes["pool_gb"] -= 1
+    if need() > megabytes:
+        sizes["proof_history_gb"] = 0
     for name, most in (("txpool_mb", 256), ("txpool_blob_mb", 1024)) if ethereum else ():
         while sizes[name] < most and need() + sizes[name] <= megabytes:
             sizes[name] *= 2

@@ -133,6 +133,17 @@ impl Conn {
         self.inbuf.extend_from_slice(bytes);
     }
 
+    pub fn input_room(&self) -> usize {
+        self.inbuf.capacity()
+    }
+
+    pub fn give_back_input(&mut self) {
+        if self.in_at == self.inbuf.len() {
+            self.inbuf = Vec::new();
+            self.in_at = 0;
+        }
+    }
+
     pub fn pending_output(&self) -> &[u8] {
         &self.outbuf.as_slice()[self.out_at..]
     }

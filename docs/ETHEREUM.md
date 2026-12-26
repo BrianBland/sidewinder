@@ -113,7 +113,7 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 | `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |
 | `--peers N` | 50 | execution peers wanted |
 | `--serve-mbit N`, `--serve-threads N` | 100, 1 | what answering peers may cost: megabits per second for all of them, and threads that build the answers |
-| `--proof-history-gb N` | 1 | disk for the trie nodes that blocks replaced: with it the state of older blocks is served to peers and `eth_getProof` answers for them ([RPC.md](RPC.md)). 0 leaves only the head's state |
+| `--proof-history-gb N` | 1 | disk for the trie nodes that blocks replaced: with it the state of older blocks is served to peers and `eth_getProof` answers for them ([RPC.md](RPC.md)). 0 leaves only the head's state, and is what a machine gets that has no memory left for it (some with 8 GB) |
 | `--state-trie-mb N` | set by the launcher | how big the tops of the state trie will be after the first sync, for the check of the memory before it |
 | `--genesis FILE` | none | start a network of your own from its genesis file, from Prague on |
 

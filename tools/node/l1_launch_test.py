@@ -196,6 +196,11 @@ class Lines(unittest.TestCase):
             self.assertIn(part, line)
         seen.take("T\thead=1234\ttime=5\tsafe=-\tfinalized=-\tpeers=9\tbeacon_peers=0\twaiting=0\tsyncing=0\n")
         self.assertIn("looking for beacon peers", seen.line(0))
+        told = len(seen.events)
+        seen.take("E\t1235\t183\t21000000\t9.100\tok\tdecode\t0.100\treads\t1.000\texec\t5.000\troot\t2.000\tcommit\t1.000\n")
+        self.assertEqual((len(seen.events), seen.last_error), (told, None))
+        seen.take("E\t1236\t0\t0\t9.100\tREFUSED 0xab gas used\n")
+        self.assertIn("REFUSED 0xab", seen.events[-1])
 
 
 if __name__ == "__main__":

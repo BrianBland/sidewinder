@@ -155,9 +155,9 @@ class Sizing(unittest.TestCase):
                     self.assertLessEqual(sizes["need_mb"], megabytes + l1_net_mb, (megabytes, sizes))
 
     def test_the_estimate_covers_what_the_node_counted_on_three_machines(self):
-        large = {"pool_gb": 2, "rpc_history_mb": 1024, "rpc_workers": 4, "rpc_history_gb": 64, "state_history_gb": 32, "rpc_answer_mb": 16}
-        small = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 2, "rpc_history_gb": 1, "state_history_gb": 1, "rpc_answer_mb": 16}
-        ethereum = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 4, "rpc_history_gb": 13, "state_history_gb": 6, "rpc_answer_mb": 64}
+        large = {"pool_gb": 2, "rpc_history_mb": 1024, "rpc_workers": 4, "rpc_history_gb": 64, "state_history_gb": 32, "proof_history_gb": 0, "rpc_answer_mb": 16}
+        small = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 2, "rpc_history_gb": 1, "state_history_gb": 1, "proof_history_gb": 0, "rpc_answer_mb": 16}
+        ethereum = {"pool_gb": 1, "rpc_history_mb": 64, "rpc_workers": 4, "rpc_history_gb": 13, "state_history_gb": 6, "proof_history_gb": 0, "rpc_answer_mb": 64}
         for sizes, rpc, checkpoint in ((large, 3779, 1280), (small, 1698, 640), (ethereum, 2657, 640)):
             self.assertTrue(rpc <= launch.rpc_mb(sizes) <= rpc + 2, launch.rpc_mb(sizes))
             self.assertTrue(checkpoint <= launch.checkpoint_mb(sizes["pool_gb"]) <= checkpoint + 1)
@@ -171,7 +171,9 @@ class Sizing(unittest.TestCase):
                 self.assertTrue(32 <= sizes["txpool_mb"] <= 256 and 64 <= sizes["txpool_blob_mb"] <= 1024, (megabytes, sizes))
                 for name, most in (("txpool_mb", 256), ("txpool_blob_mb", 1024)):
                     self.assertTrue(sizes[name] == most or sizes["need_mb"] + sizes[name] > megabytes, (megabytes, name, sizes))
+                self.assertTrue(sizes["proof_history_gb"] == 1 or megabytes < 8800, megabytes)
         self.assertEqual([launch.sizing(16, gigabytes << 30, True, 1000, True)["txpool_blob_mb"] for gigabytes in (32, 125)], [1024, 1024])
+        self.assertEqual(launch.sizing(16, 32 << 30, True)["proof_history_gb"], 0)
 
     def test_too_little_memory_is_reported_not_hidden(self):
         self.assertFalse(launch.sizing(4, 2 << 30)["fits"])

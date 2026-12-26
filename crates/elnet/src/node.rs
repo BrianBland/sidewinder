@@ -43,6 +43,7 @@ use sys::numbers::*;
 const ATTEND_MS: i32 = 2;
 const READ_CHUNK_BYTES: usize = 65536;
 const MAX_READ_PER_POLL: usize = 4 * 1024 * 1024;
+const MOST_INPUT: usize = 192 * 1024 * 1024;
 const MAX_BACKOFF_STEPS: u32 = 16;
 const FIXED_BACKOFF_STEPS: u32 = 3;
 const SOCKET_RETRY_MS: u64 = 1000;
@@ -178,6 +179,7 @@ pub struct Config {
     pub serve: Option<Limits>,
     pub pool: bool,
     pub earliest: u64,
+    pub most_input: usize,
 }
 
 impl Config {
@@ -270,6 +272,7 @@ impl Config {
             serve: None,
             pool: false,
             earliest: 0,
+            most_input: MOST_INPUT,
         }
     }
 
@@ -2436,6 +2439,41 @@ impl Node {
         }
     }
 
+    fn input_room(&self) -> usize {
+        let mut total: usize = 0;
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            total += self.peers[index].conn.input_room();
+            index += 1;
+        }
+        total
+    }
+
+    fn bound_input(&mut self) {
+        if self.input_room() <= self.config.most_input {
+            return;
+        }
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            self.peers[index].conn.give_back_input();
+            index += 1;
+        }
+        if self.input_room() <= self.config.most_input {
+            return;
+        }
+        let mut largest: usize = 0;
+        index = 1;
+        while index < self.peers.len() {
+            if self.peers[index].conn.input_room() > self.peers[largest].conn.input_room() {
+                largest = index;
+            }
+            index += 1;
+        }
+        if self.peers[largest].dead.is_none() {
+            self.peers[largest].dead = Some(DropReason::Flood);
+        }
+    }
+
     pub fn poll(&mut self, timeout_ms: i32) -> Result<(), sys::Errno> {
         let mut entries: Vec<[u8; sys::net::POLLFD_SIZE]> = Vec::with_capacity(self.peers.len() + 2);
         let mut fixed: usize = 0;
@@ -2505,6 +2543,7 @@ impl Node {
             self.service(index, readable, writable, failed, now);
             index += 1;
         }
+        self.bound_input();
         self.accept(now);
         self.timers(now);
         let mut commands: Vec<Command> = Vec::new();

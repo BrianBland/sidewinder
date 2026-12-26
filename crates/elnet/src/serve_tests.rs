@@ -194,6 +194,10 @@ fn pair_of(rules: Limits, pool: bool, other: Config) -> (Node, Node, u64) {
     settings.pool = pool;
     settings.earliest = 7;
     settings.head_number = 900;
+    joined(settings, other)
+}
+
+fn joined(settings: Config, other: Config) -> (Node, Node, u64) {
     let server = Node::new(settings).unwrap();
     let mut client = Node::new(other).unwrap();
     let key = *server.public_key();
@@ -423,6 +427,30 @@ fn a_small_frame_that_claims_a_large_message_ends_the_connection_and_the_peer_is
     }
     assert!(matches!(ended[0], DropReason::Conn(crate::conn::ConnFault::Frame(_))));
     assert!(client.stats().bans == 1 && server.stats().bans == 0);
+}
+
+#[test]
+fn the_peer_with_the_most_unfinished_input_is_dropped_when_all_peers_hold_too_much() {
+    let bytes: Vec<u8> = {
+        let mut state = 7u32;
+        (0..6 << 20).map(|_| { state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345); (state >> 16) as u8 }).collect()
+    };
+    for (most, dropped) in [(3usize << 20, true), (64 << 20, false)] {
+        let mut settings = config(0x41);
+        settings.serve = Some(limits());
+        settings.most_input = most;
+        let (mut server, mut client, peer) = joined(settings, config(0x42));
+        assert!(client.request(peer, false, message::TRANSACTIONS, bytes.as_slice()));
+        assert!(client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(FIRST_RELAYED_ID).as_slice()));
+        let (mut asks, mut reasons) = (Vec::new(), Vec::new());
+        let start = now();
+        while reasons.is_empty() && asks.is_empty() {
+            assert!(now() - start < DEADLINE_MS);
+            turn(&mut server, &mut client, &mut asks, &mut reasons);
+        }
+        assert!(if dropped { reasons == vec![DropReason::Flood] && asks.is_empty() } else { reasons.is_empty() && asks.len() == 1 });
+        assert!(server.stats().bans == 0);
+    }
 }
 
 #[test]

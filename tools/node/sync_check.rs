@@ -87,9 +87,9 @@ fn serve(args: &[String]) {
         }
     };
     let config = chain_config(&first);
-    let start = node_of::from_genesis(datadir, EthereumGenesis { config: config.clone(), accounts: Vec::new(), header: first.clone() }, "");
+    let mut start = node_of::from_genesis(datadir, EthereumGenesis { config: config.clone(), accounts: Vec::new(), header: first.clone() }, "");
     let mut run = node_of::open(&options, &start);
-    let rpc = node_of::serve(&mut run, &start, node_of::rpc_config(&options));
+    let rpc = node_of::serve(&mut run, &mut start, node_of::rpc_config(&options));
     run.proof_files = rpc.proof_files();
     run.roots.keep_olds();
     let serving = rpc.serving();
