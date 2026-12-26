@@ -333,7 +333,7 @@ fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
     let genesis = genesis::decode(text.as_slice()).expect("genesis json");
     let header = genesis.encoded_header();
     let hash = keccak::keccak256(header.as_slice());
-    let Planted { base, overlay, roots, hashes } = plant(datadir, &genesis.accounts, &hash, genesis.timestamp, genesis.config.chain_id, coil::Config::new().account_bits);
+    let Planted { base, overlay, roots, hashes } = plant(datadir, &genesis.accounts, &hash, genesis.timestamp, genesis.config.chain_id);
     let chain = match chainspec::chain_config_by_id(genesis.config.chain_id) {
         Some(known) => {
             assert_eq!(hash, known.genesis_l2_hash, "the genesis file does not hash to this chain's genesis block");
@@ -1610,7 +1610,8 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let lagging = |number: u64, times: u64| (drill.safe_lag > 0).then(|| number.saturating_sub(times * drill.safe_lag).max(anchor_number));
 
     let start_serving = |store: &mut coil::Store, roots: &mut rootd::RootState, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
-        let svc = rpc_service::RpcService::start(store, roots.lookout(), network::Network::Base(chain), initial, serving).expect("replay rpc");
+        let shelves = archive::open_history(&serving.history_directory, chain.chain_id, serving.history_disk_bytes, store, &initial.hashes);
+        let svc = rpc_service::RpcService::start(store, roots.lookout(), network::Network::Base(chain), initial, serving, shelves).expect("replay rpc");
         if svc.proof_files().is_some() {
             roots.keep_olds();
         }
@@ -2265,8 +2266,8 @@ fn main() {
             coil_hashes = format!("{}.hashes", persist);
         }
     }
-    let anchor_number = config.head_number;
-    let anchor_hash = config.head_hash;
+    let mut anchor_number = config.head_number;
+    let mut anchor_hash = config.head_hash;
     if until != 0 {
         count = until.saturating_sub(anchor_number);
     }
@@ -2414,21 +2415,19 @@ fn main() {
         run.rewind_crash = rewind_crash;
         Some(run)
     };
+    let history = if engine_port > 0 { Some((beside(engine_home, "rpc-history"), rpc_history_gb << 30)) } else { serving.as_ref().map(|serving| (serving.history_directory.clone(), serving.history_disk_bytes)) };
+    let mut shelves = None;
+    if let (Some(run), Some((directory, budget))) = (coil_run.as_mut(), history) {
+        let (opened, back) = open_history(run, &directory, chain.chain_id, budget);
+        shelves = opened;
+        if let Some((hash, _, header)) = back {
+            (anchor_number, anchor_hash) = (header.number, hash);
+            (config.head_number, config.head_hash, config.head_timestamp) = (header.number, hash, header.timestamp);
+        }
+    }
     if engine_port > 0 {
         let run = coil_run.as_mut().expect("engine mode needs --coil");
         run.engine = true;
-        let history_dir = beside(engine_home, "rpc-history");
-        let shelves = if history_dir.is_empty() || rpc_history_gb == 0 {
-            None
-        } else {
-            match archive::Archive::open(&history_dir, chain.chain_id, rpc_history_gb << 30, run.store.lull(), anchor_number, &run.hashes) {
-                Ok(opened) => Some(opened),
-                Err(reason) => {
-                    halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", history_dir, reason));
-                    None
-                }
-            }
-        };
         let state_dir = beside(engine_home, "state-history");
         let past_opened = if state_dir.is_empty() || state_history_gb == 0 {
             None
@@ -2442,7 +2441,7 @@ fn main() {
                 }
             }
         };
-        let (archive, shelves) = shelves.map_or((None, None), |(archive, shelves)| (Some(archive), Some(shelves)));
+        let (archive, shelves) = shelves.take().map_or((None, None), |(archive, shelves)| (Some(archive), Some(shelves)));
         let (past, keeper) = past_opened.map_or((None, None), |(past, keeper)| (Some(past), Some(keeper)));
         let from_archive = archive.as_ref().and_then(|archive| archive.header_of(anchor_number, &anchor_hash));
         let raw = from_archive
@@ -2569,7 +2568,7 @@ fn main() {
             hashes: run.hashes.clone(),
         };
         let ip = serving.listen_ip;
-        let svc = rpc_service::RpcService::start(&mut run.store, run.roots.lookout(), network::Network::Base(chain), initial, serving).unwrap_or_else(|reason| halt::stop(&reason));
+        let svc = rpc_service::RpcService::start(&mut run.store, run.roots.lookout(), network::Network::Base(chain), initial, serving, shelves.take()).unwrap_or_else(|reason| halt::stop(&reason));
         run.proof_files = svc.proof_files();
         if run.proof_files.is_some() {
             run.roots.keep_olds();

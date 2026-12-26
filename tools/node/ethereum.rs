@@ -23,8 +23,6 @@ use crate::{halt, memory, metrics, snap_sync};
 const IDLE_MS: u64 = 20;
 const UNDO_BLOCKS: usize = 1 << 10;
 const PERSIST_EVERY: u64 = 32;
-const ACCOUNTS_IN_A_BUCKET: usize = 16;
-const FEWEST_BITS: u8 = 4;
 const SNAP_BLOCKS: u64 = 1 << 13;
 
 const TELL_EVERY_NS: u64 = 1_000_000_000;
@@ -238,8 +236,7 @@ pub fn from_genesis(datadir: &str, genesis: genesis::EthereumGenesis, network: &
     if !network.is_empty() && config.genesis_hash != hash {
         halt::stop(&format!("the genesis file gives 0x{}, not the genesis block of {}", hex(&hash), network));
     }
-    let buckets = (genesis.accounts.len() / ACCOUNTS_IN_A_BUCKET).next_power_of_two().ilog2() as u8;
-    let planted = plant(datadir, &genesis.accounts, &hash, time, config.chain_id, buckets.clamp(FEWEST_BITS, coil::Config::new().account_bits));
+    let planted = plant(datadir, &genesis.accounts, &hash, time, config.chain_id);
     begin(datadir, config, planted, genesis.header)
 }
 
@@ -340,9 +337,14 @@ pub fn rpc_config(options: &Options) -> RpcConfig {
     }
 }
 
-pub fn serve(run: &mut CoilRun, start: &Start, serving: RpcConfig) -> RpcService {
+pub fn serve(run: &mut CoilRun, start: &mut Start, serving: RpcConfig) -> RpcService {
+    let (shelves, back) = open_history(run, &serving.history_directory, start.config.chain_id, serving.history_disk_bytes);
+    if let Some((hash, raw, header)) = back {
+        (start.number, start.head, start.time, start.header) = (header.number, hash, header.timestamp, raw);
+        run.headers.insert(start.number, start.header.clone());
+    }
     let initial = InitialBlock { number: start.number, hash: start.head, header: node::parse_header(&start.header), header_rlp: Some(start.header.clone()), hashes: run.hashes.clone() };
-    RpcService::start(&mut run.store, run.roots.lookout(), Network::Ethereum(start.config), initial, serving).unwrap_or_else(|reason| halt::stop(&reason))
+    RpcService::start(&mut run.store, run.roots.lookout(), Network::Ethereum(start.config), initial, serving, shelves).unwrap_or_else(|reason| halt::stop(&reason))
 }
 
 fn blob_hashes_of(body: &[u8]) -> Option<Vec<B256>> {
@@ -862,7 +864,7 @@ pub fn main(args: Vec<String>) {
         consensus = asked.take().map(|(trust, asked)| start_consensus(&options, &config_of(&options.network), trust, asked, events.clone()));
         snap_sync_first(&options, &inbox);
     }
-    let start = start_of(&options);
+    let mut start = start_of(&options);
     let plan = plan(&options, roots_on_disk(&options, &start), serving.as_ref());
     println!("{}\tcode_pages={}", plan.line, memory::widen_code());
     options.arena_mb = (plan.arena >> 20) as usize;
@@ -871,7 +873,7 @@ pub fn main(args: Vec<String>) {
     let mut pool = None;
     let rpc = serving.map(|serving| {
         let ip = serving.listen_ip;
-        let mut rpc = serve(&mut run, &start, serving);
+        let mut rpc = serve(&mut run, &mut start, serving);
         run.proof_files = rpc.proof_files();
         if run.proof_files.is_some() {
             run.roots.keep_olds();

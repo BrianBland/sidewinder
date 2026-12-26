@@ -14,6 +14,7 @@ use crate::history::Entry;
 pub const MOST_WAITING: usize = 128 << 20;
 pub const CHUNK: usize = 1 << 20;
 const LONGEST_STAGED: Duration = Duration::from_millis(200);
+const LOOK_AGAIN: Duration = Duration::from_millis(2);
 pub const REST_AFTER_TROUBLE: Duration = Duration::from_secs(30);
 pub const KEPT_FREE: u64 = 8 << 30;
 pub const LEAST_FREE: u64 = 4 << 30;
@@ -35,6 +36,7 @@ struct Desk {
     waiting: usize,
     shedding: bool,
     closed: bool,
+    given: (u64, u64),
 }
 
 pub struct Archive {
@@ -138,6 +140,14 @@ pub fn most_memory(budget: u64) -> u64 {
     if budget == 0 { 0 } else { MOST_WAITING as u64 + OPEN_FILE_TABLES + budget / BYTES_PER_FILTER_BYTE }
 }
 
+pub fn open_history(directory: &str, chain: u64, budget: u64, store: &coil::Store, hashes: &HashMap<u64, B256>) -> Option<(Arc<Archive>, Shelves)> {
+    if directory.is_empty() || budget == 0 {
+        return None;
+    }
+    let opened = Archive::open(directory, chain, budget, store.lull(), store.head().number, hashes);
+    opened.map_err(|reason| crate::halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", directory, reason))).ok()
+}
+
 impl Archive {
     pub fn open(directory: &str, chain: u64, budget: u64, lull: Arc<coil::Lull>, head: u64, hashes: &HashMap<u64, B256>) -> Result<(Arc<Archive>, Shelves), String> {
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
@@ -168,7 +178,7 @@ impl Archive {
         let archive = Archive {
             ledger,
             settled: Arc::new(AtomicU64::new(0)),
-            desk: Mutex::new(Desk { tasks: VecDeque::new(), waiting: 0, shedding: false, closed: false }),
+            desk: Mutex::new(Desk { tasks: VecDeque::new(), waiting: 0, shedding: false, closed: false, given: (0, 0) }),
             bell: Condvar::new(),
             hurry: AtomicBool::new(false),
             lost: AtomicBool::new(false),
@@ -187,6 +197,12 @@ impl Archive {
         Some(self.ledger.read(&place, ledger::Depth::Header).ok()?.header)
     }
 
+    pub fn newest(&self) -> Option<(u64, B256, Vec<u8>)> {
+        let number = self.ledger.reach().checked_sub(1)?;
+        let place = self.ledger.by_number(number).ok()??;
+        Some((number, place.hash, self.ledger.read(&place, ledger::Depth::Header).ok()?.header))
+    }
+
     pub fn disk(&self) -> Option<&Ledger> {
         if self.lost.load(Ordering::Acquire) { None } else { Some(&self.ledger) }
     }
@@ -201,6 +217,7 @@ impl Archive {
         if desk.closed {
             return;
         }
+        desk.given = (ticket, entry.number());
         desk.shedding = desk.waiting + bytes > if desk.shedding { MOST_WAITING / 2 } else { MOST_WAITING };
         if desk.shedding || !entry.is_whole() {
             drop(desk);
@@ -217,6 +234,7 @@ impl Archive {
         if desk.closed {
             return;
         }
+        desk.given = (ticket, number);
         if let Some(Task::Missing { ticket: newest, last, .. }) = desk.tasks.back_mut() {
             if number == *last + 1 {
                 (*newest, *last) = (ticket, number);
@@ -226,6 +244,21 @@ impl Archive {
         desk.tasks.push_back(Task::Missing { ticket, first: number, last: number });
         drop(desk);
         self.bell.notify_one();
+    }
+
+    pub fn settle(&self, number: u64, hash: &B256, patience: Duration) -> bool {
+        let until = Instant::now() + patience;
+        loop {
+            if matches!(self.ledger.by_number(number), Ok(Some(place)) if place.hash == *hash) {
+                return true;
+            }
+            let (ticket, newest) = self.hold().given;
+            let left_out = newest >= number && self.settled.load(Ordering::Acquire) >= ticket;
+            if left_out || self.lost.load(Ordering::Acquire) || Instant::now() >= until {
+                return matches!(self.ledger.by_number(number), Ok(Some(place)) if place.hash == *hash);
+            }
+            std::thread::sleep(LOOK_AGAIN);
+        }
     }
 
     pub fn close(&self) {
@@ -436,9 +469,18 @@ mod tests {
         }
         archive.miss(9, 5);
         archive.keep(10, Arc::clone(&new));
-        archive.close();
-        archive.run(shelves);
+        let long = Duration::from_secs(600);
+        assert!(!archive.settle(6, &new.hash(), Duration::ZERO));
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| archive.settle(6, &new.hash(), long));
+            archive.close();
+            archive.run(shelves);
+            assert!(waits.join().unwrap());
+        });
         assert_eq!(archive.settled.load(Ordering::Acquire), 10);
+        assert!(archive.settle(4, &old[4].hash(), Duration::ZERO));
+        assert!(!archive.settle(5, &old[5].hash(), long));
+        assert!(!archive.settle(6, &old[6].hash(), long));
         let wanted: Vec<Option<B256>> = (0..8).map(|number| if number < 5 { Some(old[number].hash()) } else if number == 6 { Some(new.hash()) } else { None }).collect();
         let held = |archive: &Archive| (0..8).map(|number| archive.ledger.by_number(number).unwrap().map(|place| place.hash)).collect::<Vec<Option<B256>>>();
         assert_eq!(held(&archive), wanted);

@@ -71,12 +71,12 @@ pub fn main(args: Vec<String>) {
     let known = types::decode_header(&header).unwrap_or_else(|_| halt::stop("the first header"));
     let hash = keccak::keccak256(&header);
     std::fs::create_dir_all(datadir).unwrap_or_else(|error| halt::stop(&format!("{}: {}", datadir, error)));
-    let planted = plant(datadir, &[], &hash, known.timestamp, config.chain_id, 4);
+    let planted = plant(datadir, &[], &hash, known.timestamp, config.chain_id);
     let mut start = Start { config, head: hash, number: 0, time: known.timestamp, hashes: planted.hashes.clone(), planted, header: header.clone() };
     let options = Options { datadir: datadir.clone(), rpc_listen: listen.clone(), pool_mb: 64, arena_mb: 512, memo_mb: 1, value_mb: 1, root_lanes: 1, rpc_workers: 2, rpc_history_gb: 1, state_history_gb: 0, ..Options::default() };
     let mut run = ethereum::open(&options, &start);
     start.number = known.number;
-    let rpc = ethereum::serve(&mut run, &start, ethereum::rpc_config(&options));
+    let rpc = ethereum::serve(&mut run, &mut start, ethereum::rpc_config(&options));
     let mut lsn = run.store.lsn();
     for line in lines {
         let document = Document::parse(&line).unwrap_or_else(|_| halt::stop("a line is not JSON"));

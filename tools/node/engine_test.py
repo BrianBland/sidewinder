@@ -239,25 +239,19 @@ class EngineEndToEnd(unittest.TestCase):
     def hash(self, envelope):
         return envelope["executionPayload"]["blockHash"]
 
-    def compare_rpc(self, node, oracle, upto, allow_history_holes=False, check_past_state=True):
+    def compare_rpc(self, node, oracle, upto, check_past_state=True):
         self.assertEqual(node.call("eth_blockNumber"), hex(upto))
         self.assertEqual(node.call("eth_blockNumber", public=True), hex(upto))
         self.assertEqual(node.head(), oracle.head())
-        held_blocks = []
         for number in range(0, upto + 1):
             tag = hex(number)
             for full in (False, True):
                 got = node.raw_call("eth_getBlockByNumber", tag, full, public=(number % 2 == 0))
                 want = oracle.raw_call("eth_getBlockByNumber", tag, full)
-                if allow_history_holes and got.get("error", {}).get("code") == 4444:
-                    continue
                 self.assertEqual(got, want, ("block", number, full))
             receipts = node.raw_call("eth_getBlockReceipts", tag)
             want_receipts = oracle.raw_call("eth_getBlockReceipts", tag)
-            if allow_history_holes and receipts.get("error", {}).get("code") == 4444:
-                continue
             self.assertEqual(receipts, want_receipts, ("receipts", number))
-            held_blocks.append(number)
             block = want_receipts["result"]
             if block:
                 tx_hash = block[-1]["transactionHash"]
@@ -265,12 +259,10 @@ class EngineEndToEnd(unittest.TestCase):
                 self.assertEqual(node.call("eth_getTransactionByHash", tx_hash), oracle.call("eth_getTransactionByHash", tx_hash))
                 block_hash = block[-1]["blockHash"]
                 self.assertEqual(node.call("eth_getBlockByHash", block_hash, False), oracle.call("eth_getBlockByHash", block_hash, False))
-        if not allow_history_holes:
-            self.assertEqual(held_blocks, list(range(0, upto + 1)))
-        if held_blocks and len(held_blocks) == upto + 1 and upto >= 2:
+        if upto >= 2:
             self.assertEqual(node.call("eth_getLogs", {"fromBlock": "0x1", "toBlock": hex(upto)}), oracle.call("eth_getLogs", {"fromBlock": "0x1", "toBlock": hex(upto)}))
             self.assertEqual(node.call("eth_feeHistory", hex(min(8, upto)), hex(upto), [10, 50, 90]), oracle.call("eth_feeHistory", hex(min(8, upto)), hex(upto), [10, 50, 90]))
-        tags = ["latest"] + ([hex(n) for n in held_blocks] if check_past_state else [])
+        tags = ["latest"] + ([hex(n) for n in range(upto + 1)] if check_past_state else [])
         for tag in tags:
             for contract in (KEEPER, LOGGER):
                 self.assertEqual(node.call("eth_getBalance", "0x" + contract, tag), oracle.call("eth_getBalance", "0x" + contract, tag), (contract, tag))
@@ -363,14 +355,41 @@ class EngineEndToEnd(unittest.TestCase):
             self.assertEqual(validator.new_payload(envelope), "VALID")
         validator.stop(signal.SIGTERM)
         validator.start()
-        self.assertEqual(int(validator.head()["number"], 16), 8)
-        self.assertEqual(validator.head()["hash"], hashes[8])
+        self.assertEqual(validator.call("eth_blockNumber"), "0x8")
+        for call, name in (("eth_getBlockByNumber", "latest"), ("eth_getBlockByHash", hashes[8])):
+            self.assertEqual(validator.raw_call(call, name, False)["error"]["code"], 4444)
         for envelope in blocks[8:]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
         self.assertEqual(validator.head()["hash"], hashes[12])
         self.assertEqual(validator.slot(12 % 5), 13)
         self.assertEqual(validator.slot(0x80), 12)
         self.assertEqual(validator.slot(12 % 4, LOGGER), 12 * 17 + 1)
+
+    def test_goes_back_to_the_last_block_the_history_has(self):
+        blocks = self.chain(16, with_logs=True)
+        hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
+        validator = self.node("validator", "--persist-every", "4")
+        for envelope in blocks[:12]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        directory = os.path.join(self.directory, "validator", "rpc-history")
+        last = 12
+        for lost in (1, 700, 5000):
+            validator.stop(signal.SIGTERM)
+            path = max(os.path.join(directory, name) for name in os.listdir(directory))
+            with open(path, "r+b") as file:
+                file.truncate(len(file.read().rstrip(b"\0")) - lost)
+            validator.start()
+            head = validator.head()
+            number = int(head["number"], 16)
+            self.assertLess(number, last)
+            self.assertEqual(head["hash"], hashes[number])
+            self.assertIn("rpc_history\tback to block %d:" % number, validator.since_start())
+            for at in range(number + 1):
+                self.assertEqual(validator.raw_call("eth_getBlockByNumber", hex(at), True), self.builder.raw_call("eth_getBlockByNumber", hex(at), True), at)
+            last = number
+        for envelope in blocks[last:]:
+            self.assertEqual(validator.new_payload(envelope), "VALID")
+        self.compare_rpc(validator, self.builder, 16)
 
     def test_killed_at_any_moment(self):
         blocks = self.chain(32, with_logs=True)
@@ -409,7 +428,7 @@ class EngineEndToEnd(unittest.TestCase):
         current = int(validator.head()["number"], 16)
         for envelope in blocks[current:]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
-        self.compare_rpc(validator, self.builder, 32, allow_history_holes=True)
+        self.compare_rpc(validator, self.builder, 32)
 
     def test_killed_during_build(self):
         blocks = self.chain(16, with_logs=True)
@@ -436,7 +455,7 @@ class EngineEndToEnd(unittest.TestCase):
             self.assertEqual(head["hash"], hashes[8])
         for envelope in blocks[8:]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
-        self.compare_rpc(validator, self.builder, 16, allow_history_holes=True)
+        self.compare_rpc(validator, self.builder, 16)
 
     def test_killed_between_new_payload_and_commit(self):
         blocks = self.chain(16, with_logs=True)
@@ -445,21 +464,24 @@ class EngineEndToEnd(unittest.TestCase):
         for envelope in blocks[:8]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
         validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        kept = 0
         for upto in (9, 10, 11, 12):
-            current = int(validator.head()["number"], 16)
-            for envelope in blocks[current:upto]:
+            for envelope in blocks[int(validator.head()["number"], 16):upto]:
                 self.assertEqual(validator.new_payload(envelope), "VALID")
             validator.stop(signal.SIGKILL)
             validator.start()
             head = validator.head()
             number = int(head["number"], 16)
             self.assertEqual(head["hash"], hashes[number])
-            self.assertGreaterEqual(number, 8)
+            self.assertGreaterEqual(number, kept)
             self.assertLessEqual(number, upto)
+            for at in range(number + 1):
+                self.assertEqual(validator.raw_call("eth_getBlockByNumber", hex(at), True), self.builder.raw_call("eth_getBlockByNumber", hex(at), True), at)
+            kept = number
         current = int(validator.head()["number"], 16)
         for envelope in blocks[current:]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
-        self.compare_rpc(validator, self.builder, 16, allow_history_holes=True)
+        self.compare_rpc(validator, self.builder, 16)
 
     def test_killed_during_checkpoint(self):
         blocks = self.chain(24, with_logs=True)
@@ -485,7 +507,7 @@ class EngineEndToEnd(unittest.TestCase):
         current = int(validator.head()["number"], 16)
         for envelope in blocks[current:]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
-        self.compare_rpc(validator, self.builder, 24, allow_history_holes=True)
+        self.compare_rpc(validator, self.builder, 24)
 
     def test_reorg_past_persisted_block_then_kill_and_restart(self):
         blocks = self.chain(8, with_logs=True)
@@ -510,7 +532,7 @@ class EngineEndToEnd(unittest.TestCase):
             self.assertEqual(validator.new_payload(sibling7), "VALID")
         self.assertEqual(validator.new_payload(sibling8), "VALID")
         self.assertEqual(validator.head()["hash"], self.hash(sibling8))
-        self.compare_rpc(validator, self.builder, 8, allow_history_holes=True)
+        self.compare_rpc(validator, self.builder, 8)
 
     def test_wrong_chain_or_genesis_is_refused(self):
         blocks = self.chain(4, with_logs=True)

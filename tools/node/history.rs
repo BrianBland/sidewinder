@@ -778,10 +778,10 @@ impl<'a> Chronicle<'a> {
 
     pub fn gather(&self, request: &rpc::Request, most_blocks: u64) -> Option<Result<Gathered, Refusal>> {
         let block = |tag: rpc::BlockTag| Ok(self.find(tag)?.map_or(Gathered::Nothing, Gathered::Block));
+        let whole = |tag: rpc::BlockTag| Ok(self.find_whole(tag)?.map_or(Gathered::Nothing, Gathered::Block));
         Some(match request {
-            rpc::Request::BlockByNumber { tag, .. } => block(*tag),
-            rpc::Request::BlockByHash { hash, .. } => block(rpc::BlockTag::Hash(*hash)),
-            rpc::Request::BlockReceipts(tag) => self.find_whole(*tag).map(|found| found.map_or(Gathered::Nothing, Gathered::Block)),
+            rpc::Request::BlockByNumber { tag, .. } | rpc::Request::BlockReceipts(tag) => whole(*tag),
+            rpc::Request::BlockByHash { hash, .. } => whole(rpc::BlockTag::Hash(*hash)),
             rpc::Request::BlockTransactionCountByNumber(tag) => self.count(*tag),
             rpc::Request::BlockTransactionCountByHash(hash) => self.count(rpc::BlockTag::Hash(*hash)),
             rpc::Request::TransactionByBlockNumberAndIndex { tag, index } => self.placed(*tag, *index),
@@ -796,9 +796,7 @@ impl<'a> Chronicle<'a> {
             rpc::Request::UncleCount(tag) => self.find(*tag).map(|found| found.map_or(Gathered::Nothing, |_| Gathered::Count(0))),
             rpc::Request::BaseFee | rpc::Request::BlobBaseFee => block(rpc::BlockTag::Latest),
             rpc::Request::BlockAccessList(rpc::BlockTag::Pending) => Ok(Gathered::Nothing),
-            rpc::Request::RawBlock(tag) | rpc::Request::RawReceipts(tag) | rpc::Request::BlockAccessList(tag) | rpc::Request::RawBlockAccessList(tag) => {
-                self.find_whole(*tag).map(|found| found.map_or(Gathered::Nothing, Gathered::Block))
-            }
+            rpc::Request::RawBlock(tag) | rpc::Request::RawReceipts(tag) | rpc::Request::BlockAccessList(tag) | rpc::Request::RawBlockAccessList(tag) => whole(*tag),
             rpc::Request::RawTransaction(hash) => self.located(hash).map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index))),
             _ => return None,
         })

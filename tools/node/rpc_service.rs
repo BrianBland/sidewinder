@@ -17,7 +17,7 @@ use rootd::{Lookout, Olds};
 use rpc::{BlockTag, Call, Chunk, Desk, ProofKey, Reply, Request, Scope, Submitted, SubscriptionKind};
 use u256::U256;
 
-use crate::archive::{self, Archive};
+use crate::archive::{self, Archive, Shelves};
 use crate::berth::{Berth, Berths};
 use crate::past::{self, Keeper, Kind, Past};
 use crate::history::{self, Beyond, Chronicle, Entry, Found, History, Inserted, Marks, Pages, Receipt, Refusal, LIMIT_EXCEEDED, NOT_FOUND, SERVER_ERROR};
@@ -2073,26 +2073,13 @@ fn keep(kind: &'static Kind, thread: &str, past: Arc<Past>, keeper: Keeper) -> R
 }
 
 impl RpcService {
-    pub fn start(store: &mut coil::Store, lookout: Lookout, network: Network, initial: InitialBlock, config: RpcConfig) -> Result<RpcService, String> {
+    pub fn start(store: &mut coil::Store, lookout: Lookout, network: Network, initial: InitialBlock, config: RpcConfig, shelves: Option<(Arc<Archive>, Shelves)>) -> Result<RpcService, String> {
         let sequencer = if config.sequencer_url.is_empty() { None } else { Some(Sequencer::parse(config.sequencer_url.as_str())?) };
         store.checkpoint().map_err(|error| format!("rpc checkpoint {:?}", error))?;
         let (snapshot, checkpoint) = store.snapshot().map_err(|error| format!("rpc snapshot {:?}", error))?;
         let tail = Tail::new(checkpoint);
         let mut history = History::new(config.history_blocks.max(1), config.history_bytes);
-        let mut known = initial.hashes.clone();
-        known.insert(initial.number, initial.hash);
         let mut head = initial.header;
-        let shelves = if config.history_directory.is_empty() || config.history_disk_bytes == 0 {
-            None
-        } else {
-            match Archive::open(&config.history_directory, network.chain_id(), config.history_disk_bytes, store.lull(), initial.number, &known) {
-                Ok(opened) => Some(opened),
-                Err(reason) => {
-                    crate::halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", config.history_directory, reason));
-                    None
-                }
-            }
-        };
         let past = if config.state_directory.is_empty() || config.state_disk_bytes == 0 {
             None
         } else {

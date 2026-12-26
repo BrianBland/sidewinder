@@ -7,6 +7,7 @@ use keyed::HashMap;
 use node::ExecHeader;
 use u256::U256;
 
+use crate::archive::{self, Archive, Shelves};
 use crate::berth;
 use crate::guide::Stop;
 use crate::halt;
@@ -58,6 +59,9 @@ pub fn report_engine() {
 pub const WARM_PAGES: usize = 1 << 23;
 
 pub const STOP_SIGNALS: [u32; 2] = [sysraw::signal::SIGINT, sysraw::signal::SIGTERM];
+
+const ACCOUNTS_IN_A_BUCKET: usize = 16;
+const FEWEST_BITS: u8 = 4;
 
 pub const CODE_CACHE: usize = 512 << 20;
 pub const WARM_FIRST: usize = 1 << 18;
@@ -260,6 +264,7 @@ pub struct CoilRun {
     pub divergences: u64,
     pub roots_dirty: bool,
     pub proof_files: Option<std::sync::Arc<past::Past>>,
+    pub block_files: Option<std::sync::Arc<Archive>>,
     pub relaid: follow::RelaidCheck,
     pub relaid_nanos: u64,
     pub relaid_segments: u64,
@@ -370,7 +375,7 @@ pub struct Planted {
     pub hashes: String,
 }
 
-pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestamp: u64, chain_id: u64, account_bits: u8) -> Planted {
+pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestamp: u64, chain_id: u64) -> Planted {
     let base = format!("{}/base", datadir);
     let overlay = format!("{}/live", datadir);
     let roots = format!("{}/roots", datadir);
@@ -380,7 +385,8 @@ pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestam
         clear_unfinished(datadir);
         let mut config = coil::Config::new();
         config.pool_pages = 1 << 14;
-        config.account_bits = account_bits;
+        let buckets = (accounts.len() / ACCOUNTS_IN_A_BUCKET).next_power_of_two().ilog2() as u8;
+        config.account_bits = buckets.clamp(FEWEST_BITS, config.account_bits);
         config.backing = sysraw::PageBacking::Transparent;
         let mut store = coil::Store::create(base.as_bytes(), config).expect("genesis store");
         let mut changes = coil::ChangeSet::new();
@@ -646,6 +652,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         divergences: 0,
         roots_dirty: false,
         proof_files: None,
+        block_files: None,
         relaid: follow::RelaidCheck::new(),
         relaid_nanos: 0,
         relaid_segments: 0,
@@ -701,6 +708,7 @@ pub fn coil_grow(run: &mut CoilRun, timestamp: u64) -> Result<(), String> {
 }
 
 pub const PROOFS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+pub const BLOCKS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 pub const PERSIST_NANOS: u64 = 60_000_000_000;
 
 pub fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
@@ -764,20 +772,24 @@ pub fn coil_persist(run: &mut CoilRun, background: bool) {
     run.persisted_lsn = run.store.lsn();
     run.persisted_at = now_ns();
     run.persists += 1;
-    let proof_files = run.proof_files.clone().zip(run.hashes.get(&block).copied());
+    let hash = run.hashes.get(&block).copied();
+    let (proof_files, block_files) = (run.proof_files.clone().zip(hash), run.block_files.clone().zip(hash));
     let far = run.quarters.as_ref().map(berth::Quarters::far);
     let work = move || -> Result<(u64, rootd::PersistJob), String> {
         far.iter().for_each(berth::Far::go);
         let started = now_ns();
         safe_on_disk()?;
-        let mut proofs_kept = "-";
-        let settle_proofs = || {
+        let (mut proofs_kept, mut block_kept) = ("-", "-");
+        let settle = || {
+            if let Some((files, hash)) = block_files {
+                block_kept = if files.settle(block, &hash, BLOCKS_PATIENCE) { "1" } else { "0" };
+            }
             if let Some((files, hash)) = proof_files {
                 proofs_kept = if files.settle(block, &hash, PROOFS_PATIENCE) { "1" } else { "0" };
             }
         };
-        job.run_then(rate, &hurry, &lull, settle_proofs).map_err(|error| format!("{:?}", error))?;
-        eprintln!("I\tpersist_done\tblock={}\tproofs_kept={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, proofs_kept, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
+        job.run_then(rate, &hurry, &lull, settle).map_err(|error| format!("{:?}", error))?;
+        eprintln!("I\tpersist_done\tblock={}\tblock_kept={}\tproofs_kept={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, block_kept, proofs_kept, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
         Ok((now_ns() - started, job))
     };
     run.persist_thread = Some(std::thread::spawn(work));
@@ -923,6 +935,28 @@ pub fn rewind_to(run: &mut CoilRun, target: u64, hash: &B256, root: &B256, mut u
     run.warm_sent = target;
     run.warm_head.store(target, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+pub type Known = (B256, Vec<u8>, node::ExecHeader);
+
+pub fn open_history(run: &mut CoilRun, directory: &str, chain: u64, budget: u64) -> (Option<(std::sync::Arc<Archive>, Shelves)>, Option<Known>) {
+    let shelves = archive::open_history(directory, chain, budget, &run.store, &run.hashes);
+    let back = shelves.as_ref().and_then(|(archive, _)| return_to_history(run, archive).unwrap_or_else(|reason| halt::stop(&reason)));
+    run.block_files = shelves.as_ref().map(|(archive, _)| std::sync::Arc::clone(archive));
+    (shelves, back)
+}
+
+fn return_to_history(run: &mut CoilRun, archive: &Archive) -> Result<Option<Known>, String> {
+    let head = run.store.head().number;
+    let Some((number, hash, raw)) = archive.newest() else { return Ok(None) };
+    let above = head.saturating_sub(number);
+    if above == 0 || above > run.store.unwindable_blocks() as u64 || run.hashes.get(&number) != Some(&hash) {
+        return Ok(None);
+    }
+    let header = node::parse_header(&raw).ok_or_else(|| format!("the header of block {} in the history cannot be read", number))?;
+    rewind_to(run, number, &hash, &header.state_root, None)?;
+    println!("I\trpc_history\tback to block {}: the node stopped before the {} above it were in the history", number, above);
+    Ok(Some((hash, raw, header)))
 }
 
 pub fn roots_revert(run: &mut CoilRun, diff: &evm::StateDiff, number: u64, want: &[u8; 32]) -> Result<(), String> {
