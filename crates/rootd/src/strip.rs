@@ -7,6 +7,7 @@ pub const ROW: usize = 320;
 const HEAD: usize = 40;
 const CLEAR: usize = 192;
 const BRANCH_ROW: usize = 576;
+const TIE_ROW: usize = 192;
 const LANES: usize = 64;
 const LEVELS: usize = 64;
 const KNOT: u32 = 1 << 31;
@@ -39,6 +40,9 @@ pub struct Strip<V> {
     knot_refs: Vec<NodeRef>,
     levels: Vec<Vec<u32>>,
     nodes: Vec<u8>,
+    ties: Vec<u8>,
+    tied: Vec<(u32, usize)>,
+    encoded: Vec<u8>,
     spans: Vec<(usize, usize)>,
     ranges: Vec<(usize, usize, u32, bool)>,
     sealed: usize,
@@ -124,8 +128,11 @@ impl<V: LeafValue> Strip<V> {
             knots: Vec::new(),
             knot_refs: Vec::new(),
             levels: (0..LEVELS).map(|_| Vec::new()).collect(),
-            nodes: Vec::new(),
-            spans: Vec::new(),
+            nodes: vec![0u8; LANES * BRANCH_ROW],
+            ties: vec![0u8; LANES * TIE_ROW],
+            tied: Vec::with_capacity(LANES),
+            encoded: Vec::with_capacity(TIE_ROW),
+            spans: Vec::with_capacity(LANES),
             ranges: Vec::new(),
             sealed: 0,
             leaves_hashed: 0,
@@ -274,47 +281,58 @@ impl<V: LeafValue> Strip<V> {
         self.spans.push((0, head + payload));
     }
 
-    fn hash_level(&mut self, depth: usize) {
-        let list = std::mem::take(&mut self.levels[depth]);
-        if self.nodes.len() < list.len() * BRANCH_ROW {
-            self.nodes.resize(list.len() * BRANCH_ROW, 0);
+    fn tie(&mut self, knot: Knot, index: u32, node: &NodeRef) {
+        let key = &self.keys[knot.leaf as usize];
+        let mut path = [0u8; 64];
+        let count = (knot.depth - knot.hang) as usize;
+        for (at, nibble) in path[0..count].iter_mut().enumerate() {
+            *nibble = nibble_at(key, knot.hang as usize + at);
         }
-        let mut found = vec![NodeRef::empty(); list.len()];
+        self.encoded.clear();
+        encode_extension(&mut self.encoded, &path[0..count], node);
+        let start = self.tied.len() * TIE_ROW;
+        let row = &mut self.ties[start..start + TIE_ROW];
+        row.fill(0);
+        row[0..self.encoded.len()].copy_from_slice(self.encoded.as_slice());
+        self.tied.push((index, self.encoded.len()));
+    }
+
+    fn hash_ties(&mut self) {
         self.spans.clear();
-        for (at, knot) in list.iter().enumerate() {
-            self.encode_knot(self.knots[*knot as usize], at);
-        }
-        self.nodes_hashed += hash_rows(self.nodes.as_mut_slice(), BRANCH_ROW, self.spans.as_slice(), found.as_mut_slice());
-        let mut long: Vec<usize> = Vec::new();
-        self.spans.clear();
-        for (at, index) in list.iter().enumerate() {
-            let knot = self.knots[*index as usize];
-            if knot.hang == knot.depth {
-                continue;
-            }
-            let mut path = [0u8; 64];
-            let mut count = 0usize;
-            while count < (knot.depth - knot.hang) as usize {
-                path[count] = nibble_at(&self.keys[knot.leaf as usize], knot.hang as usize + count);
-                count += 1;
-            }
-            let mut encoded: Vec<u8> = Vec::with_capacity(72);
-            encode_extension(&mut encoded, &path[0..count], &found[at]);
-            let start = long.len() * BRANCH_ROW;
-            self.nodes[start..start + BRANCH_ROW].fill(0);
-            self.nodes[start..start + encoded.len()].copy_from_slice(encoded.as_slice());
-            self.spans.push((0, encoded.len()));
-            long.push(at);
-        }
-        let mut wrapped = vec![NodeRef::empty(); long.len()];
-        self.nodes_hashed += hash_rows(self.nodes.as_mut_slice(), BRANCH_ROW, self.spans.as_slice(), wrapped.as_mut_slice());
-        for (at, node) in long.iter().zip(wrapped.iter()) {
-            found[*at] = *node;
-        }
-        for (index, node) in list.iter().zip(found.iter()) {
+        self.spans.extend(self.tied.iter().map(|tie| (0, tie.1)));
+        let mut found = [NodeRef::empty(); LANES];
+        self.nodes_hashed += hash_rows(self.ties.as_mut_slice(), TIE_ROW, self.spans.as_slice(), &mut found[0..self.tied.len()]);
+        for ((index, _), node) in self.tied.iter().zip(found.iter()) {
             self.knot_refs[*index as usize] = *node;
         }
-        self.levels[depth] = list;
+        self.tied.clear();
+    }
+
+    fn hash_level(&mut self, depth: usize) {
+        let level = std::mem::take(&mut self.levels[depth]);
+        for list in level.chunks(LANES) {
+            self.spans.clear();
+            for (at, index) in list.iter().enumerate() {
+                self.encode_knot(self.knots[*index as usize], at);
+            }
+            let mut found = [NodeRef::empty(); LANES];
+            self.nodes_hashed += hash_rows(self.nodes.as_mut_slice(), BRANCH_ROW, self.spans.as_slice(), &mut found[0..list.len()]);
+            for (index, node) in list.iter().zip(found.iter()) {
+                let knot = self.knots[*index as usize];
+                if knot.hang == knot.depth {
+                    self.knot_refs[*index as usize] = *node;
+                    continue;
+                }
+                self.tie(knot, *index, node);
+                if self.tied.len() == LANES {
+                    self.hash_ties();
+                }
+            }
+        }
+        if !self.tied.is_empty() {
+            self.hash_ties();
+        }
+        self.levels[depth] = level;
     }
 
     pub fn hash(&mut self) {

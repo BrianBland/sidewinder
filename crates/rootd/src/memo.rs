@@ -85,6 +85,7 @@ pub fn range_id(key: &MemoKey) -> u64 {
 }
 
 const EACH: usize = 64;
+const HEADROOM: usize = 8;
 
 fn weight<V: LeafValue>(leaves: &Vec<Leaf<V>>) -> usize {
     EACH + leaves.capacity() * size_of::<Leaf<V>>()
@@ -120,11 +121,6 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
     }
 
     pub fn put(&mut self, key: K, leaves: Vec<Leaf<V>>) {
-        self.lay(key, leaves);
-        self.trim();
-    }
-
-    pub fn lay(&mut self, key: K, leaves: Vec<Leaf<V>>) {
         let bytes = weight(&leaves);
         if self.budget == 0 || bytes > self.budget / 4 {
             return;
@@ -134,10 +130,13 @@ impl<K: Copy + Eq + Hash, V: LeafValue> Memo<K, V> {
         if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
             self.bytes -= weight(&old);
         }
+        while self.bytes > self.budget {
+            self.evict();
+        }
     }
 
     pub fn trim(&mut self) {
-        if self.bytes > self.budget {
+        if self.bytes > self.budget - self.budget / HEADROOM {
             self.evict();
         }
     }
@@ -206,7 +205,7 @@ impl<V: LeafValue> Shelf<V> {
     }
 
     pub fn put(&self, key: MemoKey, leaves: Vec<Leaf<V>>) {
-        self.shard(&key).lay(key, leaves);
+        self.shard(&key).put(key, leaves);
     }
 
     pub fn remove(&self, key: &MemoKey) {

@@ -13,6 +13,7 @@ use trie::{encode_extension, NodeRef};
 use u256::U256;
 
 const HASH_LANES: usize = 64;
+const WINDOW: usize = 1 << 14;
 
 fn order(left: &[u8; 32], right: &[u8; 32]) -> Ordering {
     let head = |key: &[u8; 32]| key.first_chunk::<8>().map(|head| u64::from_be_bytes(*head));
@@ -799,37 +800,82 @@ fn settle<V: LeafValue>(shelf: &Shelf<V>, items: &[SlotWork<V>], done: &mut Trie
             shelf.put(item.key, fresh);
         }
     }
+    if done.lent.iter().map(|lent| lent.1.len()).sum::<usize>() >= WINDOW {
+        done.lent = Vec::new();
+    }
+}
+
+fn lay_write(writes: &mut Vec<Write>, level: usize, index: usize, cell: CellRef) {
+    let (tag, bytes) = ref_entry(&cell.node, cell.branch);
+    writes.push(Write { level, index, tag, bytes });
+}
+
+struct Laying<'a, V: LeafValue> {
+    cells: Vec<Vec<Leaf<V>>>,
+    depths: Vec<usize>,
+    laid: Vec<(usize, &'a SlotWork<V>, Laid)>,
+    leaves: usize,
+}
+
+impl<'a, V: LeafValue> Laying<'a, V> {
+    fn new(items: usize) -> Laying<'a, V> {
+        Laying { cells: Vec::new(), depths: Vec::new(), laid: Vec::with_capacity(items.min(WINDOW)), leaves: 0 }
+    }
+
+    fn hash(&mut self, cells: &mut CellHasher, refs: &mut Vec<CellRef>, strip: &mut Strip<V>, shelf: &Shelf<V>, mut place: impl FnMut(usize, &SlotWork<V>, CellRef, Option<Vec<Leaf<V>>>)) {
+        cells.hash_cells(self.cells.as_mut_slice(), self.depths.as_slice(), refs);
+        strip.hash();
+        for (owner, item, at) in self.laid.drain(..) {
+            let (cell, fresh) = match at {
+                Laid::Cell(at) => (refs[at], Some(std::mem::take(&mut self.cells[at]))),
+                Laid::Range(at) => {
+                    let keep = if item.source == Held::Ask { shelf.worth_keeping(&item.key) } else { item.keep };
+                    (strip.root(at), if keep { Some(strip.leaves(at)) } else { None })
+                }
+            };
+            place(owner, item, cell, fresh);
+        }
+        self.cells.clear();
+        self.depths.clear();
+        self.leaves = 0;
+        strip.clear();
+    }
 }
 
 pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreRead, shelf: &Shelf<U256>, slots: &[SlotChange], work: &[TrieWork], low: usize, high: usize) -> Vec<(usize, Done)> {
     let count = high - low;
+    let work = &work[low..high];
     let mut dones: Vec<TrieDone<U256>> = Vec::with_capacity(count);
-    let mut cells: Vec<Vec<Leaf<U256>>> = Vec::new();
-    let mut depths: Vec<usize> = Vec::new();
-    let mut laid: Vec<(usize, &SlotWork<U256>, Laid)> = Vec::new();
+    let mut writes: Vec<Vec<Write>> = Vec::with_capacity(count);
+    let mut laying: Laying<U256> = Laying::new(work.iter().map(|job| job.items.len()).sum());
+    let leaves_before = lane.leaves_hashed();
+    let nodes_before = lane.nodes_hashed();
     lane.slots.clear();
-    for (task, job) in work[low..high].iter().enumerate() {
-        let mut done = TrieDone::new();
+    for (task, job) in work.iter().enumerate() {
+        dones.push(TrieDone::new());
+        writes.push(Vec::new());
         for item in job.items.iter() {
+            let done = &mut dones[task];
             let changes = &slots[item.low..item.high];
             let (before, after) = match borrow(shelf, item, &mut done.lent) {
                 Some(old) => {
                     let fresh = merge_storage(old, changes, 0, changes.len());
                     let sizes = (old.len() as u64, fresh.len() as u64);
-                    laid.push((task, item, Laid::Cell(cells.len())));
-                    cells.push(fresh);
-                    depths.push(job.depth);
+                    laying.laid.push((task, item, Laid::Cell(laying.cells.len())));
+                    laying.cells.push(fresh);
+                    laying.depths.push(job.depth);
                     done.found += !old.is_empty() as u64;
                     sizes
                 }
                 None => {
-                    laid.push((task, item, Laid::Range(lane.slots.ranges())));
+                    laying.laid.push((task, item, Laid::Range(lane.slots.ranges())));
                     match lay_storage(&mut lane.slots, reads, &job.account, item.prefix, job.depth, changes) {
                         Ok((before, after)) => {
                             done.scanned += before;
                             (before, after)
                         }
                         Err(miss) => {
+                            while laying.laid.pop_if(|last| last.0 == task).is_some() {}
                             done.miss = Some(miss);
                             break;
                         }
@@ -838,30 +884,19 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
             };
             done.before += before;
             done.after += after;
-        }
-        dones.push(done);
-    }
-    let leaves_before = lane.leaves_hashed();
-    let nodes_before = lane.nodes_hashed();
-    lane.cells.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut lane.refs);
-    lane.slots.hash();
-    let mut writes: Vec<Vec<Write>> = Vec::with_capacity(count);
-    writes.resize_with(count, Vec::new);
-    for (owner, item, place) in laid.into_iter() {
-        if dones[owner].miss.is_some() {
-            continue;
-        }
-        let (cell, fresh) = match place {
-            Laid::Cell(at) => (lane.refs[at], Some(std::mem::take(&mut cells[at]))),
-            Laid::Range(at) => {
-                let keep = if item.source == Held::Ask { shelf.worth_keeping(&item.key) } else { item.keep };
-                (lane.slots.root(at), if keep { Some(lane.slots.leaves(at)) } else { None })
+            laying.leaves += after as usize;
+            if laying.leaves >= WINDOW {
+                laying.hash(&mut lane.cells, &mut lane.refs, &mut lane.slots, shelf, |owner, item, cell, fresh| {
+                    lay_write(&mut writes[owner], work[owner].depth, item.prefix, cell);
+                    dones[owner].fresh.push(fresh);
+                });
             }
-        };
-        let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-        writes[owner].push(Write { level: work[low + owner].depth, index: item.prefix, tag, bytes });
-        dones[owner].fresh.push(fresh);
+        }
     }
+    laying.hash(&mut lane.cells, &mut lane.refs, &mut lane.slots, shelf, |owner, item, cell, fresh| {
+        lay_write(&mut writes[owner], work[owner].depth, item.prefix, cell);
+        dones[owner].fresh.push(fresh);
+    });
     let mut credit = 0usize;
     while credit < count && dones[credit].miss.is_some() {
         credit += 1;
@@ -876,14 +911,14 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
         if dones[task].miss.is_some() {
             continue;
         }
-        let job = &work[low + task];
+        let job = &work[task];
         let reader = if job.depth > 0 { readers[low + task] } else { None };
         climbs.push(Climb::cells(reader, job.depth, job.top, list));
         live.push(task);
     }
     climb_all(lane, climbs.as_mut_slice());
     finish_climbs(climbs, dones.as_mut_slice(), live.as_slice());
-    for (done, job) in dones.iter_mut().zip(work[low..high].iter()).filter(|(_, job)| job.depth > 0) {
+    for (done, job) in dones.iter_mut().zip(work.iter()).filter(|(_, job)| job.depth > 0) {
         settle(shelf, job.items.as_slice(), done);
     }
     let mut out = Vec::with_capacity(count);
@@ -894,21 +929,23 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
 }
 
 fn hash_accounts(lane: &mut Lane, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, overlay: &mut [AccountOverlay], items: &[SlotWork<AccountValue>], done: &mut TrieDone<AccountValue>) {
-    let mut cells: Vec<Vec<Leaf<AccountValue>>> = Vec::new();
-    let mut laid: Vec<Laid> = Vec::with_capacity(items.len());
+    let mut laying: Laying<AccountValue> = Laying::new(items.len());
+    let leaves_before = lane.leaves_hashed();
+    let nodes_before = lane.nodes_hashed();
     lane.accounts.clear();
-    for item in items.iter() {
+    for (at, item) in items.iter().enumerate() {
         let (before, after) = match borrow(shelf, item, &mut done.lent) {
             Some(old) => {
                 let fresh = merge_accounts(old, overlay, item.low, item.high);
                 let sizes = (old.len() as u64, fresh.len() as u64);
-                laid.push(Laid::Cell(cells.len()));
-                cells.push(fresh);
+                laying.laid.push((0, item, Laid::Cell(laying.cells.len())));
+                laying.cells.push(fresh);
+                laying.depths.push(depth);
                 done.found += !old.is_empty() as u64;
                 sizes
             }
             None => {
-                laid.push(Laid::Range(lane.accounts.ranges()));
+                laying.laid.push((0, item, Laid::Range(lane.accounts.ranges())));
                 match lay_accounts(&mut lane.accounts, reads, item.prefix, depth, &mut overlay[item.low..item.high]) {
                     Ok((before, after)) => {
                         done.scanned += before;
@@ -923,23 +960,16 @@ fn hash_accounts(lane: &mut Lane, reads: &StoreRead, shelf: &Shelf<AccountValue>
         };
         done.before += before;
         done.after += after;
+        laying.leaves += after as usize;
+        if laying.leaves >= WINDOW || at + 1 == items.len() {
+            laying.hash(&mut lane.cells, &mut lane.refs, &mut lane.accounts, shelf, |_, item, cell, fresh| {
+                lay_write(&mut done.writes, depth, item.prefix, cell);
+                done.fresh.push(fresh);
+            });
+        }
     }
-    let leaves_before = lane.leaves_hashed();
-    let nodes_before = lane.nodes_hashed();
-    let depths = vec![depth; cells.len()];
-    lane.cells.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut lane.refs);
-    lane.accounts.hash();
     done.hashed += lane.leaves_hashed() - leaves_before;
     done.cell_nodes += lane.nodes_hashed() - nodes_before;
-    for (item, place) in items.iter().zip(laid.into_iter()) {
-        let (cell, fresh) = match place {
-            Laid::Cell(at) => (lane.refs[at], Some(std::mem::take(&mut cells[at]))),
-            Laid::Range(at) => (lane.accounts.root(at), if shelf.worth_keeping(&item.key) { Some(lane.accounts.leaves(at)) } else { None }),
-        };
-        let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-        done.writes.push(Write { level: depth, index: item.prefix, tag, bytes });
-        done.fresh.push(fresh);
-    }
 }
 
 fn climb_accounts(lane: &mut Lane, reader: TrieRead, depth: usize, top: usize, mut done: TrieDone<AccountValue>) -> TrieDone<AccountValue> {
