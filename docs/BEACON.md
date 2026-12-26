@@ -94,6 +94,7 @@ The day before, without contributions, two checkpoints (the newest one, and one 
 
 - Without contributions a head cannot come much sooner than 12 seconds after its slot began: the signatures over a block are in the block after it. Since Gloas it was 24 seconds for the payload of the slot.
 - The start can take minutes where peers are few. In this Sepolia run 2 to 7 peers were connected at a time, and about 35 refused `light_client_bootstrap` or did not answer before both bootstraps were there; two shorter runs took 35 and 206 seconds. Once it follows the chain this does not matter any more.
+- A node writes the records of up to 64 beacon peers to `beacon-peers` in its directory once a minute, those with all columns first, and dials them first at the next start. Time from the start of a Base node to its first L1 block with it, on mainnet, four tries each: 3.3 to 5.4 s; without the file 12.9 to 17.2 s.
 - In a shorter run one mainnet slot, 15946400, had no head. 282 of 512 had signed it, less than two thirds; the next slot confirmed both.
 
 Blobs of 300 consecutive mainnet blocks that carried any, 2,049 blobs, one block after the other, twice. All are the same, byte for byte, as `/eth/v1/beacon/blobs/{slot}` of a beacon node:

@@ -2,9 +2,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use beacon::columns::{Assembled, Assembler};
 use lightclient::{BlobFault, LightClient, HeadEvent, HeadSource, Note, Parts, Service, Settings};
+use discv5::Enr;
 use evm::B256;
 
 use crate::run::{hex, unhex32, write_atomic};
@@ -24,8 +26,17 @@ pub enum Sight {
 const MOST_EPOCHS_OLD: u64 = 1_024;
 const MOST_ORDERS: usize = 16;
 const MOST_JOINERS: usize = 8;
+const MOST_REMEMBERED: usize = 64;
+const REMEMBERED_EVERY: Duration = Duration::from_secs(60);
+
+struct Remembered {
+    path: String,
+    records: Vec<Enr>,
+    due: Instant,
+}
 
 pub struct Trust {
+    directory: String,
     path: String,
     kept: String,
     given: String,
@@ -65,7 +76,7 @@ fn listed(roots: &[B256]) -> String {
 impl Trust {
     pub fn read(directory: &str, given: &[B256], slots_per_epoch: u64, slot_now: u64) -> Result<(Trust, Vec<B256>), String> {
         let path = format!("{}/checkpoint", directory);
-        let mut trust = Trust { path, kept: format!("{}/given", directory), given: listed(given), slots_per_epoch };
+        let mut trust = Trust { directory: directory.to_string(), path, kept: format!("{}/given", directory), given: listed(given), slots_per_epoch };
         let Ok(text) = std::fs::read_to_string(&trust.path) else { return Ok((trust, given.to_vec())) };
         let words: Vec<&str> = text.split_whitespace().collect();
         let [root, slot, before] = words.as_slice() else { return Ok((trust, given.to_vec())) };
@@ -109,6 +120,29 @@ fn line_of(note: &Note) -> Option<String> {
         Note::Settled { agree, disagree } => format!("I\tlight_client\tsettled\tagree={}\tdisagree={}", agree, disagree),
         _ => return None,
     })
+}
+
+impl Remembered {
+    fn read(directory: &str) -> Remembered {
+        let path = format!("{}/beacon-peers", directory);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let records = text.lines().filter_map(|line| Enr::from_text(line.trim().as_bytes()).ok()).take(MOST_REMEMBERED).collect();
+        Remembered { path, records, due: Instant::now() + REMEMBERED_EVERY }
+    }
+
+    fn see(&mut self, here: Vec<Enr>) {
+        let gone: Vec<Enr> = self.records.iter().filter(|old| here.iter().all(|new| new.node_id() != old.node_id())).cloned().collect();
+        let records: Vec<Enr> = here.into_iter().chain(gone).take(MOST_REMEMBERED).collect();
+        let mut text = Vec::new();
+        for record in &records {
+            record.to_text(&mut text);
+            text.push(b'\n');
+        }
+        self.records = records;
+        if let Err(error) = write_atomic(&self.path, &text) {
+            crate::halt::say(&format!("E\tbeacon_peers\t{}: {}", self.path, error));
+        }
+    }
 }
 
 struct Joiners {
@@ -169,7 +203,9 @@ fn serve(service: &mut Service, orders: &Receiver<Order>, open: &mut Vec<(u64, O
 }
 
 impl Consensus {
-    pub fn start(settings: Settings, seed: B256, port: u16, orders: Receiver<Order>, trust: Trust, tell: Box<dyn Fn(Sight) + Send>) -> Result<Consensus, String> {
+    pub fn start(mut settings: Settings, seed: B256, port: u16, orders: Receiver<Order>, trust: Trust, tell: Box<dyn Fn(Sight) + Send>) -> Result<Consensus, String> {
+        let mut remembered = Remembered::read(&trust.directory);
+        settings.bootnodes.splice(..0, remembered.records.iter().cloned());
         let tell = move |sight: Sight| {
             trust.see(&sight);
             tell(sight);
@@ -206,6 +242,13 @@ impl Consensus {
                             tell(Sight::Contradiction);
                         }
                     }
+                    if Instant::now() >= remembered.due {
+                        remembered.due = Instant::now() + REMEMBERED_EVERY;
+                        let here = service.node().friend_records();
+                        if !here.is_empty() {
+                            remembered.see(here);
+                        }
+                    }
                     let now = service.node().friend_count();
                     if now != peers {
                         peers = now;
@@ -230,6 +273,25 @@ impl Consensus {
 mod tests {
     use super::*;
     use lightclient::Confirmed;
+
+    #[test]
+    fn beacon_peers_are_remembered_newest_first_and_once_each() {
+        let directory = format!("{}/sw-beacon-peers-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let all: Vec<Enr> = [1, 11_155_111, 560_048].into_iter().flat_map(bootnodes_of).collect();
+        let ids = |records: &[Enr]| records.iter().map(|record| *record.node_id()).collect::<Vec<B256>>();
+        assert!(all.len() > 8);
+        let mut first = Remembered::read(&directory);
+        assert!(first.records.is_empty());
+        first.see(all[..5].to_vec());
+        first.see(vec![all[6].clone(), all[2].clone()]);
+        let again = Remembered::read(&directory);
+        assert_eq!(ids(&again.records), ids(&[6, 2, 0, 1, 3, 4].map(|at: usize| all[at].clone())));
+        std::fs::write(format!("{}/beacon-peers", directory), "enr:nothing\n\n").unwrap();
+        assert!(Remembered::read(&directory).records.is_empty());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn a_restart_goes_on_from_the_last_final_block_until_another_checkpoint_is_given() {

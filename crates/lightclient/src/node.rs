@@ -379,6 +379,23 @@ impl LightClient {
         count
     }
 
+    pub fn friend_records(&self) -> Vec<Enr> {
+        let mut records: Vec<Enr> = Vec::new();
+        for heavy in [true, false] {
+            let mut index: usize = 0;
+            while index < self.friends.len() {
+                if (self.friends[index].columns.len() >= columns::NEEDED) == heavy {
+                    match self.swarm.record_of(self.friends[index].conn) {
+                        Some(record) => records.push(record.clone()),
+                        None => {}
+                    }
+                }
+                index += 1;
+            }
+        }
+        records
+    }
+
     pub fn net_stats(&self) -> swarm::Stats {
         self.swarm.stats
     }

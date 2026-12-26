@@ -498,6 +498,17 @@ impl Swarm {
         }
     }
 
+    pub fn record_of(&self, conn: u64) -> Option<&Enr> {
+        let index = match self.peer_index(conn) {
+            Some(index) => index,
+            None => return None,
+        };
+        match self.peers[index].candidate {
+            Some(candidate) => self.candidates[candidate].record.as_ref(),
+            None => None,
+        }
+    }
+
     fn peer_index(&self, conn: u64) -> Option<usize> {
         let mut index: usize = 0;
         while index < self.peers.len() {
