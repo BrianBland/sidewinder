@@ -35,6 +35,7 @@ pub const DROP_LIED: u8 = 0;
 pub const DROP_LATE: u8 = 1;
 pub const DROP_EMPTY: u8 = 2;
 pub const DROP_SLOW: u8 = 3;
+const LEAST_LARGE: u64 = 256;
 const REFETCH_BYTES: u64 = 4096;
 const CODE_WANTED: u8 = 1;
 const CODE_STORED: u8 = 2;
@@ -300,6 +301,7 @@ struct Want {
     state: WantState,
     next: [u8; 32],
     slots: Leaves,
+    got: usize,
     cells: Vec<Cell>,
     depth: usize,
     large: u64,
@@ -405,6 +407,8 @@ pub struct Engine {
     codes_wanted: Vec<[u8; 32]>,
     codes_open: usize,
     least_head: u64,
+    large_slots: u64,
+    batch_bytes: u64,
     work_storage: Vec<usize>,
     work_tail: Vec<(usize, usize)>,
     work_part: Vec<(usize, usize)>,
@@ -479,6 +483,8 @@ impl Engine {
             codes_wanted: Vec::new(),
             codes_open: 0,
             least_head: 0,
+            large_slots: config.rules.large_slots,
+            batch_bytes: config.most_bytes,
             work_storage: Vec::new(),
             work_tail: Vec::new(),
             work_part: Vec::new(),
@@ -575,11 +581,22 @@ impl Engine {
         None
     }
 
-    pub fn finished(&self) -> bool {
-        if self.fault.is_some() || self.plan.is_none() || self.codes_open != 0 || self.unacked.len() != 0 || self.orders.len() != 0 {
+    fn has_all_state(&self) -> bool {
+        if self.plan.is_none() || self.codes_open != 0 || self.stats.sealed as usize != self.shards.len() {
             return false;
         }
-        if self.stats.sealed as usize != self.shards.len() {
+        let mut index: usize = 0;
+        while index < self.larges.len() {
+            if !self.larges[index].done {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    pub fn finished(&self) -> bool {
+        if self.fault.is_some() || !self.has_all_state() || self.unacked.len() != 0 || self.orders.len() != 0 {
             return false;
         }
         match self.head() {
@@ -591,13 +608,6 @@ impl Engine {
             None => return false,
         }
         let mut index: usize = 0;
-        while index < self.larges.len() {
-            if !self.larges[index].done {
-                return false;
-            }
-            index += 1;
-        }
-        index = 0;
         while index < self.marks.len() {
             if !self.marks[index].joined {
                 return false;
@@ -651,7 +661,7 @@ impl Engine {
 
     pub fn pivot(&mut self, pivot: Pivot) {
         let newest = &self.marks[self.marks.len() - 1];
-        if pivot.number <= newest.number {
+        if pivot.number <= newest.number || (self.has_all_state() && newest.number >= self.least_head) {
             return;
         }
         let need = pivot.number - newest.number;
@@ -946,6 +956,15 @@ impl Engine {
         Some(Job { peer: peer, sent_at: flight.sent_at, asked: flight.asked, data: data, task: flight.task })
     }
 
+    fn ends_early(&self, task: &Task, leaves: &Leaves) -> bool {
+        let last = match task {
+            Task::Accounts { shard, .. } => self.shards[*shard].last,
+            Task::Part { large, part, .. } => self.larges[*large].parts[*part].last,
+            _ => return true,
+        };
+        leaves.len() == 0 || leaves.keys[leaves.len() - 1] < last
+    }
+
     fn learn(&mut self, done: &Done, now: u64, full: bool) {
         let index = match self.peer_index(done.peer) {
             Some(index) => index,
@@ -1017,8 +1036,8 @@ impl Engine {
         let bytes = done.bytes;
         let mut full = false;
         match &done.out {
-            Out::Accounts { outcome, .. } => full = outcome.more,
-            Out::Part { outcome, .. } => full = outcome.more,
+            Out::Accounts { leaves, outcome, .. } => full = outcome.more && self.ends_early(&done.task, leaves),
+            Out::Part { slots, outcome, .. } => full = outcome.more && self.ends_early(&done.task, slots),
             Out::Tail { complete, .. } => full = complete.is_none(),
             Out::Storage { open, .. } => full = open.is_some(),
             _ => {}
@@ -1161,7 +1180,7 @@ impl Engine {
             }
             if accounts[index].has_storage() {
                 let key = leaves.keys[index];
-                let mut want = Want { account: index, key: key, root: accounts[index].storage_root, state: WantState::Todo, next: ZERO, slots: Leaves::new(), cells: Vec::new(), depth: 0, large: 0 };
+                let mut want = Want { account: index, key: key, root: accounts[index].storage_root, state: WantState::Todo, next: ZERO, slots: Leaves::new(), got: 0, cells: Vec::new(), depth: 0, large: 0 };
                 match self.large_of.get(&key) {
                     Some(at) => {
                         let at = *at;
@@ -1217,6 +1236,8 @@ impl Engine {
         }
         self.stats.accounts += held.accounts.len() as u64;
         self.stats.batches += 1;
+        let grown = self.batch_bytes + self.batch_bytes / 8;
+        self.batch_bytes = if grown < self.config.most_bytes { grown } else { self.config.most_bytes };
         let batch = Batch { shard: shard as u64, pivot: self.marks[held.pivot].number, keys: held.leaves.keys, accounts: held.accounts, storages: storages, larges: larges, cells: cells };
         self.order(shard as u64, bytes, Order::Batch(batch));
         if step.finished {
@@ -1307,6 +1328,7 @@ impl Engine {
                                 match crate::stream::successor(&opened.slots.keys[opened.slots.len() - 1]) {
                                     Some(next) => {
                                         want.next = next;
+                                        want.got = opened.slots.len();
                                         want.slots = opened.slots;
                                         want.state = WantState::Open;
                                         tail = Some(at);
@@ -1360,6 +1382,7 @@ impl Engine {
                     return;
                 }
                 let target = &mut held.wants[want];
+                target.got = slots.len();
                 target.slots = slots;
                 match complete {
                     Some((cells, depth)) => {
@@ -1679,7 +1702,7 @@ impl Engine {
             let asked = self.peers[peer].bytes;
             let mut payload: Vec<u8> = Vec::new();
             wire::encode_get_storage_ranges(&wire::GetStorageRanges { request_id: id, root: root, accounts: keys.as_slice(), origin: None, limit: None, bytes: asked }, &mut payload);
-            self.launch(peer, now, true, wire::GET_STORAGE_RANGES, wire::STORAGE_RANGES, asked, payload, Task::Storage { shard: shard, serial: serial, first: first, keys: keys, roots: roots });
+            self.launch(peer, now, true, wire::GET_STORAGE_RANGES, wire::STORAGE_RANGES, asked, payload, Task::Storage { shard: shard, serial: serial, first: first, keys: keys, roots: roots, large_slots: self.large_slots });
             return true;
         }
         false
@@ -1864,7 +1887,7 @@ impl Engine {
             let origin = self.shards[shard].cursor;
             let limit = self.shards[shard].last;
             let id = self.fresh_id();
-            let asked = self.peers[peer].bytes;
+            let asked = if self.peers[peer].bytes < self.batch_bytes { self.peers[peer].bytes } else { self.batch_bytes };
             let mut payload: Vec<u8> = Vec::new();
             wire::encode_get_account_range(&wire::GetAccountRange { request_id: id, root: root, origin: origin, limit: limit, bytes: asked }, &mut payload);
             self.shards[shard].state = ShardState::Asked;
@@ -1908,6 +1931,29 @@ impl Engine {
         }
     }
 
+    fn lighten(&mut self, shard: usize) {
+        let held = match &self.shards[shard].held {
+            Some(held) => held,
+            None => return,
+        };
+        let mut got: usize = 0;
+        let mut index: usize = 0;
+        while index < held.wants.len() {
+            let want = &held.wants[index];
+            if (want.state == WantState::Open || want.state == WantState::Tailing) && want.got > got {
+                got = want.got;
+            }
+            index += 1;
+        }
+        let half = got as u64 / 2;
+        if half >= LEAST_LARGE && half < self.large_slots {
+            self.large_slots = half;
+            return;
+        }
+        let most = if (held.bytes as u64) < self.batch_bytes { held.bytes as u64 } else { self.batch_bytes };
+        self.batch_bytes = if most / 2 < self.config.least_bytes { self.config.least_bytes } else { most / 2 };
+    }
+
     fn stale(&mut self) {
         let newest = match self.usable() {
             Some(newest) => self.marks[newest].number,
@@ -1924,6 +1970,7 @@ impl Engine {
                 None => {}
             }
             if stale {
+                self.lighten(shard);
                 self.shards[shard].held = None;
                 self.shards[shard].state = ShardState::Idle;
                 self.work_shard.push(shard);
@@ -1968,8 +2015,8 @@ impl Engine {
                     || self.ask_codes(peer, now, false)
                     || (!held_back && self.ask_part(peer, now))
                     || (!held_back && self.ask_shard(peer, now))
-                    || self.ask_lists(peer, now)
-                    || self.ask_codes(peer, now, true);
+                    || self.ask_codes(peer, now, true)
+                    || self.ask_lists(peer, now);
                 if sent {
                     issued += 1;
                 } else {

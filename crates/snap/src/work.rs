@@ -57,7 +57,7 @@ pub fn slot_value(body: &[u8]) -> Option<[u8; 32]> {
 pub enum Task {
     Survey { pivot: usize, root: [u8; 32] },
     Accounts { shard: usize, serial: u64, pivot: usize, root: [u8; 32], origin: [u8; 32], depth: usize },
-    Storage { shard: usize, serial: u64, first: usize, keys: Vec<[u8; 32]>, roots: Vec<[u8; 32]> },
+    Storage { shard: usize, serial: u64, first: usize, keys: Vec<[u8; 32]>, roots: Vec<[u8; 32]>, large_slots: u64 },
     Tail { shard: usize, serial: u64, want: usize, root: [u8; 32], origin: [u8; 32], slots: Leaves },
     Part { large: usize, part: usize, pivot: usize, root: [u8; 32], origin: [u8; 32], depth: usize },
     Refetch { large: usize, pivot: usize, root: [u8; 32], key: [u8; 32] },
@@ -243,7 +243,7 @@ fn whole_storage(worker: &mut Worker, root: &[u8; 32], slots: Leaves) -> Result<
     }
 }
 
-fn storage_task(worker: &mut Worker, data: &[u8], roots: &[[u8; 32]]) -> Result<Out, Verdict> {
+fn storage_task(worker: &mut Worker, data: &[u8], roots: &[[u8; 32]], large_slots: u64) -> Result<Out, Verdict> {
     let (mut sets, proof) = read_sets(data, roots.len())?;
     if sets.len() == 0 {
         return Err(Verdict::Empty);
@@ -278,7 +278,7 @@ fn storage_task(worker: &mut Worker, data: &[u8], roots: &[[u8; 32]]) -> Result<
         return Err(Verdict::Lie(Error::Stray));
     }
     let guess = estimate(slots.len() as u64, &slots.keys[slots.len() - 1]);
-    if guess < worker.rules.large_slots {
+    if guess < large_slots {
         return Ok(Out::Storage { done: done, open: Some(Opened { slots: slots, estimate: guess, large: None }) });
     }
     let mut depth = depth_for(guess, worker.rules.storage_leaves, worker.rules.deepest);
@@ -466,7 +466,7 @@ impl Job {
         let result = match &mut task {
             Task::Survey { root, .. } => accounts_task(worker, data.as_slice(), root, &ZERO, None),
             Task::Accounts { root, origin, depth, .. } => accounts_task(worker, data.as_slice(), root, origin, Some(*depth)),
-            Task::Storage { roots, .. } => storage_task(worker, data.as_slice(), roots.as_slice()),
+            Task::Storage { roots, large_slots, .. } => storage_task(worker, data.as_slice(), roots.as_slice(), *large_slots),
             Task::Tail { root, origin, slots, .. } => tail_task(worker, data.as_slice(), root, origin, slots),
             Task::Part { root, origin, depth, .. } => part_task(worker, data.as_slice(), root, origin, *depth),
             Task::Refetch { root, key, .. } => refetch_task(worker, data.as_slice(), root, key),

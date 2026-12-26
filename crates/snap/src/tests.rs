@@ -1571,7 +1571,7 @@ fn a_seal_names_every_code_whose_store_has_not_answered_yet() {
 fn ten_peers_some_slow_some_lying_one_short_reach_the_state_of_a_moving_head() {
     let mut dice = Dice::new(7);
     let mut world = World::new(6, 100);
-    let mut homes = town(&mut world, &mut dice, 2200, 420, 3, 2, 4200);
+    let mut homes = town(&mut world, &mut dice, 4400, 840, 3, 2, 4200);
     let mut peers = vec![fair(1, 90), fair(2, 120), fair(3, 150), fair(4, 110)];
     peers.push(fair(5, 1000));
     peers.push(fair(6, 5000));
@@ -1846,6 +1846,88 @@ fn a_sync_killed_with_nothing_left_to_fetch_still_needs_the_lists_up_to_its_newe
     assert!(last > reached);
     assert_eq!(net.shelf.differences(&net.world, last), 0);
     assert_eq!(net.dropped.len(), 0, "{:?}", net.dropped);
+}
+
+#[test]
+fn a_chain_faster_than_its_peers_answer_does_not_keep_the_sync_from_ending() {
+    let mut dice = Dice::new(63);
+    let mut world = World::new(400, 100);
+    let mut homes = town(&mut world, &mut dice, 600, 120, 1, 0, 0);
+    let mut config = small_config();
+    config.stale_blocks = 96;
+    let mut net = Net::new(world, vec![fair(1, 150)], config);
+    let mut ticks = 0u64;
+    net.run(120, |net| {
+        ticks += 1;
+        if ticks % 5 == 0 {
+            busy_block(&mut net.world, &mut dice, &mut homes, ticks);
+            net.pivot();
+        }
+    });
+    let last = settle(&mut net);
+    assert!(last + 1 < net.world.head().number, "{} {}", last, net.world.head().number);
+    assert_eq!(net.shelf.differences(&net.world, last), 0);
+}
+
+#[test]
+fn a_contract_that_takes_longer_than_its_state_is_served_is_fetched_in_parts() {
+    let mut dice = Dice::new(64);
+    let mut world = World::new(30, 100);
+    let mut homes = town(&mut world, &mut dice, 300, 40, 0, 1, 2000);
+    let mut config = small_config();
+    config.stale_blocks = 20;
+    config.most_bytes = 4096;
+    let mut net = Net::new(world, vec![fair(1, 150)], config);
+    let mut ticks = 0u64;
+    net.run(40, |net| {
+        ticks += 1;
+        if ticks % 10 == 0 {
+            busy_block(&mut net.world, &mut dice, &mut homes, ticks);
+        }
+        if ticks % 40 == 0 {
+            net.pivot();
+        }
+    });
+    assert!(net.engine.stats.stale_batches > 0 && net.shelf.larges.len() > 0, "{:?}", net.engine.stats);
+    let last = settle(&mut net);
+    assert_eq!(net.shelf.differences(&net.world, last), 0);
+}
+
+#[test]
+fn batches_that_go_stale_are_asked_for_in_smaller_pieces() {
+    let mut dice = Dice::new(65);
+    let mut world = World::new(30, 100);
+    let mut homes = town(&mut world, &mut dice, 300, 900, 0, 0, 0);
+    let mut config = small_config();
+    config.stale_blocks = 12;
+    config.first_bytes = 16_384;
+    config.storage_run = 4;
+    let mut net = Net::new(world, vec![fair(1, 150)], config);
+    let mut ticks = 0u64;
+    net.run(60, |net| {
+        ticks += 1;
+        if ticks % 10 == 0 {
+            busy_block(&mut net.world, &mut dice, &mut homes, ticks);
+        }
+        if ticks % 40 == 0 {
+            net.pivot();
+        }
+    });
+    assert!(net.engine.stats.stale_batches > 0, "{:?}", net.engine.stats);
+    let last = settle(&mut net);
+    assert_eq!(net.shelf.differences(&net.world, last), 0);
+}
+
+#[test]
+fn an_answer_that_ends_with_its_range_does_not_make_the_next_one_smaller() {
+    let mut dice = Dice::new(66);
+    let mut world = World::new(6, 100);
+    town(&mut world, &mut dice, 900, 0, 0, 1, 2900);
+    let mut config = small_config();
+    config.first_bytes = 16_384;
+    let mut net = Net::new(world, vec![fair(1, 20)], config);
+    net.run(60, |_| {});
+    assert!(net.engine.stats.requests < 30, "{:?}", net.engine.stats);
 }
 
 #[test]
