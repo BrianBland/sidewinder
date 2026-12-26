@@ -620,17 +620,32 @@ struct Sieve<'f> {
     count: usize,
     next: AtomicUsize,
     stopped: AtomicBool,
+    held: AtomicUsize,
+    most: usize,
+}
+
+impl Sieve<'_> {
+    fn next(&self) -> Option<usize> {
+        if self.stopped.load(Ordering::Relaxed) || self.held.load(Ordering::Relaxed) > self.most {
+            return None;
+        }
+        Some(self.next.fetch_add(1, Ordering::Relaxed)).filter(|at| *at < self.count)
+    }
+
+    fn hold(&self, pieces: &[Piece]) {
+        self.held.fetch_add(pieces.iter().map(|piece| piece.text.len()).sum(), Ordering::Relaxed);
+    }
+
+    fn reached(&self) -> usize {
+        self.next.load(Ordering::Relaxed).min(self.count)
+    }
 }
 
 type Sifted = Result<Vec<(usize, Vec<Piece>)>, Trouble>;
 
 fn sift(worker: &mut Worker, view: &Published, sieve: &Sieve, clock: &Clock) -> Sifted {
     let mut done = Vec::new();
-    while !sieve.stopped.load(Ordering::Relaxed) {
-        let at = sieve.next.fetch_add(1, Ordering::Relaxed);
-        if at >= sieve.count {
-            break;
-        }
+    while let Some(at) = sieve.next() {
         let left = clock.limit.saturating_sub(clock.began.elapsed());
         let found = block_at(worker, view, BlockTag::Number(sieve.first + at as u64)).and_then(|subject| {
             let subject = subject.ok_or_else(|| said(NOT_FOUND, "block not found"))?;
@@ -638,7 +653,10 @@ fn sift(worker: &mut Worker, view: &Published, sieve: &Sieve, clock: &Clock) -> 
             Desk { shared: &shared, view, heir: worker.heir.clone(), limit: left, workers: 1 }.frames(&subject, sieve.filter)
         });
         match found {
-            Ok(pieces) => done.push((at, pieces)),
+            Ok(pieces) => {
+                sieve.hold(&pieces);
+                done.push((at, pieces));
+            }
             Err(trouble) => {
                 sieve.stopped.store(true, Ordering::Relaxed);
                 return Err(trouble);
@@ -692,7 +710,7 @@ fn filtered(worker: &mut Worker, view: &Published, filter: &TraceFilter) -> Resu
     let mut done = 0;
     while done < whole && taken.left > 0 {
         let count = (whole - done).min(4 * (helpers.count + 1));
-        let sieve = Sieve { filter, first: first + done as u64, count, next: AtomicUsize::new(0), stopped: AtomicBool::new(false) };
+        let sieve = Sieve { filter, first: first + done as u64, count, next: AtomicUsize::new(0), stopped: AtomicBool::new(false), held: AtomicUsize::new(0), most: shared.most_bytes / 2 };
         let mut parts: Vec<Sifted> = Vec::with_capacity(helpers.count + 1);
         let heir = worker.heir.clone();
         std::thread::scope(|scope| {
@@ -713,7 +731,7 @@ fn filtered(worker: &mut Worker, view: &Published, filter: &TraceFilter) -> Resu
             }
         });
         let mut blocks: Vec<Vec<Piece>> = Vec::new();
-        blocks.resize_with(count, Vec::new);
+        blocks.resize_with(sieve.reached(), Vec::new);
         for part in parts {
             for (at, pieces) in part? {
                 blocks[at] = pieces;
@@ -725,7 +743,7 @@ fn filtered(worker: &mut Worker, view: &Published, filter: &TraceFilter) -> Resu
         if taken.out.len() > shared.most_bytes {
             return Err(said(LIMIT_EXCEEDED, "response too large"));
         }
-        done += count;
+        done += sieve.reached();
     }
     taken.out.push(b']');
     fits(&shared, taken.out)
@@ -865,5 +883,22 @@ mod tests {
         assert_eq!(of("{\"tracer\":\"nope\"}"), Err("tracer not found: nope".to_string()));
         assert_eq!(of("{\"timeout\":5}"), Err("timeout must be a duration such as 10s".to_string()));
         assert_eq!(of("{\"blockOverrides\":{\"number\":\"0x1\"}}"), Err("state and block overrides are not supported".to_string()));
+    }
+
+    #[test]
+    fn a_range_of_blocks_is_traced_in_parts_when_their_text_is_long() {
+        let filter = TraceFilter { from_block: None, to_block: None, from: Vec::new(), to: Vec::new(), both: true, after: 0, count: None };
+        let sieve = |stopped: bool| Sieve { filter: &filter, first: 7, count: 4, next: AtomicUsize::new(0), stopped: AtomicBool::new(stopped), held: AtomicUsize::new(0), most: 100 };
+        let long = |bytes: usize| [Piece { text: vec![b'1'; bytes], ends: vec![bytes] }];
+        let one = sieve(false);
+        assert_eq!((one.next(), one.next()), (Some(0), Some(1)));
+        one.hold(&long(60));
+        assert_eq!(one.next(), Some(2));
+        one.hold(&long(41));
+        assert_eq!((one.next(), one.next(), one.reached()), (None, None, 3));
+        let short = sieve(false);
+        assert_eq!(std::iter::from_fn(|| short.next().inspect(|_| short.hold(&long(1)))).collect::<Vec<usize>>(), [0, 1, 2, 3]);
+        assert_eq!((short.next(), short.reached()), (None, 4));
+        assert_eq!(sieve(true).next(), None);
     }
 }
