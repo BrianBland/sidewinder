@@ -21,10 +21,10 @@ from Rattle.trie.specs.Root use
     Adds, Alike, Drops, Flushing, Grown, Held, Holds, Hung, Low, Put, RealAll, RealBut, Shut, all_before, before, blank, bound,
     depth_of, floor, kid, kin, near, node, ordered, queue_ok, queued, settle, vacant
 
-from Rattle.trie.crate.proofs.Trie use common_prefix_le, sixteen_same
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le, sixteen_same
 from Rattle.trie.crate.proofs.Builder use depth_at, take_take
 from Rattle.trie.crate.proofs.Stack use below_at, ladder_at
-from Rattle.trie.crate.proofs.Prefix use
+from Rattle.trie.specs.Lemmas.Prefix use
     all_before_near, all_before_next, before_step, cp_get, cp_self, cp_sym, kin_next, kin_same, kin_shared_ge, kin_whole,
     n_of_snoc, near_append, near_next, near_none, near_squeeze, near_switch, near_zero, node_branch, node_ext, node_leaf,
     shared_next, under_kin_other, under_kin_same, under_snoc_other, value_kin_none, value_snoc

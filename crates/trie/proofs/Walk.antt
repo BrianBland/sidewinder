@@ -15,8 +15,8 @@ from Rattle.trie.specs.Root use near, node
 from Rattle.trie.specs.Lookup use
     Clash, Due, Framed, On, Shape, Sized, Standing, close, frame, frames, held, nibble_keys, root_of, same_key,
     shape_bytes
-from Rattle.trie.crate.proofs.Trie use common_prefix_le, shared_with_le, sixteen_same
-from Rattle.trie.crate.proofs.Prefix use
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le, shared_with_le, sixteen_same
+from Rattle.trie.specs.Lemmas.Prefix use
     cp_self, cp_sym, cp_tri, near_zero, node_branch_cons, node_ext_cons, node_leaf, under_near_same
 from Rattle.trie.crate.proofs.Root use is_nibbles_drop, is_nibbles_take, nibble_at
 from Rattle.trie.crate.proofs.Shapes use frames_append, hp_one, shape_frames, shape_listed

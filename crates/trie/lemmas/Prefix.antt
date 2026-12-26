@@ -11,7 +11,7 @@ from Rattle.trie.specs.Nodes use branch, extension, leaf, no_reference, referenc
 from Rattle.trie.specs.Paths use common_prefix
 from Rattle.trie.specs.Trie use Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
 from Rattle.trie.specs.Root use all_before, before, kin, near, node
-from Rattle.trie.crate.proofs.Trie use
+from Rattle.trie.specs.Lemmas.Trie use
     c_fuel, common_prefix_le, longest_under, n_of_cases, shared_with_le, sixteen_same, under_long
 
 pub cp_sym : (a b : List ℕ) → common_prefix a b ≡ common_prefix b a

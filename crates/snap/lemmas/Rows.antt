@@ -1,0 +1,264 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use all_bytes
+from Rattle.snap.specs.Leaves use Climb
+from Rattle.snap.specs.Lemmas.Keys use Small, hexed, hexed-below, hexed-unpack, unpack-length, unpack-small
+from Rattle.snap.specs.Ranges use Forks, pairs_of, path_at, run, value_of
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.trie.specs use Pair, before, common_prefix, low, shared_with, under, unpack, value_at
+from Rattle.trie.specs.Lemmas.Prefix use before_cp, cp_self, cp_sym, cp_tri
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le, shared_with_le
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, min, refl, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bool use eqb-eq-true_iff, ltb-eq-false_iff
+from native.List use get_elem?, get_or, length-append, length-drop, length-take
+from native.Nat use mod-eq_of_lt, mul-le-mul_right
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Pairs whose keys have 64 nibbles each and rise.
+pub record Row (J : List Pair) : Type 0 where
+  pub long : (i : ℕ) → i < length J → length (path_at J i) ≡ 64
+  pub small : (i : ℕ) → i < length J → Small (path_at J i)
+  pub rise : (i j : ℕ) → i < j → j < length J → before (path_at J i) (path_at J j) ≡ true
+
+abbrev pub Wide : List Bytes → Type 0
+Wide [] = ⊤
+Wide (key ∷ keys) = ((length key ≡ 32) × all_bytes key) × Wide keys
+
+-- The order of the numbers is that of the nibbles.
+hexed-order : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → hexed xs < hexed ys → before xs ys ≡ true
+hexed-order [] [] same _ _ less = absurd (omega less)
+hexed-order [] (y ∷ ys) same _ _ less = absurd (omega same)
+hexed-order (x ∷ xs) [] same _ _ less = absurd (omega same)
+hexed-order (x ∷ xs) (y ∷ ys) same (small-x, sx) (small-y, sy) less =
+    let sizes : length xs ≡ length ys = omega same in
+    let m = 2 ^ (4 * length ys) in
+    let a-low : hexed xs < m = subst (λ n. hexed xs < 2 ^ (4 * n)) sizes (hexed-below xs sx) in
+    let b-low = hexed-below ys sy in
+    let less-too : x * m + hexed xs < y * m + hexed ys = subst (λ n. x * 2 ^ (4 * n) + hexed xs < y * m + hexed ys) sizes less in
+    let cases : (x < y) ⊎ ((x ≡ y) ⊎ (y + 1 ≤ x)) = omega in
+    elim cases [
+        inl lower ↦ grind only lower
+      | inr rest ↦ elim rest [
+            inl even ↦
+              let low : hexed xs < hexed ys = omega only (less-too, ap (λ n. n * m) even) in
+              grind only (even, hexed-order xs ys sizes sx sy low)
+          | inr higher ↦
+              let more : (y + 1) * m ≤ x * m = mul-le-mul_right m higher in
+              let split : (y + 1) * m ≡ y * m + m = grind_qf in
+              absurd (omega only (more, split, less-too, b-low))
+          ]
+      ]
+
+key-order : (a b : Bytes) → (length a ≡ 32) × all_bytes a → (length b ≡ 32) × all_bytes b → of_big_endian a < of_big_endian b → before (unpack a) (unpack b) ≡ true
+key-order a b (size-a, each-a) (size-b, each-b) less =
+    hexed-order (unpack a) (unpack b) (omega (unpack-length a, unpack-length b, size-a, size-b)) (unpack-small a each-a) (unpack-small b each-b)
+      (omega only (less, hexed-unpack a, hexed-unpack b))
+
+pub pairs-length : (keys vals : List Bytes) → length keys ≡ length vals → length (pairs_of keys vals) ≡ length keys
+pairs-length [] vals same = refl
+pairs-length (key ∷ keys) [] same = absurd (omega same)
+pairs-length (key ∷ keys) (v ∷ vals) same = ap suc (pairs-length keys vals (omega same))
+
+pair-at : (keys vals : List Bytes) (i : ℕ) (key value : Bytes) → get_elem? keys i ≡ Some key → get_elem? vals i ≡ Some value
+    → get_or (pairs_of keys vals) i ([], []) ≡ (unpack key, value)
+pair-at [] vals i key value at here = absurd (grind only at)
+pair-at (k ∷ keys) [] i key value at here = absurd (grind only here)
+pair-at (k ∷ keys) (v ∷ vals) zero key value at here = ap (λ a. (unpack a, v)) (some-injective _ _ at) ∙ ap (λ b. (unpack key, b)) (some-injective _ _ here)
+pair-at (k ∷ keys) (v ∷ vals) (suc i) key value at here = pair-at keys vals i key value at here
+
+pub path-is : (keys vals : List Bytes) (i : ℕ) (key : Bytes) → length keys ≡ length vals → get_elem? keys i ≡ Some key → path_at (pairs_of keys vals) i ≡ unpack key
+path-is [] vals i key same at = absurd (grind only at)
+path-is (k ∷ keys) [] i key same at = absurd (omega same)
+path-is (k ∷ keys) (v ∷ vals) zero key same at = ap unpack (some-injective _ _ at)
+path-is (k ∷ keys) (v ∷ vals) (suc i) key same at = path-is keys vals i key (omega same) at
+
+pub value-is : (keys vals : List Bytes) (i : ℕ) (value : Bytes) → length keys ≡ length vals → get_elem? vals i ≡ Some value → value_of (pairs_of keys vals) i ≡ value
+value-is [] [] i value same at = absurd (grind only at)
+value-is [] (v ∷ vals) i value same at = absurd (omega same)
+value-is (k ∷ keys) [] i value same at = absurd (omega same)
+value-is (k ∷ keys) (v ∷ vals) zero value same at = some-injective _ _ at
+value-is (k ∷ keys) (v ∷ vals) (suc i) value same at = value-is keys vals i value (omega same) at
+
+whole-at : (keys : List Bytes) (i : ℕ) (key : Bytes) → Wide keys → get_elem? keys i ≡ Some key → (length key ≡ 32) × all_bytes key
+whole-at [] i key all at = absurd (grind only at)
+whole-at (k ∷ keys) zero key (one, all) at = subst (λ b. (length b ≡ 32) × all_bytes b) (some-injective _ _ at) one
+whole-at (k ∷ keys) (suc i) key (one, all) at = whole-at keys i key all at
+
+climb-high : (least : ℕ) (keys : List Bytes) (i : ℕ) (key : Bytes) → Climb least keys → get_elem? keys i ≡ Some key → least ≤ of_big_endian key
+climb-high least [] i key up at = absurd (grind only at)
+climb-high least (k ∷ keys) zero key up at = subst (λ b. least ≤ of_big_endian b) (some-injective _ _ at) up.0
+climb-high least (k ∷ keys) (suc i) key up at = omega (up.0, climb-high (of_big_endian k + 1) keys i key up.1 at)
+
+climb-pair : (least : ℕ) (keys : List Bytes) (i j : ℕ) (a b : Bytes) → Climb least keys → i < j → get_elem? keys i ≡ Some a → get_elem? keys j ≡ Some b
+    → of_big_endian a < of_big_endian b
+climb-pair least [] i j a b up less one two = absurd (grind only one)
+climb-pair least (k ∷ keys) i zero a b up less one two = absurd (omega less)
+climb-pair least (k ∷ keys) zero (suc j) a b up less one two =
+    let high = climb-high (of_big_endian k + 1) keys j b up.1 two in
+    omega (high, ap of_big_endian (some-injective _ _ one))
+climb-pair least (k ∷ keys) (suc i) (suc j) a b up less one two = climb-pair (of_big_endian k + 1) keys i j a b up.1 (omega less) one two
+
+pub row-of : (least : ℕ) (keys vals : List Bytes) → length keys ≡ length vals → Wide keys → Climb least keys → Row (pairs_of keys vals)
+row-of least keys vals same all up = record {
+    long = λ i inside.
+      let (key, at) = has_some keys i (subst (λ n. i < n) size inside) in
+      ap length (path-is keys vals i key same at) ∙ omega (unpack-length key, (whole-at keys i key all at).0);
+    small = λ i inside.
+      let (key, at) = has_some keys i (subst (λ n. i < n) size inside) in
+      subst Small (sym (path-is keys vals i key same at)) (unpack-small key (whole-at keys i key all at).1);
+    rise = λ i j less inside.
+      let j-in : j < length keys = subst (λ n. j < n) size inside in
+      let (a, one) = has_some keys i (omega (less, j-in)) in
+      let (b, two) = has_some keys j j-in in
+      ap (λ p. before p (path_at (pairs_of keys vals) j)) (path-is keys vals i a same one)
+      ∙ (ap (before (unpack a)) (path-is keys vals j b same two)
+        ∙ key-order a b (whole-at keys i a all one) (whole-at keys j b all two) (climb-pair least keys i j a b up less one two));
+  }
+  where
+    size : length (pairs_of keys vals) ≡ length keys
+    size = pairs-length keys vals same
+
+before-short : (a b : List ℕ) → length a ≡ length b → before a b ≡ true → common_prefix a b < length a
+before-short [] [] same less = absurd (grind only less)
+before-short [] (y ∷ ys) same less = absurd (omega same)
+before-short (x ∷ xs) [] same less = absurd (omega same)
+before-short (x ∷ xs) (y ∷ ys) same less = by (before-short xs ys (omega same)) (eqb x y) refl
+  where
+    by : (before xs ys ≡ true → common_prefix xs ys < length xs) → (t : Bool) → eqb x y ≡ t → common_prefix (x ∷ xs) (y ∷ ys) < suc (length xs)
+    by deeper false differ = grind only differ
+    by deeper true even = grind only (even, deeper, less, ltb-eq-false_iff x y, eqb-eq-true_iff x y)
+
+pub cp-less : (J : List Pair) (a b : ℕ) → Row J → a < b → b < length J → common_prefix (path_at J a) (path_at J b) < 64
+cp-less J a b row less inside =
+    let one = row.long a (omega (less, inside)) in
+    omega only (one, before-short (path_at J a) (path_at J b) (one ∙ sym (row.long b inside)) (row.rise a b less inside))
+
+-- Keys between two others share with each at least what those share.
+pub cp-narrow : (J : List Pair) (a b e : ℕ) → Row J → a ≤ b → b ≤ e → e < length J
+    → (common_prefix (path_at J a) (path_at J e) ≤ common_prefix (path_at J a) (path_at J b))
+      × (common_prefix (path_at J a) (path_at J e) ≤ common_prefix (path_at J b) (path_at J e))
+cp-narrow J a b e row low high inside =
+    let A = path_at J a in
+    let B = path_at J b in
+    let E = path_at J e in
+    let a-long = row.long a (omega (low, high, inside)) in
+    let e-long = row.long e inside in
+    let first = common_prefix_le A E in
+    let last = common_prefix_le E A in
+    let turn = cp_sym A E in
+    let cases : (a ≡ b) ⊎ ((b ≡ e) ⊎ ((a < b) × (b < e))) = omega in
+    elim cases [
+        inl is ↦
+          let same : common_prefix A B ≡ 64 = ap (λ n. common_prefix A (path_at J n)) (sym is) ∙ (cp_self A ∙ a-long) in
+          (omega only (first, a-long, same), subst (λ n. common_prefix A E ≤ common_prefix (path_at J n) E) is omega)
+      | inr rest ↦ elim rest [
+            inl is ↦
+              let same : common_prefix B E ≡ 64 = ap (λ n. common_prefix (path_at J n) E) is ∙ (cp_self E ∙ e-long) in
+              (subst (λ n. common_prefix A E ≤ common_prefix A (path_at J n)) (sym is) omega, omega only (last, turn, e-long, same))
+          | inr (one, two) ↦
+              let split = (before_cp A B E (row.rise a b one (omega (two, inside))) (row.rise b e two inside)).0 in
+              (omega only (split, turn, cp_sym A B), omega only (split, turn))
+          ]
+      ]
+
+-- What all neighbours share, the first and the last share.
+pub cp-run : (J : List Pair) (m a n : ℕ) → Row J → m ≤ 64 → a + n < length J
+    → ((j : ℕ) → a ≤ j → j < a + n → m ≤ common_prefix (path_at J j) (path_at J (j + 1))) → m ≤ common_prefix (path_at J a) (path_at J (a + n))
+cp-run J m a zero row small inside each =
+    let here : a + 0 ≡ a = omega in
+    let whole = cp_self (path_at J a) ∙ row.long a (omega inside) in
+    subst (λ n. m ≤ common_prefix (path_at J a) (path_at J n)) (sym here) (omega only (whole, small))
+cp-run J m a (suc n) row small inside each =
+    let next : a + n + 1 ≡ a + suc n = omega in
+    let before-it = cp-run J m a n row small (omega inside) (λ j low high. each j low (omega high)) in
+    let last = subst (λ k. m ≤ common_prefix (path_at J (a + n)) (path_at J k)) next (each (a + n) omega omega) in
+    omega only (before-it, last, cp_tri (path_at J a) (path_at J (a + n)) (path_at J (a + suc n)))
+
+take-nil : {A : Type 0} (n : ℕ) → take {A = A} n [] ≡ []
+take-nil zero = refl
+take-nil (suc n) = refl
+
+drop-nil : {A : Type 0} (n : ℕ) → drop {A = A} n [] ≡ []
+drop-nil zero = refl
+drop-nil (suc n) = refl
+
+pub take-both : {A : Type 0} (m n : ℕ) (xs : List A) → take (m + n) xs ≡ take m xs ++ take n (drop m xs)
+take-both zero n xs = ap (λ k. take k xs) (let is : zero + n ≡ n = omega in is)
+take-both (suc m) n [] = take-nil (suc m + n) ∙ sym (take-nil n)
+take-both (suc m) n (x ∷ xs) = let is : suc m + n ≡ suc (m + n) = omega in ap (λ k. take k (x ∷ xs)) is ∙ ap (λ l. x ∷ l) (take-both m n xs)
+
+drop-twice : {A : Type 0} (m n : ℕ) (xs : List A) → drop n (drop m xs) ≡ drop (m + n) xs
+drop-twice zero n xs = ap (λ k. drop k xs) (let is : n ≡ zero + n = omega in is)
+drop-twice (suc m) n [] = drop-nil n ∙ sym (drop-nil (suc m + n))
+drop-twice (suc m) n (x ∷ xs) = drop-twice m n xs ∙ ap (λ k. drop k (x ∷ xs)) (let is : suc (m + n) ≡ suc m + n = omega in is)
+
+pub run-split : (J : List Pair) (a b e : ℕ) → a ≤ b → b ≤ e → run J a e ≡ run J a b ++ run J b e
+run-split J a b e low high =
+    let sum : e - a ≡ (b - a) + (e - b) = omega in
+    let there : a + (b - a) ≡ b = omega in
+    ap (λ n. take n (drop a J)) sum ∙ (take-both (b - a) (e - b) (drop a J)
+      ∙ ap (λ l. run J a b ++ take (e - b) l) (drop-twice a (b - a) J ∙ ap (λ n. drop n J) there))
+
+pub run-length : (J : List Pair) (a b : ℕ) → b ≤ length J → length (run J a b) ≡ b - a
+run-length J a b inside = omega (length-take (b - a) (drop a J), length-drop a J)
+
+part-at : (J : List Pair) (n i : ℕ) → i < n → get_or (take n J) i ([], []) ≡ get_or J i ([], [])
+part-at J zero i less = absurd (omega less)
+part-at [] (suc n) i less = refl
+part-at (p ∷ J) (suc n) zero less = refl
+part-at (p ∷ J) (suc n) (suc i) less = part-at J n i (omega less)
+
+behind-at : (J : List Pair) (a i : ℕ) → get_or (drop a J) i ([], []) ≡ get_or J (a + i) ([], [])
+behind-at J zero i = ap (λ k. get_or J k ([], [])) (let is : i ≡ zero + i = omega in is)
+behind-at [] (suc a) i = refl
+behind-at (p ∷ J) (suc a) i = behind-at J a i ∙ ap (λ k. get_or (p ∷ J) k ([], [])) (let is : suc (a + i) ≡ suc a + i = omega in is)
+
+pub run-at : (J : List Pair) (a b i : ℕ) → i < b - a → get_or (run J a b) i ([], []) ≡ get_or J (a + i) ([], [])
+run-at J a b i less = part-at (drop a J) (b - a) i less ∙ behind-at J a i
+
+pub under-all : (M : List Pair) (d x y : ℕ) → ((i : ℕ) → i < length M → get_or (path_at M i) d 16 ≡ y)
+    → (x ≡ y → under d x M ≡ M) × (x ≢ y → under d x M ≡ [])
+under-all [] d x y each = (λ _. refl, λ _. refl)
+under-all (p ∷ M) d x y each =
+    let here : get_or p.0 d 16 ≡ y = each zero omega in
+    let (all, none) = under-all M d x y (λ i less. each (suc i) (omega less)) in
+    (λ is. grind only (here, is, all is), λ not. grind only (here, not, none not))
+
+pub shared-least : (key : List ℕ) (L : List Pair) (d : ℕ) → d ≤ length key → ((i : ℕ) → i < length L → d ≤ common_prefix key (path_at L i)) → d ≤ shared_with key L
+shared-least key [] d inside each = inside
+shared-least key (p ∷ L) d inside each =
+    let here : d ≤ common_prefix key p.0 = each zero omega in
+    omega (here, shared-least key L d inside (λ i less. each (suc i) (omega less)))
+
+pub shared-most : (key : List ℕ) (L : List Pair) (i : ℕ) → i < length L → shared_with key L ≤ common_prefix key (path_at L i)
+shared-most key [] i less = absurd (omega less)
+shared-most key (p ∷ L) zero less = omega
+shared-most key (p ∷ L) (suc i) less = omega (shared-most key L i (omega less))
+
+pub value-none : (M : List Pair) (d : ℕ) → d < 64 → ((i : ℕ) → i < length M → length (path_at M i) ≡ 64) → value_at d M ≡ []
+value-none [] d less each = refl
+value-none (p ∷ M) d less each =
+    let here : length p.0 ≡ 64 = each zero omega in
+    grind only (here, less, value-none M d less (λ i inside. each (suc i) (omega inside)))
+
+pub low-same : (xs : List ℕ) → Small xs → low xs ≡ xs
+low-same [] _ = refl
+low-same (x ∷ xs) (small, rest) = grind only (mod-eq_of_lt small, low-same xs rest)
+
+pub small-drop : (n : ℕ) (xs : List ℕ) → Small xs → Small (drop n xs)
+small-drop zero xs all = all
+small-drop (suc n) [] all = tt
+small-drop (suc n) (x ∷ xs) all = small-drop n xs all.1
+
+pub small-take : (n : ℕ) (xs : List ℕ) → Small xs → Small (take n xs)
+small-take zero [] all = tt
+small-take zero (x ∷ xs) all = tt
+small-take (suc n) [] all = tt
+small-take (suc n) (x ∷ xs) all = (all.0, small-take n xs all.1)
+
+pub small-at : (xs : List ℕ) (i : ℕ) → Small xs → i < length xs → get_or xs i 16 < 16
+small-at [] i all less = absurd (omega less)
+small-at (x ∷ xs) zero all less = all.0
+small-at (x ∷ xs) (suc i) all less = small-at xs i all.1 (omega less)

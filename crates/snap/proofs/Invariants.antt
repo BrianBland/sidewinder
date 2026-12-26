@@ -4,10 +4,16 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.rlp.specs use encoded
 from Rattle.snap.crate.given use
     account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
-    message-put_blobs-given, message-put_hashes-given
-from Rattle.snap.specs use Formed, Orderly, last_end, number, readies, rest, texts, trimmed, values
+    message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given, range-hangs-given,
+    range-hash_leaves-given, range-impl-Verifier-build-given, range-nibbles-given, range-refer-given
+from Rattle.keccak.specs use keccak
+from Rattle.snap.specs use
+    Climb, Formed, Orderly, Ready, Rising, cut, hang, hung, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
+from Rattle.snap.specs.Lemmas.Groups use Grouped
 from Rattle.snap.specs.Lemmas.Leaves use Ahead
-from RattleGenerated.Prelude use drop, length, take, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.snap.specs.Lemmas.Runs use Known, Written
+from RattleGenerated.Prelude use List, Some, drop, length, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
 from std.List use map
 
 abbrev pub message-put_hashes {𝓁} : message-put_hashes-given {𝓁, _}
@@ -70,4 +76,71 @@ leaves-check_order = record {
       → (Orderly now.args.origin.now now.args.leaves.now → Ahead now.args.leaves.now.keys (values now.args.leaves.now) now.index)
         × (Ahead now.args.leaves.now.keys (values now.args.leaves.now) now.index → Orderly now.args.origin.now now.args.leaves.now));
   leaves-measure = λ now. now.count - now.index;
+}
+
+abbrev pub range-nibbles {𝓁} : range-nibbles-given {𝓁, _}
+range-nibbles = record {
+  loop-index = λ now. (now.index ≤ 32) × (length now.out ≡ 64) × (take (2 * now.index) now.out ≡ unpack (take now.index now.args.key.now));
+}
+
+abbrev pub range-forks {𝓁} : range-forks-given {𝓁, _}
+range-forks = record {
+  loop-index = λ now.
+    (now.index ≤ now.count) × (length now.fork.old ≡ now.index)
+    × (Formed now.args.leaves.now → Known (pairs now.args.leaves.now) now.fork.old now.index);
+}
+
+abbrev pub range-hangs {𝓁} : range-hangs-given {𝓁, _}
+range-hangs = record {
+  loop-index = λ now.
+    (now.args.first ≤ now.index) × (now.args.first ≤ now.args.end → now.index ≤ now.args.end)
+    × (length now.hang.old ≡ length now.args.hang.old + (now.index - now.args.first))
+    × ((i : ℕ) → now.args.first ≤ i → i < now.index
+      → get_elem? now.hang.old (length now.args.hang.old + (i - now.args.first))
+        ≡ Some (hang now.args.fork.now now.args.first now.args.end now.args.depth i));
+}
+
+abbrev pub range-encode_some {𝓁} : range-encode_some-given {𝓁, _}
+range-encode_some = record {
+  loop-index = λ now.
+    (now.args.start ≤ now.index) × (now.args.start ≤ now.args.stop → now.index ≤ now.args.stop)
+    × (Formed now.args.leaves.now
+      → Written (hung (pairs now.args.leaves.now) now.args.hang.now) now.encoded.old now.spans.old now.args.start now.index);
+}
+
+abbrev pub range-refer {𝓁} : range-refer-given {𝓁, _}
+range-refer = record {
+  inputs = λ now.
+    (now.index ≤ now.count) × (length now.inputs ≡ now.index)
+    × ((ends : List ℕ) → now.args.spans.now ≡ 0 ∷ ends → Rising 0 ends (length now.args.encoded.now)
+      → map (λ it. it.now) now.inputs ≡ take now.index (cut now.args.encoded.now 0 ends));
+  refs = λ now.
+    (now.index ≤ now.count)
+    × (now.refs.old ≡ now.args.refs.old ++ map (stored_for keccak) (take now.index (map (λ it. it.now) now.inputs)));
+}
+
+abbrev pub range-hash_leaves {𝓁} : range-hash_leaves-given {𝓁, _}
+range-hash_leaves = record {
+  loop-start = λ now.
+    (now.start ≤ now.count)
+    × (Formed now.args.leaves.now → length now.args.hang.now ≡ length now.args.leaves.now.keys
+      → now.refs.old ≡ map (stored_for keccak) (take now.start (hung (pairs now.args.leaves.now) now.args.hang.now)));
+}
+
+abbrev pub range-group_end {𝓁} : range-group_end-given {𝓁, _}
+range-group_end = record {
+  loop-stop = λ now.
+    (now.args.first < now.stop) × (now.args.first < now.args.end → now.stop ≤ now.args.end)
+    × ((j : ℕ) → now.args.first < j → j < now.stop → now.args.depth < get_or now.args.fork.now (j - 1) 0);
+}
+
+abbrev pub range-impl-Verifier-build {𝓁} : range-impl-Verifier-build-given {𝓁, _}
+range-impl-Verifier-build = record {
+  groups = λ now.
+    (now.args.first ≤ now.at) × (now.at ≤ now.args.end)
+    × (now.self.old.refs ≡ now.args.self.old.refs) × (now.self.old.fork ≡ now.args.self.old.fork)
+    × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end
+      → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
+      → Grouped (pairs now.args.leaves.now) now.fork now.args.first now.args.end now.at now.children
+        × (now.args.first < now.at → now.at < now.args.end → get_or now.args.self.old.fork (now.at - 1) 0 ≡ now.fork));
 }

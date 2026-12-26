@@ -88,7 +88,7 @@ from Rattle.trie.crate.proofs.Root use
     attach_shut, drop_after, held_push, relink_shut, relink_shut_fresh, rising, shut_end, shut_root, top_short,
     top_under
 from Rattle.trie.crate.proofs.Root use holds_first, holds_next
-from Rattle.trie.crate.proofs.Prefix use before_of_cp
+from Rattle.trie.specs.Lemmas.Prefix use before_of_cp
 from Rattle.trie.specs.Root use before
 from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
@@ -102,7 +102,7 @@ from Rattle.trie.crate.proofs.Stack use
     below_append, below_at, below_more, below_take, capped_append, capped_at, capped_more, capped_take, ladder_at,
     ladder_below, ladder_higher, ladder_lower, ladder_push, ladder_step, ladder_take, ladder_tighten, capped_insert,
     map_at, map_insert
-from Rattle.trie.crate.proofs.Trie use common_prefix_le
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
 from Rattle.trie.specs.Root use
     Adds, Alike, Drops, Flushing, Grown, Held, Holds, Hung, Low, Put, RealAll, RealBut, Shut, blank, bound, depth_of, floor, kid,
     kin, near, node, opened, ordered, queue_ok, queued, settle, vacant
@@ -129,7 +129,7 @@ from Rattle.trie.crate.needs use
     ordered-ordered_trie_root_with-returns-clause-set-goal,
     hash_builder-impl-HashBuilder-add_leaf_path-returns-then-shared-len-clause-accepts-goal,
     hash_builder-impl-HashBuilder-add_leaf_path-returns-then-next-previous-clause-accepts-goal
-from Rattle.trie.crate.proofs.Prefix use before_step
+from Rattle.trie.specs.Lemmas.Prefix use before_step
 from RattleLanguage.Target use PointerSize, Target, address_space, bits32, bits64
 from Rattle.rlp.specs use scalar, string
 from Rattle.trie.specs.Ordered use Going, by_key, index_key, taken, visit
@@ -191,24 +191,21 @@ from Rattle.trie.crate.needs use
     wire-same_hash-loop-i-preserved-goal
 use Rattle.rlp.specs as rlp
 from Rattle.trie.crate.proofs.Positions use set_root
-from Rattle.trie.crate.proofs.Hash use blank_hash, keccak_sized
+from Rattle.trie.specs.Lemmas.Hash use blank_hash, keccak_sized
 from Rattle.trie.specs.Trie use empty_root
 from Rattle.trie.crate.proofs.Wire use
     frame_none, frame_read, option_cases, payload_small, result_cases, same_step, string_bounded
 
 pub mod Paths
 pub mod Nodes
-pub mod Trie
 pub mod Stack
 pub mod Builder
-pub mod Prefix
 pub mod Order
 pub mod Root
 pub mod Shapes
 pub mod Walk
 pub mod Reads
 pub mod Wire
-pub mod Hash
 pub mod Sets
 pub mod Positions
 

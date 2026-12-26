@@ -1,7 +1,14 @@
+#![dialect(Rust)]
+
+ghost { from Rattle.keccak.specs use keccak };
+ghost { from native.List use get_elem?, get_or };
+ghost { from std.List use map };
+
 use crate::leaves::check_order;
 use crate::Error;
 use keccak::keccak256;
 use keccak::keccak256_batch;
+use keyed::same_hash;
 use trie::decode_node;
 use trie::encode_branch;
 use trie::encode_extension;
@@ -96,7 +103,7 @@ pub struct Verifier {
     hang: Vec<u8>,
     refs: Vec<NodeRef>,
     encoded: Vec<u8>,
-    spans: Vec<u32>,
+    spans: Vec<usize>,
     scratch: Vec<u8>,
     cell_first: usize,
     cell_end: usize,
@@ -104,13 +111,126 @@ pub struct Verifier {
     pub nodes_hashed: u64,
 }
 
-fn unpack(key: &[u8; 32], out: &mut [u8; 64]) {
+fn nibbles(key: &[u8; 32]) -> [u8; 64]
+    ensures { result ≡ specs.unpack key.now }
+{
+    let mut out = [0u8; 64];
     let mut index: usize = 0;
     while index < 32 {
-        out[index * 2] = key[index] >> 4;
-        out[index * 2 + 1] = key[index] & 0x0f;
+        out[index * 2] = key[index] / 16;
+        out[index * 2 + 1] = key[index] % 16;
         index += 1;
     }
+    out
+}
+
+fn forks(leaves: &Leaves, fork: &mut Vec<u8>)
+    ensures { specs.Formed leaves.now → specs.Forks (specs.pairs leaves.now) fork.new }
+{
+    let count = leaves.len();
+    fork.clear();
+    let mut index: usize = 0;
+    while index < count {
+        let next = if index + 1 < count { shared(&leaves.keys[index], &leaves.keys[index + 1]) as u8 } else { 0 };
+        fork.push(next);
+        index += 1;
+    }
+}
+
+#[inline]
+fn hang_at(fork: &[u8], first: usize, end: usize, depth: u8, index: usize) -> u8
+    ensures { result ≡ specs.hang fork.now first end depth index }
+{
+    let mut hang = depth;
+    if index > first && fork[index - 1] + 1 > hang {
+        hang = fork[index - 1] + 1;
+    }
+    if index + 1 < end && fork[index] + 1 > hang {
+        hang = fork[index] + 1;
+    }
+    hang
+}
+
+fn hangs(fork: &[u8], first: usize, end: usize, depth: u8, hang: &mut Vec<u8>)
+    ensures size { first ≤ end → length hang.new ≡ length hang.old + (end - first) }
+    ensures each { (i : ℕ) → first ≤ i → i < end → get_elem? hang.new (length hang.old + (i - first)) ≡ Some (specs.hang fork.now first end depth i) }
+{
+    let mut index = first;
+    while index < end {
+        hang.push(hang_at(fork, first, end, depth, index));
+        index += 1;
+    }
+}
+
+fn encode_some(leaves: &Leaves, hang: &[u8], start: usize, stop: usize, encoded: &mut Vec<u8>, spans: &mut Vec<usize>)
+    ensures {
+        specs.Formed leaves.now → start ≤ stop
+            → (ends : specs.Bytes) × (spans.new ≡ 0 ∷ ends) × (specs.Rising 0 ends (length encoded.new)) × (length ends ≡ stop - start)
+              × (specs.cut encoded.new 0 ends ≡ take (stop - start) (drop start (specs.hung (specs.pairs leaves.now) hang.now)))
+    }
+{
+    encoded.clear();
+    spans.clear();
+    spans.push(0);
+    let mut index = start;
+    while index < stop {
+        let path = nibbles(&leaves.keys[index]);
+        let from = hang[index] as usize;
+        encode_leaf(encoded, &path[from..], leaves.value(index));
+        spans.push(encoded.len());
+        index += 1;
+    }
+}
+
+fn refer(encoded: &[u8], spans: &[usize], hashes: &mut [[u8; 32]; BATCH], refs: &mut Vec<NodeRef>)
+    ensures {
+        (ends : specs.Bytes) → spans.now ≡ 0 ∷ ends → specs.Rising 0 ends (length encoded.now)
+            → refs.new ≡ refs.old ++ map (specs.stored_for keccak) (specs.cut encoded.now 0 ends)
+    }
+{
+    let count = spans.len() - 1;
+    let mut inputs: Vec<&[u8]> = Vec::with_capacity(count);
+    let mut index: usize = 0;
+    'inputs: while index < count {
+        inputs.push(&encoded[spans[index]..spans[index + 1]]);
+        index += 1;
+    }
+    keccak256_batch(inputs.as_slice(), &mut hashes[0..count]);
+    index = 0;
+    'refs: while index < count {
+        refs.push(if inputs[index].len() >= 32 { NodeRef::hash(&hashes[index]) } else { NodeRef::of_node(inputs[index]) });
+        index += 1;
+    }
+}
+
+fn hash_leaves(leaves: &Leaves, hang: &[u8], encoded: &mut Vec<u8>, spans: &mut Vec<usize>, refs: &mut Vec<NodeRef>)
+    ensures {
+        specs.Formed leaves.now → length hang.now ≡ length leaves.now.keys
+            → refs.new ≡ map (specs.stored_for keccak) (specs.hung (specs.pairs leaves.now) hang.now)
+    }
+{
+    let count = leaves.len();
+    let mut hashes = [[0u8; 32]; BATCH];
+    refs.clear();
+    let mut start: usize = 0;
+    while start < count {
+        let stop = if count - start < BATCH { count } else { start + BATCH };
+        encode_some(leaves, hang, start, stop, encoded, spans);
+        refer(encoded.as_slice(), spans.as_slice(), &mut hashes, refs);
+        start = stop;
+    }
+}
+
+fn group_end(fork: &[u8], first: usize, end: usize, depth: usize) -> usize
+    ensures inside { first < end → (first < result) × (result ≤ end) }
+    ensures deep { first < end → (j : ℕ) → first < j → j < result → depth < get_or fork.now (j - 1) 0 }
+    ensures parts { result < end → get_or fork.now (result - 1) 0 ≤ depth }
+{
+    let mut stop = first + 1;
+    while stop < end && fork[stop - 1] as usize > depth {
+        stop += 1;
+    }
+    stop
 }
 
 impl Verifier {
@@ -272,93 +392,63 @@ impl Verifier {
     }
 
     fn prepare(&mut self, leaves: &Leaves) {
-        let count = leaves.len();
-        self.fork.clear();
+        forks(leaves, &mut self.fork);
         self.hang.clear();
-        self.refs.clear();
-        let mut index: usize = 0;
-        while index < count {
-            let next = if index + 1 < count { shared(&leaves.keys[index], &leaves.keys[index + 1]) as u8 } else { 0 };
-            self.fork.push(next);
-            self.hang.push(0);
-            self.refs.push(NodeRef::empty());
-            index += 1;
-        }
         let mut job: usize = 0;
         while job < self.jobs.len() {
-            let first = self.jobs[job].first as usize;
-            let end = self.jobs[job].end as usize;
-            let depth = self.jobs[job].depth;
-            index = first;
-            while index < end {
-                let mut hang = depth;
-                if index > first && self.fork[index - 1] + 1 > hang {
-                    hang = self.fork[index - 1] + 1;
-                }
-                if index + 1 < end && self.fork[index] + 1 > hang {
-                    hang = self.fork[index] + 1;
-                }
-                self.hang[index] = hang;
-                index += 1;
-            }
+            let task = self.jobs[job];
+            hangs(self.fork.as_slice(), task.first as usize, task.end as usize, task.depth, &mut self.hang);
             job += 1;
         }
-        let mut encoded = std::mem::take(&mut self.encoded);
-        let mut spans = std::mem::take(&mut self.spans);
-        let mut path = [0u8; 64];
-        let mut hashes = [[0u8; 32]; BATCH];
-        let mut start: usize = 0;
-        while start < count {
-            let stop = if count - start < BATCH { count } else { start + BATCH };
-            encoded.clear();
-            spans.clear();
-            spans.push(0);
-            index = start;
-            while index < stop {
-                unpack(&leaves.keys[index], &mut path);
-                let hang = self.hang[index] as usize;
-                encode_leaf(&mut encoded, &path[hang..], leaves.value(index));
-                spans.push(encoded.len() as u32);
-                index += 1;
-            }
-            let mut inputs: Vec<&[u8]> = Vec::with_capacity(stop - start);
-            index = 0;
-            while index < stop - start {
-                inputs.push(&encoded[spans[index] as usize..spans[index + 1] as usize]);
-                index += 1;
-            }
-            keccak256_batch(inputs.as_slice(), &mut hashes[0..stop - start]);
-            index = 0;
-            while index < stop - start {
-                self.refs[start + index] = if inputs[index].len() >= 32 { NodeRef::hash(&hashes[index]) } else { NodeRef::of_node(inputs[index]) };
-                index += 1;
-            }
-            self.leaves_hashed += (stop - start) as u64;
-            start = stop;
-        }
-        self.encoded = encoded;
-        self.spans = spans;
+        self.finish(leaves);
     }
 
-    fn hung(&mut self, leaves: &Leaves, index: usize, depth: usize) -> NodeRef {
-        let mut path = [0u8; 64];
-        unpack(&leaves.keys[index], &mut path);
+    fn finish(&mut self, leaves: &Leaves)
+        ensures {
+            specs.Formed leaves.now → length self.old.hang ≡ length leaves.now.keys
+                → (self.new.refs ≡ map (specs.stored_for keccak) (specs.hung (specs.pairs leaves.now) self.old.hang)) × (self.new.fork ≡ self.old.fork)
+        }
+    {
+        hash_leaves(leaves, self.hang.as_slice(), &mut self.encoded, &mut self.spans, &mut self.refs);
+        self.leaves_hashed += leaves.len() as u64;
+    }
+
+    fn hung(&mut self, leaves: &Leaves, index: usize, depth: usize) -> NodeRef
+        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+    {
+        let path = nibbles(&leaves.keys[index]);
         self.scratch.clear();
         encode_leaf(&mut self.scratch, &path[depth..], leaves.value(index));
         self.leaves_hashed += 1;
         NodeRef::of_node(self.scratch.as_slice())
     }
 
-    fn extended(&mut self, key: &[u8; 32], from: usize, to: usize, child: &NodeRef) -> NodeRef {
-        let mut path = [0u8; 64];
-        unpack(key, &mut path);
+    fn extended(&mut self, key: &[u8; 32], from: usize, to: usize, child: &NodeRef) -> NodeRef
+        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures value {
+            result ≡ specs.stored_for keccak (specs.extension (take (to - from) (drop from (specs.unpack key.now))) (specs.embedded child.now))
+        }
+    {
+        let path = nibbles(key);
         self.scratch.clear();
         encode_extension(&mut self.scratch, &path[from..to], child);
         self.nodes_hashed += 1;
         NodeRef::of_node(self.scratch.as_slice())
     }
 
-    fn emit(&mut self, cells: &mut Vec<Cell>, leaves: &Leaves, first: usize, end: usize, cut: usize, node: &NodeRef, branch: bool) {
+    fn joined(&mut self, children: &[NodeRef; 16]) -> NodeRef
+        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures value { result ≡ specs.stored_for keccak (specs.branch (specs.all_embedded children.now) []) }
+    {
+        self.scratch.clear();
+        encode_branch(&mut self.scratch, children, &[]);
+        self.nodes_hashed += 1;
+        NodeRef::of_node(self.scratch.as_slice())
+    }
+
+    fn emit(&mut self, cells: &mut Vec<Cell>, leaves: &Leaves, first: usize, end: usize, cut: usize, node: &NodeRef, branch: bool)
+        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+    {
         if first < self.cell_first {
             self.cell_first = first;
         }
@@ -383,7 +473,15 @@ impl Verifier {
         (head, head)
     }
 
-    fn build(&mut self, leaves: &Leaves, first: usize, end: usize, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> NodeRef {
+    fn build(&mut self, leaves: &Leaves, first: usize, end: usize, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> NodeRef
+        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures none { end ≡ first → result ≡ [] }
+        ensures value {
+            specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → first < end
+                → specs.Ready (specs.pairs leaves.now) self.old.fork self.old.refs first end depth
+                → result ≡ specs.stored_for keccak (specs.node keccak (specs.run (specs.pairs leaves.now) first end) depth)
+        }
+    {
         if end == first {
             return NodeRef::empty();
         }
@@ -400,19 +498,13 @@ impl Verifier {
         let fork = shared(&leaves.keys[first], &leaves.keys[end - 1]);
         let mut children = [NodeRef::empty(); 16];
         let mut at = first;
-        while at < end {
+        'groups: while at < end {
             let position = nibble(&leaves.keys[at], fork) as usize;
-            let mut stop = at + 1;
-            while stop < end && self.fork[stop - 1] as usize > fork {
-                stop += 1;
-            }
+            let stop = group_end(self.fork.as_slice(), at, end, fork);
             children[position] = self.build(leaves, at, stop, fork + 1, cut, cells);
             at = stop;
         }
-        self.scratch.clear();
-        encode_branch(&mut self.scratch, &children, &[]);
-        self.nodes_hashed += 1;
-        let branch = NodeRef::of_node(self.scratch.as_slice());
+        let branch = self.joined(&children);
         let node = if fork > depth { self.extended(&leaves.keys[first], depth, fork, &branch) } else { branch };
         if depth == cut {
             self.emit(cells, leaves, first, end, cut, &node, fork == depth);
@@ -436,10 +528,7 @@ impl Verifier {
                         children[position] = self.assemble(&spine.slots[position]);
                         position += 1;
                     }
-                    self.scratch.clear();
-                    encode_branch(&mut self.scratch, &children, &[]);
-                    self.nodes_hashed += 1;
-                    NodeRef::of_node(self.scratch.as_slice())
+                    self.joined(&children)
                 } else {
                     let child = self.assemble(&spine.slots[0]);
                     let along = self.side(spine.from_origin);
@@ -449,28 +538,41 @@ impl Verifier {
         }
     }
 
-    pub fn subtree(&mut self, leaves: &Leaves, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> Result<NodeRef, Error> {
+    pub fn subtree(&mut self, leaves: &Leaves, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> Result<NodeRef, Error>
+        ensures value {
+            (node : specs.Bytes) → specs.Formed leaves.now → depth ≤ 64 → result ≡ Ok node
+                → (specs.Climb 0 leaves.now.keys) × (specs.Filled (specs.values leaves.now)) × (specs.pairs leaves.now ≡ [] → node ≡ [])
+                  × (specs.pairs leaves.now ≢ [] → node ≡ specs.stored_for keccak (specs.node keccak (specs.pairs leaves.now) depth))
+        }
+    {
         check_order(&[0u8; 32], leaves)?;
-        if leaves.len() > 1 && shared(&leaves.keys[0], &leaves.keys[leaves.len() - 1]) < depth {
+        let count = leaves.len();
+        if count > 1 && shared(&leaves.keys[0], &leaves.keys[count - 1]) < depth {
             return Err(Error::Stray);
         }
         self.cell_first = usize::MAX;
         self.cell_end = 0;
-        self.jobs.clear();
-        self.jobs.push(Job { first: 0, end: leaves.len() as u32, depth: depth as u8, node: NodeRef::empty() });
-        self.prepare(leaves);
-        Ok(self.build(leaves, 0, leaves.len(), depth, cut, cells))
+        forks(leaves, &mut self.fork);
+        self.hang.clear();
+        hangs(self.fork.as_slice(), 0, count, depth as u8, &mut self.hang);
+        self.finish(leaves);
+        Ok(self.build(leaves, 0, count, depth, cut, cells))
     }
 
-    pub fn whole(&mut self, root: &[u8; 32], leaves: &Leaves, cut: usize, cells: &mut Vec<Cell>) -> Result<(), Error> {
+    pub fn whole(&mut self, root: &[u8; 32], leaves: &Leaves, cut: usize, cells: &mut Vec<Cell>) -> Result<(), Error>
+        ensures {
+            specs.Formed leaves.now → result ≡ Ok tt
+                → (specs.Climb 0 leaves.now.keys) × (specs.Filled (specs.values leaves.now)) × (specs.Rooted root.now (specs.pairs leaves.now))
+        }
+    {
         if leaves.len() == 0 {
-            return if root == &EMPTY_ROOT { Ok(()) } else { Err(Error::Root) };
+            return if same_hash(root, &EMPTY_ROOT) { Ok(()) } else { Err(Error::Root) };
         }
         let before_cells = cells.len();
         let node = self.subtree(leaves, 0, cut, cells)?;
         match node.as_hash() {
             Some(hash) => {
-                if &hash == root {
+                if same_hash(&hash, root) {
                     return Ok(());
                 }
             }
@@ -480,7 +582,13 @@ impl Verifier {
         Err(Error::Root)
     }
 
-    pub fn verify(&mut self, root: &[u8; 32], origin: &[u8; 32], leaves: &Leaves, proof: &[&[u8]], cut: usize, cells: &mut Vec<Cell>) -> Result<Outcome, Error> {
+    pub fn verify(&mut self, root: &[u8; 32], origin: &[u8; 32], leaves: &Leaves, proof: &[&[u8]], cut: usize, cells: &mut Vec<Cell>) -> Result<Outcome, Error>
+        ensures orders { (outcome : _) → specs.Formed leaves.now → result ≡ Ok outcome → specs.Orderly origin.now leaves.now }
+        ensures whole {
+            (outcome : _) → specs.Formed leaves.now → proof.now ≡ [] → result ≡ Ok outcome
+                → (outcome.more ≡ false) × (specs.Rooted root.now (specs.pairs leaves.now))
+        }
+    {
         check_order(origin, leaves)?;
         if proof.len() == 0 {
             self.whole(root, leaves, cut, cells)?;
@@ -522,7 +630,7 @@ impl Verifier {
         let rebuilt = self.assemble(&top);
         match rebuilt.as_hash() {
             Some(hash) => {
-                if &hash == root {
+                if same_hash(&hash, root) {
                     let (head, tail) = self.edges(leaves, cut);
                     return Ok(Outcome { more: self.more, head: head, tail: tail });
                 }

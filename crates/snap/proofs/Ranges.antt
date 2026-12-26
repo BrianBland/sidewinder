@@ -1,0 +1,349 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ranges ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use all_bytes
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.snap.crate.needs use
+    range-encode_some-loop-index-preserved-goal, range-forks-loop-index-preserved-goal, range-forks-returns-goal, range-hangs-loop-index-preserved-goal,
+    range-hash_leaves-loop-start-preserved-goal, range-hash_leaves-returns-goal, range-impl-Verifier-build-groups-preserved-goal,
+    range-impl-Verifier-build-returns-goal, range-impl-Verifier-build-returns-then-sub-eq1-goal, range-impl-Verifier-extended-returns-goal,
+    range-impl-Verifier-subtree-returns-goal, range-nibbles-loop-index-preserved-goal, range-refer-inputs-preserved-goal,
+    range-refer-refs-preserved-goal, range-refer-returns-goal
+from Rattle.snap.specs use
+    Climb, Formed, Ready, Rising, cut, embedded, extension, hang, hung, node, pairs, run, stored_for, unpack, values
+from Rattle.snap.specs.Lemmas.Groups use going-done, going-next, ready-first, single-ready
+from Rattle.snap.specs.Lemmas.Leaves use cut-length
+from Rattle.snap.specs.Lemmas.Rows use Row, cp-less, pairs-length, path-is, row-of, take-both
+from Rattle.snap.specs.Lemmas.Runs use
+    at-or, at-ref, back-at, front-at, grow-part, hung-length, known-next, level, low-between, map-append, map-at, map-length, mapped-at, share-small, span-cut,
+    stored-long, took, unpack-step, Written, wide-keys, written-next
+from Rattle.snap.specs.Ranges use path_at
+from Rattle.trie.specs.Lemmas.Prefix use cp_self
+from std.Option use some-injective
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves
+from Rattle.trie.specs use Pair, common_prefix, low
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use set
+from native.List use get_elem?, get_or, length-append, length-set, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.List use append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub range-nibbles-loop-index-preserved {𝓁} : range-nibbles-loop-index-preserved-goal {𝓁}
+range-nibbles-loop-index-preserved known =
+    let (few, size, now) = known.loop-index.invariant in
+    let key = known.args.key.now in
+    let next : suc known.loop-index.index ≡ known.index.result = omega (known.index.is) in
+    let step = unpack-step known.loop-index.out key known.loop-index.index known.element-key.value size known.loop-index-test.is now known.element-key.is in
+    (omega (known.index.is, known.loop-index-test.is), (length-set (set known.loop-index.out (known.loop-index.index * 2) (known.element-key.value / 16)) (known.loop-index.index * 2 + 1) (known.element-key.value % 16)
+       ∙ (length-set known.loop-index.out (known.loop-index.index * 2) (known.element-key.value / 16) ∙ size)),
+     subst (λ n. take (2 * n) (set (set known.loop-index.out (known.loop-index.index * 2) (known.element-key.value / 16)) (known.loop-index.index * 2 + 1) (known.element-key.value % 16))
+       ≡ unpack (take n key)) next step)
+
+pub range-forks-loop-index-preserved {𝓁} : range-forks-loop-index-preserved-goal {𝓁}
+range-forks-loop-index-preserved known =
+    let (few, size, now) = known.loop-index.invariant in
+    let leaves = known.args.leaves.now in
+    let index = known.loop-index.index in
+    let next : suc index ≡ known.index.result = omega (known.index.is) in
+    let grown = known.push.ensures.value in
+    (omega (known.index.is, known.loop-index-test.is),
+     ap length grown ∙ (length-append known.loop-index.fork [ known.if-add-count.next ] ∙ omega (size, known.index.is)),
+     λ formed.
+       let same = level leaves formed in
+       let J = pairs leaves in
+       let count = pairs-length leaves.keys (values leaves) same in
+       subst (λ l. (i : ℕ) → i < known.index.result → i + 1 < length J → get_or l i 0 ≡ common_prefix (path_at J i) (path_at J (i + 1))) (sym grown)
+         (subst (λ n. (i : ℕ) → i < n → i + 1 < length J → get_or (known.loop-index.fork ++ [ known.if-add-count.next ]) i 0 ≡ common_prefix (path_at J i) (path_at J (i + 1))) next
+           (known-next J known.loop-index.fork index known.if-add-count.next size (now formed) (λ inside.
+             elim known.if-add-count.branch [
+                 inl way ↦
+                   let one = path-is leaves.keys (values leaves) index way.element-value.value same (ap (λ l. get_elem? l index) (sym way.deref.ensures.value) ∙ way.element-value.is) in
+                   let two = path-is leaves.keys (values leaves) (index + 1) way.element-value-2.value same (ap (λ l. get_elem? l (index + 1)) (sym way.deref-then-add-count.ensures.value) ∙ way.element-value-2.is) in
+                   way.next-is
+                   ∙ (share-small way.element-value.value way.element-value-2.value way.shared.result way.next.result way.ranges-value.value-length way.shared.ensures.value way.next.is
+                   ∙ (way.shared.ensures.value ∙ (ap (λ p. common_prefix p (unpack way.element-value-2.value)) (sym one) ∙ ap (common_prefix (path_at J index)) (sym two))))
+               | inr way ↦ absurd (omega (way.if-add-count.is, inside, count, known.len-count.ensures.value))
+               ]))))
+
+pub range-forks-returns {𝓁} : range-forks-returns-goal {𝓁}
+range-forks-returns known formed =
+    let (few, size, now) = known.loop-index.invariant in
+    let leaves = known.args.leaves.now in
+    let count = pairs-length leaves.keys (values leaves) (level leaves formed) in
+    (ap length known.end-fork ∙ omega (size, few, known.loop-index-test.is, count, known.len-count.ensures.value),
+     λ i inside. ap (λ l. get_or l i 0) known.end-fork ∙ now formed i (omega (inside, count, known.loop-index-test.is, known.len-count.ensures.value)) inside)
+
+pub range-hangs-loop-index-preserved {𝓁} : range-hangs-loop-index-preserved-goal {𝓁}
+range-hangs-loop-index-preserved known =
+    let (low, high, size, each) = known.loop-index.invariant in
+    let index = known.loop-index.index in
+    let first = known.args.first in
+    let old = known.loop-index.hang in
+    let base = length known.args.hang.old in
+    let grown = known.push.ensures.value in
+    let step = known.index.is in
+    (omega (low, step), (λ _. omega (known.loop-index-test.is, step)),
+     ap length grown ∙ (length-append old [ known.hang_at.result ] ∙ omega (size, step, low)),
+     λ i above less.
+       let cases : (i < index) ⊎ (i ≡ index) = omega (less, step) in
+       ap (λ l. get_elem? l (base + (i - first))) grown ∙ elim cases [
+           inl before ↦ front-at old [ known.hang_at.result ] (base + (i - first)) (omega (before, above, size)) ∙ each i above before
+         | inr is ↦ back-at old known.hang_at.result (base + (i - first)) (omega (is, size))
+             ∙ (ap Some known.hang_at.ensures.value ∙ ap (λ n. Some (hang known.args.fork.now first known.args.end known.args.depth n)) (sym is))
+         ])
+
+pub range-encode_some-loop-index-preserved {𝓁} : range-encode_some-loop-index-preserved-goal {𝓁}
+range-encode_some-loop-index-preserved known =
+    let (low, high, now) = known.loop-index.invariant in
+    let leaves = known.args.leaves.now in
+    let index = known.loop-index.index in
+    let H = hung (pairs leaves) known.args.hang.now in
+    let next : suc index ≡ known.index.result = omega (known.index.is) in
+    let key = known.element-value.value in
+    let key-at : get_elem? leaves.keys index ≡ Some key = ap (λ l. get_elem? l index) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let inside : index < length leaves.keys = omega (known.check_bound.ensures.value, ap length known.deref.ensures.value) in
+    let grown = known.borrow-encode_leaf.new in
+    let spans-is : known.borrow-push-2.new ≡ known.loop-index.spans ++ [ length grown ] =
+        known.push-2.ensures.value ∙ ap (λ n. known.loop-index.spans ++ [ n ]) known.len.ensures.value in
+    (omega (low, known.index.is), (λ _. omega (known.loop-index-test.is, known.index.is)), λ formed.
+      subst (λ l. Written H grown l known.args.start known.index.result) (sym spans-is)
+        (subst (Written H grown (known.loop-index.spans ++ [ length grown ]) known.args.start) next
+          (written-next leaves known.args.hang.now known.loop-index.encoded known.loop-index.spans grown known.args.start index known.from.result key
+            known.value.result.now known.checked_subslice.result.now formed low (now formed) key-at (known.value.ensures.value formed inside)
+            (known.element-hang.is ∙ ap Some (sym known.from.is)) known.ranges-value.value-length (each_byte key known.ranges-value.value-items)
+            (known.checked_subslice.ensures.picks ∙ ap (drop known.from.result) known.nibbles-path.ensures.value) known.encode_leaf.ensures.value)))
+
+pub range-refer-inputs-preserved {𝓁} : range-refer-inputs-preserved-goal {𝓁}
+range-refer-inputs-preserved known =
+    let (few, size, now) = known.inputs.invariant in
+    let index = known.inputs.index in
+    let encoded = known.args.encoded.now in
+    let part = known.checked_subslice.result.now in
+    let grown = known.push.ensures.value in
+    let next : suc index ≡ known.index.result = omega (known.index.is) in
+    (omega (known.inputs-test.is, known.index.is), ap length grown ∙ (length-append known.inputs.inputs [ known.checked_subslice.result ] ∙ omega (size, known.index.is)),
+     λ ends spans-is up.
+       let first : get_elem? (0 ∷ ends) index ≡ Some known.element-spans.value = ap (λ l. get_elem? l index) (sym spans-is) ∙ known.element-spans.is in
+       let second : get_elem? (0 ∷ ends) (index + 1) ≡ Some known.element-spans-2.value = ap (λ l. get_elem? l (index + 1)) (sym spans-is) ∙ known.element-spans-2.is in
+       let here = span-cut encoded ends index known.element-spans.value known.element-spans-2.value first second ∙ ap Some (sym known.checked_subslice.ensures.picks) in
+       ap (map (λ it. it.now)) grown ∙ (map-append (λ it. it.now) known.inputs.inputs [ known.checked_subslice.result ]
+         ∙ (ap (λ l. l ++ [ part ]) (now ends spans-is up) ∙ (sym (took (cut encoded 0 ends) index part here) ∙ ap (λ n. take n (cut encoded 0 ends)) next))))
+
+pub range-refer-refs-preserved {𝓁} : range-refer-refs-preserved-goal {𝓁}
+range-refer-refs-preserved known =
+    let (few, now) = known.refs.invariant in
+    let index = known.refs.index in
+    let inputs = known.inputs.inputs in
+    let X = map (λ it. it.now) inputs in
+    let S = stored_for keccak in
+    let input = known.element-value.value in
+    let next : suc index ≡ known.index.result = omega (known.index.is) in
+    let at : get_elem? inputs index ≡ Some input = ap (λ l. get_elem? l index) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let one = known.if-len-ge32.value in
+    let one-is : one ≡ S input.now = elim known.if-len-ge32.branch [
+        inl way ↦
+          let lent = known.checked_subslice-2.ensures.picks.1 in
+          let D = drop (length known.as_slice.result.now) known.checked_subslice-2.result.old in
+          let E = drop known.count.result known.args.hashes.old in
+          let hashed = known.end-value ∙ (known.keccak256_batch.ensures.value ∙ ap (λ l. map (λ it. keccak it.now) l ++ D) known.as_slice.ensures.value) in
+          let there : get_elem? known.borrow-checked_subslice.new index ≡ Some (keccak input.now) =
+              ap (λ l. get_elem? l index) (lent ∙ (ap (λ l. l ++ E) hashed ∙ append_assoc (map (λ it. keccak it.now) inputs) D E))
+              ∙ mapped-at (λ it. keccak it.now) inputs (D ++ E) index input at in
+          way.value-is ∙ (way.hash.ensures.value ∙ (some-injective _ _ (sym way.element-hashes.is ∙ there)
+            ∙ sym (stored-long input.now (omega (way.if-len-ge32.is, known.len-2.ensures.value)))))
+      | inr way ↦
+          let same = some-injective _ _ (sym (ap (λ l. get_elem? l index) (sym way.deref-else-len-ge32.ensures.value) ∙ way.element-value-2.is) ∙ at) in
+          way.value-is ∙ (way.of_node.ensures.value ∙ ap (λ it. S it.now) same)
+      ] in
+    (omega (known.refs-test.is, known.index.is),
+     known.push-2.ensures.value ∙ (ap (λ l. l ++ [ one ]) now ∙ (append_assoc known.args.refs.old (map S (take index X)) [ one ]
+       ∙ ap (λ l. known.args.refs.old ++ l) (ap (λ w. map S (take index X) ++ [ w ]) one-is
+         ∙ (sym (map-append S (take index X) [ input.now ])
+         ∙ ap (map S) (sym (took X index input.now (map-at (λ it. it.now) inputs index input at)) ∙ ap (λ n. take n X) next))))))
+
+pub range-refer-returns {𝓁} : range-refer-returns-goal {𝓁}
+range-refer-returns known ends spans-is up =
+    let (few, now) = known.refs.invariant in
+    let (few-too, size, all) = known.inputs.invariant in
+    let parts = cut known.args.encoded.now 0 ends in
+    let S = stored_for keccak in
+    let count : length parts ≡ known.count.result = cut-length known.args.encoded.now 0 ends ∙ omega (ap length spans-is, known.len.ensures.value, known.count.is) in
+    let whole : map (λ it. it.now) known.inputs.inputs ≡ parts = all ends spans-is up ∙ take_of_length-le parts (omega (count, known.inputs-test.is)) in
+    known.end-refs ∙ (now ∙ ap (λ l. known.args.refs.old ++ map S l) (ap (take known.refs.index) whole ∙ take_of_length-le parts (omega (count, known.refs-test.is))))
+
+pub range-hash_leaves-loop-start-preserved {𝓁} : range-hash_leaves-loop-start-preserved-goal {𝓁}
+range-hash_leaves-loop-start-preserved known =
+    let (few, now) = known.loop-start.invariant in
+    let leaves = known.args.leaves.now in
+    let start = known.loop-start.start in
+    let stop = known.if-sub-lt256.stop in
+    let H = hung (pairs leaves) known.args.hang.now in
+    let S = stored_for keccak in
+    let sides : (start ≤ stop) × (stop ≤ known.len-count.result) = elim known.if-sub-lt256.branch [
+        inl way ↦ (omega (way.stop-is, few), omega (way.stop-is))
+      | inr way ↦ (omega (way.stop-is, way.stop.is), omega (way.stop-is, way.stop.is, way.if-sub-lt256.is))
+      ] in
+    (sides.1, λ formed same.
+      let (ends, spans-is, up, size, parts) = known.encode_some.ensures.value formed sides.0 in
+      let encoded-is = known.as_slice.ensures.value in
+      let more = known.refer.ensures.value ends (known.as_slice-2.ensures.value ∙ spans-is) (subst (λ b. Rising 0 ends (length b)) (sym encoded-is) up) in
+      let sum : start + (stop - start) ≡ stop = omega (sides.0) in
+      more ∙ (ap (λ l. l ++ map S (cut known.as_slice.result.now 0 ends)) (now formed same)
+        ∙ (ap (λ l. map S (take start H) ++ map S l) (ap (λ b. cut b 0 ends) encoded-is ∙ parts)
+        ∙ (sym (map-append S (take start H) (take (stop - start) (drop start H)))
+        ∙ ap (map S) (sym (take-both start (stop - start) H) ∙ ap (λ n. take n H) sum)))))
+
+pub range-hash_leaves-returns {𝓁} : range-hash_leaves-returns-goal {𝓁}
+range-hash_leaves-returns known formed same =
+    let (few, now) = known.loop-start.invariant in
+    let leaves = known.args.leaves.now in
+    let J = pairs leaves in
+    let count = pairs-length leaves.keys (values leaves) (level leaves formed) in
+    let H = hung J known.args.hang.now in
+    let size = hung-length J known.args.hang.now (same ∙ sym count) in
+    known.end-refs ∙ (now formed same ∙ ap (map (stored_for keccak)) (take_of_length-le H (omega (size, count, known.loop-start-test.is, known.len-count.ensures.value))))
+
+pub range-impl-Verifier-extended-returns {𝓁} : range-impl-Verifier-extended-returns-goal {𝓁}
+range-impl-Verifier-extended-returns known =
+    let key = known.args.key.now in
+    let held = embedded known.args.child.now in
+    let (short, lowered) = low-between key known.checked_subslice.result.now known.args.from known.args.to known.ranges.key-length (each_byte key known.ranges.key-items)
+        (known.checked_subslice.ensures.picks ∙ ap (λ p. drop known.args.from (take known.args.to p)) known.nibbles-path.ensures.value) in
+    known.of_node.ensures.value ∙ ap (stored_for keccak) (known.as_slice.ensures.value ∙ (known.encode_extension.ensures.value short
+      ∙ (ap (λ l. l ++ extension (low known.checked_subslice.result.now) held) known.clear.ensures.empties ∙ ap (λ p. extension p held) lowered)))
+
+pub range-impl-Verifier-build-returns-then-sub-eq1 {𝓁} : range-impl-Verifier-build-returns-then-sub-eq1-goal {𝓁}
+range-impl-Verifier-build-returns-then-sub-eq1 known formed climb less ready =
+    let refs = known.args.self.old.refs in
+    let first = known.args.first in
+    single-ready (pairs known.args.leaves.now) known.args.self.old.fork refs first known.args.end known.args.depth known.element-value.value ready less known.if-sub-eq1.is
+      (at-ref refs first known.element-value.value (ap (λ l. get_elem? l first) (sym known.deref.ensures.value) ∙ known.element-value.is))
+
+-- The keys of a reply are 32 bytes each, by their type.
+Bytes32 : (keys : List Bytes) → Type 0
+Bytes32 keys = (i : ℕ) (key : Bytes) → get_elem? keys i ≡ Some key → (length key ≡ 32) × all_bytes key
+
+row : (leaves : Leaves) → Formed leaves → Climb 0 leaves.keys → Bytes32 leaves.keys → Row (pairs leaves)
+unfolding Bytes32
+row leaves formed climb each = row-of 0 leaves.keys (values leaves) (level leaves formed) (wide-keys leaves.keys each) climb
+
+parted : (leaves : Leaves) (first end fork : ℕ) (a b : Bytes) → Formed leaves → get_elem? leaves.keys first ≡ Some a → get_elem? leaves.keys (end - 1) ≡ Some b
+    → fork ≡ common_prefix (unpack a) (unpack b) → fork ≡ common_prefix (path_at (pairs leaves) first) (path_at (pairs leaves) (end - 1))
+parted leaves first end fork a b formed one two is =
+    let same = level leaves formed in
+    is ∙ (ap (λ p. common_prefix p (unpack b)) (sym (path-is leaves.keys (values leaves) first a same one))
+      ∙ ap (common_prefix (path_at (pairs leaves) first)) (sym (path-is leaves.keys (values leaves) (end - 1) b same two)))
+
+pub range-impl-Verifier-build-groups-preserved {𝓁} : range-impl-Verifier-build-groups-preserved-goal {𝓁}
+unfolding Bytes32
+range-impl-Verifier-build-groups-preserved known =
+    let (low, inside, refs-is, fork-is, now) = known.groups.invariant in
+    let leaves = known.args.leaves.now in
+    let J = pairs leaves in
+    let first = known.args.first in
+    let end = known.args.end in
+    let at = known.groups.at in
+    let stop = known.group_end-stop.result in
+    let depth = known.shared-fork.result in
+    let fork = known.args.self.old.fork in
+    let refs = known.args.self.old.refs in
+    let less = known.groups-test.is in
+    let ahead = known.group_end-stop.ensures.inside less in
+    let keeps = known.build-children.ensures.keeps in
+    let slice-is : known.as_slice.result.now ≡ fork = known.as_slice.ensures.value ∙ fork-is in
+    let one : get_elem? leaves.keys first ≡ Some known.element-value.value = ap (λ l. get_elem? l first) (sym known.deref-2.ensures.value) ∙ known.element-value.is in
+    let two : get_elem? leaves.keys (end - 1) ≡ Some known.element-value-2.value = ap (λ l. get_elem? l (end - 1)) (sym known.deref-3.ensures.value) ∙ known.element-value-2.is in
+    let here : get_elem? leaves.keys at ≡ Some known.element-value-3.value = ap (λ l. get_elem? l at) (sym known.deref-4.ensures.value) ∙ known.element-value-3.is in
+    (omega (low, ahead), ahead.1, keeps.0 ∙ refs-is, keeps.1 ∙ fork-is, λ formed climb some ready.
+      let rows = row leaves formed climb (λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1)) in
+      let depth-is = parted leaves first end depth known.element-value.value known.element-value-2.value formed one two known.shared-fork.ensures.value in
+      let step : suc depth ≡ depth + 1 = omega in
+      let shallow : depth < 64 = omega only (depth-is, cp-less J first (end - 1) rows (omega some) (omega (some, ready.inside))) in
+      let nib : known.position.result ≡ get_or (path_at J at) depth 16 =
+          known.position.is ∙ (sym (at-or (unpack known.element-value-3.value) depth known.nibble.result 16 (known.nibble.ensures.value shallow))
+            ∙ ap (λ p. get_or p depth 16) (sym (path-is leaves.keys (values leaves) at known.element-value-3.value (level leaves formed) here))) in
+      going-next J fork refs first end known.args.depth depth at stop known.position.result known.groups.children known.build-children.result
+        rows ready some depth-is (now formed climb some ready) low ahead.0 ahead.1 nib
+        (λ j above under. subst (λ l. depth < get_or l (j - 1) 0) slice-is (known.group_end-stop.ensures.deep less j above under))
+        (λ more. subst (λ l. get_or l (stop - 1) 0 ≤ depth) slice-is (known.group_end-stop.ensures.parts more))
+        (λ below.
+          known.build-children.ensures.value formed climb ahead.0
+            (subst (λ l. Ready J l known.groups.self.refs at stop (depth + 1)) (sym fork-is)
+              (subst (λ l. Ready J fork l at stop (depth + 1)) (sym refs-is) (subst (Ready J fork refs at stop) step below)))
+          ∙ ap (λ n. stored_for keccak (node keccak (run J at stop) n)) (sym step)))
+
+pub range-impl-Verifier-build-returns {𝓁} : range-impl-Verifier-build-returns-goal {𝓁}
+unfolding Bytes32
+range-impl-Verifier-build-returns known formed climb less ready =
+    let (low, inside, refs-is, fork-is, now) = known.groups.invariant in
+    let leaves = known.args.leaves.now in
+    let J = pairs leaves in
+    let first = known.args.first in
+    let end = known.args.end in
+    let depth = known.shared-fork.result in
+    let above = known.args.depth in
+    let some : first + 1 < end = omega (less, known.if-sub-eq1.is) in
+    let one : get_elem? leaves.keys first ≡ Some known.element-value.value = ap (λ l. get_elem? l first) (sym known.deref-2.ensures.value) ∙ known.element-value.is in
+    let two : get_elem? leaves.keys (end - 1) ≡ Some known.element-value-2.value = ap (λ l. get_elem? l (end - 1)) (sym known.deref-3.ensures.value) ∙ known.element-value-2.is in
+    let rows = row leaves formed climb (λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1)) in
+    let depth-is = parted leaves first end depth known.element-value.value known.element-value-2.value formed one two known.shared-fork.ensures.value in
+    going-done J known.args.self.old.fork known.args.self.old.refs first end above depth known.groups.at known.groups.children known.joined-branch.result known.if-fork-depth.node
+      (unpack known.element-value.value) rows ready some depth-is (now formed climb some ready) (omega (inside, known.groups-test.is))
+      (sym (path-is leaves.keys (values leaves) first known.element-value.value (level leaves formed) one)) known.joined-branch.ensures.value
+      (elim known.if-fork-depth.branch [
+          inl way ↦
+            let same = some-injective _ _ (sym (ap (λ l. get_elem? l first) (sym way.deref-then-fork-depth.ensures.value) ∙ way.element-value-3.is) ∙ one) in
+            inl (way.if-fork-depth.is, way.node-is ∙ (way.extended-node.ensures.value
+              ∙ ap (λ k. stored_for keccak (extension (take (depth - above) (drop above (unpack k))) (embedded known.joined-branch.result))) same))
+        | inr way ↦ inr (way.if-fork-depth.is, way.node-is)
+        ])
+
+pub range-impl-Verifier-subtree-returns {𝓁} : range-impl-Verifier-subtree-returns-goal {𝓁}
+unfolding Bytes32
+range-impl-Verifier-subtree-returns known out formed small is =
+    let leaves = known.args.leaves.now in
+    let J = pairs leaves in
+    let depth = known.args.depth in
+    let count = known.len-count.result in
+    let count-is = known.len-count.ensures.value in
+    let (climb, filled) = known.check_order.ensures.sound formed known.in_ok-check_order.is in
+    let same = level leaves formed in
+    let size = pairs-length leaves.keys (values leaves) same in
+    let all : count ≡ length J = count-is ∙ sym size in
+    let rows = row leaves formed climb (λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1)) in
+    let out-is : out ≡ known.build.result = grind only is in
+    let hangs = known.borrow-hangs.new in
+    let clear = known.clear.ensures.empties in
+    let byte : depth % 2 ^ 8 ≡ depth = mod-eq_of_lt (omega small) in
+    let hangs-size : length hangs ≡ length leaves.keys = known.hangs.ensures.size omega ∙ omega (ap length clear, count-is) in
+    let finished = known.finish.ensures.value formed hangs-size in
+    let close : 0 < length J → depth ≤ common_prefix (path_at J 0) (path_at J (length J - 1)) = λ some. elim known.not-then-count-gt1.branch [
+        inl way ↦
+          let last : length J - 1 ≡ 0 = omega (way.if-count-gt1.is, all) in
+          subst (λ n. depth ≤ common_prefix (path_at J 0) (path_at J n)) (sym last) (omega only (small, cp_self (path_at J 0), rows.long 0 some))
+      | inr way ↦
+          let one : get_elem? leaves.keys 0 ≡ Some way.element-value.value = ap (λ l. get_elem? l 0) (sym way.deref.ensures.value) ∙ way.element-value.is in
+          let two : get_elem? leaves.keys (count - 1) ≡ Some way.element-value-2.value = ap (λ l. get_elem? l (count - 1)) (sym way.deref-then-count-gt1.ensures.value) ∙ way.element-value-2.is in
+          let shared = parted leaves 0 count way.shared.result way.element-value.value way.element-value-2.value formed one two way.shared.ensures.value in
+          subst (λ n. depth ≤ common_prefix (path_at J 0) (path_at J (n - 1))) all (omega only (shared, way.if-shared-depth.is))
+      ] in
+    let each : (i : ℕ) → i < length J → get_elem? hangs i ≡ Some (hang known.borrow-forks.new 0 (length J) depth i) = λ i inside.
+        let place : length known.borrow-clear.new + (i - 0) ≡ i = omega (ap length clear) in
+        ap (get_elem? hangs) (sym place) ∙ (known.hangs.ensures.each i omega (omega (inside, all))
+          ∙ (ap (λ f. Some (hang f 0 count (depth % 2 ^ 8) i)) known.as_slice.ensures.value
+          ∙ (ap (λ n. Some (hang known.borrow-forks.new 0 n (depth % 2 ^ 8) i)) all ∙ ap (λ d. Some (hang known.borrow-forks.new 0 (length J) d i)) byte))) in
+    let ready = ready-first J known.borrow-forks.new hangs known.borrow-finish.new.refs depth (known.forks.ensures.value formed) (hangs-size ∙ sym size) each finished.0 close in
+    (climb, filled, (λ none. out-is ∙ known.build.ensures.none (all ∙ ap length none)), λ some.
+      let more : 0 < count = subst (λ n. 0 < n) (sym all) (some-long J some) in
+      let whole : run J 0 count ≡ J = take_of_length-le J (omega all) in
+      out-is ∙ (known.build.ensures.value formed climb more
+        (subst (λ l. Ready J l known.borrow-finish.new.refs 0 count depth) (sym finished.1) (subst (λ n. Ready J known.borrow-forks.new known.borrow-finish.new.refs 0 n depth) (sym all) ready))
+        ∙ ap (λ M. stored_for keccak (node keccak M depth)) whole))
+  where
+    some-long : (M : List Pair) → M ≢ [] → 0 < length M
+    some-long [] some = absurd (some refl)
+    some-long (p ∷ M) some = omega

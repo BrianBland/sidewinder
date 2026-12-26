@@ -1,0 +1,208 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some, take_next
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use all_bytes
+from Rattle.snap.specs.Leaves use Formed, Rising, cut, last_end, values
+from Rattle.snap.specs.Lemmas.Keys use Small, unpack-length, unpack-small
+from Rattle.snap.specs.Lemmas.Leaves use cut-add, cut-at, cut-length, last-high, last-snoc, last-take, rising-snoc
+from Rattle.snap.specs.Lemmas.Rows use Wide, low-same, pairs-length, path-is, small-drop, small-take, take-both, value-is
+from Rattle.snap.specs.Ranges use Forks, hung, pairs, pairs_of, path_at, value_of
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves
+from Rattle.trie.specs use Pair, common_prefix, leaf, low, stored_for, unpack
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
+from RattleGenerated.Prelude use List, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop-take, get_elem?, get_or, length-append, length-drop, length-set, length-take, set, take_of_length-le
+from std.List use append-nil, append_assoc, map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub map-append : {A B : Type 0} (f : A → B) (xs ys : List A) → map f (xs ++ ys) ≡ map f xs ++ map f ys
+map-append f [] ys = refl
+map-append f (x ∷ xs) ys = ap (λ l. f x ∷ l) (map-append f xs ys)
+
+pub map-length : {A B : Type 0} (f : A → B) (xs : List A) → length (map f xs) ≡ length xs
+map-length f [] = refl
+map-length f (x ∷ xs) = ap suc (map-length f xs)
+
+pub map-at : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → get_elem? (map f xs) i ≡ Some (f x)
+map-at f [] i x at = absurd (grind only at)
+map-at f (y ∷ xs) zero x at = ap (λ z. Some (f z)) (some-injective _ _ at)
+map-at f (y ∷ xs) (suc i) x at = map-at f xs i x at
+
+pub front-at : {A : Type 0} (xs ys : List A) (i : ℕ) → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+front-at [] ys i less = absurd (omega less)
+front-at (x ∷ xs) ys zero less = refl
+front-at (x ∷ xs) ys (suc i) less = front-at xs ys i (omega less)
+
+pub back-at : {A : Type 0} (xs : List A) (x : A) (i : ℕ) → i ≡ length xs → get_elem? (xs ++ [ x ]) i ≡ Some x
+back-at [] x zero is = refl
+back-at [] x (suc i) is = absurd (omega is)
+back-at (y ∷ xs) x zero is = absurd (omega is)
+back-at (y ∷ xs) x (suc i) is = back-at xs x i (omega is)
+
+pub front-or : (xs ys : List ℕ) (i : ℕ) → i < length xs → get_or (xs ++ ys) i 0 ≡ get_or xs i 0
+front-or [] ys i less = absurd (omega less)
+front-or (x ∷ xs) ys zero less = refl
+front-or (x ∷ xs) ys (suc i) less = front-or xs ys i (omega less)
+
+pub back-or : (xs : List ℕ) (x i : ℕ) → i ≡ length xs → get_or (xs ++ [ x ]) i 0 ≡ x
+back-or [] x zero is = refl
+back-or [] x (suc i) is = absurd (omega is)
+back-or (y ∷ xs) x zero is = absurd (omega is)
+back-or (y ∷ xs) x (suc i) is = back-or xs x i (omega is)
+
+pub at-or : (xs : List ℕ) (i x d : ℕ) → get_elem? xs i ≡ Some x → get_or xs i d ≡ x
+at-or [] i x d at = absurd (grind only at)
+at-or (y ∷ xs) zero x d at = some-injective _ _ at
+at-or (y ∷ xs) (suc i) x d at = at-or xs i x d at
+
+pub at-ref : (xs : List Bytes) (i : ℕ) (x : Bytes) → get_elem? xs i ≡ Some x → get_or xs i [] ≡ x
+at-ref [] i x at = absurd (grind only at)
+at-ref (y ∷ xs) zero x at = some-injective _ _ at
+at-ref (y ∷ xs) (suc i) x at = at-ref xs i x at
+
+take-set : (xs : List ℕ) (i x : ℕ) → i < length xs → take (suc i) (set xs i x) ≡ take i xs ++ [ x ]
+take-set [] i x less = absurd (omega less)
+take-set (y ∷ xs) zero x less = refl
+take-set (y ∷ xs) (suc i) x less = ap (λ l. y ∷ l) (take-set xs i x (omega less))
+
+unpack-snoc : (xs : List ℕ) (b : ℕ) → unpack (xs ++ [ b ]) ≡ (unpack xs ++ [ b / 16 ]) ++ [ b % 16 ]
+unpack-snoc [] b = refl
+unpack-snoc (x ∷ xs) b = ap (λ l. x / 16 ∷ x % 16 ∷ l) (unpack-snoc xs b)
+
+pub took : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → take (suc i) xs ≡ take i xs ++ [ x ]
+took xs i x at = ap (λ n. take n xs) (let is : suc i ≡ i + 1 = omega in is) ∙ take_next xs i at
+
+-- The code writes the two nibbles of one byte.
+pub unpack-step : (out key : List ℕ) (i b : ℕ) → length out ≡ 64 → i < 32 → take (2 * i) out ≡ unpack (take i key) → get_elem? key i ≡ Some b
+    → take (2 * suc i) (set (set out (i * 2) (b / 16)) (i * 2 + 1) (b % 16)) ≡ unpack (take (suc i) key)
+unpack-step out key i b size less now at =
+    let one = set out (i * 2) (b / 16) in
+    let place : 2 * suc i ≡ suc (i * 2 + 1) = omega in
+    let turn : i * 2 + 1 ≡ suc (i * 2) = omega in
+    let twice : i * 2 ≡ 2 * i = omega in
+    let high : take (i * 2 + 1) one ≡ take (2 * i) out ++ [ b / 16 ] =
+        ap (λ n. take n one) turn ∙ (take-set out (i * 2) (b / 16) (omega (less, size)) ∙ ap (λ n. take n out ++ [ b / 16 ]) twice) in
+    ap (λ n. take n (set one (i * 2 + 1) (b % 16))) place
+    ∙ (take-set one (i * 2 + 1) (b % 16) (omega (less, size, length-set out (i * 2) (b / 16)))
+    ∙ (ap (λ l. l ++ [ b % 16 ]) (high ∙ ap (λ l. l ++ [ b / 16 ]) now)
+    ∙ (sym (unpack-snoc (take i key) b) ∙ ap unpack (sym (took key i b at)))))
+
+pub level : (leaves : Leaves) → Formed leaves → length leaves.keys ≡ length (values leaves)
+level leaves formed = omega (formed.0.0, cut-length leaves.bytes 0 leaves.ends)
+
+pub wide-keys : (keys : List Bytes) → ((i : ℕ) (key : Bytes) → get_elem? keys i ≡ Some key → (length key ≡ 32) × all_bytes key) → Wide keys
+wide-keys [] each = tt
+wide-keys (key ∷ keys) each = (each 0 key refl, wide-keys keys (λ i. each (suc i)))
+
+-- What `forks` has written down before the leaf `at`.
+abbrev pub Known : (J : List Pair) (fork : List ℕ) (at : ℕ) → Type 0
+Known J fork at = (i : ℕ) → i < at → i + 1 < length J → get_or fork i 0 ≡ common_prefix (path_at J i) (path_at J (i + 1))
+
+pub known-next : (J : List Pair) (fork : List ℕ) (at next : ℕ) → length fork ≡ at → Known J fork at
+    → (at + 1 < length J → next ≡ common_prefix (path_at J at) (path_at J (at + 1))) → Known J (fork ++ [ next ]) (suc at)
+known-next J fork at next size old new i less inside =
+    let cases : (i < at) ⊎ (i ≡ at) = omega less in
+    elim cases [
+        inl low ↦ front-or fork [ next ] i (omega (low, size)) ∙ old i low inside
+      | inr is ↦
+          let here : at + 1 < length J = omega (is, inside) in
+          back-or fork next i (omega (is, size)) ∙ (new here ∙ ap (λ k. common_prefix (path_at J k) (path_at J (k + 1))) (sym is))
+      ]
+
+pub share-small : (a b : Bytes) (n next : ℕ) → length a ≡ 32 → n ≡ common_prefix (unpack a) (unpack b) → next ≡ n % 2 ^ 8 → next ≡ n
+share-small a b n next size is next-is = omega (size, is, next-is, unpack-length a, common_prefix_le (unpack a) (unpack b))
+
+pub hung-length : (J : List Pair) (hangs : List ℕ) → length hangs ≡ length J → length (hung J hangs) ≡ length J
+hung-length [] hangs same = refl
+hung-length (p ∷ J) [] same = absurd (omega same)
+hung-length (p ∷ J) (x ∷ hangs) same = ap suc (hung-length J hangs (omega same))
+
+hung-is : (J : List Pair) (hangs : List ℕ) (i h : ℕ) → i < length J → get_elem? hangs i ≡ Some h
+    → get_elem? (hung J hangs) i ≡ Some (leaf (drop h (path_at J i)) (value_of J i))
+hung-is [] hangs i h less at = absurd (omega less)
+hung-is (p ∷ J) [] i h less at = absurd (grind only at)
+hung-is (p ∷ J) (x ∷ hangs) zero h less at = ap (λ n. Some (leaf (drop n p.0) p.1)) (some-injective _ _ at)
+hung-is (p ∷ J) (x ∷ hangs) (suc i) h less at = hung-is J hangs i h (omega less) at
+
+drop-at : {A : Type 0} (xs : List A) (start i : ℕ) (x : A) → start ≤ i → get_elem? xs i ≡ Some x → get_elem? (drop start xs) (i - start) ≡ Some x
+drop-at xs zero i x low at = ap (get_elem? xs) (let is : i - 0 ≡ i = omega in is) ∙ at
+drop-at [] (suc start) i x low at = absurd (grind only at)
+drop-at (y ∷ xs) (suc start) zero x low at = absurd (omega low)
+drop-at (y ∷ xs) (suc start) (suc i) x low at = ap (get_elem? (drop start xs)) (let is : suc i - suc start ≡ i - start = omega in is) ∙ drop-at xs start i x (omega low) at
+
+pub grow-part : {A : Type 0} (xs : List A) (start i : ℕ) (x : A) → start ≤ i → get_elem? xs i ≡ Some x
+    → take (suc i - start) (drop start xs) ≡ take (i - start) (drop start xs) ++ [ x ]
+grow-part xs start i x low at =
+    let step : suc i - start ≡ suc (i - start) = omega low in
+    ap (λ n. take n (drop start xs)) step ∙ took (drop start xs) (i - start) x (drop-at xs start i x low at)
+
+pub low-drop : (key part : Bytes) (from : ℕ) → length key ≡ 32 → all_bytes key → part ≡ drop from (unpack key) → (length part < 110) × (low part ≡ drop from (unpack key))
+low-drop key part from size each is =
+    (omega (ap length is, length-drop from (unpack key), unpack-length key, size),
+     ap low is ∙ low-same (drop from (unpack key)) (small-drop from (unpack key) (unpack-small key each)))
+
+pub low-between : (key part : Bytes) (from to : ℕ) → length key ≡ 32 → all_bytes key → part ≡ drop from (take to (unpack key))
+    → (length part < 110) × (low part ≡ take (to - from) (drop from (unpack key)))
+low-between key part from to size each is =
+    let turned = is ∙ drop-take from to (unpack key) in
+    let whole = drop from (unpack key) in
+    (omega (ap length turned, length-take (to - from) whole, length-drop from (unpack key), unpack-length key, size),
+     ap low turned ∙ low-same (take (to - from) whole) (small-take (to - from) whole (small-drop from (unpack key) (unpack-small key each))))
+
+-- The leaves from `start` up to `at` lie encoded one after another, and `spans` says where each ends.
+abbrev pub Written : (H : List Bytes) (encoded spans : List ℕ) (start at : ℕ) → Type 0
+Written H encoded spans start at =
+    (ends : List ℕ) × (spans ≡ 0 ∷ ends) × Rising 0 ends (length encoded) × (length ends ≡ at - start)
+      × (cut encoded 0 ends ≡ take (at - start) (drop start H)) × (last_end 0 ends ≡ length encoded)
+
+pub written-next : (leaves : Leaves) (hangs encoded spans grown : List ℕ) (start at h : ℕ) (key value part : Bytes) → Formed leaves → start ≤ at
+    → Written (hung (pairs leaves) hangs) encoded spans start at
+    → get_elem? leaves.keys at ≡ Some key → get_elem? (values leaves) at ≡ Some value → get_elem? hangs at ≡ Some h
+    → length key ≡ 32 → all_bytes key → part ≡ drop h (unpack key)
+    → (length part < 110 → grown ≡ encoded ++ leaf (low part) value)
+    → Written (hung (pairs leaves) hangs) grown (spans ++ [ length grown ]) start (suc at)
+written-next leaves hangs encoded spans grown start at h key value part formed low (ends, spans-is, up, size, parts, last) key-at value-at hang-at key-size key-bytes part-is wrote =
+    let J = pairs leaves in
+    let H = hung J hangs in
+    let same = level leaves formed in
+    let (short, lowered) = low-drop key part h key-size key-bytes part-is in
+    let one = leaf (drop h (unpack key)) value in
+    let is : grown ≡ encoded ++ one = wrote short ∙ ap (λ p. encoded ++ leaf p value) lowered in
+    let e = length grown in
+    let e-is : e ≡ length encoded + length one = ap length is ∙ length-append encoded one in
+    let inside : at < length J = subst (λ n. at < n) (sym (pairs-length leaves.keys (values leaves) same)) (some-less leaves.keys at key key-at) in
+    let here : get_elem? H at ≡ Some one = hung-is J hangs at h inside hang-at
+        ∙ (ap (λ p. Some (leaf (drop h p) (value_of J at))) (path-is leaves.keys (values leaves) at key same key-at)
+        ∙ ap (λ v. Some (leaf (drop h (unpack key)) v)) (value-is leaves.keys (values leaves) at value same value-at)) in
+    let more : length encoded ≤ e = omega e-is in
+    (ends ++ [ e ], ap (λ l. l ++ [ e ]) spans-is, rising-snoc 0 ends (length encoded) e (length grown) up more omega, omega (length-append ends [ e ], size, low),
+     ap (λ b. cut b 0 (ends ++ [ e ])) is ∙ (cut-add encoded one ends e up last e-is ∙ (ap (λ l. l ++ [ one ]) parts ∙ sym (grow-part H start at one low here))),
+     last-snoc 0 ends e)
+  where
+    some-less : (xs : List Bytes) (i : ℕ) (x : Bytes) → get_elem? xs i ≡ Some x → i < length xs
+    some-less [] i x found = absurd (grind only found)
+    some-less (y ∷ xs) zero x found = omega
+    some-less (y ∷ xs) (suc i) x found = omega (some-less xs i x found)
+
+-- The entry `i` is what lies between two of the spans.
+pub span-cut : (encoded ends : List ℕ) (i s e : ℕ) → get_elem? (0 ∷ ends) i ≡ Some s → get_elem? (0 ∷ ends) (i + 1) ≡ Some e
+    → get_elem? (cut encoded 0 ends) i ≡ Some (drop s (take e encoded))
+span-cut encoded ends i s e first second =
+    let step : i + 1 ≡ suc i = omega in
+    let next : get_elem? ends i ≡ Some e = ap (get_elem? (0 ∷ ends)) (sym step) ∙ second in
+    let from : last_end 0 (take i ends) ≡ s = start-of ends i s first in
+    cut-at encoded 0 ends i e next ∙ (ap (λ n. Some (take (e - n) (drop n encoded))) from ∙ ap Some (sym (drop-take s e encoded)))
+  where
+    start-of : (ends : List ℕ) (i s : ℕ) → get_elem? (0 ∷ ends) i ≡ Some s → last_end 0 (take i ends) ≡ s
+    start-of ends zero s at = some-injective _ _ at
+    start-of ends (suc i) s at = last-take 0 ends i s at
+
+pub mapped-at : {A B : Type 0} (f : A → B) (xs : List A) (more : List B) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → get_elem? (map f xs ++ more) i ≡ Some (f x)
+mapped-at f [] more i x at = absurd (grind only at)
+mapped-at f (y ∷ xs) more zero x at = ap (λ z. Some (f z)) (some-injective _ _ at)
+mapped-at f (y ∷ xs) more (suc i) x at = mapped-at f xs more i x at
+
+pub stored-long : (c : Bytes) → 32 ≤ length c → stored_for keccak c ≡ keccak c
+stored-long c long = let is : ltb (length c) 32 ≡ false = grind only long in ap (λ b. cond b c (keccak c)) is

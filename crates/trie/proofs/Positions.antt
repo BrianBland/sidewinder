@@ -10,7 +10,7 @@ from Rattle.trie.specs.Trie use Apart, Mem, Pair, trie_root
 from Rattle.trie.specs.Root use before
 from Rattle.trie.specs.Ordered use Listed, by_key, index_key, pick, taken, visit
 from Rattle.trie.crate.proofs.Order use before_short, taken_all, visits_ascend
-from Rattle.trie.crate.proofs.Prefix use cp_self
+from Rattle.trie.specs.Lemmas.Prefix use cp_self
 from Rattle.trie.crate.proofs.Sets use Same, trie_same
 from Rattle.trie.crate.proofs.Reads use false_or_true
 

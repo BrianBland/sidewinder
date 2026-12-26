@@ -10,8 +10,8 @@ from Rattle.trie.specs.Nodes use branch, extension, leaf, no_reference, referenc
 from Rattle.trie.specs.Paths use common_prefix
 from Rattle.trie.specs.Trie use
     Apart, Mem, Pair, c, longest, n_of, shared_with, sixteen, trie_root, under, value_at
-from Rattle.trie.crate.proofs.Trie use common_prefix_le, shared_with_le, sixteen_same
-from Rattle.trie.crate.proofs.Prefix use cp_self, cp_step, cp_sym, cp_take, cp_tri
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le, shared_with_le, sixteen_same
+from Rattle.trie.specs.Lemmas.Prefix use cp_self, cp_step, cp_sym, cp_take, cp_tri
 from Rattle.trie.crate.proofs.Paths use common_prefix_whole
 from Rattle.trie.crate.proofs.Reads use false_or_true
 

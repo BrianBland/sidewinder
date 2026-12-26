@@ -15,18 +15,18 @@ positive-of : (a m : ℕ) → a < m → 0 < m
 positive-of a m low = omega
 
 -- The number that nibbles say, the first one the highest.
-abbrev hexed : List ℕ → ℕ
+abbrev pub hexed : List ℕ → ℕ
 hexed [] = 0
 hexed (x ∷ xs) = x * 2 ^ (4 * length xs) + hexed xs
 
-abbrev Small : List ℕ → Type 0
+abbrev pub Small : List ℕ → Type 0
 Small [] = ⊤
 Small (x ∷ xs) = (x < 16) × Small xs
 
 wide : (n : ℕ) → 2 ^ (4 * suc n) ≡ 16 * 2 ^ (4 * n)
 wide n = let split : 4 * suc n ≡ 4 + 4 * n = omega in ap (λ k. 2 ^ k) split ∙ pow-add 2 4 (4 * n)
 
-hexed-below : (xs : List ℕ) → Small xs → hexed xs < 2 ^ (4 * length xs)
+pub hexed-below : (xs : List ℕ) → Small xs → hexed xs < 2 ^ (4 * length xs)
 hexed-below [] _ = omega
 hexed-below (x ∷ xs) (small, rest) =
     let below = hexed-below xs rest in
@@ -34,7 +34,7 @@ hexed-below (x ∷ xs) (small, rest) =
     let most : x * 2 ^ (4 * length xs) ≤ 15 * 2 ^ (4 * length xs) = mul-le-mul_right (2 ^ (4 * length xs)) omega in
     omega only (below, step, most)
 
-unpack-small : (bytes : List ℕ) → all_bytes bytes → Small (unpack bytes)
+pub unpack-small : (bytes : List ℕ) → all_bytes bytes → Small (unpack bytes)
 unpack-small [] _ = tt
 unpack-small (b ∷ rest) (small, each) = (omega, (omega, unpack-small rest each))
 
@@ -66,7 +66,7 @@ digit-low x a m low =
     let turned : x * m + a ≡ a + x * m = omega in
     ap (λ n. n % m) turned ∙ (add-mul-mod_self_right a x m ∙ mod-eq_of_lt low)
 
-hexed-unpack : (bytes : List ℕ) → hexed (unpack bytes) ≡ of_big_endian bytes
+pub hexed-unpack : (bytes : List ℕ) → hexed (unpack bytes) ≡ of_big_endian bytes
 hexed-unpack [] = refl
 hexed-unpack (b ∷ rest) =
     let size : 4 * length (unpack rest) ≡ 8 * length rest = omega (unpack-length rest) in

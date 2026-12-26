@@ -1,0 +1,358 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use sequence
+from Rattle.snap.specs.Lemmas.Rows use
+    Row, cp-less, cp-narrow, cp-run, run-at, run-length, run-split, shared-least, shared-most, small-at, under-all, value-none
+from Rattle.snap.specs.Ranges use Forks, Ready, hang, hung, path_at, run, value_of
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.trie.specs use
+    Pair, all_embedded, branch, common_prefix, embedded, extension, leaf, n_of, no_reference, node, reference, shared_with, sixteen, stored_for, under, value_at
+from Rattle.trie.specs.Lemmas.Hash use keccak_sized
+from Rattle.trie.specs.Lemmas.Trie use sixteen_same
+from Rattle.trie.specs.Lemmas.Prefix use before_step, cp_get, node_branch_cons, node_ext_cons, node_leaf, under_append
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, max, refl, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, length-append, length-set, replicate, set
+from std.List use append-nil, append_assoc, map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a branch at `depth` holds for the nibble x.
+abbrev pub kid : (depth x : ℕ) → List Pair → List ℕ
+kid depth x M = n_of keccak (under depth x M) (node keccak (under depth x M) (suc depth))
+
+-- What a parent holds for a node is what it holds for the node's bytes.
+pub embed-is : (c : List ℕ) → 0 < length c → embedded (stored_for keccak c) ≡ reference keccak c
+embed-is c some = by (ltb (length c) 32) refl
+  where
+    by : (t : Bool) → ltb (length c) 32 ≡ t → embedded (stored_for keccak c) ≡ reference keccak c
+    by true short = grind only (short, some)
+    by false long = grind only (long, keccak_sized c)
+
+pub sequence-some : (x : List ℕ) → 0 < length (sequence x)
+sequence-some x = grind
+
+pub node-some : (M : List Pair) (i : ℕ) → M ≢ [] → 0 < length (node keccak M i)
+node-some [] i some = absurd (some refl)
+node-some (p ∷ []) i some = subst (λ b. 0 < length b) (sym (node_leaf keccak p.0 p.1 i)) (sequence-some _)
+node-some (p ∷ q ∷ rest) i some =
+    let cases : (i < shared_with p.0 (q ∷ rest)) ⊎ (shared_with p.0 (q ∷ rest) ≤ i) = omega in
+    elim cases [
+        inl low ↦ subst (λ b. 0 < length b) (sym (node_ext_cons keccak p q rest i low)) (sequence-some _)
+      | inr high ↦ subst (λ b. 0 < length b) (sym (node_branch_cons keccak p q rest i high)) (sequence-some _)
+      ]
+
+n_of-some : (M : List Pair) (c : List ℕ) → M ≢ [] → n_of keccak M c ≡ reference keccak c
+n_of-some [] c some = absurd (some refl)
+n_of-some (p ∷ M) c some = refl
+
+-- The children of the branch at `depth` when the leaves from `first` up to `at` are in place.
+pub record Grouped (J : List Pair) (depth first end at : ℕ) (children : List Bytes) : Type 0 where
+  pub size : length children ≡ 16
+  pub kids : (x : ℕ) → x < 16 → embedded (get_or children x []) ≡ kid depth x (run J first at)
+  pub later : at < end → (x : ℕ) → get_or (path_at J at) depth 16 ≤ x → under depth x (run J first at) ≡ []
+
+run-none : (J : List Pair) (a : ℕ) → run J a a ≡ []
+run-none J a = let is : a - a ≡ 0 = omega in ap (λ n. take n (drop a J)) is
+
+blank : (x : ℕ) → get_or {A = List ℕ} (replicate 16 []) x [] ≡ []
+unfolding replicate
+blank x = grind
+
+pub grouped-start : (J : List Pair) (depth first end : ℕ) (children : List Bytes) → children ≡ replicate 16 [] → Grouped J depth first end first children
+unfolding replicate
+grouped-start J depth first end children is = record {
+    size = ap length is;
+    kids = λ x less. ap embedded (ap (λ l. get_or l x []) is ∙ blank x) ∙ sym (ap (kid depth x) (run-none J first));
+    later = λ _ x _. ap (under depth x) (run-none J first);
+  }
+
+-- Forks deeper than `depth` between neighbours: they all have the same nibble there.
+pub nibs-same : (J : List Pair) (fork : List ℕ) (depth at stop : ℕ) → Row J → Forks J fork → at < stop → stop ≤ length J → depth < 64
+    → ((j : ℕ) → at < j → j < stop → depth < get_or fork (j - 1) 0)
+    → (j : ℕ) → at ≤ j → j < stop → suc depth ≤ common_prefix (path_at J at) (path_at J j)
+nibs-same J fork depth at stop row forks less inside shallow deep j low high =
+    let there : at + (j - at) ≡ j = omega in
+    subst (λ k. suc depth ≤ common_prefix (path_at J at) (path_at J k)) there
+      (cp-run J (suc depth) at (j - at) row (omega shallow) (omega (there, high, inside)) (λ i above under-it.
+        let one = deep (i + 1) (omega above) (omega (under-it, there, high)) in
+        let back : i + 1 - 1 ≡ i = omega in
+        let is = forks.1 i (omega (under-it, there, high, inside)) in
+        omega only (one, ap (λ k. get_or fork k 0) back, is)))
+
+-- The leaves from `at` up to `stop` go below the same nibble, and `one` is what stands for their node.
+pub grouped-step : (J : List Pair) (fork : List ℕ) (depth first end at stop nib : ℕ) (children : List Bytes) (one : Bytes)
+    → Row J → Forks J fork → Grouped J depth first end at children → first ≤ at → at < stop → stop ≤ end → end ≤ length J → depth < 64
+    → nib ≡ get_or (path_at J at) depth 16
+    → ((j : ℕ) → at < j → j < stop → depth < get_or fork (j - 1) 0)
+    → (stop < end → get_or fork (stop - 1) 0 ≡ depth)
+    → one ≡ stored_for keccak (node keccak (run J at stop) (suc depth))
+    → Grouped J depth first end stop (set children nib one)
+grouped-step J fork depth first end at stop nib children one row forks old low less high inside shallow nib-is deep edge one-is = record {
+    size = length-set children nib one ∙ old.size;
+    kids = λ x small. kids-at x small (eqb x nib) refl;
+    later = λ more x above. later-at more x above;
+  }
+  where
+    A : List Pair
+    A = run J first at
+    S : List Pair
+    S = run J at stop
+    whole : run J first stop ≡ A ++ S
+    whole = run-split J first at stop low (omega less)
+    size-S : length S ≡ stop - at
+    size-S = run-length J at stop (omega (high, inside))
+    near : (j : ℕ) → at ≤ j → j < stop → get_or (path_at J j) depth 16 ≡ nib
+    near j a b = cp_get (path_at J at) (path_at J j) depth (nibs-same J fork depth at stop row forks less (omega (high, inside)) shallow deep j a b) ∙ sym nib-is
+    each : (i : ℕ) → i < length S → get_or (path_at S i) depth 16 ≡ nib
+    each i small =
+        let few : i < stop - at = subst (λ n. i < n) size-S small in
+        ap (λ p. get_or p.0 depth 16) (run-at J at stop i few) ∙ near (at + i) omega (omega few)
+    nib-small : nib < 16
+    nib-small = subst (λ n. n < 16) (sym nib-is) (small-at (path_at J at) depth (row.small at (omega (less, high, inside))) (omega (row.long at (omega (less, high, inside)), shallow)))
+    some-S : S ≢ []
+    some-S = λ none. absurd (omega only (size-S, ap length none, less))
+    joined : (x : ℕ) → under depth x (run J first stop) ≡ under depth x A ++ under depth x S
+    joined x = ap (under depth x) whole ∙ under_append depth x A S
+    kids-at : (x : ℕ) → x < 16 → (t : Bool) → eqb x nib ≡ t → embedded (get_or (set children nib one) x []) ≡ kid depth x (run J first stop)
+    kids-at x small true same =
+        let is : x ≡ nib = grind only same in
+        let mine : under depth x S ≡ S = (under-all S depth x nib each).0 is in
+        let none : under depth x A ≡ [] = old.later (omega (less, high)) x (omega only (nib-is, is)) in
+        let all : under depth x (run J first stop) ≡ S = joined x ∙ (ap (λ l. l ++ under depth x S) none ∙ mine) in
+        ap (λ k. embedded (get_or (set children nib one) k [])) is
+        ∙ (ap embedded (get_or-set_same children nib one [] (omega (nib-small, old.size)) ∙ one-is)
+        ∙ (embed-is (node keccak S (suc depth)) (node-some S (suc depth) some-S)
+        ∙ (sym (n_of-some S (node keccak S (suc depth)) some-S)
+        ∙ ap (λ M. n_of keccak M (node keccak M (suc depth))) (sym all))))
+    kids-at x small false differ =
+        let not : x ≢ nib = λ is. absurd (grind only (differ, is)) in
+        let none : under depth x S ≡ [] = (under-all S depth x nib each).1 not in
+        let all : under depth x (run J first stop) ≡ under depth x A = joined x ∙ (ap (λ l. under depth x A ++ l) none ∙ append-nil (under depth x A)) in
+        ap embedded (get_or-set-ne children nib x one [] (λ is. not (sym is)))
+        ∙ (old.kids x small ∙ ap (λ M. n_of keccak M (node keccak M (suc depth))) (sym all))
+    later-at : stop < end → (x : ℕ) → get_or (path_at J stop) depth 16 ≤ x → under depth x (run J first stop) ≡ []
+    later-at more x above =
+        let back : stop - 1 + 1 ≡ stop = omega less in
+        let in-J : stop < length J = omega (more, inside) in
+        let cp : common_prefix (path_at J (stop - 1)) (path_at J stop) ≡ depth =
+            ap (λ k. common_prefix (path_at J (stop - 1)) (path_at J k)) (sym back) ∙ (sym (forks.1 (stop - 1) (omega (back, in-J))) ∙ edge more) in
+        let step = before_step (path_at J (stop - 1)) (path_at J stop) (row.rise (stop - 1) stop (omega less) in-J)
+            (omega (cp, row.long (stop - 1) (omega in-J), shallow)) in
+        let up : get_or (path_at J (stop - 1)) depth 16 < get_or (path_at J stop) depth 16 =
+            subst (λ n. get_or (path_at J (stop - 1)) n 16 < get_or (path_at J stop) n 16) cp step in
+        let last = near (stop - 1) (omega less) (omega less) in
+        let none-A : under depth x A ≡ [] = old.later (omega (less, high)) x (omega only (nib-is, last, up, above)) in
+        let none-S : under depth x S ≡ [] = (under-all S depth x nib each).1 (λ is. absurd (omega only (is, last, up, above))) in
+        joined x ∙ (ap (λ l. l ++ under depth x S) none-A ∙ none-S)
+
+abbrev strung : (f : List ℕ → List ℕ) → List Bytes → List ℕ
+strung f [] = []
+strung f (c ∷ cs) = f c ++ strung f cs
+
+strung-is : (cs : List Bytes) → all_embedded cs ≡ strung embedded cs
+strung-is [] = refl
+strung-is (c ∷ cs) = ap (λ l. embedded c ++ l) (strung-is cs)
+
+abbrev along : (f : List ℕ → List ℕ) → List ℕ → List Bytes → List ℕ
+along f done [] = done
+along f done (c ∷ cs) = along f (done ++ f c) cs
+
+strung-along : (f : List ℕ → List ℕ) (done : List ℕ) (cs : List Bytes) → done ++ strung f cs ≡ along f done cs
+strung-along f done [] = append-nil done
+strung-along f done (c ∷ cs) = sym (append_assoc done (f c) (strung f cs)) ∙ strung-along f (done ++ f c) cs
+
+strung-sixteen : (f : List ℕ → List ℕ) (cs : List Bytes) → length cs ≡ 16 → strung f cs ≡ sixteen (λ x. f (get_or cs x []))
+strung-sixteen f (a ∷ b ∷ c ∷ d ∷ e ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ n ∷ o ∷ p ∷ q ∷ []) same =
+    strung-along f (f a) (b ∷ c ∷ d ∷ e ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ n ∷ o ∷ p ∷ q ∷ [])
+strung-sixteen f cs same = absurd (omega same)
+
+all-sixteen : (cs : List Bytes) → length cs ≡ 16 → all_embedded cs ≡ sixteen (λ x. embedded (get_or cs x []))
+all-sixteen cs same = strung-is cs ∙ strung-sixteen embedded cs same
+
+-- How many nibbles all leaves from `first` up to `end` share is what the first and the last share.
+pub run-shares : (J : List Pair) (first end : ℕ) → Row J → first + 1 < end → end ≤ length J
+    → (p q : Pair) (rest : List Pair) → run J first end ≡ p ∷ q ∷ rest
+    → (p ≡ get_or J first ([], [])) × (shared_with p.0 (q ∷ rest) ≡ common_prefix (path_at J first) (path_at J (end - 1)))
+run-shares J first end row two inside p q rest is =
+    let size : length (q ∷ rest) ≡ end - first - 1 = omega (run-length J first end inside, ap length is) in
+    let head : p ≡ get_or J first ([], []) =
+        ap (λ l. get_or l 0 ([], [])) (sym is) ∙ (run-at J first end 0 (omega two) ∙ ap (λ k. get_or J k ([], [])) (let z : first + 0 ≡ first = omega in z)) in
+    let at : (i : ℕ) → i < length (q ∷ rest) → path_at (q ∷ rest) i ≡ path_at J (first + suc i) = λ i less.
+        ap (λ l. (get_or l (suc i) ([], [])).0) (sym is) ∙ ap (λ (pair : Pair). pair.0) (run-at J first end (suc i) (omega (less, size))) in
+    let d = common_prefix (path_at J first) (path_at J (end - 1)) in
+    let least : d ≤ shared_with p.0 (q ∷ rest) =
+        shared-least p.0 (q ∷ rest) d (omega (ap (λ (pair : Pair). length pair.0) head, row.long first (omega (two, inside)), cp-less J first (end - 1) row (omega two) (omega (two, inside))))
+          (λ i less. subst (λ k. d ≤ k) (sym (ap (λ (pair : Pair). common_prefix pair.0 (path_at (q ∷ rest) i)) head ∙ ap (common_prefix (path_at J first)) (at i less)))
+            (cp-narrow J first (first + suc i) (end - 1) row omega (omega (less, size)) (omega (two, inside))).0) in
+    let last : end - first - 2 < length (q ∷ rest) = omega (size, two) in
+    let there : first + suc (end - first - 2) ≡ end - 1 = omega two in
+    let most : shared_with p.0 (q ∷ rest) ≤ d =
+        subst (λ k. shared_with p.0 (q ∷ rest) ≤ k)
+          (ap (λ (pair : Pair). common_prefix pair.0 (path_at (q ∷ rest) (end - first - 2))) head ∙ ap (common_prefix (path_at J first)) (at (end - first - 2) last ∙ ap (path_at J) there))
+          (shared-most p.0 (q ∷ rest) (end - first - 2) last) in
+    (head, omega only (least, most))
+
+two-of : (M : List Pair) → 1 < length M → (p : Pair) × (q : Pair) × (rest : List Pair) × (M ≡ p ∷ q ∷ rest)
+two-of [] few = absurd (omega few)
+two-of (p ∷ []) few = absurd (omega few)
+two-of (p ∷ q ∷ rest) few = (p, q, rest, refl)
+
+-- The branch where the leaves part, once all its children are in place.
+pub node-parts : (J : List Pair) (first end depth : ℕ) (children : List Bytes) → Row J → first + 1 < end → end ≤ length J
+    → depth ≡ common_prefix (path_at J first) (path_at J (end - 1)) → Grouped J depth first end end children
+    → node keccak (run J first end) depth ≡ branch (all_embedded children) []
+node-parts J first end depth children row two inside depth-is done =
+    let M = run J first end in
+    let size = run-length J first end inside in
+    let (p, q, rest, is) = two-of M (omega (size, two)) in
+    let (head, shares) = run-shares J first end row two inside p q rest is in
+    let shallow : depth < 64 = omega only (depth-is, cp-less J first (end - 1) row (omega two) (omega (two, inside))) in
+    let none : value_at depth M ≡ [] = value-none M depth shallow (λ i less.
+        ap (λ (pair : Pair). length pair.0) (run-at J first end i (omega (less, size))) ∙ row.long (first + i) (omega (less, size, inside))) in
+    let kids : sixteen (λ x. kid depth x M) ≡ all_embedded children =
+        sixteen_same _ _ (λ x small. sym (done.kids x small)) ∙ sym (all-sixteen children done.size) in
+    let step : node keccak M depth ≡ branch (sixteen (λ x. kid depth x M)) (value_at depth M) =
+        subst (λ L. node keccak L depth ≡ branch (sixteen (λ x. kid depth x L)) (value_at depth L)) (sym is) (node_branch_cons keccak p q rest depth (omega only (shares, depth-is))) in
+    step ∙ (ap (λ k. branch k (value_at depth M)) kids ∙ ap (branch (all_embedded children)) none)
+
+-- Above that branch stands an extension with the nibbles on the way.
+pub node-above : (J : List Pair) (first end above depth : ℕ) → Row J → first + 1 < end → end ≤ length J
+    → depth ≡ common_prefix (path_at J first) (path_at J (end - 1)) → above < depth
+    → node keccak (run J first end) above ≡ extension (take (depth - above) (drop above (path_at J first))) (reference keccak (node keccak (run J first end) depth))
+node-above J first end above depth row two inside depth-is low =
+    let M = run J first end in
+    let (p, q, rest, is) = two-of M (omega (run-length J first end inside, two)) in
+    let (head, shares) = run-shares J first end row two inside p q rest is in
+    let s-is : shared_with p.0 (q ∷ rest) ≡ depth = shares ∙ sym depth-is in
+    subst (λ L. node keccak L above ≡ extension (take (depth - above) (drop above (path_at J first))) (reference keccak (node keccak L depth))) (sym is)
+      (node_ext_cons keccak p q rest above (omega only (s-is, low))
+        ∙ (ap (λ s. extension (take (s - above) (drop above p.0)) (reference keccak (node keccak (p ∷ q ∷ rest) s))) s-is
+        ∙ ap (λ (pair : Pair). extension (take (depth - above) (drop above pair.0)) (reference keccak (node keccak (p ∷ q ∷ rest) depth))) head))
+
+-- A single leaf.
+pub node-single : (J : List Pair) (first end depth : ℕ) → end ≡ first + 1 → end ≤ length J
+    → node keccak (run J first end) depth ≡ leaf (drop depth (path_at J first)) (value_of J first)
+node-single J first end depth one inside =
+    let (p, is) = one-of (run J first end) (omega (run-length J first end inside, one)) in
+    let head : p ≡ get_or J first ([], []) =
+        ap (λ l. get_or l 0 ([], [])) (sym is) ∙ (run-at J first end 0 (omega one) ∙ ap (λ k. get_or J k ([], [])) (let z : first + 0 ≡ first = omega in z)) in
+    ap (λ L. node keccak L depth) is ∙ (node_leaf keccak p.0 p.1 depth ∙ ap (λ (pair : Pair). leaf (drop depth pair.0) pair.1) head)
+  where
+    one-of : (M : List Pair) → length M ≡ 1 → (p : Pair) × (M ≡ p ∷ [])
+    one-of [] same = absurd (omega same)
+    one-of (p ∷ []) same = (p, refl)
+    one-of (p ∷ q ∷ rest) same = absurd (omega same)
+
+-- Every pair of neighbours shares at least what the first and the last share.
+pub forks-deep : (J : List Pair) (fork : List ℕ) (first end j : ℕ) → Row J → Forks J fork → first ≤ j → j + 1 < end → end ≤ length J
+    → common_prefix (path_at J first) (path_at J (end - 1)) ≤ get_or fork j 0
+forks-deep J fork first end j row forks low high inside =
+    let one = (cp-narrow J first j (end - 1) row low (omega high) (omega (high, inside))).1 in
+    let two = (cp-narrow J j (j + 1) (end - 1) row omega (omega high) (omega (high, inside))).0 in
+    omega only (one, two, forks.1 j (omega (high, inside)))
+
+hang-same : (fork : List ℕ) (first end depth at stop deeper i : ℕ) → depth ≤ deeper → first ≤ at → at ≤ i → i < stop → stop ≤ end
+    → (first < at → get_or fork (at - 1) 0 ≡ deeper) → (stop < end → get_or fork (stop - 1) 0 ≡ deeper)
+    → ((j : ℕ) → at < j → j < stop → deeper < get_or fork (j - 1) 0) → (at ≡ first → stop ≡ end → at + 1 < stop)
+    → hang fork first end depth i ≡ hang fork at stop (suc deeper) i
+hang-same fork first end depth at stop deeper i le low above under-it high left right deep more = grind only
+  (le, low, above, under-it, high, left, right, deep i, deep (i + 1), more, ltb-eq-true_iff first i, ltb-eq-false_iff first i, ltb-eq-true_iff at i, ltb-eq-false_iff at i,
+   ltb-eq-true_iff (i + 1) end, ltb-eq-false_iff (i + 1) end, ltb-eq-true_iff (i + 1) stop, ltb-eq-false_iff (i + 1) stop)
+
+-- What holds for the leaves of a branch holds for those of each child.
+pub ready-below : (J : List Pair) (fork : List ℕ) (refs : List Bytes) (first end depth deeper at stop : ℕ) → Row J → Ready J fork refs first end depth
+    → first + 1 < end → deeper ≡ common_prefix (path_at J first) (path_at J (end - 1))
+    → first ≤ at → at < stop → stop ≤ end
+    → (first < at → get_or fork (at - 1) 0 ≡ deeper) → (stop < end → get_or fork (stop - 1) 0 ≡ deeper)
+    → ((j : ℕ) → at < j → j < stop → deeper < get_or fork (j - 1) 0)
+    → Ready J fork refs at stop (suc deeper)
+ready-below J fork refs first end depth deeper at stop row old two deeper-is low less high left right deep = record {
+    forks = old.forks;
+    inside = omega (high, old.inside);
+    hashed = λ i a b.
+      old.hashed i (omega (low, a)) (omega (b, high))
+      ∙ ap (λ h. stored_for keccak (leaf (drop h (path_at J i)) (value_of J i)))
+          (hang-same fork first end depth at stop deeper i (omega only (deeper-is, old.close (omega two))) low a b high left right deep whole);
+    close = λ _. nibs-same J fork deeper at stop row old.forks less (omega (high, old.inside)) shallow deep (stop - 1) (omega less) (omega less);
+  }
+  where
+    shallow : deeper < 64
+    shallow = omega only (deeper-is, cp-less J first (end - 1) row (omega two) (omega (two, old.inside)))
+    whole : at ≡ first → stop ≡ end → at + 1 < stop
+    whole one other = omega only (one, other, two)
+
+hung-at : (J : List Pair) (hangs : List ℕ) (i h : ℕ) → length hangs ≡ length J → get_elem? hangs i ≡ Some h
+    → get_or (map (stored_for keccak) (hung J hangs)) i [] ≡ stored_for keccak (leaf (drop h (path_at J i)) (value_of J i))
+hung-at [] [] i h same at = absurd (grind only at)
+hung-at [] (x ∷ hangs) i h same at = absurd (omega same)
+hung-at (p ∷ J) [] i h same at = absurd (omega same)
+hung-at (p ∷ J) (x ∷ hangs) zero h same at = ap (λ n. stored_for keccak (leaf (drop n p.0) p.1)) (some-injective _ _ at)
+hung-at (p ∷ J) (x ∷ hangs) (suc i) h same at = hung-at J hangs i h (omega same) at
+
+-- What `prepare` leaves for one run over all leaves.
+pub ready-first : (J : List Pair) (fork hangs : List ℕ) (refs : List Bytes) (depth : ℕ) → Forks J fork → length hangs ≡ length J
+    → ((i : ℕ) → i < length J → get_elem? hangs i ≡ Some (hang fork 0 (length J) depth i))
+    → refs ≡ map (stored_for keccak) (hung J hangs)
+    → (0 < length J → depth ≤ common_prefix (path_at J 0) (path_at J (length J - 1)))
+    → Ready J fork refs 0 (length J) depth
+ready-first J fork hangs refs depth forks size each is close = record {
+    forks = forks;
+    inside = omega;
+    hashed = λ i _ less. ap (λ l. get_or l i []) is ∙ hung-at J hangs i (hang fork 0 (length J) depth i) size (each i less);
+    close = close;
+  }
+
+-- The answer for a single leaf is the one that lies ready.
+pub single-ready : (J : List Pair) (fork : List ℕ) (refs : List Bytes) (first end depth : ℕ) (one : Bytes) → Ready J fork refs first end depth
+    → first < end → end - first ≡ 1 → get_or refs first [] ≡ one → one ≡ stored_for keccak (node keccak (run J first end) depth)
+single-ready J fork refs first end depth one ready less few one-is =
+    let there : hang fork first end depth first ≡ depth = grind only
+        (few, less, ltb-eq-true_iff first first, ltb-eq-false_iff first first, ltb-eq-true_iff (first + 1) end, ltb-eq-false_iff (first + 1) end) in
+    sym one-is ∙ (ready.hashed first omega less
+      ∙ (ap (λ h. stored_for keccak (leaf (drop h (path_at J first)) (value_of J first))) there
+      ∙ ap (stored_for keccak) (sym (node-single J first end depth (omega (less, few)) ready.inside))))
+
+abbrev pub Going : (J : List Pair) (fork : List ℕ) (depth first end at : ℕ) (children : List Bytes) → Type 0
+Going J fork depth first end at children = Grouped J depth first end at children × (first < at → at < end → get_or fork (at - 1) 0 ≡ depth)
+
+-- One round of the loop over the children.
+pub going-next : (J : List Pair) (fork : List ℕ) (refs : List Bytes) (first end above depth at stop nib : ℕ) (children : List Bytes) (one : Bytes)
+    → Row J → Ready J fork refs first end above → first + 1 < end → depth ≡ common_prefix (path_at J first) (path_at J (end - 1))
+    → Going J fork depth first end at children → first ≤ at → at < stop → stop ≤ end
+    → nib ≡ get_or (path_at J at) depth 16
+    → ((j : ℕ) → at < j → j < stop → depth < get_or fork (j - 1) 0)
+    → (stop < end → get_or fork (stop - 1) 0 ≤ depth)
+    → (Ready J fork refs at stop (suc depth) → one ≡ stored_for keccak (node keccak (run J at stop) (suc depth)))
+    → Going J fork depth first end stop (set children nib one)
+going-next J fork refs first end above depth at stop nib children one row ready two depth-is (old, left) low less high nib-is deep parts one-is =
+    let edge : stop < end → get_or fork (stop - 1) 0 ≡ depth = λ more.
+        let most = parts more in
+        let least = forks-deep J fork first end (stop - 1) row ready.forks (omega (low, less)) (omega (less, more)) ready.inside in
+        omega only (most, least, depth-is) in
+    let shallow : depth < 64 = omega only (depth-is, cp-less J first (end - 1) row (omega two) (omega (two, ready.inside))) in
+    let below = ready-below J fork refs first end above depth at stop row ready two depth-is low less high (λ more. left more (omega (less, high))) edge deep in
+    (grouped-step J fork depth first end at stop nib children one row ready.forks old low less high ready.inside shallow nib-is deep edge (one-is below), λ _. edge)
+
+-- What `build` gives back when all children are in place.
+pub going-done : (J : List Pair) (fork : List ℕ) (refs : List Bytes) (first end above depth at : ℕ) (children : List Bytes) (branched one : Bytes) (path : List ℕ)
+    → Row J → Ready J fork refs first end above → first + 1 < end → depth ≡ common_prefix (path_at J first) (path_at J (end - 1))
+    → Going J fork depth first end at children → at ≡ end → path ≡ path_at J first
+    → branched ≡ stored_for keccak (branch (all_embedded children) [])
+    → ((above < depth) × (one ≡ stored_for keccak (extension (take (depth - above) (drop above path)) (embedded branched)))) ⊎ ((depth ≤ above) × (one ≡ branched))
+    → one ≡ stored_for keccak (node keccak (run J first end) above)
+going-done J fork refs first end above depth at children branched one path row ready two depth-is (old, _) at-is path-is branched-is ways =
+    let done : Grouped J depth first end end children = subst (λ n. Grouped J depth first end n children) at-is old in
+    let parts = node-parts J first end depth children row two ready.inside depth-is done in
+    let whole : branched ≡ stored_for keccak (node keccak (run J first end) depth) = branched-is ∙ ap (stored_for keccak) (sym parts) in
+    elim ways [
+        inl way ↦
+          let held : embedded branched ≡ reference keccak (node keccak (run J first end) depth) =
+              ap embedded branched-is ∙ (embed-is (branch (all_embedded children) []) (sequence-some _) ∙ ap (reference keccak) (sym parts)) in
+          way.1 ∙ ap (stored_for keccak) (ap (extension (take (depth - above) (drop above path))) held
+            ∙ (ap (λ p. extension (take (depth - above) (drop above p)) (reference keccak (node keccak (run J first end) depth))) path-is
+            ∙ sym (node-above J first end above depth row two ready.inside depth-is way.0)))
+      | inr way ↦
+          let same : depth ≡ above = omega only (way.0, ready.close (omega two), depth-is) in
+          way.1 ∙ (whole ∙ ap (λ n. stored_for keccak (node keccak (run J first end) n)) same)
+      ]

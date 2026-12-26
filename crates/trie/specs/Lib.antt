@@ -6,6 +6,7 @@ pub mod Builder
 pub mod Root
 pub mod Ordered
 pub mod Lookup
+pub mod Lemmas
 
 pub from Paths use *
 pub from Nodes use *

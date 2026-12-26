@@ -1,0 +1,53 @@
+from Rattle.keccak.specs use keccak
+from Rattle.snap.specs.Leaves use Climb, Formed, values
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves
+from Rattle.trie.specs use Pair, common_prefix, empty_root, leaf, node, stored_for, trie_root, unpack
+from RattleGenerated.Prelude use List, Some, [], cond, drop, length, ltb, max, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?, get_or
+from std.List use map
+
+-- The leaves as pairs of the Yellow Paper, appendix D: the key as nibbles, and the value.
+abbrev pub pairs_of : (keys values : List Bytes) → List Pair
+pairs_of [] values = []
+pairs_of (key ∷ keys) [] = []
+pairs_of (key ∷ keys) (value ∷ values) = (unpack key, value) ∷ pairs_of keys values
+
+abbrev pub pairs : Leaves → List Pair
+pairs leaves = pairs_of leaves.keys (values leaves)
+
+-- The pairs from `first` up to `end`.
+abbrev pub run : (J : List Pair) (first end : ℕ) → List Pair
+run J first end = take (end - first) (drop first J)
+
+-- The root hash of the trie of these pairs, TRIE(J).
+abbrev pub Rooted : (root : Bytes) → List Pair → Type 0
+Rooted root J = (J ≡ [] → root ≡ empty_root) × (J ≢ [] → root ≡ trie_root keccak J)
+
+abbrev pub path_at : List Pair → ℕ → List ℕ
+path_at J i = (get_or J i ([], [])).0
+
+abbrev pub value_of : List Pair → ℕ → List ℕ
+value_of J i = (get_or J i ([], [])).1
+
+-- For each key but the last, how many nibbles it shares with the next one.
+abbrev pub Forks : (J : List Pair) (fork : List ℕ) → Type 0
+Forks J fork = (length fork ≡ length J) × ((i : ℕ) → i + 1 < length J → get_or fork i 0 ≡ common_prefix (path_at J i) (path_at J (i + 1)))
+
+-- The depth at which the leaf `i` hangs in the trie of the leaves from `first` up to `end` whose keys share `depth` nibbles:
+-- one below the place where it parts from the neighbour that is closer.
+abbrev pub hang : (fork : List ℕ) (first end depth i : ℕ) → ℕ
+hang fork first end depth i =
+  max depth (max (cond (ltb first i) (get_or fork (i - 1) 0 + 1) 0) (cond (ltb (i + 1) end) (get_or fork i 0 + 1) 0))
+
+abbrev pub hung : List Pair → List ℕ → List Bytes
+hung [] hangs = []
+hung (pair ∷ J) [] = []
+hung (pair ∷ J) (at ∷ hangs) = leaf (drop at pair.0) pair.1 ∷ hung J hangs
+
+-- What `build` needs of what `prepare` left.
+pub record Ready (J : List Pair) (fork : List ℕ) (refs : List Bytes) (first end depth : ℕ) : Type 0 where
+  pub forks : Forks J fork
+  pub inside : end ≤ length J
+  pub hashed : (i : ℕ) → first ≤ i → i < end → get_or refs i [] ≡ stored_for keccak (leaf (drop (hang fork first end depth i) (path_at J i)) (value_of J i))
+  pub close : first < end → depth ≤ common_prefix (path_at J first) (path_at J (end - 1))

@@ -7,12 +7,14 @@ pub from Rattle.snap.specs.Leaves use Begun, Climb, Filled, Formed, Orderly, Ris
 pub from Rattle.snap.specs.Messages use
     AccountsAsked, HashesAsked, HeadersAsked, One, SlotsAsked, Two, Whole, accounts_asked, bound, entry, hashes_asked, headers_asked, held,
     numbered, readies, ready, slots_asked, texts
+pub from Rattle.snap.specs.Ranges use Forks, Ready, Rooted, hang, hung, pairs, run
 pub from Rattle.snap.specs.Reading use Bytes, Kept, Left, Shown, Took, no_code, no_storage, number, rest, shown_as, text
-pub from Rattle.trie.specs use common_prefix, unpack
+pub from Rattle.trie.specs use all_embedded, branch, common_prefix, embedded, extension, leaf, node, stored_for, unpack
 
 pub mod Accounts
 pub mod Lanes
 pub mod Leaves
 pub mod Lemmas
 pub mod Messages
+pub mod Ranges
 pub mod Reading
