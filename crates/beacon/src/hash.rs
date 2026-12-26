@@ -13,6 +13,32 @@ pub fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     sha256::sha256_64(&joined)
 }
 
+pub fn joined_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 64] {
+    let mut joined = [0u8; 64];
+    joined[..32].copy_from_slice(left);
+    joined[32..].copy_from_slice(right);
+    joined
+}
+
+pub fn hash_pairs(blocks: &[[u8; 64]], out: &mut Vec<[u8; 32]>) {
+    let mut at: usize = 0;
+    while blocks.len() - at >= sha256::PAIR_LANES {
+        let mut lanes: [&[u8; 64]; sha256::PAIR_LANES] = [&blocks[at]; sha256::PAIR_LANES];
+        let mut lane: usize = 1;
+        while lane < sha256::PAIR_LANES {
+            lanes[lane] = &blocks[at + lane];
+            lane += 1;
+        }
+        let digests = sha256::sha256_64_many(lanes);
+        out.extend_from_slice(digests.as_slice());
+        at += sha256::PAIR_LANES;
+    }
+    while at < blocks.len() {
+        out.push(sha256::sha256_64(&blocks[at]));
+        at += 1;
+    }
+}
+
 pub fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;

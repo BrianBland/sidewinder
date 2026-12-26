@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "beaconstate",
+    deps = [
+        "@rattle//library/std",
+        "//crates/beacon",
+        "//crates/bls12_381",
+        "//crates/hashtree",
+        "//crates/keyed",
+        "//crates/sha256",
+    ],
+)
+
+rattle_test(
+    name = "beaconstate_test",
+    size = "medium",
+    crate = ":beaconstate",
+)

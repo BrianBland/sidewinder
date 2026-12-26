@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+pub(crate) fn each<J: Send, R: Send, W: Fn(J) -> R + Sync>(jobs: Vec<J>, work: &W) -> Vec<Option<R>>
+    panics_only_if { ⊤ }
+{
+    let mut slots: Vec<(Option<J>, Option<R>)> = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        slots.push((Some(job), None));
+    }
+    std::thread::scope(|scope| panics_only_if { ⊤ } {
+        for slot in slots.iter_mut() {
+            let started = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if let Some(job) = slot.0.take() {
+                    slot.1 = Some(work(job));
+                }
+            });
+            drop(started);
+        }
+    });
+    let mut done: Vec<Option<R>> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        done.push(match slot {
+            (Some(job), _) => Some(work(job)),
+            (None, result) => result,
+        });
+    }
+    done
+}

@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "hashtree",
+    const_eval = True,
+    unproved_tests = ["tests"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/sha256",
+    ],
+)
+
+rattle_test(
+    name = "hashtree_test",
+    size = "medium",
+    crate = ":hashtree",
+    proved = False,
+)

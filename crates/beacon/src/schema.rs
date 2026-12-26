@@ -1,4 +1,6 @@
 use crate::hash::hash_pair;
+use crate::hash::hash_pairs;
+use crate::hash::joined_pair;
 
 pub type TypeId = usize;
 pub const UNLIMITED: u64 = u64::MAX;
@@ -6,6 +8,7 @@ const VARIABLE: usize = 0;
 const OFFSET_BYTES: usize = 4;
 const CHUNK_BYTES: usize = 32;
 const DEEPEST: usize = 64;
+const LEAST_WIDE_PAIRS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -91,14 +94,11 @@ fn pack(bytes: &[u8]) -> Vec<[u8; 32]> {
     let mut chunks: Vec<[u8; 32]> = Vec::with_capacity(bytes.len() / CHUNK_BYTES + 1);
     let mut at: usize = 0;
     while at < bytes.len() {
+        let end = if bytes.len() - at > CHUNK_BYTES { at + CHUNK_BYTES } else { bytes.len() };
         let mut chunk = [0u8; 32];
-        let mut index: usize = 0;
-        while index < CHUNK_BYTES && at + index < bytes.len() {
-            chunk[index] = bytes[at + index];
-            index += 1;
-        }
+        chunk[..end - at].copy_from_slice(&bytes[at..end]);
         chunks.push(chunk);
-        at += CHUNK_BYTES;
+        at = end;
     }
     chunks
 }
@@ -308,15 +308,85 @@ impl Schema {
                 }
                 width += 1;
             }
-            let mut pair: usize = 0;
-            while pair < width / 2 {
-                layer[pair] = hash_pair(&layer[2 * pair], &layer[2 * pair + 1]);
-                pair += 1;
+            if width / 2 >= LEAST_WIDE_PAIRS {
+                let mut blocks: Vec<[u8; 64]> = Vec::with_capacity(width / 2);
+                let mut pair: usize = 0;
+                while pair < width / 2 {
+                    blocks.push(joined_pair(&layer[2 * pair], &layer[2 * pair + 1]));
+                    pair += 1;
+                }
+                let mut above: Vec<[u8; 32]> = Vec::with_capacity(width / 2 + 1);
+                hash_pairs(blocks.as_slice(), &mut above);
+                layer = above;
+            } else {
+                let mut pair: usize = 0;
+                while pair < width / 2 {
+                    layer[pair] = hash_pair(&layer[2 * pair], &layer[2 * pair + 1]);
+                    pair += 1;
+                }
             }
             width /= 2;
             level += 1;
         }
         layer[0]
+    }
+
+    fn byte_list_roots(&self, limit: u64, spans: &[Span], bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
+        let depth = depth_for(chunks_for(limit));
+        let mut layers: Vec<Vec<[u8; 32]>> = Vec::with_capacity(spans.len());
+        let mut index: usize = 0;
+        while index < spans.len() {
+            let own = spans[index].of(bytes);
+            if own.len() as u64 > limit {
+                return None;
+            }
+            layers.push(pack(own));
+            index += 1;
+        }
+        let mut blocks: Vec<[u8; 64]> = Vec::new();
+        let mut above: Vec<[u8; 32]> = Vec::new();
+        let mut level: usize = 0;
+        while level < depth {
+            blocks.clear();
+            above.clear();
+            index = 0;
+            while index < layers.len() {
+                let layer = &mut layers[index];
+                if !layer.is_empty() {
+                    if layer.len() % 2 == 1 {
+                        layer.push(self.zeros[level]);
+                    }
+                    let mut pair: usize = 0;
+                    while pair < layer.len() / 2 {
+                        blocks.push(joined_pair(&layer[2 * pair], &layer[2 * pair + 1]));
+                        pair += 1;
+                    }
+                }
+                index += 1;
+            }
+            hash_pairs(blocks.as_slice(), &mut above);
+            let mut taken: usize = 0;
+            index = 0;
+            while index < layers.len() {
+                let layer = &mut layers[index];
+                let pairs = layer.len() / 2;
+                layer.clear();
+                layer.extend_from_slice(&above[taken..taken + pairs]);
+                taken += pairs;
+                index += 1;
+            }
+            level += 1;
+        }
+        blocks.clear();
+        index = 0;
+        while index < layers.len() {
+            let inner = if layers[index].is_empty() { self.zeros[depth] } else { layers[index][0] };
+            blocks.push(joined_pair(&inner, &length_chunk(spans[index].of(bytes).len() as u64)));
+            index += 1;
+        }
+        let mut roots: Vec<[u8; 32]> = Vec::with_capacity(spans.len() + 1);
+        hash_pairs(blocks.as_slice(), &mut roots);
+        Some(roots)
     }
 
     fn subtree_roots(&self, chunks: &[[u8; 32]]) -> Vec<[u8; 32]> {
@@ -350,6 +420,11 @@ impl Schema {
     }
 
     fn element_roots(&self, element: TypeId, spans: &[Span], bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
+        if let Kind::ByteList(limit) = &self.kinds[element] {
+            if spans.len() >= LEAST_WIDE_PAIRS {
+                return self.byte_list_roots(*limit, spans, bytes);
+            }
+        }
         let mut roots: Vec<[u8; 32]> = Vec::with_capacity(spans.len() + 1);
         let mut index: usize = 0;
         while index < spans.len() {
@@ -448,12 +523,60 @@ impl Schema {
                 };
                 Some(hash_pair(&self.merkleize_progressive(chunks.as_slice()), &length_chunk(spans.len() as u64)))
             }
-            Kind::Container(fields) => Some(self.merkleize(self.field_roots(id, bytes)?, depth_for(fields.len() as u64))),
+            Kind::Container(_) => self.joined(id, self.field_roots(id, bytes)?),
+            Kind::ProgressiveContainer(_) => self.joined(id, self.field_roots(id, bytes)?),
+        }
+    }
+
+    pub fn joined(&self, id: TypeId, roots: Vec<[u8; 32]>) -> Option<[u8; 32]> {
+        match &self.kinds[id] {
+            Kind::Container(fields) => {
+                if roots.len() != fields.len() {
+                    return None;
+                }
+                Some(self.merkleize(roots, depth_for(fields.len() as u64)))
+            }
             Kind::ProgressiveContainer(fields) => {
-                let roots = self.field_roots(id, bytes)?;
+                if roots.len() != fields.len() {
+                    return None;
+                }
                 Some(hash_pair(&self.merkleize_progressive(roots.as_slice()), &active_fields(fields.len())))
             }
+            _ => None,
         }
+    }
+
+    pub fn push_field_siblings(&self, id: TypeId, roots: &[[u8; 32]], field: usize, branch: &mut Vec<[u8; 32]>) -> bool {
+        let count = match self.fields_of(id) {
+            Some(fields) => fields.len(),
+            None => return false,
+        };
+        if roots.len() != count || field >= count {
+            return false;
+        }
+        match &self.kinds[id] {
+            Kind::ProgressiveContainer(_) => {
+                let mut start: usize = 0;
+                let mut depth: usize = 0;
+                let mut subtree: usize = 0;
+                while field >= start + (1 << depth) {
+                    start += 1 << depth;
+                    depth += 2;
+                    subtree += 1;
+                }
+                let end = if roots.len() < start + (1 << depth) { roots.len() } else { start + (1 << depth) };
+                self.push_siblings(&roots[start..end], field - start, depth, branch);
+                let tops = self.subtree_roots(roots);
+                branch.push(Schema::fold_subtrees(tops.as_slice(), subtree + 1));
+                while subtree > 0 {
+                    subtree -= 1;
+                    branch.push(tops[subtree]);
+                }
+                branch.push(active_fields(count));
+            }
+            _ => self.push_siblings(roots, field, depth_for(count as u64), branch),
+        }
+        true
     }
 
     pub fn push_siblings(&self, chunks: &[[u8; 32]], index: usize, depth: usize, branch: &mut Vec<[u8; 32]>) {
@@ -490,27 +613,8 @@ impl Schema {
         let spans = self.fields(id, bytes)?;
         let leaf = self.prove(fields[field], spans[field].of(bytes), &path[1..], branch)?;
         let roots = self.field_roots(id, bytes)?;
-        match &self.kinds[id] {
-            Kind::ProgressiveContainer(_) => {
-                let mut start: usize = 0;
-                let mut depth: usize = 0;
-                let mut subtree: usize = 0;
-                while field >= start + (1 << depth) {
-                    start += 1 << depth;
-                    depth += 2;
-                    subtree += 1;
-                }
-                let end = if roots.len() < start + (1 << depth) { roots.len() } else { start + (1 << depth) };
-                self.push_siblings(&roots[start..end], field - start, depth, branch);
-                let tops = self.subtree_roots(roots.as_slice());
-                branch.push(Schema::fold_subtrees(tops.as_slice(), subtree + 1));
-                while subtree > 0 {
-                    subtree -= 1;
-                    branch.push(tops[subtree]);
-                }
-                branch.push(active_fields(fields.len()));
-            }
-            _ => self.push_siblings(roots.as_slice(), field, depth_for(fields.len() as u64), branch),
+        if !self.push_field_siblings(id, roots.as_slice(), field, branch) {
+            return None;
         }
         Some(leaf)
     }

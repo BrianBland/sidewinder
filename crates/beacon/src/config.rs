@@ -83,6 +83,7 @@ pub struct Network {
     pub genesis_validators_root: [u8; 32],
     pub forks: Vec<Scheduled>,
     pub blob_schedule: Vec<BlobLimit>,
+    pub attester_slashings_disabled_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +178,7 @@ impl Network {
             ],
             forks: schedule([0, 74_240, 144_896, 194_048, 269_568, 364_032, 411_392, 505_600], counted_versions([0, 0, 0, 0], 0, 1)),
             blob_schedule: blob_limits(364_032, 412_672, 419_072),
+            attester_slashings_disabled_epoch: 501_248,
         }
     }
 
@@ -191,6 +193,7 @@ impl Network {
             ],
             forks: schedule([0, 50, 100, 56_832, 132_608, 222_464, 272_640, 353_024], sepolia_versions()),
             blob_schedule: blob_limits(222_464, 274_176, 275_712),
+            attester_slashings_disabled_epoch: 373_880,
         }
     }
 
@@ -205,6 +208,7 @@ impl Network {
             ],
             forks: schedule([0, 0, 0, 0, 0, 2_048, 50_688, 143_616], counted_versions([0x10, 0, 0x09, 0x10], 0, 0x10)),
             blob_schedule: blob_limits(2_048, 52_480, 54_016),
+            attester_slashings_disabled_epoch: 148_672,
         }
     }
 

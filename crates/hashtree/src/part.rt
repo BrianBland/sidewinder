@@ -1,0 +1,290 @@
+#![dialect(Rust)]
+
+use crate::tree::zero_root;
+use sha256::{PAIR_LANES, sha256_64, sha256_64_many};
+
+const LEAST_LANE_PAIRS: usize = 1 << 11;
+
+pub(crate) type Node = [u8; 32];
+
+#[derive(Clone)]
+pub(crate) struct Part {
+    pub depth: u32,
+    chunks: usize,
+    levels: Vec<Vec<Node>>,
+    dirty: Vec<u64>,
+}
+
+pub(crate) trait Leaves: Copy + Send + Sync {
+    fn leaf(&self, chunk: usize) -> Node;
+    fn pair(&self, chunk: usize) -> [u8; 64];
+}
+
+struct Lane<'a, L: Leaves> {
+    leaves: L,
+    from: usize,
+    levels: Vec<&'a mut [Node]>,
+    dirty: &'a mut [u64],
+}
+
+fn width_at(chunks: usize, level: u32) -> usize {
+    match chunks.checked_shr(level) {
+        Some(whole) => {
+            if whole.wrapping_shl(level) == chunks {
+                whole
+            } else {
+                whole.saturating_add(1)
+            }
+        }
+        None => {
+            if chunks == 0 {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn evened(width: usize) -> usize {
+    width.saturating_add(width % 2)
+}
+
+fn heights(chunks: usize) -> u32 {
+    if chunks <= 1 {
+        return 0;
+    }
+    usize::BITS.saturating_sub((chunks - 1).leading_zeros())
+}
+
+fn hash_level<L: Leaves>(below: L, from: usize, level: &mut [Node], marks: &[u64]) {
+    let mut held = [0usize; PAIR_LANES];
+    let mut blocks = [[0u8; 64]; PAIR_LANES];
+    let mut count = 0usize;
+    for (at, word) in marks.iter().enumerate() {
+        let mut left = *word;
+        while left != 0 {
+            let pair = at.wrapping_mul(64).wrapping_add(left.trailing_zeros() as usize);
+            held[count] = pair;
+            blocks[count] = below.pair(from.wrapping_add(pair.wrapping_mul(2)));
+            left &= left - 1;
+            count += 1;
+            if count == PAIR_LANES {
+                let digests = sha256_64_many(all_of(&blocks));
+                for lane in 0..PAIR_LANES {
+                    if let Some(node) = level.get_mut(held[lane]) {
+                        *node = digests[lane];
+                    }
+                }
+                count = 0;
+            }
+        }
+    }
+    for (pair, block) in held.iter().zip(blocks.iter()).take(count) {
+        if let Some(node) = level.get_mut(*pair) {
+            *node = sha256_64(block);
+        }
+    }
+}
+
+#[inline(always)]
+fn all_of(blocks: &[[u8; 64]; PAIR_LANES]) -> [&[u8; 64]; PAIR_LANES] {
+    [
+        &blocks[0], &blocks[1], &blocks[2], &blocks[3], &blocks[4], &blocks[5], &blocks[6], &blocks[7], &blocks[8], &blocks[9], &blocks[10], &blocks[11], &blocks[12], &blocks[13], &blocks[14],
+        &blocks[15],
+    ]
+}
+
+#[inline(always)]
+fn folded(word: u64) -> u64 {
+    let mut even = (word | word >> 1) & 0x5555_5555_5555_5555;
+    even = (even | even >> 1) & 0x3333_3333_3333_3333;
+    even = (even | even >> 2) & 0x0f0f_0f0f_0f0f_0f0f;
+    even = (even | even >> 4) & 0x00ff_00ff_00ff_00ff;
+    even = (even | even >> 8) & 0x0000_ffff_0000_ffff;
+    (even | even >> 16) & 0x0000_0000_ffff_ffff
+}
+
+fn halve(marks: &mut [u64], given: usize) -> usize {
+    let words = given.min(marks.len());
+    let mut at = 0usize;
+    while at < words - at {
+        let high = if at + 1 < words - at { folded(marks[2 * at + 1]) } else { 0 };
+        marks[at] = folded(marks[2 * at]) | high << 32;
+        at += 1;
+    }
+    marks[at..words].fill(0);
+    at
+}
+
+fn climb_if_marked<L: Leaves>(mut lane: Lane<L>) -> bool {
+    let mut busy = false;
+    for word in lane.dirty.iter() {
+        busy |= *word != 0;
+    }
+    if busy {
+        lane.climb();
+    }
+    busy
+}
+
+impl<L: Leaves> Lane<'_, L> {
+    fn climb(&mut self) {
+        let mut words = self.dirty.len();
+        let mut level = 0usize;
+        while level < self.levels.len() {
+            let marks: &[u64] = match self.dirty.get(..words) {
+                Some(marks) => marks,
+                None => &*self.dirty,
+            };
+            if let Some(low) = self.levels.get_mut(..level + 1) {
+                if let Some((above, below)) = low.split_last_mut() {
+                    match below.last() {
+                        None => hash_level(self.leaves, self.from, &mut **above, marks),
+                        Some(nodes) => hash_level(&**nodes, 0, &mut **above, marks),
+                    }
+                }
+            }
+            words = halve(self.dirty, words);
+            level += 1;
+        }
+        if let Some(rest) = self.dirty.get_mut(..words) {
+            rest.fill(0);
+        }
+    }
+}
+
+impl Part {
+    pub fn new(depth: u32) -> Part {
+        Part { depth, chunks: 0, levels: Vec::new(), dirty: Vec::new() }
+    }
+
+    pub fn zeroed(depth: u32, chunks: usize) -> Part {
+        let mut part = Part::new(depth);
+        part.reach(chunks);
+        part.dirty.fill(0);
+        part
+    }
+
+    pub fn touch(&mut self, chunk: usize) {
+        if let Some(word) = self.dirty.get_mut(chunk / 128) {
+            *word |= 1 << (chunk / 2 % 64);
+        }
+    }
+
+    pub fn reach(&mut self, chunks: usize) {
+        if chunks == self.chunks {
+            return;
+        }
+        let height = heights(chunks);
+        self.levels.resize_with(height as usize, Vec::new);
+        let mut above: u32 = 0;
+        for level in self.levels.iter_mut() {
+            above = above.saturating_add(1);
+            let width = width_at(chunks, above);
+            level.truncate(width);
+            level.resize(evened(width), zero_root(above));
+        }
+        self.dirty.resize(chunks.div_ceil(128), 0);
+        let (from, end) = (self.chunks.min(chunks).saturating_sub(1), chunks);
+        self.chunks = chunks;
+        if chunks == 0 {
+            return;
+        }
+        for pair in from / 2..end.div_ceil(2) {
+            if let Some(word) = self.dirty.get_mut(pair / 64) {
+                *word |= 1 << (pair % 64);
+            }
+        }
+        if let Some(last) = self.dirty.last_mut() {
+            let pairs = chunks.div_ceil(2);
+            if pairs % 64 != 0 {
+                *last &= u64::MAX >> (64 - pairs % 64);
+            }
+        }
+    }
+
+    pub fn root<L: Leaves>(&mut self, leaves: L, from: usize, threads: usize) -> Node
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        if self.chunks == 0 {
+            return zero_root(self.depth);
+        }
+        self.climb_all(leaves, from, threads);
+        let mut node = match self.levels.last() {
+            Some(top) => match top.first() {
+                Some(node) => *node,
+                None => return zero_root(self.depth),
+            },
+            None => leaves.leaf(from),
+        };
+        for level in self.levels.len() as u32..self.depth {
+            node = crate::hash_pair(&node, &zero_root(level));
+        }
+        node
+    }
+
+    fn climb_alone<L: Leaves>(&mut self, leaves: L, from: usize) {
+        let mut lane = Lane { leaves, from, levels: self.levels.iter_mut().map(|level| level.as_mut_slice()).collect(), dirty: &mut self.dirty };
+        lane.climb();
+    }
+
+    fn climb_all<L: Leaves>(&mut self, leaves: L, from: usize, threads: usize)
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        let pairs = self.chunks.div_ceil(2);
+        let each = match pairs.div_ceil(threads.max(1)).checked_next_power_of_two() {
+            Some(each) => each.max(LEAST_LANE_PAIRS),
+            None => pairs,
+        };
+        let own = (each.trailing_zeros() as usize).saturating_add(1);
+        if threads <= 1 || each >= pairs || own > self.levels.len() {
+            self.climb_alone(leaves, from);
+            return;
+        }
+        let (low, high) = self.levels.split_at_mut(own);
+        let count = pairs.div_ceil(each);
+        let mut lanes: Vec<Lane<L>> = Vec::with_capacity(count);
+        for (at, dirty) in self.dirty.chunks_mut(each / 64).enumerate() {
+            lanes.push(Lane { leaves, from: from.wrapping_add(at.wrapping_mul(each).wrapping_mul(2)), levels: Vec::with_capacity(own), dirty });
+        }
+        let mut wide = each;
+        for nodes in low.iter_mut() {
+            for (at, slice) in nodes.chunks_mut(wide.max(1)).enumerate() {
+                if at < count {
+                    if let Some(lane) = lanes.get_mut(at) {
+                        lane.levels.push(slice);
+                    }
+                }
+            }
+            wide /= 2;
+        }
+        let changed = crate::spread::each(lanes, &climb_if_marked::<L>);
+        let mut marks = vec![0u64; count.div_ceil(128)];
+        for (at, busy) in changed.iter().enumerate() {
+            if let Some(word) = marks.get_mut(at / 128) {
+                *word |= (busy.unwrap_or(true) as u64) << (at / 2 % 64);
+            }
+        }
+        if let Some(top) = low.last() {
+            let mut upper = Lane { leaves: top.as_slice(), from: 0, levels: high.iter_mut().map(|level| level.as_mut_slice()).collect(), dirty: &mut marks };
+            upper.climb();
+        }
+    }
+
+    pub fn push_branch<L: Leaves>(&self, leaves: L, from: usize, chunk: usize, out: &mut Vec<Node>) {
+        let mut at = chunk;
+        for level in 0..self.depth {
+            let sibling = at ^ 1;
+            out.push(if level == 0 {
+                if sibling < self.chunks { leaves.leaf(from.wrapping_add(sibling)) } else { zero_root(0) }
+            } else {
+                match self.levels.get(level as usize - 1).and_then(|nodes| nodes.get(sibling)) {
+                    Some(node) => *node,
+                    None => zero_root(level),
+                }
+            });
+            at /= 2;
+        }
+    }
+}

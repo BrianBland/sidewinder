@@ -412,3 +412,72 @@ fn a_checkpoint_steps_back_to_its_parent_until_it_has_begun() {
     follower.on_bootstrap(&light::bootstrap_of(&network, &types, &bytes).unwrap()).unwrap();
     assert!(!follower.step_back(&root, &[9; 32]) && follower.need(80) != Need::Bootstrap(root));
 }
+
+fn plain_tree(mut layer: Vec<[u8; 32]>, depth: usize) -> [u8; 32] {
+    let mut zero = [0u8; 32];
+    for _ in 0..depth {
+        if layer.is_empty() {
+            layer.push(zero);
+        }
+        if layer.len() % 2 == 1 {
+            layer.push(zero);
+        }
+        layer = layer.chunks(2).map(|pair| crate::hash::hash_pair(&pair[0], &pair[1])).collect();
+        zero = crate::hash::hash_pair(&zero, &zero);
+    }
+    if layer.is_empty() { zero } else { layer[0] }
+}
+
+fn plain_chunks(bytes: &[u8]) -> Vec<[u8; 32]> {
+    bytes
+        .chunks(32)
+        .map(|piece| {
+            let mut chunk = [0u8; 32];
+            chunk[..piece.len()].copy_from_slice(piece);
+            chunk
+        })
+        .collect()
+}
+
+fn length_of(count: usize) -> [u8; 32] {
+    let mut chunk = [0u8; 32];
+    chunk[..8].copy_from_slice(&(count as u64).to_le_bytes());
+    chunk
+}
+
+#[test]
+fn a_list_of_byte_lists_hashed_in_lanes_has_the_root_of_the_plain_tree() {
+    let mut schema = crate::schema::Schema::new();
+    let element = schema.add(crate::schema::Kind::ByteList(1 << 20));
+    let list = schema.add(crate::schema::Kind::List(element, 1 << 10));
+    for count in [0usize, 1, 15, 16, 17, 40, 131] {
+        let items: Vec<Vec<u8>> = (0..count)
+            .map(|at| {
+                let len = [0usize, 1, 31, 32, 33, 64, 65, 500, 4097][at % 9] + at / 9;
+                (0..len).map(|index| (index * 7 + at * 13) as u8).collect()
+            })
+            .collect();
+        let mut encoded: Vec<u8> = Vec::new();
+        let mut offset = 4 * count;
+        for item in items.iter() {
+            encoded.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += item.len();
+        }
+        for item in items.iter() {
+            encoded.extend_from_slice(item);
+        }
+        let roots: Vec<[u8; 32]> = items.iter().map(|item| crate::hash::hash_pair(&plain_tree(plain_chunks(item), 15), &length_of(item.len()))).collect();
+        let wanted = crate::hash::hash_pair(&plain_tree(roots, 10), &length_of(count));
+        assert_eq!(schema.root(list, &encoded), Some(wanted), "{count} items");
+    }
+    let mut blocks: Vec<[u8; 64]> = Vec::new();
+    for at in 0..37u8 {
+        blocks.push([at.wrapping_mul(29); 64]);
+    }
+    let mut hashed: Vec<[u8; 32]> = Vec::new();
+    crate::hash::hash_pairs(&blocks, &mut hashed);
+    assert_eq!(hashed.len(), 37);
+    for (block, digest) in blocks.iter().zip(hashed.iter()) {
+        assert_eq!(*digest, sha256::sha256(block));
+    }
+}

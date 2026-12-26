@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "statetransition",
+    deps = [
+        "@rattle//library/std",
+        "//crates/beacon",
+        "//crates/beaconstate",
+        "//crates/bls12_381",
+        "//crates/hashtree",
+        "//crates/sha256",
+    ],
+)
+
+rattle_test(
+    name = "statetransition_test",
+    size = "medium",
+    crate = ":statetransition",
+)

@@ -37,6 +37,7 @@ pub fn network() -> Network {
             Scheduled { fork: Fork::Gloas, epoch: 40, version: [8, 0, 0, 9] },
         ],
         blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }],
+        attester_slashings_disabled_epoch: u64::MAX,
     }
 }
 

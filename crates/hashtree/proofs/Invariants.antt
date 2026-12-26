@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.hashtree.crate.given use part-halve-given, part-hash_level-given
+from RattleGenerated.Prelude use length, ⊤, ◌<◌, ◌≤◌
+
+abbrev pub part-hash_level {𝓁} : (generics : _) → part-hash_level-given {𝓁, _} generics
+part-hash_level generics = record {
+  loop-at = λ now. now.count < 16;
+  loop-left = λ now. now.count < 16;
+  loop-lane = λ now. ⊤;
+  loop-pair = λ now. ⊤;
+}
+
+abbrev pub part-halve {𝓁} : part-halve-given {𝓁, _}
+part-halve = record {
+  loop-at = λ now. (now.at ≤ now.words) × (now.words ≤ length now.marks.old);
+}

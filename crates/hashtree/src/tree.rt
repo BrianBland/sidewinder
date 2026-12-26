@@ -1,0 +1,204 @@
+#![dialect(Rust)]
+
+use crate::part::{Leaves, Node, Part};
+use sha256::sha256_64;
+use std::sync::OnceLock;
+
+const DEEPEST: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shape {
+    Fixed { depth: u32 },
+    Progressive,
+}
+
+#[derive(Clone)]
+pub(crate) struct Tree {
+    shape: Shape,
+    parts: Vec<Part>,
+    chunks: usize,
+    settled: Option<Node>,
+}
+
+pub fn hash_pair(left: &Node, right: &Node) -> Node {
+    let mut both = [0u8; 64];
+    both[..32].copy_from_slice(left);
+    both[32..].copy_from_slice(right);
+    sha256_64(&both)
+}
+
+pub fn mix_in_length(root: &Node, length: u64) -> Node {
+    let mut chunk = [0u8; 32];
+    chunk[..8].copy_from_slice(&length.to_le_bytes());
+    hash_pair(root, &chunk)
+}
+
+pub fn zero_root(depth: u32) -> Node {
+    static ZEROS: OnceLock<[Node; DEEPEST]> = OnceLock::new();
+    let zeros = ZEROS.get_or_init(|| {
+        let mut zeros = [[0u8; 32]; DEEPEST];
+        for level in 1..DEEPEST {
+            zeros[level] = hash_pair(&zeros[level - 1], &zeros[level - 1]);
+        }
+        zeros
+    });
+    let mut level = (depth as usize).min(DEEPEST - 1);
+    let mut node = zeros[level];
+    while level < depth as usize {
+        node = hash_pair(&node, &node);
+        level += 1;
+    }
+    node
+}
+
+fn span_of(part: usize) -> Option<(usize, usize)> {
+    if part >= 32 {
+        return None;
+    }
+    let size = 1u64 << (2 * part);
+    Some(((size / 3) as usize, size as usize))
+}
+
+pub(crate) fn part_of(chunk: usize) -> (usize, usize) {
+    let part = chunk.saturating_mul(3).saturating_add(1).ilog2() as usize / 2;
+    match span_of(part) {
+        Some((first, _)) => (part, first),
+        None => (part, 0),
+    }
+}
+
+impl Tree {
+    pub fn new(shape: Shape) -> Tree {
+        let parts = match shape {
+            Shape::Fixed { depth } => vec![Part::new(depth)],
+            Shape::Progressive => Vec::new(),
+        };
+        Tree { shape, parts, chunks: 0, settled: None }
+    }
+
+    pub fn zeroed(shape: Shape, chunks: usize) -> Tree {
+        let mut tree = Tree { shape, parts: Vec::new(), chunks, settled: None };
+        match shape {
+            Shape::Fixed { depth } => tree.parts.push(Part::zeroed(depth, chunks)),
+            Shape::Progressive => {
+                while let Some(held) = tree.held_by(tree.parts.len(), chunks) {
+                    tree.parts.push(Part::zeroed((tree.parts.len() as u32).saturating_mul(2), held));
+                }
+            }
+        }
+        tree
+    }
+
+    pub fn holds(&self, chunks: usize) -> bool {
+        match self.shape {
+            Shape::Fixed { depth } => match 1usize.checked_shl(depth) {
+                Some(leaves) => chunks <= leaves,
+                None => true,
+            },
+            Shape::Progressive => true,
+        }
+    }
+
+    fn held_by(&self, part: usize, chunks: usize) -> Option<usize> {
+        let (first, size) = span_of(part)?;
+        if first >= chunks {
+            return None;
+        }
+        Some((chunks - first).min(size))
+    }
+
+    fn place(&self, chunk: usize) -> (usize, usize) {
+        match self.shape {
+            Shape::Fixed { .. } => (0, chunk),
+            Shape::Progressive => {
+                let (part, first) = part_of(chunk);
+                (part, chunk.saturating_sub(first))
+            }
+        }
+    }
+
+    pub fn touch(&mut self, chunk: usize) {
+        let (part, at) = self.place(chunk);
+        if let Some(home) = self.parts.get_mut(part) {
+            home.touch(at);
+        }
+        self.settled = None;
+    }
+
+    pub fn resize(&mut self, chunks: usize) {
+        if chunks == self.chunks {
+            return;
+        }
+        match self.shape {
+            Shape::Fixed { .. } => {
+                if let Some(only) = self.parts.first_mut() {
+                    only.reach(chunks);
+                }
+            }
+            Shape::Progressive => {
+                let mut part = 0usize;
+                while let Some(held) = self.held_by(part, chunks) {
+                    if part >= self.parts.len() {
+                        self.parts.push(Part::new((part as u32).saturating_mul(2)));
+                    }
+                    if let Some(home) = self.parts.get_mut(part) {
+                        home.reach(held);
+                    }
+                    part = part.saturating_add(1);
+                }
+                self.parts.truncate(part);
+            }
+        }
+        self.chunks = chunks;
+        self.settled = None;
+    }
+
+    fn part_roots<L: Leaves>(&mut self, leaves: L, threads: usize) -> Vec<Node>
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        let mut roots = Vec::with_capacity(self.parts.len());
+        let mut first = 0usize;
+        for part in self.parts.iter_mut() {
+            roots.push(part.root(leaves, first, threads));
+            first = first.wrapping_add((1u64 << part.depth.min(63)) as usize);
+        }
+        roots
+    }
+
+    pub fn root<L: Leaves>(&mut self, leaves: L, threads: usize) -> Node
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        if let Some(root) = self.settled {
+            return root;
+        }
+        let roots = self.part_roots(leaves, threads);
+        let root = match self.shape {
+            Shape::Fixed { depth } => match roots.first() {
+                Some(root) => *root,
+                None => zero_root(depth),
+            },
+            Shape::Progressive => roots.iter().rev().fold([0u8; 32], |rest, root| hash_pair(root, &rest)),
+        };
+        self.settled = Some(root);
+        root
+    }
+
+    pub fn branch<L: Leaves>(&mut self, leaves: L, chunk: usize) -> Vec<Node> {
+        self.root(leaves, 1);
+        let (part, at) = self.place(chunk);
+        let mut branch = Vec::new();
+        let Some(home) = self.parts.get(part) else { return branch };
+        home.push_branch(leaves, chunk.saturating_sub(at), at, &mut branch);
+        if self.shape == Shape::Progressive {
+            let roots = self.part_roots(leaves, 1);
+            let (before, after) = roots.split_at(part.min(roots.len()));
+            let later = match after.split_first() {
+                Some((_, later)) => later,
+                None => after,
+            };
+            branch.push(later.iter().rev().fold([0u8; 32], |rest, root| hash_pair(root, &rest)));
+            branch.extend(before.iter().rev());
+        }
+        branch
+    }
+}

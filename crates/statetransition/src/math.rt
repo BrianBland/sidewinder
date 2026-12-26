@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+pub const UINT64_MAX_SQRT: u64 = 4294967295;
+
+#[total]
+pub fn integer_squareroot(n: u64) -> u64
+    ensures { specs.Root n result }
+{
+    if n == u64::MAX {
+        return UINT64_MAX_SQRT;
+    }
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+#[total]
+pub fn balance_churn_limit(total: u64, least: u64, quotient: u64, increment: u64) -> Option<u64>
+    ensures sound { (churn : _) → result ≡ Some churn → churn ≡ specs.churn_limit total least quotient increment }
+    ensures answers { result ≡ None → (quotient ≡ 0) ⊎ (increment ≡ 0) }
+{
+    if quotient == 0 || increment == 0 {
+        return None;
+    }
+    let share = total / quotient;
+    let churn = if share > least { share } else { least };
+    Some(churn - churn % increment)
+}
+
+pub struct Churn {
+    pub epoch: u64,
+    pub left: u64,
+}
+
+#[total]
+pub fn churn_step(earliest: u64, left: u64, soonest: u64, per_epoch: u64, balance: u64) -> Option<Churn>
+    ensures sound {
+        (step : _) → result ≡ Some step
+            → (step.epoch ≡ specs.churn_epoch earliest left soonest per_epoch balance)
+            × (step.left ≡ specs.churn_left earliest left soonest per_epoch balance)
+    }
+{
+    let mut epoch = if earliest > soonest { earliest } else { soonest };
+    let mut room = if earliest < epoch { per_epoch } else { left };
+    if balance > room {
+        if per_epoch == 0 {
+            return None;
+        }
+        let rest = balance - room;
+        let more = (rest - 1) / per_epoch + 1;
+        epoch = epoch.checked_add(more)?;
+        room = room.checked_add(more.checked_mul(per_epoch)?)?;
+    }
+    Some(Churn { epoch: epoch, left: room - balance })
+}
+
+#[total]
+pub fn base_reward_per_increment(increment: u64, factor: u64, total: u64) -> Option<u64>
+    ensures sound { (reward : _) → result ≡ Some reward → specs.BaseReward increment factor total reward }
+{
+    let root = integer_squareroot(total);
+    if root == 0 {
+        return None;
+    }
+    Some(increment.checked_mul(factor)? / root)
+}
+
+#[total]
+pub fn flag_reward(base: u64, weight: u64, taking_part: u64, active: u64, denominator: u64) -> Option<u64>
+    ensures sound { (reward : _) → result ≡ Some reward → reward ≡ base * weight * taking_part / (active * denominator) }
+{
+    let below = active.checked_mul(denominator)?;
+    if below == 0 {
+        return None;
+    }
+    Some(base.checked_mul(weight)?.checked_mul(taking_part)? / below)
+}
+
+#[total]
+pub fn flag_penalty(base: u64, weight: u64, denominator: u64) -> Option<u64>
+    ensures sound { (penalty : _) → result ≡ Some penalty → penalty ≡ base * weight / denominator }
+{
+    if denominator == 0 {
+        return None;
+    }
+    Some(base.checked_mul(weight)? / denominator)
+}
+
+#[total]
+pub fn inactivity_penalty(effective: u64, score: u64, bias: u64, quotient: u64) -> Option<u64>
+    ensures sound { (penalty : _) → result ≡ Some penalty → penalty ≡ effective * score / (bias * quotient) }
+{
+    let below = bias.checked_mul(quotient)?;
+    if below == 0 {
+        return None;
+    }
+    Some(effective.checked_mul(score)? / below)
+}
+
+#[total]
+pub fn slashing_penalty_per_increment(slashed: u64, multiplier: u64, total: u64, increment: u64) -> Option<u64>
+    ensures sound {
+        (penalty : _) → result ≡ Some penalty → penalty ≡ min (slashed * multiplier) total / (total / increment)
+    }
+{
+    if increment == 0 {
+        return None;
+    }
+    let scaled = slashed.checked_mul(multiplier)?;
+    let adjusted = if scaled < total { scaled } else { total };
+    let increments = total / increment;
+    if increments == 0 {
+        return None;
+    }
+    Some(adjusted / increments)
+}
+
+pub struct Band {
+    pub downward: u64,
+    pub upward: u64,
+}
+
+#[total]
+pub fn band(increment: u64, quotient: u64, down: u64, up: u64) -> Option<Band>
+    ensures sound {
+        (band : _) → result ≡ Some band
+            → (band.downward ≡ increment / quotient * down) × (band.upward ≡ increment / quotient * up)
+    }
+{
+    if increment == 0 || quotient == 0 {
+        return None;
+    }
+    let step = increment / quotient;
+    Some(Band { downward: step.checked_mul(down)?, upward: step.checked_mul(up)? })
+}
+
+#[total]
+pub fn leaves_band(balance: u64, effective: u64, band: &Band) -> Option<bool>
+    ensures sound {
+        (leaves : _) → result ≡ Some leaves
+            → (leaves ≡ true ↔ specs.Outside balance effective band.now.downward band.now.upward)
+    }
+{
+    Some(balance.checked_add(band.downward)? < effective || effective.checked_add(band.upward)? < balance)
+}
+
+#[total]
+pub fn effective_balance_after(balance: u64, effective: u64, ceiling: u64, increment: u64, band: &Band) -> Option<u64>
+    ensures moved {
+        (after : _) → result ≡ Some after → specs.Outside balance effective band.now.downward band.now.upward
+            → after ≡ min (balance - balance % increment) ceiling
+    }
+    ensures stays {
+        (after : _) → result ≡ Some after → ¬ (specs.Outside balance effective band.now.downward band.now.upward)
+            → after ≡ effective
+    }
+{
+    if increment == 0 {
+        return None;
+    }
+    if leaves_band(balance, effective, band)? {
+        let whole = balance - balance % increment;
+        Some(if whole < ceiling { whole } else { ceiling })
+    } else {
+        Some(effective)
+    }
+}
+
+#[total]
+pub fn saturating_sub(left: u64, right: u64) -> u64
+    ensures { result ≡ left - right }
+{
+    if left > right { left - right } else { 0 }
+}
+
+#[total]
+pub fn flipped(pivot: u64, at: u64, count: u64) -> u64
+    ensures value { at < count → pivot < count → result ≡ specs.flip pivot at count }
+    ensures within { at < count → pivot < count → result < count }
+    ensures back { at < count → pivot < count → specs.flip pivot result count ≡ at }
+{
+    if at <= pivot {
+        pivot - at
+    } else if at < count {
+        pivot + (count - at)
+    } else {
+        at
+    }
+}
+
+#[total]
+pub fn larger(at: u64, flip: u64) -> u64
+    ensures { result ≡ max at flip }
+{
+    if at > flip { at } else { flip }
+}
+
+#[total]
+pub fn entitled(activation: u64, exit: u64, withdrawable: u64, slashed: bool, previous: u64) -> bool
+    ensures { result ≡ true ↔ specs.Eligible activation exit withdrawable slashed previous }
+{
+    (activation <= previous && previous < exit) || (slashed && previous < withdrawable && withdrawable - previous > 1)
+}
+
+#[total]
+pub fn two_thirds(part: u64, total: u64) -> Option<bool>
+    ensures sound { (holds : _) → result ≡ Some holds → (holds ≡ true ↔ 2 * total ≤ 3 * part) }
+{
+    Some(part.checked_mul(3)? >= total.checked_mul(2)?)
+}
+
+#[total]
+pub fn share_in_increments(total: u64, quotient: u64, increment: u64) -> Option<u64>
+    ensures sound { (churn : _) → result ≡ Some churn → churn ≡ total / quotient - total / quotient % increment }
+    ensures answers { result ≡ None → (quotient ≡ 0) ⊎ (increment ≡ 0) }
+{
+    if quotient == 0 || increment == 0 {
+        return None;
+    }
+    let share = total / quotient;
+    Some(share - share % increment)
+}

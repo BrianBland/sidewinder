@@ -69,6 +69,20 @@ fn slices<'a>(owned: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
 }
 
 pub fn read(types: &Types, payload: &[u8], requests: &[u8], parent_beacon_root: &[u8; 32]) -> Option<Execution> {
+    match built(types, payload, requests, parent_beacon_root) {
+        Some((execution, true)) => Some(execution),
+        _ => None,
+    }
+}
+
+pub fn hash_of(types: &Types, payload: &[u8], requests: &[u8], parent_beacon_root: &[u8; 32]) -> Option<[u8; 32]> {
+    match built(types, payload, requests, parent_beacon_root) {
+        Some((execution, _)) => Some(execution.hash),
+        None => None,
+    }
+}
+
+fn built(types: &Types, payload: &[u8], requests: &[u8], parent_beacon_root: &[u8; 32]) -> Option<(Execution, bool)> {
     let spans = types.schema.fields(types.payload, payload)?;
     let transaction_bytes = spans[13].of(payload);
     let places = spans_of(types, types.transactions, transaction_bytes)?;
@@ -137,8 +151,6 @@ pub fn read(types: &Types, payload: &[u8], requests: &[u8], parent_beacon_root: 
     }
     let header = list(fields.as_slice());
     let hash = keccak::keccak256(header.as_slice());
-    if !same_bytes(hash.as_slice(), spans[12].of(payload)) {
-        return None;
-    }
-    Some(Execution { hash: hash, header: header, body: list(whole.as_slice()), access_list: access_list })
+    let claimed = same_bytes(hash.as_slice(), spans[12].of(payload));
+    Some((Execution { hash: hash, header: header, body: list(whole.as_slice()), access_list: access_list }, claimed))
 }

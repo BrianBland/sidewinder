@@ -143,3 +143,27 @@ fn million_letter_a_matches_hashlib() {
     }
     assert!(hasher.finalize() == MILLION_A_DIGEST);
 }
+
+#[test]
+fn sixteen_pairs_at_once_give_the_digests_of_one_by_one() {
+    let mut blocks = [[0u8; 64]; crate::PAIR_LANES];
+    let mut round: usize = 0;
+    while round < 64 {
+        let mut lane: usize = 0;
+        while lane < blocks.len() {
+            let mut index: usize = 0;
+            while index < 64 {
+                blocks[lane][index] = MESSAGE[(round * 131 + lane * 67 + index) % MESSAGE.len()] ^ (round * lane) as u8;
+                index += 1;
+            }
+            lane += 1;
+        }
+        let digests = crate::sha256_64_many(core::array::from_fn(|lane| &blocks[lane]));
+        lane = 0;
+        while lane < blocks.len() {
+            assert!(digests[lane] == sha256(blocks[lane].as_slice()), "round {} lane {}", round, lane);
+            lane += 1;
+        }
+        round += 1;
+    }
+}

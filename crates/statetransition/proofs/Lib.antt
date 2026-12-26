@@ -1,0 +1,123 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from Rattle.statetransition.specs use backward, flip, forward, round
+from RattleGenerated.Prelude use Bool, cond, false, inl, inr, max, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use max_comm, add-mod_right, div-add-mod', le-div_iff_mul-le, mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_comm
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub mean-low : (a d b : ℕ) → b ≤ a + d + d → a * b ≤ (a + d) * (a + d)
+mean-low a d b le =
+    let first : a * b ≤ a * (a + d + d) = mul-le-mul_left a le in
+    omega only (first)
+
+pub mean : (a b m : ℕ) → a + b ≤ 2 * m → a * b ≤ m * m
+mean a b m le =
+    let cases : (a ≤ m) ⊎ (m < a) = omega in
+    elim cases [
+      inl low ↦
+        let is : a + (m - a) ≡ m = omega only (low) in
+        let got : a * b ≤ (a + (m - a)) * (a + (m - a)) = mean-low a (m - a) b (omega only (low, le)) in
+        subst (λ k. a * b ≤ k * k) is got
+      | inr high ↦
+        let is : b + (m - b) ≡ m = omega only (high, le) in
+        let got : b * a ≤ (b + (m - b)) * (b + (m - b)) = mean-low b (m - b) a (omega only (high, le)) in
+        let turned : b * a ≤ m * m = subst (λ k. b * a ≤ k * k) is got in
+        subst (λ p. p ≤ m * m) (mul_comm b a) turned
+    ]
+
+pub newton-upper : (n x : ℕ) → 0 < x → n < ((x + n / x) / 2 + 1) * ((x + n / x) / 2 + 1)
+newton-upper n x some =
+    let whole : n / x * x + n % x ≡ n = div-add-mod' n x in
+    let rest : n % x < x = mod-lt n some in
+    let half : x + (n / x + 1) ≤ 2 * ((x + n / x) / 2 + 1) = omega in
+    let over : x * (n / x + 1) ≤ ((x + n / x) / 2 + 1) * ((x + n / x) / 2 + 1) = mean x (n / x + 1) ((x + n / x) / 2 + 1) half in
+    omega only (whole, rest, over)
+
+pub newton-exit : (n x : ℕ) → 0 < x → x ≤ (x + n / x) / 2 → x * x ≤ n
+newton-exit n x some stays =
+    let above : x ≤ n / x = omega only (stays) in
+    (le-div_iff_mul-le some).0 above
+
+pub newton-some : (n x : ℕ) → 0 < x → x ≤ n → 0 < (x + n / x) / 2
+newton-some n x some le =
+    let one : 1 ≤ n / x = (le-div_iff_mul-le some).1 (omega only (le)) in
+    omega only (one, some)
+
+grows : (x p : ℕ) → 0 < x → x + (p + 1) ≤ x * (p + 1) + 1
+grows x p some =
+    let more : 1 * p ≤ x * p = mul-le-mul_right p some in
+    omega only (more)
+
+pub sum-fits : (n x : ℕ) → 0 < x → x ≤ n → x + n / x ≤ n + 1
+sum-fits n x some le =
+    let whole : n / x * x + n % x ≡ n = div-add-mod' n x in
+    let one : 1 ≤ n / x = (le-div_iff_mul-le some).1 (omega only (le)) in
+    let is : (n / x - 1) + 1 ≡ n / x = omega only (one) in
+    let got : x + ((n / x - 1) + 1) ≤ x * ((n / x - 1) + 1) + 1 = grows x (n / x - 1) some in
+    let turned : x + n / x ≤ x * (n / x) + 1 = subst (λ k. x + k ≤ x * k + 1) is got in
+    omega only (whole, turned)
+
+pub flip-low : (pivot at count : ℕ) → at ≤ pivot → pivot < count → (pivot + count - at) % count ≡ pivot - at
+flip-low pivot at count le lt =
+    let same : pivot + count - at ≡ (pivot - at) + count = omega only (le) in
+    let dropped : ((pivot - at) + count) % count ≡ (pivot - at) % count = add-mod_right (pivot - at) count in
+    let small : (pivot - at) % count ≡ pivot - at = mod-eq_of_lt (omega only (lt)) in
+    ap (λ n. n % count) same ∙ dropped ∙ small
+
+pub flip-high : (pivot at count : ℕ) → pivot < at → at < count → (pivot + count - at) % count ≡ pivot + count - at
+flip-high pivot at count lt below = mod-eq_of_lt (omega only (lt, below))
+
+pub flip-within : (pivot at count : ℕ) → at < count → pivot < count → flip pivot at count < count
+flip-within pivot at count below lt =
+    let cases : (at ≤ pivot) ⊎ (pivot < at) = omega in
+    elim cases [
+      inl low ↦ omega only (flip-low pivot at count low lt, lt)
+      | inr high ↦ omega only (flip-high pivot at count high below, high, below)
+    ]
+
+pub flip-back : (pivot at count : ℕ) → at < count → pivot < count → flip pivot (flip pivot at count) count ≡ at
+flip-back pivot at count below lt =
+    let cases : (at ≤ pivot) ⊎ (pivot < at) = omega in
+    elim cases [
+      inl low ↦
+        let first : flip pivot at count ≡ pivot - at = flip-low pivot at count low lt in
+        let second : flip pivot (pivot - at) count ≡ pivot - (pivot - at) = flip-low pivot (pivot - at) count omega lt in
+        let same : pivot - (pivot - at) ≡ at = omega only (low) in
+        ap (λ k. flip pivot k count) first ∙ second ∙ same
+      | inr high ↦
+        let first : flip pivot at count ≡ pivot + count - at = flip-high pivot at count high below in
+        let second : flip pivot (pivot + count - at) count ≡ pivot + count - (pivot + count - at) =
+            flip-high pivot (pivot + count - at) count (omega only (high, below)) (omega only (high, below)) in
+        let same : pivot + count - (pivot + count - at) ≡ at = omega only (high, below) in
+        ap (λ k. flip pivot k count) first ∙ second ∙ same
+    ]
+
+pub round-within : (bit : ℕ → Bool) (pivot at count : ℕ) → at < count → pivot < count → round bit pivot count at < count
+round-within bit pivot at count below lt = grind (flip-within pivot at count below lt)
+
+pub round-back : (bit : ℕ → Bool) (pivot at count : ℕ) → at < count → pivot < count
+    → round bit pivot count (round bit pivot count at) ≡ at
+round-back bit pivot at count below lt =
+    grind (flip-back pivot at count below lt, max_comm at (flip pivot at count))
+
+pub forward-within : (bit : ℕ → ℕ → Bool) (pivot : ℕ → ℕ) (count rounds at : ℕ) → at < count
+    → ((r : ℕ) → pivot r < count) → forward bit pivot count rounds at < count
+forward-within bit pivot count zero at below lt = below
+forward-within bit pivot count (suc rounds) at below lt =
+    round-within (bit rounds) (pivot rounds) (forward bit pivot count rounds at) count
+      (forward-within bit pivot count rounds at below lt) (lt rounds)
+
+pub shuffle-back : (bit : ℕ → ℕ → Bool) (pivot : ℕ → ℕ) (count rounds at : ℕ) → at < count
+    → ((r : ℕ) → pivot r < count) → backward bit pivot count rounds (forward bit pivot count rounds at) ≡ at
+shuffle-back bit pivot count zero at below lt = refl
+shuffle-back bit pivot count (suc rounds) at below lt =
+    let inner : round (bit rounds) (pivot rounds) count (round (bit rounds) (pivot rounds) count (forward bit pivot count rounds at))
+          ≡ forward bit pivot count rounds at =
+        round-back (bit rounds) (pivot rounds) (forward bit pivot count rounds at) count
+          (forward-within bit pivot count rounds at below lt) (lt rounds) in
+    ap (λ k. backward bit pivot count rounds k) inner ∙ shuffle-back bit pivot count rounds at below lt
+
+pub ruleset default_tactic = (auto, newton-upper, newton-exit, newton-some, sum-fits, flip-low, flip-high)

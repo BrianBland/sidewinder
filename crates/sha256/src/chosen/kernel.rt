@@ -1,3 +1,5 @@
+#![dialect(Rust)]
+
 use crate::ROUND_CONSTANTS;
 use crate::state_to_bytes;
 
@@ -62,7 +64,9 @@ fn mix_words(state: &mut [u32; 8], block_words: &[u32; 16]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-pub fn absorb(state: &mut [u32; 8], data: &[u8]) -> usize {
+pub fn absorb(state: &mut [u32; 8], data: &[u8]) -> usize
+    ensures whole { (result ≤ length data.now) × (length data.now - result < 64) }
+{
     let mut position: usize = 0;
     while data.len() - position >= 64 {
         let mut block_words = [0u32; 16];

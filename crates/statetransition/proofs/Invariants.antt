@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.statetransition.crate.given use math-integer_squareroot-given
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+
+abbrev pub math-integer_squareroot {𝓁} : math-integer_squareroot-given {𝓁, _}
+math-integer_squareroot = record {
+  loop-y = λ now.
+      (now.x ≤ now.n) × (now.n + 1 < 2 ^ 64)
+      × (now.n < (now.x + 1) * (now.x + 1)) × (now.n < (now.y + 1) * (now.y + 1))
+      × (now.x ≤ now.y → now.x * now.x ≤ now.n) × (0 < now.n → 0 < now.y);
+  loop-y-measure = λ now. now.x;
+}

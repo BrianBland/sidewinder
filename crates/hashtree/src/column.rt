@@ -1,0 +1,247 @@
+#![dialect(Rust)]
+
+use crate::part::{Leaves, Node};
+use crate::tree::{Shape, Tree, mix_in_length};
+
+pub trait Cell: Copy + PartialEq + Send + Sync {
+    const EACH: usize;
+    const ZERO: Self;
+    fn write(self, out: &mut [u8]);
+}
+
+impl Cell for u8 {
+    const EACH: usize = 32;
+    const ZERO: u8 = 0;
+
+    #[inline(always)]
+    fn write(self, out: &mut [u8]) {
+        if let Some(first) = out.first_mut() {
+            *first = self;
+        }
+    }
+}
+
+impl Cell for u64 {
+    const EACH: usize = 4;
+    const ZERO: u64 = 0;
+
+    #[inline(always)]
+    fn write(self, out: &mut [u8]) {
+        if out.len() == 8 {
+            out.copy_from_slice(&self.to_le_bytes());
+        }
+    }
+}
+
+impl Cell for [u8; 32] {
+    const EACH: usize = 1;
+    const ZERO: [u8; 32] = [0u8; 32];
+
+    #[inline(always)]
+    fn write(self, out: &mut [u8]) {
+        if out.len() == 32 {
+            out.copy_from_slice(&self);
+        }
+    }
+}
+
+#[inline(always)]
+fn each<T: Cell>() -> usize
+    ensures { (0 < result) × (result ≤ 32) }
+{
+    match T::EACH {
+        4 => 4,
+        32 => 32,
+        _ => 1,
+    }
+}
+
+#[inline(always)]
+fn width<T: Cell>() -> usize
+    ensures { (0 < result) × (result ≤ 32) }
+{
+    match T::EACH {
+        4 => 8,
+        32 => 1,
+        _ => 32,
+    }
+}
+
+#[inline(always)]
+fn write_cells<T: Cell>(cells: &[T], out: &mut [u8]) {
+    for (cell, place) in cells.iter().zip(out.chunks_exact_mut(width::<T>())) {
+        cell.write(place);
+    }
+}
+
+fn changed_chunks<T: Cell>(first: usize, left: &[T], right: &[T]) -> Vec<u32> {
+    let mut found: Vec<u32> = Vec::new();
+    for (at, (one, two)) in left.chunks(each::<T>()).zip(right.chunks(each::<T>())).enumerate() {
+        if one != two {
+            found.push(first.wrapping_add(at) as u32);
+        }
+    }
+    found
+}
+
+fn changed_in<T: Cell>(lane: (usize, &[T], &[T])) -> Vec<u32> {
+    changed_chunks(lane.0, lane.1, lane.2)
+}
+
+impl<T: Cell> Leaves for &[T] {
+    fn leaf(&self, chunk: usize) -> Node {
+        let mut node = [0u8; 32];
+        let start = chunk.saturating_mul(each::<T>()).min(self.len());
+        let end = self.len().min(start.saturating_add(each::<T>()));
+        if let Some(cells) = self.get(start..end) {
+            write_cells(cells, &mut node);
+        }
+        node
+    }
+
+    #[inline(always)]
+    fn pair(&self, chunk: usize) -> [u8; 64] {
+        let mut both = [0u8; 64];
+        let start = chunk.wrapping_mul(each::<T>());
+        match self.get(start..start.wrapping_add(2 * each::<T>())) {
+            Some(cells) => write_cells(cells, &mut both),
+            None => {
+                if let Some(cells) = self.get(start..) {
+                    write_cells(cells, &mut both);
+                }
+            }
+        }
+        both
+    }
+}
+
+#[derive(Clone)]
+pub struct Column<T: Cell> {
+    values: Vec<T>,
+    tree: Tree,
+}
+
+pub type U64Column = Column<u64>;
+pub type ByteColumn = Column<u8>;
+pub type RootColumn = Column<[u8; 32]>;
+
+impl<T: Cell> Column<T> {
+    pub fn new(shape: Shape, values: Vec<T>) -> Column<T> {
+        let mut tree = Tree::new(shape);
+        tree.resize(values.len().div_ceil(each::<T>()));
+        Column { values, tree }
+    }
+
+    pub fn zeroed(shape: Shape, len: usize) -> Column<T> {
+        Column { values: vec![T::ZERO; len], tree: Tree::zeroed(shape, len.div_ceil(each::<T>())) }
+    }
+
+    pub fn fits(&self) -> bool {
+        self.tree.holds(self.values.len().div_ceil(each::<T>()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.values
+    }
+
+    pub fn write_ssz(&self, out: &mut Vec<u8>) {
+        let from = out.len();
+        out.resize(from.saturating_add(self.values.len().saturating_mul(width::<T>())), 0);
+        if let Some(place) = out.get_mut(from..) {
+            write_cells(&self.values, place);
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Option<T> {
+        self.values.get(index).copied()
+    }
+
+    pub fn set(&mut self, index: usize, value: T) -> T {
+        let old = match self.values.get_mut(index) {
+            Some(held) => std::mem::replace(held, value),
+            None => return value,
+        };
+        if old != value {
+            self.tree.touch(index / each::<T>());
+        }
+        old
+    }
+
+    pub fn push(&mut self, value: T) {
+        self.values.push(value);
+        self.tree.resize(self.values.len().div_ceil(each::<T>()));
+        self.tree.touch(self.values.len().saturating_sub(1) / each::<T>());
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.values.len() {
+            return;
+        }
+        self.values.truncate(len);
+        self.tree.resize(len.div_ceil(each::<T>()));
+        if len > 0 {
+            self.tree.touch((len - 1) / each::<T>());
+        }
+    }
+
+    pub fn swap_all(&mut self, values: Vec<T>) -> Vec<T> {
+        self.swap_all_on(values, 1)
+    }
+
+    pub fn swap_all_on(&mut self, values: Vec<T>, threads: usize) -> Vec<T>
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        let old = std::mem::replace(&mut self.values, values);
+        self.tree.resize(self.values.len().div_ceil(each::<T>()));
+        let chunks = old.len().min(self.values.len()).div_ceil(each::<T>());
+        let lanes = threads.min(chunks / 4096).max(1);
+        if lanes < 2 {
+            for (at, (left, right)) in old.chunks(each::<T>()).zip(self.values.chunks(each::<T>())).enumerate() {
+                if left != right {
+                    self.tree.touch(at);
+                }
+            }
+            return old;
+        }
+        let size = chunks.div_ceil(lanes).saturating_mul(each::<T>()).max(1);
+        let mut asked: Vec<(usize, &[T], &[T])> = Vec::with_capacity(lanes);
+        for (lane, (left, right)) in old.chunks(size).zip(self.values.chunks(size)).enumerate() {
+            asked.push((lane.wrapping_mul(size / each::<T>()), left, right));
+        }
+        let changed = crate::spread::each(asked.clone(), &changed_in::<T>);
+        for (lane, found) in asked.iter().zip(changed.into_iter()) {
+            let found = match found {
+                Some(found) => found,
+                None => changed_in(*lane),
+            };
+            for at in found.iter() {
+                self.tree.touch(*at as usize);
+            }
+        }
+        old
+    }
+
+    pub fn root(&mut self, threads: usize) -> Node
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        self.tree.root(self.values.as_slice(), threads)
+    }
+
+    pub fn list_root(&mut self, threads: usize) -> Node
+        panics_only_if { (1 < threads) ⊎ bounds-panic }
+    {
+        mix_in_length(&self.root(threads), self.values.len() as u64)
+    }
+
+    pub fn branch(&mut self, chunk: usize) -> Vec<Node> {
+        self.tree.branch(self.values.as_slice(), chunk)
+    }
+}

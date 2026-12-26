@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sha256.crate.given use chosen-kernel-absorb-given, chosen-kernel-mix_words-given, chosen-lanes-pairs-given, state_to_bytes-given
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌-◌, ◌≤◌
+
+abbrev pub chosen-kernel-mix_words {𝓁} : chosen-kernel-mix_words-given {𝓁, _}
+chosen-kernel-mix_words = record {
+  loop-index = λ now. ⊤;
+  loop-index-measure = λ now. 16 - now.index;
+  loop-index-2 = λ now. 16 ≤ now.index;
+  loop-index-2-measure = λ now. 64 - now.index;
+  loop-round = λ now. ⊤;
+  loop-round-measure = λ now. 64 - now.round;
+}
+
+abbrev pub chosen-kernel-absorb {𝓁} : chosen-kernel-absorb-given {𝓁, _}
+chosen-kernel-absorb = record {
+  loop-data = λ now. now.position ≤ length now.data.now;
+  loop-data-measure = λ now. length now.data - now.position;
+  loop-index = λ now. now.position + 64 ≤ length now.data.now;
+  loop-index-measure = λ now. 16 - now.index;
+}
+
+abbrev pub chosen-lanes-pairs {𝓁} : chosen-lanes-pairs-given {𝓁, _}
+chosen-lanes-pairs = record {
+  loop-lane = λ now. ⊤;
+  loop-lane-measure = λ now. 16 - now.lane;
+}
+
+abbrev pub state_to_bytes {𝓁} : state_to_bytes-given {𝓁, _}
+state_to_bytes = record {
+  loop-index = λ now. ⊤;
+  loop-index-measure = λ now. 8 - now.index;
+}

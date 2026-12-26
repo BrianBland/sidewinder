@@ -1,9 +1,7 @@
-#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "sha", target_feature = "sse4.1"))]
-#[path = "kernel_sha.rs"]
-mod kernel;
-#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "sha", target_feature = "sse4.1")))]
-#[path = "kernel_plain.rs"]
-mod kernel;
+#![dialect(Rust)]
+#![total]
+
+mod chosen;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -11,6 +9,7 @@ mod vectors;
 
 pub const BLOCK_BYTES: usize = 64;
 pub const DIGEST_BYTES: usize = 32;
+pub const PAIR_LANES: usize = 16;
 
 pub const INITIAL_STATE: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -29,11 +28,13 @@ const ROUND_CONSTANTS: [u32; 64] = [
 
 #[inline(always)]
 pub fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    kernel::absorb(state, block);
+    chosen::kernel::absorb(state, block);
 }
 
-pub fn compress_blocks(state: &mut [u32; 8], data: &[u8]) -> usize {
-    kernel::absorb(state, data)
+pub fn compress_blocks(state: &mut [u32; 8], data: &[u8]) -> usize
+    ensures whole { (result ≤ length data.now) × (length data.now - result < 64) }
+{
+    chosen::kernel::absorb(state, data)
 }
 
 pub fn state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
@@ -56,6 +57,7 @@ pub struct Sha256 {
     buffer: [u8; 64],
     buffered: usize,
     total_bytes: u64,
+    ghost fits: { buffered ≤ 64 },
 }
 
 impl Sha256 {
@@ -100,20 +102,24 @@ impl Sha256 {
     }
 
     pub fn finalize(self) -> [u8; 32] {
-        kernel::finish(&self.state, &self.buffer[..self.buffered], self.total_bytes.wrapping_mul(8))
+        chosen::kernel::finish(&self.state, &self.buffer[..self.buffered], self.total_bytes.wrapping_mul(8))
     }
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    kernel::finish(&INITIAL_STATE, data, (data.len() as u64).wrapping_mul(8))
+    chosen::kernel::finish(&INITIAL_STATE, data, (data.len() as u64).wrapping_mul(8))
 }
 
 #[inline]
 pub fn sha256_32(input: &[u8; 32]) -> [u8; 32] {
-    kernel::finish(&INITIAL_STATE, input, 256)
+    chosen::kernel::finish(&INITIAL_STATE, input, 256)
 }
 
 #[inline]
 pub fn sha256_64(input: &[u8; 64]) -> [u8; 32] {
-    kernel::finish(&INITIAL_STATE, input, 512)
+    chosen::kernel::finish(&INITIAL_STATE, input, 512)
+}
+
+pub fn sha256_64_many(input: [&[u8; 64]; PAIR_LANES]) -> [[u8; 32]; PAIR_LANES] {
+    chosen::lanes::pairs(input)
 }

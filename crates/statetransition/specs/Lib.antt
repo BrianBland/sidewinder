@@ -1,0 +1,66 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, false, ltb, max, min, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- consensus-specs, phase0 beacon-chain, integer_squareroot: the largest r whose square is at most n.
+abbrev pub Root : ℕ → ℕ → Type 0
+Root n r = (r * r ≤ n) × (n < (r + 1) * (r + 1))
+
+-- electra, get_balance_churn_limit; gloas (EIP-8061) uses it with its own quotient.
+abbrev pub churn_limit : ℕ → ℕ → ℕ → ℕ → ℕ
+churn_limit total least quotient increment =
+    max least (total / quotient) - max least (total / quotient) % increment
+
+-- electra, compute_exit_epoch_and_update_churn and compute_consolidation_epoch_and_update_churn: the epoch
+-- from which balance leaves, what the churn of that epoch still has, and how many epochs more the balance needs.
+abbrev pub churn_from : ℕ → ℕ → ℕ
+churn_from earliest soonest = max earliest soonest
+
+abbrev pub churn_room : ℕ → ℕ → ℕ → ℕ → ℕ
+churn_room earliest left soonest per_epoch = cond (ltb earliest (churn_from earliest soonest)) per_epoch left
+
+abbrev pub churn_more : ℕ → ℕ → ℕ → ℕ
+churn_more room per_epoch balance = cond (ltb room balance) ((balance - room - 1) / per_epoch + 1) 0
+
+abbrev pub churn_epoch : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+churn_epoch earliest left soonest per_epoch balance =
+    churn_from earliest soonest + churn_more (churn_room earliest left soonest per_epoch) per_epoch balance
+
+abbrev pub churn_left : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+churn_left earliest left soonest per_epoch balance =
+    churn_room earliest left soonest per_epoch
+      + churn_more (churn_room earliest left soonest per_epoch) per_epoch balance * per_epoch - balance
+
+-- altair, get_base_reward_per_increment.
+pub record BaseReward (increment factor total reward : ℕ) : Type 0 where
+  pub root : ℕ
+  pub is_root : Root total root
+  pub some : 0 < root
+  pub value : reward ≡ increment * factor / root
+
+-- electra, process_effective_balance_updates: the balance has left the band around the effective balance.
+abbrev pub Outside : ℕ → ℕ → ℕ → ℕ → Type 0
+Outside balance effective downward upward = (balance + downward < effective) ⊎ (effective + upward < balance)
+
+-- phase0, compute_shuffled_index: the partner of an index in one round.
+abbrev pub flip : ℕ → ℕ → ℕ → ℕ
+flip pivot at count = (pivot + count - at) % count
+
+-- phase0, get_eligible_validator_indices: active in the previous epoch, or slashed and not yet withdrawable.
+abbrev pub Eligible : ℕ → ℕ → ℕ → Bool → ℕ → Type 0
+Eligible activation exit withdrawable slashed previous =
+    ((activation ≤ previous) × (previous < exit)) ⊎ ((slashed ≡ true) × (previous + 1 < withdrawable))
+
+-- One round of compute_shuffled_index: an index goes to its partner or stays, as a bit says that both of them
+-- read at the same place, the larger of the two.
+abbrev pub round : (ℕ → Bool) → ℕ → ℕ → ℕ → ℕ
+round bit pivot count at = cond (bit (max at (flip pivot at count))) (flip pivot at count) at
+
+-- The first rounds in order, and the same rounds taken back from the last to the first.
+abbrev pub forward : (ℕ → ℕ → Bool) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+forward bit pivot count zero at = at
+forward bit pivot count (suc rounds) at = round (bit rounds) (pivot rounds) count (forward bit pivot count rounds at)
+
+abbrev pub backward : (ℕ → ℕ → Bool) → (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+backward bit pivot count zero at = at
+backward bit pivot count (suc rounds) at = backward bit pivot count rounds (round (bit rounds) (pivot rounds) count at)
