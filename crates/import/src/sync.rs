@@ -42,7 +42,7 @@ const LSN: u64 = 1;
 const ACCOUNT_MEAN_BYTES: u64 = 72;
 const SMALL_SHARE: u64 = 24;
 const SMALL_MEAN_BYTES: u64 = 320;
-const ANY_TRANSACTIONS: usize = 1 << 30;
+const ANY_TRANSACTIONS: usize = 1 << 20;
 
 struct Reader<'a> {
     bytes: &'a [u8],
