@@ -170,6 +170,8 @@ class EthereumStatus:
             if parts[1] == "ready":
                 self.events.append("state on disk is at block %s" % grouped(parts[2]))
                 self.head, self.syncing = int(parts[2]), None
+            elif parts[1] == "p2p" and parts[2:3] == ["listening"]:
+                self.events.append("peers find this node at enode://%s@<its address>:%s" % (parts[3], parts[4]))
             elif parts[1] == "light_client":
                 self.events.append("light client: " + " ".join(parts[2:]))
             elif parts[1] == "stopping":

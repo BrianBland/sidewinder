@@ -328,6 +328,7 @@ impl Peers {
         settings.config.pool = settings.pool.is_some();
         let seed = u64::from_le_bytes(settings.config.seed[..8].try_into().unwrap_or([0; 8]));
         let mut node = Node::new(settings.config).map_err(|error| format!("--p2p-port: {:?}", error))?;
+        println!("I\tp2p\tlistening\t{}\t{}", hex(node.public_key()), node.tcp_port());
         let known = Known::offered(&settings.directory, &mut node);
         let crew = match &settings.serving {
             Some(serving) => {

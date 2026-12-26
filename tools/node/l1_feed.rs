@@ -26,6 +26,7 @@ struct Asked {
     origin: u64,
     genesis: String,
     directory: String,
+    fixed: Vec<String>,
 }
 
 fn address(text: &str) -> [u8; 20] {
@@ -34,7 +35,7 @@ fn address(text: &str) -> [u8; 20] {
 
 impl Asked {
     fn read(args: Vec<String>) -> Asked {
-        let mut asked = Asked { l1: String::new(), beacon: String::new(), inbox: [0; 20], batcher: [0; 20], portal: [0; 20], origin: 0, genesis: String::new(), directory: String::new() };
+        let mut asked = Asked { l1: String::new(), beacon: String::new(), inbox: [0; 20], batcher: [0; 20], portal: [0; 20], origin: 0, genesis: String::new(), directory: String::new(), fixed: Vec::new() };
         let mut args = args.into_iter();
         while let Some(name) = args.next() {
             let value = args.next().unwrap_or_else(|| halt::stop(&format!("{} needs a value", name)));
@@ -46,6 +47,7 @@ impl Asked {
                 "--portal" => asked.portal = address(&value),
                 "--l1-genesis" => asked.genesis = value,
                 "--directory" => asked.directory = value,
+                "--l1-peer" => asked.fixed.push(value),
                 "--origin" => asked.origin = value.parse().unwrap_or_else(|_| halt::stop("--origin takes a number")),
                 _ => halt::stop(&format!("unknown argument {}", name)),
             }
@@ -111,7 +113,7 @@ fn private_network(asked: &Asked) -> Result<Net, String> {
     let blobs = format!("{}/blobs", asked.directory);
     let _ = std::thread::spawn(move || told_what_is_confirmed(tell));
     let _ = std::thread::spawn(move || blobs_from(blobs, desk));
-    let settings = l1_net::Settings { directory: asked.directory.clone(), checkpoints: Vec::new(), peers: 2, beacon_peers: 0, p2p_port: 0, beacon_port: 0 };
+    let settings = l1_net::Settings { directory: asked.directory.clone(), checkpoints: Vec::new(), fixed: asked.fixed.iter().map(|text| l1_net::fixed_peer(text)).collect(), peers: 2, beacon_peers: 0, p2p_port: 0, beacon_port: 0 };
     Net::told_by(sights, orders, Clock { genesis_time: config.genesis_time, seconds_per_slot: 12 }, &config, &settings)
 }
 
@@ -194,7 +196,7 @@ fn blob_name(path: &str) {
 fn compare(args: &[String]) {
     let [network, execution, beacon, checkpoint, directory, first, count] = args else { halt::stop("compare NETWORK EXECUTION BEACON CHECKPOINT DIRECTORY FIRST COUNT") };
     let chain = chainspec::chain_config(if network == "base-sepolia" { chainspec::Chain::BaseSepolia } else { chainspec::Chain::BaseMainnet }).unwrap_or_else(|| halt::stop("no such chain"));
-    let settings = l1_net::Settings { directory: directory.clone(), checkpoints: vec![unhex32(checkpoint)], peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
+    let settings = l1_net::Settings { directory: directory.clone(), checkpoints: vec![unhex32(checkpoint)], fixed: Vec::new(), peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
     let connected = Net::start(chain, &settings).and_then(|net| {
         let node = Access::Node { execution: execution.clone(), beacon: beacon.clone() };
         let node = if execution == "-" { None } else { Some(L1::connect(chain, &node)?) };

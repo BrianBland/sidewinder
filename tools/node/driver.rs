@@ -1949,7 +1949,7 @@ fn main() {
     let mut follow = false;
     let mut l1_url = String::new();
     let mut l1_beacon = String::new();
-    let mut l1_net = l1_net::Settings { directory: String::new(), checkpoints: Vec::new(), peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
+    let mut l1_net = l1_net::Settings { directory: String::new(), checkpoints: Vec::new(), fixed: Vec::new(), peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
     let mut l1_only = false;
     let mut l1_doubt: u64 = 0;
     let mut stray_every: u64 = 0;
@@ -2079,6 +2079,7 @@ fn main() {
             "--l1-beacon" => l1_beacon = value(),
             "--l1-checkpoint" => l1_net.checkpoints = value().split(',').map(|text| consensus::root("--l1-checkpoint", text)).collect(),
             "--l1-dir" => l1_net.directory = value(),
+            "--l1-peer" => l1_net.fixed.push(l1_net::fixed_peer(&value())),
             "--l1-p2p-port" => l1_net.p2p_port = value().parse().expect("l1 p2p port"),
             "--l1-beacon-port" => l1_net.beacon_port = value().parse().expect("l1 beacon port"),
             "--l1-only" => l1_only = value() == "1",
@@ -2189,8 +2190,8 @@ fn main() {
             "--persist-pace-mb-s" => persist_pace_mb_s = value().parse().expect("persist pace"),
             "--persist-pace-alternate" => persist_pace_alternate = value() == "1",
             "--persist-every" => persist_every = value().parse().expect("persist every"),
-            other => panic!("unknown argument {}", other),
             "--persist-seconds" => persist_apart = value().parse::<u64>().expect("persist seconds") * 1_000_000_000,
+            other => panic!("unknown argument {}", other),
         }
     }
     if graceful {
@@ -2365,8 +2366,8 @@ fn main() {
             start_keepalive(format!("{}.pages", coil_snapshot), keepalive_ms, keepalive_toggle_s);
         }
         run.persist_every = persist_every;
-        run.persist_rate = persist_pace_mb_s << 20;
         run.persist_apart = persist_apart;
+        run.persist_rate = persist_pace_mb_s << 20;
         run.persist_alternate = persist_pace_alternate;
         run.sieve_step = sieve_step;
         if scrub_pages > 0 {

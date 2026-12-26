@@ -23,7 +23,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 from engine_test import SECRET, ZERO, free_port
 from ethereum_test import EthereumNode
-from keys import keccak, public_key
+from keys import keccak
 from ws_test import rlp_bytes, rlp_list, rlp_uint
 
 CHAIN = 1337
@@ -355,9 +355,8 @@ class BaseReadsTheEthereumNode(unittest.TestCase):
         port, own = free_port(), os.path.join(self.directory, "follower")
         self.node = EthereumNode(self.binary, self.directory, "node", ["--peers", "2", "--p2p-port", str(port)])
         os.mkdir(own)
-        with open(os.path.join(self.directory, "node", "p2p-secret")) as kept, open(os.path.join(own, "peers"), "w") as out:
-            out.write("enode://%s@127.0.0.1:%d\n" % (public_key(int(kept.read(), 16)), port))
-        return lambda: ["--l1", "network", "--l1-genesis", os.path.join(self.directory, "genesis.json"), "--directory", own]
+        enode = "enode://%s@127.0.0.1:%s" % self.node.wait_log(r"^I\tp2p\tlistening\t(\w+)\t(\d+)$").groups()
+        return lambda: ["--l1", "network", "--l1-genesis", os.path.join(self.directory, "genesis.json"), "--directory", own, "--l1-peer", enode]
 
     def follow(self, age, connect, tell, keep):
         now = int(time.time())

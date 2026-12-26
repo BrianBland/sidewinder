@@ -495,9 +495,16 @@ impl Drop for Courier {
     }
 }
 
+type Place = ([u8; 64], [u8; 4], u16);
+
+pub fn fixed_peer(text: &str) -> Place {
+    elnet::node::parse_enode(text.as_bytes()).unwrap_or_else(|| crate::halt::stop(&format!("--l1-peer {}: it takes enode://KEY@IP:PORT with an IPv4 address", text)))
+}
+
 pub struct Settings {
     pub directory: String,
     pub checkpoints: Vec<B256>,
+    pub fixed: Vec<Place>,
     pub peers: usize,
     pub beacon_peers: usize,
     pub p2p_port: u16,
@@ -543,6 +550,9 @@ impl Net {
         let wires = peers::Settings::of(config, &asked.directory, asked.p2p_port, asked.peers);
         let mut node = elnet::Node::new(wires.config).map_err(|error| format!("the port for L1's peers: {:?}", error))?;
         let known = peers::Known::offered(&wires.directory, &mut node);
+        for (key, ip, port) in &asked.fixed {
+            node.add_peer(key, *ip, *port);
+        }
         wires.bootnodes.into_iter().for_each(|contact| node.add_bootnode(contact));
         let shared = Arc::new(Shared::default());
         let courier = Courier {

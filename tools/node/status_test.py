@@ -97,6 +97,11 @@ class Following(unittest.TestCase):
     def test_before_the_first_report_it_says_it_is_starting(self):
         self.assertIn("starting, looking for peers", status.Status().line(0))
 
+    def test_an_ethereum_node_says_where_others_reach_it(self):
+        seen = status.EthereumStatus()
+        seen.take("I\tp2p\tlistening\t%s\t30303\n" % ("ab" * 64))
+        self.assertEqual(seen.events, ["peers find this node at enode://%s@<its address>:30303" % ("ab" * 64)])
+
     def test_reorgs_and_l1_notes_become_events(self):
         seen = status.Status()
         seen.take("R\trival\tfrom\t10\tto\t8\t0xaa\treplaced\t2\n")
