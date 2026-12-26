@@ -2,8 +2,8 @@ from Rattle.keccak.specs use keccak
 from Rattle.snap.specs.Leaves use Climb, Formed, values
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use leaves-Leaves as Leaves
-from Rattle.trie.specs use Pair, common_prefix, empty_root, leaf, node, stored_for, trie_root, unpack
-from RattleGenerated.Prelude use List, Some, [], cond, drop, length, ltb, max, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.trie.specs use Apart, Mem, Met, Pair, before, common_prefix, empty_root, leaf, nibble_keys, node, stored_for, trie_root, unpack
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, false, length, ltb, max, take, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_or
 from std.List use map
 
@@ -51,3 +51,29 @@ pub record Ready (J : List Pair) (fork : List ℕ) (refs : List Bytes) (first en
   pub inside : end ≤ length J
   pub hashed : (i : ℕ) → first ≤ i → i < end → get_or refs i [] ≡ stored_for keccak (leaf (drop (hang fork first end depth i) (path_at J i)) (value_of J i))
   pub close : first < end → depth ≤ common_prefix (path_at J first) (path_at J (end - 1))
+
+abbrev pub Pairs : Type 0
+Pairs = List Pair
+
+-- What a trie of accounts or slots holds: keys of 32 bytes in nibbles, no key twice, and no empty value.
+pub record Stored (J : List Pair) : Type 0 where
+  pub nibs : nibble_keys J ≡ true
+  pub long : (I : Pair) → Mem I J → length I.0 ≡ 64
+  pub full : (I : Pair) → Mem I J → I.1 ≢ []
+  pub apart : Apart J
+
+-- There are leaves, and the last of them comes before the key.
+abbrev pub Behind : Leaves → (K : List ℕ) → Type 0
+Behind leaves K = (0 < length leaves.keys) × (before (path_at (pairs leaves) (length leaves.keys - 1)) K ≡ true)
+
+-- docs/caps/snap.md, AccountRange and StorageRanges: the leaves are all that the trie J has from `origin` on up to the last of them, and
+-- `says` tells whether it has more behind it. Without leaves it has nothing from `origin` on.
+pub record Exact (origin : Bytes) (leaves : Leaves) (says : Bool) (J : List Pair) : Type 0 where
+  pub held : (I : Pair) → Mem I (pairs leaves) → Mem I J
+  pub all : (I : Pair) → Mem I J → before I.0 (unpack origin) ≡ false → Mem I (pairs leaves) ⊎ Behind leaves I.0
+  pub more : says ≡ true → (I : Pair) × Mem I J × Behind leaves I.0
+  pub last : (I : Pair) → Mem I J → Behind leaves I.0 → says ≡ true
+
+-- Somewhere on a way through the trie J there is a node with the hash of other bytes: two byte strings with one Keccak hash.
+abbrev pub Collides : List Pair → Type 0
+Collides J = (key : List ℕ) × Met keccak J key

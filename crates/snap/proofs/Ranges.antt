@@ -13,6 +13,7 @@ from Rattle.snap.crate.needs use
     range-refer-refs-preserved-goal, range-refer-returns-goal
 from Rattle.snap.specs use
     Climb, Formed, Low, Ready, Rising, cut, embedded, extension, hang, hung, node, pairs, run, stored_for, unpack, values
+from Rattle.snap.specs.Lemmas.Follow use get-append
 from Rattle.snap.specs.Lemmas.Groups use going-done, going-next, ready-first, single-ready
 from Rattle.snap.specs.Lemmas.Leaves use cut-length
 from Rattle.snap.specs.Lemmas.Rows use Row, cp-less, pairs-length, path-is, row-of, take-both
@@ -79,7 +80,7 @@ range-forks-returns known formed =
 
 pub range-hangs-loop-index-preserved {𝓁} : range-hangs-loop-index-preserved-goal {𝓁}
 range-hangs-loop-index-preserved known =
-    let (low, high, size, each, lower) = known.loop-index.invariant in
+    let (low, high, size, each, lower, keeps) = known.loop-index.invariant in
     let index = known.loop-index.index in
     let first = known.args.first in
     let old = known.loop-index.hang in
@@ -96,7 +97,8 @@ range-hangs-loop-index-preserved known =
              ∙ (ap Some known.hang_at.ensures.value ∙ ap (λ n. Some (hang known.args.fork.now first known.args.end known.args.depth n)) (sym is))
          ],
      λ most shallow small under. subst Low (sym grown)
-       (low-next old known.hang_at.result (lower most shallow small under) (known.hang_at.ensures.low known.loop-index-test.is most shallow small)))
+       (low-next old known.hang_at.result (lower most shallow small under) (known.hang_at.ensures.low known.loop-index-test.is most shallow small)),
+     λ i x found. ap (λ l. get_elem? l i) grown ∙ get-append old [ known.hang_at.result ] i x (keeps i x found))
 
 pub range-encode_some-loop-index-preserved {𝓁} : range-encode_some-loop-index-preserved-goal {𝓁}
 range-encode_some-loop-index-preserved known =
@@ -241,7 +243,7 @@ parted leaves first end fork a b formed one two is =
 
 pub range-impl-Verifier-build-groups-preserved {𝓁} : range-impl-Verifier-build-groups-preserved-goal {𝓁}
 range-impl-Verifier-build-groups-preserved known =
-    let (low, inside, refs-is, fork-is, jobs-is, spine-is, now) = known.groups.invariant in
+    let (low, inside, refs-is, fork-is, jobs-is, spine-is, origin-is, last-is, more-is, now) = known.groups.invariant in
     let leaves = known.args.leaves.now in
     let J = pairs leaves in
     let first = known.args.first in
@@ -258,7 +260,7 @@ range-impl-Verifier-build-groups-preserved known =
     let one : get_elem? leaves.keys first ≡ Some known.element-value.value = ap (λ l. get_elem? l first) (sym known.deref-2.ensures.value) ∙ known.element-value.is in
     let two : get_elem? leaves.keys (end - 1) ≡ Some known.element-value-2.value = ap (λ l. get_elem? l (end - 1)) (sym known.deref-3.ensures.value) ∙ known.element-value-2.is in
     let here : get_elem? leaves.keys at ≡ Some known.element-value-3.value = ap (λ l. get_elem? l at) (sym known.deref-4.ensures.value) ∙ known.element-value-3.is in
-    (omega (low, ahead), ahead.1, keeps.0 ∙ refs-is, keeps.1 ∙ fork-is, keeps.2 ∙ jobs-is, keeps.3 ∙ spine-is, λ formed climb some ready.
+    (omega (low, ahead), ahead.1, keeps.0 ∙ refs-is, keeps.1 ∙ fork-is, keeps.2 ∙ jobs-is, keeps.3 ∙ spine-is, keeps.4 ∙ origin-is, keeps.5 ∙ last-is, keeps.6 ∙ more-is, λ formed climb some ready.
       let rows = row leaves formed climb (λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1)) in
       let depth-is = parted leaves first end depth known.element-value.value known.element-value-2.value formed one two known.shared-fork.ensures.value in
       let step : suc depth ≡ depth + 1 = omega in
@@ -278,7 +280,7 @@ range-impl-Verifier-build-groups-preserved known =
 
 pub range-impl-Verifier-build-returns {𝓁} : range-impl-Verifier-build-returns-goal {𝓁}
 range-impl-Verifier-build-returns known formed climb less ready =
-    let (low, inside, refs-is, fork-is, jobs-is, spine-is, now) = known.groups.invariant in
+    let (low, inside, refs-is, fork-is, jobs-is, spine-is, origin-is, last-is, more-is, now) = known.groups.invariant in
     let leaves = known.args.leaves.now in
     let J = pairs leaves in
     let first = known.args.first in

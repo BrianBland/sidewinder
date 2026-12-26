@@ -6,14 +6,18 @@ from Rattle.snap.crate.given use
     account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
     message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given, range-hangs-given,
     range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-prepare-given,
-    range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-refer-given
+    range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given
 from Rattle.keccak.specs use keccak
 from Rattle.snap.specs use
-    Climb, Formed, Grown, Low, Orderly, Ready, Same, Shallow, Tasks, Walking, weight, Rising, cut, hang, hung, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
+    Climb, Edges, Formed, Going, Grown, Laid, Low, Orderly, Path, Ready, Same, Shallow, Tasks, Walking, weight, Rising, common_prefix, cut, hang, hung, key_at, last_end, number, pairs, readies, rest, stored_for, texts, trimmed, unpack, values
+from Rattle.snap.specs.Lemmas.Answers use Children
 from Rattle.snap.specs.Lemmas.Groups use Grouped
 from Rattle.snap.specs.Lemmas.Leaves use Ahead
+from Rattle.snap.specs.Lemmas.Orders use Alongside, NotAbove, NotBelow
 from Rattle.snap.specs.Lemmas.Runs use Known, Written
-from RattleGenerated.Prelude use List, Some, [], drop, length, take, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.snap.specs.Lemmas.Tops use Alike, Done, Hanging, Readied
+from Rattle.snap.types use leaves-Leaves as Leaves
+from RattleGenerated.Prelude use List, Some, [], cond, drop, length, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?, get_or
 from std.List use map
 
@@ -99,7 +103,8 @@ range-hangs = record {
     × ((i : ℕ) → now.args.first ≤ i → i < now.index
       → get_elem? now.hang.old (length now.args.hang.old + (i - now.args.first))
         ≡ Some (hang now.args.fork.now now.args.first now.args.end now.args.depth i))
-    × (now.args.end ≤ length now.args.fork.now → Shallow now.args.fork.now → now.args.depth ≤ 64 → Low now.args.hang.old → Low now.hang.old);
+    × (now.args.end ≤ length now.args.fork.now → Shallow now.args.fork.now → now.args.depth ≤ 64 → Low now.args.hang.old → Low now.hang.old)
+    × ((i at : ℕ) → get_elem? now.args.hang.old i ≡ Some at → get_elem? now.hang.old i ≡ Some at);
 }
 
 abbrev pub range-encode_some {𝓁} : range-encode_some-given {𝓁, _}
@@ -142,17 +147,28 @@ range-impl-Verifier-build = record {
     (now.args.first ≤ now.at) × (now.at ≤ now.args.end)
     × (now.self.old.refs ≡ now.args.self.old.refs) × (now.self.old.fork ≡ now.args.self.old.fork)
     × (now.self.old.jobs ≡ now.args.self.old.jobs) × (now.self.old.spine ≡ now.args.self.old.spine)
+    × (now.self.old.origin ≡ now.args.self.old.origin) × (now.self.old.last ≡ now.args.self.old.last) × (now.self.old.more ≡ now.args.self.old.more)
     × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → now.args.first + 1 < now.args.end
       → Ready (pairs now.args.leaves.now) now.args.self.old.fork now.args.self.old.refs now.args.first now.args.end now.args.depth
       → Grouped (pairs now.args.leaves.now) now.fork now.args.first now.args.end now.at now.children
         × (now.args.first < now.at → now.at < now.args.end → get_or now.args.self.old.fork (now.at - 1) 0 ≡ now.fork));
 }
 
+abbrev pub range-order_of_path {𝓁} : range-order_of_path-given {𝓁, _}
+range-order_of_path = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.path.now)
+    × (now.args.depth + length now.args.path.now ≤ 64 → Alongside (unpack now.args.key.now) now.args.path.now now.args.depth now.index);
+}
+
 abbrev pub range-impl-Verifier-range_under {𝓁} : range-impl-Verifier-range_under-given {𝓁, _}
 range-impl-Verifier-range_under = record {
-  first = λ now. now.args.self.now.covered ≤ length now.args.keys.now → (now.low ≤ now.high) × (now.high ≤ length now.args.keys.now);
+  first = λ now. now.args.self.now.covered ≤ length now.args.keys.now
+    → (now.low ≤ now.high) × (now.high ≤ length now.args.keys.now)
+      × (now.args.depth ≤ 64 → now.high < length now.args.keys.now → NotBelow (unpack now.args.target.now) (key_at now.args.keys.now now.high) now.args.depth);
   last = λ now. now.args.self.now.covered ≤ length now.args.keys.now
-    → (now.first ≤ now.low) × (now.low ≤ now.high) × (now.high ≤ length now.args.keys.now);
+    → (now.first ≤ now.low) × (now.low ≤ now.high) × (now.high ≤ length now.args.keys.now)
+      × (now.args.depth ≤ 64 → now.first < now.low → NotAbove (unpack now.args.target.now) (key_at now.args.keys.now (now.low - 1)) now.args.depth);
 }
 
 abbrev pub range-impl-Verifier-resolve {𝓁} : range-impl-Verifier-resolve-given {𝓁, _}
@@ -160,7 +176,12 @@ range-impl-Verifier-resolve = record {
   children = λ now.
     (now.index ≤ 16)
     × (Walking now.args.self.old (length now.args.keys.now) → length now.args.self.old.hashes ≡ length now.args.proof.now → now.args.depth ≤ 64
-      → Grown now.args.self.old now.self.old (length now.args.keys.now) × (now.at < length now.self.old.spine));
+      → Grown now.args.self.old now.self.old (length now.args.keys.now) × (now.at < length now.self.old.spine))
+    × (Walking now.args.self.old (length now.args.keys.now) → Climb 0 now.args.keys.now → now.args.self.old.hashes ≡ map (λ it. keccak it.now) now.args.proof.now
+      → now.args.depth ≤ 64 → Path (unpack now.args.self.old.origin) → Path (unpack now.args.self.old.last)
+      → (now.args.left ≡ true → now.args.right ≡ true → now.args.depth ≤ common_prefix (unpack now.args.self.old.origin) (unpack now.args.self.old.last))
+      → Going now.args.self.old now.self.old now.args.keys.now now.args.depth (cond now.args.left (unpack now.args.self.old.origin) (unpack now.args.self.old.last))
+          now.args.right now.at now.index);
 }
 
 abbrev pub range-impl-Verifier-prepare {𝓁} : range-impl-Verifier-prepare-given {𝓁, _}
@@ -169,22 +190,32 @@ range-impl-Verifier-prepare = record {
     (now.job ≤ length now.self.old.jobs)
     × (now.self.old.fork ≡ now.self-initial.old.fork) × (now.self.old.jobs ≡ now.args.self.old.jobs) × (now.self.old.spine ≡ now.args.self.old.spine)
     × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → Walking now.args.self.old (length now.args.leaves.now.keys)
-      → (length now.self.old.hang ≡ weight (take now.job now.args.self.old.jobs)) × Low now.self.old.hang);
+      → (length now.self.old.hang ≡ weight (take now.job now.args.self.old.jobs)) × Low now.self.old.hang)
+    × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → Walking now.args.self.old (length now.args.leaves.now.keys)
+      → Hanging now.self-initial.old.fork now.self.old.hang now.args.self.old.jobs now.job);
 }
 
 abbrev pub range-impl-Verifier-assemble {𝓁} : range-impl-Verifier-assemble-given {𝓁, _}
 range-impl-Verifier-assemble = record {
-  children = λ now. (now.position ≤ 16) × Same now.args.self.old now.self.old;
+  children = λ now. (now.position ≤ 16) × Same now.args.self.old now.self.old
+    × ((leaves : Leaves) → Laid leaves now.args.self.old → Edges (length now.args.self.old.jobs) now.args.self.old.spine
+      → Children leaves now.args.self.old now.spine.slots now.children now.position);
 }
 
 abbrev pub range-impl-Verifier-verify {𝓁} : range-impl-Verifier-verify-given {𝓁, _}
 range-impl-Verifier-verify = record {
   hashes = λ now.
     (now.index ≤ length now.args.proof.now) × (length now.self.old.hashes ≡ now.index)
-    × (now.self.old.covered ≡ 0) × (now.self.old.jobs ≡ []) × (now.self.old.spine ≡ []);
+    × (now.self.old.covered ≡ 0) × (now.self.old.jobs ≡ []) × (now.self.old.spine ≡ [])
+    × (now.self.old.hashes ≡ map (λ it. keccak it.now) (take now.index now.args.proof.now));
   jobs = λ now.
     (now.job ≤ length now.self.old.jobs)
     × (now.self.old.refs ≡ now.self-initial.old.refs) × (now.self.old.fork ≡ now.self-initial.old.fork) × (now.self.old.spine ≡ now.self-initial.old.spine)
     × (length now.self.old.jobs ≡ length now.self-initial.old.jobs)
-    × (Tasks (length now.args.leaves.now.keys) now.self-initial.old.jobs → Tasks (length now.args.leaves.now.keys) now.self.old.jobs);
+    × (Tasks (length now.args.leaves.now.keys) now.self-initial.old.jobs → Tasks (length now.args.leaves.now.keys) now.self.old.jobs)
+    × (now.self.old.origin ≡ now.self-initial.old.origin) × (now.self.old.last ≡ now.self-initial.old.last) × (now.self.old.more ≡ now.self-initial.old.more)
+    × Alike now.self-initial.old.jobs now.self.old.jobs
+    × (Formed now.args.leaves.now → Climb 0 now.args.leaves.now.keys → Tasks (length now.args.leaves.now.keys) now.self-initial.old.jobs
+      → Readied (pairs now.args.leaves.now) now.self-initial.old.fork now.self-initial.old.refs now.self-initial.old.jobs
+      → Done (pairs now.args.leaves.now) now.self.old.jobs now.job);
 }

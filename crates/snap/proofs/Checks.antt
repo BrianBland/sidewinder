@@ -1,0 +1,337 @@
+-- What the check of a range says holds of the trie.
+from RattleGenerated.Prelude use ThisTarget
+mod Checks ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.snap.crate.needs use
+    range-impl-Verifier-assemble-children-init-goal, range-impl-Verifier-assemble-children-preserved-goal, range-impl-Verifier-assemble-returns-clause-answers-goal,
+    range-impl-Verifier-prepare-returns-clause-ready-goal, range-impl-Verifier-verify-assemble-rebuilt-allowed-goal, range-impl-Verifier-verify-hashes-preserved-goal,
+    range-impl-Verifier-verify-jobs-init-goal, range-impl-Verifier-verify-jobs-preserved-goal, range-impl-Verifier-verify-prepare-allowed-goal,
+    range-impl-Verifier-verify-returns-then-len-eq0-clause-exact-goal, range-impl-Verifier-verify-returns-then-same_hash-clause-exact-goal
+from Rattle.snap.specs use
+    Answers, Climb, Close, Edges, Exact, Followed, Forks, Formed, Laid, Path, Ready, Tasks, Tidy, Collides, Valid, Walking, Words, common_prefix, embedded, extension, key_at, node, pairs, run,
+    stored_for, unpack, values
+from Rattle.snap.specs.Lemmas.Answers use branch-answers, ext-answers, job-answers, job-tidy, path-of, path-same, ref-answers
+from Rattle.snap.specs.Lemmas.Bodies use bytes-same
+from Rattle.snap.specs.Lemmas.Edges use tasks-set, weight-all
+from Rattle.snap.specs.Lemmas.Follow use get-inside, get-set-here, get-set-other
+from Rattle.snap.specs.Lemmas.Groups use ready-part
+from Rattle.snap.specs.Lemmas.Keys use unpack-small
+from Rattle.snap.specs.Lemmas.Rows use pairs-length
+from Rattle.snap.specs.Lemmas.Runs use at-ref, level, map-append, map-length, took
+from Rattle.snap.specs.Lemmas.Turns use cond-unpack
+from Rattle.snap.specs.Lemmas.Tops use Alike, Done, Readied, alike-self, alike-set, any-climb, begun, done-next, few-leaves, job-there, none-behind, short-bytes, top-exact, whole-exact
+from Rattle.snap.specs.Ranges use path_at
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves, range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, None, eqb, ltb, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, length-append, length-set, replicate, set, take_of_length-le
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub range-impl-Verifier-prepare-returns-clause-ready {𝓁} : range-impl-Verifier-prepare-returns-clause-ready-goal {𝓁}
+range-impl-Verifier-prepare-returns-clause-ready known formed climb walk all close i job found some =
+    let (few, _, _, _, now, hanging) = known.jobs.invariant in
+    let leaves = known.args.leaves.now in
+    let J = pairs leaves in
+    let jobs = known.args.self.old.jobs in
+    let (size, low) = now formed climb walk in
+    let ended : length jobs ≤ known.jobs.job = omega (known.jobs-test.is, known.len.ensures.value) in
+    let whole = size ∙ (weight-all jobs known.jobs.job ended ∙ (walk.total ∙ all)) in
+    let (refs, fork) = known.finish.ensures.value formed whole in
+    let same = level leaves formed in
+    let count = pairs-length leaves.keys (values leaves) same in
+    let task = walk.tasks i job found in
+    subst (λ f. Ready J f known.args.self.new.refs job.first job.end job.depth) (sym fork)
+      (ready-part J known.borrow-forks.new known.jobs.self-hang known.args.self.new.refs job.first job.end job.depth (known.forks.ensures.value formed) (whole ∙ sym count) (omega (task.1, count))
+        (hanging formed climb walk i job (omega (get-inside jobs i job found, ended)) found) refs
+        (λ _. subst (λ a. job.depth ≤ common_prefix a (path_at J (job.end - 1))) (sym (path-same leaves.keys (values leaves) job.first same))
+          (subst (λ b. job.depth ≤ common_prefix (key_at leaves.keys job.first) b) (sym (path-same leaves.keys (values leaves) (job.end - 1) same))
+            (close i job found (job.end - 1) (omega some) (omega some)))))
+
+pub range-impl-Verifier-assemble-children-init {𝓁} : range-impl-Verifier-assemble-children-init-goal {𝓁}
+range-impl-Verifier-assemble-children-init known = (omega, (refl, refl, refl, refl, refl, refl, refl), λ leaves laid edges i slot less. absurd (omega less))
+
+laid-same : (leaves : Leaves) (old new : Verifier) → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last → Laid leaves old → Laid leaves new
+laid-same leaves old new jobs origin last laid = record {
+    formed = laid.formed;
+    climb = laid.climb;
+    words = laid.words;
+    few = laid.few;
+    worked = λ i job found. laid.worked i job (ap (λ l. get_elem? l i) (sym jobs) ∙ found);
+    origin = subst (λ o. Path (unpack o)) (sym origin) laid.origin;
+    last = subst (λ z. Path (unpack z)) (sym last) laid.last;
+  }
+
+answers-same : (leaves : Leaves) (old new : Verifier) (slot : Slot) (r : List ℕ) → new.jobs ≡ old.jobs → new.spine ≡ old.spine → new.origin ≡ old.origin → new.last ≡ old.last
+    → new.more ≡ old.more → Answers leaves new slot r → Answers leaves old slot r
+answers-same leaves old new slot r jobs spine origin last more all =
+  subst (λ j. Answers leaves (record old { jobs = j }) slot r) jobs
+    (subst (λ s. Answers leaves (record old { jobs = new.jobs; spine = s }) slot r) spine
+      (subst (λ o. Answers leaves (record old { jobs = new.jobs; spine = new.spine; origin = o }) slot r) origin
+        (subst (λ z. Answers leaves (record old { jobs = new.jobs; spine = new.spine; origin = new.origin; last = z }) slot r) last
+          (subst (λ m. Answers leaves (record old { jobs = new.jobs; spine = new.spine; origin = new.origin; last = new.last; more = m }) slot r) more all))))
+
+slot-in : (jobs : ℕ) (spines : List Spine) (at i : ℕ) (spine : Spine) (slot : Slot) → Edges jobs spines → get_elem? spines at ≡ Some spine → get_elem? spine.slots i ≡ Some slot
+    → Valid (length spines) jobs slot
+slot-in jobs spines at i spine slot edges here there = (edges at spine here).1 i slot there
+
+pub range-impl-Verifier-assemble-children-preserved {𝓁} : range-impl-Verifier-assemble-children-preserved-goal {𝓁}
+range-impl-Verifier-assemble-children-preserved known =
+    let (few, same, each) = known.children.invariant in
+    let old = known.args.self.old in
+    let from = known.children.self in
+    let keeps = known.assemble-children.ensures.keeps in
+    let position = known.children.position in
+    let next : suc position ≡ known.position.result = omega (known.position.is) in
+    let r = known.assemble-children.result in
+    let spine = known.element-value.value in
+    let here : get_elem? old.spine known.in-Node.field-0 ≡ Some spine = ap (λ l. get_elem? l known.in-Node.field-0) (sym known.deref-in-Node.ensures.value) ∙ known.element-value.is in
+    (omega (known.children-test.is, known.position.is),
+     (keeps.0 ∙ same.0, keeps.1 ∙ same.1, keeps.2 ∙ same.2, keeps.3 ∙ same.3, keeps.4 ∙ same.4, keeps.5 ∙ same.5, keeps.6 ∙ same.6),
+     λ leaves laid edges.
+      let valid = slot-in (length old.jobs) old.spine known.in-Node.field-0 position spine known.element-spine-slots.value edges here known.element-spine-slots.is in
+      let (tidy, answers) = known.assemble-children.ensures.answers leaves (laid-same leaves old from same.2 same.4 same.5 laid)
+          (subst (λ s. Edges (length from.jobs) s) (sym same.3) (subst (λ j. Edges (length j) old.spine) (sym same.2) edges))
+          (subst (λ s. Valid (length s) (length from.jobs) known.element-spine-slots.value) (sym same.3) (subst (λ j. Valid (length old.spine) (length j) known.element-spine-slots.value) (sym same.2) valid)) in
+      let mine = answers-same leaves old from known.element-spine-slots.value r same.2 same.3 same.4 same.5 same.6 answers in
+      λ i slot less found.
+        let ways : (i < position) ⊎ (i ≡ position) = omega (less, next) in
+        elim ways [
+          inl early ↦
+            let other : get_or (set known.children.children position r) i [] ≡ get_or known.children.children i [] = or-other known.children.children position i r (λ is. absurd (omega (is, early))) in
+            subst (λ x. Tidy x × Answers leaves old slot x) (sym other) (each leaves laid edges i slot early found)
+        | inr is ↦
+            let same-slot : known.element-spine-slots.value ≡ slot = some-injective _ _ (sym known.element-spine-slots.is ∙ (ap (get_elem? spine.slots) (sym is) ∙ found)) in
+            let this : get_or (set known.children.children position r) i [] ≡ r =
+                ap (λ n. get_or (set known.children.children position r) n []) is
+                  ∙ at-ref (set known.children.children position r) position r (get-set-here known.children.children position r (get-inside known.children.children position known.element-children.value known.element-children.is)) in
+            subst (λ x. Tidy x × Answers leaves old slot x) (sym this) (tidy, subst (λ s. Answers leaves old s r) same-slot mine)
+        ])
+  where
+    or-of : (xs : List Bytes) (i : ℕ) (d : Bytes) → get_or xs i d ≡ (elim (get_elem? xs i) [ Some x ↦ x | None ↦ d ])
+    or-of [] i d = refl
+    or-of (x ∷ xs) zero d = refl
+    or-of (x ∷ xs) (suc i) d = or-of xs i d
+    or-other : (xs : List Bytes) (at i : ℕ) (x : Bytes) → i ≢ at → get_or (set xs at x) i [] ≡ get_or xs i []
+    or-other xs at i x other = or-of (set xs at x) i [] ∙ (ap (λ o. elim o [ Some x ↦ x | None ↦ [] ]) (get-set-other xs at x i other) ∙ sym (or-of xs i []))
+
+pub range-impl-Verifier-assemble-returns-clause-answers {𝓁} : range-impl-Verifier-assemble-returns-clause-answers-goal {𝓁}
+range-impl-Verifier-assemble-returns-clause-answers known leaves laid edges valid =
+    let old = known.args.self.old in
+    let P = λ (slot : Slot) (r : List ℕ). Tidy r × Answers leaves old slot r in
+    elim known.match-slot.branch [
+        inl way ↦ subst (λ s. P s known.match-slot.value) (sym way.in-Ref.is) (subst (P (Slot.Ref way.in-Ref.field-0)) (sym way.value-is)
+          (subst (Valid (length old.spine) (length old.jobs)) way.in-Ref.is valid, ref-answers leaves old way.in-Ref.field-0 laid))
+      | inr rest ↦ elim rest [
+          inl way ↦
+            let here : get_elem? old.jobs way.in-Job.field-0 ≡ Some way.element-value.value = ap (λ l. get_elem? l way.in-Job.field-0) (sym way.deref.ensures.value) ∙ way.element-value.is in
+            subst (λ s. P s known.match-slot.value) (sym way.in-Job.is) (subst (P (Slot.Job way.in-Job.field-0)) (sym way.value-is)
+              (job-tidy leaves old way.in-Job.field-0 way.element-value.value laid.worked here, job-answers leaves old way.in-Job.field-0 way.element-value.value laid here))
+        | inr way ↦
+            let at = way.in-Node.field-0 in
+            let spine = way.element-value.value in
+            let here : get_elem? old.spine at ≡ Some spine = ap (λ l. get_elem? l at) (sym way.deref-in-Node.ensures.value) ∙ way.element-value.is in
+            subst (λ s. P s known.match-slot.value) (sym way.in-Node.is) (subst (P (Slot.Node at)) (sym way.value-is) (elim way.if-branch.branch [
+                inl fork ↦ subst (P (Slot.Node at)) (sym fork.value-is)
+                  (branch-answers leaves old at spine fork.children.children fork.joined.result here fork.if-branch.is way.ranges-value.spine-slots-length fork.ranges-children.children-length
+                    (λ i slot less. fork.children.invariant.2 leaves laid edges i slot (omega (less, fork.children-test.is))) fork.joined.ensures.value)
+              | inr line ↦
+                  let mid = line.borrow-assemble-else-branch.new in
+                  let keeps = line.assemble-child.ensures.keeps in
+                  let slot = line.element-spine-slots.value in
+                  let (tidy, answers) = line.assemble-child.ensures.answers leaves laid edges (slot-in (length old.jobs) old.spine at 0 spine slot edges here line.element-spine-slots.is) in
+                  let side : unpack line.side-along.result ≡ cond spine.from_origin (unpack old.origin) (unpack old.last) =
+                      ap unpack line.side-along.ensures.value ∙ (cond-unpack spine.from_origin mid.origin mid.last
+                        ∙ (ap (λ o. cond spine.from_origin (unpack o) (unpack mid.last)) keeps.4 ∙ ap (λ z. cond spine.from_origin (unpack old.origin) (unpack z)) keeps.5)) in
+                  let short : spine.depth + spine.span ≤ 64 = (edges at spine here).0 in
+                  let is = line.extended.ensures.value
+                      ∙ (ap (λ n. stored_for keccak (extension (take n (drop spine.depth (unpack line.side-along.result))) (embedded line.assemble-child.result))) (let n : (spine.depth + spine.span) - spine.depth ≡ spine.span = omega in n)
+                        ∙ ap (λ e. stored_for keccak (extension (take spine.span (drop spine.depth e)) (embedded line.assemble-child.result))) side) in
+                  subst (P (Slot.Node at)) (sym line.value-is)
+                    (ext-answers leaves old at spine slot line.assemble-child.result line.extended.result laid here line.if-branch.is short line.element-spine-slots.is tidy answers is)
+              ]))
+        ]
+      ]
+
+pub range-impl-Verifier-verify-hashes-preserved {𝓁} : range-impl-Verifier-verify-hashes-preserved-goal {𝓁}
+range-impl-Verifier-verify-hashes-preserved known =
+    let (le, size, covered, jobs, spine, now) = known.hashes.invariant in
+    let index = known.hashes.index in
+    let proof = known.args.proof.now in
+    let grown = known.push.ensures.value in
+    let next : suc index ≡ known.index.result = omega (known.index.is) in
+    (omega (known.hashes-test.is, known.len-3.ensures.value, known.index.is), ap length grown ∙ (length-append known.hashes.self-hashes [ known.keccak256.result ] ∙ omega (size, known.index.is)),
+     covered, jobs, spine,
+     grown ∙ (ap (λ l. l ++ [ known.keccak256.result ]) now ∙ (ap (λ h. map (λ it. keccak it.now) (take index proof) ++ [ h ]) known.keccak256.ensures.value
+       ∙ (sym (map-append (λ it. keccak it.now) (take index proof) [ known.element-proof.value ])
+         ∙ (ap (map (λ it. keccak it.now)) (sym (took proof index known.element-proof.value known.element-proof.is)) ∙ ap (λ n. map (λ it. keccak it.now) (take n proof)) next)))))
+
+pub range-impl-Verifier-verify-jobs-init {𝓁} : range-impl-Verifier-verify-jobs-init-goal {𝓁}
+range-impl-Verifier-verify-jobs-init known =
+    (omega, refl, refl, refl, refl, (λ all. all), refl, refl, refl, alike-self known.borrow-prepare.new.jobs, λ formed climb tasks ready i job less found. absurd (omega less))
+
+pub range-impl-Verifier-verify-jobs-preserved {𝓁} : range-impl-Verifier-verify-jobs-preserved-goal {𝓁}
+range-impl-Verifier-verify-jobs-preserved known =
+    let (at-most, refs-is, fork-is, spine-is, size, tasks, origin-is, last-is, more-is, alike, done) = known.jobs.invariant in
+    let keeps = known.build-node.ensures.keeps in
+    let at = known.jobs.job in
+    let old = known.jobs.self.jobs in
+    let leaves = known.args.leaves.now in
+    let L = pairs leaves in
+    let one = known.element-value-2.value in
+    let next : Job = record { first = one.first; end = one.end; depth = one.depth; node = known.build-node.result } in
+    let before = known.deref_mut.ensures.before in
+    let jobs = sym known.deref_mut.ensures.after ∙ (known.end-value ∙ ap (λ l. set l at next) (before ∙ keeps.2)) in
+    let long = ap length jobs ∙ length-set old at next in
+    let here : get_elem? old at ≡ Some one = ap (λ l. get_elem? l at) (sym (before ∙ keeps.2)) ∙ known.element-value-2.is in
+    let task : get_elem? old at ≡ Some known.element-value.value = ap (λ l. get_elem? l at) (sym known.deref-2.ensures.value) ∙ known.element-value.is in
+    let same : known.element-value.value ≡ one = some-injective _ _ (sym task ∙ here) in
+    let step : suc at ≡ known.job.result = omega (known.job.is) in
+    (omega (known.jobs-test.is, known.len-4.ensures.value, known.job.is, long), keeps.0 ∙ refs-is, keeps.1 ∙ fork-is, keeps.3 ∙ spine-is, long ∙ size,
+     (λ all. subst (Tasks (length leaves.keys)) (sym jobs) (tasks-set (length leaves.keys) old at one next (tasks all) here refl refl refl)),
+     keeps.4 ∙ origin-is, keeps.5 ∙ last-is, keeps.6 ∙ more-is,
+     subst (Alike known.borrow-prepare.new.jobs) (sym jobs) (alike-set known.borrow-prepare.new.jobs old at one next alike here refl refl refl),
+     λ formed climb all ready.
+      let (was, was-there) = job-there known.borrow-prepare.new.jobs at (omega (size, get-inside old at one here)) in
+      let (now, now-there, first, end, depth) = alike at was was-there in
+      let is : now ≡ known.element-value.value = some-injective _ _ (sym now-there ∙ task) in
+      let turned : (P : ℕ → ℕ → ℕ → Type 0) → P was.first was.end was.depth → P known.element-value.value.first known.element-value.value.end known.element-value.value.depth =
+          λ P given. subst (λ j. P j.first j.end j.depth) is (subst (λ x. P x now.end now.depth) (sym first) (subst (λ y. P was.first y now.depth) (sym end) (subst (P was.first was.end) (sym depth) given))) in
+      let el = known.element-value.value in
+      let fit : el.first < el.end → Ready L known.jobs.self.fork known.jobs.self.refs el.first el.end el.depth = λ some.
+          subst (λ f. Ready L f known.jobs.self.refs el.first el.end el.depth) (sym fork-is) (subst (λ r. Ready L known.borrow-prepare.new.fork r el.first el.end el.depth) (sym refs-is)
+            (turned (λ a b c. Ready L known.borrow-prepare.new.fork known.borrow-prepare.new.refs a b c)
+              (ready at was was-there (omega (some, first, end, ap (λ (j : Job). j.first) is, ap (λ (j : Job). j.end) is))))) in
+      let order = (tasks all at one here).0 in
+      subst (Done L _) step (subst (λ l. Done L l (suc at)) (sym jobs) (done-next L old at one next (done formed climb all ready) here
+        ((λ none. known.build-node.ensures.none (omega (none, order, ap (λ (j : Job). j.first) same, ap (λ (j : Job). j.end) same))),
+         λ some. subst (λ (j : Job). known.build-node.result ≡ stored_for keccak (node keccak (run L j.first j.end) j.depth)) same
+           (let more : el.first < el.end = omega (some, ap (λ (j : Job). j.first) same, ap (λ (j : Job). j.end) same) in known.build-node.ensures.value formed climb more (fit more))))))
+
+pub range-impl-Verifier-verify-prepare-allowed {𝓁} : range-impl-Verifier-verify-prepare-allowed-goal {𝓁}
+range-impl-Verifier-verify-prepare-allowed known bad (formed, few) =
+    let leaves = known.args.leaves.now in
+    let climb = any-climb _ _ (known.check_order.ensures.sound formed known.in_ok-check_order.is).0 in
+    let (le, size, covered, jobs, spine, _) = known.hashes.invariant in
+    let keys-is = ap length known.as_slice.ensures.value in
+    let start = begun _ (length known.as_slice.result.now) (omega (few, keys-is)) covered jobs spine in
+    let top = known.resolve-top.ensures.value start (omega (size, le, known.hashes-test.is, known.len-3.ensures.value)) omega known.in_ok-top.field-0 known.in_ok-top.is in
+    let walk : Walking known.borrow-resolve.new (length leaves.keys) = subst (Walking known.borrow-resolve.new) keys-is top.0.walking in
+    bad (formed, climb, walk, known.if-covered-count.is ∙ known.len-count.ensures.value)
+
+pub range-impl-Verifier-verify-assemble-rebuilt-allowed {𝓁} : range-impl-Verifier-verify-assemble-rebuilt-allowed-goal {𝓁}
+range-impl-Verifier-verify-assemble-rebuilt-allowed known bad (formed, few) =
+    let leaves = known.args.leaves.now in
+    let climb = any-climb _ _ (known.check_order.ensures.sound formed known.in_ok-check_order.is).0 in
+    let (le, size, covered, jobs, spine, _) = known.hashes.invariant in
+    let keys-is = ap length known.as_slice.ensures.value in
+    let start = begun _ (length known.as_slice.result.now) (omega (few, keys-is)) covered jobs spine in
+    let top = known.resolve-top.ensures.value start (omega (size, le, known.hashes-test.is, known.len-3.ensures.value)) omega known.in_ok-top.field-0 known.in_ok-top.is in
+    let mid = known.borrow-resolve.new in
+    let walk : Walking mid (length leaves.keys) = subst (Walking mid) keys-is top.0.walking in
+    let (refs, forks, jobs-same, spine-same) = known.prepare.ensures.value formed climb walk (known.if-covered-count.is ∙ known.len-count.ensures.value) in
+    let (at-most, refs-is, fork-is, spine-is, count, _, _, _, _, _, _) = known.jobs.invariant in
+    let same = spine-is ∙ spine-same in
+    let number : length mid.jobs ≡ length known.jobs.self.jobs = sym (count ∙ ap length jobs-same) in
+    bad (subst (Edges (length known.jobs.self.jobs)) (sym same) (subst (λ n. Edges n mid.spine) number walk.edges),
+         subst (λ s. Valid (length s) (length known.jobs.self.jobs) known.in_ok-top.field-0) (sym same) (subst (λ n. Valid (length mid.spine) n known.in_ok-top.field-0) number top.1))
+
+pub range-impl-Verifier-verify-returns-then-len-eq0-clause-exact {𝓁} : range-impl-Verifier-verify-returns-then-len-eq0-clause-exact-goal {𝓁}
+range-impl-Verifier-verify-returns-then-len-eq0-clause-exact known outcome formed is J stored root =
+    let leaves = known.args.leaves.now in
+    let origin = known.args.origin.now in
+    let words : Words leaves.keys = λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1) in
+    let few = short-bytes leaves formed (λ i x found. known.ranges.leaves-ends-facts.1 i x found) in
+    let (_, _, rooted) = known.whole.ensures.value formed known.in_ok-whole.is in
+    let no-more : false ≡ outcome.more = grind only is in
+    subst (λ m. Collides J ⊎ Exact origin leaves m J) no-more
+      (whole-exact origin known.args.root.now leaves J formed words (known.check_order.ensures.sound formed known.in_ok-check_order.is)
+        (known.ranges.origin-length, each_byte origin known.ranges.origin-items) few rooted root stored)
+
+for-keys : (old new : Verifier) (keys others : List Bytes) (along : List ℕ) (right : Bool) (slot : Slot) → keys ≡ others → Followed old new keys 0 along 0 right slot
+    → Followed old new others 0 along 0 right slot
+for-keys old new keys others along right slot is all = subst (λ k. Followed old new k 0 along 0 right slot) is all
+
+pub range-impl-Verifier-verify-returns-then-same_hash-clause-exact {𝓁} : range-impl-Verifier-verify-returns-then-same_hash-clause-exact-goal {𝓁}
+range-impl-Verifier-verify-returns-then-same_hash-clause-exact known outcome formed is J stored root =
+    let leaves = known.args.leaves.now in
+    let L = pairs leaves in
+    let origin = known.args.origin.now in
+    let count = known.len-count.ensures.value in
+    let orderly = known.check_order.ensures.sound formed known.in_ok-check_order.is in
+    let climb = any-climb _ _ orderly.0 in
+    let words : Words leaves.keys = λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1) in
+    let origin-bytes = each_byte origin known.ranges.origin-items in
+    let last = known.if-count-gt0.value in
+    let (le, size, covered, jobs, spine, hashes) = known.hashes.invariant in
+    let ended : length known.args.proof.now ≤ known.hashes.index = omega (known.hashes-test.is, known.len-3.ensures.value) in
+    let proof-hashes = hashes ∙ ap (map (λ it. keccak it.now)) (take_of_length-le known.args.proof.now ended) in
+    let slice-is : known.as_slice.result.now ≡ leaves.keys = known.as_slice.ensures.value in
+    let few32 : length known.as_slice.result.now < 2 ^ 32 = omega (ap length slice-is, few-leaves leaves formed orderly.1 (λ i x found. known.ranges.leaves-ends-facts.1 i x found)) in
+    let start = begun _ (length known.as_slice.result.now) few32 covered jobs spine in
+    let slot = known.in_ok-top.field-0 in
+    let top = known.resolve-top.ensures.value start (omega (size, le, ended)) omega slot known.in_ok-top.is in
+    let mid = known.borrow-resolve.new in
+    let walk : Walking mid (length leaves.keys) = subst (Walking mid) (ap length slice-is) top.0.walking in
+    let slice-climb = subst (Climb 0) (sym slice-is) climb in
+    let follows = known.resolve-top.ensures.follows start slice-climb proof-hashes omega (path-of origin known.ranges.origin-length (unpack-small origin origin-bytes))
+        (path-of last known.ranges-if-count-gt0.value-length (unpack-small last (each_byte last known.ranges-if-count-gt0.value-items))) (λ _ _. omega) slot known.in_ok-top.is in
+    let close : Close leaves.keys mid.jobs = subst (λ k. Close k mid.jobs) slice-is (follows.close (subst (Close known.as_slice.result.now) (sym jobs) (λ i job found. absurd (grind only found)))) in
+    let all = known.if-covered-count.is ∙ count in
+    let (refs, forks, jobs-same, spine-same) = known.prepare.ensures.value formed climb walk all in
+    let stays = known.prepare.ensures.stays in
+    let ready = known.prepare.ensures.ready formed climb walk all close in
+    let prepared = known.borrow-prepare.new in
+    let v = known.jobs.self in
+    let (at-most, refs-is, fork-is, spine-is, number, tasks, origin-is, last-is, more-is, alike, done) = known.jobs.invariant in
+    let tasks0 = subst (Tasks (length leaves.keys)) (sym jobs-same) walk.tasks in
+    let ready0 : Readied L prepared.fork prepared.refs prepared.jobs = subst (Readied L prepared.fork prepared.refs) (sym jobs-same) ready in
+    let every = done formed climb tasks0 ready0 in
+    let v-origin : v.origin ≡ origin = origin-is ∙ (stays.0 ∙ follows.keeps.origin) in
+    let v-last : v.last ≡ last = last-is ∙ (stays.1 ∙ follows.keeps.last) in
+    let v-spine : v.spine ≡ mid.spine = spine-is ∙ spine-same in
+    let few = short-bytes leaves formed (λ i x found. known.ranges.leaves-ends-facts.1 i x found) in
+    let laid : Laid leaves v = record {
+        formed = formed;
+        climb = climb;
+        words = words;
+        few = few;
+        worked = λ i job found.
+          let task = tasks tasks0 i job found in
+          let (none, some) = every i job (omega (get-inside v.jobs i job found, known.jobs-test.is, known.len-4.ensures.value)) found in
+          (omega (task.1, pairs-length leaves.keys (values leaves) (level leaves formed)), none, some);
+        origin = subst (λ o. Path (unpack o)) (sym v-origin) (path-of origin known.ranges.origin-length (unpack-small origin origin-bytes));
+        last = subst (λ z. Path (unpack z)) (sym v-last) (path-of last known.ranges-if-count-gt0.value-length (unpack-small last (each_byte last known.ranges-if-count-gt0.value-items)));
+      } in
+    let many : length mid.jobs ≡ length v.jobs = sym (number ∙ ap length jobs-same) in
+    let edges = subst (Edges (length v.jobs)) (sym v-spine) (subst (λ n. Edges n mid.spine) many walk.edges) in
+    let valid = subst (λ s. Valid (length s) (length v.jobs) slot) (sym v-spine) (subst (λ n. Valid (length mid.spine) n slot) many top.1) in
+    let (_, answers) = known.assemble-rebuilt.ensures.answers leaves laid edges valid in
+    let r = known.assemble-rebuilt.result in
+    let r-is : r ≡ known.args.root.now = taken r known.in-Some.field-0 (sym known.as_hash.ensures.value ∙ known.in-Some.is)
+        ∙ bytes-same known.in-Some.field-0 known.args.root.now (sym known.same_hash.ensures.value ∙ known.if-same_hash.is) in
+    let says : v.more ≡ outcome.more = sym known.assemble-rebuilt.ensures.keeps.6 ∙ grind only is in
+    subst (λ m. Collides J ⊎ Exact origin leaves m J) says
+      (top-exact origin known.args.root.now leaves _ mid v slot _ J formed words orderly (known.ranges.origin-length, origin-bytes) refl covered refl all
+        (λ is-some. omega (count, more-than known.len-count.result is-some))
+        (for-keys _ mid known.as_slice.result.now leaves.keys (unpack origin) _ slot slice-is follows) v-spine (subst (λ a. Alike a v.jobs) jobs-same alike) v-origin v-last (more-is ∙ stays.2)
+        (λ some. elim known.if-count-gt0.branch [
+            inl way ↦ ap unpack (way.value-is ∙ sym (at-ref leaves.keys (length leaves.keys - 1) way.element-value.value
+              (ap (λ l. get_elem? l (length leaves.keys - 1)) (sym way.deref.ensures.value) ∙ (ap (λ n. get_elem? way.deref.result.now (n - 1)) (sym count) ∙ way.element-value.is))))
+          | inr way ↦ absurd (omega (some, count, way.if-count-gt0.is))
+          ])
+        (λ empty K path. elim known.if-count-gt0.branch [
+            inl way ↦ absurd (omega (empty, count, way.if-count-gt0.is))
+          | inr way ↦ none-behind last way.value-is K path
+          ])
+        (subst (Answers leaves v slot) r-is answers) known.ranges.root-length root stored)
+  where
+    taken : (r h : Bytes) → cond (eqb (length r) 32) (Some r) None ≡ Some h → r ≡ h
+    taken r h is = grind (is)
+    more-than : (n : ℕ) → ltb 0 n ≡ true → 0 < n
+    more-than n is = grind (is)

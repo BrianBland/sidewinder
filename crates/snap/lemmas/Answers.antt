@@ -1,0 +1,502 @@
+-- The references put together again: what they say of each key, and of the whole range.
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use all_bytes, sequence
+from Rattle.snap.specs.Follow use Answer, Answers, Laid, Later, Missing, Path, Quest, Stands, Told, Within, Words, Worked, edge, key_at, quest
+from Rattle.snap.specs.Leaves use Climb, Filled, Formed, Orderly, cut, values
+from Rattle.snap.specs.Lemmas.Follow use before-fork, nibble-low
+from Rattle.snap.specs.Lemmas.Keys use Small, hexed, hexed-below, hexed-unpack, unpack-length, unpack-small
+from Rattle.snap.specs.Lemmas.Rows use Row, pairs-length, path-is, row-of, run-at, run-length
+from Rattle.snap.specs.Lemmas.Runs use level, wide-keys
+from Rattle.snap.specs.Ranges use Behind, Collides, Exact, Stored, pairs, pairs_of, path_at, run, value_of
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves, range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from Rattle.trie.specs use
+    Apart, Mem, Met, Pair, Points, Tidies, Tidy, all_embedded, before, branch, common_prefix, embedded, extension, frames, held, is_nibbles, near, nibble_keys, node, same_key, starts, stored_for, unpack
+from Rattle.trie.specs.Lemmas.Hash use keccak_sized
+from Rattle.trie.specs.Lemmas.Meets use Brief, meets, points_node, settle_branch, settle_ext, stored_tidy
+from Rattle.trie.specs.Lemmas.Prefix use before_cp, cp_self, cp_sym
+from Rattle.trie.specs.Lemmas.Walk use listed, same_key_is, same_key_self
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bool use eqb-eq-true_iff, ltb-eq-false_iff
+from native.List use get_elem?, get_or, length-append, length-drop, length-take
+from native.Nat use mul-le-mul_right
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a list of pairs holds for a key, by the places of its pairs.
+held-none : (K : List ℕ) (L : List Pair) → ((i : ℕ) → i < length L → path_at L i ≢ K) → held K L ≡ []
+held-none K [] other = refl
+held-none K (pair ∷ L) other =
+  let ways : (same_key K pair.0 ≡ true) ⊎ (same_key K pair.0 ≡ false) = grind in
+  elim ways [
+    inl same ↦ absurd (other 0 omega (sym (same_key_is K pair.0 same)))
+  | inr differ ↦ grind (differ, held-none K L (λ i inside. other (suc i) (omega inside)))
+  ]
+
+held-drop : (K : List ℕ) (n : ℕ) (L : List Pair) → ((i : ℕ) → i < length L → i < n → path_at L i ≢ K) → held K (drop n L) ≡ held K L
+held-drop K zero L other = refl
+held-drop K (suc n) [] other = refl
+held-drop K (suc n) (pair ∷ L) other =
+  let ways : (same_key K pair.0 ≡ true) ⊎ (same_key K pair.0 ≡ false) = grind in
+  elim ways [
+    inl same ↦ absurd (other 0 omega omega (sym (same_key_is K pair.0 same)))
+  | inr differ ↦ grind (differ, held-drop K n L (λ i inside less. other (suc i) (omega inside) (omega less)))
+  ]
+
+held-take : (K : List ℕ) (n : ℕ) (L : List Pair) → ((i : ℕ) → i < length L → n ≤ i → path_at L i ≢ K) → held K (take n L) ≡ held K L
+held-take K zero L other = sym (held-none K L (λ i inside. other i inside omega))
+held-take K (suc n) [] other = refl
+held-take K (suc n) (pair ∷ L) other =
+  let ways : (same_key K pair.0 ≡ true) ⊎ (same_key K pair.0 ≡ false) = grind in
+  elim ways [
+    inl same ↦ grind (same)
+  | inr differ ↦ grind (differ, held-take K n L (λ i inside more. other (suc i) (omega inside) (omega more)))
+  ]
+
+behind : (L : List Pair) (n i : ℕ) → path_at (drop n L) i ≡ path_at L (n + i)
+behind L zero i = ap (path_at L) (let is : i ≡ zero + i = omega in is)
+behind [] (suc n) i = refl
+behind (pair ∷ L) (suc n) i = behind L n i ∙ ap (path_at (pair ∷ L)) (let is : suc (n + i) ≡ suc n + i = omega in is)
+
+held-run : (K : List ℕ) (L : List Pair) (first end : ℕ) → first ≤ end → ((i : ℕ) → i < length L → path_at L i ≡ K → (first ≤ i) × (i < end))
+    → held K (run L first end) ≡ held K L
+held-run K L first end order within =
+  held-take K (end - first) (drop first L) (λ i inside more is.
+      let there : first + i < length L = omega (inside, length-drop first L) in
+      absurd (omega ((within (first + i) there (sym (behind L first i) ∙ is)).1, more, order)))
+    ∙ held-drop K first L (λ i inside less is. absurd (omega ((within i inside is).0, less)))
+
+near-all : (K : List ℕ) (d : ℕ) (M : List Pair) → ((i : ℕ) → i < length M → d ≤ common_prefix K (path_at M i)) → near K d M ≡ M
+near-all K d [] each = refl
+near-all K d (pair ∷ M) each = grind (each 0 omega, near-all K d M (λ i inside. each (suc i) (omega inside)))
+
+small-nibs : (xs : List ℕ) → Small xs → is_nibbles xs ≡ true
+small-nibs [] all = refl
+small-nibs (x ∷ xs) (small, all) = grind (small, small-nibs xs all)
+
+pub path-of : (key : Bytes) → length key ≡ 32 → Small (unpack key) → Path (unpack key)
+path-of key size small = (small-nibs (unpack key) small, omega (unpack-length key, size))
+
+pub nibs-all : (M : List Pair) → ((i : ℕ) → i < length M → Small (path_at M i)) → nibble_keys M ≡ true
+nibs-all [] each = refl
+nibs-all (pair ∷ M) each = grind (small-nibs pair.0 (each 0 omega), nibs-all M (λ i inside. each (suc i) (omega inside)))
+
+pub brief-all : (M : List Pair) → ((i : ℕ) → i < length M → (length (path_at M i) ≤ 64) × (length (value_of M i) < 2 ^ 63)) → Brief M
+brief-all [] each = tt
+brief-all (pair ∷ M) each = (((each 0 omega).0), (each 0 omega).1, brief-all M (λ i inside. each (suc i) (omega inside)))
+
+pub cut-short : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) (i : ℕ) → length (get_or (cut bytes from ends) i []) ≤ length bytes
+cut-short bytes from [] i = grind
+cut-short bytes from (end ∷ ends) zero = omega (length-take (end - from) (drop from bytes), length-drop from bytes)
+cut-short bytes from (end ∷ ends) (suc i) = cut-short bytes end ends i
+
+pub value-same : (keys vals : List Bytes) (i : ℕ) → length keys ≡ length vals → value_of (pairs_of keys vals) i ≡ get_or vals i []
+value-same [] [] i same = refl
+value-same [] (v ∷ vals) i same = absurd (omega same)
+value-same (k ∷ keys) [] i same = absurd (omega same)
+value-same (k ∷ keys) (v ∷ vals) zero same = refl
+value-same (k ∷ keys) (v ∷ vals) (suc i) same = value-same keys vals i (omega same)
+
+pub path-same : (keys vals : List Bytes) (i : ℕ) → length keys ≡ length vals → path_at (pairs_of keys vals) i ≡ key_at keys i
+path-same [] [] i same = refl
+path-same [] (v ∷ vals) i same = absurd (omega same)
+path-same (k ∷ keys) [] i same = absurd (omega same)
+path-same (k ∷ keys) (v ∷ vals) zero same = refl
+path-same (k ∷ keys) (v ∷ vals) (suc i) same = path-same keys vals i (omega same)
+
+pub laid-row : (leaves : Leaves) (v : Verifier) → Laid leaves v → Row (pairs leaves)
+laid-row leaves v laid = row-of 0 leaves.keys (values leaves) (level leaves laid.formed) (wide-keys leaves.keys laid.words) laid.climb
+
+-- A reference that was made from the leaves of a job.
+pub job-answers : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → Laid leaves v → get_elem? v.jobs at ≡ Some job → Answers leaves v (Slot.Job at) job.node
+job-answers leaves v at job laid there zero low d K past path stands J nibs points = absurd stands
+job-answers leaves v at job laid there (suc steps) low d K past path (now, one, found, (depth, within, close)) J nibs points =
+  let L = pairs leaves in
+  let is : one ≡ job = some-injective _ _ (sym found ∙ there) in
+  let same = level leaves laid.formed in
+  let size = pairs-length leaves.keys (values leaves) same in
+  let row = laid-row leaves v laid in
+  let (inside, none, some) = laid.worked at job there in
+  let mine : (i : ℕ) → i < length L → path_at L i ≡ K → (job.first ≤ i) × (i < job.end) = λ i less here.
+      let (a, b) = within i (omega (less, size)) (sym (path-same leaves.keys (values leaves) i same) ∙ here) in
+      (omega (a, ap (λ j. j.first) is), omega (b, ap (λ j. j.end) is)) in
+  let cases : (job.end ≤ job.first) ⊎ (job.first < job.end) = omega in
+  elim cases [
+    inl blank ↦ inr (inr (now, inl (points.0 (ap length (none blank)) ∙ sym (held-none K L (λ i less here. let (a, b) = mine i less here in absurd (omega (a, b, blank)))))))
+  | inr busy ↦
+      let M = run L job.first job.end in
+      let many = run-length L job.first job.end inside in
+      let at-run : (i : ℕ) → i < length M → get_or M i ([], []) ≡ get_or L (job.first + i) ([], []) = λ i less. run-at L job.first job.end i (omega (less, many)) in
+      let keys-at : (i : ℕ) → i < length M → path_at M i ≡ path_at L (job.first + i) = λ i less. ap (λ p. p.0) (at-run i less) in
+      let vals-at : (i : ℕ) → i < length M → value_of M i ≡ value_of L (job.first + i) = λ i less. ap (λ p. p.1) (at-run i less) in
+      let shares : (i : ℕ) → i < length M → d ≤ common_prefix K (path_at M i) = λ i less.
+          subst (λ k. d ≤ common_prefix K k) (sym (keys-at i less ∙ path-same leaves.keys (values leaves) (job.first + i) same))
+            (close (job.first + i) (omega (ap (λ j. j.first) is)) (omega (less, many, ap (λ j. j.end) is))) in
+      let brief = brief-all M (λ i less.
+          (omega (ap length (keys-at i less), row.long (job.first + i) (omega (less, many, inside))),
+           omega (ap length (vals-at i less ∙ value-same leaves.keys (values leaves) (job.first + i) same), cut-short leaves.bytes 0 leaves.ends (job.first + i), laid.few))) in
+      let nm = nibs-all M (λ i less. subst Small (sym (keys-at i less)) (row.small (job.first + i) (omega (less, many, inside)))) in
+      let deep : job.depth ≡ d = ap (λ j. j.depth) (sym is) ∙ depth in
+      let low-enough : d ≤ length K = omega (shares 0 (omega (many, busy)), cp-long K (path_at M 0)) in
+      let points-m = subst (Points keccak J K d) (some busy ∙ ap (λ n. stored_for keccak (node keccak M n)) deep) points in
+      elim (meets keccak M J K d keccak_sized brief nm nibs path.0 low-enough (near-all K d M shares) (λ gone. absurd (omega (ap length gone, many, busy))) points-m) [
+        inl met ↦ inl met
+      | inr equal ↦ inr (inr (now, inl (equal ∙ held-run K L job.first job.end (omega busy) mine)))
+      ]
+  ]
+  where
+    cp-long : (a b : List ℕ) → common_prefix a b ≤ length a
+    cp-long [] b = omega
+    cp-long (x ∷ a) [] = omega
+    cp-long (x ∷ a) (y ∷ b) = grind (cp-long a b)
+
+pub job-tidy : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → Worked (pairs leaves) v.jobs → get_elem? v.jobs at ≡ Some job → Tidy job.node
+job-tidy leaves v at job worked there =
+  let (inside, none, some) = worked at job there in
+  let cases : (job.end ≤ job.first) ⊎ (job.first < job.end) = omega in
+  elim cases [
+    inl blank ↦ subst Tidy (sym (none blank)) (omega, λ full few. absurd (omega full))
+  | inr busy ↦ subst Tidy (sym (some busy)) (of (run (pairs leaves) job.first job.end) job.depth (omega (run-length (pairs leaves) job.first job.end inside, busy)))
+  ]
+  where
+    of : (M : List Pair) (d : ℕ) → 0 < length M → Tidy (stored_for keccak (node keccak M d))
+    of [] d some = absurd (omega some)
+    of (pair ∷ M) d some = let (y, is) = listed keccak pair M d in stored_tidy keccak (node keccak (pair ∷ M) d) y keccak_sized is
+
+-- A key that is none of the leaves' has nothing among the leaves.
+told-answer : (leaves : Leaves) (v : Verifier) (K : List ℕ) (past : Bool) (J : List Pair) → Laid leaves v → Told (quest v leaves.keys K past) v.more J
+    → Answer (quest v leaves.keys K past) (pairs leaves) v.more J
+told-answer leaves v K past J laid (inl is) = inl is
+told-answer leaves v K past J laid (inr (now, inr far)) = inr (now, inr far)
+told-answer leaves v K past J laid (inr (now, inl (none, missing))) =
+  let same = level leaves laid.formed in
+  inr (now, inl (none ∙ sym (held-none K (pairs leaves) (λ i less here.
+    missing i (omega (less, pairs-length leaves.keys (values leaves) same)) (sym (path-same leaves.keys (values leaves) i same) ∙ here)))))
+
+-- A reference that the walk kept.
+pub ref-answers : (leaves : Leaves) (v : Verifier) (r : List ℕ) → Laid leaves v → Answers leaves v (Slot.Ref r) r
+ref-answers leaves v r laid zero low d K past path stands J nibs points = absurd stands
+ref-answers leaves v r laid (suc steps) low d K past path settles J nibs points =
+  elim (settles J nibs points) [ inl met ↦ inl met | inr told ↦ inr (told-answer leaves v K past J laid told) ]
+
+abbrev pub Children : (leaves : Leaves) (v : Verifier) (slots : List Slot) (children : List (List ℕ)) (upto : ℕ) → Type 0
+Children leaves v slots children upto =
+  (i : ℕ) (slot : Slot) → i < upto → get_elem? slots i ≡ Some slot → Tidy (get_or children i []) × Answers leaves v slot (get_or children i [])
+
+tidies : (children : List (List ℕ)) → ((i : ℕ) → i < length children → Tidy (get_or children i [])) → Tidies children
+tidies [] each = tt
+tidies (c ∷ children) each = (each 0 omega, tidies children (λ i less. each (suc i) (omega less)))
+
+get-some : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ Some x)
+get-some [] i less = absurd (omega less)
+get-some (x ∷ xs) zero less = (x, refl)
+get-some (x ∷ xs) (suc i) less = get-some xs i (omega less)
+
+pub branch-answers : (leaves : Leaves) (v : Verifier) (at : ℕ) (spine : Spine) (children : List (List ℕ)) (r : List ℕ)
+    → get_elem? v.spine at ≡ Some spine → spine.branch ≡ true → length spine.slots ≡ 16 → length children ≡ 16 → Children leaves v spine.slots children 16
+    → r ≡ stored_for keccak (branch (all_embedded children) []) → Tidy r × Answers leaves v (Slot.Node at) r
+branch-answers leaves v at spine children r there kind slots many each is =
+  (subst Tidy (sym is) (stored_tidy keccak (branch (all_embedded children) []) _ keccak_sized refl), answer)
+  where
+    all : Tidies children
+    all = tidies children (λ i less. let (slot, found) = get-some spine.slots i (omega (less, many, slots)) in (each i slot (omega (less, many)) found).0)
+    answer : Answers leaves v (Slot.Node at) r
+    answer zero low d K past path stands J nibs points = absurd stands
+    answer (suc steps) low d K past path (_, one, found, depth, ways) J nibs points =
+      let same : one ≡ spine = some-injective _ _ (sym found ∙ there) in
+      elim ways [
+        inr (other, _, _) ↦ absurd (grind only (other, ap (λ s. s.branch) same, kind))
+      | inl (_, deep, slot, here, rest) ↦
+          elim (points_node keccak J K d (branch (all_embedded children) []) _ keccak_sized (subst (Points keccak J K d) is points) refl) [
+            inl met ↦ inl met
+          | inr on ↦
+              let next = settle_branch keccak J K d children keccak_sized nibs path.0 (omega (deep, path.1)) many all on in
+              let x-low = nibble-low K d path.0 (omega (deep, path.1)) in
+              (each (get_or K d 16) slot x-low (ap (λ s. get_elem? s.slots (get_or K d 16)) (sym same) ∙ here)).1 steps (suc at) (suc d) K past path rest J nibs next
+          ]
+      ]
+
+pub ext-answers : (leaves : Leaves) (v : Verifier) (at : ℕ) (spine : Spine) (slot : Slot) (child r : List ℕ) → Laid leaves v
+    → get_elem? v.spine at ≡ Some spine → spine.branch ≡ false → spine.depth + spine.span ≤ 64 → get_elem? spine.slots 0 ≡ Some slot
+    → Tidy child → Answers leaves v slot child
+    → r ≡ stored_for keccak (extension (take spine.span (drop spine.depth (cond spine.from_origin (unpack v.origin) (unpack v.last)))) (embedded child))
+    → Tidy r × Answers leaves v (Slot.Node at) r
+ext-answers leaves v at spine slot child r laid there kind short first tidy each is =
+  (subst Tidy (sym is) (stored_tidy keccak (extension path-in (embedded child)) _ keccak_sized refl), answer)
+  where
+    E : List ℕ
+    E = cond spine.from_origin (unpack v.origin) (unpack v.last)
+    path-in : List ℕ
+    path-in = take spine.span (drop spine.depth (cond spine.from_origin (unpack v.origin) (unpack v.last)))
+    E-path : (b : Bool) → Path (cond b (unpack v.origin) (unpack v.last))
+    E-path true = laid.origin
+    E-path false = laid.last
+    drop-nibs : (n : ℕ) (xs : List ℕ) → is_nibbles xs ≡ true → is_nibbles (drop n xs) ≡ true
+    drop-nibs zero xs all = all
+    drop-nibs (suc n) [] all = refl
+    drop-nibs (suc n) (x ∷ xs) all = drop-nibs n xs (grind only all)
+    take-nibs : (n : ℕ) (xs : List ℕ) → is_nibbles xs ≡ true → is_nibbles (take n xs) ≡ true
+    take-nibs zero xs all = refl
+    take-nibs (suc n) [] all = refl
+    take-nibs (suc n) (x ∷ xs) all = grind (all, take-nibs n xs (grind only all))
+    size : length (take spine.span (drop spine.depth (cond spine.from_origin (unpack v.origin) (unpack v.last)))) ≡ spine.span
+    size = omega (length-take spine.span (drop spine.depth (cond spine.from_origin (unpack v.origin) (unpack v.last))),
+      length-drop spine.depth (cond spine.from_origin (unpack v.origin) (unpack v.last)), (E-path spine.from_origin).1, short)
+    answer : Answers leaves v (Slot.Node at) r
+    answer zero low d K past path stands J nibs points = absurd stands
+    answer (suc steps) low d K past path (_, one, found, depth, ways) J nibs points =
+      let same : one ≡ spine = some-injective _ _ (sym found ∙ there) in
+      let q = quest v leaves.keys K past in
+      elim ways [
+        inl (other, _, _, _, _) ↦ absurd (grind only (other, ap (λ s. s.branch) same, kind))
+      | inr (_, off, on) ↦
+          let deep : spine.depth ≡ d = ap (λ s. s.depth) (sym same) ∙ depth in
+          let way : take one.span (drop d (edge q one.from_origin)) ≡ path-in =
+              ap (λ s. take s.span (drop d (cond s.from_origin (unpack v.origin) (unpack v.last)))) same ∙ ap (λ n. take spine.span (drop n (cond spine.from_origin (unpack v.origin) (unpack v.last)))) (sym deep) in
+          elim (points_node keccak J K d (extension path-in (embedded child)) _ keccak_sized (subst (Points keccak J K d) is points) refl) [
+            inl met ↦ inl met
+          | inr here ↦
+              let (leaves-it, goes) = settle_ext keccak J K d path-in child keccak_sized nibs (take-nibs spine.span _ (drop-nibs spine.depth _ (E-path spine.from_origin).0)) (omega (size, short)) tidy here in
+              let ways-on : (starts (drop d K) path-in ≡ false) ⊎ (starts (drop d K) path-in ≡ true) = grind in
+              elim ways-on [
+                inl out ↦ inr (told-answer leaves v K past J laid (off (ap (starts (drop d K)) way ∙ out) J (leaves-it out)))
+              | inr along ↦
+                  let (t, t-there, rest) = on (ap (starts (drop d K)) way ∙ along) in
+                  let t-is : t ≡ slot = some-injective _ _ (sym t-there ∙ (ap (λ s. get_elem? s.slots 0) same ∙ first)) in
+                  let next = subst (λ n. Points keccak J K (d + n) child) (size ∙ ap (λ s. s.span) (sym same)) (goes along).1 in
+                  each steps (suc at) (d + one.span) K past path (subst (λ s. Stands steps q v.more v.spine v.jobs (suc at) (d + one.span) s) t-is rest) J nibs next
+              ]
+          ]
+      ]
+
+-- From single keys to the whole range.
+every : (C : Type 0) (P : Pair → Type 0) (L : List Pair) → ((I : Pair) → Mem I L → C ⊎ P I) → C ⊎ ((I : Pair) → Mem I L → P I)
+every C P [] each = inr (λ I there. absurd there)
+every C P (pair ∷ L) each = elim (each pair (inl refl)) [
+    inl c ↦ inl c
+  | inr here ↦ elim (every C P L (λ I there. each I (inr there))) [
+      inl c ↦ inl c
+    | inr rest ↦ inr (λ I there. elim there [ inl is ↦ subst P (sym is) here | inr later ↦ rest I later ])
+    ]
+  ]
+
+mem-held : (J : List Pair) (I : Pair) → Apart J → Mem I J → held I.0 J ≡ I.1
+mem-held [] I apart there = absurd there
+mem-held (pair ∷ J) I apart (inl is) = grind (ap (λ p. p.0) is, ap (λ p. p.1) is, same_key_self pair.0)
+mem-held (pair ∷ J) I apart (inr later) =
+  let ways : (same_key I.0 pair.0 ≡ true) ⊎ (same_key I.0 pair.0 ≡ false) = grind in
+  elim ways [
+    inl same ↦ absurd (apart.0 I later (same_key_is I.0 pair.0 same))
+  | inr differ ↦ grind (differ, mem-held J I apart.1 later)
+  ]
+
+held-mem : (J : List Pair) (I : Pair) → I.1 ≢ [] → held I.0 J ≡ I.1 → Mem I J
+held-mem [] I some is = absurd (some (sym is))
+held-mem (pair ∷ J) I some is =
+  let ways : (same_key I.0 pair.0 ≡ true) ⊎ (same_key I.0 pair.0 ≡ false) = grind in
+  elim ways [
+    inl same ↦
+      let one = same_key_is I.0 pair.0 same in
+      let two : pair.1 ≡ I.1 = grind (is, same) in
+      inl (ap (λ k. (k, I.1)) one ∙ ap (λ v. (pair.0, v)) (sym two))
+  | inr differ ↦ inr (held-mem J I some (grind (is, differ)))
+  ]
+
+place : (L : List Pair) (I : Pair) → Mem I L → (i : ℕ) × (i < length L) × (get_or L i ([], []) ≡ I)
+place [] I there = absurd there
+place (pair ∷ L) I (inl is) = (0, omega, sym is)
+place (pair ∷ L) I (inr later) = let (i, less, at) = place L I later in (suc i, omega less, at)
+
+placed : (L : List Pair) (i : ℕ) → i < length L → Mem (get_or L i ([], [])) L
+placed [] i less = absurd (omega less)
+placed (pair ∷ L) zero less = inl refl
+placed (pair ∷ L) (suc i) less = inr (placed L i (omega less))
+
+before-same : (K : List ℕ) → before K K ≡ false
+before-same [] = refl
+before-same (x ∷ K) = grind (before-same K)
+
+row-apart : (L : List Pair) → Row L → Apart L
+row-apart [] row = tt
+row-apart (pair ∷ L) row =
+  ((λ I there is.
+      let (i, less, at) = place L I there in
+      absurd (grind only (row.rise 0 (suc i) omega (omega less), before-same pair.0, ap (before pair.0) (ap (λ p. p.0) at ∙ is)))),
+   row-apart L (record { long = λ i less. row.long (suc i) (omega less); small = λ i less. row.small (suc i) (omega less);
+     rise = λ i j low less. row.rise (suc i) (suc j) (omega low) (omega less) }))
+
+-- The order of the nibbles is that of the numbers.
+before-less : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → before xs ys ≡ true → hexed xs < hexed ys
+before-less [] [] same _ _ less = absurd (grind only less)
+before-less [] (y ∷ ys) same _ _ less = absurd (omega same)
+before-less (x ∷ xs) [] same _ _ less = absurd (omega same)
+before-less (x ∷ xs) (y ∷ ys) same (small-x, sx) (small-y, sy) less =
+  let sizes : length xs ≡ length ys = omega same in
+  let m = 2 ^ (4 * length ys) in
+  let a-low : hexed xs < m = subst (λ n. hexed xs < 2 ^ (4 * n)) sizes (hexed-below xs sx) in
+  let ways : (x < y) ⊎ ((x ≡ y) × (before xs ys ≡ true)) = grind (less) in
+  let goal : x * m + hexed xs < y * m + hexed ys = elim ways [
+      inl lower ↦
+        let more : (x + 1) * m ≤ y * m = mul-le-mul_right m (omega lower) in
+        let split : (x + 1) * m ≡ x * m + m = grind_qf in
+        omega only (more, split, a-low)
+    | inr (even, rest) ↦ omega only (before-less xs ys sizes sx sy rest, ap (λ n. n * m) even)
+    ] in
+  subst (λ n. x * 2 ^ (4 * n) + hexed xs < y * m + hexed ys) (sym sizes) goal
+
+climb-least : (least : ℕ) (keys : List Bytes) (i : ℕ) → Climb least keys → i < length keys → least ≤ of_big_endian (get_or keys i [])
+climb-least least [] i up less = absurd (omega less)
+climb-least least (k ∷ keys) zero up less = up.0
+climb-least least (k ∷ keys) (suc i) up less = omega (up.0, climb-least (of_big_endian k + 1) keys i up.1 (omega less))
+
+get-or-some : (keys : List Bytes) (i : ℕ) → i < length keys → get_elem? keys i ≡ Some (get_or keys i [])
+get-or-some [] i less = absurd (omega less)
+get-or-some (k ∷ keys) zero less = refl
+get-or-some (k ∷ keys) (suc i) less = get-or-some keys i (omega less)
+
+filled-at : (vals : List Bytes) (i : ℕ) → Filled vals → i < length vals → get_or vals i [] ≢ []
+filled-at [] i all less = absurd (omega less)
+filled-at (v ∷ vals) zero all less = all.0
+filled-at (v ∷ vals) (suc i) all less = filled-at vals i all.1 (omega less)
+
+-- What is known of each key makes up what is known of the range.
+pub exactly : (origin : Bytes) (leaves : Leaves) (says : Bool) (Z : List ℕ) (J : List Pair) → Formed leaves → Words leaves.keys → Orderly origin leaves
+    → (length origin ≡ 32) × all_bytes origin → Stored J
+    → (0 < length leaves.keys → Z ≡ key_at leaves.keys (length leaves.keys - 1))
+    → (length leaves.keys ≡ 0 → (K : List ℕ) → Path K → before Z K ≡ false)
+    → ((K : List ℕ) → Path K → before K (unpack origin) ≡ false → Collides J ⊎ ((held K J ≡ held K (pairs leaves)) ⊎ ((before Z K ≡ true) × (says ≡ true))))
+    → (says ≡ true → Collides J ⊎ ((0 < length leaves.keys) × Later Z J))
+    → Collides J ⊎ Exact origin leaves says J
+exactly origin leaves says Z J formed words orderly origin-is stored last none each more =
+  elim (every (Collides J) (λ I. Mem I J) L held-in) [
+    inl c ↦ inl c
+  | inr one ↦ elim (every (Collides J) (λ I. before I.0 (unpack origin) ≡ false → Mem I L ⊎ Behind leaves I.0) J all-in) [
+      inl c ↦ inl c
+    | inr two ↦ elim (every (Collides J) (λ I. Behind leaves I.0 → says ≡ true) J last-in) [
+        inl c ↦ inl c
+      | inr three ↦ elim more-in [
+          inl c ↦ inl c
+        | inr four ↦ inr (record { held = one; all = two; more = four; last = three })
+        ]
+      ]
+    ]
+  ]
+  where
+    L : List Pair
+    L = pairs leaves
+    same : length leaves.keys ≡ length (values leaves)
+    same = level leaves formed
+    size : length (pairs leaves) ≡ length leaves.keys
+    size = pairs-length leaves.keys (values leaves) (level leaves formed)
+    climb : Climb 0 leaves.keys
+    climb = lower (of_big_endian origin) leaves.keys orderly.0
+      where
+        lower : (least : ℕ) (keys : List Bytes) → Climb least keys → Climb 0 keys
+        lower least [] up = tt
+        lower least (k ∷ keys) up = (omega, up.1)
+    row : Row (pairs leaves)
+    row = row-of 0 leaves.keys (values leaves) (level leaves formed) (wide-keys leaves.keys words) climb
+    path-in : (I : Pair) → Mem I J → Path I.0
+    path-in I there = (nib J I stored.nibs there, stored.long I there)
+      where
+        nib : (J : List Pair) (I : Pair) → nibble_keys J ≡ true → Mem I J → is_nibbles I.0 ≡ true
+        nib [] I all there = absurd there
+        nib (pair ∷ J) I all (inl is) = ap (λ p. is_nibbles p.0) is ∙ grind only all
+        nib (pair ∷ J) I all (inr later) = nib J I (grind only all) later
+    last-is : 0 < length leaves.keys → path_at (pairs leaves) (length leaves.keys - 1) ≡ Z
+    last-is some = path-same leaves.keys (values leaves) (length leaves.keys - 1) same ∙ sym (last some)
+    to-behind : (K : List ℕ) → Path K → before Z K ≡ true → Behind leaves K
+    to-behind K path less =
+      let ways : (length leaves.keys ≡ 0) ⊎ (0 < length leaves.keys) = omega in
+      elim ways [
+        inl empty ↦ absurd (grind only (none empty K path, less))
+      | inr some ↦ (some, ap (λ z. before z K) (last-is some) ∙ less)
+      ]
+    up : (i : ℕ) → i < length leaves.keys → before (key_at leaves.keys i) (unpack origin) ≡ false
+    up i less =
+      let key = get_or leaves.keys i [] in
+      let fact = words i key (get-or-some leaves.keys i less) in
+      let ways : (before (unpack key) (unpack origin) ≡ false) ⊎ (before (unpack key) (unpack origin) ≡ true) = grind in
+      elim ways [
+        inl ok ↦ ok
+      | inr low ↦ absurd (omega (climb-least (of_big_endian origin) leaves.keys i orderly.0 less, hexed-unpack key, hexed-unpack origin,
+          before-less (unpack key) (unpack origin) (omega (unpack-length key, unpack-length origin, fact.0, origin-is.0)) (unpack-small key fact.1) (unpack-small origin origin-is.1) low))
+      ]
+    not-behind : (i : ℕ) → i < length leaves.keys → before Z (key_at leaves.keys i) ≡ true → ⊥
+    not-behind i less far =
+      let some : 0 < length leaves.keys = omega less in
+      let e = length leaves.keys - 1 in
+      let here = path-same leaves.keys (values leaves) i same in
+      let far' : before (path_at (pairs leaves) e) (path_at (pairs leaves) i) ≡ true = ap (λ z. before z (path_at (pairs leaves) i)) (last-is some) ∙ (ap (before Z) here ∙ far) in
+      let ways : (i ≡ e) ⊎ (i < e) = omega (less) in
+      elim ways [
+        inl end ↦ absurd (grind only (before-same (path_at (pairs leaves) i), far', ap (λ n. before (path_at (pairs leaves) n) (path_at (pairs leaves) i)) (sym end)))
+      | inr low ↦ absurd (grind only (before-same (path_at (pairs leaves) i), (before_cp (path_at (pairs leaves) i) (path_at (pairs leaves) e) (path_at (pairs leaves) i) (row.rise i e low (omega (some, size))) far').1))
+      ]
+    held-in : (I : Pair) → Mem I (pairs leaves) → Collides J ⊎ Mem I J
+    held-in I there =
+      let (i, less, at) = place (pairs leaves) I there in
+      let inside : i < length leaves.keys = omega (less, size) in
+      let key-is : key_at leaves.keys i ≡ I.0 = sym (path-same leaves.keys (values leaves) i same) ∙ ap (λ p. p.0) at in
+      let fact = words i _ (get-or-some leaves.keys i inside) in
+      let path = subst Path key-is (path-of (get_or leaves.keys i []) fact.0 (unpack-small _ fact.1)) in
+      let some : I.1 ≢ [] = λ gone. filled-at (values leaves) i orderly.1 (omega (inside, same)) (sym (value-same leaves.keys (values leaves) i same) ∙ (ap (λ p. p.1) at ∙ gone)) in
+      elim (each I.0 path (subst (λ k. before k (unpack origin) ≡ false) key-is (up i inside))) [
+        inl c ↦ inl c
+      | inr ways ↦ elim ways [
+          inl equal ↦ inr (held-mem J I some (equal ∙ mem-held (pairs leaves) I (row-apart (pairs leaves) row) there))
+        | inr (far, _) ↦ absurd (not-behind i inside (ap (before Z) key-is ∙ far))
+        ]
+      ]
+    all-in : (I : Pair) → Mem I J → Collides J ⊎ (before I.0 (unpack origin) ≡ false → Mem I (pairs leaves) ⊎ Behind leaves I.0)
+    all-in I there =
+      let ways : (before I.0 (unpack origin) ≡ false) ⊎ (before I.0 (unpack origin) ≡ true) = grind in
+      elim ways [
+        inr low ↦ inr (λ high. absurd (grind only (low, high)))
+      | inl high ↦ elim (each I.0 (path-in I there) high) [
+          inl c ↦ inl c
+        | inr told ↦ inr (λ _. elim told [
+            inl equal ↦ inl (held-mem (pairs leaves) I (stored.full I there) (sym equal ∙ mem-held J I stored.apart there))
+          | inr (far, _) ↦ inr (to-behind I.0 (path-in I there) far)
+          ])
+        ]
+      ]
+    over : (K : List ℕ) → 0 < length leaves.keys → before Z K ≡ true → before K (unpack origin) ≡ false
+    over K some far =
+      let ways : (before K (unpack origin) ≡ false) ⊎ (before K (unpack origin) ≡ true) = grind in
+      elim ways [
+        inl ok ↦ ok
+      | inr low ↦ absurd (grind only ((before_cp Z K (unpack origin) far low).1, ap (λ z. before z (unpack origin)) (last some), up (length leaves.keys - 1) (omega some)))
+      ]
+    last-in : (I : Pair) → Mem I J → Collides J ⊎ (Behind leaves I.0 → says ≡ true)
+    last-in I there =
+      let ways : (length leaves.keys ≡ 0) ⊎ (0 < length leaves.keys) = omega in
+      elim ways [
+        inl empty ↦ inr (λ far. absurd (omega (empty, far.0)))
+      | inr some ↦
+          let tri : (before Z I.0 ≡ true) ⊎ (before Z I.0 ≡ false) = grind in
+          elim tri [
+            inr near ↦ inr (λ far. absurd (grind only (near, far.1, ap (λ z. before z I.0) (last-is some))))
+          | inl far ↦ elim (each I.0 (path-in I there) (over I.0 some far)) [
+              inl c ↦ inl c
+            | inr told ↦ inr (λ _. elim told [
+                inl equal ↦ absurd (stored.full I there (sym (mem-held J I stored.apart there) ∙ (equal ∙ held-none I.0 (pairs leaves) (λ i less is.
+                    not-behind i (omega (less, size)) (ap (before Z) (sym (path-same leaves.keys (values leaves) i same) ∙ is) ∙ far)))))
+              | inr (_, is) ↦ is
+              ])
+            ]
+          ]
+      ]
+    more-in : Collides J ⊎ (says ≡ true → (I : Pair) × Mem I J × Behind leaves I.0)
+    more-in =
+      let ways : (says ≡ false) ⊎ (says ≡ true) = grind in
+      elim ways [
+        inl no-more ↦ inr (λ is. absurd (grind only (no-more, is)))
+      | inr is ↦ elim (more is) [
+          inl c ↦ inl c
+        | inr (some, (I, there, far)) ↦ inr (λ _. (I, there, (some, ap (λ z. before z I.0) (last-is some) ∙ far)))
+        ]
+      ]

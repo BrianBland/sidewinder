@@ -1,0 +1,551 @@
+-- The walk along the edges of a range, one step after another. `specs/Follow.antt` says what each step leaves.
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use sequence
+from Rattle.snap.specs.Follow use Close, Followed, Going, Keeps, Mine, Missing, Path, Quest, Settles, Stands, Told, Within, edge, key_at, quest
+from Rattle.snap.specs.Lemmas.Edges use found-set, found-snoc
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from Rattle.trie.specs use Framed, Mem, Met, On, Pair, Points, before, common_prefix, frames, held, hp, is_nibbles, nibble_keys, starts, stored_for, unpack
+from Rattle.trie.specs.Lemmas.Hash use keccak_sized
+from Rattle.trie.specs.Lemmas.Meets use near_row, path_row, points_hash, points_node, starts_self
+from Rattle.trie.specs.Lemmas.Prefix use cp_get, cp_self, cp_step, cp_sym, cp_tri
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
+from Rattle.trie.specs.Lemmas.Walk use on_frames, read_ext, read_leaf, starts_shared, walk_frames
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, length-append, length-set, set
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub by-way : (a b c : List ℕ) (d : ℕ) → d ≤ common_prefix a b → d ≤ common_prefix b c → d ≤ common_prefix a c
+by-way a b c d one two = omega (cp_tri a b c, one, two)
+
+pub back-way : (a b : List ℕ) (d : ℕ) → d ≤ common_prefix a b → d ≤ common_prefix b a
+back-way a b d one = omega (cp_sym a b, one)
+
+-- Two keys that part at the nibble d are in the order of these nibbles.
+pub before-fork : (a b : List ℕ) (d : ℕ) → d ≤ common_prefix a b → d < length b → get_or a d 16 < get_or b d 16 → before a b ≡ true
+before-fork [] [] d low inside less = absurd (omega inside)
+before-fork [] (y ∷ b) d low inside less = refl
+before-fork (x ∷ a) [] d low inside less = absurd (omega inside)
+before-fork (x ∷ a) (y ∷ b) zero low inside less = grind (less)
+before-fork (x ∷ a) (y ∷ b) (suc d) low inside less =
+  let parts : (x ≡ y) × (d ≤ common_prefix a b) = grind (low) in
+  grind (parts.0, before-fork a b d parts.1 (omega inside) less)
+
+pub nibble-low : (K : List ℕ) (i : ℕ) → is_nibbles K ≡ true → i < length K → get_or K i 16 < 16
+nibble-low [] i ok inside = absurd (omega inside)
+nibble-low (x ∷ K) zero ok inside = grind (ok)
+nibble-low (x ∷ K) (suc i) ok inside = nibble-low K i (grind only ok) (omega inside)
+
+-- One nibble more is shared when it is the same.
+pub one-more : (a b : List ℕ) (d : ℕ) → d ≤ common_prefix a b → get_or a d 16 < 16 → get_or b d 16 ≡ get_or a d 16 → suc d ≤ common_prefix a b
+one-more a b d low small same = grind (cp_step a b d small, low, same)
+
+pub one-less : (a b : List ℕ) (d : ℕ) → suc d ≤ common_prefix a b → (d ≤ common_prefix a b) × (get_or b d 16 ≡ get_or a d 16)
+one-less a b d low = (omega low, cp_get a b d (omega low))
+
+-- A key with another nibble at d.
+pub turned : (K : List ℕ) (d x : ℕ) → Path K → d < 64 → x < 16 → Path (set K d x) × (d ≤ common_prefix K (set K d x)) × (get_or (set K d x) d 16 ≡ x)
+turned K d x (nibs, size) inside small = ((nibbles K d nibs, length-set K d x ∙ size), shares K d (omega (inside, size)), there K d (omega (inside, size)))
+  where
+    nibbles : (K : List ℕ) (d : ℕ) → is_nibbles K ≡ true → is_nibbles (set K d x) ≡ true
+    nibbles [] d nibs = nibs
+    nibbles (y ∷ K) zero nibs = grind (nibs, small)
+    nibbles (y ∷ K) (suc d) nibs = grind (nibs, nibbles K d (grind only nibs))
+    shares : (K : List ℕ) (d : ℕ) → d < length K → d ≤ common_prefix K (set K d x)
+    shares [] d inside = absurd (omega inside)
+    shares (y ∷ K) zero inside = omega
+    shares (y ∷ K) (suc d) inside = grind (shares K d (omega inside))
+    there : (K : List ℕ) (d : ℕ) → d < length K → get_or (set K d x) d 16 ≡ x
+    there [] d inside = absurd (omega inside)
+    there (y ∷ K) zero inside = refl
+    there (y ∷ K) (suc d) inside = there K d (omega inside)
+
+pub get-append : {A : Type 0} (xs ys : List A) (i : ℕ) (y : A) → get_elem? xs i ≡ Some y → get_elem? (xs ++ ys) i ≡ Some y
+get-append [] ys i y at = absurd (grind only at)
+get-append (x ∷ xs) ys zero y at = at
+get-append (x ∷ xs) ys (suc i) y at = get-append xs ys i y at
+
+pub get-last : {A : Type 0} (xs : List A) (y : A) → get_elem? (xs ++ [ y ]) (length xs) ≡ Some y
+get-last [] y = refl
+get-last (x ∷ xs) y = get-last xs y
+
+pub get-set-other : {A : Type 0} (xs : List A) (at : ℕ) (x : A) (i : ℕ) → i ≢ at → get_elem? (set xs at x) i ≡ get_elem? xs i
+get-set-other [] at x i other = refl
+get-set-other (y ∷ xs) zero x zero other = absurd (other refl)
+get-set-other (y ∷ xs) zero x (suc i) other = refl
+get-set-other (y ∷ xs) (suc at) x zero other = refl
+get-set-other (y ∷ xs) (suc at) x (suc i) other = get-set-other xs at x i (λ same. other (ap suc same))
+
+pub get-set-here : {A : Type 0} (xs : List A) (at : ℕ) (x : A) → at < length xs → get_elem? (set xs at x) at ≡ Some x
+get-set-here [] at x inside = absurd (omega inside)
+get-set-here (y ∷ xs) zero x inside = refl
+get-set-here (y ∷ xs) (suc at) x inside = get-set-here xs at x (omega inside)
+
+pub get-inside : {A : Type 0} (xs : List A) (i : ℕ) (y : A) → get_elem? xs i ≡ Some y → i < length xs
+get-inside [] i y at = absurd (grind only at)
+get-inside (x ∷ xs) zero y at = omega
+get-inside (x ∷ xs) (suc i) y at = omega (get-inside xs i y at)
+
+told-on : (q : Quest) (more more' : Bool) (J : List Pair) → (more ≡ true → more' ≡ true) → Told q more J → Told q more' J
+told-on q more more' J on (inl past) = inl past
+told-on q more more' J on (inr (now, inl none)) = inr (now, inl none)
+told-on q more more' J on (inr (now, inr (behind, some))) = inr (now, inr (behind, on some))
+
+pub settles-on : (q : Quest) (more more' : Bool) (d : ℕ) (r : List ℕ) → (more ≡ true → more' ≡ true) → Settles q more d r → Settles q more' d r
+settles-on q more more' d r on settles J all points = elim (settles J all points) [ inl met ↦ inl met | inr told ↦ inr (told-on q more more' J on told) ]
+
+-- What the walk adds or fills in at other places changes nothing of where a slot leads.
+pub stands-on : (steps : ℕ) (q : Quest) (more more' : Bool) (spines spines' : List Spine) (jobs jobs' : List Job) (low low' d : ℕ) (slot : Slot)
+    → (more ≡ true → more' ≡ true) → low' ≤ low
+    → ((i : ℕ) (spine : Spine) → low ≤ i → get_elem? spines i ≡ Some spine → get_elem? spines' i ≡ Some spine)
+    → ((i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → get_elem? jobs' i ≡ Some job)
+    → Stands steps q more spines jobs low d slot → Stands steps q more' spines' jobs' low' d slot
+stands-on zero q more more' spines spines' jobs jobs' low low' d slot on under nodes tasks stands = stands
+stands-on (suc steps) q more more' spines spines' jobs jobs' low low' d (Slot.Ref r) on under nodes tasks stands = settles-on q more more' d r on stands
+stands-on (suc steps) q more more' spines spines' jobs jobs' low low' d (Slot.Job i) on under nodes tasks (now, job, there, mine) = (now, job, tasks i job there, mine)
+stands-on (suc steps) q more more' spines spines' jobs jobs' low low' d (Slot.Node i) on under nodes tasks (above, spine, there, depth, ways) =
+  (omega (under, above), spine, nodes i spine above there, depth, elim ways [
+    inl (kind, inside, slot, at, rest) ↦
+      inl (kind, inside, slot, at, stands-on steps q more more' spines spines' jobs jobs' (suc i) (suc i) (suc d) slot on omega
+        (λ j other low there. nodes j other (omega (low, above)) there) tasks rest)
+  | inr (kind, off, follows) ↦
+      inr (kind, (λ leaves J none. told-on q more more' J on (off leaves J none)), λ along.
+        let (slot, at, rest) = follows along in
+        (slot, at, stands-on steps q more more' spines spines' jobs jobs' (suc i) (suc i) (d + spine.span) slot on omega
+          (λ j other low there. nodes j other (omega (low, above)) there) tasks rest))
+  ])
+
+pub quest-same : (old new : Verifier) (keys : List Bytes) (K : List ℕ) (past : Bool) → new.origin ≡ old.origin → new.last ≡ old.last → quest new keys K past ≡ quest old keys K past
+quest-same old new keys K past one two =
+  ap (λ o. record { origin = unpack o; last = unpack new.last; keys = keys; key = K; past = past }) one
+    ∙ ap (λ z. record { origin = unpack old.origin; last = unpack z; keys = keys; key = K; past = past }) two
+
+pub keeps-trans : (a b c : Verifier) → Keeps a b → Keeps b c → Keeps a c
+keeps-trans a b c one two = record {
+    nodes = λ i spine at. two.nodes i spine (one.nodes i spine at);
+    tasks = λ i job at. two.tasks i job (one.tasks i job at);
+    origin = two.origin ∙ one.origin;
+    last = two.last ∙ one.last;
+    more = λ m. two.more (one.more m);
+    covered = omega (one.covered, two.covered);
+  }
+
+-- Nothing but `more` changed.
+pub keeps-same : (old new : Verifier) → new.spine ≡ old.spine → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last
+    → (old.more ≡ true → new.more ≡ true) → new.covered ≡ old.covered → Keeps old new
+keeps-same old new spine jobs origin last more covered = record {
+    nodes = λ i one at. ap (λ l. get_elem? l i) spine ∙ at;
+    tasks = λ i one at. ap (λ l. get_elem? l i) jobs ∙ at;
+    origin = origin;
+    last = last;
+    more = more;
+    covered = omega covered;
+  }
+
+pub keeps-pushed : (old new : Verifier) (one : Spine) → new.spine ≡ old.spine ++ [ one ] → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last
+    → new.more ≡ old.more → new.covered ≡ old.covered → Keeps old new
+keeps-pushed old new one spine jobs origin last more covered = record {
+    nodes = λ i node at. ap (λ l. get_elem? l i) spine ∙ get-append old.spine [ one ] i node at;
+    tasks = λ i job at. ap (λ l. get_elem? l i) jobs ∙ at;
+    origin = origin;
+    last = last;
+    more = λ m. more ∙ m;
+    covered = omega covered;
+  }
+
+-- A node that is not one of the old ones is filled in.
+pub keeps-set : (old now new : Verifier) (at : ℕ) (next : Spine) → Keeps old now → length old.spine ≤ at → new.spine ≡ set now.spine at next → new.jobs ≡ now.jobs
+    → new.origin ≡ now.origin → new.last ≡ now.last → new.more ≡ now.more → new.covered ≡ now.covered → Keeps old new
+keeps-set old now new at next keeps outside spine jobs origin last more covered = record {
+    nodes = λ i node there.
+      let inside = get-inside old.spine i node there in
+      ap (λ l. get_elem? l i) spine ∙ (get-set-other now.spine at next i (λ same. absurd (omega (same, inside, outside))) ∙ keeps.nodes i node there);
+    tasks = λ i job there. ap (λ l. get_elem? l i) jobs ∙ keeps.tasks i job there;
+    origin = origin ∙ keeps.origin;
+    last = last ∙ keeps.last;
+    more = λ m. more ∙ keeps.more m;
+    covered = omega (covered, keeps.covered);
+  }
+
+within-none : (keys : List Bytes) (K : List ℕ) (at to : ℕ) → to ≤ at → Within keys K at to → Missing keys K
+within-none keys K at to none within i inside is = absurd (omega (within i inside is, none))
+
+-- The reference r is that of the node `encoded`.
+abbrev pub Refers : (encoded r : List ℕ) → Type 0
+Refers encoded r = (r ≡ keccak encoded) ⊎ (r ≡ stored_for keccak encoded)
+
+on-shown : (J : List Pair) (K : List ℕ) (d : ℕ) (encoded r y : List ℕ) → encoded ≡ sequence y → Refers encoded r → Points keccak J K d r
+    → Met keccak J K ⊎ On keccak J K d encoded
+on-shown J K d encoded r y shown (inl is) points = points_hash keccak J K d r encoded y points (ap length is ∙ keccak_sized encoded) (sym is) shown
+on-shown J K d encoded r y shown (inr is) points = points_node keccak J K d encoded y keccak_sized (subst (Points keccak J K d) is points) shown
+
+-- A node whose keys all go along the path: a trie that has it here holds nothing for a key that leaves the path, and has some key along it.
+abbrev pub Along : (encoded path : List ℕ) → Type 0
+Along encoded path = (J : List Pair) (K : List ℕ) (d : ℕ) → nibble_keys J ≡ true → On keccak J K d encoded
+  → (starts (drop d K) path ≡ false → held K J ≡ []) × ((I : Pair) × Mem I J × (d ≤ common_prefix K I.0) × (starts (drop d I.0) path ≡ true))
+
+pub leaf-along : (encoded path value : List ℕ)
+    → ((fs : List Framed) → encoded ≡ sequence (frames fs) → (length fs ≡ 2) × (is_nibbles path ≡ true) × (get_or fs 0 (false, []) ≡ (false, hp path true)) × (get_or fs 1 (false, []) ≡ (false, value)))
+    → Along encoded path
+leaf-along encoded path value reads J K d all on =
+  let (two, nibs, first, second) = reads (walk_frames keccak J K d) (on_frames keccak J K d encoded on) in
+  ((λ off. (read_leaf keccak J K d encoded on all path value nibs two first second).1
+      (λ same. absurd (grind only (off, ap (λ x. starts x path) (sym same), starts_self path)))),
+   path_row keccak J K d encoded on all path true nibs two first)
+
+pub ext-along : (encoded path : List ℕ)
+    → ((fs : List Framed) → encoded ≡ sequence (frames fs) → (length fs ≡ 2) × (is_nibbles path ≡ true) × (get_or fs 0 (false, []) ≡ (false, hp path false)))
+    → Along encoded path
+ext-along encoded path reads J K d all on =
+  let (two, nibs, first) = reads (walk_frames keccak J K d) (on_frames keccak J K d encoded on) in
+  ((read_ext keccak J K d encoded on all keccak_sized path nibs two first).0, path_row keccak J K d encoded on all path false nibs two first)
+
+left-side : (left : Bool) (a b : List ℕ) → left ≡ true → cond left a b ≡ a
+left-side left a b is = grind (is)
+
+side-ways : (left : Bool) (a b : List ℕ) → ((left ≡ true) × (cond left a b ≡ a)) ⊎ ((left ≡ false) × (cond left a b ≡ b))
+side-ways true a b = inl (refl, refl)
+side-ways false a b = inr (refl, refl)
+
+-- What lies below an edge shares as much with the last key when both edges meet here.
+to-last : (left : Bool) (a b K : List ℕ) (d : ℕ) → (left ≡ true → d ≤ common_prefix a b) → d ≤ common_prefix (cond left a b) K → d ≤ common_prefix b K
+to-last left a b K d meet low = elim (side-ways left a b) [
+    inl (is, side) ↦ by-way b a K d (back-way a b d (meet is)) (subst (λ s. d ≤ common_prefix s K) side low)
+  | inr (_, side) ↦ subst (λ s. d ≤ common_prefix s K) side low
+  ]
+
+close-same : (keys : List Bytes) (old new : Verifier) → new.jobs ≡ old.jobs → Close keys old.jobs → Close keys new.jobs
+close-same keys old new jobs all = subst (Close keys) (sym jobs) all
+
+starts-ways : (a b : List ℕ) → (starts a b ≡ false) ⊎ (starts a b ≡ true)
+starts-ways a b = grind
+
+-- The keys of the node lie before the origin, or behind the last key.
+abbrev pub Beside : (old new : Verifier) (d : ℕ) (left right : Bool) (path : List ℕ) → Type 0
+Beside old new d left right path =
+  ((left ≡ true) × (new.more ≡ old.more)
+    × ((K : List ℕ) → d ≤ common_prefix (unpack old.origin) K → starts (drop d K) path ≡ true → before K (unpack old.origin) ≡ true))
+  ⊎ ((right ≡ true) × (new.more ≡ true)
+    × ((K : List ℕ) → d ≤ common_prefix (unpack old.last) K → starts (drop d K) path ≡ true → before (unpack old.last) K ≡ true))
+
+-- The walk leaves a node beside the range as it is.
+pub kept-followed : (old new : Verifier) (keys : List Bytes) (d : ℕ) (left right : Bool) (encoded r path y : List ℕ)
+    → Path (unpack old.last) → d ≤ 64 → encoded ≡ sequence y → Refers encoded r → Along encoded path
+    → (left ≡ true → right ≡ true → d ≤ common_prefix (unpack old.origin) (unpack old.last))
+    → new.spine ≡ old.spine → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last → new.covered ≡ old.covered
+    → Beside old new d left right path
+    → Followed old new keys d (cond left (unpack old.origin) (unpack old.last)) d right (Slot.Ref r)
+kept-followed old new keys d left right encoded r path y last-path small shown refers along meet spine jobs origin last covered beside = record {
+    keeps = keeps-same old new spine jobs origin last (λ m. elim beside [ inl (_, same, _) ↦ same ∙ m | inr (_, some, _) ↦ some ]) covered;
+    close = close-same keys old new jobs;
+    inside = λ i low high. absurd (omega (low, high, covered));
+    finds = λ K path-K after low within. (1, λ J all points. elim (on-shown J K d encoded r y shown refers points) [
+        inl met ↦ inl met
+      | inr on ↦ elim (starts-ways (drop d K) path) [
+            inl off ↦ inr (inr (refl, inl ((along J K d all on).0 off, within-none keys K old.covered new.covered (omega covered) within)))
+          | inr follows ↦ elim beside [
+                inl (is, _, under) ↦ absurd (grind only (after, under K (subst (λ s. d ≤ common_prefix s K) (left-side left O Z is) low) follows))
+              | inr (is, some, over) ↦ inr (inr (refl, inr (over K (to-last left O Z K d (λ l. meet l is) low) follows, some)))
+              ]
+          ]
+      ]);
+    later = λ m. elim beside [
+        inl (_, same, _) ↦ inl (sym same ∙ m)
+      | inr (is, some, over) ↦ inr (is, Z, last-path, own (λ l. meet l is), self,
+          1, λ J all points. elim (on-shown J Z d encoded r y shown refers points) [
+              inl met ↦ inl met
+            | inr on ↦ (let (I, there, low, follows) = (along J Z d all on).1 in inr (inl (refl, (I, there, over I.0 low follows))))
+            ])
+      ];
+  }
+  where
+    O : List ℕ
+    O = unpack old.origin
+    Z : List ℕ
+    Z = unpack old.last
+    self : d ≤ common_prefix (unpack old.last) (unpack old.last)
+    self = omega (cp_self (unpack old.last), last-path.1, small)
+    own : (left ≡ true → d ≤ common_prefix (unpack old.origin) (unpack old.last)) → d ≤ common_prefix (cond left (unpack old.origin) (unpack old.last)) (unpack old.last)
+    own meet = elim (side-ways left (unpack old.origin) (unpack old.last)) [
+        inl (is, side) ↦ subst (λ s. d ≤ common_prefix s (unpack old.last)) (sym side) (meet is)
+      | inr (_, side) ↦ subst (λ s. d ≤ common_prefix s (unpack old.last)) (sym side) self
+      ]
+
+-- A key below the child x of the branch at d.
+child-key : (E K : List ℕ) (d x : ℕ) → Path E → d < 64 → x < 16 → suc d ≤ common_prefix (set E d x) K → (d ≤ common_prefix E K) × (get_or K d 16 ≡ x)
+child-key E K d x path inside small low =
+  let (_, shares, there) = turned E d x path inside small in
+  let (less, same) = one-less (set E d x) K d low in
+  (by-way E (set E d x) K d shares less, same ∙ there)
+
+-- A child of a branch before the origin's: no key that is asked for lies there.
+pub before-followed : (now : Verifier) (keys : List Bytes) (d x : ℕ) (r : List ℕ) → Path (unpack now.origin) → d < 64 → x < get_or (unpack now.origin) d 16
+    → Followed now now keys (suc d) (set (unpack now.origin) d x) d false (Slot.Ref r)
+before-followed now keys d x r path inside less = record {
+    keeps = keeps-same now now refl refl refl refl (λ m. m) refl;
+    close = λ all. all;
+    inside = λ i low high. absurd (omega (low, high));
+    finds = λ K path-K after low within.
+      let (shares, there) = child-key O K d x path inside (omega (less, nibble-low O d path.0 (omega (inside, path.1)))) low in
+      absurd (grind only (after, before-fork K O d (back-way O K d shares) (omega (inside, path.1)) (omega (there, less))));
+    later = λ m. inl m;
+  }
+  where
+    O : List ℕ
+    O = unpack now.origin
+
+-- A child of a branch behind that of the last key: its keys all lie behind the last one.
+pub behind-followed : (old new : Verifier) (keys : List Bytes) (d x : ℕ) (r : List ℕ) → Path (unpack old.last) → d < 64 → get_or (unpack old.last) d 16 < x → x < 16
+    → new.spine ≡ old.spine → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last → new.covered ≡ old.covered
+    → ((length r ≡ 0) × (new.more ≡ old.more)) ⊎ ((0 < length r) × (new.more ≡ true))
+    → Followed old new keys (suc d) (set (unpack old.last) d x) d true (Slot.Ref r)
+behind-followed old new keys d x r path inside more small spine jobs origin last covered ways = record {
+    keeps = keeps-same old new spine jobs origin last (λ m. elim ways [ inl (_, same) ↦ same ∙ m | inr (_, some) ↦ some ]) covered;
+    close = close-same keys old new jobs;
+    inside = λ i low high. absurd (omega (low, high, covered));
+    finds = λ K path-K after low within. (1, λ J all points. elim ways [
+        inl (none, _) ↦ inr (inr (refl, inl (points.0 none, within-none keys K old.covered new.covered (omega covered) within)))
+      | inr (_, some) ↦ inr (inr (refl, inr (over K path-K.1 low, some)))
+      ]);
+    later = λ m. elim ways [
+        inl (_, same) ↦ inl (sym same ∙ m)
+      | inr (full, some) ↦
+          let (new-path, shares, there) = turned Z d x path inside small in
+          inr (refl, set Z d x, new-path, omega (cp_self (set Z d x), new-path.1, inside), shares, 1, λ J all points.
+            let (I, mem, low) = near_row (set Z d x) (suc d) J (points.3 omega full) in
+            inr (inl (refl, (I, mem, over-long I.0 low))))
+      ];
+  }
+  where
+    Z : List ℕ
+    Z = unpack old.last
+    over-long : (K : List ℕ) → suc d ≤ common_prefix (set (unpack old.last) d x) K → before (unpack old.last) K ≡ true
+    over-long K low =
+      let (shares, there) = child-key (unpack old.last) K d x path inside small low in
+      before-fork (unpack old.last) K d shares (omega (low, common_prefix_le (set (unpack old.last) d x) K, cp_sym (set (unpack old.last) d x) K, common_prefix_le K (set (unpack old.last) d x)))
+        (omega (there, more))
+    over : (K : List ℕ) → length K ≡ 64 → suc d ≤ common_prefix (set (unpack old.last) d x) K → before (unpack old.last) K ≡ true
+    over K long low = over-long K low
+
+-- The walk sets a job in place of a child.
+pub job-followed : (old new : Verifier) (keys : List Bytes) (target : List ℕ) (d shared : ℕ) (right : Bool) (first end : ℕ) (one : Job)
+    → new.jobs ≡ old.jobs ++ [ one ] → one.first ≡ first → one.end ≡ end → one.depth ≡ d
+    → new.spine ≡ old.spine → new.origin ≡ old.origin → new.last ≡ old.last → new.more ≡ old.more
+    → ((first ≡ old.covered) × (first ≤ end) × (new.covered ≡ end)) ⊎ ((end ≤ first) × (new.covered ≡ old.covered))
+    → ((i : ℕ) → first ≤ i → i < end → d ≤ common_prefix target (key_at keys i))
+    → Followed old new keys d target shared right (Slot.Job (length old.jobs))
+job-followed old new keys target d shared right first end one jobs first-is end-is depth-is spine origin last more ways under = record {
+    keeps = record {
+      nodes = λ i node at. ap (λ l. get_elem? l i) spine ∙ at;
+      tasks = λ i job at. ap (λ l. get_elem? l i) jobs ∙ get-append old.jobs [ one ] i job at;
+      origin = origin;
+      last = last;
+      more = λ m. more ∙ m;
+      covered = elim ways [ inl (a, b, c) ↦ omega (a, b, c) | inr (a, b) ↦ omega b ];
+    };
+    close = λ all i job at k low high. elim (found-snoc old.jobs one i job (ap (λ l. get_elem? l i) (sym jobs) ∙ at)) [
+        inl before ↦ all i job before k low high
+      | inr is ↦ subst (λ j. j.depth ≤ common_prefix (key_at keys j.first) (key_at keys k)) is
+          (let k-low : first ≤ k = omega (low, ap (λ j. j.first) is, first-is) in
+           let k-high : k < end = omega (high, ap (λ j. j.end) is, end-is) in
+           subst (λ n. n ≤ common_prefix (key_at keys one.first) (key_at keys k)) (sym depth-is)
+             (subst (λ n. d ≤ common_prefix (key_at keys n) (key_at keys k)) (sym first-is)
+               (by-way (key_at keys first) target (key_at keys k) d (back-way target (key_at keys first) d (under first omega (omega (k-low, k-high)))) (under k k-low k-high))))
+      ];
+    inside = λ i low high. elim ways [
+        inl (a, b, c) ↦ under i (omega (a, low)) (omega (c, high))
+      | inr (a, b) ↦ absurd (omega (b, low, high))
+      ];
+    finds = λ K path-K after low within. (1, (refl, one, ap (λ l. get_elem? l (length old.jobs)) jobs ∙ get-last old.jobs one, (depth-is,
+      (λ i inside is. let (l, h) = within i inside is in elim ways [
+          inl (a, b, c) ↦ (omega (a, l, first-is), omega (c, h, end-is))
+        | inr (a, b) ↦ absurd (omega (b, l, h))
+        ]),
+      λ i l h. by-way K target (key_at keys i) d (back-way target K d low) (under i (omega (l, first-is)) (omega (h, end-is))))));
+    later = λ m. inl (sym more ∙ m);
+  }
+
+-- A slot from below more nibbles, and a walk that knew less at the start.
+pub going-start : (old now : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (right : Bool) (at : ℕ) (one : Spine) → at ≡ length old.spine
+    → now.spine ≡ old.spine ++ [ one ] → now.jobs ≡ old.jobs → now.origin ≡ old.origin → now.last ≡ old.last → now.more ≡ old.more → now.covered ≡ old.covered
+    → one.branch ≡ true → one.depth ≡ d → length one.slots ≡ 16 → Going old now keys d along right at 0
+going-start old now keys d along right at one at-is spine jobs origin last more covered branch depth slots = record {
+    keeps = keeps-pushed old now one spine jobs origin last more covered;
+    close = close-same keys old now jobs;
+    inside = λ i low high. absurd (omega (low, high, covered));
+    spine = one;
+    here = ap (get_elem? now.spine) at-is ∙ (ap (λ l. get_elem? l (length old.spine)) spine ∙ get-last old.spine one);
+    fork = (branch, depth, slots);
+    finds = λ K _ _ _ less _. absurd (omega less);
+    later = λ m. inl (sym more ∙ m);
+  }
+
+pub going-step : (old now mid new : Verifier) (keys : List Bytes) (d : ℕ) (along below : List ℕ) (right right' : Bool) (at x : ℕ) (slot : Slot) (one next : Spine)
+    → at ≡ length old.spine → d < 64 → x < 16 → Going old now keys d along right at x → Followed now mid keys (suc d) below d right' slot
+    → (right' ≡ true → right ≡ true) → d ≤ common_prefix along below → get_or below d 16 ≡ x
+    → get_elem? mid.spine at ≡ Some one → next.branch ≡ one.branch → next.depth ≡ one.depth → next.slots ≡ set one.slots x slot
+    → new.spine ≡ set mid.spine at next → new.jobs ≡ mid.jobs → new.origin ≡ mid.origin → new.last ≡ mid.last → new.more ≡ mid.more → new.covered ≡ mid.covered
+    → Going old new keys d along right at (suc x)
+going-step old now mid new keys d along below right right' at x slot one next at-is deep small going step rights shares turn here branch depth slots spine jobs origin last more covered = record {
+    keeps = keeps-set old mid new at next so-far (omega at-is) spine jobs origin last more covered;
+    close = λ all. close-same keys mid new jobs (step.close (going.close all));
+    inside = λ i low high.
+      let cases : (i < now.covered) ⊎ (now.covered ≤ i) = omega in
+      elim cases [
+        inl early ↦ (let (a, b) = going.inside i low early in (a, omega b))
+      | inr late ↦ (let (a, b) = child (key_at keys i) (step.inside i late (omega (high, covered))) in (a, omega b))
+      ];
+    spine = next;
+    here = ap (λ l. get_elem? l at) spine ∙ get-set-here mid.spine at next (get-inside mid.spine at one here);
+    fork = (branch ∙ (ap (λ s. s.branch) same ∙ going.fork.0), depth ∙ (ap (λ s. s.depth) same ∙ going.fork.1),
+            ap length slots ∙ (length-set one.slots x slot ∙ (ap (λ s. length s.slots) same ∙ going.fork.2)));
+    finds = λ K path after low less within.
+      let cases : (get_or K d 16 < x) ⊎ (get_or K d 16 ≡ x) = omega in
+      elim cases [
+        inl early ↦
+          let (t, there, steps, stands) = going.finds K path after low early (λ i inside is.
+              let (a, b) = within i inside is in
+              let which : (i < now.covered) ⊎ (now.covered ≤ i) = omega in
+              elim which [ inl ok ↦ (a, ok) | inr late ↦ absurd (omega (early, (child (key_at keys i) (step.inside i late (omega (b, covered)))).1, ap (λ k. get_or k d 16) is)) ]) in
+          (t, kept (get_or K d 16) t (omega early) there, steps, onward (quest old keys K false) steps t stands)
+      | inr mine ↦
+          let below-low : suc d ≤ common_prefix below K = reach K low mine in
+          let (steps, stands) = step.finds K path (subst (λ o. before K (unpack o) ≡ false) (sym going.keeps.origin) after) below-low (λ i inside is.
+              let (a, b) = within i inside is in
+              let which : (i < now.covered) ⊎ (now.covered ≤ i) = omega in
+              elim which [ inr ok ↦ (ok, omega (b, covered)) | inl early ↦ absurd (omega (mine, (going.inside i a early).1, ap (λ k. get_or k d 16) is)) ]) in
+          (slot, filled (get_or K d 16) mine, steps, finish (quest old keys K false) steps slot
+            (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length now.spine) (suc d) slot) (quest-same old now keys K false going.keeps.origin going.keeps.last) stands))
+      ];
+    later = λ m. elim (step.later (sym more ∙ m)) [
+        inl before ↦ elim (going.later before) [
+            inl was ↦ inl was
+          | inr (is, K, path, low, shared, less, t, there, steps, stands) ↦
+              inr (is, K, path, low, shared, omega less, t, kept (get_or K d 16) t (omega less) there, steps, onward (quest old keys K true) steps t stands)
+          ]
+      | inr (is, K, path, low, shared, steps, stands) ↦
+          let (a, b) = child K low in
+          inr (rights is, K, path, a, subst (λ z. d ≤ common_prefix (unpack z) K) going.keeps.last shared, omega b, slot, filled (get_or K d 16) b, steps,
+            finish (quest old keys K true) steps slot
+              (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length now.spine) (suc d) slot) (quest-same old now keys K true going.keeps.origin going.keeps.last) stands))
+      ];
+  }
+  where
+    so-far : Keeps old mid
+    so-far = keeps-trans old now mid going.keeps step.keeps
+    same : one ≡ going.spine
+    same = some-injective _ _ (sym here ∙ step.keeps.nodes at going.spine going.here)
+    child : (K : List ℕ) → suc d ≤ common_prefix below K → (d ≤ common_prefix along K) × (get_or K d 16 ≡ x)
+    child K low = let (less, is) = one-less below K d low in (by-way along below K d shares less, is ∙ turn)
+    reach : (K : List ℕ) → d ≤ common_prefix along K → get_or K d 16 ≡ x → suc d ≤ common_prefix below K
+    reach K low is = one-more below K d (by-way below along K d (back-way along below d shares) low) (omega (turn, small)) (is ∙ sym turn)
+    kept : (i : ℕ) (t : Slot) → i ≢ x → get_elem? going.spine.slots i ≡ Some t → get_elem? next.slots i ≡ Some t
+    kept i t other there = ap (λ l. get_elem? l i) slots ∙ (get-set-other one.slots x slot i other ∙ (ap (λ s. get_elem? s.slots i) same ∙ there))
+    filled : (i : ℕ) → i ≡ x → get_elem? next.slots i ≡ Some slot
+    filled i is = ap (get_elem? next.slots) is ∙ (ap (λ l. get_elem? l x) slots
+      ∙ get-set-here one.slots x slot (omega (small, ap (λ s. length s.slots) same, going.fork.2)))
+    others : (i : ℕ) (node : Spine) → suc at ≤ i → get_elem? mid.spine i ≡ Some node → get_elem? new.spine i ≡ Some node
+    others i node low there = ap (λ l. get_elem? l i) spine ∙ (get-set-other mid.spine at next i (λ is. absurd (omega (is, low))) ∙ there)
+    onward : (q : Quest) (steps : ℕ) (t : Slot) → Stands steps q now.more now.spine now.jobs (suc at) (suc d) t → Stands steps q new.more new.spine new.jobs (suc at) (suc d) t
+    onward q steps t stands = stands-on steps q now.more new.more now.spine new.spine now.jobs new.jobs (suc at) (suc at) (suc d) t
+      (λ m. more ∙ step.keeps.more m) omega (λ i node low there. others i node low (step.keeps.nodes i node there))
+      (λ i job there. ap (λ l. get_elem? l i) jobs ∙ step.keeps.tasks i job there) stands
+    finish : (q : Quest) (steps : ℕ) (t : Slot) → Stands steps q mid.more mid.spine mid.jobs (length now.spine) (suc d) t → Stands steps q new.more new.spine new.jobs (suc at) (suc d) t
+    finish q steps t stands = stands-on steps q mid.more new.more mid.spine new.spine mid.jobs new.jobs (length now.spine) (suc at) (suc d) t
+      (λ m. more ∙ m) (get-inside now.spine at going.spine going.here) (λ i node low there. others i node (omega (low, get-inside now.spine at going.spine going.here)) there)
+      (λ i job there. ap (λ l. get_elem? l i) jobs ∙ there) stands
+
+-- All sixteen slots are filled.
+pub going-done : (old now : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (right : Bool) (at index : ℕ) → at ≡ length old.spine → d < 64 → 16 ≤ index
+    → Going old now keys d along right at index → Followed old now keys d along d right (Slot.Node at)
+going-done old now keys d along right at index at-is deep all going = record {
+    keeps = going.keeps;
+    close = going.close;
+    inside = λ i low high. (going.inside i low high).0;
+    finds = λ K path after low within.
+      let (slot, there, steps, stands) = going.finds K path after low (omega (all, nibble-low K d path.0 (omega (deep, path.1)))) within in
+      (suc steps, (omega at-is, going.spine, going.here, going.fork.1, inl (going.fork.0, deep, slot, there, stands)));
+    later = λ m. elim (going.later m) [
+        inl was ↦ inl was
+      | inr (is, K, path, low, shared, _, slot, there, steps, stands) ↦
+          inr (is, K, path, low, shared, suc steps, (omega at-is, going.spine, going.here, going.fork.1, inl (going.fork.0, deep, slot, there, stands)))
+      ];
+  }
+
+-- A key goes along a stretch of another one when it shares its nibbles up to the end of it.
+stretch : (E K : List ℕ) (d span : ℕ) → d ≤ common_prefix E K → d + span ≤ length E → starts (drop d K) (take span (drop d E)) ≡ leb (d + span) (common_prefix E K)
+stretch E K d span low fits =
+  ap (λ n. starts (drop d K) (take n (drop d E))) (let is : span ≡ (d + span) - d = omega in is) ∙ starts_shared E K d (d + span) low omega fits
+
+-- An extension along an edge, and what the walk finds at its end.
+pub ext-followed : (old now mid new : Verifier) (keys : List Bytes) (d span : ℕ) (along : List ℕ) (right right' : Bool) (at : ℕ) (slot : Slot) (one next : Spine)
+    → at ≡ length old.spine → now.spine ≡ old.spine ++ [ one ] → now.jobs ≡ old.jobs → now.origin ≡ old.origin → now.last ≡ old.last → now.more ≡ old.more
+    → now.covered ≡ old.covered → one.branch ≡ false → one.depth ≡ d → one.span ≡ span → 0 < length one.slots
+    → Followed now mid keys (d + span) (cond one.from_origin (unpack now.origin) (unpack now.last)) (d + span) right' slot
+    → (right' ≡ true → right ≡ true) → d ≤ common_prefix along (cond one.from_origin (unpack old.origin) (unpack old.last))
+    → d + span ≤ length (cond one.from_origin (unpack old.origin) (unpack old.last))
+    → next.branch ≡ one.branch → next.depth ≡ one.depth → next.span ≡ one.span → next.from_origin ≡ one.from_origin → next.slots ≡ set one.slots 0 slot
+    → new.spine ≡ set mid.spine at next → new.jobs ≡ mid.jobs → new.origin ≡ mid.origin → new.last ≡ mid.last → new.more ≡ mid.more → new.covered ≡ mid.covered
+    → Followed old new keys d along d right (Slot.Node at)
+ext-followed old now mid new keys d span along right right' at slot one next at-is pushed jobs0 origin0 last0 more0 covered0 kind depth-is span-is room step rights shares fits
+    branch depth span-same from slots spine jobs origin last more covered = record {
+    keeps = keeps-set old mid new at next so-far (omega at-is) spine jobs origin last more covered;
+    close = λ all. close-same keys mid new jobs (step.close (close-same keys old now jobs0 all));
+    inside = λ i low high. by-way along E (key_at keys i) d shares (omega (inside i low high));
+    finds = λ K path after low within.
+      let near-K = by-way E along K d (back-way along E d shares) low in
+      elim (starts-ways (drop d K) (take span (drop d E))) [
+        inl off ↦
+          let out : common_prefix E K < d + span = grind (stretch E K d span near-K fits, off) in
+          (1, (omega at-is, next, here, depth ∙ depth-is, inr (branch ∙ kind,
+            (λ _ J none. inr (refl, inl (none, λ i there is. let (a, b) = within i there is in
+              absurd (omega (out, inside i a b, ap (common_prefix E) is))))),
+            λ on. absurd (grind only (off, on, way)))))
+      | inr on ↦
+          let along-K : d + span ≤ common_prefix E K = grind (stretch E K d span near-K fits, on) in
+          let (steps, stands) = step.finds K path (subst (λ o. before K (unpack o) ≡ false) (sym origin0) after) (subst (λ e. d + span ≤ common_prefix e K) (sym edges) along-K)
+                (λ i there is. let (a, b) = within i there is in (omega (a, covered0), omega (b, covered))) in
+          (suc steps, (omega at-is, next, here, depth ∙ depth-is, inr (branch ∙ kind,
+            (λ off. absurd (grind only (off, on, way))),
+            λ _. (slot, filled, finish K false steps stands))))
+      ];
+    later = λ m. elim (step.later (sym more ∙ m)) [
+        inl before ↦ inl (sym more0 ∙ before)
+      | inr (is, K, path, low, shared, steps, stands) ↦
+          let along-K = subst (λ e. d + span ≤ common_prefix e K) edges low in
+          let on : starts (drop d K) (take span (drop d E)) ≡ true = grind (stretch E K d span (omega along-K) fits, along-K) in
+          inr (rights is, K, path, by-way along E K d shares (omega along-K), subst (λ z. d ≤ common_prefix (unpack z) K) last0 (omega shared), suc steps, (omega at-is, next, here,
+            depth ∙ depth-is, inr (branch ∙ kind, (λ off. absurd (grind only (off, on, way))), λ _. (slot, filled, finish K true steps stands))))
+      ];
+  }
+  where
+    E : List ℕ
+    E = cond one.from_origin (unpack old.origin) (unpack old.last)
+    edges : cond one.from_origin (unpack now.origin) (unpack now.last) ≡ cond one.from_origin (unpack old.origin) (unpack old.last)
+    edges = ap (λ o. cond one.from_origin (unpack o) (unpack now.last)) origin0 ∙ ap (λ z. cond one.from_origin (unpack old.origin) (unpack z)) last0
+    first : Keeps old now
+    first = keeps-pushed old now one pushed jobs0 origin0 last0 more0 covered0
+    so-far : Keeps old mid
+    so-far = keeps-trans old now mid first step.keeps
+    there0 : get_elem? now.spine at ≡ Some one
+    there0 = ap (get_elem? now.spine) at-is ∙ (ap (λ l. get_elem? l (length old.spine)) pushed ∙ get-last old.spine one)
+    here : get_elem? new.spine at ≡ Some next
+    here = ap (λ l. get_elem? l at) spine ∙ get-set-here mid.spine at next (get-inside mid.spine at one (step.keeps.nodes at one there0))
+    filled : get_elem? next.slots 0 ≡ Some slot
+    filled = ap (λ l. get_elem? l 0) slots ∙ get-set-here one.slots 0 slot room
+    way : take next.span (drop d (cond next.from_origin (unpack old.origin) (unpack old.last))) ≡ take span (drop d (cond one.from_origin (unpack old.origin) (unpack old.last)))
+    way = ap (λ n. take n (drop d (cond next.from_origin (unpack old.origin) (unpack old.last)))) (span-same ∙ span-is)
+      ∙ ap (λ b. take span (drop d (cond b (unpack old.origin) (unpack old.last)))) from
+    inside : (i : ℕ) → old.covered ≤ i → i < new.covered → d + span ≤ common_prefix (cond one.from_origin (unpack old.origin) (unpack old.last)) (key_at keys i)
+    inside i low high = subst (λ e. d + span ≤ common_prefix e (key_at keys i)) edges (step.inside i (omega (low, covered0)) (omega (high, covered)))
+    finish : (K : List ℕ) (past : Bool) (steps : ℕ) → Stands steps (quest now keys K past) mid.more mid.spine mid.jobs (length now.spine) (d + span) slot
+        → Stands steps (quest old keys K past) new.more new.spine new.jobs (suc at) (d + next.span) slot
+    finish K past steps stands = subst (λ n. Stands steps (quest old keys K past) new.more new.spine new.jobs (suc at) (d + n) slot) (sym (span-same ∙ span-is))
+      (stands-on steps (quest old keys K past) mid.more new.more mid.spine new.spine mid.jobs new.jobs (length now.spine) (suc at) (d + span) slot
+        (λ m. more ∙ m) (get-inside now.spine at one there0)
+        (λ i node low there. ap (λ l. get_elem? l i) spine ∙ (get-set-other mid.spine at next i (λ is. absurd (omega (is, low, get-inside now.spine at one there0))) ∙ there))
+        (λ i job there. ap (λ l. get_elem? l i) jobs ∙ there)
+        (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length now.spine) (d + span) slot) (quest-same old now keys K past origin0 last0) stands))

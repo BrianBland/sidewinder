@@ -1,0 +1,464 @@
+-- The walk along the edges of a range finds out what a trie with these references holds.
+from RattleGenerated.Prelude use ThisTarget
+mod Follow ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use sequence
+from Rattle.snap.crate.needs use
+    range-impl-Verifier-job-returns-clause-follows-goal, range-impl-Verifier-resolve-check_bound-allowed-goal, range-impl-Verifier-resolve-children-init-goal,
+    range-impl-Verifier-resolve-children-preserved-goal, range-impl-Verifier-resolve-returns-clause-follows-goal, range-impl-Verifier-resolve-returns-in-Empty-clause-follows-goal,
+    range-impl-Verifier-resolve-returns-then-above-clause-follows-goal,
+    range-impl-Verifier-resolve-returns-then-above-goal, range-impl-Verifier-resolve-returns-then-on_right-clause-follows-goal,
+    range-impl-Verifier-resolve-returns-then-right_order-gt0-clause-follows-goal, range-impl-Verifier-resolve-returns-then-right_order-gt0-goal
+from Rattle.snap.specs use Climb, Followed, Going, Grown, Path, Tidy, Valid, Walking, before, common_prefix, starts, stored_for, unpack
+from Rattle.snap.specs.Lemmas.Edges use blank-sound, grown-same, grown-trans, node-pushed, node-set
+from Rattle.snap.specs.Lemmas.Follow use Beside, Refers, ext-along, ext-followed, get-inside, get-last, going-done, going-start, job-followed, kept-followed, leaf-along
+from Rattle.snap.specs.Lemmas.Runs use at-or, map-length
+from Rattle.snap.specs.Lemmas.Turns use Turn, both-meet, cond-unpack, edge-shares, going-on, turn-before, turn-behind, turn-edge, turn-job
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from Rattle.trie.specs.Lemmas.Hash use keccak_sized
+from Rattle.trie.specs.Lemmas.Meets use stored_tidy
+from Rattle.trie.types use node-ChildRef as ChildRef
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Some, [], cond, drop, false, inl, inr, length, pos, refl, true, ℕ, ℤ, ◌%◌, ◌+◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, length-replicate, replicate, set
+from native.Nat use mod-eq_of_lt
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub range-impl-Verifier-job-returns-clause-follows {𝓁} : range-impl-Verifier-job-returns-clause-follows-goal {𝓁}
+range-impl-Verifier-job-returns-clause-follows known shared right walk climb shallow slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let first = known.range_under-first.result.0 in
+    let end = known.range_under-first.result.1 in
+    let (order, inside) = known.range_under-first.ensures.value walk.covered in
+    let covered = ap (λ (v : Verifier). v.covered) known.end-self in
+    let index = known.numbered-at.ensures.value known.in_ok-at.field-0 known.in_ok-at.is ∙ known.len.ensures.value in
+    let same : Slot.Job (length old.jobs) ≡ slot = ap Slot.Job (sym index) ∙ (let given : Slot.Job known.in_ok-at.field-0 ≡ slot = grind only is in given) in
+    subst (Followed old new known.args.keys.now known.args.depth (unpack known.args.target.now) shared right) same
+      (job-followed old new known.args.keys.now (unpack known.args.target.now) known.args.depth shared right first end
+        (record { first = first % 2 ^ 32; end = end % 2 ^ 32; depth = known.args.depth % 2 ^ 8; node = known.empty.result })
+        (ap (λ (v : Verifier). v.jobs) known.end-self ∙ known.push.ensures.value)
+        (mod-eq_of_lt (omega (order, inside, walk.few))) (mod-eq_of_lt (omega (inside, walk.few))) (mod-eq_of_lt (omega shallow))
+        (ap (λ (v : Verifier). v.spine) known.end-self) (ap (λ (v : Verifier). v.origin) known.end-self) (ap (λ (v : Verifier). v.last) known.end-self)
+        (ap (λ (v : Verifier). v.more) known.end-self)
+        (elim known.if-end-first.branch [
+            inl way ↦ inl (way.if-first-covered.is, order, covered ∙ way.self-covered-is)
+          | inr way ↦ inr (way.if-end-first.is, covered ∙ way.self-covered-is)
+          ])
+        (known.range_under-first.ensures.under walk.covered climb shallow))
+
+-- The hash that was asked for is that of the proof node at its place.
+hash-of : {A : Type 0} (hashes : List Bytes) (proof : List A) (f : A → Bytes) (i : ℕ) (h : Bytes) (one : A) → hashes ≡ map f proof → get_elem? hashes i ≡ Some h
+    → get_elem? proof i ≡ Some one → h ≡ f one
+hash-of hashes [] f i h one is there at = absurd (grind only at)
+hash-of hashes (x ∷ proof) f zero h one is there at =
+  some-injective _ _ (sym there ∙ ap (λ l. get_elem? l 0) is) ∙ ap f (some-injective _ _ at)
+hash-of hashes (x ∷ proof) f (suc i) h one is there at = hash-of (map f proof) proof f i h one refl (ap (λ l. get_elem? l (suc i)) (sym is) ∙ there) at
+
+-- Where a path from the nibble d on lies to an edge E of the range.
+abbrev Way : (E path : List ℕ) (d : ℕ) (r : ℤ) → Type 0
+Way E path d r =
+  ((r ≡ pos 0) × (starts (drop d E) path ≡ true) × ((K : Bytes) → d ≤ common_prefix E K → starts (drop d K) path ≡ true → d + length path ≤ common_prefix E K))
+  ⊎ ((r ≡ (pos 0 -ℤ pos 1)) × ((K : Bytes) → d ≤ common_prefix E K → starts (drop d K) path ≡ true → before K E ≡ true))
+  ⊎ ((r ≡ pos 1) × ((K : Bytes) → d ≤ common_prefix E K → starts (drop d K) path ≡ true → before E K ≡ true))
+
+below-way : (E path : List ℕ) (d : ℕ) (r : ℤ) → Way E path d r → r <ℤ pos 0 → (K : Bytes) → d ≤ common_prefix E K → starts (drop d K) path ≡ true → before K E ≡ true
+below-way E path d r way less = elim way [
+    inl (is, _, _) ↦ absurd (grind (is, less))
+  | inr rest ↦ elim rest [ inl (_, all) ↦ all | inr (is, _) ↦ absurd (grind (is, less)) ]
+  ]
+
+above-way : (E path : List ℕ) (d : ℕ) (r : ℤ) → Way E path d r → pos 0 <ℤ r → (K : Bytes) → d ≤ common_prefix E K → starts (drop d K) path ≡ true → before E K ≡ true
+above-way E path d r way more = elim way [
+    inl (is, _, _) ↦ absurd (grind (is, more))
+  | inr rest ↦ elim rest [ inl (is, _) ↦ absurd (grind (is, more)) | inr (_, all) ↦ all ]
+  ]
+
+same-way : (E path : List ℕ) (d : ℕ) (r : ℤ) → Way E path d r → r ≡ pos 0
+    → (starts (drop d E) path ≡ true) × ((K : Bytes) → d ≤ common_prefix E K → starts (drop d K) path ≡ true → d + length path ≤ common_prefix E K)
+same-way E path d r way zero-is = elim way [
+    inl (_, on, all) ↦ (on, all)
+  | inr rest ↦ elim rest [ inl (is, _) ↦ absurd (grind (is, zero-is)) | inr (is, _) ↦ absurd (grind (is, zero-is)) ]
+  ]
+
+full-tidy : (r h : Bytes) → r ≡ h → length h ≡ 32 → Tidy r
+full-tidy r h is full = (omega (ap length is, full), λ _ less. absurd (omega (ap length is, full, less)))
+
+own-tidy : (r x y : Bytes) → r ≡ stored_for keccak x → x ≡ sequence y → Tidy r
+own-tidy r x y is shown = subst Tidy (sym is) (stored_tidy keccak x y keccak_sized shown)
+
+child-tidy : (child : ChildRef) (r : Bytes) → (child ≡ ChildRef.Empty → r ≡ []) → ((h : _) → child ≡ ChildRef.Hash h → r ≡ h)
+    → ((raw : _) → child ≡ ChildRef.Inline raw → r ≡ stored_for keccak raw.now) → ((h : _) → child ≡ ChildRef.Hash h → length h ≡ 32)
+    → ((raw : _) → child ≡ ChildRef.Inline raw → (y : Bytes) × (raw.now ≡ sequence y)) → Tidy r
+child-tidy ChildRef.Empty r none hash inline full shown = (omega (ap length (none refl)), λ some _. absurd (omega (ap length (none refl), some)))
+child-tidy (ChildRef.Hash h) r none hash inline full shown = full-tidy r h (hash h refl) (full h refl)
+child-tidy (ChildRef.Inline raw) r none hash inline full shown = let (y, is) = shown raw refl in own-tidy r raw.now y (inline raw refl) is
+
+pub range-impl-Verifier-resolve-check_bound-allowed {𝓁} : range-impl-Verifier-resolve-check_bound-allowed-goal {𝓁}
+range-impl-Verifier-resolve-check_bound-allowed known bad (walk, hashes, shallow) =
+    absurd (omega (bad, hashes, get-inside known.args.self.old.hashes known.in-Some.field-0 known.in-Hash.field-0 (known.find.ensures.value known.in-Some.field-0 known.in-Some.is)))
+
+pub range-impl-Verifier-resolve-returns-then-above {𝓁} : range-impl-Verifier-resolve-returns-then-above-goal {𝓁}
+range-impl-Verifier-resolve-returns-then-above known walk hashes shallow slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let r = known.to_node_ref.result in
+    let (y, shown) = known.decode_node.ensures.listed known.in-Ok.field-0 known.in-Ok.is in
+    let tidy : Tidy r = elim known.match-child.branch [
+        inl way ↦ full-tidy r way.in-Hash.field-0 (known.to_node_ref.ensures.hash way.in-Hash.field-0 way.in-Hash.is) way.ranges-hash.hash-length
+      | inr way ↦ own-tidy r known.match-child.value.now y
+          (known.to_node_ref.ensures.inline way.in-Inline.field-0 way.in-Inline.is ∙ ap (λ e. stored_for keccak e.now) (sym way.value-is)) shown
+      ] in
+    let same : Slot.Ref r ≡ slot = grind only is in
+    (grown-same old new (length known.args.keys.now) walk (ap (λ (v : Verifier). v.spine) known.end-self) (ap (λ (v : Verifier). v.jobs) known.end-self)
+       (ap (λ (v : Verifier). v.covered) known.end-self) (ap (λ (v : Verifier). v.hashes) known.end-self),
+     subst (Valid (length new.spine) (length new.jobs)) same tidy)
+
+pub range-impl-Verifier-resolve-returns-then-right_order-gt0 {𝓁} : range-impl-Verifier-resolve-returns-then-right_order-gt0-goal {𝓁}
+range-impl-Verifier-resolve-returns-then-right_order-gt0 known walk hashes shallow slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let r = known.to_node_ref-then-right_order-gt0.result in
+    let (y, shown) = known.decode_node.ensures.listed known.in-Ok.field-0 known.in-Ok.is in
+    let tidy : Tidy r = elim known.match-child.branch [
+        inl way ↦ full-tidy r way.in-Hash.field-0 (known.to_node_ref-then-right_order-gt0.ensures.hash way.in-Hash.field-0 way.in-Hash.is) way.ranges-hash.hash-length
+      | inr way ↦ own-tidy r known.match-child.value.now y
+          (known.to_node_ref-then-right_order-gt0.ensures.inline way.in-Inline.field-0 way.in-Inline.is ∙ ap (λ e. stored_for keccak e.now) (sym way.value-is)) shown
+      ] in
+    let same : Slot.Ref r ≡ slot = grind only is in
+    (grown-same old new (length known.args.keys.now) walk (ap (λ (v : Verifier). v.spine) known.end-self) (ap (λ (v : Verifier). v.jobs) known.end-self)
+       (ap (λ (v : Verifier). v.covered) known.end-self) (ap (λ (v : Verifier). v.hashes) known.end-self),
+     subst (Valid (length new.spine) (length new.jobs)) same tidy)
+
+pub range-impl-Verifier-resolve-returns-then-above-clause-follows {𝓁} : range-impl-Verifier-resolve-returns-then-above-clause-follows-goal {𝓁}
+range-impl-Verifier-resolve-returns-then-above-clause-follows known walk climb hashes shallow path-o path-z meet slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let d = known.args.depth in
+    let r = known.to_node_ref.result in
+    let encoded = known.match-child.value.now in
+    let path = known.in-Leaf.path in
+    let rest = known.as_slice-rest.result.now in
+    let rest-is : rest ≡ path = known.as_slice-rest.ensures.value in
+    let fits : d + length rest ≤ 64 = omega (known.if-add-ne64.is, known.len.ensures.value) in
+    let (y, shown) = known.decode_node.ensures.listed known.in-Ok.field-0 known.in-Ok.is in
+    let refers : Refers encoded r = elim known.match-child.branch [
+        inl way ↦ inl (known.to_node_ref.ensures.hash way.in-Hash.field-0 way.in-Hash.is
+          ∙ (hash-of old.hashes known.args.proof.now (λ one. keccak one.now) way.in-Some.field-0 way.in-Hash.field-0 way.element-proof.value hashes
+              (way.find.ensures.value way.in-Some.field-0 way.in-Some.is) way.element-proof.is
+            ∙ ap (λ e. keccak e.now) (sym way.value-is)))
+      | inr way ↦ inr (known.to_node_ref.ensures.inline way.in-Inline.field-0 way.in-Inline.is ∙ ap (λ e. stored_for keccak e.now) (sym way.value-is))
+      ] in
+    let along = leaf-along encoded path known.in-Leaf.value.now (λ fs shows. known.decode_node.ensures.leaf fs shows path known.in-Leaf.value (known.in-Ok.is ∙ ap Ok known.in-Leaf.is)) in
+    let more = ap (λ (v : Verifier). v.more) known.end-self in
+    let beside : Beside old new d known.args.left known.args.right path = elim known.if-above-then-above.branch [
+        inl way ↦ elim known.after-if-right.branch [
+            inl right ↦ inr (right.if-right.is, more ∙ way.self-more-is, λ K low on.
+              above-way (unpack old.last) rest d right.order_of_path-then-right.result (right.order_of_path-then-right.ensures.value fits) right.if-order_of_path-gt0.is K low
+                (subst (λ p. starts (drop d K) p ≡ true) (sym rest-is) on))
+          | inr right ↦ absurd (grind only (right.above-is, way.if-above-then-above.is))
+          ]
+      | inr way ↦ elim known.after-if-below-in-Leaf.branch [
+            inl one ↦ elim known.after-if-left.branch [
+                inl left ↦ inl (left.if-left.is, more ∙ way.self-more-is, λ K low on.
+                  below-way (unpack old.origin) rest d left.order_of_path.result (left.order_of_path.ensures.value fits) left.if-order_of_path-lt0.is K low
+                    (subst (λ p. starts (drop d K) p ≡ true) (sym rest-is) on))
+              | inr left ↦ absurd (grind only (left.below-is, one.if-below.is))
+              ]
+          | inr one ↦ absurd (grind only (one.if-above.is, way.if-above-then-above.is))
+          ]
+      ] in
+    let same : Slot.Ref r ≡ slot = grind only is in
+    subst (Followed old new known.args.keys.now d (cond known.args.left (unpack old.origin) (unpack old.last)) d known.args.right) same
+      (kept-followed old new known.args.keys.now d known.args.left known.args.right encoded r path y path-z shallow shown refers along meet
+        (ap (λ (v : Verifier). v.spine) known.end-self) (ap (λ (v : Verifier). v.jobs) known.end-self) (ap (λ (v : Verifier). v.origin) known.end-self)
+        (ap (λ (v : Verifier). v.last) known.end-self) (ap (λ (v : Verifier). v.covered) known.end-self) beside)
+
+pub range-impl-Verifier-resolve-returns-then-right_order-gt0-clause-follows {𝓁} : range-impl-Verifier-resolve-returns-then-right_order-gt0-clause-follows-goal {𝓁}
+range-impl-Verifier-resolve-returns-then-right_order-gt0-clause-follows known walk climb hashes shallow path-o path-z meet slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let d = known.args.depth in
+    let r = known.to_node_ref-then-right_order-gt0.result in
+    let encoded = known.match-child.value.now in
+    let path = known.in-Extension.path in
+    let rest = known.as_slice-rest-in-Extension.result.now in
+    let rest-is : rest ≡ path = known.as_slice-rest-in-Extension.ensures.value in
+    let fits : d + length rest ≤ 64 = omega (known.if-add-ge64.is, known.len-span.ensures.value) in
+    let (y, shown) = known.decode_node.ensures.listed known.in-Ok.field-0 known.in-Ok.is in
+    let refers : Refers encoded r = elim known.match-child.branch [
+        inl way ↦ inl (known.to_node_ref-then-right_order-gt0.ensures.hash way.in-Hash.field-0 way.in-Hash.is
+          ∙ (hash-of old.hashes known.args.proof.now (λ one. keccak one.now) way.in-Some.field-0 way.in-Hash.field-0 way.element-proof.value hashes
+              (way.find.ensures.value way.in-Some.field-0 way.in-Some.is) way.element-proof.is
+            ∙ ap (λ e. keccak e.now) (sym way.value-is)))
+      | inr way ↦ inr (known.to_node_ref-then-right_order-gt0.ensures.inline way.in-Inline.field-0 way.in-Inline.is ∙ ap (λ e. stored_for keccak e.now) (sym way.value-is))
+      ] in
+    let along = ext-along encoded path (λ fs shows.
+          let (two, nibs, first, _, _, _) = known.decode_node.ensures.extension fs shows path known.in-Extension.child (known.in-Ok.is ∙ ap Ok known.in-Extension.is) in (two, nibs, first)) in
+    let more = ap (λ (v : Verifier). v.more) known.end-self in
+    let over : pos 0 <ℤ known.if-right-in-Extension.right_order → new.more ≡ true → Beside old new d known.args.left known.args.right path =
+        λ above some. elim known.if-right-in-Extension.branch [
+            inl right ↦ inr (right.if-right-in-Extension.is, some, λ K low on.
+              above-way (unpack old.last) rest d right.order_of_path-right_order.result (right.order_of_path-right_order.ensures.value fits) (subst (λ n. pos 0 <ℤ n) right.right_order-is above) K low
+                (subst (λ p. starts (drop d K) p ≡ true) (sym rest-is) on))
+          | inr right ↦ absurd (grind (right.right_order-is, above))
+          ] in
+    let beside : Beside old new d known.args.left known.args.right path = elim known.if-right_order-gt0-then-right_order-gt0.branch [
+        inl way ↦ over way.if-right_order-gt0-then-right_order-gt0.is (more ∙ way.self-more-is)
+      | inr way ↦ elim known.after-if-left_order-lt0-in-Extension.branch [
+            inl one ↦ elim known.if-left-in-Extension.branch [
+                inl left ↦ inl (left.if-left-in-Extension.is, more ∙ way.self-more-is, λ K low on.
+                  below-way (unpack old.origin) rest d left.order_of_path-left_order.result (left.order_of_path-left_order.ensures.value fits) (subst (λ n. n <ℤ pos 0) left.left_order-is one.if-left_order-lt0.is) K low
+                    (subst (λ p. starts (drop d K) p ≡ true) (sym rest-is) on))
+              | inr left ↦ absurd (grind (left.left_order-is, one.if-left_order-lt0.is))
+              ]
+          | inr one ↦ absurd (grind (one.if-right_order-gt0.is, way.if-right_order-gt0-then-right_order-gt0.is))
+          ]
+      ] in
+    let same : Slot.Ref r ≡ slot = grind only is in
+    subst (Followed old new known.args.keys.now d (cond known.args.left (unpack old.origin) (unpack old.last)) d known.args.right) same
+      (kept-followed old new known.args.keys.now d known.args.left known.args.right encoded r path y path-z shallow shown refers along meet
+        (ap (λ (v : Verifier). v.spine) known.end-self) (ap (λ (v : Verifier). v.jobs) known.end-self) (ap (λ (v : Verifier). v.origin) known.end-self)
+        (ap (λ (v : Verifier). v.last) known.end-self) (ap (λ (v : Verifier). v.covered) known.end-self) beside)
+
+pub range-impl-Verifier-resolve-returns-then-on_right-clause-follows {𝓁} : range-impl-Verifier-resolve-returns-then-on_right-clause-follows-goal {𝓁}
+range-impl-Verifier-resolve-returns-then-on_right-clause-follows known walk climb hashes shallow path-o path-z meet slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let mid = known.borrow-resolve.new in
+    let keys = known.args.keys.now in
+    let d = known.args.depth in
+    let span = known.len-span.result in
+    let O = unpack old.origin in
+    let Z = unpack old.last in
+    let at = known.len-at.result in
+    let left = known.args.left in
+    let right = known.args.right in
+    let on_left = known.after-if-left-in-Extension.on_left in
+    let on_right = known.after-if-right-in-Extension.on_right in
+    let rest = known.as_slice-rest-in-Extension.result.now in
+    let short : d + span ≤ 64 = omega (known.if-add-ge64.is) in
+    let fits : d + length rest ≤ 64 = omega (short, known.len-span.ensures.value) in
+    let one : Spine = record { branch = false; depth = d % 2 ^ 8; span = span % 2 ^ 8; from_origin = on_left; slots = replicate 16 (Slot.Ref known.empty.result) } in
+    let pushed = node-pushed old _ (length keys) one walk (blank-sound _ _ d span known.empty.result one known.empty.ensures.value short refl refl refl) known.push.ensures.value refl refl refl in
+    let lefts : on_left ≡ true → (left ≡ true) × (known.if-left-in-Extension.left_order ≡ pos 0) = λ on. elim known.after-if-left-in-Extension.branch [
+        inl way ↦ (way.if-left-in-Extension-2.is, way.if-left_order-eq0.is)
+      | inr way ↦ absurd (grind only (on, way.on_left-is))
+      ] in
+    let rights : on_right ≡ true → (right ≡ true) × (known.if-right-in-Extension.right_order ≡ pos 0) = λ on. elim known.after-if-right-in-Extension.branch [
+        inl way ↦ (way.if-right-in-Extension-2.is, way.if-right_order-eq0.is)
+      | inr way ↦ absurd (grind only (on, way.on_right-is))
+      ] in
+    let both : on_left ≡ true → on_right ≡ true → d + span ≤ common_prefix O Z = λ l r. elim known.if-left-in-Extension.branch [
+        inr a ↦ absurd (grind only (a.if-left-in-Extension.is, (lefts l).0))
+      | inl a ↦ elim known.if-right-in-Extension.branch [
+            inr b ↦ absurd (grind only (b.if-right-in-Extension.is, (rights r).0))
+          | inl b ↦
+              let (_, all) = same-way O rest d a.order_of_path-left_order.result (a.order_of_path-left_order.ensures.value fits) (sym a.left_order-is ∙ (lefts l).1) in
+              let (on, _) = same-way Z rest d b.order_of_path-right_order.result (b.order_of_path-right_order.ensures.value fits) (sym b.right_order-is ∙ (rights r).1) in
+              omega (all Z (meet (lefts l).0 (rights r).0) on, known.len-span.ensures.value)
+          ]
+      ] in
+    let step = known.resolve-slot.ensures.follows pushed.0.walking climb hashes short path-o path-z both known.in_ok-slot.field-0 known.in_ok-slot.is in
+    let which : (on_left ≡ true) ⊎ (on_right ≡ true) = elim known.after-if-on_left-in-Extension.branch [ inl way ↦ inl way.if-on_left.is | inr way ↦ inr way.if-on_right.is ] in
+    let el = known.element-value.value in
+    let before = known.deref_mut.ensures.before in
+    let here : get_elem? mid.spine at ≡ Some el = ap (λ l. get_elem? l at) (sym before) ∙ known.element-value.is in
+    let there = step.keeps.nodes (length old.spine) one (ap (λ l. get_elem? l (length old.spine)) known.push.ensures.value ∙ get-last old.spine one) in
+    let same-node : el ≡ one = some-injective _ _ (sym here ∙ (ap (get_elem? mid.spine) known.len-at.ensures.value ∙ there)) in
+    let next : Spine = record { branch = el.branch; depth = el.depth; span = el.span; from_origin = el.from_origin; slots = set el.slots 0 known.in_ok-slot.field-0 } in
+    let spine = ap (λ (v : Verifier). v.spine) known.end-self ∙ (sym known.deref_mut.ensures.after ∙ (known.end-value ∙ ap (λ l. set l at next) before)) in
+    let long : (l : Bool) → length (cond l O Z) ≡ 64 = cond-long O Z path-o.1 path-z.1 in
+    let same : Slot.Node at ≡ slot = ap Slot.Node (sym (known.numbered-node.ensures.value known.in_ok-node.field-0 known.in_ok-node.is)) ∙ (let given : Slot.Node known.in_ok-node.field-0 ≡ slot = grind only is in given) in
+    subst (Followed old new keys d (cond left O Z) d right) same
+      (ext-followed old _ mid new keys d span (cond left O Z) right on_right at known.in_ok-slot.field-0 one next
+        known.len-at.ensures.value known.push.ensures.value refl refl refl refl refl refl (mod-eq_of_lt (omega short)) (mod-eq_of_lt (omega short))
+        (let some : 0 < length (replicate 16 (Slot.Ref known.empty.result)) = omega (length-replicate 16 (Slot.Ref known.empty.result)) in some)
+        step (λ on. (rights on).0) (edge-shares left right on_left on_right O Z d (λ on. (lefts on).0) (λ on. (rights on).0) which meet path-o.1 path-z.1 shallow)
+        (omega (short, long on_left))
+        (ap (λ (s : Spine). s.branch) same-node) (ap (λ (s : Spine). s.depth) same-node) (ap (λ (s : Spine). s.span) same-node) (ap (λ (s : Spine). s.from_origin) same-node)
+        (ap (λ (s : Spine). set s.slots 0 known.in_ok-slot.field-0) same-node)
+        spine (ap (λ (v : Verifier). v.jobs) known.end-self) (ap (λ (v : Verifier). v.origin) known.end-self) (ap (λ (v : Verifier). v.last) known.end-self)
+        (ap (λ (v : Verifier). v.more) known.end-self) (ap (λ (v : Verifier). v.covered) known.end-self))
+  where
+    cond-long : (O Z : List ℕ) → length O ≡ 64 → length Z ≡ 64 → (l : Bool) → length (cond l O Z) ≡ 64
+    cond-long O Z o z true = o
+    cond-long O Z o z false = z
+
+pub range-impl-Verifier-resolve-returns-in-Empty-clause-follows {𝓁} : range-impl-Verifier-resolve-returns-in-Empty-clause-follows-goal {𝓁}
+range-impl-Verifier-resolve-returns-in-Empty-clause-follows known walk climb hashes shallow path-o path-z meet slot is =
+    let old = known.args.self.old in
+    subst (λ a. Followed old known.args.self.new known.args.keys.now known.args.depth a known.args.depth known.args.right slot)
+      (ap unpack known.side-along.ensures.value ∙ cond-unpack known.args.left old.origin old.last)
+      (known.job.ensures.follows known.args.depth known.args.right walk climb shallow slot is)
+
+pub range-impl-Verifier-resolve-returns-clause-follows {𝓁} : range-impl-Verifier-resolve-returns-clause-follows-goal {𝓁}
+range-impl-Verifier-resolve-returns-clause-follows known walk climb hashes shallow path-o path-z meet slot is =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let along = cond known.args.left (unpack old.origin) (unpack old.last) in
+    let along-is : unpack known.side-along.result ≡ along = ap unpack known.side-along.ensures.value ∙ cond-unpack known.args.left old.origin old.last in
+    elim known.match-node.branch [
+        inl way ↦ subst (λ a. Followed old new known.args.keys.now known.args.depth a known.args.depth known.args.right slot) along-is
+          (way.job-in-Leaf.ensures.follows known.args.depth known.args.right walk climb shallow slot (sym way.value-is ∙ is))
+      | inr rest ↦ elim rest [
+          inl way ↦ subst (λ a. Followed old new known.args.keys.now known.args.depth a known.args.depth known.args.right slot) along-is
+            (way.job-in-Extension.ensures.follows known.args.depth known.args.right walk climb shallow slot (sym way.value-is ∙ is))
+        | inr way ↦
+            let going = way.children.invariant.2 walk climb hashes shallow path-o path-z meet in
+            let at-is = way.numbered-node-in-Branch.ensures.value way.in_ok-node-2.field-0 way.in_ok-node-2.is in
+            let given = sym way.value-is ∙ is in
+            let same : Slot.Node way.len-at-in-Branch.result ≡ slot = ap Slot.Node (sym at-is) ∙ grind only given in
+            subst (Followed old new known.args.keys.now known.args.depth along known.args.depth known.args.right) same
+              (subst (λ v. Followed old v known.args.keys.now known.args.depth along known.args.depth known.args.right (Slot.Node way.len-at-in-Branch.result)) (sym way.end-self)
+                (going-done old way.children.self known.args.keys.now known.args.depth along known.args.right way.len-at-in-Branch.result way.children.index
+                  way.len-at-in-Branch.ensures.value (omega way.if-depth-ge64.is) way.children-test.is going))
+        ]
+      ]
+
+pub range-impl-Verifier-resolve-children-init {𝓁} : range-impl-Verifier-resolve-children-init-goal {𝓁}
+range-impl-Verifier-resolve-children-init known =
+    (omega, (λ walk hashes shallow.
+      let pushed = node-pushed known.args.self.old _ (length known.args.keys.now)
+          (record { branch = true; depth = known.args.depth % 2 ^ 8; span = 0; from_origin = known.args.left; slots = replicate 16 (Slot.Ref known.empty-in-Branch.result) }) walk
+          (blank-sound _ _ known.args.depth 0 known.empty-in-Branch.result
+            (record { branch = true; depth = known.args.depth % 2 ^ 8; span = 0; from_origin = known.args.left; slots = replicate 16 (Slot.Ref known.empty-in-Branch.result) }) known.empty-in-Branch.ensures.value (omega shallow) refl refl refl) known.push-in-Branch.ensures.value refl refl refl in
+      (pushed.0, omega (known.len-at-in-Branch.ensures.value, pushed.1))),
+     λ walk climb hashes shallow path-o path-z meet.
+      let one : Spine = record { branch = true; depth = known.args.depth % 2 ^ 8; span = 0; from_origin = known.args.left; slots = replicate 16 (Slot.Ref known.empty-in-Branch.result) } in
+      going-start known.args.self.old _ known.args.keys.now known.args.depth (cond known.args.left (unpack known.args.self.old.origin) (unpack known.args.self.old.last)) known.args.right known.len-at-in-Branch.result one known.len-at-in-Branch.ensures.value
+          known.push-in-Branch.ensures.value refl refl refl refl refl refl (mod-eq_of_lt (omega shallow)) (length-replicate 16 (Slot.Ref known.empty-in-Branch.result)))
+
+-- One step of the walk: it goes on from `old` to `new` and comes back with a slot.
+abbrev Stepped : (old new : Verifier) (count : ℕ) (slot : Slot) → Type 0
+Stepped old new count slot = Grown old new count × Valid (length new.spine) (length new.jobs) slot
+
+moved : (P : Verifier → Slot → Type 0) (new new' : Verifier) (slot slot' : Slot) → new' ≡ new → slot' ≡ slot → P new slot → P new' slot'
+moved P new new' slot slot' new-is slot-is done = subst (λ v. P v slot') (sym new-is) (subst (P new) (sym slot-is) done)
+
+pub range-impl-Verifier-resolve-children-preserved {𝓁} : range-impl-Verifier-resolve-children-preserved-goal {𝓁}
+range-impl-Verifier-resolve-children-preserved known =
+    let (few, now, goings) = known.children.invariant in
+    (omega (known.children-test.is, known.index.is), (λ walk hashes shallow.
+      let (soFar, inside) = now walk hashes shallow in
+      let count = length known.args.keys.now in
+      let from = known.children.self in
+      let deeper : known.args.depth + 1 ≤ 64 = omega (known.if-depth-ge64.is) in
+      let shown : (raw : _) (child : ChildRef) → get_elem? known.in-Branch.children known.children.index ≡ Some child → child ≡ ChildRef.Inline raw → (y : Bytes) × (raw.now ≡ sequence y) =
+          λ raw child there is. known.decode_node.ensures.nested known.in-Branch.children known.in-Branch.value (known.in-Ok.is ∙ ap Ok known.in-Branch.is)
+            known.children.index known.children-test.is raw (child-at known.in-Branch.children known.children.index child there ∙ is) in
+      let state = known.after-if-left-in-Branch.self in
+      let slot = known.after-if-left-in-Branch.slot in
+      let step : Stepped from state count slot = elim known.after-if-left-in-Branch.branch [
+          inl way ↦ moved (λ v s. Stepped from v count s) from state _ slot way.self-is way.slot-is (grown-same from from count soFar.walking refl refl refl refl, child-tidy way.element-children.value way.to_node_ref-then-position-left_nibble.result way.to_node_ref-then-position-left_nibble.ensures.empty way.to_node_ref-then-position-left_nibble.ensures.hash way.to_node_ref-then-position-left_nibble.ensures.inline
+              (λ h is. (way.ranges-children-2.value-variants.Hash h is).0) (λ raw is. shown raw way.element-children.value way.element-children.is is))
+        | inr way ↦ moved (λ v s. Stepped from v count s) _ state _ slot way.self-is way.slot-is (elim way.after-if-right-else-left.branch [
+              inl past ↦ moved (λ v s. Stepped from v count s) _ _ _ _ past.self-is past.slot-is (grown-same from _ count soFar.walking refl refl refl refl, child-tidy past.element-children.value past.to_node_ref-reference.result past.to_node_ref-reference.ensures.empty past.to_node_ref-reference.ensures.hash past.to_node_ref-reference.ensures.inline
+              (λ h is. (past.ranges-children-2.value-variants.Hash h is).0) (λ raw is. shown raw past.element-children.value past.element-children.is is))
+            | inr rest ↦ moved (λ v s. Stepped from v count s) _ _ _ _ rest.self-is rest.slot-is (elim rest.after-if-on_left-else-right.branch [
+                  inl along ↦ moved (λ v s. Stepped from v count s) _ _ _ _ along.self-is along.slot-is
+                    (along.resolve-slot-then-on_right.ensures.value soFar.walking (ap length soFar.hashes ∙ hashes) deeper along.in_ok-slot-2.field-0 along.in_ok-slot-2.is)
+                | inr free ↦ moved (λ v s. Stepped from v count s) _ _ _ _ free.self-is free.slot-is
+                    (free.job-slot.ensures.value soFar.walking deeper free.in_ok-slot-3.field-0 free.in_ok-slot-3.is)
+                ])
+            ])
+        ] in
+      let at = known.len-at-in-Branch.result in
+      let before = known.deref_mut-in-Branch.ensures.before in
+      let here : get_elem? state.spine at ≡ Some known.element-value.value = ap (λ l. get_elem? l at) (sym before) ∙ known.element-value.is in
+      let spine = sym known.deref_mut-in-Branch.ensures.after ∙ (known.end-value ∙ ap (λ l. set l at (record { branch = known.element-value.value.branch; depth = known.element-value.value.depth; span = known.element-value.value.span; from_origin = known.element-value.value.from_origin; slots = set known.element-value.value.slots known.children.index known.after-if-left-in-Branch.slot })) before) in
+      let done = node-set state _ count at known.children.index known.element-value.value
+          (record { branch = known.element-value.value.branch; depth = known.element-value.value.depth; span = known.element-value.value.span; from_origin = known.element-value.value.from_origin; slots = set known.element-value.value.slots known.children.index known.after-if-left-in-Branch.slot }) slot step.0.walking here step.1 refl refl refl spine refl refl refl in
+      (grown-trans known.args.self.old state _ count (grown-trans known.args.self.old from state count soFar step.0) done, omega (inside, step.0.nodes, done.nodes))),
+     λ walk climb hashes shallow path-o path-z meet.
+      let old = known.args.self.old in
+      let count = length known.args.keys.now in
+      let keys = known.args.keys.now in
+      let sized : length old.hashes ≡ length known.args.proof.now = ap length hashes ∙ map-length (λ it. keccak it.now) known.args.proof.now in
+      let soFar = (now walk sized shallow).0 in
+      let going = goings walk climb hashes shallow path-o path-z meet in
+      let from = known.children.self in
+      let d = known.args.depth in
+      let x = known.children.index in
+      let left = known.args.left in
+      let right = known.args.right in
+      let O = unpack old.origin in
+      let Z = unpack old.last in
+      let along = cond left O Z in
+      let deep : d < 64 = omega (known.if-depth-ge64.is) in
+      let small : x < 16 = omega (known.children-test.is) in
+      let deeper : d + 1 ≤ 64 = omega deep in
+      let origin-is : unpack from.origin ≡ O = ap unpack going.keeps.origin in
+      let last-is : unpack from.last ≡ Z = ap unpack going.keeps.last in
+      let position-is : known.position.result ≡ x = known.position.is ∙ mod-eq_of_lt (omega small) in
+      let left-is : get_or O d 16 ≡ known.nibble-left_nibble.result = at-or O d _ 16 (known.nibble-left_nibble.ensures.value deep) in
+      let right-is : get_or Z d 16 ≡ known.nibble-right_nibble.result = at-or Z d _ 16 (known.nibble-right_nibble.ensures.value deep) in
+      let state = known.after-if-left-in-Branch.self in
+      let slot = known.after-if-left-in-Branch.slot in
+      let turn : Turn from state keys d along right x slot = elim known.after-if-left-in-Branch.branch [
+          inl way ↦ moved (λ v s. Turn from v keys d along right x s) from state _ slot way.self-is way.slot-is
+            (turn-before from keys d x _ O Z left right origin-is path-o deep way.if-left-in-Branch.is (omega (way.if-position-left_nibble.is, position-is, left-is)))
+        | inr way ↦ moved (λ v s. Turn from v keys d along right x s) _ state _ slot way.self-is way.slot-is (elim way.after-if-right-else-left.branch [
+              inl past ↦ moved (λ v s. Turn from v keys d along right x s) _ _ _ _ past.self-is past.slot-is
+                (turn-behind from _ keys d x past.to_node_ref-reference.result O Z left right last-is path-z deep past.if-right-else-left.is meet (omega (past.if-position-right_nibble.is, position-is, right-is)) small
+                  refl refl refl refl refl
+                  (elim past.if-not-is_empty.branch [
+                      inl full ↦ inr (grind only (past.is_empty.ensures.value, full.if-not-is_empty.is), full.self-more-is)
+                    | inr none ↦ inl (grind only (past.is_empty.ensures.value, none.if-not-is_empty.is), none.self-more-is)
+                    ]))
+            | inr rest ↦ moved (λ v s. Turn from v keys d along right x s) _ _ _ _ rest.self-is rest.slot-is (elim rest.after-if-on_left-else-right.branch [
+                  inl edge ↦ moved (λ v s. Turn from v keys d along right x s) _ _ _ _ edge.self-is edge.slot-is
+                    (let on_left = rest.after-if-left-else-right.on_left in
+                     let on_right = rest.after-if-right-else-right.on_right in
+                     let lefts : on_left ≡ true → (left ≡ true) × (x ≡ get_or O d 16) = λ on. elim rest.after-if-left-else-right.branch [
+                         inl a ↦ (a.if-left-else-right.is, sym position-is ∙ (a.if-position-left_nibble-then-left.is ∙ sym left-is))
+                       | inr a ↦ absurd (grind only (on, a.on_left-is))
+                       ] in
+                     let rights : on_right ≡ true → (right ≡ true) × (x ≡ get_or Z d 16) = λ on. elim rest.after-if-right-else-right.branch [
+                         inl a ↦ (a.if-right-else-right.is, sym position-is ∙ (a.if-position-right_nibble-then-right.is ∙ sym right-is))
+                       | inr a ↦ absurd (grind only (on, a.on_right-is))
+                       ] in
+                     let which : (on_left ≡ true) ⊎ (on_right ≡ true) = elim edge.after-if-on_left-else-right-2.branch [
+                         inl a ↦ inl a.if-on_left-else-right.is
+                       | inr a ↦ inr a.if-on_right-else-on_left.is
+                       ] in
+                     let both : on_left ≡ true → on_right ≡ true → d + 1 ≤ common_prefix O Z = λ l r.
+                         both-meet O Z d x path-o deep (meet (lefts l).0 (rights r).0) (lefts l).1 (rights r).1 in
+                     let edges : cond on_left (unpack from.origin) (unpack from.last) ≡ cond on_left O Z =
+                         ap (λ o. cond on_left o (unpack from.last)) origin-is ∙ ap (λ z. cond on_left O z) last-is in
+                     turn-edge from _ keys d x O Z left right on_left on_right _ path-o path-z deep lefts rights which meet
+                       (subst (λ e. Followed from edge.borrow-resolve-then-on_right.new keys (d + 1) e (d + 1) on_right edge.in_ok-slot-2.field-0) edges
+                         (edge.resolve-slot-then-on_right.ensures.follows soFar.walking climb (soFar.hashes ∙ hashes) deeper (subst Path (sym origin-is) path-o) (subst Path (sym last-is) path-z)
+                           (λ l r. subst (λ o. d + 1 ≤ common_prefix o (unpack from.last)) (sym origin-is) (subst (λ z. d + 1 ≤ common_prefix O z) (sym last-is) (both l r)))
+                           edge.in_ok-slot-2.field-0 edge.in_ok-slot-2.is)))
+                | inr free ↦ moved (λ v s. Turn from v keys d along right x s) _ _ _ _ free.self-is free.slot-is
+                    (let target : unpack free.with_nibble-target.result ≡ set along d x =
+                         free.with_nibble-target.ensures.value (omega (position-is, small)) deep
+                         ∙ (ap (set (unpack known.side-along.result) d) position-is ∙ ap (λ a. set a d x) (ap unpack known.side-along.ensures.value ∙ cond-unpack left old.origin old.last)) in
+                     turn-job from _ keys d x along right _ (cond-path O Z path-o path-z left) deep small
+                       (subst (λ a. Followed from free.borrow-job-else-on_right.new keys (d + 1) a d false free.in_ok-slot-3.field-0) target
+                         (free.job-slot.ensures.follows d false soFar.walking climb deeper free.in_ok-slot-3.field-0 free.in_ok-slot-3.is)))
+                ])
+            ])
+        ] in
+      let at = known.len-at-in-Branch.result in
+      let before = known.deref_mut-in-Branch.ensures.before in
+      let el = known.element-value.value in
+      let here : get_elem? state.spine at ≡ Some el = ap (λ l. get_elem? l at) (sym before) ∙ known.element-value.is in
+      let next : Spine = record { branch = el.branch; depth = el.depth; span = el.span; from_origin = el.from_origin; slots = set el.slots x slot } in
+      let spine = sym known.deref_mut-in-Branch.ensures.after ∙ (known.end-value ∙ ap (λ l. set l at next) before) in
+      subst (Going old _ keys d along right at) (let is : suc x ≡ known.index.result = omega (known.index.is) in is)
+        (going-on old from state _ keys d along right at x slot el next known.len-at-in-Branch.ensures.value deep small going turn here refl refl refl spine refl refl refl refl refl))
+  where
+    child-at : (children : List ChildRef) (i : ℕ) (child : ChildRef) → get_elem? children i ≡ Some child → get_or children i ChildRef.Empty ≡ child
+    child-at [] i child at = absurd (grind only at)
+    child-at (y ∷ ys) zero child at = some-injective _ _ at
+    child-at (y ∷ ys) (suc i) child at = child-at ys i child at
+    cond-path : (O Z : List ℕ) → Path O → Path Z → (l : Bool) → Path (cond l O Z)
+    cond-path O Z o z true = o
+    cond-path O Z o z false = z

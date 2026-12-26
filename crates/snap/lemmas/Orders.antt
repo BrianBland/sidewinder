@@ -1,0 +1,169 @@
+-- Where a key lies to another one, as the walk finds out nibble by nibble.
+from Prim.Native.Nat use suc, zero
+from Rattle.rlp.specs use all_bytes
+from Rattle.snap.specs.Follow use Path, Words, key_at
+from Rattle.snap.specs.Leaves use Climb
+from Rattle.snap.specs.Lemmas.Answers use path-of, path-same
+from Rattle.snap.specs.Lemmas.Follow use back-way, before-fork, by-way, nibble-low, one-more
+from Rattle.snap.specs.Lemmas.Keys use unpack-length, unpack-small
+from Rattle.snap.specs.Lemmas.Rows use Row, cp-narrow, pairs-length, row-of
+from Rattle.snap.specs.Lemmas.Runs use wide-keys
+from Rattle.snap.specs.Ranges use pairs_of, path_at
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.trie.specs use Pair, before, common_prefix, is_nibbles, starts, unpack
+from Rattle.trie.specs.Lemmas.Prefix use before_cp, before_of_cp, cp_get, cp_self, cp_sym
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], drop, eqb, false, inl, inr, leb, length, min, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, length-take, set, take_of_length-le
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub order-from : (a b : List ℕ) (x y : ℕ) → length a ≡ 64 → length b ≡ 64 → common_prefix a b < 64
+    → get_or a (common_prefix a b) 16 ≡ x → get_or b (common_prefix a b) 16 ≡ y → x ≤ y → before a b ≡ true
+order-from a b x y one two short at-a at-b less = before_of_cp a b (omega (two, short)) (λ _. omega (at-a, at-b, less))
+
+pub order-back : (a b : List ℕ) (x y : ℕ) → length a ≡ 64 → length b ≡ 64 → common_prefix a b < 64
+    → get_or a (common_prefix a b) 16 ≡ x → get_or b (common_prefix a b) 16 ≡ y → y ≤ x → before b a ≡ true
+order-back a b x y one two short at-a at-b less =
+  let same = cp_sym a b in
+  order-from b a y x two one (omega (same, short)) (ap (λ n. get_or b n 16) (sym same) ∙ at-b) (ap (λ n. get_or a n 16) (sym same) ∙ at-a) less
+
+starts-at : (xs p : List ℕ) (i : ℕ) → starts xs p ≡ true → i < length p → get_or xs i 16 ≡ get_or p i 16
+starts-at xs [] i on inside = absurd (omega inside)
+starts-at [] (y ∷ p) i on inside = absurd (grind only on)
+starts-at (x ∷ xs) (y ∷ p) zero on inside = grind (on)
+starts-at (x ∷ xs) (y ∷ p) (suc i) on inside = starts-at xs p i (grind only on) (omega inside)
+
+starts-more : (xs p : List ℕ) (i : ℕ) → starts xs (take i p) ≡ true → i < length p → i < length xs → get_or xs i 16 ≡ get_or p i 16 → starts xs (take (suc i) p) ≡ true
+starts-more xs [] i on inside room same = absurd (omega inside)
+starts-more [] (y ∷ p) i on inside room same = absurd (omega room)
+starts-more (x ∷ xs) (y ∷ p) zero on inside room same = grind (same)
+starts-more (x ∷ xs) (y ∷ p) (suc i) on inside room same = grind (on, starts-more xs p i (grind only on) (omega inside) (omega room) same)
+
+get-drop : (d i : ℕ) (xs : List ℕ) → get_or (drop d xs) i 16 ≡ get_or xs (d + i) 16
+get-drop zero i xs = ap (λ n. get_or xs n 16) (let is : i ≡ zero + i = omega in is)
+get-drop (suc d) i [] = refl
+get-drop (suc d) i (x ∷ xs) = get-drop d i xs ∙ ap (λ n. get_or (x ∷ xs) n 16) (let is : suc (d + i) ≡ suc d + i = omega in is)
+
+length-dropped : (d : ℕ) (xs : List ℕ) → length (drop d xs) ≡ length xs - d
+length-dropped zero xs = omega
+length-dropped (suc d) [] = omega
+length-dropped (suc d) (x ∷ xs) = omega (length-dropped d xs)
+
+-- The first i nibbles of the path are the key's after d of them.
+abbrev pub Alongside : (key path : List ℕ) (d i : ℕ) → Type 0
+Alongside key path d i =
+  (starts (drop d key) (take i path) ≡ true) × ((K : List ℕ) → d ≤ common_prefix key K → starts (drop d K) path ≡ true → d + i ≤ common_prefix key K)
+
+pub alongside-start : (key path : List ℕ) (d : ℕ) → Alongside key path d 0
+alongside-start key path d = (refl, λ K low _. omega low)
+
+pub alongside-next : (key path : List ℕ) (d i x : ℕ) → Path key → d + length path ≤ 64 → i < length path → get_or path i 16 ≡ x → get_or key (d + i) 16 ≡ x
+    → Alongside key path d i → Alongside key path d (suc i)
+alongside-next key path d i x (nibs, size) fits inside one two (on, all) =
+  (starts-more (drop d key) path i on inside (omega (length-dropped d key, size, fits, inside)) (get-drop d i key ∙ (two ∙ sym one)),
+   λ K low follows.
+     let more = one-more key K (d + i) (all K low follows) (nibble-low key (d + i) nibs (omega (size, fits, inside)))
+         (sym (get-drop d i K) ∙ (starts-at (drop d K) path i follows inside ∙ (one ∙ sym two))) in
+     omega more)
+
+pub alongside-less : (key path : List ℕ) (d i x y : ℕ) → Path key → d + length path ≤ 64 → i < length path → get_or path i 16 ≡ x → get_or key (d + i) 16 ≡ y → x < y
+    → Alongside key path d i → (K : List ℕ) → d ≤ common_prefix key K → starts (drop d K) path ≡ true → before K key ≡ true
+alongside-less key path d i x y (nibs, size) fits inside one two less (on, all) K low follows =
+  before-fork K key (d + i) (back-way key K (d + i) (all K low follows)) (omega (size, fits, inside))
+    (omega (sym (get-drop d i K) ∙ (starts-at (drop d K) path i follows inside ∙ one), two, less))
+
+get-long : (xs : List ℕ) (i : ℕ) → get_or xs i 16 < 16 → i < length xs
+get-long [] i small = absurd (omega small)
+get-long (x ∷ xs) zero small = omega
+get-long (x ∷ xs) (suc i) small = omega (get-long xs i small)
+
+starts-room : (xs p : List ℕ) → starts xs p ≡ true → length p ≤ length xs
+starts-room xs [] on = omega
+starts-room [] (y ∷ p) on = absurd (grind only on)
+starts-room (x ∷ xs) (y ∷ p) on = omega (starts-room xs p (grind only on))
+
+pub alongside-more : (key path : List ℕ) (d i x y : ℕ) → Path key → d + length path ≤ 64 → i < length path → get_or path i 16 ≡ x → get_or key (d + i) 16 ≡ y → y < x
+    → Alongside key path d i → (K : List ℕ) → d ≤ common_prefix key K → starts (drop d K) path ≡ true → before key K ≡ true
+alongside-more key path d i x y (nibs, size) fits inside one two more (on, all) K low follows =
+  before-fork key K (d + i) (all K low follows) (omega (starts-room (drop d K) path follows, length-dropped d K, inside))
+    (omega (sym (get-drop d i K) ∙ (starts-at (drop d K) path i follows inside ∙ one), two, more))
+
+pub alongside-done : (key path : List ℕ) (d i : ℕ) → length path ≤ i → Alongside key path d i
+    → (starts (drop d key) path ≡ true) × ((K : List ℕ) → d ≤ common_prefix key K → starts (drop d K) path ≡ true → d + length path ≤ common_prefix key K)
+alongside-done key path d i all (on, each) =
+  (ap (starts (drop d key)) (sym (take_of_length-le path all)) ∙ on, λ K low follows. omega (each K low follows, all))
+
+-- A key with another nibble, in its bytes.
+pub nibble-even : (bytes : List ℕ) (i b v : ℕ) → get_elem? bytes i ≡ Some b → v < 16 → unpack (set bytes i (v * 16 + b % 16)) ≡ set (unpack bytes) (2 * i) v
+nibble-even [] i b v at small = absurd (grind only at)
+nibble-even (c ∷ bytes) zero b v at small =
+  let is : c ≡ b = some-injective _ _ at in
+  let high : (v * 16 + b % 16) / 16 ≡ v = omega small in
+  let low : (v * 16 + b % 16) % 16 ≡ c % 16 = omega (small, is) in
+  ap (λ x. x ∷ ((v * 16 + b % 16) % 16) ∷ unpack bytes) high ∙ ap (λ x. v ∷ x ∷ unpack bytes) low
+nibble-even (c ∷ bytes) (suc i) b v at small =
+  ap (λ l. (c / 16) ∷ (c % 16) ∷ l) (nibble-even bytes i b v at small) ∙ ap (λ n. set (unpack (c ∷ bytes)) n v) (let is : suc (suc (2 * i)) ≡ 2 * suc i = omega in is)
+
+pub nibble-odd : (bytes : List ℕ) (i b v : ℕ) → get_elem? bytes i ≡ Some b → v < 16 → unpack (set bytes i (b / 16 * 16 + v)) ≡ set (unpack bytes) (2 * i + 1) v
+nibble-odd [] i b v at small = absurd (grind only at)
+nibble-odd (c ∷ bytes) zero b v at small =
+  let is : c ≡ b = some-injective _ _ at in
+  let high : (b / 16 * 16 + v) / 16 ≡ c / 16 = omega (small, is) in
+  let low : (b / 16 * 16 + v) % 16 ≡ v = omega small in
+  ap (λ x. x ∷ ((b / 16 * 16 + v) % 16) ∷ unpack bytes) high ∙ ap (λ x. (c / 16) ∷ x ∷ unpack bytes) low
+nibble-odd (c ∷ bytes) (suc i) b v at small =
+  ap (λ l. (c / 16) ∷ (c % 16) ∷ l) (nibble-odd bytes i b v at small) ∙ ap (λ n. set (unpack (c ∷ bytes)) n v) (let is : suc (suc (2 * i + 1)) ≡ 2 * suc i + 1 = omega in is)
+
+-- A key that is not before those that begin like the target, or not behind them.
+abbrev pub NotBelow : (target key : List ℕ) (d : ℕ) → Type 0
+NotBelow target key d = (d ≤ common_prefix target key) ⊎ ((common_prefix target key < d) × (before target key ≡ true))
+
+abbrev pub NotAbove : (target key : List ℕ) (d : ℕ) → Type 0
+NotAbove target key d = (d ≤ common_prefix target key) ⊎ ((common_prefix target key < d) × (before key target ≡ true))
+
+before-not : (a : List ℕ) → before a a ≡ false
+before-not [] = refl
+before-not (x ∷ a) = grind (before-not a)
+
+-- The keys between two such ones begin like the target.
+pub between : (keys : List Bytes) (target : List ℕ) (d first end : ℕ) → Words keys → Climb 0 keys → first < end → end ≤ length keys
+    → NotBelow target (key_at keys first) d → NotAbove target (key_at keys (end - 1)) d
+    → (i : ℕ) → first ≤ i → i < end → d ≤ common_prefix target (key_at keys i)
+between keys target d first end words climb some inside low high i after until =
+  let J = pairs_of keys keys in
+  let size = pairs-length keys keys refl in
+  let row = row-of 0 keys keys refl (wide-keys keys words) climb in
+  let e = end - 1 in
+  let e-in : e < length J = omega (some, inside, size) in
+  let at = λ (n : ℕ). path-same keys keys n refl in
+  let A = path_at J first in
+  let E = path_at J e in
+  let ordered : (first ≡ e) ⊎ (before A E ≡ true) = elim (let c : (first ≡ e) ⊎ (first < e) = omega some in c) [ inl is ↦ inl is | inr less ↦ inr (row.rise first e less e-in) ] in
+  let low' : NotBelow target A d = subst (λ k. NotBelow target k d) (sym (at first)) low in
+  let high' : NotAbove target E d = subst (λ k. NotAbove target k d) (sym (at e)) high in
+  let both : (d ≤ common_prefix target A) × (d ≤ common_prefix target E) = elim low' [
+      inl a ↦ elim high' [
+        inl b ↦ (a, b)
+      | inr (far, less) ↦ elim ordered [
+          inl is ↦ absurd (omega (far, a, ap (λ n. common_prefix target (path_at J n)) is))
+        | inr up ↦ absurd (omega (far, a, cp_sym E A, cp_sym target A, cp_sym target E, (before_cp A E target up less).0))
+        ]
+      ]
+    | inr (far, less) ↦ elim high' [
+        inl b ↦ elim ordered [
+          inl is ↦ absurd (omega (far, b, ap (λ n. common_prefix target (path_at J n)) is))
+        | inr up ↦ absurd (omega (far, b, cp_sym A target, cp_sym E target, (before_cp target A E less up).0))
+        ]
+      | inr (_, less') ↦
+          let round = (before_cp E target A less' less).1 in
+          elim ordered [
+            inl is ↦ absurd (grind only (before-not E, round, ap (λ n. before E (path_at J n)) is))
+          | inr up ↦ absurd (grind only (before-not E, (before_cp E A E round up).1))
+          ]
+      ]
+    ] in
+  let wide = by-way A target E d (back-way target A d both.0) both.1 in
+  let narrow = (cp-narrow J first i e row after (omega until) e-in).0 in
+  by-way target A (key_at keys i) d both.0 (subst (λ k. d ≤ common_prefix A k) (at i) (omega (wide, narrow)))

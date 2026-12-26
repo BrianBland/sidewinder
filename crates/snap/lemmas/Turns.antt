@@ -1,0 +1,100 @@
+-- What the walk finds at one child of a branch, whichever way it takes there.
+from Prim.Native.Nat use suc, zero
+from Rattle.snap.specs.Follow use Followed, Going, Path
+from Rattle.snap.specs.Lemmas.Follow use back-way, before-followed, behind-followed, by-way, going-step, nibble-low, one-more, turned
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from Rattle.trie.specs use common_prefix, unpack
+from Rattle.trie.specs.Lemmas.Prefix use cp_self
+from RattleGenerated.Prelude use Bool, List, Some, cond, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub cond-unpack : (left : Bool) (a b : Bytes) → unpack (cond left a b) ≡ cond left (unpack a) (unpack b)
+cond-unpack true a b = refl
+cond-unpack false a b = refl
+
+-- Whoever goes on along an edge shares what the walk has shared so far with it.
+pub edge-shares : (left right on_left on_right : Bool) (O Z : List ℕ) (d : ℕ) → (on_left ≡ true → left ≡ true) → (on_right ≡ true → right ≡ true)
+    → (on_left ≡ true) ⊎ (on_right ≡ true) → (left ≡ true → right ≡ true → d ≤ common_prefix O Z) → length O ≡ 64 → length Z ≡ 64 → d ≤ 64
+    → d ≤ common_prefix (cond left O Z) (cond on_left O Z)
+edge-shares true right true on_right O Z d lefts rights ways meet lo lz small = omega (cp_self O, lo, small)
+edge-shares false right true on_right O Z d lefts rights ways meet lo lz small = absurd (grind only (lefts refl))
+edge-shares true right false on_right O Z d lefts rights ways meet lo lz small = elim ways [ inl is ↦ absurd (grind only is) | inr is ↦ meet refl (rights is) ]
+edge-shares false right false on_right O Z d lefts rights ways meet lo lz small = omega (cp_self Z, lz, small)
+
+pub followed-less : (old new : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (shared less : ℕ) (right : Bool) (slot : Slot) → less ≤ shared
+    → Followed old new keys d along shared right slot → Followed old new keys d along less right slot
+followed-less old new keys d along shared less right slot small all = record {
+    keeps = all.keeps;
+    close = all.close;
+    inside = all.inside;
+    finds = all.finds;
+    later = λ m. elim (all.later m) [
+        inl was ↦ inl was
+      | inr (is, K, path, low, shares, steps, stands) ↦ inr (is, K, path, low, omega (small, shares), steps, stands)
+      ];
+  }
+
+abbrev pub Turn : (now mid : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (right : Bool) (x : ℕ) (slot : Slot) → Type 0
+Turn now mid keys d along right x slot =
+  (below : List ℕ) × (right' : Bool) × (right' ≡ true → right ≡ true) × (d ≤ common_prefix along below) × (get_or below d 16 ≡ x)
+  × Followed now mid keys (suc d) below d right' slot
+
+pub turn-before : (now : Verifier) (keys : List Bytes) (d x : ℕ) (r O Z : List ℕ) (left right : Bool) → unpack now.origin ≡ O → Path O → d < 64 → left ≡ true
+    → x < get_or O d 16 → Turn now now keys d (cond left O Z) right x (Slot.Ref r)
+turn-before now keys d x r O Z left right same path deep is less =
+  let small : x < 16 = omega (less, nibble-low O d path.0 (omega (deep, path.1))) in
+  let (_, shares, there) = turned O d x path deep small in
+  (set O d x, false, (λ no. absurd (grind only no)), subst (λ l. d ≤ common_prefix (cond l O Z) (set O d x)) (sym is) shares, there,
+   subst (λ o. Followed now now keys (suc d) (set o d x) d false (Slot.Ref r)) same
+     (before-followed now keys d x r (subst Path (sym same) path) deep (subst (λ o. x < get_or o d 16) (sym same) less)))
+
+pub turn-behind : (now mid : Verifier) (keys : List Bytes) (d x : ℕ) (r O Z : List ℕ) (left right : Bool) → unpack now.last ≡ Z → Path Z → d < 64 → right ≡ true
+    → (left ≡ true → right ≡ true → d ≤ common_prefix O Z) → get_or Z d 16 < x → x < 16
+    → mid.spine ≡ now.spine → mid.jobs ≡ now.jobs → mid.origin ≡ now.origin → mid.last ≡ now.last → mid.covered ≡ now.covered
+    → ((length r ≡ 0) × (mid.more ≡ now.more)) ⊎ ((0 < length r) × (mid.more ≡ true))
+    → Turn now mid keys d (cond left O Z) right x (Slot.Ref r)
+turn-behind now mid keys d x r O Z left right same path deep is meet more small spine jobs origin last covered ways =
+  let (_, shares, there) = turned Z d x path deep small in
+  (set Z d x, true, (λ _. is), with-edge left meet shares, there,
+   subst (λ z. Followed now mid keys (suc d) (set z d x) d true (Slot.Ref r)) same
+     (behind-followed now mid keys d x r (subst Path (sym same) path) deep (subst (λ z. get_or z d 16 < x) (sym same) more) small spine jobs origin last covered ways))
+  where
+    with-edge : (l : Bool) → (l ≡ true → right ≡ true → d ≤ common_prefix O Z) → d ≤ common_prefix Z (set Z d x) → d ≤ common_prefix (cond l O Z) (set Z d x)
+    with-edge true both shares = by-way O Z (set Z d x) d (both refl is) shares
+    with-edge false both shares = shares
+
+pub turn-edge : (now mid : Verifier) (keys : List Bytes) (d x : ℕ) (O Z : List ℕ) (left right on_left on_right : Bool) (slot : Slot) → Path O → Path Z → d < 64
+    → (on_left ≡ true → (left ≡ true) × (x ≡ get_or O d 16)) → (on_right ≡ true → (right ≡ true) × (x ≡ get_or Z d 16))
+    → (on_left ≡ true) ⊎ (on_right ≡ true) → (left ≡ true → right ≡ true → d ≤ common_prefix O Z)
+    → Followed now mid keys (d + 1) (cond on_left O Z) (d + 1) on_right slot → Turn now mid keys d (cond left O Z) right x slot
+turn-edge now mid keys d x O Z left right on_left on_right slot path-o path-z deep lefts rights ways meet all =
+  (cond on_left O Z, on_right, (λ is. (rights is).0), edge-shares left right on_left on_right O Z d (λ is. (lefts is).0) (λ is. (rights is).0) ways meet path-o.1 path-z.1 (omega deep),
+   there on_left on_right lefts rights ways,
+   subst (λ n. Followed now mid keys n (cond on_left O Z) d on_right slot) (let is : d + 1 ≡ suc d = omega in is)
+     (followed-less now mid keys (d + 1) (cond on_left O Z) (d + 1) d on_right slot omega all))
+  where
+    there : (l r : Bool) → (l ≡ true → (left ≡ true) × (x ≡ get_or O d 16)) → (r ≡ true → (right ≡ true) × (x ≡ get_or Z d 16)) → (l ≡ true) ⊎ (r ≡ true)
+      → get_or (cond l O Z) d 16 ≡ x
+    there true r ls rs which = sym (ls refl).1
+    there false r ls rs which = elim which [ inl is ↦ absurd (grind only is) | inr is ↦ sym (rs is).1 ]
+
+-- Where both edges take the same child they still meet.
+pub both-meet : (O Z : List ℕ) (d x : ℕ) → Path O → d < 64 → d ≤ common_prefix O Z → x ≡ get_or O d 16 → x ≡ get_or Z d 16 → d + 1 ≤ common_prefix O Z
+both-meet O Z d x path deep low one two = omega (one-more O Z d low (nibble-low O d path.0 (omega (deep, path.1))) (sym two ∙ one))
+
+pub turn-job : (now mid : Verifier) (keys : List Bytes) (d x : ℕ) (along : List ℕ) (right : Bool) (slot : Slot) → Path along → d < 64 → x < 16
+    → Followed now mid keys (d + 1) (set along d x) d false slot → Turn now mid keys d along right x slot
+turn-job now mid keys d x along right slot path deep small all =
+  let (_, shares, there) = turned along d x path deep small in
+  (set along d x, false, (λ no. absurd (grind only no)), shares, there,
+   subst (λ n. Followed now mid keys n (set along d x) d false slot) (let is : d + 1 ≡ suc d = omega in is) all)
+
+pub going-on : (old now mid new : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (right : Bool) (at x : ℕ) (slot : Slot) (one next : Spine)
+    → at ≡ length old.spine → d < 64 → x < 16 → Going old now keys d along right at x → Turn now mid keys d along right x slot
+    → get_elem? mid.spine at ≡ Some one → next.branch ≡ one.branch → next.depth ≡ one.depth → next.slots ≡ set one.slots x slot
+    → new.spine ≡ set mid.spine at next → new.jobs ≡ mid.jobs → new.origin ≡ mid.origin → new.last ≡ mid.last → new.more ≡ mid.more → new.covered ≡ mid.covered
+    → Going old new keys d along right at (suc x)
+going-on old now mid new keys d along right at x slot one next at-is deep small going (below, right', rights, shares, turn, step) here branch depth slots spine jobs origin last more covered =
+  going-step old now mid new keys d along below right right' at x slot one next at-is deep small going step rights shares turn here branch depth slots spine jobs origin last more covered

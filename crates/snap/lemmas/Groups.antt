@@ -290,6 +290,19 @@ hung-at (p ∷ J) [] i h same at = absurd (omega same)
 hung-at (p ∷ J) (x ∷ hangs) zero h same at = ap (λ n. stored_for keccak (leaf (drop n p.0) p.1)) (some-injective _ _ at)
 hung-at (p ∷ J) (x ∷ hangs) (suc i) h same at = hung-at J hangs i h (omega same) at
 
+-- What `prepare` leaves for the leaves of one job.
+pub ready-part : (J : List Pair) (fork hangs : List ℕ) (refs : List Bytes) (first end depth : ℕ) → Forks J fork → length hangs ≡ length J → end ≤ length J
+    → ((i : ℕ) → first ≤ i → i < end → get_elem? hangs i ≡ Some (hang fork first end depth i))
+    → refs ≡ map (stored_for keccak) (hung J hangs)
+    → (first < end → depth ≤ common_prefix (path_at J first) (path_at J (end - 1)))
+    → Ready J fork refs first end depth
+ready-part J fork hangs refs first end depth forks size inside each is close = record {
+    forks = forks;
+    inside = inside;
+    hashed = λ i low less. ap (λ l. get_or l i []) is ∙ hung-at J hangs i (hang fork first end depth i) size (each i low less);
+    close = close;
+  }
+
 -- What `prepare` leaves for one run over all leaves.
 pub ready-first : (J : List Pair) (fork hangs : List ℕ) (refs : List Bytes) (depth : ℕ) → Forks J fork → length hangs ≡ length J
     → ((i : ℕ) → i < length J → get_elem? hangs i ≡ Some (hang fork 0 (length J) depth i))

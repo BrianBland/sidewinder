@@ -1,0 +1,149 @@
+-- Where a leaf lies to an edge of the range.
+from RattleGenerated.Prelude use ThisTarget
+mod Orders ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.snap.crate.needs use
+    range-impl-Verifier-range_under-first-preserved-goal, range-impl-Verifier-range_under-last-preserved-goal, range-impl-Verifier-range_under-returns-clause-under-goal,
+    range-order_in-returns-goal, range-order_of_path-loop-index-init-goal, range-order_of_path-loop-index-preserved-goal, range-order_of_path-returns-goal,
+    range-order_of_path-returns-then-path-theirs-goal, range-with_nibble-returns-goal
+from Rattle.snap.specs use Path, Words, common_prefix, key_at, unpack
+from Rattle.snap.specs.Lemmas.Answers use path-of
+from Rattle.snap.specs.Lemmas.Follow use back-way
+from Rattle.snap.specs.Lemmas.Keys use unpack-small
+from Rattle.snap.specs.Lemmas.Orders use
+    Alongside, NotAbove, NotBelow, alongside-done, alongside-less, alongside-more, alongside-next, alongside-start, between, nibble-even, nibble-odd, order-back, order-from
+from Rattle.snap.specs.Lemmas.Runs use at-or, at-ref
+from Rattle.trie.specs.Lemmas.Prefix use cp_sym
+from RattleGenerated.Prelude use List, Some, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub range-order_in-returns {𝓁} : range-order_in-returns-goal {𝓁}
+range-order_in-returns known small =
+    let a = unpack known.args.key.now in
+    let b = unpack known.args.target.now in
+    let c = known.shared-common.result in
+    let is : c ≡ common_prefix a b = known.shared-common.ensures.value in
+    let low : c < known.args.depth = known.if-common-depth.is in
+    let path-a = path-of known.args.key.now known.ranges.key-length (unpack-small _ (each_byte _ known.ranges.key-items)) in
+    let path-b = path-of known.args.target.now known.ranges.target-length (unpack-small _ (each_byte _ known.ranges.target-items)) in
+    let at-a = ap (λ n. get_or a n 16) (sym is) ∙ at-or a c known.nibble.result 16 (known.nibble.ensures.value (omega (low, small))) in
+    let at-b = ap (λ n. get_or b n 16) (sym is) ∙ at-or b c known.nibble-2.result 16 (known.nibble-2.ensures.value (omega (low, small))) in
+    elim known.if-nibble-nibble.branch [
+        inl way ↦ inr (inl (way.value-is, omega (is, low), order-from a b _ _ path-a.1 path-b.1 (omega (is, low, small)) at-a at-b (omega (way.if-nibble-nibble.is))))
+      | inr way ↦ inr (inr (way.value-is, omega (is, low), order-back a b _ _ path-a.1 path-b.1 (omega (is, low, small)) at-a at-b (omega (way.if-nibble-nibble.is))))
+      ]
+
+pub range-with_nibble-returns {𝓁} : range-with_nibble-returns-goal {𝓁}
+range-with_nibble-returns known small inside =
+    let key = known.args.key.now in
+    let at = known.args.at in
+    let v = known.args.value in
+    let b = known.element-out.value in
+    let i = at / 2 in
+    elim known.if-rem-eq0.branch [
+        inl way ↦ ap (λ x. unpack (set key i x)) way.value-is ∙ (nibble-even key i b v known.element-out.is small
+          ∙ ap (λ n. set (unpack key) n v) (let is : 2 * (at / 2) ≡ at = omega (way.if-rem-eq0.is) in is))
+      | inr way ↦ ap (λ x. unpack (set key i x)) way.value-is ∙ (nibble-odd key i b v known.element-out.is small
+          ∙ ap (λ n. set (unpack key) n v) (let is : 2 * (at / 2) + 1 ≡ at = omega (way.if-rem-eq0.is) in is))
+      ]
+
+pub range-order_of_path-loop-index-init {𝓁} : range-order_of_path-loop-index-init-goal {𝓁}
+range-order_of_path-loop-index-init known = (omega, λ fits. alongside-start (unpack known.args.key.now) known.args.path.now known.args.depth)
+
+pub range-order_of_path-loop-index-preserved {𝓁} : range-order_of_path-loop-index-preserved-goal {𝓁}
+range-order_of_path-loop-index-preserved known =
+    let i = known.loop-index.index in
+    let key = unpack known.args.key.now in
+    let path = known.args.path.now in
+    let inside : i < length path = omega (known.loop-index-test.is, known.len.ensures.value) in
+    (omega (inside, known.index.is), λ fits.
+      subst (λ n. (Alongside key path known.args.depth n)) (let is : suc i ≡ known.index.result = omega (known.index.is) in is)
+        (alongside-next key path known.args.depth i known.element-path.value
+          (path-of known.args.key.now known.ranges.key-length (unpack-small _ (each_byte _ known.ranges.key-items))) fits inside
+          (at-or path i known.element-path.value 16 known.element-path.is)
+          (at-or key (known.args.depth + i) known.nibble-theirs.result 16 (known.nibble-theirs.ensures.value (omega (fits, inside))) ∙ sym known.if-path-theirs.is)
+          (known.loop-index.invariant.1 fits)))
+
+pub range-order_of_path-returns-then-path-theirs {𝓁} : range-order_of_path-returns-then-path-theirs-goal {𝓁}
+range-order_of_path-returns-then-path-theirs known fits =
+    let i = known.loop-index.index in
+    let key = unpack known.args.key.now in
+    let path = known.args.path.now in
+    let inside : i < length path = omega (known.loop-index-test.is, known.len.ensures.value) in
+    let whole = path-of known.args.key.now known.ranges.key-length (unpack-small _ (each_byte _ known.ranges.key-items)) in
+    let one = at-or path i known.element-path.value 16 known.element-path.is in
+    let two = at-or key (known.args.depth + i) known.nibble-theirs.result 16 (known.nibble-theirs.ensures.value (omega (fits, inside))) in
+    let so-far = known.loop-index.invariant.1 fits in
+    elim known.if-path-theirs-then-path-theirs.branch [
+        inl way ↦ inr (inl (way.value-is, alongside-less key path known.args.depth i _ _ whole fits inside one two (way.if-path-theirs-then-path-theirs.is) so-far))
+      | inr way ↦ inr (inr (way.value-is, alongside-more key path known.args.depth i _ _ whole fits inside one two
+          (omega (way.if-path-theirs-then-path-theirs.is, known.if-path-theirs.is)) so-far))
+      ]
+
+pub range-order_of_path-returns {𝓁} : range-order_of_path-returns-goal {𝓁}
+range-order_of_path-returns known fits =
+    let (on, each) = alongside-done (unpack known.args.key.now) known.args.path.now known.args.depth known.loop-index.index (omega (known.loop-index-test.is, known.len.ensures.value))
+        (known.loop-index.invariant.1 fits) in
+    inl (refl, on, each)
+
+pub range-impl-Verifier-range_under-first-preserved {𝓁} : range-impl-Verifier-range_under-first-preserved-goal {𝓁}
+range-impl-Verifier-range_under-first-preserved known covered =
+    let (ordered, inside, below) = known.first.invariant covered in
+    let keys = known.args.keys.now in
+    let target = unpack known.args.target.now in
+    let m = known.middle.result in
+    let less = known.first-test.is in
+    elim known.if-order_in-lt0.branch [
+        inl way ↦ (omega (way.high-is, way.low-is, known.middle.is, less), omega (way.high-is, inside), λ small room.
+          subst (λ n. NotBelow target (key_at keys n) known.args.depth) (sym way.high-is) (below small (omega (room, way.high-is))))
+      | inr way ↦ (omega (way.high-is, way.low-is, known.middle.is, less), omega (way.high-is, inside, known.middle.is, less), λ small room.
+          subst (λ n. NotBelow target (key_at keys n) known.args.depth) (sym way.high-is)
+            (subst (λ k. NotBelow target (unpack k) known.args.depth) (sym (at-ref keys m known.element-keys.value known.element-keys.is))
+              (elim (known.order_in.ensures.value small) [
+                  inl (_, close) ↦ inl (back-way _ target known.args.depth close)
+                | inr rest ↦ elim rest [
+                    inl (is, _, _) ↦ absurd (grind (is, way.if-order_in-lt0.is))
+                  | inr (_, far, after) ↦ inr (omega (far, cp_sym (unpack known.element-keys.value) target), after)
+                  ]
+                ])))
+      ]
+
+pub range-impl-Verifier-range_under-last-preserved {𝓁} : range-impl-Verifier-range_under-last-preserved-goal {𝓁}
+range-impl-Verifier-range_under-last-preserved known covered =
+    let (low, ordered, inside, above) = known.last.invariant covered in
+    let keys = known.args.keys.now in
+    let target = unpack known.args.target.now in
+    let m = known.middle.result in
+    let less = known.last-test.is in
+    elim known.if-order_in-le0.branch [
+        inr way ↦ (omega (way.low-is, low), omega (way.high-is, way.low-is, known.middle.is, less), omega (way.high-is, inside, known.middle.is, less), λ small some.
+          subst (λ n. NotAbove target (key_at keys (n - 1)) known.args.depth) (sym way.low-is) (above small (omega (some, way.low-is))))
+      | inl way ↦ (omega (way.low-is, low, known.middle.is), omega (way.high-is, way.low-is, known.middle.is, less), omega (way.high-is, inside), λ small some.
+          subst (λ n. NotAbove target (key_at keys n) known.args.depth) (let is : m ≡ known.if-order_in-le0.low - 1 = omega (way.low-is) in is)
+            (subst (λ k. NotAbove target (unpack k) known.args.depth) (sym (at-ref keys m known.element-keys.value known.element-keys.is))
+              (elim (known.order_in-2.ensures.value small) [
+                  inl (_, close) ↦ inl (back-way _ target known.args.depth close)
+                | inr rest ↦ elim rest [
+                    inl (_, far, before) ↦ inr (omega (far, cp_sym (unpack known.element-keys.value) target), before)
+                  | inr (is, _, _) ↦ absurd (grind (is, way.if-order_in-le0.is))
+                  ]
+                ])))
+      ]
+
+pub range-impl-Verifier-range_under-returns-clause-under {𝓁} : range-impl-Verifier-range_under-returns-clause-under-goal {𝓁}
+range-impl-Verifier-range_under-returns-clause-under known covered climb small i after until =
+    let keys = known.args.keys.now in
+    let target = unpack known.args.target.now in
+    let first = known.first.low in
+    let end = known.last.low in
+    let (ordered, inside, below) = known.first.invariant covered in
+    let (a, b, c, above) = known.last.invariant covered in
+    let words : Words keys = λ i key found. (known.ranges.keys-items-length i key found, each_byte key (known.ranges.keys-items-items i key found)) in
+    let some : first < end = omega (after, until) in
+    between keys target known.args.depth first end words climb some (omega (b, c))
+      (subst (λ n. NotBelow target (key_at keys n) known.args.depth) (let is : known.first.high ≡ first = omega (known.first-test.is, ordered) in is)
+        (below small (omega (known.first-test.is, ordered, b, c, some))))
+      (above small some) i after until

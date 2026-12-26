@@ -2,15 +2,16 @@ from Rattle.snap.specs.Leaves use Climb, Formed, Rising
 from Rattle.snap.specs.Ranges use Forks, pairs
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use leaves-Leaves as Leaves, range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
-from RattleGenerated.Prelude use List, Some, [], length, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.trie.specs use Tidy
+from RattleGenerated.Prelude use List, Some, [], length, take, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?, get_or
 
 
 -- What the walk along the two edges of a range keeps, so that no reply can lead it outside of what is there.
 
--- A slot names a node or a job that is there.
+-- A slot names a node or a job that is there, or has what a parent may store for a child.
 abbrev pub Valid : (nodes jobs : ℕ) → Slot → Type 0
-Valid nodes jobs (Slot.Ref reference) = ⊤
+Valid nodes jobs (Slot.Ref reference) = Tidy reference
 Valid nodes jobs (Slot.Job index) = index < jobs
 Valid nodes jobs (Slot.Node index) = index < nodes
 
@@ -31,12 +32,17 @@ abbrev pub weight : List Job → ℕ
 weight [] = 0
 weight (job ∷ jobs) = (job.end - job.first) + weight jobs
 
+-- The leaves of a job come right after those of the jobs before it.
+abbrev pub Placed : List Job → Type 0
+Placed jobs = (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → job.first < job.end → job.first ≡ weight (take i jobs)
+
 pub record Walking (v : Verifier) (count : ℕ) : Type 0 where
   pub few : count < 2 ^ 32
   pub covered : v.covered ≤ count
   pub total : weight v.jobs ≡ v.covered
   pub tasks : Tasks count v.jobs
   pub edges : Edges (length v.jobs) v.spine
+  pub placed : Placed v.jobs
 
 -- The walk only adds nodes and jobs.
 pub record Grown (old new : Verifier) (count : ℕ) : Type 0 where
@@ -66,4 +72,6 @@ pub record Buildable (v : Verifier) (leaves : Leaves) (first end depth : ℕ) : 
   pub forks : Forks (pairs leaves) v.fork
 
 abbrev pub Same : (old new : Verifier) → Type 0
-Same old new = (new.refs ≡ old.refs) × (new.fork ≡ old.fork) × (new.jobs ≡ old.jobs) × (new.spine ≡ old.spine)
+Same old new =
+  (new.refs ≡ old.refs) × (new.fork ≡ old.fork) × (new.jobs ≡ old.jobs) × (new.spine ≡ old.spine)
+  × (new.origin ≡ old.origin) × (new.last ≡ old.last) × (new.more ≡ old.more)

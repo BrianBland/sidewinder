@@ -1,0 +1,250 @@
+-- From the steps of the check to what it says in the end.
+from Prim.Native.Nat use suc, zero
+from Rattle.keccak.specs use keccak
+from Rattle.rlp.specs use all_bytes
+from Rattle.snap.specs.Follow use Answer, Answers, Followed, Later, Path, Stands, Within, Words, key_at, quest
+from Rattle.snap.specs.Lemmas.Answers use brief-all, cut-short, exactly, laid-row, nibs-all, path-same, value-same
+from Rattle.snap.specs.Lemmas.Edges use begin-of
+from Rattle.snap.specs.Lemmas.Follow use get-inside, get-set-here, get-set-other, quest-same
+from Rattle.snap.specs.Lemmas.Rows use Row, pairs-length, row-of
+from Rattle.snap.specs.Lemmas.Runs use level, wide-keys
+from Rattle.snap.specs.Leaves use Climb, Filled, Formed, Orderly, Rising, cut, last_end, values
+from Rattle.snap.specs.Ranges use Behind, Collides, Exact, Ready, Rooted, Stored, hang, pairs, path_at, run, value_of
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.specs.Walks use Edges, Placed, Tasks, Walking, weight
+from Rattle.snap.types use leaves-Leaves as Leaves, range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from Rattle.trie.specs use Mem, Met, Pair, Points, before, common_prefix, empty_root, held, is_nibbles, nibble_keys, node, root_of, stored_for, trie_root, unpack
+from Rattle.trie.specs.Lemmas.Hash use blank_hash, keccak_sized
+from Rattle.trie.specs.Lemmas.Meets use Brief, meets_root
+from Rattle.trie.specs.Lemmas.Walk use empty_proof, start_due
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub any-climb : (least : ℕ) (keys : List Bytes) → Climb least keys → Climb 0 keys
+any-climb least [] up = tt
+any-climb least (key ∷ keys) up = (omega, up.1)
+
+-- The walk starts with nothing.
+pub begun : (v : Verifier) (count : ℕ) → count < 2 ^ 32 → v.covered ≡ 0 → v.jobs ≡ [] → v.spine ≡ [] → Walking v count
+begun v count few covered jobs spine = record {
+    few = few;
+    covered = omega covered;
+    total = ap weight jobs ∙ sym covered;
+    tasks = subst (Tasks count) (sym jobs) (λ i job found. absurd (grind only found));
+    edges = subst (Edges (length v.jobs)) (sym spine) (λ i node found. absurd (grind only found));
+    placed = subst Placed (sym jobs) (λ i job found _. absurd (grind only found));
+  }
+
+-- The leaves of the first jobs have the depths at which they hang.
+abbrev pub Hanging : (fork hangs : List ℕ) (jobs : List Job) (upto : ℕ) → Type 0
+Hanging fork hangs jobs upto =
+  (i : ℕ) (job : Job) → i < upto → get_elem? jobs i ≡ Some job → (k : ℕ) → job.first ≤ k → k < job.end
+  → get_elem? hangs k ≡ Some (hang fork job.first job.end job.depth k)
+
+pub hanging-next : (fork hangs hangs' : List ℕ) (jobs : List Job) (at : ℕ) (one : Job) → Hanging fork hangs jobs at → get_elem? jobs at ≡ Some one
+    → (one.first < one.end → one.first ≡ weight (take at jobs)) → length hangs ≡ weight (take at jobs)
+    → ((i x : ℕ) → get_elem? hangs i ≡ Some x → get_elem? hangs' i ≡ Some x)
+    → ((i : ℕ) → one.first ≤ i → i < one.end → get_elem? hangs' (length hangs + (i - one.first)) ≡ Some (hang fork one.first one.end one.depth i))
+    → Hanging fork hangs' jobs (suc at)
+hanging-next fork hangs hangs' jobs at one before here placed size keeps each i job less found k above under =
+  let ways : (i < at) ⊎ (i ≡ at) = omega less in
+  elim ways [
+    inl early ↦ keeps k _ (before i job early found k above under)
+  | inr is ↦
+      let same : one ≡ job = some-injective _ _ (sym here ∙ (ap (get_elem? jobs) (sym is) ∙ found)) in
+      let mine = each k (omega (above, ap (λ j. j.first) same)) (omega (under, ap (λ j. j.end) same)) in
+      let place : length hangs + (k - one.first) ≡ k = omega (size, above, ap (λ j. j.first) same, placed (omega (above, under, ap (λ j. j.first) same, ap (λ j. j.end) same))) in
+      ap (get_elem? hangs') (sym place) ∙ (mine ∙ ap (λ j. Some (hang fork j.first j.end j.depth k)) same)
+  ]
+
+-- The same jobs, but for what they came to.
+abbrev pub Alike : List Job → List Job → Type 0
+Alike jobs others =
+  (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job
+  → (now : Job) × (get_elem? others i ≡ Some now) × (now.first ≡ job.first) × (now.end ≡ job.end) × (now.depth ≡ job.depth)
+
+pub alike-self : (jobs : List Job) → Alike jobs jobs
+alike-self jobs i job found = (job, found, refl, refl, refl)
+
+pub alike-set : (jobs others : List Job) (at : ℕ) (one next : Job) → Alike jobs others → get_elem? others at ≡ Some one
+    → next.first ≡ one.first → next.end ≡ one.end → next.depth ≡ one.depth → Alike jobs (set others at next)
+alike-set jobs others at one next alike here first end depth i job found =
+  let (now, there, a, b, c) = alike i job found in
+  let ways : (i ≡ at) ⊎ (i ≢ at) = (let split : (i ≡ at) ⊎ ((i < at) ⊎ (at < i)) = omega in elim split [ inl is ↦ inl is | inr other ↦ inr (λ is. absurd (omega (is, other))) ]) in
+  elim ways [
+    inr other ↦ (now, get-set-other others at next i other ∙ there, a, b, c)
+  | inl is ↦
+      let same : one ≡ now = some-injective _ _ (sym here ∙ (ap (get_elem? others) (sym is) ∙ there)) in
+      (next, ap (get_elem? (set others at next)) is ∙ get-set-here others at next (get-inside others at one here),
+       first ∙ (ap (λ j. j.first) same ∙ a), end ∙ (ap (λ j. j.end) same ∙ b), depth ∙ (ap (λ j. j.depth) same ∙ c))
+  ]
+
+abbrev pub Readied : (J : List Pair) (fork : List ℕ) (refs : List Bytes) (jobs : List Job) → Type 0
+Readied J fork refs jobs = (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → job.first < job.end → Ready J fork refs job.first job.end job.depth
+
+-- What the first jobs came to.
+abbrev pub Done : (L : List Pair) (jobs : List Job) (upto : ℕ) → Type 0
+Done L jobs upto =
+  (i : ℕ) (job : Job) → i < upto → get_elem? jobs i ≡ Some job
+  → (job.end ≤ job.first → job.node ≡ []) × (job.first < job.end → job.node ≡ stored_for keccak (node keccak (run L job.first job.end) job.depth))
+
+pub done-next : (L : List Pair) (jobs : List Job) (at : ℕ) (one next : Job) → Done L jobs at → get_elem? jobs at ≡ Some one
+    → (next.end ≤ next.first → next.node ≡ []) × (next.first < next.end → next.node ≡ stored_for keccak (node keccak (run L next.first next.end) next.depth))
+    → Done L (set jobs at next) (suc at)
+done-next L jobs at one next before here mine i job less found =
+  let ways : (i < at) ⊎ (i ≡ at) = omega less in
+  elim ways [
+    inl early ↦ before i job early (sym (get-set-other jobs at next i (λ is. absurd (omega (is, early)))) ∙ found)
+  | inr is ↦
+      let same : next ≡ job = some-injective _ _ (sym (get-set-here jobs at next (get-inside jobs at one here)) ∙ (ap (get_elem? (set jobs at next)) (sym is) ∙ found)) in
+      subst (λ j. (j.end ≤ j.first → j.node ≡ []) × (j.first < j.end → j.node ≡ stored_for keccak (node keccak (run L j.first j.end) j.depth))) same mine
+  ]
+
+pub job-there : (jobs : List Job) (i : ℕ) → i < length jobs → (job : Job) × (get_elem? jobs i ≡ Some job)
+job-there [] i less = absurd (omega less)
+job-there (job ∷ jobs) zero less = (job, refl)
+job-there (job ∷ jobs) (suc i) less = job-there jobs i (omega less)
+
+-- What a job came to changes nothing of where a slot leads.
+stands-alike : (steps : ℕ) (v : Verifier) (keys : List Bytes) (K : List ℕ) (past more : Bool) (spines : List Spine) (jobs others : List Job) (low d : ℕ) (slot : Slot)
+    → Alike jobs others → Stands steps (quest v keys K past) more spines jobs low d slot → Stands steps (quest v keys K past) more spines others low d slot
+stands-alike zero v keys K past more spines jobs others low d slot alike stands = stands
+stands-alike (suc steps) v keys K past more spines jobs others low d (Slot.Ref r) alike stands = stands
+stands-alike (suc steps) v keys K past more spines jobs others low d (Slot.Job i) alike (now, job, there, (depth, within, close)) =
+  let (other, found, first, end, deep) = alike i job there in
+  (now, other, found, (deep ∙ depth,
+   (λ k inside is. let (a, b) = within k inside is in (omega (a, first), omega (b, end))),
+   λ k a b. close k (omega (a, first)) (omega (b, end))))
+stands-alike (suc steps) v keys K past more spines jobs others low d (Slot.Node i) alike (above, spine, there, depth, ways) =
+  (above, spine, there, depth, elim ways [
+    inl (kind, inside, slot, at, rest) ↦ inl (kind, inside, slot, at, stands-alike steps v keys K past more spines jobs others (suc i) (suc d) slot alike rest)
+  | inr (kind, off, follows) ↦ inr (kind, off, λ along.
+        let (slot, at, rest) = follows along in
+        (slot, at, stands-alike steps v keys K past more spines jobs others (suc i) (d + spine.span) slot alike rest))
+  ])
+
+-- Behind the highest key there is nothing.
+high-most : (n : ℕ) (K : List ℕ) → is_nibbles K ≡ true → length K ≡ n → before (replicate n 15) K ≡ false
+unfolding replicate
+high-most zero [] nibs long = refl
+high-most zero (x ∷ K) nibs long = absurd (omega long)
+high-most (suc n) [] nibs long = absurd (omega long)
+high-most (suc n) (x ∷ K) nibs long = grind (nibs, high-most n K (grind only nibs) (omega long))
+
+high-key : unpack (replicate 32 255) ≡ replicate 64 15
+unfolding replicate
+high-key = refl
+
+pub none-behind : (last : Bytes) → last ≡ replicate 32 255 → (K : List ℕ) → Path K → before (unpack last) K ≡ false
+none-behind last is K path = ap (λ z. before (unpack z) K) is ∙ (ap (λ z. before z K) high-key ∙ high-most 64 K path.0 path.1)
+
+last-under : (from most : ℕ) (ends : List ℕ) → from < most → ((i x : ℕ) → get_elem? ends i ≡ Some x → x < most) → last_end from ends < most
+last-under from most [] low each = low
+last-under from most (end ∷ ends) low each = last-under end most ends (each 0 end refl) (λ i x at. each (suc i) x at)
+
+-- The ends of the values are numbers of 32 bits.
+pub short-bytes : (leaves : Leaves) → Formed leaves → ((i x : ℕ) → get_elem? leaves.ends i ≡ Some x → x < 2 ^ 32) → length leaves.bytes < 2 ^ 63
+short-bytes leaves formed each = omega (formed.1, last-under 0 (2 ^ 32) leaves.ends omega each)
+
+ends-climb : (bytes : List ℕ) (from most : ℕ) (ends : List ℕ) → Rising from ends most → Filled (cut bytes from ends) → from + length ends ≤ last_end from ends
+ends-climb bytes from most [] up full = omega
+ends-climb bytes from most (end ∷ ends) up full =
+  let more : (from < end) ⊎ (end ≤ from) = omega in
+  elim more [
+    inl less ↦ omega (less, ends-climb bytes end most ends up.1 full.1)
+  | inr none ↦ absurd (full.0 (ap (λ n. take n (drop from bytes)) (let gone : end - from ≡ 0 = omega none in gone)))
+  ]
+
+-- No value is empty, so that there are no more leaves than bytes.
+pub few-leaves : (leaves : Leaves) → Formed leaves → Filled (values leaves) → ((i x : ℕ) → get_elem? leaves.ends i ≡ Some x → x < 2 ^ 32) → length leaves.keys < 2 ^ 32
+few-leaves leaves formed full each =
+  omega (formed.0.0, ends-climb leaves.bytes 0 (length leaves.bytes) leaves.ends formed.0.1 full, last-under 0 (2 ^ 32) leaves.ends omega each)
+
+points-start : (J : List Pair) (K root : List ℕ) → length root ≡ 32 → root ≡ root_of keccak J → Points keccak J K 0 root
+points-start J K root full is =
+  ((λ none. absurd (omega (none, full))), (λ _. start_due keccak J K root is), (λ _ few. absurd (omega (few, full))), λ no. absurd (omega no))
+
+-- The walk from the root found out what the trie holds, and the reference that was put together is the root.
+pub top-exact : (origin root : Bytes) (leaves : Leaves) (start mid v : Verifier) (top : Slot) (right : Bool) (J : List Pair)
+    → Formed leaves → Words leaves.keys → Orderly origin leaves → (length origin ≡ 32) × all_bytes origin
+    → start.origin ≡ origin → start.covered ≡ 0 → start.more ≡ false → mid.covered ≡ length leaves.keys → (right ≡ true → 0 < length leaves.keys)
+    → Followed start mid leaves.keys 0 (unpack start.origin) 0 right top
+    → v.spine ≡ mid.spine → Alike mid.jobs v.jobs → v.origin ≡ start.origin → v.last ≡ start.last → v.more ≡ mid.more
+    → (0 < length leaves.keys → unpack start.last ≡ key_at leaves.keys (length leaves.keys - 1))
+    → (length leaves.keys ≡ 0 → (K : List ℕ) → Path K → before (unpack start.last) K ≡ false)
+    → Answers leaves v top root → length root ≡ 32 → root ≡ root_of keccak J → Stored J → Collides J ⊎ Exact origin leaves v.more J
+top-exact origin root leaves start mid v top right J formed words orderly origin-is start-origin start-covered start-more covered some followed spine alike v-origin v-last v-more
+    last none answers full is stored =
+  exactly origin leaves v.more (unpack start.last) J formed words orderly origin-is stored last none
+    (λ K path after.
+      let (steps, stands) = followed.finds K path (subst (λ o. before K (unpack o) ≡ false) (sym start-origin) after) omega (λ i inside _. (omega start-covered, omega (covered, inside))) in
+      elim (answers steps (length start.spine) 0 K false path (moved K false steps stands) J stored.nibs (points-start J K root full is)) [
+        inl met ↦ inl (K, met)
+      | inr ways ↦ elim ways [
+          inl (past, _) ↦ absurd (grind only past)
+        | inr (_, inl equal) ↦ inr (inl equal)
+        | inr (_, inr (far, more)) ↦ inr (inr (ap (λ z. before (unpack z) K) (sym v-last) ∙ far, more))
+        ]
+      ])
+    (λ more. elim (followed.later (sym v-more ∙ more)) [
+        inl was ↦ absurd (grind only (was, start-more))
+      | inr (is-right, K, path, _, _, steps, stands) ↦
+          elim (answers steps (length start.spine) 0 K true path (moved K true steps stands) J stored.nibs (points-start J K root full is)) [
+            inl met ↦ inl (K, met)
+          | inr ways ↦ elim ways [
+              inl (_, (I, there, far)) ↦ inr (some is-right, (I, there, ap (λ z. before (unpack z) I.0) (sym v-last) ∙ far))
+            | inr (now, _) ↦ absurd (grind only now)
+            ]
+          ]
+      ])
+  where
+    moved : (K : List ℕ) (past : Bool) (steps : ℕ) → Stands steps (quest start leaves.keys K past) mid.more mid.spine mid.jobs (length start.spine) 0 top
+      → Stands steps (quest v leaves.keys K past) v.more v.spine v.jobs (length start.spine) 0 top
+    moved K past steps stands =
+      stands-alike steps v leaves.keys K past v.more v.spine mid.jobs v.jobs (length start.spine) 0 top alike
+        (subst (λ m. Stands steps (quest v leaves.keys K past) m v.spine mid.jobs (length start.spine) 0 top) (sym v-more)
+          (subst (λ s. Stands steps (quest v leaves.keys K past) mid.more s mid.jobs (length start.spine) 0 top) (sym spine)
+            (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length start.spine) 0 top) (sym (quest-same start v leaves.keys K past v-origin v-last)) stands)))
+
+-- Without a proof the leaves are the whole trie.
+pub whole-exact : (origin root : Bytes) (leaves : Leaves) (J : List Pair) → Formed leaves → Words leaves.keys → Orderly origin leaves
+    → (length origin ≡ 32) × all_bytes origin → length leaves.bytes < 2 ^ 63 → Rooted root (pairs leaves) → root ≡ root_of keccak J → Stored J
+    → Collides J ⊎ Exact origin leaves false J
+whole-exact origin root leaves J formed words orderly origin-is few rooted is stored =
+  exactly origin leaves false (last-key leaves.keys) J formed words orderly origin-is stored (last-is leaves.keys) (λ empty K path. ap (λ z. before z K) (blank-last leaves.keys empty) ∙ high-most 64 K path.0 path.1)
+    (λ K path _. elim (agrees K path) [ inl met ↦ inl (K, met) | inr equal ↦ inr (inl equal) ])
+    (λ no. absurd (grind only no))
+  where
+    last-key : List Bytes → List ℕ
+    last-key [] = replicate 64 15
+    last-key (k ∷ keys) = key_at (k ∷ keys) (length (k ∷ keys) - 1)
+    last-is : (keys : List Bytes) → 0 < length keys → last-key keys ≡ key_at keys (length keys - 1)
+    last-is [] some = absurd (omega some)
+    last-is (k ∷ keys) some = refl
+    blank-last : (keys : List Bytes) → length keys ≡ 0 → last-key keys ≡ replicate 64 15
+    blank-last [] empty = refl
+    blank-last (k ∷ keys) empty = absurd (omega empty)
+    same : length leaves.keys ≡ length (values leaves)
+    same = level leaves formed
+    size : length (pairs leaves) ≡ length leaves.keys
+    size = pairs-length leaves.keys (values leaves) (level leaves formed)
+    row : Row (pairs leaves)
+    row = row-of 0 leaves.keys (values leaves) (level leaves formed) (wide-keys leaves.keys words) (any-climb _ leaves.keys orderly.0)
+    brief : Brief (pairs leaves)
+    brief = brief-all (pairs leaves) (λ i less. (omega (row.long i less), omega (ap length (value-same leaves.keys (values leaves) i same), cut-short leaves.bytes 0 leaves.ends i, few)))
+    nibs : nibble_keys (pairs leaves) ≡ true
+    nibs = nibs-all (pairs leaves) (λ i less. row.small i less)
+    empty-way : (L : List Pair) → (L ≡ []) ⊎ (L ≢ [])
+    empty-way [] = inl refl
+    empty-way (p ∷ L) = inr (λ gone. absurd (grind only gone))
+    agrees : (K : List ℕ) → Path K → Met keccak J K ⊎ (held K J ≡ held K (pairs leaves))
+    agrees K path = elim (empty-way (pairs leaves)) [
+        inr some ↦ meets_root keccak (pairs leaves) J K root keccak_sized brief nibs stored.nibs path.0 some (rooted.1 some) is
+      | inl gone ↦ elim (empty_proof keccak J K root empty_root is blank_hash (rooted.0 gone)) [
+          inl clash ↦ inl (128 ∷ [], clash)
+        | inr none ↦ inr (none ∙ sym (ap (held K) gone))
+        ]
+      ]

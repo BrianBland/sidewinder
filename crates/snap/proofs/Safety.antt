@@ -9,15 +9,16 @@ from Rattle.snap.crate.needs use
     range-impl-Verifier-build-check_bound-5-allowed-goal, range-impl-Verifier-build-extended-lower-allowed-goal, range-impl-Verifier-build-extended-node-allowed-goal,
     range-impl-Verifier-build-group_end-stop-allowed-goal, range-impl-Verifier-build-nibble-allowed-goal, range-impl-Verifier-job-returns-goal,
     range-impl-Verifier-prepare-finish-allowed-goal, range-impl-Verifier-prepare-hangs-allowed-goal, range-impl-Verifier-prepare-jobs-preserved-goal,
-    range-impl-Verifier-prepare-returns-goal, range-impl-Verifier-resolve-check_bound-then-on_right-allowed-goal, range-impl-Verifier-resolve-children-init-goal,
-    range-impl-Verifier-resolve-children-preserved-goal, range-impl-Verifier-resolve-resolve-slot-allowed-goal, range-impl-Verifier-resolve-returns-then-on_right-goal,
+    range-impl-Verifier-prepare-returns-goal, range-impl-Verifier-resolve-check_bound-then-on_right-allowed-goal, 
+    range-impl-Verifier-resolve-resolve-slot-allowed-goal, range-impl-Verifier-resolve-returns-then-on_right-goal,
     range-impl-Verifier-subtree-build-allowed-goal, range-impl-Verifier-subtree-finish-allowed-goal, range-impl-Verifier-subtree-hangs-allowed-goal,
-    range-impl-Verifier-verify-build-node-allowed-goal, range-impl-Verifier-verify-jobs-preserved-goal, range-refer-checked_subslice-allowed-goal
+    range-impl-Verifier-verify-build-node-allowed-goal, range-refer-checked_subslice-allowed-goal
 from Rattle.snap.crate.proofs.Ranges use Bytes32, parted, row
-from Rattle.snap.specs use Buildable, Climb, Edges, Forks, Formed, Grown, Low, Shallow, Tasks, Valid, Walking, common_prefix, hung, last_end, pairs, stored_for, unpack, values, weight
+from Rattle.snap.specs use Buildable, Climb, Edges, Forks, Formed, Grown, Low, Placed, Shallow, Tasks, Valid, Walking, common_prefix, hang, hung, last_end, pairs, stored_for, unpack, values, weight
 from Rattle.keccak.specs use keccak
 from Rattle.snap.specs.Lemmas.Edges use
     begin-of, blank-sound, grown-same, grown-trans, job-pushed, node-pushed, node-set, shallow-of, span-in, tasks-set, weight-all, weight-next
+from Rattle.snap.specs.Lemmas.Tops use Hanging, any-climb, begun, hanging-next
 from Rattle.snap.specs.Lemmas.Keys use unpack-length, unpack-small
 from Rattle.snap.specs.Lemmas.Leaves use end-in
 from Rattle.snap.specs.Lemmas.Rows use cp-less, pairs-length, small-at
@@ -74,8 +75,9 @@ range-impl-Verifier-job-returns known walk shallow slot is =
           | inr way ↦ inr (way.if-end-first.is, covered ∙ way.self-covered-is)
           ])
         (ap (λ (v : Verifier). v.spine) known.end-self) jobs (ap (λ (v : Verifier). v.hashes) known.end-self) in
-    let same : Slot.Job known.at.result ≡ slot = grind only is in
-    let there : known.at.result < length new.jobs = omega (known.at.is, known.len.ensures.value, ap length jobs, length-snoc old.jobs _) in
+    let same : Slot.Job known.in_ok-at.field-0 ≡ slot = grind only is in
+    let there : known.in_ok-at.field-0 < length new.jobs =
+        omega (known.numbered-at.ensures.value known.in_ok-at.field-0 known.in_ok-at.is, known.len.ensures.value, ap length jobs, length-snoc old.jobs _) in
     (grown, subst (Valid (length new.spine) (length new.jobs)) same there)
   where
     length-snoc : {A : Type 0} (xs : List A) (x : A) → length (xs ++ [ x ]) ≡ length xs + 1
@@ -88,7 +90,7 @@ range-impl-Verifier-resolve-resolve-slot-allowed known bad (walk, hashes, shallo
     bad ((node-pushed known.args.self.old _ (length known.args.keys.now)
         (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) walk
         (blank-sound _ _ known.args.depth known.len-span.result known.empty.result
-            (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) short refl refl refl) known.push.ensures.value refl refl refl).0.walking, hashes, short)
+            (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) known.empty.ensures.value short refl refl refl) known.push.ensures.value refl refl refl).0.walking, hashes, short)
 
 pub range-impl-Verifier-resolve-check_bound-then-on_right-allowed {𝓁} : range-impl-Verifier-resolve-check_bound-then-on_right-allowed-goal {𝓁}
 range-impl-Verifier-resolve-check_bound-then-on_right-allowed known bad (walk, hashes, shallow) =
@@ -96,7 +98,7 @@ range-impl-Verifier-resolve-check_bound-then-on_right-allowed known bad (walk, h
     let pushed = node-pushed known.args.self.old _ (length known.args.keys.now)
         (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) walk
         (blank-sound _ _ known.args.depth known.len-span.result known.empty.result
-            (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) short refl refl refl) known.push.ensures.value refl refl refl in
+            (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) known.empty.ensures.value short refl refl refl) known.push.ensures.value refl refl refl in
     let further = (known.resolve-slot.ensures.value pushed.0.walking hashes short known.in_ok-slot.field-0 known.in_ok-slot.is).0 in
     absurd (omega (bad, known.len-at.ensures.value, pushed.1, further.nodes, ap length known.deref_mut.ensures.before))
 
@@ -111,7 +113,7 @@ range-impl-Verifier-resolve-returns-then-on_right known walk hashes shallow slot
     let pushed = node-pushed old _ count
         (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) walk
         (blank-sound _ _ known.args.depth known.len-span.result known.empty.result
-            (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) short refl refl refl) known.push.ensures.value refl refl refl in
+            (record { branch = false; depth = known.args.depth % 2 ^ 8; span = known.len-span.result % 2 ^ 8; from_origin = known.after-if-left-in-Extension.on_left; slots = replicate 16 (Slot.Ref known.empty.result) }) known.empty.ensures.value short refl refl refl) known.push.ensures.value refl refl refl in
     let further = known.resolve-slot.ensures.value pushed.0.walking hashes short known.in_ok-slot.field-0 known.in_ok-slot.is in
     let before = known.deref_mut.ensures.before in
     let here : get_elem? between.spine at ≡ Some known.element-value.value = ap (λ l. get_elem? l at) (sym before) ∙ known.element-value.is in
@@ -120,60 +122,10 @@ range-impl-Verifier-resolve-returns-then-on_right known walk hashes shallow slot
         (record { branch = known.element-value.value.branch; depth = known.element-value.value.depth; span = known.element-value.value.span; from_origin = known.element-value.value.from_origin; slots = set known.element-value.value.slots 0 known.in_ok-slot.field-0 }) known.in_ok-slot.field-0 further.0.walking here further.1 refl refl refl spine
         (ap (λ (v : Verifier). v.jobs) known.end-self) (ap (λ (v : Verifier). v.covered) known.end-self) (ap (λ (v : Verifier). v.hashes) known.end-self) in
     let whole = grown-trans old between new count (grown-trans old _ between count pushed.0 further.0) done in
-    let same : Slot.Node (at % 2 ^ 32) ≡ slot = grind only is in
-    let there : at % 2 ^ 32 < length new.spine = omega (known.len-at.ensures.value, pushed.1, further.0.nodes, done.nodes) in
+    let same : Slot.Node known.in_ok-node.field-0 ≡ slot = grind only is in
+    let there : known.in_ok-node.field-0 < length new.spine =
+        omega (known.numbered-node.ensures.value known.in_ok-node.field-0 known.in_ok-node.is, known.len-at.ensures.value, pushed.1, further.0.nodes, done.nodes) in
     (whole, subst (Valid (length new.spine) (length new.jobs)) same there)
-
-pub range-impl-Verifier-resolve-children-init {𝓁} : range-impl-Verifier-resolve-children-init-goal {𝓁}
-range-impl-Verifier-resolve-children-init known =
-    (omega, λ walk hashes shallow.
-      let pushed = node-pushed known.args.self.old _ (length known.args.keys.now)
-          (record { branch = true; depth = known.args.depth % 2 ^ 8; span = 0; from_origin = known.args.left; slots = replicate 16 (Slot.Ref known.empty-in-Branch.result) }) walk
-          (blank-sound _ _ known.args.depth 0 known.empty-in-Branch.result
-            (record { branch = true; depth = known.args.depth % 2 ^ 8; span = 0; from_origin = known.args.left; slots = replicate 16 (Slot.Ref known.empty-in-Branch.result) }) (omega shallow) refl refl refl) known.push-in-Branch.ensures.value refl refl refl in
-      (pushed.0, omega (known.len-at-in-Branch.ensures.value, pushed.1)))
-
--- One step of the walk: it goes on from `old` to `new` and comes back with a slot.
-abbrev Stepped : (old new : Verifier) (count : ℕ) (slot : Slot) → Type 0
-Stepped old new count slot = Grown old new count × Valid (length new.spine) (length new.jobs) slot
-
-stepped : (old new new' : Verifier) (count : ℕ) (slot slot' : Slot) → new' ≡ new → slot' ≡ slot → Stepped old new count slot → Stepped old new' count slot'
-stepped old new new' count slot slot' new-is slot-is done =
-    subst (λ v. Stepped old v count slot') (sym new-is) (subst (Stepped old new count) (sym slot-is) done)
-
-pub range-impl-Verifier-resolve-children-preserved {𝓁} : range-impl-Verifier-resolve-children-preserved-goal {𝓁}
-range-impl-Verifier-resolve-children-preserved known =
-    let (few, now) = known.children.invariant in
-    (omega (known.children-test.is, known.index.is), λ walk hashes shallow.
-      let (soFar, inside) = now walk hashes shallow in
-      let count = length known.args.keys.now in
-      let from = known.children.self in
-      let deeper : known.args.depth + 1 ≤ 64 = omega (known.if-depth-ge64.is) in
-      let state = known.after-if-left-in-Branch.self in
-      let slot = known.after-if-left-in-Branch.slot in
-      let step : Stepped from state count slot = elim known.after-if-left-in-Branch.branch [
-          inl way ↦ stepped from from state count _ slot way.self-is way.slot-is (grown-same from from count soFar.walking refl refl refl refl, tt)
-        | inr way ↦ stepped from _ state count _ slot way.self-is way.slot-is (elim way.after-if-right-else-left.branch [
-              inl past ↦ stepped from _ _ count _ _ past.self-is past.slot-is (grown-same from _ count soFar.walking refl refl refl refl, tt)
-            | inr rest ↦ stepped from _ _ count _ _ rest.self-is rest.slot-is (elim rest.after-if-on_left-else-right.branch [
-                  inl along ↦ stepped from _ _ count _ _ along.self-is along.slot-is
-                    (along.resolve-slot-then-on_right.ensures.value soFar.walking (ap length soFar.hashes ∙ hashes) deeper along.in_ok-slot-2.field-0 along.in_ok-slot-2.is)
-                | inr free ↦ stepped from _ _ count _ _ free.self-is free.slot-is
-                    (free.job-slot.ensures.value soFar.walking deeper free.in_ok-slot-3.field-0 free.in_ok-slot-3.is)
-                ])
-            ])
-        ] in
-      let at = known.len-at-in-Branch.result in
-      let before = known.deref_mut-in-Branch.ensures.before in
-      let here : get_elem? state.spine at ≡ Some known.element-value.value = ap (λ l. get_elem? l at) (sym before) ∙ known.element-value.is in
-      let spine = sym known.deref_mut-in-Branch.ensures.after ∙ (known.end-value ∙ ap (λ l. set l at (record { branch = known.element-value.value.branch; depth = known.element-value.value.depth; span = known.element-value.value.span; from_origin = known.element-value.value.from_origin; slots = set known.element-value.value.slots known.children.index known.after-if-left-in-Branch.slot })) before) in
-      let done = node-set state _ count at known.children.index known.element-value.value
-          (record { branch = known.element-value.value.branch; depth = known.element-value.value.depth; span = known.element-value.value.span; from_origin = known.element-value.value.from_origin; slots = set known.element-value.value.slots known.children.index known.after-if-left-in-Branch.slot }) slot step.0.walking here step.1 refl refl refl spine refl refl refl in
-      (grown-trans known.args.self.old state _ count (grown-trans known.args.self.old from state count soFar step.0) done, omega (inside, step.0.nodes, done.nodes)))
-
-any-climb : (least : ℕ) (keys : List Bytes) → Climb least keys → Climb 0 keys
-any-climb least [] up = tt
-any-climb least (key ∷ keys) up = (omega, up.1)
 
 kept : (depth : ℕ) → depth ≤ 64 → depth % 2 ^ 8 ≡ depth
 kept depth small = mod-eq_of_lt (omega small)
@@ -194,7 +146,7 @@ range-impl-Verifier-prepare-hangs-allowed known bad (formed, climb, walk, all) =
 
 pub range-impl-Verifier-prepare-jobs-preserved {𝓁} : range-impl-Verifier-prepare-jobs-preserved-goal {𝓁}
 range-impl-Verifier-prepare-jobs-preserved known =
-    let (few, _, _, _, now) = known.jobs.invariant in
+    let (few, _, _, _, now, hanging) = known.jobs.invariant in
     let leaves = known.args.leaves.now in
     let jobs = known.args.self.old.jobs in
     let at = known.jobs.job in
@@ -207,17 +159,23 @@ range-impl-Verifier-prepare-jobs-preserved known =
           (λ i key found. let fact = known.ranges.leaves-keys-facts.1 i key found in (fact.0, each_byte key fact.1)) (known.forks.ensures.value formed) in
       (known.hangs.ensures.size task.0 ∙ (ap (λ n. n + (known.element-value.value.end - known.element-value.value.first)) size
          ∙ (sym (weight-next jobs at known.element-value.value found) ∙ ap (λ n. weight (take n jobs)) next)),
-       known.hangs.ensures.low (omega (task.1, long, ap length known.as_slice.ensures.value)) (subst Shallow (sym known.as_slice.ensures.value) shallow) task.2 low))
+       known.hangs.ensures.low (omega (task.1, long, ap length known.as_slice.ensures.value)) (subst Shallow (sym known.as_slice.ensures.value) shallow) task.2 low),
+     λ formed climb walk.
+      let (size, low) = now formed climb walk in
+      subst (Hanging known.borrow-forks.new _ jobs) next
+        (hanging-next known.borrow-forks.new known.jobs.self-hang _ jobs at known.element-value.value (hanging formed climb walk) found (walk.placed at known.element-value.value found) size
+          known.hangs.ensures.keeps (λ i above less. known.hangs.ensures.each i above less
+            ∙ ap (λ f. Some (hang f known.element-value.value.first known.element-value.value.end known.element-value.value.depth i)) known.as_slice.ensures.value)))
 
 pub range-impl-Verifier-prepare-finish-allowed {𝓁} : range-impl-Verifier-prepare-finish-allowed-goal {𝓁}
 range-impl-Verifier-prepare-finish-allowed known bad (formed, climb, walk, all) =
-    let (few, _, _, _, now) = known.jobs.invariant in
+    let (few, _, _, _, now, hanging) = known.jobs.invariant in
     let (size, low) = now formed climb walk in
     bad (formed, size ∙ (weight-all known.args.self.old.jobs known.jobs.job (omega (known.jobs-test.is, known.len.ensures.value)) ∙ (walk.total ∙ all)), low)
 
 pub range-impl-Verifier-prepare-returns {𝓁} : range-impl-Verifier-prepare-returns-goal {𝓁}
 range-impl-Verifier-prepare-returns known formed climb walk all =
-    let (few, _, _, _, now) = known.jobs.invariant in
+    let (few, _, _, _, now, hanging) = known.jobs.invariant in
     let leaves = known.args.leaves.now in
     let J = pairs leaves in
     let (size, low) = now formed climb walk in
@@ -246,7 +204,7 @@ range-impl-Verifier-build-nibble-allowed known bad fit =
 
 pub range-impl-Verifier-build-group_end-stop-allowed {𝓁} : range-impl-Verifier-build-group_end-stop-allowed-goal {𝓁}
 range-impl-Verifier-build-group_end-stop-allowed known bad fit =
-    let (low, inside, refs-is, fork-is, _, _, now) = known.groups.invariant in
+    let (low, inside, refs-is, fork-is, _, _, _, _, _, now) = known.groups.invariant in
     let leaves = known.args.leaves.now in
     let size = pairs-length leaves.keys (values leaves) (level leaves fit.formed) in
     bad (known.groups-test.is, omega (fit.inside, fit.forks.0, size, ap length known.as_slice.ensures.value, ap length fork-is))
@@ -262,7 +220,7 @@ range-impl-Verifier-build-add-allowed known bad fit =
 
 pub range-impl-Verifier-build-build-children-allowed {𝓁} : range-impl-Verifier-build-build-children-allowed-goal {𝓁}
 range-impl-Verifier-build-build-children-allowed known bad fit =
-    let (low, inside, refs-is, fork-is, _, _, now) = known.groups.invariant in
+    let (low, inside, refs-is, fork-is, _, _, _, _, _, now) = known.groups.invariant in
     let ahead = known.group_end-stop.ensures.inside known.groups-test.is in
     
     let leaves = known.args.leaves.now in
@@ -353,19 +311,13 @@ pub range-impl-Verifier-verify-build-node-allowed {𝓁} : range-impl-Verifier-v
 range-impl-Verifier-verify-build-node-allowed known bad (formed, few) =
     let leaves = known.args.leaves.now in
     let climb = any-climb _ _ (known.check_order.ensures.sound formed known.in_ok-check_order.is).0 in
-    let (le, size, covered, jobs, spine) = known.hashes.invariant in
+    let (le, size, covered, jobs, spine, _) = known.hashes.invariant in
     let keys-is = ap length known.as_slice.ensures.value in
-    let start : Walking _ (length known.as_slice.result.now) = record {
-        few = omega (few, keys-is);
-        covered = omega covered;
-        total = ap weight jobs ∙ sym covered;
-        tasks = subst (Tasks (length known.as_slice.result.now)) (sym jobs) (λ i job found. absurd (grind only found));
-        edges = subst (Edges _) (sym spine) (λ i node found. absurd (grind only found));
-      } in
+    let start = begun _ (length known.as_slice.result.now) (omega (few, keys-is)) covered jobs spine in
     let top = known.resolve-top.ensures.value start (omega (size, le, known.hashes-test.is, known.len-3.ensures.value)) omega known.in_ok-top.field-0 known.in_ok-top.is in
     let walk : Walking known.borrow-resolve.new (length leaves.keys) = subst (Walking known.borrow-resolve.new) keys-is top.0.walking in
     let (refs, forks, jobs-same, spine-same) = known.prepare.ensures.value formed climb walk (known.if-covered-count.is ∙ known.len-count.ensures.value) in
-    let (at-most, refs-is, fork-is, _, _, tasks) = known.jobs.invariant in
+    let (at-most, refs-is, fork-is, _, _, tasks, _, _, _, _, _) = known.jobs.invariant in
     let task = tasks (subst (Tasks (length leaves.keys)) (sym jobs-same) walk.tasks) known.jobs.job known.element-value.value
         (ap (λ l. get_elem? l known.jobs.job) (sym known.deref-2.ensures.value) ∙ known.element-value.is) in
     bad (record {
@@ -377,17 +329,3 @@ range-impl-Verifier-verify-build-node-allowed known bad (formed, few) =
       refs = ap length refs-is ∙ refs;
       forks = subst (Forks (pairs leaves)) (sym fork-is) forks;
     })
-
-pub range-impl-Verifier-verify-jobs-preserved {𝓁} : range-impl-Verifier-verify-jobs-preserved-goal {𝓁}
-range-impl-Verifier-verify-jobs-preserved known =
-    let (at-most, refs-is, fork-is, spine-is, size, tasks) = known.jobs.invariant in
-    let keeps = known.build-node.ensures.keeps in
-    let at = known.jobs.job in
-    let before = known.deref_mut.ensures.before in
-    let jobs = sym known.deref_mut.ensures.after ∙ (known.end-value ∙ ap (λ l. set l at (record { first = known.element-value-2.value.first; end = known.element-value-2.value.end; depth = known.element-value-2.value.depth; node = known.build-node.result })) (before ∙ keeps.2)) in
-    let long = ap length jobs ∙ length-set known.jobs.self.jobs at (record { first = known.element-value-2.value.first; end = known.element-value-2.value.end; depth = known.element-value-2.value.depth; node = known.build-node.result }) in
-    let here : get_elem? known.jobs.self.jobs at ≡ Some known.element-value-2.value = ap (λ l. get_elem? l at) (sym (before ∙ keeps.2)) ∙ known.element-value-2.is in
-    (omega (known.jobs-test.is, known.len-4.ensures.value, known.job.is, long), keeps.0 ∙ refs-is, keeps.1 ∙ fork-is, keeps.3 ∙ spine-is, long ∙ size,
-     λ all. subst (Tasks (length known.args.leaves.now.keys)) (sym jobs)
-       (tasks-set (length known.args.leaves.now.keys) known.jobs.self.jobs at known.element-value-2.value
-         (record { first = known.element-value-2.value.first; end = known.element-value-2.value.end; depth = known.element-value-2.value.depth; node = known.build-node.result }) (tasks all) here refl refl refl))
