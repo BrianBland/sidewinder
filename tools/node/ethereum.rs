@@ -434,7 +434,7 @@ pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice, pool: Option<&Poo
 
 fn chores(run: &mut CoilRun) -> bool {
     let began = now_ns();
-    let mut busy = run.store.sieve_step(64).unwrap_or_else(|error| halt::stop(&format!("sieve {:?}", error))) > 0;
+    let mut busy = run.store.sieve_step(run.sieve_step).unwrap_or_else(|error| halt::stop(&format!("sieve {:?}", error))) > 0;
     run.sieve_nanos += now_ns() - began;
     if run.relaid.waiting() > 0 {
         relaid_step(run, RELAID_IDLE_SLOTS).unwrap_or_else(|reason| halt::stop(&reason));

@@ -66,8 +66,8 @@ impl Lens {
         StoreRead::new(&self.index, self.accounts, self.small)
     }
 
-    pub(crate) fn rules_out(&self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> bool {
-        self.answering && rules_out(&self.filters, account_key, slot_key)
+    pub(crate) fn rules_out(&self, account_key: &[u8; 32], slot_key: &[u8; 32], home: Option<Segment>) -> bool {
+        self.answering && rules_out(&self.filters, account_key, slot_key, || home.is_none_or(|segment| !self.reader().holds(segment.page_of(slot_key))))
     }
 
     fn note(&self, stripe: usize, find: Find) {
@@ -82,7 +82,7 @@ impl Lens {
             return Glance::Held(account.value);
         }
         let key = keccak::keccak256_20(address);
-        let (value, locator) = if self.rules_out(&ACCOUNTS, &key) {
+        let (value, locator) = if self.rules_out(&ACCOUNTS, &key, Some(self.accounts)) {
             (None, Locator::none())
         } else {
             match self.reader().account(&key) {
@@ -105,7 +105,7 @@ impl Lens {
             None => (keccak::keccak256_20(address), None),
         };
         let slot_key = keccak::keccak256_32(slot);
-        let sieved = self.rules_out(&account_key, &slot_key);
+        let sieved = self.rules_out(&account_key, &slot_key, locator.and_then(|locator| locator.extent_segment()));
         let value = if sieved {
             U256::ZERO
         } else {

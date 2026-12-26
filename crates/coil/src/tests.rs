@@ -1648,6 +1648,12 @@ fn poke_absent_account(store: &mut Store, address: &[u8; 20]) -> bool {
     found.is_none()
 }
 
+fn sift(store: &mut Store, pages: u64) -> usize {
+    let scans = store.sieve_plan(pages).unwrap();
+    let scans = crate::sieve::scan_all(scans, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    store.sieve_settle(scans).unwrap()
+}
+
 fn sieve_value(value: u64) -> U256 {
     if value >= 1 << 40 { U256([value, value, value, value]) } else { U256::from_u64(value) }
 }
@@ -1703,20 +1709,20 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     }
     assert!(deferred);
     store.prefetch_poll(true).unwrap();
-    assert!(store.sieve_step(7).unwrap() > 0);
+    assert_eq!(sift(&mut store, 7), 7);
     assert!(store.sieve_stats().built == 0);
     let middle: Vec<(u64, u64)> = (0..4500u64).map(|index| (index * 3 + 1, 9_000 + index)).collect();
     sieve_commit(&mut store, 2, &address, &mut rng, middle.as_slice(), &mut model);
     let mut steps = 0u32;
     while store.sieve_stats().built == 0 {
-        store.sieve_step(7).unwrap();
+        sift(&mut store, 7);
         steps += 1;
         assert!(steps < 10_000);
     }
-    assert!(store.sieve_stats().restarts >= 1);
+    while sift(&mut store, 7) > 0 {}
     let answered = store.sieve_stats().answered;
     sieve_check(&mut store, &address, &model, 14_000);
-    assert!(store.sieve_stats().answered > answered + 1000);
+    assert!(store.sieve_stats().answered > answered + 1000, "{} {:?}", answered, store.sieve_stats());
     let late: Vec<(u64, u64)> = (0..300u64).map(|index| (index * 13 + 3, 20_000 + index)).collect();
     sieve_commit(&mut store, 3, &address, &mut rng, late.as_slice(), &mut model);
     sieve_check(&mut store, &address, &model, 14_000);
@@ -1747,7 +1753,7 @@ fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
     let built = store.sieve_stats().built;
     let mut steps = 0u32;
     while store.sieve_stats().built == built {
-        store.sieve_step(5).unwrap();
+        sift(&mut store, 5);
         steps += 1;
         assert!(steps < 10_000);
     }
@@ -1777,7 +1783,7 @@ fn sieved_account(prefix: &[u8], slots: u64) -> (Store, [u8; 20], BTreeMap<u64, 
     }
     store.prefetch_poll(true).unwrap();
     while store.sieve_stats().built == 0 {
-        store.sieve_step(16).unwrap();
+        sift(&mut store, 16);
     }
     (store, address, model, rng)
 }
@@ -1820,7 +1826,7 @@ fn a_filter_full_of_deleted_slots_is_built_anew() {
     }
     let before = store.sieve_stats();
     let mut steps = 0u32;
-    while store.sieve_step(1).unwrap() > 0 {
+    while sift(&mut store, 1) > 0 {
         steps += 1;
         assert!(steps < 10_000);
     }
@@ -1872,11 +1878,11 @@ fn absent_accounts_are_answered_without_reading_until_they_exist() {
     }
     store.prefetch_poll(true).unwrap();
     while store.sieve_stats().built == 0 {
-        store.sieve_step(1).unwrap();
+        sift(&mut store, 1);
     }
     for number in 2..40u64 {
         commit(&mut store, number, number * 1500, (number + 1) * 1500, number * 7, &mut model);
-        store.sieve_step(1).unwrap();
+        sift(&mut store, 1);
         let answered = store.sieve_stats().answered;
         for index in (number * 1500 - 600)..(number * 1500 + 2400) {
             assert_eq!(store.account(&address(index)).unwrap(), model.get(&index).copied(), "{}", index);
@@ -3223,14 +3229,14 @@ fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
 
 #[test]
 fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
-    use crate::sieve::{Build, Filter, Sieve};
+    use crate::sieve::{Filter, Sieve};
     let mut sieve = Sieve::new(1 << 20, 3);
     let account = |tag: u8| [tag; 32];
-    assert_eq!(sieve.hottest(), None);
+    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
     for _ in 0..2 {
         sieve.warm(&account(1));
     }
-    assert_eq!(sieve.hottest(), None);
+    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
     sieve.warm(&account(1));
     for _ in 0..4 {
         sieve.warm(&account(3));
@@ -3238,53 +3244,153 @@ fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
     for _ in 0..5 {
         sieve.warm(&account(2));
     }
-    assert_eq!(sieve.hottest(), Some(account(2)));
+    assert_eq!(sieve.queue(), [account(2), account(3), account(1)]);
     sieve.forget(&account(2));
-    assert_eq!(sieve.hottest(), Some(account(3)));
-    sieve.install(Build { account: account(3), base: 0, size: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(64) });
+    assert_eq!(sieve.queue(), [account(3), account(1)]);
+    sieve.install(account(3), Filter::of_bytes(64));
     sieve.warm(&account(3));
-    assert_eq!(sieve.hottest(), Some(account(1)));
+    assert_eq!(sieve.queue(), [account(1)]);
+    sieve.scan(&account(1));
+    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
+    sieve.scanned(&account(1));
+    assert_eq!(sieve.queue(), [account(1)]);
     sieve.forget(&account(1));
-    assert_eq!(sieve.hottest(), None);
     for _ in 0..2 {
         sieve.warm(&account(2));
     }
-    assert_eq!(sieve.hottest(), None);
+    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
     sieve.warm(&account(2));
-    assert_eq!(sieve.hottest(), Some(account(2)));
-    let before = sieve.pages_due(1);
-    assert!(before > 1 && sieve.pages_due(1) < before);
-    while sieve.pages_due(1) > 1 {}
-    assert_eq!(sieve.pages_due(5), 5);
+    assert_eq!(sieve.queue(), [account(2)]);
 }
 
 #[test]
-fn a_filter_over_the_budget_is_refused_once_until_room_is_made() {
-    use crate::sieve::{Build, Filter, Sieve};
-    for keys in [0u64, 1, 21, 22, 64, 100_000] {
-        assert_eq!(Filter::bytes_for(keys), Filter::with_capacity(keys).bytes());
+fn a_filter_grows_with_its_keys_and_takes_more_bits_for_each_while_it_is_small() {
+    let sieve = crate::sieve::Sieve::new(1 << 20, 1);
+    let mut before = 0usize;
+    for keys in (0..2_000_000u64).step_by(997) {
+        let bytes = sieve.bytes_for(keys);
+        assert!(bytes >= before && bytes % 32 == 0 && bytes as u64 >= keys && bytes as u64 <= (keys * 12).div_ceil(256).max(1) * 32, "{} {}", keys, bytes);
+        assert!(keys > (1 << 14) * 2 / 3 || bytes as u64 * 8 >= keys * 12);
+        before = bytes;
     }
-    let mut sieve = Sieve::new(4096, 2);
-    let (built, large) = ([1u8; 32], [2u8; 32]);
-    let filter = |keys| Build { account: built, base: 0, size: 0, bucket: 0, overflow: Vec::new(), filter: Filter::with_capacity(keys) };
-    let busy = |sieve: &mut Sieve| {
-        for _ in 0..10 {
-            sieve.warm(&large);
+    assert_eq!(before, sieve.bytes_for(1_999_982));
+    assert_eq!(crate::sieve::Filter::of_bytes(before).bytes(), before);
+}
+
+fn sieve_with(budget: usize, filters: &[(u8, u32, usize)]) -> crate::sieve::Sieve {
+    let mut sieve = crate::sieve::Sieve::new(budget, 2);
+    for (tag, reads, bytes) in filters {
+        for _ in 0..*reads {
+            sieve.warm(&[*tag; 32]);
         }
-        sieve.hottest()
-    };
-    sieve.install(filter(2000));
-    assert_eq!(busy(&mut sieve), Some(large));
-    assert!(!sieve.fits(&large, Filter::bytes_for(1000)));
+        sieve.install([*tag; 32], crate::sieve::Filter::of_bytes(*bytes));
+    }
+    sieve
+}
+
+#[test]
+fn a_filter_takes_the_place_of_others_only_when_it_spares_twice_as_many_reads() {
+    let (rich, fair, poor, new) = ([1u8; 32], [2u8; 32], [3u8; 32], [9u8; 32]);
+    let holders = [(1u8, 1600u32, 2048usize), (2, 160, 1024), (3, 16, 1024)];
+    assert_eq!(sieve_with(4096, &holders).largest(2), [(rich, 2048, 1600), (fair, 1024, 160)]);
+    for (reads, bytes, left) in [
+        (31u32, 1024usize, None),
+        (32, 1024, Some(vec![rich, fair])),
+        (351, 2048, None),
+        (352, 2048, Some(vec![rich])),
+        (3551, 3072, None),
+        (3552, 3072, Some(vec![fair])),
+        (3551, 4096, None),
+        (3552, 4096, Some(vec![])),
+        (100_000, 4128, None),
+    ] {
+        let mut sieve = sieve_with(4096, &holders);
+        for _ in 0..reads.min(60_000) {
+            sieve.warm(&new);
+        }
+        assert_eq!(sieve.admits(&new, bytes), left.is_some(), "{} {}", reads, bytes);
+        let kept: Vec<[u8; 32]> = [rich, fair, poor].into_iter().filter(|account| sieve.follows(account)).collect();
+        assert_eq!(kept, left.unwrap_or(vec![rich, fair, poor]), "{} {}", reads, bytes);
+        assert_eq!(sieve.stats.evicted as usize, 3 - kept.len());
+    }
+}
+
+#[test]
+fn a_refused_filter_is_tried_again_when_room_is_made_or_the_counts_were_halved() {
+    let (built, large) = ([1u8; 32], [2u8; 32]);
+    let mut sieve = sieve_with(4096, &[(1, 160, 3072)]);
+    for _ in 0..200 {
+        sieve.warm(&large);
+    }
+    assert_eq!(sieve.queue(), [large]);
+    assert!(!sieve.admits(&large, 2048));
     sieve.refuse(&large);
-    assert_eq!(busy(&mut sieve), None);
-    sieve.install(filter(500));
-    assert_eq!(busy(&mut sieve), Some(large));
-    assert!(sieve.fits(&large, Filter::bytes_for(1000)));
+    sieve.warm(&large);
+    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
+    sieve.install(built, crate::sieve::Filter::of_bytes(2048));
+    assert_eq!(sieve.queue(), [large]);
+    assert!(sieve.admits(&large, 2048) && sieve.follows(&built));
+    assert!(!sieve.admits(&large, 3072));
     sieve.refuse(&large);
-    sieve.drop_account(&built);
-    assert_eq!(busy(&mut sieve), Some(large));
-    assert_eq!(sieve.stats.refused, 2);
+    let mut others = 0u32;
+    while sieve.queue().is_empty() {
+        for tag in 0..200u32 {
+            let mut account = [7u8; 32];
+            account[..4].copy_from_slice(&(others + tag).to_be_bytes());
+            sieve.warm(&account);
+        }
+        others += 200;
+        assert!(others < 70_000);
+    }
+    assert!(others > 60_000 && sieve.queue() == [large]);
+    assert!(!sieve.admits(&large, 3072));
+    for _ in 0..60 {
+        sieve.warm(&large);
+    }
+    assert!(sieve.admits(&large, 3072) && !sieve.follows(&built));
+}
+
+#[test]
+fn only_reads_a_filter_really_spares_count_for_it() {
+    let prefix = fresh_prefix();
+    let (mut store, address, _, _) = sieved_account(prefix.as_slice(), 4000);
+    let mut config = small_config();
+    (config.pool_pages, config.hot_slot_sets, config.sieve_bytes, config.sieve_heat) = (1024, 1, 1 << 20, 1);
+    let mut spared = Vec::new();
+    for lent in [false, true, false, true] {
+        let resident = spared.len() >= 2;
+        assert_eq!(store.save_sieve().unwrap(), 1);
+        drop(store);
+        store = Store::open(prefix.as_slice(), config).unwrap();
+        let image = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
+        let before = image.filters[0].1.spared();
+        assert_eq!(store.restore_sieve(image), 1);
+        for index in 0..4000u64 {
+            if resident {
+                store.storage(&address, &sieve_slot(index * 2)).unwrap();
+            }
+        }
+        let asked = (4000..12_000u64).map(|index| sieve_slot(index * 2 + 1));
+        store.account(&address).unwrap();
+        if lent {
+            let lens = store.lend().unwrap();
+            for slot in asked {
+                lens.slot(0, &address, &slot);
+            }
+            drop(lens);
+            store.recall().unwrap();
+        } else {
+            for slot in asked {
+                assert_eq!(store.storage(&address, &slot).unwrap(), U256::ZERO);
+            }
+        }
+        store.save_sieve().unwrap();
+        let image = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
+        spared.push(image.filters[0].1.spared() - before);
+    }
+    assert!(spared[0] > 4000 && spared[1] > 4000 && spared[2] == 0 && spared[3] == 0, "{:?}", spared);
+    drop(store);
+    remove_files(prefix.as_slice());
 }
 
 #[test]
@@ -3567,7 +3673,7 @@ fn sieve_build_all(store: &mut Store, addresses: &[[u8; 20]], span: u64) {
     }
     let mut steps = 0u32;
     while store.sieve_stats().built < addresses.len() as u64 {
-        store.sieve_step(7).unwrap();
+        sift(store, 7);
         steps += 1;
         assert!(steps < 20_000);
     }
@@ -5178,7 +5284,7 @@ fn slots_and_accounts_written_by_four_threads_pass_the_filters() {
             }
             store.prefetch_poll(true).unwrap();
         }
-        store.sieve_step(1 + rng.below(4) as usize).unwrap();
+        store.sieve_step(1 + rng.below(4)).unwrap();
     }
     assert!(store.sieve_stats().built >= 2, "{:?}", store.sieve_stats());
     drop(store);
@@ -5384,7 +5490,7 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
         dirty.set_slot(&address, &sieve_slot(6001), U256::ONE);
         model.insert(6001, 1);
         store.commit(&block_info(3), &mut dirty).unwrap();
-        store.sieve_backfill().unwrap();
+        store.sieve_step(1 << 20).unwrap();
         assert_eq!(store.sieve_stats().built, 0);
         if wipe {
             let erase: Vec<_> = model.keys().map(|i| (*i, 0)).collect();
@@ -5396,19 +5502,19 @@ fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_
             sieve_commit(&mut store, 4, &address, &mut rng, &fresh, &mut model);
         }
         for _ in 0..5000 {
-            store.sieve_backfill().unwrap();
-            if store.sieve_stats().worker_pages > 0 {
+            store.sieve_step(1 << 20).unwrap();
+            if store.sieve_stats().pages > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let stats = store.sieve_stats();
-        assert!(stats.worker_pages > 0);
+        assert!(stats.pages > 0);
         if wipe {
             assert_eq!(stats.filters, 0);
         } else {
             assert_eq!(stats.filters, 1);
-            assert!(stats.pages >= stats.worker_pages && stats.worker_pages >= 32);
+            assert!(stats.pages >= 32);
         }
         sieve_check(&mut store, &address, &model, 7000);
         if !wipe {
@@ -5464,8 +5570,9 @@ fn a_scan_read_late_holds_every_slot_of_extents_that_grew_meanwhile() {
         for holder in holders.iter() {
             store.missed_slot(holder);
         }
-        let scans = store.sieve_plan().unwrap();
-        assert!(scans.len() >= 4);
+        let pages = if round % 3 == 0 { 1 << 20 } else { 1 + rng.below(60) };
+        let scans = store.sieve_plan(pages).unwrap();
+        assert!(!scans.is_empty() && (scans.len() >= 4 || round % 3 != 0));
         let front = store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0;
         for turn in 0..round % 5 * 4 {
             write(&mut store, &mut rng, &mut models, 60 << (round % 6), if round % 2 == 0 { 40 } else { 0 });
@@ -5479,15 +5586,23 @@ fn a_scan_read_late_holds_every_slot_of_extents_that_grew_meanwhile() {
         let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
         late[2] += scans.iter().map(|scan| scan.again.len() as u64).sum::<u64>();
         assert!(store.sieve_settle(scans).unwrap() > 0);
-        assert!(store.sieve_stats().filters >= 3, "{:?}", store.sieve_stats());
+        assert!(store.sieve_stats().filters >= 3 || round % 3 != 0, "{:?}", store.sieve_stats());
         write(&mut store, &mut rng, &mut models, 50, 0);
+        for turn in 0..40 {
+            if sift(&mut store, pages) == 0 {
+                break;
+            }
+            if turn % 4 == 0 {
+                write(&mut store, &mut rng, &mut models, 60, 20);
+            }
+        }
         for (holder, model) in holders.iter().zip(models.iter()) {
             for (slot, value) in model.iter() {
                 assert_eq!(store.storage(holder, &sieve_slot(*slot)).unwrap(), *value, "slot {} in round {}", slot, round);
             }
         }
         loop {
-            let scans = store.sieve_plan().unwrap();
+            let scans = store.sieve_plan(1 << 20).unwrap();
             if scans.is_empty() {
                 break;
             }
@@ -5521,7 +5636,7 @@ fn a_scan_that_was_stopped_or_whose_extent_was_laid_anew_leaves_no_filter() {
         let first: Vec<(u64, u64)> = (0..900u64).map(|slot| (slot * 2, slot + 1)).collect();
         sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
         store.missed_slot(&address);
-        let scans = store.sieve_plan().unwrap();
+        let scans = store.sieve_plan(1 << 20).unwrap();
         assert_eq!(scans.len(), 1);
         if !stopped {
             let rebuilds = store.stats().rebuilds;
@@ -5536,75 +5651,6 @@ fn a_scan_that_was_stopped_or_whose_extent_was_laid_anew_leaves_no_filter() {
         drop(store);
         remove_files(&path);
     }
-}
-
-#[test]
-fn a_half_built_filter_goes_on_after_a_restart_where_it_stopped() {
-    let prefix = fresh_prefix();
-    let mut config = small_config();
-    config.pool_pages = 1024;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let address = [0x34u8; 20];
-    let mut rng = Rng(0x5a80);
-    let mut model = BTreeMap::new();
-    let mut store = Store::create(&prefix, config).unwrap();
-    let writes: Vec<_> = (0..5000u64).map(|slot| (slot * 4, slot + 7)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, &writes, &mut model);
-    drop(store);
-    let ask = |store: &mut Store| {
-        let mut probe = 1u64;
-        while !poke_absent_slot(store, &address, &sieve_slot(probe)) {
-            probe += 2;
-        }
-        store.prefetch_poll(true).unwrap();
-    };
-    let mut store = Store::open(&prefix, config).unwrap();
-    ask(&mut store);
-    while store.sieve_stats().built == 0 {
-        store.sieve_step(7).unwrap();
-    }
-    let whole = store.sieve_stats().pages;
-    drop(store);
-    for steps in [1, 2] {
-        let mut store = Store::open(&prefix, config).unwrap();
-        ask(&mut store);
-        for _ in 0..steps {
-            store.sieve_step(7).unwrap();
-        }
-        assert_eq!(store.save_sieve().unwrap(), 0);
-        let before = store.sieve_stats();
-        assert!(before.built == 0 && before.pages >= 7);
-        drop(store);
-        let name = crate::io::path(prefix.as_slice(), b".sieve");
-        let name = std::str::from_utf8(&name[..name.len() - 1]).unwrap().to_string();
-        let saved = std::fs::read(&name).unwrap();
-        for at in [64 + 32, 64 + 39, 64 + 48, 64 + 48 + 16] {
-            let mut damaged = saved.clone();
-            damaged[at] ^= 0x01;
-            std::fs::write(&name, &damaged).unwrap();
-            assert!(crate::sieve::read_image(&prefix).unwrap().is_none());
-        }
-        std::fs::write(&name, &saved).unwrap();
-        let mut store = Store::open(&prefix, config).unwrap();
-        let image = crate::sieve::read_image(&prefix).unwrap().unwrap();
-        assert!(image.filters.is_empty());
-        assert!(image.begun.as_ref().is_some_and(|build| build.reached() > 0));
-        assert_eq!(store.restore_sieve(image), 0);
-        let mut steps = 0;
-        while store.sieve_stats().built == 0 {
-            store.sieve_step(7).unwrap();
-            steps += 1;
-            assert!(steps < 1000);
-        }
-        let after = store.sieve_stats();
-        assert!(after.restarts == 0 && after.pages < whole && before.pages + after.pages >= whole);
-        sieve_check(&mut store, &address, &model, 21_000);
-        assert!(store.sieve_stats().answered > 14_000);
-        drop(store);
-    }
-    remove_files(&prefix);
 }
 
 #[test]

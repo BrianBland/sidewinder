@@ -1977,7 +1977,7 @@ fn main() {
     let mut value_mb: usize = 256;
     let mut jit: u16 = 0;
     let mut jit_mb: usize = 512;
-    let mut sieve_step: usize = 16;
+    let mut sieve_step: u64 = 4096;
     let mut scrub_pages: u64 = 0;
     let mut scrub_alternate: u64 = 0;
     let mut fetch_ahead: u64 = 16384;
@@ -2751,7 +2751,7 @@ fn main() {
         if pending.is_empty() {
             if let Some(run) = coil_run.as_mut() {
                 let sieve_began = now_ns();
-                sieved = run.store.sieve_step(64).expect("sieve step");
+                sieved = run.store.sieve_step(run.sieve_step).expect("sieve step");
                 run.sieve_nanos += now_ns() - sieve_began;
                 if run.relaid.waiting() > 0 {
                     if let Err(reason) = relaid_step(run, RELAID_IDLE_SLOTS) {

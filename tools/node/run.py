@@ -280,7 +280,7 @@ def arguments():
     parser.add_argument("--scouts", type=int)
     parser.add_argument("--outriders", type=int)
     parser.add_argument("--capture-changes", default="")
-    parser.add_argument("--sieve-step", type=int, default=16)
+    parser.add_argument("--sieve-step", type=int, default=4096)
     parser.add_argument("--sieve-toggle-s", type=int, default=0)
     parser.add_argument("--parallel-toggle-s", type=int, default=0)
     parser.add_argument("--patience", type=int, default=0)

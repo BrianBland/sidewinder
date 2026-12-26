@@ -56,6 +56,10 @@ impl Locator {
         }
     }
 
+    pub fn extent_segment(&self) -> Option<Segment> {
+        (self.kind == LOCATOR_EXTENT).then(|| self.segment())
+    }
+
     #[inline(always)]
     pub fn segment(&self) -> Segment {
         Segment {

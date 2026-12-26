@@ -489,7 +489,7 @@ fn run(options: &Options) -> u64 {
             history.remove(0);
         }
         if options.sieve && rng.below(100) < [0, 5, 50][(options.seed % 3) as usize] {
-            if rng.below(2) == 0 { store.sieve_backfill() } else { store.sieve_step(1 + rng.below(32) as usize) }.unwrap();
+            store.sieve_step(if rng.below(2) == 0 { coil::sieve::SCAN_PAGES } else { 1 + rng.below(32) }).unwrap();
         }
         if options.scrub && scrub.step(&mut store, &accounts, &slots) > 0 {
             failures += 1;

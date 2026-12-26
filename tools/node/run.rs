@@ -192,7 +192,7 @@ pub struct CoilRun {
     pub warm_at: usize,
     pub warm_began: u64,
     pub miss_mix: HashMap<Address, [u64; 4]>,
-    pub sieve_step: usize,
+    pub sieve_step: u64,
     pub sieve_nanos: u64,
     pub sieve_toggle_s: u64,
     pub root_hints: u64,
@@ -504,12 +504,12 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
     roots.merge_pages(MERGE_BREATH);
     store.hold_extents(EXTENTS_ROUND);
     let (sieve_image, sieve_read_ms) = sieve_image;
-    let sieve_found = sieve_image.as_ref().map(|image| (image.filters.len(), image.bytes(), image.begun.as_ref().map_or(0, |build| build.reached()))).unwrap_or((0, 0, 0));
+    let sieve_found = sieve_image.as_ref().map(|image| (image.filters.len(), image.bytes())).unwrap_or((0, 0));
     let sieve_restored = match sieve_image {
         Some(image) => store.restore_sieve(image),
         None => 0,
     };
-    println!("I\tsieve_restore\tfound={}\tbytes={}\trestored={}\tms={}\tbegun_at={}", sieve_found.0, sieve_found.1, sieve_restored, sieve_read_ms, sieve_found.2);
+    println!("I\tsieve_restore\tfound={}\tbytes={}\trestored={}\tms={}", sieve_found.0, sieve_found.1, sieve_restored, sieve_read_ms);
     let split = store.open_nanos();
     println!("I\topen_split\tcode_ms={}\tpool_ms={}\tlayer_ms={}\treplay_ms={}\tfell_back={}", split[0] / 1_000_000, split[1] / 1_000_000, split[2] / 1_000_000, split[3] / 1_000_000, store.fell_back() as u8);
     let loaded = now_ns();
@@ -590,7 +590,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         warm_at: 0,
         warm_began: now_ns(),
         miss_mix: HashMap::default(),
-        sieve_step: 16,
+        sieve_step: 4096,
         sieve_nanos: 0,
         sieve_toggle_s: 0,
         root_hints: 1,
@@ -1080,7 +1080,9 @@ pub fn print_run_stats(run: &CoilRun) {
         }
     }
     let sieve = run.store.sieve_stats();
-    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} refused={} restarts={} pages={} worker_pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.refused, sieve.restarts, sieve.pages, sieve.worker_pages, run.sieve_nanos / 1_000_000);
+    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} refused={} evicted={} pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.refused, sieve.evicted, sieve.pages, run.sieve_nanos / 1_000_000);
+    let largest = run.store.largest_filters(12);
+    println!("F\tsieve_largest\t{}", largest.iter().map(|(account, bytes, spared)| format!("{}:{}:{}", hex(&account[..8]), bytes, spared)).collect::<Vec<String>>().join(" "));
     println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
     ranked.sort_by(|left, right| (right.1[2] + right.1[3]).cmp(&(left.1[2] + left.1[3])));
     for (address, counts) in ranked.iter().take(25) {
@@ -1381,12 +1383,8 @@ pub fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: 
     metrics::committed(header, [run.phase[0], run.phase[1], run.phase[2]], matched.prebuilt, &run.store.stats());
     remember(run, header, *hash);
     let sieve_began = now_ns();
-    let sieved = if !earlier.is_empty() && run.sieve_step > 0 {
-        run.store.sieve_backfill()
-    } else {
-        run.store.sieve_step(run.sieve_step)
-    };
-    if let Err(error) = sieved {
+    let pages = if !earlier.is_empty() && run.sieve_step > 0 { coil::sieve::SCAN_PAGES } else { run.sieve_step };
+    if let Err(error) = run.store.sieve_step(pages) {
         return Err(Stop::Node(format!("sieve {:?}", error)));
     }
     run.sieve_nanos += now_ns() - sieve_began;
