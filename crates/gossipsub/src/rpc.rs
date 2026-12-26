@@ -11,7 +11,7 @@ pub enum RpcError {
     Malformed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MessageId {
     length: u8,
     bytes: [u8; MAX_MESSAGE_ID_BYTES],
@@ -80,6 +80,7 @@ pub struct RpcView {
     pub graft: Vec<Span>,
     pub prune: Vec<PruneView>,
     pub idontwant_ids: usize,
+    pub idontwant: Vec<Span>,
 }
 
 fn next_field(reader: &mut Reader<'_>) -> Result<Option<protobuf::Field>, RpcError> {
@@ -217,8 +218,7 @@ fn decode_control(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), Rp
         } else if field.number == 4 {
             decode_prune(input, field.span, view)?;
         } else if field.number == 5 {
-            let mut ignored = Vec::new();
-            view.idontwant_ids += decode_id_list(input, field.span, &mut ignored)?;
+            view.idontwant_ids += decode_id_list(input, field.span, &mut view.idontwant)?;
         }
     }
     Ok(())
@@ -234,6 +234,7 @@ pub fn decode_rpc(input: &[u8]) -> Result<RpcView, RpcError> {
         graft: Vec::new(),
         prune: Vec::new(),
         idontwant_ids: 0,
+        idontwant: Vec::new(),
     };
     let mut reader = Reader::new(input);
     while let Some(field) = next_field(&mut reader)? {
@@ -309,6 +310,17 @@ impl RpcBuilder {
             inner += protobuf::bytes_field_len(1, ids[index].as_bytes().len());
         }
         put_message_header(&mut self.control, 2, inner);
+        for index in 0..ids.len() {
+            put_bytes_field(&mut self.control, 1, ids[index].as_bytes());
+        }
+    }
+
+    pub fn add_idontwant(&mut self, ids: &[MessageId]) {
+        let mut inner = 0;
+        for index in 0..ids.len() {
+            inner += protobuf::bytes_field_len(1, ids[index].as_bytes().len());
+        }
+        put_message_header(&mut self.control, 5, inner);
         for index in 0..ids.len() {
             put_bytes_field(&mut self.control, 1, ids[index].as_bytes());
         }

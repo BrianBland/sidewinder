@@ -196,6 +196,7 @@ fn network(last: Fork) -> Network {
         genesis_validators_root: CHAIN_GENESIS,
         forks,
         blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }],
+        attester_slashings_disabled_epoch: u64::MAX,
     }
 }
 

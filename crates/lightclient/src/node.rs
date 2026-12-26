@@ -5,7 +5,6 @@ use beacon::columns::Assembler;
 use beacon::columns::ColumnFault;
 use beacon::config::Fork;
 use beacon::config::Network;
-use beacon::custody;
 use beacon::execution;
 use beacon::follow::Confirmed;
 use beacon::follow::Contradiction;
@@ -30,6 +29,11 @@ use beacon::types::BODY_SYNC_AGGREGATE;
 use beacon::types::COLUMNS;
 use beacon::votes;
 use beacon::votes::Votes;
+use beaconwire::asks::Ask;
+use beaconwire::asks::Asks;
+use beaconwire::friends::Friends;
+use beaconwire::topics::Topics;
+use beaconwire::topics::SLOTS_AHEAD;
 use clnet::connection::ConnEvent;
 use clnet::record::BeaconChain;
 use clnet::record::Chain;
@@ -40,7 +44,6 @@ use clnet::swarm::Now;
 use clnet::swarm::Swarm;
 use discv5::Enr;
 use gossipsub::Validation;
-use multiaddr::PeerId;
 
 use crate::blobs::BlobFault;
 use crate::blobs::Helper;
@@ -120,13 +123,6 @@ enum TopicKind {
     Single,
 }
 
-struct Topic {
-    name: Vec<u8>,
-    fork: Fork,
-    kind: TopicKind,
-    digest: [u8; 4],
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Purpose {
     Status,
@@ -140,30 +136,9 @@ enum Purpose {
     Goodbye,
 }
 
-struct Ask {
-    conn: u64,
-    stream: u32,
-    purpose: Purpose,
-    reading: Reading,
-    started_ms: u64,
-    answers: u64,
-}
-
-struct Friend {
-    conn: u64,
-    ip: [u8; 4],
-    status: Option<Status>,
-    status_ms: u64,
-    metadata_asked: bool,
-    custody: u64,
-    node_id: Option<[u8; 32]>,
-    columns: Vec<u64>,
+struct Light {
     refuses_light: bool,
-    agent: Vec<u8>,
-    strikes: u32,
     speed_ms: u64,
-    window_ms: u64,
-    window_count: u32,
 }
 
 struct KnownBlock {
@@ -203,9 +178,9 @@ pub struct LightClient {
     assembler: Option<Assembler>,
     outside: bool,
     parts: Vec<Parts>,
-    friends: Vec<Friend>,
-    asks: Vec<Ask>,
-    topics: Vec<Topic>,
+    friends: Friends<Light>,
+    asks: Asks<Purpose>,
+    topics: Topics<TopicKind>,
     known: Vec<KnownBlock>,
     seen_payloads: Vec<(u64, [u8; 32])>,
     roll: Option<Roll>,
@@ -244,13 +219,8 @@ fn chain_of(network: &Network, epoch: u64) -> Chain {
         fork_id: network.fork_id_at(epoch).encode(),
         next_digest: network.next_digest_at(epoch),
         custody: 0,
+        attnets: [0; 8],
     })
-}
-
-fn node_id_of(peer: &PeerId) -> Option<[u8; 32]> {
-    let key = peer.secp256k1_key()?;
-    let point = secp256k1::decompress_pubkey(&key)?;
-    Some(keccak::keccak256(point.as_slice()))
 }
 
 fn is_lie(fault: Fault) -> bool {
@@ -293,6 +263,7 @@ impl LightClient {
             trace_rpc: false,
             advertise_tcp_port: None,
             served: &wire::SERVED,
+            most_gossip_backlog: clnet::connection::MAX_BACKLOG_BYTES,
             heavy_first: true,
             least_per_sync_net: LEAST_PER_SYNC_NET,
         };
@@ -314,9 +285,9 @@ impl LightClient {
             assembler: None,
             outside: false,
             parts: Vec::new(),
-            friends: Vec::new(),
-            asks: Vec::new(),
-            topics: Vec::new(),
+            friends: Friends::new(MAX_STRIKES, MAX_INBOUND_PER_WINDOW, INBOUND_WINDOW_MS),
+            asks: Asks::new(),
+            topics: Topics::new(),
             known: Vec::new(),
             seen_payloads: Vec::new(),
             roll: None,
@@ -364,14 +335,14 @@ impl LightClient {
     }
 
     pub fn friend_count(&self) -> usize {
-        self.friends.len()
+        self.friends.list.len()
     }
 
     pub fn heavy_count(&self) -> usize {
         let mut count: usize = 0;
         let mut index: usize = 0;
-        while index < self.friends.len() {
-            if self.friends[index].columns.len() >= columns::NEEDED {
+        while index < self.friends.list.len() {
+            if self.friends.list[index].columns.len() >= columns::NEEDED {
                 count += 1;
             }
             index += 1;
@@ -383,9 +354,9 @@ impl LightClient {
         let mut records: Vec<Enr> = Vec::new();
         for heavy in [true, false] {
             let mut index: usize = 0;
-            while index < self.friends.len() {
-                if (self.friends[index].columns.len() >= columns::NEEDED) == heavy {
-                    match self.swarm.record_of(self.friends[index].conn) {
+            while index < self.friends.list.len() {
+                if (self.friends.list[index].columns.len() >= columns::NEEDED) == heavy {
+                    match self.swarm.record_of(self.friends.list[index].conn) {
                         Some(record) => records.push(record.clone()),
                         None => {}
                     }
@@ -446,61 +417,24 @@ impl LightClient {
             if kind == TopicKind::Payload && (!self.payloads || !fork.at_least(Fork::Gloas)) {
                 continue;
             }
-            let full = wire::topic(digest, name);
-            if self.topic_of(full.as_slice()).is_none() {
-                self.swarm.subscribe(full.as_slice(), now.mono_ms);
-                self.topics.push(Topic { name: full, fork: fork, kind: kind, digest: digest });
-            }
+            self.topics.join(&mut self.swarm, digest, fork, name, kind, now.mono_ms);
         }
-    }
-
-    fn topic_of(&self, name: &[u8]) -> Option<usize> {
-        let mut index: usize = 0;
-        while index < self.topics.len() {
-            if same_bytes(self.topics[index].name.as_slice(), name) {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
     }
 
     fn follow_forks(&mut self, now: Now) {
         let slot = self.slot(now);
         let epoch = self.network.epoch_of(slot);
-        self.follow_topics(self.network.epoch_of(slot + 8), now);
+        self.follow_topics(self.network.epoch_of(slot + SLOTS_AHEAD), now);
         let digest = self.network.digest_at(epoch);
         if !same_bytes(digest.as_slice(), self.digest.as_slice()) {
             self.digest = digest;
             self.swarm.set_chain(chain_of(&self.network, epoch));
         }
-        if epoch < 2 {
-            return;
-        }
-        let old = self.network.digest_at(epoch - 2);
-        let mut index: usize = 0;
-        while index < self.topics.len() {
-            let topic = &self.topics[index];
-            let current = same_bytes(topic.digest.as_slice(), digest.as_slice());
-            let next = same_bytes(topic.digest.as_slice(), self.network.digest_at(epoch + 1).as_slice());
-            if current || next || same_bytes(topic.digest.as_slice(), old.as_slice()) {
-                index += 1;
-            } else {
-                let gone = self.topics.swap_remove(index);
-                self.swarm.unsubscribe(gone.name.as_slice(), now.mono_ms);
-            }
-        }
+        self.topics.retire(&mut self.swarm, &self.network, epoch, now.mono_ms);
     }
 
     fn friend_index(&self, conn: u64) -> Option<usize> {
-        let mut index: usize = 0;
-        while index < self.friends.len() {
-            if self.friends[index].conn == conn {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
+        self.friends.index(conn)
     }
 
     fn local_status(&self, now: Now) -> Status {
@@ -534,25 +468,9 @@ impl LightClient {
         reading: Reading,
         now: Now,
     ) -> bool {
-        let stream = match self.swarm.connection(conn) {
-            Some(connection) => connection.ask(protocols, bodies),
-            None => None,
-        };
-        match stream {
-            Some(stream) => {
-                self.tally.asks += 1;
-                self.asks.push(Ask {
-                    conn: conn,
-                    stream: stream,
-                    purpose: purpose,
-                    reading: reading,
-                    started_ms: now.mono_ms,
-                    answers: 0,
-                });
-                true
-            }
-            None => false,
-        }
+        let opened = self.asks.open(&mut self.swarm, conn, purpose, protocols, bodies, reading, now);
+        self.tally.asks += opened as u64;
+        opened
     }
 
     fn ask_one(&mut self, conn: u64, purpose: Purpose, protocol: &'static [u8], plain: &[u8], context: bool, most: usize, now: Now) -> bool {
@@ -577,8 +495,8 @@ impl LightClient {
         self.stopped = true;
         let now = clnet::reactor::clock();
         let mut index: usize = 0;
-        while index < self.friends.len() {
-            let conn = self.friends[index].conn;
+        while index < self.friends.list.len() {
+            let conn = self.friends.list[index].conn;
             self.say_goodbye(conn, 1, now);
             index += 1;
         }
@@ -593,9 +511,9 @@ impl LightClient {
             Some(index) => index,
             None => return,
         };
-        self.friends[index].strikes += 1;
+        let last = self.friends.strike(index);
         self.notes.push(Note::BadPeer { conn: conn, what: what, fault: fault });
-        if self.friends[index].strikes >= MAX_STRIKES {
+        if last {
             self.say_goodbye(conn, 3, now);
             self.swarm.refuse(conn, now);
         }
@@ -607,24 +525,8 @@ impl LightClient {
         while index < events.len() {
             match &events[index] {
                 swarm::Event::PeerConnected { conn, peer, ip, port: _, outbound } => {
-                    let node_id = node_id_of(peer);
                     let custody = self.swarm.weight(*conn);
-                    self.friends.push(Friend {
-                        conn: *conn,
-                        ip: *ip,
-                        status: None,
-                        status_ms: now.mono_ms,
-                        metadata_asked: false,
-                        custody: 0,
-                        node_id: node_id,
-                        columns: Vec::new(),
-                        refuses_light: false,
-                        agent: Vec::new(),
-                        strikes: 0,
-                        speed_ms: 1_000,
-                        window_ms: now.mono_ms,
-                        window_count: 0,
-                    });
+                    self.friends.meet(*conn, *ip, peer, now, Light { refuses_light: false, speed_ms: 1_000 });
                     self.learn_custody(*conn, custody);
                     if *outbound {
                         self.send_status(*conn, now);
@@ -639,7 +541,7 @@ impl LightClient {
                 }
                 swarm::Event::PeerIdentified { conn, agent, gossip: _ } => {
                     if let Some(at) = self.friend_index(*conn) {
-                        self.friends[at].agent = agent.clone();
+                        self.friends.list[at].agent = agent.clone();
                     }
                 }
                 _ => {}
@@ -649,19 +551,9 @@ impl LightClient {
     }
 
     fn lose(&mut self, conn: u64) {
-        if let Some(index) = self.friend_index(conn) {
-            self.friends.swap_remove(index);
-        }
+        self.friends.lose(conn);
+        self.tally.asks_failed += self.asks.lose(conn).len() as u64;
         let mut index: usize = 0;
-        while index < self.asks.len() {
-            if self.asks[index].conn == conn {
-                self.asks.swap_remove(index);
-                self.tally.asks_failed += 1;
-            } else {
-                index += 1;
-            }
-        }
-        index = 0;
         while index < self.jobs.len() {
             self.jobs[index].fail_helper(conn);
             index += 1;
@@ -669,25 +561,7 @@ impl LightClient {
     }
 
     fn learn_custody(&mut self, conn: u64, custody: u64) {
-        let index = match self.friend_index(conn) {
-            Some(index) => index,
-            None => return,
-        };
-        let friend = &mut self.friends[index];
-        if friend.custody == custody || custody > custody::GROUPS {
-            return;
-        }
-        friend.custody = custody;
-        let mut held: Vec<u64> = Vec::new();
-        if let Some(node_id) = &friend.node_id {
-            let groups = custody::groups(node_id, custody);
-            let mut at: usize = 0;
-            while at < groups.len() {
-                held.extend_from_slice(custody::columns_of_group(groups[at]).as_slice());
-                at += 1;
-            }
-        }
-        friend.columns = held;
+        self.friends.learn_custody(conn, custody);
     }
 
     fn on_request(&mut self, conn: u64, stream: u32, protocol: usize, body: &[u8], now: Now) {
@@ -696,13 +570,7 @@ impl LightClient {
             None => return,
         };
         self.tally.requests_in += 1;
-        let friend = &mut self.friends[index];
-        if now.mono_ms.saturating_sub(friend.window_ms) > INBOUND_WINDOW_MS {
-            friend.window_ms = now.mono_ms;
-            friend.window_count = 0;
-        }
-        friend.window_count += 1;
-        if friend.window_count > MAX_INBOUND_PER_WINDOW {
+        if !self.friends.admit(index, now) {
             self.swarm.dismiss(conn, now);
             return;
         }
@@ -724,7 +592,7 @@ impl LightClient {
         } else if protocol == wire::SERVED_GOODBYE {
             if let Ok(plain) = wire::read_request(body, 8) {
                 let code = light::number(plain.as_slice());
-                self.notes.push(Note::Goodbye { conn: conn, code: code, agent: self.friends[index].agent.clone() });
+                self.notes.push(Note::Goodbye { conn: conn, code: code, agent: self.friends.list[index].agent.clone() });
                 if code != GOODBYE_SHUTDOWN && code != GOODBYE_FULL {
                     self.swarm.refuse(conn, now);
                     return;
@@ -748,15 +616,15 @@ impl LightClient {
             Some(index) => index,
             None => return,
         };
-        self.friends[index].status = Some(status);
-        self.friends[index].status_ms = now.mono_ms;
+        self.friends.list[index].status = Some(status);
+        self.friends.list[index].status_ms = now.mono_ms;
         if !same_bytes(status.digest.as_slice(), self.digest.as_slice()) {
             self.say_goodbye(conn, 2, now);
             self.swarm.refuse(conn, now);
             return;
         }
-        if !self.friends[index].metadata_asked {
-            self.friends[index].metadata_asked = true;
+        if !self.friends.list[index].metadata_asked {
+            self.friends.list[index].metadata_asked = true;
             self.ask_one(conn, Purpose::Metadata, wire::METADATA_V3, &[], false, 64, now);
         }
         self.count_votes();
@@ -765,8 +633,8 @@ impl LightClient {
     fn count_votes(&mut self) {
         let mut ranges: Vec<([u8; 2], bool)> = Vec::new();
         let mut index: usize = 0;
-        while index < self.friends.len() {
-            let friend = &self.friends[index];
+        while index < self.friends.list.len() {
+            let friend = &self.friends.list[index];
             if let Some(status) = &friend.status {
                 if let Some(same) = self.follower.agrees(status.finalized_epoch, &status.finalized_root) {
                     let range = [friend.ip[0], friend.ip[1]];
@@ -810,17 +678,11 @@ impl LightClient {
     }
 
     fn on_answer(&mut self, conn: u64, stream: u32, bytes: &[u8], now: Now) {
-        let mut index: usize = 0;
-        while index < self.asks.len() && !(self.asks[index].conn == conn && self.asks[index].stream == stream) {
-            index += 1;
-        }
-        if index == self.asks.len() {
-            return;
-        }
         let mut chunks: Vec<Chunk> = Vec::new();
-        let read = self.asks[index].reading.feed(bytes, &mut chunks);
-        let purpose = self.asks[index].purpose.clone();
-        self.asks[index].answers += chunks.len() as u64;
+        let (purpose, read) = match self.asks.feed(conn, stream, bytes, &mut chunks) {
+            Some(fed) => fed,
+            None => return,
+        };
         let mut item: usize = 0;
         while item < chunks.len() {
             self.on_chunk(conn, &purpose, &chunks[item], now);
@@ -836,27 +698,21 @@ impl LightClient {
     }
 
     fn finish_ask(&mut self, conn: u64, stream: u32, clean: bool, now: Now) {
-        let mut index: usize = 0;
-        while index < self.asks.len() {
-            if self.asks[index].conn == conn && self.asks[index].stream == stream {
-                let ask = self.asks.swap_remove(index);
-                let fine = clean && ask.reading.is_clean() && ask.answers > 0;
-                if !fine {
-                    self.tally.asks_failed += 1;
-                }
-                self.after_ask(&ask, fine, now);
-                return;
+        if let Some(ask) = self.asks.close(conn, stream) {
+            let fine = clean && ask.reading.is_clean() && ask.answers > 0;
+            if !fine {
+                self.tally.asks_failed += 1;
             }
-            index += 1;
+            self.after_ask(&ask, fine, now);
         }
     }
 
-    fn after_ask(&mut self, ask: &Ask, fine: bool, now: Now) {
+    fn after_ask(&mut self, ask: &Ask<Purpose>, fine: bool, now: Now) {
         let took = now.mono_ms.saturating_sub(ask.started_ms);
         let friend = self.friend_index(ask.conn);
         match &ask.purpose {
             Purpose::Status => {
-                if !fine && friend.is_some_and(|at| self.friends[at].status.is_none()) {
+                if !fine && friend.is_some_and(|at| self.friends.list[at].status.is_none()) {
                     self.swarm.dismiss(ask.conn, now);
                 }
             }
@@ -864,7 +720,7 @@ impl LightClient {
                 if !fine {
                     self.tally.light_unanswered += 1;
                     if let Some(at) = friend {
-                        self.friends[at].refuses_light = true;
+                        self.friends.list[at].more.refuses_light = true;
                     }
                 }
             }
@@ -885,7 +741,7 @@ impl LightClient {
                     }
                 }
                 if let Some(at) = friend {
-                    self.friends[at].speed_ms = if fine { (self.friends[at].speed_ms + took) / 2 } else { 10_000 };
+                    self.friends.list[at].more.speed_ms = if fine { (self.friends.list[at].more.speed_ms + took) / 2 } else { 10_000 };
                 }
             }
             _ => {}
@@ -901,7 +757,7 @@ impl LightClient {
             if let Some(index) = self.friend_index(conn) {
                 match purpose {
                     Purpose::Bootstrap(_) | Purpose::Updates(_) | Purpose::Finality | Purpose::Optimistic => {
-                        self.friends[index].refuses_light = true;
+                        self.friends.list[index].more.refuses_light = true;
                         self.tally.light_refused += 1;
                     }
                     _ => {}
@@ -1009,8 +865,8 @@ impl LightClient {
             self.bootstrap_asked_ms = 0;
             self.next_sync_ms = now.mono_ms;
             let mut index: usize = 0;
-            while index < self.friends.len() {
-                self.friends[index].refuses_light = false;
+            while index < self.friends.list.len() {
+                self.friends.list[index].more.refuses_light = false;
                 index += 1;
             }
         }
@@ -1460,12 +1316,12 @@ impl LightClient {
     }
 
     pub(crate) fn on_message(&mut self, conn: u64, topic: &[u8], plain: &[u8], now: Now) -> Validation {
-        let index = match self.topic_of(topic) {
+        let index = match self.topics.index(topic) {
             Some(index) => index,
             None => return Validation::Ignore,
         };
-        let fork = self.topics[index].fork;
-        match self.topics[index].kind {
+        let fork = self.topics.list[index].fork;
+        match self.topics.list[index].kind {
             TopicKind::Block => self.on_gossip_block(conn, fork, plain, now),
             TopicKind::Payload => self.on_gossip_payload(fork, plain, now),
             TopicKind::Votes => self.on_vote(conn, plain, now),
@@ -1489,14 +1345,14 @@ impl LightClient {
 
     fn expire(&mut self, now: Now) {
         let mut index: usize = 0;
-        while index < self.asks.len() {
-            let limit = match self.asks[index].purpose {
+        while index < self.asks.list.len() {
+            let limit = match self.asks.list[index].purpose {
                 Purpose::Columns(..) => COLUMNS_MS,
                 _ => ASK_MS,
             };
-            if now.mono_ms.saturating_sub(self.asks[index].started_ms) > limit {
-                let conn = self.asks[index].conn;
-                let stream = self.asks[index].stream;
+            if now.mono_ms.saturating_sub(self.asks.list[index].started_ms) > limit {
+                let conn = self.asks.list[index].conn;
+                let stream = self.asks.list[index].stream;
                 if let Some(connection) = self.swarm.connection(conn) {
                     connection.cancel(stream);
                 }
@@ -1506,15 +1362,15 @@ impl LightClient {
             }
         }
         index = 0;
-        while index < self.friends.len() {
-            let conn = self.friends[index].conn;
-            let quiet = now.mono_ms.saturating_sub(self.friends[index].status_ms);
-            if self.friends[index].status.is_some() && quiet > STATUS_MS {
-                self.friends[index].status_ms = now.mono_ms;
-                self.friends[index].refuses_light = false;
+        while index < self.friends.list.len() {
+            let conn = self.friends.list[index].conn;
+            let quiet = now.mono_ms.saturating_sub(self.friends.list[index].status_ms);
+            if self.friends.list[index].status.is_some() && quiet > STATUS_MS {
+                self.friends.list[index].status_ms = now.mono_ms;
+                self.friends.list[index].more.refuses_light = false;
                 self.send_status(conn, now);
-            } else if self.friends[index].status.is_none() && quiet > 2 * ASK_MS {
-                self.friends[index].status_ms = now.mono_ms;
+            } else if self.friends.list[index].status.is_none() && quiet > 2 * ASK_MS {
+                self.friends.list[index].status_ms = now.mono_ms;
                 self.swarm.dismiss(conn, now);
             }
             index += 1;
@@ -1524,8 +1380,8 @@ impl LightClient {
     fn asking(&self, purpose: &Purpose) -> usize {
         let mut count: usize = 0;
         let mut index: usize = 0;
-        while index < self.asks.len() {
-            if self.asks[index].purpose == *purpose {
+        while index < self.asks.list.len() {
+            if self.asks.list[index].purpose == *purpose {
                 count += 1;
             }
             index += 1;
@@ -1539,10 +1395,10 @@ impl LightClient {
 
     fn any_friend(&mut self, for_light: bool) -> Option<u64> {
         let mut tried: usize = 0;
-        while tried < self.friends.len() {
+        while tried < self.friends.list.len() {
             self.turn = self.turn.wrapping_add(1);
-            let friend = &self.friends[self.turn % self.friends.len()];
-            if friend.status.is_some() && !(for_light && friend.refuses_light) {
+            let friend = &self.friends.list[self.turn % self.friends.list.len()];
+            if friend.status.is_some() && !(for_light && friend.more.refuses_light) {
                 return Some(friend.conn);
             }
             tried += 1;
@@ -1795,16 +1651,16 @@ impl LightClient {
             }
             return;
         }
-        let mut helpers: Vec<Helper> = Vec::with_capacity(self.friends.len());
+        let mut helpers: Vec<Helper> = Vec::with_capacity(self.friends.list.len());
         let mut index: usize = 0;
-        while index < self.friends.len() {
-            let friend = &self.friends[index];
+        while index < self.friends.list.len() {
+            let friend = &self.friends.list[index];
             if friend.status.is_some() && !friend.columns.is_empty() {
                 helpers.push(Helper {
                     conn: friend.conn,
                     columns: friend.columns.clone(),
                     busy: self.columns_asked(friend.conn),
-                    speed_ms: friend.speed_ms,
+                    speed_ms: friend.more.speed_ms,
                 });
             }
             index += 1;
@@ -1827,7 +1683,7 @@ impl LightClient {
 
     fn expose(&mut self, conn: u64, now: Now) {
         if let Some(index) = self.friend_index(conn) {
-            self.friends[index].strikes = MAX_STRIKES;
+            self.friends.condemn(index);
         }
         self.blame(conn, "cell proof", now);
     }
@@ -1835,9 +1691,9 @@ impl LightClient {
     fn columns_asked(&self, conn: u64) -> usize {
         let mut count: usize = 0;
         let mut index: usize = 0;
-        while index < self.asks.len() {
-            if self.asks[index].conn == conn {
-                if let Purpose::Columns(..) = self.asks[index].purpose {
+        while index < self.asks.list.len() {
+            if self.asks.list[index].conn == conn {
+                if let Purpose::Columns(..) = self.asks.list[index].purpose {
                     count += 1;
                 }
             }

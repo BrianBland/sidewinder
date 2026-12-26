@@ -8,7 +8,7 @@ Machine-oriented. Live networking state of `clnet` (libp2p CL) and `elnet` (devp
 |---|---|---|
 | CL discovery | discv5 (stock id), ENR key `opstack` (varint chain id, varint version 0) | shared DHT across OP-stack chains; filter by chain id |
 | CL transport | TCP, multistream-select, `/noise` XX with libp2p secp256k1 identity, `/yamux/1.0.0` | |
-| CL streams | `/meshsub/1.1.0` (fallback 1.0.0), `/ipfs/id/1.0.0` (dial + serve), `/ipfs/ping/1.0.0` (serve) | IDONTWANT decoded and ignored, never sent |
+| CL streams | `/meshsub/1.1.0` (fallback 1.0.0), `/ipfs/id/1.0.0` (dial + serve), `/ipfs/ping/1.0.0` (serve) | IDONTWANT decoded and ignored, never sent; the beacon node offers `/meshsub/1.2.0`, sends it and honours it ([BEACON.md](BEACON.md)) |
 | CL gossip | topic `/optimism/<chain>/3/blocks` (V4 envelope), snappy, op-stack message id, StrictNoSign | signature recovered against the unsafe block signer per block |
 | EL discovery | discv5 with protocol id `basev0`, fork id under ENR key `opel` | bootnodes UDP 9200 |
 | EL wire | RLPx, eth/68 + eth/69: Status, GetBlockHeaders, GetBlockBodies; answers GetReceipts but does not ask for receipts | backfill only |
@@ -16,7 +16,7 @@ Machine-oriented. Live networking state of `clnet` (libp2p CL) and `elnet` (devp
 | EL wire, Ethereum | eth/69 to eth/71 with snap/1 and snap/2 on one connection; the requests of a sync engine are relayed (`Node::request`, `take_replies`); `elnet::tail` asks for the last headers, bodies and receipts, eth/70 partial receipts included | [SNAPSYNC.md](SNAPSYNC.md); Base's configs offer none of this |
 | EL wire, Ethereum, answering | every request of eth/69 to eth/71 and of snap/1 and snap/2 is answered from the node's files under budgets; transactions are announced, fetched and sent whole (`elnet::fetch`); the messages of eth/72 are read and written but eth/72 is not offered | below |
 
-Not implemented: `/opstack/req/payload_by_number/<chain>/0` (see below), identify push, outbound ping, inbound reachability (NAT), elnet tip-follow, IDONTWANT send.
+Not implemented: `/opstack/req/payload_by_number/<chain>/0` (see below), identify push, outbound ping, inbound reachability (NAT), elnet tip-follow, IDONTWANT send on Base's gossip.
 
 ## Chains
 

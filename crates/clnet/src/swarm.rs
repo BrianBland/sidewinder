@@ -25,6 +25,7 @@ const TICK_INTERVAL_MS: u64 = 50;
 const MAX_SESSIONS: usize = 1024;
 const MAX_ADDRESS_PROBES: u32 = 4;
 const HEAVY_WEIGHT: u64 = 64;
+const MOST_DROPPED_FRAMES: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
@@ -58,6 +59,7 @@ pub struct Limits {
     pub trace_rpc: bool,
     pub advertise_tcp_port: Option<u16>,
     pub served: &'static [&'static [u8]],
+    pub most_gossip_backlog: usize,
     pub heavy_first: bool,
     pub least_per_sync_net: usize,
 }
@@ -93,6 +95,7 @@ pub enum CloseReason {
     MalformedRpc,
     Unwanted,
     Refused,
+    Stalled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +181,17 @@ pub struct Stats {
     pub ignored: u64,
     pub untimely: u64,
     pub frames_out: u64,
+    pub penalties: [u64; 6],
+    pub broken_promises: u64,
+}
+
+pub struct Seen {
+    pub peer: PeerId,
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub outbound: bool,
+    pub established: bool,
+    pub record: Option<Enr>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,6 +212,22 @@ struct Peer {
     started_ms: u64,
     peer: Option<PeerId>,
     received_bytes: u64,
+    dropped_frames: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Round {
+    Any,
+    Heavy,
+    SyncNets(u8),
+    Sought,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Newcomer {
+    pub candidate: usize,
+    pub node_id: [u8; 32],
+    pub custody: u64,
 }
 
 struct Candidate {
@@ -213,6 +243,8 @@ struct Candidate {
     queried: bool,
     weight: u64,
     sync_nets: u8,
+    att_nets: u64,
+    columns: u128,
 }
 
 pub trait Machine {
@@ -251,6 +283,11 @@ pub struct Swarm {
     advertised: Option<([u8; 4], u16, u16)>,
     budget: DialBudget,
     full_paused: bool,
+    topic_limits: Vec<(Vec<u8>, usize)>,
+    newcomers: Vec<usize>,
+    sought_att_nets: u64,
+    sought_columns: u128,
+    most_sought: usize,
 }
 
 pub(crate) fn full_backoff_ms(limits: &Limits, node_id: &[u8; 32], attempt: u32) -> u64 {
@@ -374,6 +411,11 @@ impl Swarm {
             next_conn: 1,
             budget: DialBudget::new(),
             full_paused: false,
+            topic_limits: Vec::new(),
+            newcomers: Vec::new(),
+            sought_att_nets: 0,
+            sought_columns: 0,
+            most_sought: 0,
             actions: Vec::new(),
             events: Vec::new(),
             datagrams: Vec::new(),
@@ -396,6 +438,8 @@ impl Swarm {
                 ignored: 0,
                 untimely: 0,
                 frames_out: 0,
+                penalties: [0; 6],
+                broken_promises: 0,
             },
             started: false,
             last_tick_ms: 0,
@@ -417,12 +461,31 @@ impl Swarm {
         self.local_peer
     }
 
+    pub fn seen(&self) -> Vec<Seen> {
+        let mut out: Vec<Seen> = Vec::with_capacity(self.peers.len());
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            let held = &self.peers[index];
+            if let Some(peer) = held.peer {
+                let record = match held.candidate {
+                    Some(candidate) => self.candidates[candidate].record.clone(),
+                    None => None,
+                };
+                out.push(Seen { peer: peer, ip: held.ip, port: held.port, outbound: held.outbound, established: held.state == PeerState::Established, record: record });
+            }
+            index += 1;
+        }
+        out
+    }
+
     pub fn local_record(&self) -> &Enr {
         self.discovery.local_record()
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats
+        let mut stats = self.stats;
+        stats.broken_promises = self.router.broken_promises();
+        stats
     }
 
     pub fn mesh_size(&self, topic: &[u8]) -> usize {
@@ -602,8 +665,12 @@ impl Swarm {
                 if newer && !self.candidates[index].active {
                     self.candidates[index].ip = found.ip;
                     self.candidates[index].port = found.port;
+                    if self.candidates[index].weight != record::weight(enr) {
+                        self.newcomers.push(index);
+                    }
                     self.candidates[index].weight = record::weight(enr);
                     self.candidates[index].sync_nets = record::sync_nets(enr);
+                    self.candidates[index].att_nets = record::att_nets(enr);
                     self.candidates[index].record = Some(enr.clone());
                 }
                 false
@@ -615,6 +682,7 @@ impl Swarm {
                 };
                 self.candidate_ids.insert(found.node_id, place);
                 self.unqueried.push(place);
+                self.newcomers.push(place);
                 let candidate = Candidate {
                     node_id: found.node_id,
                     peer: Some(found.peer),
@@ -628,6 +696,8 @@ impl Swarm {
                     queried: false,
                     weight: record::weight(enr),
                     sync_nets: record::sync_nets(enr),
+                    att_nets: record::att_nets(enr),
+                    columns: 0,
                 };
                 if place < self.candidates.len() {
                     self.candidate_ids.remove(&self.candidates[place].node_id);
@@ -658,6 +728,8 @@ impl Swarm {
             queried: true,
             weight: 0,
             sync_nets: 0,
+            att_nets: 0,
+            columns: 0,
         });
         self.stats.candidates += 1;
     }
@@ -863,12 +935,64 @@ impl Swarm {
         );
         let thin = self.thin_sync_nets();
         if thin != 0 {
-            dialing = self.dial_round(dialing, 0, thin, now);
+            dialing = self.dial_round(dialing, Round::SyncNets(thin), now);
+        }
+        if self.sought_att_nets != 0 || self.sought_columns != 0 {
+            dialing = self.dial_round(dialing, Round::Sought, now);
         }
         if self.limits.heavy_first {
-            dialing = self.dial_round(dialing, HEAVY_WEIGHT, 0, now);
+            dialing = self.dial_round(dialing, Round::Heavy, now);
         }
-        self.dial_round(dialing, 0, 0, now);
+        self.dial_round(dialing, Round::Any, now);
+    }
+
+    pub fn take_newcomers(&mut self) -> Vec<Newcomer> {
+        let mut fresh: Vec<Newcomer> = Vec::with_capacity(self.newcomers.len());
+        let mut index: usize = 0;
+        while index < self.newcomers.len() {
+            let candidate = self.newcomers[index];
+            if candidate < self.candidates.len() && self.candidates[candidate].record.is_some() {
+                fresh.push(Newcomer { candidate: candidate, node_id: self.candidates[candidate].node_id, custody: self.candidates[candidate].weight });
+            }
+            index += 1;
+        }
+        self.newcomers.clear();
+        fresh
+    }
+
+    pub fn set_columns(&mut self, newcomer: &Newcomer, columns: u128) {
+        if newcomer.candidate < self.candidates.len() && self.candidates[newcomer.candidate].node_id == newcomer.node_id {
+            self.candidates[newcomer.candidate].columns = columns;
+        }
+    }
+
+    pub fn seek(&mut self, att_nets: u64, columns: u128, most: usize) {
+        self.sought_att_nets = att_nets;
+        self.sought_columns = columns;
+        self.most_sought = most;
+    }
+
+    pub fn carriers(&self, att_nets: u64, columns: u128) -> usize {
+        let mut count: usize = 0;
+        let mut index: usize = 0;
+        while index < self.candidates.len() {
+            let candidate = &self.candidates[index];
+            if candidate.record.is_some() && (candidate.att_nets & att_nets != 0 || candidate.columns & columns != 0) {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    }
+
+    pub fn carried_by(&self, conn: u64) -> (u64, u128) {
+        match self.peer_index(conn) {
+            Some(index) => match self.peers[index].candidate {
+                Some(candidate) => (self.candidates[candidate].att_nets, self.candidates[candidate].columns),
+                None => (0, 0),
+            },
+            None => (0, 0),
+        }
     }
 
     pub fn thin_sync_nets(&self) -> u8 {
@@ -891,18 +1015,25 @@ impl Swarm {
         thin
     }
 
-    fn dial_round(&mut self, before: usize, least: u64, sync_nets: u8, now: Now) -> usize {
+    fn dial_round(&mut self, before: usize, round: Round, now: Now) -> usize {
         let mut dialing = before;
         let burst = self.limits.max_dials as u64;
+        let (least, sync_nets) = match round {
+            Round::Heavy => (HEAVY_WEIGHT, 0),
+            Round::SyncNets(thin) => (0, thin),
+            _ => (0, 0),
+        };
+        let sought = round == Round::Sought;
         let mut index: usize = 0;
         while index < self.candidates.len() {
             let dialed = self.peers.len() - self.inbound_count();
-            let enough = sync_nets == 0 && self.peers.len() >= self.limits.target_peers && dialed >= self.limits.target_peers / 2;
-            if dialing >= self.limits.max_dials || enough || self.peers.len() >= self.limits.max_peers {
+            let enough = sync_nets == 0 && !sought && self.peers.len() >= self.limits.target_peers && dialed >= self.limits.target_peers / 2;
+            if dialing >= self.limits.max_dials || enough || self.peers.len() >= self.limits.max_peers || (sought && self.peers.len() >= self.most_sought) {
                 return dialing;
             }
             let eligible = !self.candidates[index].active
                 && self.candidates[index].weight >= least
+                && (!sought || self.candidates[index].att_nets & self.sought_att_nets != 0 || self.candidates[index].columns & self.sought_columns != 0)
                 && (sync_nets == 0 || self.candidates[index].sync_nets & sync_nets != 0)
                 && self.candidates[index].next_dial_ms <= now.mono_ms
                 && !(self.full_paused && self.candidates[index].full > 0)
@@ -927,6 +1058,7 @@ impl Swarm {
                     started_ms: now.mono_ms,
                     peer: None,
                     received_bytes: 0,
+                    dropped_frames: 0,
                 });
                 self.actions.push(Action::Dial { conn: conn, ip: ip, port: port });
                 self.stats.dials += 1;
@@ -957,7 +1089,11 @@ impl Swarm {
         };
         let observed = observed_multiaddr(self.peers[index].ip, self.peers[index].port);
         let keys = self.connection_keys();
-        self.peers[index].connection = Some(Connection::serving(true, keys, expected, observed.as_slice(), AGENT, self.limits.served));
+        let mut connection = Connection::serving(true, keys, expected, observed.as_slice(), AGENT, self.limits.served);
+        if self.limits.gossip.max_idontwant != 0 {
+            connection.offer_refusals();
+        }
+        self.peers[index].connection = Some(connection);
         self.peers[index].state = PeerState::Handshaking;
         self.peers[index].started_ms = now.mono_ms;
     }
@@ -975,10 +1111,14 @@ impl Swarm {
         self.next_conn += 1;
         let observed = observed_multiaddr(ip, port);
         let keys = self.connection_keys();
+        let mut connection = Connection::serving(false, keys, None, observed.as_slice(), AGENT, self.limits.served);
+        if self.limits.gossip.max_idontwant != 0 {
+            connection.offer_refusals();
+        }
         self.peers.push(Peer {
             conn: conn,
             state: PeerState::Handshaking,
-            connection: Some(Connection::serving(false, keys, None, observed.as_slice(), AGENT, self.limits.served)),
+            connection: Some(connection),
             candidate: None,
             ip: ip,
             port: port,
@@ -986,6 +1126,7 @@ impl Swarm {
             started_ms: now.mono_ms,
             peer: None,
             received_bytes: 0,
+            dropped_frames: 0,
         });
         Some(conn)
     }
@@ -1069,6 +1210,13 @@ impl Swarm {
         match event {
             ConnEvent::Established { peer } => self.on_established(conn, *peer, now),
             ConnEvent::GossipReady { legacy } => {
+                let hears = match self.connection(conn) {
+                    Some(connection) => connection.hears_refusals(),
+                    None => false,
+                };
+                if hears {
+                    self.router.set_refuses(conn);
+                }
                 self.events.push(Event::PeerGossipReady { conn: conn, legacy: *legacy });
             }
             ConnEvent::Identified { agent, protocols: _, gossip } => {
@@ -1114,11 +1262,17 @@ impl Swarm {
     pub fn route_gossip(&mut self) {
         let mut frames: Vec<gossipsub::Outbound> = Vec::new();
         self.router.take_outbound(&mut frames);
+        let most = self.limits.most_gossip_backlog;
         let mut index: usize = 0;
         while index < frames.len() {
             match self.peer_index(frames[index].peer) {
                 Some(found) => match &mut self.peers[found].connection {
                     Some(connection) => {
+                        if connection.gossip_backlog() > most {
+                            self.peers[found].dropped_frames += 1;
+                            index += 1;
+                            continue;
+                        }
                         connection.send_rpc(frames[index].frame.as_slice());
                         self.stats.frames_out += 1;
                         if self.limits.trace_rpc {
@@ -1148,7 +1302,16 @@ impl Swarm {
         let mut index: usize = 0;
         while index < events.len() {
             match events[index] {
-                gossipsub::Event::Penalty { peer, reason: _, total } => {
+                gossipsub::Event::Penalty { peer, reason, total } => {
+                    let slot: usize = match reason {
+                        gossipsub::PenaltyReason::InvalidMessage => 0,
+                        gossipsub::PenaltyReason::RejectedMessage => 1,
+                        gossipsub::PenaltyReason::GraftDuringBackoff => 2,
+                        gossipsub::PenaltyReason::BrokenPromise => 3,
+                        gossipsub::PenaltyReason::ControlFlood => 4,
+                        gossipsub::PenaltyReason::MessageFlood => 5,
+                    };
+                    self.stats.penalties[slot] += 1;
                     if total >= self.limits.gossip.penalty_threshold {
                         self.close(peer, CloseReason::Penalized, now);
                     }
@@ -1179,6 +1342,10 @@ impl Swarm {
         if self.limits.trace_rpc {
             self.events.push(Event::RpcTrace { conn: conn, inbound: true, summary: summarize(&view) });
         }
+        let mut view = view;
+        let mut events: Vec<gossipsub::Event> = Vec::new();
+        let admitted = self.router.admit_messages(conn, view.messages.len(), &mut events);
+        view.messages.truncate(admitted);
         let mut ids: Vec<MessageId> = Vec::with_capacity(view.messages.len());
         let mut plains: Vec<Vec<u8>> = Vec::with_capacity(view.messages.len());
         let mut valid: Vec<bool> = Vec::with_capacity(view.messages.len());
@@ -1190,14 +1357,20 @@ impl Swarm {
                 None => &[],
             };
             let mut plain: Vec<u8> = Vec::new();
-            let (id, decompressed) = gossipsub::op_stack::message_id(topic, message.data.of(body), &mut plain);
+            let (id, decompressed) = if self.topic_limits.is_empty() {
+                gossipsub::op_stack::message_id(topic, message.data.of(body), &mut plain)
+            } else {
+                match self.limit_of(topic) {
+                    Some(most) => gossipsub::op_stack::message_id_within(topic, message.data.of(body), most, &mut plain),
+                    None => (MessageId::truncated(&[0u8; 20]), false),
+                }
+            };
             ids.push(id);
             plains.push(plain);
             valid.push(decompressed);
             self.stats.messages += 1;
             index += 1;
         }
-        let mut events: Vec<gossipsub::Event> = Vec::new();
         if !self.router.handle_rpc(conn, body, &view, ids.as_slice(), now.mono_ms, &mut events) {
             return None;
         }
@@ -1210,12 +1383,77 @@ impl Swarm {
         self.apply_penalties(reported.as_slice(), now);
     }
 
+    pub fn report_late_reject(&mut self, conn: u64, now: Now) {
+        let mut reported: Vec<gossipsub::Event> = Vec::new();
+        self.router.report_late_reject(conn, &mut reported);
+        self.apply_penalties(reported.as_slice(), now);
+    }
+
     pub fn subscribe(&mut self, topic: &[u8], now_ms: u64) {
         self.router.subscribe(topic, now_ms);
     }
 
     pub fn unsubscribe(&mut self, topic: &[u8], now_ms: u64) {
         self.router.unsubscribe(topic, now_ms);
+        let mut index: usize = 0;
+        while index < self.topic_limits.len() {
+            if self.topic_limits[index].0.as_slice() == topic {
+                self.topic_limits.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub fn limit_topic(&mut self, topic: &[u8], most: usize) {
+        if self.limit_of(topic).is_none() {
+            let mut name: Vec<u8> = Vec::with_capacity(topic.len());
+            name.extend_from_slice(topic);
+            self.topic_limits.push((name, most));
+        }
+    }
+
+    fn limit_of(&self, topic: &[u8]) -> Option<usize> {
+        let mut index: usize = 0;
+        while index < self.topic_limits.len() {
+            if self.topic_limits[index].0.as_slice() == topic {
+                return Some(self.topic_limits[index].1);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn topic_peers(&self, topic: &[u8]) -> usize {
+        self.router.topic_peers(topic)
+    }
+
+    pub fn peer_has_topic(&self, conn: u64, topic: &[u8]) -> bool {
+        self.router.peer_has_topic(conn, topic)
+    }
+
+    pub fn in_any_mesh(&self, conn: u64) -> bool {
+        self.router.in_any_mesh(conn)
+    }
+
+    pub fn penalty_of(&self, conn: u64) -> u32 {
+        self.router.peer_penalty(conn).unwrap_or(0)
+    }
+
+    pub fn held_messages(&self) -> usize {
+        self.router.held_count()
+    }
+
+    pub fn drop_stalled(&mut self, now: Now) {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].dropped_frames > MOST_DROPPED_FRAMES {
+                let conn = self.peers[index].conn;
+                self.close(conn, CloseReason::Stalled, now);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     pub fn publish(&mut self, topic: &[u8], compressed: &[u8], id: &MessageId, now: Now) -> Result<usize, PublishError> {

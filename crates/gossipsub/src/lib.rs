@@ -12,6 +12,7 @@ pub use rpc::{
     MAX_CONTROL_IDS_PER_RPC, MAX_MESSAGES_PER_RPC, MAX_MESSAGE_ID_BYTES, MAX_SUBSCRIPTIONS_PER_RPC,
 };
 
+pub const PROTOCOL_V1_2: &[u8] = b"/meshsub/1.2.0";
 pub const PROTOCOL_V1_1: &[u8] = b"/meshsub/1.1.0";
 pub const PROTOCOL_V1_0: &[u8] = b"/meshsub/1.0.0";
 pub const PROTOCOL_FLOODSUB: &[u8] = b"/floodsub/1.0.0";

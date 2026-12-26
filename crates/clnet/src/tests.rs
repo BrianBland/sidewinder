@@ -710,7 +710,7 @@ fn one_address_range_cannot_fill_the_table_or_the_seats() {
 
 #[test]
 fn a_node_that_lacks_carriers_of_a_sync_net_dials_them_beyond_its_target() {
-    let beacon = BeaconChain { fork_id: [7; 16], next_digest: [0; 4], custody: 0 };
+    let beacon = BeaconChain { fork_id: [7; 16], next_digest: [0; 4], custody: 0, attnets: [0; 8] };
     let mut limits = test_config(&secret(1)).limits();
     limits.chain = Chain::Beacon(beacon);
     limits.target_peers = 2;

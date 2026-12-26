@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::rpc::{MessageId, RpcBuilder, RpcView};
 
 pub type PeerKey = u64;
@@ -15,6 +17,7 @@ pub enum PenaltyReason {
     GraftDuringBackoff,
     BrokenPromise,
     ControlFlood,
+    MessageFlood,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +72,13 @@ pub struct Config {
     pub max_peer_topics: usize,
     pub max_pending_validation: usize,
     pub max_promises: usize,
+    pub max_seen: usize,
+    pub reject_penalty: u32,
+    pub idontwant_bytes: usize,
+    pub max_idontwant: usize,
+    pub idontwant_ms: u64,
+    pub max_messages_per_heartbeat: u32,
+    pub max_promise_penalty: u32,
 }
 
 impl Config {
@@ -98,6 +108,13 @@ impl Config {
         max_peer_topics: 64,
         max_pending_validation: 256,
         max_promises: 5000,
+        max_seen: 8192,
+        reject_penalty: 10,
+        idontwant_bytes: 0,
+        max_idontwant: 0,
+        idontwant_ms: 3_000,
+        max_messages_per_heartbeat: u32::MAX,
+        max_promise_penalty: u32::MAX,
     };
 }
 
@@ -105,8 +122,8 @@ const PENALTY_INVALID_MESSAGE: u32 = 10;
 const PENALTY_GRAFT_DURING_BACKOFF: u32 = 5;
 const PENALTY_BROKEN_PROMISE: u32 = 1;
 const PENALTY_CONTROL_FLOOD: u32 = 1;
+const PENALTY_MESSAGE_FLOOD: u32 = 2;
 const MAX_DUPLICATE_SENDERS: usize = 32;
-const MAX_SEEN_ENTRIES: usize = 8192;
 
 struct Peer {
     key: PeerKey,
@@ -117,6 +134,11 @@ struct Peer {
     ihave_messages: u32,
     ids_requested: usize,
     builder: RpcBuilder,
+    refuses: bool,
+    unwanted: VecDeque<(MessageId, u64)>,
+    told: usize,
+    messages: u32,
+    broken: u32,
 }
 
 struct Topic {
@@ -135,7 +157,7 @@ struct Cached {
 }
 
 struct Pending {
-    id: MessageId,
+    turn: u64,
     senders: Vec<PeerKey>,
 }
 
@@ -151,9 +173,13 @@ pub struct Router {
     peers: Vec<Peer>,
     topics: Vec<Topic>,
     cache: Vec<Cached>,
-    seen: Vec<(MessageId, u64)>,
-    pending: Vec<Pending>,
+    seen: keyed::HashMap<MessageId, u64>,
+    seen_order: VecDeque<(MessageId, u64)>,
+    pending: keyed::HashMap<MessageId, Pending>,
+    pending_order: VecDeque<(MessageId, u64)>,
+    turns: u64,
     promises: Vec<Promise>,
+    broken_promises: u64,
     outbound: Vec<Outbound>,
     heartbeats: u32,
 }
@@ -227,9 +253,13 @@ impl Router {
             peers: Vec::new(),
             topics: Vec::new(),
             cache: Vec::new(),
-            seen: Vec::new(),
-            pending: Vec::new(),
+            seen: keyed::HashMap::default(),
+            seen_order: VecDeque::new(),
+            pending: keyed::HashMap::default(),
+            pending_order: VecDeque::new(),
+            turns: 0,
             promises: Vec::new(),
+            broken_promises: 0,
             outbound: Vec::new(),
             heartbeats: 0,
         }
@@ -299,8 +329,152 @@ impl Router {
     }
 
     fn is_seen(&self, id: &MessageId) -> bool {
-        for index in 0..self.seen.len() {
-            if self.seen[index].0 == *id {
+        self.seen.contains_key(id)
+    }
+
+    fn forget_oldest_seen(&mut self) {
+        if let Some((id, expiry)) = self.seen_order.pop_front() {
+            if self.seen.get(&id).copied() == Some(expiry) {
+                self.seen.remove(&id);
+            }
+        }
+    }
+
+    fn hold(&mut self, id: &MessageId, sender: PeerKey) {
+        while self.pending.len() >= self.config.max_pending_validation {
+            match self.pending_order.pop_front() {
+                Some((oldest, turn)) => {
+                    if self.pending.get(&oldest).is_some_and(|held| held.turn == turn) {
+                        self.pending.remove(&oldest);
+                    }
+                }
+                None => break,
+            }
+        }
+        if self.pending_order.len() > 2 * self.config.max_pending_validation + 16 {
+            let mut kept: VecDeque<(MessageId, u64)> = VecDeque::new();
+            while let Some((held, turn)) = self.pending_order.pop_front() {
+                if self.pending.get(&held).is_some_and(|entry| entry.turn == turn) {
+                    kept.push_back((held, turn));
+                }
+            }
+            self.pending_order = kept;
+        }
+        self.turns += 1;
+        let mut senders = Vec::new();
+        senders.push(sender);
+        self.pending.insert(*id, Pending { turn: self.turns, senders });
+        self.pending_order.push_back((*id, self.turns));
+    }
+
+    pub fn held_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn seen_count(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn broken_promises(&self) -> u64 {
+        self.broken_promises
+    }
+
+    pub fn set_refuses(&mut self, key: PeerKey) {
+        if let Some(index) = self.peer_index(key) {
+            self.peers[index].refuses = true;
+        }
+    }
+
+    fn is_unwanted(&self, peer: usize, id: &MessageId) -> bool {
+        let unwanted = &self.peers[peer].unwanted;
+        for index in 0..unwanted.len() {
+            if unwanted[index].0 == *id {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_idontwant(&mut self, peer: usize, input: &[u8], view: &RpcView, now_ms: u64, events: &mut Vec<Event>) {
+        if self.config.max_idontwant == 0 || view.idontwant.is_empty() {
+            return;
+        }
+        let key = self.peers[peer].key;
+        let until = now_ms + self.config.idontwant_ms;
+        for index in 0..view.idontwant.len() {
+            if self.peers[peer].told >= self.config.max_idontwant {
+                if self.peers[peer].told == self.config.max_idontwant {
+                    self.peers[peer].told += 1;
+                    self.penalize(key, PENALTY_CONTROL_FLOOD, PenaltyReason::ControlFlood, events);
+                }
+                return;
+            }
+            let id = match MessageId::new(view.idontwant[index].of(input)) {
+                Some(id) => id,
+                None => continue,
+            };
+            self.peers[peer].told += 1;
+            if self.peers[peer].unwanted.len() >= self.config.max_idontwant {
+                self.peers[peer].unwanted.pop_front();
+            }
+            self.peers[peer].unwanted.push_back((id, until));
+        }
+    }
+
+    fn refuse_copies(&mut self, topic: usize, from: PeerKey, id: &MessageId) {
+        for slot in 0..self.topics[topic].mesh.len() {
+            let key = self.topics[topic].mesh[slot];
+            if key == from {
+                continue;
+            }
+            if let Some(peer) = self.peer_index(key) {
+                if self.peers[peer].refuses {
+                    let mut ids = Vec::new();
+                    ids.push(*id);
+                    self.peers[peer].builder.add_idontwant(&ids);
+                }
+            }
+        }
+    }
+
+    pub fn admit_messages(&mut self, key: PeerKey, count: usize, events: &mut Vec<Event>) -> usize {
+        let peer = match self.peer_index(key) {
+            Some(index) => index,
+            None => return 0,
+        };
+        let limit = self.config.max_messages_per_heartbeat;
+        let before = self.peers[peer].messages;
+        let after = before.saturating_add(if count > u32::MAX as usize { u32::MAX } else { count as u32 });
+        self.peers[peer].messages = after;
+        if after <= limit {
+            return count;
+        }
+        if before <= limit {
+            self.penalize(key, PENALTY_MESSAGE_FLOOD, PenaltyReason::MessageFlood, events);
+        }
+        (limit - if before < limit { before } else { limit }) as usize
+    }
+
+    pub fn topic_peers(&self, name: &[u8]) -> usize {
+        let mut count = 0;
+        for index in 0..self.peers.len() {
+            if self.peers[index].has_topic(name) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn peer_has_topic(&self, key: PeerKey, name: &[u8]) -> bool {
+        match self.peer_index(key) {
+            Some(index) => self.peers[index].has_topic(name),
+            None => false,
+        }
+    }
+
+    pub fn in_any_mesh(&self, key: PeerKey) -> bool {
+        for topic in 0..self.topics.len() {
+            if position_of(&self.topics[topic].mesh, key).is_some() {
                 return true;
             }
         }
@@ -416,7 +590,21 @@ impl Router {
                 builder.add_subscription(true, &self.topics[index].name);
             }
         }
-        self.peers.push(Peer { key, kind, outbound, topics: Vec::new(), penalty: 0, ihave_messages: 0, ids_requested: 0, builder });
+        self.peers.push(Peer {
+            key,
+            kind,
+            outbound,
+            topics: Vec::new(),
+            penalty: 0,
+            ihave_messages: 0,
+            ids_requested: 0,
+            builder,
+            refuses: false,
+            unwanted: VecDeque::new(),
+            told: 0,
+            messages: 0,
+            broken: 0,
+        });
         self.flush();
         true
     }
@@ -503,10 +691,12 @@ impl Router {
     }
 
     fn mark_seen(&mut self, id: &MessageId, now_ms: u64) {
-        if self.seen.len() >= MAX_SEEN_ENTRIES {
-            self.seen.remove(0);
+        while self.seen.len() >= self.config.max_seen && !self.seen_order.is_empty() {
+            self.forget_oldest_seen();
         }
-        self.seen.push((*id, now_ms + self.config.seen_ttl_ms));
+        let expiry = now_ms + self.config.seen_ttl_ms;
+        self.seen.insert(*id, expiry);
+        self.seen_order.push_back((*id, expiry));
     }
 
     fn on_message(
@@ -515,6 +705,7 @@ impl Router {
         index: usize,
         topic: Option<&[u8]>,
         has_author_fields: bool,
+        size: usize,
         id: &MessageId,
         now_ms: u64,
         events: &mut Vec<Event>,
@@ -530,16 +721,14 @@ impl Router {
             self.penalize(key, PENALTY_INVALID_MESSAGE, PenaltyReason::InvalidMessage, events);
             return;
         }
-        if self.subscribed_topic(name).is_none() {
-            return;
-        }
+        let topic = match self.subscribed_topic(name) {
+            Some(topic) => topic,
+            None => return,
+        };
         if self.is_seen(id) {
-            for entry in 0..self.pending.len() {
-                if self.pending[entry].id == *id {
-                    if self.pending[entry].senders.len() < MAX_DUPLICATE_SENDERS {
-                        self.pending[entry].senders.push(key);
-                    }
-                    break;
+            if let Some(held) = self.pending.get_mut(id) {
+                if held.senders.len() < MAX_DUPLICATE_SENDERS {
+                    held.senders.push(key);
                 }
             }
             return;
@@ -552,13 +741,11 @@ impl Router {
                 entry += 1;
             }
         }
-        if self.pending.len() >= self.config.max_pending_validation {
-            self.pending.remove(0);
-        }
         self.mark_seen(id, now_ms);
-        let mut senders = Vec::new();
-        senders.push(key);
-        self.pending.push(Pending { id: *id, senders });
+        self.hold(id, key);
+        if self.config.idontwant_bytes != 0 && size >= self.config.idontwant_bytes {
+            self.refuse_copies(topic, key, id);
+        }
         events.push(Event::Message { peer: key, index, id: *id });
     }
 
@@ -730,7 +917,7 @@ impl Router {
                 Some(span) => Some(span.of(input)),
                 None => None,
             };
-            self.on_message(key, index, topic, message.has_author_fields, &ids[index], now_ms, events);
+            self.on_message(key, index, topic, message.has_author_fields, message.data.len(), &ids[index], now_ms, events);
         }
         if self.peers[peer].kind == PeerKind::Gossipsub {
             for index in 0..view.graft.len() {
@@ -742,6 +929,7 @@ impl Router {
             }
             self.on_ihave(peer, input, view, now_ms, events);
             self.on_iwant(peer, input, view);
+            self.on_idontwant(peer, input, view, now_ms, events);
         }
         self.flush();
         true
@@ -752,7 +940,7 @@ impl Router {
         self.cache.push(Cached { id: *id, topic, data: copy_bytes(data), age: 0, served: Vec::new() });
     }
 
-    fn forward(&mut self, topic: usize, data: &[u8], excluded: &[PeerKey], fallback_to_subscribers: bool) -> usize {
+    fn forward(&mut self, topic: usize, id: &MessageId, data: &[u8], excluded: &[PeerKey], fallback_to_subscribers: bool) -> usize {
         let mut targets = Vec::new();
         targets.extend_from_slice(&self.topics[topic].mesh);
         let mut flood = Vec::new();
@@ -779,6 +967,9 @@ impl Router {
                 continue;
             }
             if let Some(peer) = self.peer_index(targets[index]) {
+                if !self.peers[peer].unwanted.is_empty() && self.is_unwanted(peer, id) {
+                    continue;
+                }
                 self.queue_message(peer, &name, data);
                 sent += 1;
             }
@@ -786,17 +977,18 @@ impl Router {
         sent
     }
 
+    pub fn report_late_reject(&mut self, sender: PeerKey, events: &mut Vec<Event>) {
+        self.penalize(sender, self.config.reject_penalty, PenaltyReason::RejectedMessage, events);
+    }
+
     pub fn report_validation(&mut self, id: &MessageId, topic: &[u8], data: &[u8], validation: Validation, now_ms: u64, events: &mut Vec<Event>) {
-        let mut senders = Vec::new();
-        for index in 0..self.pending.len() {
-            if self.pending[index].id == *id {
-                senders = self.pending.remove(index).senders;
-                break;
-            }
-        }
+        let senders = match self.pending.remove(id) {
+            Some(held) => held.senders,
+            None => Vec::new(),
+        };
         if validation == Validation::Reject {
             if !senders.is_empty() {
-                self.penalize(senders[0], PENALTY_INVALID_MESSAGE, PenaltyReason::RejectedMessage, events);
+                self.penalize(senders[0], self.config.reject_penalty, PenaltyReason::RejectedMessage, events);
             }
             return;
         }
@@ -811,7 +1003,7 @@ impl Router {
             self.mark_seen(id, now_ms);
         }
         self.cache.push(Cached { id: *id, topic, data: copy_bytes(data), age: 0, served: Vec::new() });
-        self.forward(topic, data, &senders, false);
+        self.forward(topic, id, data, &senders, false);
         self.flush();
     }
 
@@ -830,7 +1022,7 @@ impl Router {
             }
         };
         self.remember(id, topic, data, now_ms);
-        let sent = self.forward(topic, data, &[], true);
+        let sent = self.forward(topic, id, data, &[], true);
         self.flush();
         Ok(sent)
     }
@@ -956,6 +1148,12 @@ impl Router {
         for index in 0..self.peers.len() {
             self.peers[index].ihave_messages = 0;
             self.peers[index].ids_requested = 0;
+            self.peers[index].told = 0;
+            self.peers[index].messages = 0;
+            self.peers[index].broken = 0;
+            while self.peers[index].unwanted.front().is_some_and(|entry| entry.1 <= now_ms) {
+                self.peers[index].unwanted.pop_front();
+            }
             if decay && self.peers[index].penalty > 0 {
                 self.peers[index].penalty -= 1;
             }
@@ -964,7 +1162,13 @@ impl Router {
         while index < self.promises.len() {
             if self.promises[index].deadline_ms <= now_ms {
                 let broken = self.promises.swap_remove(index);
-                self.penalize(broken.peer, PENALTY_BROKEN_PROMISE, PenaltyReason::BrokenPromise, events);
+                self.broken_promises += 1;
+                if let Some(peer) = self.peer_index(broken.peer) {
+                    if self.peers[peer].broken < self.config.max_promise_penalty {
+                        self.peers[peer].broken += 1;
+                        self.penalize(broken.peer, PENALTY_BROKEN_PROMISE, PenaltyReason::BrokenPromise, events);
+                    }
+                }
             } else {
                 index += 1;
             }
@@ -992,14 +1196,9 @@ impl Router {
             }
         }
         self.cache.truncate(kept);
-        let mut kept = 0;
-        for index in 0..self.seen.len() {
-            if self.seen[index].1 > now_ms {
-                self.seen[kept] = self.seen[index];
-                kept += 1;
-            }
+        while self.seen_order.front().is_some_and(|entry| entry.1 <= now_ms) {
+            self.forget_oldest_seen();
         }
-        self.seen.truncate(kept);
         self.flush();
     }
 }

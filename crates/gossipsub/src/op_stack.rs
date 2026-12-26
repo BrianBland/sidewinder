@@ -17,7 +17,15 @@ fn hashed_id(domain: &[u8; 4], topic: &[u8], data: &[u8]) -> MessageId {
 }
 
 pub fn message_id(topic: &[u8], data: &[u8], decompressed: &mut Vec<u8>) -> (MessageId, bool) {
-    match snappy::decompress(data, MAX_GOSSIP_BYTES, decompressed) {
+    message_id_within(topic, data, MAX_GOSSIP_BYTES, decompressed)
+}
+
+pub fn message_id_within(topic: &[u8], data: &[u8], most: usize, decompressed: &mut Vec<u8>) -> (MessageId, bool) {
+    if data.len() > snappy::max_compressed_len(most) {
+        decompressed.clear();
+        return (hashed_id(&DOMAIN_INVALID_SNAPPY, topic, data), false);
+    }
+    match snappy::decompress(data, most, decompressed) {
         Ok(()) => (hashed_id(&DOMAIN_VALID_SNAPPY, topic, decompressed), true),
         Err(_) => {
             decompressed.clear();

@@ -73,6 +73,7 @@ pub struct BeaconChain {
     pub fork_id: [u8; 16],
     pub next_digest: [u8; 4],
     pub custody: u64,
+    pub attnets: [u8; 8],
 }
 
 pub fn weight(record: &Enr) -> u64 {
@@ -87,6 +88,21 @@ pub fn weight(record: &Enr) -> u64 {
             total
         }
         None => 0,
+    }
+}
+
+pub fn att_nets(record: &Enr) -> u64 {
+    match record.get_bytes(ATTESTATION_KEY) {
+        Some(value) if value.len() == 8 => {
+            let mut bits: u64 = 0;
+            let mut index: usize = 0;
+            while index < 8 {
+                bits |= (value[index] as u64) << (8 * index);
+                index += 1;
+            }
+            bits
+        }
+        _ => 0,
     }
 }
 
@@ -161,7 +177,7 @@ pub fn sign_local(
     let mut values: Vec<Vec<u8>> = Vec::new();
     if let Chain::Beacon(beacon) = chain {
         names.push(ATTESTATION_KEY);
-        values.push(wrapped([0u8; 8].as_slice()));
+        values.push(wrapped(beacon.attnets.as_slice()));
         names.push(CUSTODY_KEY);
         values.push(wrapped_number(beacon.custody));
         names.push(FORK_KEY);

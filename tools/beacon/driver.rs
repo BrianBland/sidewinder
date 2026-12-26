@@ -1,5 +1,6 @@
 mod census;
 mod follow;
+mod full_net;
 mod vectors;
 
 use beacon::Network;
@@ -20,7 +21,20 @@ fn number(name: &str, default: u64) -> u64 {
 
 fn seed() -> [u8; 32] {
     let mut seed = [0u8; 32];
+    let kept = std::env::args().skip_while(|argument| argument != "--key").nth(1);
+    if let Some(path) = &kept {
+        if let Ok(bytes) = std::fs::read(path) {
+            seed.copy_from_slice(bytes.get(..32).expect("a key file holds 32 bytes"));
+            return seed;
+        }
+    }
     sys::file::fill_random(&mut seed).expect("getrandom");
+    if let Some(path) = &kept {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).expect("the key file");
+        file.write_all(&seed).expect("the key file");
+    }
     seed
 }
 
@@ -73,6 +87,21 @@ fn main() {
             };
             follow::run(run, seed());
         }
+        "full-net" => {
+            let name = argument("--network").unwrap_or_else(|| "mainnet".to_string());
+            let (network, bootnodes) = network_named(&name);
+            let run = full_net::Run {
+                network,
+                bootnodes,
+                seconds: number("--seconds", 1800),
+                peers: number("--peers", 40) as usize,
+                port: number("--port", 32123) as u16,
+                custody: number("--custody", 4),
+                blocks: number("--blocks", 200),
+                gossip: !std::env::args().any(|argument| argument == "--no-gossip"),
+            };
+            full_net::run(run, seed());
+        }
         "bootstrap" => {
             let name = argument("--network").unwrap_or_else(|| "mainnet".to_string());
             check_bootstrap(&network_named(&name).0, &argument("--file").expect("bootstrap needs --file"));
@@ -84,7 +113,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: driver census [--seconds N] | follow --network NAME --checkpoint ROOT[,ROOT] [--seconds N] | bootstrap --network NAME --file SSZ | vectors --root DIR [--only KIND]");
+            eprintln!("usage: driver census [--seconds N] | follow --network NAME --checkpoint ROOT[,ROOT] [--seconds N] [--key FILE] | full-net --network NAME [--seconds N] [--peers N] [--port N] [--custody N] [--blocks N] [--no-gossip] [--key FILE] | bootstrap --network NAME --file SSZ | vectors --root DIR [--only KIND]");
             std::process::exit(2);
         }
     }

@@ -622,3 +622,170 @@ fn removed_and_unknown_peers_are_dropped_from_all_state() {
     assert!(!router.mesh_peers(TOPIC).contains(&5));
     assert_eq!(router.mesh_peers(TOPIC).len(), 6);
 }
+
+fn busy() -> Config {
+    Config { idontwant_bytes: 100, max_idontwant: 4, max_seen: 4, max_messages_per_heartbeat: 3, reject_penalty: 4, max_promise_penalty: 1, ..Config::OP_STACK }
+}
+
+fn network_of(config: Config, peers: u64, seed: u64) -> Router {
+    let mut router = Router::new(config, seed);
+    assert!(router.subscribe(TOPIC, 0));
+    for peer in 1..=peers {
+        assert!(router.add_peer(peer, PeerKind::Gossipsub, false));
+        drain(&mut router);
+        assert!(deliver(&mut router, peer, body(SUBSCRIBE_FRAME), 0).is_empty());
+    }
+    router
+}
+
+fn refusal_frame(ids: &[MessageId]) -> Vec<u8> {
+    let mut builder = RpcBuilder::new();
+    builder.add_idontwant(ids);
+    let mut frame = Vec::new();
+    builder.finish_frame(&mut frame);
+    frame
+}
+
+fn message_frame(data: &[u8]) -> Vec<u8> {
+    let mut builder = RpcBuilder::new();
+    builder.add_message(TOPIC, data);
+    let mut frame = Vec::new();
+    builder.finish_frame(&mut frame);
+    frame
+}
+
+#[test]
+fn a_large_message_is_refused_to_the_other_mesh_peers_that_understand_it_and_a_small_one_is_not() {
+    let mut router = network_of(busy(), 20, 3);
+    beat(&mut router, 500);
+    let mesh = sorted(router.mesh_peers(TOPIC));
+    router.set_refuses(mesh[0]);
+    router.set_refuses(mesh[1]);
+    router.set_refuses(mesh[2]);
+    let outsider = (1..=20).find(|peer| !mesh.contains(peer)).unwrap();
+    router.set_refuses(outsider);
+    assert!(PAYLOAD_A.len() >= 100);
+    let id = id_of(TOPIC, PAYLOAD_A);
+    assert_eq!(deliver(&mut router, mesh[0], body(MESSAGE_A_FRAME), 600).len(), 1);
+    let mut events = Vec::new();
+    router.heartbeat(1_200, &mut events);
+    let outbound = drain(&mut router);
+    assert_eq!(recipients(&outbound, &refusal_frame(&[id])), vec![mesh[1], mesh[2]]);
+    let small = [9u8; 40];
+    assert_eq!(deliver(&mut router, mesh[0], body(&message_frame(&small)), 1_300).len(), 1);
+    router.heartbeat(1_900, &mut events);
+    let outbound = drain(&mut router);
+    assert!(recipients(&outbound, &refusal_frame(&[id_of(TOPIC, &small)])).is_empty());
+
+    let mut plain = network_of(Config::OP_STACK, 20, 3);
+    beat(&mut plain, 500);
+    let mesh = sorted(plain.mesh_peers(TOPIC));
+    plain.set_refuses(mesh[1]);
+    deliver(&mut plain, mesh[0], body(MESSAGE_A_FRAME), 600);
+    plain.heartbeat(1_200, &mut events);
+    assert!(recipients(&drain(&mut plain), &refusal_frame(&[id])).is_empty());
+}
+
+#[test]
+fn a_peer_that_refused_a_message_is_not_sent_it_until_the_refusal_is_old() {
+    let mut router = network_of(busy(), 20, 3);
+    beat(&mut router, 500);
+    let mesh = sorted(router.mesh_peers(TOPIC));
+    let id = id_of(TOPIC, PAYLOAD_A);
+    assert!(deliver(&mut router, mesh[3], body(&refusal_frame(&[id])), 550).is_empty());
+    deliver(&mut router, mesh[0], body(MESSAGE_A_FRAME), 600);
+    let mut events = Vec::new();
+    router.report_validation(&id, TOPIC, PAYLOAD_A, Validation::Accept, 610, &mut events);
+    let outbound = drain(&mut router);
+    let mut expected = copied(&mesh[1..]);
+    expected.retain(|peer| *peer != mesh[3]);
+    assert_eq!(recipients(&outbound, MESSAGE_A_FRAME), expected);
+
+    let other = [7u8; 300];
+    let late = id_of(TOPIC, &other);
+    assert!(deliver(&mut router, mesh[3], body(&refusal_frame(&[late])), 700).is_empty());
+    beat(&mut router, 3_701);
+    deliver(&mut router, mesh[0], body(&message_frame(&other)), 3_800);
+    router.report_validation(&late, TOPIC, &other, Validation::Accept, 3_810, &mut events);
+    assert_eq!(recipients(&drain(&mut router), &message_frame(&other)), copied(&mesh[1..]));
+}
+
+#[test]
+fn more_refusals_in_a_heartbeat_than_the_limit_are_dropped_and_cost_one_penalty() {
+    let mut router = network_of(busy(), 3, 3);
+    beat(&mut router, 500);
+    let ids: Vec<MessageId> = (0..7u8).map(|index| MessageId::new(&[index + 1, 0xcc]).unwrap()).collect();
+    let events = deliver(&mut router, 1, body(&refusal_frame(&ids)), 600);
+    assert_eq!(events, vec![Event::Penalty { peer: 1, reason: PenaltyReason::ControlFlood, total: 1 }]);
+    assert!(deliver(&mut router, 1, body(&refusal_frame(&ids)), 610).is_empty());
+    beat(&mut router, 1_200);
+    assert!(deliver(&mut router, 1, body(&refusal_frame(&ids[..4])), 1_300).is_empty());
+    assert_eq!(router.peer_penalty(1), Some(1));
+}
+
+#[test]
+fn only_the_newest_ids_are_remembered_when_the_seen_cache_is_full() {
+    let mut router = network_of(busy(), 3, 3);
+    beat(&mut router, 500);
+    let datas: Vec<[u8; 50]> = (0..6u8).map(|index| [index + 1; 50]).collect();
+    for data in datas.iter() {
+        let events = deliver(&mut router, 1, body(&message_frame(data)), 600);
+        assert_eq!(events.len(), 1);
+        let mut none = Vec::new();
+        router.report_validation(&id_of(TOPIC, data), TOPIC, data, Validation::Ignore, 600, &mut none);
+        assert!(router.seen_count() <= 4 && router.held_count() == 0);
+    }
+    assert!(deliver(&mut router, 2, body(&message_frame(&datas[5])), 700).is_empty());
+    assert!(deliver(&mut router, 2, body(&message_frame(&datas[2])), 700).is_empty());
+    assert_eq!(deliver(&mut router, 2, body(&message_frame(&datas[0])), 700).len(), 1);
+    assert_eq!(router.seen_count(), 4);
+}
+
+#[test]
+fn messages_beyond_the_limit_of_a_heartbeat_are_not_admitted_and_cost_one_penalty() {
+    let mut router = network_of(busy(), 3, 3);
+    beat(&mut router, 500);
+    let mut events = Vec::new();
+    assert_eq!(router.admit_messages(1, 2, &mut events), 2);
+    assert!(events.is_empty());
+    assert_eq!(router.admit_messages(1, 5, &mut events), 1);
+    assert_eq!(events, vec![Event::Penalty { peer: 1, reason: PenaltyReason::MessageFlood, total: 2 }]);
+    assert_eq!(router.admit_messages(1, 5, &mut events), 0);
+    assert_eq!(router.admit_messages(2, 3, &mut events), 3);
+    assert_eq!(events.len(), 1);
+    beat(&mut router, 1_200);
+    assert_eq!(router.admit_messages(1, 3, &mut events), 3);
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn a_rejected_message_costs_what_the_settings_say() {
+    let mut router = network_of(busy(), 3, 3);
+    beat(&mut router, 500);
+    let id = id_of(TOPIC, PAYLOAD_A);
+    deliver(&mut router, 2, body(MESSAGE_A_FRAME), 600);
+    deliver(&mut router, 3, body(MESSAGE_A_FRAME), 601);
+    let mut events = Vec::new();
+    router.report_validation(&id, TOPIC, PAYLOAD_A, Validation::Reject, 610, &mut events);
+    assert_eq!(events, vec![Event::Penalty { peer: 2, reason: PenaltyReason::RejectedMessage, total: 4 }]);
+    assert_eq!(router.peer_penalty(3), Some(0));
+}
+
+#[test]
+fn promises_broken_in_one_heartbeat_cost_no_more_than_the_settings_allow() {
+    let mut router = network_of(busy(), 3, 3);
+    beat(&mut router, 500);
+    let first = vector_ids(0..3);
+    assert!(deliver(&mut router, 1, body(&ihave_frame(TOPIC, &first)), 700).is_empty());
+    assert_eq!(drain(&mut router), vec![Outbound { peer: 1, frame: iwant_frame(&first) }]);
+    assert!(deliver(&mut router, 2, body(&ihave_frame(TOPIC, &vector_ids(3..5))), 700).is_empty());
+    let (_, events) = beat(&mut router, 3_700);
+    assert_eq!(
+        events,
+        vec![Event::Penalty { peer: 1, reason: PenaltyReason::BrokenPromise, total: 1 }, Event::Penalty { peer: 2, reason: PenaltyReason::BrokenPromise, total: 1 }]
+    );
+    let later = [MessageId::new(&[1, 0xdd]).unwrap(), MessageId::new(&[2, 0xdd]).unwrap()];
+    assert!(deliver(&mut router, 1, body(&ihave_frame(TOPIC, &later)), 3_800).is_empty());
+    let (_, events) = beat(&mut router, 6_800);
+    assert_eq!(events, vec![Event::Penalty { peer: 1, reason: PenaltyReason::BrokenPromise, total: 2 }]);
+}

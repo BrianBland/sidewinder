@@ -6,6 +6,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "//crates/beacon",
+        "//crates/beaconwire",
         "//crates/bls12_381",
         "//crates/clnet",
         "//crates/discv5",

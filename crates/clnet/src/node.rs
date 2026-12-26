@@ -126,6 +126,7 @@ impl Config {
             trace_rpc: self.trace_rpc,
             advertise_tcp_port: self.advertise_tcp_port,
             served: &[],
+            most_gossip_backlog: crate::connection::MAX_BACKLOG_BYTES,
             heavy_first: false,
             least_per_sync_net: 0,
         }

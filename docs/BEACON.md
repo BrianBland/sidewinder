@@ -117,9 +117,46 @@ A walk of the DHT over ten minutes found this many nodes that can be dialled, by
 | Sepolia | 604 | 235 | 312 |
 | Hoodi | 746 | 344 | 387 |
 
+## The network of a full node
+
+`crates/beaconnet` is what a beacon node that checks everything itself does on the network, for Fulu and Gloas on mainnet, Sepolia and Hoodi. It does not validate: a chain behind it says what each message is worth. `BeaconNet` is a `clnet` `Machine` like the light client; `beaconnet::service::Handle` runs it in a thread named `beacon-net` behind bounded queues. What both share on the wire (requests, chunks, status, metadata, peers, topics) is `crates/beaconwire`; the light client sends and answers what it did before.
+
+| To the chain | |
+|---|---|
+| `Arrival { ticket, conn, kind, fork, bytes }` | a gossip message within its size limits, held until `verdict(ticket, Accept / Ignore / Reject)`. Nothing is passed on before. At most 16,384 messages and 64 MiB are held; a verdict later than 6 s counts as ignored, but a reject that comes within a minute after still costs the sender |
+| `Question { ticket, conn, asked }` | a peer's request, already decoded, within the limits and within that peer's quota. `answer(ticket, Chunks { chunks, last } / Unavailable / Failed)`; a chunk is `<fork digest><length><snappy frames>`, as stored. `More { ticket }` asks for the next part once the last has gone to the socket, `Dropped` ends it |
+| `Answered { id, conn, chunks, outcome }` | the end of `ask(id, asked, preferred peers, peers to avoid, budget)`: `Complete`, `Refused(code)`, `Broken`, `TimedOut`, `OverBudget`, `Cancelled`, `NoPeer`. An answer the node itself found wrong (more chunks than asked, a broken frame) comes without chunks, and its sender has one strike for it |
+| `Status`, `Custody`, `Gone` | what each peer says of its head, final block and earliest slot, which columns it keeps, and that it left |
+
+`set_status` gives what peers are told about us, `set_groups` the custody count, `publish` sends our own message, `blame` gives a strike (three end the connection with goodbye 3), `set_gossip(false)` leaves every topic while the chain cannot check gossip, as during a long sync: a mesh peer that passes nothing on is scored down by the others.
+
+| Gossip | |
+|---|---|
+| topics | `beacon_block`, `beacon_aggregate_and_proof`, the two `beacon_attestation_{subnet}` the node id names for this period of 256 epochs, `voluntary_exit`, `proposer_slashing`, `attester_slashing`, `bls_to_execution_change`, `sync_committee_contribution_and_proof`, `data_column_sidecar_{subnet}` for the sampled columns (8, or the custody count if larger); from Gloas `execution_payload`, `payload_attestation_message`, `execution_payload_bid`, `proposer_preferences` |
+| forks | the topics of the next fork digest are joined 8 slots ahead and those of the old one left 2 epochs after |
+| sizes | checked before anything else: 10 MiB for a block or a payload, the exact size for types of a fixed size (240 for a single attestation), the largest a list can hold otherwise, and for a column 1,024 bytes and 2,144 for each blob the schedule allows. A message outside its size is rejected and costs its sender 4 of the 10 points that close a connection |
+| mesh | 8 (6 to 12), heartbeat 700 ms, six heartbeats of history, ids remembered for two epochs, at most 262,144 of them. `/meshsub/1.2.0`: IDONTWANT is sent to mesh peers for messages of 1,000 bytes or more as soon as they arrive, and a peer that sent one is not sent that message. At most 4,096 messages of a peer are read in one heartbeat |
+| promises | a peer that advertises messages and does not send them when asked loses one point for a heartbeat in which that happened, however many ids it was |
+| a peer that does not read | at most 16 MiB wait for one peer; beyond that what is meant for it is dropped, and after 64 such frames the connection is |
+
+| Requests | |
+|---|---|
+| asked and answered | `status` 2 (1 as a fallback), `metadata` 3 to 1, `ping`, `goodbye`, `beacon_blocks_by_range` and `_by_root` 2, `data_column_sidecars_by_range` and `_by_root`, `execution_payload_envelopes_by_range` and `_by_root`. The light client requests are not answered |
+| limits | 128 blocks or envelopes in a request (a longer range is cut to 128), 128 roots, columns below 128; two requests of a protocol at a time, a third is reset; a request that does not decode gets "invalid request" and a strike |
+| our answers | in the order asked, a chunk at a time, never more than 512 KiB ahead of the socket; a peer gets 128 blocks and 4,096 columns in ten seconds, and what goes beyond is held back, not refused; 10 s without an answer from the chain is a server error, 30 s without the peer reading ends it |
+| our requests | a peer is asked for at most 128 blocks and 2,048 columns in ten seconds, only for columns it keeps and slots between its earliest and its head, and never before its status is known; an answer may take the bytes of its budget and no more |
+| status | ours is what the chain last set: head, final block and the earliest slot it can serve. A peer on another fork digest gets goodbye 2 |
+
+Peers. The node dials as the light client does and then keeps whom it needs: once a second, a subnet of ours (attestations or columns) with fewer than two peers is sought among the records discovery has seen, up to a quarter above the target. Above the target, every ten seconds the peer worth least is told goodbye 129: one that shares none of our attestation subnets and sampled columns, is in no mesh of ours, has nothing open with us and has strikes. No peer is ever refused by address. A small network changes little: on Sepolia a third of the nodes that can be dialled keep all columns, so the sampled ones are found at once; with fewer validators than fill one committee a slot, only attestation subnets 0 to 31 carry anything there.
+
+Range sync (`beaconnet::rangesync`, no IO): takes the peers' statuses, groups them by the final block most of them name, and fetches consecutive ranges of 32 slots from several peers at once: the blocks first, then their columns from whoever keeps them and, from Gloas, their envelopes. A range is handed to the chain as a `Segment` only when its first block links to the last one handed out, in order, with who sent what. At most 64 MiB wait: a range whose data does not fit is halved until it does, and a single slot may pass the limit when nothing else is held. `judge(serial, Good)` confirms a segment; `judge(serial, Bad(part))` gives the senders of that part a strike, fetches the range again from others and returns the first serial that is valid again; `judge(serial, Again)` does the same and blames nobody.
+
+Who is blamed. Always: an answer that contradicts itself (blocks out of order or not linked to each other, a block or data outside what was asked, something that cannot be read) and what the chain refused. Only when the chain has said that the block it starts from is final (`anchor_is_final`), and only at or below the final block the peers name: blocks of another branch, blocks left out, data of a block that is not there. Otherwise a peer whose blocks or data do not fit ours is passed by for that range and asked again later, since near the head honest peers differ; when more than half of the peers do not link to where we stand, the sync says `stuck` at once so that the chain can start again from its final block, and when more than half have no data for the blocks we hold, the blocks are fetched again from others. A peer whose own head is not in its answer is left aside until its next status. A head more than three slots after our clock costs a strike, unless more than half of the peers are ahead of our clock: then the clock is the suspect, nobody is blamed and nothing after the clock is asked for. A peer that stops, is silent or refuses is passed by.
+
 ## Tools
 
 - `tools/beacon/run.py census`: walks the DHT and counts what peers offer.
 - `tools/beacon/run.py follow --network mainnet --checkpoint ROOT[,ROOT] --seconds N [--peers N] [--no-payloads] [--blobs LIST --blob-out DIR]`: follows a chain and prints each head (`H`), the payload of a head's own slot (`R`), final block (`F`), payload (`P`), note (`N`) and blob job (`B`).
+- `tools/beacon/run.py full-net --network hoodi --seconds N [--peers N] [--port N] [--custody N] [--blocks N] [--no-gossip] [--key FILE]`: the full node's network with a stand-in for the chain: it passes nothing on, fetches the last blocks by range with their columns and envelopes, checks that they link, follows the head by gossip and answers from what it holds. Prints peers by client (`Z client`), topics, questions (`W`), range sync (`A`, `G`) and what a blamed peer's answers held.
 - `tools/beacon/run.py vectors --root DIR [--only KIND]`: runs the consensus-spec vectors and counts them by kind, with those that do not apply and why.
 - `tools/beacon/compare.py --api URL heads LOG`, `pick LIST`, `blobs LIST DIR`: compares a log, or fetched blobs, with a beacon node.

@@ -9,7 +9,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(os.path.dirname(here))
 crates_dir = os.path.join(root, "crates")
 work = os.environ.get("SW_BEACON_DIR", "/tmp/sw-beacon")
-DIRECT = ["beacon", "clnet", "lightclient", "discv5", "keyed", "kzg", "multiaddr", "snappy", "sys"]
+DIRECT = ["beacon", "beaconnet", "beaconwire", "clnet", "gossipsub", "lightclient", "discv5", "keyed", "kzg", "multiaddr", "snappy", "sys"]
 
 
 def deps_of(name):

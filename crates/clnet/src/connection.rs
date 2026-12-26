@@ -3,7 +3,7 @@ use multistream::Dialer;
 use multistream::Listener;
 
 pub const YAMUX_PROTOCOL: &[u8] = b"/yamux/1.0.0";
-pub const MAX_RPC_BYTES: usize = 10 * (1 << 20) + 65536;
+pub const MAX_RPC_BYTES: usize = 12 * (1 << 20);
 pub const MAX_BACKLOG_BYTES: usize = 48 * (1 << 20);
 pub const MAX_NEGOTIATION_BYTES: usize = 16384;
 pub const MAX_STREAMS: usize = 64;
@@ -13,7 +13,8 @@ const INBOUND_GOSSIP_V10: usize = 1;
 const INBOUND_IDENTIFY: usize = 2;
 const INBOUND_PING: usize = 3;
 const INBOUND_SERVED: usize = 4;
-pub const MAX_REQUEST_BYTES: usize = 1 << 16;
+pub const MAX_REQUEST_BYTES: usize = 163_840;
+const COMPACT_BYTES: usize = 1_048_576;
 const SERVING_WINDOW: u32 = 1 << 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +84,7 @@ struct Stream {
     dialer: Option<Dialer>,
     inbound: Vec<u8>,
     pending: Vec<u8>,
+    sent: usize,
     protocol: usize,
     bodies: Vec<Vec<u8>>,
     close_after_flush: bool,
@@ -99,6 +101,8 @@ pub struct Connection {
     observed_address: Vec<u8>,
     agent: Vec<u8>,
     served: &'static [&'static [u8]],
+    refusals: bool,
+    hears_refusals: bool,
     inbox: Vec<u8>,
     outbox: Vec<u8>,
     plain_in: Vec<u8>,
@@ -167,6 +171,8 @@ impl Connection {
             observed_address: observed,
             agent: agent_copy,
             served: served,
+            refusals: false,
+            hears_refusals: false,
             inbox: Vec::new(),
             outbox: Vec::new(),
             plain_in: Vec::new(),
@@ -192,6 +198,25 @@ impl Connection {
             connection.listener = Some(Listener::new(&[noise::MULTISTREAM_PROTOCOL]));
         }
         connection
+    }
+
+    pub fn offer_refusals(&mut self) {
+        self.refusals = true;
+    }
+
+    pub fn hears_refusals(&self) -> bool {
+        self.hears_refusals
+    }
+
+    pub fn gossip_backlog(&self) -> usize {
+        let waiting = match self.gossip_stream {
+            Some(id) => match self.stream_index(id) {
+                Some(index) => self.streams[index].pending.len() - self.streams[index].sent,
+                None => 0,
+            },
+            None => 0,
+        };
+        waiting + self.pending_rpc.len()
     }
 
     pub fn is_outbound(&self) -> bool {
@@ -526,7 +551,11 @@ impl Connection {
             }
         };
         let mut dialer = if kind == StreamKind::GossipOutNegotiating {
-            Dialer::new(&[gossipsub::PROTOCOL_V1_1, gossipsub::PROTOCOL_V1_0])
+            if self.refusals {
+                Dialer::new(&[gossipsub::PROTOCOL_V1_2, gossipsub::PROTOCOL_V1_1, gossipsub::PROTOCOL_V1_0])
+            } else {
+                Dialer::new(&[gossipsub::PROTOCOL_V1_1, gossipsub::PROTOCOL_V1_0])
+            }
         } else {
             Dialer::new(&[identify::IDENTIFY_PROTOCOL])
         };
@@ -542,6 +571,7 @@ impl Connection {
             dialer: Some(dialer),
             inbound: Vec::new(),
             pending: Vec::new(),
+            sent: 0,
             protocol: 0,
             bodies: Vec::new(),
             close_after_flush: false,
@@ -574,6 +604,7 @@ impl Connection {
             dialer: Some(dialer),
             inbound: Vec::new(),
             pending: Vec::new(),
+            sent: 0,
             protocol: 0,
             bodies: bodies,
             close_after_flush: false,
@@ -601,6 +632,52 @@ impl Connection {
         }
         self.queue_stream(stream, bytes);
         self.sweep_streams();
+        self.flush_plain();
+    }
+
+    pub fn answer_part(&mut self, stream: u32, bytes: &[u8]) -> bool {
+        if self.stage != Stage::Running {
+            return false;
+        }
+        match self.stream_index(stream) {
+            Some(index) => {
+                if self.streams[index].kind != StreamKind::Answering || self.streams[index].local_closed {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        self.queue_stream(stream, bytes);
+        self.flush_plain();
+        self.stage == Stage::Running
+    }
+
+    pub fn answer_end(&mut self, stream: u32) {
+        self.answer(stream, &[]);
+    }
+
+    pub fn answer_backlog(&self, stream: u32) -> Option<usize> {
+        let index = self.stream_index(stream)?;
+        if self.streams[index].kind != StreamKind::Answering || self.streams[index].local_closed {
+            return None;
+        }
+        Some(self.streams[index].pending.len() - self.streams[index].sent)
+    }
+
+    pub fn refuse_request(&mut self, stream: u32) {
+        if self.stage != Stage::Running {
+            return;
+        }
+        match self.stream_index(stream) {
+            Some(index) => {
+                if self.streams[index].kind != StreamKind::Answering {
+                    return;
+                }
+                self.streams[index].kind = StreamKind::Draining;
+            }
+            None => return,
+        }
+        self.reset_stream(stream);
         self.flush_plain();
     }
 
@@ -638,7 +715,7 @@ impl Connection {
             None => return,
         };
         self.streams[index].pending.extend_from_slice(bytes);
-        if self.streams[index].pending.len() > MAX_BACKLOG_BYTES {
+        if self.streams[index].pending.len() - self.streams[index].sent > MAX_BACKLOG_BYTES {
             self.fail(Failure::Backlog);
             return;
         }
@@ -649,17 +726,30 @@ impl Connection {
         let id = self.streams[index].id;
         if self.streams[index].local_closed {
             self.streams[index].pending.clear();
+            self.streams[index].sent = 0;
             return;
         }
         if !self.streams[index].pending.is_empty() {
+            let from = self.streams[index].sent;
             let sent = match &mut self.session {
-                Some(session) => session.send(id, self.streams[index].pending.as_slice(), &mut self.plain_out),
+                Some(session) => session.send(id, &self.streams[index].pending[from..], &mut self.plain_out),
                 None => Err(yamux::Error::SessionFailed),
             };
             match sent {
-                Ok(count) => drop_front(&mut self.streams[index].pending, count),
+                Ok(count) => {
+                    let stream = &mut self.streams[index];
+                    stream.sent += count;
+                    if stream.sent == stream.pending.len() {
+                        stream.pending.clear();
+                        stream.sent = 0;
+                    } else if stream.sent >= COMPACT_BYTES && stream.sent * 2 >= stream.pending.len() {
+                        drop_front(&mut stream.pending, stream.sent);
+                        stream.sent = 0;
+                    }
+                }
                 Err(_) => {
                     self.streams[index].pending.clear();
+                    self.streams[index].sent = 0;
                     self.streams[index].local_closed = true;
                     return;
                 }
@@ -756,6 +846,9 @@ impl Connection {
         all.push(identify::IDENTIFY_PROTOCOL);
         all.push(identify::PING_PROTOCOL);
         all.extend_from_slice(self.served);
+        if self.refusals {
+            all.push(gossipsub::PROTOCOL_V1_2);
+        }
         all
     }
 
@@ -777,6 +870,7 @@ impl Connection {
             dialer: None,
             inbound: Vec::new(),
             pending: Vec::new(),
+            sent: 0,
             protocol: 0,
             bodies: Vec::new(),
             close_after_flush: false,
@@ -915,6 +1009,8 @@ impl Connection {
         } else if selected - INBOUND_SERVED < self.served.len() {
             self.streams[index].kind = StreamKind::RequestIn;
             self.streams[index].protocol = selected - INBOUND_SERVED;
+        } else if self.refusals && selected - INBOUND_SERVED == self.served.len() {
+            self.streams[index].kind = StreamKind::GossipIn;
         } else {
             self.streams[index].kind = StreamKind::Draining;
         }
@@ -979,7 +1075,9 @@ impl Connection {
         if kind == StreamKind::GossipOutNegotiating {
             self.streams[index].kind = StreamKind::GossipOut;
             self.gossip_stream = Some(id);
-            self.events.push(ConnEvent::GossipReady { legacy: selected != 0 });
+            let newest: usize = if self.refusals { 1 } else { 0 };
+            self.hears_refusals = self.refusals && selected == 0;
+            self.events.push(ConnEvent::GossipReady { legacy: selected > newest });
             let backlog = core::mem::replace(&mut self.pending_rpc, Vec::new());
             self.queue_stream(id, backlog.as_slice());
         } else if kind == StreamKind::AskNegotiating {

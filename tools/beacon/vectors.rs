@@ -104,7 +104,7 @@ fn network(preset: Preset, folder: &Path, genesis_root: [u8; 32]) -> Network {
         }
     }
     let slot_ms = value(&config, "SLOT_DURATION_MS").map_or(12_000, |text| text.parse().expect("slot"));
-    Network { preset, genesis_time: 0, slot_ms, genesis_validators_root: genesis_root, forks, blob_schedule }
+    Network { preset, genesis_time: 0, slot_ms, genesis_validators_root: genesis_root, forks, blob_schedule, attester_slashings_disabled_epoch: u64::MAX }
 }
 
 fn ssz_type(types: &Types, name: &str) -> Option<TypeId> {

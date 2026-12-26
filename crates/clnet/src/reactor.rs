@@ -30,6 +30,7 @@ pub struct Wires<M: Machine> {
     listener: i32,
     sockets: Vec<Socket>,
     scratch: Vec<u8>,
+    waker: i32,
 }
 
 pub type Reactor = Wires<Node>;
@@ -67,7 +68,7 @@ impl<M: Machine> Wires<M> {
                 return Err(errno);
             }
         }
-        let mut reactor = Wires { node: node, udp: udp, listener: NO_FD, sockets: Vec::new(), scratch: Vec::new() };
+        let mut reactor = Wires { node: node, udp: udp, listener: NO_FD, sockets: Vec::new(), scratch: Vec::new(), waker: NO_FD };
         let mut filled: usize = 0;
         while filled < READ_BYTES {
             reactor.scratch.push(0);
@@ -107,6 +108,10 @@ impl<M: Machine> Wires<M> {
 
     pub fn node_mut(&mut self) -> &mut M {
         &mut self.node
+    }
+
+    pub fn set_waker(&mut self, fd: i32) {
+        self.waker = fd;
     }
 
     pub fn socket_count(&self) -> usize {
@@ -174,6 +179,10 @@ impl<M: Machine> Wires<M> {
         if has_listener {
             entries.push(net::pollfd(self.listener, POLLIN));
         }
+        let has_waker = self.waker != NO_FD;
+        if has_waker {
+            entries.push(net::pollfd(self.waker, POLLIN));
+        }
         let first_socket = entries.len();
         let polled = self.sockets.len();
         let mut index: usize = 0;
@@ -201,6 +210,10 @@ impl<M: Machine> Wires<M> {
         }
         if has_listener && net::pollfd_revents(&entries[1]) & POLLIN != 0 {
             self.accept(now);
+        }
+        if has_waker && net::pollfd_revents(&entries[first_socket - 1]) & POLLIN != 0 {
+            let mut count = [0u8; 8];
+            let _ = sys::file::read(self.waker, count.as_mut_slice());
         }
         index = 0;
         while index < polled {
