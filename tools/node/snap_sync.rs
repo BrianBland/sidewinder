@@ -196,6 +196,9 @@ impl Session<'_> {
             }
         }
         for dropped in self.tail.take_drops() {
+            if dropped.lied {
+                println!("I\tsnap_sync\tpeer {} banned\t{:?}", dropped.peer, dropped.fault);
+            }
             self.node.drop_peer(dropped.peer, dropped.lied);
         }
         for block in self.tail.take_blocks() {
@@ -327,6 +330,9 @@ impl Session<'_> {
                 }
             }
             for dropped in engine.take_drops() {
+                if dropped.lied {
+                    println!("I\tsnap_sync\tpeer {} banned\t{:?}", dropped.peer, dropped.why);
+                }
                 self.node.drop_peer(dropped.peer, dropped.lied);
             }
             waiting.extend(engine.take_orders());

@@ -333,6 +333,8 @@ struct Candidate {
     attempts: u32,
     active: bool,
     fixed: bool,
+    proven: bool,
+    tried: u64,
 }
 
 struct Ban {
@@ -758,7 +760,7 @@ impl Node {
             }
             index += 1;
         }
-        let candidate = Candidate { public_key: *public_key, ip: ip, port: port, next_try: 0, attempts: 0, active: false, fixed: fixed };
+        let candidate = Candidate { public_key: *public_key, ip: ip, port: port, next_try: 0, attempts: 0, active: false, fixed: fixed, proven: false, tried: 0 };
         if fixed {
             self.candidates.push(candidate);
             return true;
@@ -1568,6 +1570,15 @@ impl Node {
         same >= self.config.max_peers_per_range
     }
 
+    fn may_dial(&self, index: usize, alone: bool, now: u64) -> bool {
+        let candidate = &self.candidates[index];
+        if candidate.active || (!candidate.fixed && self.crowded(candidate.ip)) {
+            return false;
+        }
+        now >= candidate.next_try
+            || (alone && candidate.proven && now >= candidate.tried + self.config.retry_ms && !self.banned(&candidate.public_key, candidate.ip, now))
+    }
+
     fn dial(&mut self, now: u64) {
         if now < self.socket_wait {
             return;
@@ -1576,20 +1587,19 @@ impl Node {
             return;
         }
         let (mut pending, most) = (self.pending_count(), self.dials_at_once());
+        let alone = self.ready_count() == 0;
         let mut index: usize = 0;
         while index < self.candidates.len() {
             if self.peers.len() >= self.config.max_peers || pending >= most {
                 return;
             }
-            let ready = !self.candidates[index].active
-                && now >= self.candidates[index].next_try
-                && (self.candidates[index].fixed || !self.crowded(self.candidates[index].ip));
-            if ready {
+            if self.may_dial(index, alone, now) {
                 let most = if self.candidates[index].fixed { FIXED_BACKOFF_STEPS } else { MAX_BACKOFF_STEPS };
                 if self.candidates[index].attempts < most {
                     self.candidates[index].attempts += 1;
                 }
                 self.candidates[index].next_try = now + self.config.retry_ms * self.candidates[index].attempts as u64;
+                self.candidates[index].tried = now;
                 self.stats.dials += 1;
                 match sys::net::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) {
                     Ok(fd) => {
@@ -1694,7 +1704,10 @@ impl Node {
         self.peers[index].ready = true;
         self.stats.handshakes += 1;
         match self.peers[index].candidate {
-            Some(candidate) => self.candidates[candidate].attempts = 0,
+            Some(candidate) => {
+                self.candidates[candidate].attempts = 0;
+                self.candidates[candidate].proven = true;
+            }
             None => {}
         }
         self.remember_supplier(index);
@@ -2415,12 +2428,14 @@ impl Node {
             match peer.candidate {
                 Some(candidate) => {
                     self.candidates[candidate].active = false;
+                    self.candidates[candidate].tried = now;
                     match reason {
                         DropReason::Banned => {}
                         DropReason::Apart => {
                             self.candidates[candidate].next_try = now + APART_MS;
                         }
                         DropReason::Fault(_) | DropReason::WrongGenesis | DropReason::WrongNetwork => {
+                            self.candidates[candidate].proven = false;
                             self.candidates[candidate].next_try = now + USELESS_MS;
                         }
                         DropReason::Useless => {

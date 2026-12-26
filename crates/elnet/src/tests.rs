@@ -630,6 +630,63 @@ fn a_banned_supplier_is_dropped_and_not_dialed_again() {
     assert!(seen.ready == 1 && client.stats().dials == 1);
 }
 
+fn offer_at(client: &mut Node, server: &Node, range: u8) {
+    let key = *server.public_key();
+    assert!(client.offer(&key, [127, range, 0, 1], server.tcp_port()));
+}
+
+fn the_only_ready_peer(client: &Node) -> u64 {
+    let peers = client.peers();
+    assert!(peers.len() == 1 && peers[0].ready);
+    peers[0].id
+}
+
+#[test]
+fn a_node_without_peers_calls_one_back_that_it_sent_away() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server_at(130, 1, honest()));
+    let mut settings = config(131);
+    settings.retry_ms = 10;
+    let mut client = Node::new(settings).unwrap();
+    offer_at(&mut client, &servers[0], 1);
+    let mut seen = seen();
+    let mut round: usize = 1;
+    while round < 4 {
+        run_until_ready(&mut client, &mut servers, &mut seen, round);
+        client.drop_peer(the_only_ready_peer(&client), false);
+        round += 1;
+    }
+    run_until_ready(&mut client, &mut servers, &mut seen, 4);
+    client.drop_peer(the_only_ready_peer(&client), true);
+    let start = now();
+    while now() - start < 400 {
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(seen.ready == 4 && client.stats().dials == 4);
+}
+
+#[test]
+fn a_node_with_another_peer_leaves_the_one_it_sent_away_alone() {
+    let mut servers: Vec<Node> = Vec::new();
+    servers.push(server_at(132, 1, honest()));
+    let mut settings = config(133);
+    settings.retry_ms = 10;
+    let mut client = Node::new(settings).unwrap();
+    offer_at(&mut client, &servers[0], 1);
+    let mut seen = seen();
+    run_until_ready(&mut client, &mut servers, &mut seen, 1);
+    let first = the_only_ready_peer(&client);
+    servers.push(server_at(134, 2, honest()));
+    offer_at(&mut client, &servers[1], 2);
+    run_until_ready(&mut client, &mut servers, &mut seen, 2);
+    client.drop_peer(first, false);
+    let start = now();
+    while now() - start < 400 {
+        step(&mut client, &mut servers, &mut seen);
+    }
+    assert!(seen.ready == 2 && client.stats().dials == 2);
+}
+
 #[test]
 fn a_peer_that_was_away_for_long_is_dialed_when_it_returns() {
     let placeholder = server_at(27, 1, honest());
