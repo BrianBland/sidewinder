@@ -103,7 +103,7 @@ Details: [NET.md](NET.md).
 
 ### Proofs and toolchain
 - The node that runs is built by rustc. Rattle builds it as well (`bazel build //tools/node:node_driver`), unproved as a whole program and with portable code only, and the gate replays 200 mainnet blocks through a Rattle build of the same engine. Nobody has run the Rattle-built node for longer than its tests take.
-- Eight crates are not proved. Of the functions, about one in six has a contract that says what it returns; the others are proved safe only. [PROOFS.md](PROOFS.md) lists what the contracts cover and what is left.
+- Eight crates are not proved. Of the functions, about one in seven has a contract that says what it returns; the others are proved safe only. [PROOFS.md](PROOFS.md) lists what the contracts cover and what is left.
 - `toolchain/rattle-isa.patch` adds 19 AVX-512 instructions to Rattle's assembly model. Their agreement with the processor rests on differential tests: the refinement proof was not extended to them.
 - No proved assembly kernel is in the tree. The fast paths are rustc-only.
 - zstd decompression is not tuned.

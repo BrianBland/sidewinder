@@ -8,9 +8,9 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
 
 BUGS = [
-    ("range.rs", "    if at % 2 == 0 { byte >> 4 } else { byte & 0x0f }", "    if at % 2 == 1 { byte >> 4 } else { byte & 0x0f }"),
-    ("range.rs", "(differ.leading_zeros() / 4) as usize", "(differ.leading_zeros() / 8) as usize"),
-    ("range.rs", "            return left[index] < right[index];", "            return left[index] > right[index];"),
+    ("keys.rs", "    if at % 2 == 0 { byte / 16 } else { byte % 16 }", "    if at % 2 == 1 { byte / 16 } else { byte % 16 }"),
+    ("keys.rs", "(differ.leading_zeros() / 4) as usize", "(differ.leading_zeros() / 8) as usize"),
+    ("keys.rs", "    U256::from_be_bytes(left).lt(U256::from_be_bytes(right))", "    U256::from_be_bytes(right).lt(U256::from_be_bytes(left))"),
     ("range.rs", "    if common >= depth {\n        return 0;", "    if common > depth {\n        return 0;"),
     ("range.rs", "    if nibble(key, common) < nibble(target, common) { -1 } else { 1 }", "    if nibble(key, common) < nibble(target, common) { 1 } else { -1 }"),
     ("range.rs", "target, depth) <= 0 { low = middle + 1 }", "target, depth) < 0 { low = middle + 1 }"),
@@ -25,22 +25,22 @@ BUGS = [
     ("range.rs", "} else if right && position > right_nibble {", "} else if right && position >= right_nibble {"),
     ("range.rs", "                        if !reference.is_empty() {\n                            self.more = true;", "                        if reference.is_empty() {\n                            self.more = true;"),
     ("range.rs", "        if self.covered != count {\n            return Err(Error::Stray);", "        if false && self.covered != count {\n            return Err(Error::Stray);"),
-    ("range.rs", "                if &hash == root {\n                    let (head, tail)", "                if true {\n                    let (head, tail)"),
+    ("range.rs", "                if same_hash(&hash, root) {\n                    let (head, tail)", "                if true {\n                    let (head, tail)"),
     ("range.rs", "        if proof.len() > MAX_PROOF_NODES {", "        if false && proof.len() > MAX_PROOF_NODES {"),
     ("range.rs", "if task.depth as usize <= cut { cut } else { NO_CELLS };", "if (task.depth as usize) < cut { cut } else { NO_CELLS };"),
-    ("range.rs", "self.fork[index - 1] + 1 > hang {\n                    hang = self.fork[index - 1] + 1;", "self.fork[index - 1] + 1 > hang {\n                    hang = self.fork[index - 1];"),
+    ("range.rs", " fork[index - 1] + 1 > hang {\n        hang = fork[index - 1] + 1;", " fork[index - 1] + 1 > hang {\n        hang = fork[index - 1];"),
     ("range.rs", "(byte & 0x0f) | (value << 4)", "(byte & 0x0f) | value"),
     ("range.rs", "            return if path[index] < theirs { -1 } else { 1 };", "            return if path[index] < theirs { 1 } else { -1 };"),
     ("range.rs", "        let theirs = nibble(key, depth + index);", "        let theirs = nibble(key, index);"),
-    ("range.rs", "        if before(&leaves.keys[0], origin) {", "        if false && before(&leaves.keys[0], origin) {"),
-    ("range.rs", "            if leaves.value(index).len() == 0 {", "            if false && leaves.value(index).len() == 0 {"),
-    ("range.rs", "&& !before(&leaves.keys[index], &leaves.keys[index + 1]) {", "&& before(&leaves.keys[index + 1], &leaves.keys[index]) {"),
-    ("range.rs", "            return if root == &EMPTY_ROOT { Ok(()) } else { Err(Error::Root) };", "            return Ok(());"),
-    ("range.rs", "                if &hash == root {\n                    return Ok(());", "                if true {\n                    return Ok(());"),
+    ("leaves.rs", "    if below(&leaves.keys[0], origin) {", "    if false && below(&leaves.keys[0], origin) {"),
+    ("leaves.rs", "        if leaves.value(index).len() == 0 {", "        if false && leaves.value(index).len() == 0 {"),
+    ("leaves.rs", "&& !below(&leaves.keys[index], &leaves.keys[index + 1]) {", "&& below(&leaves.keys[index + 1], &leaves.keys[index]) {"),
+    ("range.rs", "            return if same_hash(root, &EMPTY_ROOT) { Ok(()) } else { Err(Error::Root) };", "            return Ok(());"),
+    ("range.rs", "                if same_hash(&hash, root) {\n                    return Ok(());", "                if true {\n                    return Ok(());"),
     ("work.rs", "        if at == hashes.len() {\n            return Err(Verdict::Lie(Error::Root));", "        if at == hashes.len() {\n            at = 0;"),
     ("work.rs", "        if decoded.hash != wanted || ", "        if "),
     ("work.rs", "        if keccak256(raw) != wanted[lists.len()] {", "        if false && keccak256(raw) != wanted[lists.len()] {"),
-    ("stream.rs", "        if out[index] != 0xff {\n            out[index] += 1;\n            return Some(out);", "        if out[index] != 0xff {\n            out[index] += 2;\n            return Some(out);"),
+    ("keys.rs", "overflowing_add(U256::from_u64(1))", "overflowing_add(U256::from_u64(2))"),
     ("stream.rs", "    let mut finished = kept < leaves.len() || !more || leaves.len() == 0;", "    let mut finished = kept < leaves.len() || leaves.len() == 0;"),
     ("sync.rs", "        engine.least_head = resume.reached;", "        engine.least_head = 0;"),
     ("sync.rs", "                self.codes.insert(hash, CODE_ORDERED);", "                self.codes.insert(hash, CODE_STORED);"),
@@ -111,7 +111,9 @@ def main():
         if args.only >= 0 and number != args.only:
             continue
         crate, name = place.split("/") if "/" in place else ("snap", place)
-        source = os.path.join(root, "crates", crate, "src")
+        source = os.path.join(rustc, "clauses", crate)
+        if not os.path.isdir(source):
+            source = os.path.join(root, "crates", crate, "src")
         work = os.path.join(os.path.abspath(args.work), crate)
         copy = os.path.join(work, "src")
         if crate not in ready:
