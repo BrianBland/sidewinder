@@ -4,7 +4,7 @@ pub from Rattle.rlp.specs use header, string, trimmed
 pub from Rattle.snap.specs.Accounts use Body, account_bytes, body
 pub from Rattle.snap.specs.Cells use Alone, Celled, Tiled
 pub from Rattle.snap.specs.Follow use
-    Answer, Answers, Close, Followed, Going, Keeps, Laid, Path, Told, Words, Worked, key_at, quest
+    Answer, Answers, Close, Followed, Going, Keeps, Laid, Lands, Near, Path, Told, Words, Worked, key_at, quest
 pub from Rattle.snap.specs.Lanes use lane_edge
 pub from Rattle.snap.specs.Leaves use Begun, Climb, Filled, Formed, Orderly, Rising, cut, last_end, values
 pub from Rattle.snap.specs.Messages use

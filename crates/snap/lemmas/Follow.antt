@@ -2,7 +2,7 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
 from Rattle.rlp.specs use sequence
-from Rattle.snap.specs.Follow use Close, Followed, Going, Keeps, Mine, Missing, Path, Quest, Settles, Stands, Told, Within, edge, key_at, quest
+from Rattle.snap.specs.Follow use Close, Followed, Going, Keeps, Mine, Missing, Near, Path, Quest, Settles, Stands, Told, Within, edge, key_at, quest
 from Rattle.snap.specs.Lemmas.Edges use found-set, found-snoc
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
@@ -217,8 +217,18 @@ to-last left a b K d meet low = elim (side-ways left a b) [
   | inr (_, side) ↦ subst (λ s. d ≤ common_prefix s K) side low
   ]
 
-close-same : (keys : List Bytes) (old new : Verifier) → new.jobs ≡ old.jobs → Close keys old.jobs → Close keys new.jobs
-close-same keys old new jobs all = subst (Close keys) (sym jobs) all
+close-same : (keys : List Bytes) (old new : Verifier) → new.jobs ≡ old.jobs → new.origin ≡ old.origin → new.last ≡ old.last → Close keys old → Close keys new
+close-same keys old new jobs origin last all i job at =
+  let (shares, hangs) = all i job (ap (λ l. get_elem? l i) (sym jobs) ∙ at) in
+  (shares, λ some. subst (λ o. Near (unpack o) (unpack new.last) job.depth (key_at keys job.first)) (sym origin)
+    (subst (λ z. Near (unpack old.origin) (unpack z) job.depth (key_at keys job.first)) (sym last) (hangs some)))
+
+-- One nibble less is shared with the edge by all that share the way.
+near-on : (O Z target K : List ℕ) (d : ℕ) → Near O Z d target → d ≤ common_prefix target K → Near O Z d K
+near-on O Z target K d ways shares = elim ways [
+    inl one ↦ inl (omega (by-way O target K (d - 1) (omega one) (omega shares)))
+  | inr one ↦ inr (omega (by-way Z target K (d - 1) (omega one) (omega shares)))
+  ]
 
 starts-ways : (a b : List ℕ) → (starts a b ≡ false) ⊎ (starts a b ≡ true)
 starts-ways a b = grind
@@ -240,7 +250,7 @@ pub kept-followed : (old new : Verifier) (keys : List Bytes) (d : ℕ) (left rig
     → Followed old new keys d (cond left (unpack old.origin) (unpack old.last)) d right (Slot.Ref r)
 kept-followed old new keys d left right encoded r path y last-path small shown refers along meet spine jobs origin last covered beside = record {
     keeps = keeps-same old new spine jobs origin last (λ m. elim beside [ inl (_, same, _) ↦ same ∙ m | inr (_, some, _) ↦ some ]) covered;
-    close = close-same keys old new jobs;
+    close = close-same keys old new jobs origin last;
     inside = λ i low high. absurd (omega (low, high, covered));
     finds = λ K path-K after low within. (1, λ J all points. elim (on-shown J K d encoded r y shown refers points) [
         inl met ↦ inl met
@@ -304,7 +314,7 @@ pub behind-followed : (old new : Verifier) (keys : List Bytes) (d x : ℕ) (r : 
     → Followed old new keys (suc d) (set (unpack old.last) d x) d true (Slot.Ref r)
 behind-followed old new keys d x r path inside more small spine jobs origin last covered ways = record {
     keeps = keeps-same old new spine jobs origin last (λ m. elim ways [ inl (_, same) ↦ same ∙ m | inr (_, some) ↦ some ]) covered;
-    close = close-same keys old new jobs;
+    close = close-same keys old new jobs origin last;
     inside = λ i low high. absurd (omega (low, high, covered));
     finds = λ K path-K after low within. (1, λ J all points. elim ways [
         inl (none, _) ↦ inr (inr (refl, inl (points.0 none, within-none keys K old.covered new.covered (omega covered) within)))
@@ -335,9 +345,9 @@ pub job-followed : (old new : Verifier) (keys : List Bytes) (target : List ℕ) 
     → new.jobs ≡ old.jobs ++ [ one ] → one.first ≡ first → one.end ≡ end → one.depth ≡ d
     → new.spine ≡ old.spine → new.origin ≡ old.origin → new.last ≡ old.last → new.more ≡ old.more
     → ((first ≡ old.covered) × (first ≤ end) × (new.covered ≡ end)) ⊎ ((end ≤ first) × (new.covered ≡ old.covered))
-    → ((i : ℕ) → first ≤ i → i < end → d ≤ common_prefix target (key_at keys i))
+    → ((i : ℕ) → first ≤ i → i < end → d ≤ common_prefix target (key_at keys i)) → Near (unpack old.origin) (unpack old.last) d target
     → Followed old new keys d target shared right (Slot.Job (length old.jobs))
-job-followed old new keys target d shared right first end one jobs first-is end-is depth-is spine origin last more ways under = record {
+job-followed old new keys target d shared right first end one jobs first-is end-is depth-is spine origin last more ways under near = record {
     keeps = record {
       nodes = λ i node at. ap (λ l. get_elem? l i) spine ∙ at;
       tasks = λ i job at. ap (λ l. get_elem? l i) jobs ∙ get-append old.jobs [ one ] i job at;
@@ -346,14 +356,18 @@ job-followed old new keys target d shared right first end one jobs first-is end-
       more = λ m. more ∙ m;
       covered = elim ways [ inl (a, b, c) ↦ omega (a, b, c) | inr (a, b) ↦ omega b ];
     };
-    close = λ all i job at k low high. elim (found-snoc old.jobs one i job (ap (λ l. get_elem? l i) (sym jobs) ∙ at)) [
-        inl before ↦ all i job before k low high
-      | inr is ↦ subst (λ j. j.depth ≤ common_prefix (key_at keys j.first) (key_at keys k)) is
-          (let k-low : first ≤ k = omega (low, ap (λ j. j.first) is, first-is) in
-           let k-high : k < end = omega (high, ap (λ j. j.end) is, end-is) in
-           subst (λ n. n ≤ common_prefix (key_at keys one.first) (key_at keys k)) (sym depth-is)
-             (subst (λ n. d ≤ common_prefix (key_at keys n) (key_at keys k)) (sym first-is)
-               (by-way (key_at keys first) target (key_at keys k) d (back-way target (key_at keys first) d (under first omega (omega (k-low, k-high)))) (under k k-low k-high))))
+    close = λ all i job at. elim (found-snoc old.jobs one i job (ap (λ l. get_elem? l i) (sym jobs) ∙ at)) [
+        inl before ↦ close-same keys old (record old { origin = new.origin; last = new.last }) refl origin last all i job before
+      | inr is ↦
+          let first-at : job.first ≡ first = sym (ap (λ j. j.first) is) ∙ first-is in
+          let end-at : job.end ≡ end = sym (ap (λ j. j.end) is) ∙ end-is in
+          let depth-at : job.depth ≡ d = sym (ap (λ j. j.depth) is) ∙ depth-is in
+          (λ k low high. subst (λ n. n ≤ common_prefix (key_at keys job.first) (key_at keys k)) (sym depth-at)
+             (by-way (key_at keys job.first) target (key_at keys k) d
+               (back-way target (key_at keys job.first) d (under job.first (omega first-at) (omega (low, high, end-at)))) (under k (omega (low, first-at)) (omega (high, end-at)))),
+           λ some. subst (λ n. Near (unpack new.origin) (unpack new.last) n (key_at keys job.first)) (sym depth-at)
+             (subst (λ o. Near (unpack o) (unpack new.last) d (key_at keys job.first)) (sym origin) (subst (λ z. Near (unpack old.origin) (unpack z) d (key_at keys job.first)) (sym last)
+               (near-on (unpack old.origin) (unpack old.last) target (key_at keys job.first) d near (under job.first (omega first-at) (omega (some, end-at)))))))
       ];
     inside = λ i low high. elim ways [
         inl (a, b, c) ↦ under i (omega (a, low)) (omega (c, high))
@@ -374,7 +388,7 @@ pub going-start : (old now : Verifier) (keys : List Bytes) (d : ℕ) (along : Li
     → one.branch ≡ true → one.depth ≡ d → length one.slots ≡ 16 → Going old now keys d along right at 0
 going-start old now keys d along right at one at-is spine jobs origin last more covered branch depth slots = record {
     keeps = keeps-pushed old now one spine jobs origin last more covered;
-    close = close-same keys old now jobs;
+    close = close-same keys old now jobs origin last;
     inside = λ i low high. absurd (omega (low, high, covered));
     spine = one;
     here = ap (get_elem? now.spine) at-is ∙ (ap (λ l. get_elem? l (length old.spine)) spine ∙ get-last old.spine one);
@@ -391,7 +405,7 @@ pub going-step : (old now mid new : Verifier) (keys : List Bytes) (d : ℕ) (alo
     → Going old new keys d along right at (suc x)
 going-step old now mid new keys d along below right right' at x slot one next at-is deep small going step rights shares turn here branch depth slots spine jobs origin last more covered = record {
     keeps = keeps-set old mid new at next so-far (omega at-is) spine jobs origin last more covered;
-    close = λ all. close-same keys mid new jobs (step.close (going.close all));
+    close = λ all. close-same keys mid new jobs origin last (step.close (going.close all));
     inside = λ i low high.
       let cases : (i < now.covered) ⊎ (now.covered ≤ i) = omega in
       elim cases [
@@ -493,7 +507,7 @@ pub ext-followed : (old now mid new : Verifier) (keys : List Bytes) (d span : �
 ext-followed old now mid new keys d span along right right' at slot one next at-is pushed jobs0 origin0 last0 more0 covered0 kind depth-is span-is room step rights shares fits
     branch depth span-same from slots spine jobs origin last more covered = record {
     keeps = keeps-set old mid new at next so-far (omega at-is) spine jobs origin last more covered;
-    close = λ all. close-same keys mid new jobs (step.close (close-same keys old now jobs0 all));
+    close = λ all. close-same keys mid new jobs origin last (step.close (close-same keys old now jobs0 origin0 last0 all));
     inside = λ i low high. by-way along E (key_at keys i) d shares (omega (inside i low high));
     finds = λ K path after low within.
       let near-K = by-way E along K d (back-way along E d shares) low in

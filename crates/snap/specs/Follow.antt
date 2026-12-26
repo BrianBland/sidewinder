@@ -71,10 +71,16 @@ Stands (suc steps) q more spines jobs low d (Slot.Node i) =
         × (starts (drop d q.key) (take spine.span (drop d (edge q spine.from_origin))) ≡ true
            → (slot : Slot) × (get_elem? spine.slots 0 ≡ Some slot) × Stands steps q more spines jobs (suc i) (d + spine.span) slot)))
 
--- The leaves of a job share its depth.
-abbrev pub Close : (keys : List Bytes) → List Job → Type 0
-Close keys jobs =
-  (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → (k : ℕ) → job.first ≤ k → k < job.end → job.depth ≤ common_prefix (key_at keys job.first) (key_at keys k)
+-- What lies d nibbles deep under the key K hangs off an edge of the range: it parts from one of the two in the last of the nibbles, or later.
+abbrev pub Near : (O Z : List ℕ) (d : ℕ) (K : List ℕ) → Type 0
+Near O Z d K = (d ≤ suc (common_prefix O K)) ⊎ (d ≤ suc (common_prefix Z K))
+
+-- The leaves of a job share its depth, and it hangs off an edge.
+abbrev pub Close : (keys : List Bytes) → Verifier → Type 0
+Close keys v =
+  (i : ℕ) (job : Job) → get_elem? v.jobs i ≡ Some job
+  → ((k : ℕ) → job.first ≤ k → k < job.end → job.depth ≤ common_prefix (key_at keys job.first) (key_at keys k))
+    × (job.first < job.end → Near (unpack v.origin) (unpack v.last) job.depth (key_at keys job.first))
 
 -- The walk takes back nothing.
 pub record Keeps (old new : Verifier) : Type 0 where
@@ -91,7 +97,7 @@ quest v keys K past = record { origin = unpack v.origin; last = unpack v.last; k
 -- What the walk knows of a slot that it came back with from below the first d nibbles of `along`. `shared` of them are those of the last key.
 pub record Followed (old new : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (shared : ℕ) (right : Bool) (slot : Slot) : Type 0 where
   pub keeps : Keeps old new
-  pub close : Close keys old.jobs → Close keys new.jobs
+  pub close : Close keys old → Close keys new
   pub inside : (i : ℕ) → old.covered ≤ i → i < new.covered → d ≤ common_prefix along (key_at keys i)
   pub finds : (K : List ℕ) → Path K → before K (unpack old.origin) ≡ false → d ≤ common_prefix along K → Within keys K old.covered new.covered
     → (steps : ℕ) × Stands steps (quest old keys K false) new.more new.spine new.jobs (length old.spine) d slot
@@ -103,7 +109,7 @@ pub record Followed (old new : Verifier) (keys : List Bytes) (d : ℕ) (along : 
 -- The same for the keys whose next nibble is below `index`, while the walk fills the slots of the branch `at`.
 pub record Going (old now : Verifier) (keys : List Bytes) (d : ℕ) (along : List ℕ) (right : Bool) (at index : ℕ) : Type 0 where
   pub keeps : Keeps old now
-  pub close : Close keys old.jobs → Close keys now.jobs
+  pub close : Close keys old → Close keys now
   pub inside : (i : ℕ) → old.covered ≤ i → i < now.covered → (d ≤ common_prefix along (key_at keys i)) × (get_or (key_at keys i) d 16 < index)
   pub spine : Spine
   pub here : get_elem? now.spine at ≡ Some spine
@@ -134,11 +140,17 @@ Answer q L more J =
   ((q.past ≡ true) × Later q.last J)
   ⊎ ((q.past ≡ false) × ((held q.key J ≡ held q.key L) ⊎ ((before q.last q.key ≡ true) × (more ≡ true))))
 
--- The reference r that was put together for the slot answers what the slot answers.
+-- The trie answers the question at a reference that the walk kept, or it has the node of a job at the place where the job hangs.
+abbrev pub Lands : (q : Quest) (v : Verifier) (J : List Pair) → Type 0
+Lands q v J =
+  Told q v.more J
+  ⊎ ((q.past ≡ false) × (i : ℕ) × (job : Job) × (get_elem? v.jobs i ≡ Some job) × Mine q job.depth job × Points keccak J q.key job.depth job.node)
+
+-- In a trie with the reference r that was put together for the slot, the way of the slot leads to an answer.
 abbrev pub Answers : (leaves : Leaves) (v : Verifier) (slot : Slot) (r : List ℕ) → Type 0
 Answers leaves v slot r =
   (steps low d : ℕ) (K : List ℕ) (past : Bool) → Path K → Stands steps (quest v leaves.keys K past) v.more v.spine v.jobs low d slot
-  → (J : List Pair) → nibble_keys J ≡ true → Points keccak J K d r → Met keccak J K ⊎ Answer (quest v leaves.keys K past) (pairs leaves) v.more J
+  → (J : List Pair) → nibble_keys J ≡ true → Points keccak J K d r → Met keccak J K ⊎ Lands (quest v leaves.keys K past) v J
 
 -- What `assemble` needs of the walk and of the jobs.
 pub record Laid (leaves : Leaves) (v : Verifier) : Type 0 where

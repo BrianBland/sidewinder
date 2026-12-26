@@ -3,7 +3,7 @@ from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.rlp.specs use all_bytes, sequence
-from Rattle.snap.specs.Follow use Answer, Answers, Laid, Later, Missing, Path, Quest, Stands, Told, Within, Words, Worked, edge, key_at, quest
+from Rattle.snap.specs.Follow use Answer, Answers, Laid, Lands, Later, Missing, Path, Quest, Stands, Told, Within, Words, Worked, edge, key_at, quest
 from Rattle.snap.specs.Leaves use Climb, Filled, Formed, Orderly, cut, values
 from Rattle.snap.specs.Lemmas.Follow use before-fork, nibble-low
 from Rattle.snap.specs.Lemmas.Keys use Small, hexed, hexed-below, hexed-unpack, unpack-length, unpack-small
@@ -17,6 +17,7 @@ from Rattle.trie.specs use
 from Rattle.trie.specs.Lemmas.Hash use keccak_sized
 from Rattle.trie.specs.Lemmas.Meets use Brief, meets, points_node, settle_branch, settle_ext, stored_tidy
 from Rattle.trie.specs.Lemmas.Prefix use before_cp, cp_self, cp_sym
+from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
 from Rattle.trie.specs.Lemmas.Walk use listed, same_key_is, same_key_self
 from RattleGenerated.Prelude use
     Bool, List, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
@@ -110,48 +111,41 @@ path-same (k ∷ keys) (v ∷ vals) (suc i) same = path-same keys vals i (omega 
 pub laid-row : (leaves : Leaves) (v : Verifier) → Laid leaves v → Row (pairs leaves)
 laid-row leaves v laid = row-of 0 leaves.keys (values leaves) (level leaves laid.formed) (wide-keys leaves.keys laid.words) laid.climb
 
--- A reference that was made from the leaves of a job.
-pub job-answers : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → Laid leaves v → get_elem? v.jobs at ≡ Some job → Answers leaves v (Slot.Job at) job.node
-job-answers leaves v at job laid there zero low d K past path stands J nibs points = absurd stands
-job-answers leaves v at job laid there (suc steps) low d K past path (now, one, found, (depth, within, close)) J nibs points =
-  let L = pairs leaves in
+-- A reference that was made from the leaves of a job: the way leads to that job.
+pub job-answers : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → get_elem? v.jobs at ≡ Some job → Answers leaves v (Slot.Job at) job.node
+job-answers leaves v at job there zero low d K past path stands J nibs points = absurd stands
+job-answers leaves v at job there (suc steps) low d K past path (now, one, found, (depth, within, close)) J nibs points =
   let is : one ≡ job = some-injective _ _ (sym found ∙ there) in
+  let deep : d ≡ job.depth = sym depth ∙ ap (λ j. j.depth) is in
+  inr (inr (now, at, job, there,
+    (refl, (λ i less here. let (a, b) = within i less here in (omega (a, ap (λ j. j.first) is), omega (b, ap (λ j. j.end) is))),
+      λ i low high. subst (λ n. n ≤ common_prefix K (key_at leaves.keys i)) deep (close i (omega (low, ap (λ j. j.first) is)) (omega (high, ap (λ j. j.end) is)))),
+    subst (λ n. Points keccak J K n job.node) deep points))
+
+-- The trie that has the node of a job at its place holds the leaves of the job there, and no other.
+pub job-holds : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → Laid leaves v → get_elem? v.jobs at ≡ Some job → job.first < job.end → (K : List ℕ) → Path K
+    → ((i : ℕ) → job.first ≤ i → i < job.end → job.depth ≤ common_prefix K (key_at leaves.keys i))
+    → (J : List Pair) → nibble_keys J ≡ true → Points keccak J K job.depth job.node → Met keccak J K ⊎ (held K J ≡ held K (run (pairs leaves) job.first job.end))
+job-holds leaves v at job laid there busy K path close J nibs points =
+  let L = pairs leaves in
   let same = level leaves laid.formed in
-  let size = pairs-length leaves.keys (values leaves) same in
   let row = laid-row leaves v laid in
   let (inside, none, some) = laid.worked at job there in
-  let mine : (i : ℕ) → i < length L → path_at L i ≡ K → (job.first ≤ i) × (i < job.end) = λ i less here.
-      let (a, b) = within i (omega (less, size)) (sym (path-same leaves.keys (values leaves) i same) ∙ here) in
-      (omega (a, ap (λ j. j.first) is), omega (b, ap (λ j. j.end) is)) in
-  let cases : (job.end ≤ job.first) ⊎ (job.first < job.end) = omega in
-  elim cases [
-    inl blank ↦ inr (inr (now, inl (points.0 (ap length (none blank)) ∙ sym (held-none K L (λ i less here. let (a, b) = mine i less here in absurd (omega (a, b, blank)))))))
-  | inr busy ↦
-      let M = run L job.first job.end in
-      let many = run-length L job.first job.end inside in
-      let at-run : (i : ℕ) → i < length M → get_or M i ([], []) ≡ get_or L (job.first + i) ([], []) = λ i less. run-at L job.first job.end i (omega (less, many)) in
-      let keys-at : (i : ℕ) → i < length M → path_at M i ≡ path_at L (job.first + i) = λ i less. ap (λ p. p.0) (at-run i less) in
-      let vals-at : (i : ℕ) → i < length M → value_of M i ≡ value_of L (job.first + i) = λ i less. ap (λ p. p.1) (at-run i less) in
-      let shares : (i : ℕ) → i < length M → d ≤ common_prefix K (path_at M i) = λ i less.
-          subst (λ k. d ≤ common_prefix K k) (sym (keys-at i less ∙ path-same leaves.keys (values leaves) (job.first + i) same))
-            (close (job.first + i) (omega (ap (λ j. j.first) is)) (omega (less, many, ap (λ j. j.end) is))) in
-      let brief = brief-all M (λ i less.
-          (omega (ap length (keys-at i less), row.long (job.first + i) (omega (less, many, inside))),
-           omega (ap length (vals-at i less ∙ value-same leaves.keys (values leaves) (job.first + i) same), cut-short leaves.bytes 0 leaves.ends (job.first + i), laid.few))) in
-      let nm = nibs-all M (λ i less. subst Small (sym (keys-at i less)) (row.small (job.first + i) (omega (less, many, inside)))) in
-      let deep : job.depth ≡ d = ap (λ j. j.depth) (sym is) ∙ depth in
-      let low-enough : d ≤ length K = omega (shares 0 (omega (many, busy)), cp-long K (path_at M 0)) in
-      let points-m = subst (Points keccak J K d) (some busy ∙ ap (λ n. stored_for keccak (node keccak M n)) deep) points in
-      elim (meets keccak M J K d keccak_sized brief nm nibs path.0 low-enough (near-all K d M shares) (λ gone. absurd (omega (ap length gone, many, busy))) points-m) [
-        inl met ↦ inl met
-      | inr equal ↦ inr (inr (now, inl (equal ∙ held-run K L job.first job.end (omega busy) mine)))
-      ]
-  ]
-  where
-    cp-long : (a b : List ℕ) → common_prefix a b ≤ length a
-    cp-long [] b = omega
-    cp-long (x ∷ a) [] = omega
-    cp-long (x ∷ a) (y ∷ b) = grind (cp-long a b)
+  let M = run L job.first job.end in
+  let many = run-length L job.first job.end inside in
+  let at-run : (i : ℕ) → i < length M → get_or M i ([], []) ≡ get_or L (job.first + i) ([], []) = λ i less. run-at L job.first job.end i (omega (less, many)) in
+  let keys-at : (i : ℕ) → i < length M → path_at M i ≡ path_at L (job.first + i) = λ i less. ap (λ p. p.0) (at-run i less) in
+  let vals-at : (i : ℕ) → i < length M → value_of M i ≡ value_of L (job.first + i) = λ i less. ap (λ p. p.1) (at-run i less) in
+  let shares : (i : ℕ) → i < length M → job.depth ≤ common_prefix K (path_at M i) = λ i less.
+      subst (λ k. job.depth ≤ common_prefix K k) (sym (keys-at i less ∙ path-same leaves.keys (values leaves) (job.first + i) same))
+        (close (job.first + i) omega (omega (less, many))) in
+  let brief = brief-all M (λ i less.
+      (omega (ap length (keys-at i less), row.long (job.first + i) (omega (less, many, inside))),
+       omega (ap length (vals-at i less ∙ value-same leaves.keys (values leaves) (job.first + i) same), cut-short leaves.bytes 0 leaves.ends (job.first + i), laid.few))) in
+  let nm = nibs-all M (λ i less. subst Small (sym (keys-at i less)) (row.small (job.first + i) (omega (less, many, inside)))) in
+  let low-enough : job.depth ≤ length K = omega (shares 0 (omega (many, busy)), common_prefix_le K (path_at M 0)) in
+  meets keccak M J K job.depth keccak_sized brief nm nibs path.0 low-enough (near-all K job.depth M shares) (λ gone. absurd (omega (ap length gone, many, busy)))
+    (subst (Points keccak J K job.depth) (some busy) points)
 
 pub job-tidy : (leaves : Leaves) (v : Verifier) (at : ℕ) (job : Job) → Worked (pairs leaves) v.jobs → get_elem? v.jobs at ≡ Some job → Tidy job.node
 job-tidy leaves v at job worked there =
@@ -176,11 +170,31 @@ told-answer leaves v K past J laid (inr (now, inl (none, missing))) =
   inr (now, inl (none ∙ sym (held-none K (pairs leaves) (λ i less here.
     missing i (omega (less, pairs-length leaves.keys (values leaves) same)) (sym (path-same leaves.keys (values leaves) i same) ∙ here)))))
 
+-- Where the way leads to a job, the trie holds for the key what the leaves have for it.
+pub landed : (leaves : Leaves) (v : Verifier) (K : List ℕ) (past : Bool) (J : List Pair) → Laid leaves v → Path K → nibble_keys J ≡ true
+    → Lands (quest v leaves.keys K past) v J → Met keccak J K ⊎ Answer (quest v leaves.keys K past) (pairs leaves) v.more J
+landed leaves v K past J laid path nibs (inl told) = inr (told-answer leaves v K past J laid told)
+landed leaves v K past J laid path nibs (inr (now, at, job, there, (_, within, close), points)) =
+  let L = pairs leaves in
+  let same = level leaves laid.formed in
+  let size = pairs-length leaves.keys (values leaves) same in
+  let (inside, none, some) = laid.worked at job there in
+  let mine : (i : ℕ) → i < length L → path_at L i ≡ K → (job.first ≤ i) × (i < job.end) = λ i less here.
+      within i (omega (less, size)) (sym (path-same leaves.keys (values leaves) i same) ∙ here) in
+  let cases : (job.end ≤ job.first) ⊎ (job.first < job.end) = omega in
+  elim cases [
+    inl blank ↦ inr (inr (now, inl (points.0 (ap length (none blank)) ∙ sym (held-none K L (λ i less here. let (a, b) = mine i less here in absurd (omega (a, b, blank)))))))
+  | inr busy ↦ elim (job-holds leaves v at job laid there busy K path close J nibs points) [
+      inl met ↦ inl met
+    | inr equal ↦ inr (inr (now, inl (equal ∙ held-run K L job.first job.end (omega busy) mine)))
+    ]
+  ]
+
 -- A reference that the walk kept.
-pub ref-answers : (leaves : Leaves) (v : Verifier) (r : List ℕ) → Laid leaves v → Answers leaves v (Slot.Ref r) r
-ref-answers leaves v r laid zero low d K past path stands J nibs points = absurd stands
-ref-answers leaves v r laid (suc steps) low d K past path settles J nibs points =
-  elim (settles J nibs points) [ inl met ↦ inl met | inr told ↦ inr (told-answer leaves v K past J laid told) ]
+pub ref-answers : (leaves : Leaves) (v : Verifier) (r : List ℕ) → Answers leaves v (Slot.Ref r) r
+ref-answers leaves v r zero low d K past path stands J nibs points = absurd stands
+ref-answers leaves v r (suc steps) low d K past path settles J nibs points =
+  elim (settles J nibs points) [ inl met ↦ inl met | inr told ↦ inr (inl told) ]
 
 abbrev pub Children : (leaves : Leaves) (v : Verifier) (slots : List Slot) (children : List (List ℕ)) (upto : ℕ) → Type 0
 Children leaves v slots children upto =
@@ -262,7 +276,7 @@ ext-answers leaves v at spine slot child r laid there kind short first tidy each
               let (leaves-it, goes) = settle_ext keccak J K d path-in child keccak_sized nibs (take-nibs spine.span _ (drop-nibs spine.depth _ (E-path spine.from_origin).0)) (omega (size, short)) tidy here in
               let ways-on : (starts (drop d K) path-in ≡ false) ⊎ (starts (drop d K) path-in ≡ true) = grind in
               elim ways-on [
-                inl out ↦ inr (told-answer leaves v K past J laid (off (ap (starts (drop d K)) way ∙ out) J (leaves-it out)))
+                inl out ↦ inr (inl (off (ap (starts (drop d K)) way ∙ out) J (leaves-it out)))
               | inr along ↦
                   let (t, t-there, rest) = on (ap (starts (drop d K)) way ∙ along) in
                   let t-is : t ≡ slot = some-injective _ _ (sym t-there ∙ (ap (λ s. get_elem? s.slots 0) same ∙ first)) in

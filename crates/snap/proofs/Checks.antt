@@ -51,7 +51,7 @@ range-impl-Verifier-prepare-returns-clause-ready known formed climb walk all clo
         (hanging formed climb walk i job (omega (get-inside jobs i job found, ended)) found) refs
         (λ _. subst (λ a. job.depth ≤ common_prefix a (path_at J (job.end - 1))) (sym (path-same leaves.keys (values leaves) job.first same))
           (subst (λ b. job.depth ≤ common_prefix (key_at leaves.keys job.first) b) (sym (path-same leaves.keys (values leaves) (job.end - 1) same))
-            (close i job found (job.end - 1) (omega some) (omega some)))))
+            ((close i job found).0 (job.end - 1) (omega some) (omega some)))))
 
 pub range-impl-Verifier-assemble-children-init {𝓁} : range-impl-Verifier-assemble-children-init-goal {𝓁}
 range-impl-Verifier-assemble-children-init known = (omega, (refl, refl, refl, refl, refl, refl, refl), λ leaves laid edges i slot less. absurd (omega less))
@@ -126,12 +126,12 @@ range-impl-Verifier-assemble-returns-clause-answers known leaves laid edges vali
     let P = λ (slot : Slot) (r : List ℕ). Tidy r × Answers leaves old slot r in
     elim known.match-slot.branch [
         inl way ↦ subst (λ s. P s known.match-slot.value) (sym way.in-Ref.is) (subst (P (Slot.Ref way.in-Ref.field-0)) (sym way.value-is)
-          (subst (Valid (length old.spine) (length old.jobs)) way.in-Ref.is valid, ref-answers leaves old way.in-Ref.field-0 laid))
+          (subst (Valid (length old.spine) (length old.jobs)) way.in-Ref.is valid, ref-answers leaves old way.in-Ref.field-0))
       | inr rest ↦ elim rest [
           inl way ↦
             let here : get_elem? old.jobs way.in-Job.field-0 ≡ Some way.element-value.value = ap (λ l. get_elem? l way.in-Job.field-0) (sym way.deref.ensures.value) ∙ way.element-value.is in
             subst (λ s. P s known.match-slot.value) (sym way.in-Job.is) (subst (P (Slot.Job way.in-Job.field-0)) (sym way.value-is)
-              (job-tidy leaves old way.in-Job.field-0 way.element-value.value laid.worked here, job-answers leaves old way.in-Job.field-0 way.element-value.value laid here))
+              (job-tidy leaves old way.in-Job.field-0 way.element-value.value laid.worked here, job-answers leaves old way.in-Job.field-0 way.element-value.value here))
         | inr way ↦
             let at = way.in-Node.field-0 in
             let spine = way.element-value.value in
@@ -281,7 +281,7 @@ range-impl-Verifier-verify-returns-then-same_hash-clause-exact known outcome for
     let slice-climb = subst (Climb 0) (sym slice-is) climb in
     let follows = known.resolve-top.ensures.follows start slice-climb proof-hashes omega (path-of origin known.ranges.origin-length (unpack-small origin origin-bytes))
         (path-of last known.ranges-if-count-gt0.value-length (unpack-small last (each_byte last known.ranges-if-count-gt0.value-items))) (λ _ _. omega) slot known.in_ok-top.is in
-    let close : Close leaves.keys mid.jobs = subst (λ k. Close k mid.jobs) slice-is (follows.close (subst (Close known.as_slice.result.now) (sym jobs) (λ i job found. absurd (grind only found)))) in
+    let close : Close leaves.keys mid = subst (λ k. Close k mid) slice-is (follows.close (λ i job found. absurd (grind only (found, jobs)))) in
     let all = known.if-covered-count.is ∙ count in
     let (refs, forks, jobs-same, spine-same) = known.prepare.ensures.value formed climb walk all in
     let stays = known.prepare.ensures.stays in
@@ -329,7 +329,7 @@ range-impl-Verifier-verify-returns-then-same_hash-clause-exact known outcome for
             inl way ↦ absurd (omega (empty, count, way.if-count-gt0.is))
           | inr way ↦ none-behind last way.value-is K path
           ])
-        (subst (Answers leaves v slot) r-is answers) known.ranges.root-length root stored)
+        laid (subst (Answers leaves v slot) r-is answers) known.ranges.root-length root stored)
   where
     taken : (r h : Bytes) → cond (eqb (length r) 32) (Some r) None ≡ Some h → r ≡ h
     taken r h is = grind (is)

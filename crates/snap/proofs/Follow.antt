@@ -11,11 +11,11 @@ from Rattle.snap.crate.needs use
     range-impl-Verifier-resolve-returns-then-above-clause-follows-goal,
     range-impl-Verifier-resolve-returns-then-above-goal, range-impl-Verifier-resolve-returns-then-on_right-clause-follows-goal,
     range-impl-Verifier-resolve-returns-then-right_order-gt0-clause-follows-goal, range-impl-Verifier-resolve-returns-then-right_order-gt0-goal
-from Rattle.snap.specs use Climb, Followed, Going, Grown, Path, Tidy, Valid, Walking, before, common_prefix, starts, stored_for, unpack
+from Rattle.snap.specs use Climb, Followed, Going, Grown, Near, Path, Tidy, Valid, Walking, before, common_prefix, starts, stored_for, unpack
 from Rattle.snap.specs.Lemmas.Edges use blank-sound, grown-same, grown-trans, node-pushed, node-set
 from Rattle.snap.specs.Lemmas.Follow use Beside, Refers, ext-along, ext-followed, get-inside, get-last, going-done, going-start, job-followed, kept-followed, leaf-along
 from Rattle.snap.specs.Lemmas.Runs use at-or, map-length
-from Rattle.snap.specs.Lemmas.Turns use Turn, both-meet, cond-unpack, edge-shares, going-on, turn-before, turn-behind, turn-edge, turn-job
+from Rattle.snap.specs.Lemmas.Turns use Turn, both-meet, cond-unpack, edge-shares, going-on, near-child, near-edge, turn-before, turn-behind, turn-edge, turn-job
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
 from Rattle.trie.specs.Lemmas.Hash use keccak_sized
@@ -30,7 +30,7 @@ from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub range-impl-Verifier-job-returns-clause-follows {𝓁} : range-impl-Verifier-job-returns-clause-follows-goal {𝓁}
-range-impl-Verifier-job-returns-clause-follows known shared right walk climb shallow slot is =
+range-impl-Verifier-job-returns-clause-follows known shared right walk climb shallow near slot is =
     let old = known.args.self.old in
     let new = known.args.self.new in
     let first = known.range_under-first.result.0 in
@@ -50,7 +50,7 @@ range-impl-Verifier-job-returns-clause-follows known shared right walk climb sha
             inl way ↦ inl (way.if-first-covered.is, order, covered ∙ way.self-covered-is)
           | inr way ↦ inr (way.if-end-first.is, covered ∙ way.self-covered-is)
           ])
-        (known.range_under-first.ensures.under walk.covered climb shallow))
+        (known.range_under-first.ensures.under walk.covered climb shallow) near)
 
 -- The hash that was asked for is that of the proof node at its place.
 hash-of : {A : Type 0} (hashes : List Bytes) (proof : List A) (f : A → Bytes) (i : ℕ) (h : Bytes) (one : A) → hashes ≡ map f proof → get_elem? hashes i ≡ Some h
@@ -295,7 +295,9 @@ range-impl-Verifier-resolve-returns-in-Empty-clause-follows known walk climb has
     let old = known.args.self.old in
     subst (λ a. Followed old known.args.self.new known.args.keys.now known.args.depth a known.args.depth known.args.right slot)
       (ap unpack known.side-along.ensures.value ∙ cond-unpack known.args.left old.origin old.last)
-      (known.job.ensures.follows known.args.depth known.args.right walk climb shallow slot is)
+      (known.job.ensures.follows known.args.depth known.args.right walk climb shallow
+        (subst (Near (unpack old.origin) (unpack old.last) known.args.depth) (sym (ap unpack known.side-along.ensures.value ∙ cond-unpack known.args.left old.origin old.last))
+          (near-edge known.args.left (unpack old.origin) (unpack old.last) known.args.depth path-o.1 path-z.1 shallow)) slot is)
 
 pub range-impl-Verifier-resolve-returns-clause-follows {𝓁} : range-impl-Verifier-resolve-returns-clause-follows-goal {𝓁}
 range-impl-Verifier-resolve-returns-clause-follows known walk climb hashes shallow path-o path-z meet slot is =
@@ -303,12 +305,13 @@ range-impl-Verifier-resolve-returns-clause-follows known walk climb hashes shall
     let new = known.args.self.new in
     let along = cond known.args.left (unpack old.origin) (unpack old.last) in
     let along-is : unpack known.side-along.result ≡ along = ap unpack known.side-along.ensures.value ∙ cond-unpack known.args.left old.origin old.last in
+    let near = subst (Near (unpack old.origin) (unpack old.last) known.args.depth) (sym along-is) (near-edge known.args.left (unpack old.origin) (unpack old.last) known.args.depth path-o.1 path-z.1 shallow) in
     elim known.match-node.branch [
         inl way ↦ subst (λ a. Followed old new known.args.keys.now known.args.depth a known.args.depth known.args.right slot) along-is
-          (way.job-in-Leaf.ensures.follows known.args.depth known.args.right walk climb shallow slot (sym way.value-is ∙ is))
+          (way.job-in-Leaf.ensures.follows known.args.depth known.args.right walk climb shallow near slot (sym way.value-is ∙ is))
       | inr rest ↦ elim rest [
           inl way ↦ subst (λ a. Followed old new known.args.keys.now known.args.depth a known.args.depth known.args.right slot) along-is
-            (way.job-in-Extension.ensures.follows known.args.depth known.args.right walk climb shallow slot (sym way.value-is ∙ is))
+            (way.job-in-Extension.ensures.follows known.args.depth known.args.right walk climb shallow near slot (sym way.value-is ∙ is))
         | inr way ↦
             let going = way.children.invariant.2 walk climb hashes shallow path-o path-z meet in
             let at-is = way.numbered-node-in-Branch.ensures.value way.in_ok-node-2.field-0 way.in_ok-node-2.is in
@@ -442,7 +445,10 @@ range-impl-Verifier-resolve-children-preserved known =
                          ∙ (ap (set (unpack known.side-along.result) d) position-is ∙ ap (λ a. set a d x) (ap unpack known.side-along.ensures.value ∙ cond-unpack left old.origin old.last)) in
                      turn-job from _ keys d x along right _ (cond-path O Z path-o path-z left) deep small
                        (subst (λ a. Followed from free.borrow-job-else-on_right.new keys (d + 1) a d false free.in_ok-slot-3.field-0) target
-                         (free.job-slot.ensures.follows d false soFar.walking climb deeper free.in_ok-slot-3.field-0 free.in_ok-slot-3.is)))
+                         (free.job-slot.ensures.follows d false soFar.walking climb deeper
+                           (subst (Near (unpack from.origin) (unpack from.last) (d + 1)) (sym target) (subst (λ o. Near o (unpack from.last) (d + 1) (set along d x)) (sym origin-is)
+                             (subst (λ z. Near O z (d + 1) (set along d x)) (sym last-is) (near-child left O Z d x path-o path-z deep small))))
+                           free.in_ok-slot-3.field-0 free.in_ok-slot-3.is)))
                 ])
             ])
         ] in

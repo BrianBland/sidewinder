@@ -1,6 +1,6 @@
 -- What the walk finds at one child of a branch, whichever way it takes there.
 from Prim.Native.Nat use suc, zero
-from Rattle.snap.specs.Follow use Followed, Going, Path
+from Rattle.snap.specs.Follow use Followed, Going, Near, Path
 from Rattle.snap.specs.Lemmas.Follow use back-way, before-followed, behind-followed, by-way, going-step, nibble-low, one-more, turned
 from Rattle.snap.specs.Reading use Bytes
 from Rattle.snap.types use range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
@@ -98,3 +98,12 @@ pub going-on : (old now mid new : Verifier) (keys : List Bytes) (d : ℕ) (along
     → Going old new keys d along right at (suc x)
 going-on old now mid new keys d along right at x slot one next at-is deep small going (below, right', rights, shares, turn, step) here branch depth slots spine jobs origin last more covered =
   going-step old now mid new keys d along below right right' at x slot one next at-is deep small going step rights shares turn here branch depth slots spine jobs origin last more covered
+
+-- What lies on an edge, and what lies one nibble beside it.
+pub near-edge : (left : Bool) (O Z : List ℕ) (d : ℕ) → length O ≡ 64 → length Z ≡ 64 → d ≤ 64 → Near O Z d (cond left O Z)
+near-edge true O Z d long-o long-z small = inl (omega (cp_self O, long-o, small))
+near-edge false O Z d long-o long-z small = inr (omega (cp_self Z, long-z, small))
+
+pub near-child : (left : Bool) (O Z : List ℕ) (d x : ℕ) → Path O → Path Z → d < 64 → x < 16 → Near O Z (d + 1) (set (cond left O Z) d x)
+near-child true O Z d x path-o path-z deep small = inl (let (_, shares, _) = turned O d x path-o deep small in omega shares)
+near-child false O Z d x path-o path-z deep small = inr (let (_, shares, _) = turned Z d x path-z deep small in omega shares)

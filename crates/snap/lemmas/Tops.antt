@@ -2,8 +2,8 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.keccak.specs use keccak
 from Rattle.rlp.specs use all_bytes
-from Rattle.snap.specs.Follow use Answer, Answers, Followed, Later, Path, Stands, Within, Words, key_at, quest
-from Rattle.snap.specs.Lemmas.Answers use brief-all, cut-short, exactly, laid-row, nibs-all, path-same, value-same
+from Rattle.snap.specs.Follow use Answer, Answers, Followed, Laid, Later, Path, Stands, Within, Words, key_at, quest
+from Rattle.snap.specs.Lemmas.Answers use brief-all, cut-short, exactly, laid-row, landed, nibs-all, path-same, value-same
 from Rattle.snap.specs.Lemmas.Edges use begin-of
 from Rattle.snap.specs.Lemmas.Follow use get-inside, get-set-here, get-set-other, quest-same
 from Rattle.snap.specs.Lemmas.Rows use Row, pairs-length, row-of
@@ -175,13 +175,13 @@ pub top-exact : (origin root : Bytes) (leaves : Leaves) (start mid v : Verifier)
     → v.spine ≡ mid.spine → Alike mid.jobs v.jobs → v.origin ≡ start.origin → v.last ≡ start.last → v.more ≡ mid.more
     → (0 < length leaves.keys → unpack start.last ≡ key_at leaves.keys (length leaves.keys - 1))
     → (length leaves.keys ≡ 0 → (K : List ℕ) → Path K → before (unpack start.last) K ≡ false)
-    → Answers leaves v top root → length root ≡ 32 → root ≡ root_of keccak J → Stored J → Collides J ⊎ Exact origin leaves v.more J
+    → Laid leaves v → Answers leaves v top root → length root ≡ 32 → root ≡ root_of keccak J → Stored J → Collides J ⊎ Exact origin leaves v.more J
 top-exact origin root leaves start mid v top right J formed words orderly origin-is start-origin start-covered start-more covered some followed spine alike v-origin v-last v-more
-    last none answers full is stored =
+    last none laid answers full is stored =
   exactly origin leaves v.more (unpack start.last) J formed words orderly origin-is stored last none
     (λ K path after.
       let (steps, stands) = followed.finds K path (subst (λ o. before K (unpack o) ≡ false) (sym start-origin) after) omega (λ i inside _. (omega start-covered, omega (covered, inside))) in
-      elim (answers steps (length start.spine) 0 K false path (moved K false steps stands) J stored.nibs (points-start J K root full is)) [
+      elim (told K false path steps stands) [
         inl met ↦ inl (K, met)
       | inr ways ↦ elim ways [
           inl (past, _) ↦ absurd (grind only past)
@@ -192,7 +192,7 @@ top-exact origin root leaves start mid v top right J formed words orderly origin
     (λ more. elim (followed.later (sym v-more ∙ more)) [
         inl was ↦ absurd (grind only (was, start-more))
       | inr (is-right, K, path, _, _, steps, stands) ↦
-          elim (answers steps (length start.spine) 0 K true path (moved K true steps stands) J stored.nibs (points-start J K root full is)) [
+          elim (told K true path steps stands) [
             inl met ↦ inl (K, met)
           | inr ways ↦ elim ways [
               inl (_, (I, there, far)) ↦ inr (some is-right, (I, there, ap (λ z. before (unpack z) I.0) (sym v-last) ∙ far))
@@ -208,6 +208,13 @@ top-exact origin root leaves start mid v top right J formed words orderly origin
         (subst (λ m. Stands steps (quest v leaves.keys K past) m v.spine mid.jobs (length start.spine) 0 top) (sym v-more)
           (subst (λ s. Stands steps (quest v leaves.keys K past) mid.more s mid.jobs (length start.spine) 0 top) (sym spine)
             (subst (λ q. Stands steps q mid.more mid.spine mid.jobs (length start.spine) 0 top) (sym (quest-same start v leaves.keys K past v-origin v-last)) stands)))
+    told : (K : List ℕ) (past : Bool) → Path K → (steps : ℕ) → Stands steps (quest start leaves.keys K past) mid.more mid.spine mid.jobs (length start.spine) 0 top
+      → Met keccak J K ⊎ Answer (quest v leaves.keys K past) (pairs leaves) v.more J
+    told K past path steps stands =
+      elim (answers steps (length start.spine) 0 K past path (moved K past steps stands) J stored.nibs (points-start J K root full is)) [
+        inl met ↦ inl met
+      | inr lands ↦ landed leaves v K past J laid path stored.nibs lands
+      ]
 
 -- Without a proof the leaves are the whole trie.
 pub whole-exact : (origin root : Bytes) (leaves : Leaves) (J : List Pair) → Formed leaves → Words leaves.keys → Orderly origin leaves

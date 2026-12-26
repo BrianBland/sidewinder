@@ -331,7 +331,8 @@ impl Verifier {
                 → specs.Grown self.old self.new (length keys.now) × specs.Valid (length self.new.spine) (length self.new.jobs) slot
         }
         ensures follows {
-            (shared : ℕ) (right : Bool) → specs.Walking self.old (length keys.now) → specs.Climb 0 keys.now → depth ≤ 64 → (slot : _) → result ≡ Ok slot
+            (shared : ℕ) (right : Bool) → specs.Walking self.old (length keys.now) → specs.Climb 0 keys.now → depth ≤ 64
+                → specs.Near (specs.unpack self.old.origin) (specs.unpack self.old.last) depth (specs.unpack target.now) → (slot : _) → result ≡ Ok slot
                 → specs.Followed self.old self.new keys.now depth (specs.unpack target.now) shared right slot
         }
         panics_only_if { ¬ (specs.Walking self.old (length keys.now) × (depth ≤ 64)) }
@@ -484,7 +485,7 @@ impl Verifier {
         }
         ensures ready {
             specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → specs.Walking self.old (length leaves.now.keys) → self.old.covered ≡ length leaves.now.keys
-                → specs.Close leaves.now.keys self.old.jobs → (i : ℕ) (job : _) → get_elem? self.old.jobs i ≡ Some job → job.first < job.end
+                → specs.Close leaves.now.keys self.old → (i : ℕ) (job : _) → get_elem? self.old.jobs i ≡ Some job → job.first < job.end
                 → specs.Ready (specs.pairs leaves.now) self.new.fork self.new.refs job.first job.end job.depth
         }
         ensures stays { (self.new.origin ≡ self.old.origin) × (self.new.last ≡ self.old.last) × (self.new.more ≡ self.old.more) }
