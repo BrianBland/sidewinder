@@ -9,6 +9,7 @@ pub from Rattle.snap.specs.Messages use
     numbered, readies, ready, slots_asked, texts
 pub from Rattle.snap.specs.Ranges use Forks, Ready, Rooted, hang, hung, pairs, run
 pub from Rattle.snap.specs.Reading use Bytes, Kept, Left, Shown, Took, no_code, no_storage, number, rest, shown_as, text
+pub from Rattle.snap.specs.Walks use Buildable, Edges, Grown, Low, Same, Shallow, Spans, Task, Tasks, Valid, Walking, weight
 pub from Rattle.trie.specs use all_embedded, branch, common_prefix, embedded, extension, leaf, node, stored_for, unpack
 
 pub mod Accounts
@@ -18,3 +19,4 @@ pub mod Lemmas
 pub mod Messages
 pub mod Ranges
 pub mod Reading
+pub mod Walks

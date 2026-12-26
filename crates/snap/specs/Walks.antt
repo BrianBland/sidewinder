@@ -1,0 +1,69 @@
+from Rattle.snap.specs.Leaves use Climb, Formed, Rising
+from Rattle.snap.specs.Ranges use Forks, pairs
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves, range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from RattleGenerated.Prelude use List, Some, [], length, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
+
+
+-- What the walk along the two edges of a range keeps, so that no reply can lead it outside of what is there.
+
+-- A slot names a node or a job that is there.
+abbrev pub Valid : (nodes jobs : ℕ) → Slot → Type 0
+Valid nodes jobs (Slot.Ref reference) = ⊤
+Valid nodes jobs (Slot.Job index) = index < jobs
+Valid nodes jobs (Slot.Node index) = index < nodes
+
+abbrev pub Sound : (nodes jobs : ℕ) → Spine → Type 0
+Sound nodes jobs spine = (spine.depth + spine.span ≤ 64) × ((i : ℕ) (slot : Slot) → get_elem? spine.slots i ≡ Some slot → Valid nodes jobs slot)
+
+abbrev pub Edges : (jobs : ℕ) → List Spine → Type 0
+Edges jobs spines = (i : ℕ) (spine : Spine) → get_elem? spines i ≡ Some spine → Sound (length spines) jobs spine
+
+abbrev pub Task : (count : ℕ) → Job → Type 0
+Task count job = (job.first ≤ job.end) × (job.end ≤ count) × (job.depth ≤ 64)
+
+abbrev pub Tasks : (count : ℕ) → List Job → Type 0
+Tasks count jobs = (i : ℕ) (job : Job) → get_elem? jobs i ≡ Some job → Task count job
+
+-- How many leaves the jobs have together.
+abbrev pub weight : List Job → ℕ
+weight [] = 0
+weight (job ∷ jobs) = (job.end - job.first) + weight jobs
+
+pub record Walking (v : Verifier) (count : ℕ) : Type 0 where
+  pub few : count < 2 ^ 32
+  pub covered : v.covered ≤ count
+  pub total : weight v.jobs ≡ v.covered
+  pub tasks : Tasks count v.jobs
+  pub edges : Edges (length v.jobs) v.spine
+
+-- The walk only adds nodes and jobs.
+pub record Grown (old new : Verifier) (count : ℕ) : Type 0 where
+  pub walking : Walking new count
+  pub nodes : length old.spine ≤ length new.spine
+  pub jobs : length old.jobs ≤ length new.jobs
+  pub hashes : new.hashes ≡ old.hashes
+
+-- The neighbours share fewer than all 64 nibbles.
+abbrev pub Shallow : List ℕ → Type 0
+Shallow fork = (i : ℕ) → i + 1 < length fork → get_or fork i 0 < 64
+
+abbrev pub Low : List ℕ → Type 0
+Low hang = (i at : ℕ) → get_elem? hang i ≡ Some at → at ≤ 64
+
+-- Where the encoded leaves of one batch end.
+abbrev pub Spans : (encoded spans : List ℕ) → Type 0
+Spans encoded spans = (ends : List ℕ) × (spans ≡ 0 ∷ ends) × Rising 0 ends (length encoded) × (length ends ≤ 256)
+
+pub record Buildable (v : Verifier) (leaves : Leaves) (first end depth : ℕ) : Type 0 where
+  pub formed : Formed leaves
+  pub climb : Climb 0 leaves.keys
+  pub order : first ≤ end
+  pub inside : end ≤ length leaves.keys
+  pub shallow : depth ≤ 64
+  pub refs : length v.refs ≡ length leaves.keys
+  pub forks : Forks (pairs leaves) v.fork
+
+abbrev pub Same : (old new : Verifier) → Type 0
+Same old new = (new.refs ≡ old.refs) × (new.fork ≡ old.fork) × (new.jobs ≡ old.jobs) × (new.spine ≡ old.spine)

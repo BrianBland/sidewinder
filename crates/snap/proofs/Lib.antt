@@ -7,6 +7,7 @@ pub mod Keys
 pub mod Leaves
 pub mod Messages
 pub mod Ranges
+pub mod Safety
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from std.List use append-nil, append_assoc

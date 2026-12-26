@@ -92,6 +92,7 @@ impl Leaves {
     pub fn value(&self, index: usize) -> &[u8]
         ensures { specs.Formed self.now → index < length self.now.keys → get_elem? (specs.values self.now) index ≡ Some result.now }
         total_if { specs.Formed self.now × (index < length self.now.keys) }
+        panics_only_if { ¬ (specs.Formed self.now × (index < length self.now.keys)) }
     {
         let start = if index == 0 { 0 } else { self.ends[index - 1] as usize };
         &self.bytes[start..self.ends[index] as usize]
@@ -102,6 +103,7 @@ pub(crate) fn check_order(origin: &[u8; 32], leaves: &Leaves) -> Result<(), Erro
     ensures sound { specs.Formed leaves.now → result ≡ Ok tt → specs.Orderly origin.now leaves.now }
     ensures complete { specs.Formed leaves.now → specs.Orderly origin.now leaves.now → result ≡ Ok tt }
     total_if { specs.Formed leaves.now }
+    panics_only_if { ¬ (specs.Formed leaves.now) }
 {
     let count = leaves.len();
     if leaves.ends.len() != count {

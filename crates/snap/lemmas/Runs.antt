@@ -8,11 +8,12 @@ from Rattle.snap.specs.Lemmas.Leaves use cut-add, cut-at, cut-length, last-high,
 from Rattle.snap.specs.Lemmas.Rows use Wide, low-same, pairs-length, path-is, small-drop, small-take, take-both, value-is
 from Rattle.snap.specs.Ranges use Forks, hung, pairs, pairs_of, path_at, value_of
 from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.specs.Walks use Low
 from Rattle.snap.types use leaves-Leaves as Leaves
 from Rattle.trie.specs use Pair, common_prefix, leaf, low, stored_for, unpack
 from Rattle.trie.specs.Lemmas.Trie use common_prefix_le
 from RattleGenerated.Prelude use List, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use drop-take, get_elem?, get_or, length-append, length-drop, length-set, length-take, set, take_of_length-le
+from native.List use drop-take, get_elem?, get_elem?-eq-none, get_or, length-append, length-drop, length-set, length-take, set, take_of_length-le
 from std.List use append-nil, append_assoc, map
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
@@ -206,3 +207,16 @@ mapped-at f (y ∷ xs) more (suc i) x at = mapped-at f xs more i x at
 
 pub stored-long : (c : Bytes) → 32 ≤ length c → stored_for keccak c ≡ keccak c
 stored-long c long = let is : ltb (length c) 32 ≡ false = grind only long in ap (λ b. cond b c (keccak c)) is
+
+pub low-next : (hangs : List ℕ) (at : ℕ) → Low hangs → at ≤ 64 → Low (hangs ++ [ at ])
+low-next hangs at all small i h found =
+    let cases : (i < length hangs) ⊎ ((i ≡ length hangs) ⊎ (length hangs + 1 ≤ i)) = omega in
+    elim cases [
+        inl less ↦ all i h (sym (front-at hangs [ at ] i less) ∙ found)
+      | inr rest ↦ elim rest [
+            inl is ↦ (let same : at ≡ h = some-injective _ _ (sym (back-at hangs at i is) ∙ found) in omega (same, small))
+          | inr more ↦
+              let past : length (hangs ++ [ at ]) ≤ i = omega (more, length-append hangs [ at ]) in
+              absurd (grind only (found, get_elem?-eq-none (hangs ++ [ at ]) past))
+          ]
+      ]

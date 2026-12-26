@@ -125,6 +125,7 @@ pub enum ChildRef<'a> {
 }
 
 impl<'a> ChildRef<'a> {
+    #[total]
     pub fn to_node_ref(&self) -> NodeRef {
         match self {
             ChildRef::Empty => NodeRef::empty(),

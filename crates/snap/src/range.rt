@@ -40,7 +40,9 @@ pub struct Outcome {
     pub tail: usize,
 }
 
-fn order_in(key: &[u8; 32], target: &[u8; 32], depth: usize) -> i32 {
+fn order_in(key: &[u8; 32], target: &[u8; 32], depth: usize) -> i32
+    panics_only_if { 64 < depth }
+{
     let common = shared(key, target);
     if common >= depth {
         return 0;
@@ -48,14 +50,18 @@ fn order_in(key: &[u8; 32], target: &[u8; 32], depth: usize) -> i32 {
     if nibble(key, common) < nibble(target, common) { -1 } else { 1 }
 }
 
-fn with_nibble(key: &[u8; 32], at: usize, value: u8) -> [u8; 32] {
+fn with_nibble(key: &[u8; 32], at: usize, value: u8) -> [u8; 32]
+    panics_only_if { 64 ≤ at }
+{
     let mut out = *key;
     let byte = out[at / 2];
     out[at / 2] = if at % 2 == 0 { (byte & 0x0f) | (value << 4) } else { (byte & 0xf0) | value };
     out
 }
 
-fn order_of_path(path: &[u8], key: &[u8; 32], depth: usize) -> i32 {
+fn order_of_path(path: &[u8], key: &[u8; 32], depth: usize) -> i32
+    panics_only_if { 64 < depth + length path.now }
+{
     let mut index: usize = 0;
     while index < path.len() {
         let theirs = nibble(key, depth + index);
@@ -113,6 +119,7 @@ pub struct Verifier {
 
 fn nibbles(key: &[u8; 32]) -> [u8; 64]
     ensures { result ≡ specs.unpack key.now }
+    panics_only_if { ⊥ }
 {
     let mut out = [0u8; 64];
     let mut index: usize = 0;
@@ -126,6 +133,7 @@ fn nibbles(key: &[u8; 32]) -> [u8; 64]
 
 fn forks(leaves: &Leaves, fork: &mut Vec<u8>)
     ensures { specs.Formed leaves.now → specs.Forks (specs.pairs leaves.now) fork.new }
+    panics_only_if { ⊥ }
 {
     let count = leaves.len();
     fork.clear();
@@ -140,6 +148,8 @@ fn forks(leaves: &Leaves, fork: &mut Vec<u8>)
 #[inline]
 fn hang_at(fork: &[u8], first: usize, end: usize, depth: u8, index: usize) -> u8
     ensures { result ≡ specs.hang fork.now first end depth index }
+    ensures low { index < end → (end ≤ length fork.now) → specs.Shallow fork.now → (depth ≤ 64) → result ≤ 64 }
+    panics_only_if { ¬ ((index < end) × (end ≤ length fork.now) × specs.Shallow fork.now × (depth ≤ 64)) }
 {
     let mut hang = depth;
     if index > first && fork[index - 1] + 1 > hang {
@@ -154,6 +164,8 @@ fn hang_at(fork: &[u8], first: usize, end: usize, depth: u8, index: usize) -> u8
 fn hangs(fork: &[u8], first: usize, end: usize, depth: u8, hang: &mut Vec<u8>)
     ensures size { first ≤ end → length hang.new ≡ length hang.old + (end - first) }
     ensures each { (i : ℕ) → first ≤ i → i < end → get_elem? hang.new (length hang.old + (i - first)) ≡ Some (specs.hang fork.now first end depth i) }
+    ensures low { (end ≤ length fork.now) → specs.Shallow fork.now → (depth ≤ 64) → specs.Low hang.old → specs.Low hang.new }
+    panics_only_if { ¬ ((end ≤ length fork.now) × specs.Shallow fork.now × (depth ≤ 64)) }
 {
     let mut index = first;
     while index < end {
@@ -168,6 +180,7 @@ fn encode_some(leaves: &Leaves, hang: &[u8], start: usize, stop: usize, encoded:
             → (ends : specs.Bytes) × (spans.new ≡ 0 ∷ ends) × (specs.Rising 0 ends (length encoded.new)) × (length ends ≡ stop - start)
               × (specs.cut encoded.new 0 ends ≡ take (stop - start) (drop start (specs.hung (specs.pairs leaves.now) hang.now)))
     }
+    panics_only_if { ¬ (specs.Formed leaves.now × (stop ≤ length leaves.now.keys) × (stop ≤ length hang.now) × specs.Low hang.now) }
 {
     encoded.clear();
     spans.clear();
@@ -187,6 +200,7 @@ fn refer(encoded: &[u8], spans: &[usize], hashes: &mut [[u8; 32]; BATCH], refs: 
         (ends : specs.Bytes) → spans.now ≡ 0 ∷ ends → specs.Rising 0 ends (length encoded.now)
             → refs.new ≡ refs.old ++ map (specs.stored_for keccak) (specs.cut encoded.now 0 ends)
     }
+    panics_only_if { ¬ (specs.Spans encoded.now spans.now) }
 {
     let count = spans.len() - 1;
     let mut inputs: Vec<&[u8]> = Vec::with_capacity(count);
@@ -208,6 +222,7 @@ fn hash_leaves(leaves: &Leaves, hang: &[u8], encoded: &mut Vec<u8>, spans: &mut 
         specs.Formed leaves.now → length hang.now ≡ length leaves.now.keys
             → refs.new ≡ map (specs.stored_for keccak) (specs.hung (specs.pairs leaves.now) hang.now)
     }
+    panics_only_if { ¬ (specs.Formed leaves.now × (length hang.now ≡ length leaves.now.keys) × specs.Low hang.now) }
 {
     let count = leaves.len();
     let mut hashes = [[0u8; 32]; BATCH];
@@ -225,6 +240,7 @@ fn group_end(fork: &[u8], first: usize, end: usize, depth: usize) -> usize
     ensures inside { first < end → (first < result) × (result ≤ end) }
     ensures deep { first < end → (j : ℕ) → first < j → j < result → depth < get_or fork.now (j - 1) 0 }
     ensures parts { result < end → get_or fork.now (result - 1) 0 ≤ depth }
+    panics_only_if { ¬ ((first < end) × (end ≤ length fork.now)) }
 {
     let mut stop = first + 1;
     while stop < end && fork[stop - 1] as usize > depth {
@@ -256,23 +272,32 @@ impl Verifier {
         }
     }
 
-    fn range_under(&self, keys: &[[u8; 32]], target: &[u8; 32], depth: usize) -> (usize, usize) {
+    fn range_under(&self, keys: &[[u8; 32]], target: &[u8; 32], depth: usize) -> (usize, usize)
+        ensures { self.now.covered ≤ length keys.now → (result.0 ≤ result.1) × (result.1 ≤ length keys.now) }
+        panics_only_if { ¬ ((self.now.covered ≤ length keys.now) × (depth ≤ 64)) }
+    {
         let mut low = self.covered;
         let mut high = keys.len();
-        while low < high {
+        'first: while low < high {
             let middle = low + (high - low) / 2;
             if order_in(&keys[middle], target, depth) < 0 { low = middle + 1 } else { high = middle }
         }
         let first = low;
         high = keys.len();
-        while low < high {
+        'last: while low < high {
             let middle = low + (high - low) / 2;
             if order_in(&keys[middle], target, depth) <= 0 { low = middle + 1 } else { high = middle }
         }
         (first, low)
     }
 
-    fn job(&mut self, keys: &[[u8; 32]], target: &[u8; 32], depth: usize) -> Result<Slot, Error> {
+    fn job(&mut self, keys: &[[u8; 32]], target: &[u8; 32], depth: usize) -> Result<Slot, Error>
+        ensures {
+            specs.Walking self.old (length keys.now) → depth ≤ 64 → (slot : _) → result ≡ Ok slot
+                → specs.Grown self.old self.new (length keys.now) × specs.Valid (length self.new.spine) (length self.new.jobs) slot
+        }
+        panics_only_if { ¬ (specs.Walking self.old (length keys.now) × (depth ≤ 64)) }
+    {
         let (first, end) = self.range_under(keys, target, depth);
         if end > first {
             if first != self.covered {
@@ -280,14 +305,18 @@ impl Verifier {
             }
             self.covered = end;
         }
+        let at = self.jobs.len() as u32;
         self.jobs.push(Job { first: first as u32, end: end as u32, depth: depth as u8, node: NodeRef::empty() });
-        Ok(Slot::Job(self.jobs.len() as u32 - 1))
+        Ok(Slot::Job(at))
     }
 
-    fn find(&mut self, hash: &[u8; 32]) -> Option<usize> {
+    fn find(&self, hash: &[u8; 32]) -> Option<usize>
+        ensures { (index : ℕ) → result ≡ Some index → index < length self.now.hashes }
+        panics_only_if { ⊥ }
+    {
         let mut index: usize = 0;
         while index < self.hashes.len() {
-            if &self.hashes[index] == hash {
+            if same_hash(&self.hashes[index], hash) {
                 return Some(index);
             }
             index += 1;
@@ -295,11 +324,18 @@ impl Verifier {
         None
     }
 
+    #[total]
     fn side(&self, left: bool) -> [u8; 32] {
         if left { self.origin } else { self.last }
     }
 
-    fn resolve<'a>(&mut self, keys: &[[u8; 32]], proof: &[&'a [u8]], child: &ChildRef<'a>, depth: usize, left: bool, right: bool) -> Result<Slot, Error> {
+    fn resolve<'a>(&mut self, keys: &[[u8; 32]], proof: &[&'a [u8]], child: &ChildRef<'a>, depth: usize, left: bool, right: bool) -> Result<Slot, Error>
+        ensures {
+            specs.Walking self.old (length keys.now) → length self.old.hashes ≡ length proof.now → depth ≤ 64 → (slot : _) → result ≡ Ok slot
+                → specs.Grown self.old self.new (length keys.now) × specs.Valid (length self.new.spine) (length self.new.jobs) slot
+        }
+        panics_only_if { ¬ (specs.Walking self.old (length keys.now) × (length self.old.hashes ≡ length proof.now) × (depth ≤ 64)) }
+    {
         let along = self.side(left);
         let encoded: &'a [u8] = match child {
             ChildRef::Empty => return self.job(keys, &along, depth),
@@ -363,7 +399,7 @@ impl Verifier {
                 let at = self.spine.len();
                 self.spine.push(Spine { branch: true, depth: depth as u8, span: 0, from_origin: left, slots: [Slot::Ref(NodeRef::empty()); 16] });
                 let mut index: usize = 0;
-                while index < 16 {
+                'children: while index < 16 {
                     let position = index as u8;
                     let slot = if left && position < left_nibble {
                         Slot::Ref(children[index].to_node_ref())
@@ -391,11 +427,18 @@ impl Verifier {
         }
     }
 
-    fn prepare(&mut self, leaves: &Leaves) {
+    fn prepare(&mut self, leaves: &Leaves)
+        ensures {
+            specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → specs.Walking self.old (length leaves.now.keys) → self.old.covered ≡ length leaves.now.keys
+                → (length self.new.refs ≡ length leaves.now.keys) × (specs.Forks (specs.pairs leaves.now) self.new.fork)
+                  × (self.new.jobs ≡ self.old.jobs) × (self.new.spine ≡ self.old.spine)
+        }
+        panics_only_if { ¬ (specs.Formed leaves.now × specs.Climb 0 leaves.now.keys × specs.Walking self.old (length leaves.now.keys) × (self.old.covered ≡ length leaves.now.keys)) }
+    {
         forks(leaves, &mut self.fork);
         self.hang.clear();
         let mut job: usize = 0;
-        while job < self.jobs.len() {
+        'jobs: while job < self.jobs.len() {
             let task = self.jobs[job];
             hangs(self.fork.as_slice(), task.first as usize, task.end as usize, task.depth, &mut self.hang);
             job += 1;
@@ -408,23 +451,27 @@ impl Verifier {
             specs.Formed leaves.now → length self.old.hang ≡ length leaves.now.keys
                 → (self.new.refs ≡ map (specs.stored_for keccak) (specs.hung (specs.pairs leaves.now) self.old.hang)) × (self.new.fork ≡ self.old.fork)
         }
+        ensures keeps { (self.new.jobs ≡ self.old.jobs) × (self.new.spine ≡ self.old.spine) }
+        panics_only_if { ¬ (specs.Formed leaves.now × (length self.old.hang ≡ length leaves.now.keys) × specs.Low self.old.hang) }
     {
         hash_leaves(leaves, self.hang.as_slice(), &mut self.encoded, &mut self.spans, &mut self.refs);
-        self.leaves_hashed += leaves.len() as u64;
+        self.leaves_hashed = self.leaves_hashed.wrapping_add(leaves.len() as u64);
     }
 
     fn hung(&mut self, leaves: &Leaves, index: usize, depth: usize) -> NodeRef
-        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures keeps { specs.Same self.old self.new }
+        panics_only_if { ¬ (specs.Formed leaves.now × (index < length leaves.now.keys) × (depth ≤ 64)) }
     {
         let path = nibbles(&leaves.keys[index]);
         self.scratch.clear();
         encode_leaf(&mut self.scratch, &path[depth..], leaves.value(index));
-        self.leaves_hashed += 1;
+        self.leaves_hashed = self.leaves_hashed.wrapping_add(1);
         NodeRef::of_node(self.scratch.as_slice())
     }
 
     fn extended(&mut self, key: &[u8; 32], from: usize, to: usize, child: &NodeRef) -> NodeRef
-        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures keeps { specs.Same self.old self.new }
+        panics_only_if { ¬ ((from ≤ to) × (to ≤ 64)) }
         ensures value {
             result ≡ specs.stored_for keccak (specs.extension (take (to - from) (drop from (specs.unpack key.now))) (specs.embedded child.now))
         }
@@ -432,22 +479,24 @@ impl Verifier {
         let path = nibbles(key);
         self.scratch.clear();
         encode_extension(&mut self.scratch, &path[from..to], child);
-        self.nodes_hashed += 1;
+        self.nodes_hashed = self.nodes_hashed.wrapping_add(1);
         NodeRef::of_node(self.scratch.as_slice())
     }
 
     fn joined(&mut self, children: &[NodeRef; 16]) -> NodeRef
-        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures keeps { specs.Same self.old self.new }
+        panics_only_if { ⊥ }
         ensures value { result ≡ specs.stored_for keccak (specs.branch (specs.all_embedded children.now) []) }
     {
         self.scratch.clear();
         encode_branch(&mut self.scratch, children, &[]);
-        self.nodes_hashed += 1;
+        self.nodes_hashed = self.nodes_hashed.wrapping_add(1);
         NodeRef::of_node(self.scratch.as_slice())
     }
 
     fn emit(&mut self, cells: &mut Vec<Cell>, leaves: &Leaves, first: usize, end: usize, cut: usize, node: &NodeRef, branch: bool)
-        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures keeps { specs.Same self.old self.new }
+        panics_only_if { ¬ ((first ≤ end) × (first < length leaves.now.keys)) }
     {
         if first < self.cell_first {
             self.cell_first = first;
@@ -458,7 +507,9 @@ impl Verifier {
         cells.push(Cell { prefix: prefix(&leaves.keys[first], cut), node: *node, branch: branch, leaves: (end - first) as u32 });
     }
 
-    fn edges(&self, leaves: &Leaves, cut: usize) -> (usize, usize) {
+    fn edges(&self, leaves: &Leaves, cut: usize) -> (usize, usize)
+        panics_only_if { ⊥ }
+    {
         let count = leaves.len();
         if self.cell_end > 0 {
             return (self.cell_first, self.cell_end);
@@ -474,7 +525,8 @@ impl Verifier {
     }
 
     fn build(&mut self, leaves: &Leaves, first: usize, end: usize, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> NodeRef
-        ensures keeps { (self.new.refs ≡ self.old.refs) × (self.new.fork ≡ self.old.fork) }
+        ensures keeps { specs.Same self.old self.new }
+        panics_only_if { ¬ (specs.Buildable self.old leaves.now first end depth) }
         ensures none { end ≡ first → result ≡ [] }
         ensures value {
             specs.Formed leaves.now → specs.Climb 0 leaves.now.keys → first < end
@@ -515,7 +567,10 @@ impl Verifier {
         node
     }
 
-    fn assemble(&mut self, slot: &Slot) -> NodeRef {
+    fn assemble(&mut self, slot: &Slot) -> NodeRef
+        ensures keeps { specs.Same self.old self.new }
+        panics_only_if { ¬ (specs.Edges (length self.old.jobs) self.old.spine × specs.Valid (length self.old.spine) (length self.old.jobs) slot.now) }
+    {
         match slot {
             Slot::Ref(node) => *node,
             Slot::Job(index) => self.jobs[*index as usize].node,
@@ -524,7 +579,7 @@ impl Verifier {
                 if spine.branch {
                     let mut children = [NodeRef::empty(); 16];
                     let mut position: usize = 0;
-                    while position < 16 {
+                    'children: while position < 16 {
                         children[position] = self.assemble(&spine.slots[position]);
                         position += 1;
                     }
@@ -544,6 +599,7 @@ impl Verifier {
                 → (specs.Climb 0 leaves.now.keys) × (specs.Filled (specs.values leaves.now)) × (specs.pairs leaves.now ≡ [] → node ≡ [])
                   × (specs.pairs leaves.now ≢ [] → node ≡ specs.stored_for keccak (specs.node keccak (specs.pairs leaves.now) depth))
         }
+        panics_only_if { ¬ (specs.Formed leaves.now × (depth ≤ 64)) }
     {
         check_order(&[0u8; 32], leaves)?;
         let count = leaves.len();
@@ -564,6 +620,7 @@ impl Verifier {
             specs.Formed leaves.now → result ≡ Ok tt
                 → (specs.Climb 0 leaves.now.keys) × (specs.Filled (specs.values leaves.now)) × (specs.Rooted root.now (specs.pairs leaves.now))
         }
+        panics_only_if { ¬ (specs.Formed leaves.now) }
     {
         if leaves.len() == 0 {
             return if same_hash(root, &EMPTY_ROOT) { Ok(()) } else { Err(Error::Root) };
@@ -588,6 +645,7 @@ impl Verifier {
             (outcome : _) → specs.Formed leaves.now → proof.now ≡ [] → result ≡ Ok outcome
                 → (outcome.more ≡ false) × (specs.Rooted root.now (specs.pairs leaves.now))
         }
+        panics_only_if { ¬ (specs.Formed leaves.now × (length leaves.now.keys < 2 ^ 32)) }
     {
         check_order(origin, leaves)?;
         if proof.len() == 0 {
@@ -609,7 +667,7 @@ impl Verifier {
         self.cell_first = usize::MAX;
         self.cell_end = 0;
         let mut index: usize = 0;
-        while index < proof.len() {
+        'hashes: while index < proof.len() {
             self.hashes.push(keccak256(proof[index]));
             index += 1;
         }
@@ -620,7 +678,7 @@ impl Verifier {
         self.prepare(leaves);
         let before_cells = cells.len();
         let mut job: usize = 0;
-        while job < self.jobs.len() {
+        'jobs: while job < self.jobs.len() {
             let task = self.jobs[job];
             let lowest = if task.depth as usize <= cut { cut } else { NO_CELLS };
             let node = self.build(leaves, task.first as usize, task.end as usize, task.depth as usize, lowest, cells);

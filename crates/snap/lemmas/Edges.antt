@@ -1,0 +1,204 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.snap.specs.Leaves use Rising, last_end
+from Rattle.snap.specs.Lemmas.Leaves use end-in, last-take
+from Rattle.snap.specs.Lemmas.Rows use Row, cp-less
+from Rattle.snap.specs.Lemmas.Runs use took
+from Rattle.snap.specs.Ranges use Forks, path_at
+from Rattle.snap.specs.Walks use Edges, Grown, Low, Shallow, Sound, Task, Tasks, Valid, Walking, weight
+from Rattle.snap.types use range-Job as Job, range-Slot as Slot, range-Spine as Spine, range-Verifier as Verifier
+from Rattle.trie.specs use Pair
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, refl, take, ℕ, ⊤, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, length-append, length-set, replicate, set
+from native.Nat use mod-eq_of_lt
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What is found in a list with one more item is that item or was there before.
+pub found-snoc : {A : Type 0} (xs : List A) (x : A) (i : ℕ) (y : A) → get_elem? (xs ++ [ x ]) i ≡ Some y → (get_elem? xs i ≡ Some y) ⊎ (x ≡ y)
+found-snoc [] x zero y at = inr (some-injective _ _ at)
+found-snoc [] x (suc i) y at = absurd (grind only at)
+found-snoc (z ∷ xs) x zero y at = inl at
+found-snoc (z ∷ xs) x (suc i) y at = found-snoc xs x i y at
+
+pub found-set : {A : Type 0} (xs : List A) (at : ℕ) (x : A) (i : ℕ) (y : A) → get_elem? (set xs at x) i ≡ Some y → (get_elem? xs i ≡ Some y) ⊎ (x ≡ y)
+found-set [] at x i y found = absurd (grind only found)
+found-set (z ∷ xs) zero x zero y found = inr (some-injective _ _ found)
+found-set (z ∷ xs) zero x (suc i) y found = inl found
+found-set (z ∷ xs) (suc at) x zero y found = inl found
+found-set (z ∷ xs) (suc at) x (suc i) y found = found-set xs at x i y found
+
+pub valid-more : (nodes jobs nodes' jobs' : ℕ) (slot : Slot) → nodes ≤ nodes' → jobs ≤ jobs' → Valid nodes jobs slot → Valid nodes' jobs' slot
+valid-more nodes jobs nodes' jobs' (Slot.Ref reference) _ _ _ = tt
+valid-more nodes jobs nodes' jobs' (Slot.Job index) _ more there = omega (more, there)
+valid-more nodes jobs nodes' jobs' (Slot.Node index) more _ there = omega (more, there)
+
+sound-more : (nodes jobs nodes' jobs' : ℕ) (spine : Spine) → nodes ≤ nodes' → jobs ≤ jobs' → Sound nodes jobs spine → Sound nodes' jobs' spine
+sound-more nodes jobs nodes' jobs' spine a b (low, all) = (low, λ i slot at. valid-more nodes jobs nodes' jobs' slot a b (all i slot at))
+
+pub edges-more : (jobs jobs' : ℕ) (spines : List Spine) → jobs ≤ jobs' → Edges jobs spines → Edges jobs' spines
+edges-more jobs jobs' spines more all i spine at = sound-more (length spines) jobs (length spines) jobs' spine omega more (all i spine at)
+
+pub weight-snoc : (jobs : List Job) (job : Job) → weight (jobs ++ [ job ]) ≡ weight jobs + (job.end - job.first)
+weight-snoc [] job = omega
+weight-snoc (x ∷ jobs) job = omega (weight-snoc jobs job)
+
+pub grown-same : (old new : Verifier) (count : ℕ) → Walking old count → new.spine ≡ old.spine → new.jobs ≡ old.jobs → new.covered ≡ old.covered → new.hashes ≡ old.hashes → Grown old new count
+grown-same old new count walk spine jobs covered hashes = record {
+    walking = record {
+      few = walk.few;
+      covered = omega (walk.covered, covered);
+      total = ap weight jobs ∙ (walk.total ∙ sym covered);
+      tasks = subst (Tasks count) (sym jobs) walk.tasks;
+      edges = subst (λ s. Edges (length new.jobs) s) (sym spine) (subst (λ j. Edges (length j) old.spine) (sym jobs) walk.edges);
+    };
+    nodes = omega (ap length spine);
+    jobs = omega (ap length jobs);
+    hashes = hashes;
+  }
+
+pub grown-trans : (a b c : Verifier) (count : ℕ) → Grown a b count → Grown b c count → Grown a c count
+grown-trans a b c count one two = record {
+    walking = two.walking;
+    nodes = omega (one.nodes, two.nodes);
+    jobs = omega (one.jobs, two.jobs);
+    hashes = two.hashes ∙ one.hashes;
+  }
+
+-- One more job, for the leaves that come next or for none.
+pub job-pushed : (old new : Verifier) (count first end depth : ℕ) (one : Job) → Walking old count → depth ≤ 64 → first ≤ end → end ≤ count
+    → (one.first ≡ first % 2 ^ 32) → (one.end ≡ end % 2 ^ 32) → (one.depth ≡ depth % 2 ^ 8)
+    → ((first ≡ old.covered) × (new.covered ≡ end)) ⊎ ((end ≤ first) × (new.covered ≡ old.covered))
+    → new.spine ≡ old.spine → new.jobs ≡ old.jobs ++ [ one ] → new.hashes ≡ old.hashes → Grown old new count
+job-pushed old new count first end depth one walk shallow order inside first-is end-is depth-is ways spine jobs hashes = record {
+    walking = record {
+      few = walk.few;
+      covered = elim ways [ inl way ↦ omega (way.1, inside) | inr way ↦ omega (way.1, walk.covered) ];
+      total = ap weight jobs ∙ (weight-snoc old.jobs one ∙ elim ways [
+          inl way ↦ omega (walk.total, first-same, end-same, way.0, way.1, order)
+        | inr way ↦ omega (walk.total, first-same, end-same, way.0, way.1)
+        ]);
+      tasks = λ i job at. elim (found-snoc old.jobs one i job (ap (λ l. get_elem? l i) (sym jobs) ∙ at)) [
+          inl before ↦ walk.tasks i job before
+        | inr is ↦ subst (Task count) is (omega (first-same, end-same, order), omega (end-same, inside), omega (depth-same, shallow))
+        ];
+      edges = subst (λ s. Edges (length new.jobs) s) (sym spine) (edges-more (length old.jobs) (length new.jobs) old.spine longer walk.edges);
+    };
+    nodes = omega (ap length spine);
+    jobs = longer;
+    hashes = hashes;
+  }
+  where
+    end-same : one.end ≡ end
+    end-same = end-is ∙ mod-eq_of_lt (omega (inside, walk.few))
+    first-same : one.first ≡ first
+    first-same = first-is ∙ mod-eq_of_lt (omega (order, inside, walk.few))
+    depth-same : one.depth ≡ depth
+    depth-same = depth-is ∙ mod-eq_of_lt (omega shallow)
+    longer : length old.jobs ≤ length new.jobs
+    longer = omega (ap length jobs, length-append old.jobs [ one ])
+
+pub node-pushed : (old new : Verifier) (count : ℕ) (one : Spine) → Walking old count → Sound (length old.spine) (length old.jobs) one
+    → new.spine ≡ old.spine ++ [ one ] → new.jobs ≡ old.jobs → new.covered ≡ old.covered → new.hashes ≡ old.hashes
+    → Grown old new count × (length old.spine < length new.spine)
+node-pushed old new count one walk sound spine jobs covered hashes = (record {
+    walking = record {
+      few = walk.few;
+      covered = omega (walk.covered, covered);
+      total = ap weight jobs ∙ (walk.total ∙ sym covered);
+      tasks = subst (Tasks count) (sym jobs) walk.tasks;
+      edges = λ i node at. elim (found-snoc old.spine one i node (ap (λ l. get_elem? l i) (sym spine) ∙ at)) [
+          inl before ↦ sound-more (length old.spine) (length old.jobs) (length new.spine) (length new.jobs) node longer same (walk.edges i node before)
+        | inr is ↦ subst (Sound (length new.spine) (length new.jobs)) is (sound-more (length old.spine) (length old.jobs) (length new.spine) (length new.jobs) one longer same sound)
+        ];
+    };
+    nodes = longer;
+    jobs = same;
+    hashes = hashes;
+  }, omega (ap length spine, length-append old.spine [ one ]))
+  where
+    longer : length old.spine ≤ length new.spine
+    longer = omega (ap length spine, length-append old.spine [ one ])
+    same : length old.jobs ≤ length new.jobs
+    same = omega (ap length jobs)
+
+pub node-set : (old new : Verifier) (count at i : ℕ) (one next : Spine) (slot : Slot) → Walking old count → get_elem? old.spine at ≡ Some one
+    → Valid (length old.spine) (length old.jobs) slot → next.depth ≡ one.depth → next.span ≡ one.span → next.slots ≡ set one.slots i slot
+    → new.spine ≡ set old.spine at next → new.jobs ≡ old.jobs → new.covered ≡ old.covered → new.hashes ≡ old.hashes → Grown old new count
+node-set old new count at i one next slot walk here valid depth span slots spine jobs covered hashes = record {
+    walking = record {
+      few = walk.few;
+      covered = omega (walk.covered, covered);
+      total = ap weight jobs ∙ (walk.total ∙ sym covered);
+      tasks = subst (Tasks count) (sym jobs) walk.tasks;
+      edges = λ j node found. subst (λ n. Sound n (length new.jobs) node) (sym size) (subst (λ l. Sound (length old.spine) (length l) node) (sym jobs)
+        (elim (found-set old.spine at next j node (ap (λ l. get_elem? l j) (sym spine) ∙ found)) [
+            inl before ↦ walk.edges j node before
+          | inr is ↦ subst (Sound (length old.spine) (length old.jobs)) is
+              (omega (depth, span, (walk.edges at one here).0), λ k other there.
+                elim (found-set one.slots i slot k other (ap (λ l. get_elem? l k) (sym slots) ∙ there)) [
+                    inl before ↦ (walk.edges at one here).1 k other before
+                  | inr same ↦ subst (Valid (length old.spine) (length old.jobs)) same valid
+                  ])
+          ]));
+    };
+    nodes = omega size;
+    jobs = omega (ap length jobs);
+    hashes = hashes;
+  }
+  where
+    size : length new.spine ≡ length old.spine
+    size = ap length spine ∙ length-set old.spine at next
+
+-- Another node in a job changes nothing of its place.
+pub tasks-set : (count : ℕ) (jobs : List Job) (at : ℕ) (one next : Job) → Tasks count jobs → get_elem? jobs at ≡ Some one
+    → next.first ≡ one.first → next.end ≡ one.end → next.depth ≡ one.depth → Tasks count (set jobs at next)
+tasks-set count jobs at one next all here first end depth i job found = elim (found-set jobs at next i job found) [
+    inl before ↦ all i job before
+  | inr is ↦ (let old = all at one here in subst (Task count) is (omega (old.0, first, end), omega (old.1, end), omega (old.2, depth)))
+  ]
+
+pub weight-all : (jobs : List Job) (n : ℕ) → length jobs ≤ n → weight (take n jobs) ≡ weight jobs
+weight-all [] zero le = refl
+weight-all [] (suc n) le = refl
+weight-all (x ∷ jobs) zero le = absurd (omega le)
+weight-all (x ∷ jobs) (suc n) le = omega (weight-all jobs n (omega le))
+
+pub shallow-of : (J : List Pair) (fork : List ℕ) → Row J → Forks J fork → Shallow fork
+shallow-of J fork row forks i less =
+    let inside : i + 1 < length J = omega (less, forks.0) in
+    omega (forks.1 i inside, cp-less J i (i + 1) row omega inside)
+
+-- A new node hangs on nothing yet, and lies no deeper than a key is long.
+pub blank-sound : (nodes jobs depth span : ℕ) (reference : List ℕ) (one : Spine) → depth + span ≤ 64 → one.depth ≡ depth % 2 ^ 8 → one.span ≡ span % 2 ^ 8
+    → one.slots ≡ replicate 16 (Slot.Ref reference) → Sound nodes jobs one
+unfolding replicate
+blank-sound nodes jobs depth span reference one short depth-is span-is slots =
+    (omega (depth-is ∙ mod-eq_of_lt (omega short), span-is ∙ mod-eq_of_lt (omega short), short),
+     λ i slot at. blanks 16 i slot (ap (λ l. get_elem? l i) (sym slots) ∙ at))
+  where
+    blanks : (n i : ℕ) (slot : Slot) → get_elem? (replicate n (Slot.Ref reference)) i ≡ Some slot → Valid nodes jobs slot
+    blanks zero zero slot at = absurd (grind only at)
+    blanks zero (suc i) slot at = absurd (grind only at)
+    blanks (suc n) zero slot at = subst (Valid nodes jobs) (some-injective _ _ at) tt
+    blanks (suc n) (suc i) slot at = blanks n i slot at
+
+pub weight-next : (jobs : List Job) (at : ℕ) (job : Job) → get_elem? jobs at ≡ Some job → weight (take (suc at) jobs) ≡ weight (take at jobs) + (job.end - job.first)
+weight-next jobs at job found = ap weight (took jobs at job found) ∙ weight-snoc (take at jobs) job
+
+-- The end before the leaf `i` is where it begins.
+pub begin-of : (ends : List ℕ) (i start : ℕ) → ((i ≡ 0) × (start ≡ 0)) ⊎ (¬ (i ≡ 0) × (get_elem? ends (i - 1) ≡ Some start)) → start ≡ last_end 0 (take i ends)
+begin-of ends zero start (inl way) = way.1
+begin-of ends zero start (inr way) = absurd (way.0 refl)
+begin-of ends (suc i) start (inl way) = absurd (omega (way.0))
+begin-of ends (suc i) start (inr way) = sym (last-take 0 ends i start (ap (get_elem? ends) (let is : i ≡ suc i - 1 = omega in is) ∙ way.1))
+
+pub span-in : (ends : List ℕ) (most i s e : ℕ) → Rising 0 ends most → get_elem? (0 ∷ ends) i ≡ Some s → get_elem? (0 ∷ ends) (i + 1) ≡ Some e → (s ≤ e) × (e ≤ most)
+span-in ends most i s e up first second =
+    let step : i + 1 ≡ suc i = omega in
+    let next : get_elem? ends i ≡ Some e = ap (get_elem? (0 ∷ ends)) (sym step) ∙ second in
+    let (low, high) = end-in 0 ends most i e up next in
+    (omega (low, from i s first), high)
+  where
+    from : (i s : ℕ) → get_elem? (0 ∷ ends) i ≡ Some s → last_end 0 (take i ends) ≡ s
+    from zero s at = some-injective _ _ at
+    from (suc i) s at = last-take 0 ends i s at
