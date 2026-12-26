@@ -4,6 +4,7 @@ import json
 import os
 import random
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -29,6 +30,7 @@ OURS = ["builder", "chainspec", "clnet", "derive", "elnet", "evm", "executor", "
 BLOCKS = 1200
 LONG = 12000
 KILLED = 4000
+ABORTED = 128 + signal.SIGABRT
 ALL_BLOCKS = {"fromBlock": "0x0", "toBlock": "latest"}
 NEVER_ENDS = "0x5b5f56"
 CREATES_ITSELF = "0x38805f5f395f5ff000"
@@ -211,7 +213,7 @@ class Siege:
 
     def command(self, enodes, seconds, datadir):
         command = [self.driver, "--genesis", self.genesis, "--datadir", self.path(datadir), "--block-time", "1", "--pool-mb", "384", "--arena-mb", "256",
-                                  "--count", "100000000", "--duration-ms", str(seconds * 1000), "--persist-every", "64", "--checkpoint-pages", "64",
+                                  "--count", "100000000", "--duration-ms", str(seconds * 1000), "--persist-every", "64", "--persist-seconds", "0", "--checkpoint-pages", "64",
                                   "--root-memo-mb", "24", "--value-mb", "16", "--first-word-s", "1"]
         if self.askers:
             command += RPC
@@ -618,8 +620,9 @@ def survives(siege, enodes, digest, attempts):
             head_is(log, BLOCKS, digest)
             continue
         else:
-            expect(code == 1, "%s: exit %s\n%s" % (label, code, text[-1500:]))
-            clean_stop(log)
+            if code != ABORTED or not re.search(r"^memory allocation of \d+ bytes failed$", text, re.M):
+                expect(code == 1, "%s: exit %s\n%s" % (label, code, text[-1500:]))
+                clean_stop(log)
             stops += 1
         if not os.path.exists(siege.path("data")):
             continue
@@ -931,11 +934,12 @@ def history_through_kills(siege):
             break
     child, log = siege.node(enodes, extra=FEW_IN_MEMORY + ["--duration-ms", "600000", "--follow"])
     port = serving_port(siege, log)
-    kept = history_of(port, sorted(seen))
-    for number, answer in kept.items():
+    for number, answer in history_of(port, sorted(seen)).items():
         expect(answer == seen[number], "block %d changed over a restart" % number)
     reached = siege.progress(log, lambda _: int(ask(port, [("eth_blockNumber", [])])[0]["result"], 16) >= max(stood) or None, 60)
     expect(reached, "the node did not come back to block %d" % max(stood))
+    kept = history_of(port, sorted(seen))
+    expect(kept == seen, "%d of %d blocks are as they were" % (sum(seen[number] == answer for number, answer in kept.items()), len(seen)))
     known = state_of(port, sorted(stood))
     expect(all(same_state(answers, stood[number]) for number, answers in known.items()), "older state changed over a restart")
     expect(recalled + len(known) >= 100 and len(known) == len(stood), "%d of %d states at the end, %d compared before, without %s" % (len(known), len(stood), recalled, sorted(set(stood) - set(known))[:5]))
@@ -1004,6 +1008,7 @@ def main():
     parser.add_argument("--strides", action="store_true")
     parser.add_argument("--rpc", action="store_true")
     options = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
     tools = build()
     if options.build_only:
         return

@@ -1943,6 +1943,7 @@ fn main() {
     let mut capture = String::new();
     let mut persist = String::new();
     let mut persist_every: u64 = 512;
+    let mut persist_apart: u64 = PERSIST_NANOS;
     let mut persist_pace_mb_s: u64 = 0;
     let mut persist_pace_alternate = false;
     let mut follow = false;
@@ -2189,6 +2190,7 @@ fn main() {
             "--persist-pace-alternate" => persist_pace_alternate = value() == "1",
             "--persist-every" => persist_every = value().parse().expect("persist every"),
             other => panic!("unknown argument {}", other),
+            "--persist-seconds" => persist_apart = value().parse::<u64>().expect("persist seconds") * 1_000_000_000,
         }
     }
     if graceful {
@@ -2364,6 +2366,7 @@ fn main() {
         }
         run.persist_every = persist_every;
         run.persist_rate = persist_pace_mb_s << 20;
+        run.persist_apart = persist_apart;
         run.persist_alternate = persist_pace_alternate;
         run.sieve_step = sieve_step;
         if scrub_pages > 0 {

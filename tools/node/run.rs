@@ -147,6 +147,7 @@ pub struct CoilRun {
     pub engine: bool,
     pub persist: String,
     pub persist_every: u64,
+    pub persist_apart: u64,
     pub last_persist: u64,
     pub persisted_lsn: u64,
     pub persisted_at: u64,
@@ -544,6 +545,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         persist: persist.to_string(),
         rewind_crash: 0,
         persist_every: 512,
+        persist_apart: PERSIST_NANOS,
         last_persist: block,
         persisted_lsn,
         persisted_at: now_ns(),
@@ -725,7 +727,7 @@ pub const PERSIST_NANOS: u64 = 60_000_000_000;
 
 pub fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
     let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(2);
-    number.saturating_sub(run.last_persist) >= run.persist_every && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= PERSIST_NANOS || undone_by >= run.store.undo_ring() as u64)
+    number.saturating_sub(run.last_persist) >= run.persist_every && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= run.persist_apart || undone_by >= run.store.undo_ring() as u64)
 }
 
 pub fn coil_persist(run: &mut CoilRun, background: bool) {
