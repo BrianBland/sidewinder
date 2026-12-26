@@ -169,6 +169,7 @@ impl Steps {
 #[inline]
 fn count(weights: &mut [u32], index: u32)
     ensures { weights.new ≡ specs.tally weights.old [ index ] }
+    total_if { index < length weights.old }
     panics_only_if { length weights.old ≤ index }
 {
     weights[index as usize] = weights[index as usize].wrapping_add(1);
@@ -185,6 +186,7 @@ fn read_words(fields: &mut ListCursor, last: u32, out: &mut Vec<(u32, U256)>, we
         (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
             → specs.Never (λ xs. specs.coded specs.change_item xs) (specs.Words last) fields.old
     }
+    total_if { last < length weights.old }
     panics_only_if { length weights.old ≤ last }
 {
     let mut changes = next_list(fields)?;
@@ -211,6 +213,7 @@ fn read_nonces(fields: &mut ListCursor, last: u32, out: &mut Vec<(u32, u64)>, we
         (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
             → specs.Never (λ xs. specs.coded specs.change_item xs) (specs.Nonces last) fields.old
     }
+    total_if { last < length weights.old }
     panics_only_if { length weights.old ≤ last }
 {
     let mut changes = next_list(fields)?;
@@ -237,6 +240,7 @@ fn read_codes<'a>(fields: &mut ListCursor<'a>, last: u32, out: &mut Vec<Code<'a>
         (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
             → specs.Never (λ xs. specs.coded specs.code_item xs) (specs.Codes last) fields.old
     }
+    total_if { last < length weights.old }
     panics_only_if { length weights.old ≤ last }
 {
     let mut changes = next_list(fields)?;
@@ -278,6 +282,7 @@ fn read_slots(
         (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old → length values.old + length (specs.rest fields.old) < 2 ^ 32
             → specs.Never (specs.coded specs.slot_item) (specs.SomeSlots last items.old most) fields.old
     }
+    total_if { (last < length weights.old) × (items.old ≤ most) × (most < 2 ^ 63) }
     panics_only_if { (length weights.old ≤ last) ⊎ (most < items.old) ⊎ (2 ^ 63 ≤ most) }
 {
     let mut pairs = next_list(fields)?;
@@ -314,6 +319,7 @@ fn read_reads(fields: &mut ListCursor, most: u64, items: &mut u64, out: &mut Vec
         (e : types.parse-BalError) → result ≡ Err e → specs.Kept fields.old
             → specs.Never (specs.coded specs.num) (specs.SomeReads items.old most) fields.old
     }
+    total_if { (items.old ≤ most) × (most < 2 ^ 63) }
     panics_only_if { (most < items.old) ⊎ (2 ^ 63 ≤ most) }
 {
     let mut reads = next_list(fields)?;
@@ -394,6 +400,7 @@ fn read_account<'a>(
             → (it : specs.Account) → specs.IsAccount last it → items.old + length it.slots + length it.reads ≤ most
             → specs.rest fields.old ≡ specs.behind it → ⊥
     }
+    total_if { (last < length parts.old.weights) × (items.old ≤ most) × (most < 2 ^ 63) }
     panics_only_if { (length parts.old.weights ≤ last) ⊎ (most < items.old) ⊎ (2 ^ 63 ≤ most) }
 {
     let slots = parts.slots.len();

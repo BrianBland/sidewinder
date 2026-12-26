@@ -44,6 +44,7 @@ parse-read_words = record {
     × Changing word_shown num (λ change. change.1 < 2 ^ 256) (λ x _. plain-num x.1) (λ x y same. num-same same) now.args.last
         now.changes-initial.payload now.args.out.old now.args.weights.old now.changes
         now.steps.before now.out.old now.weights.old;
+  changes-measure = λ now. length now.changes.payload - now.changes.at;
 }
 
 abbrev pub parse-read_nonces {𝓁} : parse-read_nonces-given {𝓁, _}
@@ -53,6 +54,7 @@ parse-read_nonces = record {
     × Changing pair_shown num (λ change. change.1 < 2 ^ 64) (λ x _. plain-num x.1) (λ x y same. num-same same) now.args.last
         now.changes-initial.payload now.args.out.old now.args.weights.old now.changes
         now.steps.before now.out.old now.weights.old;
+  nonces-measure = λ now. length now.changes.payload - now.changes.at;
 }
 
 abbrev pub parse-read_codes {𝓁} : parse-read_codes-given {𝓁, _}
@@ -62,6 +64,7 @@ parse-read_codes = record {
     × Changing code_shown bytes (λ change. all_bytes change.1) (λ x is. is) (λ x y same. bytes-same same) now.args.last
         now.changes-initial.payload now.args.out.old now.args.weights.old now.changes
         now.steps.before now.out.old now.weights.old;
+  codes-measure = λ now. length now.changes.payload - now.changes.at;
 }
 
 abbrev pub parse-read_slots {𝓁} : parse-read_slots-given {𝓁, _}
@@ -73,6 +76,7 @@ parse-read_slots = record {
     × (length now.args.values.old + length (rest now.args.fields.old) < 2 ^ 32
         → Slotting now.args.last now.pairs-initial.payload now.args.slots.old now.args.values.old now.args.weights.old now.args.items.old now.pairs
             now.slots.old now.values.old now.weights.old now.items.old);
+  slots-measure = λ now. length now.pairs.payload - now.pairs.at;
 }
 
 abbrev pub parse-read_reads {𝓁} : parse-read_reads-given {𝓁, _}
@@ -82,6 +86,7 @@ parse-read_reads = record {
     × (now.items.old + length now.args.out.old ≡ now.args.items.old + length now.out.old)
     × ((now.items.old ≤ now.args.most) ⊎ (now.items.old ≡ now.args.items.old))
     × Keying now.reads-initial.payload now.args.out.old now.args.items.old now.reads now.out.old now.items.old;
+  reads-measure = λ now. length now.reads.payload - now.reads.at;
 }
 
 abbrev pub parse-read_only_and_changed {𝓁} : parse-read_only_and_changed-given {𝓁, _}
@@ -138,6 +143,8 @@ abbrev pub list-starts_of {𝓁} : list-starts_of-given {𝓁, _}
 list-starts_of = record {
   loop-at = λ now. (now.at ≤ length now.accounts.now) × Counts (take now.at now.accounts.now) now.starts;
   loop-bucket = λ now. (now.bucket ≤ 65536) × Sums now.accounts.now now.bucket now.starts;
+  loop-at-measure = λ now. length now.accounts - now.at;
+  loop-bucket-measure = λ now. 65536 - now.bucket;
 }
 
 abbrev pub list-first_code {𝓁} : list-first_code-given {𝓁, _}

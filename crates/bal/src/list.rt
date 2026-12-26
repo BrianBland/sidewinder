@@ -203,6 +203,7 @@ fn bucket_of(address: &Address) -> usize
 
 pub(crate) fn starts_of(accounts: &[AccountEntry]) -> Vec<u32>
     ensures { specs.Starts accounts.now result }
+    total_if { length accounts.now < 2 ^ 32 }
     panics_only_if { 2 ^ 32 ≤ length accounts.now }
 {
     let mut starts = vec![0u32; BUCKETS + 1];

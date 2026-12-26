@@ -20,6 +20,7 @@ from Rattle.bal.crate.needs use
     parse-read_codes-returns-in_err-bytes-clause-refuses-goal,
     parse-read_codes-returns-in_err-finished-clause-refuses-goal,
     parse-read_codes-codes-preserved-goal,
+    parse-read_codes-codes-smaller-goal,
     parse-read_codes-returns-clause-reads-goal
 from Rattle.bal.specs use
     Gained, Kept, Nonces, Took, Words, Codes, change_item, code_item, code_shown, floor, indices, mapped, num, pair_shown, rest, tally, word_shown
@@ -31,7 +32,7 @@ from Rattle.bal.specs.Lemmas.Items use bytes-same, num-same
 from Rattle.bal.specs.Lemmas.Rising use mapped-mapped
 from Rattle.bal.specs.Lemmas.Tests use all-read, still-open
 from Rattle.bal.types use list-Code as Code, parse-Steps as Steps
-from Rattle.rlp.specs use all_bytes, bytes
+from Rattle.rlp.specs use all_bytes, bytes, sequence
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use List, None, Option, Some, [], drop, length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
@@ -418,3 +419,10 @@ parse-read_codes-returns-clause-reads known _ kept =
     subst (λ w. Gained code_shown code_item (Codes a.last) a.fields.old a.fields.new a.out.old a.out.new × (w ≡ tally a.weights.old (indices (mapped code_shown (drop (length a.out.old) a.out.new))))) (sym known.end-weights)
         (subst (λ xs. Gained code_shown code_item (Codes a.last) a.fields.old a.fields.new a.out.old xs × (known.codes.weights ≡ tally a.weights.old (indices (mapped code_shown (drop (length a.out.old) xs))))) (sym known.end-out)
             (done.0, done.1))
+
+pub parse-read_codes-codes-smaller {𝓁} : parse-read_codes-codes-smaller-goal {𝓁}
+parse-read_codes-codes-smaller known _ =
+    let one = known.in_ok-change.field-0 in
+    let (_, _, took) = known.next_list-change.ensures.reads one known.in_ok-change.is in
+    let some : 0 < length (sequence one.payload) = grind in
+    omega (took.at, took.inside, ap length took.payload, some)
