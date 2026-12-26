@@ -4325,7 +4325,7 @@ fn check_frozen_pages(tag: u32, beside: bool) {
         let frame = pool.create(*page).unwrap();
         pool.page_mut(frame).fill(*page as u8);
     }
-    let (epoch, frames, frozen) = pool.freeze_dirty();
+    let (epoch, frozen) = pool.freeze_dirty();
     let mut sorted = pages.clone();
     sorted.sort_unstable();
     assert_eq!(frozen.ids, sorted);
@@ -4378,11 +4378,22 @@ fn check_frozen_pages(tag: u32, beside: bool) {
             assert_eq!(frozen.copies.load(Ordering::Relaxed), 4 + (30..ids.len()).step_by(7).count() as u64 + (31..ids.len()).step_by(7).count() as u64 + (32..ids.len()).step_by(7).count() as u64);
         }
     }
-    frozen.settle();
+    frozen.close();
     pool.thawed();
-    pool.clean_before(frames.as_slice(), epoch);
+    pool.clean_before(epoch);
     assert_eq!(pool.dirty_pages(), 3 + (30..ids.len()).step_by(7).count() + (31..ids.len()).step_by(7).count() + (32..ids.len()).step_by(7).count());
     assert!(pool.stats.frozen_copies > 0);
+    let mut changed: Vec<u64> = [20, 22, 23].map(|at| ids[at]).to_vec();
+    changed.extend((30..ids.len()).filter(|at| (at - 30) % 7 < 3).map(|at| ids[at]));
+    changed.sort_unstable();
+    let (epoch, frozen) = pool.freeze_dirty();
+    assert!(frozen.ids == changed && pool.dirty_pages() == changed.len());
+    let held = pool.fetch(ids[3]).unwrap();
+    pool.page_mut(held).fill(0xc0);
+    frozen.close();
+    pool.thawed();
+    pool.clean_before(epoch);
+    assert_eq!(pool.dirty_pages(), 1);
     drop(pool);
     let _ = sys::file::close(fd);
     let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
@@ -6518,14 +6529,15 @@ fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
         assert!(crate::page::insert(pool.raw_mut(frame), 0, &[page as u8; 32], &[page as u8; 8]));
         crate::page::seal(pool.raw_mut(frame));
     }
-    let mut frames = Vec::new();
-    pool.collect_dirty(&mut frames);
-    for frame in frames.iter() {
-        let page = pool.page_id(*frame as usize);
-        crate::io::write_all(fd, pool.page(*frame as usize), page * PAGE_SIZE as u64).unwrap();
-        pool.shared().lay(page, page, 1, 0).unwrap();
+    let (epoch, frozen) = pool.freeze_dirty();
+    for page in frozen.ids.iter() {
+        let frame = pool.fetch(*page).unwrap();
+        crate::io::write_all(fd, pool.page(frame), page * PAGE_SIZE as u64).unwrap();
+        pool.shared().lay(*page, *page, 1, 0).unwrap();
     }
-    pool.clean(frames.as_slice());
+    frozen.close();
+    pool.thawed();
+    pool.clean_before(epoch);
     let mut rng = Rng(1813);
     let mut ids: Vec<u64> = (1..=400).collect();
     for round in 0..40u64 {

@@ -284,7 +284,6 @@ struct Background {
     done: Arc<std::sync::atomic::AtomicBool>,
     hurry: Arc<std::sync::atomic::AtomicBool>,
     unpaced: Arc<std::sync::atomic::AtomicBool>,
-    frames: Vec<u32>,
     count: usize,
     epoch: u32,
     seq: u64,
@@ -2999,8 +2998,8 @@ impl Store {
             return Err(Error::Corrupt(CORRUPT_META));
         }
         let drops = self.alloc.leaving().to_vec();
-        let (epoch, frames, frozen) = self.pool.freeze_dirty();
-        let count = frames.len();
+        let (epoch, frozen) = self.pool.freeze_dirty();
+        let count = frozen.len();
         let shared = Arc::clone(self.pool.shared());
         let runs = std::mem::take(&mut lock(&shared.space).runs);
         let mut meta = Vec::new();
@@ -3032,6 +3031,7 @@ impl Store {
             settled: inline,
             wal_prefix: self.prefix.clone(),
             wal_seq: durable.0,
+            wal_first: self.wal_first,
             wal_tail: if inline { None } else { Some(self.wal.tail()) },
             code: self.code.fd(),
             index: if inline { None } else { self.code.take_index() },
@@ -3044,7 +3044,7 @@ impl Store {
             state,
         };
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut background = Background { handle: None, written: None, done: Arc::clone(&done), hurry, unpaced, frames, count, epoch, seq, lsn: self.lsn, keep, durable, inline };
+        let mut background = Background { handle: None, written: None, done: Arc::clone(&done), hurry, unpaced, count, epoch, seq, lsn: self.lsn, keep, durable, inline };
         if inline {
             background.written = Some(job::write(job));
         } else {
@@ -3103,7 +3103,7 @@ impl Store {
         self.generation_end = written.end;
         self.generation_records = written.records;
         self.table_bytes = written.table_bytes;
-        self.pool.clean_before(background.frames.as_slice(), background.epoch);
+        self.pool.clean_before(background.epoch);
         self.alloc.settle();
         self.pool.stats.checkpoint_pages += background.count as u64;
         self.pool.stats.page_writes += background.count as u64;
@@ -3111,10 +3111,6 @@ impl Store {
         self.checkpoint_lsn = background.lsn;
         if background.durable > self.durable {
             self.durable = background.durable;
-        }
-        let mut stale = self.wal_first;
-        while stale > 1 && wal::remove_segment(self.prefix.as_slice(), stale - 1) {
-            stale -= 1;
         }
         self.wal_first = background.keep;
         self.pool.stats.checkpoints += 1;

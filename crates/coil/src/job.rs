@@ -62,6 +62,7 @@ pub struct Job {
     pub settled: bool,
     pub wal_prefix: Vec<u8>,
     pub wal_seq: u64,
+    pub wal_first: u64,
     pub wal_tail: Option<wal::Tail>,
     pub code: i32,
     pub index: Option<IndexUpdate>,
@@ -461,7 +462,11 @@ pub fn write(mut job: Job) -> Written {
     let began = sys::time::monotonic_nanos();
     let mut tally = Tally { syncs: 0, writes: 0, bytes: 0, reused: 0, appended: 0, folds: 0 };
     let result = job.run(&mut tally);
-    job.frozen.settle();
+    job.frozen.close();
+    let mut stale = job.wal_first;
+    while result.is_ok() && stale > 1 && wal::remove_segment(job.wal_prefix.as_slice(), stale - 1) {
+        stale -= 1;
+    }
     let indexed = match (&result, &mut job.index) {
         (Ok(()), Some(update)) => update.write(),
         _ => Ok(()),
