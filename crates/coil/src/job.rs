@@ -156,7 +156,7 @@ impl Job {
         }
     }
 
-    fn write_pages(&self, ring: &mut Ring, slots: &[u32], count: usize, sums: &mut [u64], fresh: u64, tally: &mut Tally) -> Result<(), Error> {
+    fn write_pages(&self, ring: &mut Ring, set: &[(u64, u32)], slots: &[u32], count: usize, sums: &mut [u64], fresh: u64, tally: &mut Tally) -> Result<(), Error> {
         let mut order: Vec<(u32, u32)> = Vec::with_capacity(count);
         let mut index = 0usize;
         while index < count {
@@ -209,11 +209,11 @@ impl Job {
                 let mut at = issued;
                 while at < end {
                     let index = order[at].1 as usize;
-                    let mut room = self.frozen.claim(index);
+                    let mut room = self.frozen.claim(set[index].1 as usize);
                     if apart {
                         let copy = unsafe { rooms[held - 1].as_ptr().add((at - issued) * PAGE_SIZE) };
                         unsafe { std::ptr::copy_nonoverlapping(room as *const u8, copy, PAGE_SIZE) };
-                        self.frozen.done(index);
+                        self.frozen.done(set[index].1 as usize);
                         room = copy;
                     }
                     let bytes = unsafe { std::slice::from_raw_parts_mut(room, PAGE_SIZE) };
@@ -252,7 +252,7 @@ impl Job {
                 }
                 let mut at = first;
                 while at < first + pages && held == 0 {
-                    self.frozen.done(order[at].1 as usize);
+                    self.frozen.done(set[order[at].1 as usize].1 as usize);
                     at += 1;
                 }
                 done += pages;
@@ -320,11 +320,12 @@ impl Job {
                 return Err(Error::Injected);
             }
         }
-        let count = self.frozen.len();
+        let set = self.frozen.by_page();
+        let count = set.len();
         let mut pages: Vec<u32> = Vec::with_capacity(count);
         let mut old: Vec<u32> = Vec::with_capacity(count);
         let mut beside: Vec<u32> = Vec::with_capacity(count);
-        for id in self.frozen.ids.iter() {
+        for (id, _) in set.iter() {
             if *id >= PAGE_NUMBERS {
                 return Err(Error::TooLarge);
             }
@@ -368,7 +369,7 @@ impl Job {
         }
         let written = if fault == FAULT_PAGES { count / 2 } else { count };
         let mut sums = vec![0u64; count];
-        self.write_pages(&mut ring, slots.as_slice(), written, sums.as_mut_slice(), fresh, tally)?;
+        self.write_pages(&mut ring, set.as_slice(), slots.as_slice(), written, sums.as_mut_slice(), fresh, tally)?;
         if fault == FAULT_PAGES || fault == FAULT_UNSYNCED {
             return Err(Error::Injected);
         }
@@ -415,7 +416,7 @@ impl Job {
         let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(count);
         index = 0;
         while index < count {
-            let before = self.shared.live.load(self.frozen.ids[index]);
+            let before = self.shared.live.load(set[index].0);
             if own_slot(before) != 0 {
                 gone.push(before);
             }
@@ -443,7 +444,7 @@ impl Job {
         self.shared.publish(Arc::new(Pairs { seq: self.seq, lsn: self.lsn, entries }));
         index = 0;
         while index < count {
-            self.shared.live.store(self.frozen.ids[index], slots[index]);
+            self.shared.live.store(set[index].0, slots[index]);
             index += 1;
         }
         if !sound {

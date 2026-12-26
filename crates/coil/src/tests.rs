@@ -4314,6 +4314,10 @@ fn saved_values_answer_without_reads_and_only_for_the_state_they_were_saved_at()
     remove_files(prefix.as_slice());
 }
 
+fn pages_of(set: &[(u64, u32)]) -> Vec<u64> {
+    set.iter().map(|(page, _)| *page).collect()
+}
+
 fn check_frozen_pages(tag: u32, beside: bool) {
     let name = prefix(tag);
     let mut path = name.clone();
@@ -4328,26 +4332,29 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     let (epoch, frozen) = pool.freeze_dirty();
     let mut sorted = pages.clone();
     sorted.sort_unstable();
-    assert_eq!(frozen.ids, sorted);
+    let set = frozen.by_page();
+    assert_eq!(pages_of(&set), sorted);
     let ids = sorted;
     let seen = |at: usize| {
-        let image = unsafe { std::slice::from_raw_parts(frozen.claim(at) as *const u8, PAGE_SIZE) };
+        let place = set[at].1 as usize;
+        let image = unsafe { std::slice::from_raw_parts(frozen.claim(place) as *const u8, PAGE_SIZE) };
         assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
-        frozen.done(at);
+        frozen.done(place);
     };
     for at in 0..5 {
         seen(at);
     }
     let writer = if beside {
-        let (frozen, ids) = (Arc::clone(&frozen), ids.clone());
+        let (frozen, ids, set) = (Arc::clone(&frozen), ids.clone(), set.clone());
         Some(std::thread::spawn(move || {
             for at in 5..ids.len() {
-                let image = unsafe { std::slice::from_raw_parts(frozen.claim(at) as *const u8, PAGE_SIZE) };
+                let place = set[at].1 as usize;
+                let image = unsafe { std::slice::from_raw_parts(frozen.claim(place) as *const u8, PAGE_SIZE) };
                 assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
                 if at % 16 == 0 {
                     std::thread::yield_now();
                 }
-                frozen.done(at);
+                frozen.done(place);
             }
         }))
     } else {
@@ -4387,7 +4394,7 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     changed.extend((30..ids.len()).filter(|at| (at - 30) % 7 < 3).map(|at| ids[at]));
     changed.sort_unstable();
     let (epoch, frozen) = pool.freeze_dirty();
-    assert!(frozen.ids == changed && pool.dirty_pages() == changed.len());
+    assert!(pages_of(&frozen.by_page()) == changed && pool.dirty_pages() == changed.len());
     let held = pool.fetch(ids[3]).unwrap();
     pool.page_mut(held).fill(0xc0);
     frozen.close();
@@ -6530,7 +6537,7 @@ fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
         crate::page::seal(pool.raw_mut(frame));
     }
     let (epoch, frozen) = pool.freeze_dirty();
-    for page in frozen.ids.iter() {
+    for (page, _) in frozen.by_page().iter() {
         let frame = pool.fetch(*page).unwrap();
         crate::io::write_all(fd, pool.page(frame), page * PAGE_SIZE as u64).unwrap();
         pool.shared().lay(*page, *page, 1, 0).unwrap();

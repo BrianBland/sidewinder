@@ -1,4 +1,4 @@
-use crate::codec::{PAGE_SIZE, get_u64};
+use crate::codec::PAGE_SIZE;
 use crate::io::{CORRUPT_PAGE, Error, Stats, io};
 use crate::approach::touch;
 use crate::map::Shared;
@@ -13,13 +13,12 @@ use uring::{Config, IoVec, Ring, Sqe, iovec};
 const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff;
 const NO_FRAME: u32 = 0xffff_ffff;
 const VALID: u8 = 1;
-const DIRTY: u8 = 2;
 const REFERENCED: u8 = 4;
 const LOADING: u8 = 8;
 const STICKY: u8 = 16;
 const FAILED: u8 = 32;
-const FROZEN: u8 = 64;
 const SPARE: u8 = 128;
+const THAWED: u32 = u32::MAX;
 const TAG_SHIFT: u32 = 56;
 const TAG_READ: u64 = 0;
 const TAG_WRITE: u64 = 1;
@@ -62,7 +61,13 @@ pub struct Index {
     table: Vec<AtomicU32>,
     mask: usize,
     shift: u32,
+    touched: Vec<AtomicU64>,
+    saving: AtomicU32,
     frozen: RwLock<Option<Arc<Frozen>>>,
+}
+
+fn noted(epoch: u32, at: usize) -> u64 {
+    (epoch as u64) << 32 | at as u64
 }
 
 impl Index {
@@ -76,14 +81,16 @@ impl Index {
         let mut page_of = Vec::with_capacity(frames);
         let mut state = Vec::with_capacity(frames);
         let mut table = Vec::with_capacity(slots);
+        let mut touched = Vec::with_capacity(frames);
         while page_of.len() < frames {
             page_of.push(AtomicU64::new(NO_PAGE));
             state.push(AtomicU8::new(0));
+            touched.push(AtomicU64::new(0));
         }
         while table.len() < slots {
             table.push(AtomicU32::new(NO_FRAME));
         }
-        Index { arena, page_of, state, table, mask: slots - 1, shift: 64 - log, frozen: RwLock::new(None) }
+        Index { arena, page_of, state, table, mask: slots - 1, shift: 64 - log, touched, saving: AtomicU32::new(0), frozen: RwLock::new(None) }
     }
 
     fn home(&self, page: u64) -> usize {
@@ -129,35 +136,38 @@ impl Index {
                 if state & VALID == 0 {
                     return None;
                 }
-                if state & FROZEN != 0 {
-                    self.thaw(frame, page);
-                }
+                self.thaw(frame);
                 return Some(frame);
             }
             at = (at + 1) & self.mask;
         }
     }
 
-    pub(crate) fn thaw(&self, frame: usize, page: u64) {
+    pub(crate) fn thaw(&self, frame: usize) {
+        let saving = self.saving.load(Ordering::Relaxed);
+        if saving == 0 {
+            return;
+        }
+        let touched = self.touched[frame].load(Ordering::Relaxed);
+        if (touched >> 32) as u32 != saving || touched as u32 == THAWED {
+            return;
+        }
         let frozen = match self.frozen.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         if let Some(frozen) = frozen {
-            if let Some(at) = frozen.find(page) {
-                if frozen.frames[at] as usize == frame {
-                    frozen.release(at);
-                }
-            }
+            frozen.release(touched as u32 as usize);
         }
-        self.state[frame].fetch_and(!FROZEN, Ordering::AcqRel);
+        self.touched[frame].store(noted(saving, THAWED as usize), Ordering::Release);
     }
 
-    fn set_frozen(&self, frozen: Option<Arc<Frozen>>) {
+    fn set_frozen(&self, frozen: Option<Arc<Frozen>>, epoch: u32) {
         match self.frozen.write() {
             Ok(mut guard) => *guard = frozen,
             Err(poisoned) => *poisoned.into_inner() = frozen,
         }
+        self.saving.store(epoch, Ordering::Release);
     }
 
     pub(crate) unsafe fn own(&self, frame: usize) -> &mut [u8] {
@@ -172,8 +182,8 @@ struct Slabs {
 
 pub struct Frozen {
     arena: Arc<HugeArena>,
-    pub ids: Vec<u64>,
-    frames: Vec<u32>,
+    pages: Vec<(u64, u32)>,
+    count: usize,
     state: Vec<AtomicU8>,
     copy: Vec<AtomicUsize>,
     slabs: Mutex<Slabs>,
@@ -184,34 +194,27 @@ pub struct Frozen {
 
 impl Frozen {
     fn frame(&self, at: usize) -> *mut u8 {
-        unsafe { self.arena.as_ptr().add(self.frames[at] as usize * PAGE_SIZE) }
+        unsafe { self.arena.as_ptr().add(self.pages[at].1 as usize * PAGE_SIZE) }
     }
 
-    fn new(arena: Arc<HugeArena>, ids: Vec<u64>, frames: Vec<u32>) -> Frozen {
-        let mut state = Vec::with_capacity(ids.len());
-        let mut copy = Vec::with_capacity(ids.len());
-        while state.len() < ids.len() {
-            state.push(AtomicU8::new(WAITING));
-            copy.push(AtomicUsize::new(0));
-        }
-        Frozen { arena, ids, frames, state, copy, slabs: Mutex::new(Slabs { held: Vec::new(), used: SLAB_PAGES }), copies: AtomicU64::new(0), waits: AtomicU64::new(0), wait_nanos: AtomicU64::new(0) }
+    fn new(arena: Arc<HugeArena>, pages: Vec<(u64, u32)>, count: usize) -> Frozen {
+        let state = pages.iter().map(|_| AtomicU8::new(WAITING)).collect();
+        let copy = pages.iter().map(|_| AtomicUsize::new(0)).collect();
+        Frozen { arena, pages, count, state, copy, slabs: Mutex::new(Slabs { held: Vec::new(), used: SLAB_PAGES }), copies: AtomicU64::new(0), waits: AtomicU64::new(0), wait_nanos: AtomicU64::new(0) }
     }
 
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.count
     }
 
-    pub fn find(&self, page: u64) -> Option<usize> {
-        let (mut low, mut high) = (0usize, self.ids.len());
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if self.ids[middle] < page {
-                low = middle + 1;
-            } else {
-                high = middle;
+    pub fn by_page(&self) -> Vec<(u64, u32)> {
+        let mut held: Vec<(u64, u32)> = Vec::with_capacity(self.count);
+        for (at, (page, frame)) in self.pages.iter().enumerate() {
+            if *frame != NO_FRAME {
+                held.push((*page, at as u32));
             }
         }
-        if low < self.ids.len() && self.ids[low] == page { Some(low) } else { None }
+        by_page(held)
     }
 
     fn room(&self) -> Option<*mut u8> {
@@ -359,7 +362,7 @@ impl Drop for Tiller {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.index.set_frozen(None);
+        self.index.set_frozen(None, 0);
         self.tiller = None;
     }
 }
@@ -375,8 +378,8 @@ pub struct Pool {
     spare: Vec<u32>,
     hand: usize,
     dirty: usize,
-    recent: usize,
-    touched: Vec<u32>,
+    written: Vec<(u64, u32)>,
+    dropped: usize,
     epoch: u32,
     since: u32,
     ring: Ring,
@@ -459,10 +462,10 @@ impl Pool {
             spare: Vec::new(),
             hand: 0,
             dirty: 0,
-            touched: Vec::new(),
-            epoch: 0,
-            since: 0,
-            recent: 0,
+            written: Vec::new(),
+            dropped: 0,
+            epoch: 1,
+            since: 1,
             ring,
             fd: shared.pages,
             shared,
@@ -483,7 +486,6 @@ impl Pool {
             frozen: None,
             stats: Stats::new(),
         };
-        pool.touched.resize(frames, 0);
         pool.retries.resize(frames, 0);
         pool.issued.resize(frames, 0);
         Ok(pool)
@@ -612,24 +614,36 @@ impl Pool {
     }
 
     fn keep(&mut self, frame: usize) {
-        if self.flags(frame) & FROZEN != 0 {
-            self.index.thaw(frame, self.held(frame));
-        }
+        self.index.thaw(frame);
+    }
+
+    fn touched(&self, frame: usize) -> (u32, usize) {
+        let touched = self.index.touched[frame].load(Ordering::Relaxed);
+        ((touched >> 32) as u32, touched as u32 as usize)
     }
 
     fn is_dirty(&self, frame: usize) -> bool {
-        self.flags(frame) & DIRTY != 0 && self.touched[frame] >= self.since
+        self.touched(frame).0 >= self.since
+    }
+
+    fn recent(&self) -> usize {
+        self.written.len() - self.dropped
     }
 
     pub fn freeze_dirty(&mut self) -> (u32, Arc<Frozen>) {
-        let pairs = self.collect_dirty(FROZEN);
-        let ids = pairs.iter().map(|pair| pair.0).collect();
-        let frames = pairs.iter().map(|pair| pair.1).collect();
-        let frozen = Arc::new(Frozen::new(Arc::clone(&self.index.arena), ids, frames));
-        self.index.set_frozen(Some(Arc::clone(&frozen)));
+        if self.dirty != self.recent() {
+            for frame in 0..self.frames {
+                if self.is_dirty(frame) {
+                    self.note(frame);
+                }
+            }
+        }
+        let room = Vec::with_capacity(self.written.len());
+        let frozen = Arc::new(Frozen::new(Arc::clone(&self.index.arena), std::mem::replace(&mut self.written, room), self.dirty));
+        self.index.set_frozen(Some(Arc::clone(&frozen)), self.epoch);
         self.frozen = Some(Arc::clone(&frozen));
         self.epoch += 1;
-        self.recent = 0;
+        self.dropped = 0;
         (self.epoch, frozen)
     }
 
@@ -638,7 +652,7 @@ impl Pool {
             Some(frozen) => frozen,
             None => return,
         };
-        self.index.set_frozen(None);
+        self.index.set_frozen(None, 0);
         self.stats.frozen_copies += frozen.copies.load(Ordering::Relaxed);
         self.stats.frozen_waits += frozen.waits.load(Ordering::Relaxed);
         self.stats.frozen_wait_nanos += frozen.wait_nanos.load(Ordering::Relaxed);
@@ -648,22 +662,23 @@ impl Pool {
         assert!(!self.lent, "a lent page does not change");
         self.keep(frame);
         self.count_dirty(frame);
-        self.raise(frame, DIRTY);
     }
 
     fn count_dirty(&mut self, frame: usize) {
-        if !self.is_dirty(frame) {
-            self.dirty += 1;
-            self.recent += 1;
-        } else if self.touched[frame] != self.epoch {
-            self.recent += 1;
+        self.dirty += !self.is_dirty(frame) as usize;
+        self.note(frame);
+    }
+
+    fn note(&mut self, frame: usize) {
+        if self.touched(frame).0 != self.epoch {
+            self.index.touched[frame].store(noted(self.epoch, self.written.len()), Ordering::Release);
+            self.written.push((self.held(frame), frame as u32));
         }
-        self.touched[frame] = self.epoch;
     }
 
     pub fn clean_before(&mut self, epoch: u32) {
         self.since = epoch;
-        self.dirty = self.recent;
+        self.dirty = self.recent();
     }
 
     pub fn resident(&self, out: &mut Vec<u64>) {
@@ -748,7 +763,12 @@ impl Pool {
         self.keep(frame);
         if self.is_dirty(frame) {
             self.dirty -= 1;
-            self.recent -= (self.touched[frame] == self.epoch) as usize;
+            let (epoch, at) = self.touched(frame);
+            if epoch == self.epoch {
+                self.written[at].1 = NO_FRAME;
+                self.dropped += 1;
+            }
+            self.index.touched[frame].store(0, Ordering::Release);
         }
         let page = self.held(frame);
         self.table_remove(page);
@@ -939,7 +959,7 @@ impl Pool {
                 continue;
             }
             if state & REFERENCED != 0 {
-                self.mark(frame, state & !(REFERENCED | DIRTY | FROZEN));
+                self.mark(frame, state & !REFERENCED);
                 continue;
             }
             if self.held(frame) == NO_PAGE {
@@ -1225,7 +1245,7 @@ impl Pool {
         self.keep(frame);
         let sticky = self.flags(frame) & STICKY;
         self.count_dirty(frame);
-        self.mark(frame, VALID | DIRTY | REFERENCED | sticky);
+        self.mark(frame, VALID | REFERENCED | sticky);
         self.raw_mut(frame).fill(0);
         Ok(frame)
     }
@@ -1267,31 +1287,6 @@ impl Pool {
             self.lower(frame, STICKY);
         }
         Ok(())
-    }
-
-    pub fn collect_dirty(&mut self, raised: u8) -> Vec<(u64, u32)> {
-        assert!(!self.lent, "a lent page may be marked by its readers");
-        const EVERY: u64 = 0x0101_0101_0101_0101 * DIRTY as u64;
-        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(self.dirty);
-        let states = unsafe { std::slice::from_raw_parts(self.index.state.as_ptr() as *const u8, self.frames) };
-        let mut frame = 0usize;
-        while frame < self.frames {
-            if frame + 8 <= self.frames && get_u64(states, frame) & EVERY == 0 {
-                frame += 8;
-                continue;
-            }
-            let end = if frame + 8 < self.frames { frame + 8 } else { self.frames };
-            while frame < end {
-                if self.is_dirty(frame) {
-                    pairs.push((self.held(frame), frame as u32));
-                    self.raise(frame, raised);
-                } else if self.flags(frame) & DIRTY != 0 {
-                    self.lower(frame, DIRTY | FROZEN);
-                }
-                frame += 1;
-            }
-        }
-        by_page(pairs)
     }
 
     fn finish_writes(&mut self) -> Result<(), Error> {
