@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.hex.crate.given use
     codec-decode_block-given, codec-decode_digits-given, codec-decode_into_array-given, codec-encode_block-given, codec-encode_blocks-given,
-    codec-encode_digits-given
+    codec-encode_digits-given, codec-encode_quantity_u64_to_array-given
 from Prim.Native.Nat use bit_and
 from Rattle.hex.specs.Lemmas.Blocks use Filled, Written
 from Rattle.hex.specs.Lemmas.Reading use Decoded, Nibbles
@@ -50,3 +50,6 @@ codec-decode_into_array generics = record {
   loop-index = λ now. Decoded now.digits.now now.index (bit_and now.seen 240) generics.N now.output;
   loop-index-measure = λ now. generics.N - now.index;
 }
+
+abbrev pub codec-encode_quantity_u64_to_array {𝓁} : codec-encode_quantity_u64_to_array-given {𝓁, _}
+codec-encode_quantity_u64_to_array = record { loop-count = λ now. now.count ≤ 16; loop-index = λ now. now.count ≤ 16 }

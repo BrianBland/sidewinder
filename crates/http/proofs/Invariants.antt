@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.http.crate.given use
+    head-has_token-given, head-find_head_end-given, head-line_end-given, head-parse_header_lines-given,
+    head-put_decimal-given, head-impl-Headers-count-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+
+abbrev pub head-has_token {𝓁} : head-has_token-given {𝓁, _}
+head-has_token = record {
+  loop-position = λ now. now.position ≤ length now.list.now + 1;
+  loop-end = λ now. (now.position ≤ now.end) × (now.end ≤ length now.list.now);
+  loop-start = λ now. (now.position ≤ now.start) × (now.start ≤ now.end);
+  loop-stop = λ now. (now.start ≤ now.stop) × (now.stop ≤ now.end);
+}
+
+abbrev pub head-find_head_end {𝓁} : head-find_head_end-given {𝓁, _}
+head-find_head_end = record {
+  loop-index = λ now. now.index ≤ now.scan_end;
+}
+
+abbrev pub head-line_end {𝓁} : head-line_end-given {𝓁, _}
+head-line_end = record {
+  loop-index = λ now. (now.start ≤ now.index) × (now.index ≤ now.head_end);
+}
+
+abbrev pub head-parse_header_lines {𝓁} : head-parse_header_lines-given {𝓁, _}
+head-parse_header_lines = record {
+  loop-position = λ now. now.position ≤ now.head_end + 2;
+  loop-colon = λ now. (now.position ≤ now.colon) × (now.colon ≤ now.end);
+  loop-value_start = λ now. (now.colon + 1 ≤ now.value_start) × (now.value_start ≤ now.end);
+  loop-value_end = λ now. (now.value_start ≤ now.value_end) × (now.value_end ≤ now.end);
+  loop-index = λ now. now.value_start ≤ now.index;
+}
+
+abbrev pub head-put_decimal {𝓁} : head-put_decimal-given {𝓁, _}
+head-put_decimal = record {
+  loop-digits = λ now. now.count ≤ 20;
+  loop-count = λ now. now.count ≤ 20;
+}
+
+abbrev pub head-impl-Headers-count {𝓁} : head-impl-Headers-count-given {𝓁, _}
+head-impl-Headers-count = record {
+  loop-index = λ now. now.found ≤ now.index;
+}

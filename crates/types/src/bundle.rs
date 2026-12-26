@@ -30,15 +30,21 @@ impl Bundle {
     }
 
     pub fn raw(&self, index: usize) -> &[u8] {
-        let (start, end) = self.spans[index];
-        &self.bytes[start..end]
+        match self.spans.get(index) {
+            Some((start, end)) => self.bytes.get(*start..*end).unwrap_or(&[]),
+            None => &[],
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        self.spans.iter().map(|(start, end)| &self.bytes[*start..*end])
+        self.spans.iter().map(|(start, end)| self.bytes.get(*start..*end).unwrap_or(&[]))
     }
 
     pub fn weight(&self) -> usize {
-        self.spans.iter().map(|(start, end)| end - start).sum()
+        let mut total = 0usize;
+        for (start, end) in self.spans.iter() {
+            total = total.saturating_add(end.saturating_sub(*start));
+        }
+        total
     }
 }

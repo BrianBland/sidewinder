@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.inflate.crate.given use adler32-given, deflate-copy_match-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+
+abbrev pub adler32 {𝓁} : adler32-given {𝓁, _}
+adler32 = record {
+  loop-at = λ now. now.at ≤ length now.data.now;
+  loop-at-2 = λ now. (now.at ≤ now.end) × (now.end ≤ length now.data.now);
+  loop-at-3 = λ now. (now.at ≤ now.end) × (now.end ≤ length now.data.now)
+}
+
+abbrev pub deflate-copy_match {𝓁} : deflate-copy_match-given {𝓁, _}
+deflate-copy_match = record {
+  loop-source = λ now. now.source + now.args.distance ≤ length now.output.old;
+  loop-remaining = λ now. now.from ≤ length now.output.old
+}

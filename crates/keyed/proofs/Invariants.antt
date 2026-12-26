@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.keyed.crate.given use
-    listed-impl-Listed-V-spot-given, listed-impl-Shelf-u64-V-for-Listed-V-take_out-given,
+    impl-Folded-other-given, listed-impl-Listed-V-spot-given, listed-impl-Shelf-u64-V-for-Listed-V-take_out-given,
     places-impl-Places-clear-given, places-impl-Places-next-given, places-impl-Places-widen-given, places-put-given
 from Rattle.keyed.specs use Decides, kept, spot, free, home, left, path, ring, zeros
 from Rattle.keyed.specs.Lemmas.Walking use Refilling
@@ -44,3 +44,6 @@ listed-impl-Shelf-u64-V-for-Listed-V-take_out _ = record {
       × ((eq : ℕ → ℕ → Bool) → Decides eq → (other : ℕ) → eq now.key.now other ≡ false
           → kept eq other now.self.old.items ≡ kept eq other now.args.self.old.items);
 }
+
+abbrev pub impl-Folded-other {𝓁} : impl-Folded-other-given {𝓁, _}
+impl-Folded-other = record { loop-length = λ now. now.at ≤ length now.args.bytes.now }

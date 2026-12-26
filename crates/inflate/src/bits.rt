@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+use crate::Error;
+
+pub struct BitReader<'a> {
+    pub input: &'a [u8],
+    pub position: usize,
+    pub buffer: u64,
+    pub count: u32,
+}
+
+impl<'a> BitReader<'a> {
+    pub fn new(input: &'a [u8], position: usize) -> BitReader<'a> {
+        BitReader { input: input, position: position, buffer: 0, count: 0 }
+    }
+
+    #[inline(always)]
+    pub fn refill(&mut self) {
+        let at = self.position;
+        if let Some(chunk) = self.input.get(at..at.wrapping_add(8)) {
+            if let [b0, b1, b2, b3, b4, b5, b6, b7] = *chunk {
+                let word = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+                self.buffer |= word.wrapping_shl(self.count);
+                self.position = at.wrapping_add((63u32.wrapping_sub(self.count) >> 3) as usize);
+                self.count |= 56;
+                return;
+            }
+        }
+        let length = self.input.len();
+        while self.count <= 56 && self.position < length {
+            self.buffer |= (self.input[self.position] as u64) << self.count;
+            self.position += 1;
+            self.count += 8;
+        }
+    }
+
+    #[inline(always)]
+    pub fn consume(&mut self, width: u32)
+        requires { width ≤ self.old.count }
+    {
+        self.buffer = self.buffer.wrapping_shr(width);
+        self.count -= width;
+    }
+
+    #[inline(always)]
+    pub fn take(&mut self, width: u32) -> Result<u32, Error> {
+        if self.count < width {
+            self.refill();
+            if self.count < width {
+                return Err(Error::Truncated);
+            }
+        }
+        let value = (self.buffer & 1u64.wrapping_shl(width).wrapping_sub(1)) as u32;
+        self.consume(width);
+        Ok(value)
+    }
+
+    pub fn align_to_byte(&mut self) -> usize {
+        let whole_bytes = (self.count >> 3) as usize;
+        self.position = self.position.saturating_sub(whole_bytes);
+        self.buffer = 0;
+        self.count = 0;
+        self.position
+    }
+}

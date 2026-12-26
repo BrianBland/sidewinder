@@ -38,11 +38,11 @@ impl Fields<'_> {
 
     #[inline(always)]
     fn window(&self, length: usize) -> Option<[u8; 16]> {
-        match self.raw.get(self.at..self.at + 16) {
+        match self.raw.get(self.at..self.at.wrapping_add(16)) {
             Some(window) => window.try_into().ok(),
             None => {
                 let mut window = [0u8; 16];
-                window[..length].copy_from_slice(self.raw.get(self.at..self.at + length)?);
+                window.get_mut(..length)?.copy_from_slice(self.raw.get(self.at..self.at.wrapping_add(length))?);
                 Some(window)
             }
         }
@@ -98,7 +98,7 @@ pub fn transfer_of(raw: &[u8]) -> Option<Transfer> {
     let max_fee = if first == EIP1559_TX_TYPE { fields.number()? } else { max_tip };
     let gas_limit = fields.small()?;
     fields.exactly(0x94)?;
-    let to: [u8; 20] = fields.raw.get(fields.at..fields.at + 20)?.try_into().ok()?;
+    let to: [u8; 20] = fields.raw.get(fields.at..fields.at.wrapping_add(20))?.try_into().ok()?;
     fields.at += 20;
     let value = fields.number()?;
     fields.exactly(0x80)?;

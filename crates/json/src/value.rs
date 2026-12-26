@@ -25,13 +25,33 @@ pub struct ObjectCursor<'a> {
     remaining: usize,
 }
 
+const NO_NODE: Node = Node { start: 0, end: 0, next: 0, tag: 0 };
+
+fn node_at(nodes: &[Node], index: usize) -> Node {
+    match nodes.get(index) {
+        Some(node) => *node,
+        None => NO_NODE,
+    }
+}
+
+fn span_of<'a>(input: &'a [u8], start: usize, end: usize) -> &'a [u8] {
+    match input.get(start..end) {
+        Some(span) => span,
+        None => &[],
+    }
+}
+
 impl<'a> Value<'a> {
     pub fn new(input: &'a [u8], nodes: &'a [Node], index: usize) -> Value<'a> {
         Value { input, nodes, index }
     }
 
     fn node(&self) -> Node {
-        self.nodes[self.index]
+        node_at(self.nodes, self.index)
+    }
+
+    fn span(&self, node: &Node) -> &'a [u8] {
+        span_of(self.input, node.start as usize, node.end as usize)
     }
 
     pub fn kind(&self) -> Kind {
@@ -47,9 +67,9 @@ impl<'a> Value<'a> {
         let start = node.start as usize;
         let end = node.end as usize;
         if node.kind() == Kind::String {
-            return &self.input[(start - 1)..(end + 1)];
+            return span_of(self.input, start.saturating_sub(1), end.saturating_add(1));
         }
-        &self.input[start..end]
+        span_of(self.input, start, end)
     }
 
     pub fn is_null(&self) -> bool {
@@ -72,7 +92,7 @@ impl<'a> Value<'a> {
         if node.kind() != Kind::String {
             return None;
         }
-        Some(&self.input[node.start as usize..node.end as usize])
+        Some(self.span(&node))
     }
 
     pub fn has_escapes(&self) -> bool {
@@ -84,7 +104,7 @@ impl<'a> Value<'a> {
         if node.kind() != Kind::String {
             return false;
         }
-        let raw = &self.input[node.start as usize..node.end as usize];
+        let raw = self.span(&node);
         if node.has_escapes() {
             return text::unescape_into(raw, output);
         }
@@ -97,7 +117,7 @@ impl<'a> Value<'a> {
         if node.kind() != Kind::String {
             return false;
         }
-        let raw = &self.input[node.start as usize..node.end as usize];
+        let raw = self.span(&node);
         if node.has_escapes() {
             return text::escaped_equals(raw, plain);
         }
@@ -109,7 +129,7 @@ impl<'a> Value<'a> {
         if node.kind() != Kind::Number {
             return None;
         }
-        Some(&self.input[node.start as usize..node.end as usize])
+        Some(self.span(&node))
     }
 
     pub fn as_u64(&self) -> Option<u64> {
@@ -134,13 +154,13 @@ impl<'a> Value<'a> {
     pub fn iter_array(&self) -> ArrayCursor<'a> {
         let node = self.node();
         let remaining = if node.kind() == Kind::Array { node.child_count() } else { 0 };
-        ArrayCursor { input: self.input, nodes: self.nodes, index: self.index + 1, remaining }
+        ArrayCursor { input: self.input, nodes: self.nodes, index: self.index.saturating_add(1), remaining }
     }
 
     pub fn iter_object(&self) -> ObjectCursor<'a> {
         let node = self.node();
         let remaining = if node.kind() == Kind::Object { node.child_count() } else { 0 };
-        ObjectCursor { input: self.input, nodes: self.nodes, index: self.index + 1, remaining }
+        ObjectCursor { input: self.input, nodes: self.nodes, index: self.index.saturating_add(1), remaining }
     }
 
     pub fn index(&self, position: usize) -> Option<Value<'a>> {
@@ -148,10 +168,10 @@ impl<'a> Value<'a> {
         if node.kind() != Kind::Array || position >= node.child_count() {
             return None;
         }
-        let mut index = self.index + 1;
+        let mut index = self.index.saturating_add(1);
         let mut skipped = 0;
         while skipped < position {
-            index = self.nodes[index].next as usize;
+            index = node_at(self.nodes, index).next as usize;
             skipped += 1;
         }
         Some(Value { input: self.input, nodes: self.nodes, index })
@@ -162,16 +182,16 @@ impl<'a> Value<'a> {
         if node.kind() != Kind::Object {
             return None;
         }
-        let mut index = self.index + 1;
+        let mut index = self.index.saturating_add(1);
         let mut remaining = node.child_count();
         while remaining > 0 {
-            let name = self.nodes[index];
-            let raw = &self.input[name.start as usize..name.end as usize];
+            let name = node_at(self.nodes, index);
+            let raw = self.span(&name);
             let found = if name.has_escapes() { text::escaped_equals(raw, key) } else { text::same_bytes(raw, key) };
             if found {
-                return Some(Value { input: self.input, nodes: self.nodes, index: index + 1 });
+                return Some(Value { input: self.input, nodes: self.nodes, index: index.saturating_add(1) });
             }
-            index = self.nodes[index + 1].next as usize;
+            index = node_at(self.nodes, index.saturating_add(1)).next as usize;
             remaining -= 1;
         }
         None
@@ -188,7 +208,7 @@ impl<'a> ArrayCursor<'a> {
             return None;
         }
         let value = Value { input: self.input, nodes: self.nodes, index: self.index };
-        self.index = self.nodes[self.index].next as usize;
+        self.index = node_at(self.nodes, self.index).next as usize;
         self.remaining -= 1;
         Some(value)
     }
@@ -204,8 +224,8 @@ impl<'a> ObjectCursor<'a> {
             return None;
         }
         let key = Value { input: self.input, nodes: self.nodes, index: self.index };
-        let value = Value { input: self.input, nodes: self.nodes, index: self.index + 1 };
-        self.index = self.nodes[self.index + 1].next as usize;
+        let value = Value { input: self.input, nodes: self.nodes, index: self.index.saturating_add(1) };
+        self.index = node_at(self.nodes, self.index.saturating_add(1)).next as usize;
         self.remaining -= 1;
         Some((key, value))
     }

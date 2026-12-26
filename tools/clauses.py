@@ -7,6 +7,7 @@ exactly those parts blanked out. Lines and columns stay as they were, and the co
 
     python3 -I tools/clauses.py strip FILE.rt     prints what rustc is given
     python3 -I tools/clauses.py cover             lists what has contracts, crate by crate
+    python3 -I tools/clauses.py never_panics      fails unless tools/never_panics.txt names exactly the crates with that mark
 """
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CRATES = os.path.join(ROOT, "crates")
+NEVER_PANICS = os.path.join(ROOT, "tools", "never_panics.txt")
 MARKS = ("total", "never_panics", "partial", "unconfined", "targets", "dialect")
 CLAUSES = ("requires", "ensures", "total_if", "panics_only_if")
 TOKEN = re.compile(
@@ -258,9 +260,24 @@ def cover():
     print(f"{'whole repository':<18}{f'{a} of {b}':>24}{f'{c} of {d}':>22}")
 
 
+def never_panics():
+    marked = []
+    for crate in sorted(os.listdir(CRATES)):
+        lib = os.path.join(CRATES, crate, "src", "lib.rt")
+        if os.path.exists(lib) and re.search(r"^#!\[(never_panics|total)\]$", read(lib), re.M):
+            marked.append(crate)
+    listed = read(NEVER_PANICS).split()
+    if marked != listed:
+        lost, new = sorted(set(listed) - set(marked)), sorted(set(marked) - set(listed))
+        sys.exit(f"{NEVER_PANICS}: without the mark in src/lib.rt: {lost}; marked but not listed: {new}")
+    print(f"{len(marked)} crates never panic")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["cover"]:
         cover()
+    elif sys.argv[1:] == ["never_panics"]:
+        never_panics()
     elif len(sys.argv) == 3 and sys.argv[1] == "strip":
         try:
             sys.stdout.write(strip(read(sys.argv[2])))

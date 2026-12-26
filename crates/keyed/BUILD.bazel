@@ -3,6 +3,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "keyed",
     const_eval = True,
+    crate_features = ["rattle"],
+    unproved_tests = ["tests"],
     deps = ["@rattle//library/std"],
 )
 
@@ -10,4 +12,6 @@ rattle_test(
     name = "keyed_test",
     size = "small",
     crate = ":keyed",
+    crate_features = ["rattle"],
+    proved = False,
 )

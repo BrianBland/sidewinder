@@ -176,3 +176,26 @@ fn method_lookup_is_exact() {
     let escaped = Document::parse(b"\"engine_getPayload\\u00565\"").unwrap();
     assert!(Method::from_value(escaped.root()) == Some(Method::EngineGetPayloadV5));
 }
+
+#[test]
+fn an_error_code_of_a_response_has_at_most_eighteen_digits() {
+    let cases: [(&str, Option<i64>); 5] = [
+        ("999999999999999999", Some(999_999_999_999_999_999)),
+        ("-999999999999999999", Some(-999_999_999_999_999_999)),
+        ("-0", Some(0)),
+        ("1000000000000000000", None),
+        ("1.5", None),
+    ];
+    for (code, expected) in cases {
+        let text = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":{code},\"message\":\"m\"}}}}");
+        let document = Document::parse(text.as_bytes()).unwrap();
+        let seen = match parse_response(document.root()) {
+            Some(response) => match response.outcome {
+                Outcome::Error { code, .. } => Some(code),
+                Outcome::Result(_) => None,
+            },
+            None => None,
+        };
+        assert!(seen == expected, "{code}");
+    }
+}

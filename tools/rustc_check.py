@@ -20,8 +20,8 @@ def deps_of(name):
 def rust_crates():
     out = []
     for name in sorted(os.listdir(crates_dir)):
-        lib = os.path.join(crates_dir, name, "src", "lib.rs")
-        if os.path.exists(lib) and os.path.exists(os.path.join(crates_dir, name, "BUILD.bazel")):
+        source = os.path.join(crates_dir, name, "src")
+        if any(os.path.exists(os.path.join(source, lib)) for lib in ("lib.rs", "lib.rt")) and os.path.exists(os.path.join(crates_dir, name, "BUILD.bazel")):
             out.append(name)
     return out
 

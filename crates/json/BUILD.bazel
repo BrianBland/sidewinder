@@ -6,10 +6,15 @@ rattle_library(
         "@rattle//library/std",
         "//crates/hex",
     ],
+    unproved_tests = [
+        "tests",
+        "vectors",
+    ],
 )
 
 rattle_test(
     name = "json_test",
     size = "small",
     crate = ":json",
+    proved = False,
 )

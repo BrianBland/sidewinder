@@ -168,3 +168,80 @@ fn tags_depend_on_every_part_of_a_key() {
         assert!(keyed.tag_of_both(&address, &other) != keyed.tag_of_both(&address, &key));
     }
 }
+
+#[test]
+fn two_draws_of_the_seed_differ() {
+    let first = crate::drawn();
+    let second = crate::drawn();
+    assert_ne!(first, second);
+    assert_ne!(first.0, first.1);
+}
+
+mod lawful_keys {
+    use crate::lawful::{BTreeMap, Eq, Hash, HashMap, HashSet, Ord, PartialEq, PartialOrd};
+    use crate::Shelf;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    struct Name {
+        number: u64,
+        hash: [u8; 32],
+    }
+
+    fn name(number: u64) -> Name {
+        Name { number, hash: [number as u8; 32] }
+    }
+
+    #[test]
+    fn a_lawful_map_keeps_what_was_put_under_a_derived_key() {
+        let mut map: HashMap<Name, u64> = HashMap::default();
+        for number in 0..500u64 {
+            assert_eq!(map.insert(name(number), number * 3), None);
+        }
+        assert_eq!(map.len(), 500);
+        assert_eq!(map.get(&name(77)), Some(&231));
+        assert_eq!(map.get(&Name { number: 77, hash: [78; 32] }), None);
+        assert_eq!(map.insert(name(77), 1), Some(231));
+        assert_eq!(map.remove(&name(77)), Some(1));
+        assert!(!map.contains_key(&name(77)));
+        *map.entry(name(77)).or_insert(5) += 1;
+        assert_eq!(map.get(&name(77)), Some(&6));
+        map.retain(|key, _| key.number % 2 == 1);
+        assert_eq!(map.len(), 250);
+    }
+
+    #[test]
+    fn a_lawful_set_and_tree_answer_as_the_loose_ones() {
+        let mut set: HashSet<(u64, [u8; 20])> = HashSet::default();
+        assert!(set.insert((1, [2; 20])));
+        assert!(!set.insert((1, [2; 20])));
+        assert!(set.contains(&(1, [2; 20])) && !set.contains(&(1, [3; 20])));
+        assert!(set.remove(&(1, [2; 20])) && set.is_empty());
+        let mut tree: BTreeMap<Name, u64> = BTreeMap::new();
+        for number in [5u64, 1, 9, 3] {
+            tree.insert(name(number), number);
+        }
+        let order: Vec<u64> = tree.values().copied().collect();
+        assert_eq!(order, vec![1, 3, 5, 9]);
+        let later: Vec<u64> = tree.range(name(4)..).map(|(_, value)| *value).collect();
+        assert_eq!(later, vec![5, 9]);
+        assert_eq!(tree.pop_first(), Some((name(1), 1)));
+        assert_eq!(tree.remove(&name(9)), Some(9));
+        assert_eq!(tree.len(), 2);
+    }
+
+    #[test]
+    fn a_lawful_map_is_a_shelf() {
+        let mut shelf: HashMap<u64, u64> = Shelf::bare();
+        shelf.put(4, 40);
+        shelf.put(4, 41);
+        shelf.put(5, 50);
+        assert!(shelf.has(&4) && !shelf.has(&6));
+        assert_eq!(shelf.find(&4), Some(&41));
+        if let Some(value) = shelf.find_mut(&5) {
+            *value = 51;
+        }
+        assert_eq!(shelf.take_out(&5), Some(51));
+        assert_eq!(shelf.take_out(&5), None);
+        assert_eq!(shelf.count(), 1);
+    }
+}

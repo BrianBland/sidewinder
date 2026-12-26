@@ -136,7 +136,7 @@ impl Writer {
 
     pub fn hex_bytes(&mut self, bytes: &[u8]) {
         self.before_value();
-        self.buf.reserve(bytes.len() * 2 + 4);
+        self.buf.reserve(bytes.len().saturating_mul(2).saturating_add(4));
         self.buf.push(b'"');
         hex::encode_prefixed(bytes, &mut self.buf);
         self.buf.push(b'"');
@@ -148,7 +148,10 @@ impl Writer {
         let mut count = 0;
         let mut rest = value;
         loop {
-            digits[count] = HEX_LOWER[(rest & 0x0f) as usize];
+            match digits.get_mut(count) {
+                Some(digit) => *digit = HEX_LOWER[(rest & 0x0f) as usize],
+                None => break,
+            }
             count += 1;
             rest = rest >> 4;
             if rest == 0 {
@@ -171,7 +174,10 @@ impl Writer {
         let mut count = 0;
         let mut rest = value;
         loop {
-            digits[count] = b'0' + (rest % 10) as u8;
+            match digits.get_mut(count) {
+                Some(digit) => *digit = b'0' + (rest % 10) as u8,
+                None => break,
+            }
             count += 1;
             rest = rest / 10;
             if rest == 0 {

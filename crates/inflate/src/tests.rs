@@ -9,6 +9,9 @@ use crate::vectors::RAW_CASES;
 use crate::vectors::RUN_CASES;
 use crate::vectors::ZLIB_CASES;
 use crate::Error;
+use crate::Stream;
+use crate::WINDOW;
+use crate::forget;
 
 const NO_LIMIT: usize = 100000000;
 const EXHAUSTIVE_PREFIX_LENGTH: usize = 400;
@@ -263,4 +266,64 @@ fn adler32_matches_oracle() {
         assert!(adler32(data.as_slice()) == ADLER_RUN_CASES[case].2);
         case += 1;
     }
+}
+
+fn streamed(stream: &[u8], start: usize, step: usize) -> Option<(Vec<u8>, usize, usize)> {
+    let mut reader = Stream::new(stream, start).ok()?;
+    let mut held: Vec<u8> = Vec::new();
+    let mut used: usize = 0;
+    let mut whole: Vec<u8> = Vec::new();
+    let mut most: usize = 0;
+    loop {
+        let done = reader.more(&mut held, used + step).ok()?;
+        if held.len() > most {
+            most = held.len();
+        }
+        whole.extend_from_slice(&held[used..]);
+        used = held.len();
+        used -= forget(&mut held, used);
+        if done {
+            return Some((whole, reader.end(), most));
+        }
+    }
+}
+
+#[test]
+fn a_stream_read_in_steps_gives_the_same_bytes_and_keeps_only_its_window() {
+    let steps = [1usize, 7, 300, 70000];
+    let mut plain: Vec<u8> = Vec::new();
+    for step in steps {
+        let mut case = 0;
+        while case < RAW_CASES.len() {
+            let stream = RAW_CASES[case].0;
+            let (whole, end, _) = streamed(stream, 0, step).expect("a right stream");
+            assert!(end == stream.len());
+            assert!(same(whole.as_slice(), PLAINS[RAW_CASES[case].1]));
+            case += 1;
+        }
+        case = 0;
+        while case < RUN_CASES.len() {
+            let wrapped = RUN_CASES[case].0;
+            let stream = RUN_CASES[case].1;
+            let result = if wrapped { decompress_zlib(stream, NO_LIMIT, &mut plain) } else { decompress_raw(stream, NO_LIMIT, &mut plain) };
+            assert!(consumed_all(result, stream.len()));
+            let (whole, end, most) = streamed(stream, if wrapped { 2 } else { 0 }, step).expect("a right stream");
+            assert!(end == if wrapped { stream.len() - 4 } else { stream.len() });
+            assert!(same(whole.as_slice(), plain.as_slice()));
+            assert!(most <= WINDOW + step + 65535);
+            case += 1;
+        }
+    }
+}
+
+#[test]
+fn a_broken_stream_read_in_steps_is_refused() {
+    let mut case = 0;
+    while case < INVALID_RAW_CASES.len() {
+        assert!(streamed(INVALID_RAW_CASES[case], 0, 64).is_none());
+        case += 1;
+    }
+    let stream = RAW_CASES[0].0;
+    assert!(streamed(&stream[..stream.len() - 1], 0, 64).is_none());
+    assert!(Stream::new(stream, stream.len() + 1).is_err());
 }

@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.snappy.crate.given use
+    compress-compress_block-given, compress-write_copy-given, decompress-decompress-given, decompress-read_length_header-given,
+    frame-impl-Decoder-feed-given
+from RattleGenerated.Prelude use length, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub decompress-read_length_header {𝓁} : decompress-read_length_header-given {𝓁, _}
+decompress-read_length_header = record {
+  loop-index = λ now. (now.index ≤ 10) × (now.shift ≡ 7 * now.index);
+}
+
+abbrev pub decompress-decompress {𝓁} : decompress-decompress-given {𝓁, _}
+decompress-decompress = record {
+  loop-cursor = λ now. (now.cursor ≤ now.total) × (now.total ≡ length now.input.now) × (length now.output.old ≤ now.expected);
+  loop-copied = λ now.
+    (now.cursor ≤ now.total) × (now.total ≡ length now.input.now) × (now.copied ≤ now.length)
+    × (now.source + now.copied < length now.output.old) × (length now.output.old + (now.length - now.copied) ≤ now.expected);
+}
+
+abbrev pub compress-compress_block {𝓁} : compress-compress_block-given {𝓁, _}
+compress-compress_block = record {
+  loop-bits = λ now. (8 ≤ now.bits) × (now.bits ≤ 14);
+  loop-slot = λ now. now.used ≤ 16384;
+  loop-position = λ now.
+    (now.total ≡ length now.block.now) × (now.literal_start ≤ now.total) × (now.literal_start ≤ now.position) × (32 ≤ now.skip)
+    × (now.skip + now.literal_start ≤ 32 + now.position) × (now.position ≤ 2 * now.total + 24);
+  loop-position-then-load32-word = λ now.
+    (now.total ≡ length now.block.now) × (now.literal_start ≤ now.total) × (now.candidate < now.position) × (4 ≤ now.matched)
+    × (now.position + now.matched ≤ now.total);
+}
+
+abbrev pub compress-write_copy {𝓁} : compress-write_copy-given {𝓁, _}
+compress-write_copy = record {
+  loop-rest = λ now. 4 ≤ now.rest;
+}
+
+abbrev pub frame-impl-Decoder-feed {𝓁} : frame-impl-Decoder-feed-given {𝓁, _}
+frame-impl-Decoder-feed = record {
+  loop-self = λ now. now.at ≤ length now.input.now;
+}

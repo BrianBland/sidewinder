@@ -9,6 +9,7 @@ from Rattle.keyed.specs use Lends, kept, shown, spot
 from RattleGenerated.Prelude use None, take, ◌≤◌
 from native.List use get_elem?, set
 from Rattle.keyed.crate.needs use
+    listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed-goal,
     listed-impl-Listed-V-spot-loop-at-preserved-goal, listed-impl-Listed-V-spot-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-has-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-find-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-find_mut-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-put-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-then-at-len-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-returns-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-init-goal, listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved-goal,
     places-impl-Places-clear-invariant_of-self-2-goal, places-impl-Places-clear-loop-at-preserved-goal,
     places-impl-Places-first-returns-clause-complete-goal, places-impl-Places-next-loop-at-preserved-goal,
@@ -365,3 +366,7 @@ listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved g known =     
       let few : suc (spot known.args.key.now now) ≤ length now = omega only (known.loop-next-test.is, known.len-2.ensures.value, last.0) in
       ap (kept eq other) (known.remove.ensures.rest ∙ ap (λ n. take n now ++ drop (n + 1) now) last.0)
         ∙ others_out eq how known.args.key.now now few other differ ∙ last.1 eq how other differ)
+
+pub listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed-goal {𝓁}
+listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed g known over =
+    absurd (omega (over, known.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value, spot_most known.args.key.now known.args.self.old.items))

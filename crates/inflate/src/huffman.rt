@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+use crate::bits::BitReader;
+use crate::Error;
+
+pub const MAX_CODE_LENGTH: usize = 15;
+pub const MAX_SYMBOLS: usize = 288;
+pub const SUBTABLE_FLAG: u32 = 0x80000000;
+
+fn reverse(code: u32, length: u32) -> u32 {
+    let mut remaining = length;
+    let mut source = code;
+    let mut reversed = 0u32;
+    while remaining > 0 {
+        reversed = (reversed << 1) | (source & 1);
+        source >>= 1;
+        remaining -= 1;
+    }
+    reversed
+}
+
+pub fn build(lengths: &[u8], root: u32, table: &mut [u32]) -> Result<(), Error>
+    requires { root ≤ 15 }
+{
+    let symbol_count = lengths.len();
+    let root_size = 1usize << root;
+    if symbol_count > MAX_SYMBOLS || table.len() < root_size {
+        return Err(Error::InvalidCodeLengths);
+    }
+    let mut counts = [0u32; MAX_CODE_LENGTH + 1];
+    let mut symbol = 0;
+    while symbol < symbol_count {
+        let length = lengths[symbol] as usize;
+        if length > MAX_CODE_LENGTH {
+            return Err(Error::InvalidCodeLengths);
+        }
+        counts[length] = counts[length].wrapping_add(1);
+        symbol += 1;
+    }
+    let used = (symbol_count as u32).saturating_sub(counts[0]);
+    counts[0] = 0;
+    let mut index = 0;
+    while index < root_size {
+        table[index] = 0;
+        index += 1;
+    }
+    if used == 0 {
+        return Ok(());
+    }
+    let mut space = 1u32;
+    let mut length = 1;
+    while length <= MAX_CODE_LENGTH {
+        space <<= 1;
+        if counts[length] > space {
+            return Err(Error::InvalidCodeLengths);
+        }
+        space -= counts[length];
+        length += 1;
+    }
+    if space > 0 && !(used == 1 && counts[1] == 1) {
+        return Err(Error::InvalidCodeLengths);
+    }
+    let mut offsets = [0u32; MAX_CODE_LENGTH + 2];
+    length = 1;
+    while length <= MAX_CODE_LENGTH {
+        offsets[length + 1] = offsets[length].wrapping_add(counts[length]);
+        length += 1;
+    }
+    let mut sorted = [0u16; MAX_SYMBOLS];
+    symbol = 0;
+    while symbol < symbol_count {
+        let length = lengths[symbol] as usize;
+        if length != 0 {
+            if let Some(offset) = offsets.get_mut(length) {
+                if let Some(slot) = sorted.get_mut(*offset as usize) {
+                    *slot = symbol as u16;
+                }
+                *offset = offset.wrapping_add(1);
+            }
+        }
+        symbol += 1;
+    }
+    let root_mask = (root_size as u32).wrapping_sub(1);
+    let mut next_free = root_size;
+    let mut current_prefix = u32::MAX;
+    let mut current_offset = 0usize;
+    let mut current_size = 0usize;
+    let mut code = 0u32;
+    let mut code_length = 1u32;
+    let mut placed = 0usize;
+    while placed < (used as usize) {
+        let symbol = match sorted.get(placed) {
+            Some(symbol) => *symbol as usize,
+            None => return Err(Error::InvalidCodeLengths),
+        };
+        let length = match lengths.get(symbol) {
+            Some(length) => *length as u32,
+            None => return Err(Error::InvalidCodeLengths),
+        };
+        code = code.wrapping_shl(length.wrapping_sub(code_length));
+        code_length = length;
+        let reversed = reverse(code, length);
+        if length <= root {
+            let step = 1usize << length;
+            let mut at = reversed as usize;
+            while at < root_size {
+                table[at] = ((symbol as u32) << 8) | length;
+                at = at.saturating_add(step);
+            }
+        } else {
+            let prefix = reversed & root_mask;
+            if prefix != current_prefix {
+                let mut width = length - root;
+                let mut room = 1u32.wrapping_shl(width);
+                let mut scan = length as usize;
+                loop {
+                    let available = match counts.get(scan) {
+                        Some(available) => *available,
+                        None => break,
+                    };
+                    if available >= room || scan == MAX_CODE_LENGTH {
+                        break;
+                    }
+                    room -= available;
+                    room <<= 1;
+                    width = width.wrapping_add(1);
+                    scan += 1;
+                }
+                let size = 1usize.wrapping_shl(width);
+                let end = match next_free.checked_add(size) {
+                    Some(end) => end,
+                    None => return Err(Error::InvalidCodeLengths),
+                };
+                match table.get_mut(next_free..end) {
+                    Some(fresh) => fresh.fill(0),
+                    None => return Err(Error::InvalidCodeLengths),
+                }
+                if let Some(slot) = table.get_mut(prefix as usize) {
+                    *slot = SUBTABLE_FLAG | ((next_free as u32) << 8) | width;
+                }
+                current_prefix = prefix;
+                current_offset = next_free;
+                current_size = size;
+                next_free = end;
+            }
+            let step = 1usize.wrapping_shl(length - root);
+            let mut at = (reversed >> root) as usize;
+            if let Some(part) = table.get_mut(current_offset..current_offset.saturating_add(current_size)) {
+                while at < part.len() {
+                    part[at] = ((symbol as u32) << 8) | (length - root);
+                    at = at.saturating_add(step);
+                }
+            }
+        }
+        if let Some(count) = counts.get_mut(length as usize) {
+            *count = count.wrapping_sub(1);
+        }
+        code = code.wrapping_add(1);
+        placed += 1;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub fn decode(table: &[u32], root: u32, reader: &mut BitReader<'_>) -> Result<u32, Error>
+    requires { root ≤ 15 }
+{
+    let root_mask = (1u64 << root).wrapping_sub(1);
+    let mut entry = match table.get((reader.buffer & root_mask) as usize) {
+        Some(entry) => *entry,
+        None => return Err(Error::InvalidSymbol),
+    };
+    let mut width = entry & 0xFF;
+    if entry & SUBTABLE_FLAG != 0 {
+        let offset = ((entry >> 8) & 0x7FFFFF) as usize;
+        let within = ((reader.buffer >> root) & 1u64.wrapping_shl(width).wrapping_sub(1)) as usize;
+        entry = match table.get(offset.wrapping_add(within)) {
+            Some(entry) => *entry,
+            None => return Err(Error::InvalidSymbol),
+        };
+        width = (entry & 0xFF).wrapping_add(root);
+        if entry == 0 {
+            width = 0;
+        }
+    }
+    if width > reader.count {
+        return Err(Error::Truncated);
+    }
+    if width == 0 {
+        return Err(Error::InvalidSymbol);
+    }
+    reader.consume(width);
+    Ok(entry >> 8)
+}

@@ -950,3 +950,22 @@ fn the_short_way_to_read_a_transfer_agrees_with_the_decoder_after_any_changed_by
     }
     assert!(still > 1000);
 }
+
+#[test]
+fn keys_out_of_order_give_some_root_and_never_stop_the_process() {
+    let few: [&[u8]; 2] = [&[0x61, 0x62], &[0x61]];
+    let few_values: [&[u8]; 2] = [&[1], &[2]];
+    let sorted: [&[u8]; 2] = [&[0x61], &[0x61, 0x62]];
+    let sorted_values: [&[u8]; 2] = [&[2], &[1]];
+    assert!(crate::sorted_trie_root(&few, &few_values) != crate::sorted_trie_root(&sorted, &sorted_values));
+    let many: [&[u8]; 5] = [&[0x61, 0x62], &[0x61], &[0x70], &[0x71], &[0x72]];
+    let long = [7u8; 40];
+    let many_values: [&[u8]; 5] = [&long, &long, &long, &long, &long];
+    let in_order: [&[u8]; 5] = [&[0x61], &[0x61, 0x62], &[0x70], &[0x71], &[0x72]];
+    assert!(crate::sorted_trie_root(&many, &many_values) != crate::sorted_trie_root(&in_order, &many_values));
+    let twice: [&[u8]; 4] = [&[0x61], &[0x61], &[0x61], &[0x61]];
+    let four_values: [&[u8]; 4] = [&long, &long, &long, &long];
+    assert!(crate::sorted_trie_root(&twice, &four_values) != [0u8; 32]);
+    let one_value: [&[u8]; 1] = [&long];
+    assert!(crate::sorted_trie_root(&twice, &one_value) == crate::ordered_trie_root(&[]));
+}

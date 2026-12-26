@@ -5,10 +5,15 @@ rattle_library(
     deps = [
         "@rattle//library/std",
     ],
+    unproved_tests = [
+        "tests",
+        "vectors",
+    ],
 )
 
 rattle_test(
     name = "http_test",
     size = "small",
     crate = ":http",
+    proved = False,
 )

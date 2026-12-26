@@ -92,6 +92,7 @@ pub fn fixed_list_header(payload_len: usize) -> FixedItem
 pub fn fixed_u64(value: u64) -> FixedItem
     ensures { specs.shown result ≡ specs.number value }
     ensures size { result.len ≡ length (specs.number value) }
+    ensures short { result.len ≤ 9 }
 {
     if value == 0 {
         return fixed_with_prefix(0x80, 0, 0);

@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.protobuf.crate.given use impl-Reader-a-next-given, read_frame_length-given, read_varint-given, varint_len-given
+from RattleGenerated.Prelude use ◌*◌, ◌≡◌, ◌≤◌
+
+abbrev pub varint_len {𝓁} : varint_len-given {𝓁, _}
+varint_len = record {
+  loop-rest = λ now. now.length ≤ 10;
+}
+
+abbrev pub read_varint {𝓁} : read_varint-given {𝓁, _}
+read_varint = record {
+  loop-index = λ now. now.shift ≡ 7 * now.index;
+}
+
+abbrev pub impl-Reader-a-next {𝓁} : impl-Reader-a-next-given {𝓁, _}
+impl-Reader-a-next = record {
+  loop-index = λ now. (now.shift ≡ 8 * now.index) × (now.width ≤ 8);
+}
+
+abbrev pub read_frame_length {𝓁} : read_frame_length-given {𝓁, _}
+read_frame_length = record {
+  loop-index = λ now. now.shift ≡ 7 * now.index;
+}

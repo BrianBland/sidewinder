@@ -1,7 +1,7 @@
 use crate::vectors::{CLIENT_REQUESTS, HOST, REQUESTS, RESPONSES};
 use crate::{
-    has_token, parse_request, parse_response, status_for_error, write_request, write_response, Error, Headers, Limits,
-    Method, Version, DEFAULT_LIMITS,
+    has_token, parse_request, parse_response, status_for_error, write_request, write_response, Download, Error, Headers,
+    Limits, Method, Span, Version, DEFAULT_LIMITS,
 };
 
 fn joined(input: &[u8], headers: &Headers) -> Vec<u8> {
@@ -198,6 +198,8 @@ fn malformed_requests_are_rejected() {
     assert!(
         request_error(b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n") == Some(Error::BadContentLength)
     );
+    assert!(request_error(b"POST / HTTP/1.1\r\nContent-Length: 999999999999999999\r\n\r\n") == Some(Error::BodyTooLarge));
+    assert!(request_error(b"POST / HTTP/1.1\r\nContent-Length: 1000000000000000000\r\n\r\n") == Some(Error::BadContentLength));
     assert!(
         request_error(b"POST / HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\nab")
             == Some(Error::ConflictingContentLength)
@@ -274,4 +276,89 @@ fn malformed_responses_are_rejected() {
     assert!(parse_response(b"HTTP/1.1 200 OK\r\n\r\n", &DEFAULT_LIMITS).err() == Some(Error::MissingContentLength));
     assert!(parse_response(b"HTTP/3.0 200 OK\r\n\r\n", &DEFAULT_LIMITS).err() == Some(Error::BadVersion));
     assert!(parse_response(b"HTTP/1.1 204 No Content\r\n\r\n", &DEFAULT_LIMITS).unwrap().is_some());
+}
+
+fn download(input: &[u8], at_once: usize, limits: Limits) -> Result<(Download, Vec<u8>), Error> {
+    let mut body = Vec::new();
+    let mut download = Download::new(limits);
+    for part in input.chunks(at_once) {
+        download.receive(part, &mut body)?;
+    }
+    Ok((download, body))
+}
+
+#[test]
+fn a_download_hands_on_the_same_body_however_it_is_framed_and_cut() {
+    let chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n4\r\nWiki\r\n6 ;name=value\r\npedia \r\n0E\r\nin \r\n\r\nchunks.\r\n0\r\nExpires: never\r\n\r\nmore";
+    let counted = b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\nWikipedia in \r\n\r\nchunks.more";
+    let early = b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\nWikipedia in \r\n\r\nchunks.";
+    for input in [chunked.as_slice(), counted, early] {
+        for at_once in 1..input.len() + 1 {
+            let (mut download, body) = download(input, at_once, DEFAULT_LIMITS).unwrap();
+            assert!(body == b"Wikipedia in \r\n\r\nchunks.");
+            assert!(download.is_done() && download.ended() == Ok(()) && download.status() == Some(200));
+        }
+    }
+    let open = b"HTTP/1.0 200 OK\r\n\r\nuntil the end";
+    let (mut whole, body) = download(open, 5, DEFAULT_LIMITS).unwrap();
+    assert!(!whole.is_done() && whole.ended() == Ok(()) && whole.is_done() && body == b"until the end");
+    let moved = b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example/state\r\nContent-Length: 0\r\n\r\n";
+    let (moved, body) = download(moved, 9, DEFAULT_LIMITS).unwrap();
+    assert!(moved.is_done() && body.is_empty() && moved.location() == b"https://elsewhere.example/state");
+    for cut in [0, 10, 40, 55, 70, 80] {
+        let (mut short, _) = download(&chunked[..cut], usize::MAX, DEFAULT_LIMITS).unwrap();
+        assert!(short.ended() == Err(Error::CutShort));
+        assert!(short.status().is_some() == (cut > 50));
+    }
+}
+
+#[test]
+fn a_download_refuses_broken_chunks_and_bodies_beyond_the_limit() {
+    let small = Limits { max_head_bytes: 200, max_headers: 8, max_body_bytes: 10 };
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let cases: [(String, Error); 14] = [
+        (format!("{head}xyz\r\n"), Error::BadChunk),
+        (format!("{head}\r\n"), Error::BadChunk),
+        (format!("{head}4 4\r\n"), Error::BadChunk),
+        (format!("{head}-4\r\n"), Error::BadChunk),
+        (format!("{head}4\nWiki\r\n"), Error::BadChunk),
+        (format!("{head}4\r\nWikipedia\r\n"), Error::BadChunk),
+        (format!("{head}{}\r\n", "f".repeat(16)), Error::BadChunk),
+        (format!("{head}4;{}", "x".repeat(4200)), Error::BadChunk),
+        (format!("{head}B\r\n01234567890\r\n"), Error::BodyTooLarge),
+        (format!("{head}6\r\n012345\r\n6\r\n012345\r\n"), Error::BodyTooLarge),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_string(), Error::UnsupportedTransferEncoding),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n".to_string(), Error::UnsupportedTransferEncoding),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n".to_string(), Error::BodyTooLarge),
+        (format!("HTTP/1.1 200 OK\r\nLong: {}", "x".repeat(200)), Error::HeadTooLarge),
+    ];
+    for (input, fault) in cases {
+        for at_once in [1, 3, usize::MAX] {
+            assert!(download(input.as_bytes(), at_once, small).err() == Some(fault), "{input}");
+        }
+    }
+    let endless = "HTTP/1.1 200 OK\r\n\r\n0123456789X";
+    assert!(download(endless.as_bytes(), 1, small).err() == Some(Error::BodyTooLarge));
+}
+
+#[test]
+fn a_span_that_does_not_fit_its_input_is_empty() {
+    let input = b"abcdef";
+    assert!(Span { start: 2, end: 4 }.of(input) == b"cd" && Span { start: 2, end: 4 }.len() == 2);
+    assert!(Span { start: 4, end: 2 }.of(input).is_empty() && Span { start: 4, end: 2 }.len() == 0);
+    assert!(Span { start: 2, end: 9 }.of(input).is_empty());
+}
+
+#[test]
+fn a_chunk_size_has_at_most_fifteen_digits_and_may_carry_an_extension() {
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let fine = format!("{head}00000000000000a \t;name=value\r\n0123456789\r\n0\r\n\r\n");
+    for at_once in [1, 7, usize::MAX] {
+        let (state, body) = download(fine.as_bytes(), at_once, DEFAULT_LIMITS).unwrap();
+        assert!(state.is_done() && body == b"0123456789");
+    }
+    for size in ["000000000000000A", "A x", " A", "", "G"] {
+        let input = format!("{head}{size}\r\n0123456789\r\n0\r\n\r\n");
+        assert!(download(input.as_bytes(), usize::MAX, DEFAULT_LIMITS).err() == Some(Error::BadChunk), "{size}");
+    }
 }

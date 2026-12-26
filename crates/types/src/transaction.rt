@@ -652,6 +652,7 @@ struct Message<'a> {
 
 impl<'a> Message<'a> {
     fn hash(&self) -> [u8; 32]
+        requires { (self.now.header.len ≤ 9) × ((chain : _) → self.now.chain ≡ Some chain → chain.len ≤ 9) }
         ensures { result ≡ specs.keccak (specs.message self.now) }
     {
         let mut hasher = deps::Hasher::new();
@@ -726,6 +727,7 @@ impl<'a> Transaction<'a> {
         ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → specs.message it ≡ specs.signed t }
         ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
         ensures some { result ≢ None → specs.kind_of self.now.tx_type ≢ specs.deposit }
+        ensures short { (it : _) → result ≡ Some it → (it.header.len ≤ 9) × ((chain : _) → it.chain ≡ Some chain → chain.len ≤ 9) }
         total_if { ⊤ }
         panics_only_if { length self.now.raw.now < self.now.signed_fields.offset + self.now.signed_fields.len }
     {
@@ -751,6 +753,7 @@ impl<'a> Transaction<'a> {
         ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → it ≡ specs.keccak (specs.signed t) }
         ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
         ensures some { result ≢ None → specs.kind_of self.now.tx_type ≢ specs.deposit }
+        panics_only_if { length self.now.raw.now < self.now.signed_fields.offset + self.now.signed_fields.len }
     {
         match self.message() {
             None => None,
@@ -797,6 +800,7 @@ impl<'a> Transaction<'a> {
 
     fn authorization_message(&self, authorization: &Authorization) -> Message<'a>
         ensures { (delegation : specs.Delegation) → specs.ShowsDelegation self.now.raw.now authorization.now delegation → specs.message result ≡ specs.delegation_signed delegation }
+        ensures short { (result.header.len ≤ 9) × ((chain : _) → result.chain ≡ Some chain → chain.len ≤ 9) }
         total_if { ⊤ }
         panics_only_if { length self.now.raw.now < authorization.now.signed_fields.offset + authorization.now.signed_fields.len }
     {
@@ -804,7 +808,9 @@ impl<'a> Transaction<'a> {
         Message { prefix: Some(AUTHORIZATION_MAGIC), header: fixed_list_header(fields.len()), fields: fields, chain: None }
     }
 
-    pub fn authorization_signing_hash(&self, authorization: &Authorization) -> [u8; 32] {
+    pub fn authorization_signing_hash(&self, authorization: &Authorization) -> [u8; 32]
+        panics_only_if { length self.now.raw.now < authorization.now.signed_fields.offset + authorization.now.signed_fields.len }
+    {
         self.authorization_message(authorization).hash()
     }
 

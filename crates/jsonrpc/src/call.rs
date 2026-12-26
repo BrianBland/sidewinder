@@ -118,11 +118,11 @@ fn signed(raw: &[u8]) -> Option<i64> {
         if byte < b'0' || byte > b'9' {
             return None;
         }
-        value = value * 10 + (byte - b'0') as i64;
+        value = value.wrapping_mul(10).wrapping_add((byte - b'0') as i64);
         index += 1;
     }
     if negative {
-        return Some(0 - value);
+        return Some(value.wrapping_neg());
     }
     Some(value)
 }

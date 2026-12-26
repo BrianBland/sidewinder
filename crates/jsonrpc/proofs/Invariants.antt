@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.jsonrpc.crate.given use write-signed_decimal-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+
+abbrev pub write-signed_decimal {𝓁} : write-signed_decimal-given {𝓁, _}
+write-signed_decimal = record {
+  loop-digits = λ now. now.count ≤ 10;
+  loop-count = λ now. (now.count ≤ 10) × (now.length + now.count ≤ 11);
+}

@@ -40,27 +40,37 @@ impl<K: Hash + Eq, V> Shelf<K, V> for HashMap<K, V> {
     }
 
     #[inline]
-    fn has(&self, key: &K) -> bool {
+    fn has(&self, key: &K) -> bool
+        panics_only_if { ⊤ }
+    {
         self.contains_key(key)
     }
 
     #[inline]
-    fn find(&self, key: &K) -> Option<&V> {
+    fn find(&self, key: &K) -> Option<&V>
+        panics_only_if { ⊤ }
+    {
         self.get(key)
     }
 
     #[inline]
-    fn find_mut(&mut self, key: &K) -> Option<&mut V> {
+    fn find_mut(&mut self, key: &K) -> Option<&mut V>
+        panics_only_if { ⊤ }
+    {
         self.get_mut(key)
     }
 
     #[inline]
-    fn put(&mut self, key: K, value: V) {
+    fn put(&mut self, key: K, value: V)
+        panics_only_if { ⊤ }
+    {
         self.insert(key, value);
     }
 
     #[inline]
-    fn take_out(&mut self, key: &K) -> Option<V> {
+    fn take_out(&mut self, key: &K) -> Option<V>
+        panics_only_if { ⊤ }
+    {
         self.remove(key)
     }
 

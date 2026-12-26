@@ -326,14 +326,16 @@ pub fn decode_quantity_u64(input: &[u8]) -> Result<u64, Error> {
 
 pub const QUANTITY_U64_MAX_LENGTH: usize = 18;
 
-pub fn encode_quantity_u64_to_array(value: u64) -> ([u8; 18], usize) {
+pub fn encode_quantity_u64_to_array(value: u64) -> ([u8; 18], usize)
+    ensures { result.1 ≤ 18 }
+{
     let mut output = [0u8; 18];
     output[0] = b'0';
     output[1] = b'x';
     let mut digits = [0u8; 16];
     let mut count = 0;
     let mut rest = value;
-    loop {
+    while count < 16 {
         digits[count] = ENCODE_LOWER[(rest & 0x0f) as usize];
         count += 1;
         rest = rest >> 4;
