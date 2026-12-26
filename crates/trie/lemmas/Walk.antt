@@ -18,8 +18,8 @@ from Rattle.trie.specs.Lookup use
 from Rattle.trie.specs.Lemmas.Trie use common_prefix_le, shared_with_le, sixteen_same
 from Rattle.trie.specs.Lemmas.Prefix use
     cp_self, cp_sym, cp_tri, near_zero, node_branch_cons, node_ext_cons, node_leaf, under_near_same
-from Rattle.trie.crate.proofs.Root use is_nibbles_drop, is_nibbles_take, nibble_at
-from Rattle.trie.crate.proofs.Shapes use frames_append, hp_one, shape_frames, shape_listed
+from Rattle.trie.specs.Lemmas.Shapes use
+    frames_append, hp_one, is_nibbles_drop, is_nibbles_take, nibble_at, shape_frames, shape_listed
 
 pub same_key_is : (a b : List ℕ) → same_key a b ≡ true → a ≡ b
 same_key_is [] [] same = refl
@@ -476,9 +476,9 @@ blank_unlisted y =
 abbrev pub Onward : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (c : Framed) → Type 0
 Onward H J k at c =
   (c.0 ≡ false → length c.1 ≡ 0 → held k J ≡ []) × (c.0 ≡ false → 0 < length c.1 → Due H J k at c.1)
-    × (c.0 ≡ true → On H J k at (frame c))
+    × (c.0 ≡ true → On H J k at (frame c)) × (0 < length c.1 → near k at J ≢ [])
 
-frames_leaf : (sh : Shape) (path : List ℕ) → is_nibbles sh.1 ≡ true → (2 ≤ sh.0 → length sh.3 ≡ 16)
+pub frames_leaf : (sh : Shape) (path : List ℕ) → is_nibbles sh.1 ≡ true → (2 ≤ sh.0 → length sh.3 ≡ 16)
     → is_nibbles path ≡ true → length (shape_frames sh) ≡ 2
     → get_or (shape_frames sh) 0 (false, []) ≡ (false, hp path true)
     → (sh.0 ≡ 0) × (sh.1 ≡ path) × (get_or (shape_frames sh) 1 (false, []) ≡ (false, sh.2))
@@ -499,7 +499,7 @@ frames_leaf sh path ns good np two first =
       ]
   ]
 
-frames_ext : (sh : Shape) (path : List ℕ) → is_nibbles sh.1 ≡ true → (2 ≤ sh.0 → length sh.3 ≡ 16)
+pub frames_ext : (sh : Shape) (path : List ℕ) → is_nibbles sh.1 ≡ true → (2 ≤ sh.0 → length sh.3 ≡ 16)
     → is_nibbles path ≡ true → length (shape_frames sh) ≡ 2
     → get_or (shape_frames sh) 0 (false, []) ≡ (false, hp path false)
     → (sh.0 ≡ 1) × (sh.1 ≡ path) × (get_or (shape_frames sh) 1 (false, []) ≡ get_or sh.3 0 (false, []))
@@ -520,7 +520,7 @@ frames_ext sh path ns good np two first =
       ]
   ]
 
-frames_branch : (sh : Shape) → (2 ≤ sh.0 → length sh.3 ≡ 16) → length (shape_frames sh) ≡ 17
+pub frames_branch : (sh : Shape) → (2 ≤ sh.0 → length sh.3 ≡ 16) → length (shape_frames sh) ≡ 17
     → (2 ≤ sh.0) × (get_or (shape_frames sh) 16 (false, []) ≡ (false, sh.2))
       × ((j : ℕ) → j < 16 → get_or (shape_frames sh) j (false, []) ≡ get_or sh.3 j (false, []))
 frames_branch sh good many =
@@ -570,7 +570,7 @@ ext_onward H J k at raw on sized kind follows =
    (λ hashed none. absurd (omega (none, (step.3 hashed).1)),
     λ hashed more.
       (node H M e, (step.3 hashed).0, inr (ap (λ L. node H L e) (sym same), some, step.1)),
-    λ short. (step.4 short ∙ ap (λ L. node H L e) (sym same), some, step.1)))
+    λ short. (step.4 short ∙ ap (λ L. node H L e) (sym same), some, step.1), λ more. some))
 
 -- An extension: nothing is held if the key leaves its path, and otherwise the walk goes on at its child.
 pub read_ext : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (raw : List ℕ) → On H J k at raw
@@ -637,7 +637,8 @@ branch_on H J k at (p ∷ q ∷ rest) is sized kind inside small =
                  omega (inside))),
          λ short.
            ((cases.2 short).1 ∙ ap (λ L. node H L (suc at)) same, subst (λ L. L ≢ []) same (cases.2 short).0,
-            omega (inside)))
+            omega (inside)),
+         λ more none. absurd (omega (ap (λ L. length (kid H L (suc at)).1) (same ∙ none), more)))
   ]
 
 -- A branch: at the key's end its value is held, and otherwise the walk goes on at the child of the key's next nibble.

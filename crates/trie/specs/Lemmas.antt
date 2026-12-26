@@ -1,3 +1,6 @@
 pub mod Hash
+pub mod Meets
 pub mod Prefix
+pub mod Shapes
 pub mod Trie
+pub mod Walk

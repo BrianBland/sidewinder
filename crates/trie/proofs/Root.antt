@@ -964,21 +964,6 @@ pub low_same : (xs : List ℕ) → is_nibbles xs ≡ true → low xs ≡ xs
 low_same [] ok = refl
 low_same (x ∷ xs) ok = grind (low_same xs (grind only ok), ok)
 
-pub is_nibbles_drop : (xs : List ℕ) (n : ℕ) → is_nibbles xs ≡ true → is_nibbles (drop n xs) ≡ true
-is_nibbles_drop [] n ok = grind
-is_nibbles_drop (x ∷ xs) zero ok = ok
-is_nibbles_drop (x ∷ xs) (suc n) ok = grind (is_nibbles_drop xs n (grind only ok))
-
-pub is_nibbles_take : (xs : List ℕ) (n : ℕ) → is_nibbles xs ≡ true → is_nibbles (take n xs) ≡ true
-is_nibbles_take [] n ok = grind
-is_nibbles_take (x ∷ xs) zero ok = refl
-is_nibbles_take (x ∷ xs) (suc n) ok = grind (is_nibbles_take xs n (grind only ok), ok)
-
-pub nibble_at : (xs : List ℕ) (i : ℕ) → is_nibbles xs ≡ true → i < length xs → get_or xs i 16 < 16
-nibble_at [] i ok inside = absurd (grind)
-nibble_at (x ∷ xs) zero ok inside = grind
-nibble_at (x ∷ xs) (suc i) ok inside = grind (nibble_at xs i (grind only ok) (grind))
-
 pub some_sequence : (payload : List ℕ) → 0 < length (sequence payload)
 some_sequence payload = grind (lengths)
 

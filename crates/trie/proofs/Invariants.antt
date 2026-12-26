@@ -190,7 +190,9 @@ node-decode_node = record {
               → get_or now.children j node-ChildRef.Empty ≡ node-ChildRef.Hash (get_or fs j (false, [])).1)
            × ((get_or fs j (false, [])).0 ≡ true
               → (raw : _) × (get_or now.children j node-ChildRef.Empty ≡ node-ChildRef.Inline raw)
-                × (raw.now ≡ frame (get_or fs j (false, [])))));
+                × (raw.now ≡ frame (get_or fs j (false, [])))))
+      × ((j : ℕ) → j < now.i → (raw : _) → get_or now.children j node-ChildRef.Empty ≡ node-ChildRef.Inline raw
+         → (y : List ℕ) × (raw.now ≡ sequence y));
   loop-i-measure = λ now. 16 - now.i;
 }
 

@@ -83,7 +83,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 from native.List use drop-take, drop_of_length-le, take-length, take_of_length-le
 from Rattle.trie.specs.Nodes use embedded, extension, leaf, reference
 from Rattle.trie.crate.proofs.Root use
-    adds_as, is_nibbles_drop, is_nibbles_take, low_same, popped_branch, put_rebuilt, put_to, some_extension, some_leaf
+    adds_as, low_same, popped_branch, put_rebuilt, put_to, some_extension, some_leaf
 from Rattle.trie.crate.proofs.Root use
     attach_shut, drop_after, held_push, relink_shut, relink_shut_fresh, rising, shut_end, shut_root, top_short,
     top_under
@@ -139,7 +139,7 @@ from Rattle.trie.crate.proofs.Order use
 
 from Rattle.trie.crate.needs use
     node-decode_node-loop-cursor-preserved-goal, node-decode_node-returns-then-leaf-clause-listed-goal,
-    node-decode_node-returns-then-count-eq2-clause-listed-goal, node-decode_node-returns-clause-listed-goal,
+    node-decode_node-returns-then-count-eq2-clause-listed-goal, node-decode_node-returns-clause-listed-goal, node-decode_node-returns-clause-nested-goal,
     node-decode_node-returns-then-leaf-clause-leaf-goal, node-decode_node-returns-then-count-eq2-clause-extension-goal,
     node-decode_node-loop-i-preserved-goal, node-decode_node-returns-clause-branch-goal,
     node-decode_node-returns-in-Err-clause-complete-goal,
@@ -155,7 +155,7 @@ from Rattle.trie.crate.needs use
 from Rattle.trie.types use node-ChildRef
 from Rattle.trie.specs.Lookup use Framed, frame, frames
 from Rattle.rlp.specs use sequence
-from Rattle.trie.crate.proofs.Shapes use hp_one
+from Rattle.trie.specs.Lemmas.Shapes use hp_one
 from Rattle.trie.crate.proofs.Reads use
     child_same, encoded_is, framed_is, frames_all, frames_done, frames_step, get_found, many_items, two_items,
     upto_set
@@ -175,11 +175,11 @@ from Rattle.trie.crate.needs use
     proof-verify_proof-loop-used-preserved-goal
 from Rattle.trie.specs.Lookup use Clash, Due, On, Sized, Standing, held, nibble_keys, root_of
 from Rattle.trie.specs.Trie use Pair
-from Rattle.trie.crate.proofs.Walk use
+from Rattle.trie.specs.Lemmas.Walk use
     Onward, due_step, empty_proof, on_frames, read_branch, read_ext, read_leaf, standing_listed, start_due,
     walk_frames
 from Rattle.trie.crate.proofs.Reads use empty_of, false_or_true, starts_fits, zero_or_more
-from Rattle.trie.crate.proofs.Root use nibble_at
+from Rattle.trie.specs.Lemmas.Shapes use is_nibbles_drop, is_nibbles_take, nibble_at
 
 from Rattle.trie.crate.needs use
     wire-decode_exact-returns-clause-list-goal,
@@ -202,8 +202,6 @@ pub mod Stack
 pub mod Builder
 pub mod Order
 pub mod Root
-pub mod Shapes
-pub mod Walk
 pub mod Reads
 pub mod Wire
 pub mod Sets
@@ -2400,7 +2398,10 @@ node-decode_node-loop-i-preserved known =
      λ plain some.
        subst (λ h. ck ≡ node-ChildRef.Hash h) ri.1
          (known.decode_child-children.ensures.hash (ri.0 ∙ plain) (subst (λ l. 0 < length l) (sym ri.1) some) ck known.in_ok-children.is),
-     λ nested. let r = known.decode_child-children.ensures.inline (ri.0 ∙ nested) ck known.in_ok-children.is in (r.0, r.1, r.2 ∙ encoded_is it (get_or fs i (false, [])) ri.0 ri.1))))
+     λ nested. let r = known.decode_child-children.ensures.inline (ri.0 ∙ nested) ck known.in_ok-children.is in (r.0, r.1, r.2 ∙ encoded_is it (get_or fs i (false, [])) ri.0 ri.1))),
+   subst (λ c. (j : ℕ) → j < c → (raw : _) → get_or (set kids i ck) j node-ChildRef.Empty ≡ node-ChildRef.Inline raw → (y : List ℕ) × (raw.now ≡ sequence y)) (sym next_is)
+     (upto_set _ (λ j x. (raw : _) → x ≡ node-ChildRef.Inline raw → (y : List ℕ) × (raw.now ≡ sequence y)) kids node-ChildRef.Empty ck i room inv.3
+       (λ raw is. known.decode_child-children.ensures.listed raw (known.in_ok-children.is ∙ ap Ok is))))
 
 pub node-decode_node-returns-clause-branch {𝓁} : node-decode_node-returns-clause-branch-goal {𝓁}
 node-decode_node-returns-clause-branch known = λ fs enc children value is.
@@ -2435,6 +2436,11 @@ node-decode_node-returns-clause-branch known = λ fs enc children value is.
      (framed_is (get_or fs 16 (false, [])) false out.now (sym r16.0 ∙ b16.0) (sym r16.1 ∙ sym b16.1)),
    subst (λ ks. (j : ℕ) → j < 16 → (((get_or fs j (false, [])).0 ≡ false → length (get_or fs j (false, [])).1 ≡ 0 → (get_or ks j node-ChildRef.Empty) ≡ node-ChildRef.Empty) × ((get_or fs j (false, [])).0 ≡ false → 0 < length (get_or fs j (false, [])).1 → (get_or ks j node-ChildRef.Empty) ≡ node-ChildRef.Hash (get_or fs j (false, [])).1) × ((get_or fs j (false, [])).0 ≡ true → (raw : _) × ((get_or ks j node-ChildRef.Empty) ≡ node-ChildRef.Inline raw) × (raw.now ≡ frame (get_or fs j (false, [])))))) (sym same_kids)
      (λ j small. known.loop-i.invariant.2 fs enc j (omega (small, known.loop-i-test.is))))
+
+pub node-decode_node-returns-clause-nested {𝓁} : node-decode_node-returns-clause-nested-goal {𝓁}
+node-decode_node-returns-clause-nested known = λ children value is j small raw child.
+  let same : children ≡ known.loop-i.children = grind only (is) in
+  known.loop-i.invariant.3 j (omega (small, known.loop-i-test.is)) raw (ap (λ ks. get_or ks j node-ChildRef.Empty) (sym same) ∙ child)
 
 pub proof-verify_proof-returns-then-same_hash-clause-absent {𝓁} : proof-verify_proof-returns-then-same_hash-clause-absent-goal {𝓁}
 proof-verify_proof-returns-then-same_hash-clause-absent known = λ J root_is all is.

@@ -8,7 +8,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.rlp.specs use sequence, string
 use Rattle.rlp.specs as rlp
 from Rattle.trie.specs.Lookup use Framed, NodeItems, child_item, frame, frames
-from Rattle.trie.crate.proofs.Shapes use frames_drop, frames_next
+from Rattle.trie.specs.Lemmas.Shapes use frames_drop, frames_next
 from Rattle.trie.specs.Paths use hp, is_nibbles, starts
 from Rattle.trie.crate.proofs.Paths use starts_is
 from native.List use length-drop

@@ -3,7 +3,7 @@
 -- hash of one of those nodes and is not that node.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, [], cond, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, [], cond, eqb, false, leb, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_or
 from Rattle.trie.specs.Paths use common_prefix, hp, is_nibbles
 from Rattle.rlp.specs use sequence, string
@@ -100,3 +100,22 @@ NodeItems fs =
             × ((get_or fs 1 (false, [])).0 ≡ false → 0 < length (get_or fs 1 (false, [])).1)))))
   ⊎ ((length fs ≡ 17) × ((j : ℕ) → j < 16 → child_item (get_or fs j (false, [])) ≡ true)
      × ((get_or fs 16 (false, [])).0 ≡ false))
+
+-- Some byte string is not a node on the way along the key, and has the hash of one.
+abbrev pub Met : (H : List ℕ → List ℕ) (J : List Pair) (key : List ℕ) → Type 0
+Met H J key = (x : List ℕ) × Clash H J key x
+
+-- What a parent may store for a child: nothing, 32 bytes, or a list that is shorter.
+abbrev pub Tidy : List ℕ → Type 0
+Tidy r = (length r ≤ 32) × (0 < length r → length r < 32 → (y : List ℕ) × (r ≡ sequence y))
+
+-- Each of them is one.
+abbrev pub Tidies : List (List ℕ) → Type 0
+Tidies [] = ⊤
+Tidies (r ∷ rs) = Tidy r × Tidies rs
+
+-- The reference r is the one that the trie of J has on the way along the key, after `at` nibbles.
+abbrev pub Points : (H : List ℕ → List ℕ) (J : List Pair) (key : List ℕ) (at : ℕ) (r : List ℕ) → Type 0
+Points H J key at r =
+  (length r ≡ 0 → held key J ≡ []) × (length r ≡ 32 → Due H J key at r) × (0 < length r → length r < 32 → On H J key at r)
+    × (0 < at → 0 < length r → near key at J ≢ [])

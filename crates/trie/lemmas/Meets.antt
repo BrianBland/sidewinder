@@ -1,0 +1,521 @@
+-- What a reference to a node says of a trie. Whoever comes to a reference on the way along a key, and finds that it is the one that the
+-- trie has there, knows what the trie holds for the key, or has a byte string that clashes with a node on that way. They cite no goal.
+from Prim.Native.Nat use suc, zero
+from Rattle.rlp.specs use header, scalar, sequence, string
+use Rattle.rlp.specs as rlp
+from Rattle.rlp.specs.Lemmas.Decoding use payload-inside
+from Rattle.rlp.specs.Lemmas.Digits use length-scalar
+from Rattle.rlp.specs.Lemmas.Encoding use length-header, scalar-most
+from Rattle.rlp.specs.Lemmas.Frames use frame-some
+from Rattle.rlp.specs.Lemmas.Unique use frame-unique
+from Rattle.trie.specs.Lemmas.Prefix use near_zero, node_branch_cons, node_ext_cons, node_leaf
+from Rattle.trie.specs.Lemmas.Shapes use frames_append, shape_frames
+from Rattle.trie.specs.Lemmas.Trie use c_nil, shared_with_le
+from Rattle.trie.specs.Lemmas.Walk use
+    Onward, blank_unlisted, due_step, frames_branch, frames_ext, frames_leaf, listed, on_frames, on_good, read_branch, read_ext, read_leaf, shape_at, standing_listed, start_due, walk_frames
+from Rattle.trie.specs.Lookup use Clash, Due, Framed, Met, On, Points, Shape, Sized, Standing, Tidies, Tidy, frame, frames, held, nibble_keys, root_of
+from Rattle.trie.specs.Nodes use all_embedded, branch, embedded, extension, leaf, reference, stored_for
+from Rattle.trie.specs.Paths use common_prefix, hp, hp_odd, is_nibbles, pairs, starts
+from Rattle.trie.specs.Root use near, node
+from Rattle.trie.specs.Trie use Mem, Pair, n_of, shared_with, sixteen, trie_root, under, value_at
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, min, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, length-append, length-drop, length-take, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+frame_as : (f : Framed) → frame f ≡ rlp.frame f.0 f.1
+frame_as f = by f.0 refl
+  where
+    by : (t : Bool) → f.0 ≡ t → frame f ≡ rlp.frame f.0 f.1
+    by true is = grind (is)
+    by false is = grind (is)
+
+frame_long : (f : Framed) → length f.1 ≤ length (frame f)
+frame_long f = subst (λ x. length f.1 ≤ length x) (sym (frame_as f)) (payload-inside f.0 f.1)
+
+frame_more : (f : Framed) → 0 < length (frame f)
+frame_more f = subst (λ x. 0 < length x) (sym (frame_as f)) (frame-some f.0 f.1)
+
+-- A payload has one reading as items.
+pub frames_same : (fs gs : List Framed) → length (frames fs) < 2 ^ 64 → frames fs ≡ frames gs → fs ≡ gs
+frames_same [] [] small same = refl
+frames_same [] (g ∷ gs) small same = absurd (omega (ap length same, length-append (frame g) (frames gs), frame_more g))
+frames_same (f ∷ fs) [] small same = absurd (omega (ap length same, length-append (frame f) (frames fs), frame_more f))
+frames_same (f ∷ fs) (g ∷ gs) small same =
+  let one = length-append (frame f) (frames fs) in
+  let two = length-append (frame g) (frames gs) in
+  let turned : rlp.frame f.0 f.1 ++ frames fs ≡ rlp.frame g.0 g.1 ++ frames gs =
+    ap (λ x. x ++ frames fs) (sym (frame_as f)) ∙ (same ∙ ap (λ x. x ++ frames gs) (frame_as g)) in
+  let parts = frame-unique f.0 g.0 f.1 g.1 (frames fs) (frames gs) (omega (one, small, frame_long f)) (omega (two, ap length same, small, frame_long g)) turned in
+  let rest = frames_same fs gs (omega (one, small)) parts.2 in
+  grind only (parts.0, parts.1, rest)
+
+pub sequence_same : (a b : List ℕ) → length (sequence a) < 2 ^ 64 → sequence a ≡ sequence b → a ≡ b
+sequence_same a b small same =
+  (frame-unique true true a b [] [] (omega (small, payload-inside true a)) (omega (small, ap length same, payload-inside true b)) (ap (λ x. x ++ []) same)).1
+
+pub sequence_long : (x : List ℕ) → length x < 2 ^ 64 → length (sequence x) ≤ length x + 9
+sequence_long x small =
+  let cases : (length (header 192 (length x)) ≡ 1) ⊎ (length (header 192 (length x)) ≡ 1 + length (scalar (length x))) = grind in
+  let head = length-append (header 192 (length x)) x in
+  elim cases [ inl one ↦ omega (one, head) | inr more ↦ omega (more, head, scalar-most (length x) small) ]
+
+pub string_long : (x : List ℕ) → length x < 2 ^ 64 → length (string x) ≤ length x + 9
+string_long x small =
+  let ways : (string x ≡ x) ⊎ (string x ≡ header 128 (length x) ++ x) = grind in
+  let cases : (length (header 128 (length x)) ≡ 1) ⊎ (length (header 128 (length x)) ≡ 1 + length (scalar (length x))) = grind in
+  let head = length-append (header 128 (length x)) x in
+  elim ways [
+    inl same ↦ omega (ap length same)
+  | inr framed ↦ elim cases [ inl one ↦ omega (one, head, ap length framed) | inr more ↦ omega (more, head, ap length framed, scalar-most (length x) small) ]
+  ]
+
+pairs_long : (x : List ℕ) → length (pairs x) ≤ length x
+pairs_long [] = omega
+pairs_long (a ∷ []) = omega
+pairs_long (a ∷ b ∷ rest) = omega (pairs_long rest)
+
+pub hp_long : (x : List ℕ) (t : Bool) → length (hp x t) ≤ length x + 1
+hp_long [] t = grind
+hp_long (a ∷ rest) t =
+  let ways : (length (hp (a ∷ rest) t) ≡ suc (length (pairs (a ∷ rest)))) ⊎ (length (hp (a ∷ rest) t) ≡ suc (length (pairs rest))) = grind in
+  elim ways [ inl even ↦ omega (even, pairs_long (a ∷ rest)) | inr odd ↦ omega (odd, pairs_long rest) ]
+
+-- Bytes that a trie stands on have the items of its node, however they were put together.
+pub items_are : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (raw : List ℕ) (gs : List Framed) → On H J k at raw
+    → length raw < 2 ^ 64 → raw ≡ sequence (frames gs) → gs ≡ walk_frames H J k at
+items_are H J k at raw gs on small is =
+  let same = sequence_same (frames gs) (frames (walk_frames H J k at)) (omega (small, ap length is)) (sym is ∙ on_frames H J k at raw on) in
+  frames_same gs (walk_frames H J k at) (omega (small, ap length is, payload-inside true (frames gs))) same
+
+-- A stored reference as the item that its parent holds for it.
+pub item_of : (r : List ℕ) → Tidy r
+    → (f : Framed) × (frame f ≡ embedded r) × (length (embedded r) ≤ 33)
+      × ((H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) → Onward H J k at f → Points H J k at r)
+item_of r (short, shows) =
+  let cases : (length r ≡ 0) ⊎ ((length r ≡ 32) ⊎ ((0 < length r) × (length r < 32))) = omega short in
+  elim cases [
+    inl none ↦
+      let is : embedded r ≡ string [] = grind (none) in
+      ((false, []), sym is, omega (ap length is), λ H J k at on. ((λ _. on.0 refl refl), (λ full. absurd (omega (full, none))), (λ some. absurd (omega (some, none))), λ _ some. absurd (omega (some, none))))
+  | inr rest ↦ elim rest [
+      inl full ↦
+        let is : embedded r ≡ string r = grind (full) in
+        let long : string r ≡ header 128 (length r) ++ r = grind (full) in
+        let one : length (header 128 (length r)) ≡ 1 = grind (full) in
+        ((false, r), sym is, omega (ap length is, ap length long, length-append (header 128 (length r)) r, one, full),
+         λ H J k at on. ((λ none. absurd (omega (full, none))), (λ _. on.1 refl (omega full)), (λ some few. absurd (omega (few, full))), λ _. on.3))
+    | inr few ↦
+        let (y, is) = shows few.0 few.1 in
+        let same : embedded r ≡ r = grind (few.0, few.1) in
+        ((true, y), sym is ∙ sym same, omega (ap length same, few.1),
+         λ H J k at on. ((λ none. absurd (omega (few.0, none))), (λ full. absurd (omega (few.1, full))), (λ some low. subst (On H J k at) (sym is) (on.2 refl)), λ _ _. (on.2 refl).1))
+    ]
+  ]
+
+abbrev Follows : (cs : List (List ℕ)) (gs : List Framed) → Type 0
+Follows cs gs = (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at x : ℕ) → x < length cs → Onward H J k at (get_or gs x (false, []))
+  → Points H J k at (get_or cs x [])
+
+items_of : (cs : List (List ℕ)) → Tidies cs
+    → (gs : List Framed) × (length gs ≡ length cs) × (frames gs ≡ all_embedded cs) × (length (all_embedded cs) ≤ 33 * length cs) × Follows cs gs
+items_of [] tidy = ([], refl, refl, omega, λ H J k at x less. absurd (omega less))
+items_of (c ∷ cs) (one, rest) =
+  let (g, is, small, meets) = item_of c one in
+  let (gs, size, are, few, all) = items_of cs rest in
+  (g ∷ gs, omega size, ap (λ x. x ++ frames gs) is ∙ ap (λ x. embedded c ++ x) are, omega (length-append (embedded c) (all_embedded cs), small, few),
+   λ H J k at x less on. pick g gs meets all H J k at x less on)
+  where
+    pick : (g : Framed) (gs : List Framed)
+        → ((H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) → Onward H J k at g → Points H J k at c) → Follows cs gs → Follows (c ∷ cs) (g ∷ gs)
+    pick g gs meets all H J k at zero less on = meets H J k at on
+    pick g gs meets all H J k at (suc x) less on = all H J k at x (omega less) on
+
+front_item : (gs : List Framed) (f : Framed) (x : ℕ) → x < length gs → get_or (gs ++ (f ∷ [])) x (false, []) ≡ get_or gs x (false, [])
+front_item [] f x less = absurd (omega less)
+front_item (g ∷ gs) f zero less = refl
+front_item (g ∷ gs) f (suc x) less = front_item gs f x (omega less)
+
+back_item : (gs : List Framed) (f : Framed) (x : ℕ) → x ≡ length gs → get_or (gs ++ (f ∷ [])) x (false, []) ≡ f
+back_item [] f zero is = refl
+back_item [] f (suc x) is = absurd (omega is)
+back_item (g ∷ gs) f zero is = absurd (omega is)
+back_item (g ∷ gs) f (suc x) is = back_item gs f x (omega is)
+
+nib_small : (k : List ℕ) (i : ℕ) → is_nibbles k ≡ true → i < length k → get_or k i 16 < 16
+nib_small [] i ok inside = absurd (omega inside)
+nib_small (x ∷ k) zero ok inside = grind (ok)
+nib_small (x ∷ k) (suc i) ok inside = nib_small k i (grind only ok) (omega inside)
+
+-- A branch put together from sixteen references is the trie's: so is the reference on the way.
+pub settle_branch : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (cs : List (List ℕ)) → Sized H → nibble_keys J ≡ true
+    → is_nibbles k ≡ true → at < length k → length cs ≡ 16 → Tidies cs → On H J k at (branch (all_embedded cs) [])
+    → Points H J k (suc at) (get_or cs (get_or k at 16) [])
+settle_branch H J k at cs sized all nk inside many tidy on =
+  let (gs, size, are, few, follow) = items_of cs tidy in
+  let end : Framed = (false, []) in
+  let raw = branch (all_embedded cs) [] in
+  let whole : frames (gs ++ (end ∷ [])) ≡ all_embedded cs ++ string [] =
+    frames_append gs (end ∷ []) ∙ (ap (λ x. x ++ (string [] ++ [])) are ∙ ap (λ x. all_embedded cs ++ x) (append-nil (string []))) in
+  let blank : length (string []) ≡ 1 = refl in
+  let inner : length (all_embedded cs ++ string []) ≤ 529 = omega (length-append (all_embedded cs) (string []), few, many, blank) in
+  let short : length raw < 2 ^ 64 = omega (sequence_long (all_embedded cs ++ string []) (omega inner), inner) in
+  let same = items_are H J k at raw (gs ++ (end ∷ [])) on short (ap sequence (sym whole)) in
+  let count : length (walk_frames H J k at) ≡ 17 = ap length (sym same) ∙ omega (length-append gs (end ∷ []), size, many) in
+  let last : get_or (walk_frames H J k at) 16 (false, []) ≡ (false, []) = ap (λ l. get_or l 16 (false, [])) (sym same) ∙ back_item gs end 16 (omega (size, many)) in
+  let x = get_or k at 16 in
+  let low = nib_small k at nk inside in
+  let next = (read_branch H J k at raw on all sized nk [] count last).1 inside in
+  follow H J k (suc at) x (omega (low, many))
+    (subst (Onward H J k (suc at)) (ap (λ l. get_or l x (false, [])) (sym same) ∙ front_item gs end x (omega (low, size, many))) next)
+
+-- An extension put together from a path and a reference is the trie's.
+pub settle_ext : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (path r : List ℕ) → Sized H → nibble_keys J ≡ true
+    → is_nibbles path ≡ true → length path ≤ 64 → Tidy r → On H J k at (extension path (embedded r))
+    → (starts (drop at k) path ≡ false → held k J ≡ [])
+      × (starts (drop at k) path ≡ true → (at + length path ≤ length k) × Points H J k (at + length path) r)
+settle_ext H J k at path r sized all np short tidy on =
+  let (g, is, small, meets) = item_of r tidy in
+  let head : Framed = (false, hp path false) in
+  let raw = extension path (embedded r) in
+  let whole : frames (head ∷ g ∷ []) ≡ string (hp path false) ++ embedded r = ap (λ x. string (hp path false) ++ x) (append-nil (frame g) ∙ is) in
+  let packed : length (string (hp path false)) ≤ 74 = omega (string_long (hp path false) (omega (hp_long path false, short)), hp_long path false, short) in
+  let inner : length (string (hp path false) ++ embedded r) ≤ 107 = omega (length-append (string (hp path false)) (embedded r), packed, small) in
+  let fits : length raw < 2 ^ 64 = omega (sequence_long (string (hp path false) ++ embedded r) (omega inner), inner) in
+  let same = items_are H J k at raw (head ∷ g ∷ []) on fits (ap sequence (sym whole)) in
+  let read = read_ext H J k at raw on all sized path np (ap length (sym same)) (ap (λ l. get_or l 0 (false, [])) (sym same)) in
+  (read.0, λ follows. let (inside, next) = read.1 follows in
+    (inside, meets H J k (at + length path) (subst (Onward H J k (at + length path)) (ap (λ l. get_or l 1 (false, [])) (sym same)) next)))
+
+-- The bytes c of a list, whose reference is the one that the trie has: the trie stands on them.
+pub points_hash : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (h x y : List ℕ) → Points H J k at h → length h ≡ 32 → H x ≡ h
+    → x ≡ sequence y → Met H J k ⊎ On H J k at x
+points_hash H J k at h x y points full is shown =
+  elim (standing_listed {F = Clash H J k x} H J k at x y (due_step H J k at h x (points.1 full) is) shown) [ inl clash ↦ inl (x, clash) | inr on ↦ inr on ]
+
+pub points_node : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (x y : List ℕ) → Sized H → Points H J k at (stored_for H x)
+    → x ≡ sequence y → Met H J k ⊎ On H J k at x
+points_node H J k at x y sized points shown =
+  let some : 0 < length x = subst (λ l. 0 < length l) (sym shown) (frame-some true y) in
+  let cases : (length x < 32) ⊎ (32 ≤ length x) = omega in
+  elim cases [
+    inl few ↦
+      let is : stored_for H x ≡ x = grind (few) in
+      inr ((subst (Points H J k at) is points).2 some few)
+  | inr many ↦
+      let is : stored_for H x ≡ H x = grind (many) in
+      points_hash H J k at (H x) x y (subst (Points H J k at) is points) (sized x) refl shown
+  ]
+
+pub stored_tidy : (H : List ℕ → List ℕ) (x y : List ℕ) → Sized H → x ≡ sequence y → Tidy (stored_for H x)
+stored_tidy H x y sized shown =
+  let cases : (length x < 32) ⊎ (32 ≤ length x) = omega in
+  elim cases [
+    inl few ↦ (let is : stored_for H x ≡ x = grind (few) in subst Tidy (sym is) (omega few, λ _ _. (y, shown)))
+  | inr many ↦ (let is : stored_for H x ≡ H x = grind (many) in subst Tidy (sym is) (omega (sized x), λ _ low. absurd (omega (low, sized x))))
+  ]
+
+-- Two tries with one reference.
+
+-- Keys and values that fit into memory.
+abbrev pub Brief : List Pair → Type 0
+Brief [] = ⊤
+Brief (pair ∷ M) = (length pair.0 ≤ 64) × (length pair.1 < 2 ^ 63) × Brief M
+
+near_brief : (k : List ℕ) (d : ℕ) (M : List Pair) → Brief M → Brief (near k d M)
+near_brief k d [] brief = tt
+near_brief k d (pair ∷ M) brief = by (near_brief k d M brief.2) (leb d (common_prefix k pair.0)) refl
+  where
+    by : Brief (near k d M) → (t : Bool) → leb d (common_prefix k pair.0) ≡ t → Brief (near k d (pair ∷ M))
+    by rest true is = subst Brief (sym (let same : near k d (pair ∷ M) ≡ pair ∷ near k d M = grind only is in same)) (brief.0, brief.1, rest)
+    by rest false is = subst Brief (sym (let same : near k d (pair ∷ M) ≡ near k d M = grind only is in same)) rest
+
+value_brief : (i : ℕ) (M : List Pair) → Brief M → length (value_at i M) < 2 ^ 63
+value_brief i [] brief = omega
+value_brief i (pair ∷ M) brief =
+  let ways : (value_at i (pair ∷ M) ≡ pair.1) ⊎ (value_at i (pair ∷ M) ≡ value_at i M) = grind in
+  elim ways [ inl here ↦ omega (ap length here, brief.1) | inr later ↦ omega (ap length later, value_brief i M brief.2) ]
+
+reference_long : (H : List ℕ → List ℕ) (x : List ℕ) → Sized H → length (reference H x) ≤ 41
+reference_long H x sized =
+  let ways : ((reference H x ≡ x) × (length x < 32)) ⊎ (reference H x ≡ string (H x)) = grind in
+  elim ways [ inl few ↦ omega (ap length few.0, few.1) | inr many ↦ omega (ap length many, string_long (H x) (omega (sized x)), sized x) ]
+
+n_of_long : (H : List ℕ → List ℕ) (M : List Pair) (x : List ℕ) → Sized H → length (n_of H M x) ≤ 41
+n_of_long H [] x sized = grind
+n_of_long H (p ∷ M) x sized = reference_long H x sized
+
+put : (a b : List ℕ) (n : ℕ) → length a ≤ n → length b ≤ 41 → length (a ++ b) ≤ n + 41
+put a b n some one = omega (length-append a b, some, one)
+
+sixteen_long : (u : ℕ → List ℕ) → ((x : ℕ) → length (u x) ≤ 41) → length (sixteen u) ≤ 656
+sixteen_long u each = put _ (u 15) 615 (put _ (u 14) 574 (put _ (u 13) 533 (put _ (u 12) 492 (put _ (u 11) 451 (put _ (u 10) 410 (put _ (u 9) 369 (put
+  _ (u 8) 328 (put _ (u 7) 287 (put _ (u 6) 246 (put _ (u 5) 205 (put _ (u 4) 164 (put _ (u 3) 123 (put _ (u 2) 82 (put _ (u 1) 41 (omega (each 0))
+  (each 1)) (each 2)) (each 3)) (each 4)) (each 5)) (each 6)) (each 7)) (each 8)) (each 9)) (each 10)) (each 11)) (each 12)) (each 13)) (each 14))
+  (each 15)
+
+two_long : (a b : List ℕ) (n : ℕ) → length a ≤ 1000 → length b ≤ n → n < 2 ^ 63 + 100 → length (sequence (a ++ b)) < 2 ^ 64
+two_long a b n one two fits = omega (sequence_long (a ++ b) (omega (length-append a b, one, two, fits)), length-append a b, one, two, fits)
+
+path_long : (x : List ℕ) (t : Bool) → length x ≤ 64 → length (string (hp x t)) ≤ 1000
+path_long x t short = omega (string_long (hp x t) (omega (hp_long x t, short)), hp_long x t, short)
+
+-- Every node of such a trie fits into memory as well.
+pub node_brief : (H : List ℕ → List ℕ) (M : List Pair) (i : ℕ) → Sized H → Brief M → length (node H M i) < 2 ^ 64
+node_brief H [] i sized brief = omega (ap length (c_nil H 2 i))
+node_brief H (p ∷ []) i sized brief =
+  subst (λ x. length x < 2 ^ 64) (sym (node_leaf H p.0 p.1 i))
+    (two_long (string (hp (drop i p.0) true)) (string p.1) (length p.1 + 9) (path_long (drop i p.0) true (omega (length-drop i p.0, brief.0)))
+      (string_long p.1 (omega brief.1)) (omega brief.1))
+node_brief H (p ∷ q ∷ rest) i sized brief =
+  let M : List Pair = p ∷ q ∷ rest in
+  let s = shared_with p.0 (q ∷ rest) in
+  let cases : (i < s) ⊎ (s ≤ i) = omega in
+  elim cases [
+    inl low ↦
+      let path = take (s - i) (drop i p.0) in
+      subst (λ x. length x < 2 ^ 64) (sym (node_ext_cons H p q rest i low))
+        (two_long (string (hp path false)) (reference H (node H M s)) 41 (path_long path false (omega (length-take (s - i) (drop i p.0), length-drop i p.0, brief.0)))
+          (reference_long H (node H M s) sized) omega)
+  | inr high ↦
+      let u = λ (x : ℕ). n_of H (under i x M) (node H (under i x M) (suc i)) in
+      let value = value_brief i M brief in
+      subst (λ x. length x < 2 ^ 64) (sym (node_branch_cons H p q rest i high))
+        (two_long (sixteen u) (string (value_at i M)) (length (value_at i M) + 9) (omega (sixteen_long u (λ x. n_of_long H (under i x M) (node H (under i x M) (suc i)) sized)))
+          (string_long (value_at i M) (omega value)) (omega value))
+  ]
+
+list_same : (a b : List ℕ) → (a ≡ b) ⊎ (a ≢ b)
+list_same [] [] = inl refl
+list_same [] (y ∷ ys) = inr (λ same. absurd (grind only same))
+list_same (x ∷ xs) [] = inr (λ same. absurd (grind only same))
+list_same (x ∷ xs) (y ∷ ys) =
+  let head : (x ≡ y) ⊎ (x ≢ y) = omega in
+  elim head [
+    inl h ↦ elim (list_same xs ys) [ inl t ↦ inl (grind only (h, t)) | inr t ↦ inr (λ same. t (grind only same)) ]
+  | inr h ↦ inr (λ same. h (grind only same))
+  ]
+
+-- The path of an extension of the trie is not empty.
+ext_some : (H : List ℕ → List ℕ) (M : List Pair) (at : ℕ) → (shape_at H M at).0 ≡ 1 → 0 < length (shape_at H M at).1
+ext_some H [] at kind = absurd (omega kind)
+ext_some H (p ∷ []) at kind = absurd (omega kind)
+ext_some H (p ∷ q ∷ rest) at kind =
+  let s = shared_with p.0 (q ∷ rest) in
+  let cases : (at < s) ⊎ (s ≤ at) = omega in
+  elim cases [
+    inl low ↦
+      let path : (shape_at H (p ∷ q ∷ rest) at).1 ≡ take (s - at) (drop at p.0) = grind (low) in
+      omega (ap length path, length-take (s - at) (drop at p.0), length-drop at p.0, shared_with_le p.0 (q ∷ rest), low)
+  | inr high ↦ absurd (grind (high, kind))
+  ]
+
+on_list : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (raw : List ℕ) → On H J k at raw → (y : List ℕ) × (raw ≡ sequence y)
+on_list H J k at raw on = (frames (walk_frames H J k at), on_frames H J k at raw on)
+
+abbrev Agrees : (H : List ℕ → List ℕ) (M J : List Pair) (k : List ℕ) → Type 0
+Agrees H M J k = Met H J k ⊎ (held k J ≡ held k M)
+
+-- Both tries come to the same item: one step further they stand on the same bytes, or on bytes that clash.
+both_onward : (H : List ℕ → List ℕ) (M J : List Pair) (k : List ℕ) (at : ℕ) (c : Framed) → Sized H → Brief M
+    → ((raw : List ℕ) → length raw < 2 ^ 64 → On H M k at raw → On H J k at raw → Agrees H M J k)
+    → Onward H M k at c → Onward H J k at c → Agrees H M J k
+both_onward H M J k at c sized brief deeper one two =
+  let kind : (c.0 ≡ false) ⊎ (c.0 ≡ true) = grind in
+  let size : (length c.1 ≡ 0) ⊎ (0 < length c.1) = omega in
+  let fits = λ (raw : List ℕ) (on : On H M k at raw). subst (λ x. length x < 2 ^ 64) (sym on.0) (node_brief H (near k at M) at sized (near_brief k at M brief)) in
+  elim kind [
+    inr nested ↦ deeper (frame c) (fits (frame c) (one.2 nested)) (one.2 nested) (two.2 nested)
+  | inl plain ↦ elim size [
+      inl none ↦ inr (two.0 plain none ∙ sym (one.0 plain none))
+    | inr some ↦
+        let (x, x-is, x-on) = one.1 plain some in
+        let (y, y-is, y-on) = two.1 plain some in
+        elim (list_same x y) [
+          inr differ ↦ inl (x, (at, y, y-on, differ, sym x-is ∙ y-is))
+        | inl same ↦ elim x-on [
+            inl blank ↦ elim y-on [
+              inl other ↦ inr (ap (held k) (other.0 ∙ sym blank.0))
+            | inr on ↦ (let (z, is) = on_list H J k at y on in absurd (blank_unlisted z (sym blank.1 ∙ (same ∙ is))))
+            ]
+          | inr mine ↦ elim y-on [
+              inl other ↦ (let (z, is) = on_list H M k at x mine in absurd (blank_unlisted z (sym other.1 ∙ (sym same ∙ is))))
+            | inr on ↦ deeper x (fits x mine) mine (subst (On H J k at) (sym same) on)
+            ]
+          ]
+        ]
+    ]
+  ]
+
+abbrev Deeper : (H : List ℕ → List ℕ) (M J : List Pair) (k : List ℕ) (at : ℕ) → Type 0
+Deeper H M J k at = (next : ℕ) (raw : List ℕ) → at < next → next ≤ length k → length raw < 2 ^ 64 → On H M k next raw → On H J k next raw → Agrees H M J k
+
+sixteen_items : (sh : Shape) → 2 ≤ sh.0 → length sh.3 ≡ 16 → length (shape_frames sh) ≡ 17
+sixteen_items sh many size =
+  let is : shape_frames sh ≡ sh.3 ++ ((false, sh.2) ∷ []) = grind (many) in
+  ap length is ∙ omega (length-append sh.3 ((false, sh.2) ∷ []), size)
+
+both_step : (H : List ℕ → List ℕ) (M J : List Pair) (k : List ℕ) (at : ℕ) (raw : List ℕ) → Deeper H M J k at → Sized H → Brief M
+    → nibble_keys M ≡ true → nibble_keys J ≡ true → is_nibbles k ≡ true → length raw < 2 ^ 64 → On H M k at raw → On H J k at raw → Agrees H M J k
+both_step H M J k at raw deep sized brief nm nj nk small one two =
+  let sh = shape_at H (near k at M) at in
+  let fs = walk_frames H M k at in
+  let same : fs ≡ walk_frames H J k at = items_are H J k at raw fs two small (on_frames H M k at raw one) in
+  let good = on_good H M k at nm in
+  let kinds : (sh.0 ≡ 0) ⊎ ((sh.0 ≡ 1) ⊎ (2 ≤ sh.0)) = omega in
+  elim kinds [
+    inl none ↦
+      let is : fs ≡ (false, hp sh.1 true) ∷ (false, sh.2) ∷ [] = grind (none) in
+      let turned = sym same ∙ is in
+      let mine = read_leaf H M k at raw one nm sh.1 sh.2 good.0 (ap length is) (ap (λ l. get_or l 0 (false, [])) is) (ap (λ l. get_or l 1 (false, [])) is) in
+      let theirs = read_leaf H J k at raw two nj sh.1 sh.2 good.0 (ap length turned) (ap (λ l. get_or l 0 (false, [])) turned) (ap (λ l. get_or l 1 (false, [])) turned) in
+      elim (list_same sh.1 (drop at k)) [
+        inl here ↦ inr (theirs.0 here ∙ sym (mine.0 here))
+      | inr other ↦ inr (theirs.1 other ∙ sym (mine.1 other))
+      ]
+  | inr more ↦ elim more [
+      inl ext ↦
+        let item = get_or sh.3 0 (false, []) in
+        let is : fs ≡ (false, hp sh.1 false) ∷ item ∷ [] = grind (ext) in
+        let turned = sym same ∙ is in
+        let mine = read_ext H M k at raw one nm sized sh.1 good.0 (ap length is) (ap (λ l. get_or l 0 (false, [])) is) in
+        let theirs = read_ext H J k at raw two nj sized sh.1 good.0 (ap length turned) (ap (λ l. get_or l 0 (false, [])) turned) in
+        let ways : (starts (drop at k) sh.1 ≡ false) ⊎ (starts (drop at k) sh.1 ≡ true) = grind in
+        elim ways [
+          inl off ↦ inr (theirs.0 off ∙ sym (mine.0 off))
+        | inr follows ↦
+            let further = ext_some H (near k at M) at ext in
+            let a = mine.1 follows in
+            let b = theirs.1 follows in
+            let next = at + length sh.1 in
+            onward next (omega further) a.0 (get_or fs 1 (false, [])) a.1 (subst (Onward H J k next) (ap (λ l. get_or l 1 (false, [])) (sym same)) b.1)
+        ]
+    | inr many ↦
+        let parts = frames_branch sh good.1 (sixteen_items sh many (good.1 many)) in
+        let mine = read_branch H M k at raw one nm sized nk sh.2 (sixteen_items sh many (good.1 many)) parts.1 in
+        let theirs = read_branch H J k at raw two nj sized nk sh.2 (ap length (sym same) ∙ sixteen_items sh many (good.1 many)) (ap (λ l. get_or l 16 (false, [])) (sym same) ∙ parts.1) in
+        let ways : (at ≡ length k) ⊎ (at < length k) = omega (one.2) in
+        elim ways [
+          inl end ↦ inr (theirs.0 end ∙ sym (mine.0 end))
+        | inr inside ↦
+            let x = get_or k at 16 in
+            onward (suc at) omega (omega inside) (get_or fs x (false, [])) (mine.1 inside)
+              (subst (Onward H J k (suc at)) (ap (λ l. get_or l x (false, [])) (sym same)) (theirs.1 inside))
+        ]
+    ]
+  ]
+  where
+    onward : (next : ℕ) → at < next → next ≤ length k → (c : Framed) → Onward H M k next c → Onward H J k next c → Agrees H M J k
+    onward next further inside c a b = both_onward H M J k next c sized brief (λ raw fits on other. deep next raw further inside fits on other) a b
+
+-- Two tries that stand on the same bytes on the way along a key hold the same for it.
+pub both_on : (n : ℕ) (H : List ℕ → List ℕ) (M J : List Pair) (k : List ℕ) (at : ℕ) (raw : List ℕ) → length k ≤ at + n → Sized H → Brief M
+    → nibble_keys M ≡ true → nibble_keys J ≡ true → is_nibbles k ≡ true → length raw < 2 ^ 64 → On H M k at raw → On H J k at raw → Agrees H M J k
+both_on zero H M J k at raw room sized brief nm nj nk small one two =
+  both_step H M J k at raw (λ next x further inside _ _ _. absurd (omega (room, further, inside))) sized brief nm nj nk small one two
+both_on (suc n) H M J k at raw room sized brief nm nj nk small one two =
+  both_step H M J k at raw (λ next x further inside fits on other. both_on n H M J k next x (omega (room, further)) sized brief nm nj nk fits on other)
+    sized brief nm nj nk small one two
+
+-- A trie that has the reference of another one on the way along a key holds the same for it.
+pub meets : (H : List ℕ → List ℕ) (M J : List Pair) (k : List ℕ) (at : ℕ) → Sized H → Brief M → nibble_keys M ≡ true → nibble_keys J ≡ true
+    → is_nibbles k ≡ true → at ≤ length k → near k at M ≡ M → (M ≢ []) → Points H J k at (stored_for H (node H M at)) → Agrees H M J k
+meets H M J k at sized brief nm nj nk inside whole some points =
+  let raw = node H M at in
+  let mine : On H M k at raw = (ap (λ L. node H L at) (sym whole), subst (λ L. L ≢ []) (sym whole) some, inside) in
+  let (y, is) = on_list H M k at raw mine in
+  elim (points_node H J k at raw y sized points is) [
+    inl met ↦ inl met
+  | inr on ↦ both_on (length k) H M J k at raw omega sized brief nm nj nk (node_brief H M at sized brief) mine on
+  ]
+
+-- Two tries with one root hold the same for a key.
+pub meets_root : (H : List ℕ → List ℕ) (M J : List Pair) (k root : List ℕ) → Sized H → Brief M → nibble_keys M ≡ true → nibble_keys J ≡ true
+    → is_nibbles k ≡ true → (M ≢ []) → root ≡ trie_root H M → root ≡ root_of H J → Agrees H M J k
+meets_root H M J k root sized brief nm nj nk some one two =
+  let raw = node H M 0 in
+  let whole = near_zero k M in
+  let mine : On H M k 0 raw = (ap (λ L. node H L 0) (sym whole), subst (λ L. L ≢ []) (sym whole) some, omega) in
+  let (y, is) = on_list H M k 0 raw mine in
+  elim (standing_listed {F = Clash H J k raw} H J k 0 raw y (due_step H J k 0 root raw (start_due H J k root two) (sym one)) is) [
+    inl clash ↦ inl (raw, clash)
+  | inr on ↦ both_on (length k) H M J k 0 raw omega sized brief nm nj nk (node_brief H M 0 sized brief) mine on
+  ]
+
+-- Where some pair shares so many nibbles with the key, here is one.
+pub near_row : (k : List ℕ) (d : ℕ) (J : List Pair) → near k d J ≢ [] → (I : Pair) × Mem I J × (d ≤ common_prefix k I.0)
+near_row k d [] some = absurd (some refl)
+near_row k d (pair ∷ J) some = by (near_row k d J) (leb d (common_prefix k pair.0)) refl
+  where
+    by : (near k d J ≢ [] → (I : Pair) × Mem I J × (d ≤ common_prefix k I.0)) → (t : Bool) → leb d (common_prefix k pair.0) ≡ t
+        → (I : Pair) × Mem I (pair ∷ J) × (d ≤ common_prefix k I.0)
+    by later true is = (pair, inl refl, grind (is))
+    by later false is =
+      let same : near k d (pair ∷ J) ≡ near k d J = grind only is in
+      let (I, there, low) = later (λ none. some (same ∙ none)) in
+      (I, inr there, low)
+
+starts_take : (xs : List ℕ) (n : ℕ) → starts xs (take n xs) ≡ true
+starts_take [] zero = refl
+starts_take [] (suc n) = refl
+starts_take (x ∷ xs) zero = refl
+starts_take (x ∷ xs) (suc n) = grind (starts_take xs n)
+
+pub starts_self : (xs : List ℕ) → starts xs xs ≡ true
+starts_self [] = refl
+starts_self (x ∷ xs) = grind (starts_self xs)
+
+path_first : (H : List ℕ → List ℕ) (M : List Pair) (at : ℕ) → M ≢ [] → (shape_at H M at).0 < 2
+    → (I : Pair) × Mem I M × (starts (drop at I.0) (shape_at H M at).1 ≡ true)
+path_first H [] at some kind = absurd (some refl)
+path_first H (p ∷ []) at some kind = (p, inl refl, starts_self (drop at p.0))
+path_first H (p ∷ q ∷ rest) at some kind =
+  let s = shared_with p.0 (q ∷ rest) in
+  let cases : (at < s) ⊎ (s ≤ at) = omega in
+  elim cases [
+    inl low ↦
+      let path : (shape_at H (p ∷ q ∷ rest) at).1 ≡ take (s - at) (drop at p.0) = grind (low) in
+      (p, inl refl, subst (λ x. starts (drop at p.0) x ≡ true) (sym path) (starts_take (drop at p.0) (s - at)))
+  | inr high ↦ absurd (grind (high, kind))
+  ]
+
+near_mem : (k : List ℕ) (d : ℕ) (J : List Pair) (I : Pair) → Mem I (near k d J) → Mem I J × (d ≤ common_prefix k I.0)
+near_mem k d [] I there = absurd there
+near_mem k d (pair ∷ J) I there = by (near_mem k d J I) (leb d (common_prefix k pair.0)) refl
+  where
+    by : (Mem I (near k d J) → Mem I J × (d ≤ common_prefix k I.0)) → (t : Bool) → leb d (common_prefix k pair.0) ≡ t
+        → Mem I (pair ∷ J) × (d ≤ common_prefix k I.0)
+    by later true is =
+      let same : near k d (pair ∷ J) ≡ pair ∷ near k d J = grind only is in
+      elim (subst (Mem I) same there) [
+        inl here ↦ (inl here, subst (λ x. d ≤ common_prefix k x.0) (sym here) (grind (is)))
+      | inr rest ↦ (let (a, b) = later rest in (inr a, b))
+      ]
+    by later false is =
+      let same : near k d (pair ∷ J) ≡ near k d J = grind only is in
+      let (a, b) = later (subst (Mem I) same there) in (inr a, b)
+
+-- A leaf or an extension on the way: some key of the trie goes along its path.
+pub path_row : (H : List ℕ → List ℕ) (J : List Pair) (k : List ℕ) (at : ℕ) (raw : List ℕ) → On H J k at raw → nibble_keys J ≡ true
+    → (path : List ℕ) (t : Bool) → is_nibbles path ≡ true → length (walk_frames H J k at) ≡ 2
+    → get_or (walk_frames H J k at) 0 (false, []) ≡ (false, hp path t)
+    → (I : Pair) × Mem I J × (at ≤ common_prefix k I.0) × (starts (drop at I.0) path ≡ true)
+path_row H J k at raw on all path t np two first =
+  let sh = shape_at H (near k at J) at in
+  let good = on_good H J k at all in
+  let found : (sh.0 < 2) × (sh.1 ≡ path) = by t first in
+  let (I, there, follows) = path_first H (near k at J) at on.1 found.0 in
+  let (mem, low) = near_mem k at J I there in
+  (I, mem, low, subst (λ x. starts (drop at I.0) x ≡ true) found.1 follows)
+  where
+    by : (t : Bool) → get_or (walk_frames H J k at) 0 (false, []) ≡ (false, hp path t) → ((shape_at H (near k at J) at).0 < 2) × ((shape_at H (near k at J) at).1 ≡ path)
+    by true first =
+      let good = on_good H J k at all in
+      let parts = frames_leaf (shape_at H (near k at J) at) path good.0 good.1 np two first in
+      (omega (parts.0), parts.1)
+    by false first =
+      let good = on_good H J k at all in
+      let parts = frames_ext (shape_at H (near k at J) at) path good.0 good.1 np two first in
+      (omega (parts.0), parts.1)

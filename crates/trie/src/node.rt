@@ -126,7 +126,11 @@ pub enum ChildRef<'a> {
 
 impl<'a> ChildRef<'a> {
     #[total]
-    pub fn to_node_ref(&self) -> NodeRef {
+    pub fn to_node_ref(&self) -> NodeRef
+        ensures empty { self.now ≡ types.node-ChildRef.Empty → result ≡ [] }
+        ensures hash { (hash : _) → self.now ≡ types.node-ChildRef.Hash hash → result ≡ hash }
+        ensures inline { (raw : _) → self.now ≡ types.node-ChildRef.Inline raw → result ≡ specs.stored_for specs.keccak raw.now }
+    {
         match self {
             ChildRef::Empty => NodeRef::empty(),
             ChildRef::Hash(hash) => NodeRef::hash(hash),
@@ -254,6 +258,9 @@ fn decode_child<'a>(item: &rlp::Rlp<'a>) -> Result<ChildRef<'a>, Error>
         item.now.list ≡ true → (child : _) → result ≡ Ok child
         → (raw : _) × (child ≡ types.node-ChildRef.Inline raw) × (raw.now ≡ specs.rlp.encoded item.now)
     }
+    ensures listed {
+        (raw : _) → result ≡ Ok (types.node-ChildRef.Inline raw) → (y : List ℕ) × (raw.now ≡ specs.rlp.sequence y)
+    }
     ensures takes {
         specs.child_item (item.now.list, item.now.payload) ≡ true → (child : _) × (result ≡ Ok child)
     }
@@ -318,6 +325,11 @@ pub fn decode_node<'a>(encoded: &'a [u8]) -> Result<Node<'a>, Error>
                × ((get_or fs j (false, [])).0 ≡ true
                   → (raw : _) × (get_or children j types.node-ChildRef.Empty ≡ types.node-ChildRef.Inline raw)
                     × (raw.now ≡ specs.frame (get_or fs j (false, [])))))
+    }
+    ensures nested {
+        (children : _) (value : _) → result ≡ Ok (types.node-Node.Branch children value)
+        → (j : ℕ) → j < 16 → (raw : _) → get_or children j types.node-ChildRef.Empty ≡ types.node-ChildRef.Inline raw
+        → (y : List ℕ) × (raw.now ≡ specs.rlp.sequence y)
     }
     ensures complete {
         (fs : List specs.Framed) → encoded.now ≡ specs.rlp.sequence (specs.frames fs) → specs.NodeItems fs
