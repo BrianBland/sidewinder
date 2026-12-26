@@ -3130,10 +3130,10 @@ fn prefetched_ranges_scan_without_blocking_misses() {
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     store.account_hashed(&holder_key).unwrap();
     store.reset_stats();
+    assert_eq!(store.prefetch_range(Some(&holder_key), &start, Some(&end), 2).unwrap(), 2);
     let accounts_issued = store.prefetch_range(None, &start, Some(&end), 1000).unwrap();
     let slots_issued = store.prefetch_range(Some(&holder_key), &start, Some(&end), 1000).unwrap();
     assert!(accounts_issued > 0 && slots_issued > 0);
-    assert_eq!(store.prefetch_range(Some(&holder_key), &start, Some(&end), 2).unwrap(), 2);
     while store.prefetch_poll(true).unwrap() > 0 {}
     let mut accounts = 0usize;
     store.scan_accounts(&start, Some(&end), |_, _| {
