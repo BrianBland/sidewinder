@@ -1,0 +1,205 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.snap.specs.Leaves use Begun, Climb, Filled, Formed, Rising, cut, last_end, values
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves
+from RattleGenerated.Prelude use List, Some, [], cond, drop, eqb, inl, inr, length, min, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop-append_of_le, drop-take, drop_left, get_elem?, get_or, length-append, length-drop, length-take, take-append_of_le, take-take, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+no-bytes : (value : List ℕ) → length value ≡ 0 → value ≡ []
+no-bytes [] none = refl
+no-bytes (x ∷ rest) none = absurd (omega none)
+
+pub last-high : (from : ℕ) (ends : List ℕ) (most : ℕ) → Rising from ends most → (from ≤ last_end from ends) × (last_end from ends ≤ most)
+last-high from [] most up = (omega, up)
+last-high from (e ∷ ends) most (first, up) = let (a, b) = last-high e ends most up in (omega (a, first), b)
+
+pub rising-most : (from : ℕ) (ends : List ℕ) (most more : ℕ) → most ≤ more → Rising from ends most → Rising from ends more
+rising-most from [] most more le up = omega (up, le)
+rising-most from (e ∷ ends) most more le (first, up) = (first, rising-most e ends most more le up)
+
+pub rising-snoc : (from : ℕ) (ends : List ℕ) (most e more : ℕ) → Rising from ends most → most ≤ e → e ≤ more → Rising from (ends ++ [ e ]) more
+rising-snoc from [] most e more up le less = (omega (up, le), less)
+rising-snoc from (x ∷ ends) most e more (first, up) le less = (first, rising-snoc x ends most e more up le less)
+
+pub last-snoc : (from : ℕ) (ends : List ℕ) (e : ℕ) → last_end from (ends ++ [ e ]) ≡ e
+last-snoc from [] e = refl
+last-snoc from (x ∷ ends) e = last-snoc x ends e
+
+pub cut-length : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) → length (cut bytes from ends) ≡ length ends
+cut-length bytes from [] = refl
+cut-length bytes from (e ∷ ends) = ap suc (cut-length bytes e ends)
+
+-- What lies behind the last end does not matter.
+pub cut-grown : (bytes more : List ℕ) (from : ℕ) (ends : List ℕ) → Rising from ends (length bytes) → cut (bytes ++ more) from ends ≡ cut bytes from ends
+cut-grown bytes more from [] up = refl
+cut-grown bytes more from (e ∷ ends) (first, up) =
+    let high = last-high e ends (length bytes) up in
+    let one : take (e - from) (drop from (bytes ++ more)) ≡ take (e - from) (drop from bytes) =
+        ap (take (e - from)) (drop-append_of_le from bytes more (omega (first, high)))
+        ∙ take-append_of_le (e - from) (drop from bytes) more (omega (first, high, length-drop from bytes)) in
+    ap (λ h. h ∷ cut (bytes ++ more) e ends) one ∙ ap (λ t. take (e - from) (drop from bytes) ∷ t) (cut-grown bytes more e ends up)
+
+pub cut-snoc : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) (e : ℕ)
+    → cut bytes from (ends ++ [ e ]) ≡ cut bytes from ends ++ [ take (e - last_end from ends) (drop (last_end from ends) bytes) ]
+cut-snoc bytes from [] e = refl
+cut-snoc bytes from (x ∷ ends) e = ap (λ t. take (x - from) (drop from bytes) ∷ t) (cut-snoc bytes x ends e)
+
+pub cut-take : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) (n : ℕ) → cut bytes from (take n ends) ≡ take n (cut bytes from ends)
+cut-take bytes from [] zero = refl
+cut-take bytes from [] (suc n) = refl
+cut-take bytes from (e ∷ ends) zero = refl
+cut-take bytes from (e ∷ ends) (suc n) = ap (λ t. take (e - from) (drop from bytes) ∷ t) (cut-take bytes e ends n)
+
+pub rising-take : (from : ℕ) (ends : List ℕ) (most n : ℕ) → Rising from ends most → Rising from (take n ends) most
+rising-take from [] most zero up = up
+rising-take from [] most (suc n) up = up
+rising-take from (e ∷ ends) most zero (first, up) = omega (first, last-high e ends most up)
+rising-take from (e ∷ ends) most (suc n) (first, up) = (first, rising-take e ends most n up)
+
+pub rising-own : (from : ℕ) (ends : List ℕ) (most : ℕ) → Rising from ends most → Rising from ends (last_end from ends)
+rising-own from [] most up = omega
+rising-own from (e ∷ ends) most (first, up) = (first, rising-own e ends most up)
+
+pub cut-short : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) (most : ℕ) → Rising from ends most → cut (take most bytes) from ends ≡ cut bytes from ends
+cut-short bytes from [] most up = refl
+cut-short bytes from (e ∷ ends) most (first, up) =
+    let high = last-high e ends most up in
+    let one : take (e - from) (drop from (take most bytes)) ≡ take (e - from) (drop from bytes) =
+        ap (take (e - from)) (drop-take from most bytes) ∙ (take-take (e - from) (most - from) (drop from bytes)
+          ∙ (let less : min (e - from) (most - from) ≡ e - from = omega (first, high) in ap (λ n. take n (drop from bytes)) less)) in
+    ap (λ h. h ∷ cut (take most bytes) e ends) one ∙ ap (λ t. take (e - from) (drop from bytes) ∷ t) (cut-short bytes e ends most up)
+
+-- The last of the first ends is the one that the code looks up.
+pub last-take : (from : ℕ) (ends : List ℕ) (n e : ℕ) → get_elem? ends n ≡ Some e → last_end from (take (suc n) ends) ≡ e
+last-take from [] n e at = absurd (grind only at)
+last-take from (x ∷ ends) zero e at = grind only at
+last-take from (x ∷ ends) (suc n) e at = last-take x ends n e at
+
+pub cut-at : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) (n e : ℕ) → get_elem? ends n ≡ Some e
+    → get_elem? (cut bytes from ends) n ≡ Some (take (e - last_end from (take n ends)) (drop (last_end from (take n ends)) bytes))
+cut-at bytes from [] n e at = absurd (grind only at)
+cut-at bytes from (x ∷ ends) zero e at = grind only at
+cut-at bytes from (x ∷ ends) (suc n) e at = cut-at bytes x ends n e at
+
+-- An end is neither before the one that comes before it nor behind the last byte.
+pub end-in : (from : ℕ) (ends : List ℕ) (most n e : ℕ) → Rising from ends most → get_elem? ends n ≡ Some e
+    → (last_end from (take n ends) ≤ e) × (e ≤ most)
+end-in from [] most n e up at = absurd (grind only at)
+end-in from (x ∷ ends) most zero e (first, up) at = let same : x ≡ e = grind only at in (omega (same, first), omega (same, last-high x ends most up))
+end-in from (x ∷ ends) most (suc n) e (first, up) at = end-in x ends most n e up at
+
+pub climb-low : (low least : ℕ) (keys : List Bytes) → low ≤ least → Climb least keys → Climb low keys
+climb-low low least [] le up = tt
+climb-low low least (key ∷ keys) le (first, up) = (omega (le, first), up)
+
+-- A value behind the last one.
+pub cut-add : (bytes more : List ℕ) (ends : List ℕ) (e : ℕ) → Rising 0 ends (length bytes) → last_end 0 ends ≡ length bytes
+    → e ≡ length bytes + length more → cut (bytes ++ more) 0 (ends ++ [ e ]) ≡ cut bytes 0 ends ++ [ more ]
+cut-add bytes more ends e up last e-is =
+    let whole = bytes ++ more in
+    let from : drop (last_end 0 ends) whole ≡ more = ap (λ n. drop n whole) last ∙ drop_left bytes more in
+    let one : take (e - last_end 0 ends) (drop (last_end 0 ends) whole) ≡ more =
+        ap (take (e - last_end 0 ends)) from ∙ take_of_length-le more (omega (last, e-is)) in
+    cut-snoc whole 0 ends e ∙ (ap (λ t. t ++ [ take (e - last_end 0 ends) (drop (last_end 0 ends) whole) ]) (cut-grown bytes more 0 ends up)
+      ∙ ap (λ v. cut bytes 0 ends ++ [ v ]) one)
+
+pub cut-seal : (bytes : List ℕ) (ends : List ℕ) (e : ℕ) → Rising 0 ends (length bytes) → e ≡ length bytes
+    → cut bytes 0 (ends ++ [ e ]) ≡ cut bytes 0 ends ++ [ drop (last_end 0 ends) bytes ]
+cut-seal bytes ends e up e-is =
+    let one : take (e - last_end 0 ends) (drop (last_end 0 ends) bytes) ≡ drop (last_end 0 ends) bytes =
+        take_of_length-le (drop (last_end 0 ends) bytes) (omega (e-is, length-drop (last_end 0 ends) bytes)) in
+    cut-snoc bytes 0 ends e ∙ ap (λ v. cut bytes 0 ends ++ [ v ]) one
+
+pub added : (old : Leaves) (key more : Bytes) (e : ℕ) → Formed old → e ≡ length old.bytes + length more
+    → (new : Leaves) → new ≡ record { keys = old.keys ++ [ key ]; bytes = old.bytes ++ more; ends = old.ends ++ [ e ] }
+    → Formed new × (new.keys ≡ old.keys ++ [ key ]) × (values new ≡ values old ++ [ more ])
+added old key more e ((same, up), last) e-is new is =
+    let size = length-append old.bytes more in
+    let sizes : length (old.ends ++ [ e ]) ≡ length (old.keys ++ [ key ]) = omega (same, length-append old.ends [ e ], length-append old.keys [ key ]) in
+    subst (λ (it : Leaves). Formed it × (it.keys ≡ old.keys ++ [ key ]) × (values it ≡ values old ++ [ more ])) (sym is)
+      (((sizes, rising-snoc 0 old.ends (length old.bytes) e (length (old.bytes ++ more)) up (omega e-is) (omega (e-is, size))),
+        last-snoc 0 old.ends e ∙ (e-is ∙ sym size)), refl, cut-add old.bytes more old.ends e up last e-is)
+
+pub sealed : (old : Leaves) (key : Bytes) (e : ℕ) → Begun old → e ≡ length old.bytes
+    → (new : Leaves) → new ≡ record { keys = old.keys ++ [ key ]; bytes = old.bytes; ends = old.ends ++ [ e ] }
+    → Formed new × (new.keys ≡ old.keys ++ [ key ]) × (values new ≡ values old ++ [ drop (last_end 0 old.ends) old.bytes ])
+sealed old key e (same, up) e-is new is =
+    let sizes : length (old.ends ++ [ e ]) ≡ length (old.keys ++ [ key ]) = omega (same, length-append old.ends [ e ], length-append old.keys [ key ]) in
+    subst (λ (it : Leaves). Formed it × (it.keys ≡ old.keys ++ [ key ]) × (values it ≡ values old ++ [ drop (last_end 0 old.ends) old.bytes ])) (sym is)
+      (((sizes, rising-snoc 0 old.ends (length old.bytes) e (length old.bytes) up (omega e-is) (omega e-is)), last-snoc 0 old.ends e ∙ e-is),
+        refl, cut-seal old.bytes old.ends e up e-is)
+
+pub kept : (old : Leaves) (count end : ℕ) → Formed old → count ≤ length old.keys → last_end 0 (take count old.ends) ≡ end
+    → (new : Leaves) → new ≡ record { keys = take count old.keys; bytes = take end old.bytes; ends = take count old.ends }
+    → Formed new × (new.keys ≡ take count old.keys) × (values new ≡ take count (values old))
+kept old count end ((same, up), last) inside end-is new is =
+    let short = rising-take 0 old.ends (length old.bytes) count up in
+    let high = last-high 0 (take count old.ends) (length old.bytes) short in
+    let size : length (take end old.bytes) ≡ end = omega (length-take end old.bytes, high, end-is) in
+    let own : Rising 0 (take count old.ends) end = subst (Rising 0 (take count old.ends)) end-is (rising-own 0 (take count old.ends) (length old.bytes) short) in
+    let sizes : length (take count old.ends) ≡ length (take count old.keys) = omega (same, length-take count old.ends, length-take count old.keys) in
+    subst (λ (it : Leaves). Formed it × (it.keys ≡ take count old.keys) × (values it ≡ take count (values old))) (sym is)
+      (((sizes, subst (Rising 0 (take count old.ends)) (sym size) own), end-is ∙ sym size), refl,
+        cut-short old.bytes 0 (take count old.ends) end own ∙ cut-take old.bytes 0 old.ends count)
+
+pub value-at : (leaves : Leaves) (n start e : ℕ) → get_elem? leaves.ends n ≡ Some e → start ≡ last_end 0 (take n leaves.ends)
+    → get_elem? (values leaves) n ≡ Some (take (e - start) (drop start leaves.bytes))
+value-at leaves n start e at start-is =
+    cut-at leaves.bytes 0 leaves.ends n e at ∙ ap (λ s. Some (take (e - s) (drop s leaves.bytes))) (sym start-is)
+
+pub value-size : (leaves : Leaves) (n e : ℕ) (value : Bytes) → Formed leaves → get_elem? leaves.ends n ≡ Some e → get_elem? (values leaves) n ≡ Some value
+    → last_end 0 (take n leaves.ends) + length value ≡ e
+value-size leaves n e value ((same, up), last) at here =
+    let start = last_end 0 (take n leaves.ends) in
+    let is : take (e - start) (drop start leaves.bytes) ≡ value = some-injective _ _ (sym (value-at leaves n start e at refl) ∙ here) in
+    let inside = end-in 0 leaves.ends (length leaves.bytes) n e up at in
+    omega (ap length is, length-take (e - start) (drop start leaves.bytes), length-drop start leaves.bytes, inside)
+
+-- What `check_order` has still to look at from the leaf `at` on.
+abbrev pub Ahead : (keys values : List Bytes) (at : ℕ) → Type 0
+Ahead keys values at = Climb (of_big_endian (get_or keys at [])) (drop at keys) × Filled (drop at values)
+
+pub first-climbs : (least : ℕ) (keys : List Bytes) (key : Bytes) → get_elem? keys 0 ≡ Some key
+    → (Climb least keys → least ≤ of_big_endian key) × (least ≤ of_big_endian key → (Climb least keys → Climb (of_big_endian (get_or keys 0 [])) keys) × (Climb (of_big_endian (get_or keys 0 [])) keys → Climb least keys))
+first-climbs least [] key at = absurd (grind only at)
+first-climbs least (x ∷ keys) key at =
+    let same : x ≡ key = some-injective _ _ at in
+    (λ up. subst (λ k. least ≤ of_big_endian k) same up.0, λ low. (λ up. (omega, up.1), climb-low least (of_big_endian x) (x ∷ keys) (subst (λ k. least ≤ of_big_endian k) (sym same) low)))
+
+pub climb-next : (keys : List Bytes) (i : ℕ) (key : Bytes) → get_elem? keys i ≡ Some key
+    → ((after : Bytes) → get_elem? keys (suc i) ≡ Some after → of_big_endian key < of_big_endian after)
+    → (Climb (of_big_endian (get_or keys i [])) (drop i keys) → Climb (of_big_endian (get_or keys (suc i) [])) (drop (suc i) keys))
+      × (Climb (of_big_endian (get_or keys (suc i) [])) (drop (suc i) keys) → Climb (of_big_endian (get_or keys i [])) (drop i keys))
+climb-next [] i key at less = absurd (grind only at)
+climb-next (x ∷ []) zero key at less = (λ up. tt, λ up. (omega, tt))
+climb-next (x ∷ y ∷ keys) zero key at less =
+    let same : x ≡ key = some-injective _ _ at in
+    let more : of_big_endian x < of_big_endian y = subst (λ k. of_big_endian k < of_big_endian y) (sym same) (less y refl) in
+    (λ up. (omega, up.1.1), λ up. (omega, (omega more, up.1)))
+climb-next (x ∷ keys) (suc i) key at less = climb-next keys i key at less
+
+pub climb-stops : (keys : List Bytes) (i : ℕ) (key after : Bytes) → get_elem? keys i ≡ Some key → get_elem? keys (suc i) ≡ Some after
+    → of_big_endian after ≤ of_big_endian key → Climb (of_big_endian (get_or keys i [])) (drop i keys) → ⊥
+climb-stops [] i key after at next less up = absurd (grind only at)
+climb-stops (x ∷ []) zero key after at next less up = absurd (grind only next)
+climb-stops (x ∷ y ∷ keys) zero key after at next less up =
+    let one : x ≡ key = some-injective _ _ at in
+    let two : y ≡ after = some-injective _ _ next in
+    let high : of_big_endian x + 1 ≤ of_big_endian y = up.1.0 in
+    absurd (omega (high, ap of_big_endian one, ap of_big_endian two, less))
+climb-stops (x ∷ keys) (suc i) key after at next less up = climb-stops keys i key after at next less up
+
+pub fill-next : (values : List Bytes) (i : ℕ) (value : Bytes) → get_elem? values i ≡ Some value → length value ≢ 0
+    → (Filled (drop i values) → Filled (drop (suc i) values)) × (Filled (drop (suc i) values) → Filled (drop i values))
+fill-next [] i value at some = absurd (grind only at)
+fill-next (x ∷ values) zero value at some = (λ full. full.1, λ full. ((λ none. some (ap length (sym (some-injective _ _ at) ∙ none))), full))
+fill-next (x ∷ values) (suc i) value at some = fill-next values i value at some
+
+pub fill-stops : (values : List Bytes) (i : ℕ) (value : Bytes) → get_elem? values i ≡ Some value → length value ≡ 0 → Filled (drop i values) → ⊥
+fill-stops [] i value at none full = absurd (grind only at)
+fill-stops (x ∷ values) zero value at none full = full.0 (some-injective _ _ at ∙ no-bytes value none)
+fill-stops (x ∷ values) (suc i) value at none full = fill-stops values i value at none full

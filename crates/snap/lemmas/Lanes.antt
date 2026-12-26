@@ -1,0 +1,54 @@
+from Rattle.snap.specs.Lanes use lane_edge
+from RattleGenerated.Prelude use refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Nat use add-mul-div_right, div-add-mod', div-eq_of_lt, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, mul-le-mul_right, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 2 ^ bits lanes of 2 ^ (256 - bits) keys are all the keys.
+pub all-lanes : (bits : ℕ) → bits ≤ 256 → 2 ^ bits * 2 ^ (256 - bits) ≡ 2 ^ 256
+all-lanes bits le =
+    let sum : bits + (256 - bits) ≡ 256 = omega only le in
+    sym (pow-add 2 bits (256 - bits)) ∙ ap (λ e. 2 ^ e) sum
+
+pub edge-most : (index bits : ℕ) → bits ≤ 256 → index ≤ 2 ^ bits → lane_edge index bits ≤ 2 ^ 256
+edge-most index bits le in-range = subst (λ n. lane_edge index bits ≤ n) (all-lanes bits le) (mul-le-mul_right (2 ^ (256 - bits)) in-range)
+
+pub edge-next : (index bits : ℕ) → lane_edge (index + 1) bits ≡ lane_edge index bits + 2 ^ (256 - bits)
+edge-next index bits = grind_qf
+
+pub start-is : (index bits : ℕ) → bits ≤ 256 → index < 2 ^ bits → index * 2 ^ (256 - bits) % 2 ^ 256 ≡ lane_edge index bits
+start-is index bits le in-range =
+    let most = edge-most (index + 1) bits le (omega in-range) in
+    mod-eq_of_lt (omega only (most, edge-next index bits, two-pow-pos (256 - bits)))
+
+pub top-is : (bits : ℕ) → bits ≤ 256 → (2 ^ 256 - 1) / 2 ^ bits ≡ 2 ^ (256 - bits) - 1
+top-is bits le =
+    let k = 2 ^ (256 - bits) in
+    let m = 2 ^ bits in
+    let whole : (k - 1) * m + m ≡ 2 ^ 256 =
+        let swapped : m * k ≡ k * m = grind_qf in
+        let back : (k - 1) + 1 ≡ k = omega (two-pow-pos (256 - bits)) in
+        let apart : ((k - 1) + 1) * m ≡ (k - 1) * m + m = grind_qf in
+        sym apart ∙ (ap (λ n. n * m) back ∙ (sym swapped ∙ all-lanes bits le)) in
+    let split : 2 ^ 256 - 1 ≡ (m - 1) + (k - 1) * m = omega only (whole, two-pow-pos bits) in
+    ap (λ n. n / m) split ∙ (add-mul-div_right (m - 1) (k - 1) (two-pow-pos bits) ∙ (let low : (m - 1) / m ≡ 0 = div-eq_of_lt (omega (two-pow-pos bits)) in omega only low))
+
+-- A lane ends one key before the next one begins.
+pub last-is : (index bits sum : ℕ) (over : ℕ) → bits ≤ 256 → index < 2 ^ bits
+    → sum + over * 2 ^ 256 ≡ index * 2 ^ (256 - bits) % 2 ^ 256 + (2 ^ 256 - 1) / 2 ^ bits
+    → sum + 1 ≡ lane_edge (index + 1) bits
+last-is index bits sum over le in-range is =
+    let most = edge-most (index + 1) bits le (omega in-range) in
+    omega only (is, start-is index bits le in-range, top-is bits le, edge-next index bits, most, two-pow-pos (256 - bits))
+
+pub lane-holds : (key bits : ℕ) → bits ≤ 64 → key < 2 ^ 256
+    → (lane_edge (key / 2 ^ (256 - bits) % 2 ^ 64) bits ≤ key) × (key < lane_edge (key / 2 ^ (256 - bits) % 2 ^ 64 + 1) bits)
+lane-holds key bits le small =
+    let m = 2 ^ (256 - bits) in
+    let q = key / m in
+    let below : q < 2 ^ bits = (div-lt_iff_lt-mul (two-pow-pos (256 - bits))).1 (subst (λ n. key < n) (sym (all-lanes bits (omega le))) small) in
+    let fits : q % 2 ^ 64 ≡ q = mod-eq_of_lt (omega only (below, two-pow-le-two-pow bits 64 le)) in
+    let split = div-add-mod' key m in
+    let rest = mod-lt key (two-pow-pos (256 - bits)) in
+    let next = edge-next q bits in
+    subst (λ n. (lane_edge n bits ≤ key) × (key < lane_edge (n + 1) bits)) (sym fits) (omega only split, omega only (split, rest, next))

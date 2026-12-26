@@ -1,6 +1,8 @@
 pub mod account;
 mod fields;
 pub mod header;
+pub mod keys;
+pub mod leaves;
 pub mod message;
 pub mod mock;
 pub mod range;

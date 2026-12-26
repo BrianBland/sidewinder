@@ -1,3 +1,4 @@
+use crate::leaves::check_order;
 use crate::Error;
 use keccak::keccak256;
 use keccak::keccak256_batch;
@@ -10,64 +11,12 @@ use trie::Node;
 use trie::NodeRef;
 use trie::EMPTY_ROOT;
 
+pub use crate::keys::{nibble, prefix, shared};
+pub use crate::leaves::Leaves;
+
 pub const NO_CELLS: usize = 255;
 pub const MAX_PROOF_NODES: usize = 512;
 const BATCH: usize = 256;
-
-pub struct Leaves {
-    pub keys: Vec<[u8; 32]>,
-    pub bytes: Vec<u8>,
-    pub ends: Vec<u32>,
-}
-
-impl Leaves {
-    pub fn new() -> Leaves {
-        Leaves { keys: Vec::new(), bytes: Vec::new(), ends: Vec::new() }
-    }
-
-    pub fn clear(&mut self) {
-        self.keys.clear();
-        self.bytes.clear();
-        self.ends.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.keys.len()
-    }
-
-    pub fn push(&mut self, key: &[u8; 32], value: &[u8]) {
-        self.keys.push(*key);
-        self.bytes.extend_from_slice(value);
-        self.ends.push(self.bytes.len() as u32);
-    }
-
-    pub fn seal(&mut self, key: &[u8; 32]) {
-        self.keys.push(*key);
-        self.ends.push(self.bytes.len() as u32);
-    }
-
-    pub fn truncate(&mut self, count: usize) {
-        if count < self.keys.len() {
-            let end = if count == 0 { 0 } else { self.ends[count - 1] as usize };
-            self.keys.truncate(count);
-            self.ends.truncate(count);
-            self.bytes.truncate(end);
-        }
-    }
-
-    pub fn append(&mut self, other: &Leaves) {
-        let mut index: usize = 0;
-        while index < other.len() {
-            self.push(&other.keys[index], other.value(index));
-            index += 1;
-        }
-    }
-
-    pub fn value(&self, index: usize) -> &[u8] {
-        let start = if index == 0 { 0 } else { self.ends[index - 1] as usize };
-        &self.bytes[start..self.ends[index] as usize]
-    }
-}
 
 #[derive(Clone, Copy)]
 pub struct Cell {
@@ -82,47 +31,6 @@ pub struct Outcome {
     pub more: bool,
     pub head: usize,
     pub tail: usize,
-}
-
-pub fn nibble(key: &[u8; 32], at: usize) -> u8 {
-    let byte = key[at / 2];
-    if at % 2 == 0 { byte >> 4 } else { byte & 0x0f }
-}
-
-pub fn shared(left: &[u8; 32], right: &[u8; 32]) -> usize {
-    let mut word: usize = 0;
-    while word < 4 {
-        let at = word * 8;
-        let a = u64::from_be_bytes([left[at], left[at + 1], left[at + 2], left[at + 3], left[at + 4], left[at + 5], left[at + 6], left[at + 7]]);
-        let b = u64::from_be_bytes([right[at], right[at + 1], right[at + 2], right[at + 3], right[at + 4], right[at + 5], right[at + 6], right[at + 7]]);
-        let differ = a ^ b;
-        if differ != 0 {
-            return word * 16 + (differ.leading_zeros() / 4) as usize;
-        }
-        word += 1;
-    }
-    64
-}
-
-pub fn prefix(key: &[u8; 32], depth: usize) -> u64 {
-    let mut out: u64 = 0;
-    let mut at: usize = 0;
-    while at < depth && at < 16 {
-        out = (out << 4) | nibble(key, at) as u64;
-        at += 1;
-    }
-    out
-}
-
-fn before(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut index: usize = 0;
-    while index < 32 {
-        if left[index] != right[index] {
-            return left[index] < right[index];
-        }
-        index += 1;
-    }
-    false
 }
 
 fn order_in(key: &[u8; 32], target: &[u8; 32], depth: usize) -> i32 {
@@ -541,32 +449,8 @@ impl Verifier {
         }
     }
 
-    fn check_order(origin: &[u8; 32], leaves: &Leaves) -> Result<(), Error> {
-        let count = leaves.len();
-        if leaves.ends.len() != count {
-            return Err(Error::Order);
-        }
-        if count == 0 {
-            return Ok(());
-        }
-        if before(&leaves.keys[0], origin) {
-            return Err(Error::BeforeOrigin);
-        }
-        let mut index: usize = 0;
-        while index < count {
-            if leaves.value(index).len() == 0 {
-                return Err(Error::EmptyValue);
-            }
-            if index + 1 < count && !before(&leaves.keys[index], &leaves.keys[index + 1]) {
-                return Err(Error::Order);
-            }
-            index += 1;
-        }
-        Ok(())
-    }
-
     pub fn subtree(&mut self, leaves: &Leaves, depth: usize, cut: usize, cells: &mut Vec<Cell>) -> Result<NodeRef, Error> {
-        Verifier::check_order(&[0u8; 32], leaves)?;
+        check_order(&[0u8; 32], leaves)?;
         if leaves.len() > 1 && shared(&leaves.keys[0], &leaves.keys[leaves.len() - 1]) < depth {
             return Err(Error::Stray);
         }
@@ -597,7 +481,7 @@ impl Verifier {
     }
 
     pub fn verify(&mut self, root: &[u8; 32], origin: &[u8; 32], leaves: &Leaves, proof: &[&[u8]], cut: usize, cells: &mut Vec<Cell>) -> Result<Outcome, Error> {
-        Verifier::check_order(origin, leaves)?;
+        check_order(origin, leaves)?;
         if proof.len() == 0 {
             self.whole(root, leaves, cut, cells)?;
             let (head, tail) = self.edges(leaves, cut);

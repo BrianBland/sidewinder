@@ -1,0 +1,100 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Keys ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs.Lemmas.Answers use each_byte
+from Rattle.rlp.specs.Lemmas.Digits use below
+from Rattle.snap.crate.needs use
+    keys-lane_end-returns-clause-ends-goal, keys-lane_last-returns-goal, keys-lane_of-returns-goal, keys-lane_start-returns-goal,
+    keys-nibble-returns-goal, keys-shared-returns-goal, keys-successor-returns-clause-ends-goal
+from Rattle.snap.specs use lane_edge, unpack
+from Rattle.snap.specs.Lemmas.Keys use shared-is, unpack-even, unpack-odd
+from Rattle.snap.specs.Lemmas.Lanes use all-lanes, lane-holds, last-is, start-is
+from Rattle.u256.specs use clz, value
+from RattleGenerated.Prelude use Bool, Some, bit_xor, cond, false, inl, inr, length, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from native.Bits use two-pow-pos
+from native.Nat use mul-le-mul_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+mul-right-same : (a b m : ℕ) → 0 < m → a * m ≡ b * m → a ≡ b
+mul-right-same a b m some same =
+    let cases : (a ≡ b) ⊎ ((a + 1 ≤ b) ⊎ (b + 1 ≤ a)) = omega in
+    elim cases [
+        inl is ↦ is
+      | inr rest ↦ elim rest [
+            inl low ↦ (let more : (a + 1) * m ≤ b * m = mul-le-mul_right m low in let split : (a + 1) * m ≡ a * m + m = grind_qf in absurd (omega only (more, split, same, some)))
+          | inr low ↦ (let more : (b + 1) * m ≤ a * m = mul-le-mul_right m low in let split : (b + 1) * m ≡ b * m + m = grind_qf in absurd (omega only (more, split, same, some)))
+          ]
+      ]
+
+pub keys-nibble-returns {𝓁} : keys-nibble-returns-goal {𝓁}
+keys-nibble-returns known inside =
+    let at = known.args.at in
+    elim known.if-rem-eq0.branch [
+        inl way ↦
+          let whole : at ≡ 2 * (at / 2) = omega (way.if-rem-eq0.is) in
+          ap (get_elem? (unpack known.args.key.now)) whole ∙ (unpack-even known.args.key.now (at / 2) known.element-key.value known.element-key.is ∙ ap Some (sym way.value-is))
+      | inr way ↦
+          let whole : at ≡ 2 * (at / 2) + 1 = omega (way.if-rem-eq0.is) in
+          ap (get_elem? (unpack known.args.key.now)) whole ∙ (unpack-odd known.args.key.now (at / 2) known.element-key.value known.element-key.is ∙ ap Some (sym way.value-is))
+      ]
+
+pub keys-shared-returns {𝓁} : keys-shared-returns-goal {𝓁}
+keys-shared-returns known =
+    let left = known.args.left.now in
+    let right = known.args.right.now in
+    ap (λ n. n / 4) (known.leading_zeros.ensures.value ∙ ap clz (known.xor-differ.ensures.value
+        ∙ (ap (λ n. bit_xor n (value known.from_be_bytes-2.result)) known.from_be_bytes.ensures.value ∙ ap (bit_xor (of_big_endian left)) known.from_be_bytes-2.ensures.value)))
+    ∙ shared-is left right known.ranges.left-length known.ranges.right-length (each_byte left known.ranges.left-items) (each_byte right known.ranges.right-items)
+
+pub keys-successor-returns-clause-ends {𝓁} : keys-successor-returns-clause-ends-goal {𝓁}
+keys-successor-returns-clause-ends known none =
+    let small : of_big_endian known.args.key.now < 2 ^ 256 =
+        subst (λ n. of_big_endian known.args.key.now < 2 ^ (8 * n)) known.ranges.key-length (below known.args.key.now (each_byte known.args.key.now known.ranges.key-items)) in
+    elim known.if-over.branch [
+        inl way ↦
+          let sum = known.overflowing_add-next.ensures.value in
+          let over : cond known.overflowing_add-next.result.1 (2 ^ 256) 0 ≡ 2 ^ 256 = ap (λ b. cond b (2 ^ 256) 0) way.if-over.is in
+          omega only (sum, over, known.from_be_bytes.ensures.value, known.from_u64.ensures.value, small)
+      | inr way ↦ absurd (grind only (none, way.value-is))
+      ]
+
+pub keys-lane_start-returns {𝓁} : keys-lane_start-returns-goal {𝓁}
+keys-lane_start-returns known inside few =
+    known.to_be_bytes.ensures.value ∙ (known.shl_bits.ensures.value ∙ (ap (λ n. n * 2 ^ (256 - known.args.bits) % 2 ^ 256) known.from_u64.ensures.value
+      ∙ start-is known.args.index known.args.bits (omega few) inside))
+
+pub keys-lane_last-returns {𝓁} : keys-lane_last-returns-goal {𝓁}
+keys-lane_last-returns known inside few =
+    let bits = known.args.bits in
+    let one = known.shl_bits.ensures.value ∙ ap (λ n. n * 2 ^ (256 - bits) % 2 ^ 256) known.from_u64.ensures.value in
+    let two : value known.shr_bits.result ≡ (2 ^ 256 - 1) / 2 ^ bits = known.shr_bits.ensures.value in
+    let over = cond known.overflowing_add-last.result.1 1 0 in
+    let carried : cond known.overflowing_add-last.result.1 (2 ^ 256) 0 ≡ over * 2 ^ 256 = by known.overflowing_add-last.result.1 in
+    ap (λ n. n + 1) known.to_be_bytes.ensures.value
+    ∙ last-is known.args.index bits (value known.overflowing_add-last.result.0) over (omega few) inside
+        (omega only (known.overflowing_add-last.ensures.value, one, two, carried))
+  where
+    by : (b : Bool) → cond b (2 ^ 256) 0 ≡ cond b 1 0 * 2 ^ 256
+    by true = refl
+    by false = refl
+
+pub keys-lane_end-returns-clause-ends {𝓁} : keys-lane_end-returns-clause-ends-goal {𝓁}
+keys-lane_end-returns-clause-ends known inside few none =
+    let bits = known.args.bits in
+    let last = known.lane_last.ensures.value inside few in
+    let top : (known.args.index + 1) * 2 ^ (256 - bits) ≡ 2 ^ bits * 2 ^ (256 - bits) =
+        sym last ∙ (known.successor.ensures.ends none ∙ sym (all-lanes bits (omega few))) in
+    mul-right-same (known.args.index + 1) (2 ^ bits) (2 ^ (256 - bits)) (two-pow-pos (256 - bits)) top
+
+pub keys-lane_of-returns {𝓁} : keys-lane_of-returns-goal {𝓁}
+keys-lane_of-returns known few =
+    let key = known.args.key.now in
+    let small : of_big_endian key < 2 ^ 256 =
+        subst (λ n. of_big_endian key < 2 ^ (8 * n)) known.ranges.key-length (below key (each_byte key known.ranges.key-items)) in
+    let is : known.low_u64.result ≡ of_big_endian key / 2 ^ (256 - known.args.bits) % 2 ^ 64 =
+        known.low_u64.ensures.value ∙ (ap (λ n. n % 2 ^ 64) known.shr_bits.ensures.value
+          ∙ ap (λ n. n / 2 ^ (256 - known.args.bits) % 2 ^ 64) known.from_be_bytes.ensures.value) in
+    subst (λ n. (lane_edge n known.args.bits ≤ of_big_endian key) × (of_big_endian key < lane_edge (n + 1) known.args.bits)) (sym is)
+      (lane-holds (of_big_endian key) known.args.bits few small)

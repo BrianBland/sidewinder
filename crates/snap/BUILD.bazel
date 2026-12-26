@@ -2,7 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "snap",
-    deps = ["@rattle//library/std", "//crates/keccak", "//crates/keyed", "//crates/rlp", "//crates/trie"],
+    deps = ["@rattle//library/std", "//crates/keccak", "//crates/keyed", "//crates/rlp", "//crates/trie", "//crates/u256"],
 )
 
 rattle_test(

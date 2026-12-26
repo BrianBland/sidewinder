@@ -3,6 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Accounts
 pub mod Fields
+pub mod Keys
+pub mod Leaves
 pub mod Messages
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists

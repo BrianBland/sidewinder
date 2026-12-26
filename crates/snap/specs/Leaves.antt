@@ -1,0 +1,41 @@
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.snap.specs.Reading use Bytes
+from Rattle.snap.types use leaves-Leaves as Leaves
+from RattleGenerated.Prelude use List, [], drop, length, take, ℕ, ⊤, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+
+-- The items that lie one after another in the bytes: the first begins at `from`, and each ends where `ends` says.
+abbrev pub cut : (bytes : List ℕ) (from : ℕ) (ends : List ℕ) → List Bytes
+cut bytes from [] = []
+cut bytes from (end ∷ ends) = take (end - from) (drop from bytes) ∷ cut bytes end ends
+
+abbrev pub Rising : (from : ℕ) (ends : List ℕ) (most : ℕ) → Type 0
+Rising from [] most = from ≤ most
+Rising from (end ∷ ends) most = (from ≤ end) × Rising end ends most
+
+abbrev pub last_end : (from : ℕ) (ends : List ℕ) → ℕ
+last_end from [] = from
+last_end from (end ∷ ends) = last_end end ends
+
+abbrev pub values : Leaves → List Bytes
+values leaves = cut leaves.bytes 0 leaves.ends
+
+-- One value for each key, and perhaps bytes behind the last of them, which `seal` makes a value.
+abbrev pub Begun : Leaves → Type 0
+Begun leaves = (length leaves.ends ≡ length leaves.keys) × Rising 0 leaves.ends (length leaves.bytes)
+
+-- One value for each key, and nothing else.
+abbrev pub Formed : Leaves → Type 0
+Formed leaves = Begun leaves × (last_end 0 leaves.ends ≡ length leaves.bytes)
+
+-- docs/caps/snap.md, AccountRange and StorageRanges: the keys rise, and none is below `least`.
+abbrev pub Climb : (least : ℕ) (keys : List Bytes) → Type 0
+Climb least [] = ⊤
+Climb least (key ∷ keys) = (least ≤ of_big_endian key) × Climb (of_big_endian key + 1) keys
+
+-- A trie holds no key with an empty value: Yellow Paper, appendix D.
+abbrev pub Filled : List Bytes → Type 0
+Filled [] = ⊤
+Filled (value ∷ values) = (value ≢ []) × Filled values
+
+abbrev pub Orderly : (origin : Bytes) → Leaves → Type 0
+Orderly origin leaves = Climb (of_big_endian origin) leaves.keys × Filled (values leaves)

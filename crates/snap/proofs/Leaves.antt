@@ -1,0 +1,187 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Leaves ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some, take_next
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.snap.crate.needs use
+    leaves-check_order-leaves-init-goal, leaves-check_order-leaves-preserved-goal, leaves-check_order-returns-clause-complete-goal,
+    leaves-check_order-returns-clause-sound-goal, leaves-check_order-returns-then-below-clause-complete-goal,
+    leaves-check_order-returns-then-len-eq0-clause-complete-goal, leaves-check_order-returns-then-not-below-clause-complete-goal,
+    leaves-impl-Leaves-append-loop-index-init-goal, leaves-impl-Leaves-append-loop-index-preserved-goal, leaves-impl-Leaves-append-returns-goal,
+    leaves-impl-Leaves-push-returns-clause-adds-goal, leaves-impl-Leaves-seal-returns-goal, leaves-impl-Leaves-truncate-returns-goal,
+    leaves-impl-Leaves-value-returns-goal
+from Rattle.snap.specs use Climb, Filled, Formed, Orderly, last_end, values
+from Rattle.snap.specs.Lemmas.Leaves use
+    Ahead, added, climb-next, climb-stops, cut-length, end-in, fill-next, fill-stops, first-climbs, kept, last-take, sealed, value-at, value-size
+from Rattle.snap.types use leaves-Leaves as Leaves
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop-take, drop_of_length-le, get_elem?, get_elem?-eq-none, get_or, length-append, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.List use append-nil, append_assoc
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub leaves-impl-Leaves-push-returns-clause-adds {𝓁} : leaves-impl-Leaves-push-returns-clause-adds-goal {𝓁}
+leaves-impl-Leaves-push-returns-clause-adds known formed fits =
+    let old = known.args.self.old in
+    let grown = equal_appends known.extend_from_slice.ensures.value in
+    let size : known.len.result ≡ length old.bytes + length known.args.value.now = known.len.ensures.value ∙ (ap length grown ∙ length-append old.bytes known.args.value.now) in
+    let end : known.len.result % 2 ^ 32 ≡ length old.bytes + length known.args.value.now = mod-eq_of_lt (omega only (size, fits)) ∙ size in
+    added old known.args.key.now known.args.value.now (known.len.result % 2 ^ 32) formed end known.args.self.new
+      (known.end-self ∙ grind only (known.push.ensures.value, grown, known.push-2.ensures.value))
+
+pub leaves-impl-Leaves-seal-returns {𝓁} : leaves-impl-Leaves-seal-returns-goal {𝓁}
+leaves-impl-Leaves-seal-returns known begun fits =
+    let end : known.len.result % 2 ^ 32 ≡ length known.args.self.old.bytes = mod-eq_of_lt (omega only (known.len.ensures.value, fits)) ∙ known.len.ensures.value in
+    sealed known.args.self.old known.args.key.now (known.len.result % 2 ^ 32) begun end known.args.self.new
+      (known.end-self ∙ grind only (known.push.ensures.value, known.push-2.ensures.value))
+
+pub leaves-impl-Leaves-truncate-returns {𝓁} : leaves-impl-Leaves-truncate-returns-goal {𝓁}
+leaves-impl-Leaves-truncate-returns known formed =
+    let old = known.args.self.old in
+    let count = known.args.count in
+    elim known.if-count-len.branch [
+        inl way ↦
+          let last : last_end 0 (take count old.ends) ≡ way.if-count-eq0.end = elim way.if-count-eq0.branch [
+              inl none ↦ ap (λ n. last_end 0 (take n old.ends)) none.if-count-eq0.is ∙ sym none.end-is
+            | inr some ↦
+                let one : count ≡ suc (count - 1) = omega (some.sub.passed) in
+                let at : get_elem? old.ends (count - 1) ≡ Some some.element-value.value = ap (λ l. get_elem? l (count - 1)) (sym some.deref.ensures.value) ∙ some.element-value.is in
+                ap (λ n. last_end 0 (take n old.ends)) one ∙ (last-take 0 old.ends (count - 1) some.element-value.value at ∙ (sym some.end.is ∙ sym some.end-is))
+            ] in
+          kept old count way.if-count-eq0.end formed (omega (way.if-count-len.is, known.len.ensures.value)) last known.args.self.new
+            (known.end-self ∙ grind only (way.self-keys-is, way.self-bytes-is, way.self-ends-is, way.truncate.ensures.keeps, way.truncate-then-count-len.ensures.keeps, way.truncate-then-count-len-2.ensures.keeps))
+      | inr way ↦
+          let same : known.args.self.new ≡ old = known.end-self ∙ grind only (way.self-keys-is, way.self-bytes-is, way.self-ends-is) in
+          let long : length old.keys ≤ count = omega (way.if-count-len.is, known.len.ensures.value) in
+          subst (λ (it : Leaves). Formed it × (it.keys ≡ take count old.keys) × (values it ≡ take count (values old))) (sym same)
+            (formed, sym (take_of_length-le old.keys long), sym (take_of_length-le (values old) (omega (long, cut-length old.bytes 0 old.ends, formed.0.0))))
+      ]
+
+pub leaves-impl-Leaves-value-returns {𝓁} : leaves-impl-Leaves-value-returns-goal {𝓁}
+leaves-impl-Leaves-value-returns known formed inside =
+    let leaves = known.args.self.now in
+    let index = known.args.index in
+    let start : known.if-index-eq0.start ≡ last_end 0 (take index leaves.ends) = elim known.if-index-eq0.branch [
+        inl none ↦ none.start-is ∙ sym (ap (λ n. last_end 0 (take n leaves.ends)) none.if-index-eq0.is)
+      | inr some ↦
+          let one : index ≡ suc (index - 1) = omega (some.sub.passed) in
+          let at : get_elem? leaves.ends (index - 1) ≡ Some some.element-value.value = ap (λ l. get_elem? l (index - 1)) (sym some.deref.ensures.value) ∙ some.element-value.is in
+          some.start-is ∙ (some.start.is ∙ sym (ap (λ n. last_end 0 (take n leaves.ends)) one ∙ last-take 0 leaves.ends (index - 1) some.element-value.value at))
+      ] in
+    let at : get_elem? leaves.ends index ≡ Some known.element-value.value = ap (λ l. get_elem? l index) (sym known.deref-3.ensures.value) ∙ known.element-value.is in
+    let bytes = known.deref-2.ensures.value in
+    value-at leaves index known.if-index-eq0.start known.element-value.value at start
+    ∙ ap Some (ap (λ b. take (known.element-value.value - known.if-index-eq0.start) (drop known.if-index-eq0.start b)) (sym bytes)
+      ∙ (sym (drop-take known.if-index-eq0.start known.element-value.value known.deref-2.result.now) ∙ sym known.checked_subslice.ensures.picks))
+
+pub leaves-impl-Leaves-append-loop-index-init {𝓁} : leaves-impl-Leaves-append-loop-index-init-goal {𝓁}
+leaves-impl-Leaves-append-loop-index-init known =
+    (omega, λ formed _ _. (formed, sym (append-nil known.args.self.old.keys), sym (append-nil (values known.args.self.old)), omega))
+
+pub leaves-impl-Leaves-append-loop-index-preserved {𝓁} : leaves-impl-Leaves-append-loop-index-preserved-goal {𝓁}
+leaves-impl-Leaves-append-loop-index-preserved known =
+    let other = known.args.other.now in
+    let first = known.args.self.old in
+    let index = known.loop-index.index in
+    let next : known.index.result ≡ suc index = known.index.is ∙ omega in
+    let inside : index < length other.keys = omega only (known.loop-index-test.is, known.len.ensures.value) in
+    (omega only (next, inside), λ formed good fits.
+      let (now, keys, all, size) = known.loop-index.invariant.1 formed good fits in
+      let here = known.value.ensures.value good inside in
+      let (e, at) = has_some other.ends index (omega (inside, good.0.0)) in
+      let more = value-size other index e known.value.result.now good at here in
+      let high = end-in 0 other.ends (length other.bytes) index e good.0.1 at in
+      let (new, keys-is, values-is) = known.push.ensures.adds now (omega (size, more, high, fits)) in
+      let key : get_elem? other.keys index ≡ Some known.element-value.value = ap (λ l. get_elem? l index) (sym known.deref.ensures.value) ∙ known.element-value.is in
+      (new,
+       keys-is ∙ (ap (λ l. l ++ [ known.element-value.value ]) keys ∙ (append_assoc first.keys (take index other.keys) [ known.element-value.value ]
+         ∙ ap (λ l. first.keys ++ l) (sym (take_next other.keys index key) ∙ ap (λ n. take n other.keys) (sym known.index.is)))),
+       values-is ∙ (ap (λ l. l ++ [ known.value.result.now ]) all ∙ (append_assoc (values first) (take index (values other)) [ known.value.result.now ]
+         ∙ ap (λ l. values first ++ l) (sym (take_next (values other) index here) ∙ ap (λ n. take n (values other)) (sym known.index.is)))),
+       omega only (known.push.ensures.grows, size, more, last-take 0 other.ends index e at, ap (λ n. last_end 0 (take n other.ends)) next)))
+
+pub leaves-impl-Leaves-append-returns {𝓁} : leaves-impl-Leaves-append-returns-goal {𝓁}
+leaves-impl-Leaves-append-returns known formed good fits =
+    let other = known.args.other.now in
+    let first = known.args.self.old in
+    let index = known.loop-index.index in
+    let done : length other.keys ≤ index = omega (known.loop-index-test.is, known.len.ensures.value) in
+    let (now, keys, all, size) = known.loop-index.invariant.1 formed good fits in
+    subst (λ (it : Leaves). Formed it × (it.keys ≡ first.keys ++ other.keys) × (values it ≡ values first ++ values other)) (sym known.end-self)
+      (now, keys ∙ ap (λ l. first.keys ++ l) (take_of_length-le other.keys done),
+       all ∙ ap (λ l. values first ++ l) (take_of_length-le (values other) (omega (done, cut-length other.bytes 0 other.ends, good.0.0))))
+
+pub leaves-check_order-returns-then-below-clause-complete {𝓁} : leaves-check_order-returns-then-below-clause-complete-goal {𝓁}
+leaves-check_order-returns-then-below-clause-complete known formed good =
+    let origin = of_big_endian known.args.origin.now in
+    let key : get_elem? known.args.leaves.now.keys 0 ≡ Some known.element-value.value = ap (λ l. get_elem? l 0) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let low = (first-climbs origin known.args.leaves.now.keys known.element-value.value key).0 good.0 in
+    absurd (grind only (low, known.if-below.is, known.below.ensures.value))
+
+pub leaves-check_order-leaves-init {𝓁} : leaves-check_order-leaves-init-goal {𝓁}
+leaves-check_order-leaves-init known =
+    let origin = of_big_endian known.args.origin.now in
+    let key : get_elem? known.args.leaves.now.keys 0 ≡ Some known.element-value.value = ap (λ l. get_elem? l 0) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let low : origin ≤ of_big_endian known.element-value.value = grind only (known.if-below.is, known.below.ensures.value) in
+    let (there, back) = (first-climbs origin known.args.leaves.now.keys known.element-value.value key).1 low in
+    (omega, λ formed. (λ good. (there good.0, good.1), λ good. (back good.0, good.1)))
+
+pub leaves-check_order-returns-then-len-eq0-clause-complete {𝓁} : leaves-check_order-returns-then-len-eq0-clause-complete-goal {𝓁}
+leaves-check_order-returns-then-len-eq0-clause-complete known formed good =
+    let here = known.value.ensures.value formed (omega only (known.leaves-test.is, known.len-count.ensures.value)) in
+    absurd (fill-stops (values known.args.leaves.now) known.leaves.index known.value.result.now here (sym known.len-2.ensures.value ∙ known.if-len-eq0.is)
+      ((known.leaves.invariant.1 formed).0 good).1)
+
+pub leaves-check_order-returns-then-not-below-clause-complete {𝓁} : leaves-check_order-returns-then-not-below-clause-complete-goal {𝓁}
+leaves-check_order-returns-then-not-below-clause-complete known formed good =
+    let keys = known.args.leaves.now.keys in
+    let index = known.leaves.index in
+    let key : get_elem? keys index ≡ Some known.element-value-2.value = ap (λ l. get_elem? l index) (sym known.deref-then-add-count.ensures.value) ∙ known.element-value-2.is in
+    let step : suc index ≡ index + 1 = omega in
+    let next : get_elem? keys (suc index) ≡ Some known.element-value-3.value =
+        ap (get_elem? keys) step ∙ (ap (λ l. get_elem? l (index + 1)) (sym known.deref-then-add-count-2.ensures.value) ∙ known.element-value-3.is) in
+    let less : of_big_endian known.element-value-3.value ≤ of_big_endian known.element-value-2.value = grind only (known.if-not-below.is, known.below-then-add-count.ensures.value) in
+    absurd (climb-stops keys index known.element-value-2.value known.element-value-3.value key next less ((known.leaves.invariant.1 formed).0 good).0)
+
+pub leaves-check_order-leaves-preserved {𝓁} : leaves-check_order-leaves-preserved-goal {𝓁}
+leaves-check_order-leaves-preserved known =
+    let keys = known.args.leaves.now.keys in
+    let all = values known.args.leaves.now in
+    let index = known.leaves.index in
+    let next : suc index ≡ known.index.result = omega (known.index.is) in
+    let inside : index < length keys = omega only (known.leaves-test.is, known.len-count.ensures.value) in
+    let (key, at) = has_some keys index inside in
+    let less : (after : List ℕ) → get_elem? keys (suc index) ≡ Some after → of_big_endian key < of_big_endian after = λ after there.
+        elim known.not-then-add-count.branch [
+            inl way ↦ (let short : length keys ≤ suc index = omega (way.if-add-count.is, known.len-count.ensures.value) in absurd (grind only (there, get_elem?-eq-none keys short)))
+          | inr way ↦
+              let step : suc index ≡ index + 1 = omega in
+              let one : key ≡ way.element-value-2.value = some-injective _ _ (sym at ∙ (ap (λ l. get_elem? l index) (sym way.deref-then-add-count.ensures.value) ∙ way.element-value-2.is)) in
+              let two : after ≡ way.element-value-3.value =
+                  some-injective _ _ (sym there ∙ (ap (get_elem? keys) step ∙ (ap (λ l. get_elem? l (index + 1)) (sym way.deref-then-add-count-2.ensures.value) ∙ way.element-value-3.is))) in
+              let less : of_big_endian way.element-value-2.value < of_big_endian way.element-value-3.value = grind only (way.if-not-below.is, way.below-then-add-count.ensures.value) in
+              omega only (less, ap of_big_endian one, ap of_big_endian two)
+          ] in
+    let climbs = climb-next keys index key at less in
+    (omega only (next, known.leaves-test.is), λ formed.
+      let here = known.value.ensures.value formed inside in
+      let some : length known.value.result.now ≢ 0 = λ none. known.if-len-eq0.is (known.len-2.ensures.value ∙ none) in
+      let fills = fill-next all index known.value.result.now here some in
+      let (there, back) = known.leaves.invariant.1 formed in
+      subst (λ n. (Orderly known.args.origin.now known.args.leaves.now → Ahead keys all n) × (Ahead keys all n → Orderly known.args.origin.now known.args.leaves.now)) next
+        (λ good. (climbs.0 (there good).0, fills.0 (there good).1), λ good. back (climbs.1 good.0, fills.1 good.1)))
+
+pub leaves-check_order-returns-clause-sound {𝓁} : leaves-check_order-returns-clause-sound-goal {𝓁}
+leaves-check_order-returns-clause-sound known formed _ =
+    let leaves = known.args.leaves.now in
+    let index = known.leaves.index in
+    let done : length leaves.keys ≤ index = omega (known.leaves-test.is, known.len-count.ensures.value) in
+    let done-too : length (values leaves) ≤ index = omega (done, cut-length leaves.bytes 0 leaves.ends, formed.0.0) in
+    (known.leaves.invariant.1 formed).1
+      (subst (Climb (of_big_endian (get_or leaves.keys index []))) (sym (drop_of_length-le leaves.keys done)) tt, subst Filled (sym (drop_of_length-le (values leaves) done-too)) tt)
+
+pub leaves-check_order-returns-clause-complete {𝓁} : leaves-check_order-returns-clause-complete-goal {𝓁}
+leaves-check_order-returns-clause-complete known formed good = refl

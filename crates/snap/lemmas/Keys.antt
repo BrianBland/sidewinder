@@ -1,0 +1,171 @@
+from Prim.Native.Nat use log2, suc, zero
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rlp.specs use all_bytes
+from Rattle.rlp.specs.Lemmas.Digits use wide-is
+from Rattle.trie.specs use common_prefix, unpack
+from Rattle.u256.specs use clz
+from RattleGenerated.Prelude use Bool, List, Some, [], bit_xor, cond, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ⊤
+from native.Bits use bit_xor-div-two-pow, bit_xor-eq-zero_iff, bit_xor-mod-two-pow, log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.List use get_elem?
+from native.Bool use eqb-eq-true_iff
+from native.Nat use add-mul-div_right, add-mul-mod_self_right, div-add-mod', div-eq_of_lt, mod-eq_of_lt, mod-lt, mul-le-mul_right, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+positive-of : (a m : ℕ) → a < m → 0 < m
+positive-of a m low = omega
+
+-- The number that nibbles say, the first one the highest.
+abbrev hexed : List ℕ → ℕ
+hexed [] = 0
+hexed (x ∷ xs) = x * 2 ^ (4 * length xs) + hexed xs
+
+abbrev Small : List ℕ → Type 0
+Small [] = ⊤
+Small (x ∷ xs) = (x < 16) × Small xs
+
+wide : (n : ℕ) → 2 ^ (4 * suc n) ≡ 16 * 2 ^ (4 * n)
+wide n = let split : 4 * suc n ≡ 4 + 4 * n = omega in ap (λ k. 2 ^ k) split ∙ pow-add 2 4 (4 * n)
+
+hexed-below : (xs : List ℕ) → Small xs → hexed xs < 2 ^ (4 * length xs)
+hexed-below [] _ = omega
+hexed-below (x ∷ xs) (small, rest) =
+    let below = hexed-below xs rest in
+    let step = wide (length xs) in
+    let most : x * 2 ^ (4 * length xs) ≤ 15 * 2 ^ (4 * length xs) = mul-le-mul_right (2 ^ (4 * length xs)) omega in
+    omega only (below, step, most)
+
+unpack-small : (bytes : List ℕ) → all_bytes bytes → Small (unpack bytes)
+unpack-small [] _ = tt
+unpack-small (b ∷ rest) (small, each) = (omega, (omega, unpack-small rest each))
+
+pub unpack-length : (bytes : List ℕ) → length (unpack bytes) ≡ 2 * length bytes
+unpack-length [] = refl
+unpack-length (b ∷ rest) = omega (unpack-length rest)
+
+pub unpack-even : (bytes : List ℕ) (i b : ℕ) → get_elem? bytes i ≡ Some b → get_elem? (unpack bytes) (2 * i) ≡ Some (b / 16)
+unpack-even [] i b here = absurd (grind only here)
+unpack-even (x ∷ rest) zero b here = grind only here
+unpack-even (x ∷ rest) (suc i) b here =
+    let next : 2 * suc i ≡ suc (suc (2 * i)) = omega in
+    ap (get_elem? (unpack (x ∷ rest))) next ∙ unpack-even rest i b here
+
+pub unpack-odd : (bytes : List ℕ) (i b : ℕ) → get_elem? bytes i ≡ Some b → get_elem? (unpack bytes) (2 * i + 1) ≡ Some (b % 16)
+unpack-odd [] i b here = absurd (grind only here)
+unpack-odd (x ∷ rest) zero b here = grind only here
+unpack-odd (x ∷ rest) (suc i) b here =
+    let next : 2 * suc i + 1 ≡ suc (suc (2 * i + 1)) = omega in
+    ap (get_elem? (unpack (x ∷ rest))) next ∙ unpack-odd rest i b here
+
+digit-top : (x a m : ℕ) → a < m → (x * m + a) / m ≡ x
+digit-top x a m low =
+    let turned : x * m + a ≡ a + x * m = omega in
+    ap (λ n. n / m) turned ∙ (add-mul-div_right a x (positive-of a m low) ∙ omega (div-eq_of_lt low))
+
+digit-low : (x a m : ℕ) → a < m → (x * m + a) % m ≡ a
+digit-low x a m low =
+    let turned : x * m + a ≡ a + x * m = omega in
+    ap (λ n. n % m) turned ∙ (add-mul-mod_self_right a x m ∙ mod-eq_of_lt low)
+
+hexed-unpack : (bytes : List ℕ) → hexed (unpack bytes) ≡ of_big_endian bytes
+hexed-unpack [] = refl
+hexed-unpack (b ∷ rest) =
+    let size : 4 * length (unpack rest) ≡ 8 * length rest = omega (unpack-length rest) in
+    let base : 2 ^ (4 * length (unpack rest)) ≡ 256 ^ length rest = ap (λ k. 2 ^ k) size ∙ sym (wide-is (length rest)) in
+    let step = wide (length (unpack rest)) in
+    let split : 16 * (b / 16) + b % 16 ≡ b = omega in
+    let rest-is = hexed-unpack rest in
+    grind only (base, step, split, rest-is)
+
+log2-between : (v k : ℕ) → 2 ^ (4 * k) ≤ v → v < 2 ^ (4 * suc k) → log2 v / 4 ≡ k
+log2-between v k low high =
+    let some : 0 < v = omega (two-pow-pos (4 * k), low) in
+    let under = log2_self-le v some in
+    let over = lt-log2_self v in
+    let cases : (log2 v < 4 * k) ⊎ ((4 * suc k ≤ log2 v) ⊎ ((4 * k ≤ log2 v) × (log2 v < 4 * suc k))) = omega in
+    elim cases [
+        inl less ↦ absurd (omega (two-pow-le-two-pow (suc (log2 v)) (4 * k) less, low, over))
+      | inr rest ↦ elim rest [
+            inl more ↦ absurd (omega (two-pow-le-two-pow (4 * suc k) (log2 v) more, under, high))
+          | inr both ↦ omega both
+          ]
+      ]
+
+-- How far two keys go together is where the first bit of their difference stands.
+abbrev Where : ℕ → ℕ → ℕ → Type 0
+Where n v common = ((v ≡ 0) × (common ≡ n)) ⊎ ((0 < v) × (log2 v / 4 + 1 + common ≡ n))
+
+apart : (xs ys : List ℕ) (n : ℕ) → length xs ≡ n → length ys ≡ n → Small xs → Small ys
+    → Where n (bit_xor (hexed xs) (hexed ys)) (common_prefix xs ys)
+apart [] [] n size _ _ _ = inl (refl, size)
+apart [] (y ∷ ys) n one two _ _ = absurd (omega (one, two))
+apart (x ∷ xs) [] n one two _ _ = absurd (omega (one, two))
+apart (x ∷ xs) (y ∷ ys) zero one two _ _ = absurd omega
+apart (x ∷ xs) (y ∷ ys) (suc n) one two (small-x, sx) (small-y, sy) =
+    by (apart xs ys n (omega one) (omega two) sx sy) (eqb x y) refl
+  where
+    m : ℕ
+    m = 2 ^ (4 * n)
+    a : ℕ
+    a = hexed xs
+    b : ℕ
+    b = hexed ys
+    v : ℕ
+    v = bit_xor (hexed (x ∷ xs)) (hexed (y ∷ ys))
+    size-x : length xs ≡ n
+    size-x = omega one
+    size-y : length ys ≡ n
+    size-y = omega two
+    a-low : a < m
+    a-low = subst (λ k. a < 2 ^ (4 * k)) size-x (hexed-below xs sx)
+    b-low : b < m
+    b-low = subst (λ k. b < 2 ^ (4 * k)) size-y (hexed-below ys sy)
+    x-is : hexed (x ∷ xs) ≡ x * m + a
+    x-is = ap (λ k. x * 2 ^ (4 * k) + a) size-x
+    y-is : hexed (y ∷ ys) ≡ y * m + b
+    y-is = ap (λ k. y * 2 ^ (4 * k) + b) size-y
+    v-is : v ≡ bit_xor (x * m + a) (y * m + b)
+    v-is = ap (λ p. bit_xor p (hexed (y ∷ ys))) x-is ∙ ap (bit_xor (x * m + a)) y-is
+    top : v / m ≡ bit_xor x y
+    top = ap (λ w. w / m) v-is ∙ (bit_xor-div-two-pow (4 * n) (x * m + a) (y * m + b)
+        ∙ (ap (λ p. bit_xor p ((y * m + b) / m)) (digit-top x a m a-low) ∙ ap (bit_xor x) (digit-top y b m b-low)))
+    low : v % m ≡ bit_xor a b
+    low = ap (λ w. w % m) v-is ∙ (bit_xor-mod-two-pow (4 * n) (x * m + a) (y * m + b)
+        ∙ (ap (λ p. bit_xor p ((y * m + b) % m)) (digit-low x a m a-low) ∙ ap (bit_xor a) (digit-low y b m b-low)))
+    split : v ≡ bit_xor x y * m + bit_xor a b
+    split = sym (div-add-mod' v m) ∙ (ap (λ p. p * m + v % m) top ∙ ap (λ p. bit_xor x y * m + p) low)
+    by : Where n (bit_xor (hexed xs) (hexed ys)) (common_prefix xs ys) → (t : Bool) → eqb x y ≡ t → Where (suc n) v (cond t (suc (common_prefix xs ys)) 0)
+    by deeper true same =
+        let none : bit_xor x y ≡ 0 = (bit_xor-eq-zero_iff x y).1 ((eqb-eq-true_iff x y).0 same) in
+        let gone : bit_xor x y * m ≡ 0 * m = ap (λ p. p * m) none in
+        let less : v ≡ bit_xor a b = omega only (split, gone) in
+        elim deeper [
+            inl (zero-is, all) ↦ inl (less ∙ zero-is, ap suc all)
+          | inr (some, at) ↦ inr (subst (λ w. 0 < w) (sym less) some, ap (λ w. log2 w / 4 + 1 + suc (common_prefix xs ys)) less ∙ omega at)
+          ]
+    by deeper false differ =
+        let some : bit_xor x y ≢ 0 = λ none. absurd (grind only (differ, (bit_xor-eq-zero_iff x y).0 none)) in
+        let zero-xor : bit_xor 0 0 ≡ 0 = refl in
+        let small-16 : 0 < 16 = omega in
+        let few : bit_xor x y < 16 =
+            omega (bit_xor-div-two-pow 4 x y, ap (λ p. bit_xor p (y / 16)) (div-eq_of_lt small-x), ap (bit_xor 0) (div-eq_of_lt small-y), zero-xor, mod-lt (bit_xor x y) small-16) in
+        let rest : bit_xor a b < m = subst (λ p. p < m) low (mod-lt v (two-pow-pos (4 * n))) in
+        let one-up : m ≤ bit_xor x y * m = let once : 1 * m ≡ m = omega in let least : 1 ≤ bit_xor x y = omega (some) in subst (λ p. p ≤ bit_xor x y * m) once (mul-le-mul_right m least) in
+        let most : bit_xor x y * m ≤ 15 * m = mul-le-mul_right m omega in
+        let from : m ≤ v = omega only (split, one-up) in
+        let to : v < 2 ^ (4 * suc n) = omega only (split, most, rest, wide n) in
+        inr (omega (from, two-pow-pos (4 * n)), omega (log2-between v n from to))
+
+pub shared-is : (left right : List ℕ) → length left ≡ 32 → length right ≡ 32 → all_bytes left → all_bytes right
+    → clz (bit_xor (of_big_endian left) (of_big_endian right)) / 4 ≡ common_prefix (unpack left) (unpack right)
+shared-is left right full-l full-r each-l each-r =
+    let v = bit_xor (of_big_endian left) (of_big_endian right) in
+    let same : bit_xor (hexed (unpack left)) (hexed (unpack right)) ≡ v =
+        ap (λ p. bit_xor p (hexed (unpack right))) (hexed-unpack left) ∙ ap (bit_xor (of_big_endian left)) (hexed-unpack right) in
+    elim (apart (unpack left) (unpack right) 64 (omega (unpack-length left, full-l)) (omega (unpack-length right, full-r))
+        (unpack-small left each-l) (unpack-small right each-r)) [
+        inl (none, all) ↦ ap (λ w. clz w / 4) (sym same ∙ none) ∙ sym all
+      | inr (some, at) ↦
+          let bits = ap (λ w. log2 w / 4) same in
+          let more : eqb v 0 ≡ false = grind only (some, same) in
+          ap (λ b. cond b 256 (255 - log2 v) / 4) more ∙ omega only (bits, at)
+      ]

@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌-◌, ◌^◌
+
+-- The keys are cut into 2 ^ bits lanes of the same width; this is where a lane begins and the one before it ends.
+abbrev pub lane_edge : (index bits : ℕ) → ℕ
+lane_edge index bits = index * 2 ^ (256 - bits)

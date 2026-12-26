@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+use u256::U256;
+
+const TOP: U256 = U256([u64::MAX; 4]);
+
+#[inline]
+pub fn nibble(key: &[u8; 32], at: usize) -> u8
+    ensures { at < 64 → get_elem? (specs.unpack key.now) at ≡ Some result }
+    total_if { at < 64 }
+    panics_only_if { 64 ≤ at }
+{
+    let byte = key[at / 2];
+    if at % 2 == 0 { byte / 16 } else { byte % 16 }
+}
+
+#[inline]
+#[total]
+pub fn shared(left: &[u8; 32], right: &[u8; 32]) -> usize
+    ensures { result ≡ specs.common_prefix (specs.unpack left.now) (specs.unpack right.now) }
+{
+    let differ = U256::from_be_bytes(left).xor(U256::from_be_bytes(right));
+    (differ.leading_zeros() / 4) as usize
+}
+
+#[total]
+pub fn prefix(key: &[u8; 32], depth: usize) -> u64
+    ensures {
+        depth ≤ 16
+            → (specs.lane_edge result (4 * depth) ≤ specs.of_big_endian key.now) × (specs.of_big_endian key.now < specs.lane_edge (result + 1) (4 * depth))
+    }
+{
+    lane_of(key, if depth < 16 { 4 * depth as u8 } else { 64 })
+}
+
+#[total]
+pub fn successor(key: &[u8; 32]) -> Option<[u8; 32]>
+    ensures steps { (next : specs.Bytes) → result ≡ Some next → specs.of_big_endian next ≡ specs.of_big_endian key.now + 1 }
+    ensures ends { result ≡ None → specs.of_big_endian key.now + 1 ≡ 2 ^ 256 }
+{
+    let (next, over) = U256::from_be_bytes(key).overflowing_add(U256::from_u64(1));
+    if over { None } else { Some(next.to_be_bytes()) }
+}
+
+#[inline]
+#[total]
+pub fn below(left: &[u8; 32], right: &[u8; 32]) -> bool
+    ensures { result ≡ ltb (specs.of_big_endian left.now) (specs.of_big_endian right.now) }
+{
+    U256::from_be_bytes(left).lt(U256::from_be_bytes(right))
+}
+
+#[total]
+pub fn lane_start(index: u64, bits: u8) -> [u8; 32]
+    ensures { index < 2 ^ bits → bits ≤ 64 → specs.of_big_endian result ≡ specs.lane_edge index bits }
+{
+    if bits > 64 {
+        return [0; 32];
+    }
+    U256::from_u64(index).shl_bits(256 - bits as u32).to_be_bytes()
+}
+
+#[total]
+pub fn lane_last(index: u64, bits: u8) -> [u8; 32]
+    ensures { index < 2 ^ bits → bits ≤ 64 → specs.of_big_endian result + 1 ≡ specs.lane_edge (index + 1) bits }
+{
+    if bits > 64 {
+        return [0xff; 32];
+    }
+    let (last, _) = U256::from_u64(index).shl_bits(256 - bits as u32).overflowing_add(TOP.shr_bits(bits as u32));
+    last.to_be_bytes()
+}
+
+#[total]
+pub fn lane_end(index: u64, bits: u8) -> Option<[u8; 32]>
+    ensures steps { (end : specs.Bytes) → index < 2 ^ bits → bits ≤ 64 → result ≡ Some end → specs.of_big_endian end ≡ specs.lane_edge (index + 1) bits }
+    ensures ends { index < 2 ^ bits → bits ≤ 64 → result ≡ None → index + 1 ≡ 2 ^ bits }
+{
+    successor(&lane_last(index, bits))
+}
+
+#[inline]
+#[total]
+pub fn lane_of(key: &[u8; 32], bits: u8) -> u64
+    ensures {
+        bits ≤ 64 → (specs.lane_edge result bits ≤ specs.of_big_endian key.now) × (specs.of_big_endian key.now < specs.lane_edge (result + 1) bits)
+    }
+{
+    if bits > 64 {
+        return 0;
+    }
+    U256::from_be_bytes(key).shr_bits(256 - bits as u32).low_u64()
+}

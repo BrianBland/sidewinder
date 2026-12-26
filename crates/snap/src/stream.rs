@@ -1,69 +1,11 @@
-use crate::range::prefix;
+use crate::keys::prefix;
+use crate::leaves::Leaves;
 use crate::range::Cell;
-use crate::range::Leaves;
 use crate::range::Outcome;
 use crate::range::Verifier;
 use crate::Error;
 
-pub fn successor(key: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut out = *key;
-    let mut index: usize = 32;
-    while index > 0 {
-        index -= 1;
-        if out[index] != 0xff {
-            out[index] += 1;
-            return Some(out);
-        }
-        out[index] = 0;
-    }
-    None
-}
-
-pub fn below(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut index: usize = 0;
-    while index < 32 {
-        if left[index] != right[index] {
-            return left[index] < right[index];
-        }
-        index += 1;
-    }
-    false
-}
-
-pub fn lane_start(index: u64, bits: u8) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    if bits == 0 {
-        return out;
-    }
-    let word = index << (64 - bits as u32);
-    out[0..8].copy_from_slice(&word.to_be_bytes());
-    out
-}
-
-pub fn lane_end(index: u64, bits: u8) -> Option<[u8; 32]> {
-    if bits == 0 || index + 1 >= (1u64 << bits as u32) {
-        return None;
-    }
-    Some(lane_start(index + 1, bits))
-}
-
-pub fn lane_last(index: u64, bits: u8) -> [u8; 32] {
-    let mut out = [0xffu8; 32];
-    if bits == 0 {
-        return out;
-    }
-    let word = (index << (64 - bits as u32)) | (u64::MAX >> bits as u32);
-    out[0..8].copy_from_slice(&word.to_be_bytes());
-    out
-}
-
-pub fn lane_of(key: &[u8; 32], bits: u8) -> u64 {
-    if bits == 0 {
-        return 0;
-    }
-    let word = u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]]);
-    word >> (64 - bits as u32)
-}
+pub use crate::keys::{below, lane_end, lane_last, lane_of, lane_start, successor};
 
 pub fn estimate(count: u64, last: &[u8; 32]) -> u64 {
     let word = u64::from_be_bytes([last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7]]);

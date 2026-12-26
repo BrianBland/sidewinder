@@ -3,9 +3,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rlp.specs use encoded
 from Rattle.snap.crate.given use
-    account-trimmed-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given, message-put_blobs-given, message-put_hashes-given
-from Rattle.snap.specs use number, readies, rest, texts, trimmed
-from RattleGenerated.Prelude use drop, length, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
+    account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
+    message-put_blobs-given, message-put_hashes-given
+from Rattle.snap.specs use Formed, Orderly, last_end, number, readies, rest, texts, trimmed, values
+from Rattle.snap.specs.Lemmas.Leaves use Ahead
+from RattleGenerated.Prelude use drop, length, take, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
 from std.List use map
 
 abbrev pub message-put_hashes {𝓁} : message-put_hashes-given {𝓁, _}
@@ -47,4 +49,25 @@ abbrev pub account-trimmed {𝓁} : (g : _) → account-trimmed-given {𝓁, _} 
 account-trimmed g = record {
   loop-start = λ now. (now.start ≤ length now.args.word.now) × (trimmed (drop now.start now.args.word.now) ≡ trimmed now.args.word.now);
   loop-start-measure = λ now. g.N - now.start;
+}
+
+abbrev pub leaves-impl-Leaves-append {𝓁} : leaves-impl-Leaves-append-given {𝓁, _}
+leaves-impl-Leaves-append = record {
+  loop-index = λ now.
+    (now.index ≤ length now.args.other.now.keys)
+    × (Formed now.args.self.old → Formed now.args.other.now → length now.args.self.old.bytes + length now.args.other.now.bytes < 2 ^ 32
+      → Formed now.self.old × (now.self.old.keys ≡ now.args.self.old.keys ++ take now.index now.args.other.now.keys)
+        × (values now.self.old ≡ values now.args.self.old ++ take now.index (values now.args.other.now))
+        × (length now.self.old.bytes ≡ length now.args.self.old.bytes + last_end 0 (take now.index now.args.other.now.ends)));
+  loop-index-measure = λ now. length now.other.keys - now.index;
+}
+
+abbrev pub leaves-check_order {𝓁} : leaves-check_order-given {𝓁, _}
+leaves-check_order = record {
+  leaves = λ now.
+    (now.index ≤ now.count)
+    × (Formed now.args.leaves.now
+      → (Orderly now.args.origin.now now.args.leaves.now → Ahead now.args.leaves.now.keys (values now.args.leaves.now) now.index)
+        × (Ahead now.args.leaves.now.keys (values now.args.leaves.now) now.index → Orderly now.args.origin.now now.args.leaves.now));
+  leaves-measure = λ now. now.count - now.index;
 }

@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+use crate::keys::below;
+use crate::Error;
+
+pub struct Leaves {
+    pub keys: Vec<[u8; 32]>,
+    pub bytes: Vec<u8>,
+    pub ends: Vec<u32>,
+}
+
+impl Leaves {
+    #[total]
+    pub fn new() -> Leaves
+        ensures { (result.keys ≡ []) × (result.bytes ≡ []) × (result.ends ≡ []) }
+    {
+        Leaves { keys: Vec::new(), bytes: Vec::new(), ends: Vec::new() }
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures { (self.new.keys ≡ []) × (self.new.bytes ≡ []) × (self.new.ends ≡ []) }
+    {
+        self.keys.clear();
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.keys }
+    {
+        self.keys.len()
+    }
+
+    #[total]
+    pub fn push(&mut self, key: &[u8; 32], value: &[u8])
+        ensures adds {
+            specs.Formed self.old → length self.old.bytes + length value.now < 2 ^ 32
+                → specs.Formed self.new × (self.new.keys ≡ self.old.keys ++ [ key.now ]) × (specs.values self.new ≡ specs.values self.old ++ [ value.now ])
+        }
+        ensures grows { length self.new.bytes ≡ length self.old.bytes + length value.now }
+    {
+        self.keys.push(*key);
+        self.bytes.extend_from_slice(value);
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    #[total]
+    pub fn seal(&mut self, key: &[u8; 32])
+        ensures {
+            specs.Begun self.old → length self.old.bytes < 2 ^ 32
+                → specs.Formed self.new × (self.new.keys ≡ self.old.keys ++ [ key.now ])
+                × (specs.values self.new ≡ specs.values self.old ++ [ drop (specs.last_end 0 self.old.ends) self.old.bytes ])
+        }
+    {
+        self.keys.push(*key);
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    pub fn truncate(&mut self, count: usize)
+        ensures {
+            specs.Formed self.old
+                → specs.Formed self.new × (self.new.keys ≡ take count self.old.keys) × (specs.values self.new ≡ take count (specs.values self.old))
+        }
+        total_if { specs.Formed self.old }
+    {
+        if count < self.keys.len() {
+            let end = if count == 0 { 0 } else { self.ends[count - 1] as usize };
+            self.keys.truncate(count);
+            self.ends.truncate(count);
+            self.bytes.truncate(end);
+        }
+    }
+
+    pub fn append(&mut self, other: &Leaves)
+        ensures {
+            specs.Formed self.old → specs.Formed other.now → length self.old.bytes + length other.now.bytes < 2 ^ 32
+                → specs.Formed self.new × (self.new.keys ≡ self.old.keys ++ other.now.keys) × (specs.values self.new ≡ specs.values self.old ++ specs.values other.now)
+        }
+        total_if { specs.Formed other.now }
+    {
+        let mut index: usize = 0;
+        while index < other.len() {
+            self.push(&other.keys[index], other.value(index));
+            index += 1;
+        }
+    }
+
+    pub fn value(&self, index: usize) -> &[u8]
+        ensures { specs.Formed self.now → index < length self.now.keys → get_elem? (specs.values self.now) index ≡ Some result.now }
+        total_if { specs.Formed self.now × (index < length self.now.keys) }
+    {
+        let start = if index == 0 { 0 } else { self.ends[index - 1] as usize };
+        &self.bytes[start..self.ends[index] as usize]
+    }
+}
+
+pub(crate) fn check_order(origin: &[u8; 32], leaves: &Leaves) -> Result<(), Error>
+    ensures sound { specs.Formed leaves.now → result ≡ Ok tt → specs.Orderly origin.now leaves.now }
+    ensures complete { specs.Formed leaves.now → specs.Orderly origin.now leaves.now → result ≡ Ok tt }
+    total_if { specs.Formed leaves.now }
+{
+    let count = leaves.len();
+    if leaves.ends.len() != count {
+        return Err(Error::Order);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if below(&leaves.keys[0], origin) {
+        return Err(Error::BeforeOrigin);
+    }
+    let mut index: usize = 0;
+    'leaves: while index < count {
+        if leaves.value(index).len() == 0 {
+            return Err(Error::EmptyValue);
+        }
+        if index + 1 < count && !below(&leaves.keys[index], &leaves.keys[index + 1]) {
+            return Err(Error::Order);
+        }
+        index += 1;
+    }
+    Ok(())
+}
