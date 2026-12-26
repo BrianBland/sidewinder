@@ -15,7 +15,7 @@ use crate::table::{Table, TrieState, LINE};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
 use coil::io::{path, read_full, write_all};
-use coil::{AccountValue, ChangeSet, Frontier, Leaves, Lull, Store, EMPTY_STORAGE_ROOT};
+use coil::{AccountValue, ChangeSet, Frontier, Leaves, Lull, Reach, Store, EMPTY_STORAGE_ROOT};
 use keccak::keccak256_batch;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -294,6 +294,9 @@ pub struct StorageBuild {
 }
 
 const PREFETCH_PAGES: u64 = 16;
+const SETTLE_WIDTH: usize = 512;
+const FRUITLESS: u32 = 3;
+const LAST_TRY: usize = 3;
 const SPLIT_PAGES: u64 = 4096;
 const SPLIT_LEAVES_PATIENT: u64 = 4096;
 const SPLIT_CELLS: u64 = 1024;
@@ -1141,7 +1144,7 @@ impl Core {
 
     fn account_needs(&self, task: &AccountWork, depth: usize) -> Vec<Need> {
         let cells = task.items.iter().chain(task.early.iter());
-        cells.filter(|item| item.source != Held::Hand && self.account_shelf.held(&item.key).is_none()).map(|item| Need::account(item.prefix, depth)).collect()
+        cells.filter(|item| item.source != Held::Hand && self.account_shelf.held(&item.key).is_none()).map(|item| Need { account: None, prefix: item.prefix, depth }).collect()
     }
 
     fn gather_small(&mut self, account_key: &[u8; 32], slots: &[SlotChange], base: usize, entry: usize) -> TrieWork {
@@ -1545,15 +1548,28 @@ fn newest_state(prefix: &[u8]) -> Result<Option<(Vec<u8>, usize, u64)>, Error> {
 #[derive(Clone, Copy)]
 struct Need {
     account: Option<[u8; 32]>,
-    start: [u8; 32],
-    end: Option<[u8; 32]>,
-    asked: bool,
+    prefix: usize,
+    depth: usize,
 }
 
 impl Need {
-    fn account(prefix: usize, depth: usize) -> Need {
-        Need { account: None, start: prefix_start(prefix, depth), end: prefix_end(prefix, depth), asked: false }
+    fn reach(&self, store: &mut dyn Leaves) -> Result<Reach, coil::Error> {
+        store.reach_range(self.account.as_ref(), &prefix_start(self.prefix, self.depth), prefix_end(self.prefix, self.depth).as_ref(), PREFETCH_PAGES)
     }
+}
+
+struct Awaited {
+    need: Need,
+    page: u64,
+    landed: bool,
+}
+
+fn note_landed(store: &dyn Leaves, awaited: &mut [Awaited]) -> Result<(), Error> {
+    stored(store.read(&mut |reader| {
+        for one in awaited.iter_mut() {
+            one.landed = reader.holds(one.page);
+        }
+    }))
 }
 
 struct AccountPlan {
@@ -1584,7 +1600,7 @@ pub struct RootState {
     pub(crate) poisoned: bool,
     pub(crate) hinted_slots: keyed::HashSet<([u8; 32], usize)>,
     pub(crate) hinted_accounts: keyed::HashSet<usize>,
-    unreached: Vec<([u8; 32], [u8; 32])>,
+    unreached: Vec<Awaited>,
     unreached_at: u64,
     pub(crate) stream: Stream,
     home: Vec<u8>,
@@ -1978,13 +1994,10 @@ impl RootState {
         let start = prefix_start(chunk.0, growth.depth);
         let end = prefix_end(chunk.1 - 1, growth.depth);
         let owner = growth.owner.as_ref();
-        if stored(store.range_resident(owner, &start, end.as_ref(), SPLIT_PAGES))? {
-            return Ok(true);
+        if !ask {
+            return stored(store.range_resident(owner, &start, end.as_ref(), SPLIT_PAGES));
         }
-        if ask {
-            stored(store.try_prefetch_range(owner, &start, end.as_ref(), SPLIT_PAGES))?;
-        }
-        Ok(false)
+        Ok(stored(store.reach_range(owner, &start, end.as_ref(), SPLIT_PAGES))? == Reach::Whole)
     }
 
     fn read_ahead(&mut self, store: &mut dyn Leaves, at: usize, per: usize, chunks: usize) -> Result<(), Error> {
@@ -2494,7 +2507,7 @@ impl RootState {
         if turn.len() > 1 {
             self.core.ensure_pool(self.config.root_lanes);
         }
-        let mut tries = if met { 1 } else { 0 };
+        let mut tries = met as usize;
         while !turn.is_empty() {
             let outcome = {
                 let batch = Batch::Accounts { reader: self.core.frontier.reader(state.id), shelf: &self.core.account_shelf, depth, top: ACCOUNT_TOP, overlay: &*overlay, work: work.as_slice(), late: turn.as_slice() };
@@ -2507,7 +2520,7 @@ impl RootState {
                     _ => return Err(Error::Corrupt),
                 };
                 if let Some(miss) = done.miss {
-                    if miss == Miss::Corrupt || tries > 1 {
+                    if miss == Miss::Corrupt || tries > LAST_TRY {
                         return Err(Error::Corrupt);
                     }
                     self.core.account_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
@@ -2517,7 +2530,7 @@ impl RootState {
                 let early = std::mem::replace(&mut parts[at], done);
                 parts[at].absorb(early);
             }
-            if tries == 0 {
+            if tries < LAST_TRY {
                 let needs = missed.iter().flat_map(|at| self.core.account_needs(&work[*at], depth)).collect();
                 self.settle_ranges(store, needs)?;
             } else {
@@ -2640,27 +2653,39 @@ impl RootState {
         joined
     }
 
-    fn settle_ranges(&mut self, store: &mut dyn Leaves, mut needs: Vec<Need>) -> Result<(), Error> {
+    fn settle_ranges(&mut self, store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
-        loop {
-            let mut index = 0usize;
-            let mut fresh = false;
-            while index < needs.len() {
-                let need = needs[index];
-                let account = need.account.as_ref();
-                if stored(store.range_resident(account, &need.start, need.end.as_ref(), PREFETCH_PAGES))? {
-                    needs.swap_remove(index);
-                    continue;
+        let mut rest = needs.into_iter();
+        let mut open: Vec<Awaited> = Vec::with_capacity(SETTLE_WIDTH);
+        let mut fruitless = 0u32;
+        while fruitless < FRUITLESS {
+            while open.len() < SETTLE_WIDTH {
+                let Some(need) = rest.next() else { break };
+                if let Some(page) = stored(need.reach(store))?.waits_for() {
+                    open.push(Awaited { need, page, landed: false });
                 }
-                if !need.asked && stored(store.try_prefetch_range(account, &need.start, need.end.as_ref(), PREFETCH_PAGES))? {
-                    needs[index].asked = true;
-                    fresh = true;
+            }
+            if open.is_empty() {
+                break;
+            }
+            let left = stored(store.prefetch_poll(true))?;
+            note_landed(store, open.as_mut_slice())?;
+            let mut moved = false;
+            let mut index = 0usize;
+            while index < open.len() {
+                if open[index].landed || fruitless > 0 {
+                    moved |= open[index].landed;
+                    match stored(open[index].need.reach(store))?.waits_for() {
+                        Some(page) => open[index].page = page,
+                        None => {
+                            open.swap_remove(index);
+                            continue;
+                        }
+                    }
                 }
                 index += 1;
             }
-            if needs.len() == 0 || (stored(store.prefetch_poll(true))? == 0 && !fresh) {
-                break;
-            }
+            fruitless = if moved || left > 0 { 0 } else { fruitless + 1 };
         }
         self.core.stats.settle_nanos += sys::time::monotonic_nanos() - began;
         Ok(())
@@ -2676,7 +2701,7 @@ impl RootState {
         let mut packs = pack_storage(parts.as_slice(), lanes);
         let mut turn: Vec<usize> = plan.as_deref().map_or_else(Vec::new, |plan| (0..plan.work.len()).filter(|at| !plan.work[*at].early.is_empty()).collect());
         let mut results: Vec<Option<TrieDone<U256>>> = parts.iter().map(|_| None).collect();
-        for tries in 0..2 {
+        for tries in 0..=LAST_TRY {
             let count = packs.iter().map(|pack| pack.1 - pack.0).sum::<usize>() + turn.len();
             let outcome = {
                 let frontier = &self.core.frontier;
@@ -2690,7 +2715,7 @@ impl RootState {
             for (at, done) in outcome?.into_iter() {
                 match done {
                     Done::Storage(mut done) => {
-                        if tries == 0 && matches!(done.miss, Some(Miss::Need(_))) {
+                        if tries < LAST_TRY && matches!(done.miss, Some(Miss::Need(_))) {
                             self.core.storage_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
                             packs.push((at, at + 1));
                         }
@@ -2707,13 +2732,13 @@ impl RootState {
                     _ => return Err(Error::Corrupt),
                 }
             }
-            if packs.is_empty() && turn.is_empty() || tries == 1 {
+            if packs.is_empty() && turn.is_empty() || tries == LAST_TRY {
                 break;
             }
             let mut needs: Vec<Need> = Vec::new();
             for task in packs.iter().map(|pack| &parts[pack.0]) {
                 for item in task.items.iter().filter(|item| item.source != Held::Hand && (item.source == Held::Store || self.core.storage_shelf.held(&item.key).is_none())) {
-                    needs.push(Need { account: Some(task.account), start: prefix_start(item.prefix, task.depth), end: prefix_end(item.prefix, task.depth), asked: false });
+                    needs.push(Need { account: Some(task.account), prefix: item.prefix, depth: task.depth });
                 }
             }
             if let Some(plan) = plan.as_deref_mut() {
@@ -2854,6 +2879,7 @@ impl RootState {
         self.core.spent.1.clear();
         self.core.account_shelf.trim();
         self.core.storage_shelf.trim();
+        self.core.small_memo.trim();
     }
 
     pub(crate) fn forget_hints(&mut self) {
@@ -2873,29 +2899,46 @@ impl RootState {
         self.core.storage_shelf.held(&self.core.memo_key(id, depth, prefix)).is_some()
     }
 
+    fn chase(&mut self, store: &mut dyn Leaves, need: Need) {
+        if let Ok(Some(page)) = need.reach(store).map(Reach::waits_for) {
+            self.unreached.push(Awaited { need, page, landed: false });
+        }
+    }
+
     fn hint_slot(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32], slot_key: &[u8; 32]) {
         let (depth, id) = self.storage.get(account_key).map_or((0, 0), |state| (state.depth, state.id));
         let prefix = prefix_of(slot_key, depth);
-        if self.hinted_slots.contains(&(*account_key, prefix)) || self.slots_held(account_key, id, depth, prefix) {
+        if self.slots_held(account_key, id, depth, prefix) || !self.hinted_slots.insert((*account_key, prefix)) {
             return;
         }
-        let end = prefix_end(prefix, depth);
-        if let Ok(false) = store.try_prefetch_range(Some(account_key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES) {
-            self.unreached.push((*account_key, *slot_key));
-            return;
-        }
-        self.hinted_slots.insert((*account_key, prefix));
         self.core.stats.hinted_ranges += 1;
+        self.chase(store, Need { account: Some(*account_key), prefix, depth });
+    }
+
+    fn chase_landed(&mut self, store: &mut dyn Leaves) {
+        if note_landed(store, self.unreached.as_mut_slice()).is_err() {
+            return;
+        }
+        let mut index = 0usize;
+        while index < self.unreached.len() {
+            if self.unreached[index].landed {
+                match self.unreached[index].need.reach(store).map(Reach::waits_for) {
+                    Ok(Some(page)) => (self.unreached[index].page, self.unreached[index].landed) = (page, false),
+                    _ => {
+                        self.unreached.swap_remove(index);
+                        continue;
+                    }
+                }
+            }
+            index += 1;
+        }
     }
 
     pub fn hint(&mut self, store: &mut dyn Leaves, touches: &[([u8; 32], Option<[u8; 32]>)]) {
         let began = sys::time::monotonic_nanos();
         let landings = store.landings();
         if self.unreached.len() > 0 && self.unreached_at != landings {
-            let unreached = std::mem::take(&mut self.unreached);
-            for (account_key, slot_key) in unreached.iter() {
-                self.hint_slot(store, account_key, slot_key);
-            }
+            self.chase_landed(store);
         }
         self.unreached_at = landings;
         let account_depth = self.accounts.depth;
@@ -2906,9 +2949,8 @@ impl RootState {
             if account_depth > 0 {
                 let prefix = prefix_of(account_key, account_depth);
                 if self.core.account_shelf.held(&self.core.memo_key(self.accounts.id, account_depth, prefix)).is_none() && self.hinted_accounts.insert(prefix) {
-                    let end = prefix_end(prefix, account_depth);
-                    let _ = store.try_prefetch_range(None, &prefix_start(prefix, account_depth), end.as_ref(), PREFETCH_PAGES);
                     self.core.stats.hinted_ranges += 1;
+                    self.chase(store, Need { account: None, prefix, depth: account_depth });
                 }
             }
         }
@@ -2930,8 +2972,7 @@ impl RootState {
             if self.slots_held(&entry.key, id, depth, prefix) {
                 continue;
             }
-            let end = prefix_end(prefix, depth);
-            if let Ok(false) = store.try_prefetch_range(Some(&entry.key), &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES) {
+            if let Ok(Reach::Shut(_)) = (Need { account: Some(entry.key), prefix, depth }).reach(store) {
                 return false;
             }
         }
@@ -2963,8 +3004,7 @@ impl RootState {
             if self.core.account_shelf.held(&self.core.memo_key(self.accounts.id, depth, prefix)).is_some() {
                 continue;
             }
-            let end = prefix_end(prefix, depth);
-            let _ = store.try_prefetch_range(None, &prefix_start(prefix, depth), end.as_ref(), PREFETCH_PAGES);
+            let _ = Need { account: None, prefix, depth }.reach(store);
         }
         self.prefetch_behind(store, slots, overlay, behind);
     }

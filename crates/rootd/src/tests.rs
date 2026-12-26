@@ -336,6 +336,7 @@ struct Harness {
     collapses: u64,
     refused: u64,
     apply_reads: u64,
+    apply_misses: u64,
     grown: u64,
     sliced: u64,
     paced: bool,
@@ -373,6 +374,7 @@ impl Harness {
             collapses: 0,
             refused: 0,
             apply_reads: 0,
+            apply_misses: 0,
             grown: 0,
             sliced: 0,
             paced: false,
@@ -488,12 +490,13 @@ impl Harness {
 
     fn commit(&mut self, changes: &mut ChangeSet) {
         self.block += 1;
-        let reads = self.store.reads_completed();
+        let (reads, misses) = (self.store.reads_completed(), self.store.stats().page_misses);
         let depths = self.depths();
         let version = self.lookout.version();
         let root = self.state.apply(&mut self.store, changes, self.block).unwrap();
         self.log(depths, version);
         self.apply_reads = self.store.reads_completed() - reads;
+        self.apply_misses = self.store.stats().page_misses - misses;
         let mut hash = [0u8; 32];
         hash[0..8].copy_from_slice(&self.block.to_le_bytes());
         let info = BlockInfo { number: self.block, hash, parent_hash: [0u8; 32] };
@@ -975,6 +978,25 @@ fn parallel_lanes_reach_the_serial_roots_with_the_same_work() {
     assert!(lanes.account_lanes > 0);
     assert_eq!(serial.storage_lanes, 0);
     assert!(lanes.storage_lanes > 0);
+}
+
+#[test]
+fn a_cold_root_asks_ahead_for_every_page_it_scans() {
+    let mut config = root_config(1, 8);
+    config.root_lanes = 4;
+    config.memo_bytes = 0;
+    let mut harness = Harness::with_config(88, 0x3e30_0008, config);
+    for _ in 0..12 {
+        harness.block(60, 4, 0, 40, 3000, 0);
+    }
+    harness.store.checkpoint().unwrap();
+    let prefix = harness.prefix.clone();
+    harness.store = Store::open(prefix.as_slice(), store_config()).unwrap();
+    let mut changes = harness.changes(2, 30, 0, 60, 3000, 300);
+    harness.commit(&mut changes);
+    assert!(harness.apply_reads > 200);
+    assert_eq!(harness.apply_misses, 0);
+    harness.finish();
 }
 
 #[test]

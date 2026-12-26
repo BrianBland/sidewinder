@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use coil::{Error, Store, EMPTY_STORAGE_ROOT};
+use coil::{Error, Reach, Store, EMPTY_STORAGE_ROOT};
 use trie::HashBuilder;
 use u256::U256;
 
@@ -95,7 +95,7 @@ impl RelaidCheck {
     fn look_ahead(&mut self, store: &mut Store) -> Result<(), Error> {
         for due in self.due.iter_mut().take(AHEAD) {
             if !due.asked {
-                due.asked = store.try_prefetch_range(Some(&due.key), &[0u8; 32], None, AHEAD_PAGES)?;
+                due.asked = !matches!(store.reach_range(Some(&due.key), &[0u8; 32], None, AHEAD_PAGES)?, Reach::Shut(_));
             }
         }
         Ok(())

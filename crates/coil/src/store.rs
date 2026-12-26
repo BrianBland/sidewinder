@@ -23,6 +23,7 @@ use crate::sieve::{ACCOUNTS, Batch, Build, Filter, Sieve, SieveImage, SieveStats
 use crate::job::{self, Job, Written};
 use crate::map::{self, Pin, Shared, lock};
 use crate::snapshot::{CheckpointHook, CheckpointState, Snapshot as ReadSnapshot};
+use crate::view::{Miss, Reach};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
 use sys::numbers::{AT_FDCWD, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR};
 use pagemap::free::FreeMap;
@@ -1798,79 +1799,48 @@ impl Store {
         }
     }
 
-    fn range_pages(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(u64, u64), Error> {
-        let target = match account_key {
-            None => self.accounts,
-            Some(account_key) => {
-                let locator = match self.read_account(account_key)? {
-                    Some((_, locator)) => locator,
-                    None => return Ok((0, 0)),
-                };
-                if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
-                    let page = self.home(locator.kind).page_of(account_key);
-                    return Ok((page, page + 1));
-                }
-                if locator.kind != LOCATOR_EXTENT {
-                    return Ok((0, 0));
-                }
-                locator.segment()
+    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(Vec<u64>, bool), Error> {
+        let mut gaps: Vec<u64> = Vec::new();
+        match self.reader().range_gaps(account_key, start, end, limit, &mut gaps) {
+            Ok(()) => Ok((gaps, true)),
+            Err(Miss::Need(page)) => Ok((vec![page], false)),
+            Err(Miss::Corrupt) => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+        }
+    }
+
+    fn prefetch_pages(&mut self, pages: &[u64]) -> Result<(), Error> {
+        for page in pages {
+            match self.pool.prefetch(*page) {
+                Ok(()) => {}
+                Err(Error::PoolFull) => return Ok(()),
+                Err(error) => return Err(error),
             }
-        };
-        Ok(target.span(start, end, limit))
+        }
+        Ok(())
     }
 
     pub fn prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<u64, Error> {
-        let (first, past) = self.range_pages(account_key, start, end, limit)?;
-        let mut page = first;
-        while page < past {
-            match self.pool.prefetch(page) {
-                Ok(()) => {}
-                Err(Error::PoolFull) => break,
-                Err(error) => return Err(error),
-            }
-            page += 1;
+        if let Some(account_key) = account_key {
+            self.read_account(account_key)?;
         }
-        Ok(page - first)
+        let (gaps, _) = self.range_gaps(account_key, start, end, limit)?;
+        self.prefetch_pages(gaps.as_slice())?;
+        Ok(gaps.len() as u64)
     }
 
-    fn missing_account_page(&mut self, account_key: Option<&[u8; 32]>) -> Result<Option<u64>, Error> {
-        let accounts = self.accounts;
-        match account_key {
-            Some(account_key) => match segment::probe(&mut self.pool, &accounts, account_key)? {
-                Probe::Need(page) => Ok(Some(page)),
-                _ => Ok(None),
-            },
-            None => Ok(None),
-        }
-    }
-
-    pub fn try_prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
-        if let Some(page) = self.missing_account_page(account_key)? {
-            return match self.pool.prefetch(page) {
-                Ok(()) | Err(Error::PoolFull) => Ok(false),
-                Err(error) => Err(error),
-            };
-        }
-        self.prefetch_range(account_key, start, end, limit)?;
-        Ok(true)
+    pub fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Reach, Error> {
+        let (gaps, open) = self.range_gaps(account_key, start, end, limit)?;
+        self.prefetch_pages(gaps.as_slice())?;
+        Ok(match gaps.first() {
+            None => Reach::Whole,
+            Some(page) if open => Reach::Waits(*page),
+            Some(page) => Reach::Shut(*page),
+        })
     }
 
     pub fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
-        if self.missing_account_page(account_key)?.is_some() {
-            return Ok(false);
-        }
-        let (first, past) = self.range_pages(account_key, start, end, limit)?;
-        let view = self.pool.view();
-        let mut page = first;
-        while page < past {
-            if view.page(page).is_none() {
-                return Ok(false);
-            }
-            page += 1;
-        }
-        Ok(true)
+        Ok(self.range_gaps(account_key, start, end, limit)?.0.is_empty())
     }
-
 
     pub fn reads_inflight(&self) -> u32 {
         self.pool.reads_inflight()

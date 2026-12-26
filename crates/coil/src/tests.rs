@@ -12,7 +12,7 @@ use crate::page;
 use crate::record;
 use crate::segment::Segment;
 use crate::store::{BlockInfo, Config, Pace, FAULT_COMMITTED, FAULT_FIXES, FAULT_FOLDED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_TABLE, FAULT_UNSYNCED, Store};
-use crate::view::Miss;
+use crate::view::{Miss, Reach};
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -4189,6 +4189,55 @@ fn a_range_counts_as_resident_only_when_its_own_pages_are_loaded() {
 }
 
 #[test]
+fn a_range_reaches_the_overflow_pages_behind_its_buckets() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut rng = Rng(0x4e53);
+    let address = [0x54u8; 20];
+    let key = keccak::keccak256_20(&address);
+    let mut changes = ChangeSet::new();
+    changes.set_account(&address, &random_account(&mut rng, false));
+    let crowd = rng.bytes32();
+    for index in 0..3_000u64 {
+        let mut slot = rng.bytes32();
+        if index < 600 {
+            slot[0..8].copy_from_slice(&crowd[0..8]);
+        }
+        changes.set_slot_hashed(&key, &slot, U256::from_u64(index + 1));
+    }
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+    store.account(&address).unwrap();
+    let mut rounds: Vec<(u8, u32)> = Vec::new();
+    for part in 0..=255u8 {
+        let mut start = ZERO;
+        start[0] = part;
+        let end = part.checked_add(1).map(|next| {
+            let mut end = ZERO;
+            end[0] = next;
+            end
+        });
+        let mut asked = 0u32;
+        while store.reach_range(Some(&key), &start, end.as_ref(), 1_000).unwrap() != Reach::Whole {
+            assert!(!store.range_resident(Some(&key), &start, end.as_ref(), 1_000).unwrap());
+            while store.prefetch_poll(true).unwrap() > 0 {}
+            asked += 1;
+        }
+        rounds.push((part, asked));
+        let before = store.stats().page_reads;
+        assert_eq!(store.reader().scan_storage(&key, &start, end.as_ref(), |_, _| true), Ok(()));
+        assert!(store.range_resident(Some(&key), &start, end.as_ref(), 1_000).unwrap());
+        assert_eq!(store.stats().page_reads, before);
+    }
+    assert!(rounds[crowd[0] as usize].1 > 2, "{:?}", rounds);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn asking_for_a_range_behind_a_cold_account_does_not_wait_for_the_account() {
     let prefix = fresh_prefix();
     remove_files(prefix.as_slice());
@@ -4205,7 +4254,7 @@ fn asking_for_a_range_behind_a_cold_account_does_not_wait_for_the_account() {
     assert!(!store.range_resident(Some(&key), &ZERO, None, 1_000).unwrap());
     assert_eq!(store.reads_inflight(), 0);
     let mut asked = 0u32;
-    while !store.try_prefetch_range(Some(&key), &ZERO, None, 1_000).unwrap() {
+    while let Reach::Shut(_) = store.reach_range(Some(&key), &ZERO, None, 1_000).unwrap() {
         assert_eq!(store.reads_inflight(), 1);
         assert_eq!(store.stats().settle_nanos, before.settle_nanos);
         while store.prefetch_poll(true).unwrap() > 0 {}

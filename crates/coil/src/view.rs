@@ -13,6 +13,22 @@ pub enum Miss {
     Corrupt,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reach {
+    Whole,
+    Waits(u64),
+    Shut(u64),
+}
+
+impl Reach {
+    pub fn waits_for(self) -> Option<u64> {
+        match self {
+            Reach::Whole => None,
+            Reach::Waits(page) | Reach::Shut(page) => Some(page),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct StoreRead<'a> {
     pool: &'a Index,
@@ -61,23 +77,47 @@ impl<'a> StoreRead<'a> {
         self.pool.page(page).is_some()
     }
 
-    pub fn range(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(u64, u64), Miss> {
-        let target = match account_key {
+    pub fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
+        let segment = match account_key {
             None => self.accounts,
             Some(account_key) => match self.account(account_key)? {
-                Some((_, Locator { kind: LOCATOR_SMALL, .. })) => {
-                    let page = self.small.page_of(account_key);
-                    return Ok((page, page + 1));
-                }
-                Some((_, Locator { kind: LOCATOR_INLINE, .. })) => {
-                    let page = self.accounts.page_of(account_key);
-                    return Ok((page, page + 1));
-                }
                 Some((_, locator)) if locator.kind == LOCATOR_EXTENT => locator.segment(),
-                _ => return Ok((0, 0)),
+                Some((_, locator)) if locator.kind == LOCATOR_SMALL => {
+                    return match self.find(&self.small, account_key) {
+                        Err(Miss::Need(page)) => Ok(gaps.push(page)),
+                        found => found.map(|_| ()),
+                    };
+                }
+                _ => return Ok(()),
             },
         };
-        Ok(target.span(start, end, limit))
+        let halves = segment.halves(start, end);
+        let mut left = limit;
+        for (layout, from, to) in [halves.old, halves.new].into_iter().flatten() {
+            left -= self.layout_gaps(&layout, &from, to.as_ref(), left, gaps)?;
+        }
+        Ok(())
+    }
+
+    fn layout_gaps(&self, layout: &Layout, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<u64, Miss> {
+        let (first, last, skipped) = (layout.bucket(start), layout.last_bucket(end), layout.skip());
+        let past = (last + 1).max(first).min(first + limit);
+        for bucket in first..past {
+            let bound = end.filter(|end| layout.bucket(end) == bucket);
+            let mut id = layout.base + bucket;
+            while id != 0 {
+                match self.page(layout.kind, skipped, id) {
+                    Ok(bytes) if bound.is_some_and(|end| !beyond(bytes, &end[skipped..32])) => break,
+                    Ok(bytes) => id = page::next(bytes),
+                    Err(Miss::Need(page)) => {
+                        gaps.push(page);
+                        break;
+                    }
+                    Err(miss) => return Err(miss),
+                }
+            }
+        }
+        Ok(past - first)
     }
 
     pub fn account(&self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Miss> {

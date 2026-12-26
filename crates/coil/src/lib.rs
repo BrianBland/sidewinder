@@ -39,3 +39,4 @@ pub use crate::loan::{Leaves, LentLeaves, Loan};
 pub use crate::lull::{Lull, Reading};
 pub use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState, Snapshot};
 pub use crate::store::{checkpoint_bytes, BlockInfo, Config, Pace, Store, WalHandle, MAX_STRIDE};
+pub use crate::view::Reach;

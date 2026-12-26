@@ -6,7 +6,7 @@ use crate::codec::{AccountValue, Locator, compare};
 use crate::io::{CORRUPT_PAGE, CORRUPT_SEGMENT, Error};
 use crate::lens::Lens;
 use crate::store::Store;
-use crate::view::{Miss, StoreRead};
+use crate::view::{Miss, Reach, StoreRead};
 use u256::U256;
 
 const ZERO_KEY: [u8; 32] = [0u8; 32];
@@ -21,7 +21,7 @@ pub trait Leaves {
     fn scan_storage(&mut self, account_key: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], U256) -> bool) -> Result<(), Error>;
     fn read(&self, work: &mut dyn FnMut(&StoreRead<'_>)) -> Result<(), Error>;
     fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error>;
-    fn try_prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error>;
+    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Reach, Error>;
     fn prefetch_poll(&mut self, wait: bool) -> Result<usize, Error>;
     fn reads_inflight(&self) -> u32;
     fn landings(&self) -> u64;
@@ -80,8 +80,8 @@ impl Leaves for Store {
         Store::range_resident(self, account_key, start, end, limit)
     }
 
-    fn try_prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
-        Store::try_prefetch_range(self, account_key, start, end, limit)
+    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Reach, Error> {
+        Store::reach_range(self, account_key, start, end, limit)
     }
 
     fn prefetch_poll(&mut self, wait: bool) -> Result<usize, Error> {
@@ -258,6 +258,17 @@ impl<'a> LentLeaves<'a> {
         }
     }
 
+    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(Vec<u64>, bool), Error> {
+        self.with(|lens| {
+            let mut gaps: Vec<u64> = Vec::new();
+            match lens.reader().range_gaps(account_key, start, end, limit, &mut gaps) {
+                Ok(()) => Ok((gaps, true)),
+                Err(Miss::Need(page)) => Ok((vec![page], false)),
+                Err(Miss::Corrupt) => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            }
+        })?
+    }
+
     fn send(&self, pages: &[u64]) {
         let mut asked = locked(&self.loan.asked);
         asked.extend_from_slice(pages);
@@ -381,34 +392,17 @@ impl Leaves for LentLeaves<'_> {
     }
 
     fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
-        self.with(|lens| {
-            let reader = lens.reader();
-            match reader.range(account_key, start, end, limit) {
-                Ok((first, past)) => Ok((first..past).all(|page| reader.holds(page))),
-                Err(Miss::Need(_)) => Ok(false),
-                Err(Miss::Corrupt) => Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            }
-        })?
+        Ok(self.range_gaps(account_key, start, end, limit)?.0.is_empty())
     }
 
-    fn try_prefetch_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
-        let mut pages: Vec<u64> = Vec::new();
-        let reached = self.with(|lens| {
-            let reader = lens.reader();
-            match reader.range(account_key, start, end, limit) {
-                Ok((first, past)) => {
-                    pages.extend((first..past).filter(|page| !reader.holds(*page)));
-                    Ok(true)
-                }
-                Err(Miss::Need(page)) => {
-                    pages.push(page);
-                    Ok(false)
-                }
-                Err(Miss::Corrupt) => Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            }
-        })??;
-        self.ask(pages.as_slice());
-        Ok(reached)
+    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Reach, Error> {
+        let (gaps, open) = self.range_gaps(account_key, start, end, limit)?;
+        self.ask(gaps.as_slice());
+        Ok(match gaps.first() {
+            None => Reach::Whole,
+            Some(page) if open => Reach::Waits(*page),
+            Some(page) => Reach::Shut(*page),
+        })
     }
 
     fn prefetch_poll(&mut self, wait: bool) -> Result<usize, Error> {

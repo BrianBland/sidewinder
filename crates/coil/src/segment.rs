@@ -230,19 +230,6 @@ impl Segment {
         Halves { old, new, whole: reaches }
     }
 
-    pub fn span(&self, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> (u64, u64) {
-        let halves = self.halves(start, end);
-        let (layout, from, to) = match (halves.old, halves.new) {
-            (Some(half), _) | (None, Some(half)) => half,
-            (None, None) => return (0, 0),
-        };
-        let (first, last) = (layout.bucket(&from), layout.last_bucket(to.as_ref()));
-        if last < first {
-            return (0, 0);
-        }
-        (layout.base + first, layout.base + first + (last - first + 1).min(limit))
-    }
-
     pub fn grow(&mut self, allocator: &mut Allocator, size: u8, room: u8) {
         self.from_base = self.base;
         self.from_size = self.size;
