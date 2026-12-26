@@ -111,7 +111,7 @@ impl BlockFetch {
             asked: HashMap::default(),
             records: HashMap::default(),
             next_id: first_id,
-            turn: 0,
+            turn: (first_id % u32::MAX as u64) as usize,
             now: 0,
         }
     }
@@ -610,6 +610,21 @@ mod tests {
             assert_eq!(blocks.iter().map(|block| block.number).collect::<Vec<u64>>(), (21..=30).collect::<Vec<u64>>());
             assert_eq!(refusals, 4, "{:?}", late);
         }
+    }
+
+    #[test]
+    fn one_search_after_another_begins_with_another_peer() {
+        let chain = made(3, false);
+        let peers: Vec<Seen> = (1..=7).map(|id| Seen { id, version: 69 }).collect();
+        let mut first = Vec::new();
+        for id in 100..107 {
+            let mut quest = BlockFetch::new(chain[2].hash, [chain[0].hash].into_iter().collect(), 0, id);
+            let asks = quest.asks(&peers, 0);
+            assert_eq!(asks.len(), 1);
+            first.push(asks[0].peer);
+        }
+        first.sort();
+        assert_eq!(first, [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
