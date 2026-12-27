@@ -394,6 +394,16 @@ fn slack_of(chains: &[Vec<Item>]) -> u64 {
     if used == 0 { 100 } else { (limits * 100 / used).clamp(100, SLACK_MOST) as u64 }
 }
 
+fn kept_of(lines: &[Line], picks: &[Pick]) -> Vec<(Address, usize)> {
+    let mut counts = vec![0usize; lines.len()];
+    for pick in picks {
+        if let Some(count) = counts.get_mut(pick.chain as usize) {
+            *count = (*count).max(pick.at as usize + 1);
+        }
+    }
+    lines.iter().zip(counts).filter(|(_, count)| *count > 0).map(|(line, count)| (line.sender, count)).collect()
+}
+
 struct Sketch {
     lines: Arc<Vec<Line>>,
     picks: Vec<Pick>,
@@ -405,6 +415,7 @@ struct Sketch {
 
 struct Bencher<'i, G, N> {
     sketch: Option<Sketch>,
+    kept: Vec<(Address, usize)>,
     inner: &'i Inner<G, N>,
     scene: Option<Arc<Scene<G>>>,
     job: Option<Arc<Job>>,
@@ -419,7 +430,7 @@ struct Bencher<'i, G, N> {
 
 impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
     fn new(inner: &'i Inner<G, N>) -> Bencher<'i, G, N> {
-        Bencher { sketch: None, inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0, slack: 100 }
+        Bencher { sketch: None, kept: Vec::new(), inner, scene: None, job: None, trunk: Trunk::new([0; 32]), tried: HashSet::default(), changes: None, effort: 0, worked: Instant::now(), misses: 0, slack: 100 }
     }
 
     fn run(mut self) {
@@ -484,6 +495,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
             let root = site.parent().map_or([0; 32], |parent| parent.state_root);
             self.inner.put_away(Old::Trunk(std::mem::replace(&mut self.trunk, Trunk::new(root))));
             self.sketch = None;
+            self.kept.clear();
         }
         if is_new || was_dropped || !was_ours {
             let intent = ours.as_ref().map(|job| job.intent.clone()).or_else(|| self.expected(&site, habit));
@@ -533,7 +545,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
         let most = scene.site.parent().map_or(0, |parent| parent.gas_limit).saturating_mul(blocks) / 100 * self.slack;
         let began = Instant::now();
         loop {
-            let (changes, head, lines) = self.inner.door.lines(most);
+            let (changes, head, lines) = self.inner.door.lines(most, &self.kept);
             if head == scene.site.parent_hash || began.elapsed() > POOL_PATIENCE || scene.is_over() {
                 self.changes = Some(changes);
                 return lines;
@@ -677,6 +689,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
             if job.is_some_and(|job| is_known(&held(&job.state))) {
                 return Ok(None);
             }
+            let kept = kept_of(lines.as_slice(), picks.as_slice());
             picks.extend(spare);
             let planned = began.elapsed();
             match compose(scene, &self.inner.natives, lines.as_slice(), picks.as_slice(), &mut self.trunk, true) {
@@ -684,6 +697,7 @@ impl<'i, G: Ground, N: NativeSet> Bencher<'i, G, N> {
                 Err(halt) => return Err(halt),
                 Ok(mut built) => {
                     (built.times.read, built.times.run, built.times.plan) = (read, ran - read, planned - ran);
+                    self.kept = kept;
                     if let Some(job) = job {
                         held(&job.state).planned = value;
                     } else {

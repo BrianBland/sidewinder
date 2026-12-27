@@ -1052,27 +1052,48 @@ impl Pool {
         }
     }
 
-    pub fn lines(&mut self, most_gas: u64) -> Vec<Line> {
+    pub fn lines(&mut self, most_gas: u64, kept: &[(Address, usize)]) -> Vec<Line> {
         self.rewind();
         let mut lines: Vec<Line> = Vec::new();
         let mut spots: HashMap<u32, usize> = HashMap::default();
         let mut gas: u64 = 0;
+        for (address, count) in kept.iter() {
+            let Some(who) = self.named.get(address).copied() else { continue };
+            for _ in 0..*count {
+                let Some(entry) = self.next_of(who) else { break };
+                gas = gas.saturating_add(self.line_up(&mut lines, &mut spots, Pick { sender: who, entry }));
+            }
+        }
         while gas < most_gas {
             let Some(pick) = self.best() else { break };
-            let tx = self.tx(pick.entry).clone();
-            gas = gas.saturating_add(tx.gas_limit);
-            match spots.get(&pick.sender) {
-                Some(spot) => lines[*spot].txs.push(tx),
-                None => {
-                    spots.insert(pick.sender, lines.len());
-                    let sender = &self.senders[pick.sender as usize];
-                    lines.push(Line { sender: sender.address, account: sender.account, txs: vec![tx] });
-                }
-            }
-            self.take(pick.sender);
+            gas = gas.saturating_add(self.line_up(&mut lines, &mut spots, pick));
         }
         self.rewind();
         lines
+    }
+
+    fn next_of(&self, who: u32) -> Option<u32> {
+        let sender = &self.senders[who as usize];
+        if !sender.live || sender.away || sender.taken >= sender.ready {
+            return None;
+        }
+        let link = self.head(who);
+        (link.fee >= self.law.base_fee && self.pays_blobs(who, link.id)).then_some(link.id)
+    }
+
+    fn line_up(&mut self, lines: &mut Vec<Line>, spots: &mut HashMap<u32, usize>, pick: Pick) -> u64 {
+        let tx = self.tx(pick.entry).clone();
+        let gas = tx.gas_limit;
+        match spots.get(&pick.sender) {
+            Some(spot) => lines[*spot].txs.push(tx),
+            None => {
+                spots.insert(pick.sender, lines.len());
+                let sender = &self.senders[pick.sender as usize];
+                lines.push(Line { sender: sender.address, account: sender.account, txs: vec![tx] });
+            }
+        }
+        self.take(pick.sender);
+        gas
     }
 
     pub fn each(&self, mut visit: impl FnMut(&Seen, bool)) {

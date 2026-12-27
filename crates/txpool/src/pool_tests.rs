@@ -174,6 +174,26 @@ fn the_best_head_follows_the_base_fee() {
 }
 
 #[test]
+fn a_kept_sender_stays_in_line_when_better_heads_fill_it() {
+    let mut pool = Pool::new(law(), limits(100, 100));
+    for (nonce, tip) in [(0, 1), (1, 1), (2, 90)] {
+        let account = if nonce == 0 { rich(0) } else { None };
+        assert!(pool.insert(made(5 * nonce + 5, 1, nonce, 200, tip, 0, 10, &[]), account, false).is_ok());
+    }
+    for who in 2..6u8 {
+        assert!(pool.insert(made(5 * who as u64 + 100, who, 0, 200, 50, 0, 10, &[]), rich(0), false).is_ok());
+    }
+    let gas = pool.lines(1, &[])[0].txs[0].gas_limit;
+    let mut told = |most: u64, kept: &[([u8; 20], usize)]| pool.lines(most * gas, kept).iter().map(|line| (line.sender[0], line.txs.len())).collect::<Vec<_>>();
+    assert_eq!(told(3, &[]), [(2, 1), (3, 1), (4, 1)]);
+    assert_eq!(told(3, &[([1; 20], 3)]), [(1, 3)]);
+    assert_eq!(told(4, &[([1; 20], 1)]), [(1, 1), (2, 1), (3, 1), (4, 1)]);
+    assert_eq!(told(4, &[([1; 20], 2)]), [(1, 3), (2, 1)]);
+    assert_eq!(told(4, &[([1; 20], 9), ([7; 20], 1)]), [(1, 3), (2, 1)]);
+    assert_eq!(told(9, &[([1; 20], 1)]), [(1, 3), (2, 1), (3, 1), (4, 1), (5, 1)]);
+}
+
+#[test]
 fn old_transactions_leave_by_time() {
     let mut pool = Pool::new(law(), Limits { lifetime: 100, keeps_ready: false, ..limits(100, 100) });
     assert!(pool.insert(made(1, 1, 0, 200, 10, 0, 10, &[]), rich(0), false).is_ok());

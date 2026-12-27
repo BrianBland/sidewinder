@@ -386,10 +386,10 @@ impl Door {
         held(&self.inner.pool).next_nonce(sender)
     }
 
-    pub fn lines(&self, most_gas: u64) -> (u64, B256, Vec<Line>) {
+    pub fn lines(&self, most_gas: u64, kept: &[(Address, usize)]) -> (u64, B256, Vec<Line>) {
         let changes = self.changes();
         let mut pool = held(&self.inner.pool);
-        (changes, *held(&self.inner.head), pool.lines(most_gas))
+        (changes, *held(&self.inner.head), pool.lines(most_gas, kept))
     }
 
     pub fn of(&self, sender: &Address) -> Vec<(Arc<Vetted>, bool)> {
