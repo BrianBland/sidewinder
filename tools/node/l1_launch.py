@@ -16,9 +16,9 @@ PORTS = {"rpc": 18545, "beacon": 15052, "p2p": 30303, "gossip": 9000}
 PORTS_TRIED = 200
 PEERS = 50
 TRIE_MB = {"ethereum": 6000, "sepolia": 2500, "hoodi": 900}
-QUICK_SECONDS = 60
-MOST_QUICK_ENDS = 5
-LONGEST_REST = 60
+QUICK_SECONDS = launch.QUICK_SECONDS
+MOST_QUICK_ENDS = launch.MOST_QUICK_ENDS
+LONGEST_REST = launch.LONGEST_REST
 GIGABYTE = 1 << 30
 
 
@@ -260,8 +260,8 @@ def run_alone(own, rest, driver, home, log, machine):
     import status
     asked, rest = parser().parse_known_args(rest + shlex.split(own.l1_flags))
     words = command(driver, own.network, home, os.path.expanduser(own.genesis), asked, rest, machine)
-    view = launch.Raw() if own.raw else status.ReadableEthereum(own.status_every)
-    return launch.supervise(words, log, view, sys.stdout)
+    view_of = lambda: launch.Raw() if own.raw else status.ReadableEthereum(own.status_every)
+    return launch.supervise(words, log, view_of(), sys.stdout, None if own.once else lambda: (words, view_of()))
 
 
 def run_pair(own, base_words, driver, home, machine, log_of):

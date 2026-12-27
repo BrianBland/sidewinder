@@ -41,6 +41,7 @@ USAGE = """usage: ./sidewinder <command> [flags]
             --metrics 9100                     serve metrics for Prometheus on this machine (docs/METRICS.md)
             --raw                              print the node's own machine-readable lines instead of a status line
             --no-check                         skip the preflight
+            --once                             leave the node down when it dies (otherwise it is started again)
             --build                            build from source even where a packed binary lies beside this file
             every flag of tools/node/run.py is accepted and overrides the defaults chosen here
   check   look at this machine and say what would stop the node, and which binary would run    [--datadir DIR]
@@ -315,6 +316,8 @@ def die_with_parent():
 
 
 class Raw:
+    halted = None
+
     def aside(self, line):
         pass
 
@@ -322,6 +325,8 @@ class Raw:
         pass
 
     def show(self, line, pid, out):
+        if line.startswith("F\thalted\t") and line.strip() != "F\thalted\t-":
+            self.halted = line.strip().split("\t", 2)[2]
         if not line.startswith("E\t") or not line.rstrip("\n").endswith("\tok"):
             out.write(line)
             out.flush()
@@ -331,52 +336,95 @@ class Raw:
 
 
 ECHO_SECONDS = 0.25
+QUICK_SECONDS = 60
+MOST_QUICK_ENDS = 5
+LONGEST_REST = 60
 
 
-def supervise(command, log, view, out=sys.stdout):
-    signals = []
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", preexec_fn=die_with_parent)
+class Supervisor:
+    """Runs the node, passes signals on, and starts it again when it dies without having been asked to."""
 
-    def drain():
-        for line in process.stderr:
-            log.write(line)
-            view.aside(line)
+    def __init__(self, log, out):
+        self.log, self.out, self.signals, self.process, self.view = log, out, [], None, None
+        self.asked = threading.Event()
 
-    def on_signal(number, frame):
+    def on_signal(self, number, frame):
         now = time.monotonic()
-        if signals and now - signals[-1] < ECHO_SECONDS:
+        if self.signals and now - self.signals[-1] < ECHO_SECONDS:
             return
-        signals.append(now)
+        self.signals.append(now)
+        self.asked.set()
+        if self.process is None:
+            return
         try:
-            if len(signals) == 1:
-                view.stopping(out)
-                process.send_signal(signal.SIGTERM)
+            if len(self.signals) == 1:
+                self.view.stopping(self.out)
+                self.process.send_signal(signal.SIGTERM)
             else:
-                process.kill()
+                self.process.kill()
         except OSError:
             pass
 
-    drainer = threading.Thread(target=drain, daemon=True)
-    drainer.start()
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
-    log.write("START\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(command)))
-    while True:
-        try:
-            line = process.stdout.readline()
-        except InterruptedError:
-            continue
-        if not line:
-            break
-        log.write(line)
-        view.show(line, process.pid, out)
-    code = process.wait()
-    drainer.join(5)
-    process.stdout.close()
-    process.stderr.close()
-    log.write("END\t%s\tcode=%d\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), code))
-    log.flush()
-    return view.ended(code, len(signals), log, out)
+    def drain(self, process, view):
+        for line in process.stderr:
+            self.log.write(line)
+            view.aside(line)
+
+    def once(self, command, view):
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", preexec_fn=die_with_parent)
+        self.view, self.process = view, process
+        if self.signals:
+            process.send_signal(signal.SIGTERM)
+        drainer = threading.Thread(target=self.drain, args=(process, view), daemon=True)
+        drainer.start()
+        self.log.write("START\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(command)))
+        while True:
+            try:
+                line = process.stdout.readline()
+            except InterruptedError:
+                continue
+            if not line:
+                break
+            self.log.write(line)
+            view.show(line, process.pid, self.out)
+        code = process.wait()
+        self.process = None
+        drainer.join(5)
+        process.stdout.close()
+        process.stderr.close()
+        self.log.write("END\t%s\tcode=%d\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), code))
+        self.log.flush()
+        return view.ended(code, len(self.signals), self.log, self.out)
+
+    def say(self, text):
+        self.log.write("I\tlauncher\t%s\n" % text)
+        self.out.write(text + "\n")
+        self.out.flush()
+
+    def run(self, command, view, again):
+        began, starts, quick = time.monotonic(), 1, 0
+        while True:
+            code = self.once(command, view)
+            lived = time.monotonic() - began
+            if code == 0 or self.signals or again is None or view.halted is not None or (starts == 1 and lived < QUICK_SECONDS):
+                return code
+            quick = quick + 1 if lived < QUICK_SECONDS else 0
+            if quick == MOST_QUICK_ENDS:
+                self.say("The node ended %d times within a minute of its start, so it is not started again." % quick)
+                return code
+            rest = min(2 ** quick, LONGEST_REST)
+            self.say("Starting the node again in %d s (--once leaves it down)." % rest)
+            if self.asked.wait(rest):
+                return code
+            began, starts = time.monotonic(), starts + 1
+            command, view = again()
+
+
+def supervise(command, log, view, out=sys.stdout, again=None):
+    supervisor = Supervisor(log, out)
+    signal.signal(signal.SIGINT, supervisor.on_signal)
+    signal.signal(signal.SIGTERM, supervisor.on_signal)
+    return supervisor.run(command, view, again)
 
 
 def refuse_platform():
@@ -405,6 +453,7 @@ def run_parser():
     parser.add_argument("--no-check", action="store_true")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--build", action="store_true")
+    parser.add_argument("--once", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
     return parser
 
@@ -638,12 +687,9 @@ def command_run(argv):
     log = Log(own.log or os.path.join(home, "sidewinder.log"))
     sys.stdout.write("starting %s in %s. Everything the node prints goes to %s\n" % (own.network, home, log.path))
     sys.stdout.flush()
-    if own.raw:
-        view = Raw()
-    else:
-        import status
-        view = (status.ReadableEngine if args.engine_listen else status.Readable)(own.status_every)
-    code = supervise(command, log, view, sys.stdout)
+    import status
+    view_of = lambda: Raw() if own.raw else (status.ReadableEngine if args.engine_listen else status.Readable)(own.status_every)
+    code = supervise(command, log, view_of(), sys.stdout, None if own.once else lambda: (run.plan(args, driver)[0], view_of()))
     log.close()
     held.close()
     return code

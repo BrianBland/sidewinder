@@ -53,6 +53,8 @@ if mode == "crash":
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     import os
     os.kill(os.getpid(), signal.SIGILL)
+if mode == "ends":
+    sys.exit(0)
 print("READY")
 sys.stdout.flush()
 time.sleep(60)
@@ -124,6 +126,59 @@ class Supervised(Harness):
         self.assertEqual(code, 1)
         self.assertIn("panicked: coil overlay", logged)
         self.assertIn("code=-4", logged)
+
+
+class StartedAgain(Harness):
+    def setUp(self):
+        super().setUp()
+        self.usual = (launch.QUICK_SECONDS, launch.LONGEST_REST)
+        launch.LONGEST_REST = 0
+
+    def tearDown(self):
+        launch.QUICK_SECONDS, launch.LONGEST_REST = self.usual
+        super().tearDown()
+
+    def modes(self, first, then, quick):
+        launch.QUICK_SECONDS, out, asked = quick, io.StringIO(), []
+        log = launch.Log(os.path.join(self.directory, "log"))
+
+        def again():
+            asked.append(1)
+            return [sys.executable, "-I", self.script, then(len(asked))], launch.Raw()
+
+        code = launch.supervise([sys.executable, "-I", self.script, first], log, launch.Raw(), out, again)
+        log.close()
+        return code, len(asked), launch.read(log.path)
+
+    def test_a_node_that_dies_after_running_is_started_again(self):
+        code, asked, logged = self.modes("crash", lambda count: "crash" if count < 3 else "ends", 0)
+        self.assertEqual((code, asked), (0, 3))
+        self.assertEqual(logged.count("Starting the node again"), 3)
+
+    def test_a_node_that_never_ran_is_not(self):
+        code, asked, logged = self.modes("crash", lambda count: "ends", 60)
+        self.assertEqual((code, asked), (1, 0))
+
+    def test_a_node_that_refuses_a_block_is_not(self):
+        code, asked, logged = self.modes("mismatch", lambda count: "ends", 0)
+        self.assertEqual((code, asked), (1, 0))
+
+    def test_a_node_that_keeps_dying_at_its_start_is_given_up(self):
+        def later(count):
+            launch.QUICK_SECONDS = 60
+            return "crash"
+
+        code, asked, logged = self.modes("crash", later, 0)
+        self.assertEqual((code, asked), (1, launch.MOST_QUICK_ENDS))
+        self.assertIn("is not started again", logged)
+
+    def test_an_interrupt_while_it_waits_ends_the_wait(self):
+        launch.LONGEST_REST = 30
+        threading.Timer(0.6, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        began = time.time()
+        code, asked, logged = self.modes("crash", lambda count: "ends", 0)
+        self.assertEqual((code, asked), (1, 0))
+        self.assertLess(time.time() - began, 20)
 
 
 class Sizing(unittest.TestCase):

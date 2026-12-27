@@ -304,6 +304,10 @@ class Readable:
                 out.write(SWAP_NOTE)
         out.flush()
 
+    @property
+    def halted(self):
+        return self.status.halted
+
     def ended(self, code, interrupts, log, out):
         status = self.status
         head = grouped(status.head) if status.head is not None else "unknown"
