@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use List, Some, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
+
+abbrev pub size : List ℕ → ℕ
+size list = length list
+
+abbrev pub Holds : ℕ → ℕ → Type 0
+Holds count bytes = (bytes ≤ 8 * count) × (8 * count < bytes + 8)
+
+abbrev pub Covers : ℕ → ℕ → Type 0
+Covers count bits = (bits ≤ 64 * count) × (64 * count < bits + 64)
+
+abbrev pub Sound : List ℕ → ℕ → ℕ → Type 0
+Sound input start end = (start ≤ end) × (end ≤ length input) × (end - start < 2 ^ 56)
+    × (start < end → 0 < get_or input start 0)
+
+abbrev pub Trimmed : List ℕ → Type 0
+Trimmed limbs = (0 < length limbs) × (length limbs < 2 ^ 48) × (0 < get_or limbs (length limbs - 1) 0)
+
+abbrev pub Lifted : List ℕ → ℕ → ℕ → List ℕ → Type 0
+Lifted value shift count result =
+    0 < count → count ≤ length value → (get_or value (count - 1) 0 * 2 ^ shift) % 2 ^ 64 ≤ get_or result (count - 1) 0
+
+abbrev pub Lowered : List ℕ → ℕ → ℕ → List ℕ → Type 0
+Lowered value bits count result =
+    0 < count → bits / 64 < length value → get_or value (bits / 64) 0 / 2 ^ (bits % 64) ≤ get_or result 0 0
+
+pub record Rows (table : List (List ℕ)) (count : ℕ) : Type 0 where
+  pub each : (place : ℕ) → (row : List ℕ) → get_elem? table place ≡ Some row → length row ≡ count

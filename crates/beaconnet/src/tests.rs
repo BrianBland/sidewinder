@@ -31,8 +31,6 @@ use crate::node::Standing;
 use crate::node::GOODBYE_FAULT;
 use crate::node::GOODBYE_FULL;
 use crate::quota::Bucket;
-use crate::service::Do;
-use crate::service::Handle;
 use crate::subnets;
 use crate::vectors::*;
 
@@ -562,6 +560,45 @@ fn two_nodes_meet_and_learn_what_the_other_holds() {
 }
 
 #[test]
+fn a_new_peer_is_pinged_and_asked_for_its_metadata_once_as_soon_as_its_status_is_known() {
+    let mut world = World::new(&[4], &[], 0, quick());
+    let start = world.now.mono_ms;
+    let fake = world.fake(0, Manner::Honest);
+    assert!(world.now.mono_ms - start < 5_000);
+    let sent = |protocol: &[u8]| world.fakes[fake].requests.iter().filter(|(spoken, _)| SPOKEN[*spoken] == protocol).count();
+    assert!(sent(wire::STATUS_V2) == 1 && sent(wire::PING) == 1 && sent(wire::METADATA_V3) == 1);
+    let ping = world.fakes[fake].requests.iter().find(|(spoken, _)| SPOKEN[*spoken] == wire::PING).unwrap();
+    assert!(wire::read_request(&ping.1, 8).unwrap() == world.nets[0].metadata().seq.to_le_bytes());
+    let friend = &world.nets[0].friends().list[0];
+    assert!(friend.more.seq == 1);
+}
+
+#[test]
+fn a_peer_that_says_it_is_full_is_tried_again_within_a_minute_then_more_slowly_and_anew_after_a_stay() {
+    let mut world = World::new(&[4], &[], 0, quick());
+    let fake = world.fake(0, Manner::Honest);
+    let mut waits = Vec::new();
+    for stay in [0, 0, 700, 0] {
+        world.run(stay);
+        world.fakes[fake].connection.ask(&[wire::GOODBYE], vec![wire::request(&GOODBYE_FULL.to_le_bytes())]);
+        world.run(10);
+        assert!(world.fakes.is_empty() && world.nets[0].friend_count() == 0);
+        let left = world.now.mono_ms;
+        while world.fakes.is_empty() {
+            world.turn();
+        }
+        waits.push(world.now.mono_ms - left);
+        world.run(20);
+        assert!(world.nets[0].friend_count() == 1);
+    }
+    assert!(world.closed(0, CloseReason::Full) == 4);
+    assert!(waits[0] >= 44_000 && waits[0] <= 60_000, "{waits:?}");
+    assert!(waits[1] >= 89_000 && waits[1] <= 120_000, "{waits:?}");
+    assert!(waits[2] >= 44_000 && waits[2] <= 60_000, "{waits:?}");
+    assert!(waits[3] >= 89_000 && waits[3] <= 120_000, "{waits:?}");
+}
+
+#[test]
 fn a_newer_status_is_asked_for_before_its_time() {
     let mut world = World::new(&[4, 4], &[(0, 1)], 0, quick());
     world.run(40);
@@ -1030,69 +1067,4 @@ fn above_its_target_a_node_parts_with_the_peer_worth_least() {
     world.nets[0].farewell(world.now);
     world.run(60);
     assert!(world.nets[0].friend_count() == 0 && world.notes[1].iter().any(|note| matches!(note, Note::Goodbye { code: 1, .. })));
-}
-
-fn lone(seed: u8, custody: u64) -> BeaconNet {
-    let network = network(0);
-    let now = clnet::reactor::clock();
-    let slot = network.slot_at(now.wall_ms);
-    let settings = Settings {
-        network,
-        bootnodes: Vec::new(),
-        target_peers: 4,
-        discovery: false,
-        custody_groups: custody,
-        standing: Standing { head_root: [seed; 32], head_slot: slot, finalized_root: [0; 32], finalized_epoch: 0, earliest_slot: slot },
-        bounds: quick(),
-    };
-    BeaconNet::new(settings, &[seed; 32], now).unwrap()
-}
-
-fn wait_for<T>(handle: &Handle, seconds: u64, mut pick: impl FnMut(&Out) -> Option<T>) -> T {
-    let started = std::time::Instant::now();
-    while started.elapsed().as_secs() < seconds {
-        for out in handle.wait(64, 50) {
-            if let Some(found) = pick(&out) {
-                return found;
-            }
-        }
-    }
-    panic!("nothing came in {seconds} s");
-}
-
-#[test]
-fn two_services_talk_over_real_sockets_through_their_queues() {
-    let any = [127, 0, 0, 1];
-    let mut first = Handle::start(lone(1, 4), (any, 0), Some((any, 0)), 1_024, 1 << 24).unwrap();
-    let port = loop {
-        if let Some(view) = first.view() {
-            break view.tcp_port;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    let mut net = lone(2, 4);
-    net.swarm().add_static_peer(None, any, port);
-    let mut second = Handle::start(net, (any, 0), None, 1_024, 1 << 24).unwrap();
-    let peer = wait_for(&second, 20, |out| if let Out::Status { conn, status } = out { Some((*conn, *status)) } else { None });
-    assert!(peer.1.head_root == [1; 32]);
-    assert!(second.send(Do::Ask { id: 7, asked: Asked::BlocksByRoot { roots: vec![[3; 32], [4; 32]] }, preferred: vec![peer.0], avoid: Vec::new(), budget: 1 << 20 }));
-    let (ticket, asked) = wait_for(&first, 20, |out| if let Out::Question { ticket, asked, .. } = out { Some((*ticket, asked.clone())) } else { None });
-    assert!(asked == Asked::BlocksByRoot { roots: vec![[3; 32], [4; 32]] });
-    let digest = network(0).digest_at(0);
-    let chunks = vec![wire::stored(digest, &block(3, 70_000)), wire::stored(digest, &block(4, 9))];
-    assert!(first.send(Do::Answer { ticket, reply: Reply::Chunks { chunks, last: true } }));
-    let (chunks, outcome) = wait_for(&second, 20, |out| if let Out::Answered { id: 7, chunks, outcome, .. } = out { Some((chunks.clone(), *outcome)) } else { None });
-    assert!(outcome == Outcome::Complete && chunks.len() == 2 && chunks[0].plain == block(3, 70_000) && chunks[1].plain == block(4, 9));
-    assert!(second.send(Do::Publish { kind: Kind::Exit, bytes: block(5, 112) }));
-    let started = std::time::Instant::now();
-    let mut ticket = None;
-    while ticket.is_none() && started.elapsed().as_secs() < 20 {
-        second.send(Do::Publish { kind: Kind::Exit, bytes: block(started.elapsed().as_millis() as u64 + 10, 112) });
-        ticket = first.wait(64, 100).iter().find_map(|out| if let Out::Arrival { ticket, kind: Kind::Exit, .. } = out { Some(*ticket) } else { None });
-    }
-    assert!(first.send(Do::Verdict { ticket: ticket.unwrap(), outcome: Validation::Ignore }));
-    assert!(first.view().unwrap().peers == 1 && first.view().unwrap().tally.questions[1] == 1);
-    second.stop();
-    first.stop();
-    assert!(first.view().unwrap().peers == 0 && !first.send(Do::Stop) == false);
 }

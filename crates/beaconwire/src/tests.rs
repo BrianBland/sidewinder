@@ -1,4 +1,6 @@
 use clnet::swarm::Now;
+use keyops::KeyOps;
+use keyops::Native;
 use multiaddr::PeerId;
 
 use crate::friends::Friends;
@@ -110,9 +112,9 @@ fn a_stored_chunk_is_an_answer_without_its_first_byte() {
 #[test]
 fn a_peer_is_counted_and_struck() {
     let mut friends: Friends<u8> = Friends::new(3, 4, 1_000);
-    let peer = PeerId::from_secp256k1(&secp256k1::compress_pubkey(&secp256k1::public_key(&[3; 32]).unwrap()).unwrap());
-    friends.meet(7, [1, 2, 3, 4], &peer, at(50), 0);
-    friends.meet(8, [1, 2, 3, 5], &peer, at(50), 1);
+    let peer = PeerId::from_secp256k1(&Native::compress(&Native::public_key(&[3; 32]).unwrap()).unwrap());
+    friends.meet::<Native>(7, [1, 2, 3, 4], &peer, at(50), 0);
+    friends.meet::<Native>(8, [1, 2, 3, 5], &peer, at(50), 1);
     let index = friends.index(7).unwrap();
     for _ in 0..4 {
         assert!(friends.admit(index, at(900)));

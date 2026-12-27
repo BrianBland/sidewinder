@@ -30,8 +30,18 @@ fn high(word: u64, below: u64) -> u64 {
     if masked == 0 { 64 } else { 63 - masked.leading_zeros() as u64 }
 }
 
+#[inline(always)]
+#[total]
+fn word_at(words: &[u64], at: u64) -> u64 {
+    match words.get(at as usize) {
+        Some(word) => *word,
+        None => 0,
+    }
+}
+
+#[total]
 fn words_for(count: u64) -> usize {
-    ((count + 63) / 64) as usize
+    (count / 64 + if count % 64 != 0 { 1 } else { 0 }) as usize
 }
 
 impl FreeMap {
@@ -85,7 +95,11 @@ impl FreeMap {
         if slot >= self.slots || slot >= MOST_SLOTS {
             return false;
         }
-        self.bits[(slot / 64) as usize] & (1u64 << (slot % 64)) != 0
+        let at = (slot / 64) as usize;
+        if at >= self.bits.len() {
+            return false;
+        }
+        self.bits[at] & (1u64 << (slot % 64)) != 0
     }
 
     fn filled(&mut self, at: usize)
@@ -93,9 +107,12 @@ impl FreeMap {
         ensures slots { self.new.slots ≡ self.old.slots }
         ensures free { self.new.free ≡ self.old.free }
     {
+        if (at >> 6) >= self.some.len() {
+            return;
+        }
         let above = self.some[at >> 6];
         self.some[at >> 6] = above | 1u64 << (at & 63);
-        if above == 0 {
+        if above == 0 && (at >> 12) < self.more.len() {
             self.more[at >> 12] |= 1u64 << ((at >> 6) & 63);
         }
     }
@@ -105,9 +122,12 @@ impl FreeMap {
         ensures slots { self.new.slots ≡ self.old.slots }
         ensures free { self.new.free ≡ self.old.free }
     {
+        if (at >> 6) >= self.some.len() {
+            return;
+        }
         let above = self.some[at >> 6] & !(1u64 << (at & 63));
         self.some[at >> 6] = above;
-        if above == 0 {
+        if above == 0 && (at >> 12) < self.more.len() {
             self.more[at >> 12] &= !(1u64 << ((at >> 6) & 63));
         }
     }
@@ -124,13 +144,20 @@ impl FreeMap {
             return false;
         }
         let at = (slot / 64) as usize;
+        if at >= self.bits.len() {
+            return false;
+        }
         let bit = 1u64 << (slot % 64);
         let word = self.bits[at];
         if word & bit != 0 {
             return false;
         }
+        let free = match self.free.checked_add(1) {
+            Some(free) => free,
+            None => return false,
+        };
         self.bits[at] = word | bit;
-        self.free += 1;
+        self.free = free;
         if word == 0 {
             self.filled(at);
         }
@@ -142,20 +169,23 @@ impl FreeMap {
         ensures gone { slot < self.old.slots → slot < 2147483648 → specs.free_at self.new.bits slot ≡ false }
         ensures kept { result ≡ false → self.new.bits ≡ self.old.bits }
         ensures rest { (other : ℕ) → other ≢ slot → specs.free_at self.new.bits other ≡ specs.free_at self.old.bits other }
-        ensures count { self.new.free + cond result 1 0 ≡ self.old.free }
+        ensures count { (result ≡ false) ⊎ (0 < self.old.free) → self.new.free + cond result 1 0 ≡ self.old.free }
         ensures size { self.new.slots ≡ self.old.slots }
     {
         if slot >= self.slots || slot >= MOST_SLOTS {
             return false;
         }
         let at = (slot / 64) as usize;
+        if at >= self.bits.len() {
+            return false;
+        }
         let bit = 1u64 << (slot % 64);
         let word = self.bits[at];
         if word & bit == 0 {
             return false;
         }
         self.bits[at] = word ^ bit;
-        self.free -= 1;
+        self.free = self.free.saturating_sub(1);
         if word == bit {
             self.emptied(at);
         }
@@ -167,17 +197,17 @@ impl FreeMap {
         if at >= self.some.len() as u64 {
             return None;
         }
-        let found = low(self.some[at as usize], from & 63);
+        let found = low(word_at(self.some.as_slice(), at), from & 63);
         if found < 64 {
-            return Some(at * 64 + found);
+            return Some((at << 6) | found);
         }
         let mut top = (at + 1) >> 6;
         let mut bit = (at + 1) & 63;
         while top < self.more.len() as u64 {
-            let found = low(self.more[top as usize], bit);
+            let found = low(word_at(self.more.as_slice(), top), bit);
             if found < 64 {
-                let above = top * 64 + found;
-                return Some(above * 64 + self.some[above as usize].trailing_zeros() as u64);
+                let above = (top << 6) | found;
+                return Some((above << 6) | word_at(self.some.as_slice(), above).trailing_zeros() as u64);
             }
             top += 1;
             bit = 0;
@@ -190,9 +220,9 @@ impl FreeMap {
             return None;
         }
         let at = (below - 1) >> 6;
-        let found = high(self.some[at as usize], ((below - 1) & 63) + 1);
+        let found = high(word_at(self.some.as_slice(), at), ((below - 1) & 63) + 1);
         if found < 64 {
-            return Some(at * 64 + found);
+            return Some((at << 6) | found);
         }
         if at == 0 {
             return None;
@@ -200,10 +230,10 @@ impl FreeMap {
         let mut top = (at - 1) >> 6;
         let mut bit = ((at - 1) & 63) + 1;
         loop {
-            let found = high(self.more[top as usize], bit);
+            let found = high(word_at(self.more.as_slice(), top), bit);
             if found < 64 {
-                let above = top * 64 + found;
-                return Some(above * 64 + 63 - self.some[above as usize].leading_zeros() as u64);
+                let above = (top << 6) | found;
+                return Some((above << 6) | 63u64.wrapping_sub(word_at(self.some.as_slice(), above).leading_zeros() as u64));
             }
             if top == 0 {
                 return None;
@@ -218,36 +248,36 @@ impl FreeMap {
         if at >= self.bits.len() as u64 {
             return None;
         }
-        let found = low(self.bits[at as usize], from & 63);
+        let found = low(word_at(self.bits.as_slice(), at), from & 63);
         if found < 64 {
-            return Some(at * 64 + found);
+            return Some((at << 6) | found);
         }
         match self.word_after(at + 1) {
-            Some(word) => Some(word * 64 + self.bits[word as usize].trailing_zeros() as u64),
+            Some(word) => Some((word << 6) | word_at(self.bits.as_slice(), word).trailing_zeros() as u64),
             None => None,
         }
     }
 
     pub fn before(&self, from: u64) -> Option<u64> {
-        let total = self.bits.len() as u64 * 64;
+        let total = (self.bits.len() as u64).saturating_mul(64);
         let from = if from > total { total } else { from };
         if from == 0 {
             return None;
         }
         let at = (from - 1) >> 6;
-        let found = high(self.bits[at as usize], ((from - 1) & 63) + 1);
+        let found = high(word_at(self.bits.as_slice(), at), ((from - 1) & 63) + 1);
         if found < 64 {
-            return Some(at * 64 + found);
+            return Some((at << 6) | found);
         }
         match self.word_before(at) {
-            Some(word) => Some(word * 64 + 63 - self.bits[word as usize].leading_zeros() as u64),
+            Some(word) => Some((word << 6) | 63u64.wrapping_sub(word_at(self.bits.as_slice(), word).leading_zeros() as u64)),
             None => None,
         }
     }
 
     pub fn nearest(&self, hint: u64) -> Option<u64> {
         match (self.after(hint), self.before(hint)) {
-            (Some(up), Some(down)) => Some(if up - hint <= hint - down { up } else { down }),
+            (Some(up), Some(down)) => Some(if up.wrapping_sub(hint) <= hint.wrapping_sub(down) { up } else { down }),
             (Some(up), None) => Some(up),
             (None, down) => down,
         }
@@ -255,16 +285,19 @@ impl FreeMap {
 
     pub fn run_from(&self, start: u64, most: u64) -> u64 {
         let mut length = 0u64;
-        while length < most && start + length < self.slots {
-            let slot = start + length;
-            let word = self.bits[(slot >> 6) as usize] >> (slot & 63);
+        while length < most {
+            let slot = start.saturating_add(length);
+            if slot >= self.slots {
+                break;
+            }
+            let word = word_at(self.bits.as_slice(), slot >> 6) >> (slot & 63);
             let ones = (!word).trailing_zeros() as u64;
             let room = 64 - (slot & 63);
             if ones < room {
-                length += ones;
+                length = length.saturating_add(ones);
                 break;
             }
-            length += room;
+            length = length.saturating_add(room);
         }
         if length > most { most } else { length }
     }
@@ -284,7 +317,7 @@ impl FreeMap {
                 return None;
             }
             left -= 1;
-            start = self.after(start + length + 1)?;
+            start = self.after(start.saturating_add(length).saturating_add(1))?;
         }
     }
 
@@ -296,7 +329,10 @@ impl FreeMap {
         if self.run_from(first, count) < count {
             return false;
         }
-        let end = first + count;
+        let end = match first.checked_add(count) {
+            Some(end) => end,
+            None => return false,
+        };
         let mut slot = first;
         'each: while slot < end {
             if !self.take(slot) {
@@ -312,7 +348,10 @@ impl FreeMap {
         ensures only { (s : ℕ) → specs.free_at self.new.bits s ≡ true → specs.free_at self.old.bits s ≡ true }
         ensures size { self.new.slots ≡ self.old.slots }
     {
-        let end = first + count;
+        let end = match first.checked_add(count) {
+            Some(end) => end,
+            None => return,
+        };
         let mut slot = first;
         'each: while slot < end {
             self.take(slot);
@@ -321,9 +360,10 @@ impl FreeMap {
     }
 
     pub fn release_run(&mut self, first: u64, count: u64) -> u64 {
+        let end = first.saturating_add(count);
         let mut released = 0u64;
         let mut slot = first;
-        while slot < first + count {
+        while slot < end {
             if self.release(slot) {
                 released += 1;
             }
@@ -336,7 +376,7 @@ impl FreeMap {
         let mut total = 0u64;
         let mut at = 0usize;
         while at < self.bits.len() {
-            total += self.bits[at].count_ones() as u64;
+            total = total.wrapping_add(self.bits[at].count_ones() as u64);
             at += 1;
         }
         total

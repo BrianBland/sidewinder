@@ -8,6 +8,8 @@ beaconchain
 beaconjson
 beaconmaker
 beaconnet
+beaconrun
+beaconservice
 beaconstate
 beaconstore
 beaconwire

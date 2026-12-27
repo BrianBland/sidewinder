@@ -1,6 +1,6 @@
 use crate::{hex, sender_key, Item};
 use evm::B256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const SECOND: u64 = 1_000_000_000;
 const LONG_GAP: u64 = 8192;
@@ -76,9 +76,9 @@ impl Shelf {
         }
         let mut displaced = None;
         if held.len() >= CANDIDATES {
-            match held.iter().position(|other| item.vouched && !other.vouched) {
-                Some(at) => displaced = Some(held.swap_remove(at)),
-                None => return,
+            displaced = held.extract_if(.., |other| item.vouched && !other.vouched).next();
+            if displaced.is_none() {
+                return;
             }
         }
         if let Some(old) = displaced {
@@ -135,9 +135,9 @@ impl Shelf {
         for item in candidates.iter() {
             self.count(item, false);
         }
-        match candidates.iter().position(|item| item.parent_hash == *parent) {
-            Some(at) => {
-                let taken = candidates.swap_remove(at);
+        let taken = candidates.extract_if(.., |item| item.parent_hash == *parent).next();
+        match taken {
+            Some(taken) => {
                 for item in candidates.iter() {
                     recovery.forget(sender_key(&item.hash));
                 }
@@ -198,14 +198,14 @@ pub struct Guide {
     signed: u64,
     first_word: u64,
     waiting_said_at: u64,
-    refused: Vec<(B256, Vec<[u8; 2]>)>,
+    refused: VecDeque<(B256, Vec<[u8; 2]>)>,
     refused_at: Option<(u64, u64)>,
     doubtful: Option<u64>,
 }
 
 impl Guide {
     pub fn new(milestones: Vec<(u64, B256)>, listens: bool, undo: u64, first_word_s: u64, head: u64, now: u64) -> Guide {
-        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: Vec::new(), refused_at: None, doubtful: None }
+        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: VecDeque::new(), refused_at: None, doubtful: None }
     }
 
     pub fn signed(&self) -> u64 {
@@ -267,21 +267,15 @@ impl Guide {
 
     pub fn refuse(&mut self, number: u64, hash: B256, range: Option<[u8; 2]>, now: u64) -> usize {
         self.refused_at = self.refused_at.filter(|(at, _)| *at == number).or(Some((number, now)));
-        let at = match self.refused.iter().position(|(known, _)| *known == hash) {
-            Some(at) => at,
-            None => {
-                if self.refused.len() == REMEMBERED {
-                    self.refused.remove(0);
-                }
-                self.refused.push((hash, Vec::new()));
-                self.refused.len() - 1
-            }
-        };
-        let ranges = &mut self.refused[at].1;
-        if let Some(range) = range.filter(|range| !ranges.contains(range)) {
-            ranges.push(range);
+        if let Some((_, ranges)) = self.refused.iter_mut().find(|(known, _)| *known == hash) {
+            ranges.extend(range.filter(|range| !ranges.contains(range)));
+            return ranges.len();
         }
-        ranges.len()
+        if self.refused.len() == REMEMBERED {
+            let _ = self.refused.pop_front();
+        }
+        self.refused.push_back((hash, range.into_iter().collect()));
+        usize::from(range.is_some())
     }
 
     pub fn hopeless(&self, now: u64) -> bool {

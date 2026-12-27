@@ -10,11 +10,12 @@ from Rattle.snap.crate.needs use
     leaves-check_order-returns-clause-sound-goal, leaves-check_order-returns-then-below-clause-complete-goal,
     leaves-check_order-returns-then-len-eq0-clause-complete-goal, leaves-check_order-returns-then-not-below-clause-complete-goal,
     leaves-impl-Leaves-append-loop-index-init-goal, leaves-impl-Leaves-append-loop-index-preserved-goal, leaves-impl-Leaves-append-returns-goal,
+    leaves-impl-Leaves-formed-loop-index-preserved-goal, leaves-impl-Leaves-formed-returns-clause-sound-goal,
     leaves-impl-Leaves-push-returns-clause-adds-goal, leaves-impl-Leaves-seal-returns-goal, leaves-impl-Leaves-truncate-returns-goal,
     leaves-impl-Leaves-value-returns-goal
-from Rattle.snap.specs use Climb, Filled, Formed, Orderly, last_end, values
+from Rattle.snap.specs use Climb, Filled, Formed, Orderly, Rising, last_end, values
 from Rattle.snap.specs.Lemmas.Leaves use
-    Ahead, added, climb-next, climb-stops, cut-length, end-in, fill-next, fill-stops, first-climbs, kept, last-take, sealed, value-at, value-size
+    Ahead, added, climb-next, climb-stops, cut-length, end-in, fill-next, fill-stops, first-climbs, kept, last-take, rising-snoc, sealed, value-at, value-size
 from Rattle.snap.types use leaves-Leaves as Leaves
 from RattleGenerated.Prelude use Bool, List, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use drop-take, drop_of_length-le, get_elem?, get_elem?-eq-none, get_or, length-append, take_of_length-le
@@ -37,6 +38,31 @@ leaves-impl-Leaves-seal-returns known begun fits =
     let end : known.len.result % 2 ^ 32 ≡ length known.args.self.old.bytes = mod-eq_of_lt (omega only (known.len.ensures.value, fits)) ∙ known.len.ensures.value in
     sealed known.args.self.old known.args.key.now (known.len.result % 2 ^ 32) begun end known.args.self.new
       (known.end-self ∙ grind only (known.push.ensures.value, known.push-2.ensures.value))
+
+pub leaves-impl-Leaves-formed-loop-index-preserved {𝓁} : leaves-impl-Leaves-formed-loop-index-preserved-goal {𝓁}
+leaves-impl-Leaves-formed-loop-index-preserved known =
+    let ends = known.args.self.now.ends in
+    let index = known.loop-index.index in
+    let e = known.element-value.value in
+    let at : get_elem? ends index ≡ Some e = ap (λ l. get_elem? l index) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let next : known.index.result ≡ suc index = known.index.is ∙ omega in
+    let step : take known.index.result ends ≡ take index ends ++ [ e ] = ap (λ n. take n ends) known.index.is ∙ take_next ends index at in
+    let (up, last) = known.loop-index.invariant in
+    (subst (λ (l : List ℕ). Rising 0 l known.end.result) (sym step)
+       (rising-snoc 0 (take index ends) known.loop-index.from e known.end.result up (omega (known.if-end-from.is, known.end.is)) (omega (known.end.is))),
+     ap (λ n. last_end 0 (take n ends)) next ∙ (last-take 0 ends index e at ∙ sym known.end.is))
+
+pub leaves-impl-Leaves-formed-returns-clause-sound {𝓁} : leaves-impl-Leaves-formed-returns-clause-sound-goal {𝓁}
+leaves-impl-Leaves-formed-returns-clause-sound known hit =
+    let ends = known.args.self.now.ends in
+    let index = known.loop-index.index in
+    let (up, last) = known.loop-index.invariant in
+    let all : take index ends ≡ ends = take_of_length-le ends (omega (known.loop-index-test.is, known.len-3.ensures.value)) in
+    let same : known.loop-index.from ≡ length known.args.self.now.bytes = grind only (hit, known.len-4.ensures.value) in
+    (((omega (known.if-len-len.is, known.len.ensures.value, known.len-2.ensures.value),
+       subst (λ (n : ℕ). Rising 0 ends n) same (subst (λ (l : List ℕ). Rising 0 l known.loop-index.from) all up)),
+      ap (λ (l : List ℕ). last_end 0 l) (sym all) ∙ (last ∙ same)),
+     omega (known.if-truncating_cast-shl.is, known.len-else-len-len.ensures.value))
 
 pub leaves-impl-Leaves-truncate-returns {𝓁} : leaves-impl-Leaves-truncate-returns-goal {𝓁}
 leaves-impl-Leaves-truncate-returns known formed =

@@ -55,7 +55,10 @@ impl Batch {
     {
         match self {
             Batch::Single(single) => single.timestamp,
-            Batch::Span(span) => span.starting_timestamp(),
+            Batch::Span(span) => match span.batches.first() {
+                Some(first) => first.timestamp,
+                None => 0,
+            },
         }
     }
 }

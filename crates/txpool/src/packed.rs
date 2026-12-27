@@ -27,6 +27,10 @@ fn points(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+fn rest(raw: &[u8]) -> &[u8] {
+    raw.get(1..).unwrap_or(raw)
+}
+
 fn front(kind: u8, payload: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(8);
     out.push(kind);
@@ -40,14 +44,15 @@ impl Packed {
         let Some(sidecar) = packed.tx.sidecar.clone() else { return packed };
         points(&mut packed.tail, sidecar.commitments.as_slice());
         points(&mut packed.tail, sidecar.proofs.as_slice());
-        let blobs = sidecar.count() * (BYTES_PER_BLOB + BLOB_HEADER.len());
+        let blobs = sidecar.count().saturating_mul(BYTES_PER_BLOB + BLOB_HEADER.len());
         if sidecar.version != 0 {
             packed.blobs.push(sidecar.version);
         }
-        let fixed = packed.tx.raw.len() - 1 + packed.blobs.len() + packed.tail.len();
+        let kind = packed.tx.raw.first().copied().unwrap_or(0);
+        let fixed = rest(packed.tx.raw.as_slice()).len().saturating_add(packed.blobs.len()).saturating_add(packed.tail.len());
         encode_list_header(&mut packed.blobs, blobs);
-        packed.front = front(packed.tx.raw[0], fixed + encoded_len_list_header(blobs) + blobs);
-        packed.elided_front = front(packed.tx.raw[0], fixed + 1);
+        packed.front = front(kind, fixed.saturating_add(encoded_len_list_header(blobs)).saturating_add(blobs));
+        packed.elided_front = front(kind, fixed.saturating_add(1));
         packed
     }
 
@@ -68,9 +73,9 @@ impl Packed {
         if !sidecar.whole() {
             return self.elided();
         }
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(4 + 2 * sidecar.count());
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(sidecar.count().saturating_mul(2).saturating_add(4));
         parts.push(self.front.as_slice());
-        parts.push(&self.tx.raw[1..]);
+        parts.push(rest(self.tx.raw.as_slice()));
         parts.push(self.blobs.as_slice());
         for index in 0..sidecar.count() {
             if let Some(blob) = sidecar.blob(index) {
@@ -86,8 +91,9 @@ impl Packed {
         match self.tx.sidecar.as_ref() {
             None => vec![self.tx.raw.as_slice()],
             Some(sidecar) => {
-                let version = if sidecar.version != 0 { &self.blobs[..1] } else { &self.blobs[..0] };
-                vec![self.elided_front.as_slice(), &self.tx.raw[1..], version, EMPTY_LIST.as_slice(), self.tail.as_slice()]
+                let nothing = &self.blobs[..0];
+                let version = if sidecar.version != 0 { self.blobs.get(..1).unwrap_or(nothing) } else { nothing };
+                vec![self.elided_front.as_slice(), rest(self.tx.raw.as_slice()), version, EMPTY_LIST.as_slice(), self.tail.as_slice()]
             }
         }
     }
@@ -96,18 +102,26 @@ impl Packed {
         match self.tx.sidecar.as_ref() {
             None => self.tx.raw.len(),
             Some(sidecar) => {
-                let blobs = sidecar.count() * (BLOB_HEADER.len() + BYTES_PER_BLOB);
-                self.front.len() + self.tx.raw.len() - 1 + self.blobs.len() + blobs + self.tail.len()
+                let blobs = sidecar.count().saturating_mul(BLOB_HEADER.len() + BYTES_PER_BLOB);
+                self.front.len().saturating_add(rest(self.tx.raw.as_slice()).len()).saturating_add(self.blobs.len()).saturating_add(blobs).saturating_add(self.tail.len())
             }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.parts().iter().map(|part| part.len()).sum()
+        let mut total: usize = 0;
+        for part in self.parts().iter() {
+            total = total.saturating_add(part.len());
+        }
+        total
     }
 
     pub fn elided_len(&self) -> usize {
-        self.elided().iter().map(|part| part.len()).sum()
+        let mut total: usize = 0;
+        for part in self.elided().iter() {
+            total = total.saturating_add(part.len());
+        }
+        total
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {

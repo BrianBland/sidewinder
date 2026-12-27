@@ -15,9 +15,11 @@ use crate::frame::parse_frames;
 use crate::frame::Frame;
 use crate::l1info::L1Header;
 use crate::l1info::ETHEREUM_MAINNET_BLOB_SCHEDULE;
+use crate::pipeline::CriticalReason;
 use crate::pipeline::DerivedAttributes;
 use crate::pipeline::L1BlockInput;
 use crate::pipeline::Pipeline;
+use crate::pipeline::ResetReason;
 use crate::pipeline::StepError;
 use crate::reader::decompress_channel;
 use crate::source::collect_inbox_data;
@@ -25,6 +27,7 @@ use crate::source::BlobSidecar;
 use crate::source::InboxData;
 use crate::source::InboxKind;
 use crate::span::decode_span_batch;
+use crate::span::SpanBatch;
 use crate::sysconfig::config_update_topic;
 use crate::sysconfig::SystemConfig;
 use crate::validity::check_single_batch;
@@ -1008,4 +1011,33 @@ fn fake_exponential_handles_large_denominator_without_panicking() {
     assert_eq!(crate::l1info::fake_exponential(1, 1, 1u128 << 127), 1);
     assert_eq!(crate::l1info::fake_exponential(1, 0, 1u128 << 127), 1);
     assert_eq!(crate::l1info::fake_exponential(1, 1, 0), 0);
+}
+
+#[test]
+fn numbers_at_the_end_of_their_range_are_refused_and_never_summed() {
+    let cfg = &BASE_MAINNET;
+    let start = start_at(cfg, &vectors::SPAN_PARENT);
+    let mut last = l1_epoch(cfg, &vectors::SPAN_L1_BLOCKS[0]);
+    last.header.number = u64::MAX;
+    let mut after = l1_epoch(cfg, &vectors::SPAN_L1_BLOCKS[1]);
+    after.header.parent_hash = last.header.hash;
+    after.header.number = 0;
+    let mut pipeline = Pipeline::new(cfg, ETHEREUM_MAINNET_BLOB_SCHEDULE);
+    pipeline.reset(L1BlockInput { epoch: last, inbox: Vec::new() }, start.system_config);
+    assert_eq!(pipeline.advance_origin(L1BlockInput { epoch: after, inbox: Vec::new() }), Err(StepError::Reset(ResetReason::ReorgDetected)));
+    let mut field = 0;
+    while field < 4 {
+        let mut parent = start.parent;
+        match field {
+            0 => parent.number = u64::MAX,
+            1 => parent.timestamp = u64::MAX,
+            2 => parent.l1_origin_number = u64::MAX,
+            _ => parent.sequence_number = u64::MAX,
+        }
+        assert_eq!(pipeline.next_attributes(&parent, &start.system_config, &[parent]), Err(StepError::Critical(CriticalReason::OutOfRange)));
+        assert_eq!(pipeline.next_batch(&parent, &[parent]), Err(StepError::Critical(CriticalReason::OutOfRange)));
+        field += 1;
+    }
+    let empty = Batch::Span(SpanBatch { parent_check: [0; 20], l1_origin_check: [0; 20], batches: Vec::new() });
+    assert_eq!(empty.timestamp(), 0);
 }

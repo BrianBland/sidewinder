@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Sizes ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rlp.specs use scalar, string, trimmed
+from Rattle.rlp.specs.Lemmas.Encoding use scalar-most
+from Rattle.trie.specs.Lemmas.Meets use string_long
+from RattleGenerated.Prelude use List, [], length, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+trimmed-short : (x : List ℕ) → length (trimmed x) ≤ length x
+trimmed-short [] = grind
+trimmed-short (first ∷ rest) = grind (trimmed-short rest)
+
+pub sized-number : (n : ℕ) → n < 2 ^ 64 → length (string (scalar n)) ≤ 17
+sized-number n small =
+    let digits : length (scalar n) ≤ 8 = scalar-most n small in
+    omega (digits, string_long (scalar n) (omega digits))
+
+pub sized-word : (x : List ℕ) → length x ≡ 32 → length (string (trimmed x)) ≤ 41
+sized-word x wide =
+    let cut : length (trimmed x) ≤ length x = trimmed-short x in
+    omega (cut, wide, string_long (trimmed x) (omega (cut, wide)))

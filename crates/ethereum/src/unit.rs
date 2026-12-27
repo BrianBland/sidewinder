@@ -78,8 +78,11 @@ impl<'t, 'a> Task<'t, 'a> {
         at: usize,
         sender: Option<&Address>,
     ) -> Result<Speculation, BlockError> {
+        let Some(raw) = self.block.transactions.get(at).copied() else {
+            return Err(BlockError::StateUnavailable);
+        };
         let db = UnitDb::new(reader, &mut seat.codes);
-        let (speculation, db) = speculate_absolute(&mut seat.machine, &self.context, natives, db, self.block.transactions[at], sender);
+        let (speculation, db) = speculate_absolute(&mut seat.machine, &self.context, natives, db, raw, sender);
         if db.missing != 0 {
             return Err(BlockError::StateUnavailable);
         }

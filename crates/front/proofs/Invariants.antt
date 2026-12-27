@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.front.crate.given use seal-find-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+
+abbrev pub seal-find {𝓁} : seal-find-given {𝓁, _}
+seal-find = record { loop-start = λ now. now.start ≤ length now.haystack.now + 1; }

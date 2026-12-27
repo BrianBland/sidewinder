@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Words ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, log2, suc, zero
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.modexp.crate.needs use
+    exponent-turn-sub-squarings-allowed-goal, limbs-remainder_by_limb-reciprocal-inverse-requires-goal,
+    power_of_two-mask-sub-allowed-goal, power_of_two-narrow_power-sub-allowed-goal
+from Rattle.modexp.specs use Rows
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, lt-log2_self, mul-two-pow-lt-two-pow, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or
+from native.Nat use le-mul_of_pos_right, mod-eq_of_lt, zero-div
+from std.Path use ap, sym, ◌∙◌
+
+pub within : (list : List ℕ) (place : ℕ) {limb : ℕ} → get_elem? list place ≡ Some limb → place < length list
+within list place found =
+    let sides : (place < length list) ⊎ (length list ≤ place) = omega in
+    elim sides [
+      | inl less ↦ less
+      | inr more ↦ absurd (grind only (get_elem?-eq-none list more, found))
+    ]
+
+pub held : (list : List ℕ) (place : ℕ) (limb : ℕ) → get_elem? list place ≡ Some limb → get_or list place 0 ≡ limb
+held list place limb found = grind only (get_elem?-eq-get_or list 0 (within list place found), found)
+
+pub low-bit : (n : ℕ) → bit_and n 1 ≡ n % 2
+low-bit n = bit_and-two-pow-sub-one 1 n
+
+pub one-shifted : (count : ℕ) → count < 64 → 1 ≤ (1 * 2 ^ count) % 2 ^ 64
+one-shifted count small =
+    let below : 2 ^ count < 2 ^ 64 = two-pow-lt-two-pow count 64 small in
+    let fits : 1 * 2 ^ count < 2 ^ 64 = omega below in
+    omega (mod-eq_of_lt fits, two-pow-pos count)
+
+pub scaled-pos : (n zeros : ℕ) → 0 < n → LeadingZeros 64 n zeros → 0 < (n * 2 ^ zeros) % 2 ^ 64
+scaled-pos n zeros some counted =
+    let sum = counted.above_one some in
+    let fits : n * 2 ^ zeros < 2 ^ 64 = mul-two-pow-lt-two-pow (suc (log2 n)) zeros 64 n (lt-log2_self n) (omega sum) in
+    let grown : n ≤ n * 2 ^ zeros = le-mul_of_pos_right n (two-pow-pos zeros) in
+    omega (mod-eq_of_lt fits, grown, some)
+
+pub rows-none : (count : ℕ) → Rows [] count
+rows-none count = record { each = λ place row found. absurd (grind only (found)) }
+
+pushed : (table : List (List ℕ)) (next : List ℕ) (count : ℕ) → Rows table count → length next ≡ count
+    → (place : ℕ) → (row : List ℕ) → get_elem? (table ++ [ next ]) place ≡ Some row → length row ≡ count
+pushed [] next count rows fits zero row found = grind only (found, fits)
+pushed [] next count rows fits (suc place) row found = absurd (grind only (found))
+pushed (first ∷ rest) next count rows fits zero row found = rows.each zero row found
+pushed (first ∷ rest) next count rows fits (suc place) row found =
+    pushed rest next count (record { each = λ at it is. rows.each (suc at) it is }) fits place row found
+
+pub rows-pushed : (table : List (List ℕ)) (next : List ℕ) (count : ℕ) → Rows table count → length next ≡ count
+    → Rows (table ++ [ next ]) count
+rows-pushed table next count rows fits = record { each = pushed table next count rows fits }
+
+pub rows-at : (table : List (List ℕ)) (count place : ℕ) (row : List ℕ) → Rows table count
+    → get_elem? table place ≡ Some row → length row ≡ count
+rows-at table count place row rows found = rows.each place row found
+
+pub exponent-turn-sub-squarings-allowed {𝓁} : exponent-turn-sub-squarings-allowed-goal {𝓁}
+exponent-turn-sub-squarings-allowed known over =
+    let digit = known.digits-digit.result in
+    let take = known.if-remaining-width.take in
+    let zeros = known.trailing_zeros.result in
+    let grown : 2 ^ take ≤ 2 ^ zeros = two-pow-le-two-pow take zeros (omega (over, known.spare.is)) in
+    let small : digit < 2 ^ zeros = omega (known.digits-digit.ensures.value, grown) in
+    let none : digit ≡ 0 = sym (mod-eq_of_lt small) ∙ known.trailing_zeros.ensures.value.zeros in
+    absurd (known.if-shr-eq0.is (ap (λ whole. whole / 2 ^ ((take - 1) % 2 ^ 32)) none ∙ zero-div (2 ^ ((take - 1) % 2 ^ 32))))
+
+pub power_of_two-mask-sub-allowed {𝓁} : power_of_two-mask-sub-allowed-goal {𝓁}
+power_of_two-mask-sub-allowed known under = absurd (omega (under, one-shifted known.partial.result known.shl.passed))
+
+pub power_of_two-narrow_power-sub-allowed {𝓁} : power_of_two-narrow_power-sub-allowed-goal {𝓁}
+power_of_two-narrow_power-sub-allowed known under =
+    absurd (omega (under, one-shifted (known.args.live % 2 ^ 32) known.shl.passed))
+
+pub limbs-remainder_by_limb-reciprocal-inverse-requires {𝓁} : limbs-remainder_by_limb-reciprocal-inverse-requires-goal {𝓁}
+limbs-remainder_by_limb-reciprocal-inverse-requires known =
+    omega (scaled-pos known.args.divisor known.leading_zeros-shift.result known.requires known.leading_zeros-shift.ensures.value,
+           known.scaled.is)

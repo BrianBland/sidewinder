@@ -108,7 +108,7 @@ fn load(order: &Order) -> Result<Vec<u8>, String> {
         if !looked && bytes.len() >= HEAD {
             looked = true;
             let slot = anchor::slot_in(&bytes).unwrap_or(0);
-            if bytes[8..40] != order.network.genesis_validators_root {
+            if bytes.get(8..40) != Some(order.network.genesis_validators_root.as_slice()) {
                 return Err(format!("{}: a state of another network", order.source));
             }
             if order.finals.first().is_some_and(|first| slot.saturating_add(MOST_EPOCHS_BELOW.saturating_mul(order.network.preset.slots_per_epoch)) < first) {

@@ -450,6 +450,10 @@ pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice, pool: Option<&Poo
     Ok(Told::Forkchoice(standing(verdict, state.head_block_hash), payload_id))
 }
 
+pub fn asked_to_stop() -> Option<u32> {
+    sysraw::signal::take(&STOP_SIGNALS).unwrap_or_else(|error| halt::stop(&format!("signal wait {:?}", error)))
+}
+
 fn chores(run: &mut CoilRun) -> bool {
     let began = now_ns();
     let mut busy = run.store.sieve_step(run.sieve_step).unwrap_or_else(|error| halt::stop(&format!("sieve {:?}", error))) > 0;
@@ -459,7 +463,7 @@ fn chores(run: &mut CoilRun) -> bool {
         busy = true;
     }
     if run.warm_at < run.warm_rest.len() {
-        run.warm_at += run.store.prewarm_trickle(&run.warm_rest[run.warm_at..], 32).unwrap_or_else(|error| halt::stop(&format!("warming {:?}", error)));
+        run.warm_at += run.store.prewarm_trickle(run.warm_rest.get(run.warm_at..).unwrap_or(&[]), 32).unwrap_or_else(|error| halt::stop(&format!("warming {:?}", error)));
         busy = true;
         if run.warm_at == run.warm_rest.len() {
             run.warm_rest = Vec::new();
@@ -477,7 +481,7 @@ pub fn start_jit(threshold: u16, megabytes: usize) {
     match forge::Forge::new(megabytes << 20, threshold) {
         Some(forge) => {
             assert!(FORGE.set(forge).is_ok());
-            let _ = std::thread::Builder::new().name(String::from("jit")).spawn(|| FORGE.wait().work()).expect("jit thread");
+            let _ = std::thread::Builder::new().name(String::from("jit")).spawn(|| FORGE.wait().work()).unwrap_or_else(|error| halt::stop(&format!("jit thread {}", error)));
         }
         None => eprintln!("I\tjit\tunavailable"),
     }
@@ -930,7 +934,7 @@ fn start_filling(fetch: Arc<BlobFetch>) -> Sender<(u64, u64)> {
 
 pub fn main(args: Vec<String>) {
     let mut options = Options::read(args);
-    sysraw::signal::block(&STOP_SIGNALS).expect("signal mask");
+    sysraw::signal::block(&STOP_SIGNALS).unwrap_or_else(|error| halt::stop(&format!("signal mask {:?}", error)));
     if !options.metrics_listen.is_empty() {
         metrics::serve(&options.metrics_listen).unwrap_or_else(|reason| halt::stop(&reason));
     }
@@ -1015,7 +1019,7 @@ pub fn main(args: Vec<String>) {
     let mut runner = Runner { chain, pool, peers, aim: Aim::default(), counts: (0, 0), heard: (0, 0), filled, full: full.as_ref().map(|full| full.events.clone()), told_at: 0, told: String::new() };
     let mut busy = true;
     loop {
-        if let Some(signal) = sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") {
+        if let Some(signal) = asked_to_stop() {
             println!("I\tstopping\tsignal={}", signal);
             break;
         }

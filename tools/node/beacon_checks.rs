@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use beaconchain::asked::{Judge, Told};
 use beaconchain::Root;
 use beaconnet::rangesync::{Part, Segment};
+use beaconrun::Task;
 use gossiprules::batch::{self, outcomes, Factors};
 use gossiprules::claim::CellClaim;
 use gossiprules::Claim;
@@ -13,9 +14,7 @@ use kzg::Cells;
 
 use crate::beacon_chain::Event;
 use crate::beacon_exec::Feeder;
-use crate::beacon_run::Task;
-
-pub use crate::beacon_run::{Checked, Heard, Piece, Ready, Sidecars};
+pub use beaconrun::{Checked, Heard, Piece, Ready, Sidecars};
 
 struct Alone {
     judge: Arc<Judge>,

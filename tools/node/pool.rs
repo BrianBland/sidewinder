@@ -261,7 +261,7 @@ impl PoolSide {
             };
             let (sidecar, index) = (&found.sidecar, found.index);
             if version == 4 {
-                let cells: Vec<Option<(&[u8], &[u8])>> = (0..COLUMNS).filter(|column| wanted.columns >> column & 1 == 1).map(|column| sidecar.cell(index, column).map(|cell| (cell, sidecar.proof(index, column)))).collect();
+                let cells: Vec<Option<(&[u8], &[u8])>> = (0..COLUMNS).filter(|column| wanted.columns >> column & 1 == 1).map(|column| sidecar.cell(index, column).zip(sidecar.proof(index, column)).map(|(cell, proof)| (cell, proof.as_slice()))).collect();
                 engine::write_cells_and_proofs(&mut out, &cells);
                 continue;
             }

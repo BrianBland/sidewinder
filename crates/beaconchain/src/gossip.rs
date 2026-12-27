@@ -269,16 +269,10 @@ impl Ears {
                     drop(chain.vote(&bytes[DATA_AT..DATA_END], &[u64_at(bytes, ATTESTER_AT) as u32]));
                 }
             }
-            Mark::Aggregate { epoch, data, committee, bits, .. } => {
-                let per_epoch = self.rules[0].clock.slots_per_epoch;
-                let attesters = match chain.facts().committees_of(&root_at(data.as_slice(), 16), *epoch) {
-                    Some(committees) => match committees.committee(per_epoch, u64_at(data.as_slice(), 0), *committee) {
-                        Some(members) => those_set(members, bits),
-                        None => Vec::new(),
-                    },
-                    None => Vec::new(),
-                };
-                drop(chain.vote(data.as_slice(), attesters.as_slice()));
+            Mark::Aggregate { data, committee, bits, .. } => {
+                if let Some(members) = chain.committee_at(&root_at(data.as_slice(), 16), u64_at(data.as_slice(), 0), *committee) {
+                    drop(chain.vote(data.as_slice(), those_set(members.as_slice(), bits).as_slice()));
+                }
             }
             Mark::AttesterSlashing { validators } => {
                 let mut both: Vec<u32> = Vec::with_capacity(validators.len());

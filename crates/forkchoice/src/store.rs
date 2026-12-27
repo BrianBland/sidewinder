@@ -1070,6 +1070,57 @@ impl Store {
         self.compact(&keep);
     }
 
+    pub fn forget(&mut self, roots: &[Root]) -> Vec<Root> {
+        let blocks = self.tree.len();
+        let mut needed = vec![false; blocks];
+        let now = self.now();
+        let pinned = self.confirm.pinned(now);
+        let head = if self.fresh && self.justified_at != NONE { self.tree.best(self.justified_at) / 3 } else { NONE };
+        let named = [0, self.justified_at, self.finalized_at, self.unrealized_justified_at, self.unrealized_finalized_at, self.boost, head];
+        for &at in named.iter().chain(pinned.iter()) {
+            if let Some(cell) = needed.get_mut(at as usize) {
+                *cell = true;
+            }
+        }
+        let mut at = blocks;
+        while at > 1 {
+            at = at.wrapping_sub(1);
+            if needed.get(at) == Some(&true) {
+                if let Some(cell) = needed.get_mut(self.tree.parent(at as u32) as usize) {
+                    *cell = true;
+                }
+            }
+        }
+        let mut keep = vec![true; blocks];
+        for root in roots.iter() {
+            if let Some(at) = self.at(root) {
+                if needed.get(at as usize) == Some(&false) {
+                    if let Some(cell) = keep.get_mut(at as usize) {
+                        *cell = false;
+                    }
+                }
+            }
+        }
+        let mut gone: Vec<Root> = Vec::new();
+        let mut at = 1;
+        while at < blocks {
+            if keep.get(self.tree.parent(at as u32) as usize) == Some(&false) {
+                if let Some(cell) = keep.get_mut(at) {
+                    *cell = false;
+                }
+            }
+            if keep.get(at) == Some(&false) {
+                gone.push(self.tree.root(at as u32));
+            }
+            at += 1;
+        }
+        if !gone.is_empty() {
+            self.compact(&keep);
+            self.cast = self.cast.wrapping_add(1);
+        }
+        gone
+    }
+
     pub(crate) fn compact(&mut self, keep: &[bool]) {
         let blocks = self.tree.len();
         let mut places = vec![NONE; blocks];

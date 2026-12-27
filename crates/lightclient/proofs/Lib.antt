@@ -1,0 +1,195 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+from Rattle.lightclient.crate.needs use
+    node-impl-Drop-for-LightClient-drop-drop-value-swarm-allowed-goal,
+    node-impl-LightClient-after_ask-dismiss-allowed-goal,
+    node-impl-LightClient-ask-open-opened-allowed-goal,
+    node-impl-LightClient-blame_for-refuse-allowed-goal,
+    node-impl-LightClient-drain_swarm-meet-allowed-goal,
+    node-impl-LightClient-drain_swarm-take_events-events-allowed-goal,
+    node-impl-LightClient-drain_swarm-weight-custody-allowed-goal,
+    node-impl-LightClient-expire-cancel-allowed-goal,
+    node-impl-LightClient-expire-connection-allowed-goal,
+    node-impl-LightClient-expire-dismiss-allowed-goal,
+    node-impl-LightClient-follow_forks-retire-allowed-goal,
+    node-impl-LightClient-follow_forks-set_chain-allowed-goal,
+    node-impl-LightClient-follow_topics-join-allowed-goal,
+    node-impl-LightClient-friend_records-record_of-allowed-goal,
+    node-impl-LightClient-new-new-swarm-allowed-goal,
+    node-impl-LightClient-on_answer-cancel-allowed-goal,
+    node-impl-LightClient-on_answer-connection-allowed-goal,
+    node-impl-LightClient-on_request-answer-allowed-goal,
+    node-impl-LightClient-on_request-connection-allowed-goal,
+    node-impl-LightClient-on_request-dismiss-allowed-goal,
+    node-impl-LightClient-on_request-refuse-allowed-goal,
+    node-impl-LightClient-on_rpc-apply_penalties-allowed-goal,
+    node-impl-LightClient-on_rpc-read_rpc-allowed-goal,
+    node-impl-LightClient-on_rpc-report-allowed-goal,
+    node-impl-LightClient-on_status-refuse-allowed-goal,
+    node-impl-Machine-for-LightClient-on_stream-on_connection-allowed-goal,
+    node-impl-Machine-for-LightClient-on_stream-receive-events-allowed-goal,
+    node-impl-Machine-for-LightClient-on_stream-route_gossip-allowed-goal,
+    node-impl-Machine-for-LightClient-step-tick-allowed-goal,
+    service-impl-Drop-for-Service-drop-drop-value-wires-allowed-goal,
+    service-impl-Service-give_back-node_mut-allowed-goal,
+    service-impl-Service-hand_out_parts-node_mut-allowed-goal,
+    service-impl-Service-new-new-allowed-goal,
+    service-impl-Service-node-node-allowed-goal,
+    service-impl-Service-shutdown-node_mut-allowed-goal,
+    service-impl-Service-shutdown-run_once-allowed-goal,
+    service-impl-Service-shutdown-shutdown-allowed-goal,
+    service-impl-Service-step-node_mut-allowed-goal,
+    service-impl-Service-step-run_once-allowed-goal,
+    service-impl-Service-take_blobs-node_mut-allowed-goal,
+    service-impl-Service-take_notes-node_mut-allowed-goal,
+    service-impl-Service-take_parts-node_mut-allowed-goal,
+    service-impl-Service-want_blobs-node_mut-allowed-goal
+from Rattle.lightclient.specs use unmarked
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- Calls into crates that carry no mark yet. Each one is let through by name, so every other goal of these functions stays a goal.
+
+pub node-impl-Drop-for-LightClient-drop-drop-value-swarm-allowed {𝓁} : node-impl-Drop-for-LightClient-drop-drop-value-swarm-allowed-goal {𝓁}
+node-impl-Drop-for-LightClient-drop-drop-value-swarm-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-after_ask-dismiss-allowed {𝓁} : node-impl-LightClient-after_ask-dismiss-allowed-goal {𝓁}
+node-impl-LightClient-after_ask-dismiss-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-ask-open-opened-allowed {𝓁} : node-impl-LightClient-ask-open-opened-allowed-goal {𝓁}
+node-impl-LightClient-ask-open-opened-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-blame_for-refuse-allowed {𝓁} : node-impl-LightClient-blame_for-refuse-allowed-goal {𝓁}
+node-impl-LightClient-blame_for-refuse-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-drain_swarm-meet-allowed {𝓁} : node-impl-LightClient-drain_swarm-meet-allowed-goal {𝓁}
+node-impl-LightClient-drain_swarm-meet-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-drain_swarm-take_events-events-allowed {𝓁} : node-impl-LightClient-drain_swarm-take_events-events-allowed-goal {𝓁}
+node-impl-LightClient-drain_swarm-take_events-events-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-drain_swarm-weight-custody-allowed {𝓁} : node-impl-LightClient-drain_swarm-weight-custody-allowed-goal {𝓁}
+node-impl-LightClient-drain_swarm-weight-custody-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-expire-cancel-allowed {𝓁} : node-impl-LightClient-expire-cancel-allowed-goal {𝓁}
+node-impl-LightClient-expire-cancel-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-expire-connection-allowed {𝓁} : node-impl-LightClient-expire-connection-allowed-goal {𝓁}
+node-impl-LightClient-expire-connection-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-expire-dismiss-allowed {𝓁} : node-impl-LightClient-expire-dismiss-allowed-goal {𝓁}
+node-impl-LightClient-expire-dismiss-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-follow_forks-retire-allowed {𝓁} : node-impl-LightClient-follow_forks-retire-allowed-goal {𝓁}
+node-impl-LightClient-follow_forks-retire-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-follow_forks-set_chain-allowed {𝓁} : node-impl-LightClient-follow_forks-set_chain-allowed-goal {𝓁}
+node-impl-LightClient-follow_forks-set_chain-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-follow_topics-join-allowed {𝓁} : node-impl-LightClient-follow_topics-join-allowed-goal {𝓁}
+node-impl-LightClient-follow_topics-join-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-friend_records-record_of-allowed {𝓁} : node-impl-LightClient-friend_records-record_of-allowed-goal {𝓁}
+node-impl-LightClient-friend_records-record_of-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-new-new-swarm-allowed {𝓁} : node-impl-LightClient-new-new-swarm-allowed-goal {𝓁}
+node-impl-LightClient-new-new-swarm-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_answer-cancel-allowed {𝓁} : node-impl-LightClient-on_answer-cancel-allowed-goal {𝓁}
+node-impl-LightClient-on_answer-cancel-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_answer-connection-allowed {𝓁} : node-impl-LightClient-on_answer-connection-allowed-goal {𝓁}
+node-impl-LightClient-on_answer-connection-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_request-answer-allowed {𝓁} : node-impl-LightClient-on_request-answer-allowed-goal {𝓁}
+node-impl-LightClient-on_request-answer-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_request-connection-allowed {𝓁} : node-impl-LightClient-on_request-connection-allowed-goal {𝓁}
+node-impl-LightClient-on_request-connection-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_request-dismiss-allowed {𝓁} : node-impl-LightClient-on_request-dismiss-allowed-goal {𝓁}
+node-impl-LightClient-on_request-dismiss-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_request-refuse-allowed {𝓁} : node-impl-LightClient-on_request-refuse-allowed-goal {𝓁}
+node-impl-LightClient-on_request-refuse-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_rpc-apply_penalties-allowed {𝓁} : node-impl-LightClient-on_rpc-apply_penalties-allowed-goal {𝓁}
+node-impl-LightClient-on_rpc-apply_penalties-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_rpc-read_rpc-allowed {𝓁} : node-impl-LightClient-on_rpc-read_rpc-allowed-goal {𝓁}
+node-impl-LightClient-on_rpc-read_rpc-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_rpc-report-allowed {𝓁} : node-impl-LightClient-on_rpc-report-allowed-goal {𝓁}
+node-impl-LightClient-on_rpc-report-allowed known = λ _. unmarked
+
+pub node-impl-LightClient-on_status-refuse-allowed {𝓁} : node-impl-LightClient-on_status-refuse-allowed-goal {𝓁}
+node-impl-LightClient-on_status-refuse-allowed known = λ _. unmarked
+
+pub node-impl-Machine-for-LightClient-on_stream-on_connection-allowed {𝓁} : node-impl-Machine-for-LightClient-on_stream-on_connection-allowed-goal {𝓁}
+node-impl-Machine-for-LightClient-on_stream-on_connection-allowed known = λ _. unmarked
+
+pub node-impl-Machine-for-LightClient-on_stream-receive-events-allowed {𝓁} : node-impl-Machine-for-LightClient-on_stream-receive-events-allowed-goal {𝓁}
+node-impl-Machine-for-LightClient-on_stream-receive-events-allowed known = λ _. unmarked
+
+pub node-impl-Machine-for-LightClient-on_stream-route_gossip-allowed {𝓁} : node-impl-Machine-for-LightClient-on_stream-route_gossip-allowed-goal {𝓁}
+node-impl-Machine-for-LightClient-on_stream-route_gossip-allowed known = λ _. unmarked
+
+pub node-impl-Machine-for-LightClient-step-tick-allowed {𝓁} : node-impl-Machine-for-LightClient-step-tick-allowed-goal {𝓁}
+node-impl-Machine-for-LightClient-step-tick-allowed known = λ _. unmarked
+
+pub service-impl-Drop-for-Service-drop-drop-value-wires-allowed {𝓁} : service-impl-Drop-for-Service-drop-drop-value-wires-allowed-goal {𝓁}
+service-impl-Drop-for-Service-drop-drop-value-wires-allowed known = λ _. unmarked
+
+pub service-impl-Service-give_back-node_mut-allowed {𝓁} : service-impl-Service-give_back-node_mut-allowed-goal {𝓁}
+service-impl-Service-give_back-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-hand_out_parts-node_mut-allowed {𝓁} : service-impl-Service-hand_out_parts-node_mut-allowed-goal {𝓁}
+service-impl-Service-hand_out_parts-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-new-new-allowed {𝓁} : service-impl-Service-new-new-allowed-goal {𝓁}
+service-impl-Service-new-new-allowed known = λ _. unmarked
+
+pub service-impl-Service-node-node-allowed {𝓁} : service-impl-Service-node-node-allowed-goal {𝓁}
+service-impl-Service-node-node-allowed known = λ _. unmarked
+
+pub service-impl-Service-shutdown-node_mut-allowed {𝓁} : service-impl-Service-shutdown-node_mut-allowed-goal {𝓁}
+service-impl-Service-shutdown-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-shutdown-run_once-allowed {𝓁} : service-impl-Service-shutdown-run_once-allowed-goal {𝓁}
+service-impl-Service-shutdown-run_once-allowed known = λ _. unmarked
+
+pub service-impl-Service-shutdown-shutdown-allowed {𝓁} : service-impl-Service-shutdown-shutdown-allowed-goal {𝓁}
+service-impl-Service-shutdown-shutdown-allowed known = λ _. unmarked
+
+pub service-impl-Service-step-node_mut-allowed {𝓁} : service-impl-Service-step-node_mut-allowed-goal {𝓁}
+service-impl-Service-step-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-step-run_once-allowed {𝓁} : service-impl-Service-step-run_once-allowed-goal {𝓁}
+service-impl-Service-step-run_once-allowed known = λ _. unmarked
+
+pub service-impl-Service-take_blobs-node_mut-allowed {𝓁} : service-impl-Service-take_blobs-node_mut-allowed-goal {𝓁}
+service-impl-Service-take_blobs-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-take_notes-node_mut-allowed {𝓁} : service-impl-Service-take_notes-node_mut-allowed-goal {𝓁}
+service-impl-Service-take_notes-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-take_parts-node_mut-allowed {𝓁} : service-impl-Service-take_parts-node_mut-allowed-goal {𝓁}
+service-impl-Service-take_parts-node_mut-allowed known = λ _. unmarked
+
+pub service-impl-Service-want_blobs-node_mut-allowed {𝓁} : service-impl-Service-want_blobs-node_mut-allowed-goal {𝓁}
+service-impl-Service-want_blobs-node_mut-allowed known = λ _. unmarked

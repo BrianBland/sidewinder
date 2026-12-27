@@ -557,7 +557,7 @@ impl Worker {
             self.roots.push((sight.number, sight.hash, root));
         }
         let extra = self.roots.len().saturating_sub(ROOTS_KEPT as usize);
-        self.roots.drain(..extra.min(self.roots.len()));
+        self.roots = std::mem::take(&mut self.roots).into_iter().skip(extra).collect();
     }
 
     fn moment(&mut self, root: &B256) -> Option<Moment> {

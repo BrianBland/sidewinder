@@ -1,0 +1,2475 @@
+use crate::account::Account;
+use crate::account::EMPTY_ROOT;
+use crate::header::Header;
+use crate::message as wire;
+use crate::range::Cell;
+use crate::range::Leaves;
+use crate::range::Outcome;
+use crate::range::Verifier;
+use crate::stream::below;
+use crate::stream::lane_end;
+use crate::stream::lane_last;
+use crate::stream::lane_of;
+use crate::stream::lane_start;
+use crate::stream::progress;
+use crate::stream::Stream;
+use crate::work::Done;
+use crate::work::Job;
+use crate::work::Opened;
+use crate::work::Out;
+use crate::work::Rules;
+use crate::work::Stored;
+use crate::work::Task;
+use crate::work::Verdict;
+use crate::Error;
+use keyed::lawful::HashMap;
+
+const ZERO: [u8; 32] = [0u8; 32];
+const LAST: [u8; 32] = [0xffu8; 32];
+pub const GONE: [u8; 32] = [0u8; 32];
+pub const LANE_MAIN: u64 = u64::MAX;
+pub const LANE_CODES: u64 = u64::MAX - 1;
+pub const LANE_CHAIN: u64 = u64::MAX - 2;
+pub const LANE_PARTS: u64 = 1 << 40;
+pub const DROP_LIED: u8 = 0;
+pub const DROP_LATE: u8 = 1;
+pub const DROP_EMPTY: u8 = 2;
+pub const DROP_SLOW: u8 = 3;
+const LEAST_LARGE: u64 = 256;
+const REFETCH_BYTES: u64 = 4096;
+const CODE_WANTED: u8 = 1;
+const CODE_STORED: u8 = 2;
+const CODE_ORDERED: u8 = 3;
+const CODE_BOOK_PARTS: usize = 256;
+const MOST_SHARD_BITS: u8 = 16;
+const MOST_PART_BITS: u8 = 8;
+const LINK_WANTED: u8 = 0;
+const LINK_ASKED: u8 = 1;
+const LINK_STORED: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub shard_bits: u8,
+    pub active_shards: usize,
+    pub inflight: usize,
+    pub first_bytes: u64,
+    pub least_bytes: u64,
+    pub most_bytes: u64,
+    pub timeout_ms: u64,
+    pub strikes: u32,
+    pub empties: u32,
+    pub storage_run: usize,
+    pub code_run: usize,
+    pub list_run: usize,
+    pub stale_blocks: u64,
+    pub pending_bytes: usize,
+    pub slow_factor: u64,
+    pub keep_peers: usize,
+    pub first_id: u64,
+    pub rules: Rules,
+}
+
+impl Config {
+    pub fn new() -> Config {
+        Config {
+            shard_bits: 8,
+            active_shards: 48,
+            inflight: 3,
+            first_bytes: 524_288,
+            least_bytes: 16_384,
+            most_bytes: wire::SOFT_RESPONSE_LIMIT_BYTES,
+            timeout_ms: 8000,
+            strikes: 3,
+            empties: 12,
+            storage_run: 384,
+            code_run: 256,
+            list_run: wire::MAX_LISTS_PER_REQUEST,
+            stale_blocks: 96,
+            pending_bytes: 268_435_456,
+            slow_factor: 8,
+            keep_peers: 3,
+            first_id: 0,
+            rules: Rules { account_leaves: 1, storage_leaves: 8, deepest: 8, large_slots: 600_000 },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pivot {
+    pub number: u64,
+    pub hash: [u8; 32],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Plan {
+    pub first: Pivot,
+    pub accounts: u64,
+    pub account_bytes: u64,
+    pub depth: u8,
+    pub shard_bits: u8,
+}
+
+pub struct Slots {
+    pub account: usize,
+    pub slots: Leaves,
+    pub cells: Vec<Cell>,
+    pub depth: u8,
+}
+
+pub struct Batch {
+    pub shard: u64,
+    pub pivot: u64,
+    pub keys: Vec<[u8; 32]>,
+    pub accounts: Vec<Account>,
+    pub storages: Vec<Slots>,
+    pub larges: Vec<(usize, u64)>,
+    pub cells: Vec<Cell>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LargeStart {
+    pub id: u64,
+    pub shard: u64,
+    pub account: [u8; 32],
+    pub slots: u64,
+    pub bytes: u64,
+    pub depth: u8,
+    pub part_bits: u8,
+}
+
+pub struct PartSlots {
+    pub large: u64,
+    pub part: u32,
+    pub pivot: u64,
+    pub slots: Leaves,
+    pub cells: Vec<Cell>,
+    pub last: bool,
+}
+
+pub enum Order {
+    Plan(Plan),
+    Batch(Batch),
+    Seal { shard: u64, owed: Vec<[u8; 32]> },
+    Large(LargeStart),
+    Part(PartSlots),
+    LargeDone { id: u64, slots: u64, bytes: u64 },
+    Code { hash: [u8; 32], code: Vec<u8> },
+    Header { number: u64, hash: [u8; 32], raw: Vec<u8> },
+    List { number: u64, hash: [u8; 32], raw: Vec<u8> },
+}
+
+pub struct Ticket {
+    pub id: u64,
+    pub lane: u64,
+    pub bytes: usize,
+    pub order: Order,
+}
+
+pub struct Send {
+    pub peer: u64,
+    pub snap: bool,
+    pub code: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Dropped {
+    pub peer: u64,
+    pub lied: bool,
+    pub why: Option<Error>,
+    pub cause: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    Fork { number: u64 },
+    NoList { number: u64 },
+    Cells(Error),
+    Resume,
+    Lost,
+}
+
+pub struct LargeResume {
+    pub start: LargeStart,
+    pub done: Vec<bool>,
+    pub slots: u64,
+    pub bytes: u64,
+}
+
+pub struct Resume {
+    pub plan: Plan,
+    pub sealed: Vec<u64>,
+    pub owed: Vec<[u8; 32]>,
+    pub codes: Vec<[u8; 32]>,
+    pub larges: Vec<LargeResume>,
+    pub reached: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stats {
+    pub requests: u64,
+    pub answers: u64,
+    pub timeouts: u64,
+    pub empties: u64,
+    pub lies: u64,
+    pub slow_drops: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub accounts: u64,
+    pub slots: u64,
+    pub codes: u64,
+    pub code_bytes: u64,
+    pub lists: u64,
+    pub headers: u64,
+    pub batches: u64,
+    pub stale_batches: u64,
+    pub larges: u64,
+    pub refetches: u64,
+    pub sealed: u64,
+    pub wait_no_peers_ms: u64,
+    pub wait_peers_ms: u64,
+    pub wait_work_ms: u64,
+    pub wait_store_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Ack {
+    bytes: usize,
+    seals: Option<usize>,
+    ends: Option<usize>,
+    code: Option<[u8; 32]>,
+}
+
+struct Peer {
+    id: u64,
+    snap: u64,
+    eth: u64,
+    inflight: usize,
+    bytes: u64,
+    rate: u64,
+    answers: u64,
+    strikes: u32,
+    empties: u32,
+    floor: u64,
+    ahead: u64,
+    ahead_until: u64,
+    code_quiet: u64,
+}
+
+struct Flight {
+    id: u64,
+    peer: u64,
+    sent_at: u64,
+    deadline: u64,
+    asked: u64,
+    snap: bool,
+    code: u64,
+    task: Task,
+}
+
+struct Mark {
+    number: u64,
+    hash: [u8; 32],
+    root: Option<[u8; 32]>,
+    cursor: [u8; 32],
+    need: u64,
+    asked: bool,
+    joined: bool,
+    refused: u32,
+    dead: bool,
+    held: Vec<(Header, Vec<u8>)>,
+}
+
+struct Link {
+    number: u64,
+    hash: [u8; 32],
+    list_hash: [u8; 32],
+    state: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WantState {
+    Todo,
+    Asked,
+    Open,
+    Tailing,
+    Done,
+    Large,
+}
+
+struct Want {
+    account: usize,
+    key: [u8; 32],
+    root: [u8; 32],
+    state: WantState,
+    next: [u8; 32],
+    slots: Leaves,
+    got: usize,
+    cells: Vec<Cell>,
+    depth: usize,
+    large: u64,
+}
+
+struct Held {
+    serial: u64,
+    pivot: usize,
+    leaves: Leaves,
+    accounts: Vec<Account>,
+    cells: Vec<Cell>,
+    outcome: Outcome,
+    wants: Vec<Want>,
+    open: usize,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShardState {
+    Waiting,
+    Idle,
+    Asked,
+    Holding,
+    Sealing,
+    Sealed,
+}
+
+struct Shard {
+    state: ShardState,
+    cursor: [u8; 32],
+    last: [u8; 32],
+    end: Option<[u8; 32]>,
+    stream: Stream,
+    held: Option<Held>,
+    serial: u64,
+    codes: Vec<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartState {
+    Idle,
+    Asked,
+    Done,
+}
+
+struct Part {
+    state: PartState,
+    cursor: [u8; 32],
+    last: [u8; 32],
+    end: Option<[u8; 32]>,
+    stream: Stream,
+}
+
+struct Large {
+    start: LargeStart,
+    roots: Vec<(usize, [u8; 32])>,
+    parts: Vec<Part>,
+    open: usize,
+    refetching: bool,
+    slots: u64,
+    bytes: u64,
+    done: bool,
+}
+
+struct CodeBook {
+    parts: [HashMap<[u8; 32], u8>; CODE_BOOK_PARTS],
+}
+
+impl CodeBook {
+    fn new() -> CodeBook {
+        CodeBook { parts: core::array::from_fn(|_| HashMap::default()) }
+    }
+
+    fn get(&self, hash: &[u8; 32]) -> Option<&u8> {
+        self.parts[hash[0] as usize].get(hash)
+    }
+
+    fn insert(&mut self, hash: [u8; 32], state: u8) {
+        self.parts[hash[0] as usize].insert(hash, state);
+    }
+}
+
+pub struct Engine {
+    config: Config,
+    verifier: Verifier,
+    peers: Vec<Peer>,
+    flights: Vec<Flight>,
+    next_id: u64,
+    marks: Vec<Mark>,
+    links: Vec<Link>,
+    plan: Option<Plan>,
+    surveying: bool,
+    shards: Vec<Shard>,
+    next_shard: usize,
+    active: usize,
+    larges: Vec<Large>,
+    large_of: HashMap<[u8; 32], usize>,
+    codes: CodeBook,
+    codes_wanted: Vec<[u8; 32]>,
+    codes_open: usize,
+    least_head: u64,
+    large_slots: u64,
+    batch_bytes: u64,
+    work_storage: Vec<usize>,
+    work_tail: Vec<(usize, usize)>,
+    work_part: Vec<(usize, usize)>,
+    work_shard: Vec<usize>,
+    orders: Vec<Ticket>,
+    next_ticket: u64,
+    unacked: HashMap<u64, Ack>,
+    unacked_bytes: usize,
+    sends: Vec<Send>,
+    drops: Vec<Dropped>,
+    fault: Option<Fault>,
+    last_poll: u64,
+    pub stats: Stats,
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        fresh_stats()
+    }
+}
+
+fn fresh_stats() -> Stats {
+    Stats {
+        requests: 0,
+        answers: 0,
+        timeouts: 0,
+        empties: 0,
+        lies: 0,
+        slow_drops: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        accounts: 0,
+        slots: 0,
+        codes: 0,
+        code_bytes: 0,
+        lists: 0,
+        headers: 0,
+        batches: 0,
+        stale_batches: 0,
+        larges: 0,
+        refetches: 0,
+        sealed: 0,
+        wait_no_peers_ms: 0,
+        wait_peers_ms: 0,
+        wait_work_ms: 0,
+        wait_store_ms: 0,
+    }
+}
+
+fn slot_bytes(slots: &Leaves) -> u64 {
+    (slots.bytes.len() as u64).saturating_add(32u64.saturating_mul(slots.len() as u64))
+}
+
+impl Engine {
+    pub fn new(config: Config, first: Pivot) -> Engine {
+        let mut engine = Engine {
+            config: config,
+            verifier: Verifier::new(),
+            peers: Vec::new(),
+            flights: Vec::new(),
+            next_id: config.first_id,
+            marks: Vec::new(),
+            links: Vec::new(),
+            plan: None,
+            surveying: false,
+            shards: Vec::new(),
+            next_shard: 0,
+            active: 0,
+            larges: Vec::new(),
+            large_of: HashMap::default(),
+            codes: CodeBook::new(),
+            codes_wanted: Vec::new(),
+            codes_open: 0,
+            least_head: 0,
+            large_slots: config.rules.large_slots,
+            batch_bytes: config.most_bytes,
+            work_storage: Vec::new(),
+            work_tail: Vec::new(),
+            work_part: Vec::new(),
+            work_shard: Vec::new(),
+            orders: Vec::new(),
+            next_ticket: 0,
+            unacked: HashMap::default(),
+            unacked_bytes: 0,
+            sends: Vec::new(),
+            drops: Vec::new(),
+            fault: None,
+            last_poll: 0,
+            stats: fresh_stats(),
+        };
+        engine.marks.push(Mark { number: first.number, hash: first.hash, root: None, cursor: first.hash, need: 1, asked: false, joined: false, refused: 0, dead: false, held: Vec::new() });
+        engine
+    }
+
+    pub fn resumed(config: Config, resume: Resume) -> Engine {
+        let mut engine = Engine::new(config, resume.plan.first);
+        match engine.marks.first_mut() {
+            Some(mark) => mark.dead = true,
+            None => engine.fault = Some(Fault::Lost),
+        }
+        engine.least_head = resume.reached;
+        if resume.plan.shard_bits > MOST_SHARD_BITS {
+            engine.fault = Some(Fault::Resume);
+            return engine;
+        }
+        engine.lay_out(&resume.plan);
+        let mut index: usize = 0;
+        while index < resume.sealed.len() {
+            let shard = resume.sealed[index] as usize;
+            let mut sealed = false;
+            match engine.shards.get_mut(shard) {
+                Some(found) => {
+                    if found.state != ShardState::Sealed {
+                        found.state = ShardState::Sealed;
+                        sealed = true;
+                    }
+                }
+                None => {}
+            }
+            if sealed {
+                engine.stats.sealed = engine.stats.sealed.saturating_add(1);
+            } else {
+                engine.fault = Some(Fault::Resume);
+            }
+            index += 1;
+        }
+        index = 0;
+        while index < resume.codes.len() {
+            engine.codes.insert(resume.codes[index], CODE_STORED);
+            index += 1;
+        }
+        index = 0;
+        while index < resume.owed.len() {
+            engine.want_code(&resume.owed[index]);
+            index += 1;
+        }
+        for large in resume.larges.into_iter() {
+            if large.start.id != engine.larges.len() as u64 || large.start.part_bits > MOST_PART_BITS || large.done.len() != 1usize << large.start.part_bits as u32 {
+                engine.fault = Some(Fault::Resume);
+                break;
+            }
+            let at = engine.open_large(large.start);
+            let opened = match engine.larges.get_mut(at) {
+                Some(opened) => opened,
+                None => {
+                    engine.fault = Some(Fault::Lost);
+                    break;
+                }
+            };
+            let mut part: usize = 0;
+            while part < large.done.len() {
+                if large.done[part] {
+                    match opened.parts.get_mut(part) {
+                        Some(found) => {
+                            found.state = PartState::Done;
+                            opened.open = opened.open.saturating_sub(1);
+                        }
+                        None => {}
+                    }
+                }
+                part += 1;
+            }
+            opened.slots = large.slots;
+            opened.bytes = large.bytes;
+            if opened.open == 0 {
+                opened.done = true;
+            }
+        }
+        engine
+    }
+
+    pub fn rules(&self) -> Rules {
+        self.config.rules
+    }
+
+    pub fn plan(&self) -> Option<Plan> {
+        self.plan
+    }
+
+    pub fn fault(&self) -> Option<Fault> {
+        self.fault
+    }
+
+    pub fn head(&self) -> Option<(Pivot, [u8; 32])> {
+        let mut index = self.marks.len();
+        while index > 0 {
+            index -= 1;
+            match self.marks.get(index) {
+                Some(mark) => match mark.root {
+                    Some(root) => {
+                        if mark.joined {
+                            return Some((Pivot { number: mark.number, hash: mark.hash }, root));
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        None
+    }
+
+    fn has_all_state(&self) -> bool {
+        if self.plan.is_none() || self.codes_open != 0 || self.stats.sealed as usize != self.shards.len() {
+            return false;
+        }
+        let mut index: usize = 0;
+        while index < self.larges.len() {
+            if !self.larges[index].done {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    pub fn finished(&self) -> bool {
+        if self.fault.is_some() || !self.has_all_state() || self.unacked.len() != 0 || self.orders.len() != 0 {
+            return false;
+        }
+        match self.head() {
+            Some((head, _)) => {
+                if head.number < self.least_head {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        let mut index: usize = 0;
+        while index < self.marks.len() {
+            if !self.marks[index].joined {
+                return false;
+            }
+            index += 1;
+        }
+        index = 0;
+        while index < self.links.len() {
+            if self.links[index].state != LINK_STORED {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    pub fn take_sends(&mut self) -> Vec<Send> {
+        core::mem::replace(&mut self.sends, Vec::new())
+    }
+
+    pub fn take_drops(&mut self) -> Vec<Dropped> {
+        core::mem::replace(&mut self.drops, Vec::new())
+    }
+
+    pub fn take_orders(&mut self) -> Vec<Ticket> {
+        core::mem::replace(&mut self.orders, Vec::new())
+    }
+
+    pub fn stored(&mut self, ticket: u64) {
+        let ack = match self.unacked.remove(&ticket) {
+            Some(ack) => ack,
+            None => return,
+        };
+        self.unacked_bytes = self.unacked_bytes.saturating_sub(ack.bytes);
+        match ack.seals {
+            Some(shard) => match self.shards.get_mut(shard) {
+                Some(found) => {
+                    found.state = ShardState::Sealed;
+                    self.stats.sealed = self.stats.sealed.saturating_add(1);
+                }
+                None => self.fault = Some(Fault::Lost),
+            },
+            None => {}
+        }
+        match ack.ends {
+            Some(large) => match self.larges.get_mut(large) {
+                Some(found) => found.done = true,
+                None => self.fault = Some(Fault::Lost),
+            },
+            None => {}
+        }
+        match ack.code {
+            Some(hash) => self.codes.insert(hash, CODE_STORED),
+            None => {}
+        }
+    }
+
+    pub fn pivot(&mut self, pivot: Pivot) {
+        let newest = match self.marks.last() {
+            Some(newest) => newest,
+            None => return,
+        };
+        if pivot.number <= newest.number || (self.has_all_state() && newest.number >= self.least_head) {
+            return;
+        }
+        let need = pivot.number - newest.number;
+        self.marks.push(Mark { number: pivot.number, hash: pivot.hash, root: None, cursor: pivot.hash, need: need, asked: false, joined: false, refused: 0, dead: false, held: Vec::new() });
+    }
+
+    pub fn peer_ready(&mut self, id: u64, snap: u64, eth: u64) {
+        if self.peer_index(id).is_some() {
+            return;
+        }
+        self.peers.push(Peer {
+            id: id,
+            snap: snap,
+            eth: eth,
+            inflight: 0,
+            bytes: self.config.first_bytes,
+            rate: 0,
+            answers: 0,
+            strikes: 0,
+            empties: 0,
+            floor: 0,
+            ahead: u64::MAX,
+            ahead_until: 0,
+            code_quiet: 0,
+        });
+    }
+
+    pub fn peer_gone(&mut self, id: u64) {
+        match self.peer_index(id) {
+            Some(index) => {
+                self.peers.swap_remove(index);
+            }
+            None => return,
+        }
+        let mut index: usize = 0;
+        while index < self.flights.len() {
+            if self.flights[index].peer == id {
+                let flight = self.flights.swap_remove(index);
+                self.requeue(flight.task);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub fn peers(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn flights(&self) -> usize {
+        self.flights.len()
+    }
+
+    pub fn codes_wanted(&self) -> usize {
+        self.codes_wanted.len()
+    }
+
+    pub fn held_leaves(&self) -> u64 {
+        let mut leaves: u64 = 0;
+        let mut shard: usize = 0;
+        while shard < self.shards.len() {
+            if let Some(held) = &self.shards[shard].held {
+                leaves = leaves.saturating_add(held.leaves.len() as u64);
+                let mut want: usize = 0;
+                while want < held.wants.len() {
+                    leaves = leaves.saturating_add(held.wants[want].slots.len() as u64);
+                    want += 1;
+                }
+            }
+            shard += 1;
+        }
+        leaves
+    }
+
+    fn peer_index(&self, id: u64) -> Option<usize>
+        ensures found { (index : _) → result ≡ Some index → index < length self.now.peers }
+    {
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            if self.peers[index].id == id {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn order(&mut self, lane: u64, bytes: usize, order: Order) -> u64 {
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        let id = self.next_ticket;
+        let code = match &order {
+            Order::Code { hash, code: _ } => Some(*hash),
+            _ => None,
+        };
+        self.unacked.insert(id, Ack { bytes: bytes, seals: None, ends: None, code: code });
+        self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
+        self.orders.push(Ticket { id: id, lane: lane, bytes: bytes, order: order });
+        id
+    }
+
+    fn lay_out(&mut self, plan: &Plan) {
+        self.plan = Some(*plan);
+        let count = if plan.shard_bits > MOST_SHARD_BITS { 0 } else { 1u64 << plan.shard_bits as u32 };
+        let mut index: u64 = 0;
+        while index < count {
+            let end = lane_end(index, plan.shard_bits);
+            self.shards.push(Shard {
+                state: ShardState::Waiting,
+                cursor: lane_start(index, plan.shard_bits),
+                last: lane_last(index, plan.shard_bits),
+                end: end,
+                stream: Stream::new(plan.depth as usize, end),
+                held: None,
+                serial: 0,
+                codes: Vec::new(),
+            });
+            index += 1;
+        }
+    }
+
+    fn open_large(&mut self, start: LargeStart) -> usize {
+        let count = if start.part_bits > MOST_PART_BITS { 0 } else { 1u64 << start.part_bits as u32 };
+        let mut parts: Vec<Part> = Vec::new();
+        let mut index: u64 = 0;
+        while index < count {
+            let end = lane_end(index, start.part_bits);
+            parts.push(Part { state: PartState::Idle, cursor: lane_start(index, start.part_bits), last: lane_last(index, start.part_bits), end: end, stream: Stream::new(start.depth as usize, end) });
+            index += 1;
+        }
+        let at = self.larges.len();
+        self.larges.push(Large { start: start, roots: Vec::new(), parts: parts, open: count as usize, refetching: false, slots: 0, bytes: 0, done: false });
+        self.large_of.insert(start.account, at);
+        let mut part: usize = 0;
+        while part < count as usize {
+            self.work_part.push((at, part));
+            part += 1;
+        }
+        at
+    }
+
+    fn want_code(&mut self, hash: &[u8; 32]) {
+        if self.codes.get(hash).is_none() {
+            self.codes.insert(*hash, CODE_WANTED);
+            self.codes_wanted.push(*hash);
+            self.codes_open = self.codes_open.saturating_add(1);
+        }
+    }
+
+    fn usable(&self) -> Option<usize>
+        ensures found { (index : _) → result ≡ Some index → index < length self.now.marks }
+    {
+        let mut index = self.marks.len();
+        while index > 0 {
+            index -= 1;
+            match self.marks.get(index) {
+                Some(mark) => {
+                    if mark.root.is_some() && !mark.dead {
+                        return Some(index);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    fn serves(&self, peer: usize, mark: usize, now: u64) -> bool {
+        let peer = match self.peers.get(peer) {
+            Some(peer) => peer,
+            None => return false,
+        };
+        let number = match self.marks.get(mark) {
+            Some(mark) => mark.number,
+            None => return false,
+        };
+        if peer.snap == 0 || number < peer.floor {
+            return false;
+        }
+        !(number >= peer.ahead && now < peer.ahead_until)
+    }
+
+    fn part_at(&self, large: usize, part: usize) -> Option<&Part> {
+        match self.larges.get(large) {
+            Some(found) => found.parts.get(part),
+            None => None,
+        }
+    }
+
+    fn part_mut(&mut self, large: usize, part: usize) -> Option<&mut Part> {
+        match self.larges.get_mut(large) {
+            Some(found) => found.parts.get_mut(part),
+            None => None,
+        }
+    }
+
+    fn held_mut(&mut self, shard: usize) -> Option<&mut Held> {
+        match self.shards.get_mut(shard) {
+            Some(found) => found.held.as_mut(),
+            None => None,
+        }
+    }
+
+    fn peer_bytes(&self, peer: usize) -> u64 {
+        match self.peers.get(peer) {
+            Some(found) => found.bytes,
+            None => self.config.least_bytes,
+        }
+    }
+
+    fn root_of(&self, mark: usize) -> Option<[u8; 32]> {
+        match self.marks.get(mark) {
+            Some(found) => found.root,
+            None => None,
+        }
+    }
+
+    fn requeue(&mut self, task: Task) {
+        match task {
+            Task::Survey { .. } => self.surveying = false,
+            Task::Accounts { shard, serial, .. } => match self.shards.get_mut(shard) {
+                Some(found) => {
+                    if found.state == ShardState::Asked && found.serial == serial {
+                        found.state = ShardState::Idle;
+                        self.work_shard.push(shard);
+                    }
+                }
+                None => self.fault = Some(Fault::Lost),
+            },
+            Task::Storage { shard, serial, first, keys, .. } => {
+                let mut again = false;
+                match self.held_mut(shard) {
+                    Some(held) => {
+                        if held.serial == serial {
+                            let mut index: usize = 0;
+                            while index < keys.len() {
+                                match held.wants.get_mut(first.saturating_add(index)) {
+                                    Some(want) => {
+                                        if want.state == WantState::Asked {
+                                            want.state = WantState::Todo;
+                                            again = true;
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                index += 1;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                if again {
+                    self.work_storage.push(shard);
+                }
+            }
+            Task::Tail { shard, serial, want, slots, .. } => {
+                let mut todo = false;
+                let mut tail = false;
+                match self.held_mut(shard) {
+                    Some(held) => {
+                        if held.serial == serial {
+                            match held.wants.get_mut(want) {
+                                Some(found) => {
+                                    if found.state == WantState::Tailing {
+                                        if slots.len() == 0 {
+                                            found.state = WantState::Todo;
+                                            todo = true;
+                                        } else {
+                                            found.slots = slots;
+                                            found.state = WantState::Open;
+                                            tail = true;
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                if todo {
+                    self.work_storage.push(shard);
+                }
+                if tail {
+                    self.work_tail.push((shard, want));
+                }
+            }
+            Task::Part { large, part, .. } => match self.part_mut(large, part) {
+                Some(found) => {
+                    if found.state == PartState::Asked {
+                        found.state = PartState::Idle;
+                        self.work_part.push((large, part));
+                    }
+                }
+                None => self.fault = Some(Fault::Lost),
+            },
+            Task::Refetch { large, .. } => match self.larges.get_mut(large) {
+                Some(found) => found.refetching = false,
+                None => self.fault = Some(Fault::Lost),
+            },
+            Task::Codes { hashes } => {
+                let mut index: usize = 0;
+                while index < hashes.len() {
+                    self.codes_wanted.push(hashes[index]);
+                    index += 1;
+                }
+            }
+            Task::Headers { mark, .. } => match self.marks.get_mut(mark) {
+                Some(found) => found.asked = false,
+                None => self.fault = Some(Fault::Lost),
+            },
+            Task::Lists { first, wanted } => {
+                let mut index: usize = 0;
+                while index < wanted.len() {
+                    match self.links.get_mut(first.saturating_add(index)) {
+                        Some(link) => {
+                            if link.state == LINK_ASKED {
+                                link.state = LINK_WANTED;
+                            }
+                        }
+                        None => {}
+                    }
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    fn drop_peer(&mut self, id: u64, cause: u8, why: Option<Error>) {
+        let lied = cause == DROP_LIED;
+        if self.peer_index(id).is_none() {
+            return;
+        }
+        self.drops.push(Dropped { peer: id, lied: lied, why: why, cause: cause });
+        self.peer_gone(id);
+    }
+
+    pub fn reply(&mut self, peer: u64, snap: bool, code: u64, data: Vec<u8>, now: u64) -> Option<Job> {
+        let id = match wire::request_id_of(data.as_slice()) {
+            Ok(id) => id,
+            Err(_) => return None,
+        };
+        let mut found: Option<usize> = None;
+        let mut index: usize = 0;
+        while index < self.flights.len() {
+            if self.flights[index].id == id && self.flights[index].peer == peer {
+                found = Some(index);
+                break;
+            }
+            index += 1;
+        }
+        let flight = match found {
+            Some(index) => self.flights.swap_remove(index),
+            None => return None,
+        };
+        match self.peer_index(peer) {
+            Some(index) => {
+                if self.peers[index].inflight > 0 {
+                    self.peers[index].inflight -= 1;
+                }
+            }
+            None => {}
+        }
+        if flight.snap != snap || flight.code != code {
+            self.drop_peer(peer, DROP_LIED, Some(Error::TrailingField));
+            self.requeue(flight.task);
+            return None;
+        }
+        self.stats.answers = self.stats.answers.saturating_add(1);
+        self.stats.bytes_in = self.stats.bytes_in.saturating_add(data.len() as u64);
+        let _ = now;
+        Some(Job { peer: peer, sent_at: flight.sent_at, asked: flight.asked, data: data, task: flight.task })
+    }
+
+    fn ends_early(&self, task: &Task, leaves: &Leaves) -> bool {
+        let last = match task {
+            Task::Accounts { shard, .. } => match self.shards.get(*shard) {
+                Some(found) => found.last,
+                None => return true,
+            },
+            Task::Part { large, part, .. } => match self.part_at(*large, *part) {
+                Some(found) => found.last,
+                None => return true,
+            },
+            _ => return true,
+        };
+        match leaves.keys.last() {
+            Some(key) => *key < last,
+            None => true,
+        }
+    }
+
+    fn learn(&mut self, done: &Done, now: u64, full: bool) {
+        let index = match self.peer_index(done.peer) {
+            Some(index) => index,
+            None => return,
+        };
+        let least = self.config.least_bytes;
+        let most = self.config.most_bytes;
+        let peer = &mut self.peers[index];
+        peer.strikes = 0;
+        peer.empties = 0;
+        if done.asked == 0 {
+            return;
+        }
+        let elapsed = if now > done.sent_at { now - done.sent_at } else { 1 };
+        let rate = done.bytes.saturating_mul(1000) / elapsed;
+        peer.rate = if peer.answers == 0 { rate } else { peer.rate.saturating_mul(3).saturating_add(rate) / 4 };
+        peer.answers = peer.answers.saturating_add(1);
+        if full && done.bytes.saturating_mul(2) < done.asked {
+            let wanted = done.bytes.saturating_mul(2);
+            peer.bytes = if wanted < least { least } else { wanted };
+        } else if elapsed.saturating_mul(2) > self.config.timeout_ms {
+            peer.bytes = if peer.bytes / 2 < least { least } else { peer.bytes / 2 };
+        } else if done.bytes.saturating_mul(5) >= done.asked.saturating_mul(4) && elapsed.saturating_mul(4) < self.config.timeout_ms {
+            peer.bytes = if peer.bytes.saturating_mul(2) > most { most } else { peer.bytes.saturating_mul(2) };
+        }
+    }
+
+    fn too_slow(&self, id: u64) -> bool {
+        let index = match self.peer_index(id) {
+            Some(index) => index,
+            None => return false,
+        };
+        if self.peers[index].answers < 4 {
+            return false;
+        }
+        let mut rates: Vec<u64> = Vec::new();
+        let mut at: usize = 0;
+        while at < self.peers.len() {
+            if self.peers[at].answers >= 4 && self.peers[at].snap != 0 {
+                rates.push(self.peers[at].rate);
+            }
+            at += 1;
+        }
+        if rates.len() < 4 {
+            return false;
+        }
+        rates.sort();
+        let median = match rates.get(rates.len() / 2) {
+            Some(median) => *median,
+            None => return false,
+        };
+        self.peers[index].rate.saturating_mul(self.config.slow_factor) < median
+    }
+
+    pub fn done(&mut self, done: Done, now: u64) {
+        match done.verdict {
+            Verdict::Lie(error) => {
+                self.stats.lies = self.stats.lies.saturating_add(1);
+                self.drop_peer(done.peer, DROP_LIED, Some(error));
+                self.requeue(done.task);
+                return;
+            }
+            Verdict::Empty => {
+                self.stats.empties = self.stats.empties.saturating_add(1);
+                self.empty(done.peer, &done.task, now);
+                self.requeue(done.task);
+                return;
+            }
+            Verdict::Good => {}
+        }
+        let peer = done.peer;
+        let bytes = done.bytes;
+        let mut full = false;
+        match &done.out {
+            Out::Accounts { leaves, outcome, .. } => full = outcome.more && self.ends_early(&done.task, leaves),
+            Out::Part { slots, outcome, .. } => full = outcome.more && self.ends_early(&done.task, slots),
+            Out::Tail { complete, .. } => full = complete.is_none(),
+            Out::Storage { open, .. } => full = open.is_some(),
+            _ => {}
+        }
+        self.learn(&done, now, full);
+        match (done.task, done.out) {
+            (Task::Survey { pivot, .. }, Out::Accounts { leaves, accounts, cells, outcome, depth, estimate }) => {
+                self.surveyed(pivot, leaves, accounts, cells, outcome, depth, estimate, bytes)
+            }
+            (Task::Accounts { shard, serial, pivot, .. }, Out::Accounts { leaves, accounts, cells, outcome, .. }) => {
+                let live = match self.shards.get(shard) {
+                    Some(found) => found.state == ShardState::Asked && found.serial == serial,
+                    None => false,
+                };
+                if live {
+                    self.accounts(shard, pivot, leaves, accounts, cells, outcome);
+                }
+            }
+            (Task::Storage { shard, serial, first, keys, .. }, Out::Storage { done, open }) => self.storage(shard, serial, first, keys.len(), done, open, bytes),
+            (Task::Tail { shard, serial, want, .. }, Out::Tail { slots, added, complete, next }) => self.tail(shard, serial, want, slots, added, complete, next),
+            (Task::Part { large, part, pivot, .. }, Out::Part { slots, cells, outcome }) => self.part(large, part, pivot, slots, cells, outcome),
+            (Task::Refetch { large, pivot, .. }, Out::Refetch { root }) => {
+                self.stats.refetches = self.stats.refetches.saturating_add(1);
+                let root = match root {
+                    Some(root) => root,
+                    None => GONE,
+                };
+                match self.larges.get_mut(large) {
+                    Some(found) => {
+                        found.refetching = false;
+                        found.roots.push((pivot, root));
+                    }
+                    None => self.fault = Some(Fault::Lost),
+                }
+            }
+            (Task::Codes { hashes }, Out::Codes { codes }) => self.coded(hashes, codes),
+            (Task::Headers { mark, .. }, Out::Headers { headers }) => self.headers(mark, headers),
+            (Task::Lists { first, wanted }, Out::Lists { lists }) => self.lists(first, wanted.len(), lists),
+            _ => {}
+        }
+        if self.too_slow(peer) && self.peers.len() > self.config.keep_peers {
+            self.stats.slow_drops = self.stats.slow_drops.saturating_add(1);
+            self.drop_peer(peer, DROP_SLOW, None);
+        }
+    }
+
+    fn empty(&mut self, peer: u64, task: &Task, now: u64) {
+        let index = match self.peer_index(peer) {
+            Some(index) => index,
+            None => return,
+        };
+        self.peers[index].empties = self.peers[index].empties.saturating_add(1);
+        if self.peers[index].empties >= self.config.empties {
+            if self.peers.len() > self.config.keep_peers {
+                self.drop_peer(peer, DROP_EMPTY, None);
+                return;
+            }
+            self.peers[index].empties = 0;
+        }
+        let mark = match task {
+            Task::Survey { pivot, .. } => Some(*pivot),
+            Task::Accounts { pivot, .. } => Some(*pivot),
+            Task::Part { pivot, .. } => Some(*pivot),
+            Task::Refetch { pivot, .. } => Some(*pivot),
+            Task::Storage { shard, serial, .. } => self.held_pivot(*shard, *serial),
+            Task::Tail { shard, serial, .. } => self.held_pivot(*shard, *serial),
+            Task::Codes { .. } => {
+                self.peers[index].code_quiet = now.saturating_add(self.config.timeout_ms);
+                None
+            }
+            _ => None,
+        };
+        let mark = match mark {
+            Some(mark) => mark,
+            None => return,
+        };
+        let number = match self.marks.get(mark) {
+            Some(found) => found.number,
+            None => return,
+        };
+        let newest = match self.usable() {
+            Some(newest) => newest,
+            None => mark,
+        };
+        let mut servers: u32 = 0;
+        let mut at: usize = 0;
+        while at < self.peers.len() {
+            if self.peers[at].snap != 0 {
+                servers = servers.saturating_add(1);
+            }
+            at += 1;
+        }
+        let peer = match self.peers.get_mut(index) {
+            Some(peer) => peer,
+            None => return,
+        };
+        if mark >= newest {
+            peer.ahead = number;
+            peer.ahead_until = now.saturating_add(2000);
+        } else {
+            if peer.floor <= number {
+                peer.floor = number.saturating_add(1);
+            }
+            match self.marks.get_mut(mark) {
+                Some(found) => {
+                    found.refused = found.refused.saturating_add(1);
+                    if found.refused >= servers {
+                        found.dead = true;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn held_pivot(&self, shard: usize, serial: u64) -> Option<usize> {
+        match self.shards.get(shard) {
+            Some(found) => match &found.held {
+                Some(held) => {
+                    if held.serial == serial {
+                        return Some(held.pivot);
+                    }
+                    None
+                }
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    fn surveyed(&mut self, pivot: usize, leaves: Leaves, accounts: Vec<Account>, cells: Vec<Cell>, outcome: Outcome, depth: usize, estimate: u64, bytes: u64) {
+        self.surveying = false;
+        if self.plan.is_some() {
+            return;
+        }
+        let mut bits = self.config.shard_bits as usize;
+        if bits > depth.saturating_mul(4) {
+            bits = depth.saturating_mul(4);
+        }
+        if bits > MOST_SHARD_BITS as usize {
+            bits = MOST_SHARD_BITS as usize;
+        }
+        let count = leaves.len() as u64;
+        let account_bytes = if count == 0 { 0 } else { (bytes as u128 * estimate as u128 / count as u128) as u64 };
+        let first = match self.marks.first() {
+            Some(mark) => Pivot { number: mark.number, hash: mark.hash },
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        let plan = Plan { first: first, accounts: estimate, account_bytes: account_bytes, depth: depth as u8, shard_bits: bits as u8 };
+        self.lay_out(&plan);
+        self.order(LANE_MAIN, 0, Order::Plan(plan));
+        match self.shards.first_mut() {
+            Some(found) => found.state = ShardState::Asked,
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        }
+        self.active = self.active.saturating_add(1);
+        self.next_shard = 1;
+        self.accounts(0, pivot, leaves, accounts, cells, outcome);
+    }
+
+    fn accounts(&mut self, shard: usize, pivot: usize, mut leaves: Leaves, mut accounts: Vec<Account>, cells: Vec<Cell>, outcome: Outcome) {
+        let end = match self.shards.get(shard) {
+            Some(found) => found.end,
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        if !leaves.formed() {
+            self.fault = Some(Fault::Cells(Error::Order));
+            return;
+        }
+        let step = progress(&leaves, outcome.more, &end);
+        leaves.truncate(step.kept);
+        accounts.truncate(step.kept);
+        let mut wants: Vec<Want> = Vec::new();
+        let mut codes: Vec<[u8; 32]> = Vec::new();
+        let mut open: usize = 0;
+        let mut index: usize = 0;
+        while index < accounts.len() {
+            if accounts[index].has_code() {
+                let hash = accounts[index].code_hash;
+                self.want_code(&hash);
+                codes.push(hash);
+            }
+            if accounts[index].has_storage() {
+                let key = match leaves.keys.get(index) {
+                    Some(key) => *key,
+                    None => {
+                        self.fault = Some(Fault::Cells(Error::Order));
+                        return;
+                    }
+                };
+                let mut want = Want { account: index, key: key, root: accounts[index].storage_root, state: WantState::Todo, next: ZERO, slots: Leaves::new(), got: 0, cells: Vec::new(), depth: 0, large: 0 };
+                let at = match self.large_of.get(&key) {
+                    Some(at) => Some(*at),
+                    None => None,
+                };
+                let mut large = false;
+                match at {
+                    Some(at) => match self.larges.get_mut(at) {
+                        Some(found) => {
+                            want.state = WantState::Large;
+                            want.large = found.start.id;
+                            found.roots.push((pivot, want.root));
+                            large = true;
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+                if !large {
+                    open = open.saturating_add(1);
+                }
+                wants.push(want);
+            }
+            index += 1;
+        }
+        let bytes = leaves.bytes.len().saturating_add(leaves.len().saturating_mul(32));
+        let outcome = Outcome { more: !step.finished, head: outcome.head, tail: outcome.tail };
+        match self.shards.get_mut(shard) {
+            Some(found) => {
+                found.codes.extend_from_slice(codes.as_slice());
+                found.serial = found.serial.wrapping_add(1);
+                found.held = Some(Held { serial: found.serial, pivot: pivot, leaves: leaves, accounts: accounts, cells: cells, outcome: outcome, wants: wants, open: open, bytes: bytes });
+                found.state = ShardState::Holding;
+            }
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        }
+        if open == 0 {
+            self.flush(shard);
+        } else {
+            self.work_storage.push(shard);
+        }
+    }
+
+    fn flush(&mut self, shard: usize) {
+        let held = match self.shards.get_mut(shard) {
+            Some(found) => match found.held.take() {
+                Some(held) => held,
+                None => return,
+            },
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        let number = match self.marks.get(held.pivot) {
+            Some(mark) => mark.number,
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        let mut cells: Vec<Cell> = Vec::new();
+        let more = held.outcome.more;
+        let whole = Outcome { more: more, head: held.outcome.head, tail: held.outcome.tail };
+        let absorbed = match self.shards.get_mut(shard) {
+            Some(found) => found.stream.absorb(&mut self.verifier, &held.leaves, held.cells.as_slice(), &whole, &mut cells),
+            None => return,
+        };
+        let step = match absorbed {
+            Ok(step) => step,
+            Err(error) => {
+                self.fault = Some(Fault::Cells(error));
+                return;
+            }
+        };
+        let mut storages: Vec<Slots> = Vec::new();
+        let mut larges: Vec<(usize, u64)> = Vec::new();
+        let mut bytes = held.bytes;
+        for want in held.wants.into_iter() {
+            if want.state == WantState::Large {
+                larges.push((want.account, want.large));
+            } else {
+                bytes = bytes.saturating_add(want.slots.bytes.len()).saturating_add(want.slots.len().saturating_mul(32));
+                self.stats.slots = self.stats.slots.saturating_add(want.slots.len() as u64);
+                storages.push(Slots { account: want.account, slots: want.slots, cells: want.cells, depth: want.depth as u8 });
+            }
+        }
+        self.stats.accounts = self.stats.accounts.saturating_add(held.accounts.len() as u64);
+        self.stats.batches = self.stats.batches.saturating_add(1);
+        let grown = self.batch_bytes.saturating_add(self.batch_bytes / 8);
+        self.batch_bytes = if grown < self.config.most_bytes { grown } else { self.config.most_bytes };
+        let batch = Batch { shard: shard as u64, pivot: number, keys: held.leaves.keys, accounts: held.accounts, storages: storages, larges: larges, cells: cells };
+        self.order(shard as u64, bytes, Order::Batch(batch));
+        if step.finished {
+            let mut owed: Vec<[u8; 32]> = Vec::new();
+            let mut codes: Vec<[u8; 32]> = Vec::new();
+            match self.shards.get_mut(shard) {
+                Some(found) => core::mem::swap(&mut codes, &mut found.codes),
+                None => {}
+            }
+            let mut index: usize = 0;
+            while index < codes.len() {
+                match self.codes.get(&codes[index]) {
+                    Some(state) => {
+                        if *state != CODE_STORED {
+                            owed.push(codes[index]);
+                        }
+                    }
+                    None => {}
+                }
+                index += 1;
+            }
+            owed.sort();
+            owed.dedup();
+            let ticket = self.order(shard as u64, 0, Order::Seal { shard: shard as u64, owed: owed });
+            self.unacked.insert(ticket, Ack { bytes: 0, seals: Some(shard), ends: None, code: None });
+            match self.shards.get_mut(shard) {
+                Some(found) => found.state = ShardState::Sealing,
+                None => {}
+            }
+            self.active = self.active.saturating_sub(1);
+        } else {
+            match self.shards.get_mut(shard) {
+                Some(found) => {
+                    found.cursor = step.next;
+                    found.state = ShardState::Idle;
+                }
+                None => {}
+            }
+            self.work_shard.push(shard);
+        }
+    }
+
+    fn storage(&mut self, shard: usize, serial: u64, first: usize, asked: usize, done: Vec<Stored>, open: Option<Opened>, bytes: u64) {
+        let pivot = match self.held_pivot(shard, serial) {
+            Some(pivot) => pivot,
+            None => return,
+        };
+        let mut at = first;
+        let mut closed: usize = 0;
+        {
+            let held = match self.held_mut(shard) {
+                Some(held) => held,
+                None => return,
+            };
+            for stored in done.into_iter() {
+                match held.wants.get_mut(at) {
+                    Some(want) => {
+                        if want.state == WantState::Asked {
+                            want.slots = stored.slots;
+                            want.cells = stored.cells;
+                            want.depth = stored.depth;
+                            want.state = WantState::Done;
+                            closed = closed.saturating_add(1);
+                        }
+                    }
+                    None => {}
+                }
+                at = at.saturating_add(1);
+            }
+        }
+        let mut tail: Option<usize> = None;
+        match open {
+            Some(opened) => {
+                let (key, root, asked_state) = match self.held_mut(shard) {
+                    Some(held) => match held.wants.get(at) {
+                        Some(want) => (want.key, want.root, want.state == WantState::Asked),
+                        None => (ZERO, ZERO, false),
+                    },
+                    None => return,
+                };
+                if asked_state {
+                    match opened.large {
+                        Some((cells, outcome, depth)) => {
+                            let count = opened.slots.len() as u64;
+                            let each = if count == 0 { 0 } else { bytes / count };
+                            let part_bits: u8 = if opened.estimate / 256 >= self.config.rules.large_slots { 8 } else { 4 };
+                            let start = LargeStart { id: self.larges.len() as u64, shard: shard as u64, account: key, slots: opened.estimate, bytes: opened.estimate.saturating_mul(each), depth: depth as u8, part_bits: part_bits };
+                            let large = self.open_large(start);
+                            self.stats.larges = self.stats.larges.saturating_add(1);
+                            match self.larges.get_mut(large) {
+                                Some(found) => {
+                                    found.roots.push((pivot, root));
+                                    match found.parts.first_mut() {
+                                        Some(part) => part.state = PartState::Asked,
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                            self.order(LANE_MAIN, 0, Order::Large(start));
+                            match self.held_mut(shard) {
+                                Some(held) => match held.wants.get_mut(at) {
+                                    Some(want) => {
+                                        want.state = WantState::Large;
+                                        want.large = start.id;
+                                    }
+                                    None => {}
+                                },
+                                None => {}
+                            }
+                            closed = closed.saturating_add(1);
+                            self.part(large, 0, pivot, opened.slots, cells, outcome);
+                        }
+                        None => match self.held_mut(shard) {
+                            Some(held) => match held.wants.get_mut(at) {
+                                Some(want) => {
+                                    let next = match opened.slots.keys.last() {
+                                        Some(last) => crate::stream::successor(last),
+                                        None => None,
+                                    };
+                                    match next {
+                                        Some(next) => {
+                                            want.next = next;
+                                            want.got = opened.slots.len();
+                                            want.slots = opened.slots;
+                                            want.state = WantState::Open;
+                                            tail = Some(at);
+                                        }
+                                        None => want.state = WantState::Todo,
+                                    }
+                                }
+                                None => {}
+                            },
+                            None => {}
+                        },
+                    }
+                }
+                at = at.saturating_add(1);
+            }
+            None => {}
+        }
+        let mut again = false;
+        let mut flush = false;
+        match self.held_mut(shard) {
+            Some(held) => {
+                let stop = first.saturating_add(asked);
+                while at < stop {
+                    match held.wants.get_mut(at) {
+                        Some(want) => {
+                            if want.state == WantState::Asked {
+                                want.state = WantState::Todo;
+                                again = true;
+                            }
+                        }
+                        None => {}
+                    }
+                    at += 1;
+                }
+                held.open = held.open.saturating_sub(closed);
+                flush = held.open == 0;
+            }
+            None => {}
+        }
+        match tail {
+            Some(want) => self.work_tail.push((shard, want)),
+            None => {}
+        }
+        if again {
+            self.work_storage.push(shard);
+        }
+        if flush {
+            self.flush(shard);
+        }
+    }
+
+    fn tail(&mut self, shard: usize, serial: u64, want: usize, slots: Leaves, added: usize, complete: Option<(Vec<Cell>, usize)>, next: [u8; 32]) {
+        let _ = added;
+        let mut flush = false;
+        let mut more = false;
+        match self.held_mut(shard) {
+            Some(held) => {
+                if held.serial != serial {
+                    return;
+                }
+                let target = match held.wants.get_mut(want) {
+                    Some(target) => target,
+                    None => return,
+                };
+                if target.state != WantState::Tailing {
+                    return;
+                }
+                target.got = slots.len();
+                target.slots = slots;
+                match complete {
+                    Some((cells, depth)) => {
+                        target.cells = cells;
+                        target.depth = depth;
+                        target.state = WantState::Done;
+                        held.open = held.open.saturating_sub(1);
+                        flush = held.open == 0;
+                    }
+                    None => {
+                        target.next = next;
+                        target.state = WantState::Open;
+                        more = true;
+                    }
+                }
+            }
+            None => return,
+        }
+        if more {
+            self.work_tail.push((shard, want));
+        }
+        if flush {
+            self.flush(shard);
+        }
+    }
+
+    fn part(&mut self, large: usize, part: usize, pivot: usize, slots: Leaves, cells: Vec<Cell>, outcome: Outcome) {
+        let mut out: Vec<Cell> = Vec::new();
+        let absorbed = match self.larges.get_mut(large) {
+            Some(found) => match found.parts.get_mut(part) {
+                Some(found) => {
+                    if found.state != PartState::Asked {
+                        return;
+                    }
+                    found.stream.absorb(&mut self.verifier, &slots, cells.as_slice(), &outcome, &mut out)
+                }
+                None => return,
+            },
+            None => return,
+        };
+        let step = match absorbed {
+            Ok(step) => step,
+            Err(error) => {
+                self.fault = Some(Fault::Cells(error));
+                return;
+            }
+        };
+        let mut kept = slots;
+        if !kept.formed() {
+            self.fault = Some(Fault::Cells(Error::Order));
+            return;
+        }
+        kept.truncate(step.kept);
+        self.close_part(large, part, pivot, kept, out, step.finished, step.next);
+    }
+
+    fn close_part(&mut self, large: usize, part: usize, pivot: usize, kept: Leaves, cells: Vec<Cell>, finished: bool, next: [u8; 32]) {
+        let bytes = slot_bytes(&kept);
+        let number = match self.marks.get(pivot) {
+            Some(mark) => mark.number,
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        let id = match self.larges.get_mut(large) {
+            Some(found) => {
+                found.slots = found.slots.saturating_add(kept.len() as u64);
+                found.bytes = found.bytes.saturating_add(bytes);
+                found.start.id
+            }
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        self.stats.slots = self.stats.slots.saturating_add(kept.len() as u64);
+        let lane = LANE_PARTS.wrapping_add(id.wrapping_mul(256)).wrapping_add(part as u64);
+        self.order(lane, bytes as usize, Order::Part(PartSlots { large: id, part: part as u32, pivot: number, slots: kept, cells: cells, last: finished }));
+        let mut ended: Option<(u64, u64)> = None;
+        match self.larges.get_mut(large) {
+            Some(found) => {
+                let slots = found.slots;
+                let total = found.bytes;
+                let mut closed = false;
+                match found.parts.get_mut(part) {
+                    Some(target) => {
+                        if finished {
+                            target.state = PartState::Done;
+                            closed = true;
+                        } else {
+                            target.cursor = next;
+                            target.state = PartState::Idle;
+                        }
+                    }
+                    None => {}
+                }
+                if closed {
+                    found.open = found.open.saturating_sub(1);
+                    if found.open == 0 {
+                        ended = Some((slots, total));
+                    }
+                }
+            }
+            None => {}
+        }
+        if finished {
+            match ended {
+                Some((slots, total)) => {
+                    let ticket = self.order(LANE_MAIN, 0, Order::LargeDone { id: id, slots: slots, bytes: total });
+                    self.unacked.insert(ticket, Ack { bytes: 0, seals: None, ends: Some(large), code: None });
+                }
+                None => {}
+            }
+        } else {
+            self.work_part.push((large, part));
+        }
+    }
+
+    fn coded(&mut self, hashes: Vec<[u8; 32]>, codes: Vec<(usize, Vec<u8>)>) {
+        let mut got: Vec<bool> = Vec::new();
+        got.resize(hashes.len(), false);
+        for (index, code) in codes.into_iter() {
+            let hash = match (hashes.get(index), got.get_mut(index)) {
+                (Some(hash), Some(seen)) => {
+                    *seen = true;
+                    *hash
+                }
+                _ => continue,
+            };
+            let state = match self.codes.get(&hash) {
+                Some(state) => *state,
+                None => CODE_STORED,
+            };
+            if state == CODE_WANTED {
+                self.codes.insert(hash, CODE_ORDERED);
+                self.codes_open = self.codes_open.saturating_sub(1);
+                self.stats.codes = self.stats.codes.saturating_add(1);
+                self.stats.code_bytes = self.stats.code_bytes.saturating_add(code.len() as u64);
+                let bytes = code.len();
+                self.order(LANE_CODES, bytes, Order::Code { hash: hash, code: code });
+            }
+        }
+        let mut index: usize = 0;
+        while index < hashes.len() {
+            let seen = match got.get(index) {
+                Some(seen) => *seen,
+                None => false,
+            };
+            if !seen {
+                self.codes_wanted.push(hashes[index]);
+            }
+            index += 1;
+        }
+    }
+
+    fn headers(&mut self, mark: usize, headers: Vec<(Header, Vec<u8>)>) {
+        let fresh = mark == 0 && self.plan.is_none();
+        let before = if mark > 0 {
+            match self.marks.get(mark - 1) {
+                Some(found) => Some((found.hash, found.number)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let target = match self.marks.get_mut(mark) {
+            Some(target) => target,
+            None => {
+                self.fault = Some(Fault::Lost);
+                return;
+            }
+        };
+        target.asked = false;
+        if target.joined && target.root.is_some() {
+            return;
+        }
+        for (header, raw) in headers.into_iter() {
+            if target.root.is_none() {
+                target.root = Some(header.state_root);
+                if fresh {
+                    target.number = header.number;
+                }
+            }
+            target.cursor = header.parent_hash;
+            if target.need > 0 {
+                target.need -= 1;
+            }
+            target.held.push((header, raw));
+        }
+        if target.need != 0 {
+            return;
+        }
+        match before {
+            Some((hash, number)) => {
+                if target.cursor != hash {
+                    self.fault = Some(Fault::Fork { number: number });
+                    return;
+                }
+            }
+            None => {
+                if mark > 0 {
+                    self.fault = Some(Fault::Lost);
+                    return;
+                }
+            }
+        }
+        let mut held: Vec<(Header, Vec<u8>)> = Vec::new();
+        core::mem::swap(&mut held, &mut target.held);
+        while let Some((header, raw)) = held.pop() {
+            self.stats.headers = self.stats.headers.saturating_add(1);
+            if mark > 0 {
+                match header.list_hash {
+                    Some(list_hash) => self.links.push(Link { number: header.number, hash: header.hash, list_hash: list_hash, state: LINK_WANTED }),
+                    None => {
+                        self.fault = Some(Fault::NoList { number: header.number });
+                        return;
+                    }
+                }
+            }
+            let bytes = raw.len();
+            self.order(LANE_CHAIN, bytes, Order::Header { number: header.number, hash: header.hash, raw: raw });
+        }
+        match self.marks.get_mut(mark) {
+            Some(target) => target.joined = true,
+            None => {}
+        }
+    }
+
+    fn lists(&mut self, first: usize, asked: usize, lists: Vec<Vec<u8>>) {
+        let mut at = first;
+        for raw in lists.into_iter() {
+            let mut stored: Option<(u64, [u8; 32])> = None;
+            match self.links.get_mut(at) {
+                Some(link) => {
+                    if link.state == LINK_ASKED {
+                        link.state = LINK_STORED;
+                        stored = Some((link.number, link.hash));
+                    }
+                }
+                None => {}
+            }
+            match stored {
+                Some((number, hash)) => {
+                    self.stats.lists = self.stats.lists.saturating_add(1);
+                    let bytes = raw.len();
+                    self.order(LANE_CHAIN, bytes, Order::List { number: number, hash: hash, raw: raw });
+                }
+                None => {}
+            }
+            at = at.saturating_add(1);
+        }
+        let stop = first.saturating_add(asked);
+        while at < stop {
+            match self.links.get_mut(at) {
+                Some(link) => {
+                    if link.state == LINK_ASKED {
+                        link.state = LINK_WANTED;
+                    }
+                }
+                None => {}
+            }
+            at += 1;
+        }
+    }
+
+    fn launch(&mut self, peer: usize, now: u64, snap: bool, code: u64, reply: u64, asked: u64, payload: Vec<u8>, task: Task) {
+        let id = self.next_id;
+        let mut patience = self.config.timeout_ms;
+        let to = match self.peers.get_mut(peer) {
+            Some(found) => {
+                if found.rate > 0 && asked > 0 {
+                    let expected = asked.saturating_mul(4000) / found.rate;
+                    if expected > patience {
+                        patience = expected;
+                    }
+                }
+                found.inflight = found.inflight.saturating_add(1);
+                found.id
+            }
+            None => {
+                self.fault = Some(Fault::Lost);
+                self.requeue(task);
+                return;
+            }
+        };
+        self.stats.requests = self.stats.requests.saturating_add(1);
+        self.stats.bytes_out = self.stats.bytes_out.saturating_add(payload.len() as u64);
+        self.flights.push(Flight { id: id, peer: to, sent_at: now, deadline: now.saturating_add(patience), asked: asked, snap: snap, code: reply, task: task });
+        self.sends.push(Send { peer: to, snap: snap, code: code, payload: payload });
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+    }
+
+    fn ask_headers(&mut self, peer: usize, now: u64) -> bool {
+        let mut mark: usize = 0;
+        let mut ready = true;
+        let mut found: Option<(u64, [u8; 32])> = None;
+        while mark < self.marks.len() {
+            let target = &self.marks[mark];
+            if !target.joined && !target.asked && ready {
+                found = Some((target.need, target.cursor));
+                break;
+            }
+            ready = target.joined;
+            mark += 1;
+        }
+        let (need, expect) = match found {
+            Some(found) => found,
+            None => return false,
+        };
+        let count = if need > wire::MAX_HEADERS_PER_REQUEST { wire::MAX_HEADERS_PER_REQUEST } else { need };
+        let id = self.fresh_id();
+        let mut payload: Vec<u8> = Vec::new();
+        wire::encode_get_headers(id, &expect, count, true, &mut payload);
+        match self.marks.get_mut(mark) {
+            Some(target) => target.asked = true,
+            None => {}
+        }
+        self.launch(peer, now, false, wire::ETH_GET_BLOCK_HEADERS, wire::ETH_BLOCK_HEADERS, 0, payload, Task::Headers { mark: mark, expect: expect, count: count });
+        true
+    }
+
+    fn ask_lists(&mut self, peer: usize, now: u64) -> bool {
+        let (snap, eth) = match self.peers.get(peer) {
+            Some(found) => (found.snap, found.eth),
+            None => return false,
+        };
+        let by_snap = snap >= wire::SNAP2;
+        if !by_snap && eth < 71 {
+            return false;
+        }
+        let mut first: usize = 0;
+        while first < self.links.len() && self.links[first].state != LINK_WANTED {
+            first += 1;
+        }
+        if first == self.links.len() {
+            return false;
+        }
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        let mut wanted: Vec<[u8; 32]> = Vec::new();
+        let mut at = first;
+        while at < self.links.len() && self.links[at].state == LINK_WANTED && hashes.len() < self.config.list_run {
+            hashes.push(self.links[at].hash);
+            wanted.push(self.links[at].list_hash);
+            self.links[at].state = LINK_ASKED;
+            at += 1;
+        }
+        let id = self.fresh_id();
+        let mut payload: Vec<u8> = Vec::new();
+        let task = Task::Lists { first: first, wanted: wanted };
+        if by_snap {
+            wire::encode_hash_request(id, hashes.as_slice(), self.config.most_bytes, &mut payload);
+            self.launch(peer, now, true, wire::GET_BLOCK_ACCESS_LISTS, wire::BLOCK_ACCESS_LISTS, 0, payload, task);
+        } else {
+            wire::encode_get_lists(id, hashes.as_slice(), &mut payload);
+            self.launch(peer, now, false, wire::ETH_GET_BLOCK_ACCESS_LISTS, wire::ETH_BLOCK_ACCESS_LISTS, 0, payload, task);
+        }
+        true
+    }
+
+    fn ask_survey(&mut self, peer: usize, now: u64) -> bool {
+        if self.plan.is_some() || self.surveying {
+            return false;
+        }
+        let pivot = match self.usable() {
+            Some(pivot) => pivot,
+            None => return false,
+        };
+        if !self.serves(peer, pivot, now) {
+            return false;
+        }
+        let root = match self.root_of(pivot) {
+            Some(root) => root,
+            None => return false,
+        };
+        let id = self.fresh_id();
+        let asked = self.peer_bytes(peer);
+        let mut payload: Vec<u8> = Vec::new();
+        wire::encode_get_account_range(&wire::GetAccountRange { request_id: id, root: root, origin: ZERO, limit: LAST, bytes: asked }, &mut payload);
+        self.surveying = true;
+        self.launch(peer, now, true, wire::GET_ACCOUNT_RANGE, wire::ACCOUNT_RANGE, asked, payload, Task::Survey { pivot: pivot, root: root });
+        true
+    }
+
+    fn ask_storage(&mut self, peer: usize, now: u64) -> bool {
+        let mut tried: usize = 0;
+        let total = self.work_storage.len();
+        while tried < total {
+            tried += 1;
+            let shard = match self.work_storage.pop() {
+                Some(shard) => shard,
+                None => return false,
+            };
+            let (pivot, serial) = match self.held_mut(shard) {
+                Some(held) => (held.pivot, held.serial),
+                None => continue,
+            };
+            if !self.serves(peer, pivot, now) {
+                self.work_storage.insert(0, shard);
+                continue;
+            }
+            let root = match self.root_of(pivot) {
+                Some(root) => root,
+                None => continue,
+            };
+            let run = self.config.storage_run;
+            let mut keys: Vec<[u8; 32]> = Vec::new();
+            let mut roots: Vec<[u8; 32]> = Vec::new();
+            let mut first: usize = 0;
+            let mut left = false;
+            match self.held_mut(shard) {
+                Some(held) => {
+                    let mut at: usize = 0;
+                    while at < held.wants.len() && held.wants[at].state != WantState::Todo {
+                        at += 1;
+                    }
+                    first = at;
+                    while at < held.wants.len() && held.wants[at].state == WantState::Todo && keys.len() < run {
+                        keys.push(held.wants[at].key);
+                        roots.push(held.wants[at].root);
+                        held.wants[at].state = WantState::Asked;
+                        at += 1;
+                    }
+                    while at < held.wants.len() {
+                        if held.wants[at].state == WantState::Todo {
+                            left = true;
+                        }
+                        at += 1;
+                    }
+                }
+                None => {}
+            }
+            if left {
+                self.work_storage.push(shard);
+            }
+            if keys.len() == 0 {
+                continue;
+            }
+            let id = self.fresh_id();
+            let asked = self.peer_bytes(peer);
+            let mut payload: Vec<u8> = Vec::new();
+            wire::encode_get_storage_ranges(&wire::GetStorageRanges { request_id: id, root: root, accounts: keys.as_slice(), origin: None, limit: None, bytes: asked }, &mut payload);
+            self.launch(peer, now, true, wire::GET_STORAGE_RANGES, wire::STORAGE_RANGES, asked, payload, Task::Storage { shard: shard, serial: serial, first: first, keys: keys, roots: roots, large_slots: self.large_slots });
+            return true;
+        }
+        false
+    }
+
+    fn ask_tail(&mut self, peer: usize, now: u64) -> bool {
+        let mut tried: usize = 0;
+        let total = self.work_tail.len();
+        while tried < total {
+            tried += 1;
+            let (shard, want) = match self.work_tail.pop() {
+                Some(work) => work,
+                None => return false,
+            };
+            let (pivot, serial) = match self.held_mut(shard) {
+                Some(held) => (held.pivot, held.serial),
+                None => continue,
+            };
+            if !self.serves(peer, pivot, now) {
+                self.work_tail.insert(0, (shard, want));
+                continue;
+            }
+            let state_root = match self.root_of(pivot) {
+                Some(root) => root,
+                None => continue,
+            };
+            let mut slots = Leaves::new();
+            let (key, root, origin) = match self.held_mut(shard) {
+                Some(held) => match held.wants.get_mut(want) {
+                    Some(found) => {
+                        if found.state != WantState::Open {
+                            continue;
+                        }
+                        core::mem::swap(&mut slots, &mut found.slots);
+                        found.state = WantState::Tailing;
+                        (found.key, found.root, found.next)
+                    }
+                    None => continue,
+                },
+                None => continue,
+            };
+            let id = self.fresh_id();
+            let asked = self.peer_bytes(peer);
+            let keys = [key];
+            let mut payload: Vec<u8> = Vec::new();
+            wire::encode_get_storage_ranges(&wire::GetStorageRanges { request_id: id, root: state_root, accounts: &keys, origin: Some(origin), limit: Some(LAST), bytes: asked }, &mut payload);
+            self.launch(peer, now, true, wire::GET_STORAGE_RANGES, wire::STORAGE_RANGES, asked, payload, Task::Tail { shard: shard, serial: serial, want: want, root: root, origin: origin, slots: slots });
+            return true;
+        }
+        false
+    }
+
+    fn ask_part(&mut self, peer: usize, now: u64) -> bool {
+        let pivot = match self.usable() {
+            Some(pivot) => pivot,
+            None => return false,
+        };
+        if !self.serves(peer, pivot, now) {
+            return false;
+        }
+        let state_root = match self.root_of(pivot) {
+            Some(root) => root,
+            None => return false,
+        };
+        let mut tried: usize = 0;
+        let total = self.work_part.len();
+        while tried < total {
+            tried += 1;
+            let (large, part) = match self.work_part.pop() {
+                Some(work) => work,
+                None => return false,
+            };
+            let (origin, limit) = match self.part_at(large, part) {
+                Some(found) => {
+                    if found.state != PartState::Idle {
+                        continue;
+                    }
+                    (found.cursor, found.last)
+                }
+                None => continue,
+            };
+            let (key, depth, refetching, root) = match self.larges.get(large) {
+                Some(found) => {
+                    let mut root: Option<[u8; 32]> = None;
+                    let mut index: usize = 0;
+                    while index < found.roots.len() {
+                        if found.roots[index].0 == pivot {
+                            root = Some(found.roots[index].1);
+                        }
+                        index += 1;
+                    }
+                    (found.start.account, found.start.depth as usize, found.refetching, root)
+                }
+                None => continue,
+            };
+            let root = match root {
+                Some(root) => root,
+                None => {
+                    self.work_part.insert(0, (large, part));
+                    if refetching {
+                        continue;
+                    }
+                    let id = self.fresh_id();
+                    let mut payload: Vec<u8> = Vec::new();
+                    wire::encode_get_account_range(&wire::GetAccountRange { request_id: id, root: state_root, origin: key, limit: key, bytes: REFETCH_BYTES }, &mut payload);
+                    match self.larges.get_mut(large) {
+                        Some(found) => found.refetching = true,
+                        None => {}
+                    }
+                    self.launch(peer, now, true, wire::GET_ACCOUNT_RANGE, wire::ACCOUNT_RANGE, 0, payload, Task::Refetch { large: large, pivot: pivot, root: state_root, key: key });
+                    return true;
+                }
+            };
+            if root == GONE || root == EMPTY_ROOT {
+                let mut cells: Vec<Cell> = Vec::new();
+                let closed = match self.larges.get_mut(large) {
+                    Some(found) => match found.parts.get_mut(part) {
+                        Some(found) => found.stream.close(&mut self.verifier, &mut cells),
+                        None => Ok(()),
+                    },
+                    None => Ok(()),
+                };
+                match closed {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.fault = Some(Fault::Cells(error));
+                        return false;
+                    }
+                }
+                self.close_part(large, part, pivot, Leaves::new(), cells, true, ZERO);
+                continue;
+            }
+            let id = self.fresh_id();
+            let asked = self.peer_bytes(peer);
+            let keys = [key];
+            let mut payload: Vec<u8> = Vec::new();
+            wire::encode_get_storage_ranges(&wire::GetStorageRanges { request_id: id, root: state_root, accounts: &keys, origin: Some(origin), limit: Some(limit), bytes: asked }, &mut payload);
+            match self.part_mut(large, part) {
+                Some(found) => found.state = PartState::Asked,
+                None => {}
+            }
+            self.launch(peer, now, true, wire::GET_STORAGE_RANGES, wire::STORAGE_RANGES, asked, payload, Task::Part { large: large, part: part, pivot: pivot, root: root, origin: origin, depth: depth });
+            return true;
+        }
+        false
+    }
+
+    fn ask_codes(&mut self, peer: usize, now: u64, eager: bool) -> bool {
+        let quiet = match self.peers.get(peer) {
+            Some(found) => found.snap == 0 || now < found.code_quiet,
+            None => true,
+        };
+        if quiet || self.codes_wanted.len() == 0 {
+            return false;
+        }
+        if !eager && self.codes_wanted.len() < self.config.code_run {
+            return false;
+        }
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        while hashes.len() < self.config.code_run && hashes.len() < wire::MAX_CODES_PER_REQUEST {
+            match self.codes_wanted.pop() {
+                Some(hash) => hashes.push(hash),
+                None => break,
+            }
+        }
+        let id = self.fresh_id();
+        let asked = self.peer_bytes(peer);
+        let mut payload: Vec<u8> = Vec::new();
+        wire::encode_hash_request(id, hashes.as_slice(), asked, &mut payload);
+        self.launch(peer, now, true, wire::GET_BYTE_CODES, wire::BYTE_CODES, 0, payload, Task::Codes { hashes: hashes });
+        true
+    }
+
+    fn ask_shard(&mut self, peer: usize, now: u64) -> bool {
+        let plan = match self.plan {
+            Some(plan) => plan,
+            None => return false,
+        };
+        let pivot = match self.usable() {
+            Some(pivot) => pivot,
+            None => return false,
+        };
+        if !self.serves(peer, pivot, now) {
+            return false;
+        }
+        let root = match self.root_of(pivot) {
+            Some(root) => root,
+            None => return false,
+        };
+        while self.active < self.config.active_shards && self.next_shard < self.shards.len() {
+            let shard = self.next_shard;
+            self.next_shard += 1;
+            if self.shards[shard].state == ShardState::Waiting {
+                self.shards[shard].state = ShardState::Idle;
+                self.active += 1;
+                self.work_shard.push(shard);
+            }
+        }
+        loop {
+            let shard = match self.work_shard.pop() {
+                Some(shard) => shard,
+                None => return false,
+            };
+            let asked = if self.peer_bytes(peer) < self.batch_bytes { self.peer_bytes(peer) } else { self.batch_bytes };
+            let (serial, origin, limit) = match self.shards.get_mut(shard) {
+                Some(found) => {
+                    if found.state != ShardState::Idle {
+                        continue;
+                    }
+                    found.serial = found.serial.wrapping_add(1);
+                    found.state = ShardState::Asked;
+                    (found.serial, found.cursor, found.last)
+                }
+                None => continue,
+            };
+            let id = self.fresh_id();
+            let mut payload: Vec<u8> = Vec::new();
+            wire::encode_get_account_range(&wire::GetAccountRange { request_id: id, root: root, origin: origin, limit: limit, bytes: asked }, &mut payload);
+            self.launch(peer, now, true, wire::GET_ACCOUNT_RANGE, wire::ACCOUNT_RANGE, asked, payload, Task::Accounts { shard: shard, serial: serial, pivot: pivot, root: root, origin: origin, depth: plan.depth as usize });
+            return true;
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        let mut index: usize = 0;
+        while index < self.flights.len() {
+            if self.flights[index].deadline > now {
+                index += 1;
+                continue;
+            }
+            let flight = self.flights.swap_remove(index);
+            self.stats.timeouts = self.stats.timeouts.saturating_add(1);
+            let mut gone = false;
+            match self.peer_index(flight.peer) {
+                Some(peer) => {
+                    if self.peers[peer].inflight > 0 {
+                        self.peers[peer].inflight -= 1;
+                    }
+                    self.peers[peer].strikes = self.peers[peer].strikes.saturating_add(1);
+                    let least = self.config.least_bytes;
+                    self.peers[peer].bytes = if self.peers[peer].bytes / 2 < least { least } else { self.peers[peer].bytes / 2 };
+                    gone = self.peers[peer].strikes >= self.config.strikes;
+                    if gone && self.peers.len() <= self.config.keep_peers {
+                        gone = false;
+                        self.peers[peer].strikes = 0;
+                    }
+                }
+                None => {}
+            }
+            self.requeue(flight.task);
+            if gone {
+                self.stats.slow_drops = self.stats.slow_drops.saturating_add(1);
+                self.drop_peer(flight.peer, DROP_LATE, None);
+                index = 0;
+            }
+        }
+    }
+
+    fn lighten(&mut self, shard: usize) {
+        let held = match self.shards.get(shard) {
+            Some(found) => match &found.held {
+                Some(held) => held,
+                None => return,
+            },
+            None => return,
+        };
+        let mut got: usize = 0;
+        let mut index: usize = 0;
+        while index < held.wants.len() {
+            let want = &held.wants[index];
+            if (want.state == WantState::Open || want.state == WantState::Tailing) && want.got > got {
+                got = want.got;
+            }
+            index += 1;
+        }
+        let half = got as u64 / 2;
+        if half >= LEAST_LARGE && half < self.large_slots {
+            self.large_slots = half;
+            return;
+        }
+        let most = if (held.bytes as u64) < self.batch_bytes { held.bytes as u64 } else { self.batch_bytes };
+        self.batch_bytes = if most / 2 < self.config.least_bytes { self.config.least_bytes } else { most / 2 };
+    }
+
+    fn stale(&mut self) {
+        let newest = match self.usable() {
+            Some(newest) => self.marks[newest].number,
+            None => return,
+        };
+        let mut shard: usize = 0;
+        while shard < self.shards.len() {
+            let mut stale = false;
+            match &self.shards[shard].held {
+                Some(held) => match self.marks.get(held.pivot) {
+                    Some(mark) => stale = mark.dead || mark.number.saturating_add(self.config.stale_blocks) < newest,
+                    None => {}
+                },
+                None => {}
+            }
+            if stale {
+                self.lighten(shard);
+                match self.shards.get_mut(shard) {
+                    Some(found) => {
+                        found.held = None;
+                        found.state = ShardState::Idle;
+                    }
+                    None => {}
+                }
+                self.work_shard.push(shard);
+                self.stats.stale_batches = self.stats.stale_batches.saturating_add(1);
+            }
+            shard += 1;
+        }
+    }
+
+    pub fn poll(&mut self, now: u64) {
+        let elapsed = if self.last_poll == 0 || now < self.last_poll { 0 } else { now - self.last_poll };
+        self.last_poll = now;
+        if self.fault.is_some() {
+            return;
+        }
+        self.expire(now);
+        self.stale();
+        let held_back = self.unacked_bytes > self.config.pending_bytes;
+        let mut order: Vec<(u64, usize)> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            order.push((self.peers[index].rate, index));
+            index += 1;
+        }
+        order.sort_by(|left, right| right.0.cmp(&left.0));
+        let mut free: usize = 0;
+        let mut issued: usize = 0;
+        let mut round: usize = 0;
+        while round < self.config.inflight {
+            index = 0;
+            while index < order.len() {
+                let peer = order[index].1;
+                index += 1;
+                if peer >= self.peers.len() || self.peers[peer].inflight > round {
+                    continue;
+                }
+                let sent = self.ask_headers(peer, now)
+                    || self.ask_survey(peer, now)
+                    || self.ask_storage(peer, now)
+                    || self.ask_tail(peer, now)
+                    || self.ask_codes(peer, now, false)
+                    || (!held_back && self.ask_part(peer, now))
+                    || (!held_back && self.ask_shard(peer, now))
+                    || self.ask_codes(peer, now, true)
+                    || self.ask_lists(peer, now);
+                if sent {
+                    issued = issued.saturating_add(1);
+                } else {
+                    free = free.saturating_add(1);
+                }
+            }
+            round += 1;
+        }
+        let _ = issued;
+        if self.finished() {
+            return;
+        }
+        if self.peers.len() == 0 {
+            self.stats.wait_no_peers_ms = self.stats.wait_no_peers_ms.saturating_add(elapsed);
+        } else if held_back {
+            self.stats.wait_store_ms = self.stats.wait_store_ms.saturating_add(elapsed);
+        } else if free == 0 {
+            self.stats.wait_peers_ms = self.stats.wait_peers_ms.saturating_add(elapsed);
+        } else if self.flights.len() == 0 {
+            self.stats.wait_work_ms = self.stats.wait_work_ms.saturating_add(elapsed);
+        }
+    }
+}

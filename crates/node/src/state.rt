@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use keyed::lawful;
 use keyed::{same_hash, HashMap, Shelf};
 use std::rc::Rc;
 
@@ -69,20 +70,24 @@ impl CodeCache {
 }
 
 impl<M: Shelves> Codes<M> {
+    #[never_panics]
     pub fn holding(budget: usize) -> Codes<M>
         ensures { M-Codes-Shelf.lawful ≡ true → (M-Codes-Shelf.entries result.young ≡ []) × (M-Codes-Shelf.entries result.old ≡ []) }
     {
         Codes { young: M::Codes::bare(), old: M::Codes::bare(), young_bytes: 0, budget, hits: 0, misses: 0 }
     }
 
+    #[never_panics]
     pub fn len(&self) -> usize {
-        self.young.count() + self.old.count()
+        self.young.count().saturating_add(self.old.count())
     }
 
+    #[never_panics]
     pub fn budget(&self) -> usize {
         self.budget
     }
 
+    #[never_panics]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -95,19 +100,19 @@ impl<M: Shelves> Codes<M> {
     {
         match self.young.find(code_hash) {
             Some(code) => {
-                self.hits += 1;
+                self.hits = self.hits.saturating_add(1);
                 return Some(Rc::clone(code));
             }
             None => {}
         }
         match self.old.take_out(code_hash) {
             Some(code) => {
-                self.hits += 1;
+                self.hits = self.hits.saturating_add(1);
                 self.insert(code_hash, Rc::clone(&code));
                 Some(code)
             }
             None => {
-                self.misses += 1;
+                self.misses = self.misses.saturating_add(1);
                 None
             }
         }
@@ -122,7 +127,7 @@ impl<M: Shelves> Codes<M> {
         if self.budget == 0 {
             return;
         }
-        self.young_bytes += code.padded().len() * 2;
+        self.young_bytes = self.young_bytes.saturating_add(code.padded().len() * 2);
         self.young.put(*code_hash, code);
         if self.young_bytes > self.budget / 2 {
             self.old = std::mem::replace(&mut self.young, M::Codes::bare());
@@ -132,6 +137,7 @@ impl<M: Shelves> Codes<M> {
 }
 
 #[inline]
+#[never_panics]
 fn fill<W: Shelf<[u64; 4], U256>>(slots: &mut W, storage: &[(U256, U256)])
     ensures {
         W-Shelf.lawful ≡ true
@@ -158,7 +164,7 @@ pub struct Layered<B, M: Shelves> {
     wiped: M::Wiped,
     codes: M::Codes,
     cache: Codes<M>,
-    hashes: HashMap<u64, B256>,
+    hashes: lawful::HashMap<u64, B256>,
     empty: Rc<Bytecode>,
 }
 
@@ -188,7 +194,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
             wiped: M::Wiped::bare(),
             codes: M::Codes::bare(),
             cache,
-            hashes: HashMap::default(),
+            hashes: lawful::HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
             backing_account_reads: 0,
             backing_storage_reads: 0,
@@ -196,6 +202,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
         }
     }
 
+    #[never_panics]
     pub fn rebind<C>(self, backing: C) -> (Layered<C, M>, B)
         ensures handed { (result.0.backing ≡ backing) × (result.1 ≡ self.backing) }
         ensures kept {
@@ -207,6 +214,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
         (Layered { backing, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads }, old)
     }
 
+    #[never_panics]
     pub fn take_cache(&mut self) -> Codes<M>
         ensures {
             let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
@@ -217,14 +225,17 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
         std::mem::replace(&mut self.cache, Codes::holding(0))
     }
 
+    #[never_panics]
     pub fn backing(&self) -> &B {
         &self.backing
     }
 
+    #[never_panics]
     pub fn backing_mut(&mut self) -> &mut B {
         &mut self.backing
     }
 
+    #[never_panics]
     pub fn set_block_hash(&mut self, number: u64, hash: &B256)
         ensures {
             let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
@@ -234,10 +245,12 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
         self.hashes.insert(number, *hash);
     }
 
+    #[never_panics]
     pub fn tracked_accounts(&self) -> usize {
         self.accounts.count()
     }
 
+    #[never_panics]
     fn wipe(&mut self, address: &Address)
         ensures backing { self.new.backing ≡ self.old.backing }
         ensures held {
@@ -254,6 +267,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
     }
 
     #[inline]
+    #[never_panics]
     fn drop_account(&mut self, address: &Address)
         ensures backing { self.new.backing ≡ self.old.backing }
         ensures held {
@@ -270,6 +284,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
     }
 
     #[inline]
+    #[never_panics]
     fn write_words(&mut self, address: &Address, storage: &[(U256, U256)])
         ensures backing { self.new.backing ≡ self.old.backing }
         ensures held {
@@ -294,6 +309,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
     }
 
     #[inline]
+    #[never_panics]
     fn write_account(&mut self, account: &AccountDiff)
         ensures backing { self.new.backing ≡ self.old.backing }
         ensures held {
@@ -316,6 +332,7 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
         }
     }
 
+    #[never_panics]
     pub fn apply(&mut self, diff: &StateDiff)
         ensures {
             let held = specs.held M-Accounts-Shelf.entries M-Words-Shelf.entries M-Storage-Shelf.entries M-Wiped-Shelf.entries M-Codes-Shelf.entries in
@@ -350,12 +367,13 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
         λ it. specs.state_of lawful (B-Backing.state it.backing) (held it)
     };
 
+    #[never_panics]
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
         match self.accounts.find(address) {
             Some(found) => return *found,
             None => {}
         }
-        self.backing_account_reads += 1;
+        self.backing_account_reads = self.backing_account_reads.saturating_add(1);
         let loaded = self.backing.account(address);
         self.accounts.put(*address, loaded);
         loaded
@@ -376,7 +394,7 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
             }
             None => {}
         }
-        self.backing_code_reads += 1;
+        self.backing_code_reads = self.backing_code_reads.saturating_add(1);
         let bytes = self.backing.code(code_hash);
         let code = Rc::new(Bytecode::new(bytes.as_slice()));
         self.codes.put(*code_hash, Rc::clone(&code));
@@ -384,6 +402,7 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
         code
     }
 
+    #[never_panics]
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
         match self.storage.find(address) {
             Some(slots) => match slots.find(&slot.0) {
@@ -395,7 +414,7 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
         if self.wiped.has(address) {
             return U256::ZERO;
         }
-        self.backing_storage_reads += 1;
+        self.backing_storage_reads = self.backing_storage_reads.saturating_add(1);
         let value = self.backing.storage(address, slot);
         if !self.storage.has(address) {
             self.storage.put(*address, M::Words::bare());
@@ -409,6 +428,7 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
         value
     }
 
+    #[never_panics]
     fn block_hash(&mut self, number: u64) -> B256 {
         match self.hashes.get(&number) {
             Some(hash) => return *hash,
@@ -419,14 +439,17 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
         hash
     }
 
+    #[never_panics]
     fn has_storage(&mut self, _address: &Address) -> bool {
         false
     }
 
+    #[never_panics]
     fn basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
         self.accounts.find(address).copied().unwrap_or(base)
     }
 
+    #[never_panics]
     fn storage_since(&mut self, address: &Address, slot: &U256, base: U256) -> U256 {
         match self.storage.find(address) {
             Some(slots) => match slots.find(&slot.0) {

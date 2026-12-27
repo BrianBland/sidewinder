@@ -41,11 +41,10 @@ fn put_seconds(out: &mut Vec<u8>, nanos: u64) {
         return;
     }
     out.push(b'.');
-    let mut scale = NANOS_PER_SECOND / 10;
     while rest > 0 {
-        out.push(b'0' + (rest / scale) as u8);
-        rest %= scale;
-        scale /= 10;
+        rest *= 10;
+        out.push(b'0' + (rest / NANOS_PER_SECOND) as u8);
+        rest %= NANOS_PER_SECOND;
     }
 }
 

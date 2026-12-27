@@ -83,20 +83,16 @@ pub fn fitting(wanted: u64) -> u8 {
         return LARGEST;
     }
     let below = wanted - 1;
-    let mut depth = 60 - below.leading_zeros();
+    let mut depth = 60u32.saturating_sub(below.leading_zeros());
     let mut many = (below >> depth) + 1;
     if many == 16 {
         many = 8;
         depth += 1;
     }
-    (15 + 8 * (depth - 1) + (many as u32 - 8)) as u8
+    (7 + 8 * depth as u64).saturating_add(many.saturating_sub(8)) as u8
 }
 
 pub fn order(size: u8) -> u8 {
-    let pages = pages(size);
-    let mut order = 0u8;
-    while (1u64 << order) < pages {
-        order += 1;
-    }
-    order
+    let above = pages(size).saturating_sub(1).leading_zeros();
+    64u32.saturating_sub(above) as u8
 }

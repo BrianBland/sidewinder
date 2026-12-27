@@ -65,7 +65,7 @@ impl Rules {
     }
 
     pub fn most_blob_gas(&self) -> u64 {
-        self.blobs.max * BLOB_GAS
+        self.blobs.max.saturating_mul(BLOB_GAS)
     }
 }
 

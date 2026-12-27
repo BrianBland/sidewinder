@@ -1,7 +1,9 @@
 #![dialect(Rust)]
 
 use crate::hash::hash_pair;
+use crate::hash::array32;
 use crate::hash::hash_pairs;
+use crate::hash::hash_refs;
 use crate::hash::joined_pair;
 
 pub type TypeId = usize;
@@ -344,15 +346,41 @@ impl Schema {
     }
 
     #[inline]
-    pub fn merkleize(&self, mut layer: Vec<[u8; 32]>, depth: usize) -> [u8; 32] {
+    pub fn merkleize(&self, layer: Vec<[u8; 32]>, depth: usize) -> [u8; 32] {
         if depth > DEEPEST {
             return self.merkleize_deep(layer, depth);
         }
+        self.climb(layer, 0, depth)
+    }
+
+    fn bytes_root(&self, bytes: &[u8], depth: usize) -> [u8; 32] {
+        if bytes.len() < 64 * LEAST_WIDE_PAIRS || depth == 0 || depth > DEEPEST {
+            return self.merkleize(pack(bytes), depth);
+        }
+        let (blocks, rest) = bytes.as_chunks::<64>();
+        let mut above: Vec<[u8; 32]> = Vec::with_capacity(blocks.len().saturating_add(2));
+        hash_pairs(blocks, &mut above);
+        if !rest.is_empty() {
+            let mut last = [0u8; 64];
+            let mut at: usize = 0;
+            while at < rest.len() && at < 64 {
+                last[at] = rest[at];
+                at += 1;
+            }
+            hash_pairs(core::slice::from_ref(&last), &mut above);
+        }
+        self.climb(above, 1, depth)
+    }
+
+    #[inline]
+    fn climb(&self, mut layer: Vec<[u8; 32]>, from: usize, depth: usize) -> [u8; 32]
+        requires shallow { depth ≤ 64 }
+    {
         let mut width = layer.len();
         if width == 0 {
             return self.zeros[depth];
         }
-        let mut level: usize = 0;
+        let mut level: usize = from;
         while level < depth {
             if width % 2 == 1 {
                 if width < layer.len() {
@@ -362,15 +390,9 @@ impl Schema {
                 }
                 width += 1;
             }
-            if width / 2 >= LEAST_WIDE_PAIRS {
-                let mut blocks: Vec<[u8; 64]> = Vec::with_capacity(width / 2);
-                let mut pair: usize = 0;
-                while pair < width / 2 {
-                    blocks.push(joined_pair(&layer[2 * pair], &layer[2 * pair + 1]));
-                    pair += 1;
-                }
+            if width / 2 >= LEAST_WIDE_PAIRS && width <= usize::MAX / 32 {
                 let mut above: Vec<[u8; 32]> = Vec::with_capacity(width / 2 + 1);
-                hash_pairs(blocks.as_slice(), &mut above);
+                hash_pairs(layer[..width].as_flattened().as_chunks::<64>().0, &mut above);
                 layer = above;
                 width = layer.len();
             } else {
@@ -391,59 +413,121 @@ impl Schema {
 
     fn byte_list_roots(&self, limit: u64, spans: &[Span], bytes: &[u8]) -> Option<Vec<[u8; 32]>> {
         let depth = depth_for(chunks_for(limit));
-        let mut layers: Vec<Vec<[u8; 32]>> = Vec::with_capacity(spans.len());
+        let mut counts: Vec<usize> = Vec::with_capacity(spans.len());
+        let mut nodes: Vec<[u8; 32]> = Vec::new();
         let mut index: usize = 0;
+        if depth > 0 {
+            let mut tails: Vec<[u8; 64]> = Vec::new();
+            while index < spans.len() {
+                let own = spans[index].of(bytes);
+                if own.len() as u64 > limit {
+                    return None;
+                }
+                let rest = own.as_chunks::<64>().1;
+                if !rest.is_empty() {
+                    let mut last = [0u8; 64];
+                    let mut at: usize = 0;
+                    while at < rest.len() && at < 64 {
+                        last[at] = rest[at];
+                        at += 1;
+                    }
+                    tails.push(last);
+                }
+                index += 1;
+            }
+            let mut refs: Vec<&[u8; 64]> = Vec::new();
+            let mut tail: usize = 0;
+            index = 0;
+            while index < spans.len() {
+                let (blocks, rest) = spans[index].of(bytes).as_chunks::<64>();
+                let mut at: usize = 0;
+                while at < blocks.len() {
+                    refs.push(&blocks[at]);
+                    at += 1;
+                }
+                if rest.is_empty() {
+                    counts.push(blocks.len());
+                } else {
+                    refs.push(tails.get(tail)?);
+                    tail = tail.saturating_add(1);
+                    counts.push(blocks.len().saturating_add(1));
+                }
+                index += 1;
+            }
+            hash_refs(refs.as_slice(), &mut nodes);
+        }
+        let mut level: usize = 1;
+        while level < depth {
+            if nodes.len() > usize::MAX / 32 {
+                return None;
+            }
+            let zero = self.zeros[level];
+            let mut tails: Vec<[u8; 64]> = Vec::new();
+            let mut start: usize = 0;
+            index = 0;
+            while index < counts.len() {
+                let end = start.checked_add(counts[index])?;
+                if counts[index] % 2 == 1 {
+                    tails.push(joined_pair(nodes.get(end - 1)?, &zero));
+                }
+                start = end;
+                index += 1;
+            }
+            let mut above: Vec<[u8; 32]> = Vec::with_capacity((nodes.len() / 2).saturating_add(tails.len()));
+            let mut refs: Vec<&[u8; 64]> = Vec::with_capacity((nodes.len() / 2).saturating_add(tails.len()));
+            let mut tail: usize = 0;
+            start = 0;
+            index = 0;
+            while index < counts.len() {
+                let count = counts[index];
+                let end = start.checked_add(count)?;
+                let pairs = nodes.get(start..end - count % 2)?.as_flattened().as_chunks::<64>().0;
+                let mut at: usize = 0;
+                while at < pairs.len() {
+                    refs.push(&pairs[at]);
+                    at += 1;
+                }
+                if count % 2 == 1 {
+                    refs.push(tails.get(tail)?);
+                    tail = tail.saturating_add(1);
+                }
+                start = end;
+                index += 1;
+            }
+            hash_refs(refs.as_slice(), &mut above);
+            index = 0;
+            while index < counts.len() {
+                counts[index] = counts[index] / 2 + counts[index] % 2;
+                index += 1;
+            }
+            nodes = above;
+            level += 1;
+        }
+        let mut blocks: Vec<[u8; 64]> = Vec::with_capacity(spans.len());
+        let mut start: usize = 0;
+        index = 0;
         while index < spans.len() {
             let own = spans[index].of(bytes);
             if own.len() as u64 > limit {
                 return None;
             }
-            layers.push(pack(own));
-            index += 1;
-        }
-        let mut blocks: Vec<[u8; 64]> = Vec::new();
-        let mut above: Vec<[u8; 32]> = Vec::new();
-        let mut level: usize = 0;
-        while level < depth {
-            blocks.clear();
-            above.clear();
-            index = 0;
-            while index < layers.len() {
-                let layer = &mut layers[index];
-                if !layer.is_empty() {
-                    if layer.len() % 2 == 1 {
-                        layer.push(self.zeros[level]);
+            let inner = if depth == 0 {
+                array32(own)
+            } else {
+                match counts.get(index) {
+                    Some(count) => {
+                        if *count == 0 {
+                            self.zeros[depth]
+                        } else {
+                            let node = *nodes.get(start)?;
+                            start = start.checked_add(*count)?;
+                            node
+                        }
                     }
-                    let mut pair: usize = 0;
-                    while pair < layer.len() / 2 {
-                        blocks.push(joined_pair(&layer[2 * pair], &layer[2 * pair + 1]));
-                        pair += 1;
-                    }
+                    None => return None,
                 }
-                index += 1;
-            }
-            hash_pairs(blocks.as_slice(), &mut above);
-            let mut taken: usize = 0;
-            index = 0;
-            while index < layers.len() {
-                let layer = &mut layers[index];
-                let pairs = layer.len() / 2;
-                layer.clear();
-                let end = taken.saturating_add(pairs);
-                layer.extend_from_slice(above.get(taken..end)?);
-                taken = end;
-                index += 1;
-            }
-            level += 1;
-        }
-        blocks.clear();
-        index = 0;
-        while index < layers.len() && index < spans.len() {
-            let inner = match layers[index].first() {
-                Some(top) => *top,
-                None => self.zeros[depth],
             };
-            blocks.push(joined_pair(&inner, &length_chunk(spans[index].of(bytes).len() as u64)));
+            blocks.push(joined_pair(&inner, &length_chunk(own.len() as u64)));
             index += 1;
         }
         let mut roots: Vec<[u8; 32]> = Vec::with_capacity(spans.len().saturating_add(1));
@@ -538,7 +622,7 @@ impl Schema {
                 if bytes.len() as u64 > *limit {
                     return None;
                 }
-                let inner = self.merkleize(pack(bytes), depth_for(chunks_for(*limit)));
+                let inner = self.bytes_root(bytes, depth_for(chunks_for(*limit)));
                 Some(hash_pair(&inner, &length_chunk(bytes.len() as u64)))
             }
             Kind::ProgressiveBytes(limit) => {
@@ -575,14 +659,14 @@ impl Schema {
             Kind::Vector(element, length) => {
                 let spans = self.items(id, bytes)?;
                 match self.packed_size(*element) {
-                    Some(size) => Some(self.merkleize(pack(bytes), depth_for(chunks_for(size.saturating_mul(*length as u64))))),
+                    Some(size) => Some(self.bytes_root(bytes, depth_for(chunks_for(size.saturating_mul(*length as u64))))),
                     None => Some(self.merkleize(self.element_roots(*element, spans.as_slice(), bytes)?, depth_for(*length as u64))),
                 }
             }
             Kind::List(element, limit) => {
                 let spans = self.items(id, bytes)?;
                 let inner = match self.packed_size(*element) {
-                    Some(size) => self.merkleize(pack(bytes), depth_for(chunks_for(size.saturating_mul(*limit)))),
+                    Some(size) => self.bytes_root(bytes, depth_for(chunks_for(size.saturating_mul(*limit)))),
                     None => self.merkleize(self.element_roots(*element, spans.as_slice(), bytes)?, depth_for(*limit)),
                 };
                 Some(hash_pair(&inner, &length_chunk(spans.len() as u64)))

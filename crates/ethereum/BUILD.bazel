@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "ethereum",
+    crate_features = ["rattle"],
     deps = [
         "@rattle//library/std",
         "//crates/bal",
@@ -15,6 +16,7 @@ rattle_library(
         "//crates/rlp",
         "//crates/sched",
         "//crates/sha256",
+        "//crates/spread",
         "//crates/types",
         "//crates/u256",
     ],
@@ -24,4 +26,5 @@ rattle_test(
     name = "ethereum_test",
     size = "small",
     crate = ":ethereum",
+    crate_features = ["rattle"],
 )

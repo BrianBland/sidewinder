@@ -3,8 +3,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::sync::OnceLock;
 
 use bal::Audit;
@@ -24,6 +22,7 @@ use sched::Source;
 use sched::StateReader;
 
 use crate::fault::BlockError;
+use crate::lock::Lock;
 use crate::output::EthOutput;
 use crate::output::Ran;
 use crate::output::Tally;
@@ -55,9 +54,12 @@ impl<'t> Names<'t> {
     }
 
     fn chunk(&self, chunk: usize) -> &[Option<Address>] {
-        let from = chunk * SIGNATURES;
-        let to = self.raws.len().min(from + SIGNATURES);
-        self.chunks[chunk].get_or_init(|| recover_senders(&self.raws[from..to])).as_slice()
+        let from = chunk.saturating_mul(SIGNATURES);
+        let to = self.raws.len().min(from.saturating_add(SIGNATURES));
+        match self.chunks.get(chunk) {
+            Some(held) => held.get_or_init(|| recover_senders(self.raws.get(from..to).unwrap_or(&[]))).as_slice(),
+            None => &[],
+        }
     }
 
     fn work(&self) {
@@ -71,7 +73,7 @@ impl<'t> Names<'t> {
     }
 
     fn sender(&self, at: usize) -> Option<Address> {
-        if self.chunks.is_empty() { self.known.get(at) } else { self.chunk(at / SIGNATURES)[at % SIGNATURES] }
+        if self.chunks.is_empty() { self.known.get(at) } else { self.chunk(at / SIGNATURES).get(at % SIGNATURES).copied().flatten() }
     }
 }
 
@@ -89,28 +91,21 @@ struct Run<'t, 'a, S> {
     names: Names<'t>,
     order: Vec<u32>,
     next: AtomicUsize,
-    done: Vec<Mutex<Option<Done>>>,
-    seal: Mutex<Seal<'t>>,
+    done: Vec<Lock<Option<Done>>>,
+    seal: Lock<Seal<'t>>,
     execution: AtomicU64,
     state: AtomicU64,
-    fault: Mutex<Option<BlockError>>,
+    fault: Lock<Option<BlockError>>,
     stopped: AtomicBool,
-    tainted: Mutex<Vec<u32>>,
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    tainted: Lock<Vec<u32>>,
 }
 
 fn longest_first(raws: &[&[u8]]) -> Vec<u32> {
-    let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(raws.len() + 2);
+    let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(raws.len().saturating_add(2));
     keyed.push((u64::MAX, 0));
-    keyed.push((u64::MAX, raws.len() as u32 + 1));
+    keyed.push((u64::MAX, (raws.len() as u32).wrapping_add(1)));
     for (at, raw) in raws.iter().enumerate() {
-        keyed.push((types::gas_limit_of(raw).unwrap_or(0), at as u32 + 1));
+        keyed.push((types::gas_limit_of(raw).unwrap_or(0), (at as u32).wrapping_add(1)));
     }
     keyed.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
     keyed.iter().map(|(_, index)| *index).collect()
@@ -119,7 +114,7 @@ fn longest_first(raws: &[&[u8]]) -> Vec<u32> {
 impl<S: StateReader> Run<'_, '_, S> {
     fn fail(&self, error: BlockError) {
         self.stopped.store(true, Ordering::Release);
-        let mut fault = locked(&self.fault);
+        let mut fault = self.fault.hold();
         if fault.is_none_or(|earlier| !earlier.is_verdict() && error.is_verdict()) {
             *fault = Some(error);
         }
@@ -155,7 +150,7 @@ impl<S: StateReader> Run<'_, '_, S> {
             self.compare(index, group.writes.as_slice(), &group.touched)?;
             return Ok(if index == 0 { Done::Opened } else { Done::Closed(group.requests) });
         }
-        let at = index as usize - 1;
+        let at = (index as usize).wrapping_sub(1);
         let speculation = self.task.transaction(seat, &reader, natives, at, self.names.sender(at).as_ref())?;
         self.compare(index, speculation.writes.as_slice(), &speculation.touched)?;
         Ok(Done::Ran(Ran::of(speculation).map_err(|error| BlockError::Transaction { index: at as u32, error })?))
@@ -164,15 +159,19 @@ impl<S: StateReader> Run<'_, '_, S> {
     fn keep(&self, index: u32, result: Result<Done, BlockError>) {
         match result {
             Ok(Done::Ran(ran)) if !self.within_budget(ran.gas) => self.fail(BlockError::GasUsed),
-            Ok(done) => *locked(&self.done[index as usize]) = Some(done),
+            Ok(done) => {
+                if let Some(slot) = self.done.get(index as usize) {
+                    *slot.hold() = Some(done);
+                }
+            }
             Err(error) => self.fail(error),
         }
     }
 
     fn advance(&self) {
-        let mut seal = locked(&self.seal);
-        while seal.next < self.done.len() {
-            let done = locked(&self.done[seal.next]).take();
+        let mut seal = self.seal.hold();
+        while let Some(slot) = self.done.get(seal.next) {
+            let done = slot.hold().take();
             match done {
                 Some(Done::Opened) => {}
                 Some(Done::Ran(ran)) => {
@@ -184,7 +183,7 @@ impl<S: StateReader> Run<'_, '_, S> {
                 Some(Done::Closed(called)) => seal.requests = called,
                 None => return,
             }
-            seal.next += 1;
+            seal.next = seal.next.wrapping_add(1);
         }
     }
 
@@ -194,14 +193,11 @@ impl<S: StateReader> Run<'_, '_, S> {
         let mut seat = Seat::new(self.task.rules);
         while !self.stopped.load(Ordering::Acquire) {
             let turn = self.next.fetch_add(1, Ordering::Relaxed);
-            if turn >= self.order.len() {
-                break;
-            }
-            let index = self.order[turn];
+            let Some(index) = self.order.get(turn).copied() else { break };
             lane.begin();
             let result = self.unit(&mut seat, self.base, &lane, index);
             if lane.tainted() {
-                locked(&self.tainted).push(index);
+                self.tainted.hold().push(index);
             } else {
                 self.keep(index, result);
             }
@@ -213,21 +209,18 @@ impl<S: StateReader> Run<'_, '_, S> {
     }
 
     fn settle<B: StateReader, N: NativeSet>(self, base: &B, natives: &N) -> Result<EthOutput, BlockError> {
-        let again = std::mem::take(&mut *locked(&self.tainted));
+        let again = std::mem::take(&mut *self.tainted.hold());
         let mut seat = Seat::new(self.task.rules);
         for index in again {
             let result = self.unit(&mut seat, base, natives, index);
             self.keep(index, result);
         }
         self.advance();
-        if let Some(error) = *locked(&self.fault) {
+        if let Some(error) = *self.fault.hold() {
             return Err(error);
         }
         let Run { seal, audit, done, .. } = self;
-        let seal = match seal.into_inner() {
-            Ok(seal) => seal,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let seal = seal.into_inner();
         if seal.next != done.len() {
             return Err(BlockError::StateUnavailable);
         }
@@ -240,8 +233,8 @@ impl<S: StateReader> Run<'_, '_, S> {
 
 fn plan<'t, 'a, S>(task: &'t Task<'t, 'a>, base: &'t S, list: &'t Bal<'a>, senders: Senders<'t>) -> Run<'t, 'a, S> {
     let raws = task.block.transactions.as_slice();
-    let mut done: Vec<Mutex<Option<Done>>> = Vec::new();
-    done.resize_with(raws.len() + 2, || Mutex::new(None));
+    let mut done: Vec<Lock<Option<Done>>> = Vec::new();
+    done.resize_with(raws.len().saturating_add(2), || Lock::new(None));
     let seal = Seal { next: 0, tally: Tally::new(task.rules, task.block.header.gas_limit), requests: Vec::new() };
     Run {
         task,
@@ -252,12 +245,12 @@ fn plan<'t, 'a, S>(task: &'t Task<'t, 'a>, base: &'t S, list: &'t Bal<'a>, sende
         order: longest_first(raws),
         next: AtomicUsize::new(0),
         done,
-        seal: Mutex::new(seal),
+        seal: Lock::new(seal),
         execution: AtomicU64::new(0),
         state: AtomicU64::new(0),
-        fault: Mutex::new(None),
+        fault: Lock::new(None),
         stopped: AtomicBool::new(false),
-        tainted: Mutex::new(Vec::new()),
+        tainted: Lock::new(Vec::new()),
     }
 }
 
@@ -271,12 +264,8 @@ pub(crate) fn run_listed<'a, S: StateReader + Sync, N: NativeSet, L: Lanes + Syn
     workers: usize,
 ) -> Result<EthOutput, BlockError> {
     let run = plan(task, base, list, senders);
-    std::thread::scope(|scope| {
-        for _ in 1..workers.clamp(1, run.order.len()) {
-            let _ = scope.spawn(|| run.work(lanes, false));
-        }
-        run.work(lanes, true);
-    });
+    let others: Vec<usize> = (1..workers.min(run.order.len())).collect();
+    let _ = spread::beside(others, &|_: usize| run.work(lanes, false), |_: usize| run.work(lanes, true));
     run.settle(base, natives)
 }
 
@@ -291,16 +280,11 @@ pub(crate) fn run_served<'a, S: Source, N: NativeSet, L: Lanes + Sync>(
     workers: usize,
 ) -> Result<EthOutput, BlockError> {
     let run = plan(task, parked, list, senders);
-    let threads = workers.clamp(1, run.order.len());
-    std::thread::scope(|scope| {
-        for worker in 0..threads {
-            let run = &run;
-            let _ = scope.spawn(move || {
-                run.work(lanes, worker == 0);
-                parked.leave();
-            });
-        }
-        parked.serve(source, threads as u32, &mut |_| false);
-    });
+    let crew: Vec<usize> = (0..workers.max(1).min(run.order.len())).collect();
+    let work = |worker: usize| {
+        run.work(lanes, worker == 0);
+        parked.leave();
+    };
+    let _ = spread::beside(crew, &work, |started: usize| parked.serve(source, started as u32, &mut |_| false));
     run.settle(&parked.settled(source), natives)
 }

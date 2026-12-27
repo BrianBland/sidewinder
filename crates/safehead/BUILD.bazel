@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "safehead",
+    unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/chainspec",
@@ -15,4 +16,5 @@ rattle_test(
     name = "safehead_test",
     size = "medium",
     crate = ":safehead",
+    proved = False,
 )

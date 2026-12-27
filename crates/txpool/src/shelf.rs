@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use evm::B256;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 
 use crate::sidecar::Sidecar;
 use crate::vetted::Vetted;

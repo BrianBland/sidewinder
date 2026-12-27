@@ -75,15 +75,41 @@ pub struct Beyond {
     pub access_list: Vec<u8>,
 }
 
+const NO_HEADER: types::Header<'static> = types::Header {
+    parent_hash: [0; 32],
+    ommers_hash: [0; 32],
+    beneficiary: [0; 20],
+    state_root: [0; 32],
+    transactions_root: [0; 32],
+    receipts_root: [0; 32],
+    logs_bloom: [0; 256],
+    difficulty: u256::U256::ZERO,
+    number: 0,
+    gas_limit: 0,
+    gas_used: 0,
+    timestamp: 0,
+    extra_data: &[],
+    mix_hash: [0; 32],
+    nonce: [0; 8],
+    base_fee: None,
+    withdrawals_root: None,
+    blob_gas_used: None,
+    excess_blob_gas: None,
+    parent_beacon_block_root: None,
+    requests_hash: None,
+    block_access_list_hash: None,
+    slot_number: None,
+};
 const ENTRY_OVERHEAD: usize = 512;
 const TRANSACTION_OVERHEAD: usize = 256;
 const LOG_OVERHEAD: usize = 184;
 
 impl Entry {
-    fn from_disk(block: ledger::Block) -> Entry {
+    fn from_disk(block: ledger::Block) -> Result<Entry, ledger::Error> {
+        types::decode_header(block.header.as_slice()).map_err(|_| ledger::Error::Damaged)?;
         let known = OnceLock::new();
         let _ = known.set(block.senders);
-        Entry {
+        Ok(Entry {
             hash: block.hash,
             header: block.header,
             transactions: types::Bundle::gather(block.transactions.iter().map(|raw| raw.as_slice())),
@@ -94,7 +120,19 @@ impl Entry {
             whole: true,
             timestamp_millis: block.timestamp_millis,
             beyond: Beyond { withdrawals: block.withdrawals, access_list: Vec::new() },
-        }
+        })
+    }
+
+    fn log(&self, tx_index: usize, log_in_tx: usize) -> Option<&evm::Log> {
+        self.receipts.get(tx_index).and_then(|receipt| receipt.logs.get(log_in_tx))
+    }
+
+    fn tx_hash(&self, index: usize) -> &B256 {
+        self.tx_hashes.get(index).unwrap_or(&[0; 32])
+    }
+
+    fn sender(&self, index: usize) -> &Address {
+        self.senders().get(index).unwrap_or(&[0; 20])
     }
 
     pub fn is_whole(&self) -> bool {
@@ -173,14 +211,17 @@ impl Entry {
     }
 
     pub fn log_matches_at(&self, tx_index: usize, log_in_tx: usize, filter: &rpc::LogFilter) -> bool {
-        rpc::log_matches_filter(&self.receipts[tx_index].logs[log_in_tx], filter)
+        self.log(tx_index, log_in_tx).is_some_and(|log| rpc::log_matches_filter(log, filter))
     }
 
     pub fn render_log_at(&self, tx_index: usize, log_in_tx: usize, log_index: u64, removed: bool) -> Vec<u8> {
         let header = self.header();
         let placement = self.placement(&header, tx_index);
         let mut out = Writer::new();
-        rpc::write_log_with_removed(&mut out, &self.receipts[tx_index].logs[log_in_tx], &placement, &self.tx_hashes[tx_index], log_index, removed);
+        match self.log(tx_index, log_in_tx) {
+            Some(log) => rpc::write_log_with_removed(&mut out, log, &placement, self.tx_hash(tx_index), log_index, removed),
+            None => out.null(),
+        }
         out.into_bytes()
     }
 
@@ -207,7 +248,7 @@ impl Entry {
                     if *emitted > most_logs {
                         return refuse(LIMIT_EXCEEDED, format!("query returned more than {} results", most_logs));
                     }
-                    rpc::write_log_with_removed(out, log, &placement, &self.tx_hashes[index], log_index, removed);
+                    rpc::write_log_with_removed(out, log, &placement, self.tx_hash(index), log_index, removed);
                     if out.as_slice().len() > most_bytes {
                         return refuse(LIMIT_EXCEEDED, format!("query returned more than {} bytes", most_bytes));
                     }
@@ -225,7 +266,7 @@ impl Entry {
     }
 
     pub fn header(&self) -> types::Header<'_> {
-        types::decode_header(self.header.as_slice()).expect("stored header")
+        types::decode_header(self.header.as_slice()).unwrap_or(NO_HEADER)
     }
 
     fn views(&self) -> Vec<&[u8]> {
@@ -250,7 +291,7 @@ impl Entry {
     fn write_transaction(&self, header: &types::Header, index: usize, out: &mut Writer) {
         let placement = self.placement(header, index);
         let facts = self.receipts.get(index).and_then(|receipt| receipt.deposit_nonce.map(|nonce| rpc::DepositFacts { nonce, receipt_version: receipt.deposit_receipt_version }));
-        rpc::write_transaction_named(out, self.transactions.raw(index), &self.tx_hashes[index], &self.senders()[index], Some(&placement), facts.as_ref());
+        rpc::write_transaction_named(out, self.transactions.raw(index), self.tx_hash(index), self.sender(index), Some(&placement), facts.as_ref());
     }
 
     fn render_block(&self, full: bool, out: &mut Writer) {
@@ -284,8 +325,8 @@ impl Entry {
     fn write_receipt(&self, network: &Network, blob_price: Option<u256::U256>, header: &types::Header, info: Option<&l1fee::L1BlockInfo>, index: usize, first_log_index: usize, out: &mut Writer) -> bool {
         let raw = self.transactions.raw(index);
         let Ok(tx) = types::decode(raw) else { return false };
-        let receipt = &self.receipts[index];
-        let sender = self.senders()[index];
+        let Some(receipt) = self.receipts.get(index) else { return false };
+        let sender = *self.sender(index);
         let placement = self.placement(header, index);
         let nonce = if tx.is_deposit() { receipt.deposit_nonce.unwrap_or(0) } else { tx.nonce };
         let (blob_gas_used, op) = match (network, info) {
@@ -313,7 +354,7 @@ impl Entry {
             from: sender,
             to: tx.to,
             contract_address: if tx.is_create() { Some(rpc::create_address(&sender, nonce)) } else { None },
-            transaction_hash: self.tx_hashes[index],
+            transaction_hash: *self.tx_hash(index),
             op,
         };
         rpc::write_receipt(out, &facts, &placement);
@@ -325,7 +366,7 @@ impl Entry {
     }
 
     fn render_receipt(&self, network: &Network, index: usize, out: &mut Writer) -> bool {
-        let first_log_index = self.receipts[..index].iter().map(|earlier| earlier.logs.len()).sum();
+        let first_log_index = self.receipts.iter().take(index).map(|earlier| earlier.logs.len()).sum();
         let header = self.header();
         let info = if network.is_ethereum() { None } else { self.l1_info() };
         self.write_receipt(network, self.blob_price(network, &header), &header, info.as_ref(), index, first_log_index, out)
@@ -337,11 +378,11 @@ impl Entry {
         let blob_price = self.blob_price(network, &header);
         out.begin_array();
         let mut first_log_index: usize = 0;
-        for index in 0..self.receipts.len() {
+        for (index, receipt) in self.receipts.iter().enumerate() {
             if !self.write_receipt(network, blob_price, &header, info.as_ref(), index, first_log_index, out) {
                 return false;
             }
-            first_log_index += self.receipts[index].logs.len();
+            first_log_index += receipt.logs.len();
         }
         out.end_array();
         true
@@ -836,7 +877,7 @@ impl<'a> Chronicle<'a> {
     }
 
     pub fn bodies(&self, start: u64, count: u64) -> Result<Vec<Option<Held>>, Refusal> {
-        let last = start.saturating_add(count - 1).min(self.latest().unwrap_or(0));
+        let last = start.saturating_add(count.saturating_sub(1)).min(self.latest().unwrap_or(0));
         (start..=last).map(|number| Ok(self.at(number)?.filter(|held| held.is_whole()))).collect()
     }
 
@@ -850,7 +891,7 @@ impl<'a> Chronicle<'a> {
     pub fn entry_at(&self, number: u64, depth: Depth) -> Option<Arc<Entry>> {
         match (self.at(number).ok()??, self.disk) {
             (Held::Memory(entry), _) => Some(entry),
-            (Held::Disk(place), Some(disk)) => Some(Arc::new(Entry::from_disk(disk.read(&place, depth).ok()?))),
+            (Held::Disk(place), Some(disk)) => Some(Arc::new(disk.read(&place, depth).and_then(Entry::from_disk).ok()?)),
             _ => None,
         }
     }
@@ -939,7 +980,7 @@ impl<'a> Pages<'a> {
         };
         (self.rest)();
         let Some(disk) = self.disk else { return pruned() };
-        disk.read(place, depth).map(|block| Arc::new(Entry::from_disk(block))).map_err(|error| unreadable(Some(place.number), error))
+        disk.read(place, depth).and_then(Entry::from_disk).map(Arc::new).map_err(|error| unreadable(Some(place.number), error))
     }
 }
 

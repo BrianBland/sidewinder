@@ -43,6 +43,7 @@ from Rattle.derive.crate.given use
     pipeline-impl-Pipeline-a-update_origins-given,
     pipeline-same_bytes20-given,
     pipeline-same_bytes32-given,
+    pipeline-span_in_range-given,
     span-assemble_span_batches-given,
     span-build_span_txs-given,
     span-compute_origin_nums-given,
@@ -93,7 +94,8 @@ from Rattle.derive.specs use
     span_to_singular_go, sum_nats, total_span_txs, uvarint, varint_value, with_batcher
 from Rattle.derive.types use
     attributes-L1Epoch as L1Epoch,
-    span-SpanBatchElement as SpanBatchElement
+    span-SpanBatchElement as SpanBatchElement,
+    validity-L2BlockRef as L2BlockRef
 from Rattle.rlp.specs use scalar as rlp_scalar, string as rlp_string
 from RattleGenerated.Prelude use
     Err, List, None, Ok, Some, [], cond, drop, false, length, take, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
@@ -793,6 +795,14 @@ attributes-prepare_payload_attributes = record {
     (now.index ≤ length now.upgrades)
     × (now.transactions ≡ now.transactions-initial ++ take now.index now.upgrades);
   push_upgrades-measure = λ now. length now.upgrades - now.index;
+}
+
+abbrev pub pipeline-span_in_range {𝓁} : pipeline-span_in_range-given {𝓁, _}
+pipeline-span_in_range = record {
+  loop-index = λ now.
+    (now.index ≤ length now.l2_chain.now)
+    × ((i : ℕ) (pb : L2BlockRef) → i < now.index → get_elem? now.l2_chain.now i ≡ Some pb → pb.l1_origin_number < 2 ^ 64 - 1);
+  loop-index-measure = λ now. length now.l2_chain - now.index;
 }
 
 abbrev pub pipeline-same_bytes32 {𝓁} : pipeline-same_bytes32-given {𝓁, _}

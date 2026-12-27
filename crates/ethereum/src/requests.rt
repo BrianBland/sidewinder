@@ -66,7 +66,7 @@ pub fn typed(kind: u8, body: &[u8]) -> Option<Vec<u8>>
 }
 
 pub fn requests_hash(requests: &[Vec<u8>]) -> B256 {
-    let mut hashes: Vec<u8> = Vec::with_capacity(requests.len() * 32);
+    let mut hashes: Vec<u8> = Vec::with_capacity(requests.len().saturating_mul(32));
     for request in requests.iter() {
         hashes.extend_from_slice(sha256(request.as_slice()).as_slice());
     }

@@ -1,4 +1,4 @@
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -125,7 +125,11 @@ impl PlainChain {
 
     pub fn add(&mut self, block: PlainBlock) {
         match self.places.get(&block.root) {
-            Some(place) => self.blocks[*place] = block,
+            Some(place) => {
+                if let Some(held) = self.blocks.get_mut(*place) {
+                    *held = block;
+                }
+            }
             None => {
                 self.places.insert(block.root, self.blocks.len());
                 self.blocks.push(block);
@@ -139,7 +143,9 @@ impl PlainChain {
         if let Some(place) = self.places.get(root) {
             let mut held: Vec<u8> = Vec::with_capacity(commitments.len());
             held.extend_from_slice(commitments);
-            self.commitments[*place] = held;
+            if let Some(kept) = self.commitments.get_mut(*place) {
+                *kept = held;
+            }
         }
     }
 
@@ -147,32 +153,40 @@ impl PlainChain {
         if let Some(place) = self.places.get(root) {
             let mut held: Vec<u8> = Vec::with_capacity(exits.len());
             held.extend_from_slice(exits);
-            self.exits[*place] = held;
+            if let Some(kept) = self.exits.get_mut(*place) {
+                *kept = held;
+            }
         }
     }
 
     pub fn set_payload_seen(&mut self, root: &[u8; 32], seen: bool) {
         if let Some(place) = self.places.get(root) {
-            self.blocks[*place].payload_seen = seen;
+            if let Some(block) = self.blocks.get_mut(*place) {
+                block.payload_seen = seen;
+            }
         }
     }
 
     pub fn find(&self, root: &[u8; 32]) -> Option<&PlainBlock> {
         match self.places.get(root) {
-            Some(place) => Some(&self.blocks[*place]),
+            Some(place) => self.blocks.get(*place),
             None => None,
         }
     }
 
     pub fn set_status(&mut self, root: &[u8; 32], status: Status) {
         if let Some(place) = self.places.get(root) {
-            self.blocks[*place].status = status;
+            if let Some(block) = self.blocks.get_mut(*place) {
+                block.status = status;
+            }
         }
     }
 
     pub fn set_payload(&mut self, root: &[u8; 32], payload: Payload) {
         if let Some(place) = self.places.get(root) {
-            self.blocks[*place].payload = payload;
+            if let Some(block) = self.blocks.get_mut(*place) {
+                block.payload = payload;
+            }
         }
     }
 }
@@ -222,7 +236,10 @@ impl Chain for PlainChain {
 
     fn commitments(&self, root: &[u8; 32]) -> Option<&[u8]> {
         match self.places.get(root) {
-            Some(place) => Some(self.commitments[*place].as_slice()),
+            Some(place) => match self.commitments.get(*place) {
+                Some(held) => Some(held.as_slice()),
+                None => None,
+            },
             None => None,
         }
     }
@@ -269,7 +286,10 @@ impl Chain for PlainChain {
 
     fn builder_exits(&self, root: &[u8; 32]) -> Option<&[u8]> {
         match self.places.get(root) {
-            Some(place) => if self.blocks[*place].payload_seen { Some(self.exits[*place].as_slice()) } else { None },
+            Some(place) => match (self.blocks.get(*place), self.exits.get(*place)) {
+                (Some(block), Some(exits)) => if block.payload_seen { Some(exits.as_slice()) } else { None },
+                _ => None,
+            },
             None => None,
         }
     }

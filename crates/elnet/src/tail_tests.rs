@@ -741,3 +741,49 @@ fn blocks_kept_from_an_earlier_run_are_extended_and_not_fetched_again() {
     assert_eq!(other.tail.fault(), Some(Fault::Fork));
     assert!(other.blocks.is_empty());
 }
+
+#[test]
+fn receipt_pieces_without_an_end_are_refused_at_a_limit_and_their_sender_is_dropped() {
+    let mut dice = Dice(0x5eed_0077);
+    let mut world: Vec<Made> = Vec::new();
+    let top = chain(&mut dice, &mut world, [9u8; 32], 1000, 20);
+    let limit: usize = 1 << 20;
+    let mut tail = Tail::new(10, 1 << 40, 1000);
+    tail.set_pieces_held(limit);
+    tail.anchor(1019, top);
+    tail.peer_ready(1, 70);
+    let filler = Receipt { kind: 0, status: 1, gas: 21000, logs: vec![Log { address: vec![7u8; 20], topics: Vec::new(), data: vec![0u8; 60_000] }] };
+    let piece = wire_receipts(&[filler]);
+    let mut now: u64 = 1;
+    let mut most: usize = 0;
+    let mut pieces: usize = 0;
+    let mut drops: Vec<Dropped> = Vec::new();
+    let mut rounds: usize = 0;
+    while rounds < 400 && drops.is_empty() {
+        rounds += 1;
+        tail.poll(now);
+        now += 10;
+        for ask in tail.take_asks().into_iter() {
+            if ask.code == wire::GET_RECEIPTS {
+                let request = wire::decode_get_receipts70(ask.payload.as_slice()).expect("receipt request");
+                let mut out: Vec<u8> = Vec::new();
+                wire::encode_receipts70(request.request_id, true, &[piece.as_slice()], &mut out);
+                pieces += 1;
+                tail.reply(1, wire::RECEIPTS, out.as_slice());
+            } else {
+                match serve(world.as_slice(), FAIR, 70, ask.code, ask.payload.as_slice()) {
+                    Some((code, data)) => tail.reply(1, code, data.as_slice()),
+                    None => {}
+                }
+            }
+        }
+        if tail.pieces_held() > most {
+            most = tail.pieces_held();
+        }
+        drops.extend(tail.take_drops());
+    }
+    assert_eq!(drops, vec![Dropped { peer: 1, lied: true, fault: Some(Fault::Receipts) }], "{} pieces taken", pieces);
+    assert!(most > limit / 2 && most <= limit, "{} {}", most, limit);
+    assert_eq!(tail.pieces_held(), 0);
+    assert!(tail.fault().is_none());
+}

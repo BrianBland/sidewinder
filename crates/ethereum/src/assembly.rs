@@ -25,7 +25,7 @@ use executor::SlotWrite;
 use executor::Speculation;
 use executor::Touched;
 use executor::TxError;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use payload::Withdrawal;
 use types::Header;
 use types::OrderedRoot;
@@ -94,7 +94,7 @@ pub fn draft_header<'a>(config: &EthereumConfig, parent: &Header, parent_hash: &
         receipts_root: [0u8; 32],
         logs_bloom: [0u8; 256],
         difficulty: U256::ZERO,
-        number: parent.number + 1,
+        number: parent.number.wrapping_add(1),
         gas_limit: steer_gas_limit(parent.gas_limit, intent.gas_target),
         gas_used: 0,
         timestamp: intent.timestamp,
@@ -191,7 +191,9 @@ impl Scribe {
                 self.codes.push((account.info.code_hash, code.bytes().to_vec()));
             }
             for (slot, value) in trailed.slots.iter() {
-                before.slots.entry(account.slots[*slot as usize].key.0).or_insert(*value);
+                if let Some(held) = account.slots.get(*slot as usize) {
+                    before.slots.entry(held.key.0).or_insert(*value);
+                }
             }
         }
         let touched = take_touched(journal);
@@ -229,7 +231,7 @@ impl Scribe {
         }
         self.builder.writes(self.index, writes.as_slice(), self.codes.as_slice());
         self.codes.clear();
-        self.index += 1;
+        self.index = self.index.wrapping_add(1);
     }
 }
 
@@ -349,7 +351,7 @@ impl<'a, D: Database, N: NativeSet> Assembly<'a, D, N> {
             scribe: None,
             codes: HashMap::default(),
             deposits: Vec::new(),
-            size: BLOCK_SLACK + WITHDRAWAL * intent.withdrawals.len(),
+            size: WITHDRAWAL.saturating_mul(intent.withdrawals.len()).saturating_add(BLOCK_SLACK),
             transactions: OrderedRoot::new(),
         }
     }
@@ -396,7 +398,7 @@ impl<'a, D: Database, N: NativeSet> Assembly<'a, D, N> {
         if self.room().admits(&self.rules.spec, speculation.gas_limit, speculation.blob_gas).is_err() {
             return Err(Passed::NoRoom);
         }
-        if self.size + sized(raw) > LARGEST_BLOCK {
+        if self.size.saturating_add(sized(raw)) > LARGEST_BLOCK {
             return Err(Passed::TooLarge);
         }
         if !self.executor.holds(speculation) {
@@ -421,7 +423,7 @@ impl<'a, D: Database, N: NativeSet> Assembly<'a, D, N> {
             Some(leaf) => self.transactions.push_hashed(leaf),
             None => self.transactions.push(raw),
         }
-        self.size += sized(raw);
+        self.size = self.size.saturating_add(sized(raw));
         Ok(())
     }
 

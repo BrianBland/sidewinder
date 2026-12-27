@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.meter.crate.given use page-put_decimal-given, page-put_seconds-given, slots-impl-Histogram-observe-given
+from RattleGenerated.Prelude use ◌<◌, ◌≤◌
+
+abbrev pub page-put_decimal {𝓁} : page-put_decimal-given {𝓁, _}
+page-put_decimal = record { loop-at = λ now. now.at ≤ 20; }
+
+abbrev pub page-put_seconds {𝓁} : page-put_seconds-given {𝓁, _}
+page-put_seconds = record { loop-rest = λ now. now.rest < 1000000000; }
+
+abbrev pub slots-impl-Histogram-observe {𝓁} : slots-impl-Histogram-observe-given {𝓁, _}
+slots-impl-Histogram-observe = record { loop-bucket = λ now. now.bucket ≤ 15; }

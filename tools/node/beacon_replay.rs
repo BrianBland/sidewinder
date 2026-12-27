@@ -14,6 +14,7 @@ pub const MOST_BLOCKS: usize = if cfg!(test) { 16 } else { 512 };
 const MOST_SLOTS: u64 = 2 * MOST_BLOCKS as u64;
 const MOST_TIME: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(250);
+const HOLD: Duration = Duration::from_secs(180);
 const THREADS: usize = 2;
 const CHECKS: Checks = Checks { signatures: false, state_root: true, execution_valid: true };
 
@@ -26,13 +27,36 @@ pub struct Built {
 #[derive(Default)]
 struct Bench {
     busy: bool,
-    last: Option<Arc<Built>>,
+    last: Option<(Arc<Built>, Instant)>,
+    watched: bool,
 }
 
-#[derive(Default)]
 pub struct Replays {
-    bench: Mutex<Bench>,
+    bench: Arc<Mutex<Bench>>,
     free: Condvar,
+    hold: Duration,
+}
+
+impl Default for Replays {
+    fn default() -> Replays {
+        Replays::holding(HOLD)
+    }
+}
+
+fn let_go(bench: &Mutex<Bench>) {
+    loop {
+        let left = {
+            let Ok(mut bench) = bench.lock() else { return };
+            match bench.last.as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now())) {
+                Some(left) if !left.is_zero() => left,
+                _ => {
+                    (bench.last, bench.watched) = (None, false);
+                    return;
+                }
+            }
+        };
+        std::thread::sleep(left);
+    }
 }
 
 struct Turn<'a>(&'a Replays);
@@ -47,9 +71,13 @@ impl Drop for Turn<'_> {
 }
 
 impl Replays {
+    fn holding(hold: Duration) -> Replays {
+        Replays { bench: Arc::new(Mutex::new(Bench::default())), free: Condvar::new(), hold }
+    }
+
     fn last(&self, slot: u64, root: &Root) -> Option<Arc<Built>> {
         let bench = self.bench.lock().ok()?;
-        bench.last.as_ref().filter(|built| built.slot == slot && built.root == *root).cloned()
+        bench.last.as_ref().map(|(built, _)| built).filter(|built| built.slot == slot && built.root == *root).cloned()
     }
 
     fn turn(&self, until: Instant, client: &Client) -> Option<Turn<'_>> {
@@ -66,8 +94,11 @@ impl Replays {
     }
 
     fn keep(&self, built: Option<&Arc<Built>>) {
-        if let Ok(mut bench) = self.bench.lock() {
-            bench.last = built.cloned();
+        let Ok(mut bench) = self.bench.lock() else { return };
+        bench.last = built.map(|built| (Arc::clone(built), Instant::now() + self.hold));
+        if bench.last.is_some() && !bench.watched {
+            let watched = Arc::clone(&self.bench);
+            bench.watched = std::thread::Builder::new().name(String::from("beacon-replay-hold")).spawn(move || let_go(&watched)).is_ok();
         }
     }
 }
@@ -140,7 +171,15 @@ impl Api {
         }
         self.replays.keep(None);
         let started = Instant::now();
-        let bytes = self.replay(&base, &blocks, slot, until, client)?;
+        let work = || {
+            sys::thread::lowest_priority();
+            self.replay(&base, &blocks, slot, until, client)
+        };
+        let lost = || refusal(500, &format!("beacon state at slot {slot}: the thread that builds it could not run"));
+        let bytes = std::thread::scope(|scope| match std::thread::Builder::new().name(String::from("beacon-replay")).spawn_scoped(scope, work) {
+            Ok(thread) => thread.join().unwrap_or_else(|_| Err(lost())),
+            Err(_) => Err(lost()),
+        })?;
         say!("I\tapi-state\tslot={slot}\tfrom={}\tblocks={}\tbytes={}\tms={}", base.slot, blocks.len(), bytes.len(), started.elapsed().as_millis());
         let built = Arc::new(Built { slot, root, bytes: Arc::new(bytes) });
         self.replays.keep(Some(&built));
@@ -188,8 +227,8 @@ mod tests {
         const LAST: u64 = 24;
         const EMPTY: u64 = 13;
         let mut setup = Setup::minimal(64);
-        setup.slot_ms = 1_000;
-        setup.genesis_time = crate::beacon_chain::unix_ms() / 1_000 - LAST - 4;
+        setup.slot_ms = 3_600_000;
+        setup.genesis_time = crate::beacon_chain::unix_ms() / 1_000 - LAST * 3_600 - 600;
         let mut maker = Maker::new(&setup).expect("a maker");
         let network = maker.network.clone();
         let mut roots = vec![maker.genesis_root()];
@@ -233,6 +272,7 @@ mod tests {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&told));
         let (status, told) = state_of(18);
         assert!(status == 404 && String::from_utf8_lossy(&told).contains("at most 16 stored blocks"), "{status} {}", String::from_utf8_lossy(&told));
+        assert_eq!(state_of(LAST).0, 200);
         assert_eq!(state_of(LAST + 40).0, 404);
         full.stop();
         let _ = std::fs::remove_dir_all(&base);
@@ -262,6 +302,30 @@ mod tests {
         });
         assert!(replays.last(7, &[2; 32]).is_none() && replays.last(8, &[1; 32]).is_none());
         assert!(replays.turn(soon(10), &Client::none()).is_some());
+    }
+
+    #[test]
+    fn what_was_built_is_held_for_its_time_and_then_let_go() {
+        let hold = Duration::from_secs(1);
+        let replays = Replays::holding(hold);
+        let built = |slot: u64| Arc::new(Built { slot, root: [1; 32], bytes: Arc::new(vec![0; 1 << 20]) });
+        let gone = |built: &Arc<Built>, since: Instant| {
+            while Arc::strong_count(built) > 1 {
+                assert!(since.elapsed() < Duration::from_secs(30), "what was built is never let go");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            since.elapsed()
+        };
+        let (first, second) = (built(7), built(8));
+        replays.keep(Some(&first));
+        replays.keep(Some(&second));
+        let began = Instant::now();
+        assert_eq!(Arc::strong_count(&first), 1, "one is held at a time");
+        assert!(gone(&second, began) >= hold - Duration::from_millis(50));
+        assert!(replays.last(8, &[1; 32]).is_none());
+        let began = Instant::now();
+        replays.keep(Some(&first));
+        assert!(gone(&first, began) >= hold, "the one built after the first was let go is held for its time as well");
     }
 
     #[test]

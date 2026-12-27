@@ -11,7 +11,7 @@ use u256::U256;
 use crate::archive::{self, Archive, Shelves};
 use crate::berth;
 use crate::guide::Stop;
-use crate::halt;
+use crate::halt::{self, OrStop};
 use crate::metrics;
 use crate::past;
 use crate::stride;
@@ -27,23 +27,22 @@ pub fn scrub_on(run: &CoilRun, number: u64) -> bool {
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
+        out.extend([byte >> 4, byte & 15].map(|digit| char::from(if digit < 10 { b'0' + digit } else { b'a' - 10 + digit })));
     }
     out
+}
+
+pub fn bytes_of(digits: &str) -> Option<Vec<u8>> {
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    digits.as_bytes().chunks(2).map(|pair| pair.iter().try_fold(0u8, |byte, digit| Some(byte << 4 | char::from(*digit).to_digit(16)? as u8))).collect()
 }
 
 pub fn unhex(text: &str) -> Vec<u8> {
     let trimmed = text.trim_start_matches("0x");
     let padded = if trimmed.len() % 2 == 1 { format!("0{}", trimmed) } else { trimmed.to_string() };
-    let bytes = padded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut index = 0;
-    while index + 1 < bytes.len() {
-        out.push(u8::from_str_radix(std::str::from_utf8(&bytes[index..index + 2]).unwrap(), 16).expect("hex"));
-        index += 2;
-    }
-    out
+    bytes_of(&padded).unwrap_or_else(|| halt::stop(&format!("{} is not hexadecimal", text)))
 }
 
 pub type Natives = forge::Compiled<native::BaseNatives, Arc<forge::Engine>>;
@@ -73,8 +72,11 @@ pub const EXTENTS_ROUND: std::time::Duration = std::time::Duration::from_secs(10
 
 pub fn unhex32(text: &str) -> [u8; 32] {
     let bytes = unhex(text);
+    if bytes.len() > 32 {
+        halt::stop(&format!("{} is longer than 32 bytes", text));
+    }
     let mut out = [0u8; 32];
-    out[32 - bytes.len()..].copy_from_slice(&bytes);
+    out.iter_mut().rev().zip(bytes.iter().rev()).for_each(|(place, byte)| *place = *byte);
     out
 }
 
@@ -83,7 +85,7 @@ pub fn rake_the_heap() {
         std::thread::sleep(std::time::Duration::from_secs(1));
         granary::tidy();
     };
-    let _ = std::thread::Builder::new().name("rake".to_string()).spawn(raking).expect("rake thread");
+    let _ = std::thread::Builder::new().name("rake".to_string()).spawn(raking).or_stop("rake thread");
 }
 
 pub fn run_delay(path: &std::path::Path) -> u64 {
@@ -286,10 +288,7 @@ pub struct CoilRun {
 pub fn process_usage() -> (u64, u64, u64, u64) {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let fields: Vec<&str> = stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
-    if fields.len() <= 13 {
-        return (0, 0, 0, 0);
-    }
-    let number = |index: usize| fields[index].parse::<u64>().unwrap_or(0);
+    let number = |index: usize| fields.get(index).and_then(|field| field.parse::<u64>().ok()).unwrap_or(0);
     (number(11) * 10, number(12) * 10, number(7), number(9))
 }
 
@@ -337,13 +336,13 @@ pub fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn clear_unfinished(datadir: &str) {
-    let names: Vec<String> = std::fs::read_dir(datadir).expect("datadir").filter_map(|entry| entry.ok()).filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    let names: Vec<String> = std::fs::read_dir(datadir).or_stop("datadir").filter_map(|entry| entry.ok()).filter_map(|entry| entry.file_name().into_string().ok()).collect();
     if names.iter().any(|name| name.starts_with("head.")) {
         halt::stop(&format!("{} holds blocks but its genesis file \"hashes\" is missing", datadir));
     }
     for name in names.iter().filter(|name| ["base.", "live.", "roots."].iter().any(|kind| name.starts_with(kind)) || *name == "roots" || *name == "hashes.tmp" || *name == "chain_id" || *name == "chain_id.tmp") {
         println!("I\tgenesis\tunfinished\t{}\tremoved", name);
-        std::fs::remove_file(format!("{}/{}", datadir, name)).expect("unfinished genesis file");
+        std::fs::remove_file(format!("{}/{}", datadir, name)).or_stop("unfinished genesis file");
     }
 }
 
@@ -399,7 +398,7 @@ pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestam
         let buckets = (accounts.len() / ACCOUNTS_IN_A_BUCKET).next_power_of_two().ilog2() as u8;
         config.account_bits = buckets.clamp(FEWEST_BITS, config.account_bits);
         config.backing = sysraw::PageBacking::Transparent;
-        let mut store = coil::Store::create(base.as_bytes(), config).expect("genesis store");
+        let mut store = coil::Store::create(base.as_bytes(), config).or_stop("genesis store");
         let mut changes = coil::ChangeSet::new();
         for account in accounts.iter() {
             let code_hash = if account.code.is_empty() { KECCAK_EMPTY } else { keccak::keccak256(account.code.as_slice()) };
@@ -414,15 +413,15 @@ pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestam
         let mut root_config = rootd::Config::new();
         root_config.arena_bytes = 1 << 30;
         root_config.backing = sysraw::PageBacking::Transparent;
-        let mut roots_state = rootd::RootState::empty(root_config).expect("genesis rootd");
-        let root = roots_state.apply(&mut store, &mut changes, 0).expect("genesis root");
+        let mut roots_state = rootd::RootState::empty(root_config).or_stop("genesis rootd");
+        let root = roots_state.apply(&mut store, &mut changes, 0).or_stop("genesis root");
         assert_eq!(root, genesis::state_root(accounts), "rootd genesis root disagrees with the trie");
-        store.commit(&coil::BlockInfo { number: 0, hash: *hash, parent_hash: [0u8; 32] }, &mut changes).expect("genesis commit");
-        store.checkpoint().expect("genesis checkpoint");
-        roots_state.save(roots.as_bytes()).expect("genesis rootd save");
+        store.commit(&coil::BlockInfo { number: 0, hash: *hash, parent_hash: [0u8; 32] }, &mut changes).or_stop("genesis commit");
+        store.checkpoint().or_stop("genesis checkpoint");
+        roots_state.save(roots.as_bytes()).or_stop("genesis rootd save");
         drop(store);
-        write_atomic(&chain_file, format!("{}\n", chain_id).as_bytes()).expect("chain_id file");
-        write_atomic(&hashes, format!("0 {} {}\n", hex(hash), timestamp).as_bytes()).expect("hashes file");
+        write_atomic(&chain_file, format!("{}\n", chain_id).as_bytes()).or_stop("chain_id file");
+        write_atomic(&hashes, format!("0 {} {}\n", hex(hash), timestamp).as_bytes()).or_stop("hashes file");
         println!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(hash), hex(&root), accounts.len());
     } else {
         let saved = std::fs::read_to_string(&hashes).unwrap_or_else(|error| halt::stop(&format!("{} cannot be read: {}", hashes, error)));
@@ -473,11 +472,11 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
     root_config.grow_beside = true;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
-    let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes()).expect("rootd persisted state");
+    let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes()).or_stop("rootd persisted state");
     let manifest: Vec<u64> = if persist.is_empty() {
         Vec::new()
     } else {
-        std::fs::read(format!("{}.warm", persist)).unwrap_or_default().chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect()
+        std::fs::read(format!("{}.warm", persist)).unwrap_or_default().chunks_exact(8).filter_map(|word| word.first_chunk()).map(|word| u64::from_le_bytes(*word)).collect()
     };
     let (mut roots, warm_report, sieve_image) = std::thread::scope(|scope| {
         let sieve_reader = scope.spawn(move || {
@@ -487,18 +486,18 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         });
         let loader = scope.spawn(move || {
             if resumed {
-                rootd::RootState::resume(persist.as_bytes(), root_config).expect("rootd persisted state")
+                rootd::RootState::resume(persist.as_bytes(), root_config).or_stop("rootd persisted state")
             } else {
-                rootd::RootState::load(roots.as_bytes(), root_config).expect("rootd snapshot")
+                rootd::RootState::load(roots.as_bytes(), root_config).or_stop("rootd snapshot")
             }
         });
         let began = now_ns();
-        let values = store.restore_values().expect("coil values");
+        let values = store.restore_values().or_stop("coil values");
         println!("I\tvalues_restored\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - began) / 1_000_000);
         let began = now_ns();
-        let warmed = store.prewarm(&manifest[..manifest.len().min(WARM_FIRST)]).expect("coil prewarm");
+        let warmed = store.prewarm(manifest.get(..WARM_FIRST).unwrap_or(&manifest)).or_stop("coil prewarm");
         let warm_report = (manifest.len(), warmed, (now_ns() - began) / 1_000_000);
-        (loader.join().expect("rootd loader"), warm_report, sieve_reader.join().expect("sieve reader"))
+        (loader.join().or_stop("rootd loader"), warm_report, sieve_reader.join().or_stop("sieve reader"))
     });
     println!("I\twarm\tmanifest={}\tprefetched={}\tms={}", warm_report.0, warm_report.1, warm_report.2);
     roots.merge_pages(MERGE_BREATH);
@@ -765,7 +764,7 @@ pub fn coil_persist(run: &mut CoilRun, background: bool) {
         }
         Ok(())
     };
-    let mut job = run.roots.persist_begin(run.persist.as_bytes()).expect("rootd persist");
+    let mut job = run.roots.persist_begin(run.persist.as_bytes()).or_stop("rootd persist");
     run.persist_split[0] += listed - began;
     run.persist_split[1] += synced - listed;
     run.persist_split[2] += now_ns() - synced;
@@ -800,7 +799,7 @@ pub fn coil_persist(run: &mut CoilRun, background: bool) {
         eprintln!("I\tpersist_done\tblock={}\tblock_kept={}\tproofs_kept={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, block_kept, proofs_kept, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
         Ok((now_ns() - started, job))
     };
-    run.persist_thread = Some(std::thread::spawn(work));
+    run.persist_thread = Some(std::thread::Builder::new().spawn(work).or_stop("the thread that saves the state"));
     if !background {
         persist_join(run);
     }
@@ -827,18 +826,18 @@ pub fn coil_finish(run: &mut CoilRun) {
     print_run_stats(run);
     let stats = run.store.stats();
     println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} checkpoint_pages={} frozen_copies={} frozen_waits={} frozen_wait_ms={} start_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.checkpoint_pages, stats.frozen_copies, stats.frozen_waits, stats.frozen_wait_nanos / 1_000_000, stats.start_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
-    run.store.checkpoint_settle().expect("coil checkpoint settle");
+    run.store.checkpoint_settle().or_stop("coil checkpoint settle");
     let final_began = now_ns();
-    run.store.checkpoint().expect("coil final checkpoint");
-    run.store.checkpoint_settle().expect("coil checkpoint settle");
+    run.store.checkpoint().or_stop("coil final checkpoint");
+    run.store.checkpoint_settle().or_stop("coil checkpoint settle");
     println!("F\theap\tsmall_mb={}\tlarge_mb={}\tidle_mb={}\treturned_mb={}", granary::reserved_bytes() >> 20, granary::held_bytes() >> 20, granary::idle_bytes() >> 20, granary::returned_bytes() >> 20);
     println!("F\tfinal_checkpoint_ms\t{}", (now_ns() - final_began) / 1_000_000);
-    run.store.sync().expect("coil sync");
+    run.store.sync().or_stop("coil sync");
     let sieve_began = now_ns();
-    let sieve_saved = run.store.save_sieve().expect("coil sieve save");
+    let sieve_saved = run.store.save_sieve().or_stop("coil sieve save");
     println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
     let values_began = now_ns();
-    let values = run.store.save_values().expect("coil values save");
+    let values = run.store.save_values().or_stop("coil values save");
     println!("F\tvalues_saved\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - values_began) / 1_000_000);
     if let Some(scrubber) = run.scrubber.as_mut() {
         let findings = scrubber.drain();
@@ -1047,19 +1046,21 @@ pub fn print_run_stats(run: &CoilRun) {
                 }
             }
         };
-        by_class[*class as usize][kind] += *count;
+        if let Some(found) = by_class.get_mut(*class as usize).and_then(|kinds| kinds.get_mut(kind)) {
+            *found += *count;
+        }
     }
     let total: u64 = run.conflicts.values().sum();
     println!("F\tconflicts\ttotal={} keys={}", total, run.conflicts.len());
-    for class in 0..4 {
-        println!("F\tconflict_class\t{}\tslot={}\tnonce={}\tbalance={}\tother={}", names[class], by_class[class][0], by_class[class][1], by_class[class][2], by_class[class][3]);
+    for (name, [slot, nonce, balance, other]) in names.iter().zip(by_class) {
+        println!("F\tconflict_class\t{}\tslot={}\tnonce={}\tbalance={}\tother={}", name, slot, nonce, balance, other);
     }
     for ((address, slot, fields, class), count) in tally.iter().filter(|(key, _)| key.3 != 3).take(25) {
         let slot = match slot {
             Some(slot) => hex(slot),
             None => "-".to_string(),
         };
-        println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names[*class as usize]);
+        println!("F\tconflict\t{}\t{}\t{}\t{}\t{}", count, hex(address), slot, fields, names.get(*class as usize).unwrap_or(&"other"));
     }
     let ahead = run.parked.ahead_stats();
     println!("F\trunahead\truns={} work={} guesses={} ended={} posted={} used={} cold_posted={} cold_used={}", ahead.runs, ahead.work, ahead.guesses, ahead.ended, ahead.posted, ahead.used, ahead.cold_posted, ahead.cold_used);
@@ -1073,11 +1074,7 @@ pub fn print_run_stats(run: &CoilRun) {
     let mut mix = [0u64; 4];
     let mut ranked: Vec<(Address, [u64; 4])> = run.miss_mix.iter().map(|(address, counts)| (*address, *counts)).collect();
     for (_, counts) in ranked.iter() {
-        let mut kind = 0usize;
-        while kind < 4 {
-            mix[kind] += counts[kind];
-            kind += 1;
-        }
+        mix.iter_mut().zip(counts).for_each(|(sum, count)| *sum += *count);
     }
     let sieve = run.store.sieve_stats();
     println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} refused={} evicted={} pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.refused, sieve.evicted, sieve.pages, run.sieve_nanos / 1_000_000);
@@ -1097,8 +1094,9 @@ pub fn scrub_confirm(run: &mut CoilRun, findings: Vec<follow::ScrubFinding>) -> 
             Ok(Ok(_)) => println!("W\tscrub_transient\taccount=0x{}\tstored=0x{}\tcomputed=0x{}\tslots={}", hex(&finding.account_key), hex(&finding.stored), hex(&finding.computed), finding.slots),
             Ok(Err(mismatch)) => {
                 run.roots_dirty = true;
-                halt = Some(format!("COIL STORAGE CORRUPT (scrub) account 0x{} stored 0x{} computed 0x{} slots {}", hex(&mismatch.account_key), hex(&mismatch.stored), hex(&mismatch.computed), mismatch.slots));
-                println!("E\t{}", halt.as_ref().unwrap());
+                let found = format!("COIL STORAGE CORRUPT (scrub) account 0x{} stored 0x{} computed 0x{} slots {}", hex(&mismatch.account_key), hex(&mismatch.stored), hex(&mismatch.computed), mismatch.slots);
+                println!("E\t{}", found);
+                halt = Some(found);
             }
             Err(error) => halt = Some(format!("scrub confirm {:?}", error)),
         }
@@ -1178,7 +1176,9 @@ pub fn with_source<'a, R>(run: &'a mut CoilRun, execute: impl FnOnce(&sched::Cre
     run.block_work[4] = source.account_reads + source.storage_reads + source.code_reads;
     run.block_work[3] = source.missed.iter().filter(|(_, kind)| *kind == follow::MISS_SLOT_ZERO).count() as u64;
     for (address, kind) in source.missed.iter() {
-        run.miss_mix.entry(*address).or_insert([0u64; 4])[*kind as usize] += 1;
+        if let Some(count) = run.miss_mix.entry(*address).or_insert([0u64; 4]).get_mut(*kind as usize) {
+            *count += 1;
+        }
     }
     run.par_waits += source.waits;
     run.par_wait_nanos += source.wait_nanos;

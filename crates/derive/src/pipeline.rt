@@ -37,6 +37,40 @@ use crate::validity::BatchValidity;
 use crate::validity::L1BlockRef;
 use crate::validity::L2BlockRef;
 
+#[total]
+fn in_range(parent: &L2BlockRef) -> bool
+    ensures bounded { result ≡ true → specs.InRange parent.now }
+{
+    parent.number != u64::MAX && parent.timestamp != u64::MAX && parent.l1_origin_number != u64::MAX && parent.sequence_number != u64::MAX
+}
+
+#[total]
+fn span_in_range(l1_origins: &[L1BlockRef], l2_chain: &[L2BlockRef]) -> bool
+    ensures first {
+        result ≡ true → (o : types.validity-L1BlockRef) → get_elem? l1_origins.now 0 ≡ Some o → o.number < 2 ^ 64 - 1
+    }
+    ensures chain {
+        result ≡ true → (i : ℕ) (pb : types.validity-L2BlockRef) → get_elem? l2_chain.now i ≡ Some pb → pb.l1_origin_number < 2 ^ 64 - 1
+    }
+{
+    match l1_origins.get(0) {
+        Some(first) => {
+            if first.number == u64::MAX {
+                return false;
+            }
+        }
+        None => {}
+    }
+    let mut index = 0usize;
+    while index < l2_chain.len() {
+        if l2_chain[index].l1_origin_number == u64::MAX {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 #[inline(always)]
 #[total]
 fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
@@ -106,6 +140,7 @@ pub enum CriticalReason {
     PreHoloceneUnsupported,
     DepositDecode(DepositError),
     BaseTimeUpdate,
+    OutOfRange,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,6 +185,7 @@ pub struct Pipeline<'a> {
     pending_batch: Option<(SingleBatch, L1BlockRef)>,
     attributes_batch: Option<SingleBatch>,
     attributes_last_in_span: bool,
+    ghost channel_ok: { specs.ChannelOk channel },
 }
 
 #[total]
@@ -375,19 +411,13 @@ impl<'a> Pipeline<'a> {
                        (Ok tt))
         }
         total_if { ⊤ }
-        panics_only_if {
-            elim self.old.origin [
-              None ↦ ⊥
-            | Some ep ↦ 2 ^ 64 ≤ ep.header.number + 1
-            ]
-        }
     {
         let current = match &self.origin {
             Some(epoch) => epoch.block_ref(),
             None => return Err(StepError::Eof),
         };
         let header = next.epoch.header;
-        if !same_bytes32(&header.parent_hash, &current.hash) || header.number != current.number + 1 {
+        if !same_bytes32(&header.parent_hash, &current.hash) || current.number == u64::MAX || header.number != current.number + 1 {
             return Err(StepError::Reset(ResetReason::ReorgDetected));
         }
         let ecotone_active = self.cfg.is_active(Fork::Ecotone, header.timestamp);
@@ -602,7 +632,7 @@ impl<'a> Pipeline<'a> {
         let origin = self.origin_ref()?;
         let timeout = channel_timeout(self.cfg, origin.timestamp);
         let timed_out = match &self.channel {
-            Some(channel) => channel.open_block_number + timeout < origin.number,
+            Some(channel) => channel.open_block_number.saturating_add(timeout) < origin.number,
             None => false,
         };
         if timed_out {
@@ -719,6 +749,7 @@ impl<'a> Pipeline<'a> {
     }
 
     fn next_stream_batch(&mut self, parent: &L2BlockRef, l1_origins: &[L1BlockRef], l2_chain: &[L2BlockRef]) -> Result<SingleBatch, StepError>
+        requires { specs.InRange parent.now }
         ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
         ensures pre_holocene {
             (ep : types.attributes-L1Epoch) → self.old.origin ≡ Some ep
@@ -773,6 +804,9 @@ impl<'a> Pipeline<'a> {
             match self.read_batch()? {
                 Batch::Single(single) => return Ok(single),
                 Batch::Span(span) => {
+                    if !span_in_range(l1_origins, l2_chain) {
+                        return Err(StepError::Critical(CriticalReason::OutOfRange));
+                    }
                     let (validity, _) = check_span_batch_prefix(self.cfg, &span, l1_origins, parent, &origin, l2_chain);
                     match validity {
                         BatchValidity::Accept => self.span = Some(span),
@@ -890,7 +924,7 @@ impl<'a> Pipeline<'a> {
     }
 
     fn try_derive_empty_batch(&mut self, parent: &L2BlockRef) -> Result<SingleBatch, StepError>
-        requires { 0 < length self.old.l1_blocks }
+        requires { (0 < length self.old.l1_blocks) × specs.InRange parent.now }
         ensures inv { specs.PipelineInv self.old → specs.PipelineInv self.new }
         ensures epochs_subset {
             (i : ℕ) (ep : types.attributes-L1Epoch) → get_elem? self.new.l1_blocks i ≡ Some ep
@@ -916,22 +950,16 @@ impl<'a> Pipeline<'a> {
             × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
         }
         total_if { ⊤ }
-        panics_only_if {
-            (2 ^ 64 ≤ parent.now.number + 1)
-            ⊎ (2 ^ 64 ≤ parent.now.l1_origin_number + 1)
-            ⊎ elim self.old.l1_blocks [
-                [] ↦ ⊤
-              | ep0 ∷ _ ↦ 2 ^ 64 ≤ ep0.header.number + self.old.cfg.now.seq_window_size
-              ]
-        }
     {
         let epoch = self.l1_blocks[0].block_ref();
         let stage_origin = match self.validator_origin {
             Some(origin) => origin,
             None => return Err(StepError::Critical(CriticalReason::MissingOrigin)),
         };
-        let expiry_epoch = epoch.number + self.cfg.seq_window_size;
-        let force_empty_batches = expiry_epoch <= stage_origin.number;
+        let force_empty_batches = match epoch.number.checked_add(self.cfg.seq_window_size) {
+            Some(expiry_epoch) => expiry_epoch <= stage_origin.number,
+            None => false,
+        };
         let first_of_epoch = epoch.number == parent.l1_origin_number + 1;
         let next_timestamp = l2_block_timestamp(self.cfg, parent.number + 1);
         let same_second = self.cfg.is_active(Fork::Denim, next_timestamp) && next_timestamp == parent.timestamp;
@@ -978,6 +1006,9 @@ impl<'a> Pipeline<'a> {
             × (self.new.attributes_last_in_span ≡ self.old.attributes_last_in_span)
         }
     {
+        if !in_range(parent) {
+            return Err(StepError::Critical(CriticalReason::OutOfRange));
+        }
         self.update_origins(parent)?;
         let stage_origin = match self.validator_origin {
             Some(origin) => origin,
@@ -1081,6 +1112,9 @@ impl<'a> Pipeline<'a> {
                       × (d.batch_transaction_count ≡ length b.transactions))
         }
     {
+        if !in_range(parent) {
+            return Err(StepError::Critical(CriticalReason::OutOfRange));
+        }
         if self.attributes_batch.is_none() {
             let batch = self.next_batch(parent, l2_chain)?;
             self.attributes_batch = Some(batch);

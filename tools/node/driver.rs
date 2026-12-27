@@ -32,7 +32,6 @@ mod beacon_node;
 mod beacon_pool;
 mod beacon_replay;
 mod beacon_routes;
-mod beacon_run;
 mod beacon_serve;
 mod beacon_spec;
 mod beacon_states;
@@ -111,13 +110,14 @@ use node::ExecHeader;
 use u256::U256;
 
 use guide::{Guide, Shelf, Stop, View};
+use halt::OrStop;
 use run::*;
 
 fn plan_order(name: &str) -> builder::PlanOrder {
     match name {
         "tip" => builder::PlanOrder::TipDescending,
         "insertion" => builder::PlanOrder::Insertion,
-        other => panic!("unknown order {}, there is tip and insertion", other),
+        other => halt::stop(&format!("unknown order {}, there is tip and insertion", other)),
     }
 }
 
@@ -143,18 +143,8 @@ fn book_load(path: &str) -> Book {
         Err(_) => return book,
     };
     for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 4 || fields[2].len() % 2 != 0 {
-            continue;
-        }
-        let octets: Vec<u8> = fields[0].split('.').filter_map(|part| part.parse().ok()).collect();
-        let port: Option<u16> = fields[1].parse().ok();
-        let score: Option<u64> = fields[3].parse().ok();
-        let raw: Option<Vec<u8>> = (0..fields[2].len()).step_by(2).map(|at| u8::from_str_radix(&fields[2][at..at + 2], 16).ok()).collect();
-        if let (4, Some(port), Some(score), Some(raw)) = (octets.len(), port, score, raw) {
-            if let Ok(peer) = multiaddr::PeerId::from_multihash(&raw) {
-                book.insert(([octets[0], octets[1], octets[2], octets[3]], port), (peer, score / 2));
-            }
+        if let Some((place, peer, score)) = known_peer(line) {
+            book.insert(place, (peer, score / 2));
         }
     }
     book
@@ -182,10 +172,20 @@ fn book_save(path: &str, book: &Book) {
 
 static KEEPALIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn known_peer(line: &str) -> Option<(([u8; 4], u16), multiaddr::PeerId, u64)> {
+    let mut fields = line.split(' ');
+    let (address, port, raw, score) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
+    let peer = multiaddr::PeerId::from_multihash(&bytes_of(raw)?).ok()?;
+    Some(((address.parse::<std::net::Ipv4Addr>().ok()?.octets(), port.parse().ok()?), peer, score.parse().ok()?))
+}
+
 fn start_keepalive(path: String, period_ms: u64, toggle_s: u64) {
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(0x4000).open(&path).expect("keepalive open");
-    let pages = file.metadata().expect("keepalive size").len() / 4096;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(0x4000).open(&path).or_stop("keepalive open");
+    let pages = file.metadata().or_stop("keepalive size").len() / 4096;
     std::thread::spawn(move || {
         let mut raw = vec![0u8; 8192];
         let offset = raw.as_ptr().align_offset(4096);
@@ -287,8 +287,8 @@ impl Rpc {
 
     fn text_field(text: &str, name: &str) -> String {
         let marker = format!("\"{}\":\"", name);
-        let at = text.find(&marker).expect("field") + marker.len();
-        let end = text[at..].find('"').expect("field end") + at;
+        let at = text.find(&marker).or_stop("field") + marker.len();
+        let end = text[at..].find('"').or_stop("field end") + at;
         text[at..end].to_string()
     }
 
@@ -372,8 +372,8 @@ struct GenesisStart {
 }
 
 fn genesis_start(path: &str, datadir: &str, block_time: u64) -> GenesisStart {
-    let text = std::fs::read(path).expect("genesis file");
-    let genesis = genesis::decode(text.as_slice()).expect("genesis json");
+    let text = std::fs::read(path).or_stop("genesis file");
+    let genesis = genesis::decode(text.as_slice()).or_stop("genesis json");
     let header = genesis.encoded_header();
     let hash = keccak::keccak256(header.as_slice());
     let Planted { base, overlay, roots, hashes } = plant(datadir, &genesis.accounts, &hash, genesis.timestamp, genesis.config.chain_id);
@@ -1498,8 +1498,8 @@ struct ReplayDrill {
 
 fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, serving: Option<rpc_service::RpcConfig>, drill: &ReplayDrill) {
     use std::io::BufRead;
-    let chain = chainspec::chain_config_by_id(8453).expect("base chain");
-    let file = std::fs::File::open(path).expect("replay chain file");
+    let chain = chainspec::chain_config_by_id(8453).or_stop("base chain");
+    let file = std::fs::File::open(path).or_stop("replay chain file");
     let reader = std::io::BufReader::new(file);
     struct ReplayBlock {
         number: u64,
@@ -1521,7 +1521,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let mut used_codes: keyed::HashSet<usize> = keyed::HashSet::default();
     let mut loading_done = false;
     for line in reader.lines() {
-        let line = line.expect("line");
+        let line = line.or_stop("line");
         let fields: Vec<&str> = line.split(' ').collect();
         if fields.is_empty() {
             continue;
@@ -1542,9 +1542,9 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                 coinbase.copy_from_slice(&coinbase_bytes);
                 let parent_beacon = if fields[8] == "-" { None } else { Some(unhex32(fields[8])) };
                 blocks.push(ReplayBlock {
-                    number: fields[1].parse().expect("number"),
-                    timestamp: fields[2].parse().expect("timestamp"),
-                    gas_limit: fields[3].parse().expect("gas_limit"),
+                    number: fields[1].parse().or_stop("number"),
+                    timestamp: fields[2].parse().or_stop("timestamp"),
+                    gas_limit: fields[3].parse().or_stop("gas_limit"),
                     base_fee: U256::from_be_bytes(&unhex32(fields[4])),
                     coinbase,
                     prevrandao: unhex32(fields[6]),
@@ -1570,7 +1570,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                 if !init_accounts.contains_key(&addr) {
                     let code_hash = match fields[4].strip_prefix('@') {
                         Some(index) => {
-                            let idx: usize = index.parse().expect("code index");
+                            let idx: usize = index.parse().or_stop("code index");
                             used_codes.insert(idx);
                             codes[idx].0
                         }
@@ -1578,7 +1578,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                     };
                     init_accounts.insert(addr, Some(coil::AccountValue {
                         balance: U256::from_be_bytes(&unhex32(fields[2])),
-                        nonce: fields[3].parse().expect("nonce"),
+                        nonce: fields[3].parse().or_stop("nonce"),
                         code_hash,
                         storage_root: coil::EMPTY_STORAGE_ROOT,
                     }));
@@ -1591,7 +1591,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
                 init_slots.entry((addr, slot)).or_insert_with(|| U256::from_be_bytes(&unhex32(fields[3])));
             }
             "blockhash" => {
-                let num: u64 = fields[1].parse().expect("blockhash num");
+                let num: u64 = fields[1].parse().or_stop("blockhash num");
                 init_hashes.entry(num).or_insert_with(|| unhex32(fields[2]));
             }
             _ => {}
@@ -1606,7 +1606,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     assert!(!datadir.is_empty(), "--replay-chain needs --datadir");
     let dir = format!("{}/replay-chain", datadir);
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("replay datadir");
+    std::fs::create_dir_all(&dir).or_stop("replay datadir");
     let store_prefix = format!("{}/coil", dir);
     let mut cfg = coil::Config::new();
     cfg.pool_pages = 1 << 16;
@@ -1616,7 +1616,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     if drill.undo_blocks > 0 {
         cfg.undo_blocks = drill.undo_blocks;
     }
-    let mut store = coil::Store::create(store_prefix.as_bytes(), cfg).expect("replay store");
+    let mut store = coil::Store::create(store_prefix.as_bytes(), cfg).or_stop("replay store");
     let mut changes = coil::ChangeSet::new();
     for idx in used_codes.iter() {
         let (hash, bytes) = &codes[*idx];
@@ -1637,10 +1637,10 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let mut root_cfg = rootd::Config::new();
     root_cfg.arena_bytes = 256 << 20;
     root_cfg.backing = sysraw::PageBacking::Transparent;
-    let mut roots = rootd::RootState::empty(root_cfg).expect("replay roots");
-    let init_root = roots.apply(&mut store, &mut changes, anchor_number).expect("init root");
-    store.commit(&coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0u8; 32] }, &mut changes).expect("init commit");
-    store.checkpoint().expect("init checkpoint");
+    let mut roots = rootd::RootState::empty(root_cfg).or_stop("replay roots");
+    let init_root = roots.apply(&mut store, &mut changes, anchor_number).or_stop("init root");
+    store.commit(&coil::BlockInfo { number: anchor_number, hash: anchor_hash, parent_hash: [0u8; 32] }, &mut changes).or_stop("init commit");
+    store.checkpoint().or_stop("init checkpoint");
     init_hashes.insert(anchor_number, anchor_hash);
     let mut check = if drill.stride > 0 {
         assert!((2..=coil::MAX_STRIDE as usize).contains(&drill.stride) && drill.rewind_every == 0 && serving.is_none());
@@ -1654,7 +1654,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
 
     let start_serving = |store: &mut coil::Store, roots: &mut rootd::RootState, serving: rpc_service::RpcConfig, initial: rpc_service::InitialBlock| {
         let shelves = archive::open_history(&serving.history_directory, chain.chain_id, serving.history_disk_bytes, store, &initial.hashes);
-        let svc = rpc_service::RpcService::start(store, roots.lookout(), network::Network::Base(chain), initial, serving, shelves).expect("replay rpc");
+        let svc = rpc_service::RpcService::start(store, roots.lookout(), network::Network::Base(chain), initial, serving, shelves).or_stop("replay rpc");
         if svc.proof_files().is_some() {
             roots.keep_olds();
         }
@@ -1703,9 +1703,9 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     let mut mixed_receipts = 0u64;
     let mut real_headers: HashMap<u64, Vec<u8>> = HashMap::default();
     if !drill.headers_file.is_empty() {
-        for line in std::fs::read_to_string(&drill.headers_file).expect("replay headers").lines() {
-            let (number, header) = line.split_once(' ').expect("number and header");
-            real_headers.insert(number.parse().expect("header number"), unhex(header));
+        for line in std::fs::read_to_string(&drill.headers_file).or_stop("replay headers").lines() {
+            let (number, header) = line.split_once(' ').or_stop("number and header");
+            real_headers.insert(number.parse().or_stop("header number"), unhex(header));
         }
     }
     let transactions_roots: Vec<B256> = blocks.iter().map(|block| types::ordered_trie_root(&block.txs.iter().map(|raw| raw.as_slice()).collect::<Vec<&[u8]>>())).collect();
@@ -1718,12 +1718,12 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             until_rewind = drill.rewind_every + drill.rewind_depth;
             let target = at - drill.rewind_depth - 1;
             let first_lsn = store.lsn() + 1;
-            store.undo_changes(drill.rewind_depth, &mut changes).expect("replay undo");
+            store.undo_changes(drill.rewind_depth, &mut changes).or_stop("replay undo");
             let mut undone = follow::tail::UndoneChanges::new();
             undone.add(&changes);
-            roots.apply(&mut store, &mut changes, blocks[target].number).expect("replay undo root");
+            roots.apply(&mut store, &mut changes, blocks[target].number).or_stop("replay undo root");
             for _ in 0..drill.rewind_depth {
-                store.unwind().expect("replay unwind");
+                store.unwind().or_stop("replay unwind");
             }
             hashes.retain(|number, _| *number <= blocks[target].number);
             heads.truncate(target + 1);
@@ -1768,7 +1768,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             parked.wake();
             parked.clear();
             let source = std::cell::RefCell::new(follow::CoilSource::new(&mut store, &hashes));
-            let (report, diff, _) = follow::execute_parallel(chain, &crew, &source, &natives, &exec_header, node::Body::Encoded(body_rlp.as_slice()), Senders::Known(block.senders.as_slice()), parallel, 0).expect("parallel exec");
+            let (report, diff, _) = follow::execute_parallel(chain, &crew, &source, &natives, &exec_header, node::Body::Encoded(body_rlp.as_slice()), Senders::Known(block.senders.as_slice()), parallel, 0).or_stop("parallel exec");
             source.into_inner().finish();
             let receipts: Vec<history::Receipt> = report.receipts.into_iter().map(history::receipt_from_summary).collect();
             (report.gas_used, report.computed_receipts_root, [0u8; 256], Some(0), receipts, diff)
@@ -1776,14 +1776,14 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             let input = node::block_input(&exec_header, tx_views.as_slice(), Senders::Known(block.senders.as_slice()));
             let cache = std::mem::replace(&mut code_cache, node::CodeCache::new(0));
             let overlay = Overlay::with_cache(follow::CoilBacking::new(&mut store, &hashes), cache);
-            let (output, mut overlay) = executor::execute_block(chain, overlay, &natives, &input).expect("serial exec");
+            let (output, mut overlay) = executor::execute_block(chain, overlay, &natives, &input).or_stop("serial exec");
             code_cache = overlay.take_cache();
             let receipts: Vec<history::Receipt> = output.receipts.iter().map(history::receipt_from_executed).collect();
             (output.gas_used, output.receipts_root, output.logs_bloom, output.blob_gas_used, receipts, output.state)
         };
         let t1 = now_ns();
         follow::changes_from_diff(&diff, &mut changes);
-        let state_root = roots.apply(&mut store, &mut changes, block.number).expect("replay root");
+        let state_root = roots.apply(&mut store, &mut changes, block.number).or_stop("replay root");
         let t2 = now_ns();
         let mut final_header = exec_header;
         final_header.gas_used = output_gas;
@@ -1796,7 +1796,7 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
             None => rlp_encode_header(&final_header, &transactions_roots[at - 1]),
         };
         let block_hash = blocks.get(at).map_or_else(|| keccak::keccak256(header_rlp.as_slice()), |next| next.parent_hash);
-        store.commit(&coil::BlockInfo { number: block.number, hash: block_hash, parent_hash: block.parent_hash }, &mut changes).expect("replay commit");
+        store.commit(&coil::BlockInfo { number: block.number, hash: block_hash, parent_hash: block.parent_hash }, &mut changes).or_stop("replay commit");
         hashes.insert(block.number, block_hash);
         if let Some(check) = check.as_mut() {
             check.record(&diff);
@@ -1863,15 +1863,15 @@ fn run_replay_chain(path: &str, datadir: &str, limit: usize, parallel: usize, se
     if !drill.state_file.is_empty() {
         let mut out = String::new();
         for address in init_accounts.keys() {
-            let value = store.account(address).expect("replay account");
+            let value = store.account(address).or_stop("replay account");
             let (balance, nonce, code_hash) = value.map_or((U256::ZERO, 0, KECCAK_EMPTY), |value| (value.balance, value.nonce, value.code_hash));
             out.push_str(&format!("account 0x{} 0x{} {} 0x{}\n", hex(address), hex(&balance.to_be_bytes()), nonce, hex(&code_hash)));
         }
         for (address, slot) in init_slots.keys() {
-            let value = store.storage(address, slot).expect("replay slot");
+            let value = store.storage(address, slot).or_stop("replay slot");
             out.push_str(&format!("slot 0x{} 0x{} 0x{}\n", hex(address), hex(slot), hex(&value.to_be_bytes())));
         }
-        std::fs::write(&drill.state_file, out).expect("replay state file");
+        std::fs::write(&drill.state_file, out).or_stop("replay state file");
         println!("I\treplay\tstate_written");
     }
     if drill.linger_ms > 0 {
@@ -1940,8 +1940,8 @@ fn main() {
     let wide = memory::widen_code();
     let mut secret = [0u8; 32];
     let mut seed = [0u8; 32];
-    sys::file::fill_random(&mut secret).expect("random");
-    sys::file::fill_random(&mut seed).expect("random");
+    sys::file::fill_random(&mut secret).or_stop("random");
+    sys::file::fill_random(&mut seed).or_stop("random");
     let mut config = Config::base_mainnet(&secret, &seed);
     config.udp_port = Some(0);
     let mut rpc_address = String::new();
@@ -2072,39 +2072,39 @@ fn main() {
     let mut graceful = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut value = || args.next().expect("missing value");
+        let mut value = || args.next().or_stop("missing value");
         match arg.as_str() {
             "--rpc" => rpc_address = value(),
             "--state-tag" => tag = value(),
-            "--anchor-number" => config.head_number = value().parse().expect("anchor number"),
+            "--anchor-number" => config.head_number = value().parse().or_stop("anchor number"),
             "--anchor-hash" => config.head_hash = unhex32(&value()),
-            "--anchor-timestamp" => config.head_timestamp = value().parse().expect("anchor timestamp"),
-            "--count" => count = value().parse().expect("count"),
-            "--stride" => stride = value().parse().expect("stride"),
-            "--stride-slots" => stride_slots = value().parse().expect("stride slots"),
+            "--anchor-timestamp" => config.head_timestamp = value().parse().or_stop("anchor timestamp"),
+            "--count" => count = value().parse().or_stop("count"),
+            "--stride" => stride = value().parse().or_stop("stride"),
+            "--stride-slots" => stride_slots = value().parse().or_stop("stride slots"),
             "--stride-beside" => stride_beside = value() != "0",
             "--stride-apart" => stride_apart = value() != "0",
-            "--until" => until = value().parse().expect("until"),
+            "--until" => until = value().parse().or_stop("until"),
             "--bootnode" => bootnodes.push(value()),
             "--peer" => peers.push(value()),
-            "--duration-ms" => duration_ms = value().parse().expect("duration"),
+            "--duration-ms" => duration_ms = value().parse().or_stop("duration"),
             "--quiet" => quiet = true,
             "--graceful" => graceful = true,
             "--coil" => coil_snapshot = value(),
             "--overlay" => coil_overlay = value(),
             "--roots" => coil_roots = value(),
             "--hashes" => coil_hashes = value(),
-            "--pool-gb" => pool_mb = value().parse::<usize>().expect("pool gb") << 10,
-            "--pool-mb" => pool_mb = value().parse().expect("pool mb"),
-            "--memory-mb" => memory_mb = value().parse().expect("memory mb"),
-            "--recover-threads" => recover_threads = value().parse().expect("recover threads"),
-            "--arena-gb" => arena_mb = value().parse::<usize>().expect("arena gb") << 10,
-            "--arena-mb" => arena_mb = value().parse().expect("arena mb"),
-            "--root-memo-mb" => memo_mb = value().parse().expect("root memo mb"),
-            "--root-lanes" => root_lanes = value().parse().expect("root lanes"),
-            "--root-hints" => root_hints = value().parse().expect("root hints"),
-            "--scouts" => scouts = value().parse().expect("scouts"),
-            "--outriders" => outriders = Some(value().parse().expect("outriders")),
+            "--pool-gb" => pool_mb = value().parse::<usize>().or_stop("pool gb") << 10,
+            "--pool-mb" => pool_mb = value().parse().or_stop("pool mb"),
+            "--memory-mb" => memory_mb = value().parse().or_stop("memory mb"),
+            "--recover-threads" => recover_threads = value().parse().or_stop("recover threads"),
+            "--arena-gb" => arena_mb = value().parse::<usize>().or_stop("arena gb") << 10,
+            "--arena-mb" => arena_mb = value().parse().or_stop("arena mb"),
+            "--root-memo-mb" => memo_mb = value().parse().or_stop("root memo mb"),
+            "--root-lanes" => root_lanes = value().parse().or_stop("root lanes"),
+            "--root-hints" => root_hints = value().parse().or_stop("root hints"),
+            "--scouts" => scouts = value().parse().or_stop("scouts"),
+            "--outriders" => outriders = Some(value().parse().or_stop("outriders")),
             "--capture-changes" => capture = value(),
             "--persist" => persist = value(),
             "--follow" => follow = true,
@@ -2113,128 +2113,128 @@ fn main() {
             "--l1-checkpoint" => l1_net.checkpoints = value().split(',').map(|text| consensus::root("--l1-checkpoint", text)).collect(),
             "--l1-dir" => l1_net.directory = value(),
             "--l1-peer" => l1_net.fixed.push(l1_net::fixed_peer(&value())),
-            "--l1-p2p-port" => l1_net.p2p_port = value().parse().expect("l1 p2p port"),
-            "--l1-beacon-port" => l1_net.beacon_port = value().parse().expect("l1 beacon port"),
+            "--l1-p2p-port" => l1_net.p2p_port = value().parse().or_stop("l1 p2p port"),
+            "--l1-beacon-port" => l1_net.beacon_port = value().parse().or_stop("l1 beacon port"),
             "--l1-only" => l1_only = value() == "1",
-            "--l1-doubt" => l1_doubt = value().parse().expect("l1 doubt"),
-            "--rewind-crash" => rewind_crash = value().parse().expect("rewind crash"),
-            "--stray-every" => stray_every = value().parse().expect("stray every"),
-            "--undo-blocks" => undo_blocks = value().parse().expect("undo blocks"),
-            "--first-word-s" => first_word_s = value().parse().expect("first word s"),
+            "--l1-doubt" => l1_doubt = value().parse().or_stop("l1 doubt"),
+            "--rewind-crash" => rewind_crash = value().parse().or_stop("rewind crash"),
+            "--stray-every" => stray_every = value().parse().or_stop("stray every"),
+            "--undo-blocks" => undo_blocks = value().parse().or_stop("undo blocks"),
+            "--first-word-s" => first_word_s = value().parse().or_stop("first word s"),
             "--cl-peer" => cl_peers.push(value()),
             "--cl-book" => cl_book_path = value(),
             "--milestone" => {
                 let text = value();
-                let (number, hash) = text.split_once(':').expect("--milestone takes NUMBER:HASH");
-                own_milestones.push((number.parse().expect("milestone number"), unhex32(hash)));
+                let (number, hash) = text.split_once(':').or_stop("--milestone takes NUMBER:HASH");
+                own_milestones.push((number.parse().or_stop("milestone number"), unhex32(hash)));
             }
             "--unsafe-signer" => unsafe_signer = value(),
-            "--probe-rounds" => probe_rounds = value().parse().expect("probe rounds"),
-            "--prewarm" => prewarm = value().parse().expect("prewarm"),
-            "--prewarm-rounds" => prewarm_rounds = value().parse().expect("prewarm rounds"),
-            "--checkpoint-pace-mb-s" => checkpoint_pace_mb_s = value().parse().expect("checkpoint pace"),
-            "--checkpoint-depth" => checkpoint_depth = value().parse().expect("checkpoint depth"),
-            "--parallel" => parallel = value().parse().expect("parallel"),
-            "--lookahead" => lookahead = value().parse().expect("lookahead"),
-            "--patience" => patience = value().parse().expect("patience"),
-            "--patience-toggle-s" => patience_toggle_s = value().parse().expect("patience toggle"),
+            "--probe-rounds" => probe_rounds = value().parse().or_stop("probe rounds"),
+            "--prewarm" => prewarm = value().parse().or_stop("prewarm"),
+            "--prewarm-rounds" => prewarm_rounds = value().parse().or_stop("prewarm rounds"),
+            "--checkpoint-pace-mb-s" => checkpoint_pace_mb_s = value().parse().or_stop("checkpoint pace"),
+            "--checkpoint-depth" => checkpoint_depth = value().parse().or_stop("checkpoint depth"),
+            "--parallel" => parallel = value().parse().or_stop("parallel"),
+            "--lookahead" => lookahead = value().parse().or_stop("lookahead"),
+            "--patience" => patience = value().parse().or_stop("patience"),
+            "--patience-toggle-s" => patience_toggle_s = value().parse().or_stop("patience toggle"),
             "--patience-alternate" => patience_alternate = value() == "1",
             "--runahead" => runahead = value() == "1",
             "--runahead-alternate" => runahead_alternate = value() == "1",
             "--block-lines" => block_lines = value() == "1",
-            "--patience-waits" => patience_waits = value().parse().expect("patience waits"),
-            "--parallel-alternate" => parallel_alternate = value().parse().expect("parallel alternate"),
-            "--slice-us" => slice_us = value().parse().expect("slice us"),
+            "--patience-waits" => patience_waits = value().parse().or_stop("patience waits"),
+            "--parallel-alternate" => parallel_alternate = value().parse().or_stop("parallel alternate"),
+            "--slice-us" => slice_us = value().parse().or_stop("slice us"),
             "--slice-alternate" => slice_alternate = value() == "1",
-            "--warm-workers" => warm_workers = value().parse().expect("warm workers"),
+            "--warm-workers" => warm_workers = value().parse().or_stop("warm workers"),
             "--miss-profile" => miss_profile = true,
             "--miss-trace" => miss_trace = value(),
             "--sync-checkpoints" => sync_checkpoints = true,
-            "--keepalive-ms" => keepalive_ms = value().parse().expect("keepalive ms"),
-            "--jit" => jit = value().parse().expect("jit"),
-            "--jit-mb" => jit_mb = value().parse().expect("jit mb"),
-            "--value-mb" => value_mb = value().parse().expect("value mb"),
-            "--sieve-mb" => sieve_mb = value().parse().expect("sieve mb"),
-            "--sieve-step" => sieve_step = value().parse().expect("sieve step"),
-            "--scrub-pages" => scrub_pages = value().parse().expect("scrub pages"),
-            "--scrub-alternate" => scrub_alternate = value().parse().expect("scrub alternate"),
-            "--fetch-ahead" => fetch_ahead = value().parse().expect("fetch ahead"),
-            "--shadow-pool" => shadow_pool = value().parse().expect("shadow pool"),
+            "--keepalive-ms" => keepalive_ms = value().parse().or_stop("keepalive ms"),
+            "--jit" => jit = value().parse().or_stop("jit"),
+            "--jit-mb" => jit_mb = value().parse().or_stop("jit mb"),
+            "--value-mb" => value_mb = value().parse().or_stop("value mb"),
+            "--sieve-mb" => sieve_mb = value().parse().or_stop("sieve mb"),
+            "--sieve-step" => sieve_step = value().parse().or_stop("sieve step"),
+            "--scrub-pages" => scrub_pages = value().parse().or_stop("scrub pages"),
+            "--scrub-alternate" => scrub_alternate = value().parse().or_stop("scrub alternate"),
+            "--fetch-ahead" => fetch_ahead = value().parse().or_stop("fetch ahead"),
+            "--shadow-pool" => shadow_pool = value().parse().or_stop("shadow pool"),
             "--shadow-warm" => shadow_warm = value() == "1",
-            "--shadow-parallel" => shadow_parallel = value().parse().expect("shadow parallel"),
-            "--shadow-budget" => shadow_budget = value().parse().expect("shadow budget"),
+            "--shadow-parallel" => shadow_parallel = value().parse().or_stop("shadow parallel"),
+            "--shadow-budget" => shadow_budget = value().parse().or_stop("shadow budget"),
             "--shadow-prespeculate" => shadow_prespeculate = value() == "1",
-            "--shadow-warm-root" => shadow_warm_root = value().parse().expect("shadow warm root"),
-            "--shadow-gas-limit" => shadow_gas_limit = value().parse().expect("shadow gas limit"),
-            "--shadow-late" => shadow_late = value().parse().expect("shadow late"),
+            "--shadow-warm-root" => shadow_warm_root = value().parse().or_stop("shadow warm root"),
+            "--shadow-gas-limit" => shadow_gas_limit = value().parse().or_stop("shadow gas limit"),
+            "--shadow-late" => shadow_late = value().parse().or_stop("shadow late"),
             "--engine-listen" => engine_listen = value(),
             "--rpc-listen" => rpc_listen = value(),
             "--metrics-listen" => metrics_listen = value(),
-            "--rpc-workers" => rpc_workers = value().parse().expect("rpc workers"),
-            "--rpc-history" => rpc_history = value().parse().expect("rpc history"),
-            "--rpc-history-mb" => rpc_history_mb = value().parse().expect("rpc history mb"),
-            "--state-flush-blocks" => state_flush_blocks = value().parse().expect("state flush blocks"),
-            "--state-history-gb" => state_history_gb = value().parse().expect("state history gb"),
-            "--proof-history-gb" => proof_history_gb = value().parse().expect("proof history gb"),
-            "--rpc-history-gb" => rpc_history_gb = value().parse().expect("rpc history gb"),
+            "--rpc-workers" => rpc_workers = value().parse().or_stop("rpc workers"),
+            "--rpc-history" => rpc_history = value().parse().or_stop("rpc history"),
+            "--rpc-history-mb" => rpc_history_mb = value().parse().or_stop("rpc history mb"),
+            "--state-flush-blocks" => state_flush_blocks = value().parse().or_stop("state flush blocks"),
+            "--state-history-gb" => state_history_gb = value().parse().or_stop("state history gb"),
+            "--proof-history-gb" => proof_history_gb = value().parse().or_stop("proof history gb"),
+            "--rpc-history-gb" => rpc_history_gb = value().parse().or_stop("rpc history gb"),
             "--rpc-sequencer" => rpc_sequencer = value(),
             "--rpc-cors" => rpc_cors = value(),
-            "--rpc-max-body-mb" => rpc_max_body_mb = value().parse().expect("rpc max body mb"),
-            "--rpc-max-response-mb" => rpc_max_response_mb = value().parse().expect("rpc max response mb"),
-            "--rpc-max-batch" => rpc_max_batch = value().parse().expect("rpc max batch"),
-            "--rpc-idle-timeout" => rpc_idle_timeout = value().parse().expect("rpc idle timeout"),
+            "--rpc-max-body-mb" => rpc_max_body_mb = value().parse().or_stop("rpc max body mb"),
+            "--rpc-max-response-mb" => rpc_max_response_mb = value().parse().or_stop("rpc max response mb"),
+            "--rpc-max-batch" => rpc_max_batch = value().parse().or_stop("rpc max batch"),
+            "--rpc-idle-timeout" => rpc_idle_timeout = value().parse().or_stop("rpc idle timeout"),
             "--replay-chain" => replay_chain_path = value(),
-            "--replay-wait-ms" => drill.wait_ms = value().parse().expect("replay wait ms"),
-            "--replay-skip" => drill.skip = value().parse().expect("replay skip"),
-            "--replay-linger-ms" => drill.linger_ms = value().parse().expect("replay linger ms"),
-            "--replay-pace-ms" => drill.pace_ms = value().parse().expect("replay pace ms"),
-            "--replay-rewind-every" => drill.rewind_every = value().parse().expect("replay rewind every"),
-            "--replay-rewind-depth" => drill.rewind_depth = value().parse().expect("replay rewind depth"),
+            "--replay-wait-ms" => drill.wait_ms = value().parse().or_stop("replay wait ms"),
+            "--replay-skip" => drill.skip = value().parse().or_stop("replay skip"),
+            "--replay-linger-ms" => drill.linger_ms = value().parse().or_stop("replay linger ms"),
+            "--replay-pace-ms" => drill.pace_ms = value().parse().or_stop("replay pace ms"),
+            "--replay-rewind-every" => drill.rewind_every = value().parse().or_stop("replay rewind every"),
+            "--replay-rewind-depth" => drill.rewind_depth = value().parse().or_stop("replay rewind depth"),
             "--replay-headers" => drill.headers_file = value(),
-            "--replay-stride" => drill.stride = value().parse().expect("replay stride"),
+            "--replay-stride" => drill.stride = value().parse().or_stop("replay stride"),
             "--replay-state" => drill.state_file = value(),
-            "--replay-safe-lag" => drill.safe_lag = value().parse().expect("replay safe lag"),
+            "--replay-safe-lag" => drill.safe_lag = value().parse().or_stop("replay safe lag"),
             "--genesis" => genesis_path = value(),
             "--datadir" => datadir = value(),
-            "--block-time" => block_time = value().parse().expect("block time"),
+            "--block-time" => block_time = value().parse().or_stop("block time"),
             "--engine-jwt" => engine_jwt = value(),
             "--engine-parent" => engine_parent = value(),
             "--engine-warm" => engine_warm = value() == "1",
-            "--engine-workers" => engine_workers = Some(value().parse().expect("engine workers")),
+            "--engine-workers" => engine_workers = Some(value().parse().or_stop("engine workers")),
             "--engine-order" => engine_order = plan_order(&value()),
-            "--engine-budget" => engine_budget = value().parse().expect("engine budget"),
+            "--engine-budget" => engine_budget = value().parse().or_stop("engine budget"),
             "--engine-inclusion" => {
                 engine_inclusion = match value().as_str() {
                     "covered" => builder::Inclusion::Covered,
                     "exact" => builder::Inclusion::Exact,
-                    other => panic!("unknown engine inclusion {}", other),
+                    other => halt::stop(&format!("unknown engine inclusion {}", other)),
                 }
             }
-            "--engine-reseal-ms" => engine_reseal_ms = value().parse().expect("engine reseal ms"),
-            "--engine-reseal-txs" => engine_reseal_txs = value().parse().expect("engine reseal txs"),
-            "--engine-reseal-budget-us" => engine_reseal_budget_us = value().parse().expect("engine reseal budget"),
+            "--engine-reseal-ms" => engine_reseal_ms = value().parse().or_stop("engine reseal ms"),
+            "--engine-reseal-txs" => engine_reseal_txs = value().parse().or_stop("engine reseal txs"),
+            "--engine-reseal-budget-us" => engine_reseal_budget_us = value().parse().or_stop("engine reseal budget"),
             "--shadow-order" => shadow_order = plan_order(&value()),
-            "--txpool-count" => pool_count = value().parse().expect("txpool count"),
-            "--txpool-mb" => pool_bytes = value().parse::<usize>().expect("txpool mb") << 20,
-            "--min-tip" => pool_least_tip = value().parse().expect("min tip"),
-            "--txpool-hours" => pool_lifetime = value().parse::<u64>().expect("txpool hours").saturating_mul(3600),
-            "--scrub-extent-cap" => scrub_cap = value().parse().expect("scrub extent cap"),
-            "--scrub-window-ms" => scrub_window_ms = value().parse().expect("scrub window ms"),
-            "--sieve-toggle-s" => sieve_toggle_s = value().parse().expect("sieve toggle"),
-            "--parallel-toggle-s" => parallel_toggle_s = value().parse().expect("parallel toggle"),
-            "--checkpoint-pages" => checkpoint_pages = value().parse().expect("checkpoint pages"),
-            "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().expect("keepalive toggle"),
-            "--persist-pace-mb-s" => persist_pace_mb_s = value().parse().expect("persist pace"),
+            "--txpool-count" => pool_count = value().parse().or_stop("txpool count"),
+            "--txpool-mb" => pool_bytes = value().parse::<usize>().or_stop("txpool mb") << 20,
+            "--min-tip" => pool_least_tip = value().parse().or_stop("min tip"),
+            "--txpool-hours" => pool_lifetime = value().parse::<u64>().or_stop("txpool hours").saturating_mul(3600),
+            "--scrub-extent-cap" => scrub_cap = value().parse().or_stop("scrub extent cap"),
+            "--scrub-window-ms" => scrub_window_ms = value().parse().or_stop("scrub window ms"),
+            "--sieve-toggle-s" => sieve_toggle_s = value().parse().or_stop("sieve toggle"),
+            "--parallel-toggle-s" => parallel_toggle_s = value().parse().or_stop("parallel toggle"),
+            "--checkpoint-pages" => checkpoint_pages = value().parse().or_stop("checkpoint pages"),
+            "--keepalive-toggle-s" => keepalive_toggle_s = value().parse().or_stop("keepalive toggle"),
+            "--persist-pace-mb-s" => persist_pace_mb_s = value().parse().or_stop("persist pace"),
             "--persist-pace-alternate" => persist_pace_alternate = value() == "1",
-            "--persist-every" => persist_every = value().parse().expect("persist every"),
-            "--persist-seconds" => persist_apart = value().parse::<u64>().expect("persist seconds") * 1_000_000_000,
-            other => panic!("unknown argument {}", other),
+            "--persist-every" => persist_every = value().parse().or_stop("persist every"),
+            "--persist-seconds" => persist_apart = value().parse::<u64>().or_stop("persist seconds") * 1_000_000_000,
+            other => halt::stop(&format!("unknown argument {}", other)),
         }
     }
     if graceful {
-        sysraw::signal::block(&STOP_SIGNALS).expect("signal mask");
+        sysraw::signal::block(&STOP_SIGNALS).or_stop("signal mask");
     }
-    let stop_signal = || if graceful { sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") } else { None };
+    let stop_signal = || if graceful { sysraw::signal::take(&STOP_SIGNALS).or_stop("signal wait") } else { None };
     let mut stopped: Option<u32> = None;
     assert!((1..=stride::MOST).contains(&stride), "--stride must be in 1..={}", stride::MOST);
     if follow && undo_blocks == 0 {
@@ -2261,7 +2261,7 @@ fn main() {
             proof_disk_bytes: proof_history_gb << 30,
             max_connections: rpcserver::DEFAULT_MAX_CONNECTIONS,
             sequencer_url: rpc_sequencer,
-            cors: rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *"),
+            cors: rpc::Cors::from_origin(rpc_cors.as_bytes()).or_stop("--rpc-cors must be one origin or *"),
             max_body_bytes: rpc_max_body_mb.max(1) << 20,
             max_response_bytes: rpc_max_response_mb.max(1) << 20,
             max_batch_calls: rpc_max_batch,
@@ -2269,20 +2269,20 @@ fn main() {
         })
     };
     if !metrics_listen.is_empty() {
-        metrics::serve(&metrics_listen).expect("metrics");
+        metrics::serve(&metrics_listen).or_stop("metrics");
     }
     if jit > 0 {
         match forge::Forge::new(jit_mb << 20, jit) {
             Some(forge) => {
                 assert!(FORGE.set(forge).is_ok());
-                let _ = std::thread::Builder::new().name("jit".to_string()).spawn(|| FORGE.wait().work()).expect("jit thread");
+                let _ = std::thread::Builder::new().name("jit".to_string()).spawn(|| FORGE.wait().work()).or_stop("jit thread");
             }
             None => eprintln!("I\tjit\tunavailable"),
         }
     }
     if !replay_chain_path.is_empty() {
         assert!(!datadir.is_empty(), "--replay-chain needs --datadir");
-        std::fs::create_dir_all(&datadir).expect("datadir");
+        std::fs::create_dir_all(&datadir).or_stop("datadir");
         claim(&[&datadir]);
         drill.undo_blocks = undo_blocks;
         run_replay_chain(&replay_chain_path, &datadir, count as usize, parallel, serving, &drill);
@@ -2292,7 +2292,7 @@ fn main() {
     let mut claimed: Vec<&str> = Vec::new();
     if !genesis_path.is_empty() {
         assert!(!datadir.is_empty(), "--genesis needs --datadir");
-        std::fs::create_dir_all(&datadir).expect("datadir");
+        std::fs::create_dir_all(&datadir).or_stop("datadir");
         claimed.push(&datadir);
     }
     for prefix in [&coil_overlay, &persist] {
@@ -2347,7 +2347,7 @@ fn main() {
     }
     let chain = match &started_from {
         Some(start) => start.chain,
-        None => chainspec::chain_config_by_id(8453).expect("chain"),
+        None => chainspec::chain_config_by_id(8453).or_stop("chain"),
     };
     let l1_access = match l1_url.as_str() {
         "" => None,
@@ -2452,14 +2452,14 @@ fn main() {
         run.patience_on = patience > 0 && patience_toggle_s == 0;
         run.lookahead = lookahead;
         if !capture.is_empty() {
-            run.capture = Some(std::fs::File::create(&capture).expect("capture file"));
+            run.capture = Some(std::fs::File::create(&capture).or_stop("capture file"));
         }
         if parallel > 0 && lookahead > 0 {
             start_warmers(&mut run, chain, lookahead as usize, warm_workers);
         }
         run.miss_profile = miss_profile || !miss_trace.is_empty();
         if !miss_trace.is_empty() {
-            run.profile.trace = Some(std::io::BufWriter::new(std::fs::File::create(&miss_trace).expect("miss trace file")));
+            run.profile.trace = Some(std::io::BufWriter::new(std::fs::File::create(&miss_trace).or_stop("miss trace file")));
         }
         if run.store.head().number != anchor_number {
             halt::stop(&format!("coil head {} is not the anchor {}", run.store.head().number, anchor_number));
@@ -2470,15 +2470,15 @@ fn main() {
         if run.roots.block() != anchor_number {
             halt::stop(&format!("rootd snapshot {} is not at the anchor {}", run.roots.block(), anchor_number));
         }
-        for line in std::fs::read_to_string(&coil_hashes).expect("hashes file").lines() {
+        for line in std::fs::read_to_string(&coil_hashes).or_stop("hashes file").lines() {
             let mut parts = line.split_whitespace();
-            let number: u64 = parts.next().expect("number").parse().expect("number");
+            let number: u64 = parts.next().or_stop("number").parse().or_stop("number");
             if number > anchor_number {
                 continue;
             }
-            run.hashes.insert(number, unhex32(parts.next().expect("hash")));
+            run.hashes.insert(number, unhex32(parts.next().or_stop("hash")));
             if let Some(stamp) = parts.next() {
-                run.stamps.insert(number, stamp.parse().expect("timestamp"));
+                run.stamps.insert(number, stamp.parse().or_stop("timestamp"));
             }
         }
         run.stamps.insert(anchor_number, config.head_timestamp);
@@ -2502,7 +2502,7 @@ fn main() {
         }
     }
     if engine_mode {
-        let run = coil_run.as_mut().expect("engine mode needs --coil");
+        let run = coil_run.as_mut().or_stop("engine mode needs --coil");
         run.engine = true;
         let state_dir = beside(engine_home, "state-history");
         let past_opened = if state_dir.is_empty() || state_history_gb == 0 {
@@ -2542,7 +2542,7 @@ fn main() {
                         }));
                         archive.run(shelves);
                     })
-                    .expect("rpc-history thread"),
+                    .or_stop("rpc-history thread"),
             );
         }
         if let (Some(past), Some(keeper)) = (past.clone(), keeper) {
@@ -2557,7 +2557,7 @@ fn main() {
                         }));
                         past.run(keeper);
                     })
-                    .expect("state-history thread"),
+                    .or_stop("state-history thread"),
             );
         }
         let secret = std::fs::read(&engine_jwt).unwrap_or_else(|error| halt::stop(&format!("--engine-jwt {}: {}", engine_jwt, error)));
@@ -2566,7 +2566,7 @@ fn main() {
         if !rpc_listen.is_empty() {
             let (ip, port) = rpc_service::parse_listen(&rpc_listen);
             let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: rpc_max_body_mb.max(1) << 20, ..rpc::PUBLIC_LIMITS });
-            policy.cors = rpc::Cors::from_origin(rpc_cors.as_bytes()).expect("--rpc-cors must be one origin or *");
+            policy.cors = rpc::Cors::from_origin(rpc_cors.as_bytes()).or_stop("--rpc-cors must be one origin or *");
             let public = server.listen(ip, port, policy).unwrap_or_else(|errno| halt::stop(&format!("--rpc-listen {}: errno {}", rpc_listen, errno.0)));
             server.set_patience(public, PUBLIC_PATIENCE_MS);
             println!("I\trpc\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], server.port(public).unwrap_or(port));
@@ -2578,11 +2578,11 @@ fn main() {
         let settings = engine::Settings { workers: engine_workers, budget_percent: engine_budget, order: engine_order, inclusion: engine_inclusion, reseal_ms: engine_reseal_ms, reseal_txs: engine_reseal_txs, reseal_budget_us: engine_reseal_budget_us, pool: base_pool::limits(pool_count, pool_bytes, pool_least_tip, pool_lifetime) };
         let storage = engine::Storage { archive: archive.clone(), head_on_disk: from_archive.is_some(), head_body: saved_body.unwrap_or_default(), past: past.clone(), history_blocks: rpc_history, history_bytes: rpc_history_mb << 20 };
         let parked = std::sync::Arc::clone(&run.parked);
-        let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).expect("front link");
+        let (ends, mut inbox, outbox) = front::link(std::sync::Arc::new(move || parked.nudge())).or_stop("front link");
         let recoverers = std::thread::available_parallelism().map(|count| (count.get() / 2).clamp(1, 32)).unwrap_or(1);
         let pool_law = std::sync::Arc::new(std::sync::Mutex::new(engine::law_after(chain, &head)));
         let desk = front::Front::new(ends, engine::Recoverer::new(std::sync::Arc::clone(&pool_law)), recoverers);
-        let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).expect("front thread");
+        let attending = std::thread::Builder::new().name("front".to_string()).spawn(move || engine::attend(server, desk)).or_stop("front thread");
         let mut serving = engine::Engine::new(run, chain, settings, storage, head, anchor_hash, raw.clone(), outbox, inbox.asked(), pool_law);
         #[cfg(engine_fixtures)]
         if let Some(count) = std::env::var("SW_POOL_FILL").ok().and_then(|text| text.parse::<usize>().ok()) {
@@ -2648,7 +2648,7 @@ fn main() {
         return;
     }
     let rpc_svc = serving.map(|serving| {
-        let run = coil_run.as_mut().expect("--rpc-listen needs --coil or --genesis");
+        let run = coil_run.as_mut().or_stop("--rpc-listen needs --coil or --genesis");
         let header_rlp = started_from.as_ref().filter(|_| anchor_number == 0).map(|start| start.header.clone());
         let initial = rpc_service::InitialBlock {
             number: anchor_number,
@@ -2671,7 +2671,7 @@ fn main() {
     }
     let queue = memory::queue(memory_mb << 20) as usize;
     config.sched.buffer_bytes = queue;
-    let mut net = Node::new(config).expect("node");
+    let mut net = Node::new(config).or_stop("node");
     for text in &bootnodes {
         if let Some(contact) = discv5::Contact::from_enode(text.as_bytes()) {
             net.add_bootnode(contact);
@@ -2698,7 +2698,7 @@ fn main() {
     let mut keeper = keeper::Keeper::new(chain, l1_access.map(|access| keeper::Source { access, only: l1_only, doubt_every: l1_doubt }));
     let mut reactor = if follow && !keeper.only_l1() {
         let mut seed = [0u8; 32];
-        sys::file::fill_random(&mut seed).expect("random");
+        sys::file::fill_random(&mut seed).or_stop("random");
         let mut gossip = if sepolia { clnet::Config::base_sepolia() } else { clnet::Config::base_mainnet() };
         if chain.chain_id != gossip.chain_id {
             gossip.chain_id = chain.chain_id;
@@ -2707,13 +2707,13 @@ fn main() {
             gossip.unsafe_signer = chain.unsafe_block_signer.unwrap_or_default();
         }
         if !unsafe_signer.is_empty() {
-            gossip.unsafe_signer = hex::decode_into_array(hex::strip_prefix(unsafe_signer.as_bytes())).expect("--unsafe-signer takes an address");
+            gossip.unsafe_signer = hex::decode_into_array(hex::strip_prefix(unsafe_signer.as_bytes())).or_stop("--unsafe-signer takes an address");
         }
-        let mut cl = clnet::Node::new(gossip, &seed).expect("clnet node");
+        let mut cl = clnet::Node::new(gossip, &seed).or_stop("clnet node");
         for peer in cl_peers.iter() {
-            let (host, port) = peer.rsplit_once(':').expect("cl peer ip:port");
-            let octets: Vec<u8> = host.split('.').map(|part| part.parse().expect("cl peer ip")).collect();
-            cl.add_static_peer(None, [octets[0], octets[1], octets[2], octets[3]], port.parse().expect("cl peer port"));
+            let (host, port) = peer.rsplit_once(':').or_stop("cl peer ip:port");
+            let octets: Vec<u8> = host.split('.').map(|part| part.parse().or_stop("cl peer ip")).collect();
+            cl.add_static_peer(None, [octets[0], octets[1], octets[2], octets[3]], port.parse().or_stop("cl peer port"));
         }
         let ranked = book_ranked(&cl_book);
         for ((ip, port), peer, _) in ranked.iter() {
@@ -2722,7 +2722,7 @@ fn main() {
         if !cl_book_path.is_empty() {
             println!("I\tcl_book\tloaded={}", ranked.len());
         }
-        Some(clnet::reactor::Reactor::new(cl, ([0, 0, 0, 0], 0), None).expect("clnet sockets"))
+        Some(clnet::reactor::Reactor::new(cl, ([0, 0, 0, 0], 0), None).or_stop("clnet sockets"))
     } else {
         None
     };
@@ -2779,7 +2779,7 @@ fn main() {
         if pending.is_empty() {
             if let Some(run) = coil_run.as_mut() {
                 let sieve_began = now_ns();
-                sieved = run.store.sieve_step(run.sieve_step).expect("sieve step");
+                sieved = run.store.sieve_step(run.sieve_step).or_stop("sieve step");
                 run.sieve_nanos += now_ns() - sieve_began;
                 if run.relaid.waiting() > 0 {
                     if let Err(reason) = relaid_step(run, RELAID_IDLE_SLOTS) {
@@ -2792,7 +2792,7 @@ fn main() {
                     let window = now_ns().saturating_sub(run.committed_at) < run.scrub_window_ns && scrub_on(run, run.store.head().number);
                     if let Some(scrubber) = run.scrubber.as_mut() {
                         if window && !scrubber.busy(4) {
-                            scrubber.step(&mut run.store, pages, cap).expect("scrub step");
+                            scrubber.step(&mut run.store, pages, cap).or_stop("scrub step");
                             sieved = 1;
                         }
                         let findings = scrubber.findings();
@@ -2804,7 +2804,7 @@ fn main() {
                     }
                 }
                 if run.warm_at < run.warm_rest.len() {
-                    let used = run.store.prewarm_trickle(&run.warm_rest[run.warm_at..], 32).expect("coil prewarm trickle");
+                    let used = run.store.prewarm_trickle(run.warm_rest.get(run.warm_at..).unwrap_or(&[]), 32).or_stop("coil prewarm trickle");
                     run.warm_at += used;
                     trickling = true;
                     if run.warm_at == run.warm_rest.len() {
@@ -2827,7 +2827,7 @@ fn main() {
             for event in reactor.take_events() {
                 if let clnet::Event::PeerClosed { conn, reason, established: true, received_bytes } = &event {
                     let agent = cl_agents.remove(conn).unwrap_or_default();
-                    writeln!(out.lock(), "I\tcl_closed\t{}\t{:?}\treceived={}\tagent={}", conn, reason, received_bytes, agent).unwrap();
+                    let _ = writeln!(out.lock(), "I\tcl_closed\t{}\t{:?}\treceived={}\tagent={}", conn, reason, received_bytes, agent);
                 }
                 if let clnet::Event::PeerConnected { conn, peer, ip, port, outbound: true } = &event {
                     cl_conn_peer.insert(*conn, ((*ip, *port), *peer));
@@ -2843,7 +2843,7 @@ fn main() {
                     if !gossip.timely && clock_doubted_at.is_none_or(|at| now_ns() - at > 60_000_000_000) {
                         clock_doubted_at = Some(now_ns());
                         let apart = gossip.timestamp as i128 - gossip.received_wall_ms as i128 / 1000;
-                        writeln!(out.lock(), "E\tclock\tsigned block {} is {} s {} this machine's clock: the clock is wrong, or a peer replays old blocks", gossip.number, apart.unsigned_abs(), if apart < 0 { "behind" } else { "ahead of" }).unwrap();
+                        let _ = writeln!(out.lock(), "E\tclock\tsigned block {} is {} s {} this machine's clock: the clock is wrong, or a peer replays old blocks", gossip.number, apart.unsigned_abs(), if apart < 0 { "behind" } else { "ahead of" });
                     }
                     if let Some((key, peer)) = cl_conn_peer.get(&gossip.conn) {
                         let entry = cl_book.entry(*key).or_insert((*peer, 0));
@@ -2881,7 +2881,7 @@ fn main() {
                         pending.put(item, &mut recovery);
                     } else {
                         gossip_unusable += 1;
-                        writeln!(out.lock(), "I\tgossip_unusable\t{}", gossip.number).unwrap();
+                        let _ = writeln!(out.lock(), "I\tgossip_unusable\t{}", gossip.number);
                     }
                 }
             }
@@ -2974,7 +2974,7 @@ fn main() {
                 if guide.last() != 0 && reach != last {
                     if last == 0 {
                         backfill_started_at = now;
-                        writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, reach, tip, ready, (now - started) / 1_000_000).unwrap();
+                        let _ = writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, reach, tip, ready, (now - started) / 1_000_000);
                     }
                     last = reach;
                 }
@@ -2993,7 +2993,7 @@ fn main() {
         }
         if last != 0 && fetch_done_at.is_none() && fetched >= last - anchor_number {
             fetch_done_at = Some(now);
-            writeln!(lock, "I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000).unwrap();
+            let _ = writeln!(lock, "I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000);
         }
         let slice_started = now_ns();
         while halted.is_none() && next_number <= end && !keeper.weighing() && now_ns() - slice_started < 30_000_000 {
@@ -3061,7 +3061,7 @@ fn main() {
                             let result = stride::execute(run, chain, &inputs, &mut prepare, &mut committed);
                             finished.store(true, std::sync::atomic::Ordering::Release);
                             if let Ok(line) = line {
-                                let (blocks, failed) = line.join().expect("network thread");
+                                let (blocks, failed) = line.join().or_stop("network thread");
                                 arrived = blocks;
                                 if let Some(error) = failed {
                                     poll_failed(&mut poll_failed_at, error);
@@ -3075,7 +3075,7 @@ fn main() {
                             let header = result.header;
                             let number = header.number;
                             if !quiet {
-                                writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\tok", number, result.transactions, header.gas_used, result.elapsed as f64 / 1e6).unwrap();
+                                let _ = writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\tok", number, result.transactions, header.gas_used, result.elapsed as f64 / 1e6);
                             }
                             executed += 1;
                             verified += 1;
@@ -3095,7 +3095,7 @@ fn main() {
                         match stop {
                             None => continue,
                             Some(Stop::Block(reason)) => {
-                                writeln!(lock, "I\tstride_retry\t{}..{}\t{}", next_number, last, reason).unwrap();
+                                let _ = writeln!(lock, "I\tstride_retry\t{}..{}\t{}", next_number, last, reason);
                                 retry_through = last;
                             }
                             Some(Stop::Node(reason)) => halt::stop(&format!("stride {}..{} {}", next_number, last, reason)),
@@ -3109,7 +3109,7 @@ fn main() {
                 Err(candidates) => {
                     let trusted = guide.agreed() || stray_every != 0;
                     let rival = candidates.iter().find(|item| item.vouched || trusted).map(|item| (item.parent_hash, item.vouched));
-                    writeln!(lock, "I\tapart\t{}\tcandidates\t{}", next_number, candidates.len()).unwrap();
+                    let _ = writeln!(lock, "I\tapart\t{}\tcandidates\t{}", next_number, candidates.len());
                     match (rival, coil_run.as_ref()) {
                         (Some((rival, signed)), Some(run)) if keeper.weigh(&mut net, run, next_number - 1, rival, signed) => {
                             guide.reset();
@@ -3234,13 +3234,13 @@ fn main() {
                         )
                     };
                     if !quiet || !report.verified() {
-                        writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\t{}", report.number, report.transactions, report.gas_used, spent as f64 / 1e6, status).unwrap();
+                        let _ = writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\t{}", report.number, report.transactions, report.gas_used, spent as f64 / 1e6, status);
                     }
                     if !report.verified() && block.vouched {
                         for (index, receipt) in report.receipts.iter().enumerate() {
-                            writeln!(lock, "T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count).unwrap();
+                            let _ = writeln!(lock, "T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count);
                         }
-                        writeln!(lock, "W\tbody\t{}", hex(block.body.as_slice())).unwrap();
+                        let _ = writeln!(lock, "W\tbody\t{}", hex(block.body.as_slice()));
                     }
                     if report.verified() {
                         verified += 1;
@@ -3278,7 +3278,7 @@ fn main() {
                         }
                         if block.received_ms == 0 {
                             if let Some(run) = coil_run.as_mut().filter(|run| run.block_lines) {
-                                writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64)).unwrap();
+                                let _ = writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64));
                             }
                         }
                         if block.received_ms != 0 {
@@ -3291,9 +3291,9 @@ fn main() {
                                 Some(run) => (run.sieve_on as u8, run.parallel, if run.patience_on { run.patience } else { 0 }),
                                 None => (0, 0, 0),
                             };
-                            writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag).unwrap();
+                            let _ = writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag);
                             if let Some(run) = coil_run.as_mut() {
-                                writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64)).unwrap();
+                                let _ = writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64));
                             }
                         }
                     } else {
@@ -3306,7 +3306,7 @@ fn main() {
                         Failure::Body => "body undecodable".to_string(),
                         Failure::Execution(error) => format!("execution error tx {} {:?}", error.transaction_index, error.error),
                     };
-                    writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, label).unwrap();
+                    let _ = writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, label);
                     halted = Some(format!("{} {}", block.number, label));
                 }
             }
@@ -3338,7 +3338,7 @@ fn main() {
                     None => (0, coil::scrub::ScrubStep::default()),
                 };
                 report_engine();
-                writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}\trelaid_passed={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads, run.relaid.passed).unwrap();
+                let _ = writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}\trelaid_passed={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads, run.relaid.passed);
             }
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();
@@ -3349,7 +3349,7 @@ fn main() {
                     cl_book_saved_at = now;
                     book_save(&cl_book_path, &cl_book);
                 }
-                writeln!(lock, "C	gossip={}	cl_established={}	cl_conns={}	mesh={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", gossip_received, node.established_count(), node.connection_count(), mesh.join("/"), cl.messages, cl.fresh_messages, cl.accepted, cl.closed_established, cl.dials, cl.dial_failures).unwrap();
+                let _ = writeln!(lock, "C	gossip={}	cl_established={}	cl_conns={}	mesh={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", gossip_received, node.established_count(), node.connection_count(), mesh.join("/"), cl.messages, cl.fresh_messages, cl.accepted, cl.closed_established, cl.dials, cl.dial_failures);
             }
         }
         drop(lock);

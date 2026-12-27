@@ -1,0 +1,179 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.modexp.crate.given use
+    exponent-digits-given, exponent-locate-given, exponent-window_width-given, length_word-given,
+    limbs-add_back-given, limbs-at_least-given, limbs-from_padded_bytes-given, limbs-reduce_place-given,
+    limbs-remainder-given, limbs-shifted_left-given, limbs-shifted_right-given, limbs-significant-given,
+    limbs-remainder_by_limb-given, limbs-subtract_in_place-given, limbs-to_padded_bytes-given,
+    limbs-trailing_zero_bits-given, montgomery-multiply_row-given, montgomery-odd_powers-given,
+    montgomery-power-given, power_of_two-combine-given, power_of_two-combine_narrow-given,
+    power_of_two-inverse-given, power_of_two-low_product-given, power_of_two-wide_power-given,
+    power_of_two-widened-given, small-multiply-given, small-raise-given
+from Rattle.modexp.specs use Rows
+from RattleGenerated.Prelude use List, Some, length, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub length_word {𝓁} : length_word-given {𝓁, _}
+length_word = record { loop-index = λ now. now.start ≤ 64; }
+
+abbrev pub exponent-locate {𝓁} : exponent-locate-given {𝓁, _}
+exponent-locate = record {
+  loop-start = λ now. (now.start ≤ now.end) × (now.end ≤ length now.input.now) × (now.end - now.start < 2 ^ 56);
+}
+
+abbrev pub exponent-digits {𝓁} : exponent-digits-given {𝓁, _}
+exponent-digits = record { loop-place = λ now. now.place ≤ (now.low + now.width - 1) / 8 + 1; }
+
+abbrev pub exponent-window_width {𝓁} : exponent-window_width-given {𝓁, _}
+exponent-window_width = record {
+  loop-index = λ now. (now.exponent.now.start ≤ now.index) × (now.index ≤ now.exponent.now.end)
+      × (now.ones ≤ 8 * (now.index - now.exponent.now.start));
+}
+
+abbrev pub limbs-significant {𝓁} : limbs-significant-given {𝓁, _}
+limbs-significant = record {
+  loop-count = λ now. (now.count ≤ length now.value.now)
+      × ((place : ℕ) → 0 < get_or now.value.now place 0 → place < now.count);
+}
+
+abbrev pub limbs-at_least {𝓁} : limbs-at_least-given {𝓁, _}
+limbs-at_least = record { loop-index = λ now. now.index ≤ now.args.count; }
+
+abbrev pub limbs-subtract_in_place {𝓁} : limbs-subtract_in_place-given {𝓁, _}
+limbs-subtract_in_place = record { loop-index = λ now. now.count ≤ length now.target.old; }
+
+abbrev pub limbs-from_padded_bytes {𝓁} : limbs-from_padded_bytes-given {𝓁, _}
+limbs-from_padded_bytes = record {
+  loop-place = λ now. (now.place + now.end ≡ now.args.length) × (now.begin + now.end ≤ length now.input.now)
+      × (now.args.length ≤ 8 * length now.limbs) × (8 * length now.limbs < now.args.length + 8);
+  loop-end = λ now. (now.place + now.end ≡ now.args.length) × (now.begin + now.end ≤ length now.input.now)
+      × (now.args.length ≤ 8 * length now.limbs) × (8 * length now.limbs < now.args.length + 8);
+  loop-end-2 = λ now. (now.place + now.end ≡ now.args.length) × (now.begin + now.end ≤ length now.input.now)
+      × (now.args.length ≤ 8 * length now.limbs) × (8 * length now.limbs < now.args.length + 8);
+}
+
+abbrev pub limbs-to_padded_bytes {𝓁} : limbs-to_padded_bytes-given {𝓁, _}
+limbs-to_padded_bytes = record {
+  loop-index = λ now. (now.end ≤ now.args.length) × (length now.bytes ≡ now.args.length);
+}
+
+abbrev pub limbs-trailing_zero_bits {𝓁} : limbs-trailing_zero_bits-given {𝓁, _}
+limbs-trailing_zero_bits = record {
+  loop-index = λ now. (now.index ≤ length now.value.now)
+      × ((place : ℕ) → place < now.index → get_or now.value.now place 0 ≡ 0);
+}
+
+abbrev pub limbs-shifted_left {𝓁} : limbs-shifted_left-given {𝓁, _}
+limbs-shifted_left = record {
+  loop-index = λ now. (length now.shifted ≡ now.length) × (now.index ≤ now.length)
+      × (0 < now.index → now.index ≤ length now.value.now
+          → (get_or now.value.now (now.index - 1) 0 * 2 ^ now.shift) % 2 ^ 64 ≤ get_or now.shifted (now.index - 1) 0);
+}
+
+abbrev pub limbs-shifted_right {𝓁} : limbs-shifted_right-given {𝓁, _}
+limbs-shifted_right = record {
+  loop-index = λ now. (length now.shifted ≡ now.length)
+      × (0 < now.index → now.skipped < length now.value.now
+          → get_or now.value.now now.skipped 0 / 2 ^ now.shift ≤ get_or now.shifted 0 0);
+}
+
+abbrev pub limbs-add_back {𝓁} : limbs-add_back-given {𝓁, _}
+limbs-add_back = record {
+  loop-index = λ now. (now.index ≤ now.count) × (now.place + now.count < length now.work.old);
+}
+
+abbrev pub limbs-reduce_place {𝓁} : limbs-reduce_place-given {𝓁, _}
+limbs-reduce_place = record { loop-index = λ now. length now.row.old ≡ now.count; }
+
+abbrev pub limbs-remainder {𝓁} : limbs-remainder-given {𝓁, _}
+limbs-remainder = record {
+  loop-place = λ now. (now.place + now.count ≤ length now.work) × (length now.divisor ≡ now.count) × (2 ≤ now.count);
+}
+
+abbrev pub limbs-remainder_by_limb {𝓁} : limbs-remainder_by_limb-given {𝓁, _}
+limbs-remainder_by_limb = record { loop-index = λ now. now.index ≤ length now.value.now; }
+
+abbrev pub montgomery-multiply_row {𝓁} : montgomery-multiply_row-given {𝓁, _}
+montgomery-multiply_row = record {
+  loop-index = λ now. now.count + 2 ≤ length now.scratch.old;
+  loop-index-2 = λ now. (1 ≤ now.index) × (now.count + 2 ≤ length now.scratch.old);
+}
+
+abbrev pub montgomery-odd_powers {𝓁} : montgomery-odd_powers-given {𝓁, _}
+montgomery-odd_powers = record {
+  loop-index = λ now. (1 ≤ now.index) × (length now.table ≡ now.index) × (now.index ≤ now.entries)
+      × (length now.doubled ≡ now.count) × (2 * now.count + 2 ≤ length now.scratch.old)
+      × Rows now.table now.count;
+}
+
+abbrev pub montgomery-power {𝓁} : montgomery-power-given {𝓁, _}
+montgomery-power = record {
+  loop-remaining = λ now. (length now.current ≡ now.count) × (length now.spare ≡ now.count)
+      × (length now.scratch ≡ 2 * now.count + 2)
+      × (now.remaining ≤ 8 * (now.power.now.end - now.power.now.start));
+  loop-index = λ now. (length now.current ≡ now.count) × (length now.spare ≡ now.count)
+      × (length now.scratch ≡ 2 * now.count + 2)
+      × (now.remaining ≤ 8 * (now.power.now.end - now.power.now.start));
+  loop-doubling = λ now. (length now.current ≡ now.count) × (length now.spare ≡ now.count)
+      × (length now.scratch ≡ 2 * now.count + 2);
+}
+
+abbrev pub small-multiply {𝓁} : (generics : _) → small-multiply-given {𝓁, _} generics
+small-multiply generics = record {
+  loop-row = λ now. ⊤;
+  loop-index = λ now. (1 ≤ now.index) × (now.carry < 2 ^ 64) × (now.folded < 2 ^ 64);
+}
+
+abbrev pub small-raise {𝓁} : (generics : _) → small-raise-given {𝓁, _} generics
+small-raise generics = record {
+  loop-index = λ now. 1 ≤ now.index;
+  loop-remaining = λ now. now.remaining ≤ 8 * (now.power.now.end - now.power.now.start);
+  loop-count = λ now. now.remaining ≤ 8 * (now.power.now.end - now.power.now.start);
+  loop-doubling = λ now. ⊤;
+}
+
+abbrev pub power_of_two-low_product {𝓁} : power_of_two-low_product-given {𝓁, _}
+power_of_two-low_product = record {
+  loop-index = λ now. length now.out.old ≡ now.count;
+  loop-index-2 = λ now. length now.out.old ≡ now.count;
+  loop-index-3 = λ now. (length now.out.old ≡ now.count) × (now.index < now.count)
+      × (now.index + now.other ≤ now.count);
+}
+
+abbrev pub power_of_two-widened {𝓁} : power_of_two-widened-given {𝓁, _}
+power_of_two-widened = record { loop-index = λ now. length now.wide ≡ now.count; }
+
+abbrev pub power_of_two-wide_power {𝓁} : power_of_two-wide_power-given {𝓁, _}
+power_of_two-wide_power = record {
+  loop-index = λ now. (1 ≤ now.index) × (length now.table ≡ now.index) × (length now.doubled ≡ now.count)
+      × Rows now.table now.count;
+  loop-remaining = λ now. (length now.current ≡ length now.base.now) × (length now.spare ≡ length now.base.now)
+      × (now.remaining ≤ 8 * (now.power.now.end - now.power.now.start))
+      × (2 ^ (now.width - 1) ≤ length now.table)
+      × Rows now.table (length now.base.now);
+  loop-index-2 = λ now. (length now.current ≡ length now.base.now) × (length now.spare ≡ length now.base.now);
+  loop-started = λ now. (length now.current ≡ length now.base.now) × (length now.spare ≡ length now.base.now);
+}
+
+abbrev pub power_of_two-inverse {𝓁} : power_of_two-inverse-given {𝓁, _}
+power_of_two-inverse = record {
+  loop-exact = λ now. (length now.current ≡ now.count) × (length now.correction ≡ now.count)
+      × (length now.spare ≡ now.count);
+}
+
+abbrev pub power_of_two-combine_narrow {𝓁} : power_of_two-combine_narrow-given {𝓁, _}
+power_of_two-combine_narrow = record {
+  loop-index = λ now. (now.index ≤ length now.odd.now) × (length now.combined ≡ length now.odd.now + 1)
+      × (length now.factor ≡ 1);
+}
+
+abbrev pub power_of_two-combine {𝓁} : power_of_two-combine-given {𝓁, _}
+power_of_two-combine = record {
+  loop-index = λ now. length now.difference ≡ now.count;
+  loop-index-2 = λ now. length now.combined ≡ length now.odd.now + now.count;
+  loop-index-3 = λ now. (length now.combined ≡ length now.odd.now + now.count) × (length now.factor ≡ now.count);
+  loop-other = λ now. (length now.combined ≡ length now.odd.now + now.count) × (length now.factor ≡ now.count)
+      × (now.index < now.count) × (now.other ≤ length now.odd.now);
+  loop-carry = λ now. (length now.combined ≡ length now.odd.now + now.count) × (length now.factor ≡ now.count);
+}

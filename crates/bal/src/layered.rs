@@ -49,7 +49,7 @@ impl<S: StateReader> StateReader for Layered<'_, '_, S> {
     fn has_storage(&self, address: &Address) -> bool {
         if let Some(place) = self.list.place(address) {
             for slot in self.list.slots_of(&self.list.accounts[place]).iter() {
-                if before(slot.values.within(self.list.values.as_slice()), self.index).is_some_and(|value| !value.is_zero()) {
+                if before(self.list.values_of(slot), self.index).is_some_and(|value| !value.is_zero()) {
                     return true;
                 }
             }

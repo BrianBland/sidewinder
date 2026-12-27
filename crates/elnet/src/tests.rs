@@ -460,6 +460,8 @@ fn range_completes_with_silent_and_incomplete_peers() {
     run_until_done(&mut client, &mut servers, &mut seen);
     assert_blocks_match(&seen.blocks);
     let stats = client.sched_stats().unwrap();
+    assert_eq!(stats.lost, 0);
+    assert_eq!(client.stats().lost, 0);
     assert!(stats.timeouts[0] + stats.timeouts[1] > 0);
     assert!(stats.empty[0] + stats.empty[1] > 0);
     assert!(seen.faults.len() == 0);
@@ -779,6 +781,7 @@ fn a_vote_counts_address_ranges_and_not_peers() {
     run_until_done(&mut client, &mut servers, &mut seen);
     assert_blocks_match(&seen.blocks);
     assert!(client.stats().ready == 5);
+    assert_eq!(client.stats().lost, 0);
 }
 
 #[test]
@@ -939,6 +942,7 @@ fn fetch_from(remotes: &[Remote], settings: SchedConfig, until: u64) -> Fetched 
         now += 10;
     }
     fetched.stats = scheduler.stats();
+    assert_eq!(fetched.stats.lost, 0);
     fetched
 }
 
@@ -1032,7 +1036,8 @@ fn headers_that_a_slow_peer_holds_are_asked_of_another() {
             }
             if spine.is_done() && whole_at == 0 {
                 whole_at = now;
-                assert_eq!(spine.floor_parent(), parent_of(0));
+                assert_eq!(spine.floor_parent(), Some(parent_of(0)));
+                assert_eq!(spine.faults(), 0);
             }
             now += 10;
         }

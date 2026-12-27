@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "record",
+    unproved_tests = ["tests", "vectors"],
     deps = ["@rattle//library/std", "//crates/keccak", "//crates/page", "//crates/rlp", "//crates/u256"],
 )
 
@@ -9,4 +10,5 @@ rattle_test(
     name = "record_test",
     size = "small",
     crate = ":record",
+    proved = False,
 )

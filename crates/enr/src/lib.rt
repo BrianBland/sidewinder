@@ -445,13 +445,17 @@ fn put_signed(signature: &[u8; 64], content: &[u8], out: &mut Vec<u8>) -> Result
 pub fn sign_record<'a>(secret: &[u8; 32], sequence: u64, pairs: &[Pair<'a>], out: &mut Vec<u8>) -> Result<(), Error>
 panics_only_if { ⊤ }
 {
-    let public_key = match secp256k1::public_key(secret) {
+    sign_record_by::<Native>(secret, sequence, pairs, out)
+}
+
+pub fn sign_record_by<'a, K: KeyOps>(secret: &[u8; 32], sequence: u64, pairs: &[Pair<'a>], out: &mut Vec<u8>) -> Result<(), Error> {
+    let public_key = match K::public_key(secret) {
         Some(key) => key,
         None => return Err(Error::InvalidSecret),
     };
     let content = content_for(&public_key, sequence, pairs)?;
     let hash = content_hash(content.as_slice());
-    let (signature, _) = match secp256k1::sign_recoverable(secret, &hash) {
+    let (signature, _) = match K::sign_recoverable(secret, &hash) {
         Some(signed) => signed,
         None => return Err(Error::InvalidSecret),
     };

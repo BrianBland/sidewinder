@@ -3,7 +3,7 @@
 use crate::free::FreeMap;
 use crate::number::{MOST_SLOTS, in_base, own_slot, slot_of};
 use crate::record::Body;
-use crate::table::fix_at;
+use crate::table::{FIX, fix_at};
 
 pub fn clear(table: &mut [u32], page: u32, order: u32) -> bool {
     if order > 32 {
@@ -44,7 +44,10 @@ pub fn apply(table: &mut [u32], body: &Body, slots: u64, gone: &mut Vec<u32>) ->
         }
         let mut step = 0u32;
         while step < count {
-            let at = (page + step) as usize;
+            let at = (page as usize).wrapping_add(step as usize);
+            if at >= table.len() {
+                return false;
+            }
             let old = table[at];
             if own_slot(old) != 0 {
                 gone.push(old);
@@ -71,6 +74,9 @@ pub fn apply(table: &mut [u32], body: &Body, slots: u64, gone: &mut Vec<u32>) ->
 }
 
 pub fn fix(table: &mut [u32], fixes: &[u8], count: usize) -> bool {
+    if fixes.len() / FIX < count {
+        return false;
+    }
     let mut index = 0usize;
     while index < count {
         let (page, word) = fix_at(fixes, index);

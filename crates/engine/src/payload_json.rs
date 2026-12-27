@@ -118,7 +118,7 @@ pub fn decode_execution_payload(value: Value, version: Version, ssz: &mut Vec<u8
         ssz.truncate(start);
         return Err(error);
     }
-    match Payload::decode(version, &ssz[start..]) {
+    match Payload::decode(version, ssz.get(start..).unwrap_or(&[])) {
         Ok(_) => Ok(()),
         Err(error) => {
             ssz.truncate(start);

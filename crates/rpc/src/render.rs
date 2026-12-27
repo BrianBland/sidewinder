@@ -21,7 +21,7 @@ pub fn timestamp_millis(timestamp: u64, transactions: &[&[u8]]) -> Option<u64> {
     if !tx.is_deposit() || tx.to != Some(chainspec::BASE_TIME) {
         return None;
     }
-    match chainspec::decode_base_time_calldata(tx.input()) {
+    match chainspec::decode_base_time_calldata(part_of(tx.raw, &tx.input)) {
         Ok(part) => Some(timestamp.saturating_mul(1000).saturating_add(part as u64)),
         Err(_) => None,
     }
@@ -109,50 +109,36 @@ pub fn op_receipt_facts(info: &l1fee::L1BlockInfo, raw: &[u8], fork: chainspec::
     )
 }
 
-fn write_l1_fee_scalar(writer: &mut Writer, scalar: u64) {
+pub(crate) fn write_l1_fee_scalar(writer: &mut Writer, scalar: u64) {
     let whole = scalar / 1_000_000;
     let frac = scalar % 1_000_000;
     let mut text = [0u8; 32];
-    let mut len: usize = 0;
-    let mut digits = [0u8; 20];
-    let mut count: usize = 0;
+    let mut first: usize = 20;
     let mut rest = whole;
-    loop {
-        digits[count] = b'0' + (rest % 10) as u8;
-        count += 1;
+    while first > 0 {
+        first -= 1;
+        text[first] = b'0' + (rest % 10) as u8;
         rest = rest / 10;
         if rest == 0 {
             break;
         }
     }
-    while count > 0 {
-        count -= 1;
-        text[len] = digits[count];
-        len += 1;
-    }
+    let mut len: usize = 20;
     if frac != 0 {
-        text[len] = b'.';
-        len += 1;
-        let mut frac_digits = [b'0'; 6];
+        text[20] = b'.';
         let mut rem = frac;
-        let mut pos: usize = 6;
-        while pos > 0 {
+        let mut pos: usize = 27;
+        while pos > 21 {
             pos -= 1;
-            frac_digits[pos] = b'0' + (rem % 10) as u8;
+            text[pos] = b'0' + (rem % 10) as u8;
             rem = rem / 10;
         }
-        let mut end: usize = 6;
-        while end > 0 && frac_digits[end - 1] == b'0' {
-            end -= 1;
-        }
-        let mut index: usize = 0;
-        while index < end {
-            text[len] = frac_digits[index];
-            len += 1;
-            index += 1;
+        len = 27;
+        while len > 21 && text[len - 1] == b'0' {
+            len -= 1;
         }
     }
-    writer.string(&text[0..len]);
+    writer.string(&text[first..len]);
 }
 
 pub enum Body<'a> {
@@ -315,28 +301,42 @@ pub fn write_header_fields(writer: &mut Writer, header: &Header, hash: &[u8; 32]
     }
 }
 
+fn part_of<'a>(raw: &'a [u8], span: &types::Span) -> &'a [u8] {
+    match span.offset.checked_add(span.len) {
+        Some(end) => raw.get(span.offset..end).unwrap_or_default(),
+        None => &[],
+    }
+}
+
+fn listed_entry<'a>(entry: &rlp::Rlp<'a>) -> Option<([u8; 20], rlp::ListCursor<'a>)> {
+    let mut fields = entry.items().ok()?;
+    let address = fields.next()?.ok()?.as_address().ok()?;
+    let keys = fields.next()?.ok()?.items().ok()?;
+    Some((address, keys))
+}
+
 fn write_access_list(writer: &mut Writer, tx: &Transaction) {
     writer.key(b"accessList");
     writer.begin_array();
-    let mut cursor = tx.access_list();
-    loop {
-        match cursor.next() {
-            Some(entry) => {
-                writer.begin_object();
-                field_hex(writer, b"address", entry.address.as_slice());
-                writer.key(b"storageKeys");
-                writer.begin_array();
-                let mut index: usize = 0;
-                while index < entry.storage_key_count() {
-                    let key = entry.storage_key(index);
-                    writer.hex_bytes(key.as_slice());
-                    index += 1;
-                }
-                writer.end_array();
-                writer.end_object();
-            }
-            None => break,
+    let listed = part_of(tx.raw, &tx.access_list);
+    let mut at: usize = 0;
+    while at < listed.len() {
+        let Ok((entry, end)) = rlp::decode_prefix(listed, at) else { break };
+        let Some((address, mut keys)) = listed_entry(&entry) else { break };
+        if end <= at {
+            break;
         }
+        at = end;
+        writer.begin_object();
+        field_hex(writer, b"address", address.as_slice());
+        writer.key(b"storageKeys");
+        writer.begin_array();
+        while let Some(Ok(key)) = keys.next() {
+            let Ok(key) = key.as_hash() else { break };
+            writer.hex_bytes(key.as_slice());
+        }
+        writer.end_array();
+        writer.end_object();
     }
     writer.end_array();
 }
@@ -344,6 +344,10 @@ fn write_access_list(writer: &mut Writer, tx: &Transaction) {
 fn write_authorization_list(writer: &mut Writer, tx: &Transaction) {
     writer.key(b"authorizationList");
     writer.begin_array();
+    if tx.authorization_list.offset.checked_add(tx.authorization_list.len).is_none() {
+        writer.end_array();
+        return;
+    }
     let mut cursor = tx.authorizations();
     loop {
         match cursor.next() {
@@ -422,7 +426,7 @@ fn write_deposit(writer: &mut Writer, tx: &Transaction, hash: &[u8; 32], placeme
         writer.key(b"isSystemTx");
         writer.boolean(true);
     }
-    field_hex(writer, b"input", tx.input());
+    field_hex(writer, b"input", part_of(tx.raw, &tx.input));
     field_hex(writer, b"hash", hash.as_slice());
     field_u64(writer, b"r", 0);
     field_u64(writer, b"s", 0);
@@ -499,7 +503,7 @@ pub fn write_transaction_named(
     if tx.tx_type == TxType::Eip7702 {
         write_authorization_list(writer, &tx);
     }
-    field_hex(writer, b"input", tx.input());
+    field_hex(writer, b"input", part_of(tx.raw, &tx.input));
     field_word(writer, b"r", U256::from_be_bytes(&signature.r));
     field_word(writer, b"s", U256::from_be_bytes(&signature.s));
     if tx.tx_type == TxType::Legacy {
@@ -570,8 +574,9 @@ pub fn write_log_with_removed(writer: &mut Writer, log: &evm::Log, placement: &P
     field_hex(writer, b"address", log.address.as_slice());
     writer.key(b"topics");
     writer.begin_array();
+    let count = if log.topic_count < log.topics.len() { log.topic_count } else { log.topics.len() };
     let mut topic: usize = 0;
-    while topic < log.topic_count {
+    while topic < count {
         writer.hex_bytes(log.topics[topic].as_slice());
         topic += 1;
     }
@@ -601,7 +606,7 @@ pub fn write_receipt(writer: &mut Writer, facts: &ReceiptFacts, placement: &Plac
     writer.begin_array();
     let mut index: usize = 0;
     while index < facts.logs.len() {
-        write_log(writer, &facts.logs[index], placement, &facts.transaction_hash, facts.first_log_index + index as u64);
+        write_log(writer, &facts.logs[index], placement, &facts.transaction_hash, facts.first_log_index.wrapping_add(index as u64));
         index += 1;
     }
     writer.end_array();
@@ -675,17 +680,17 @@ fn list_header_len(payload: usize) -> usize {
     let mut bytes: usize = 0;
     let mut rest = payload;
     while rest > 0 {
-        bytes += 1;
+        bytes = bytes.wrapping_add(1);
         rest >>= 8;
     }
-    1 + bytes
+    bytes.wrapping_add(1)
 }
 
 fn string_len(len: usize, first: u8) -> usize {
     if len == 1 && first < 0x80 {
         return 1;
     }
-    list_header_len(len) + len
+    list_header_len(len).wrapping_add(len)
 }
 
 pub fn block_size(header: &[u8], transactions: &[&[u8]], withdrawals: usize) -> u64 {
@@ -694,14 +699,14 @@ pub fn block_size(header: &[u8], transactions: &[&[u8]], withdrawals: usize) -> 
     while index < transactions.len() {
         let raw = transactions[index];
         if raw.len() > 0 && raw[0] >= 0xc0 {
-            body += raw.len();
+            body = body.wrapping_add(raw.len());
         } else if raw.len() > 0 {
-            body += string_len(raw.len(), raw[0]);
+            body = body.wrapping_add(string_len(raw.len(), raw[0]));
         } else {
-            body += 1;
+            body = body.wrapping_add(1);
         }
         index += 1;
     }
-    let payload = header.len() + list_header_len(body) + body + 1 + withdrawals;
-    (list_header_len(payload) + payload) as u64
+    let payload = header.len().wrapping_add(list_header_len(body)).wrapping_add(body).wrapping_add(1).wrapping_add(withdrawals);
+    list_header_len(payload).wrapping_add(payload) as u64
 }

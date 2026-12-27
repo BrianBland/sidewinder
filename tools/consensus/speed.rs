@@ -406,9 +406,11 @@ fn block_speed(path: Option<&str>) -> Result<(), String> {
     let (parsed, _) = statetransition::views::parse_signed(&forms, &bytes).map_err(|fault| format!("block: {}", fault.reason))?;
     let rules = Rules::new(&config, &forms, GENESIS);
     let mut chain = PlainChain::new();
-    chain.add(PlainBlock::new(parsed.parent_root, [0xffu8; 32], parsed.slot.saturating_sub(1), Status::Imported));
+    let parent_slot = parsed.slot.saturating_sub(1) / SLOTS * SLOTS;
+    chain.add(PlainBlock::new(parsed.parent_root, [0xffu8; 32], parent_slot, Status::Imported));
     chain.head = parsed.parent_root;
     chain.finalized_root = parsed.parent_root;
+    chain.finalized_epoch = parent_slot / SLOTS;
     let key = g1_to_affine(&g1_mul_u64(&g1_from_affine(&G1_GENERATOR), 9));
     let count = parsed.proposer_index as usize + 1;
     let added: Vec<(u32, G1Affine)> = vec![(parsed.proposer_index as u32, key)];

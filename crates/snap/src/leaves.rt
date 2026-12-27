@@ -60,12 +60,47 @@ impl Leaves {
         self.ends.push(self.bytes.len() as u32);
     }
 
+    pub fn formed(&self) -> bool
+        ensures sound { result ≡ true → specs.Formed self.now × (length self.now.keys < 2 ^ 32) }
+    {
+        if self.ends.len() != self.keys.len() || self.keys.len() as u64 >= 1u64 << 32 {
+            return false;
+        }
+        let mut from: usize = 0;
+        let mut index: usize = 0;
+        while index < self.ends.len() {
+            let end = self.ends[index] as usize;
+            if end < from {
+                return false;
+            }
+            from = end;
+            index += 1;
+        }
+        from == self.bytes.len()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&[u8]> {
+        let start = if index == 0 {
+            0
+        } else {
+            match self.ends.get(index - 1) {
+                Some(end) => *end as usize,
+                None => return None,
+            }
+        };
+        match self.ends.get(index) {
+            Some(end) => self.bytes.get(start..*end as usize),
+            None => None,
+        }
+    }
+
     pub fn truncate(&mut self, count: usize)
         ensures {
             specs.Formed self.old
                 → specs.Formed self.new × (self.new.keys ≡ take count self.old.keys) × (specs.values self.new ≡ take count (specs.values self.old))
         }
         total_if { specs.Formed self.old }
+        panics_only_if { ¬ (specs.Formed self.old) }
     {
         if count < self.keys.len() {
             let end = if count == 0 { 0 } else { self.ends[count - 1] as usize };
@@ -81,6 +116,7 @@ impl Leaves {
                 → specs.Formed self.new × (self.new.keys ≡ self.old.keys ++ other.now.keys) × (specs.values self.new ≡ specs.values self.old ++ specs.values other.now)
         }
         total_if { specs.Formed other.now }
+        panics_only_if { ¬ (specs.Formed other.now) }
     {
         let mut index: usize = 0;
         while index < other.len() {

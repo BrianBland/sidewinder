@@ -1092,6 +1092,48 @@ fn a_read_outside_the_tables_is_counted_and_answered() {
 }
 
 #[test]
+fn a_forgotten_block_takes_what_stands_on_it_and_its_votes_but_never_what_the_choice_needs() {
+    let mut run = Run::new(&plain());
+    run.world.fixed = even(32);
+    let anchor = run.anchor;
+    go(&mut run, 1, 0);
+    let a1 = child(&anchor, 1, 1);
+    let b1 = child(&anchor, 1, 2);
+    assert_eq!((add(&mut run, &a1), add(&mut run, &b1)), (None, None));
+    go(&mut run, 2, 0);
+    let a2 = child(&a1, 2, 3);
+    let b2 = child(&b1, 2, 4);
+    assert_eq!((add(&mut run, &a2), add(&mut run, &b2)), (None, None));
+    go(&mut run, 3, 0);
+    let b3 = child(&b2, 3, 5);
+    let c3 = child(&b1, 3, 6);
+    assert_eq!((add(&mut run, &b3), add(&mut run, &c3)), (None, None));
+    let (vote, attesters) = ballot(&run, &a2, 2);
+    assert_eq!(done(&mut run, Step::Attest(vote, attesters, false)), None);
+    go(&mut run, 4, 0);
+    let (vote, attesters) = ballot(&run, &b3, 3);
+    assert_eq!(done(&mut run, Step::Attest(vote, attesters, false)), None);
+    go(&mut run, 5, 0);
+    let (vote, attesters) = ballot(&run, &b3, 4);
+    assert_eq!(done(&mut run, Step::Attest(vote, attesters, false)), None);
+    assert_eq!(run.store.head(&mut run.world).map(|head| head.root), Ok(b3.root));
+    assert_eq!(run.store.forget(&[b3.root, b1.root, anchor.root, root_of(70, 70)]), Vec::<Root>::new());
+    assert_eq!(run.store.blocks(), 7);
+    assert_eq!(run.store.forget(&[a1.root]), vec![a1.root, a2.root]);
+    assert_eq!((run.store.blocks(), run.store.knows(&a1.root), run.store.knows(&a2.root), run.store.knows(&c3.root)), (5, false, false, true));
+    assert_eq!(run.store.head(&mut run.world).map(|head| head.root), Ok(b3.root));
+    assert_eq!(run.store.forget(&[c3.root, a2.root]), vec![c3.root]);
+    assert_eq!(run.store.on_block(&child(&a1, 4, 7), &mut run.world), Err(Refusal::UnknownParent));
+    let (vote, attesters) = ballot(&run, &a2, 4);
+    assert_eq!(run.store.on_attestation(&vote, &attesters, false), Err(Refusal::UnknownBlock));
+    assert_eq!(run.store.on_block(&a1, &mut run.world), Ok(true));
+    assert_eq!(run.store.on_block(&a2, &mut run.world), Ok(true));
+    assert_eq!(run.store.on_attestation(&vote, &attesters, false), Ok(()));
+    assert_eq!((run.store.blocks(), run.store.head(&mut run.world).map(|head| head.root)), (6, Ok(b3.root)));
+    assert_eq!(run.store.faults(), 0);
+}
+
+#[test]
 fn a_full_tree_is_a_refusal_that_may_pass() {
     assert!(Refusal::TooManyBlocks.may_come_later());
     assert!(!Refusal::Broken.may_come_later());

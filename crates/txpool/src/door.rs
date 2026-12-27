@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use evm::Address;
 use evm::B256;
-use keyed::HashMap;
-use keyed::HashSet;
+use keyed::lawful::HashMap;
+use keyed::lawful::HashSet;
 
 use crate::law::Law;
 use crate::packed::Packed;
@@ -181,10 +181,15 @@ pub(crate) fn hash_of(raw: &[u8]) -> Option<B256> {
     if raw.get(list.payload_offset).is_none_or(|byte| *byte < 0xc0) || inner.end() > raw.len() {
         return None;
     }
-    let mut plain: Vec<u8> = Vec::with_capacity(1 + inner.end() - list.payload_offset);
+    let body = raw.get(list.payload_offset..inner.end())?;
+    let mut plain: Vec<u8> = Vec::with_capacity(body.len().saturating_add(1));
     plain.push(BLOB);
-    plain.extend_from_slice(&raw[list.payload_offset..inner.end()]);
+    plain.extend_from_slice(body);
     Some(types::tx_hash(plain.as_slice()))
+}
+
+fn weight(arrival: &Arrival) -> usize {
+    arrival.raw.len().saturating_add(arrival.cells.as_ref().map_or(0, |cells| cells.cells.len()))
 }
 
 impl Queue {
@@ -193,12 +198,12 @@ impl Queue {
     }
 
     fn push(&self, arrival: Arrival, hash: Option<B256>) -> bool {
-        let size = arrival.raw.len() + arrival.cells.as_ref().map_or(0, |cells| cells.cells.len());
+        let size = weight(&arrival);
         let mut inbox = held(&self.inbox);
-        if inbox.waiting.len() >= MOST_WAITING || inbox.bytes + size > MOST_WAITING_BYTES {
+        if inbox.waiting.len() >= MOST_WAITING || inbox.bytes.saturating_add(size) > MOST_WAITING_BYTES {
             return false;
         }
-        inbox.bytes += size;
+        inbox.bytes = inbox.bytes.saturating_add(size);
         inbox.waiting.push_back((arrival, hash));
         drop(inbox);
         self.bell.notify_one();
@@ -213,10 +218,11 @@ impl Queue {
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
-        let count = inbox.waiting.len().min(most);
-        let taken: Vec<(Arrival, Option<B256>)> = inbox.waiting.drain(..count).collect();
-        for (arrival, _) in taken.iter() {
-            inbox.bytes -= arrival.raw.len() + arrival.cells.as_ref().map_or(0, |cells| cells.cells.len());
+        let mut taken: Vec<(Arrival, Option<B256>)> = Vec::with_capacity(inbox.waiting.len().min(most));
+        while taken.len() < most {
+            let Some(next) = inbox.waiting.pop_front() else { break };
+            inbox.bytes = inbox.bytes.saturating_sub(weight(&next.0));
+            taken.push(next);
         }
         taken
     }
@@ -260,18 +266,18 @@ impl Door {
         if !self.follows() {
             return 0;
         }
-        let mut taken = 0;
+        let mut taken: usize = 0;
         for arrival in arrivals {
             let hash = hash_of(arrival.raw.as_slice());
             if let Some(hash) = hash {
-                if !self.wanted(&[hash])[0] || !held(&self.inner.memory).coming.insert(hash) {
-                    taken += 1;
+                if self.wanted(&[hash]).first() != Some(&true) || !held(&self.inner.memory).coming.insert(hash) {
+                    taken = taken.wrapping_add(1);
                     continue;
                 }
             }
             let queue = if arrival.raw.first() == Some(&BLOB) { &self.inner.blobs } else { &self.inner.plain };
             if queue.push(arrival, hash) {
-                taken += 1;
+                taken = taken.wrapping_add(1);
             } else if let Some(hash) = hash {
                 held(&self.inner.memory).coming.remove(&hash);
             }
@@ -309,7 +315,7 @@ impl Door {
             return None;
         }
         let found = sidecar.columns & mask;
-        let mut out: Vec<u8> = Vec::with_capacity(sidecar.count() * found.count_ones() as usize * kzg::cells::BYTES_PER_CELL);
+        let mut out: Vec<u8> = Vec::with_capacity(sidecar.count().saturating_mul(found.count_ones() as usize).saturating_mul(kzg::cells::BYTES_PER_CELL));
         for index in 0..sidecar.count() {
             for column in 0..kzg::cells::COLUMNS {
                 if found >> column & 1 == 1 {
@@ -407,11 +413,11 @@ impl Door {
     }
 
     pub fn status(&self) -> Status {
-        let mut status = Status { waiting: (self.inner.plain.len() + self.inner.blobs.len()) as u64, ..Status::default() };
+        let mut status = Status { waiting: self.inner.plain.len().wrapping_add(self.inner.blobs.len()) as u64, ..Status::default() };
         {
             let pool = held(&self.inner.pool);
             let (_, bytes, blob_txs, blob_bytes) = pool.size();
-            pool.each(|_, ready| if ready { status.pending += 1 } else { status.queued += 1 });
+            pool.each(|_, ready| if ready { status.pending = status.pending.wrapping_add(1) } else { status.queued = status.queued.wrapping_add(1) });
             (status.bytes, status.blob_txs, status.blob_bytes) = (bytes as u64, blob_txs as u64, blob_bytes as u64);
         }
         let (blobs, resting) = held(&self.inner.shelf).sizes();

@@ -11,6 +11,9 @@ pub const CUSTODY_REQUIREMENT: u64 = 4;
 const PREFIX_BITS: u32 = 6;
 
 pub fn shuffled_index(index: u64, count: u64, seed: &[u8; 32], rounds: u8) -> u64 {
+    if index >= count {
+        return index;
+    }
     let mut at = index;
     let mut pivot_input = [0u8; 33];
     let mut source_input = [0u8; 37];
@@ -24,7 +27,7 @@ pub fn shuffled_index(index: u64, count: u64, seed: &[u8; 32], rounds: u8) -> u6
     while round < rounds {
         pivot_input[32] = round;
         let pivot = number(&hash_bytes(pivot_input.as_slice())[0..8]) % count;
-        let flip = (pivot + count - at) % count;
+        let flip = if pivot >= at { pivot - at } else { pivot.wrapping_add(count.wrapping_sub(at)) };
         let position = if at > flip { at } else { flip };
         source_input[32] = round;
         let window = ((position / 256) as u32).to_le_bytes();
@@ -45,13 +48,13 @@ pub fn shuffled_index(index: u64, count: u64, seed: &[u8; 32], rounds: u8) -> u6
 pub fn subscribed_subnets(node_id: &[u8; 32], epoch: u64) -> [u64; SUBNETS_PER_NODE] {
     let prefix = (node_id[0] >> (8 - PREFIX_BITS)) as u64;
     let offset = node_id[31] as u64;
-    let period = (epoch + offset) / EPOCHS_PER_SUBSCRIPTION;
+    let period = epoch.saturating_add(offset) / EPOCHS_PER_SUBSCRIPTION;
     let seed = hash_bytes(period.to_le_bytes().as_slice());
     let first = shuffled_index(prefix, 1 << PREFIX_BITS, &seed, SHUFFLE_ROUNDS);
     let mut out = [0u64; SUBNETS_PER_NODE];
     let mut index: usize = 0;
     while index < SUBNETS_PER_NODE {
-        out[index] = (first + index as u64) % ATTESTATION_SUBNETS;
+        out[index] = first.wrapping_add(index as u64) % ATTESTATION_SUBNETS;
         index += 1;
     }
     out

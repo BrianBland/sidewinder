@@ -144,7 +144,7 @@ fn memoized_results_match_fresh_computation_and_respect_the_gas_limit() {
     assert!(crate::memo::hits() > hits);
     assert!(again.status == PrecompileStatus::Success && again.gas_used == fresh.gas_used && again.output == fresh.output);
     let starved = set.run_index(0x11, input.as_slice(), fresh.gas_used - 1);
-    let direct = set.compute(0x11, input.as_slice(), fresh.gas_used - 1);
+    let direct = set.compute::<crate::Native>(0x11, input.as_slice(), fresh.gas_used - 1);
     assert!(starved.status != PrecompileStatus::Success);
     assert!(starved.status == direct.status && starved.gas_used == direct.gas_used && starved.output == direct.output);
     let mut other = input.clone();
@@ -205,4 +205,73 @@ fn too_little_gas_is_told_from_a_wrong_input() {
     assert!(azul.run_index(5, long.as_slice(), price).status == PrecompileStatus::Failure);
     long[2] = 1;
     assert!(set.run_index(5, long.as_slice(), 1 << 60).status == PrecompileStatus::OutOfGas);
+}
+
+#[test]
+fn word_price_of_the_longest_input_saturates() {
+    assert_eq!(crate::word_priced(15, 3, 64), 21);
+    assert_eq!(crate::word_priced(600, 120, usize::MAX), u64::MAX);
+}
+
+struct Overlong;
+
+impl crate::Foreign for Overlong {
+    fn ecrecover(_input: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn bn254_add_gas() -> u64 {
+        0
+    }
+
+    fn bn254_mul_gas() -> u64 {
+        0
+    }
+
+    fn bn254_pairing_gas(_input_len: usize) -> u64 {
+        0
+    }
+
+    fn bn254_pairing_len_allowed(_rules: bn254::Rules, _input_len: usize) -> bool {
+        false
+    }
+
+    fn bn254_add(_input: &[u8]) -> Option<[u8; 64]> {
+        None
+    }
+
+    fn bn254_mul(_input: &[u8]) -> Option<[u8; 64]> {
+        None
+    }
+
+    fn bn254_pairing(_input: &[u8], _rules: bn254::Rules) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn kzg(_input: &[u8], _gas_limit: u64) -> Option<(u64, [u8; 64])> {
+        None
+    }
+
+    fn p256_gas(_pricing: p256::Pricing) -> u64 {
+        0
+    }
+
+    fn p256(_input: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn bls(_address: u8, _input: &[u8], _gas_limit: u64, _limits: &bls12_381::InputLimits, _output: &mut [u8; 256]) -> Option<(u64, usize)> {
+        Some((1, 257))
+    }
+
+    fn bls_declared_gas(_address: u8, _input_len: usize) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn a_curve_that_claims_more_output_than_fits_fails_the_call() {
+    let set = BasePrecompiles::new(Fork::Isthmus);
+    let result = set.compute::<Overlong>(0x0b, &[], 100);
+    assert!(result.status == PrecompileStatus::Failure && result.output.is_empty());
 }

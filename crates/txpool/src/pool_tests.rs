@@ -142,7 +142,7 @@ fn the_best_head_follows_the_base_fee() {
     let order = |pool: &mut Pool| -> Vec<u8> {
         let mut seen = Vec::new();
         while let Some(pick) = pool.best() {
-            seen.push(pool.tx(pick.entry).hash[0]);
+            seen.push(pool.tx(pick.entry).unwrap().hash[0]);
             pool.take(pick.sender);
         }
         pool.rewind();

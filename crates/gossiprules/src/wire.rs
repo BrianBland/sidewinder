@@ -1,3 +1,5 @@
+use beacon::schema::Span;
+
 pub const DATA_BYTES: usize = 128;
 pub const SIGNATURE_BYTES: usize = 96;
 pub const KEY_BYTES: usize = 48;
@@ -11,36 +13,48 @@ pub const SIGNED_BLS_CHANGE_BYTES: usize = 172;
 pub const CELL_BYTES: usize = 2048;
 pub const MAX_BIT_WORDS: usize = 32;
 
-pub fn number(bytes: &[u8], at: usize) -> u64 {
-    let mut value: u64 = 0;
-    let mut index: usize = 8;
-    while index > 0 {
-        index -= 1;
-        value = (value << 8) | (bytes[at + index] as u64);
+pub fn taken<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    match bytes.get(at..) {
+        Some(rest) => match rest.first_chunk::<N>() {
+            Some(found) => *found,
+            None => [0u8; N],
+        },
+        None => [0u8; N],
     }
-    value
+}
+
+pub fn part<'a>(parts: &[&'a [u8]], index: usize) -> &'a [u8] {
+    match parts.get(index) {
+        Some(found) => found,
+        None => &[],
+    }
+}
+
+pub fn span(parts: &[Span], index: usize) -> Span {
+    match parts.get(index) {
+        Some(found) => *found,
+        None => Span { start: 0, end: 0 },
+    }
+}
+
+pub fn number(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(taken::<8>(bytes, at))
 }
 
 pub fn offset(bytes: &[u8], at: usize) -> usize {
-    (bytes[at] as usize) | ((bytes[at + 1] as usize) << 8) | ((bytes[at + 2] as usize) << 16) | ((bytes[at + 3] as usize) << 24)
+    u32::from_le_bytes(taken::<4>(bytes, at)) as usize
 }
 
 pub fn root(bytes: &[u8], at: usize) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes[at..at + 32]);
-    out
+    taken::<32>(bytes, at)
 }
 
 pub fn signature(bytes: &[u8], at: usize) -> [u8; 96] {
-    let mut out = [0u8; 96];
-    out.copy_from_slice(&bytes[at..at + 96]);
-    out
+    taken::<96>(bytes, at)
 }
 
 pub fn key(bytes: &[u8], at: usize) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    out.copy_from_slice(&bytes[at..at + 48]);
-    out
+    taken::<48>(bytes, at)
 }
 
 #[derive(Clone, Copy)]
@@ -91,18 +105,22 @@ pub struct Bits {
 
 impl Bits {
     pub fn word_count(&self) -> usize {
-        ((self.len as usize) + 63) / 64
+        (self.len as usize).div_ceil(64)
     }
 
     pub fn get(&self, at: usize) -> bool {
-        at < self.len as usize && (self.words[at / 64] >> (at % 64)) & 1 == 1
+        at < self.len as usize
+            && match self.words.get(at / 64) {
+                Some(word) => (*word >> (at % 64)) & 1 == 1,
+                None => false,
+            }
     }
 
     pub fn count(&self) -> u32 {
         let mut total: u32 = 0;
         let mut at: usize = 0;
         while at < MAX_BIT_WORDS {
-            total += self.words[at].count_ones();
+            total = total.wrapping_add(self.words[at].count_ones());
             at += 1;
         }
         total
@@ -117,29 +135,29 @@ pub fn bitlist_len(bytes: &[u8]) -> Option<usize> {
     if last == 0 {
         return None;
     }
-    Some((bytes.len() - 1) * 8 + (7 - last.leading_zeros() as usize))
+    Some((bytes.len() - 1).saturating_mul(8).saturating_add(7usize.saturating_sub(last.leading_zeros() as usize)))
 }
 
 pub fn bits_of(bytes: &[u8], len: usize) -> Option<Bits> {
-    if len > MAX_BIT_WORDS * 64 || bytes.len() * 8 < len {
+    let whole = len / 8 + if len % 8 == 0 { 0 } else { 1 };
+    if len > MAX_BIT_WORDS * 64 || bytes.len() < whole {
         return None;
     }
     let mut words = [0u64; MAX_BIT_WORDS];
-    let whole = (len + 7) / 8;
     let mut at: usize = 0;
     while at < whole {
         words[at / 8] |= (bytes[at] as u64) << ((at % 8) * 8);
         at += 1;
     }
     if len % 64 != 0 {
-        let keep = (1u64 << (len % 64)) - 1;
+        let keep = u64::MAX >> (64 - len % 64);
         words[len / 64] &= keep;
     }
     Some(Bits { words: words, len: len as u32 })
 }
 
 pub fn bitvector(bytes: &[u8], len: usize) -> Option<Bits> {
-    if bytes.len() != (len + 7) / 8 {
+    if bytes.len() != len / 8 + if len % 8 == 0 { 0 } else { 1 } {
         return None;
     }
     if len % 8 != 0 && (bytes[bytes.len() - 1] >> (len % 8)) != 0 {
@@ -158,7 +176,7 @@ pub struct Attestation<'a> {
 }
 
 pub fn attestation(bytes: &[u8], committee_slots: usize, bit_limit: usize) -> Option<Attestation> {
-    let vector = (committee_slots + 7) / 8;
+    let vector = committee_slots / 8 + if committee_slots % 8 == 0 { 0 } else { 1 };
     let fixed = 4 + DATA_BYTES + SIGNATURE_BYTES + vector;
     if bytes.len() <= fixed || offset(bytes, 0) != fixed {
         return None;
@@ -228,7 +246,7 @@ pub struct SignedContribution<'a> {
 }
 
 pub fn signed_contribution(bytes: &[u8], subcommittee_size: usize) -> Option<SignedContribution> {
-    let vector = (subcommittee_size + 7) / 8;
+    let vector = subcommittee_size / 8 + if subcommittee_size % 8 == 0 { 0 } else { 1 };
     let contribution = 48 + vector + SIGNATURE_BYTES;
     let message = 8 + contribution + SIGNATURE_BYTES;
     if bytes.len() != message + SIGNATURE_BYTES {
@@ -313,7 +331,7 @@ impl<'a> Indexed<'a> {
     }
 
     pub fn index(&self, at: usize) -> u64 {
-        number(self.indices, at * 8)
+        number(self.indices, at.saturating_mul(8))
     }
 }
 
@@ -371,7 +389,7 @@ pub struct ColumnSidecar<'a> {
 }
 
 pub fn column_sidecar(bytes: &[u8], branch_depth: usize, most: usize) -> Option<ColumnSidecar> {
-    let fixed = 8 + 12 + SIGNED_HEADER_BYTES + 32 * branch_depth;
+    let fixed = branch_depth.saturating_mul(32).saturating_add(8 + 12 + SIGNED_HEADER_BYTES);
     if bytes.len() < fixed {
         return None;
     }
@@ -397,4 +415,78 @@ pub fn column_sidecar(bytes: &[u8], branch_depth: usize, most: usize) -> Option<
         header: signed_header(&bytes[20..228])?,
         branch: &bytes[228..fixed],
     })
+}
+
+pub struct PartialHeader<'a> {
+    pub bytes: &'a [u8],
+    pub commitments: &'a [u8],
+    pub header: Header<'a>,
+    pub branch: &'a [u8],
+}
+
+pub fn partial_header(bytes: &[u8], branch_depth: usize, most: usize) -> Option<PartialHeader> {
+    let fixed = branch_depth.saturating_mul(32).saturating_add(4 + SIGNED_HEADER_BYTES);
+    if bytes.len() < fixed || offset(bytes, 0) != fixed {
+        return None;
+    }
+    let commitments = bytes.get(fixed..)?;
+    if commitments.len() % KEY_BYTES != 0 || commitments.len() / KEY_BYTES > most {
+        return None;
+    }
+    Some(PartialHeader { bytes: bytes, commitments: commitments, header: signed_header(bytes.get(4..4 + SIGNED_HEADER_BYTES)?)?, branch: bytes.get(4 + SIGNED_HEADER_BYTES..fixed)? })
+}
+
+pub struct PartialSidecar<'a> {
+    pub bitmap: &'a [u8],
+    pub bit_count: usize,
+    pub present: usize,
+    pub cells: &'a [u8],
+    pub cells_at: usize,
+    pub proofs: &'a [u8],
+    pub proofs_at: usize,
+    pub header: Option<PartialHeader<'a>>,
+}
+
+pub fn ones(bytes: &[u8]) -> usize {
+    let mut count: usize = 0;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        count = count.saturating_add(bytes[at].count_ones() as usize);
+        at += 1;
+    }
+    count
+}
+
+pub fn bit_at(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at / 8) {
+        Some(byte) => (*byte >> (at % 8)) & 1 == 1,
+        None => false,
+    }
+}
+
+pub fn partial_sidecar(bytes: &[u8], with_header: bool, branch_depth: usize, most: usize) -> Option<PartialSidecar> {
+    let fixed: usize = if with_header { 16 } else { 12 };
+    if bytes.len() < fixed || offset(bytes, 0) != fixed {
+        return None;
+    }
+    let cells_at = offset(bytes, 4);
+    let proofs_at = offset(bytes, 8);
+    let end = if with_header { offset(bytes, 12) } else { bytes.len() };
+    let bitmap = bytes.get(fixed..cells_at)?;
+    let cells = bytes.get(cells_at..proofs_at)?;
+    let proofs = bytes.get(proofs_at..end)?;
+    let bit_count = bitlist_len(bitmap)?;
+    if bit_count > most || cells.len() % CELL_BYTES != 0 || proofs.len() % KEY_BYTES != 0 || cells.len() / CELL_BYTES > most || proofs.len() / KEY_BYTES > most {
+        return None;
+    }
+    let listed = bytes.get(end..)?;
+    let header = if listed.is_empty() {
+        None
+    } else {
+        if offset(listed, 0) != 4 {
+            return None;
+        }
+        Some(partial_header(listed.get(4..)?, branch_depth, most)?)
+    };
+    Some(PartialSidecar { bitmap: bitmap, bit_count: bit_count, present: ones(bitmap).saturating_sub(1), cells: cells, cells_at: cells_at, proofs: proofs, proofs_at: proofs_at, header: header })
 }

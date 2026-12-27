@@ -549,3 +549,38 @@ fn a_call_is_waiting_until_the_engine_takes_it_and_transactions_never_count() {
     assert!(inbox.next().is_some());
     assert!(!asked.waiting());
 }
+
+struct Short;
+
+impl Intake for Short {
+    fn admit(&self, _raws: &[&[u8]], _hashes: &[[u8; 32]], _known: &[Option<[u8; 20]>]) -> Vec<Admission> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_short_list_from_the_intake_and_a_part_out_of_range_are_refused_and_do_not_crash() {
+    use rpc::Desk;
+    let (ends, mut inbox, mut outbox) = link(Arc::new(|| {})).unwrap();
+    let mut desk = Front::new(ends, Short, 0);
+    let mut state = 31u64;
+    let first = hex_of(transaction(&mut state).as_slice());
+    let second = hex_of(transaction(&mut state).as_slice());
+    let body = format!(
+        "[{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"{}\"]}},{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_sendRawTransaction\",\"params\":[\"{}\"]}},{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_blockNumber\",\"params\":[]}}]",
+        first, second
+    );
+    assert!(matches!(desk.submit(5, policy().scope, body.as_bytes()), rpc::Submitted::Later));
+    let _ = desk.work();
+    assert!(desk.settle().is_none());
+    outbox.answer(5, 3, b"stray".to_vec());
+    let _ = desk.work();
+    assert!(desk.settle().is_none());
+    let mut ledger = Ledger::new();
+    answer_jobs(&mut inbox, &mut outbox, &mut ledger);
+    let _ = desk.work();
+    let (client, reply) = desk.settle().unwrap();
+    let text = joined(reply.as_slice());
+    let refused = text.windows(27).filter(|window| *window == b"transaction was not checked").count();
+    assert!(client == 5 && refused == 2 && ledger.calls == 1);
+}

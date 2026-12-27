@@ -158,7 +158,7 @@ fn keep_layer(notes: Receiver<Note>, fronts: Sender<Arc<Writes>>) {
                 if fronts.send(fresh).is_err() {
                     return;
                 }
-                back = Arc::try_unwrap(old).ok().expect("stride lens still in use");
+                back = Arc::try_unwrap(old).ok().or_stop("stride lens still in use");
                 for block in lag.drain(..) {
                     back.put(&block);
                 }
@@ -302,7 +302,7 @@ pub struct Aides<'a> {
 }
 
 fn aide<'scope>(scope: &'scope Scope<'scope, '_>, name: &str, work: impl FnOnce() + Send + 'scope) {
-    std::thread::Builder::new().name(name.to_string()).spawn_scoped(scope, work).expect("a thread beside the stride");
+    std::thread::Builder::new().name(name.to_string()).spawn_scoped(scope, work).or_stop("a thread beside the stride");
 }
 
 impl<'a> Aides<'a> {
@@ -351,7 +351,7 @@ impl<'a> Aides<'a> {
     pub fn turn(&self, front: Arc<Writes>, whole: Option<Sender<Writes>>) -> Arc<Writes> {
         drop(front);
         let _ = self.notes.send(Note::Turn(whole));
-        self.fronts.recv().expect("layer of a stride")
+        self.fronts.recv().or_stop("layer of a stride")
     }
 
     pub fn seal(&self, index: usize, receipts: PendingReceipts) {
@@ -401,7 +401,7 @@ impl<'a> Aides<'a> {
         if at + count < self.inputs.len() {
             self.draft(run, at + count, prepare);
         }
-        self.groups.recv().expect("plan of a stride").map(Some)
+        self.groups.recv().or_stop("plan of a stride").map(Some)
     }
 }
 

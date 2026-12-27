@@ -19,18 +19,22 @@ fn listed(text: &str) -> Mask {
         let (first, last) = part.split_once('-').unwrap_or((part, part));
         let (Ok(first), Ok(last)) = (first.parse::<usize>(), last.parse::<usize>()) else { continue };
         for cpu in first..=last.min(MASK_WORDS * 64 - 1) {
-            mask[cpu / 64] |= 1 << (cpu % 64);
+            if let Some(word) = mask.get_mut(cpu / 64) {
+                *word |= 1 << (cpu % 64);
+            }
         }
     }
     mask
 }
 
 fn holds(mask: &Mask, cpu: usize) -> bool {
-    cpu < MASK_WORDS * 64 && mask[cpu / 64] >> (cpu % 64) & 1 == 1
+    mask.get(cpu / 64).is_some_and(|word| word >> (cpu % 64) & 1 == 1)
 }
 
 fn without(all: &Mask, some: &Mask) -> Mask {
-    std::array::from_fn(|word| all[word] & !some[word])
+    let mut left = *all;
+    left.iter_mut().zip(some).for_each(|(left, taken)| *left &= !*taken);
+    left
 }
 
 fn count(mask: &Mask) -> usize {
@@ -137,7 +141,7 @@ impl Berth {
         let taken = berths.taken.load(Ordering::Relaxed);
         if taken != self.away_from {
             self.away_from = taken;
-            let _ = sysraw::thread::sched_setaffinity(0, &without(&berths.allowed, &berths.caches[taken]));
+            let _ = sysraw::thread::sched_setaffinity(0, &berths.caches.get(taken).map_or(berths.allowed, |cache| without(&berths.allowed, cache)));
         }
     }
 }

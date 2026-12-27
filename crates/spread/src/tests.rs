@@ -43,3 +43,20 @@ fn a_job_may_lend_what_it_changes() {
     assert_eq!(done.len(), 8);
     assert_eq!(cells, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
+
+#[test]
+fn the_caller_works_beside_the_threads_and_learns_how_many_run() {
+    let calls = AtomicUsize::new(0);
+    let jobs: Vec<u64> = (0..6).collect();
+    let work = |job: u64| -> u64 {
+        calls.fetch_add(1, Ordering::Relaxed);
+        job * 3
+    };
+    let (done, here) = crate::beside(jobs, &work, |count: usize| count + 40);
+    assert_eq!(here, 46);
+    assert_eq!(done, vec![Some(0), Some(3), Some(6), Some(9), Some(12), Some(15)]);
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    let (none, alone) = crate::beside(Vec::<u64>::new(), &work, |count: usize| count);
+    assert!(none.is_empty());
+    assert_eq!(alone, 0);
+}

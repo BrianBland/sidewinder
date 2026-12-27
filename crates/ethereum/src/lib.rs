@@ -8,6 +8,7 @@ mod fees;
 mod groups;
 mod header;
 mod listed;
+mod lock;
 mod opening;
 mod output;
 mod requests;

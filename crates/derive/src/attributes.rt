@@ -200,7 +200,6 @@ pub fn prepare_payload_attributes(
         ⊎ ((parent.now.l1_origin_number ≡ epoch.now.header.number)
            × (specs.nat_list_eq_dep parent.now.l1_origin_hash epoch.now.header.hash ≡ true)
            × (2 ^ 64 ≤ parent.now.sequence_number + 1))
-        ⊎ (2 ^ usize_bits ≤ 2 + length (specs.prepare_attributes_deposits_spec parent.now epoch.now))
     }
 {
     let header = &epoch.header;
@@ -241,7 +240,7 @@ pub fn prepare_payload_attributes(
         };
     }
     let calldata = encode_l1_info_calldata(cfg, schedule, &system_config, sequence_number, header, parent.timestamp, target_time);
-    let mut transactions: Vec<Vec<u8>> = Vec::with_capacity(2 + deposits.len());
+    let mut transactions: Vec<Vec<u8>> = Vec::with_capacity(deposits.len().saturating_add(2));
     transactions.push(l1_info_deposit_tx(cfg, calldata.as_slice(), &header.hash, sequence_number, target_time));
     if cfg.is_active(Fork::Denim, target_time) {
         match base_time_deposit_tx(cfg, target_number, target_millis) {

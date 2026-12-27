@@ -89,13 +89,7 @@ struct Gathered {
 impl Gathered {
     fn root(&self) -> [u8; 32] {
         let mut views: Vec<&[u8]> = Vec::with_capacity(self.ends.len());
-        let mut start: usize = 0;
-        let mut index: usize = 0;
-        while index < self.ends.len() {
-            views.push(&self.bytes[start..self.ends[index]]);
-            start = self.ends[index];
-            index += 1;
-        }
+        field::cut(self.bytes.as_slice(), self.ends.as_slice(), &mut views);
         types::ordered_trie_root(views.as_slice())
     }
 }
@@ -122,7 +116,7 @@ fn gather_transactions(value: Value) -> Result<Gathered, Error> {
 
 fn gather_withdrawals(value: Value) -> Result<Gathered, Error> {
     let list = elements(value)?;
-    let mut gathered = Gathered { bytes: Vec::with_capacity(list.len() * 48), ends: Vec::with_capacity(list.len()), empty: false };
+    let mut gathered = Gathered { bytes: Vec::with_capacity(list.raw().len() / 2), ends: Vec::with_capacity(list.len()), empty: false };
     let mut cursor = list.iter_array();
     loop {
         match cursor.next() {
@@ -137,19 +131,18 @@ fn gather_withdrawals(value: Value) -> Result<Gathered, Error> {
 }
 
 fn body_of(transactions: &Gathered, withdrawals: &Gathered) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(transactions.bytes.len() + transactions.ends.len() * 4 + withdrawals.bytes.len() + 32);
+    let mut out: Vec<u8> = Vec::with_capacity(transactions.bytes.len().saturating_add(transactions.ends.len().saturating_mul(4)).saturating_add(withdrawals.bytes.len()).saturating_add(32));
     let whole = rlp::begin_list(&mut out);
     let listed = rlp::begin_list(&mut out);
-    let mut start: usize = 0;
+    let mut raws: Vec<&[u8]> = Vec::with_capacity(transactions.ends.len());
+    field::cut(transactions.bytes.as_slice(), transactions.ends.as_slice(), &mut raws);
     let mut index: usize = 0;
-    while index < transactions.ends.len() {
-        let raw = &transactions.bytes[start..transactions.ends[index]];
-        if is_legacy(raw) {
-            out.extend_from_slice(raw);
+    while index < raws.len() {
+        if is_legacy(raws[index]) {
+            out.extend_from_slice(raws[index]);
         } else {
-            rlp::encode_bytes(&mut out, raw);
+            rlp::encode_bytes(&mut out, raws[index]);
         }
-        start = transactions.ends[index];
         index += 1;
     }
     rlp::end_list(&mut out, listed);
@@ -162,7 +155,7 @@ fn body_of(transactions: &Gathered, withdrawals: &Gathered) -> Vec<u8> {
 
 fn requests_hash(value: Value) -> Result<[u8; 32], Error> {
     let list = elements(value)?;
-    let mut digests: Vec<u8> = Vec::with_capacity(list.len() * 32);
+    let mut digests: Vec<u8> = Vec::with_capacity(list.raw().len() / 2);
     let mut request: Vec<u8> = Vec::new();
     let mut last: Option<u8> = None;
     let mut cursor = list.iter_array();
@@ -321,7 +314,7 @@ fn decode_attributes(value: Value, era: Era) -> Result<EthereumAttributes, Error
 }
 
 pub fn ethereum_payload_id(parent: &[u8; 32], attributes: &EthereumAttributes, version: u8) -> [u8; 8] {
-    let mut listed: Vec<u8> = Vec::with_capacity(attributes.withdrawals.len() * 48);
+    let mut listed: Vec<u8> = Vec::with_capacity(attributes.withdrawals.len().saturating_mul(48));
     let mut index: usize = 0;
     while index < attributes.withdrawals.len() {
         put_withdrawal(&mut listed, &attributes.withdrawals[index]);

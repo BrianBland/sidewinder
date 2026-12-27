@@ -110,7 +110,8 @@ pub fn check(wants: &Wants) -> Result<Plan, String> {
     if arena < least {
         let mut order: Vec<&(&str, u64, &str)> = others.iter().filter(|part| part.2.starts_with("--")).collect();
         order.sort_by_key(|part| std::cmp::Reverse(part.1));
-        return Err(format!("the node may need {} MB of memory and this machine gives it {} MB ({}): lower {} or {}", spent.saturating_add(least) / MB, have / MB, list.join(" "), order[0].2, order[1].2));
+        let flags: Vec<&str> = order.iter().take(2).map(|part| part.2).collect();
+        return Err(format!("the node may need {} MB of memory and this machine gives it {} MB ({}): lower {}", spent.saturating_add(least) / MB, have / MB, list.join(" "), flags.join(" or ")));
     }
     Ok(Plan { line: format!("I\tmemory_mb\t{}\ttotal={}\tmachine={}", list.join("\t"), (spent + arena) / MB, have / MB), arena, idle })
 }

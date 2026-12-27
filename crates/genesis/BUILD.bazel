@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "genesis",
+    unproved_tests = ["sepolia", "tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/chainspec",
@@ -19,4 +20,5 @@ rattle_test(
     name = "genesis_test",
     size = "small",
     crate = ":genesis",
+    proved = False,
 )

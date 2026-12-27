@@ -25,10 +25,10 @@ fn write_points(writer: &mut Writer, groups: &[&[u8]]) {
     writer.begin_array();
     let mut index: usize = 0;
     while index < groups.len() {
-        let mut at: usize = 0;
-        while at + POINT <= groups[index].len() {
-            writer.hex_bytes(&groups[index][at..at + POINT]);
-            at += POINT;
+        let mut left = groups[index];
+        while let Some((point, rest)) = left.split_at_checked(POINT) {
+            writer.hex_bytes(point);
+            left = rest;
         }
         index += 1;
     }

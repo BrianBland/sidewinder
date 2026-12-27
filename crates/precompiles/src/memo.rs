@@ -1,7 +1,9 @@
-use keyed::{HashMap, Keyed};
+use crate::lock::Lock;
+use keyed::lawful::HashMap;
+use keyed::Keyed;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 const SHARDS: usize = 64;
 const SHARD_ENTRIES: usize = 512;
@@ -16,13 +18,13 @@ struct Shard {
     count: usize,
 }
 
-static SHARDED: OnceLock<Vec<Mutex<Shard>>> = OnceLock::new();
+static SHARDED: OnceLock<Vec<Lock<Shard>>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static STORES: AtomicU64 = AtomicU64::new(0);
 
-fn shards() -> &'static [Mutex<Shard>] {
-    SHARDED.get_or_init(|| (0..SHARDS).map(|_| Mutex::new(Shard { entries: HashMap::default(), count: 0 })).collect())
+fn shards() -> &'static [Lock<Shard>] {
+    SHARDED.get_or_init(|| (0..SHARDS).map(|_| Lock::new(Shard { entries: HashMap::default(), count: 0 })).collect())
 }
 
 fn shard_of(index: u16, input: &[u8]) -> usize {
@@ -49,10 +51,7 @@ pub fn stores() -> u64 {
 }
 
 pub fn lookup(index: u16, epoch: u8, input: &[u8], gas_limit: u64) -> Option<(u64, Vec<u8>)> {
-    let shard = match shards()[shard_of(index, input)].lock() {
-        Ok(shard) => shard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let shard = shards().get(shard_of(index, input))?.hold();
     let entry = shard.entries.get(&(index, epoch))?.get(input)?;
     if entry.gas_used > gas_limit {
         return None;
@@ -62,13 +61,15 @@ pub fn lookup(index: u16, epoch: u8, input: &[u8], gas_limit: u64) -> Option<(u6
 }
 
 pub fn store(index: u16, epoch: u8, input: &[u8], gas_used: u64, output: &[u8]) {
-    let mut shard = match shards()[shard_of(index, input)].lock() {
-        Ok(shard) => shard,
-        Err(poisoned) => poisoned.into_inner(),
+    let Some(lock) = shards().get(shard_of(index, input)) else {
+        return;
     };
-    if shard.count >= SHARD_ENTRIES {
+    let mut shard = lock.hold();
+    let mut held = shard.count;
+    if held >= SHARD_ENTRIES {
         shard.entries.clear();
         shard.count = 0;
+        held = 0;
     }
     let mut key: Vec<u8> = Vec::with_capacity(input.len());
     key.extend_from_slice(input);
@@ -76,7 +77,7 @@ pub fn store(index: u16, epoch: u8, input: &[u8], gas_used: u64, output: &[u8]) 
     value.extend_from_slice(output);
     let fresh = shard.entries.entry((index, epoch)).or_insert_with(HashMap::default).insert(key, Entry { gas_used, output: value }).is_none();
     if fresh {
-        shard.count += 1;
+        shard.count = held + 1;
         STORES.fetch_add(1, Ordering::Relaxed);
     }
 }

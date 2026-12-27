@@ -47,7 +47,7 @@ fn now_ms() -> u64 {
 }
 
 fn stop_if_asked() {
-    if let Some(signal) = sysraw::signal::take(&STOP_SIGNALS).expect("signal wait") {
+    if let Some(signal) = crate::ethereum::asked_to_stop() {
         println!("I\tstopping\tsignal={}", signal);
         println!("I\tsnap_sync\tstopped, the next start goes on from what is on the disk");
         let _ = std::io::stdout().flush();
@@ -135,7 +135,7 @@ impl Recent {
     }
 
     fn read(&mut self, at: usize) -> std::io::Result<[Vec<u8>; 3]> {
-        let row = &self.rows[at];
+        let row = self.rows.get(at).ok_or(std::io::ErrorKind::NotFound)?;
         let file = self.file.get_mut();
         let _ = file.seek(SeekFrom::Start(row.at))?;
         let mut parts = [vec![0; row.header], vec![0; row.body], vec![0; row.receipts]];
@@ -340,7 +340,9 @@ impl Session<'_> {
                 if ticket.lane != LANE_MAIN {
                     stored += 1;
                     let lane = (ticket.lane % lanes.len() as u64) as usize;
-                    lanes[lane].send(ticket).unwrap_or_else(|_| halt::stop("snap sync: a store thread is gone"));
+                    if !lanes.get(lane).is_some_and(|lane| lane.send(ticket).is_ok()) {
+                        halt::stop("snap sync: a store thread is gone");
+                    }
                     continue;
                 }
                 if stored > 0 {
@@ -442,7 +444,7 @@ fn keep_history(settings: &Settings, recent: &mut Recent) {
     let blocks = (0..count).map(|at| {
         let [header, body, receipts] = recent.read(at).ok()?;
         let receipts = receipts_of(&receipts)?;
-        Some(archive::Past { number: recent.rows[at].number, hash: recent.rows[at].hash, header, body, receipts })
+        recent.rows.get(at).map(|row| archive::Past { number: row.number, hash: row.hash, header, body, receipts })
     });
     match archive::fill(&format!("{}/rpc-history", settings.datadir), settings.config.chain_id, settings.history_gb << 30, blocks) {
         Ok(kept) => println!("I\tsnap_sync\tkept\tblocks={}", kept),

@@ -124,13 +124,15 @@ impl Start {
         let hub = match wish.api {
             Some(_) => {
                 let hub = Arc::new(Hub::new(&wish.network, wish.name, wish.chain_id, &wish.folder, self.feeder.is_some())?);
-                hub.join(self.events.clone());
                 disk.show_to(Arc::clone(&hub));
                 Some(hub)
             }
             None => None,
         };
         let mut runner = Runner::new(anchor, &wish.network, disk, &crate::run::random(), (self.events.clone(), self.arrivals), told, self.feeder)?;
+        if let Some(hub) = &hub {
+            hub.join(runner.gate());
+        }
         if fresh {
             runner.keep_start()?;
         }
@@ -147,7 +149,7 @@ impl Start {
             _ => None,
         };
         if !wish.blocks_from.is_empty() {
-            let (events, stopping) = (self.events.clone(), Arc::clone(&self.stopping));
+            let (events, stopping) = (runner.gate(), Arc::clone(&self.stopping));
             let work = move || beacon_http::follow(&wish.blocks_from, &wish.network, last, &events, &heard, &stopping);
             let follower = std::thread::Builder::new().name(String::from("beacon-http")).spawn(work).map_err(|error| error.to_string())?;
             let end = runner.run();
@@ -156,16 +158,16 @@ impl Start {
         }
         let plan = Plan { network: wish.network.clone(), bootnodes: consensus::bootnodes_of(wish.chain_id), port: wish.port, peers: wish.peers, seed: key_in(&wish.folder)?, hub, statics: wish.statics };
         let errands = beacon_serve::start(readers, wire, bell.clone())?;
-        let mut net = joined(plan, &mut runner, errands, heard, &self.events, bell)?;
+        let mut net = joined(plan, &mut runner, errands, heard, bell)?;
         let end = runner.run();
         net.stop();
         end
     }
 }
 
-fn joined(plan: Plan, runner: &mut Runner, errands: Sender<Errand>, words: Receiver<Word>, events: &Sender<Event>, bell: Bell) -> Result<Running, String> {
+fn joined(plan: Plan, runner: &mut Runner, errands: Sender<Errand>, words: Receiver<Word>, bell: Bell) -> Result<Running, String> {
     let (head, since) = runner.standing()?;
-    let net = Net::new(plan, &head, since, words, events.clone(), errands.clone(), &bell)?;
+    let net = Net::new(plan, &head, since, words, runner.gate(), errands.clone(), &bell)?;
     runner.join(&net.sampled(), net.custody(), errands);
     net.start(bell)
 }

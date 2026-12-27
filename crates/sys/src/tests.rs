@@ -206,3 +206,16 @@ fn memfd_holds_positional_writes_and_ids_are_live() {
     assert!(thread::gettid() > 0 && thread::getpid() > 0);
     assert!(net::poll(&mut [], 1).unwrap() == 0);
 }
+
+fn niceness() -> Option<i64> {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(16)?.parse().ok()
+}
+
+#[test]
+fn a_thread_that_takes_the_lowest_priority_has_it_and_the_others_keep_theirs() {
+    let before = niceness().expect("the niceness of this thread");
+    let lowered = std::thread::spawn(|| (thread::lowest_priority(), niceness())).join().expect("the thread ends");
+    assert_eq!(lowered, (true, Some(19)));
+    assert_eq!(niceness(), Some(before));
+}

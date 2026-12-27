@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "node",
+    unproved_tests = ["rule_tests", "rule_vectors", "tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/keyed",
@@ -21,4 +22,5 @@ rattle_test(
     name = "node_test",
     size = "medium",
     crate = ":node",
+    proved = False,
 )

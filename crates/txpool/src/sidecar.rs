@@ -48,7 +48,8 @@ fn strings<'a>(list: &Rlp<'a>, most: usize, size: usize) -> Option<Vec<&'a [u8]>
 }
 
 pub(crate) fn unwrap<'a>(raw: &'a [u8], most_blobs: usize) -> Result<Wrapped<'a>, Refusal> {
-    let outer = decode_exact(&raw[1..]).map_err(|_| Refusal::Malformed)?;
+    let Some(body) = raw.get(1..) else { return Err(Refusal::Malformed) };
+    let outer = decode_exact(body).map_err(|_| Refusal::Malformed)?;
     let mut items = outer.items().map_err(|_| Refusal::Malformed)?;
     let mut fields: Vec<Rlp<'a>> = Vec::with_capacity(5);
     while let Some(item) = items.next() {
@@ -70,31 +71,29 @@ pub(crate) fn unwrap<'a>(raw: &'a [u8], most_blobs: usize) -> Result<Wrapped<'a>
     };
     let first = fields.len() - 3;
     let each = if version == 0 { 1 } else { COLUMNS };
-    let read = |at: usize, most: usize, size: usize| strings(&fields[at], most, size).ok_or(Refusal::SidecarShape);
-    Ok(Wrapped {
-        payload: fields[0].raw(),
-        version,
-        blobs: read(first, most_blobs, BYTES_PER_BLOB)?,
-        commitments: read(first + 1, most_blobs, POINT)?,
-        proofs: read(first + 2, most_blobs * each, POINT)?,
-    })
+    let blobs = strings(&fields[first], most_blobs, BYTES_PER_BLOB).ok_or(Refusal::SidecarShape)?;
+    let commitments = strings(&fields[first + 1], most_blobs, POINT).ok_or(Refusal::SidecarShape)?;
+    let proofs = strings(&fields[first + 2], most_blobs.saturating_mul(each), POINT).ok_or(Refusal::SidecarShape)?;
+    Ok(Wrapped { payload: fields[0].raw(), version, blobs, commitments, proofs })
 }
 
-pub(crate) fn rank(columns: u128, column: usize) -> usize {
-    (columns & ((1u128 << column) - 1)).count_ones() as usize
+fn rank(columns: u128, column: usize) -> usize {
+    if column >= COLUMNS {
+        return columns.count_ones() as usize;
+    }
+    (columns & (1u128 << column).wrapping_sub(1)).count_ones() as usize
 }
 
 impl Sidecar {
     pub(crate) fn assemble(wrapped: &Wrapped, cells: Option<&Cells>, hashes: Vec<B256>, kzg: &kzg::Cells) -> Result<Sidecar, Refusal> {
         let count = hashes.len();
         let each = if wrapped.version == 0 { 1 } else { COLUMNS };
-        if wrapped.commitments.len() != count || wrapped.proofs.len() != count * each {
+        if wrapped.commitments.len() != count || wrapped.proofs.len() != count.saturating_mul(each) {
             return Err(Refusal::SidecarShape);
         }
         for (commitment, hash) in wrapped.commitments.iter().zip(hashes.iter()) {
-            let mut bytes = [0u8; POINT];
-            bytes.copy_from_slice(commitment);
-            if kzg_to_versioned_hash(&bytes) != *hash {
+            let Some(bytes) = commitment.first_chunk::<POINT>() else { return Err(Refusal::SidecarShape) };
+            if kzg_to_versioned_hash(bytes) != *hash {
                 return Err(Refusal::SidecarShape);
             }
         }
@@ -114,7 +113,7 @@ impl Sidecar {
                 _ => return Err(Refusal::SidecarShape),
             };
             let size = given.mask.count_ones() as usize * BYTES_PER_CELL;
-            if given.cells.len() != count * size {
+            if given.cells.len() != count.saturating_mul(size) {
                 return Err(Refusal::SidecarShape);
             }
             columns = given.mask;
@@ -129,15 +128,15 @@ impl Sidecar {
         self.hashes.len()
     }
 
-    pub fn commitment(&self, index: usize) -> &[u8] {
-        &self.commitments[POINT * index..POINT * index + POINT]
+    pub fn commitment(&self, index: usize) -> Option<&[u8; POINT]> {
+        self.commitments.get(POINT.checked_mul(index)?..)?.first_chunk::<POINT>()
     }
 
     pub fn blob(&self, index: usize) -> Option<&[u8]> {
         if self.version == 1 && self.columns & HALF != HALF {
             return None;
         }
-        Some(&self.held[index][..BYTES_PER_BLOB])
+        self.held.get(index)?.get(..BYTES_PER_BLOB)
     }
 
     pub fn whole(&self) -> bool {
@@ -145,32 +144,45 @@ impl Sidecar {
     }
 
     pub fn cell(&self, index: usize, column: usize) -> Option<&[u8]> {
-        if self.version == 0 || self.columns >> column & 1 == 0 {
+        if column >= COLUMNS || self.version == 0 || self.columns >> column & 1 == 0 {
             return None;
         }
-        let at = rank(self.columns, column) * BYTES_PER_CELL;
-        Some(&self.held[index][at..at + BYTES_PER_CELL])
+        let at = rank(self.columns, column).saturating_mul(BYTES_PER_CELL);
+        self.held.get(index)?.get(at..at.saturating_add(BYTES_PER_CELL))
     }
 
-    pub fn proof(&self, index: usize, column: usize) -> &[u8] {
-        let at = if self.version == 0 { index } else { index * COLUMNS + column };
-        &self.proofs[POINT * at..POINT * at + POINT]
+    pub fn proof(&self, index: usize, column: usize) -> Option<&[u8; POINT]> {
+        let at = if self.version == 0 { index } else { index.checked_mul(COLUMNS)?.checked_add(column)? };
+        self.proofs.get(POINT.checked_mul(at)?..)?.first_chunk::<POINT>()
     }
 
     pub fn proofs_of(&self, index: usize) -> &[u8] {
         let each = if self.version == 0 { POINT } else { POINT * COLUMNS };
-        &self.proofs[each * index..each * index + each]
+        let from = each.saturating_mul(index);
+        match self.proofs.get(from..from.saturating_add(each)) {
+            Some(part) => part,
+            None => &self.proofs[..0],
+        }
     }
 
     pub fn bytes(&self) -> usize {
-        self.commitments.len() + self.proofs.len() + self.held.iter().map(|row| row.len()).sum::<usize>()
+        let mut total = self.commitments.len().saturating_add(self.proofs.len());
+        for row in self.held.iter() {
+            total = total.saturating_add(row.len());
+        }
+        total
     }
 
     fn restore(&mut self, kzg: &kzg::Cells) -> bool {
         if self.whole() || self.columns.count_ones() < COLUMNS as u32 / 2 {
             return true;
         }
-        let columns: Vec<usize> = (0..COLUMNS).filter(|column| self.columns >> column & 1 == 1).take(COLUMNS / 2).collect();
+        let mut columns: Vec<usize> = Vec::with_capacity(COLUMNS / 2);
+        for column in 0..COLUMNS {
+            if columns.len() < COLUMNS / 2 && self.columns >> (column & 127) & 1 == 1 {
+                columns.push(column);
+            }
+        }
         let Some(recovery) = kzg.recovery(columns.as_slice()) else { return false };
         let mut whole: Vec<Vec<u8>> = Vec::with_capacity(self.held.len());
         for row in self.held.iter() {
@@ -193,27 +205,29 @@ fn holds(sidecars: &[&Sidecar], kzg: &kzg::Cells) -> bool {
     let mut proofs: Vec<&[u8]> = Vec::new();
     for sidecar in sidecars.iter() {
         for index in 0..sidecar.count() {
+            let Some(commitment) = sidecar.commitment(index) else { return false };
             for column in 0..COLUMNS {
                 if let Some(cell) = sidecar.cell(index, column) {
+                    let Some(proof) = sidecar.proof(index, column) else { return false };
                     places.push((commitments.len(), column));
                     cells.push(cell);
-                    proofs.push(sidecar.proof(index, column));
+                    proofs.push(proof.as_slice());
                 }
             }
-            commitments.push(sidecar.commitment(index));
+            commitments.push(commitment.as_slice());
         }
     }
     kzg.grid_holds(commitments.as_slice(), places.as_slice(), cells.as_slice(), proofs.as_slice())
 }
 
 fn blobs_hold(sidecar: &Sidecar, kzg: &kzg::Cells) -> bool {
-    (0..sidecar.count()).all(|index| {
-        let mut commitment = [0u8; POINT];
-        let mut proof = [0u8; POINT];
-        commitment.copy_from_slice(sidecar.commitment(index));
-        proof.copy_from_slice(sidecar.proof(index, 0));
-        kzg.blob_holds(sidecar.held[index].as_slice(), &commitment, &proof)
-    })
+    for index in 0..sidecar.count() {
+        let (Some(commitment), Some(proof), Some(held)) = (sidecar.commitment(index), sidecar.proof(index, 0), sidecar.held.get(index)) else { return false };
+        if !kzg.blob_holds(held.as_slice(), commitment, proof) {
+            return false;
+        }
+    }
+    true
 }
 
 fn judge(sidecars: &[&Sidecar], kzg: &kzg::Cells, out: &mut Vec<bool>) {
@@ -242,8 +256,8 @@ pub(crate) fn verify(sidecars: &mut [&mut Sidecar], kzg: &kzg::Cells) -> Vec<boo
             out.push(blobs_hold(sidecar, kzg));
             continue;
         }
-        out.push(judged[at] && sidecar.restore(kzg));
-        at += 1;
+        out.push(judged.get(at).copied().unwrap_or(false) && sidecar.restore(kzg));
+        at = at.wrapping_add(1);
     }
     out
 }

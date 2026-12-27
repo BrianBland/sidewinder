@@ -99,6 +99,7 @@ pub enum CloseReason {
     Unwanted,
     Refused,
     Stalled,
+    Full,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1217,6 +1218,9 @@ impl<K: KeyOps> SwarmOf<K> {
                     if backoff > self.limits.max_backoff_ms {
                         backoff = self.limits.max_backoff_ms;
                     }
+                    if established && reason == CloseReason::Full {
+                        backoff = full_backoff_ms(&self.limits, &entry.node_id, entry.failures);
+                    }
                     entry.next_dial_ms = now.mono_ms.saturating_add(backoff);
                 } else {
                     entry.next_dial_ms = now.mono_ms.saturating_add(self.limits.max_backoff_ms);
@@ -1529,6 +1533,10 @@ impl<K: KeyOps> SwarmOf<K> {
 
     pub fn refuse(&mut self, conn: u64, now: Now) {
         self.close(conn, CloseReason::Refused, now);
+    }
+
+    pub fn leave_full(&mut self, conn: u64, now: Now) {
+        self.close(conn, CloseReason::Full, now);
     }
 
     pub fn set_chain(&mut self, chain: Chain) -> bool {

@@ -2,8 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.beacon.crate.given use
-    rules-signers_in-given, hash-hash_pairs-given, schema-pack-given, schema-impl-Schema-fields-given, schema-impl-Schema-items_of-given,
-    schema-impl-Schema-merkleize-given, schema-impl-Schema-subtree_roots-given, schema-impl-Schema-fold_subtrees-given,
+    rules-signers_in-given, hash-hash_pairs-given, hash-hash_refs-given, schema-pack-given, schema-impl-Schema-fields-given, schema-impl-Schema-items_of-given,
+    schema-impl-Schema-climb-given, schema-impl-Schema-subtree_roots-given, schema-impl-Schema-fold_subtrees-given,
     schema-impl-Schema-push_field_siblings-given, schema-impl-Schema-new-given, schema-depth_for-given
 from Rattle.beacon.specs use signers_in
 from RattleGenerated.Prelude use length, take, ℕ, ⊤, ◌*◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
@@ -17,6 +17,13 @@ rules-signers_in = record {
 
 abbrev pub hash-hash_pairs {𝓁} : hash-hash_pairs-given {𝓁, _}
 hash-hash_pairs = record {
+  loop-blocks = λ now. now.at ≤ length now.blocks.now;
+  loop-lane = λ now. ⊤;
+  loop-at = λ now. ⊤;
+}
+
+abbrev pub hash-hash_refs {𝓁} : hash-hash_refs-given {𝓁, _}
+hash-hash_refs = record {
   loop-blocks = λ now. now.at ≤ length now.blocks.now;
   loop-lane = λ now. ⊤;
   loop-at = λ now. ⊤;
@@ -38,11 +45,10 @@ schema-impl-Schema-items_of = record {
   loop-index = λ now. ⊤;
 }
 
-abbrev pub schema-impl-Schema-merkleize {𝓁} : schema-impl-Schema-merkleize-given {𝓁, _}
-schema-impl-Schema-merkleize = record {
+abbrev pub schema-impl-Schema-climb {𝓁} : schema-impl-Schema-climb-given {𝓁, _}
+schema-impl-Schema-climb = record {
   loop-level = λ now. now.width ≤ length now.layer;
   loop-pair = λ now. now.width ≤ length now.layer;
-  loop-pair-else-div-ge16 = λ now. now.width ≤ length now.layer;
 }
 
 abbrev pub schema-impl-Schema-subtree_roots {𝓁} : schema-impl-Schema-subtree_roots-given {𝓁, _}

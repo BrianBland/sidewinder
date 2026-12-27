@@ -85,6 +85,22 @@ pub fn stop(reason: &str) -> ! {
     std::process::exit(1);
 }
 
+pub trait OrStop<T> {
+    fn or_stop(self, what: &str) -> T;
+}
+
+impl<T, E: std::fmt::Debug> OrStop<T> for Result<T, E> {
+    fn or_stop(self, what: &str) -> T {
+        self.unwrap_or_else(|error| stop(&format!("{}: {:?}", what, error)))
+    }
+}
+
+impl<T> OrStop<T> for Option<T> {
+    fn or_stop(self, what: &str) -> T {
+        self.unwrap_or_else(|| stop(what))
+    }
+}
+
 extern "C" fn ask(number: i32) {
     ASKED.store(true, Ordering::Release);
     unsafe { signal(number, DEFAULT_ACTION) };

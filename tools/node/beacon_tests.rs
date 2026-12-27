@@ -12,7 +12,7 @@ use forkchoice::{Checkpoint, Verdict};
 use gossiprules::verdict::Kind as Ruling;
 use keyed::HashMap;
 
-use crate::beacon_chain::{Clock, Disk, Event, Pass, Runner, Word};
+use crate::beacon_chain::{Clock, Disk, Event, Pass, Runner, Shut, Word};
 use crate::beacon_checks::Heard;
 use crate::beacon_serve::Errand;
 
@@ -34,6 +34,7 @@ struct Node {
     sampled: Vec<u64>,
     errands: Option<Receiver<Errand>>,
     may_lose: usize,
+    anchor: (u64, Root),
 }
 
 #[derive(Clone)]
@@ -80,6 +81,7 @@ impl Node {
             sampled: sampled.to_vec(),
             errands: None,
             may_lose: 0,
+            anchor: (0, [0; 32]),
         };
         node.start(files.is_none())?;
         Ok(node)
@@ -95,6 +97,7 @@ impl Node {
         if first {
             disk.begin(anchor.slot + 1)?;
         }
+        self.anchor = (anchor.slot, anchor.root);
         let (events, arrivals) = channel();
         let words = Arc::clone(&self.words);
         let tell = Box::new(move |word| words.lock().expect("the words").push(word));
@@ -804,6 +807,60 @@ fn nothing_is_final_while_too_few_vote_and_finality_then_passes_a_dead_branch() 
     assert_eq!((after.node.root, after.justified, after.finalized), (before.node.root, before.justified, before.finalized));
 }
 
+fn started_below_its_head(name: &str, again: bool, quiet: u64) {
+    let mut bench = Bench::sampling(name, &Setup::minimal(64), &SAMPLED);
+    let main = bench.chain(&bench.maker.genesis_root(), 1..=127, &Who::All);
+    for (at, root) in main.iter().enumerate() {
+        bench.at(at as u64 + 1, 500);
+        bench.gossip(root);
+    }
+    let lost = bench.maker.extend(&main[126], 128, &Who::All).expect("a block");
+    bench.at(128, 500);
+    bench.gossip(&lost);
+    assert_eq!(bench.head().node.root, lost);
+    bench.at(128, bench.maker.network.slot_ms * 2 / 3 + 10);
+    let states: Vec<u64> = files_of(&bench.node.folder).iter().filter_map(|(name, _)| name.strip_prefix("state-")?.strip_suffix(".state")?.parse().ok()).collect();
+    assert!(states.contains(&128), "the state of the first slot of epoch 16 is not saved: {states:?}");
+    if again {
+        bench.stop();
+        bench.start(false);
+        assert_eq!(bench.head().node.root, lost);
+    }
+    let mut won = bench.chain(&main[126], 129..=128 + quiet, &Who::Below(38));
+    let last = *won.last().unwrap_or(&main[126]);
+    won.extend(bench.chain(&last, 129 + quiet..=168 + quiet, &Who::All));
+    for (at, root) in won.iter().enumerate() {
+        bench.at(at as u64 + 129, 500);
+        bench.gossip(root);
+    }
+    let before = bench.head();
+    assert_eq!(before.node.root, won[won.len() - 1]);
+    assert!(before.finalized.epoch > 16, "{before:?}");
+    bench.stop();
+    bench.start(false);
+    let after = bench.head();
+    assert!(bench.node.anchor.1 != lost, "the node began again from the state of a block that lost");
+    assert_eq!((after.node.root, after.justified, after.finalized), (before.node.root, before.justified, before.finalized));
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), 0);
+    bench.stop();
+    let disk = Disk::open(&bench.node.folder, &bench.node.network, CHAIN).expect("the folder opens");
+    assert_eq!(disk.leads_to(&before.finalized.root, 128, &lost), Some(false));
+    assert_eq!(disk.leads_to(&before.finalized.root, 127, &main[126]), Some(true));
+    assert_eq!(disk.leads_to(&before.finalized.root, 60, &main[59]), Some(true));
+    assert_eq!(disk.leads_to(&before.finalized.root, 60, &main[60]), Some(false));
+    assert_eq!(disk.leads_to(&[9; 32], 127, &main[126]), None);
+    drop(disk);
+    bench.start(false);
+}
+
+#[test]
+fn a_saved_state_of_a_block_that_lost_is_not_where_the_node_begins_again() {
+    started_below_its_head("lost-state", false, 0);
+    started_below_its_head("lost-state-again", true, 0);
+    started_below_its_head("lost-state-far", false, 72);
+    started_below_its_head("lost-state-far-again", true, 72);
+}
+
 fn tale(bench: &mut Bench, slots: u64) -> (Vec<Deed>, Library) {
     let (most, rest) = (Who::Below(52), Who::From(52));
     let mut deeds = Vec::new();
@@ -1248,6 +1305,29 @@ fn a_range_brings_blocks_with_their_payloads_and_stops_at_a_missing_one() {
 }
 
 #[test]
+fn a_range_that_reaches_below_finality_with_payloads_is_not_called_bad() {
+    let mut bench = Bench::new("gloas-range-old", &gloas());
+    let made = bench.chain(&bench.maker.genesis_root(), 1..=40, &Who::All);
+    let beside = bench.maker.extend(&made[3], 6, &Who::Nobody).expect("a block");
+    for (at, root) in made.iter().enumerate() {
+        bench.at(at as u64 + 1, 500);
+        bench.gossip(root);
+        bench.payload(root);
+    }
+    let standing = bench.head();
+    assert!(standing.finalized.epoch >= 2 && standing.node.root == made[39], "{standing:?}");
+    drop(bench.said());
+    let known = bench.range_with_payloads(&made[2..12], &made[2..12]);
+    assert_eq!(judged(&bench.said(), known), Some(Judgement::Good));
+    let dead = bench.range_with_payloads(&[beside], &[beside]);
+    assert_eq!(judged(&bench.said(), dead), Some(Judgement::Good));
+    let both = bench.range_with_payloads(&made[30..], &made[30..]);
+    assert_eq!(judged(&bench.said(), both), Some(Judgement::Good));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[39], forkchoice::Status::Full));
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), 0);
+}
+
+#[test]
 fn a_payload_judged_invalid_several_blocks_later_takes_the_head_back_to_the_block_without_it() {
     let mut bench = Bench::new("gloas-invalid", &gloas());
     let made = bench.chain(&bench.maker.genesis_root(), 1..=10, &Who::All);
@@ -1425,6 +1505,40 @@ fn more_columns_by_root_than_can_wait_for_their_check_are_dropped() {
     bench.node.settle();
     let blamed = bench.said().iter().filter(|word| matches!(word, Word::Blame(conn, _) if *conn == PEER)).count();
     assert_eq!(blamed, 4_097);
+}
+
+#[test]
+fn what_comes_from_outside_waits_for_the_chain_thread_up_to_a_limit_and_is_taken_again_after_it() {
+    let mut bench = Bench::sampling("full-gate", &Setup::minimal(64), &SAMPLED);
+    bench.at(1, 500);
+    let gate = bench.node.runner.as_ref().expect("a runner").gate();
+    let unknown = [9; 32];
+    let large = crate::beacon_chain::MOST_WAITING_BYTES / 8;
+    for _ in 0..8 {
+        assert_eq!(gate.send(Event::AskedBlock { conn: PEER, root: unknown, bytes: vec![0; large] }).err(), None);
+    }
+    assert_eq!(gate.send(Event::AskedBlock { conn: PEER, root: unknown, bytes: vec![0; 1] }).err(), Some(Shut::Full));
+    assert_eq!(gate.send(Event::Payload(unknown)).err(), None);
+    assert_eq!(gate.send(Event::Dropped(1)).err(), None);
+    bench.node.settle();
+    for _ in 0..crate::beacon_chain::MOST_WAITING {
+        assert_eq!(gate.send(Event::Payload(unknown)).err(), None);
+    }
+    assert_eq!(gate.send(Event::Payload(unknown)).err(), Some(Shut::Full));
+    assert_eq!(gate.send(Event::Envelope { conn: PEER, root: unknown, bytes: Vec::new() }).err(), Some(Shut::Full));
+    assert_eq!(gate.send(Event::Dropped(2)).err(), None);
+    bench.node.settle();
+    assert_eq!(gate.send(Event::AskedBlock { conn: PEER, root: unknown, bytes: vec![0; large] }).err(), None);
+    bench.node.settle();
+    let empty = Segment { serial: 0, start: 1, count: 0, blocks: Vec::new(), columns: Vec::new(), envelopes: Vec::new(), blocks_from: Vec::new(), columns_from: Vec::new(), envelopes_from: Vec::new(), bytes: 0 };
+    assert!(!gate.segments_wait());
+    assert_eq!(gate.send(Event::Segment(Box::new(empty))).err(), None);
+    assert!(gate.segments_wait());
+    bench.node.settle();
+    assert!(!gate.segments_wait());
+    drop(bench);
+    assert_eq!(gate.send(Event::Payload(unknown)).err(), Some(Shut::Gone));
+    assert_eq!(gate.send(Event::Dropped(3)).err(), Some(Shut::Gone));
 }
 
 #[test]
@@ -1852,6 +1966,36 @@ fn single_votes_and_aggregates_are_accepted_once_and_changed_ones_are_rejected()
 }
 
 #[test]
+fn a_branch_that_the_records_let_go_is_let_go_by_the_fork_choice_too() {
+    let mut bench = Bench::new("branch-let-go", &Setup::minimal(64));
+    bench.node.runner.as_mut().expect("a runner").limit_records(12);
+    let made = follow(&mut bench, 3);
+    let mut side = vec![made[2]];
+    for slot in 4..=6 {
+        let next = bench.maker.block(&side[side.len() - 1], slot, &With::tagged(1)).expect("a block of the side branch");
+        bench.at(slot, 500);
+        bench.gossip(&next);
+        side.push(next);
+    }
+    assert_eq!(bench.head().node.root, side[3]);
+    let main = bench.chain(&made[2], 7..=12, &Who::All);
+    for (at, root) in main.iter().enumerate().take(5) {
+        bench.at(at as u64 + 7, 500);
+        bench.gossip(root);
+    }
+    assert_eq!((bench.head().node.root, bench.node.runner.as_ref().expect("a runner").held()), (main[4], (12, 12)));
+    bench.at(12, 500);
+    bench.gossip(&main[5]);
+    assert_eq!((bench.head().node.root, bench.node.runner.as_ref().expect("a runner").held()), (main[5], (10, 10)));
+    let late = bench.maker.block(&side[3], 13, &With::tagged(2)).expect("a block on the branch that was let go");
+    bench.at(13, 500);
+    bench.said();
+    bench.gossip(&late);
+    assert!(bench.asked().contains(&side[3]));
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").held(), (10, 10));
+}
+
+#[test]
 fn votes_heard_by_gossip_decide_between_two_blocks() {
     let mut bench = Bench::new("votes-decide", &Setup::minimal(64));
     let made = follow(&mut bench, 3);
@@ -2095,13 +2239,13 @@ impl Watch {
         let settings = beaconnet::Settings { network: network.clone(), bootnodes: Vec::new(), target_peers: 4, discovery: false, custody_groups: 0, standing, bounds: beaconnet::Bounds::USUAL };
         let mut net = beaconnet::BeaconNet::new(settings, &[seed; 32], now).expect("a network node");
         net.swarm().add_static_peer(None, [127, 0, 0, 1], peer);
-        let handle = beaconnet::service::Handle::start(net, ([127, 0, 0, 1], 0), Some(([127, 0, 0, 1], 0)), 4_096, 1 << 26).expect("its sockets");
+        let handle = beaconservice::Handle::start(net, ([127, 0, 0, 1], 0), Some(([127, 0, 0, 1], 0)), 4_096, 1 << 26).expect("its sockets");
         let (chores, inbox) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || Watch::run(handle, inbox));
         Watch { chores, thread: Some(thread) }
     }
 
-    fn run(mut handle: beaconnet::service::Handle, inbox: std::sync::mpsc::Receiver<Chore>) {
+    fn run(mut handle: beaconservice::Handle, inbox: std::sync::mpsc::Receiver<Chore>) {
         use beaconnet::service::Do;
         use std::time::{Duration, Instant};
         let mut asked = 0u64;
@@ -2291,3 +2435,6 @@ fn a_second_client_syncs_from_the_first_follows_it_by_gossip_and_serves_it_when_
     assert!(sights[0].3.epoch >= 5, "{:?}", sights[0]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[path = "beacon_walk.rs"]
+mod walk;

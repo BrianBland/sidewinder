@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.genesis.crate.given use decode-bytes_of-given, decode-word_from_decimal-given, decode-word_from_hex-given, root-root_of-given
+from Rattle.trie.specs use Ready
+from RattleGenerated.Prelude use length, ⊤, ◌%◌, ◌≡◌, ◌≤◌
+
+abbrev pub decode-word_from_hex {𝓁} : decode-word_from_hex-given {𝓁, _}
+decode-word_from_hex = record {
+  loop-start = λ now. now.start ≤ length now.digits.now;
+  loop-index = λ _. ⊤;
+}
+
+abbrev pub decode-word_from_decimal {𝓁} : decode-word_from_decimal-given {𝓁, _}
+decode-word_from_decimal = record {
+  loop-index = λ _. ⊤;
+  loop-limb = λ now. now.carry ≤ 10;
+  loop-limb-2 = λ _. ⊤;
+}
+
+abbrev pub decode-bytes_of {𝓁} : decode-bytes_of-given {𝓁, _}
+decode-bytes_of = record { loop-index = λ now. now.index % 2 ≡ 0; }
+
+abbrev pub root-root_of {𝓁} : root-root_of-given {𝓁, _}
+root-root_of = record { loop-index = λ now. Ready now.builder; }

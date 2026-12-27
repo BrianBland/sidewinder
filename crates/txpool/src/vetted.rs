@@ -47,7 +47,7 @@ pub struct Vetted {
 }
 
 pub fn earns(fee: u128, tip: u128, base_fee: u128) -> i128 {
-    (fee as i128 - base_fee as i128).min(tip as i128)
+    (fee as i128).saturating_sub(base_fee as i128).min(tip as i128)
 }
 
 impl Vetted {
@@ -56,7 +56,7 @@ impl Vetted {
     }
 
     pub fn bytes(&self) -> usize {
-        self.raw.len() + self.sidecar.as_ref().map_or(0, |sidecar| sidecar.bytes())
+        self.raw.len().saturating_add(self.sidecar.as_ref().map_or(0, |sidecar| sidecar.bytes()))
     }
 
     pub fn worth(&self, law: &Law) -> i128 {
@@ -64,7 +64,7 @@ impl Vetted {
         if !self.is_blob() {
             return tip;
         }
-        let short = self.blob_fee as i128 - law.blob_fee as i128;
+        let short = (self.blob_fee as i128).saturating_sub(law.blob_fee as i128);
         if short < 0 || tip < 0 {
             return short.min(tip);
         }
@@ -105,10 +105,17 @@ fn unwrapped(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::Cells) -
     let mut plain: Vec<u8> = Vec::with_capacity(1 + wrapped.payload.len());
     plain.push(BLOB);
     plain.extend_from_slice(wrapped.payload);
-    let hashes = match types::decode(plain.as_slice()) {
-        Ok(tx) => (0..tx.blob_versioned_hash_count).filter_map(|index| tx.blob_versioned_hash(index)).collect(),
+    let mut hashes: Vec<B256> = Vec::new();
+    match types::decode(plain.as_slice()) {
+        Ok(tx) => {
+            for index in 0..tx.blob_versioned_hash_count {
+                if let Some(hash) = tx.blob_versioned_hash(index) {
+                    hashes.push(hash);
+                }
+            }
+        }
         Err(_) => return Err(Refusal::Malformed),
-    };
+    }
     let sidecar = Sidecar::assemble(&wrapped, cells, hashes, kzg)?;
     Ok(Draft { raw: plain, sidecar: Some(sidecar) })
 }
@@ -229,9 +236,17 @@ pub fn vet_rollup(raw: Vec<u8>, sender: Option<Address>, law: &Law) -> Result<Ve
 }
 
 fn authority_inputs(tx: &Transaction, law: &Law, out: &mut Vec<RecoverInput>) {
+    let list = tx.authorization_list;
+    if list.len > tx.raw.len() || list.offset > tx.raw.len() - list.len {
+        return;
+    }
     let mut cursor = tx.authorizations();
     while let Some(item) = cursor.next() {
         if (!item.chain_id.is_zero() && item.chain_id != U256::from_u64(law.chain_id)) || item.nonce == u64::MAX {
+            continue;
+        }
+        let span = item.signed_fields;
+        if span.len > tx.raw.len() || span.offset > tx.raw.len() - span.len {
             continue;
         }
         if let Some(input) = signed(tx.authorization_signing_hash(&item), &item.r, &item.s, item.y_parity) {
@@ -256,6 +271,11 @@ pub(crate) fn vet(drafts: Vec<Result<Draft, Refusal>>, law: &Law) -> Vec<Result<
             continue;
         };
         let start = inputs.len();
+        let span = tx.signed_fields;
+        if span.len > tx.raw.len() || span.offset > tx.raw.len() - span.len {
+            spans.push(Err(Refusal::Malformed));
+            continue;
+        }
         let input = match (tx.signing_hash(), tx.signature()) {
             (Some(digest), Some(signature)) => signed(digest, &signature.r, &signature.s, signature.recovery_id),
             _ => {
@@ -281,9 +301,10 @@ pub(crate) fn vet(drafts: Vec<Result<Draft, Refusal>>, law: &Law) -> Vec<Result<
         .zip(spans)
         .map(|(draft, span)| {
             let (start, end) = span?;
-            let sender = recovered[start].ok_or(Refusal::Signature)?;
+            let sender = recovered.get(start).copied().flatten().ok_or(Refusal::Signature)?;
             let mut authorities: Vec<Address> = Vec::new();
-            for authority in recovered[start + 1..end].iter().flatten() {
+            let nothing: &[Option<Address>] = &[];
+            for authority in recovered.get(start.saturating_add(1)..end).unwrap_or(nothing).iter().flatten() {
                 if !authorities.contains(authority) {
                     authorities.push(*authority);
                 }

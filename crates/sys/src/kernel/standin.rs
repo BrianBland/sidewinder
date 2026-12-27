@@ -129,6 +129,10 @@ pub fn gettid() -> isize {
     answer(unsafe { syscall(186) })
 }
 
+pub fn setpriority(which: u32, who: u32, priority: u32) -> isize {
+    answer(unsafe { syscall(141, int(which), int(who), int(priority)) })
+}
+
 pub fn clock_gettime(clock: u32, timespec: &mut [u8]) -> isize {
     let mut time = [0i64; 2];
     let result = unsafe { mapped_clock(clock as c_int, &mut time) };

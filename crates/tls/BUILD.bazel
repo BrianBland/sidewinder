@@ -2,11 +2,13 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "tls",
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/aesgcm",
         "//crates/chacha20poly1305",
         "//crates/hmac",
+        "//crates/keyops",
         "//crates/sha256",
         "//crates/x25519",
     ],
@@ -16,4 +18,5 @@ rattle_test(
     name = "tls_test",
     size = "small",
     crate = ":tls",
+    proved = False,
 )

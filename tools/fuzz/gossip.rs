@@ -5,12 +5,12 @@ use beaconstate::{Config, Fork, Forms};
 use bls12_381::g1::{g1_affine_to_compressed, g1_from_affine, g1_mul_u64, g1_to_affine, G1Affine, G1_GENERATOR};
 use fuzz_engine::Digest;
 use gossiprules::chain::{After, Bid, BuilderFacts, Payload, PlainBlock, PlainChain, Status, ValidatorFacts};
-use gossiprules::claim::{settle, Claim, Look, Outcome};
+use gossiprules::claim::{settle, Claim, Look, Mark, Outcome};
 use gossiprules::epochs::{Committees, Epochs, KeyTable, Known, SyncMembers};
 use gossiprules::roots;
 use gossiprules::seen::{EnvelopeSeen, Preference};
 use gossiprules::verdict::Verdict;
-use gossiprules::{attestation, bid, block, column, envelope, operations, preferences, ptc, sync};
+use gossiprules::{attestation, bid, block, column, envelope, operations, partial, preferences, ptc, sync};
 use gossiprules::{Chain, Live, Rules, Seen, View};
 use statetransition::context::Shuffling;
 
@@ -20,7 +20,7 @@ const VALIDATORS: u64 = 64;
 const SLOTS: u64 = 8;
 const HEAD: u64 = 20;
 const GENESIS_MS: u64 = 1_000_000;
-const TOPICS: u8 = 14;
+const TOPICS: u8 = 15;
 const FAR: u64 = u64::MAX;
 
 struct Table {
@@ -187,6 +187,10 @@ fn look(world: &World, seen: &Seen, topic: u8, bytes: &[u8], now_ms: u64, subnet
         11 if gloas => preferences::look_preferences(&view, bytes),
         12 if gloas => bid::look_bid(&view, &world.live, bytes),
         13 if gloas => envelope::look_envelope(&view, &world.live, bytes),
+        14 => {
+            let split = if bytes.len() < 32 { bytes.len() } else if gloas && bytes.len() >= 40 { 40 } else { 32 };
+            partial::look_partial_column(&view, &bytes[split..], &bytes[..split], subnet)
+        }
         _ => attestation::look_attestation(&view, bytes, subnet),
     }
 }
@@ -265,7 +269,7 @@ pub fn gossip_rules(input: &[u8]) -> u64 {
     let mut take = Take(input);
     let mode = take.byte();
     let topic = (mode & 0x0f) % TOPICS;
-    let world = &worlds()[if mode & 0x80 != 0 || topic >= 10 { 1 } else { 0 }];
+    let world = &worlds()[if mode & 0x80 != 0 || (10..14).contains(&topic) { 1 } else { 0 }];
     let slot = take.byte() as u64 % 40;
     let now_ms = (GENESIS_MS + slot * world.rules.clock.slot_ms + take.byte() as u64 * 50).saturating_sub(600);
     let subnet = take.byte() as u64 % 70;
@@ -303,14 +307,19 @@ pub fn gossip_rules(input: &[u8]) -> u64 {
     if let Some(at) = failed {
         assert_eq!(verdict, Verdict::Reject(claim.sets[at].reason), "a failed signature gives its own reason");
     }
+    let header_kept = matches!(claim.mark, Mark::PartialHeader { .. }) && failed.is_none() && claim.after_signatures.is_accept();
     if !verdict.is_accept() {
         let after = look(world, &seen, topic, bytes, now_ms, subnet);
-        assert_eq!(mark, digest_of(&after, bytes), "a message that was not accepted left a trace");
+        if header_kept {
+            assert!(matches!(&after, Look::Claim(later) if later.sets.is_empty()) || matches!(after, Look::Done(_)), "a header that was kept is checked again");
+        } else {
+            assert_eq!(mark, digest_of(&after, bytes), "a message that was not accepted left a trace");
+        }
         return digest.finish();
     }
     assert!(failed.is_none() && (claim.cells.is_none() || cells_hold), "accepted against the checkers");
     let second = judge(world, &mut seen, topic, bytes, now_ms, subnet);
-    assert!(!second.is_accept(), "one message was accepted twice");
+    assert!(topic == 14 || !second.is_accept(), "one message was accepted twice");
     verdict_into(&mut digest, &second);
     digest.finish()
 }
@@ -492,6 +501,50 @@ fn built(topic: u8) -> Vec<Seed> {
             bytes.extend_from_slice(&[0xc0u8; 96]);
             out.push((bytes, time_of(HEAD), 5));
         }
+        14 => {
+            let world = &worlds()[0];
+            let slot = HEAD + 1;
+            let depth = MINIMAL.kzg_commitments_inclusion_proof_depth as usize;
+            let commitments = [0xc0u8; 96];
+            let mut body = world.rules.forms.schema.root(world.rules.forms.commitments, &commitments).unwrap();
+            for at in 0..depth {
+                body = if (column::COMMITMENTS_FIELD >> at) & 1 == 1 { roots::pair(&[0u8; 32], &body) } else { roots::pair(&body, &[0u8; 32]) };
+            }
+            let mut signed = Vec::new();
+            signed.extend_from_slice(&slot.to_le_bytes());
+            signed.extend_from_slice(&((slot - 2 * SLOTS) * 7 % VALIDATORS).to_le_bytes());
+            signed.extend_from_slice(&head);
+            signed.extend_from_slice(&[0u8; 32]);
+            signed.extend_from_slice(&body);
+            signed.extend_from_slice(&signature(19));
+            let fixed = 4 + 208 + 32 * depth;
+            let mut header = Vec::new();
+            header.extend_from_slice(&(fixed as u32).to_le_bytes());
+            header.extend_from_slice(&signed);
+            header.resize(fixed, 0);
+            header.extend_from_slice(&commitments);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&roots::header_root(&world.rules.zeros, &signed[0..112]));
+            for offset in [16usize, 17, 17 + 2 * 2048, 17 + 2 * 2048 + 96] {
+                bytes.extend_from_slice(&(offset as u32).to_le_bytes());
+            }
+            bytes.push(0x07);
+            bytes.extend_from_slice(&vec![1u8; 2 * 2048]);
+            bytes.extend_from_slice(&[0xc0u8; 96]);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&header);
+            out.push((bytes, time_of(slot), 5));
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&head);
+            bytes.extend_from_slice(&HEAD.to_le_bytes());
+            for offset in [12usize, 13, 13 + 2 * 2048] {
+                bytes.extend_from_slice(&(offset as u32).to_le_bytes());
+            }
+            bytes.push(0x07);
+            bytes.extend_from_slice(&vec![1u8; 2 * 2048]);
+            bytes.extend_from_slice(&[0xc0u8; 96]);
+            out.push((bytes, time_of(HEAD), 5));
+        }
         10 => {
             for at in [0u64, 1] {
                 let mut bytes = Vec::new();
@@ -549,7 +602,7 @@ pub fn gossip_rules_seeds() -> Vec<Vec<u8>> {
         for (at, (bytes, now_ms, subnet)) in seeds_of(topic).iter().enumerate() {
             let old = &worlds()[0];
             let new = &worlds()[1];
-            let verdict = if topic >= 10 { Verdict::Ignore("not of this fork") } else { judge(old, &mut fresh(old, topic), topic, bytes, *now_ms, *subnet) };
+            let verdict = if (10..14).contains(&topic) { Verdict::Ignore("not of this fork") } else { judge(old, &mut fresh(old, topic), topic, bytes, *now_ms, *subnet) };
             let verdict = if verdict.is_accept() { verdict } else { judge(new, &mut fresh(new, topic), topic, bytes, *now_ms, *subnet) };
             if !verdict.is_accept() {
                 refused.push(format!("{}.{} {}", topic, at, &verdict.reason()[..verdict.reason().len().min(28)]));

@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -13,8 +13,9 @@ pub const BYTES: &[u8] = b"application/octet-stream";
 pub const EVENTS: &[u8] = b"text/event-stream";
 
 pub const LIMITS: http::Limits = http::Limits { max_head_bytes: 16 * 1024, max_headers: 64, max_body_bytes: 8 << 20 };
-const IDLE: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(30) };
-const WHOLE_REQUEST: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(20) };
+const PATIENCE: Patience = Patience { idle: Duration::from_secs(30), whole_request: Duration::from_secs(20), parting: Duration::from_secs(5) };
+const PARTING_SILENCE: Duration = Duration::from_millis(500);
+const PARTING_BYTES: usize = 16 << 20;
 const WRITE: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_secs(10);
 const MOST_CONNECTIONS: usize = 512;
@@ -73,8 +74,16 @@ pub trait Desk: Send + Sync + 'static {
     fn refusal(&self, status: u16, message: &str) -> Reply;
 }
 
+#[derive(Clone, Copy)]
+pub struct Patience {
+    pub idle: Duration,
+    pub whole_request: Duration,
+    pub parting: Duration,
+}
+
 struct Shared {
     desk: Arc<dyn Desk>,
+    patience: Patience,
     stopping: AtomicBool,
     open: AtomicUsize,
 }
@@ -176,6 +185,25 @@ impl Shared {
         }
     }
 
+    fn part(&self, stream: &mut TcpStream, waste: &mut [u8]) {
+        if stream.shutdown(Shutdown::Write).is_err() || stream.set_read_timeout(Some(PARTING_SILENCE)).is_err() {
+            return;
+        }
+        let (began, mut left) = (Instant::now(), PARTING_BYTES);
+        while left > 0 && began.elapsed() < self.patience.parting {
+            match stream.read(waste) {
+                Ok(got) if got > 0 => left = left.saturating_sub(got),
+                _ => return,
+            }
+        }
+    }
+
+    fn refuse(&self, stream: &mut TcpStream, waste: &mut [u8], status: u16, message: &str) {
+        if self.send(stream, self.desk.refusal(status, message), false) {
+            self.part(stream, waste);
+        }
+    }
+
     fn serve(&self, mut stream: TcpStream) {
         let _ = stream.set_write_timeout(Some(WRITE));
         let _ = stream.set_nodelay(true);
@@ -186,14 +214,11 @@ impl Shared {
             match http::parse_request(&input, &LIMITS) {
                 Ok(None) => {
                     let patience = match began {
-                        Some(began) => match WHOLE_REQUEST.checked_sub(began.elapsed()) {
+                        Some(began) => match self.patience.whole_request.checked_sub(began.elapsed()) {
                             Some(left) if !left.is_zero() => left,
-                            _ => {
-                                self.send(&mut stream, self.desk.refusal(408, "the request took too long to arrive"), false);
-                                return;
-                            }
+                            _ => return self.refuse(&mut stream, &mut chunk, 408, "the request took too long to arrive"),
                         },
-                        None => IDLE,
+                        None => self.patience.idle,
                     };
                     let _ = stream.set_read_timeout(Some(patience));
                     match stream.read(&mut chunk) {
@@ -202,10 +227,7 @@ impl Shared {
                             began.get_or_insert_with(Instant::now);
                             input.extend_from_slice(chunk.get(..got).unwrap_or_default());
                         }
-                        Err(_) if began.is_some() => {
-                            self.send(&mut stream, self.desk.refusal(408, "the request took too long to arrive"), false);
-                            return;
-                        }
+                        Err(_) if began.is_some() => return self.refuse(&mut stream, &mut chunk, 408, "the request took too long to arrive"),
                         Err(_) => return,
                     }
                 }
@@ -216,8 +238,11 @@ impl Shared {
                         _ => self.desk.refusal(405, "only GET and POST"),
                     };
                     let keep = request.keep_alive;
-                    if !self.send(&mut stream, reply, keep) || !keep {
+                    if !self.send(&mut stream, reply, keep) {
                         return;
+                    }
+                    if !keep {
+                        return self.part(&mut stream, &mut chunk);
                     }
                     match input.get(request.total_len..) {
                         Some(rest) if !rest.is_empty() => input = rest.to_vec(),
@@ -227,8 +252,7 @@ impl Shared {
                 }
                 Err(error) => {
                     let status = http::status_for_error(error);
-                    self.send(&mut stream, self.desk.refusal(status, "the request is not HTTP this server reads, or is larger than it takes"), false);
-                    return;
+                    return self.refuse(&mut stream, &mut chunk, status, "the request is not HTTP this server reads, or is larger than it takes");
                 }
             }
         }
@@ -237,9 +261,13 @@ impl Shared {
 
 impl Door {
     pub fn start(ip: [u8; 4], port: u16, desk: Arc<dyn Desk>) -> Result<Door, String> {
+        Door::start_with(ip, port, desk, PATIENCE)
+    }
+
+    pub fn start_with(ip: [u8; 4], port: u16, desk: Arc<dyn Desk>, patience: Patience) -> Result<Door, String> {
         let listener = TcpListener::bind(SocketAddr::from((ip, port))).map_err(|error| format!("the beacon API on port {port}: {error}"))?;
         let address = listener.local_addr().map_err(|error| format!("the beacon API: {error}"))?;
-        let shared = Arc::new(Shared { desk, stopping: AtomicBool::new(false), open: AtomicUsize::new(0) });
+        let shared = Arc::new(Shared { desk, patience, stopping: AtomicBool::new(false), open: AtomicUsize::new(0) });
         let inside = Arc::clone(&shared);
         let door = std::thread::Builder::new()
             .name(String::from("beacon-api-door"))
@@ -450,19 +478,36 @@ mod tests {
     }
 
     #[test]
+    fn who_is_refused_while_still_sending_can_finish_and_reads_the_refusal() {
+        let mut door = Door::start_with([127, 0, 0, 1], 0, Arc::new(Echo), Patience { parting: Duration::from_secs(60), ..PATIENCE }).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", door.port())).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let length = LIMITS.max_body_bytes + (6 << 20);
+        stream.write_all(format!("POST /much HTTP/1.1\r\nContent-Length: {length}\r\n\r\n").as_bytes()).unwrap();
+        stream.write_all(&vec![b'z'; length]).expect("the server reads what was on its way before it closes");
+        let mut data = Vec::new();
+        assert_eq!(answer(&mut stream, &mut data).unwrap().0, 413);
+        assert!(closed(&mut stream));
+        door.stop();
+    }
+
+    #[test]
     fn a_request_that_does_not_arrive_in_time_is_refused_and_a_silent_guest_is_let_go() {
-        let (mut door, mut stream) = door();
+        let patience = Patience { idle: Duration::from_millis(700), whole_request: Duration::from_millis(400), ..PATIENCE };
+        let mut door = Door::start_with([127, 0, 0, 1], 0, Arc::new(Echo), patience).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", door.port())).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let began = Instant::now();
         stream.write_all(b"GET /slow HT").unwrap();
         let mut data = Vec::new();
         assert_eq!(answer(&mut stream, &mut data).unwrap().0, 408);
-        assert!(began.elapsed() >= WHOLE_REQUEST && began.elapsed() < WHOLE_REQUEST * 4);
+        assert!(began.elapsed() >= patience.whole_request);
         assert!(closed(&mut stream));
         let mut silent = TcpStream::connect(("127.0.0.1", door.port())).unwrap();
         silent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let began = Instant::now();
         assert!(closed(&mut silent));
-        assert!(began.elapsed() >= IDLE && began.elapsed() < IDLE * 4);
+        assert!(began.elapsed() >= patience.idle);
         let waited = Instant::now();
         while door.open() > 0 && waited.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));

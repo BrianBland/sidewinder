@@ -151,14 +151,22 @@ impl Facts {
         self
     }
 
-    pub fn put(&mut self, root: Root, record: Record) {
+    pub fn put(&mut self, root: Root, record: Record) -> Vec<Root> {
         let held = self.records.len();
+        let mut gone: Vec<Root> = Vec::new();
         if held >= self.most && held >= self.look_again_at && self.records.get(&root).is_none() {
-            if self.crowd_out(&record.parent) == 0 {
+            gone = self.crowd_out(&record.parent);
+            if gone.is_empty() {
                 self.look_again_at = held.saturating_add(self.most / 16).saturating_add(1);
             }
         }
         self.records.insert(root, record);
+        gone
+    }
+
+    pub fn limit(&mut self, most: usize) {
+        self.most = most;
+        self.look_again_at = 0;
     }
 
     fn line_of(&self, tip: &Root, kept: &mut HashSet<Root>) {
@@ -173,7 +181,7 @@ impl Facts {
         }
     }
 
-    fn crowd_out(&mut self, growing: &Root) -> usize {
+    fn crowd_out(&mut self, growing: &Root) -> Vec<Root> {
         let mut kept: HashSet<Root> = HashSet::default();
         self.line_of(&self.head, &mut kept);
         self.line_of(growing, &mut kept);
@@ -215,7 +223,7 @@ impl Facts {
         for root in gone.iter() {
             self.records.remove(root);
         }
-        gone.len()
+        gone
     }
 
     pub fn has_failed(&self, root: &Root) -> bool {

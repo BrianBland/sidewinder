@@ -22,7 +22,7 @@ use gossipsub::Validation;
 use keyed::HashMap;
 
 use crate::beacon_view::{Guest, Hub, NetFacts, Said, LOCAL};
-use crate::beacon_chain::{Event, Word};
+use crate::beacon_chain::{Event, Gate, Shut, Word};
 use crate::beacon_checks::Heard;
 use crate::beacon_serve::Errand;
 use crate::run::hex;
@@ -130,7 +130,7 @@ pub struct Net {
     moved: (Instant, u64),
     peers: Vec<(u64, Option<beaconwire::wire::Status>, u128)>,
     words: Receiver<Word>,
-    events: Sender<Event>,
+    events: Gate,
     errands: Sender<Errand>,
     open: HashMap<u64, Open>,
     next_id: u64,
@@ -220,7 +220,7 @@ fn line_of(note: &Note) -> Option<String> {
 }
 
 impl Net {
-    pub fn new(plan: Plan, head: &Head, earliest: u64, words: Receiver<Word>, events: Sender<Event>, errands: Sender<Errand>, bell: &Bell) -> Result<Net, String> {
+    pub fn new(plan: Plan, head: &Head, earliest: u64, words: Receiver<Word>, events: Gate, errands: Sender<Errand>, bell: &Bell) -> Result<Net, String> {
         let settings = Settings {
             network: plan.network.clone(),
             bootnodes: plan.bootnodes,
@@ -326,14 +326,15 @@ impl Net {
         self.told = Instant::now();
         let node = self.wires.node();
         let tally = &node.tally;
+        let arrived = |kind: Kind| tally.arrivals.get(kind.index()).copied().unwrap_or(0);
         crate::beacon_metrics::network(node.friend_count(), tally);
         say!(
             "N\tbeacon\tpeers={}\theld={}\tblocks={}\tvotes={}\tcolumns={}\tlate={}\tasks={}\tfailed={}\tquestions={}\tbytes_out={}",
             node.friend_count(),
             node.held_count(),
-            tally.arrivals[Kind::Block.index()],
-            tally.arrivals[Kind::Aggregate.index()] + tally.arrivals[Kind::Attestation(0).index()],
-            tally.arrivals[Kind::Column(0).index()],
+            arrived(Kind::Block),
+            arrived(Kind::Aggregate) + arrived(Kind::Attestation(0)),
+            arrived(Kind::Column(0)),
             tally.late_verdicts,
             tally.asks,
             tally.asks_failed,
@@ -349,9 +350,9 @@ impl Net {
         let Want::Columns(columns) = &open.want else { return self.ask_one(open, None) };
         self.rotated = self.rotated.wrapping_add(1);
         let mut holders: Vec<(u64, u128)> = self.peers.iter().filter(|(conn, status, _)| status.is_some() && !open.avoid.contains(conn)).map(|(conn, _, held)| (*conn, *held)).collect();
-        if !holders.is_empty() {
-            let count = holders.len();
-            holders.rotate_left(self.rotated % count);
+        if let Some(first) = self.rotated.checked_rem(holders.len()) {
+            let turned = holders.iter().chain(&holders).skip(first).take(holders.len()).copied().collect();
+            holders = turned;
         }
         for (peer, columns) in shared_out(columns, &holders) {
             self.ask_one(Open::new(open.root, Want::Columns(columns), open.avoid.clone(), open.tried), peer);
@@ -440,7 +441,7 @@ impl Net {
         let Some(head) = self.head else { return };
         let now = clock();
         let slot = self.network.slot_at(now.wall_ms);
-        if self.range.is_none() && head.slot + SLOTS_BEHIND < slot {
+        if self.range.is_none() && head.slot + SLOTS_BEHIND < slot && !self.events.segments_wait() {
             let again = std::mem::take(&mut self.stuck);
             let base = if again { (head.finalized.root, head.finalized.epoch * self.network.preset.slots_per_epoch) } else { (head.node.root, head.slot) };
             say!("I\trange\tfrom={}\t0x{}\tbehind={}", base.1, hex(&base.0), slot - head.slot);
@@ -515,7 +516,14 @@ impl Net {
             }
             Out::Question { ticket, conn, asked } => {
                 say!("P\tbeacon\t{conn}\tasks\t{}\t{ticket}", question_of(&asked));
-                Event::Question(ticket, asked)
+                return match self.events.send(Event::Question(ticket, asked)) {
+                    Ok(()) => Ok(()),
+                    Err(Shut::Full) => {
+                        self.wires.node_mut().answer(ticket, Reply::Unavailable, now);
+                        Ok(())
+                    }
+                    Err(Shut::Gone) => Err(()),
+                };
             }
             Out::More { ticket } => return self.errands.send(Errand::More(ticket)).map_err(|_| ()),
             Out::Dropped { ticket } => Event::Dropped(ticket),
@@ -564,27 +572,38 @@ impl Net {
         let Some(mut open) = self.open.remove(&id) else { return Ok(()) };
         let root = open.root;
         let mut missing = chunks.is_empty() || outcome == Outcome::Broken;
+        let mut full = false;
         for chunk in chunks {
             let bytes = chunk.plain;
-            let event = match &mut open.want {
+            let index = bytes.first_chunk().map_or(u64::MAX, |index| u64::from_le_bytes(*index));
+            let event = match &open.want {
                 Want::Block => Event::AskedBlock { conn, root, bytes },
                 Want::Payload => Event::Envelope { conn, root, bytes },
-                Want::Columns(columns) => {
-                    let index = bytes.first_chunk().map_or(u64::MAX, |index| u64::from_le_bytes(*index));
-                    columns.retain(|column| *column != index);
-                    Event::Sidecar { conn, root, bytes }
-                }
+                Want::Columns(_) => Event::Sidecar { conn, root, bytes },
             };
-            self.events.send(event).map_err(|_| ())?;
+            match self.events.send(event) {
+                Ok(()) => {
+                    if let Want::Columns(columns) = &mut open.want {
+                        columns.retain(|column| *column != index);
+                    }
+                }
+                Err(Shut::Full) => {
+                    full = true;
+                    break;
+                }
+                Err(Shut::Gone) => return Err(()),
+            }
         }
         if let Want::Columns(columns) = &open.want {
             missing = !columns.is_empty();
         }
-        if !missing {
+        if !missing && !full {
             self.is_answered(&root, &open.want);
         } else if !open.doubled {
             open.tried += 1;
-            open.avoid.push(conn);
+            if !full {
+                open.avoid.push(conn);
+            }
             if open.tried < MOST_TRIES {
                 self.again.push_back((Instant::now() + Duration::from_millis(150), open));
             }

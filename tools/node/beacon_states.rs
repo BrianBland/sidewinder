@@ -600,7 +600,7 @@ impl Api {
         let job = Fetch { wants, indices, keys, expect, exact, per_epoch: self.hub.network.preset.slots_per_epoch, deadline, wait: Arc::clone(&wait), stamp: None, layout: Vec::new(), keyed: 0, sorted: false, part: 0, at: 0, got: Got::default() };
         let busy = || refusal(503, "the state of the head was not at rest in time: before the first block of an epoch it has already been moved over the boundary");
         if !self.hub.ask(Box::new(job)) {
-            return Err(refusal(503, "the chain is not running"));
+            return Err(refusal(503, "the chain thread is not running, or too much is waiting for it"));
         }
         let Ok(mut held) = wait.held.lock() else { return Err(busy()) };
         loop {

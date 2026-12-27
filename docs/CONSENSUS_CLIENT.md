@@ -32,6 +32,8 @@ Threads talk through queues. Nothing but `beacon-chain` changes the chain, so th
 4. Fork choice (`crates/forkchoice`): the block's own votes, votes from gossip, proposer boost, and from Gloas on the payload's status and the votes about it.
 5. The new head, the safe block (fast confirmation) and the finalized one go to the execution layer. A payload it finds invalid takes the block and its descendants out of the tree.
 
+The gossip rules take three steps. A look reads the bytes and answers at once where it can; refusals that need no signature come first. A claim names the signatures and cells still to be checked, and those of many messages are checked in one batch with random weights. A settle records what was accepted. All networking cases of the specification's tests pass for Fulu and Gloas, in both presets.
+
 A block of another branch makes the walker (`crates/beaconchain/src/walker.rs`) undo blocks up to the common ancestor and apply the others. There is one state in memory.
 
 ## Kept on disk

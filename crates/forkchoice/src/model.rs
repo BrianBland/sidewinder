@@ -1,20 +1,20 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use crate::config::Config;
-use crate::config::BASIS_POINTS;
-use crate::door::Block;
-use crate::door::Checkpoint;
-use crate::door::Hash;
-use crate::door::Node;
-use crate::door::PayloadVote;
-use crate::door::Root;
-use crate::door::Status;
-use crate::door::Verdict;
-use crate::door::Vote;
-use crate::door::NO_ROOT;
-use crate::world::Person;
-use crate::world::World;
+use super::config::Config;
+use super::config::BASIS_POINTS;
+use super::door::Block;
+use super::door::Checkpoint;
+use super::door::Hash;
+use super::door::Node;
+use super::door::PayloadVote;
+use super::door::Root;
+use super::door::Status;
+use super::door::Verdict;
+use super::door::Vote;
+use super::door::NO_ROOT;
+use super::world::Person;
+use super::world::World;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Message {

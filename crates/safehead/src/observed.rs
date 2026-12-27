@@ -94,7 +94,7 @@ fn transactions_root(transactions: &[Vec<u8>]) -> [u8; 32] {
 }
 
 pub fn difference(cfg: &ChainConfig, block: &Observed, parent: &L2BlockRef, attributes: &PayloadAttributes) -> Option<Field> {
-    if block.block.parent_hash != parent.hash || block.block.number != parent.number + 1 {
+    if block.block.parent_hash != parent.hash || parent.number.checked_add(1) != Some(block.block.number) {
         return Some(Field::Parent);
     }
     if block.block.timestamp != attributes.timestamp {

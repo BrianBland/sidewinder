@@ -88,6 +88,18 @@ pub fn read(prefix: &[u8], chain: u64, slot: u64) -> Result<Snapshot, Error> {
     Ok(Snapshot { slot: slot, root: word32(&bytes[16..48]), bytes: out })
 }
 
+pub fn root(prefix: &[u8], chain: u64, slot: u64) -> Result<[u8; 32], Error> {
+    let file = open(named(prefix, slot, SUFFIX).as_slice(), O_RDONLY)?;
+    let mut head = [0u8; HEAD];
+    file.read_exact(&mut head, 0)?;
+    let bytes = &head[..];
+    let root = word32(&bytes[16..48]);
+    if head_of(chain, slot, &root, get_u64(bytes, 48), get_u64(bytes, 56)) != head {
+        return Err(Error::Damaged);
+    }
+    Ok(root)
+}
+
 pub fn remove(prefix: &[u8], slot: u64) {
     let _ = sys::file::unlinkat(AT_FDCWD, named(prefix, slot, SUFFIX).as_slice(), 0);
 }

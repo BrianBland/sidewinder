@@ -2,7 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.pagemap.crate.given use
-    free-impl-FreeMap-clear_run-given, free-impl-FreeMap-pad-given, free-impl-FreeMap-take_run-given, place-assign-given
+    free-impl-FreeMap-clear_run-given, free-impl-FreeMap-pad-given, free-impl-FreeMap-release_run-given, free-impl-FreeMap-take_run-given,
+    place-assign-given, place-returning_of-given, table-dir_sound-given
 from Rattle.pagemap.specs use Assigned, Run, free_at
 from RattleGenerated.Prelude use false, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 
@@ -33,4 +34,20 @@ free-impl-FreeMap-clear_run = record {
       × ((s : ℕ) → free_at now.self.old.bits s ≡ true → free_at now.args.self.old.bits s ≡ true)
       × (now.end ≤ now.self.old.slots → now.end ≤ 2147483648 → (s : ℕ) → now.args.first ≤ s → s < now.slot
           → free_at now.self.old.bits s ≡ false);
+}
+
+-- Counters that count what a loop has passed stay below its index.
+abbrev pub free-impl-FreeMap-release_run {𝓁} : free-impl-FreeMap-release_run-given {𝓁, _}
+free-impl-FreeMap-release_run = record {
+  loop-slot = λ now. now.released + now.args.first ≤ now.slot;
+}
+
+abbrev pub place-returning_of {𝓁} : place-returning_of-given {𝓁, _}
+place-returning_of = record {
+  loop-index = λ now. now.returning ≤ now.index;
+}
+
+abbrev pub table-dir_sound {𝓁} : table-dir_sound-given {𝓁, _}
+table-dir_sound = record {
+  loop-granule = λ now. (1 ≤ now.next) × (now.next ≤ now.granule + 1);
 }

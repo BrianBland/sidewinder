@@ -9,6 +9,18 @@ pub struct ByteList {
     ends: Vec<usize>,
 }
 
+pub fn cut<'a>(bytes: &'a [u8], ends: &[usize], out: &mut Vec<&'a [u8]>) {
+    let mut start: usize = 0;
+    let mut index: usize = 0;
+    while index < ends.len() {
+        if let Some(part) = bytes.get(start..ends[index]) {
+            out.push(part);
+        }
+        start = ends[index];
+        index += 1;
+    }
+}
+
 impl ByteList {
     pub fn new() -> ByteList {
         ByteList { bytes: Vec::new(), ends: Vec::new() }
@@ -19,11 +31,12 @@ impl ByteList {
     }
 
     pub fn get(&self, index: usize) -> Option<&[u8]> {
-        if index >= self.ends.len() {
-            return None;
-        }
-        let start = if index == 0 { 0 } else { self.ends[index - 1] };
-        Some(&self.bytes[start..self.ends[index]])
+        let end = *self.ends.get(index)?;
+        let start = match index.checked_sub(1) {
+            Some(before) => *self.ends.get(before)?,
+            None => 0,
+        };
+        self.bytes.get(start..end)
     }
 
     pub fn push(&mut self, item: &[u8]) {
@@ -38,14 +51,7 @@ impl ByteList {
     }
 
     pub fn collect<'a>(&'a self, out: &mut Vec<&'a [u8]>) {
-        let mut start: usize = 0;
-        let mut index: usize = 0;
-        while index < self.ends.len() {
-            let end = self.ends[index];
-            out.push(&self.bytes[start..end]);
-            start = end;
-            index += 1;
-        }
+        cut(self.bytes.as_slice(), self.ends.as_slice(), out);
     }
 
     pub fn decode(value: Value) -> Result<ByteList, Error> {
@@ -199,18 +205,13 @@ pub fn write_quantity_word(writer: &mut Writer, word: &[u8; 32]) {
     while first < 63 && digits[first] == b'0' {
         first += 1;
     }
-    let mut quoted = [0u8; 68];
-    quoted[0] = b'"';
-    quoted[1] = b'0';
-    quoted[2] = b'x';
-    let mut count: usize = 3;
-    while first < 64 {
-        quoted[count] = digits[first];
-        count += 1;
-        first += 1;
+    let mut quoted: Vec<u8> = Vec::with_capacity(68);
+    quoted.extend_from_slice(b"\"0x");
+    if let Some(significant) = digits.get(first..) {
+        quoted.extend_from_slice(significant);
     }
-    quoted[count] = b'"';
-    writer.raw(&quoted[0..count + 1]);
+    quoted.push(b'"');
+    writer.raw(quoted.as_slice());
 }
 
 pub fn empty_array(value: Value, otherwise: Error) -> Result<(), Error> {

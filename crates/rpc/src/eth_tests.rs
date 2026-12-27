@@ -509,3 +509,79 @@ fn the_time_deposit_gives_blocks_transactions_and_logs_their_milliseconds() {
     let written = Document::parse(writer.as_slice()).unwrap();
     assert!(written.root().get(b"blockTimestampMs").unwrap().raw() == b"\"0x1a2889a23c0\"");
 }
+
+fn listed_transaction(entries: &[([u8; 20], Vec<[u8; 32]>)]) -> Vec<u8> {
+    let mut out = vec![0x01];
+    let whole = rlp::begin_list(&mut out);
+    rlp::encode_u64(&mut out, 8453);
+    rlp::encode_u64(&mut out, 7);
+    rlp::encode_u64(&mut out, 1_000_000_000);
+    rlp::encode_u64(&mut out, 100_000);
+    rlp::encode_bytes(&mut out, &[0x11; 20]);
+    rlp::encode_u64(&mut out, 5);
+    rlp::encode_bytes(&mut out, &[0xab, 0xcd]);
+    let list = rlp::begin_list(&mut out);
+    for (address, keys) in entries {
+        let entry = rlp::begin_list(&mut out);
+        rlp::encode_bytes(&mut out, address);
+        let held = rlp::begin_list(&mut out);
+        for key in keys {
+            rlp::encode_bytes(&mut out, key);
+        }
+        rlp::end_list(&mut out, held);
+        rlp::end_list(&mut out, entry);
+    }
+    rlp::end_list(&mut out, list);
+    rlp::encode_u64(&mut out, 1);
+    rlp::encode_bytes(&mut out, &[0x22; 32]);
+    rlp::encode_bytes(&mut out, &[0x33; 32]);
+    rlp::end_list(&mut out, whole);
+    out
+}
+
+#[test]
+fn a_transaction_lists_the_addresses_and_keys_of_its_access_list_in_order() {
+    let hexed = |bytes: &[u8]| format!("0x{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    let key = |seed: u8| {
+        let mut key = [seed; 32];
+        (key[0], key[31]) = (0, seed.wrapping_mul(7));
+        key
+    };
+    let cases: Vec<Vec<([u8; 20], Vec<[u8; 32]>)>> = vec![
+        vec![],
+        vec![([0x01; 20], vec![])],
+        vec![([0x02; 20], vec![key(1)])],
+        vec![([0x03; 20], vec![key(2), key(3), [0; 32]]), ([0; 20], vec![]), ([0xff; 20], (0..70).map(key).collect())],
+    ];
+    for entries in cases {
+        let raw = listed_transaction(&entries);
+        let mut writer = Writer::new();
+        assert!(crate::write_transaction(&mut writer, &raw, &[9; 20], None, None));
+        let each = |(address, keys): &([u8; 20], Vec<[u8; 32]>)| {
+            let keys: Vec<String> = keys.iter().map(|key| format!("\"{}\"", hexed(key))).collect();
+            format!("{{\"address\":\"{}\",\"storageKeys\":[{}]}}", hexed(address), keys.join(","))
+        };
+        let expected = format!("\"accessList\":[{}]", entries.iter().map(each).collect::<Vec<_>>().join(","));
+        let text = String::from_utf8(writer.as_slice().to_vec()).unwrap();
+        assert!(text.contains(&expected), "{text}\n{expected}");
+        assert!(text.contains("\"input\":\"0xabcd\""), "{text}");
+    }
+}
+
+#[test]
+fn a_fee_scalar_is_written_in_millionths_without_trailing_zeros() {
+    let mut values = vec![0, 1, 9, 10, 100, 684_000, 999_999, 1_000_000, 1_000_001, 1_500_000, 123_456_789, 10_000_000_000_000_000_000, u64::MAX];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for round in 0..4000u32 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        values.push(seed >> (round % 64));
+    }
+    for value in values {
+        let mut writer = Writer::new();
+        crate::render::write_l1_fee_scalar(&mut writer, value);
+        let fraction = format!("{:06}", value % 1_000_000);
+        let fraction = fraction.trim_end_matches('0');
+        let expected = if fraction.is_empty() { format!("\"{}\"", value / 1_000_000) } else { format!("\"{}.{}\"", value / 1_000_000, fraction) };
+        assert_eq!(String::from_utf8_lossy(writer.as_slice()), expected);
+    }
+}

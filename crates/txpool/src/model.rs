@@ -474,7 +474,8 @@ pub fn next_picks(pool: &mut Pool, most: usize) -> Vec<B256> {
     let mut picks: Vec<B256> = Vec::new();
     while picks.len() < most {
         let Some(pick) = pool.best() else { break };
-        picks.push(pool.tx(pick.entry).hash);
+        let Some(tx) = pool.tx(pick.entry) else { break };
+        picks.push(tx.hash);
         pool.take(pick.sender);
     }
     pool.rewind_to(mark);
@@ -643,10 +644,10 @@ fn play(mut dice: Dice, seed: u64, steps: u64) -> Result<u64, String> {
                             }
                             break;
                         };
-                        if wanted.as_ref().map(|tx| tx.hash) != Some(pool.tx(pick.entry).hash) {
+                        if wanted.as_ref().map(|tx| tx.hash) != pool.tx(pick.entry).map(|tx| tx.hash) {
                             return Err(format!("seed {seed} step {step}: another head is offered"));
                         }
-                        let who = pool.tx(pick.entry).sender[0];
+                        let who = pool.tx(pick.entry).map_or(0, |tx| tx.sender[0]);
                         match dice.below(8) {
                             0 => {
                                 pool.pass(pick.sender);

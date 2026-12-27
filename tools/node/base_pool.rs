@@ -28,7 +28,7 @@ pub fn account_from(info: &evm::AccountInfo) -> Account {
 }
 
 pub fn law_for(chain: &ChainConfig, timestamp: u64, gas_limit: u64, base_fee: u64) -> Law {
-    let spec = executor::evm_spec_for(chain.fork_at(timestamp)).or(executor::evm_spec_for(Fork::Jovian)).expect("rules of the fork");
+    let spec = executor::evm_spec_for(chain.fork_at(timestamp)).or(executor::evm_spec_for(Fork::Jovian)).unwrap_or_else(|| crate::halt::stop("the rules of this fork are not known"));
     Law { chain_id: chain.chain_id, spec, most_blobs: 0, cell_proofs: false, gas_limit, base_fee: base_fee as u128, blob_fee: 0, rollup: true }
 }
 
@@ -66,7 +66,7 @@ pub struct Rollup {
 
 impl Rollup {
     pub fn new(law: Arc<Mutex<Law>>, limits: Limits, fork: Fork) -> Rollup {
-        let mut pool = Pool::new(*law.lock().unwrap(), limits);
+        let mut pool = Pool::new(*law.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), limits);
         pool.set_quiet(true);
         Rollup { pool, session: None, arrivals: 0, accepted: 0, refused: 0, timed_out: 0, doubted: Vec::new(), law, waiting: VecDeque::new(), read_at: 0, info: None, fork, started: std::time::Instant::now(), da_tx: None, da_block: None }
     }
@@ -205,7 +205,7 @@ impl Rollup {
     }
 
     pub fn set_law(&mut self, law: Law) {
-        *self.law.lock().unwrap() = law;
+        *self.law.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = law;
     }
 
     pub fn landed(&mut self, store: &mut coil::Store, law: Law, height: u64, included: &[B256], mut touched: Vec<(Address, Account)>) {
@@ -239,7 +239,7 @@ impl Rollup {
             Some(account)
         };
         for raw in block.iter() {
-            if raw.is_empty() || raw[0] == types::DEPOSIT_TX_TYPE {
+            if raw.first().is_none_or(|kind| *kind == types::DEPOSIT_TX_TYPE) {
                 if let Ok(tx) = types::decode(raw) {
                     fresh(store, &self.pool, &tx.from, false, &mut touched);
                     if let Some(to) = tx.to {

@@ -57,7 +57,7 @@ mod _ (last most : ℕ) (payload : List ℕ) (now : Reading) (accounts : List Ac
       subst (λ xs. (sequence payload ≡ wire xs) × Keeps last most xs) (sym same_shown)
           (gathered-done last most payload (replicate (last + 1) 0) now accounts store weights count it ended)
 
-  few-accounts : length accounts ≤ length payload
+  pub few-accounts : length accounts ≤ length payload
   few-accounts =
       omega (length-mapped (account_shown store) accounts, each-long account_item (shown store accounts),
           ap length (walk-done account_item (IsAccount last) (account-plain last) (account-single last) payload now (shown store accounts) it.walk ended))

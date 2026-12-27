@@ -31,7 +31,7 @@ impl Bucket {
         if !self.has(capacity, cost, now_ms) {
             return false;
         }
-        self.milli -= cost * 1000;
+        self.milli = self.milli.saturating_sub(cost.saturating_mul(1000));
         true
     }
 }

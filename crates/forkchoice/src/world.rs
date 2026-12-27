@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use crate::config::Config;
-use crate::door::Chain;
-use crate::door::Checkpoint;
-use crate::door::Root;
-use crate::stakes::Balances;
+use super::config::Config;
+use super::door::Chain;
+use super::door::Checkpoint;
+use super::door::Root;
+use super::stakes::Balances;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Person {

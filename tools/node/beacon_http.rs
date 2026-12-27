@@ -5,7 +5,7 @@ use std::time::Duration;
 use beacon::Network;
 use beaconchain::Root;
 
-use crate::beacon_chain::{unix_ms, Event, Word};
+use crate::beacon_chain::{unix_ms, Event, Gate, Shut, Word};
 use crate::run::hex;
 use crate::{consensus, fetch, halt};
 
@@ -39,7 +39,7 @@ fn told_by(source: &str) -> Result<Event, String> {
     Ok(Event::Told { root, justified: (*justified, *justified_root), finalized: (*finalized, *finalized_root) })
 }
 
-fn serve(source: &str, events: &Sender<Event>, heard: &Receiver<Word>) {
+fn serve(source: &str, events: &Gate, heard: &Receiver<Word>) {
     while let Ok(word) = heard.try_recv() {
         match word {
             Word::Ask(root) => match block(source, &format!("0x{}", hex(&root))) {
@@ -52,7 +52,7 @@ fn serve(source: &str, events: &Sender<Event>, heard: &Receiver<Word>) {
     }
 }
 
-pub fn follow(source: &str, network: &Network, from: u64, events: &Sender<Event>, heard: &Receiver<Word>, stopping: &AtomicBool) {
+pub fn follow(source: &str, network: &Network, from: u64, events: &Gate, heard: &Receiver<Word>, stopping: &AtomicBool) {
     let mut slot = from + 1;
     while !stopping.load(Ordering::Acquire) {
         serve(source, events, heard);
@@ -64,7 +64,12 @@ pub fn follow(source: &str, network: &Network, from: u64, events: &Sender<Event>
             continue;
         }
         match block(source, &slot.to_string()) {
-            Ok(body) => drop(events.send(Event::Block(body))),
+            Ok(body) => {
+                if events.send(Event::Block(body)) == Err(Shut::Full) {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
             Err(reason) if reason.ends_with("status 404") => say!("I\tempty\tslot={}", slot),
             Err(reason) => {
                 say!("W\tblocks\tslot={}\t{}", slot, reason);

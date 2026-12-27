@@ -2,6 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "precompiles",
+    crate_features = ["rattle"],
+    unproved_tests = ["tests", "vectors"],
     const_eval = True,
     deps = [
         "@rattle//library/std",
@@ -22,6 +24,7 @@ rattle_library(
 
 rattle_test(
     name = "precompiles_test",
+    proved = False,
     size = "small",
     crate = ":precompiles",
 )

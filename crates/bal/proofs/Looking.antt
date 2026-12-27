@@ -12,7 +12,8 @@ from Rattle.bal.crate.needs use
     list-impl-Bal-a-word_before-check_bound-in-Some-allowed-goal, list-impl-Bal-a-word_before-returns-goal,
     list-impl-Bal-a-word_before-returns-in-None-goal, list-impl-Bal-a-word_before-slot_place-allowed-goal,
     list-impl-Bal-a-word_before-slot_place-ends-goal, list-impl-Bal-a-word_before-within-allowed-goal,
-    list-impl-Bal-a-word_before-within-ends-goal
+    list-impl-Bal-a-word_before-within-ends-goal, list-impl-Bal-a-slot_spot-slot_place-allowed-goal,
+    list-impl-Bal-a-read_spot-read_place-allowed-goal, list-impl-Bal-a-info_at-info_before-allowed-goal
 from Rattle.bal.specs use
     All, Hashed, Info, Inside, Settled, account_of, account_shown, before, code_shown, cut, empty_info, get_elem?, given, info_before, info_of, kept, latest,
     mapped, no_code, of_big_endian, over, pair_shown, part, place, slot_changes, some_info, word_shown
@@ -408,12 +409,36 @@ list-impl-Bal-a-info_before-within-3-allowed known bad at there =
       ]
 
 pub list-impl-Bal-a-code_of-returns-clause-there {𝓁} : list-impl-Bal-a-code_of-returns-clause-there-goal {𝓁}
-list-impl-Bal-a-code_of-returns-clause-there known code found =
+list-impl-Bal-a-code_of-returns-clause-there known ordered fits code found =
     let codes = known.args.entry.now.codes in
-    let here : get_elem? known.within-codes.result.now known.args.at ≡ Some code =
-        ap (λ l. get_elem? l known.args.at) (known.within-codes.ensures.value ∙ ap (part codes.from codes.to) known.as_slice.ensures.value) ∙ found in
+    let inside = known.inside-codes.ensures.value ordered (omega (fits, ap length known.as_slice.ensures.value)) in
+    let here : get_elem? known.inside-codes.result.now known.args.at ≡ Some code =
+        ap (λ l. get_elem? l known.args.at) (inside ∙ ap (part codes.from codes.to) known.as_slice.ensures.value) ∙ found in
     elim known.if-at-len.branch [
         inl way ↦ way.value-is ∙ ap (λ (c : Code). Some (c.index, c.hash, c.bytes)) (some-injective _ _ (sym way.element-codes.is ∙ here))
-      | inr way ↦ (let past : length known.within-codes.result.now ≤ known.args.at = omega (way.if-at-len.is, known.len.ensures.value) in
-          absurd (grind only (here, get_elem?-eq-none known.within-codes.result.now past)))
+      | inr way ↦ (let past : length known.inside-codes.result.now ≤ known.args.at = omega (way.if-at-len.is, known.len.ensures.value) in
+          absurd (grind only (here, get_elem?-eq-none known.inside-codes.result.now past)))
       ]
+
+-- The same questions asked by the place of an account: the list's own ranges hold whoever asks.
+pub list-impl-Bal-a-slot_spot-slot_place-allowed {𝓁} : list-impl-Bal-a-slot_spot-slot_place-allowed-goal {𝓁}
+list-impl-Bal-a-slot_spot-slot_place-allowed known bad =
+    let entry = known.element-value.value in
+    let at = known.args.place in
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled at entry
+        (subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is) in
+    absurd (omega (bad, held.0.1))
+
+pub list-impl-Bal-a-read_spot-read_place-allowed {𝓁} : list-impl-Bal-a-read_spot-read_place-allowed-goal {𝓁}
+list-impl-Bal-a-read_spot-read_place-allowed known bad =
+    let entry = known.element-value.value in
+    let at = known.args.place in
+    let held = held-at known.args.self.now known.ranges.self-invariant.settled at entry
+        (subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is) in
+    absurd (omega (bad, held.1.0.1))
+
+pub list-impl-Bal-a-info_at-info_before-allowed {𝓁} : list-impl-Bal-a-info_at-info_before-allowed-goal {𝓁}
+list-impl-Bal-a-info_at-info_before-allowed known bad =
+    let at = known.args.place in
+    let entry = known.element-value.value in
+    absurd (bad at (subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is))

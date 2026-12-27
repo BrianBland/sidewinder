@@ -215,7 +215,7 @@ fn block(pool: &mut Pool, mix: Mix, budget: Option<usize>, slices: usize, base_f
         let allowed = budget.map(|budget| budget / slices);
         let mut taken = 0;
         while let Some(found) = pick {
-            let tx = pool.tx(found.entry).clone();
+            let Some(tx) = pool.tx(found.entry).cloned() else { break };
             out.yields += 1;
             if mix == Mix::Parked {
                 pool.pass(found.sender);
@@ -331,14 +331,14 @@ fn targets(size: usize, senders: usize, reps: usize, mixer: &mut Mixer) {
         let mut planned = 0;
         while planned < 300 {
             let Some(pick) = pool.best() else { break };
-            planned += pool.tx(pick.entry).gas_limit as usize / 21_000;
+            planned += pool.tx(pick.entry).map_or(0, |tx| tx.gas_limit as usize) / 21_000;
             pool.take(pick.sender);
         }
         pool.rewind_to(mark);
         let mut committed: Vec<Arc<Vetted>> = Vec::with_capacity(300);
         while committed.len() < 300 {
             let Some(pick) = pool.best() else { break };
-            committed.push(pool.tx(pick.entry).clone());
+            committed.extend(pool.tx(pick.entry).cloned());
             pool.take(pick.sender);
         }
         let sealed = nanos(started);
@@ -359,7 +359,7 @@ fn targets(size: usize, senders: usize, reps: usize, mixer: &mut Mixer) {
         let mut appended = 0;
         while appended < 10 {
             let Some(pick) = pool.best() else { break };
-            committed.push(pool.tx(pick.entry).clone());
+            committed.extend(pool.tx(pick.entry).cloned());
             pool.take(pick.sender);
             appended += 1;
         }

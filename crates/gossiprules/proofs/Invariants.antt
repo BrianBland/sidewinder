@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.gossiprules.crate.given use roots-impl-Zeros-new-given, roots-hash_blocks-given, bits-covers-given
+from Rattle.gossiprules.specs use covers
+from RattleGenerated.Prelude use drop, length, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub roots-impl-Zeros-new {𝓁} : roots-impl-Zeros-new-given {𝓁, _}
+roots-impl-Zeros-new = record {
+  loop-at = λ now. (length now.levels ≡ now.at) × (now.at ≤ 48);
+}
+
+abbrev pub roots-hash_blocks {𝓁} : roots-hash_blocks-given {𝓁, _}
+roots-hash_blocks = record {
+  loop-at = λ now. now.at ≤ length now.blocks.now;
+  loop-lane = λ now. now.at + now.lane ≤ length now.blocks.now;
+}
+
+abbrev pub bits-covers {𝓁} : bits-covers-given {𝓁, _}
+bits-covers = record {
+  loop-at = λ now. (length now.prior.now ≡ length now.fresh.now) × (now.at ≤ length now.fresh.now)
+      × (covers (drop now.at now.prior.now) (drop now.at now.fresh.now) ≡ covers now.prior.now now.fresh.now);
+  loop-at-measure = λ now. length now.fresh - now.at;
+}

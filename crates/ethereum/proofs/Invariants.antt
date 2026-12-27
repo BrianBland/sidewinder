@@ -1,10 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.ethereum.crate.given use fees-blob_base_fee-given
+from Rattle.ethereum.crate.given use block-impl-EthBlock-a-assemble-given, block-impl-EthBlock-a-encode-given, fees-blob_base_fee-given
 from Rattle.ethereum.specs.Fees use term, terms
 from Rattle.u256.specs use value
-from RattleGenerated.Prelude use ℕ, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use length, ℕ, ⊤, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub fees-blob_base_fee {𝓁} : fees-blob_base_fee-given {𝓁, _}
 fees-blob_base_fee = record {
@@ -13,4 +13,16 @@ fees-blob_base_fee = record {
     × (value now.term ≡ term now.args.excess now.args.fraction (now.step - 1))
     × (value now.sum ≡ terms now.args.excess now.args.fraction (now.step - 1));
   loop-term-measure = λ now. 401 - now.step;
+}
+
+abbrev pub block-impl-EthBlock-a-assemble {𝓁} : block-impl-EthBlock-a-assemble-given {𝓁, _}
+block-impl-EthBlock-a-assemble = record {
+  loop-withdrawal = λ now. now.withdrawn ≤ length now.small;
+  loop-raw = λ now. ⊤;
+}
+
+abbrev pub block-impl-EthBlock-a-encode {𝓁} : block-impl-EthBlock-a-encode-given {𝓁, _}
+block-impl-EthBlock-a-encode = record {
+  loop-raw = λ now. (now.whole ≤ now.transactions) × (now.transactions ≤ length now.out.old);
+  loop-withdrawal = λ now. (now.whole ≤ now.withdrawals) × (now.withdrawals ≤ length now.out.old);
 }

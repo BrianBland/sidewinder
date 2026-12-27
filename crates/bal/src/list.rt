@@ -9,7 +9,7 @@ use evm::Address;
 use evm::B256;
 use keyed::same_address;
 use keyed::same_hash;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use record::account::AccountValue;
 use u256::U256;
 
@@ -38,11 +38,18 @@ impl Range {
         Range { from: from as u32, to: to as u32 }
     }
 
+    #[total]
     pub fn len(&self) -> usize
         ensures { result ≡ self.now.to - self.now.from }
-        panics_only_if { self.now.to < self.now.from }
     {
-        (self.to - self.from) as usize
+        self.to.saturating_sub(self.from) as usize
+    }
+
+    #[total]
+    pub(crate) fn inside<'s, T>(&self, all: &'s [T]) -> &'s [T]
+        ensures { self.now.from ≤ self.now.to → self.now.to ≤ length all.now → result.now ≡ specs.part self.now.from self.now.to all.now }
+    {
+        if self.from <= self.to && self.to as usize <= all.len() { &all[self.from as usize..self.to as usize] } else { &all[..0] }
     }
 
     pub(crate) fn within<'s, T>(&self, all: &'s [T]) -> &'s [T]
@@ -65,8 +72,9 @@ pub struct AccountEntry {
 }
 
 impl AccountEntry {
+    #[total]
     pub fn changes_info(&self) -> bool {
-        self.balances.len() + self.nonces.len() + self.codes.len() != 0
+        self.balances.from != self.balances.to || self.nonces.from != self.nonces.to || self.codes.from != self.codes.to
     }
 }
 
@@ -279,49 +287,80 @@ impl<'a> Bal<'a> {
         self.last
     }
 
-    pub fn slots_of(&self, entry: &AccountEntry) -> &[SlotEntry] {
-        entry.slots.within(self.slots.as_slice())
+    #[total]
+    pub fn slots_of(&self, entry: &AccountEntry) -> &[SlotEntry]
+        ensures {
+            entry.now.slots.from ≤ entry.now.slots.to → entry.now.slots.to ≤ length self.now.slots
+                → result.now ≡ specs.part entry.now.slots.from entry.now.slots.to self.now.slots
+        }
+    {
+        entry.slots.inside(self.slots.as_slice())
     }
 
-    pub fn reads_of(&self, entry: &AccountEntry) -> &[U256] {
-        entry.reads.within(self.reads.as_slice())
+    #[total]
+    pub fn reads_of(&self, entry: &AccountEntry) -> &[U256]
+        ensures {
+            entry.now.reads.from ≤ entry.now.reads.to → entry.now.reads.to ≤ length self.now.reads
+                → result.now ≡ specs.part entry.now.reads.from entry.now.reads.to self.now.reads
+        }
+    {
+        entry.reads.inside(self.reads.as_slice())
     }
 
+    #[total]
     pub fn values_of(&self, slot: &SlotEntry) -> &[(u32, U256)]
-        ensures { result.now ≡ specs.part slot.now.values.from slot.now.values.to self.now.values }
-        panics_only_if { (slot.now.values.to < slot.now.values.from) ⊎ (length self.now.values < slot.now.values.to) }
+        ensures {
+            slot.now.values.from ≤ slot.now.values.to → slot.now.values.to ≤ length self.now.values
+                → result.now ≡ specs.part slot.now.values.from slot.now.values.to self.now.values
+        }
     {
-        slot.values.within(self.values.as_slice())
+        slot.values.inside(self.values.as_slice())
     }
 
+    #[total]
     pub fn balances_of(&self, entry: &AccountEntry) -> &[(u32, U256)]
-        ensures { result.now ≡ specs.part entry.now.balances.from entry.now.balances.to self.now.balances }
-        panics_only_if { (entry.now.balances.to < entry.now.balances.from) ⊎ (length self.now.balances < entry.now.balances.to) }
+        ensures {
+            entry.now.balances.from ≤ entry.now.balances.to → entry.now.balances.to ≤ length self.now.balances
+                → result.now ≡ specs.part entry.now.balances.from entry.now.balances.to self.now.balances
+        }
     {
-        entry.balances.within(self.balances.as_slice())
+        entry.balances.inside(self.balances.as_slice())
     }
 
+    #[total]
     pub fn nonces_of(&self, entry: &AccountEntry) -> &[(u32, u64)]
-        ensures { result.now ≡ specs.part entry.now.nonces.from entry.now.nonces.to self.now.nonces }
-        panics_only_if { (entry.now.nonces.to < entry.now.nonces.from) ⊎ (length self.now.nonces < entry.now.nonces.to) }
+        ensures {
+            entry.now.nonces.from ≤ entry.now.nonces.to → entry.now.nonces.to ≤ length self.now.nonces
+                → result.now ≡ specs.part entry.now.nonces.from entry.now.nonces.to self.now.nonces
+        }
     {
-        entry.nonces.within(self.nonces.as_slice())
+        entry.nonces.inside(self.nonces.as_slice())
     }
 
+    #[total]
+    pub(crate) fn codes_of(&self, entry: &AccountEntry) -> &[Code<'a>] {
+        entry.codes.inside(self.codes.as_slice())
+    }
+
+    #[total]
     pub fn code_of(&self, entry: &AccountEntry, at: usize) -> Option<(u32, B256, &'a [u8])>
         ensures there {
-            (code : types.list-Code) → get_elem? (specs.part entry.now.codes.from entry.now.codes.to self.now.codes) at ≡ Some code
+            entry.now.codes.from ≤ entry.now.codes.to → entry.now.codes.to ≤ length self.now.codes
+                → (code : types.list-Code) → get_elem? (specs.part entry.now.codes.from entry.now.codes.to self.now.codes) at ≡ Some code
                 → result ≡ Some (code.index, code.hash, code.bytes)
         }
-        ensures past { length (specs.part entry.now.codes.from entry.now.codes.to self.now.codes) ≤ at → result ≡ None }
-        panics_only_if { (entry.now.codes.to < entry.now.codes.from) ⊎ (length self.now.codes < entry.now.codes.to) }
+        ensures past {
+            entry.now.codes.from ≤ entry.now.codes.to → entry.now.codes.to ≤ length self.now.codes
+                → length (specs.part entry.now.codes.from entry.now.codes.to self.now.codes) ≤ at → result ≡ None
+        }
     {
-        let codes = entry.codes.within(self.codes.as_slice());
+        let codes = entry.codes.inside(self.codes.as_slice());
         if at < codes.len() { Some((codes[at].index, codes[at].hash, codes[at].bytes)) } else { None }
     }
 
+    #[total]
     pub fn items(&self) -> usize {
-        self.accounts.len() + self.slots.len() + self.reads.len()
+        (self.accounts.len() + self.slots.len()).saturating_add(self.reads.len())
     }
 
     #[total]
@@ -333,6 +372,7 @@ impl<'a> Bal<'a> {
         ensures missing {
             result ≡ None → (i : ℕ) (entry : types.list-AccountEntry) → get_elem? self.now.accounts i ≡ Some entry → entry.address ≢ address.now
         }
+        ensures inside { (at : ℕ) → result ≡ Some at → at < length self.now.accounts }
     {
         let bucket = bucket_of(address);
         let mut low = self.starts[bucket] as usize;
@@ -402,6 +442,27 @@ impl<'a> Bal<'a> {
             }
         }
         if low < end && self.reads[low].xor(*key).is_zero() { Some(low) } else { None }
+    }
+
+    #[inline]
+    pub(crate) fn slot_spot(&self, place: usize, key: &U256) -> Option<usize>
+        panics_only_if { length self.now.accounts ≤ place }
+    {
+        self.slot_place(&self.accounts[place], key)
+    }
+
+    #[inline]
+    pub(crate) fn read_spot(&self, place: usize, key: &U256) -> Option<usize>
+        panics_only_if { length self.now.accounts ≤ place }
+    {
+        self.read_place(&self.accounts[place], key)
+    }
+
+    #[inline]
+    pub(crate) fn info_at(&self, place: usize, index: u32, base: Option<AccountInfo>) -> Option<AccountInfo>
+        panics_only_if { length self.now.accounts ≤ place }
+    {
+        self.info_before(&self.accounts[place], index, base)
     }
 
     pub fn code(&self, hash: &B256) -> Option<&'a [u8]>
@@ -484,33 +545,37 @@ impl<'a> Bal<'a> {
     }
 
     pub fn changes<K: Sink, F: FnMut(&Address) -> Option<AccountValue>>(&self, mut old: F, out: &mut K) {
-        let end = self.last + 1;
-        for entry in self.accounts.iter() {
-            if entry.slots.len() == 0 && !entry.changes_info() {
-                continue;
-            }
-            let was = old(&entry.address);
-            let info = was.map(|value| AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash });
-            let root = was.map_or(record::account::EMPTY_STORAGE_ROOT, |value| value.storage_root);
-            match self.info_before(entry, end, info) {
-                Some(info) => out.account(
-                    &entry.address,
-                    Some(&AccountValue { nonce: info.nonce, balance: info.balance, code_hash: info.code_hash, storage_root: root }),
-                ),
-                None => {
-                    if was.is_some() {
-                        out.account(&entry.address, None);
+        let end = self.last.saturating_add(1);
+        let mut at: usize = 0;
+        while at < self.accounts.len() {
+            let entry = &self.accounts[at];
+            if entry.slots.from != entry.slots.to || entry.changes_info() {
+                let was = old(&entry.address);
+                let info = was.map(|value| AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash });
+                let root = was.map_or(record::account::EMPTY_STORAGE_ROOT, |value| value.storage_root);
+                match self.info_at(at, end, info) {
+                    Some(info) => out.account(
+                        &entry.address,
+                        Some(&AccountValue { nonce: info.nonce, balance: info.balance, code_hash: info.code_hash, storage_root: root }),
+                    ),
+                    None => {
+                        if was.is_some() {
+                            out.account(&entry.address, None);
+                        }
+                    }
+                }
+                for slot in self.slots_of(entry).iter() {
+                    if let Some(change) = self.values_of(slot).last() {
+                        out.slot(&entry.address, &slot.key, change.1);
+                    }
+                }
+                if let Some(code) = self.codes_of(entry).last() {
+                    if code.bytes.len() != 0 {
+                        out.code(&code.hash, code.bytes);
                     }
                 }
             }
-            for slot in self.slots_of(entry).iter() {
-                let values = slot.values.within(self.values.as_slice());
-                out.slot(&entry.address, &slot.key, values[values.len() - 1].1);
-            }
-            let codes = entry.codes.within(self.codes.as_slice());
-            if codes.len() != 0 && codes[codes.len() - 1].bytes.len() != 0 {
-                out.code(&codes[codes.len() - 1].hash, codes[codes.len() - 1].bytes);
-            }
+            at += 1;
         }
     }
 }

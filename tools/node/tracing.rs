@@ -224,23 +224,19 @@ struct Settings {
 }
 
 fn duration(text: &[u8]) -> Option<Duration> {
+    let of_number = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
     let mut whole = 0f64;
-    let mut at = 0;
+    let mut left = text;
     if text.is_empty() || text.len() > 32 {
         return None;
     }
-    while at < text.len() {
-        let from = at;
-        while at < text.len() && (text[at].is_ascii_digit() || text[at] == b'.') {
-            at += 1;
-        }
-        let number: f64 = std::str::from_utf8(&text[from..at]).ok()?.parse().ok()?;
-        let unit = at;
-        while at < text.len() && !text[at].is_ascii_digit() && text[at] != b'.' {
-            at += 1;
-        }
+    while !left.is_empty() {
+        let (number, rest) = left.split_at_checked(left.iter().position(|byte| !of_number(byte))?)?;
+        let (unit, rest) = rest.split_at_checked(rest.iter().position(of_number).unwrap_or(rest.len()))?;
+        let number: f64 = std::str::from_utf8(number).ok()?.parse().ok()?;
+        left = rest;
         whole += number
-            * match &text[unit..at] {
+            * match unit {
                 b"h" => 3600.0,
                 b"m" => 60.0,
                 b"s" => 1.0,
@@ -682,11 +678,12 @@ impl Taken {
         if taken == 0 {
             return;
         }
-        let from = if skipped == 0 { 0 } else { piece.ends[skipped as usize - 1] + 1 };
+        let end_of = |count: u64| (count as usize).checked_sub(1).and_then(|at| piece.ends.get(at)).copied();
+        let Some(text) = end_of(skipped + taken).and_then(|to| piece.text.get(end_of(skipped).map_or(0, |end| end + 1)..to)) else { return };
         if self.out.len() > 1 {
             self.out.push(b',');
         }
-        self.out.extend_from_slice(&piece.text[from..piece.ends[(skipped + taken) as usize - 1]]);
+        self.out.extend_from_slice(text);
     }
 }
 
@@ -716,14 +713,15 @@ fn filtered(worker: &mut Worker, view: &Published, filter: &TraceFilter) -> Resu
         std::thread::scope(|scope| {
             let mut running = Vec::with_capacity(helpers.count);
             for _ in 1..count.min(helpers.count + 1) {
-                running.push(scope.spawn(|| {
+                let work = || {
                     if let Some(heir) = &heir {
                         heir.follow();
                     }
                     let mut helper = Worker::new(Arc::clone(&shared));
                     helper.heir = heir.clone();
                     sift(&mut helper, view, &sieve, &clock)
-                }));
+                };
+                running.extend(std::thread::Builder::new().spawn_scoped(scope, work));
             }
             parts.push(sift(worker, view, &sieve, &clock));
             for one in running {
@@ -734,7 +732,9 @@ fn filtered(worker: &mut Worker, view: &Published, filter: &TraceFilter) -> Resu
         blocks.resize_with(sieve.reached(), Vec::new);
         for part in parts {
             for (at, pieces) in part? {
-                blocks[at] = pieces;
+                if let Some(place) = blocks.get_mut(at) {
+                    *place = pieces;
+                }
             }
         }
         for piece in blocks.iter().flat_map(|pieces| pieces.iter()) {

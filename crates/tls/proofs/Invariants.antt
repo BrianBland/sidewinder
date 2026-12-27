@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.tls.crate.given use
+    client-impl-Client-handshake_bytes-given, client-impl-Client-records-given, record-impl-Traffic-open-given
+from RattleGenerated.Prelude use length, ◌≤◌
+
+abbrev pub client-impl-Client-records {𝓁} : (generics : _) → client-impl-Client-records-given {𝓁, _} generics
+client-impl-Client-records generics = record { loop-self = λ now. now.at ≤ length now.input.old; }
+
+abbrev pub client-impl-Client-handshake_bytes {𝓁} : (generics : _) → client-impl-Client-handshake_bytes-given {𝓁, _} generics
+client-impl-Client-handshake_bytes generics = record { loop-messages = λ now. now.at ≤ length now.messages; }
+
+abbrev pub record-impl-Traffic-open {𝓁} : record-impl-Traffic-open-given {𝓁, _}
+record-impl-Traffic-open = record { loop-end = λ now. now.end ≤ length now.data.old; }

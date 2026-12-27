@@ -308,8 +308,13 @@ def state_cases(ids, whole, state):
     for id, bad in [("finalized", False), ("justified", False), ("genesis", False), (str(ids["older"]), False), (str(ids["future"]), False), (ids["unknown"], False), ("nonsense", True), ("0x12", True)]:
         for name in ["root", "fork", "finality_checkpoints", "validators?id=1"]:
             add("%s/%s" % (id, name), bad=bad, moving=id in ("finalized", "justified"), old=id in ("genesis",))
-    if ids.get("missed") is not None:
-        add("%d/root" % ids["missed"])
+    between = [ids["older"]] + ([ids["missed"]] if ids.get("missed") is not None else [])
+    for slot in between:
+        for name in ["validators?id=%s" % some, "validator_balances?id=%s" % some, "validators/%d" % ids["validators"][1], "sync_committees", "randao", "pending_deposits", "pending_partial_withdrawals", "pending_consolidations", "proposer_lookahead", "committees?slot=%d" % slot, "finality_checkpoints", "root"]:
+            add("%d/%s" % (slot, name))
+        add("%d/pending_deposits" % slot, accept=SSZ)
+        if state:
+            cases.append({"group": "debug", "path": "/eth/v2/debug/beacon/states/%d" % slot, "accept": SSZ, "state": True})
     return cases
 
 

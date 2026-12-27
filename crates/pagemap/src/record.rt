@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-use crate::number::{get_u32, padded, push_u32, push_u64, put_u32};
-use page::bytes::{get_u64, put_u64};
+use crate::number::{get_u32, padded, push_u32, push_u64, put_u32, put_u64};
+use page::bytes::get_u64;
 use page::sum::{checksum, wide_sum};
 
 pub const RECORD_MAGIC: u64 = 0x0031_4e45_474c_4f43;
@@ -28,16 +28,32 @@ pub struct Head {
 }
 
 impl Head {
-    pub fn body_bytes(&self) -> u64 {
-        self.pairs as u64 * PAIR as u64 + self.runs as u64 * RUN as u64 + self.drops as u64 * DROP as u64 + self.meta_len
+    #[total]
+    pub fn fixed_bytes(&self) -> u64
+        ensures { result ≡ self.now.pairs * 16 + self.now.runs * 16 + self.now.drops * 8 }
+    {
+        self.pairs as u64 * PAIR as u64 + self.runs as u64 * RUN as u64 + self.drops as u64 * DROP as u64
     }
 
-    pub fn span(&self) -> u64 {
+    #[total]
+    pub fn body_bytes(&self) -> u64
+        ensures { result ≤ self.now.pairs * 16 + self.now.runs * 16 + self.now.drops * 8 + self.now.meta_len }
+    {
+        self.fixed_bytes().saturating_add(self.meta_len)
+    }
+
+    pub fn span(&self) -> u64
+        ensures { (96 + self.now.body_len ≤ result) × (result < self.now.body_len + 4192) }
+        panics_only_if { 2 ^ 64 ≤ self.now.body_len + 4192 }
+    {
         padded(HEAD as u64 + self.body_len)
     }
 }
 
-pub fn encode_head(head: &Head, out: &mut [u8]) {
+pub fn encode_head(head: &Head, out: &mut [u8])
+    ensures same { length out.new ≡ length out.old }
+    panics_only_if { length out.old < 96 }
+{
     put_u64(out, 0, RECORD_MAGIC);
     put_u64(out, 8, head.store);
     put_u64(out, 16, head.epoch);
@@ -55,7 +71,9 @@ pub fn encode_head(head: &Head, out: &mut [u8]) {
     put_u64(out, 88, sum);
 }
 
-pub fn decode_head(bytes: &[u8]) -> Option<Head> {
+pub fn decode_head(bytes: &[u8]) -> Option<Head>
+    ensures small { (head : types.record-Head) → result ≡ Some head → head.body_len < 2 ^ 42 }
+{
     if bytes.len() < HEAD || get_u64(bytes, 0) != RECORD_MAGIC || get_u64(bytes, 88) != checksum(&bytes[0..88]) {
         return None;
     }
@@ -107,37 +125,47 @@ pub struct Body<'a> {
     pub pairs: usize,
     pub runs: usize,
     pub drops: usize,
+    ghost fits: { pairs * 16 + runs * 16 + drops * 8 ≤ length bytes.now },
 }
 
 impl<'a> Body<'a> {
     pub fn of(head: &Head, bytes: &'a [u8]) -> Option<Body<'a>> {
-        if bytes.len() as u64 != head.body_len || body_sum(bytes) != head.body_sum {
+        if bytes.len() as u64 != head.body_len || head.fixed_bytes() > head.body_len || body_sum(bytes) != head.body_sum {
             return None;
         }
         Some(Body { bytes, pairs: head.pairs as usize, runs: head.runs as usize, drops: head.drops as usize })
     }
 
-    pub fn pair(&self, index: usize) -> (u32, u32, u64) {
+    pub fn pair(&self, index: usize) -> (u32, u32, u64)
+        panics_only_if { self.now.pairs ≤ index }
+    {
         let at = index * PAIR;
         (get_u32(self.bytes, at), get_u32(self.bytes, at + 4), get_u64(self.bytes, at + 8))
     }
 
-    pub fn run(&self, index: usize) -> (u32, u32, u32, u32) {
+    pub fn run(&self, index: usize) -> (u32, u32, u32, u32)
+        panics_only_if { self.now.runs ≤ index }
+    {
         let at = self.pairs * PAIR + index * RUN;
         (get_u32(self.bytes, at), get_u32(self.bytes, at + 4), get_u32(self.bytes, at + 8), get_u32(self.bytes, at + 12))
     }
 
-    pub fn dropped(&self, index: usize) -> (u32, u32) {
+    pub fn dropped(&self, index: usize) -> (u32, u32)
+        panics_only_if { self.now.drops ≤ index }
+    {
         let at = self.pairs * PAIR + self.runs * RUN + index * DROP;
         (get_u32(self.bytes, at), get_u32(self.bytes, at + 4))
     }
 
+    #[total]
     pub fn meta(&self) -> &'a [u8] {
         &self.bytes[self.pairs * PAIR + self.runs * RUN + self.drops * DROP..self.bytes.len()]
     }
 }
 
-pub fn finish(head: &mut Head, record: &mut Vec<u8>) {
+pub fn finish(head: &mut Head, record: &mut Vec<u8>)
+    panics_only_if { (length record.old < 96) ⊎ (2 ^ usize_bits ≤ length record.old + 4096) }
+{
     head.body_len = (record.len() - HEAD) as u64;
     head.body_sum = body_sum(&record[HEAD..record.len()]);
     let whole = head.span() as usize;

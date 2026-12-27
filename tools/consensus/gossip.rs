@@ -10,7 +10,7 @@ use gossiprules::chain::{BuilderFacts, Payload, PlainBlock, PlainChain, Status, 
 use gossiprules::claim::{settle, Look};
 use gossiprules::epochs::{self, Epochs, Known, Wanted};
 use gossiprules::verdict::{Awaited, Verdict};
-use gossiprules::{attestation, bid, block, column, envelope, gloas, operations, preferences, ptc, sync, wire};
+use gossiprules::{attestation, bid, block, column, envelope, gloas, operations, partial, preferences, ptc, sync, wire};
 use gossiprules::{Chain, Live, Rules, Seen, View};
 use kzg::Cells;
 use statetransition::{access, registry, views, Checks, Context};
@@ -129,6 +129,7 @@ struct World {
     supplied: Vec<(bool, u64, [u8; 32])>,
     finality_given: bool,
     factors: batch::Factors,
+    partial: Option<(Vec<u8>, u64)>,
 }
 
 fn context(config: &Config, forms: &Arc<Forms>) -> Context {
@@ -306,7 +307,7 @@ fn build(case: &Case, env: &Env, meta: &Node) -> Result<World, String> {
     let finality_given = meta.get("finalized_checkpoint").is_some();
     let mut head_state = states.get(&forms, &head).ok_or("the head has no state")?;
     let head_epochs = epochs_of(&config, &forms, &rules, &chain, &head, &mut head_state)?;
-    Ok(World { config, forms, rules, chain, states, seen: Seen::new(), known: Known::new(Arc::new(head_epochs)), head_state, supplied: Vec::new(), finality_given, factors: batch::Factors::new(anchor) })
+    Ok(World { config, forms, rules, chain, states, seen: Seen::new(), known: Known::new(Arc::new(head_epochs)), head_state, supplied: Vec::new(), finality_given, factors: batch::Factors::new(anchor), partial: None })
 }
 
 fn parent_of(world: &World, topic: &str, bytes: &[u8]) -> Option<[u8; 32]> {
@@ -395,6 +396,10 @@ fn look(world: &World, topic: &str, bytes: &[u8], now_ms: u64, subnet: Option<u6
         "attester_slashing" => operations::look_attester_slashing(&view, &live, bytes),
         "bls_to_execution_change" => operations::look_bls_change(&view, &live, bytes),
         "data_column_sidecar" => column::look_column(&view, bytes, subnet_of()?),
+        "partial_data_column_sidecar" => match &world.partial {
+            Some((group, column)) => partial::look_partial_column(&view, bytes, group.as_slice(), *column),
+            None => return Err("a partial column without its group".into()),
+        },
         "payload_attestation_message" => ptc::look_payload_attestation(&view, bytes),
         "proposer_preferences" => preferences::look_preferences(&view, bytes),
         "execution_payload" => envelope::look_envelope(&view, &live, bytes),
@@ -452,6 +457,32 @@ fn asked_column(world: &World, bytes: &[u8], verdict: &Verdict) -> Result<(), St
     }
 }
 
+fn asked_block(world: &World, bytes: &[u8], verdict: &Verdict) -> Result<(), String> {
+    let Ok((block, _)) = views::parse_signed(&world.rules.forms, bytes) else { return Ok(()) };
+    let view = View { rules: &world.rules, seen: &world.seen, chain: &world.chain, known: &world.known, now_ms: 0 };
+    if !matches!(asked::judged_block(&view, bytes, &[0x5a; 32]), asked::Asked::Wrong) {
+        return Err("asked block under another root is not called wrong".into());
+    }
+    let nobody = Known::new(Arc::new(Epochs { keys: epochs::KeyTable::new(), validator_count: 0, ..(*world.known.head).clone() }));
+    let blind = View { rules: &world.rules, seen: &world.seen, chain: &world.chain, known: &nobody, now_ms: 0 };
+    if !matches!(asked::judged_block(&blind, bytes, &block.root), asked::Asked::Unjudged) {
+        return Err("asked block of a proposer whose key is not at hand is judged".into());
+    }
+    let holds = match asked::judged_block(&view, bytes, &block.root) {
+        asked::Asked::Claim(claim) => Some(claim.sets.len() == 1 && batch::verify_one(&claim.sets[0])),
+        _ => None,
+    };
+    if holds.is_some() != asked::block(&view, bytes, &block.root).is_some() {
+        return Err("the two checks of an asked block differ".into());
+    }
+    match (verdict, holds) {
+        (Verdict::Accept, Some(true)) => Ok(()),
+        (Verdict::Accept, other) => Err(format!("asked block of a valid message: {other:?}")),
+        (Verdict::Reject("invalid proposer signature"), Some(true)) => Err("asked block with a wrong signature holds".into()),
+        _ => Ok(()),
+    }
+}
+
 fn asked_envelope(world: &World, bytes: &[u8], verdict: &Verdict) -> Result<(), String> {
     let Some(sent) = envelope::envelope(&world.rules, bytes) else { return Ok(()) };
     let view = View { rules: &world.rules, seen: &world.seen, chain: &world.chain, known: &world.known, now_ms: 0 };
@@ -489,7 +520,7 @@ fn reason_of(verdict: &Verdict) -> &'static str {
 fn topic_case(case: &Case, env: &Env) -> Result<(), String> {
     let meta = tree::parse(&case.text("meta.yaml").ok_or("no meta")?)?;
     for key in meta.keys() {
-        if !["topic", "blocks", "finalized_checkpoint", "messages", "bls_setting"].contains(&key) {
+        if !["topic", "blocks", "finalized_checkpoint", "messages", "bls_setting", "seen_partial_data_column_headers"].contains(&key) {
             return Err(format!("unknown meta key {key}"));
         }
     }
@@ -505,13 +536,19 @@ fn topic_case(case: &Case, env: &Env) -> Result<(), String> {
     }
     let mut world = build(case, env, &meta)?;
     let head_slot = access::slot(&world.head_state);
+    for held in meta.items("seen_partial_data_column_headers").iter() {
+        let root = root32(held.text("block_root").ok_or("a cached header without its root")?).ok_or("a root that is none")?;
+        let bytes = case.ssz(held.text("header").ok_or("a cached header without its file")?).ok_or("a header file is missing")?;
+        let depth = world.config.preset.kzg_commitments_inclusion_proof_depth as usize;
+        world.seen.partial_headers.push(partial::held_header(&bytes, &root, depth).ok_or("a cached header that does not parse")?);
+    }
     let messages = meta.items("messages");
     if messages.is_empty() {
         return Err("no messages".into());
     }
     for (at, entry) in messages.iter().enumerate() {
         for key in entry.keys() {
-            if !["current_time_ms", "subnet_id", "message", "expected", "reason"].contains(&key) {
+            if !["current_time_ms", "subnet_id", "message", "expected", "reason", "group_id", "column_index"].contains(&key) {
                 return Err(format!("unknown message key {key}"));
             }
         }
@@ -523,6 +560,10 @@ fn topic_case(case: &Case, env: &Env) -> Result<(), String> {
         };
         let subnet = match entry.get("subnet_id") {
             Some(_) => Some(entry.number("subnet_id").ok_or("a subnet that is not a number")?),
+            None => None,
+        };
+        world.partial = match entry.text("group_id") {
+            Some(group) => Some((case.ssz(group).ok_or("a group id file is missing")?, entry.number("column_index").ok_or("no column_index")?)),
             None => None,
         };
         let sent_as = if name.starts_with("proposer_preferences_") {
@@ -538,6 +579,7 @@ fn topic_case(case: &Case, env: &Env) -> Result<(), String> {
         match sent_as {
             "data_column_sidecar" => asked_column(&world, &bytes, &verdict)?,
             "execution_payload" => asked_envelope(&world, &bytes, &verdict)?,
+            "beacon_block" => asked_block(&world, &bytes, &verdict)?,
             _ => {}
         }
         let expected = entry.text("expected").ok_or("no expected")?;
@@ -613,7 +655,6 @@ pub fn run(case: &Case, env: &Env) -> Outcome {
     let verdict = match handler {
         "get_custody_groups" => custody_groups(case),
         "compute_columns_for_custody_group" => custody_columns(case),
-        "gossip_partial_data_column_sidecar" => return Outcome::NotCovered("partial data columns"),
         "gossip_beacon_block"
         | "gossip_beacon_aggregate_and_proof"
         | "gossip_beacon_attestation"
@@ -623,7 +664,8 @@ pub fn run(case: &Case, env: &Env) -> Outcome {
         | "gossip_proposer_slashing"
         | "gossip_attester_slashing"
         | "gossip_bls_to_execution_change"
-        | "gossip_data_column_sidecar" => topic_case(case, env),
+        | "gossip_data_column_sidecar"
+        | "gossip_partial_data_column_sidecar" => topic_case(case, env),
         "gossip_payload_attestation_message" | "gossip_proposer_preferences" | "gossip_execution_payload_envelope" | "gossip_execution_payload_bid"
             if env.forms.fork.is_gloas() =>
         {

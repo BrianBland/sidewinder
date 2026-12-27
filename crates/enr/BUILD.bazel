@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "enr",
     unproved_tests = ["tests", "vectors"],
-    deps = ["@rattle//library/std", "//crates/keccak", "//crates/keyops", "//crates/rlp", "//crates/secp256k1"],
+    deps = ["@rattle//library/std", "//crates/keccak", "//crates/keyops", "//crates/rlp"],
 )
 
 rattle_test(

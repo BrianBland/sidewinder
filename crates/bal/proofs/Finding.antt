@@ -27,6 +27,7 @@ from Rattle.bal.crate.needs use
     list-impl-Bal-a-slot_place-returns-clause-found-goal,
     list-impl-Bal-a-slot_place-returns-clause-missing-goal,
     list-impl-Range-within-returns-goal,
+    list-impl-Range-inside-returns-goal,
     list-starts_of-add-deref_mut-2-allowed-goal,
     list-starts_of-add-deref_mut-allowed-goal,
     list-starts_of-loop-at-preserved-goal,
@@ -54,6 +55,20 @@ from std.Path use ap, subst, sym, ◌∙◌
 pub list-impl-Range-within-returns {𝓁} : list-impl-Range-within-returns-goal {𝓁}
 list-impl-Range-within-returns generics known =
     known.checked_subslice.ensures.picks ∙ between known.args.self.now.from known.args.self.now.to known.args.all.now
+
+-- The same part for whoever asks, when the range lies inside.
+pub list-impl-Range-inside-returns {𝓁} : list-impl-Range-inside-returns-goal {𝓁}
+list-impl-Range-inside-returns generics known ordered fits =
+    elim known.after-if-from-to.branch [
+        inl way ↦
+          (let picked = way.checked_subslice.ensures.picks ∙ between known.args.self.now.from known.args.self.now.to known.args.all.now in
+          grind only (way.value-is, picked))
+      | inr way ↦
+          elim way.not-then-from-to.branch [
+              inl off ↦ absurd (omega (off.if-from-to.is, ordered))
+            | inr off ↦ absurd (omega (off.if-truncating_cast-len.is, off.len.ensures.value, fits))
+            ]
+      ]
 
 -- The search in a list of changes.
 pub list-first_from-loop-step-init {𝓁} : list-first_from-loop-step-init-goal {𝓁}

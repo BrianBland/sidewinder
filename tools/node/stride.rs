@@ -19,7 +19,7 @@ pub struct Layer {
 
 impl Layer {
     fn land(&mut self) -> Option<Arc<Writes>> {
-        Arc::get_mut(&mut self.writes).expect("stride lens still in use").below.take()
+        Arc::get_mut(&mut self.writes).or_stop("stride lens still in use").below.take()
     }
 }
 
@@ -297,7 +297,7 @@ fn window(run: &mut CoilRun, chain: &chainspec::ChainConfig, inputs: &[Input], s
         }
     };
     if withdrawn {
-        let last = &checked.last().expect("stride has blocks").header;
+        let last = &checked.last().or_stop("stride has blocks").header;
         passer = last.withdrawals_root.filter(|_| chain.is_active(chainspec::Fork::Isthmus, last.timestamp));
     }
     Ok(Window { checked, layer, whole: Some(whole), passer, withdrawn, entered })
@@ -320,7 +320,7 @@ fn beside<T>(run: &mut CoilRun, number: u64, whole: Option<Receiver<Writes>>, du
         let job = scope.spawn(move || {
             far.iter().for_each(berth::Far::go);
             theirs.work_out(roots, changes, number, &|| parked.nudge(), |changes| {
-                let whole = whole.and_then(|whole| whole.recv().ok()).expect("layer of a window");
+                let whole = whole.and_then(|whole| whole.recv().ok()).or_stop("layer of a window");
                 follow::changes_from_diff(&whole.diff(), changes);
             })
         });
@@ -330,7 +330,7 @@ fn beside<T>(run: &mut CoilRun, number: u64, whole: Option<Receiver<Writes>>, du
         let began = now_ns();
         let served = helper.attend(&mut run.store);
         run.beside_nanos += now_ns() - began;
-        (out, served, job.join().expect("state root beside execution"))
+        (out, served, job.join().or_stop("state root beside execution"))
     });
     run.idle_roots = Some(std::mem::replace(&mut run.roots, roots));
     if let Err(error) = served {
@@ -343,7 +343,7 @@ fn beside<T>(run: &mut CoilRun, number: u64, whole: Option<Receiver<Writes>>, du
 fn settle(run: &mut CoilRun, chain: &chainspec::ChainConfig, window: Window, worked: Option<Worked>) -> Result<Vec<Checked>, Stop> {
     let Window { mut checked, layer, entered, .. } = window;
     let diff = Diff::Later(&layer.writes, OnceCell::new());
-    let (last, earlier) = checked.split_last_mut().expect("stride has blocks");
+    let (last, earlier) = checked.split_last_mut().or_stop("stride has blocks");
     let natives = natives_for(chain, last.header.timestamp);
     let executed = now_ns();
     let sealed = match worked {

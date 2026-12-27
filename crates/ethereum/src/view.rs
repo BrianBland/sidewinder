@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -9,6 +8,7 @@ use evm::Database;
 use evm::FrozenCode;
 use evm::B256;
 use executor::AccountWrite;
+use keyed::lawful;
 use keyed::HashMap;
 use sched::load_code;
 use sched::publish_codes;
@@ -52,7 +52,7 @@ impl<'r, R: StateReader> UnitDb<'r, R> {
         match found {
             Some(value) => value,
             None => {
-                self.missing += 1;
+                self.missing = self.missing.saturating_add(1);
                 otherwise
             }
         }
@@ -112,7 +112,7 @@ impl<R: StateReader> StateDb<R> {
     fn with<T>(&mut self, read: impl FnOnce(&mut UnitDb<'_, R>) -> T) -> T {
         let mut unit = UnitDb { reader: &self.reader, codes: &mut self.codes, missing: 0 };
         let out = read(&mut unit);
-        self.missing += unit.missing;
+        self.missing = self.missing.saturating_add(unit.missing);
         out
     }
 }
@@ -141,22 +141,22 @@ impl<R: StateReader> Database for StateDb<R> {
 
 #[derive(Default)]
 struct Written {
-    accounts: HashMap<Address, Option<AccountInfo>>,
-    slots: HashMap<Address, HashMap<[u64; 4], U256>>,
-    codes: HashMap<B256, Vec<u8>>,
+    accounts: lawful::HashMap<Address, Option<AccountInfo>>,
+    slots: lawful::HashMap<Address, lawful::HashMap<[u64; 4], U256>>,
+    codes: lawful::HashMap<B256, Vec<u8>>,
 }
 
 pub(crate) struct Overlay<'b, S> {
     base: &'b S,
-    written: RefCell<Written>,
+    written: Written,
 }
 
 impl<'b, S: StateReader> Overlay<'b, S> {
     pub(crate) fn new(base: &'b S) -> Overlay<'b, S> {
-        Overlay { base, written: RefCell::new(Written::default()) }
+        Overlay { base, written: Written::default() }
     }
 
-    pub(crate) fn apply(&self, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) -> bool {
+    pub(crate) fn apply(&mut self, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) -> bool {
         for write in writes.iter() {
             let Some(before) = self.account(&write.address) else {
                 return false;
@@ -167,19 +167,14 @@ impl<'b, S: StateReader> Overlay<'b, S> {
                 nonce: write.nonce.unwrap_or(before.nonce),
                 code_hash: write.code.unwrap_or(before.code_hash),
             };
-            let mut written = self.written.borrow_mut();
-            written.accounts.insert(write.address, if after == AccountInfo::EMPTY { None } else { Some(after) });
-            if !written.slots.contains_key(&write.address) {
-                written.slots.insert(write.address, HashMap::default());
-            }
-            if let Some(slots) = written.slots.get_mut(&write.address) {
-                for slot in write.storage.iter() {
-                    slots.insert(slot.key.0, slot.value);
-                }
+            self.written.accounts.insert(write.address, if after == AccountInfo::EMPTY { None } else { Some(after) });
+            let slots = self.written.slots.entry(write.address).or_default();
+            for slot in write.storage.iter() {
+                slots.insert(slot.key.0, slot.value);
             }
         }
         for (hash, code) in codes.iter() {
-            self.written.borrow_mut().codes.insert(*hash, code.clone());
+            self.written.codes.insert(*hash, code.clone());
         }
         true
     }
@@ -187,21 +182,21 @@ impl<'b, S: StateReader> Overlay<'b, S> {
 
 impl<S: StateReader> StateReader for Overlay<'_, S> {
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
-        if let Some(found) = self.written.borrow().accounts.get(address) {
+        if let Some(found) = self.written.accounts.get(address) {
             return Some(*found);
         }
         self.base.account(address)
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
-        if let Some(found) = self.written.borrow().slots.get(address).and_then(|slots| slots.get(&slot.0)) {
+        if let Some(found) = self.written.slots.get(address).and_then(|slots| slots.get(&slot.0)) {
             return Some(*found);
         }
         self.base.storage(address, slot)
     }
 
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
-        if let Some(found) = self.written.borrow().codes.get(code_hash) {
+        if let Some(found) = self.written.codes.get(code_hash) {
             return Some(found.clone());
         }
         self.base.code(code_hash)
@@ -212,7 +207,7 @@ impl<S: StateReader> StateReader for Overlay<'_, S> {
     }
 
     fn has_storage(&self, address: &Address) -> bool {
-        self.written.borrow().slots.get(address).is_some_and(|slots| slots.values().any(|value| !value.is_zero())) || self.base.has_storage(address)
+        self.written.slots.get(address).is_some_and(|slots| slots.values().any(|value| !value.is_zero())) || self.base.has_storage(address)
     }
 
     fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {

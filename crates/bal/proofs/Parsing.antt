@@ -7,10 +7,10 @@ from Rattle.bal.crate.needs use
     parse-parse-returns-in-Err-2-clause-refuses-goal, parse-parse-returns-in-Err-clause-refuses-goal,
     parse-parse-returns-in_err-address-clause-refuses-goal, parse-parse-returns-in_err-fields-clause-refuses-goal,
     parse-parse-returns-in_err-read_account-clause-refuses-goal, parse-parse-returns-then-items-most-clause-refuses-goal,
-    parse-parse-returns-then-not-comes_before-clause-refuses-goal
+    parse-parse-returns-then-not-comes_before-clause-refuses-goal, parse-parse-starts_of-starts-allowed-goal
 from Rattle.bal.specs use
     All, Hashed, Keeps, Kept, Starts, account_item, ceiling, code_shown, each, get_elem?, mapped, of_big_endian, place, stored, told, wire
-from Rattle.bal.specs.Lemmas.Closing use expected, no-fields, settled-is, shorter, told-is
+from Rattle.bal.specs.Lemmas.Closing use expected, few-accounts, no-fields, settled-is, shorter, told-is
 from Rattle.bal.specs.Lemmas.Fitting use took-kept
 from Rattle.bal.specs.Lemmas.Gathering use Gathered, address-same, gathered-next, inner-kept, last-place, no-address
 from Rattle.bal.specs.Lemmas.Rehashing use rehashed
@@ -222,3 +222,16 @@ parse-parse-returns-clause-reads known bal is =
         (last_is, inv.2 ∙ says_all.0,
          subst (λ n. Keeps n (known.args.gas_limit / 2000) (told made)) last_is
              (subst (λ n. Keeps known.last.result n (told made)) known.most.is says_all.1))
+
+-- An account takes a byte at least, and the list is shorter than 2^32 bytes.
+pub parse-parse-starts_of-starts-allowed {𝓁} : parse-parse-starts_of-starts-allowed-goal {𝓁}
+parse-parse-starts_of-starts-allowed known many =
+    let inv = known.accounts.invariant in
+    let now = known.accounts.entries in
+    let small : length known.args.raw.now < 2 ^ 32 = omega (known.if-len-truncating_cast.is, known.len-else-truncating_cast-saturating_add.ensures.value) in
+    let codes_are : known.borrow-as_mut_slice.new ≡ known.borrow.new = known.as_mut_slice.ensures.after ∙ known.end-value in
+    let says = ap (mapped code_shown) codes_are ∙ (known.hash_codes.ensures.says ∙ ap (mapped code_shown) known.as_mut_slice.ensures.before) in
+    let few = few-accounts known.last.result known.most.result now.payload now known.accounts.accounts (stored known.accounts.parts)
+        known.accounts.parts.weights known.accounts.items (inv.3 small) (all-read known.is_done.ensures.value known.accounts-test.is)
+        known.borrow-as_mut_slice.new says in
+    absurd (omega (many, few, small, ap length inv.2, payload-inside true now.payload, ap length known.as_slice.ensures.value))

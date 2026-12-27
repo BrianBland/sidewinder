@@ -88,17 +88,17 @@ impl FrameCodec {
         }
     }
 
-    pub fn begin_frame(&self, out: &mut Vec<u8>) -> usize {
+    pub fn begin_frame(&self, out: &mut Vec<u8>) -> usize
+        ensures marks { (result ≡ length out.old) × (length out.old ≤ length out.new) }
+    {
         let start = out.len();
-        let mut index: usize = 0;
-        while index < HEADER_BYTES {
-            out.push(0);
-            index += 1;
-        }
+        out.extend_from_slice(&[0u8; HEADER_BYTES]);
         start
     }
 
-    pub fn finish_frame(&mut self, out: &mut Vec<u8>, start: usize) -> Result<(), Error> {
+    pub fn finish_frame(&mut self, out: &mut Vec<u8>, start: usize) -> Result<(), Error>
+        ensures keeps { start ≤ length out.old → start ≤ length out.new }
+    {
         let written = match out.len().checked_sub(start) {
             Some(written) => written,
             None => return Err(Error::InvalidFrameHeader),
@@ -134,7 +134,9 @@ impl FrameCodec {
         Ok(())
     }
 
-    pub fn write_frame(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn write_frame(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
+        ensures grows { length out.old ≤ length out.new }
+    {
         let start = self.begin_frame(out);
         out.extend_from_slice(payload);
         self.finish_frame(out, start)

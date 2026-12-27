@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use keyed::HashMap;
 
 use engine::EnvelopeVersion;
@@ -97,6 +99,11 @@ struct Built {
     publisher: Option<front::Publisher>,
 }
 
+fn cut<'b>(bytes: &'b [u8], spans: &[(usize, usize)]) -> Result<Vec<&'b [u8]>, String> {
+    let parts: Option<Vec<&[u8]>> = spans.iter().map(|(at, len)| bytes.get(*at..*at + *len)).collect();
+    parts.ok_or_else(|| "a transaction reaches past the body".to_string())
+}
+
 impl Built {
     fn render(&mut self) -> Result<(), String> {
         if self.rendered_hash == Some(self.hash) {
@@ -107,10 +114,7 @@ impl Built {
             (None, Some(continuation)) => (&continuation.transaction_bytes, &continuation.transaction_spans),
             (None, None) => return Err("payload has no body".to_string()),
         };
-        let mut transactions: Vec<&[u8]> = Vec::with_capacity(spans.len());
-        for (at, len) in spans.iter() {
-            transactions.push(&bytes[*at..*at + *len]);
-        }
+        let transactions = cut(bytes, spans)?;
         self.ssz.clear();
         if let Err(error) = payload::encode_payload(Version::V4, &self.header.header(), &self.hash, transactions.as_slice(), &mut self.ssz) {
             return Err(format!("encode payload {:?}", error));
@@ -135,7 +139,7 @@ impl Built {
             (None, Some(continuation)) => (&continuation.transaction_bytes, &continuation.transaction_spans),
             (None, None) => return false,
         };
-        spans.len() == payload.transaction_count() && spans.iter().enumerate().all(|(index, (at, len))| payload.transaction(index) == Some(&bytes[*at..*at + *len]))
+        spans.len() == payload.transaction_count() && spans.iter().enumerate().all(|(index, (at, len))| payload.transaction(index).is_some_and(|raw| bytes.get(*at..*at + *len) == Some(raw)))
     }
 
     fn track(&self) -> Option<std::sync::Arc<front::Track>> {
@@ -467,7 +471,7 @@ enum Resealed {
 }
 
 fn seal_of(header: &builder::BuiltHeader, hash: B256, block_value: [u8; 32], restart: bool, before: usize, bytes: &[u8], spans: &[(usize, usize)]) -> Result<front::Seal, String> {
-    let added: Vec<&[u8]> = spans.iter().map(|(at, len)| &bytes[*at..*at + *len]).collect();
+    let added = cut(bytes, spans)?;
     match front::Seal::new(&header.header(), hash, block_value, restart, before, added.as_slice()) {
         Ok(seal) => Ok(seal),
         Err(error) => Err(format!("encode payload {:?}", error)),
@@ -498,7 +502,7 @@ impl Recoverer {
 
 impl front::Intake for Recoverer {
     fn admit(&self, raws: &[&[u8]], _hashes: &[B256], known: &[Option<Address>]) -> Vec<front::Admission> {
-        let law = *self.law.lock().unwrap();
+        let law = *self.law.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let unknown: Vec<&[u8]> = raws.iter().zip(known.iter()).filter(|(_, sender)| sender.is_none()).map(|(raw, _)| *raw).collect();
         let mut recovered = executor::recover_senders(unknown.as_slice()).into_iter();
         raws.iter().zip(known.iter()).map(|(raw, sender)| admission(raw, sender.or_else(|| recovered.next().flatten()), &law)).collect()
@@ -742,7 +746,7 @@ pub struct Engine<'r> {
     stash: crate::ShadowStash,
     sealed: Option<Sealed>,
     landing: Option<Landing>,
-    canon: Vec<Block>,
+    canon: VecDeque<Block>,
     base: (B256, ExecHeader),
     side: HashMap<B256, Block>,
     guessed: Vec<Vec<u8>>,
@@ -767,7 +771,7 @@ fn roll_over(transactions: &types::Bundle, gas_used: u64) -> executor::Roll {
     let threads = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1).min(roll.slices());
     std::thread::scope(|scope| {
         for _ in 1..threads {
-            scope.spawn(|| roll.work());
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || roll.work());
         }
         roll.work();
     });
@@ -777,7 +781,7 @@ fn roll_over(transactions: &types::Bundle, gas_used: u64) -> executor::Roll {
 pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
     let mut list: Vec<u8> = Vec::new();
     for raw in transactions.iter() {
-        if !raw.is_empty() && raw[0] >= 0xc0 {
+        if raw.first().is_some_and(|first| *first >= 0xc0) {
             list.extend_from_slice(raw);
         } else {
             rlp::encode_bytes(&mut list, raw);
@@ -932,7 +936,7 @@ impl<'r> Engine<'r> {
             error: Vec::new(),
             stash: crate::ShadowStash::new(),
             sealed: None,
-            canon: Vec::new(),
+            canon: VecDeque::new(),
             base,
             side: HashMap::default(),
             guessed: Vec::new(),
@@ -1215,7 +1219,7 @@ impl<'r> Engine<'r> {
         self.pool.system(self.system.as_slice(), self.chain.fork_at(block.header.timestamp));
         self.pool.landed(&mut self.run.store, law_after(self.chain, &block.header), number, tx_hashes.as_slice(), touched);
         let pool_nanos = crate::now_ns() - pool_started;
-        let inserted = self.history.get_mut().unwrap().insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None, crate::history::Beyond::default());
+        let inserted = self.history.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(number, block.hash, block.header_rlp.clone(), block.transactions.clone(), tx_hashes, receipts, None, crate::history::Beyond::default());
         if let Some(archive) = &self.archive {
             match inserted.added {
                 Some(entry) => archive.keep(inserted.ticket, entry),
@@ -1254,9 +1258,8 @@ impl<'r> Engine<'r> {
             (crate::now_ns() - committed) as f64 / 1e6,
             pool_nanos as f64 / 1e6
         );
-        self.canon.push(block);
-        if self.canon.len() > REORG_DEPTH {
-            let oldest = self.canon.remove(0);
+        self.canon.push_back(block);
+        if let Some(oldest) = if self.canon.len() > REORG_DEPTH { self.canon.pop_front() } else { None } {
             self.base = (oldest.hash, oldest.header);
             let floor = self.base.1.number;
             self.side.retain(|_, side| side.header.number > floor);
@@ -1302,26 +1305,26 @@ impl<'r> Engine<'r> {
 
     fn unwind_head(&mut self) -> Result<(), String> {
         self.unseal()?;
-        let block = match self.canon.pop() {
+        let block = match self.canon.pop_back() {
             Some(block) => block,
             None => return Err("reorg below the tracked window".to_string()),
         };
-        let (parent_hash, parent) = match self.canon.last() {
+        let (parent_hash, parent) = match self.canon.back() {
             Some(parent) => (parent.hash, parent.header.clone()),
             None => (self.base.0, self.base.1.clone()),
         };
         if let Err(error) = crate::coil_unwind(self.run, &block.hash, &parent.state_root) {
-            self.canon.push(block);
+            self.canon.push_back(block);
             return Err(error);
         }
         if let Some(past) = &self.past {
             past.rewind(parent.number, &parent_hash);
         }
-        self.system = match self.canon.last() {
+        self.system = match self.canon.back() {
             Some(parent) => parent.transactions.iter().next().unwrap_or_default().to_vec(),
             None => Vec::new(),
         };
-        self.history.get_mut().unwrap().truncate_from(block.header.number);
+        self.history.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).truncate_from(block.header.number);
         crate::metrics::head(parent.number, Some(parent.timestamp));
         self.head = parent;
         self.head_hash = parent_hash;
@@ -1379,11 +1382,11 @@ impl<'r> Engine<'r> {
             return false;
         }
         if let Some(position) = self.canon.iter().position(|block| block.hash == *finalized) {
-            let floor = self.canon[position].header.number;
-            let settled: Vec<Block> = self.canon.drain(..=position).collect();
-            if let Some(last) = settled.into_iter().last() {
+            let kept = self.canon.split_off(position + 1);
+            if let Some(last) = std::mem::replace(&mut self.canon, kept).pop_back() {
                 self.base = (last.hash, last.header);
             }
+            let floor = self.base.1.number;
             self.side.retain(|_, side| side.header.number > floor);
         }
         true
@@ -1395,8 +1398,9 @@ impl<'r> Engine<'r> {
             Ok(tx) => match l1fee::parse_l1_info(tx.input()) {
                 Ok(info) if info.version != l1fee::L1InfoVersion::Bedrock && tx.input().len() >= 20 => {
                     let mut calldata = tx.input().to_vec();
-                    calldata[12..20].copy_from_slice(&(info.sequence_number + 1).to_be_bytes());
-                    Some(derive::l1_info_deposit_tx(self.chain, calldata.as_slice(), &info.block_hash, info.sequence_number + 1, timestamp))
+                    let sequence_number = info.sequence_number.wrapping_add(1);
+                    calldata.iter_mut().skip(12).zip(sequence_number.to_be_bytes()).for_each(|(place, byte)| *place = byte);
+                    Some(derive::l1_info_deposit_tx(self.chain, calldata.as_slice(), &info.block_hash, sequence_number, timestamp))
                 }
                 _ => None,
             },
@@ -1578,7 +1582,10 @@ impl<'r> Engine<'r> {
             return Ok(Resealed::Closed("before"));
         }
         let (mut continuation, mut state) = match self.payloads.get_mut(id) {
-            Some(built) if built.continuation.is_some() && built.state.as_ref().map(|state| state.simple()).unwrap_or(false) => (built.continuation.take().unwrap(), built.state.take().unwrap()),
+            Some(built) if built.continuation.is_some() && built.state.as_ref().map(|state| state.simple()).unwrap_or(false) => match (built.continuation.take(), built.state.take()) {
+                (Some(continuation), Some(state)) => (continuation, state),
+                _ => return Ok(Resealed::Rebuild),
+            },
             _ => return Ok(Resealed::Rebuild),
         };
         let inclusion = self.inclusion();
@@ -1738,7 +1745,7 @@ impl<'r> Engine<'r> {
         };
         let handed = match built.publisher.as_mut() {
             Some(publisher) if hash != built.hash => {
-                publisher.publish(seal_of(&header, hash, block_value, false, built.count, &continuation.transaction_bytes, &continuation.transaction_spans[built.count..])?)
+                publisher.publish(seal_of(&header, hash, block_value, false, built.count, &continuation.transaction_bytes, continuation.transaction_spans.get(built.count..).unwrap_or(&[]))?)
             }
             _ => true,
         };
@@ -1763,11 +1770,8 @@ impl<'r> Engine<'r> {
             None => return Err("reseal lost its payload".to_string()),
         };
         let receipts = continuation.receipts();
-        let mut index = built.receipts.len();
-        while index < receipts.len() {
-            built.receipts.push(crate::history::receipt_from_executed(&receipts[index]));
-            index += 1;
-        }
+        let known = built.receipts.len();
+        built.receipts.extend(receipts.iter().skip(known).map(crate::history::receipt_from_executed));
         built.count = count;
         built.header = header;
         built.block_value = block_value;

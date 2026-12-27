@@ -7,8 +7,9 @@ use beacon::types::Types;
 use beacon::Network;
 use beaconnet::kinds::KINDS;
 use beaconnet::rangesync::{Command, Judgement, RangeSync, Segment};
-use beaconnet::service::{Do, Handle};
+use beaconnet::service::Do;
 use beaconnet::{BeaconNet, Bounds, Kind, Note, Out, Outcome, Reply, Settings, Standing};
+use beaconservice::Handle;
 use beaconwire::wire::{self, Asked, Chunk, Status};
 use clnet::reactor::clock;
 use gossipsub::Validation;
@@ -630,7 +631,7 @@ impl World {
                 client.longest_ms = client.longest_ms.max(lasted_ms);
                 let slot = match reason {
                     clnet::swarm::CloseReason::RemoteClosed => 0,
-                    clnet::swarm::CloseReason::Unwanted => 1,
+                    clnet::swarm::CloseReason::Unwanted | clnet::swarm::CloseReason::Full => 1,
                     clnet::swarm::CloseReason::Refused => 2,
                     clnet::swarm::CloseReason::Penalized | clnet::swarm::CloseReason::Stalled => 3,
                     _ => 4,

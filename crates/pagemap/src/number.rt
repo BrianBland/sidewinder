@@ -5,12 +5,17 @@ pub const MOST_SLOTS: u64 = 2_147_483_648;
 pub const BLOCK: u64 = 4096;
 
 #[inline(always)]
-pub fn get_u32(bytes: &[u8], at: usize) -> u32 {
+pub fn get_u32(bytes: &[u8], at: usize) -> u32
+    panics_only_if { length bytes.now < at + 4 }
+{
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 #[inline(always)]
-pub fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+pub fn put_u32(bytes: &mut [u8], at: usize, value: u32)
+    ensures same { length bytes.new ≡ length bytes.old }
+    panics_only_if { length bytes.old < at + 4 }
+{
     let digits = value.to_le_bytes();
     bytes[at] = digits[0];
     bytes[at + 1] = digits[1];
@@ -50,6 +55,24 @@ pub fn in_base(word: u32) -> bool
     word >= BASE_BIT
 }
 
-pub fn padded(len: u64) -> u64 {
+pub fn put_u64(bytes: &mut [u8], at: usize, value: u64)
+    ensures same { length bytes.new ≡ length bytes.old }
+    panics_only_if { length bytes.old < at + 8 }
+{
+    let digits = value.to_le_bytes();
+    bytes[at] = digits[0];
+    bytes[at + 1] = digits[1];
+    bytes[at + 2] = digits[2];
+    bytes[at + 3] = digits[3];
+    bytes[at + 4] = digits[4];
+    bytes[at + 5] = digits[5];
+    bytes[at + 6] = digits[6];
+    bytes[at + 7] = digits[7];
+}
+
+pub fn padded(len: u64) -> u64
+    ensures { (len ≤ result) × (result < len + 4096) }
+    panics_only_if { 2 ^ 64 ≤ len + 4096 }
+{
     (len + BLOCK - 1) / BLOCK * BLOCK
 }

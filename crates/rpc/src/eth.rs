@@ -316,7 +316,7 @@ fn parse_percentile_scaled(raw: &[u8]) -> Result<u32, i32> {
         if whole_digits >= 4 {
             return Err(jsonrpc::INVALID_PARAMS);
         }
-        whole = whole * 10 + (raw[index] - b'0') as u32;
+        whole = whole.wrapping_mul(10).wrapping_add((raw[index] - b'0') as u32);
         whole_digits += 1;
         index += 1;
     }
@@ -327,23 +327,23 @@ fn parse_percentile_scaled(raw: &[u8]) -> Result<u32, i32> {
     let mut scale: u32 = PERCENTILE_SCALE;
     if index < raw.len() && raw[index] == b'.' {
         index += 1;
-        let mut frac_digits: usize = 0;
+        let mut any = false;
         while index < raw.len() && raw[index] >= b'0' && raw[index] <= b'9' {
             if scale > 1 {
                 scale = scale / 10;
-                frac += ((raw[index] - b'0') as u32) * scale;
+                frac = frac.wrapping_add(((raw[index] - b'0') as u32).wrapping_mul(scale));
             }
-            frac_digits += 1;
+            any = true;
             index += 1;
         }
-        if frac_digits == 0 {
+        if !any {
             return Err(jsonrpc::INVALID_PARAMS);
         }
     }
     if index != raw.len() {
         return Err(jsonrpc::INVALID_PARAMS);
     }
-    let total = whole * PERCENTILE_SCALE + frac;
+    let total = whole.wrapping_mul(PERCENTILE_SCALE).wrapping_add(frac);
     if total > 100 * PERCENTILE_SCALE {
         return Err(jsonrpc::INVALID_PARAMS);
     }
@@ -633,10 +633,11 @@ pub fn log_matches_filter(log: &evm::Log, filter: &LogFilter) -> bool {
     while pos < filter.topics.len() && pos < log.topic_count {
         let options = &filter.topics[pos];
         if !options.is_empty() {
+            let Some(topic) = log.topics.get(pos) else { return false };
             let mut matched = false;
             let mut index: usize = 0;
             while index < options.len() {
-                if log.topics[pos] == options[index] {
+                if *topic == options[index] {
                     matched = true;
                     break;
                 }

@@ -108,7 +108,7 @@ impl<'r> Tally<'r> {
         let Ran { outcome, type_byte, gas_limit, bloom, encoded_logs, gas, blob_gas } = ran;
         self.admits(gas_limit, blob_gas)?;
         self.spent = self.spent.with(gas);
-        self.blob_gas += blob_gas;
+        self.blob_gas = self.blob_gas.saturating_add(blob_gas);
         if !add_deposits(&self.rules.deposit_contract, outcome.logs.as_slice(), &mut self.deposits) {
             return Err(BlockError::Deposit);
         }

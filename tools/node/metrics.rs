@@ -125,9 +125,8 @@ pub fn downloads(peers: &elnet::Stats, blocks: u64, highest: u64) {
 }
 
 pub fn served(served: &elnet::Served) {
-    for kind in 0..elnet::serve::KINDS {
-        PEER_REQUESTS[kind].set_total(served.asked[kind]);
-        PEER_ANSWERS[kind].set_total(served.answered[kind]);
+    for (counters, counts) in [(&PEER_REQUESTS, &served.asked), (&PEER_ANSWERS, &served.answered)] {
+        counters.iter().zip(counts).for_each(|(counter, count)| counter.set_total(*count));
     }
     PEER_REFUSED.set_total(served.refused);
     PEER_FLOODS.set_total(served.floods);
@@ -138,22 +137,29 @@ pub fn served(served: &elnet::Served) {
 }
 
 pub fn peer_left(reason: &str) {
-    if let Some(at) = LEFT.iter().position(|known| *known == reason) {
-        PEER_LEFT[at].add(1);
+    if let Some((_, counter)) = LEFT.iter().zip(&PEER_LEFT).find(|(known, _)| **known == reason) {
+        counter.add(1);
     }
 }
 
 pub fn nothing_held(kind: usize) {
-    PEER_EMPTY[kind].add(1);
+    if let Some(counter) = PEER_EMPTY.get(kind) {
+        counter.add(1);
+    }
+}
+
+fn by_kind() -> impl Iterator<Item = (&'static str, u64, u64, u64)> {
+    let counts = PEER_REQUESTS.iter().zip(&PEER_ANSWERS).zip(&PEER_EMPTY);
+    elnet::serve::KIND_NAMES.iter().zip(counts).map(|(name, ((asked, answered), empty))| (*name, asked.total(), answered.total(), empty.total()))
 }
 
 pub fn peer_line() -> String {
     let mut line = String::new();
-    for kind in 0..elnet::serve::KINDS {
-        if PEER_REQUESTS[kind].total() != 0 {
-            line.push_str(&format!("{}={}/{}", elnet::serve::KIND_NAMES[kind], PEER_ANSWERS[kind].total(), PEER_REQUESTS[kind].total()));
-            if PEER_EMPTY[kind].total() != 0 {
-                line.push_str(&format!("({} empty)", PEER_EMPTY[kind].total()));
+    for (name, asked, answered, empty) in by_kind() {
+        if asked != 0 {
+            line.push_str(&format!("{}={}/{}", name, answered, asked));
+            if empty != 0 {
+                line.push_str(&format!("({} empty)", empty));
             }
             line.push('\t');
         }
@@ -200,11 +206,10 @@ pub fn rollup_pool(pool: &crate::base_pool::Rollup) {
     POOL_ACCEPTED.set_total(pool.accepted);
     POOL_REFUSED.set_total(pool.refused);
     let left = pool.pool.left();
-    POOL_REPLACED.set_total(left[txpool::Cause::Replaced.ordinal()]);
-    POOL_EVICTED.set_total(left[txpool::Cause::Evicted.ordinal()]);
-    for cause in 0..txpool::CAUSES {
-        POOL_DROPPED[cause].set_total(left[cause]);
-    }
+    let of = |cause: txpool::Cause| left.get(cause.ordinal()).copied().unwrap_or(0);
+    POOL_REPLACED.set_total(of(txpool::Cause::Replaced));
+    POOL_EVICTED.set_total(of(txpool::Cause::Evicted));
+    POOL_DROPPED.iter().zip(left).for_each(|(counter, count)| counter.set_total(*count));
     POOL_UNREAD.set(Some(pool.waiting() as u64));
     POOL_UNREAD_REFUSED.set_total(pool.timed_out);
 }
@@ -296,16 +301,16 @@ fn render() -> Vec<u8> {
     page.counter(b"sidewinder_eth_received_bytes_total", b"Bytes received from execution-layer peers.", ETH_BYTES.total());
     if PEER_WAITING.value().is_some() {
         page.family(b"sidewinder_peer_requests_total", Kind::Counter, b"Requests of execution-layer peers by kind.");
-        for kind in 0..elnet::serve::KINDS {
-            page.sample(b"sidewinder_peer_requests_total", &[(b"kind", elnet::serve::KIND_NAMES[kind].as_bytes())], PEER_REQUESTS[kind].total());
+        for (name, asked, _, _) in by_kind() {
+            page.sample(b"sidewinder_peer_requests_total", &[(b"kind", name.as_bytes())], asked);
         }
         page.family(b"sidewinder_peer_answers_total", Kind::Counter, b"Requests of execution-layer peers that were answered from the store, by kind.");
-        for kind in 0..elnet::serve::KINDS {
-            page.sample(b"sidewinder_peer_answers_total", &[(b"kind", elnet::serve::KIND_NAMES[kind].as_bytes())], PEER_ANSWERS[kind].total().saturating_sub(PEER_EMPTY[kind].total()));
+        for (name, _, answered, empty) in by_kind() {
+            page.sample(b"sidewinder_peer_answers_total", &[(b"kind", name.as_bytes())], answered.saturating_sub(empty));
         }
         page.family(b"sidewinder_peer_empty_answers_total", Kind::Counter, b"Requests of execution-layer peers answered empty because the block or state is not kept, by kind.");
-        for kind in 0..elnet::serve::KINDS {
-            page.sample(b"sidewinder_peer_empty_answers_total", &[(b"kind", elnet::serve::KIND_NAMES[kind].as_bytes())], PEER_EMPTY[kind].total());
+        for (name, _, _, empty) in by_kind() {
+            page.sample(b"sidewinder_peer_empty_answers_total", &[(b"kind", name.as_bytes())], empty);
         }
         page.counter(b"sidewinder_peer_refused_total", b"Requests answered empty because too many of the peer already wait, or the request is too large.", PEER_REFUSED.total());
         page.counter(b"sidewinder_peer_floods_total", b"Peers dropped for asking far beyond their budget.", PEER_FLOODS.total());
@@ -315,17 +320,17 @@ fn render() -> Vec<u8> {
         page.gauge(b"sidewinder_peer_requests_held", b"Requests of peers that wait for a budget.", PEER_HELD.value());
     }
     page.family(b"sidewinder_peer_sessions_ended_total", Kind::Counter, b"Sessions with execution-layer peers that ended after the handshake, by reason.");
-    for (at, reason) in LEFT.iter().enumerate() {
-        page.sample(b"sidewinder_peer_sessions_ended_total", &[(b"reason", reason.as_bytes())], PEER_LEFT[at].total());
+    for (reason, counter) in LEFT.iter().zip(&PEER_LEFT) {
+        page.sample(b"sidewinder_peer_sessions_ended_total", &[(b"reason", reason.as_bytes())], counter.total());
     }
     if TX_WAITING.value().is_some() {
         page.family(b"sidewinder_peer_transactions_received_total", Kind::Counter, b"Transactions heard from peers: announced by hash, broadcast whole, fetched after an announcement.");
-        for (at, how) in [b"announced".as_slice(), b"whole", b"fetched"].iter().enumerate() {
-            page.sample(b"sidewinder_peer_transactions_received_total", &[(b"how", how)], TX_HEARD[at].total());
+        for (how, counter) in [b"announced".as_slice(), b"whole", b"fetched"].iter().zip(&TX_HEARD) {
+            page.sample(b"sidewinder_peer_transactions_received_total", &[(b"how", how)], counter.total());
         }
         page.family(b"sidewinder_peer_transactions_sent_total", Kind::Counter, b"Transactions told to peers: announced by hash or broadcast whole.");
-        for (at, how) in [b"announced".as_slice(), b"whole"].iter().enumerate() {
-            page.sample(b"sidewinder_peer_transactions_sent_total", &[(b"how", how)], TX_SENT[at].total());
+        for (how, counter) in [b"announced".as_slice(), b"whole"].iter().zip(&TX_SENT) {
+            page.sample(b"sidewinder_peer_transactions_sent_total", &[(b"how", how)], counter.total());
         }
         page.counter(b"sidewinder_peer_transactions_taken_total", b"Transactions from peers that the pool took.", TX_TAKEN.total());
         page.counter(b"sidewinder_peer_transaction_requests_late_total", b"Requests for announced transactions that a peer did not answer in time.", TX_LATE.total());
@@ -352,7 +357,7 @@ fn render() -> Vec<u8> {
     if POOL_UNREAD.value().is_some() {
         page.family(b"sidewinder_pool_dropped_total", Kind::Counter, b"Transactions that have left the pool, by cause. Base only.");
         for cause in [txpool::Cause::Included, txpool::Cause::Replaced, txpool::Cause::Evicted, txpool::Cause::Stale, txpool::Cause::Unlawful, txpool::Cause::Gapped, txpool::Cause::Old, txpool::Cause::Invalid] {
-            page.sample(b"sidewinder_pool_dropped_total", &[(b"cause", cause.name().as_bytes())], POOL_DROPPED[cause.ordinal()].total());
+            page.sample(b"sidewinder_pool_dropped_total", &[(b"cause", cause.name().as_bytes())], POOL_DROPPED.get(cause.ordinal()).map_or(0, Counter::total));
         }
         page.gauge(b"sidewinder_pool_unread_transactions", b"Transactions that wait for the account of their sender to be read from disk before the pool decides. Base only.", POOL_UNREAD.value());
         page.counter(b"sidewinder_pool_unread_refused_total", b"Transactions refused because the account of their sender could not be read in time. Base only.", POOL_UNREAD_REFUSED.total());

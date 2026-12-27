@@ -97,7 +97,7 @@ fn by_arrival() -> Vec<usize> {
 fn pop_order(pool: &mut txpool::Pool) -> Vec<u32> {
     let mut order: Vec<u32> = Vec::new();
     while let Some(pick) = pool.best() {
-        let hash = pool.tx(pick.entry).hash;
+        let hash = pool.tx(pick.entry).unwrap().hash;
         order.push(CANDIDATES.iter().position(|vector| self::hash(vector.2) == hash).unwrap() as u32);
         pool.take(pick.sender);
     }

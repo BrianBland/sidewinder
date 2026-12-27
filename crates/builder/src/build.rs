@@ -377,7 +377,7 @@ fn absorb(stats: &mut BuildStats, counters: &Counters) {
 
 fn worth_speculating(pool: &txpool::Pool, mut plan: Vec<u32>, inclusion: Inclusion) -> Vec<u32> {
     if inclusion == Inclusion::Exact {
-        plan.retain(|id| pool.tx(*id).gas_limit > MIN_TRANSACTION_GAS);
+        plan.retain(|id| pool.tx(*id).is_some_and(|tx| tx.gas_limit > MIN_TRANSACTION_GAS));
     }
     plan
 }
@@ -387,7 +387,8 @@ fn plan(pool: &mut txpool::Pool, gas_budget: u64) -> Vec<u32> {
     let mut plan: Vec<u32> = Vec::new();
     let mut gas: u64 = 0;
     while let Some(pick) = pool.best() {
-        gas = gas.saturating_add(pool.tx(pick.entry).gas_limit);
+        let Some(tx) = pool.tx(pick.entry) else { break };
+        gas = gas.saturating_add(tx.gas_limit);
         if gas > gas_budget {
             break;
         }
@@ -420,10 +421,11 @@ fn speculate<D: Database, N: NativeSet, P: Speculator<D, N>>(
     let mut senders: Vec<Address> = Vec::with_capacity(plan.len());
     let mut at: usize = 0;
     while at < plan.len() {
-        let tx = pool.tx(plan[at]);
-        raws.push(tx.raw.as_slice());
-        senders.push(tx.sender);
-        speculation_of.insert(plan[at], at as u32);
+        if let Some(tx) = pool.tx(plan[at]) {
+            speculation_of.insert(plan[at], raws.len() as u32);
+            raws.push(tx.raw.as_slice());
+            senders.push(tx.sender);
+        }
         at += 1;
     }
     stats.speculation.planned = plan.len() as u32;
@@ -535,7 +537,13 @@ fn fill<D: Database, N: NativeSet, G: CommitGate>(
             Some(pick) => pick,
             None => break,
         };
-        let tx = pool.tx(pick.entry).clone();
+        let tx = match pool.tx(pick.entry) {
+            Some(tx) => tx.clone(),
+            None => {
+                pool.pass(pick.sender);
+                continue;
+            }
+        };
         if tx.gas_limit > gas_remaining {
             skip(pool, pick, RejectReason::BlockGasLimit, counters);
             continue;

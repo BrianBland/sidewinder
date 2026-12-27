@@ -22,3 +22,16 @@ pub fn all<J: Send + Clone, R: Send, W: Fn(J) -> R + Sync>(jobs: Vec<J>, work: &
     }
     out
 }
+
+pub fn beside<J: Send, R: Send, T, W: Fn(J) -> R + Sync, H: FnOnce(usize) -> T>(jobs: Vec<J>, work: &W, here: H) -> (Vec<Option<R>>, T) {
+    let mut slots: Vec<(Option<J>, Option<R>)> = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        slots.push((Some(job), None));
+    }
+    let found = threads::beside(&mut slots, work, here);
+    let mut done: Vec<Option<R>> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        done.push(slot.1);
+    }
+    (done, found)
+}

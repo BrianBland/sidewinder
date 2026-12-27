@@ -325,7 +325,7 @@ impl<S: Shelf> Chain<S> {
             Err(refusal) => return Err(Trouble::State(refusal)),
         };
         let offer = if state.forms().fork.is_gloas() { offer_after(&state.forms().clone(), state, state.blob(blob::LATEST_BID)) } else { None };
-        facts.put(
+        let _ = facts.put(
             root,
             Record { slot: slot, parent: parent, hash: hash, parent_hash: parent_hash, decisions: at_anchor, slashed: Vec::new(), status: Status::Imported, payload: Payload::Valid, offer: offer },
         );
@@ -377,6 +377,14 @@ impl<S: Shelf> Chain<S> {
 
     pub fn faults(&self) -> u64 {
         self.store.faults()
+    }
+
+    pub fn limit_records(&mut self, most: usize) {
+        self.facts.limit(most);
+    }
+
+    pub fn held(&self) -> (usize, usize) {
+        (self.facts.len(), self.store.blocks())
     }
 
     pub fn shelf(&self) -> &S {
@@ -514,6 +522,25 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
+    pub fn committee_at(&mut self, root: &Root, slot: u64, index: u64) -> Option<Vec<u32>> {
+        let epoch = self.facts.epoch_of(slot);
+        let per_epoch = self.config.preset.slots_per_epoch;
+        let decision = gossiprules::Chain::decision(&self.facts, root, self.facts.decision_slot(epoch));
+        if let Some((_, committees)) = self.known.committees(epoch, &decision) {
+            return committees.committee(per_epoch, slot, index).map(<[u32]>::to_vec);
+        }
+        if self.facts.committees_of(root, epoch).is_none() {
+            self.facts.wanted_committees = Some((*root, slot));
+            if self.supply_committees().is_err() {
+                return None;
+            }
+        }
+        match self.facts.committees_of(root, epoch) {
+            Some(committees) => committees.committee(per_epoch, slot, index).map(<[u32]>::to_vec),
+            None => None,
+        }
+    }
+
     pub fn stand_at_head(&mut self) -> Result<(), Trouble> {
         let head = self.facts.head;
         if self.walker.root() == head { Ok(()) } else { self.go_to(&head) }
@@ -645,10 +672,15 @@ impl<S: Shelf> Chain<S> {
             Some(verdict) => standing_of(verdict),
             None => Payload::NotValidated,
         };
-        self.facts.put(
+        let crowded = self.facts.put(
             block.root,
             Record { slot: block.slot, parent: block.parent_root, hash: hashes.0, parent_hash: hashes.1, decisions: decisions, slashed: slashed, status: Status::Pending, payload: payload, offer: offer },
         );
+        if !crowded.is_empty() {
+            for root in self.store.forget(&crowded).iter() {
+                self.facts.forget(root);
+            }
+        }
         Ok(Applied {
             block: forkchoice::Block {
                 root: block.root,
@@ -989,6 +1021,15 @@ impl<S: Shelf> Chain<S> {
     pub fn state_root(&mut self) -> Root {
         self.walker.come_back();
         self.walker.parts().0.root()
+    }
+
+    pub fn weight_of(&mut self, node: &Node) -> Option<u64> {
+        self.store.weight(node, &mut self.facts).ok()
+    }
+
+    pub fn state_root_after(&mut self, root: &Root) -> Result<Root, Trouble> {
+        self.go_to(root)?;
+        Ok(self.state_root())
     }
 
     pub fn on_our_chain(&self, slot: u64, root: &Root) -> Option<bool> {

@@ -162,7 +162,9 @@ impl Board {
         let floor = self.waiters.iter().fold(floor, |floor, number| floor.min(*number));
         let excess = floor.min(self.line.tip().unwrap_or(0).saturating_sub(KEPT_BELOW_TIP)).saturating_sub(self.line.base);
         if excess > 0 {
-            self.line.links.drain(..self.line.links.len().min(excess as usize));
+            for _ in 0..excess.min(self.line.links.len() as u64) {
+                let _ = self.line.links.pop_front();
+            }
             self.line.base += excess;
             self.lowest = Some(self.line.base);
         }
@@ -205,9 +207,8 @@ impl Shared {
             };
             board = self.changed.wait_timeout(board, left).map_or_else(|poisoned| poisoned.into_inner().0, |(board, _)| board);
         };
-        if let Some(at) = board.waiters.iter().position(|waiting| *waiting == number) {
-            board.waiters.swap_remove(at);
-        }
+        let mut once = true;
+        board.waiters.retain(|waiting| *waiting != number || !std::mem::take(&mut once));
         answer
     }
 }
@@ -271,7 +272,7 @@ impl Walker {
         let below = self.spare.first().and_then(|(top, _)| usize::try_from((top + 1).checked_sub(number)?).ok());
         let met = below.filter(|at| self.spare.get(*at).is_some_and(|(_, known)| known.hash == link.parent));
         if let Some(at) = met {
-            walk.found.extend(self.spare.drain(..).skip(at));
+            walk.found.extend(std::mem::take(&mut self.spare).into_iter().skip(at));
         }
         let (number, link) = *walk.found.last().unwrap_or(&(number, link));
         walk.cursor = link.parent;

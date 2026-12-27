@@ -322,6 +322,60 @@ fn a_roll_learns_from_the_votes_whose_key_is_whose() {
 }
 
 #[test]
+fn many_byte_lists_and_long_bytes_have_the_roots_of_one_at_a_time() {
+    use crate::schema::{Kind, Schema};
+    let mut dice: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice
+    };
+    for limit in [32u64, 33, 64, 100, 4096, 1 << 30] {
+        let mut schema = Schema::new();
+        let one = schema.add(Kind::ByteList(limit));
+        let many = schema.add(Kind::List(one, 1 << 20));
+        let sizes: Vec<usize> = [0usize, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 0, 2047, 2048, 2049, 700, 64, 0, 5000]
+            .iter()
+            .map(|size| (*size).min(limit as usize))
+            .collect();
+        let items: Vec<Vec<u8>> = sizes.iter().map(|size| (0..*size).map(|_| next() as u8).collect()).collect();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut at = 4 * items.len();
+        for item in items.iter() {
+            bytes.extend_from_slice(&(at as u32).to_le_bytes());
+            at += item.len();
+        }
+        for item in items.iter() {
+            bytes.extend_from_slice(item);
+        }
+        let singly: Vec<[u8; 32]> = items.iter().map(|item| schema.root(one, item).unwrap()).collect();
+        let mut count = [0u8; 32];
+        count[0] = items.len() as u8;
+        let expected = crate::hash::hash_pair(&schema.merkleize(singly, 20), &count);
+        assert!(schema.root(many, &bytes) == Some(expected), "{limit}");
+        let mut too_long = bytes.clone();
+        too_long.extend_from_slice(&vec![1u8; limit as usize + 1]);
+        assert!(limit > 5000 || schema.root(many, &too_long).is_none(), "{limit}");
+    }
+    let mut schema = Schema::new();
+    let long = schema.add(Kind::ByteList(1 << 20));
+    let number = schema.add(Kind::Uint(8));
+    let numbers = schema.add(Kind::List(number, 1 << 17));
+    for size in [0usize, 1, 1023, 1024, 1025, 1056, 1057, 1087, 1088, 4096, 4104, 70_001] {
+        let bytes: Vec<u8> = (0..size).map(|_| next() as u8).collect();
+        let chunks: Vec<[u8; 32]> = bytes.chunks(32).map(crate::hash::array32).collect();
+        let mut length = [0u8; 32];
+        length[0..8].copy_from_slice(&(size as u64).to_le_bytes());
+        assert!(schema.root(long, &bytes) == Some(crate::hash::hash_pair(&schema.merkleize(chunks.clone(), 15), &length)), "{size}");
+        if size % 8 == 0 {
+            length[0..8].copy_from_slice(&(size as u64 / 8).to_le_bytes());
+            assert!(schema.root(numbers, &bytes) == Some(crate::hash::hash_pair(&schema.merkleize(chunks, 15), &length)), "{size}");
+        }
+    }
+}
+
+#[test]
 fn what_is_out_of_range_is_refused_and_stops_nothing() {
     let (mut network, types) = forms();
     let schema = &types.schema;

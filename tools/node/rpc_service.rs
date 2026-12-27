@@ -197,8 +197,7 @@ fn random_hex_id() -> Vec<u8> {
     if sys::file::fill_random(&mut raw).is_err() {
         let a = FALLBACK.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         let b = sys::time::monotonic_nanos().to_be_bytes();
-        raw[0..8].copy_from_slice(&a);
-        raw[8..16].copy_from_slice(&b);
+        raw.iter_mut().zip(a.into_iter().chain(b)).for_each(|(place, byte)| *place = byte);
     }
     let mut digits = [0u8; 32];
     let _ = hex::encode_to_slice(&raw, &mut digits);
@@ -467,7 +466,7 @@ impl SubFeed {
             *target_bytes = 0;
             return true;
         }
-        for (seq, event) in state.events.drain(..) {
+        for (seq, event) in std::mem::take(&mut state.events) {
             let weight = event_weight(&event);
             if target.len() >= self.max_events || target_bytes.saturating_add(weight) > self.max_bytes {
                 overflowed = true;
@@ -493,10 +492,7 @@ struct Sequencer {
 impl Sequencer {
     fn parse(url: &str) -> Result<Sequencer, String> {
         let rest = url.strip_prefix("http://").ok_or_else(|| format!("--rpc-sequencer {}: only http:// URLs are supported", url))?;
-        let (host, path) = match rest.find('/') {
-            Some(at) => rest.split_at(at),
-            None => (rest, "/"),
-        };
+        let (host, path) = rest.find('/').and_then(|at| rest.split_at_checked(at)).unwrap_or((rest, "/"));
         if host.is_empty() || rest.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
             return Err(format!("--rpc-sequencer {}: not a valid URL", url));
         }
@@ -564,19 +560,17 @@ impl Sequencer {
     }
 }
 
-pub fn parse_listen(spec: &str) -> ([u8; 4], u16) {
-    let trimmed = spec.trim();
-    if let Ok(port) = trimmed.parse::<u16>() {
-        return ([127, 0, 0, 1], port);
-    }
-    let (host, port_text) = trimmed.rsplit_once(':').expect("rpc-listen must be [ADDR]:PORT");
-    let port: u16 = port_text.parse().expect("rpc-listen port");
+fn listen_of(spec: &str) -> Option<([u8; 4], u16)> {
+    let (host, port) = spec.trim().rsplit_once(':').unwrap_or(("", spec.trim()));
+    let port: u16 = port.parse().ok()?;
     if host.is_empty() || host == "localhost" {
-        return ([127, 0, 0, 1], port);
+        return Some(([127, 0, 0, 1], port));
     }
-    let parts: Vec<u8> = host.split('.').map(|part| part.parse().expect("rpc-listen ipv4")).collect();
-    assert_eq!(parts.len(), 4, "rpc-listen must be IPv4");
-    ([parts[0], parts[1], parts[2], parts[3]], port)
+    Some((host.parse::<std::net::Ipv4Addr>().ok()?.octets(), port))
+}
+
+pub fn parse_listen(spec: &str) -> ([u8; 4], u16) {
+    listen_of(spec).unwrap_or_else(|| crate::halt::stop(&format!("{} is no address to listen on: PORT or IPV4:PORT is", spec)))
 }
 
 pub struct Hashes {
@@ -1185,8 +1179,8 @@ impl Worker {
             Request::GetFilterLogs(id) => {
                 let filter = hold(&self.shared.filters).logs_criteria(id.as_slice(), Instant::now())?;
                 let query = Request::GetLogs(filter);
-                match self.recall(view, &query).expect("getLogs")? {
-                    Found::Json(json) => Answer::Json(json),
+                match self.recall(view, &query).transpose()? {
+                    Some(Found::Json(json)) => Answer::Json(json),
                     _ => Answer::Json(b"[]".to_vec()),
                 }
             }
@@ -1252,12 +1246,11 @@ impl Worker {
 fn around(id: &[u8], text: Chunk) -> Vec<Chunk> {
     let mut frame = Writer::new();
     jsonrpc::begin_result(&mut frame, id);
-    let front = frame.as_slice().len();
+    let front = frame.as_slice().to_vec();
     frame.raw(b"");
     jsonrpc::end_result(&mut frame);
-    let mut front_and_back = frame.into_bytes();
-    let back = front_and_back.split_off(front);
-    vec![Chunk::Owned(front_and_back), text, Chunk::Owned(back)]
+    let back = frame.as_slice().get(front.len()..).unwrap_or(&[]).to_vec();
+    vec![Chunk::Owned(front), text, Chunk::Owned(back)]
 }
 
 struct WorkItem {

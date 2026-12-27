@@ -24,7 +24,7 @@ struct Asked {
 fn read(args: &[String]) -> Asked {
     let mut asked = Asked { network: String::from("mainnet"), datadir: String::from("beacon-data"), checkpoints: Vec::new(), sources: Vec::new(), port: 9_100, peers: 25, blocks_from: String::new(), compare_with: String::new(), chain_port: 9_110, chain_peers: 60, api_port: None };
     for pair in args.chunks(2) {
-        let [name, value] = pair else { halt::stop(&format!("{} needs a value", pair[0])) };
+        let [name, value] = pair else { halt::stop(&format!("{} needs a value", pair.join(" "))) };
         match name.as_str() {
             "--network" => asked.network = value.clone(),
             "--datadir" => asked.datadir = value.clone(),

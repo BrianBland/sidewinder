@@ -229,6 +229,9 @@ ChannelOk (Some ch) = WellFormedChannel ch × (ch.estimated_size ≤ 100000000)
 abbrev pub PipelineInv : PipelineVal → Type 0
 PipelineInv p = ValidFrames p.frame_queue × ChannelOk p.channel
 
+abbrev pub InRange : L2BlockRef → Type 0
+InRange b = (b.number < 2 ^ 64 - 1) × (b.timestamp < 2 ^ 64 - 1) × (b.l1_origin_number < 2 ^ 64 - 1) × (b.sequence_number < 2 ^ 64 - 1)
+
 abbrev pub all_present_below : List Frame → ℕ → Bool
 all_present_below _ zero = true
 all_present_below fs (suc n) = all_present_below fs n && has_frame_num fs n

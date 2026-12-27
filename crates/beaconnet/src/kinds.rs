@@ -82,7 +82,7 @@ impl Kind {
             Kind::AttesterSlashing => 512 + 2 * 8 * MAX_VOTERS,
             Kind::BlsChange => 172,
             Kind::Contribution => 360,
-            Kind::Column(_) => COLUMN_SIDECAR_FIXED + COLUMN_SIDECAR_PER_BLOB * blobs,
+            Kind::Column(_) => COLUMN_SIDECAR_FIXED.saturating_add(COLUMN_SIDECAR_PER_BLOB.saturating_mul(blobs)),
             Kind::PayloadAttestation => 146,
             Kind::Bid => 512 + 48 * MAX_COMMITMENTS,
             Kind::Preferences => 172,

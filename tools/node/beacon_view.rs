@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Condvar;
 use std::sync::mpsc::{sync_channel, Receiver, Sender, SyncSender, TrySendError};
@@ -16,7 +16,7 @@ use gossiprules::chain::Payload;
 use gossiprules::epochs::Epochs;
 use keyed::HashMap;
 
-use crate::beacon_chain::{unframed, Disk, Event};
+use crate::beacon_chain::{unframed, Disk, Event, Gate};
 
 const MOST_LINKS: usize = 16_384;
 const WORK_LONG: Duration = Duration::from_millis(2);
@@ -24,7 +24,7 @@ const WORK_EVERY: Duration = Duration::from_secs(60);
 const MOST_HELD: usize = 48;
 const MOST_HELD_BYTES: usize = 64 << 20;
 
-pub use crate::beacon_run::Step;
+pub use beaconrun::Step;
 
 pub trait Job: Send {
     fn step(&mut self, chain: &mut Chain<Disk>, until: Instant) -> Step;
@@ -159,7 +159,7 @@ impl Bus {
     pub fn tell(&self, topic: usize, body: &[u8]) {
         let mut text = Vec::with_capacity(body.len() + 48);
         text.extend_from_slice(b"event: ");
-        text.extend_from_slice(TOPICS[topic].as_bytes());
+        text.extend_from_slice(TOPICS.get(topic).map_or(&[], |name| name.as_bytes()));
         text.extend_from_slice(b"\ndata: ");
         text.extend_from_slice(body);
         text.extend_from_slice(b"\n\n");
@@ -233,8 +233,8 @@ pub struct Hub {
     pub engine: bool,
     picture: Mutex<Option<Arc<Picture>>>,
     index: Mutex<Index>,
-    held: Mutex<Vec<Arc<Held>>>,
-    jobs: Mutex<Option<Sender<Event>>>,
+    held: Mutex<VecDeque<Arc<Held>>>,
+    jobs: Mutex<Option<Gate>>,
     net: Mutex<Option<Arc<NetFacts>>>,
     pub bus: Bus,
     changes: Mutex<Option<Sender<Change>>>,
@@ -271,7 +271,7 @@ impl Hub {
             engine,
             picture: Mutex::new(None),
             index: Mutex::new(Index::default()),
-            held: Mutex::new(Vec::new()),
+            held: Mutex::new(VecDeque::new()),
             jobs: Mutex::new(None),
             net: Mutex::new(None),
             bus: Bus::default(),
@@ -284,7 +284,8 @@ impl Hub {
     }
 
     pub fn shapes_at(&self, slot: u64) -> &Shapes {
-        &self.shapes[usize::from(self.is_gloas(slot))]
+        let [before, since] = &self.shapes;
+        if self.is_gloas(slot) { since } else { before }
     }
 
     pub fn is_gloas(&self, slot: u64) -> bool {
@@ -295,7 +296,7 @@ impl Hub {
         self.picture.lock().ok().and_then(|held| held.clone())
     }
 
-    pub fn join(&self, events: Sender<Event>) {
+    pub fn join(&self, events: Gate) {
         if let Ok(mut jobs) = self.jobs.lock() {
             *jobs = Some(events);
         }
@@ -317,7 +318,7 @@ impl Hub {
             return None;
         }
         *told = Some(Instant::now());
-        let [slices, micros, longest, long] = [0, 1, 2, 3].map(|at| self.work[at].swap(0, Ordering::Relaxed));
+        let [slices, micros, longest, long] = self.work.each_ref().map(|held| held.swap(0, Ordering::Relaxed));
         Some(format!("I\tbeacon_api\tstate_work\tslices={slices}\tsum_us={micros}\tlongest_us={longest}\tover_2ms={long}"))
     }
 
@@ -459,9 +460,9 @@ impl Hub {
         let ssz = unframed(&framed)?;
         let held = Arc::new(Held { root: *root, slot: place.slot, gloas: self.is_gloas(place.slot), ssz, body_root: Mutex::new(None) });
         let mut all = self.held.lock().ok()?;
-        all.push(Arc::clone(&held));
+        all.push_back(Arc::clone(&held));
         while all.len() > MOST_HELD || all.iter().map(|held| held.ssz.len()).sum::<usize>() > MOST_HELD_BYTES {
-            all.remove(0);
+            let _ = all.pop_front();
         }
         Some(held)
     }

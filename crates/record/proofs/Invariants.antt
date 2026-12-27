@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.record.crate.given use coded-coded_search-given, blob-blob_search-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
+from Rattle.record.crate.given use coded-coded_search-given, coded-pack-given, coded-unpack-given, blob-blob_search-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
 from Rattle.record.crate.proofs.Loops use Merging, Searching, Seeking, coming, reach, waiting
 from Rattle.record.crate.proofs.Walks use Walked
 from Rattle.record.specs use Change, Code, IsBlob, IsCodedBlob, IsChange, IsCode, IsRun, IsSection, Section, change_bytes, code_bytes, frame_sum, header_start, joined, map, mapped, sealed, section_bytes, span, swap, swapped, trimmed
@@ -65,4 +65,17 @@ invert-invert_sections = record {
       × ((l : List Section) × Walked section_bytes IsSection now.args.reader.old now.reader.old now.section l
         × (now.out.old ≡ now.args.out.old ++ joined section_bytes (map swap l)));
   loop-section-measure = λ now. now.count - now.section;
+}
+
+-- An entry takes a byte at least, so there are no more entries than bytes.
+abbrev pub coded-pack {𝓁} : coded-pack-given {𝓁, _}
+coded-pack = record {
+  loop-at = λ now. now.count ≤ now.at;
+  loop-at-measure = λ now. length now.plain - now.at;
+}
+
+abbrev pub coded-unpack {𝓁} : coded-unpack-given {𝓁, _}
+coded-unpack = record {
+  loop-at = λ now. now.count ≤ now.at;
+  loop-at-measure = λ now. length now.coded - now.at;
 }

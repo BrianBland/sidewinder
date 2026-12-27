@@ -57,6 +57,7 @@ struct Mark {
 pub struct Follower<'a> {
     cfg: &'a ChainConfig,
     pipeline: Pipeline<'a>,
+    eldest: L2BlockRef,
     refs: Vec<L2BlockRef>,
     observed: Vec<Observed>,
     safe: u64,
@@ -71,9 +72,11 @@ pub struct Follower<'a> {
 
 impl<'a> Follower<'a> {
     pub fn new(cfg: &'a ChainConfig, schedule: L1BlobSchedule, blocks: Vec<Observed>, safe: u64) -> Option<Follower<'a>> {
+        let eldest = blocks.first()?.block;
         let mut follower = Follower {
             cfg: cfg,
             pipeline: Pipeline::new(cfg, schedule),
+            eldest: eldest,
             refs: Vec::new(),
             observed: Vec::new(),
             safe: safe,
@@ -105,31 +108,29 @@ impl<'a> Follower<'a> {
     }
 
     pub fn at(&self, number: u64) -> Option<&Observed> {
-        match self.position(number) {
-            Some(index) => Some(&self.observed[index]),
-            None => None,
-        }
+        self.observed.get(self.position(number)?)
     }
 
     pub fn safe(&self) -> L2BlockRef {
-        match self.position(self.safe) {
-            Some(index) => self.refs[index],
-            None => self.refs[0],
+        let index = match self.position(self.safe) {
+            Some(index) => index,
+            None => 0,
+        };
+        match self.refs.get(index) {
+            Some(found) => *found,
+            None => self.eldest,
         }
     }
 
     pub fn finalized(&self) -> Option<L2BlockRef> {
-        match self.finalized {
-            Some(number) => match self.position(number) {
-                Some(index) => Some(self.refs[index]),
-                None => None,
-            },
-            None => None,
-        }
+        self.refs.get(self.position(self.finalized?)?).copied()
     }
 
     pub fn head(&self) -> L2BlockRef {
-        self.refs[self.refs.len() - 1]
+        match self.refs.last() {
+            Some(last) => *last,
+            None => self.eldest,
+        }
     }
 
     pub fn l1_origin(&self) -> Option<L1BlockRef> {
@@ -143,7 +144,7 @@ impl<'a> Follower<'a> {
     pub fn observe(&mut self, block: Observed) -> bool {
         if self.refs.len() > 0 {
             let head = self.head();
-            if block.block.number != head.number + 1 || block.block.parent_hash != head.hash {
+            if head.number.checked_add(1) != Some(block.block.number) || block.block.parent_hash != head.hash {
                 return false;
             }
         }
@@ -164,8 +165,8 @@ impl<'a> Follower<'a> {
         if number < settled {
             return false;
         }
-        self.refs.truncate(index + 1);
-        self.observed.truncate(index + 1);
+        self.refs.truncate(index.saturating_add(1));
+        self.observed.truncate(index.saturating_add(1));
         if number < self.safe {
             while self.marks.len() > 0 && self.marks[self.marks.len() - 1].safe > number {
                 self.marks.pop();
@@ -181,7 +182,7 @@ impl<'a> Follower<'a> {
 
     fn restart(&mut self) {
         self.pending = None;
-        self.resets += 1;
+        self.resets = self.resets.saturating_add(1);
         self.phase = if self.marks.len() > 0 { Phase::Checking(self.marks.len() - 1) } else { Phase::Restart };
         if self.marks.len() == 0 {
             self.safe = self.floor;
@@ -193,13 +194,16 @@ impl<'a> Follower<'a> {
             Phase::Checking(index) => index,
             _ => return,
         };
-        let mark = self.marks[index];
+        let mark = match self.marks.get(index) {
+            Some(mark) => *mark,
+            None => return self.restart(),
+        };
         if mark.origin.number != number {
             return;
         }
         if mark.origin.hash == *hash {
             self.safe = mark.safe;
-            self.marks.truncate(index + 1);
+            self.marks.truncate(index.saturating_add(1));
             self.phase = Phase::Restart;
             return;
         }
@@ -268,8 +272,9 @@ impl<'a> Follower<'a> {
             index += 1;
         }
         let at = found?;
-        let number = self.marks[at].safe;
-        self.marks.drain(0..at);
+        let number = self.marks.get(at)?.safe;
+        let later = self.marks.split_off(at.min(self.marks.len()));
+        self.marks = later;
         if self.phase != Phase::Running {
             match self.phase {
                 Phase::Checking(index) => self.phase = Phase::Checking(index.saturating_sub(at)),
@@ -288,8 +293,9 @@ impl<'a> Follower<'a> {
         let position = self.position(number)?;
         if position > LEAD {
             let gone = position - LEAD;
-            self.refs.drain(0..gone);
-            self.observed.drain(0..gone);
+            let (refs, observed) = (self.refs.split_off(gone.min(self.refs.len())), self.observed.split_off(gone.min(self.observed.len())));
+            self.refs = refs;
+            self.observed = observed;
         }
         self.finalized()
     }
@@ -305,7 +311,7 @@ impl<'a> Follower<'a> {
         }
         self.pipeline.flush_channel();
         let mut deposits = derived;
-        let kept = deposits.attributes.transactions.len() - deposits.batch_transaction_count;
+        let kept = deposits.attributes.transactions.len().saturating_sub(deposits.batch_transaction_count);
         deposits.attributes.transactions.truncate(kept);
         deposits.batch_transaction_count = 0;
         self.pending = Some(deposits);
@@ -313,12 +319,13 @@ impl<'a> Follower<'a> {
 
     fn settle(&mut self, derived: DerivedAttributes) -> Action {
         let parent = self.safe();
-        let replaces = match self.at(parent.number + 1) {
+        let next = parent.number.saturating_add(1);
+        let replaces = match self.at(next) {
             Some(block) => {
-                let doubted = self.doubted == Some(parent.number + 1);
+                let doubted = self.doubted == Some(next);
                 match difference(self.cfg, block, &parent, &derived.attributes) {
                     None if !doubted => {
-                        self.safe = parent.number + 1;
+                        self.safe = next;
                         return Action::Safe(self.safe());
                     }
                     None => {
@@ -338,7 +345,13 @@ impl<'a> Follower<'a> {
     pub fn step(&mut self) -> Action {
         match self.phase {
             Phase::Restart => return Action::Fetch(self.first_origin()),
-            Phase::Checking(index) => return Action::Check(self.marks[index].origin.number),
+            Phase::Checking(index) => match self.marks.get(index) {
+                Some(mark) => return Action::Check(mark.origin.number),
+                None => {
+                    self.phase = Phase::Restart;
+                    return Action::Fetch(self.first_origin());
+                }
+            },
             Phase::Origin(number) => return Action::Fetch(number),
             Phase::Halted(reason) => return Action::Halted(reason),
             Phase::Running => {}
@@ -348,12 +361,11 @@ impl<'a> Follower<'a> {
             None => {}
         }
         loop {
-            let position = match self.position(self.safe) {
-                Some(position) => position,
+            let (parent, config) = match self.at(self.safe) {
+                Some(found) => (found.block, found.config),
                 None => return Action::Older(self.safe),
             };
-            let parent = self.refs[position];
-            match self.pipeline.next_attributes(&parent, &self.observed[position].config, self.refs.as_slice()) {
+            match self.pipeline.next_attributes(&parent, &config, self.refs.as_slice()) {
                 Ok(derived) => return self.settle(derived),
                 Err(StepError::NotEnoughData) => {}
                 Err(StepError::Eof) => {
@@ -365,10 +377,14 @@ impl<'a> Follower<'a> {
                         }
                     };
                     self.mark(origin);
-                    self.phase = Phase::Origin(origin.number + 1);
-                    return Action::Fetch(origin.number + 1);
+                    let next = origin.number.saturating_add(1);
+                    self.phase = Phase::Origin(next);
+                    return Action::Fetch(next);
                 }
-                Err(StepError::MissingL2Block) => return Action::Older(self.refs[0].number),
+                Err(StepError::MissingL2Block) => return Action::Older(match self.refs.first() {
+                    Some(first) => first.number,
+                    None => self.safe,
+                }),
                 Err(StepError::Reset(ResetReason::HoloceneActivation)) => self.pipeline.activate_holocene(),
                 Err(StepError::Reset(_)) => {
                     self.restart();

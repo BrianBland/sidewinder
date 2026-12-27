@@ -385,6 +385,15 @@ impl Maker {
         Ok(self.state.encode())
     }
 
+    pub fn checkpoints(&mut self, root: &Root) -> Result<[(u64, Root); 4], Trouble> {
+        let slot = self.slot_of(root).ok_or(Trouble::Unknown(*root))?;
+        self.stand(root, slot)?;
+        let justified = access::checkpoint(&self.state, blob::CURRENT_JUSTIFIED);
+        let finalized = access::checkpoint(&self.state, blob::FINALIZED);
+        let unrealized = statetransition::epoch::unrealized_checkpoints(&mut self.ctx, &mut self.state)?;
+        Ok([(justified.epoch, justified.root), (finalized.epoch, finalized.root), (unrealized.0.epoch, unrealized.0.root), (unrealized.1.epoch, unrealized.1.root)])
+    }
+
     fn version_at(&self, epoch: u64) -> [u8; 4] {
         if epoch >= self.config.gloas_fork_epoch { self.config.gloas_fork_version } else { self.config.fulu_fork_version }
     }
@@ -427,7 +436,9 @@ impl Maker {
         let mut at = same;
         while at < chain.len() {
             let made = &self.made[&chain[at]];
-            statetransition::process_slots(&mut self.ctx, &mut self.state, made.slot)?;
+            if access::slot(&self.state) < made.slot {
+                statetransition::process_slots(&mut self.ctx, &mut self.state, made.slot)?;
+            }
             statetransition::block_transition(&mut self.ctx, &mut self.state, made.signed.as_slice(), &checks(true))?;
             self.path.push((chain[at], self.state.mark()));
             at += 1;

@@ -1,0 +1,38 @@
+pub from Rattle.beacon.specs use Unmarked, unmarked
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+-- Slot n begins `genesis + n * slot_ms` milliseconds after the epoch of the clock. The slot of a time is the last
+-- one that has begun; before genesis, and for a slot without length, there is none.
+abbrev pub slot_at : ℕ → ℕ → ℕ → Option ℕ
+slot_at genesis slot_ms time = cond (ltb time genesis || eqb slot_ms 0) None (Some ((time - genesis) / slot_ms))
+
+-- A slot is still to come when even a clock that runs `disparity` ahead of ours has not reached it. All sums are
+-- sums of natural numbers: nothing wraps or stops at the largest number of 64 bits.
+abbrev pub future : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+future genesis slot_ms disparity slot now =
+    eqb slot_ms 0 || (ltb (now + disparity) genesis || ltb ((now + disparity - genesis) / slot_ms) slot)
+
+-- A message of slot `first` may be passed on for `span` slots after its own: its slot has begun for a clock that
+-- runs `disparity` ahead, and slot `first + span` has not ended for one that runs as much behind.
+abbrev pub within : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+within genesis slot_ms disparity first span now =
+    ltb first (2 ^ 64)
+        && (not (future genesis slot_ms disparity first now)
+            && leb now (genesis + (first + span + 1) * slot_ms + disparity))
+
+-- compute_subnet_for_attestation: the committees of an epoch are numbered through its slots, and that number is
+-- taken modulo the count of subnets.
+abbrev pub subnet : ℕ → ℕ → ℕ → ℕ → Option ℕ
+subnet per_slot slot_in_epoch committee subnets =
+    cond (eqb subnets 0) None (Some ((per_slot * slot_in_epoch + committee) % subnets))
+
+-- The bits of a committee are held 64 to a word. An earlier set covers a later one (a non-strict superset) when
+-- both have as many words and no word of the later one has a bit that the earlier one lacks.
+abbrev pub covers : List ℕ → List ℕ → Bool
+covers [] [] = true
+covers [] (f ∷ fs) = false
+covers (p ∷ ps) [] = false
+covers (p ∷ ps) (f ∷ fs) = eqb (bit_and f (2 ^ 64 - 1 - p)) 0 && covers ps fs

@@ -10,6 +10,11 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use
     written_next
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.derive.crate.needs use
+    channel-impl-Channel-frame_data-check_bound-allowed-goal,
+    pipeline-impl-Pipeline-a-next_attributes-check_bound-allowed-goal,
+    pipeline-span_in_range-returns-clause-chain-goal,
+    pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-2-goal,
+    pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-then-is_err-goal,
     attributes-impl-L1Epoch-try_from_receipts-loop-index-preserved-goal,
     attributes-base_time_holds-returns-then-len-lt2-goal,
     attributes-prepare_payload_attributes-copy_deposits-preserved-goal,
@@ -5963,6 +5968,74 @@ pipeline-impl-Pipeline-a-next_channel_data-returns-clause-inv known hinv =
   (subst ValidFrames (sym (ap (λ p. p.frame_queue) known.end-self)) hinv1.0,
    subst ChannelOk (sym (ap (λ p. p.channel) known.end-self)) hch3)
 
+pub pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-then-is_err {𝓁} :
+    pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-then-is_err-goal {𝓁}
+pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-then-is_err known =
+  let hch1 : ChannelOk known.if-number-eq0.self-channel =
+    elim known.if-number-eq0.branch [
+      inl w ↦ subst ChannelOk (sym w.self-channel-is) (w.new.ensures.well_formed, omega w.new.ensures.init.2)
+    | inr w ↦ subst ChannelOk (sym w.self-channel-is) known.ranges-returned-self.self-invariant.channel_ok
+    ] in
+  let hok0 : WellFormedChannel known.in-Some-channel.field-0 × (known.in-Some-channel.field-0.estimated_size ≤ 100000000) =
+    subst ChannelOk known.in-Some-channel.is hch1 in
+  let out = add_frame_outcomes known.in-Some-channel.field-0 known.borrow-add_frame.new
+    known.in_ok-frame.field-0 known.in_ok-origin.field-0.number known.add_frame.result hok0.0
+    known.add_frame.ensures.bad_id known.add_frame.ensures.second_last
+    known.add_frame.ensures.duplicate known.add_frame.ensures.beyond_end
+    known.add_frame.ensures.accepts in
+  let hsame : known.borrow-add_frame.new ≡ known.in-Some-channel.field-0 =
+    elim out [
+      inl e ↦ e.0
+    | inr ok ↦ absurd (grind only (ok.1, known.is_err.ensures.value, known.if-is_err.is))
+    ] in
+  record { channel_ok = subst ChannelOk (sym (known.end-value ∙ ap Some (known.end-channel ∙ hsame))) hok0 }
+
+pub pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-2 {𝓁} :
+    pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-2-goal {𝓁}
+pipeline-impl-Pipeline-a-next_channel_data-invariant_of-self-2 known =
+  let hch1 : ChannelOk known.if-number-eq0.self-channel =
+    elim known.if-number-eq0.branch [
+      inl w ↦ subst ChannelOk (sym w.self-channel-is) (w.new.ensures.well_formed, omega w.new.ensures.init.2)
+    | inr w ↦ subst ChannelOk (sym w.self-channel-is) known.ranges-returned-self.self-invariant.channel_ok
+    ] in
+  let hch3 : ChannelOk known.if-drop_channel.self-channel =
+    elim known.if-drop_channel.branch [
+      inl w ↦ subst ChannelOk (sym w.self-channel-is) tt
+    | inr d ↦
+        let hch2 : ChannelOk known.borrow-channel.new =
+          elim known.match-channel-2.branch [
+            inl w ↦
+              let hok0 : WellFormedChannel w.in-Some-channel.field-0 × (w.in-Some-channel.field-0.estimated_size ≤ 100000000) =
+                subst ChannelOk w.in-Some-channel.is hch1 in
+              let out = add_frame_outcomes w.in-Some-channel.field-0 w.borrow-add_frame.new
+                known.in_ok-frame.field-0 known.in_ok-origin.field-0.number w.add_frame.result hok0.0
+                w.add_frame.ensures.bad_id w.add_frame.ensures.second_last
+                w.add_frame.ensures.duplicate w.add_frame.ensures.beyond_end
+                w.add_frame.ensures.accepts in
+              let hwf1 : WellFormedChannel w.borrow-add_frame.new =
+                elim out [
+                  inl e ↦ absurd (grind only (e.1, w.is_err.ensures.value, w.if-is_err.is))
+                | inr ok ↦ ok.0
+                ] in
+              elim w.if-size-max_rlp_bytes.branch [
+                inl a ↦ absurd (grind only (d.if-drop_channel.is, w.drop_channel-is, a.drop_channel-is))
+              | inr a ↦ elim a.if-is_ready.branch [
+                  inl b ↦ absurd (grind only (d.if-drop_channel.is, w.drop_channel-is, a.drop_channel-is, b.drop_channel-is))
+                | inr b ↦
+                    let mle = mod_le_self known.max_rlp_bytes_per_channel.result (2 ^ usize_bits) in
+                    let hcap = max_rlp_bytes_le known.borrow-next_frame.new.cfg.now known.in_ok-origin.field-0.timestamp in
+                    let hsz : w.borrow-add_frame.new.estimated_size ≤ 100000000 =
+                      omega (w.size.ensures.raw, a.if-size-max_rlp_bytes.is, known.max_rlp_bytes.is,
+                        known.target-width, mle, known.max_rlp_bytes_per_channel.ensures.value, hcap) in
+                    subst ChannelOk (sym (b.end-value ∙ ap Some b.end-channel)) (hwf1, hsz)
+                ]
+              ]
+          | inr w ↦ subst ChannelOk (sym w.end-value) hch1
+          ] in
+        subst ChannelOk (sym d.self-channel-is) hch2
+    ] in
+  record { channel_ok = hch3 }
+
 pub pipeline-impl-Pipeline-a-next_channel_data-returns-clause-ok_ready_within_limit {𝓁} :
     pipeline-impl-Pipeline-a-next_channel_data-returns-clause-ok_ready_within_limit-goal {𝓁}
 pipeline-impl-Pipeline-a-next_channel_data-returns-clause-ok_ready_within_limit known ch_data hinv hok =
@@ -6137,11 +6210,11 @@ pipeline-impl-Pipeline-a-next_batch-returns-clause-epochs_from_old known i ep hg
     ] in
   let eq_end : known.args.self.new.l1_blocks ≡ known.match-take.self.l1_blocks =
     elim known.match-check_single_batch.branch [
-      inl w ↦ ap (λ p. p.l1_blocks) w.end-self
-    | inr (inl w) ↦ ap (λ p. p.l1_blocks) w.end-self
-    | inr (inr (inl w)) ↦ w.flush_batch_stream.ensures.keeps.12
-    | inr (inr (inr (inl w))) ↦ ap (λ p. p.l1_blocks) w.end-self
-    | inr (inr (inr (inr w))) ↦ ap (λ p. p.l1_blocks) w.end-self
+      inl w ↦ ap (λ p. p.l1_blocks) (known.end-self ∙ w.self-is)
+    | inr (inl w) ↦ ap (λ p. p.l1_blocks) (known.end-self ∙ w.self-is)
+    | inr (inr (inl w)) ↦ ap (λ p. p.l1_blocks) (known.end-self ∙ w.self-is) ∙ w.flush_batch_stream.ensures.keeps.12
+    | inr (inr (inr (inl w))) ↦ ap (λ p. p.l1_blocks) (known.end-self ∙ w.self-is)
+    | inr (inr (inr (inr w))) ↦ ap (λ p. p.l1_blocks) (known.end-self ∙ w.self-is)
     ] in
   known.update_origins.ensures.epochs_from_old i ep (grind only (hg, eq_end, eq_mt))
 
@@ -6255,3 +6328,20 @@ attributes-impl-L1Epoch-try_from_receipts-loop-index-preserved known =
                            way.in-Some.is, way.total-is, known.loop-index.invariant.1, known.target-width)
    | inr way ↦ grind only (known.index.is, dn, way.if-success.is, way.total-is, known.loop-index.invariant.1)
    ])
+
+pub channel-impl-Channel-frame_data-check_bound-allowed {𝓁} : channel-impl-Channel-frame_data-check_bound-allowed-goal {𝓁}
+channel-impl-Channel-frame_data-check_bound-allowed known oob =
+  let found = known.position_of.ensures.some known.in-Some.field-0 known.in-Some.is in
+  let bound = at_bound known.args.self.now.frames known.in-Some.field-0 found.1 in
+  absurd (grind only (oob, bound, known.deref.ensures.value))
+
+pub pipeline-impl-Pipeline-a-next_attributes-check_bound-allowed {𝓁} : pipeline-impl-Pipeline-a-next_attributes-check_bound-allowed-goal {𝓁}
+pipeline-impl-Pipeline-a-next_attributes-check_bound-allowed known oob =
+  let found = known.find_epoch.ensures.found_bound known.in-Some-find_epoch.field-0 known.in-Some-find_epoch.is in
+  let bound = at_bound known.if-is_none.self.l1_blocks known.in-Some-find_epoch.field-0 found.1 in
+  absurd (grind only (oob, bound, known.deref.ensures.value))
+
+pub pipeline-span_in_range-returns-clause-chain {𝓁} : pipeline-span_in_range-returns-clause-chain-goal {𝓁}
+pipeline-span_in_range-returns-clause-chain known _ i pb found =
+  known.loop-index.invariant.1 i pb
+    (omega (at_bound known.args.l2_chain.now i found, known.loop-index-test.is, known.len.ensures.value)) found

@@ -71,7 +71,7 @@ flowchart TD
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
 | consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet`, `tls` (a TLS 1.3 client that does not check who answers, for data that is checked against a hash anyway); `beacon` (light client rules, blobs from columns) and `lightclient` (its service) |
-| consensus client of Ethereum | `beaconstate` (the state, with undo), `statetransition`, `hashtree` (its roots), `forkchoice`, `gossiprules` (what may be passed on), `beaconwire` and `beaconnet` (its network), `beaconstore` (blocks, columns and states on disk), `beaconchain` (puts them together), `beaconjson` (the Beacon API's JSON), `beaconapi` (reads what a client of the Beacon API asks), `beaconmaker` (invents chains for tests) |
+| consensus client of Ethereum | `beaconstate` (the state, with undo), `statetransition`, `hashtree` (its roots), `forkchoice`, `gossiprules` (what may be passed on), `beaconwire` and `beaconnet` (its network), `beaconservice` (runs that network in a thread of its own, behind bounded queues), `beaconstore` (blocks, columns and states on disk), `beaconchain` (puts them together), `beaconrun` (the thread that all of it runs on: what waits, how much of it, what is done next), `beaconjson` (the Beacon API's JSON), `beaconapi` (reads what a client of the Beacon API asks), `beaconmaker` (invents chains for tests) |
 | RPC | `http` (servers, clients, streaming downloads), `rpcconnection` (a connection of the JSON-RPC port and its WebSocket frames), `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `annals` (old state values on disk), `meter` (metrics) |
 | testing | `eest`, `evmbench`, `ethsim` (a small Ethereum chain with hostile users) |
 
@@ -87,7 +87,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 105 of the 113 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 107 of the 115 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet

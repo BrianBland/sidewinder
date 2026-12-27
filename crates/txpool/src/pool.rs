@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use evm::Address;
 use evm::B256;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use u256::U256;
 
 use crate::heap::bin_of;
@@ -219,13 +219,18 @@ fn spot(held: &[Link], nonce: u64) -> Result<usize, usize> {
     let mut high = held.len();
     while low < high {
         let middle = low + (high - low) / 2;
-        if held[middle].nonce < nonce {
+        let Some(link) = held.get(middle) else { break };
+        if link.nonce < nonce {
             low = middle + 1;
         } else {
             high = middle;
         }
     }
-    if low < held.len() && held[low].nonce == nonce { Ok(low) } else { Err(low) }
+    if held.get(low).is_some_and(|link| link.nonce == nonce) { Ok(low) } else { Err(low) }
+}
+
+fn side_of(sides: &mut [Side; 2], blob: bool) -> &mut Side {
+    if blob { &mut sides[1] } else { &mut sides[0] }
 }
 
 fn gapless(held: &[Link], nonce: u64) -> usize {
@@ -290,18 +295,19 @@ impl Pool {
     }
 
     pub fn account(&self, sender: &Address) -> Option<Account> {
-        self.named.get(sender).map(|who| self.senders[*who as usize].account)
+        let who = self.named.get(sender)?;
+        Some(self.senders.get(*who as usize)?.account)
     }
 
     pub fn get(&self, hash: &B256) -> Option<Seen> {
-        let entry = &self.entries[*self.places.get(hash)? as usize];
+        let entry = self.entries.get(*self.places.get(hash)? as usize)?;
         entry.tx.as_ref().map(|tx| Seen { tx: tx.clone(), local: entry.local })
     }
 
     pub fn is_ready(&self, hash: &B256) -> bool {
         let Some(id) = self.places.get(hash) else { return false };
-        let entry = &self.entries[*id as usize];
-        let sender = &self.senders[entry.sender as usize];
+        let Some(entry) = self.entries.get(*id as usize) else { return false };
+        let Some(sender) = self.senders.get(entry.sender as usize) else { return false };
         spot(sender.held.as_slice(), entry.nonce).is_ok_and(|at| at < sender.ready as usize)
     }
 
@@ -310,10 +316,9 @@ impl Pool {
     }
 
     pub fn next_nonce(&self, sender: &Address) -> Option<u64> {
-        self.named.get(sender).map(|who| {
-            let sender = &self.senders[*who as usize];
-            sender.account.nonce + sender.gapless as u64
-        })
+        let who = self.named.get(sender)?;
+        let sender = self.senders.get(*who as usize)?;
+        Some(sender.account.nonce.saturating_add(sender.gapless as u64))
     }
 
     pub fn take_departed(&mut self) -> Vec<Departed> {
@@ -344,55 +349,55 @@ impl Pool {
     }
 
     pub fn len(&self) -> usize {
-        self.sides[0].count + self.sides[1].count
+        self.sides[0].count.wrapping_add(self.sides[1].count)
     }
 
     pub fn counts(&self) -> Counts {
-        Counts { pending: self.pending, queued: self.len() - self.pending, senders: self.named.len(), moved: self.moved }
+        Counts { pending: self.pending, queued: self.len().saturating_sub(self.pending), senders: self.named.len(), moved: self.moved }
     }
 
-    pub fn tx(&self, entry: u32) -> &Arc<Vetted> {
-        match &self.entries[entry as usize].tx {
-            Some(tx) => tx,
-            None => panic!("a pick outlived its transaction"),
-        }
+    pub fn tx(&self, entry: u32) -> Option<&Arc<Vetted>> {
+        self.entries.get(entry as usize)?.tx.as_ref()
     }
 
     pub fn sender_of(&self, address: &Address) -> Option<u32> {
         self.named.get(address).copied()
     }
 
-    pub fn address_of(&self, sender: u32) -> Address {
-        self.senders[sender as usize].address
+    pub fn address_of(&self, sender: u32) -> Option<Address> {
+        Some(self.senders.get(sender as usize)?.address)
     }
 
     fn count(&mut self, tx: &Vetted, id: u32) {
-        let side = &mut self.sides[tx.is_blob() as usize];
-        side.count += 1;
-        side.bytes += tx.bytes();
+        let side = side_of(&mut self.sides, tx.is_blob());
+        side.count = side.count.wrapping_add(1);
+        side.bytes = side.bytes.wrapping_add(tx.bytes());
         self.places.insert(tx.hash, id);
         for authority in tx.authorities.iter() {
-            *self.authorities.entry(*authority).or_insert(0) += 1;
+            let held = self.authorities.entry(*authority).or_insert(0);
+            *held = held.wrapping_add(1);
         }
     }
 
     fn forget(&mut self, id: u32, cause: Cause) {
-        let (older, newer) = (self.entries[id as usize].older, self.entries[id as usize].newer);
+        let Some(entry) = self.entries.get(id as usize) else { return };
+        let (older, newer) = (entry.older, entry.newer);
         if older == NONE {
             self.oldest = newer;
-        } else {
-            self.entries[older as usize].newer = newer;
+        } else if let Some(entry) = self.entries.get_mut(older as usize) {
+            entry.newer = newer;
         }
         if newer == NONE {
             self.newest = older;
-        } else {
-            self.entries[newer as usize].older = older;
+        } else if let Some(entry) = self.entries.get_mut(newer as usize) {
+            entry.older = older;
         }
-        let Some(tx) = self.entries[id as usize].tx.take() else { return };
+        let Some(entry) = self.entries.get_mut(id as usize) else { return };
+        let Some(tx) = entry.tx.take() else { return };
         self.spare_entries.push(id);
-        let side = &mut self.sides[tx.is_blob() as usize];
-        side.count -= 1;
-        side.bytes -= tx.bytes();
+        let side = side_of(&mut self.sides, tx.is_blob());
+        side.count = side.count.wrapping_sub(1);
+        side.bytes = side.bytes.wrapping_sub(tx.bytes());
         self.places.remove(&tx.hash);
         for authority in tx.authorities.iter() {
             let left = self.authorities.get(authority).copied().unwrap_or(0);
@@ -402,7 +407,9 @@ impl Pool {
                 self.authorities.insert(*authority, left - 1);
             }
         }
-        self.left[cause.ordinal()] += 1;
+        if let Some(count) = self.left.get_mut(cause.ordinal()) {
+            *count = count.wrapping_add(1);
+        }
         if !self.quiet {
             self.departed.push(Departed { tx, cause });
         }
@@ -410,37 +417,45 @@ impl Pool {
 
     fn enter(&mut self, tx: Arc<Vetted>, sender: u32, local: bool) -> u32 {
         let entry = Entry { nonce: tx.nonce, tx: Some(tx), sender, born: self.now, older: self.newest, newer: NONE, local };
-        let id = match self.spare_entries.pop() {
-            Some(id) => {
-                self.entries[id as usize] = entry;
-                id
+        let reused = self.spare_entries.pop();
+        let place = match reused {
+            Some(id) => self.entries.get_mut(id as usize),
+            None => None,
+        };
+        let id = match place {
+            Some(place) => {
+                *place = entry;
+                reused.unwrap_or(NONE)
             }
             None => {
                 self.entries.push(entry);
-                self.entries.len() as u32 - 1
+                (self.entries.len() as u32).wrapping_sub(1)
             }
         };
         if self.newest == NONE {
             self.oldest = id;
-        } else {
-            self.entries[self.newest as usize].newer = id;
+        } else if let Some(entry) = self.entries.get_mut(self.newest as usize) {
+            entry.newer = id;
         }
         self.newest = id;
         id
     }
 
     fn held_by(&self, address: &Address) -> usize {
-        self.named.get(address).map_or(0, |who| self.senders[*who as usize].held.len())
+        match self.named.get(address) {
+            Some(who) => self.senders.get(*who as usize).map_or(0, |sender| sender.held.len()),
+            None => 0,
+        }
     }
 
     fn over(&self, blob: bool) -> bool {
-        let side = &self.sides[blob as usize];
+        let side = if blob { &self.sides[1] } else { &self.sides[0] };
         let (count, bytes) = if blob { (self.limits.blob_count, self.limits.blob_bytes) } else { (self.limits.count, self.limits.bytes) };
         side.count > count || side.bytes > bytes
     }
 
     fn touch(&mut self, who: u32) {
-        let sender = &mut self.senders[who as usize];
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
         if !sender.dirty {
             sender.dirty = true;
             self.dirty.push(who);
@@ -449,27 +464,32 @@ impl Pool {
 
     fn flush(&mut self) {
         while let Some(who) = self.dirty.pop() {
-            self.senders[who as usize].dirty = false;
+            if let Some(sender) = self.senders.get_mut(who as usize) {
+                sender.dirty = false;
+            }
             self.settle(who);
         }
     }
 
     fn settle(&mut self, who: u32) {
         let base = self.law.base_fee;
-        let sender = &mut self.senders[who as usize];
-        if sender.held.is_empty() {
-            self.pending -= sender.ready as usize;
-            let (address, blob_at, account) = (sender.address, sender.blob_at, sender.account);
-            *sender = Sender { address, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, blob_at: NONE, away: false, kept: false, blob: false, dirty: false, live: false };
-            self.named.remove(&address);
-            self.tips.remove(who);
-            self.caps.remove(who);
-            self.least_tips.remove(who);
-            self.least_caps.remove(who);
-            self.unlist(blob_at);
-            self.spare_senders.push(who);
-            return;
-        }
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
+        let last = match sender.held.last() {
+            Some(link) => link.seq,
+            None => {
+                self.pending = self.pending.wrapping_sub(sender.ready as usize);
+                let (address, blob_at, account) = (sender.address, sender.blob_at, sender.account);
+                *sender = Sender { address, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, blob_at: NONE, away: false, kept: false, blob: false, dirty: false, live: false };
+                self.named.remove(&address);
+                self.tips.remove(who);
+                self.caps.remove(who);
+                self.least_tips.remove(who);
+                self.least_caps.remove(who);
+                self.unlist(blob_at);
+                self.spare_senders.push(who);
+                return;
+            }
+        };
         let nonce = sender.account.nonce;
         let balance = sender.account.balance;
         let mut ready: usize = 0;
@@ -483,29 +503,28 @@ impl Pool {
             if at == ready && at < run {
                 if let Some(next) = funded(sum, link.cost, balance) {
                     sum = next;
-                    ready += 1;
+                    ready = ready.wrapping_add(1);
                 }
             }
         }
-        self.pending = self.pending + ready - sender.ready as usize;
+        self.pending = self.pending.wrapping_add(ready).wrapping_sub(sender.ready as usize);
         sender.ready = ready as u32;
         sender.gapless = run as u32;
         if sender.taken > sender.ready {
             sender.taken = sender.ready;
         }
-        let last = sender.held[sender.held.len() - 1].seq;
         let loose = ready < sender.held.len();
         let (blob, blob_at) = (sender.blob, sender.blob_at);
         if blob {
             self.least_tips.remove(who);
             self.least_caps.remove(who);
             if blob_at == NONE {
-                self.senders[who as usize].blob_at = self.blobbers.len() as u32;
+                sender.blob_at = self.blobbers.len() as u32;
                 self.blobbers.push(who);
             }
         } else {
+            sender.blob_at = NONE;
             self.unlist(blob_at);
-            self.senders[who as usize].blob_at = NONE;
             self.least_tips.set(who, !(if loose { 0 } else { least_tip.saturating_add(1) }), !last);
             self.least_caps.set(who, !(if loose { 0 } else { least_cap.saturating_add(1) }), !last);
         }
@@ -516,20 +535,23 @@ impl Pool {
         if blob_at == NONE {
             return;
         }
-        let moved = self.blobbers[self.blobbers.len() - 1];
-        self.blobbers[blob_at as usize] = moved;
-        self.senders[moved as usize].blob_at = blob_at;
-        let _ = self.blobbers.pop();
+        let Some(moved) = self.blobbers.pop() else { return };
+        if let Some(place) = self.blobbers.get_mut(blob_at as usize) {
+            *place = moved;
+            if let Some(sender) = self.senders.get_mut(moved as usize) {
+                sender.blob_at = blob_at;
+            }
+        }
     }
 
     fn offer(&mut self, who: u32, base: u128) {
-        let sender = &self.senders[who as usize];
-        if sender.away || sender.kept || sender.taken >= sender.ready {
+        let Some(sender) = self.senders.get(who as usize) else { return };
+        let head = if sender.away || sender.kept || sender.taken >= sender.ready { None } else { sender.held.get(sender.taken as usize).copied() };
+        let Some(link) = head else {
             self.tips.remove(who);
             self.caps.remove(who);
             return;
-        }
-        let link = sender.held[sender.taken as usize];
+        };
         if self.tips.find(who).is_some_and(|slot| slot.seq == link.seq) || self.caps.find(who).is_some_and(|slot| slot.seq == link.seq) {
             return;
         }
@@ -544,13 +566,14 @@ impl Pool {
         }
     }
 
-    fn head(&self, who: u32) -> Link {
-        let sender = &self.senders[who as usize];
-        sender.held[sender.taken as usize]
+    fn head(&self, who: u32) -> Option<Link> {
+        let sender = self.senders.get(who as usize)?;
+        sender.held.get(sender.taken as usize).copied()
     }
 
     fn pays_blobs(&self, who: u32, entry: u32) -> bool {
-        !self.senders[who as usize].blob || self.entries[entry as usize].tx.as_ref().is_some_and(|tx| tx.blob_fee >= self.law.blob_fee)
+        let blob = self.senders.get(who as usize).is_some_and(|sender| sender.blob);
+        !blob || self.tx(entry).is_some_and(|tx| tx.blob_fee >= self.law.blob_fee)
     }
 
     pub fn best(&mut self) -> Option<Pick> {
@@ -563,14 +586,17 @@ impl Pool {
         loop {
             let senders = &self.senders;
             let fits = |who: u32| {
-                let sender = &senders[who as usize];
-                let link = sender.held[sender.taken as usize];
+                let Some(sender) = senders.get(who as usize) else { return false };
+                let Some(link) = sender.held.get(sender.taken as usize) else { return false };
                 link.gas <= gas && link.size <= size
             };
             let tip = self.tips.top_fit(gas, size, fits);
             if self.limits.by_arrival {
                 let slot = tip?;
-                let link = self.head(slot.who);
+                let Some(link) = self.head(slot.who) else {
+                    self.tips.remove(slot.who);
+                    continue;
+                };
                 if link.fee < base || !self.pays_blobs(slot.who, link.id) {
                     self.pass(slot.who);
                     continue;
@@ -585,10 +611,14 @@ impl Pool {
                 (Some(tip), Some(cap)) => tips_first(tip.key, tip.seq, cap.key, cap.seq, base),
             };
             let slot = if from_tips { tip? } else { cap? };
-            let link = self.head(slot.who);
+            let Some(link) = self.head(slot.who) else {
+                self.tips.remove(slot.who);
+                self.caps.remove(slot.who);
+                continue;
+            };
             let bound_by_tip = tip_bound(link.tip, link.fee, base);
             if bound_by_tip != from_tips {
-                self.moved += 1;
+                self.moved = self.moved.wrapping_add(1);
                 if from_tips {
                     self.tips.remove(slot.who);
                     self.caps.put(slot.who, link.fee, link.seq, link.gas, link.size);
@@ -607,17 +637,17 @@ impl Pool {
     }
 
     pub fn take(&mut self, who: u32) {
-        let sender = &mut self.senders[who as usize];
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
         if sender.taken >= sender.ready {
             return;
         }
-        sender.taken += 1;
+        sender.taken = sender.taken.wrapping_add(1);
         self.log.push((who, false));
         self.offer(who, self.law.base_fee);
     }
 
     pub fn pass(&mut self, who: u32) {
-        let sender = &mut self.senders[who as usize];
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
         if sender.away || !sender.live {
             return;
         }
@@ -628,8 +658,9 @@ impl Pool {
     }
 
     pub fn recall(&mut self, who: u32) {
-        if (who as usize) < self.senders.len() && self.senders[who as usize].away {
-            self.senders[who as usize].away = false;
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
+        if sender.away {
+            sender.away = false;
             self.offer(who, self.law.base_fee);
         }
     }
@@ -641,11 +672,12 @@ impl Pool {
     pub fn rewind_to(&mut self, mark: usize) {
         while self.log.len() > mark {
             let Some((who, passed)) = self.log.pop() else { break };
-            let sender = &mut self.senders[who as usize];
-            if passed {
-                sender.away = false;
-            } else if sender.taken > 0 {
-                sender.taken -= 1;
+            if let Some(sender) = self.senders.get_mut(who as usize) {
+                if passed {
+                    sender.away = false;
+                } else {
+                    sender.taken = sender.taken.saturating_sub(1);
+                }
             }
             self.offer(who, self.law.base_fee);
         }
@@ -653,7 +685,7 @@ impl Pool {
 
     pub fn rewind(&mut self) {
         while let Some((who, _)) = self.log.pop() {
-            let sender = &mut self.senders[who as usize];
+            let Some(sender) = self.senders.get_mut(who as usize) else { continue };
             if sender.taken != 0 || sender.away {
                 sender.taken = 0;
                 sender.away = false;
@@ -674,14 +706,14 @@ impl Pool {
     }
 
     pub fn defer(&mut self, who: u32) {
-        if self.senders[who as usize].live && !self.senders[who as usize].away {
+        if self.senders.get(who as usize).is_some_and(|sender| sender.live && !sender.away) {
             self.pass(who);
             self.deferred.push(who);
         }
     }
 
     pub fn began(&self, who: u32) -> bool {
-        self.senders[who as usize].taken > 0
+        self.senders.get(who as usize).is_some_and(|sender| sender.taken > 0)
     }
 
     pub fn deferred(&self) -> usize {
@@ -698,7 +730,8 @@ impl Pool {
 
     pub fn shift(&mut self, address: &Address, account: Account) {
         let Some(who) = self.named.get(address).copied() else { return };
-        self.shifted.push((*address, self.senders[who as usize].account));
+        let Some(sender) = self.senders.get(who as usize) else { return };
+        self.shifted.push((*address, sender.account));
         self.refresh(who, account);
         self.mend(who);
         self.flush();
@@ -716,7 +749,7 @@ impl Pool {
         for who in 0..self.senders.len() as u32 {
             self.tips.remove(who);
             self.caps.remove(who);
-            if self.senders[who as usize].live {
+            if self.senders.get(who as usize).is_some_and(|sender| sender.live) {
                 self.offer(who, self.law.base_fee);
             }
         }
@@ -727,7 +760,7 @@ impl Pool {
     }
 
     pub fn keep_out(&mut self, who: u32) {
-        let sender = &mut self.senders[who as usize];
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
         if sender.kept || !sender.live {
             return;
         }
@@ -740,8 +773,9 @@ impl Pool {
     pub fn let_in(&mut self) -> usize {
         let kept = std::mem::take(&mut self.kept);
         for who in kept.iter() {
-            if self.senders[*who as usize].kept {
-                self.senders[*who as usize].kept = false;
+            let Some(sender) = self.senders.get_mut(*who as usize) else { continue };
+            if sender.kept {
+                sender.kept = false;
                 self.offer(*who, self.law.base_fee);
             }
         }
@@ -775,9 +809,12 @@ impl Pool {
             return Err(Refusal::Known);
         }
         let blob = tx.is_blob();
-        let known = self.named.get(&tx.sender).copied();
+        let known = match self.named.get(&tx.sender).copied() {
+            Some(who) => self.senders.get(who as usize).map(|sender| (who, sender)),
+            None => None,
+        };
         let account = match known {
-            Some(who) => self.senders[who as usize].account,
+            Some((_, sender)) => sender.account,
             None => account.ok_or(Refusal::StateMissing)?,
         };
         if account.code == Code::Contract {
@@ -786,36 +823,37 @@ impl Pool {
         if tx.nonce < account.nonce {
             return Err(Refusal::NonceTooLow);
         }
-        if tx.nonce - account.nonce >= WINDOW {
+        let ahead = tx.nonce - account.nonce;
+        if ahead >= WINDOW {
             return Err(Refusal::NonceTooHigh);
         }
         let named = self.authorities.contains_key(&tx.sender);
         let empty: Vec<Link> = Vec::new();
         let (held, spent, other_kind) = match known {
-            Some(who) => {
-                let sender = &self.senders[who as usize];
-                (&sender.held, sender.spent, !sender.held.is_empty() && sender.blob != blob)
-            }
+            Some((_, sender)) => (&sender.held, sender.spent, !sender.held.is_empty() && sender.blob != blob),
             None => (&empty, U256::ZERO, false),
         };
         if other_kind {
             return Err(Refusal::OtherKind);
         }
         let at = spot(held.as_slice(), tx.nonce);
-        let old = at.ok().map(|at| held[at]);
+        let old = match at {
+            Ok(at) => held.get(at).copied(),
+            Err(_) => None,
+        };
         if old.is_none() {
             if (account.code == Code::Delegated || named) && !(held.is_empty() && tx.nonce == account.nonce) {
                 return Err(Refusal::InFlight);
             }
-            if blob && tx.nonce != account.nonce + gapless(held.as_slice(), account.nonce) as u64 {
+            if blob && ahead != gapless(held.as_slice(), account.nonce) as u64 {
                 return Err(Refusal::NonceGap);
             }
         }
-        let after = held.len() + old.is_none() as usize;
+        let after = held.len().wrapping_add(old.is_none() as usize);
         if tx.authorities.iter().any(|authority| if *authority == tx.sender { after > 1 } else { self.held_by(authority) > 1 }) {
             return Err(Refusal::AuthorityInFlight);
         }
-        if old.is_some_and(|old| !replaces(self.tx(old.id), &tx)) {
+        if old.is_some_and(|old| self.tx(old.id).is_some_and(|held| !replaces(held, &tx))) {
             return Err(Refusal::ReplacementTooCheap);
         }
         let others = spent.sub(old.map_or(U256::ZERO, |old| old.cost));
@@ -824,37 +862,45 @@ impl Pool {
             return Err(Refusal::Funds);
         }
         let who = match known {
-            Some(who) => who,
+            Some((who, _)) => who,
             None => {
                 let sender = Sender { address: tx.sender, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, blob_at: NONE, away: false, kept: false, blob, dirty: false, live: true };
-                let who = match self.spare_senders.pop() {
-                    Some(who) => {
-                        self.senders[who as usize] = sender;
-                        who
+                let reused = self.spare_senders.pop();
+                let place = match reused {
+                    Some(who) => self.senders.get_mut(who as usize),
+                    None => None,
+                };
+                let who = match place {
+                    Some(place) => {
+                        *place = sender;
+                        reused.unwrap_or(NONE)
                     }
                     None => {
                         self.senders.push(sender);
-                        self.senders.len() as u32 - 1
+                        (self.senders.len() as u32).wrapping_sub(1)
                     }
                 };
                 self.named.insert(tx.sender, who);
                 who
             }
         };
-        self.clock += 1;
+        self.clock = self.clock.wrapping_add(1);
         let id = self.enter(tx.clone(), who, local);
         let link = Link { nonce: tx.nonce, tip: tx.tip, fee: tx.fee, cost: reserve, seq: self.clock, id, gas: tx.gas_limit.min(u32::MAX as u64) as u32, size: tx.size };
-        let sender = &mut self.senders[who as usize];
+        let Some(sender) = self.senders.get_mut(who as usize) else { return Err(Refusal::StateMissing) };
         sender.spent = cost;
         sender.blob = blob;
         let gone = match at {
-            Ok(at) => Some(std::mem::replace(&mut sender.held[at], link)),
+            Ok(at) => sender.held.get_mut(at).map(|held| std::mem::replace(held, link)),
             Err(at) => {
-                sender.held.insert(at, link);
+                sender.held.insert(at.min(sender.held.len()), link);
                 None
             }
         };
-        let old = gone.map(|gone| self.tx(gone.id).clone());
+        let old = match gone {
+            Some(gone) => self.tx(gone.id).cloned(),
+            None => None,
+        };
         if let Some(gone) = gone {
             self.forget(gone.id, Cause::Replaced);
         }
@@ -864,30 +910,39 @@ impl Pool {
     }
 
     fn cut(&mut self, who: u32, at: usize, cause: Cause) {
-        let sender = &mut self.senders[who as usize];
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
+        if at >= sender.held.len() {
+            return;
+        }
         let link = sender.held.remove(at);
         sender.spent = sender.spent.sub(link.cost);
         self.forget(link.id, cause);
         self.touch(who);
     }
 
+    fn found(&self, hash: &B256) -> Option<(u32, usize)> {
+        let entry = self.entries.get(*self.places.get(hash)? as usize)?;
+        let sender = self.senders.get(entry.sender as usize)?;
+        match spot(sender.held.as_slice(), entry.nonce) {
+            Ok(at) => Some((entry.sender, at)),
+            Err(_) => None,
+        }
+    }
+
     pub fn remove(&mut self, hash: &B256, cause: Cause) -> bool {
-        let Some(id) = self.places.get(hash).copied() else { return false };
-        let (who, nonce) = (self.entries[id as usize].sender, self.entries[id as usize].nonce);
-        let Ok(at) = spot(self.senders[who as usize].held.as_slice(), nonce) else { return false };
+        let Some((who, at)) = self.found(hash) else { return false };
         self.cut(who, at, cause);
         self.flush();
         true
     }
 
     pub fn reserve(&mut self, hash: &B256, reserve: U256) -> bool {
-        let Some(id) = self.places.get(hash).copied() else { return false };
-        let (who, nonce) = (self.entries[id as usize].sender, self.entries[id as usize].nonce);
-        let sender = &mut self.senders[who as usize];
-        let Ok(at) = spot(sender.held.as_slice(), nonce) else { return false };
-        let (spent, over) = sender.spent.sub(sender.held[at].cost).overflowing_add(reserve);
+        let Some((who, at)) = self.found(hash) else { return false };
+        let Some(sender) = self.senders.get_mut(who as usize) else { return false };
+        let Some(link) = sender.held.get_mut(at) else { return false };
+        let (spent, over) = sender.spent.sub(link.cost).overflowing_add(reserve);
+        link.cost = reserve;
         sender.spent = if over { U256::MAX } else { spent };
-        sender.held[at].cost = reserve;
         self.touch(who);
         self.flush();
         true
@@ -896,11 +951,14 @@ impl Pool {
     fn worst_blob(&self) -> Option<u32> {
         let mut worst: Option<(i128, u64, u32)> = None;
         for who in self.blobbers.iter() {
-            let sender = &self.senders[*who as usize];
-            let last = sender.held[sender.held.len() - 1].seq;
+            let Some(sender) = self.senders.get(*who as usize) else { continue };
+            let Some(newest) = sender.held.last() else { continue };
+            let last = newest.seq;
             let mut worth = if (sender.ready as usize) < sender.held.len() { i128::MIN } else { i128::MAX };
             for link in sender.held.iter() {
-                worth = worth.min(self.tx(link.id).worth(&self.law));
+                if let Some(tx) = self.tx(link.id) {
+                    worth = worth.min(tx.worth(&self.law));
+                }
             }
             if worst.is_none_or(|(least, newest, _)| worth < least || (worth == least && last > newest)) {
                 worst = Some((worth, last, *who));
@@ -919,7 +977,7 @@ impl Pool {
         for blob in [false, true] {
             while self.over(blob) {
                 let Some(who) = (if blob { self.worst_blob() } else { self.worst() }) else { break };
-                let last = self.senders[who as usize].held.len() - 1;
+                let Some(last) = self.senders.get(who as usize).and_then(|sender| sender.held.len().checked_sub(1)) else { break };
                 self.cut(who, last, Cause::Evicted);
                 self.flush();
             }
@@ -927,30 +985,34 @@ impl Pool {
     }
 
     fn refresh(&mut self, who: u32, account: Account) {
-        self.senders[who as usize].account = account;
+        let Some(sender) = self.senders.get_mut(who as usize) else { return };
+        sender.account = account;
         self.touch(who);
         if account.code == Code::Contract {
-            while !self.senders[who as usize].held.is_empty() {
+            while self.senders.get(who as usize).is_some_and(|sender| !sender.held.is_empty()) {
                 self.cut(who, 0, Cause::Unlawful);
             }
             return;
         }
-        while self.senders[who as usize].held.first().is_some_and(|link| link.nonce < account.nonce) {
+        while self.senders.get(who as usize).is_some_and(|sender| sender.held.first().is_some_and(|link| link.nonce < account.nonce)) {
             self.cut(who, 0, Cause::Stale);
         }
-        while account.code == Code::Delegated && self.senders[who as usize].held.len() > 1 {
-            let last = self.senders[who as usize].held.len() - 1;
+        while account.code == Code::Delegated {
+            let Some(last) = self.senders.get(who as usize).and_then(|sender| sender.held.len().checked_sub(1)) else { break };
+            if last == 0 {
+                break;
+            }
             self.cut(who, last, Cause::Unlawful);
         }
     }
 
     fn mend(&mut self, who: u32) {
         loop {
-            let sender = &self.senders[who as usize];
-            if !sender.blob || sender.held.is_empty() || gapless(sender.held.as_slice(), sender.account.nonce) == sender.held.len() {
+            let Some(sender) = self.senders.get(who as usize) else { return };
+            let Some(last) = sender.held.len().checked_sub(1) else { return };
+            if !sender.blob || gapless(sender.held.as_slice(), sender.account.nonce) == sender.held.len() {
                 return;
             }
-            let last = sender.held.len() - 1;
             self.cut(who, last, Cause::Gapped);
         }
     }
@@ -963,11 +1025,8 @@ impl Pool {
         self.rewind();
         self.now = self.now.max(now);
         for hash in included.iter() {
-            if let Some(id) = self.places.get(hash).copied() {
-                let (who, nonce) = (self.entries[id as usize].sender, self.entries[id as usize].nonce);
-                if let Ok(at) = spot(self.senders[who as usize].held.as_slice(), nonce) {
-                    self.cut(who, at, Cause::Included);
-                }
+            if let Some((who, at)) = self.found(hash) {
+                self.cut(who, at, Cause::Included);
             }
         }
         let mut changed: Vec<u32> = Vec::with_capacity(touched.len());
@@ -1013,11 +1072,8 @@ impl Pool {
             }
         }
         for hash in lost {
-            if let Some(id) = self.places.get(&hash).copied() {
-                let (who, nonce) = (self.entries[id as usize].sender, self.entries[id as usize].nonce);
-                if let Ok(at) = spot(self.senders[who as usize].held.as_slice(), nonce) {
-                    self.cut(who, at, Cause::Unlawful);
-                }
+            if let Some((who, at)) = self.found(&hash) {
+                self.cut(who, at, Cause::Unlawful);
             }
         }
     }
@@ -1028,23 +1084,32 @@ impl Pool {
         }
         while self.oldest != NONE {
             let id = self.oldest;
-            let (who, nonce, born) = (self.entries[id as usize].sender, self.entries[id as usize].nonce, self.entries[id as usize].born);
+            let Some(entry) = self.entries.get(id as usize) else { break };
+            let (who, nonce, born, newer) = (entry.sender, entry.nonce, entry.born, entry.newer);
             if born.saturating_add(self.limits.lifetime) > self.now {
                 break;
             }
-            let sender = &self.senders[who as usize];
+            let Some(sender) = self.senders.get(who as usize) else { break };
             let Ok(at) = spot(sender.held.as_slice(), nonce) else { break };
             if self.limits.keeps_ready && at < sender.ready as usize {
-                let newer = self.entries[id as usize].newer;
+                let (newest, now) = (self.newest, self.now);
                 if newer != NONE {
                     self.oldest = newer;
-                    self.entries[newer as usize].older = NONE;
-                    self.entries[self.newest as usize].newer = id;
-                    self.entries[id as usize].older = self.newest;
-                    self.entries[id as usize].newer = NONE;
+                    if let Some(entry) = self.entries.get_mut(newer as usize) {
+                        entry.older = NONE;
+                    }
+                    if let Some(entry) = self.entries.get_mut(newest as usize) {
+                        entry.newer = id;
+                    }
                     self.newest = id;
                 }
-                self.entries[id as usize].born = self.now;
+                if let Some(entry) = self.entries.get_mut(id as usize) {
+                    if newer != NONE {
+                        entry.older = newest;
+                        entry.newer = NONE;
+                    }
+                    entry.born = now;
+                }
                 continue;
             }
             self.cut(who, at, Cause::Old);
@@ -1073,22 +1138,28 @@ impl Pool {
     }
 
     fn next_of(&self, who: u32) -> Option<u32> {
-        let sender = &self.senders[who as usize];
+        let sender = self.senders.get(who as usize)?;
         if !sender.live || sender.away || sender.taken >= sender.ready {
             return None;
         }
-        let link = self.head(who);
+        let link = self.head(who)?;
         (link.fee >= self.law.base_fee && self.pays_blobs(who, link.id)).then_some(link.id)
     }
 
     fn line_up(&mut self, lines: &mut Vec<Line>, spots: &mut HashMap<u32, usize>, pick: Pick) -> u64 {
-        let tx = self.tx(pick.entry).clone();
+        let (Some(tx), Some(sender)) = (self.tx(pick.entry).cloned(), self.senders.get(pick.sender as usize)) else {
+            self.pass(pick.sender);
+            return 0;
+        };
         let gas = tx.gas_limit;
-        match spots.get(&pick.sender) {
-            Some(spot) => lines[*spot].txs.push(tx),
+        let listed = match spots.get(&pick.sender) {
+            Some(spot) => lines.get_mut(*spot),
+            None => None,
+        };
+        match listed {
+            Some(line) => line.txs.push(tx),
             None => {
                 spots.insert(pick.sender, lines.len());
-                let sender = &self.senders[pick.sender as usize];
                 lines.push(Line { sender: sender.address, account: sender.account, txs: vec![tx] });
             }
         }
@@ -1099,7 +1170,7 @@ impl Pool {
     pub fn each(&self, mut visit: impl FnMut(&Seen, bool)) {
         for sender in self.senders.iter() {
             for (at, link) in sender.held.iter().enumerate() {
-                let entry = &self.entries[link.id as usize];
+                let Some(entry) = self.entries.get(link.id as usize) else { continue };
                 if let Some(tx) = &entry.tx {
                     visit(&Seen { tx: tx.clone(), local: entry.local }, at < sender.ready as usize);
                 }
@@ -1108,14 +1179,21 @@ impl Pool {
     }
 
     pub fn of(&self, sender: &Address) -> Vec<(Seen, bool)> {
-        let Some(who) = self.named.get(sender) else { return Vec::new() };
-        let sender = &self.senders[*who as usize];
-        sender.held.iter().enumerate().filter_map(|(at, link)| self.entries[link.id as usize].tx.as_ref().map(|tx| (Seen { tx: tx.clone(), local: self.entries[link.id as usize].local }, at < sender.ready as usize))).collect()
+        let mut out: Vec<(Seen, bool)> = Vec::new();
+        let Some(who) = self.named.get(sender) else { return out };
+        let Some(sender) = self.senders.get(*who as usize) else { return out };
+        for (at, link) in sender.held.iter().enumerate() {
+            let Some(entry) = self.entries.get(link.id as usize) else { continue };
+            if let Some(tx) = &entry.tx {
+                out.push((Seen { tx: tx.clone(), local: entry.local }, at < sender.ready as usize));
+            }
+        }
+        out
     }
 
     pub fn sound(&self) -> bool {
-        let mut pending = 0;
-        let mut held = 0;
+        let mut pending: usize = 0;
+        let mut held: usize = 0;
         for (who, sender) in self.senders.iter().enumerate() {
             if sender.live != !sender.held.is_empty() || sender.dirty {
                 return false;
@@ -1126,15 +1204,15 @@ impl Pool {
             if self.named.get(&sender.address).copied() != Some(who as u32) || sender.taken > sender.ready || sender.ready > sender.gapless || sender.gapless as usize > sender.held.len() {
                 return false;
             }
-            pending += sender.ready as usize;
-            held += sender.held.len();
+            pending = pending.wrapping_add(sender.ready as usize);
+            held = held.wrapping_add(sender.held.len());
             let offered = !sender.away && !sender.kept && sender.taken < sender.ready;
             let places = self.tips.find(who as u32).is_some() as usize + self.caps.find(who as u32).is_some() as usize;
             if places != offered as usize {
                 return false;
             }
             if offered {
-                let link = sender.held[sender.taken as usize];
+                let Some(link) = sender.held.get(sender.taken as usize) else { return false };
                 if self.tips.home(who as u32).or(self.caps.home(who as u32)) != Some(bin_of(link.gas, link.size)) {
                     return false;
                 }

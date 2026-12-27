@@ -18,6 +18,8 @@ rattle_binary(
         "//crates/beaconchain",
         "//crates/beaconjson",
         "//crates/beaconnet",
+        "//crates/beaconrun",
+        "//crates/beaconservice",
         "//crates/beaconstate",
         "//crates/beaconstore",
         "//crates/beaconwire",

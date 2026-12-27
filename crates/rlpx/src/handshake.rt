@@ -117,7 +117,9 @@ pub fn eip8_packet_len(prefix: &[u8]) -> usize
     }
 }
 
-fn open<K: KeyOps>(static_secret: &[u8; 32], received: &[u8], legacy_len: usize, plain: &mut Vec<u8>) -> Result<(bool, usize), Error> {
+fn open<K: KeyOps>(static_secret: &[u8; 32], received: &[u8], legacy_len: usize, plain: &mut Vec<u8>) -> Result<(bool, usize), Error>
+    ensures fits { (found : _) → result ≡ Ok found → found.1 ≤ length received.now }
+{
     if received.len() < 2 {
         return Err(Error::NeedMore(2));
     }
@@ -144,7 +146,9 @@ pub fn read_auth(static_secret: &[u8; 32], received: &[u8]) -> Result<Auth, Erro
     read_auth_by::<Native>(static_secret, received)
 }
 
-pub fn read_auth_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Result<Auth, Error> {
+pub fn read_auth_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Result<Auth, Error>
+    ensures fits { (auth : _) → result ≡ Ok auth → auth.wire_len ≤ length received.now }
+{
     let mut plain = Vec::with_capacity(512);
     let (legacy, wire_len) = open::<K>(static_secret, received, LEGACY_AUTH_BYTES, &mut plain)?;
     let body = plain.as_slice();
@@ -191,7 +195,9 @@ pub fn read_ack(static_secret: &[u8; 32], received: &[u8]) -> Result<Ack, Error>
     read_ack_by::<Native>(static_secret, received)
 }
 
-pub fn read_ack_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Result<Ack, Error> {
+pub fn read_ack_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Result<Ack, Error>
+    ensures fits { (ack : _) → result ≡ Ok ack → ack.wire_len ≤ length received.now }
+{
     let mut plain = Vec::with_capacity(512);
     let (legacy, wire_len) = open::<K>(static_secret, received, LEGACY_ACK_BYTES, &mut plain)?;
     let body = plain.as_slice();

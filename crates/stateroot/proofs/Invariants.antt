@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.stateroot.crate.given use branch_of-given, impl-AccountShard-e-a-step-given
+from Rattle.trie.specs use Ready
+from RattleGenerated.Prelude use ◌≤◌
+
+abbrev pub branch_of {𝓁} : branch_of-given {𝓁, _}
+branch_of = record { loop-index = λ now. (now.present ≤ now.index) × (now.index ≤ 16); }
+
+abbrev pub impl-AccountShard-e-a-step {𝓁} : impl-AccountShard-e-a-step-given {𝓁, _}
+impl-AccountShard-e-a-step = record {
+  loop-self = λ now. Ready now.self.old.builder × Ready now.self.old.storage.builder;
+  loop-self-then-shard-eq255 = λ now. Ready now.self.old.builder × Ready now.self.old.storage.builder;
+}

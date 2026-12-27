@@ -184,8 +184,7 @@ impl Joiners {
 
 fn serve(service: &mut Service, orders: &Receiver<Order>, open: &mut Vec<(u64, Order)>) {
     while let Some(done) = service.take_blobs() {
-        let Some(at) = open.iter().position(|(id, _)| *id == done.id) else { continue };
-        let (_, order) = open.remove(at);
+        let Some((_, order)) = open.extract_if(.., |(id, _)| *id == done.id).next() else { continue };
         let answer = done.result.map_err(|fault| match fault {
             BlobFault::UnknownHash | BlobFault::NoBlobs => Lack::Unknown,
             BlobFault::Timeout { held } => Lack::Late(format!("only {} columns of slot {} were found in time", held, order.slot)),

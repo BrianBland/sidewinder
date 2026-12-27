@@ -16,8 +16,9 @@ struct Marks {
 
 impl Marks {
     fn new(len: usize) -> Marks {
-        let mut words: Vec<AtomicU64> = Vec::with_capacity(len / 64 + 1);
-        while words.len() * 64 < len {
+        let count = len / 64 + 1;
+        let mut words: Vec<AtomicU64> = Vec::with_capacity(count);
+        while words.len() < count {
             words.push(AtomicU64::new(0));
         }
         Marks { words, len }
@@ -25,15 +26,17 @@ impl Marks {
 
     fn set(&self, at: usize) {
         let bit = 1u64 << (at % 64);
-        if self.words[at / 64].load(Ordering::Relaxed) & bit == 0 {
-            self.words[at / 64].fetch_or(bit, Ordering::Relaxed);
+        if let Some(word) = self.words.get(at / 64) {
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
         }
     }
 
     fn full(&self) -> bool {
         let mut count: usize = 0;
         for word in self.words.iter() {
-            count += word.load(Ordering::Relaxed).count_ones() as usize;
+            count = count.wrapping_add(word.load(Ordering::Relaxed).count_ones() as usize);
         }
         count == self.len
     }
@@ -60,45 +63,53 @@ impl<'s, 'a> Audit<'s, 'a> {
         if index > self.list.last {
             return false;
         }
-        let mut found: u32 = 0;
+        let mut left = match self.list.weights.get(index as usize) {
+            Some(weight) => *weight,
+            None => return false,
+        };
         for write in writes.iter() {
             if write.balance.is_none() && write.nonce.is_none() && write.code.is_none() && write.storage.len() == 0 {
                 continue;
             }
-            let entry = match self.list.place(&write.address) {
-                Some(place) => &self.list.accounts[place],
+            let place = match self.list.place(&write.address) {
+                Some(place) => place,
                 None => return false,
             };
+            let entry = &self.list.accounts[place];
             if let Some(balance) = write.balance {
-                if exactly(entry.balances.within(self.list.balances.as_slice()), index) != Some(balance) {
+                if left == 0 || exactly(self.list.balances_of(entry), index) != Some(balance) {
                     return false;
                 }
-                found += 1;
+                left -= 1;
             }
             if let Some(nonce) = write.nonce {
-                if exactly(entry.nonces.within(self.list.nonces.as_slice()), index) != Some(nonce) {
+                if left == 0 || exactly(self.list.nonces_of(entry), index) != Some(nonce) {
                     return false;
                 }
-                found += 1;
+                left -= 1;
             }
             if let Some(code) = write.code {
-                if code_at(entry.codes.within(self.list.codes.as_slice()), index) != Some(code) {
+                if left == 0 || code_at(self.list.codes_of(entry), index) != Some(code) {
                     return false;
                 }
-                found += 1;
+                left -= 1;
             }
             for slot in write.storage.iter() {
-                let at = match self.list.slot_place(entry, &slot.key) {
-                    Some(at) => at,
+                let changed = match self.list.slot_spot(place, &slot.key) {
+                    Some(at) => self.list.slots.get(at),
+                    None => None,
+                };
+                let values = match changed {
+                    Some(changed) => self.list.values_of(changed),
                     None => return false,
                 };
-                if exactly(self.list.slots[at].values.within(self.list.values.as_slice()), index) != Some(slot.value) {
+                if left == 0 || exactly(values, index) != Some(slot.value) {
                     return false;
                 }
-                found += 1;
+                left -= 1;
             }
         }
-        found == self.list.weights[index as usize]
+        left == 0
     }
 
     pub fn touched_account(&self, address: &Address) -> bool {
@@ -112,15 +123,15 @@ impl<'s, 'a> Audit<'s, 'a> {
     }
 
     pub fn touched_slot(&self, address: &Address, key: &U256) -> bool {
-        let entry = match self.list.place(address) {
-            Some(place) => &self.list.accounts[place],
+        let place = match self.list.place(address) {
+            Some(place) => place,
             None => return false,
         };
-        if let Some(at) = self.list.slot_place(entry, key) {
+        if let Some(at) = self.list.slot_spot(place, key) {
             self.slots.set(at);
             return true;
         }
-        match self.list.read_place(entry, key) {
+        match self.list.read_spot(place, key) {
             Some(at) => {
                 self.reads.set(at);
                 true

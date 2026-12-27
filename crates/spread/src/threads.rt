@@ -1,5 +1,6 @@
 #![dialect(Rattle)]
 
+use crate::bounds::Here;
 use crate::bounds::Whole;
 use crate::bounds::Work;
 
@@ -40,4 +41,24 @@ pub(crate) fn each<J: Send + Whole, R: Send + Whole, W: Work<J, R>>(jobs: Vec<J>
     }
     started(&mut slots, work);
     finished(slots, work)
+}
+
+pub(crate) fn beside<J: Send + Whole, R: Send + Whole, T: Whole, W: Work<J, R>, H: Here<T>>(slots: &mut Vec<(Option<J>, Option<R>)>, work: &W, here: H) -> T
+    requires { ((job : J) → W-Fn.pre work.now job) × ((count : ℕ) → H-FnOnce.pre here count) }
+{
+    std::thread::scope(|scope| {
+        let mut count: usize = 0;
+        for slot in slots.iter_mut() {
+            let started = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if let Some(job) = slot.0.take() {
+                    slot.1 = Some(work(job));
+                }
+            });
+            if started.is_ok() {
+                count = count.saturating_add(1);
+            }
+            drop(started);
+        }
+        here(count)
+    })
 }

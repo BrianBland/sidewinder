@@ -2,31 +2,32 @@
 
 Two different claims, with two different toolchains. Do not merge them when quoting.
 
-## Memory safety: proved, for 101 of 109 crates
+## Memory safety: proved, for 107 of 115 crates
 - `bazel build` runs the Rattle verifier on every crate in `tools/rattle_green.txt`, and the gate fails if one stops proving. A proved crate has no undefined behaviour in the portable build, whatever input it is given. Eight of the proved crates also hold code for one processor family that the verifier never reads (see the last section). One of them is `evm`.
 - That does not rule out a panic. The crates are written in Rattle's Rust dialect, where an index out of bounds or an arithmetic overflow stops the process instead of corrupting it. Code that reads untrusted bytes must return an error rather than panic; for the crates of the next section that is proved, for the others fuzzing (`tools/fuzz`) checks it.
 - Eight crates are not proved, because they use raw pointers, kernel-shared rings or direct system calls, or depend on a crate that does: `sysraw`, `uring`, `coil`, `import`, `rootd`, `follow`, `forge`, `granary`. docs/UNPROVED.md gives the reason and the way out for each. They hold the state store, the state-root engine, the part of the JIT that runs compiled code and the heap, so the proofs do not cover how state is stored, nor anything the JIT's machine code does. Of `granary`, the heap, the verifier reads only the size classes: Rattle has another interface for allocators, so the rest is built by rustc alone.
 - `sys` proves its wrappers over `std::os::linux` with two `.antt` files (`crates/sys/proofs`).
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
-## No panic: 55 of 113 crates
+## No panic: 77 of 115 crates
 A crate whose root says `#![never_panics]` has a proof that no input makes it panic: no index out of bounds, no sum that overflows, no `unwrap` that fails, whatever bytes, numbers or sequences of calls it is given. `tools/never_panics.txt` lists them, and the gate fails if a crate loses the mark or its proof. The crates that read bytes from strangers come first, then those that run their contracts. So far:
 
 | | crates |
 |---|---|
 | formats | `rlp` `ssz` `types` `payload` `l1rpc` `chainspec` `hex` `json` `jsonrpc` `protobuf` `snappy` `inflate` `brotli` `zstd` `keyed` |
-| servers and connections | `http` `rpcconnection` `rpcserver` `jwt` `sys` |
+| servers and connections | `http` `rpc` `engine` `rpcconnection` `rpcserver` `jwt` `tls` `sys` `meter` |
 | hashes and ciphers | `keccak` `sha256` `ripemd160` `blake2f` `hmac` `aes` `aesgcm` `chacha20poly1305` `hashtree` `spread` |
-| peers of the execution layer | `ethwire` `rlpx` `discv4` `discv5` `enr` `keyops` |
-| peers of the consensus layer | `multiaddr` `multistream` `identify` `noise` `yamux` `gossipsub` `clnet` |
+| peers of the execution layer | `ethwire` `rlpx` `discv4` `discv5` `enr` `keyops` `elnet` `snap` |
+| peers of the consensus layer | `multiaddr` `multistream` `identify` `noise` `yamux` `gossipsub` `clnet` `beaconwire` `beaconnet` `gossiprules` `lightclient` |
+| L1 for Base, and proofs from peers | `derive` `safehead` `trie` |
 | consensus client | `beacon` `beaconapi` `beaconjson` `beaconstate` `beaconstore` `statetransition` `forkchoice` |
-| contracts and their fees | `u256` `gas` `step` `l1fee` |
-| history on disk | `ledger` |
+| contracts and their fees | `u256` `gas` `step` `precompiles` `bal` `modexp` `l1fee` `fastlz` `genesis` |
+| what is on disk | `ledger` `page` `pagemap` `record` `bucket` |
 
 What the mark does not say:
 - Memory. A process that runs out of it ends, so every length that comes from outside is limited in the code, and the fuzz targets have a limit of memory each.
 - That it ends. A few functions are `#[total]`, which includes it; the mark alone does not.
-- Calls into the curves (secp256k1, x25519, BLS12-381, KZG). Those crates have no such proof yet. The code around the calls has: every index and sum in it is proved under the one assumption that the calls themselves do not panic. In the network crates the assumption is a trait (`keyops::KeyOps`), and the few functions that call the real curves without it are one line long; in `beacon`, `beaconstate` and `statetransition` it is a condition that the functions on the way carry and that proves nothing else.
+- Calls into the curves (secp256k1, x25519, BLS12-381, KZG). Those crates have no such proof yet. The code around the calls has: every index and sum in it is proved under the one assumption that the calls themselves do not panic. In the network crates the assumption is a trait (`keyops::KeyOps`), and so it is for the precompiled contracts (`precompiles::Foreign`); the few functions that call the real curves without it are one line long. In `beacon`, `beaconstate`, `statetransition`, `gossiprules` and `lightclient` it is a condition that the functions on the way carry and that proves nothing else.
 - Functions that state exactly when they panic, such as "the slice is shorter than eight bytes" (`ledger::bytes`, some of `step`, `keccak`, `types`, `rlp`, `hashtree`). A caller with the mark has to prove that this is not so; a caller without it could still get it wrong.
 - What nothing from outside reaches: `beacon`'s maker of test data, `beaconjson`'s plan of the types at the start, `keyed`'s adapter for the library's own map.
 - The processor-specific versions, and code outside the crates (`tools/node`).
@@ -34,7 +35,7 @@ What the mark does not say:
 A crate that never panics may still give up. The consensus client meets a state that should not exist by starting its chain again from its own folder, not by ending the process ([CONSENSUS_CLIENT.md](CONSENSUS_CLIENT.md)).
 
 ## Functional correctness: begun
-A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 1,558 of 10,269 functions have a contract.
+A contract beside a function (`ensures`, in files that end in `.rt`) says what the function returns or how it changes its arguments, for every input. The words it uses are defined in `crates/NAME/specs`, written after the outside specification, not after the code; the proofs are in `crates/NAME/proofs` and `lemmas`. `bazel build` checks them together with memory safety, so the gate fails when a change breaks one. `python3 -I tools/clauses.py cover` counts: 1,824 of 12,743 functions have a contract.
 
 | code | proved | against | not covered |
 |---|---|---|---|

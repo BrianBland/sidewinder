@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rlp.specs use encoded
 from Rattle.snap.crate.given use
-    account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
+    account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, leaves-impl-Leaves-formed-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
     message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given, range-hangs-given,
     range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-edges-given, range-impl-Verifier-prepare-given,
     range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given,
@@ -76,6 +76,12 @@ leaves-impl-Leaves-append = record {
         × (values now.self.old ≡ values now.args.self.old ++ take now.index (values now.args.other.now))
         × (length now.self.old.bytes ≡ length now.args.self.old.bytes + last_end 0 (take now.index now.args.other.now.ends)));
   loop-index-measure = λ now. length now.other.keys - now.index;
+}
+
+abbrev pub leaves-impl-Leaves-formed {𝓁} : leaves-impl-Leaves-formed-given {𝓁, _}
+leaves-impl-Leaves-formed = record {
+  loop-index = λ now.
+    Rising 0 (take now.index now.args.self.now.ends) now.from × (last_end 0 (take now.index now.args.self.now.ends) ≡ now.from);
 }
 
 abbrev pub leaves-check_order {𝓁} : leaves-check_order-given {𝓁, _}

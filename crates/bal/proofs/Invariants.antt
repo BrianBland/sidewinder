@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.bal.crate.given use
     list-first_code-given, list-first_from-given, list-hash_codes-given, list-starts_of-given, list-impl-Bal-a-place-given, list-impl-Bal-a-read_place-given, list-impl-Bal-a-slot_place-given, parse-parse-given, parse-read_codes-given, parse-read_nonces-given, parse-read_only_and_changed-given, parse-read_reads-given,
-    parse-read_slots-given, parse-read_words-given
+    parse-read_slots-given, parse-read_words-given, builder-impl-Builder-finish-given
 from Rattle.bal.specs use
     All, Hashed, Kept, Rises, code_shown, get_elem?, indices, mapped, num, of_big_endian, pair_shown, place, rest, stored, word_shown
 from Rattle.bal.specs.Lemmas.Bucketing use Counts, Sums
@@ -163,4 +163,18 @@ list-hash_codes = record {
     × All Hashed (take now.index now.codes.old)
     × (mapped code_shown now.codes.old ≡ mapped code_shown now.args.codes.old);
   loop-index-measure = λ now. length now.hashes - now.index;
+}
+
+-- Every list that is still open began inside what is written.
+abbrev pub builder-impl-Builder-finish {𝓁} : builder-impl-Builder-finish-given {𝓁, _}
+builder-impl-Builder-finish = record {
+  loop-address = λ now. now.whole ≤ length now.out;
+  loop-at = λ now. (now.whole ≤ now.entry) × (now.entry ≤ now.slots) × (now.slots ≤ length now.out);
+  loop-at-2 = λ now.
+    (now.whole ≤ now.entry) × (now.entry ≤ now.slots) × (now.slots ≤ now.slot) × (now.slot ≤ now.values) × (now.values ≤ length now.out);
+  loop-key = λ now. (now.whole ≤ now.entry) × (now.entry ≤ now.reads) × (now.reads ≤ length now.out);
+  loop-changed = λ now. (now.whole ≤ now.entry) × (now.entry ≤ now.reads) × (now.reads ≤ length now.out);
+  loop-index = λ now. (now.whole ≤ now.entry) × (now.entry ≤ now.balances) × (now.balances ≤ length now.out);
+  loop-index-2 = λ now. (now.whole ≤ now.entry) × (now.entry ≤ now.nonces) × (now.nonces ≤ length now.out);
+  loop-index-3 = λ now. (now.whole ≤ now.entry) × (now.entry ≤ now.codes) × (now.codes ≤ length now.out);
 }

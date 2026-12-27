@@ -2142,3 +2142,106 @@ fn a_range_goes_on_exactly_while_leaves_may_remain_below_its_end() {
     let empty = crate::stream::progress(&Leaves::new(), true, &None);
     assert!(empty.finished && empty.kept == 0);
 }
+
+#[test]
+fn a_resume_record_with_absurd_bit_counts_is_a_fault_and_never_stops_the_process() {
+    let first = Pivot { number: 12, hash: [7u8; 32] };
+    let plan = Plan { first: first, accounts: 0, account_bytes: 0, depth: 2, shard_bits: 200 };
+    let engine = Engine::resumed(small_config(), Resume { plan: plan, sealed: vec![3], owed: Vec::new(), codes: Vec::new(), larges: Vec::new(), reached: 0 });
+    assert_eq!(engine.fault(), Some(Fault::Resume));
+    let plan = Plan { first: first, accounts: 0, account_bytes: 0, depth: 2, shard_bits: 2 };
+    let start = LargeStart { id: 0, shard: 0, account: [1u8; 32], slots: 0, bytes: 0, depth: 2, part_bits: 77 };
+    let large = LargeResume { start: start, done: Vec::new(), slots: 0, bytes: 0 };
+    let engine = Engine::resumed(small_config(), Resume { plan: plan, sealed: Vec::new(), owed: Vec::new(), codes: Vec::new(), larges: vec![large], reached: 0 });
+    assert_eq!(engine.fault(), Some(Fault::Resume));
+}
+
+fn foreign_tasks() -> Vec<crate::work::Task> {
+    use crate::work::Task;
+    vec![
+        Task::Survey { pivot: 5, root: [0; 32] },
+        Task::Accounts { shard: 9, serial: 1, pivot: 5, root: [0; 32], origin: [0; 32], depth: 1 },
+        Task::Storage { shard: 9, serial: 1, first: usize::MAX, keys: vec![[1; 32]], roots: vec![[2; 32]], large_slots: 1 },
+        Task::Tail { shard: 9, serial: 1, want: 4, root: [0; 32], origin: [0; 32], slots: crate::range::Leaves::new() },
+        Task::Part { large: 9, part: 3, pivot: 5, root: [0; 32], origin: [0; 32], depth: 1 },
+        Task::Refetch { large: 9, pivot: 5, root: [0; 32], key: [0; 32] },
+        Task::Codes { hashes: vec![[3; 32]] },
+        Task::Headers { mark: 9, expect: [0; 32], count: 1 },
+        Task::Lists { first: usize::MAX, wanted: vec![[4; 32]] },
+    ]
+}
+
+fn torn_leaves() -> crate::range::Leaves {
+    crate::range::Leaves { keys: vec![[1u8; 32], [2u8; 32]], bytes: vec![9, 9], ends: vec![5] }
+}
+
+fn foreign_out(task: &crate::work::Task) -> crate::work::Out {
+    use crate::range::Outcome;
+    use crate::work::{Opened, Out, Stored, Task};
+    let outcome = || Outcome { more: true, head: 7, tail: 9 };
+    match task {
+        Task::Survey { .. } | Task::Accounts { .. } => Out::Accounts { leaves: torn_leaves(), accounts: Vec::new(), cells: Vec::new(), outcome: outcome(), depth: usize::MAX, estimate: u64::MAX },
+        Task::Storage { .. } => Out::Storage {
+            done: vec![Stored { slots: torn_leaves(), cells: Vec::new(), depth: 3 }],
+            open: Some(Opened { slots: crate::range::Leaves::new(), estimate: u64::MAX, large: Some((Vec::new(), outcome(), 300)) }),
+        },
+        Task::Tail { .. } => Out::Tail { slots: torn_leaves(), added: 1, complete: None, next: [0; 32] },
+        Task::Part { .. } => Out::Part { slots: torn_leaves(), cells: Vec::new(), outcome: outcome() },
+        Task::Refetch { .. } => Out::Refetch { root: None },
+        Task::Codes { .. } => Out::Codes { codes: vec![(usize::MAX, vec![1, 2, 3])] },
+        Task::Headers { .. } => Out::Headers { headers: Vec::new() },
+        Task::Lists { .. } => Out::Lists { lists: vec![vec![1], vec![2]] },
+    }
+}
+
+#[test]
+fn results_and_tickets_the_engine_never_issued_are_answered_and_never_stop_the_process() {
+    use crate::work::{Done, Out, Verdict};
+    let first = Pivot { number: 12, hash: [7u8; 32] };
+    let mut lost = 0;
+    for way in 0..3 {
+        for (index, task) in foreign_tasks().into_iter().enumerate() {
+            let plan = Plan { first: first, accounts: 0, account_bytes: 0, depth: 2, shard_bits: 2 };
+            let resume = Resume { plan: plan, sealed: Vec::new(), owed: Vec::new(), codes: Vec::new(), larges: Vec::new(), reached: 0 };
+            let mut engine = if index % 2 == 0 { Engine::new(small_config(), first) } else { Engine::resumed(small_config(), resume) };
+            engine.peer_ready(1, 2, 71);
+            let (verdict, out) = match way {
+                0 => (Verdict::Good, foreign_out(&task)),
+                1 => (Verdict::Empty, Out::Nothing),
+                _ => (Verdict::Lie(Error::Root), Out::Nothing),
+            };
+            engine.done(Done { peer: 1, sent_at: 0, asked: u64::MAX, bytes: u64::MAX, task: task, verdict: verdict, out: out }, u64::MAX);
+            engine.stored(77);
+            engine.pivot(Pivot { number: u64::MAX, hash: [8u8; 32] });
+            engine.poll(u64::MAX);
+            assert!(!engine.finished());
+            if engine.fault() == Some(Fault::Lost) {
+                lost += 1;
+            }
+        }
+    }
+    assert!(lost > 0);
+}
+
+#[test]
+fn leaves_whose_ends_do_not_fit_their_bytes_are_refused_by_every_reader() {
+    use crate::range::Outcome;
+    use crate::stream::Stream;
+    let torn = torn_leaves();
+    assert!(!torn.formed());
+    assert!(torn.get(0).is_none() && torn.get(1).is_none() && torn.get(usize::MAX).is_none());
+    let mut good = crate::range::Leaves::new();
+    good.push(&[1u8; 32], &[5, 6, 7]);
+    good.push(&[2u8; 32], &[8]);
+    assert!(good.formed());
+    assert_eq!(good.get(0), Some(&[5u8, 6, 7][..]));
+    assert_eq!(good.get(1), Some(&[8u8][..]));
+    assert!(good.get(2).is_none());
+    let mut verifier = Verifier::new();
+    let mut out: Vec<Cell> = Vec::new();
+    let mut stream = Stream::new(2, None);
+    let outcome = Outcome { more: false, head: 0, tail: 0 };
+    assert!(stream.absorb(&mut verifier, &torn, &[], &outcome, &mut out).is_err());
+    let mut deep = Stream::new(usize::MAX, None);
+    assert!(deep.absorb(&mut verifier, &good, &[], &outcome, &mut out).is_err());
+}

@@ -20,10 +20,23 @@ rattle_library(
         "//crates/types",
         "//crates/u256",
     ],
+    unproved_tests = [
+        "eth_tests",
+        "eth_vectors",
+        "ethereum_tests",
+        "ethereum_vectors",
+        "proof_tests",
+        "proof_vectors",
+        "tests",
+        "trace_tests",
+        "vectors",
+        "ws_tests",
+    ],
 )
 
 rattle_test(
     name = "rpc_test",
     size = "small",
     crate = ":rpc",
+    proved = False,
 )

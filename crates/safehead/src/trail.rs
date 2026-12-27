@@ -17,10 +17,14 @@ impl Step {
     }
 }
 
+fn follows(step: &Step, before: &Step) -> bool {
+    before.number.checked_add(1) == Some(step.number) && step.parent_hash == before.hash
+}
+
 fn linked(steps: &[Step]) -> bool {
     let mut index: usize = 1;
-    while index < steps.len() {
-        if steps[index].number != steps[index - 1].number + 1 || steps[index].parent_hash != steps[index - 1].hash {
+    while let (Some(before), Some(step)) = (steps.get(index.wrapping_sub(1)), steps.get(index)) {
+        if !follows(step, before) {
             return false;
         }
         index += 1;
@@ -55,24 +59,21 @@ impl Trail {
     }
 
     pub fn at(&self, number: u64) -> Option<&Step> {
-        match self.position(number) {
-            Some(index) => Some(&self.steps[index]),
-            None => None,
-        }
+        self.steps.get(self.position(number)?)
     }
 
     pub fn push(&mut self, step: Step) {
-        let follows = match self.last() {
-            Some(last) => step.number == last.number + 1 && step.parent_hash == last.hash,
+        let joins = match self.last() {
+            Some(last) => follows(&step, last),
             None => true,
         };
-        if !follows {
+        if !joins {
             self.steps.clear();
         }
         self.steps.push(step);
-        if self.steps.len() > self.keep * 2 {
-            let gone = self.steps.len() - self.keep;
-            self.steps.drain(0..gone);
+        if self.steps.len() > self.keep.saturating_mul(2) {
+            let kept = self.steps.split_off(self.steps.len().saturating_sub(self.keep));
+            self.steps = kept;
         }
     }
 
@@ -83,7 +84,7 @@ impl Trail {
         match self.first() {
             Some(first) => {
                 let last = &older[older.len() - 1];
-                if first.number != last.number + 1 || first.parent_hash != last.hash {
+                if !follows(first, last) {
                     return false;
                 }
             }
@@ -96,7 +97,7 @@ impl Trail {
 
     pub fn rewind(&mut self, number: u64) {
         match self.position(number) {
-            Some(index) => self.steps.truncate(index + 1),
+            Some(index) => self.steps.truncate(index.saturating_add(1)),
             None => {
                 if self.steps.len() > 0 && number < self.steps[0].number {
                     self.steps.clear();
@@ -110,8 +111,9 @@ impl Trail {
             Some(index) => index,
             None => 0,
         };
-        let mut out: Vec<Step> = Vec::with_capacity(self.steps.len() - index);
-        out.extend_from_slice(&self.steps[index..]);
-        out
+        match self.steps.get(index..) {
+            Some(steps) => steps.to_vec(),
+            None => Vec::new(),
+        }
     }
 }

@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "meter",
+    unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/http",
@@ -15,4 +16,5 @@ rattle_test(
     name = "meter_test",
     size = "small",
     crate = ":meter",
+    proved = False,
 )

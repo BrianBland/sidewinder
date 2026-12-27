@@ -182,7 +182,7 @@ fn odd_powers_agree(noise: &mut Noise, bits: usize) {
         assert_eq!(small::power(&base, &power, &modulus), expected, "small {bits} {base:x?} {input:x?} {modulus:x?}");
     }
     #[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512ifma"))]
-    if let Some(found) = crate::wide::power(&base, &power, &modulus) {
+    if let Some(found) = crate::chosen::wide::power(&base, &power, &modulus) {
         assert_eq!(found, expected, "wide {bits} {base:x?} {input:x?} {modulus:x?}");
     } else {
         assert!(bits > 8300);
@@ -199,7 +199,7 @@ fn every_width_of_multiplication_agrees() {
         round += 1;
     }
     let mut vectors = 1;
-    while vectors <= 12 {
+    while vectors <= 20 {
         let edge = vectors * 8 * 52 - 4;
         let mut bits = edge - 2;
         while bits <= edge + 2 {

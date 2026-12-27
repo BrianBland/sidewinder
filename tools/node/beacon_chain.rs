@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6,26 +7,103 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use beacon::Network;
 use beaconchain::chain::Unsummed;
 use beaconchain::{anchor, Anchor, Chain, Head, Root, Shelf};
+use beaconrun::{self as beacon_run, End, Lost, Note, Replay, Start, Step, Task, MOST_LOST};
 use beaconstore::{snapshot, Kind, Place, Reader, Settings, Store};
 use gossiprules::batch::{outcomes, Factors};
 use gossiprules::Claim;
 
 use crate::beacon_checks::Lanes;
 use crate::beacon_exec::Feeder;
-use crate::beacon_run::{self, End, Lost, Note, Replay, Start, Step, Task, MOST_LOST};
 use crate::beacon_serve::Errand;
 use crate::beacon_view::{Hub, Job};
 use crate::consensus::Sight;
 use crate::run::{hex, write_atomic};
 
-pub use crate::beacon_run::{Pass, Word};
+pub use beaconrun::{Pass, Word};
 
 pub type Event = beacon_run::Event<Box<dyn Job>>;
 
 const SLOTS_PER_FILE: u64 = 256;
 const RECENT_BLOCKS: usize = 128;
 const MOST_AGE_EPOCHS: u64 = 225;
+const MOST_BACK: usize = 16_384;
 const JOB_SLICE: Duration = Duration::from_millis(1);
+pub const MOST_WAITING: usize = 4_096;
+pub const MOST_WAITING_BYTES: usize = 128 << 20;
+
+#[derive(Default)]
+struct Load {
+    events: AtomicUsize,
+    bytes: AtomicUsize,
+    segments: AtomicUsize,
+}
+
+fn lessened(count: &AtomicUsize, by: usize) {
+    let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| Some(held.saturating_sub(by)));
+}
+
+impl Load {
+    fn took(&self, event: &Event) {
+        if let Event::Segment(_) = event {
+            lessened(&self.segments, 1);
+        }
+        if let Some(bytes) = weight(event) {
+            self.less(bytes);
+        }
+    }
+
+    fn less(&self, bytes: usize) {
+        lessened(&self.events, 1);
+        lessened(&self.bytes, bytes);
+    }
+}
+
+fn weight(event: &Event) -> Option<usize> {
+    match event {
+        Event::Block(bytes) | Event::AskedBlock { bytes, .. } | Event::Sidecar { bytes, .. } | Event::Envelope { bytes, .. } => Some(bytes.len()),
+        Event::Question(..) | Event::Payload(_) | Event::Job(_) => Some(0),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shut {
+    Full,
+    Gone,
+}
+
+#[derive(Clone)]
+pub struct Gate {
+    events: Sender<Event>,
+    load: Arc<Load>,
+}
+
+impl Gate {
+    pub fn segments_wait(&self) -> bool {
+        self.load.segments.load(Ordering::Acquire) != 0
+    }
+
+    pub fn send(&self, event: Event) -> Result<(), Shut> {
+        if let Event::Segment(_) = &event {
+            self.load.segments.fetch_add(1, Ordering::AcqRel);
+            return self.events.send(event).map_err(|_| {
+                lessened(&self.load.segments, 1);
+                Shut::Gone
+            });
+        }
+        let Some(bytes) = weight(&event) else { return self.events.send(event).map_err(|_| Shut::Gone) };
+        let events = self.load.events.fetch_add(1, Ordering::AcqRel);
+        let held = self.load.bytes.fetch_add(bytes, Ordering::AcqRel);
+        let shut = if events >= MOST_WAITING || held.saturating_add(bytes) > MOST_WAITING_BYTES { Some(Shut::Full) } else { self.events.send(event).err().map(|_| Shut::Gone) };
+        match shut {
+            Some(shut) => {
+                self.load.less(bytes);
+                Err(shut)
+            }
+            None => Ok(()),
+        }
+    }
+}
 
 pub fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
@@ -68,7 +146,7 @@ pub struct Disk {
     store: Store,
     columns: Store,
     network: Network,
-    recent: Vec<(Root, Arc<Vec<u8>>)>,
+    recent: VecDeque<(Root, Arc<Vec<u8>>)>,
     hub: Option<Arc<Hub>>,
     broken: Option<ledger::Error>,
 }
@@ -79,7 +157,7 @@ impl Disk {
             let present = numbered(folder, name, ".index")?;
             Store::open(Settings { prefix: format!("{folder}/{name}").as_bytes(), chain: chain_id, slots_per_file: SLOTS_PER_FILE }, &present).map_err(|error| format!("{folder}: {error:?}"))
         };
-        Ok(Disk { clock: Clock::real(), folder: folder.to_string(), chain_id, store: open("blocks-")?, columns: open("columns-")?, network: network.clone(), recent: Vec::new(), hub: None, broken: None })
+        Ok(Disk { clock: Clock::real(), folder: folder.to_string(), chain_id, store: open("blocks-")?, columns: open("columns-")?, network: network.clone(), recent: VecDeque::new(), hub: None, broken: None })
     }
 
     pub fn readers(&self) -> (Reader, Reader) {
@@ -147,15 +225,38 @@ impl Disk {
         self.store.range(slot + 1, slot.next_multiple_of(self.network.preset.slots_per_epoch) - slot, Kind::Block).is_empty()
     }
 
+    pub fn leads_to(&self, from: &Root, slot: u64, root: &Root) -> Option<bool> {
+        let mut at = *from;
+        for _ in 0..MOST_BACK {
+            let Some(place) = self.store.find(&at, Kind::Block) else { return (at == *root).then_some(true) };
+            if place.slot <= slot {
+                return Some(at == *root);
+            }
+            at = self.read(&place)?.get(100 + 16..100 + 48)?.try_into().ok()?;
+        }
+        None
+    }
+
     pub fn newest_state(&self, threads: usize) -> Option<Anchor> {
         let last = std::fs::read_to_string(self.final_file()).ok()?;
-        let last: u64 = last.split(' ').next()?.parse().ok()?;
+        let mut words = last.trim_end().split(' ');
+        let last: u64 = words.next()?.parse().ok()?;
+        let last_root: Option<Root> = words.next().and_then(root_of);
         let oldest = self.network.slot_at(self.clock.now()).saturating_sub(MOST_AGE_EPOCHS * self.network.preset.slots_per_epoch);
         let mut slots = numbered(&self.folder, "state-", ".state").ok()?;
         slots.sort_unstable();
         while let Some(slot) = slots.pop() {
             let start = slot.next_multiple_of(self.network.preset.slots_per_epoch);
             if start > last || slot < oldest || !self.can_start_from(slot) {
+                continue;
+            }
+            let lost = match (snapshot::root(self.states().as_bytes(), self.chain_id, slot), last_root) {
+                (Ok(root), Some(last_root)) => self.leads_to(&last_root, slot, &root) == Some(false),
+                _ => false,
+            };
+            if lost {
+                say!("W\tstate\tslot={slot}\tof a block that is not below the finalized one");
+                snapshot::remove(self.states().as_bytes(), slot);
                 continue;
             }
             match snapshot::read(self.states().as_bytes(), self.chain_id, slot) {
@@ -184,6 +285,18 @@ impl Disk {
     pub fn sync(&mut self) -> Result<(), String> {
         self.store.sync().and_then(|()| self.columns.sync()).map_err(|error| format!("the beacon store: {error:?}"))
     }
+}
+
+fn root_of(word: &str) -> Option<Root> {
+    let digits = word.strip_prefix("0x")?.as_bytes();
+    let mut root: Root = [0; 32];
+    if digits.len() != 64 {
+        return None;
+    }
+    for (place, pair) in root.iter_mut().zip(digits.chunks(2)) {
+        *place = pair.iter().try_fold(0u8, |byte, digit| Some(byte << 4 | char::from(*digit).to_digit(16)? as u8))?;
+    }
+    Some(root)
 }
 
 fn numbered(folder: &str, before: &str, after: &str) -> Result<Vec<u64>, String> {
@@ -225,9 +338,9 @@ impl Shelf for Disk {
     fn keep(&mut self, root: &Root, slot: u64, signed: &[u8]) {
         self.hold(slot, root, Kind::Block, signed);
         if self.recent.len() >= RECENT_BLOCKS {
-            self.recent.remove(0);
+            let _ = self.recent.pop_front();
         }
-        self.recent.push((*root, Arc::new(signed.to_vec())));
+        self.recent.push_back((*root, Arc::new(signed.to_vec())));
     }
 
     fn body(&self, root: &Root) -> Option<Vec<u8>> {
@@ -272,8 +385,9 @@ impl beacon_run::Disk for Disk {
         written.is_ok()
     }
 
-    fn states(&self) -> Vec<u64> {
-        numbered(&self.folder, "state-", ".state").unwrap_or_default()
+    fn states(&self) -> Vec<(u64, Root)> {
+        let slots = numbered(&self.folder, "state-", ".state").unwrap_or_default();
+        slots.into_iter().filter_map(|slot| snapshot::root(self.states().as_bytes(), self.chain_id, slot).ok().map(|root| (slot, root))).collect()
     }
 
     fn remove_state(&mut self, slot: u64) {
@@ -536,6 +650,8 @@ fn end_told(end: &End, folder: &str) -> String {
 pub struct Runner {
     inner: beacon_run::Runner<Disk, Clock, Outer>,
     events: Receiver<Event>,
+    door: Sender<Event>,
+    load: Arc<Load>,
     folder: String,
 }
 
@@ -553,6 +669,7 @@ impl Runner {
         let feeder = feeder.map(Arc::new);
         let (prefix, chain_id) = (disk.states(), disk.chain_id);
         let outer = Outer { tell, sums: Sums::Here(events.0.clone()), saves: Saves::Here(events.0.clone(), prefix.clone(), chain_id), lanes: None, factors: Factors::new(crate::run::random()), feeder: feeder.clone(), errands: None };
+        let door = events.0.clone();
         let mut inner = beacon_run::Runner::new(anchor, network, disk, clock, outer, seed, since).map_err(|start| start_told(&start, &folder))?;
         let judge = inner.judge();
         let count = std::thread::available_parallelism().map_or(2, |count| (count.get() / 4).clamp(2, 8));
@@ -564,7 +681,11 @@ impl Runner {
         } else {
             outer.lanes = Some(Lanes::alone(&judge, feeder, &events.0));
         }
-        Ok(Runner { inner, events: events.1, folder })
+        Ok(Runner { inner, events: events.1, door, load: Arc::new(Load::default()), folder })
+    }
+
+    pub fn gate(&self) -> Gate {
+        Gate { events: self.door.clone(), load: Arc::clone(&self.load) }
     }
 
     pub fn join(&mut self, sampled: &[u64], custody: Vec<u64>, errands: Sender<Errand>) {
@@ -593,6 +714,30 @@ impl Runner {
         self.inner.times_lost()
     }
 
+    pub fn limit_records(&mut self, most: usize) {
+        self.inner.limit_records(most);
+    }
+
+    pub fn held(&self) -> (usize, usize) {
+        self.inner.chain().held()
+    }
+
+    pub fn boosted(&self) -> (Root, u64) {
+        (self.inner.chain().store().proposer_boost_root(), self.inner.chain().store().time_ms())
+    }
+
+    pub fn weight_of(&mut self, node: &forkchoice::Node) -> Option<u64> {
+        self.inner.weight_of(node)
+    }
+
+    pub fn payload_known(&self, root: &Root) -> bool {
+        self.inner.chain().store().payload_known(root)
+    }
+
+    pub fn has(&self, root: &Root) -> bool {
+        self.inner.chain().facts().find(root).is_some_and(|record| record.status == gossiprules::chain::Status::Imported)
+    }
+
     pub fn pass(&mut self, patient: bool) -> Result<Pass, String> {
         let wait = match self.inner.ahead() {
             Ok(Some(wait)) => wait,
@@ -605,7 +750,10 @@ impl Runner {
             self.events.try_recv().map_err(|error| if error == TryRecvError::Empty { RecvTimeoutError::Timeout } else { RecvTimeoutError::Disconnected })
         };
         let pass = match event {
-            Ok(event) => self.inner.step(Some(event)),
+            Ok(event) => {
+                self.load.took(&event);
+                self.inner.step(Some(event))
+            }
             Err(RecvTimeoutError::Timeout) => self.inner.step(None),
             Err(RecvTimeoutError::Disconnected) => return Ok(Pass::Stopped),
         };

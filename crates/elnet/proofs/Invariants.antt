@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.elnet.crate.given use conn-impl-ConnOf-K-advance-given, store-impl-Store-headers-given, store-impl-Store-bodies-given, store-impl-Store-receipts-given
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌≤◌, ◌<◌, ◌≡◌
+
+abbrev pub conn-impl-ConnOf-K-advance {𝓁} : (generics : _) → conn-impl-ConnOf-K-advance-given {𝓁, _} generics
+conn-impl-ConnOf-K-advance generics = record {
+  loop-self = λ now. (now.self.old.in_at ≤ length now.self.old.inbuf) × (now.self.old.out_at ≤ length now.self.old.outbuf);
+}
+
+abbrev pub store-impl-Store-headers {𝓁} : store-impl-Store-headers-given {𝓁, _}
+store-impl-Store-headers = record {
+  loop-sent = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old);
+}
+
+abbrev pub store-impl-Store-bodies {𝓁} : store-impl-Store-bodies-given {𝓁, _}
+store-impl-Store-bodies = record {
+  loop-bytes = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old);
+}
+
+abbrev pub store-impl-Store-receipts {𝓁} : store-impl-Store-receipts-given {𝓁, _}
+store-impl-Store-receipts = record {
+  loop-bytes = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old);
+}

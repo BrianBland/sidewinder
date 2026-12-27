@@ -1,4 +1,5 @@
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
@@ -141,7 +142,7 @@ state-impl-Codes-M-insert-returns g known = λ code lawful agree is.
           (agree_same code in_codes way.self-young-is filled, agree_same code in_codes way.self-old-is agree.1)
     ]
 
-pub state-impl-Layered-B-M-wipe-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-wipe-returns-clause-held-goal {𝓁}
+pub state-impl-Layered-B-M-wipe-returns-clause-held {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-wipe-returns-clause-held-goal {𝓁}
 state-impl-Layered-B-M-wipe-returns-clause-held g known = λ all.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -165,7 +166,7 @@ state-impl-Layered-B-M-wipe-returns-clause-held g known = λ all.
       empty = refl;
     })
 
-pub state-impl-Layered-B-M-drop_account-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-drop_account-returns-clause-held-goal {𝓁}
+pub state-impl-Layered-B-M-drop_account-returns-clause-held {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-drop_account-returns-clause-held-goal {𝓁}
 state-impl-Layered-B-M-drop_account-returns-clause-held g known = λ all.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -190,7 +191,7 @@ state-impl-Layered-B-M-drop_account-returns-clause-held g known = λ all.
       empty = first.empty;
     })
 
-pub state-impl-Layered-B-M-write_words-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-write_words-returns-clause-held-goal {𝓁}
+pub state-impl-Layered-B-M-write_words-returns-clause-held {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-write_words-returns-clause-held-goal {𝓁}
 state-impl-Layered-B-M-write_words-returns-clause-held g known = λ all.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -232,7 +233,7 @@ state-impl-Layered-B-M-write_words-returns-clause-held g known = λ all.
       | inr way ↦ room_none room.there (lent_none address (in_storage known.if-not-has.self-storage) (in_storage known.borrow-find_mut.new) _ lends way.in-None.is)
     ]
 
-pub state-impl-Layered-B-M-write_account-returns-clause-held {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-write_account-returns-clause-held-goal {𝓁}
+pub state-impl-Layered-B-M-write_account-returns-clause-held {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-write_account-returns-clause-held-goal {𝓁}
 state-impl-Layered-B-M-write_account-returns-clause-held g known = λ all.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -276,7 +277,7 @@ state-impl-Layered-B-M-write_account-returns-clause-held g known = λ all.
             (subst (λ n. n ≤ 0) known.len.ensures.value way.if-len-gt0.is)))
     ]
 
-pub state-impl-Layered-B-M-apply-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-returns-goal {𝓁}
+pub state-impl-Layered-B-M-apply-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-returns-goal {𝓁}
 state-impl-Layered-B-M-apply-returns g known = λ it e settles.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -307,7 +308,7 @@ state-fill-loop-at-preserved g known = (omega only (known.at.is, known.loop-at-t
         ∙ among_step key _ known.loop-at.at known.args.storage.now known.element-storage.value _ _ known.at.is known.element-storage.is
             (known.loop-at.invariant.1 law key))
 
-pub state-impl-Layered-B-M-apply-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-preserved-goal {𝓁}
+pub state-impl-Layered-B-M-apply-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-preserved-goal {𝓁}
 state-impl-Layered-B-M-apply-loop-index-preserved g known = 
     let in_codes = g.M-Codes-Shelf.entries in
     let diff = known.args.diff.now in
@@ -324,7 +325,7 @@ state-impl-Layered-B-M-apply-loop-index-preserved g known =
           (first.infos_are) (first.words_are)
           (λ hash. run_step (λ (code : List ℕ × Bytecode) was. cond (same code.0 hash) (Some code.1) was) _ _ (diff.code) _ _ _ known.index.is at (first.codes_are hash)))
 
-pub state-impl-Layered-B-M-apply-loop-index-2-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-2-init-goal {𝓁}
+pub state-impl-Layered-B-M-apply-loop-index-2-init {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-2-init-goal {𝓁}
 state-impl-Layered-B-M-apply-loop-index-2-init g known = 
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -337,7 +338,7 @@ state-impl-Layered-B-M-apply-loop-index-2-init g known =
       relaid_on first (relaid_same _) first.infos_are first.words_are
         (λ hash. first.codes_are hash ∙ ap (codes_run hash (code_at (held in_accounts in_words in_storage in_wiped in_codes known.args.self.old) hash)) whole))
 
-pub state-impl-Layered-B-M-apply-loop-index-3-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-3-init-goal {𝓁}
+pub state-impl-Layered-B-M-apply-loop-index-3-init {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-3-init-goal {𝓁}
 state-impl-Layered-B-M-apply-loop-index-3-init g known = 
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -353,7 +354,7 @@ state-impl-Layered-B-M-apply-loop-index-3-init g known =
       relaid_on first (relaid_same _) (λ address. first.infos_are address ∙ ap (gone_run (Some None) address (info_at (holds before) address)) whole)
         (λ address key. first.words_are address key ∙ ap (gone_run (Some zero_word) address (word_at (holds before) address key)) whole) first.codes_are)
 
-pub state-impl-Layered-B-M-apply-loop-index-2-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-2-preserved-goal {𝓁}
+pub state-impl-Layered-B-M-apply-loop-index-2-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-2-preserved-goal {𝓁}
 state-impl-Layered-B-M-apply-loop-index-2-preserved g known = 
     let diff = known.args.diff.now in
     (omega only (known.index.is, known.loop-index-2-test.is, known.len-2.ensures.value), known.drop_account.ensures.backing ∙ known.loop-index-2.invariant.1,
@@ -368,7 +369,7 @@ state-impl-Layered-B-M-apply-loop-index-2-preserved g known =
                   (first.words_are address key))
           (first.codes_are))
 
-pub state-impl-Layered-B-M-apply-loop-index-3-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-3-preserved-goal {𝓁}
+pub state-impl-Layered-B-M-apply-loop-index-3-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Layered-B-M-apply-loop-index-3-preserved-goal {𝓁}
 state-impl-Layered-B-M-apply-loop-index-3-preserved g known = 
     let diff = known.args.diff.now in
     (omega only (known.index.is, known.loop-index-3-test.is, known.len-3.ensures.value), known.write_account.ensures.backing ∙ known.loop-index-3.invariant.1,
@@ -383,7 +384,7 @@ state-impl-Layered-B-M-apply-loop-index-3-preserved g known =
                   (diff.accounts) _ _ _ known.index.is at (first.words_are address key))
           (first.codes_are))
 
-pub state-impl-Database-for-Layered-B-M-basic-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic-returns-in-Some-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-basic-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic-returns-in-Some-goal {𝓁}
 state-impl-Database-for-Layered-B-M-basic-returns-in-Some g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -400,7 +401,7 @@ state-impl-Database-for-Layered-B-M-basic-returns-in-Some g known = λ it e.
         (found_there (in_accounts before.accounts) address (known.find.ensures.value laws.0 same decided) known.in-Some.is), subst
             (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-basic-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic-returns-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-basic-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic-returns-goal {𝓁}
 state-impl-Database-for-Layered-B-M-basic-returns g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -426,7 +427,7 @@ state-impl-Database-for-Layered-B-M-basic-returns g known = λ it e.
         empty = refl;
       })))
 
-pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash-goal {𝓁}
 state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -441,7 +442,7 @@ state-impl-Database-for-Layered-B-M-code_by_hash-returns-then-same_hash g known 
     (known.clone.ensures.value ∙ empty_answer k known.args.code_hash.now (sym known.same_hash.ensures.value ∙ known.if-same_hash.is), subst
         (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-goal {𝓁}
 state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -458,7 +459,7 @@ state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some g known = λ it
         (found_there (in_codes before.codes) hash (known.find.ensures.value laws.4 same decided) known.in-Some.is), subst
             (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2 {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2 {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2-goal {𝓁}
 state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2 g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -486,7 +487,7 @@ state-impl-Database-for-Layered-B-M-code_by_hash-returns-in-Some-2 g known = λ 
         empty = refl;
       })))
 
-pub state-impl-Database-for-Layered-B-M-code_by_hash-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-code_by_hash-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-code_by_hash-returns-goal {𝓁}
 state-impl-Database-for-Layered-B-M-code_by_hash-returns g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -517,7 +518,7 @@ state-impl-Database-for-Layered-B-M-code_by_hash-returns g known = λ it e.
         empty = refl;
       })))
 
-pub state-impl-Database-for-Layered-B-M-storage-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-in-Some-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-storage-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-in-Some-goal {𝓁}
 state-impl-Database-for-Layered-B-M-storage-returns-in-Some g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -538,7 +539,7 @@ state-impl-Database-for-Layered-B-M-storage-returns-in-Some g known = λ it e.
         ∙ found_there (in_words known.in-Some.field-0.now) slot (known.find-in-Some.ensures.value laws.1 same decided) known.in-Some-find.is)),
       subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-storage-returns-then-has {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-then-has-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-storage-returns-then-has {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-then-has-goal {𝓁}
 state-impl-Database-for-Layered-B-M-storage-returns-then-has g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -564,7 +565,7 @@ state-impl-Database-for-Layered-B-M-storage-returns-then-has g known = λ it e.
     (word_answer k address slot (Some zero_word) (λ i. or_zero ((wet ∙ known.if-has.is) i) (none i)), subst
         (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-storage-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-storage-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage-returns-goal {𝓁}
 state-impl-Database-for-Layered-B-M-storage-returns g known = λ it e.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -620,7 +621,7 @@ state-impl-Database-for-Layered-B-M-storage-returns g known = λ it e.
           (in_storage known.borrow-find_mut.new) _ lends way.in-None-find_mut.is)
     ]
 
-pub state-impl-Database-for-Layered-B-M-basic_since-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic_since-returns-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-basic_since-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-basic_since-returns-goal {𝓁}
 state-impl-Database-for-Layered-B-M-basic_since-returns g known = λ it e right.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -640,7 +641,7 @@ state-impl-Database-for-Layered-B-M-basic_since-returns g known = λ it e right.
     (known.unwrap_or.ensures.chooses ∙ (λ i. or_else (under i) (found i)) ∙ info_answer k address _ refl,
       subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some-goal {𝓁}
 state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some g known = λ it e right.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in
@@ -661,7 +662,7 @@ state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some g known = λ i
         ∙ found_there (in_words known.in-Some.field-0.now) slot (known.find-in-Some.ensures.value laws.1 same decided) known.in-Some-find.is)),
       subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
 
-pub state-impl-Database-for-Layered-B-M-storage_since-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage_since-returns-goal {𝓁}
+pub state-impl-Database-for-Layered-B-M-storage_since-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → state-impl-Database-for-Layered-B-M-storage_since-returns-goal {𝓁}
 state-impl-Database-for-Layered-B-M-storage_since-returns g known = λ it e right.
     let in_accounts = g.M-Accounts-Shelf.entries in
     let in_words = g.M-Words-Shelf.entries in

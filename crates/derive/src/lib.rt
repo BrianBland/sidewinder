@@ -1,4 +1,5 @@
 #![dialect(Rust)]
+#![never_panics]
 
 mod attributes;
 mod batch;

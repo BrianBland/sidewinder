@@ -40,7 +40,7 @@ pub(crate) fn run_serial<S: StateReader, N: NativeSet>(task: &Task, base: &S, na
     scribe.take(0, opened.writes.as_slice(), opened.codes.as_slice(), &opened.touched)?;
     for at in 0..task.block.transactions.len() {
         let speculation = task.transaction(&mut seat, &scribe.overlay, natives, at, senders.get(at).as_ref())?;
-        scribe.take(at as u32 + 1, speculation.writes.as_slice(), speculation.codes.as_slice(), &speculation.touched)?;
+        scribe.take((at as u32).wrapping_add(1), speculation.writes.as_slice(), speculation.codes.as_slice(), &speculation.touched)?;
         tally.add(Ran::of(speculation).map_err(|error| BlockError::Transaction { index: at as u32, error })?)?;
     }
     let closed = task.group(&mut seat, &scribe.overlay, natives, false)?;

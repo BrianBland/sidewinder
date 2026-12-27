@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+use beacon::config::Fork;
+use beacon::config::Network;
+use beacon::hash::same_bytes;
+use clnet::swarm::SwarmOf;
+use keyops::KeyOps;
+
+use crate::wire;
+
+pub const SLOTS_AHEAD: u64 = 8;
+pub const EPOCHS_BEHIND: u64 = 2;
+
+pub struct Topic<K> {
+    pub name: Vec<u8>,
+    pub fork: Fork,
+    pub kind: K,
+    pub digest: [u8; 4],
+}
+
+pub struct Topics<K> {
+    pub list: Vec<Topic<K>>,
+}
+
+impl<K: Copy> Topics<K> {
+    pub fn new() -> Topics<K> {
+        Topics { list: Vec::new() }
+    }
+
+    pub fn index(&self, name: &[u8]) -> Option<usize>
+    ensures { (index : _) → result ≡ Some index → index < length self.now.list }
+    {
+        for index in 0..self.list.len() {
+            if same_bytes(self.list[index].name.as_slice(), name) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    pub fn join<O: KeyOps>(&mut self, swarm: &mut SwarmOf<O>, digest: [u8; 4], fork: Fork, name: &[u8], kind: K, now_ms: u64) -> bool {
+        let full = wire::topic(digest, name);
+        if self.index(full.as_slice()).is_some() {
+            return false;
+        }
+        swarm.subscribe(full.as_slice(), now_ms);
+        self.list.push(Topic { name: full, fork: fork, kind: kind, digest: digest });
+        true
+    }
+
+    pub fn leave<O: KeyOps>(&mut self, swarm: &mut SwarmOf<O>, index: usize, now_ms: u64) -> Option<Topic<K>> {
+        if index >= self.list.len() {
+            return None;
+        }
+        let gone = self.list.swap_remove(index);
+        swarm.unsubscribe(gone.name.as_slice(), now_ms);
+        Some(gone)
+    }
+
+    pub fn retire<O: KeyOps>(&mut self, swarm: &mut SwarmOf<O>, network: &Network, epoch: u64, now_ms: u64) -> usize {
+        if epoch < EPOCHS_BEHIND {
+            return 0;
+        }
+        let digest = network.digest_at(epoch);
+        let next = network.digest_at(epoch.saturating_add(1));
+        let old = network.digest_at(epoch - EPOCHS_BEHIND);
+        let mut gone: usize = 0;
+        let mut index: usize = 0;
+        while index < self.list.len() {
+            let own = self.list[index].digest;
+            if same_bytes(own.as_slice(), digest.as_slice()) || same_bytes(own.as_slice(), next.as_slice()) || same_bytes(own.as_slice(), old.as_slice()) {
+                index += 1;
+            } else {
+                match self.leave(swarm, index, now_ms) {
+                    Some(_) => gone = gone.saturating_add(1),
+                    None => index += 1,
+                }
+            }
+        }
+        gone
+    }
+}

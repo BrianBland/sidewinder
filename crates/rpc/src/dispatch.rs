@@ -553,16 +553,16 @@ pub fn join_replies(batch: bool, replies: &[Vec<u8>], out: &mut Vec<u8>) {
         }
         return;
     }
-    let mut answered: usize = 0;
+    let mut answered = false;
     for reply in replies.iter() {
         if reply.is_empty() {
             continue;
         }
-        out.push(if answered == 0 { b'[' } else { b',' });
+        out.push(if answered { b',' } else { b'[' });
         out.extend_from_slice(reply.as_slice());
-        answered += 1;
+        answered = true;
     }
-    if answered > 0 {
+    if answered {
         out.push(b']');
     }
 }

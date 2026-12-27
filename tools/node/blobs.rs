@@ -57,14 +57,10 @@ fn unique(hashes: &[Hash]) -> Vec<Hash> {
     found
 }
 
-fn word(bytes: &[u8]) -> Hash {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes[..32]);
-    out
-}
-
-fn four(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+fn split_row(row: &[u8]) -> Option<Row> {
+    let (hash, rest) = row.split_first_chunk::<32>()?;
+    let (sum, rest) = rest.split_first_chunk::<32>()?;
+    Some(Row { hash: *hash, sum: *sum, place: u32::from_le_bytes(*rest.first_chunk()?) })
 }
 
 impl Table {
@@ -91,18 +87,21 @@ impl Table {
     fn read(file: &File, slot: u64) -> Option<Table> {
         let mut head = [0u8; HEAD];
         file.read_exact_at(&mut head, 0).ok()?;
-        let count = four(&head[48..]) as usize;
-        if &head[..8] != MAGIC || head[8..16] != slot.to_le_bytes() || count > MOST_ROWS {
+        let (magic, rest) = head.split_first_chunk::<8>()?;
+        let (of_slot, rest) = rest.split_first_chunk::<8>()?;
+        let (root, rest) = rest.split_first_chunk::<32>()?;
+        let count = u32::from_le_bytes(*rest.first_chunk()?) as usize;
+        if magic != MAGIC || *of_slot != slot.to_le_bytes() || count > MOST_ROWS {
             return None;
         }
         let mut whole = vec![0u8; HEAD + count * ROW + SUM];
         file.read_exact_at(&mut whole, 0).ok()?;
-        let end = whole.len() - SUM;
-        if keccak::keccak256(&whole[..end]) != whole[end..] {
+        let (table, sum) = whole.split_last_chunk::<SUM>()?;
+        if keccak::keccak256(table) != *sum {
             return None;
         }
-        let rows = whole[HEAD..end].chunks_exact(ROW).map(|row| Row { hash: word(row), sum: word(&row[32..]), place: four(&row[64..]) }).collect();
-        Some(Table { root: word(&head[16..]), rows })
+        let rows = table.get(HEAD..)?.chunks_exact(ROW).map(split_row).collect::<Option<Vec<Row>>>()?;
+        Some(Table { root: *root, rows })
     }
 
     fn blob(&self, file: &File, row: &Row) -> Option<Vec<u8>> {
@@ -204,8 +203,9 @@ impl BlobStore {
             let found = new.or_else(|| older.as_ref().and_then(|(file, table)| table.rows.iter().find(|row| row.hash == hash).and_then(|row| table.blob(file, row))));
             rows.push(match found {
                 Some(blob) => {
+                    let row = Row { hash, sum: keccak::keccak256(&blob), place: contents.len() as u32 };
                     contents.push(blob);
-                    Row { hash, sum: keccak::keccak256(&contents[contents.len() - 1]), place: contents.len() as u32 - 1 }
+                    row
                 }
                 None => Row { hash, sum: [0; 32], place: NOT_HELD },
             });

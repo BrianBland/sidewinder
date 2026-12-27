@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "engine",
+    unproved_tests = ["ethereum_tests", "ethereum_vectors", "tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/hex",
@@ -18,4 +19,5 @@ rattle_test(
     name = "engine_test",
     size = "small",
     crate = ":engine",
+    proved = False,
 )

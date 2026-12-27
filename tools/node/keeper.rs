@@ -208,8 +208,9 @@ impl Keeper {
                 let head = fetch.last;
                 match fetch.items.iter().rposition(|item| self.ours(run, item.number) == Some(item.hash)) {
                     Some(at) => {
-                        let items = fetch.items.split_off(at + 1);
-                        let shared = &fetch.items[at];
+                        let (older, items): (Vec<_>, Vec<_>) = std::mem::take(&mut fetch.items).into_iter().enumerate().partition(|(index, _)| *index <= at);
+                        let items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
+                        let (_, shared) = older.last()?;
                         let header = node::parse_header(&shared.header)?;
                         self.switches += 1;
                         self.too_deep = 0;

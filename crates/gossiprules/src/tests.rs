@@ -273,6 +273,76 @@ fn factors_follow_the_seed_and_never_repeat_or_vanish() {
 }
 
 #[test]
+fn what_is_shorter_than_asked_reads_as_nothing_and_stops_nothing() {
+    use crate::chain::{Chain, PlainChain, Status};
+    use crate::seen::Lists;
+    use crate::wire;
+    let short = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert!(wire::number(&short, 1) == 0x0908_0706_0504_0302 && wire::number(&short, 2) == 0 && wire::number(&short, usize::MAX) == 0);
+    assert!(wire::offset(&short, 5) == 0x0908_0706 && wire::offset(&short, 6) == 0 && wire::root(&short, 0) == [0; 32]);
+    assert!(wire::part(&[&short[..]], 0) == &short[..] && wire::part(&[&short[..]], 1).is_empty() && wire::span(&[], 3).is_empty());
+    let mut bits = wire::bits_of(&[0xff; 9], 70).unwrap();
+    assert!(bits.get(69) && !bits.get(70) && !bits.get(usize::MAX) && bits.count() == 70);
+    bits.len = u32::MAX;
+    let mut lists = Lists::new();
+    lists.add(&bits);
+    assert!(!bits.get(1 << 20) && !lists.covered(&bits) && lists.count() == 0);
+    let zeros = roots::Zeros::new();
+    let one_byte = roots::pair(&zeros.tree(&[roots::chunk_at(&[0xff], 0)], 3), &roots::chunk_of(800));
+    assert!(zeros.bitlist(&[0xff], 800, 3) == one_byte && zeros.tree(&[], 99) == [0; 32]);
+    let chain = PlainChain::new();
+    assert!(chain.status(&[1; 32]) == Status::Unknown && chain.commitments(&[1; 32]).is_none());
+    let mut batch = batch::prepare(&[], &mut Factors::new([7; 32]));
+    assert!(!batch.one_holds(0) && !batch.holds(&[3, 4]) && batch.holds(&[]));
+}
+
+fn partial(bitmap: &[u8], cells: usize, proofs: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for offset in [12, 12 + bitmap.len(), 12 + bitmap.len() + cells * CELL_BYTES] {
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+    }
+    out.extend_from_slice(bitmap);
+    out.extend_from_slice(&filled(cells * CELL_BYTES, 7));
+    out.extend_from_slice(&filled(proofs * 48, 9));
+    out
+}
+
+#[test]
+fn a_partial_column_is_read_by_its_bitmap_and_its_header_is_kept_once() {
+    use crate::claim::{again, Mark};
+    use crate::seen::{Seen, MOST_PARTIAL_HEADERS};
+    use crate::wire;
+    let bytes = partial(&[0b0010_1101], 3, 3);
+    let read = wire::partial_sidecar(&bytes, false, 4, 4096).unwrap();
+    assert!(read.bit_count == 5 && read.present == 3 && read.cells.len() == 3 * CELL_BYTES && read.proofs.len() == 144 && read.header.is_none());
+    assert!(wire::bit_at(read.bitmap, 0) && !wire::bit_at(read.bitmap, 1) && wire::bit_at(read.bitmap, 3) && !wire::bit_at(read.bitmap, 99));
+    assert!(wire::partial_sidecar(&bytes[..bytes.len() - 1], false, 4, 4096).is_none());
+    assert!(wire::partial_sidecar(&bytes, true, 4, 4096).is_none() && wire::partial_sidecar(&bytes, false, 4, 4).is_none());
+    assert!(wire::partial_sidecar(&partial(&[0], 0, 0), false, 4, 4096).is_none());
+    let mut swapped = bytes.clone();
+    swapped[4..8].copy_from_slice(&(bytes.len() as u32 + 1).to_le_bytes());
+    assert!(wire::partial_sidecar(&swapped, false, 4, 4096).is_none());
+    assert!(crate::partial::group(&[1; 32]).unwrap().slot.is_none() && crate::partial::group(&[1; 40]).unwrap().slot == Some(0x0101_0101_0101_0101));
+    assert!(crate::partial::group(&[1; 33]).is_none());
+    let mut seen = Seen::new();
+    for round in 0..MOST_PARTIAL_HEADERS as u8 + 3 {
+        seen.mark_partial_header(&[round; 32], 10 + round as u64, &[round; 32], &[round; 48]);
+        seen.mark_partial_header(&[round; 32], 99, &[0xee; 32], &[]);
+    }
+    assert!(seen.partial_headers.len() == MOST_PARTIAL_HEADERS && seen.partial_header(&[2; 32]).is_none());
+    let held = seen.partial_header(&[9; 32]).unwrap();
+    assert!(held.slot == 19 && held.digest == [9; 32] && held.commitments == [9; 48]);
+    let other = Mark::PartialHeader { root: [9; 32], slot: 19, digest: [8; 32], commitments: Vec::new() };
+    let same = Mark::PartialHeader { root: [9; 32], slot: 19, digest: [9; 32], commitments: Vec::new() };
+    assert!(again(&seen, &other) == crate::verdict::Verdict::Reject(crate::partial::OTHER_HEADER) && again(&seen, &same).is_accept());
+    let clock = Clock { genesis_ms: 0, slot_ms: 1_000, disparity_ms: 0, slots_per_epoch: 8 };
+    seen.advance(&clock, 0, 40);
+    assert!(seen.partial_header(&[30; 32]).is_none() && seen.partial_header(&[31; 32]).is_some());
+    seen.mark_partial_header(&[1; 32], 40, &[1; 32], &[]);
+    assert!(seen.partial_header(&[1; 32]).is_none());
+}
+
+#[test]
 fn a_span_never_reads_outside_the_message() {
     let message = [1u8, 2, 3, 4, 5];
     let span = Span::of(&message, &message[1..4], 1).unwrap();
