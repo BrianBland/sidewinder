@@ -531,7 +531,7 @@ impl Sequencer {
         while !rest.is_empty() {
             let _ = stream.set_write_timeout(Some(left()?));
             let sent = stream.write(rest).map_err(|_| String::from("connection failed"))?;
-            rest = &rest[sent..];
+            rest = rest.get(sent..).unwrap_or_default();
         }
         let mut data = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -541,7 +541,7 @@ impl Sequencer {
             if got == 0 {
                 return Err(String::from("closed the connection early"));
             }
-            data.extend_from_slice(&chunk[..got]);
+            data.extend_from_slice(chunk.get(..got).unwrap_or_default());
             let Some(response) = http::parse_response(data.as_slice(), &FORWARD_LIMITS).map_err(|_| String::from("sent a malformed response"))? else { continue };
             let answer = response.body.of(data.as_slice());
             let document = json::Document::parse_with_max_depth(answer, 64).map_err(|_| format!("answered with HTTP status {}", response.status))?;
@@ -1576,19 +1576,15 @@ impl RpcDesk {
                 return None;
             }
             if self.current.is_none() {
-                let Some((seq, event)) = self.pending_events.pop_front() else {
-                    return None;
-                };
+                let (seq, event) = self.pending_events.pop_front()?;
                 self.pending_event_bytes = self.pending_event_bytes.saturating_sub(event_weight(&event));
                 self.current = Some(CurrentEvent::new(seq, event));
             }
-            let current = self.current.as_mut().unwrap();
-            let next_pos = self.subscriptions.iter().position(|sub| sub.serial > current.last_sub_serial);
-            let Some(pos) = next_pos else {
+            let current = self.current.as_mut()?;
+            let Some(sub) = self.subscriptions.iter().find(|sub| sub.serial > current.last_sub_serial) else {
                 self.current = None;
                 continue;
             };
-            let sub = &self.subscriptions[pos];
             if sub.serial != current.cur_sub_serial {
                 current.cur_sub_serial = sub.serial;
                 current.next_log_index = 0;
@@ -1632,20 +1628,11 @@ impl RpcDesk {
                         continue;
                     }
                     current.ensure_logs_ready(entry.as_ref());
-                    let mut found: Option<usize> = None;
-                    let mut idx = current.next_log_index;
-                    while idx < current.log_locs.len() {
-                        let (tx_idx, log_in_tx) = current.log_locs[idx];
-                        if entry.log_matches_at(tx_idx as usize, log_in_tx as usize, filter) {
-                            found = Some(idx);
-                            break;
-                        }
-                        idx += 1;
-                    }
+                    let places = current.log_locs.iter().copied().zip(current.logs_cache.iter_mut()).enumerate();
+                    let found = places.skip(current.next_log_index).find(|(_, ((tx_idx, log_in_tx), _))| entry.log_matches_at(*tx_idx as usize, *log_in_tx as usize, filter));
                     match found {
-                        Some(log_idx) => {
-                            let (tx_idx, log_in_tx) = current.log_locs[log_idx];
-                            let cached = current.logs_cache[log_idx].get_or_insert_with(|| {
+                        Some((log_idx, ((tx_idx, log_in_tx), cached))) => {
+                            let cached = cached.get_or_insert_with(|| {
                                 Arc::new(entry.render_log_at(tx_idx as usize, log_in_tx as usize, log_idx as u64, removed))
                             });
                             let chunks = vec![

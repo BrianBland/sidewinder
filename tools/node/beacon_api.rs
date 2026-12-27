@@ -141,7 +141,7 @@ impl Shared {
 
     fn answer(&self, target: &[u8], accept: Option<&[u8]>) -> Reply {
         let (path, query) = match target.iter().position(|byte| *byte == b'?') {
-            Some(at) => (&target[..at], &target[at + 1..]),
+            Some(at) => (target.get(..at).unwrap_or_default(), target.get(at + 1..).unwrap_or_default()),
             None => (target, &[][..]),
         };
         let known = &self.constants;
@@ -196,7 +196,7 @@ impl Shared {
                 Ok(None) => {
                     match stream.read(&mut chunk) {
                         Ok(0) | Err(_) => return,
-                        Ok(got) => input.extend_from_slice(&chunk[..got]),
+                        Ok(got) => input.extend_from_slice(chunk.get(..got).unwrap_or_default()),
                     }
                     continue;
                 }
@@ -209,7 +209,10 @@ impl Shared {
             if stream.write_all(&head).and_then(|_| stream.write_all(&reply.body)).is_err() || !keep {
                 return;
             }
-            input.drain(..used);
+            match input.get(used..) {
+                Some(rest) if !rest.is_empty() => input = rest.to_vec(),
+                _ => input.clear(),
+            }
         }
     }
 }

@@ -105,7 +105,11 @@ impl Traffic {
         Ok((data[end - 1], end - 1))
     }
 
-    pub fn seal(&mut self, kind: u8, plain: &[u8], out: &mut Vec<u8>) {
+    pub fn seal(&mut self, kind: u8, plain: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if plain.len() > MAX_PLAIN_BYTES {
+            return Err(Error::TooLong);
+        }
+        let before = out.len();
         let aad = header(APPLICATION_DATA, plain.len() + 1 + TAG_BYTES);
         out.extend_from_slice(&aad);
         let start = out.len();
@@ -116,6 +120,15 @@ impl Traffic {
             Cipher::Aes(cipher) => cipher.seal_in_place(&nonce, &aad, &mut out[start..]),
             Cipher::ChaCha(key) => chacha20poly1305::seal_in_place(key, &nonce, &aad, &mut out[start..]),
         };
-        out.extend_from_slice(&tag);
+        match tag {
+            Some(tag) => {
+                out.extend_from_slice(&tag);
+                Ok(())
+            }
+            None => {
+                out.truncate(before);
+                Err(Error::TooLong)
+            }
+        }
     }
 }

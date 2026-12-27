@@ -25,10 +25,12 @@ pub fn named(prefix: &[u8], seq: u64, suffix: &[u8]) -> Vec<u8> {
     let mut at = DIGITS;
     while at > 0 {
         at -= 1;
-        digits[at] = b'0' + (left % 10) as u8;
+        if let Some(digit) = digits.get_mut(at) {
+            *digit = b'0' + (left % 10) as u8;
+        }
         left /= 10;
     }
-    let mut path = Vec::with_capacity(prefix.len() + DIGITS + suffix.len() + 1);
+    let mut path = Vec::with_capacity(prefix.len().saturating_add(suffix.len()).saturating_add(DIGITS + 1));
     path.extend_from_slice(prefix);
     path.extend_from_slice(digits.as_slice());
     path.extend_from_slice(suffix);
@@ -45,11 +47,11 @@ pub fn open(path: &[u8], flags: i64) -> Result<File, Error> {
 
 pub fn sync_directory(prefix: &[u8]) -> Result<(), Error> {
     let mut end = prefix.len();
-    while end > 0 && prefix[end - 1] != b'/' {
+    while end > 0 && prefix.get(end - 1).is_some_and(|byte| *byte != b'/') {
         end -= 1;
     }
-    let mut path = Vec::with_capacity(end + 2);
-    path.extend_from_slice(&prefix[..end]);
+    let mut path = Vec::with_capacity(end.saturating_add(2));
+    path.extend_from_slice(prefix.get(..end).unwrap_or(prefix));
     path.push(b'.');
     path.push(0);
     open(path.as_slice(), O_RDONLY | O_DIRECTORY)?.sync()
@@ -78,11 +80,11 @@ impl File {
 
     pub fn read_some(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Error> {
         let len = buffer.len();
-        let mut done = 0;
+        let mut done: usize = 0;
         while done < len {
-            match sys::file::pread(self.fd, &mut buffer[done..len], offset + done as u64) {
+            match sys::file::pread(self.fd, &mut buffer[done..len], offset.saturating_add(done as u64)) {
                 Ok(0) => return Ok(done),
-                Ok(count) => done += count,
+                Ok(count) => done = done.saturating_add(count),
                 Err(errno) => {
                     if errno.0 != EINTR {
                         return Err(Error::Io(errno.0));
@@ -100,10 +102,10 @@ impl File {
 
     pub fn write_all(&self, bytes: &[u8], offset: u64) -> Result<(), Error> {
         let len = bytes.len();
-        let mut done = 0;
+        let mut done: usize = 0;
         while done < len {
-            match sys::file::pwrite(self.fd, &bytes[done..len], offset + done as u64) {
-                Ok(count) => done += count,
+            match sys::file::pwrite(self.fd, &bytes[done..len], offset.saturating_add(done as u64)) {
+                Ok(count) => done = done.saturating_add(count),
                 Err(errno) => {
                     if errno.0 != EINTR {
                         return Err(Error::Io(errno.0));

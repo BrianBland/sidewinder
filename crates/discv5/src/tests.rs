@@ -54,10 +54,10 @@ fn session_keys_match_reference_derivation() {
         let (secret, public, initiator_id, recipient_id, challenge, initiator_key, recipient_key) =
             KEY_DERIVATION_CASES[index];
         let shared = keys::ecdh_compressed(&secret, &public).unwrap();
-        let derived = handshake::derive_keys(&shared, challenge, &initiator_id, &recipient_id);
+        let derived = handshake::derive_keys(&shared, challenge, &initiator_id, &recipient_id).unwrap();
         assert!(derived.initiator_key == initiator_key);
         assert!(derived.recipient_key == recipient_key);
-        let swapped = handshake::derive_keys(&shared, challenge, &recipient_id, &initiator_id);
+        let swapped = handshake::derive_keys(&shared, challenge, &recipient_id, &initiator_id).unwrap();
         assert!(swapped.initiator_key != initiator_key);
         index += 1;
     }
@@ -125,7 +125,7 @@ fn message_packets_decode_decrypt_and_reencode() {
         let mut opened: Vec<u8> = Vec::new();
         assert!(cipher.open(&decoded.nonce, decoded.authenticated(), decoded.message(), &mut opened).is_ok());
         assert!(bytes_equal(opened.as_slice(), plaintext));
-        let rebuilt = packet::encode_message(&identity, &src, &dest, &iv, &nonce, &cipher, plaintext);
+        let rebuilt = packet::encode_message(&identity, &src, &dest, &iv, &nonce, &cipher, plaintext).unwrap();
         assert!(bytes_equal(rebuilt.as_slice(), bytes));
         let other = if protocol == DISCV5.protocol_id { BASE_V0 } else { DISCV5 };
         assert!(packet::decode(&dest, &other, bytes).err() == Some(PacketError::Protocol));
@@ -247,7 +247,8 @@ fn handshake_packets_are_accepted_and_reproduced() {
             record,
             &Aes128Gcm::new(&initiation.keys.initiator_key),
             plaintext,
-        );
+        )
+        .unwrap();
         assert!(bytes_equal(rebuilt.as_slice(), bytes));
         index += 1;
     }

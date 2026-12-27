@@ -9,7 +9,11 @@ rattle_library(
         "//crates/jsonrpc",
         "//crates/jwt",
         "//crates/rpc",
+        "//crates/rpcconnection",
         "//crates/sys",
+    ],
+    unproved_tests = [
+        "tests",
     ],
 )
 
@@ -17,4 +21,5 @@ rattle_test(
     name = "rpcserver_test",
     size = "small",
     crate = ":rpcserver",
+    proved = False,
 )

@@ -1,0 +1,508 @@
+#![dialect(Rust)]
+
+use beacon::hash::hash_bytes;
+use beaconstate::BeaconState;
+use beaconstate::bytes::address_at;
+use beaconstate::bytes::key_at;
+use beaconstate::bytes::root_at;
+use beaconstate::bytes::signature_at;
+use beaconstate::bytes::u64_at;
+use beaconstate::place::blob;
+use beaconstate::place::flags;
+use beaconstate::place::numbers;
+use beaconstate::place::records;
+use beaconstate::validators::ACTIVATION;
+use beaconstate::validators::EXIT;
+use beaconstate::validators::FAR;
+use beaconstate::validators::WITHDRAWABLE;
+
+use crate::access;
+use crate::access::FLAG_WEIGHTS;
+use crate::access::PROPOSER_WEIGHT;
+use crate::access::TIMELY_HEAD;
+use crate::access::TIMELY_TARGET;
+use crate::access::WEIGHT_DENOMINATOR;
+use crate::context::Context;
+use crate::math;
+use crate::refusal::Refusal;
+use crate::refusal::add;
+use crate::refusal::div;
+use crate::refusal::ensure;
+use crate::refusal::item;
+use crate::refusal::mul;
+use crate::refusal::refuse;
+use crate::refusal::sub;
+use crate::registry;
+use crate::signatures::Keys;
+use crate::signatures::Signatures;
+use crate::views;
+use crate::views::Body;
+use crate::views::field;
+
+pub struct AttestationData {
+    pub slot: u64,
+    pub index: u64,
+    pub beacon_block_root: [u8; 32],
+    pub source_epoch: u64,
+    pub source_root: [u8; 32],
+    pub target_epoch: u64,
+    pub target_root: [u8; 32],
+}
+
+pub fn attestation_data(bytes: &[u8]) -> AttestationData {
+    AttestationData {
+        slot: u64_at(bytes, 0),
+        index: u64_at(bytes, 8),
+        beacon_block_root: root_at(bytes, 16),
+        source_epoch: u64_at(bytes, 48),
+        source_root: root_at(bytes, 56),
+        target_epoch: u64_at(bytes, 88),
+        target_root: root_at(bytes, 96),
+    }
+}
+
+pub fn is_slashable_validator(state: &BeaconState, index: usize, epoch: u64) -> bool {
+    state.slashed().get(index) == Some(&0) && state.epoch_of(ACTIVATION, index) <= epoch && epoch < state.epoch_of(WITHDRAWABLE, index)
+}
+
+pub fn proposer_slashing(ctx: &mut Context, state: &mut BeaconState, slashing: &[u8], sets: &mut Signatures) -> Result<(), Refusal> {
+    ensure(slashing.len() == 416, "the proposer slashing is not well formed")?;
+    let (first, second) = match (slashing.get(..112), slashing.get(208..320)) {
+        (Some(first), Some(second)) => (first, second),
+        _ => return refuse("the proposer slashing is not well formed"),
+    };
+    ensure(u64_at(first, 0) == u64_at(second, 0), "the headers are of different slots")?;
+    ensure(u64_at(first, 8) == u64_at(second, 8), "the headers are of different proposers")?;
+    ensure(first != second, "the headers are the same")?;
+    let proposer = u64_at(first, 8);
+    ensure(proposer < state.validator_count() as u64, "no such validator")?;
+    let proposer = proposer as usize;
+    let preset = *ctx.preset();
+    ensure(is_slashable_validator(state, proposer, access::current_epoch(&preset, state)), "the proposer cannot be slashed")?;
+    let forms = state.forms().clone();
+    for (header, signed) in [(first, 112usize), (second, 320usize)] {
+        let domain = access::domain(state, &access::DOMAIN_BEACON_PROPOSER, access::epoch_at(&preset, u64_at(header, 0)));
+        let root = views::checked(&forms.schema, forms.header, header)?;
+        sets.validator(proposer, access::signing_root(&root, &domain), signature_at(slashing, signed));
+    }
+    registry::slash_validator(ctx, state, proposer)
+}
+
+fn is_slashable_attestation_data(first: &[u8], second: &[u8]) -> bool {
+    let one = attestation_data(first);
+    let two = attestation_data(second);
+    (first != second && one.target_epoch == two.target_epoch) || (one.source_epoch < two.source_epoch && two.target_epoch < one.target_epoch)
+}
+
+pub fn indexed_attestation(state: &BeaconState, attestation: &[u8], sets: &mut Signatures) -> Result<Vec<u32>, Refusal> {
+    let forms = state.forms().clone();
+    let parts = views::parts(&forms.schema, forms.indexed_attestation, attestation)?;
+    let listed = field(parts.as_slice(), 0)?;
+    ensure(!listed.is_empty() && listed.len() % 8 == 0, "the attestation has no attesters")?;
+    let count = state.validator_count() as u64;
+    let mut indices: Vec<u32> = Vec::with_capacity(listed.len() / 8);
+    let mut last: u64 = 0;
+    for (at, one) in listed.chunks_exact(8).enumerate() {
+        let index = u64_at(one, 0);
+        ensure(at == 0 || index > last, "the attesters are not sorted")?;
+        ensure(index < count, "no such validator")?;
+        indices.push(index as u32);
+        last = index;
+    }
+    let data = attestation_data(field(parts.as_slice(), 1)?);
+    let domain = access::domain(state, &access::DOMAIN_BEACON_ATTESTER, data.target_epoch);
+    let root = views::checked(&forms.schema, forms.attestation_data, field(parts.as_slice(), 1)?)?;
+    sets.push(Keys::Validators(indices.clone()), access::signing_root(&root, &domain), signature_at(field(parts.as_slice(), 2)?, 0));
+    Ok(indices)
+}
+
+pub fn attester_slashing(ctx: &mut Context, state: &mut BeaconState, slashing: &[u8], sets: &mut Signatures) -> Result<(), Refusal> {
+    let forms = state.forms().clone();
+    let both = views::parts(&forms.schema, forms.attester_slashing, slashing)?;
+    let first = views::parts(&forms.schema, forms.indexed_attestation, field(both.as_slice(), 0)?)?;
+    let second = views::parts(&forms.schema, forms.indexed_attestation, field(both.as_slice(), 1)?)?;
+    ensure(is_slashable_attestation_data(field(first.as_slice(), 1)?, field(second.as_slice(), 1)?), "the attestations do not contradict")?;
+    let one = indexed_attestation(state, field(both.as_slice(), 0)?, sets)?;
+    let two = indexed_attestation(state, field(both.as_slice(), 1)?, sets)?;
+    let epoch = access::current_epoch(ctx.preset(), state);
+    let mut slashed_any = false;
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    while let (Some(own), Some(other)) = (one.get(left), two.get(right)) {
+        if *own < *other {
+            left = left.saturating_add(1);
+        } else if *own > *other {
+            right = right.saturating_add(1);
+        } else {
+            let index = *own as usize;
+            ctx.note_equivocator(*own);
+            if is_slashable_validator(state, index, epoch) {
+                registry::slash_validator(ctx, state, index)?;
+                slashed_any = true;
+            }
+            left = left.saturating_add(1);
+            right = right.saturating_add(1);
+        }
+    }
+    ensure(slashed_any, "nobody was slashed")
+}
+
+pub fn participation_flags(ctx: &Context, state: &BeaconState, data: &AttestationData, delay: u64, payload_matches: bool) -> Result<[bool; 3], Refusal> {
+    let preset = ctx.preset();
+    let justified = access::checkpoint(state, if data.target_epoch == access::current_epoch(preset, state) { blob::CURRENT_JUSTIFIED } else { blob::PREVIOUS_JUSTIFIED });
+    let matching_source = data.source_epoch == justified.epoch && data.source_root == justified.root;
+    let matching_target = matching_source && data.target_root == access::block_root(preset, state, data.target_epoch)?;
+    let head_matches = data.beacon_block_root == access::block_root_at_slot(preset, state, data.slot)?;
+    ensure(matching_source, "the attestation has the wrong source")?;
+    let matching_head = matching_target && head_matches && payload_matches;
+    Ok([
+        delay <= math::integer_squareroot(preset.slots_per_epoch),
+        matching_target,
+        matching_head && delay == preset.min_attestation_inclusion_delay,
+    ])
+}
+
+const SLASHED_MARK: u8 = 0x80;
+
+pub fn attestation(ctx: &mut Context, state: &mut BeaconState, attestation: &[u8], parent_slot: u64, sets: &mut Signatures) -> Result<(), Refusal> {
+    let forms = state.forms().clone();
+    let gloas = forms.fork.is_gloas();
+    let preset = *ctx.preset();
+    let parts = views::parts(&forms.schema, forms.attestation, attestation)?;
+    let bits = field(parts.as_slice(), 0)?;
+    let about = field(parts.as_slice(), 1)?;
+    let chosen = field(parts.as_slice(), 3)?;
+    let data = attestation_data(about);
+    let current = access::current_epoch(&preset, state);
+    let previous = access::previous_epoch(&preset, state);
+    ensure(data.target_epoch == previous || data.target_epoch == current, "the attestation is of another epoch")?;
+    ensure(data.target_epoch == access::epoch_at(&preset, data.slot), "the attestation target is not of its slot")?;
+    ensure(add(data.slot, preset.min_attestation_inclusion_delay)? <= access::slot(state), "the attestation is too new")?;
+    ensure(data.index < if gloas { 2 } else { 1 }, "the attestation has a committee index")?;
+    let shuffling = ctx.shuffling(state, data.target_epoch)?;
+    let bit_count = views::bitlist_len(bits);
+    let mut attesters: Vec<u32> = Vec::new();
+    let mut offset: usize = 0;
+    let mut committee_index: u64 = 0;
+    while committee_index < preset.max_committees_per_slot {
+        if views::bit(chosen, committee_index as usize) {
+            let committee = shuffling.committee(&preset, data.slot, committee_index)?;
+            let end = offset.saturating_add(committee.len());
+            ensure(end <= bit_count, "the attestation has too few bits")?;
+            let before = attesters.len();
+            for (at, member) in committee.iter().enumerate() {
+                if views::bit(bits, offset.wrapping_add(at)) {
+                    attesters.push(*member);
+                }
+            }
+            ensure(attesters.len() > before, "a committee has no attester")?;
+            offset = end;
+        }
+        committee_index += 1;
+    }
+    ensure(bit_count == offset, "the attestation has too many bits")?;
+    let delay = sub(access::slot(state), data.slot)?;
+    let same_slot = gloas && crate::gloas::is_attestation_same_slot(ctx, state, &data)?;
+    let payload_matches = !gloas || crate::gloas::payload_matches(ctx, state, &data, same_slot, parent_slot)?;
+    let wanted = participation_flags(ctx, state, &data, delay, payload_matches)?;
+    let payment = crate::gloas::payment_place(ctx, state, &data);
+    let weighs = same_slot && crate::gloas::payment_amount(state, payment)? > 0;
+    let mut weight: u64 = 0;
+    ensure(!attesters.is_empty(), "the attestation has no attesters")?;
+    if sets.wanted {
+        let domain = access::domain(state, &access::DOMAIN_BEACON_ATTESTER, data.target_epoch);
+        let root = views::checked(&forms.schema, forms.attestation_data, about)?;
+        sets.push(Keys::Validators(attesters.clone()), access::signing_root(&root, &domain), signature_at(field(parts.as_slice(), 2)?, 0));
+    }
+    let which = if data.target_epoch == current { flags::CURRENT_PARTICIPATION } else { flags::PREVIOUS_PARTICIPATION };
+    let per_increment = ctx.base_reward_per_increment(state)?;
+    let mut mask: u8 = 0;
+    for (flag, wanted) in wanted.iter().enumerate() {
+        if *wanted {
+            mask |= 1u8.wrapping_shl(flag as u32);
+        }
+    }
+    let mut changed: Vec<u32> = Vec::with_capacity(attesters.len());
+    let mut fresh: Vec<u8> = Vec::with_capacity(attesters.len());
+    let mut gains: Vec<u8> = Vec::with_capacity(attesters.len());
+    {
+        let held = state.flags(which);
+        for attester in attesters.iter() {
+            let own = item(held, *attester as usize)?;
+            if own | mask != own {
+                changed.push(*attester);
+                fresh.push(own | mask);
+                gains.push(mask & !own);
+            }
+        }
+    }
+    let mut balances: Vec<u64> = Vec::with_capacity(changed.len());
+    {
+        let effective = state.effective_balances();
+        for index in changed.iter() {
+            balances.push(item(effective, *index as usize)?);
+        }
+    }
+    if access::has_flag(mask, TIMELY_TARGET) {
+        let slashed = state.slashed();
+        for (gain, index) in gains.iter_mut().zip(changed.iter()) {
+            if item(slashed, *index as usize)? != 0 {
+                *gain |= SLASHED_MARK;
+            }
+        }
+    }
+    let mut numerator: u64 = 0;
+    let mut gained: u64 = 0;
+    for ((effective, new), kept) in balances.iter().zip(gains.iter()).zip(fresh.iter()) {
+        let effective = *effective;
+        let new = *new;
+        let base = mul(div(effective, preset.effective_balance_increment)?, per_increment)?;
+        for (flag, share) in FLAG_WEIGHTS.iter().enumerate() {
+            if access::has_flag(new, flag as u8) {
+                numerator = add(numerator, mul(base, *share)?)?;
+            }
+        }
+        if access::has_flag(new, TIMELY_TARGET) && new & SLASHED_MARK == 0 {
+            gained = add(gained, effective)?;
+        }
+        if weighs && *kept == new & 7 {
+            weight = add(weight, effective)?;
+        }
+    }
+    ensure(state.set_flags(which, changed.as_slice(), fresh.as_slice()), "an attester is not a validator")?;
+    if weight > 0 {
+        crate::gloas::add_payment_weight(state, payment, weight)?;
+    }
+    crate::epoch::target_gained(state, data.target_epoch == current, gained)?;
+    let denominator = (WEIGHT_DENOMINATOR - PROPOSER_WEIGHT) * WEIGHT_DENOMINATOR / PROPOSER_WEIGHT;
+    let proposer = ctx.proposer_index(state)?;
+    access::increase_balance(state, proposer, numerator / denominator)?;
+    ctx.note_attestation(about, attesters);
+    Ok(())
+}
+
+pub fn voluntary_exit(ctx: &mut Context, state: &mut BeaconState, exit: &[u8], sets: &mut Signatures) -> Result<(), Refusal> {
+    ensure(exit.len() == 112, "the exit is not well formed")?;
+    let preset = *ctx.preset();
+    let epoch = u64_at(exit, 0);
+    let index = u64_at(exit, 8);
+    ensure(index < state.validator_count() as u64, "no such validator")?;
+    let index = index as usize;
+    let current = access::current_epoch(&preset, state);
+    ensure(access::is_active(state, index, current), "the validator is not active")?;
+    ensure(state.epoch_of(EXIT, index) == FAR, "the validator has left already")?;
+    ensure(current >= epoch, "the exit is not valid yet")?;
+    ensure(current >= add(state.epoch_of(ACTIVATION, index), ctx.config.shard_committee_period)?, "the validator is too new to leave")?;
+    ensure(registry::pending_balance_to_withdraw(state, index)? == 0, "the validator has pending withdrawals")?;
+    let forms = state.forms().clone();
+    let domain = access::compute_domain(&access::DOMAIN_VOLUNTARY_EXIT, &ctx.config.capella_fork_version, &access::genesis_validators_root(state));
+    let root = views::checked(&forms.schema, forms.voluntary_exit, exit.get(..16).unwrap_or(&[]))?;
+    sets.validator(index, access::signing_root(&root, &domain), signature_at(exit, 16));
+    registry::initiate_validator_exit(ctx, state, index)
+}
+
+pub fn bls_to_execution_change(ctx: &Context, state: &mut BeaconState, change: &[u8], sets: &mut Signatures) -> Result<(), Refusal> {
+    ensure(change.len() == 172, "the address change is not well formed")?;
+    let index = u64_at(change, 0);
+    ensure(index < state.validator_count() as u64, "no such validator")?;
+    let index = index as usize;
+    let from = key_at(change, 8);
+    let held = item(state.credentials(), index)?;
+    ensure(held[0] == access::BLS_PREFIX, "the validator has an address already")?;
+    ensure(held[1..] == hash_bytes(from.as_slice())[1..], "the address change is of another key")?;
+    let forms = state.forms().clone();
+    let domain = access::compute_domain(&access::DOMAIN_BLS_TO_EXECUTION_CHANGE, &ctx.config.genesis_fork_version, &access::genesis_validators_root(state));
+    let root = views::checked(&forms.schema, forms.bls_change, change.get(..76).unwrap_or(&[]))?;
+    sets.push(Keys::Raw(from), access::signing_root(&root, &domain), signature_at(change, 76));
+    let mut fresh = [0u8; 32];
+    fresh[0] = access::ETH1_PREFIX;
+    fresh[12..].copy_from_slice(&address_at(change, 56));
+    state.set_credentials(index, fresh);
+    Ok(())
+}
+
+pub fn deposit_request(ctx: &Context, state: &mut BeaconState, request: &[u8]) -> Result<(), Refusal> {
+    ensure(request.len() == 192, "the deposit request is not well formed")?;
+    let record = registry::pending_deposit(&key_at(request, 0), &root_at(request, 48), u64_at(request, 80), &signature_at(request, 88), access::slot(state));
+    registry::push_pending_deposit(state, &record, ctx.preset().pending_deposits_limit)
+}
+
+pub fn withdrawal_request(ctx: &mut Context, state: &mut BeaconState, request: &[u8]) -> Result<(), Refusal> {
+    ensure(request.len() == 76, "the withdrawal request is not well formed")?;
+    let preset = *ctx.preset();
+    let amount = u64_at(request, 68);
+    let full = amount == 0;
+    let pending = state.record_count(records::PENDING_PARTIAL_WITHDRAWALS) as u64;
+    if pending == preset.pending_partial_withdrawals_limit && !full {
+        return Ok(());
+    }
+    let index = match state.find_validator(&key_at(request, 20)) {
+        Some(index) => index,
+        None => return Ok(()),
+    };
+    let credentials = item(state.credentials(), index)?;
+    if !(access::has_execution_credential(&credentials) && &credentials[12..] == address_at(request, 0).as_slice()) {
+        return Ok(());
+    }
+    let current = access::current_epoch(&preset, state);
+    if !access::is_active(state, index, current) || state.epoch_of(EXIT, index) != FAR {
+        return Ok(());
+    }
+    if current < add(state.epoch_of(ACTIVATION, index), ctx.config.shard_committee_period)? {
+        return Ok(());
+    }
+    let waiting = registry::pending_balance_to_withdraw(state, index)?;
+    if full {
+        if waiting == 0 {
+            registry::initiate_validator_exit(ctx, state, index)?;
+        }
+        return Ok(());
+    }
+    let least = preset.min_activation_balance;
+    let balance = item(state.numbers(numbers::BALANCES), index)?;
+    let enough = item(state.effective_balances(), index)? >= least;
+    let owed = add(least, waiting)?;
+    let excess = balance > owed;
+    if access::has_compounding_credential(&credentials) && enough && excess {
+        let room = balance.saturating_sub(owed);
+        let taken = if room < amount { room } else { amount };
+        let exit = registry::compute_exit_epoch_and_update_churn(ctx, state, taken)?;
+        let withdrawable = add(exit, ctx.config.min_validator_withdrawability_delay)?;
+        let mut record = [0u8; 24];
+        record[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        record[8..16].copy_from_slice(&taken.to_le_bytes());
+        record[16..].copy_from_slice(&withdrawable.to_le_bytes());
+        ensure(pending < preset.pending_partial_withdrawals_limit, "the pending withdrawals are full")?;
+        ensure(state.push_record(records::PENDING_PARTIAL_WITHDRAWALS, record.as_slice()), "the pending withdrawals are full")?;
+    }
+    Ok(())
+}
+
+fn switches_to_compounding(ctx: &Context, state: &mut BeaconState, request: &[u8]) -> Option<usize> {
+    let source = key_at(request, 20);
+    if source != key_at(request, 68) {
+        return None;
+    }
+    let index = state.find_validator(&source)?;
+    let credentials = *state.credentials().get(index)?;
+    if &credentials[12..] != address_at(request, 0).as_slice() || !access::has_eth1_credential(&credentials) {
+        return None;
+    }
+    let current = access::current_epoch(ctx.preset(), state);
+    if !access::is_active(state, index, current) || state.epoch_of(EXIT, index) != FAR {
+        return None;
+    }
+    Some(index)
+}
+
+pub fn consolidation_request(ctx: &mut Context, state: &mut BeaconState, request: &[u8]) -> Result<(), Refusal> {
+    ensure(request.len() == 116, "the consolidation request is not well formed")?;
+    let preset = *ctx.preset();
+    if let Some(index) = switches_to_compounding(ctx, state, request) {
+        return registry::switch_to_compounding_validator(ctx, state, index);
+    }
+    let source_key = key_at(request, 20);
+    let target_key = key_at(request, 68);
+    if source_key == target_key {
+        return Ok(());
+    }
+    let pending = state.record_count(records::PENDING_CONSOLIDATIONS) as u64;
+    if pending == preset.pending_consolidations_limit {
+        return Ok(());
+    }
+    if registry::consolidation_churn_limit(ctx, state)? <= preset.min_activation_balance {
+        return Ok(());
+    }
+    let source = match state.find_validator(&source_key) {
+        Some(index) => index,
+        None => return Ok(()),
+    };
+    let target = match state.find_validator(&target_key) {
+        Some(index) => index,
+        None => return Ok(()),
+    };
+    let source_credentials = item(state.credentials(), source)?;
+    if !(access::has_execution_credential(&source_credentials) && &source_credentials[12..] == address_at(request, 0).as_slice()) {
+        return Ok(());
+    }
+    if !access::has_compounding_credential(&item(state.credentials(), target)?) {
+        return Ok(());
+    }
+    let current = access::current_epoch(&preset, state);
+    if !access::is_active(state, source, current) || !access::is_active(state, target, current) {
+        return Ok(());
+    }
+    if state.epoch_of(EXIT, source) != FAR || state.epoch_of(EXIT, target) != FAR {
+        return Ok(());
+    }
+    if current < add(state.epoch_of(ACTIVATION, source), ctx.config.shard_committee_period)? {
+        return Ok(());
+    }
+    if registry::pending_balance_to_withdraw(state, source)? > 0 {
+        return Ok(());
+    }
+    let exit = registry::compute_consolidation_epoch_and_update_churn(ctx, state, item(state.effective_balances(), source)?)?;
+    let withdrawable = add(exit, ctx.config.min_validator_withdrawability_delay)?;
+    state.set_epoch(EXIT, source, exit);
+    state.set_epoch(WITHDRAWABLE, source, withdrawable);
+    let mut record = [0u8; 16];
+    record[..8].copy_from_slice(&(source as u64).to_le_bytes());
+    record[8..].copy_from_slice(&(target as u64).to_le_bytes());
+    ensure(state.push_record(records::PENDING_CONSOLIDATIONS, record.as_slice()), "the pending consolidations are full")
+}
+
+pub fn process_operations(ctx: &mut Context, state: &mut BeaconState, body: &Body, parent_slot: u64, sets: &mut Signatures) -> Result<(), Refusal>
+    panics_only_if { specs.Unmarked }
+{
+    let forms = state.forms().clone();
+    let schema = &forms.schema;
+    let kinds = views::fields_of(schema, forms.body);
+    let gloas = forms.fork.is_gloas();
+    ensure(views::body_part(body, views::BODY_DEPOSITS)?.is_empty(), "the block has deposits")?;
+    let list = |at: usize| match kinds.get(at) {
+        Some(kind) => views::items(schema, *kind, views::body_part(body, at)?),
+        None => refuse("the block body lacks a field"),
+    };
+    for slashing in list(views::BODY_PROPOSER_SLASHINGS)? {
+        proposer_slashing(ctx, state, slashing, sets)?;
+    }
+    for slashing in list(views::BODY_ATTESTER_SLASHINGS)? {
+        attester_slashing(ctx, state, slashing, sets)?;
+    }
+    for item in list(views::BODY_ATTESTATIONS)? {
+        attestation(ctx, state, item, parent_slot, sets)?;
+    }
+    for exit in list(views::BODY_EXITS)? {
+        voluntary_exit(ctx, state, exit, sets)?;
+    }
+    for change in list(if gloas { views::GLOAS_BODY_BLS_CHANGES } else { views::FULU_BODY_BLS_CHANGES })? {
+        bls_to_execution_change(ctx, state, change, sets)?;
+    }
+    if gloas {
+        return crate::gloas::payload_attestations(ctx, state, body, sets);
+    }
+    let requests = views::body_part(body, views::FULU_BODY_REQUESTS)?;
+    execution_requests(ctx, state, requests, sets)
+}
+
+pub fn execution_requests(ctx: &mut Context, state: &mut BeaconState, requests: &[u8], sets: &mut Signatures) -> Result<(), Refusal>
+    panics_only_if { specs.Unmarked }
+{
+    let forms = state.forms().clone();
+    let schema = &forms.schema;
+    let kinds = views::fields_of(schema, forms.requests);
+    let parts = views::parts(schema, forms.requests, requests)?;
+    for request in views::items(schema, item(kinds.as_slice(), 0)?, field(parts.as_slice(), 0)?)? {
+        deposit_request(ctx, state, request)?;
+    }
+    for request in views::items(schema, item(kinds.as_slice(), 1)?, field(parts.as_slice(), 1)?)? {
+        withdrawal_request(ctx, state, request)?;
+    }
+    for request in views::items(schema, item(kinds.as_slice(), 2)?, field(parts.as_slice(), 2)?)? {
+        consolidation_request(ctx, state, request)?;
+    }
+    if forms.fork.is_gloas() {
+        crate::gloas::builder_requests(ctx, state, parts.as_slice())?;
+    }
+    Ok(())
+}

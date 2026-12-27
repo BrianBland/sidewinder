@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.enr.crate.given use base64url-encode-given, base64url-decode-given, content_for-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub base64url-encode {𝓁} : base64url-encode-given {𝓁, _}
+base64url-encode = record {
+  loop-input = λ now. now.at ≤ length now.input.now;
+}
+
+abbrev pub base64url-decode {𝓁} : base64url-decode-given {𝓁, _}
+base64url-decode = record {
+  loop-whole = λ now. now.at ≤ now.whole;
+}
+
+abbrev pub content_for {𝓁} : content_for-given {𝓁, _}
+content_for = record {
+  loop-index = λ now. (length now.order ≡ now.index) × (now.index ≤ now.total);
+  loop-sorted = λ now. length now.order ≡ now.total;
+  loop-slot = λ now. (length now.order ≡ now.total) × (now.slot < now.total);
+  loop-position = λ now. length now.order ≡ now.total;
+}

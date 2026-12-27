@@ -1,0 +1,280 @@
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use beaconchain::walker::Walker;
+use beaconchain::Root;
+use statetransition::Checks;
+
+use crate::beacon_door::{Client, Reply};
+use crate::beacon_routes::{refusal, Api, Found};
+use crate::beacon_states::Kept;
+use crate::beacon_view::Picture;
+
+pub const MOST_BLOCKS: usize = if cfg!(test) { 16 } else { 512 };
+const MOST_SLOTS: u64 = 2 * MOST_BLOCKS as u64;
+const MOST_TIME: Duration = Duration::from_secs(30);
+const LOOK: Duration = Duration::from_millis(250);
+const THREADS: usize = 2;
+const CHECKS: Checks = Checks { signatures: false, state_root: true, execution_valid: true };
+
+pub struct Built {
+    pub slot: u64,
+    pub root: Root,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Bench {
+    busy: bool,
+    last: Option<Arc<Built>>,
+}
+
+#[derive(Default)]
+pub struct Replays {
+    bench: Mutex<Bench>,
+    free: Condvar,
+}
+
+struct Turn<'a>(&'a Replays);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut bench) = self.0.bench.lock() {
+            bench.busy = false;
+        }
+        self.0.free.notify_one();
+    }
+}
+
+impl Replays {
+    fn last(&self, slot: u64, root: &Root) -> Option<Arc<Built>> {
+        let bench = self.bench.lock().ok()?;
+        bench.last.as_ref().filter(|built| built.slot == slot && built.root == *root).cloned()
+    }
+
+    fn turn(&self, until: Instant, client: &Client) -> Option<Turn<'_>> {
+        let mut bench = self.bench.lock().ok()?;
+        while bench.busy {
+            let left = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+            if client.gone() {
+                return None;
+            }
+            bench = self.free.wait_timeout(bench, left.min(LOOK)).ok()?.0;
+        }
+        bench.busy = true;
+        Some(Turn(self))
+    }
+
+    fn keep(&self, built: Option<&Arc<Built>>) {
+        if let Ok(mut bench) = self.bench.lock() {
+            bench.last = built.cloned();
+        }
+    }
+}
+
+fn kept_slots(folder: &str, below: u64) -> Vec<u64> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let named = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_prefix("state-")?.strip_suffix(".state")?.parse::<u64>().ok());
+    let mut slots: Vec<u64> = named.filter(|slot| *slot < below && below - *slot <= MOST_SLOTS).collect();
+    slots.sort_unstable();
+    slots
+}
+
+impl Api {
+    fn way_to(&self, picture: &Picture, slot: u64) -> Option<(Kept, Vec<Found>)> {
+        for from in kept_slots(&self.hub.folder, slot).into_iter().rev() {
+            let Some(kept) = Kept::open(&self.hub.folder, from) else { continue };
+            let there = self.at_slot(picture, from);
+            if there.is_some_and(|found| found.root != kept.root) {
+                continue;
+            }
+            let blocks: Vec<Found> = (from + 1..=slot).filter_map(|at| self.at_slot(picture, at)).collect();
+            if blocks.len() > MOST_BLOCKS || (blocks.is_empty() && there.is_none() && from > picture.final_slot()) {
+                return None;
+            }
+            return Some((kept, blocks));
+        }
+        None
+    }
+
+    fn replay(&self, base: &Kept, blocks: &[Found], slot: u64, until: Instant, client: &Client) -> Result<Vec<u8>, Reply> {
+        let broken = |what: &str| refusal(500, &format!("beacon state at slot {slot}: {what}"));
+        let anchor = {
+            let bytes = base.all().ok_or_else(|| broken("a kept state could not be read"))?;
+            beaconchain::anchor::read(&self.hub.network, &bytes, THREADS).map_err(|_| broken("a kept state could not be read"))?
+        };
+        let mut seed = [0u8; 32];
+        let _ = sys::file::fill_random(&mut seed);
+        let mut walker = Walker::new(anchor, &self.hub.config, &seed);
+        for found in blocks {
+            if Instant::now() >= until {
+                return Err(refusal(503, &format!("beacon state at slot {slot}: {} stored blocks after the kept state of slot {} took too long", blocks.len(), base.slot)));
+            }
+            if client.gone() {
+                return Err(refusal(503, "the client left"));
+            }
+            let held = self.held(found)?;
+            if let Err(why) = walker.apply(&found.root, &held.ssz, &CHECKS) {
+                return Err(broken(&format!("the stored block of slot {} does not follow the kept state of slot {}: {}", found.slot, base.slot, why.reason)));
+            }
+            walker.settle(&found.root);
+        }
+        if let Err(why) = walker.go_ahead(slot) {
+            return Err(broken(&format!("the slots after the last block: {}", why.reason)));
+        }
+        Ok(walker.state().encode())
+    }
+
+    pub fn built(&self, picture: &Picture, slot: u64, client: &Client) -> Result<Arc<Built>, Reply> {
+        let none = || refusal(404, &format!("beacon state at slot {slot}: this node keeps the state of the head and a finalized one now and then, and builds another from at most {MOST_BLOCKS} stored blocks after a kept one"));
+        let (base, blocks) = self.way_to(picture, slot).ok_or_else(none)?;
+        let root = blocks.last().map_or(base.root, |found| found.root);
+        if let Some(built) = self.replays.last(slot, &root) {
+            return Ok(built);
+        }
+        let until = Instant::now() + MOST_TIME;
+        let busy = || refusal(503, &format!("beacon state at slot {slot}: another state is being built from stored blocks"));
+        let _turn = self.replays.turn(until, client).ok_or_else(busy)?;
+        if let Some(built) = self.replays.last(slot, &root) {
+            return Ok(built);
+        }
+        self.replays.keep(None);
+        let started = Instant::now();
+        let bytes = self.replay(&base, &blocks, slot, until, client)?;
+        say!("I\tapi-state\tslot={slot}\tfrom={}\tblocks={}\tbytes={}\tms={}", base.slot, blocks.len(), bytes.len(), started.elapsed().as_millis());
+        let built = Arc::new(Built { slot, root, bytes: Arc::new(bytes) });
+        self.replays.keep(Some(&built));
+        Ok(built)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use beaconmaker::{Maker, Setup, Who};
+
+    use super::*;
+    use crate::beacon_chain::Event;
+    use crate::beacon_full::{Full, Wish};
+    use crate::run::hex;
+
+    const OCTETS: &str = "application/octet-stream";
+    const JSON: &str = "application/json";
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("its address").port()
+    }
+
+    fn ask(port: u16, target: &str, accept: &str) -> Option<(u16, Vec<u8>)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nConnection: close\r\n\r\n").ok()?;
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).ok()?;
+        let end = data.windows(4).position(|window| window == b"\r\n\r\n")?;
+        let status = std::str::from_utf8(data.get(9..12)?).ok()?.parse().ok()?;
+        Some((status, data.split_off(end + 4)))
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let ours = TcpStream::connect(listener.local_addr().expect("its address")).expect("a connection");
+        (ours, listener.accept().expect("the other end").0)
+    }
+
+    #[test]
+    fn a_state_between_the_kept_ones_is_the_one_the_chain_had_and_the_limit_of_blocks_holds() {
+        const LAST: u64 = 24;
+        const EMPTY: u64 = 13;
+        let mut setup = Setup::minimal(64);
+        setup.slot_ms = 1_000;
+        setup.genesis_time = crate::beacon_chain::unix_ms() / 1_000 - LAST - 4;
+        let mut maker = Maker::new(&setup).expect("a maker");
+        let network = maker.network.clone();
+        let mut roots = vec![maker.genesis_root()];
+        for slot in 1..=LAST {
+            let before = *roots.last().expect("a root");
+            roots.push(if slot == EMPTY { before } else { maker.extend(&before, slot, &Who::All).expect("a block") });
+        }
+        let base = format!("{}/sw-beacon-replay-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("a folder");
+        let state = format!("{base}/genesis.ssz");
+        std::fs::write(&state, maker.genesis()).expect("a file");
+        let port = free_port();
+        let wish = Wish { network, name: "replay", chain_id: 77, folder: format!("{base}/node"), sources: vec![state], blocks_from: String::new(), port: free_port(), peers: 0, api: Some(([127, 0, 0, 1], port)), statics: Vec::new() };
+        let full = Full::start(wish, None).expect("a whole client");
+        let vouched = beacon::follow::Confirmed { hash: [0; 32], slot: 0, beacon_root: roots[0], signers: 0 };
+        full.hear(&crate::consensus::Sight::Head(lightclient::HeadEvent::Finalized(vouched)));
+        for slot in (1..=LAST).filter(|slot| *slot != EMPTY) {
+            full.events.send(Event::Block(maker.signed(&roots[slot as usize]).to_vec())).expect("the client listens");
+        }
+        let started = Instant::now();
+        loop {
+            let told = ask(port, &format!("/eth/v1/beacon/blocks/{LAST}/root"), JSON);
+            if told.as_ref().is_some_and(|(status, _)| *status == 200) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "the client has no block of slot {LAST}: {:?}", told.map(|(status, body)| (status, String::from_utf8_lossy(&body).into_owned())));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let state_of = |slot: u64| ask(port, &format!("/eth/v2/debug/beacon/states/{slot}"), OCTETS).expect("an answer");
+        for slot in [12, EMPTY, 17, 1, 0] {
+            let (status, bytes) = state_of(slot);
+            assert_eq!(status, 200, "slot {slot}: {}", String::from_utf8_lossy(&bytes));
+            assert!(bytes == maker.state_bytes(&roots[slot as usize], slot).expect("the state the chain had"), "slot {slot}");
+        }
+        let block = maker.signed(&roots[17]).to_vec();
+        let claimed = format!("\"0x{}\"", hex(&block[100 + 48..100 + 80]));
+        let (status, told) = ask(port, "/eth/v1/beacon/states/17/root", JSON).expect("an answer");
+        assert!(status == 200 && String::from_utf8_lossy(&told).contains(&claimed), "{}", String::from_utf8_lossy(&told));
+        let (status, told) = ask(port, &format!("/eth/v1/beacon/states/{}/finality_checkpoints", claimed.trim_matches('"')), JSON).expect("an answer");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&told));
+        let (status, told) = state_of(18);
+        assert!(status == 404 && String::from_utf8_lossy(&told).contains("at most 16 stored blocks"), "{status} {}", String::from_utf8_lossy(&told));
+        assert_eq!(state_of(LAST + 40).0, 404);
+        full.stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_replay_at_a_time_and_who_waits_gives_up_at_its_time_or_when_its_client_left() {
+        let replays = Replays::default();
+        let soon = |ms: u64| Instant::now() + Duration::from_millis(ms);
+        let first = replays.turn(soon(10), &Client::none()).expect("nobody else is at work");
+        let started = Instant::now();
+        assert!(replays.turn(soon(120), &Client::none()).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(120) && started.elapsed() < Duration::from_secs(5));
+        let (ours, theirs) = pair();
+        assert!(!Client::of(&theirs).gone());
+        drop(ours);
+        let started = Instant::now();
+        assert!(replays.turn(soon(20_000), &Client::of(&theirs)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let built = Arc::new(Built { slot: 7, root: [1; 32], bytes: Arc::new(vec![1, 2, 3]) });
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| replays.turn(soon(20_000), &Client::none()).is_some_and(|_turn| replays.last(7, &[1; 32]).is_some()));
+            std::thread::sleep(Duration::from_millis(50));
+            replays.keep(Some(&built));
+            drop(first);
+            assert!(waiting.join().expect("the one who waited"), "the turn passes on, and what was built before it is there");
+        });
+        assert!(replays.last(7, &[2; 32]).is_none() && replays.last(8, &[1; 32]).is_none());
+        assert!(replays.turn(soon(10), &Client::none()).is_some());
+    }
+
+    #[test]
+    fn a_client_that_is_silent_or_has_sent_more_is_still_there() {
+        let (mut ours, theirs) = pair();
+        assert!(!Client::of(&theirs).gone());
+        ours.write_all(b"GET").expect("a write");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!Client::of(&theirs).gone());
+        drop(ours);
+        assert!(!Client::of(&theirs).gone(), "what it sent before it left is still to be read");
+        let mut read = [0u8; 3];
+        (&theirs).read_exact(&mut read).expect("the bytes");
+        assert!(Client::of(&theirs).gone());
+    }
+}

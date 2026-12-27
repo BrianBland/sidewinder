@@ -53,7 +53,7 @@ fn post(target: &mut Vec<u8>, method: &[u8], id: u64, authorization: Option<&[u8
 fn pump(server: &mut Server, handler: &mut Fixed, rounds: usize) {
     let mut round: usize = 0;
     while round < rounds {
-        server.poll_once(handler, 20).unwrap();
+        server.poll_desk(&mut rpc::Direct { handler: handler }, 20).unwrap();
         round += 1;
     }
 }
@@ -396,7 +396,7 @@ fn requests_queued_behind_an_answer_are_worked_on_in_the_same_poll() {
 fn poll_for<H: Handler>(server: &mut Server, handler: &mut H, millis: u64) {
     let until = sys::time::monotonic_nanos() + millis * 1_000_000;
     while sys::time::monotonic_nanos() < until {
-        server.poll_once(handler, 5).unwrap();
+        server.poll_desk(&mut rpc::Direct { handler: handler }, 5).unwrap();
     }
 }
 
@@ -476,7 +476,7 @@ fn the_largest_holder_is_closed_when_memory_runs_out() {
             if let Ok(count) = sys::net::send(client, &partial[sent..], 0) {
                 sent += count;
             }
-            server.poll_once(&mut handler, 1).unwrap();
+            server.poll_desk(&mut rpc::Direct { handler: &mut handler }, 1).unwrap();
         }
     }
     poll_for(&mut server, &mut handler, 20);
@@ -549,7 +549,7 @@ fn unfinished_requests_together_hold_no_more_than_one_large_one() {
                     }
                 }
             }
-            server.poll_once(&mut handler, 0).unwrap();
+            server.poll_desk(&mut rpc::Direct { handler: &mut handler }, 0).unwrap();
         }
         index += 1;
     }
@@ -1099,5 +1099,26 @@ fn quiet_subscribed_ws_gets_pinged_and_unanswered_or_unsubscribed_closes() {
     let _ = sys::file::close(alive_sub);
     let _ = sys::file::close(dead_sub);
     let _ = sys::file::close(unsub);
+    server.shutdown();
+}
+
+#[test]
+fn an_unknown_endpoint_and_limits_at_the_top_of_the_range_are_no_trouble() {
+    let mut server = Server::new(0);
+    assert!(!server.set_patience(0, 200));
+    assert!(server.port(0).is_none());
+    assert!(server.poll_desk(&mut rpc::Direct { handler: &mut Fixed { calls: 0 } }, 0).unwrap() == 0);
+    let mut limits = http::DEFAULT_LIMITS;
+    limits.max_head_bytes = usize::MAX;
+    limits.max_body_bytes = usize::MAX;
+    let endpoint = server.listen([127, 0, 0, 1], 0, Policy::public(limits)).unwrap();
+    assert!(endpoint == 0 && server.set_patience(endpoint, u64::MAX) && !server.set_patience(1, 200));
+    let port = server.port(endpoint).unwrap();
+    let mut handler = Fixed { calls: 0 };
+    let client = connect(port);
+    assert!(answered(&mut server, &mut handler, client));
+    assert!(answered(&mut server, &mut handler, client));
+    assert!(server.connection_count() == 1 && handler.calls == 2);
+    let _ = sys::file::close(client);
     server.shutdown();
 }

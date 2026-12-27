@@ -39,7 +39,7 @@ pub fn blocks_topic(chain_id: u64, version: u8, out: &mut Vec<u8>) {
     let mut digits = [0u8; 20];
     let mut count = 0;
     let mut rest = chain_id;
-    loop {
+    while count < 20 {
         digits[count] = b'0' + (rest % 10) as u8;
         count += 1;
         rest /= 10;

@@ -4,6 +4,9 @@ use crate::Kind;
 use crate::Reader;
 use crate::Settings;
 use crate::Store;
+use crate::entry::Entry;
+use crate::entry::MOST_BYTES;
+use crate::entry::Mark;
 use crate::snapshot;
 use ledger::Error;
 use ledger::file::named;
@@ -304,4 +307,15 @@ fn a_snapshot_comes_back_whole_or_not_at_all() {
     assert!(snapshot::read(&prefix, 1, 99).expect("read").bytes.is_empty());
     snapshot::remove(&prefix, 99);
     assert!(matches!(snapshot::read(&prefix, 1, 99), Err(Error::Gone)));
+}
+
+#[test]
+fn an_index_row_that_claims_more_bytes_than_a_piece_may_have_is_not_read() {
+    let mut entry = Entry { slot: 7, root: [3u8; 32], at: 40, len: MOST_BYTES as u32, mark: Mark::Kept(Kind::Block), sum: 9 };
+    assert_eq!(Entry::read(&entry.write(5), 5), Some(entry));
+    assert_eq!(Entry::read(&entry.write(5), 6), None);
+    entry.len += 1;
+    assert_eq!(Entry::read(&entry.write(5), 5), None);
+    entry.len = u32::MAX;
+    assert_eq!(Entry::read(&entry.write(5), 5), None);
 }

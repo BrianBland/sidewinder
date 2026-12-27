@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rpcconnection",
+    deps = [
+        "@rattle//library/std",
+        "//crates/http",
+        "//crates/jwt",
+    ],
+    unproved_tests = [
+        "tests",
+        "vectors",
+    ],
+)
+
+rattle_test(
+    name = "rpcconnection_test",
+    size = "small",
+    crate = ":rpcconnection",
+    proved = False,
+)

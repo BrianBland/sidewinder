@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ethwire.crate.given use
+    message-encode_response-given,
+    message-encode_hash_request-given,
+    message-encode_transactions-given,
+    message-encode_new_block_hashes-given,
+    message-encode_new_pooled_transaction_hashes-given,
+    message-encode_get_receipts70-given,
+    message-encode_receipts70-given,
+    message-encode_get_cells-given,
+    message-encode_cells-given,
+    message-put_log-given,
+    message-encode_receipts69-given,
+    message-impl-Receipt-a-trailing_u64-given
+from RattleGenerated.Prelude use length, ◌≤◌
+
+abbrev pub message-encode_response {𝓁} : message-encode_response-given {𝓁, _}
+message-encode_response = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_hash_request {𝓁} : message-encode_hash_request-given {𝓁, _}
+message-encode_hash_request = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_transactions {𝓁} : message-encode_transactions-given {𝓁, _}
+message-encode_transactions = record {
+  loop-index = λ now. now.marker ≤ length now.out.old
+}
+
+abbrev pub message-encode_new_block_hashes {𝓁} : message-encode_new_block_hashes-given {𝓁, _}
+message-encode_new_block_hashes = record {
+  loop-index = λ now. now.marker ≤ length now.out.old
+}
+
+abbrev pub message-encode_new_pooled_transaction_hashes {𝓁} : message-encode_new_pooled_transaction_hashes-given {𝓁, _}
+message-encode_new_pooled_transaction_hashes = record {
+  loop-index = λ now. (length now.args.out.old ≤ now.marker) × (now.marker ≤ now.size_list) × (now.size_list ≤ length now.out.old);
+  loop-index-2 = λ now. (length now.args.out.old ≤ now.marker) × (now.marker ≤ now.hash_list) × (now.hash_list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_get_receipts70 {𝓁} : message-encode_get_receipts70-given {𝓁, _}
+message-encode_get_receipts70 = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_receipts70 {𝓁} : message-encode_receipts70-given {𝓁, _}
+message-encode_receipts70 = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_get_cells {𝓁} : message-encode_get_cells-given {𝓁, _}
+message-encode_get_cells = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_cells {𝓁} : message-encode_cells-given {𝓁, _}
+message-encode_cells = record {
+  loop-index = λ now. now.index ≤ length now.groups.now;
+  loop-index-2 = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old);
+  loop-index-3 = λ now. (now.marker ≤ now.all) × (now.all ≤ length now.out.old);
+  loop-at = λ now. (now.marker ≤ now.all) × (now.all ≤ now.group) × (now.group ≤ length now.out.old)
+}
+
+abbrev pub message-put_log {𝓁} : message-put_log-given {𝓁, _}
+message-put_log = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-encode_receipts69 {𝓁} : message-encode_receipts69-given {𝓁, _}
+message-encode_receipts69 = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old)
+}
+
+abbrev pub message-impl-Receipt-a-trailing_u64 {𝓁} : message-impl-Receipt-a-trailing_u64-given {𝓁, _}
+message-impl-Receipt-a-trailing_u64 = record {
+  loop-cursor = λ now. now.position ≤ now.index
+}

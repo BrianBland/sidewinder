@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.hmac.crate.given use hkdf_expand-given
+from RattleGenerated.Prelude use ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+
+abbrev pub hkdf_expand {𝓁} : hkdf_expand-given {𝓁, _}
+hkdf_expand = record {
+  loop-position = λ now.
+    (now.block_number ≤ 256) × (now.total ≤ 8160) × (now.position < now.total → 32 * now.block_number ≤ now.position + 32);
+  loop-index = λ now.
+    (now.index ≤ 32) × (now.block_number ≤ 255) × (now.total ≤ 8160) × (32 * now.block_number + now.index ≤ now.position + 32);
+}

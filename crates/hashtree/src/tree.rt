@@ -154,7 +154,7 @@ impl Tree {
     }
 
     fn part_roots<L: Leaves>(&mut self, leaves: L, threads: usize) -> Vec<Node>
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         let mut roots = Vec::with_capacity(self.parts.len());
         let mut first = 0usize;
@@ -166,7 +166,7 @@ impl Tree {
     }
 
     pub fn root<L: Leaves>(&mut self, leaves: L, threads: usize) -> Node
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         if let Some(root) = self.settled {
             return root;

@@ -47,7 +47,7 @@ fn put_decimal(value: u64, out: &mut Vec<u8>) {
     let mut digits = [0u8; 20];
     let mut at: usize = 20;
     let mut rest = value;
-    loop {
+    while at > 0 {
         at -= 1;
         digits[at] = b'0' + (rest % 10) as u8;
         rest /= 10;

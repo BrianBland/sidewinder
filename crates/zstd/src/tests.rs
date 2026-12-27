@@ -174,3 +174,11 @@ fn truncated_dictionaries_never_parse_as_entropy_dictionaries_with_content() {
         length += 1;
     }
 }
+
+#[test]
+fn a_table_whose_spread_leaves_states_without_a_symbol_is_refused() {
+    let mut table = crate::fse::FseTable::new();
+    assert!(table.build(&[0, 8], 3).is_err());
+    assert!(table.build(&[0, 2], 1).is_err());
+    assert!(table.build(&[8], 3).is_ok());
+}

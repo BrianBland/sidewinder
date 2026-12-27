@@ -23,7 +23,7 @@ impl Url {
             (_, Some(rest)) => (false, rest),
             _ => return Err(format!("{url}: an address begins with https:// or http://")),
         };
-        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let (authority, path) = rest.find(['/', '?', '#']).and_then(|at| rest.split_at_checked(at)).unwrap_or((rest, ""));
         let path = path.split('#').next().unwrap_or("");
         let target = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
         let (host, port) = match authority.rsplit_once(':') {
@@ -85,10 +85,10 @@ fn attempt(url: &Url, accept: &str, most: usize, sink: &mut dyn FnMut(Option<usi
     while !download.is_done() {
         let got = stream.read(&mut raw).map_err(|error| fail(&error.to_string()))?;
         let heard = match &mut line {
-            Line::Plain => &raw[..got],
+            Line::Plain => raw.get(..got).unwrap_or_default(),
             Line::Sealed(client) => {
                 plain.clear();
-                client.receive(&raw[..got], &mut plain).map_err(|error| fail(&format!("the encrypted connection failed ({error:?})")))?;
+                client.receive(raw.get(..got).unwrap_or_default(), &mut plain).map_err(|error| fail(&format!("the encrypted connection failed ({error:?})")))?;
                 let answer = client.take_output();
                 stream.write_all(&answer).map_err(|error| fail(&error.to_string()))?;
                 plain.as_slice()

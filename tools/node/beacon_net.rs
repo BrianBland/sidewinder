@@ -15,6 +15,7 @@ use beaconnet::rangesync::{self, Command, Judgement, RangeSync};
 use beaconnet::subnets;
 use beaconwire::wire::{Asked, Chunk};
 use clnet::reactor::{clock, Wires};
+use clnet::swarm::Machine;
 use discv5::Enr;
 use gossiprules::verdict::Kind as Ruling;
 use gossipsub::Validation;
@@ -37,6 +38,9 @@ const MOST_UNJUDGED_BYTES: usize = 48 << 20;
 const MOST_TRIES: usize = 4;
 const REPORT_EVERY: Duration = Duration::from_secs(30);
 const SHOW_EVERY: Duration = Duration::from_secs(1);
+const SLOW_ANSWER: Duration = Duration::from_millis(1_500);
+const OLD_STATUS_MS: u64 = 12_000;
+const IDLE_RANGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Bell(Arc<i32>);
@@ -58,6 +62,7 @@ pub struct Plan {
     pub peers: usize,
     pub seed: [u8; 32],
     pub hub: Option<Arc<Hub>>,
+    pub statics: Vec<([u8; 4], u16)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -72,11 +77,24 @@ struct Open {
     want: Want,
     avoid: Vec<u64>,
     tried: usize,
+    since: Instant,
+    conn: Option<u64>,
+    doubled: bool,
 }
 
 impl Open {
     fn first(root: Root, want: Want) -> Open {
-        Open { root, want, avoid: Vec::new(), tried: 0 }
+        Open::new(root, want, Vec::new(), 0)
+    }
+
+    fn new(root: Root, want: Want, avoid: Vec<u64>, tried: usize) -> Open {
+        Open { root, want, avoid, tried, since: Instant::now(), conn: None, doubled: false }
+    }
+
+    fn elsewhere(&self) -> Open {
+        let mut avoid = self.avoid.clone();
+        avoid.extend(self.conn);
+        Open::new(self.root, self.want.clone(), avoid, self.tried + 1)
     }
 
     fn asked(&self) -> Asked {
@@ -109,6 +127,7 @@ pub struct Net {
     wires: Wires<BeaconNet>,
     network: Network,
     range: Option<RangeSync>,
+    moved: (Instant, u64),
     peers: Vec<(u64, Option<beaconwire::wire::Status>, u128)>,
     words: Receiver<Word>,
     events: Sender<Event>,
@@ -211,11 +230,14 @@ impl Net {
             standing: standing_of(Some(head), earliest),
             bounds: Bounds::USUAL,
         };
-        let node = BeaconNet::new(settings, &plan.seed, clock()).ok_or("the beacon network cannot start with that key")?;
+        let mut node = BeaconNet::new(settings, &plan.seed, clock()).ok_or("the beacon network cannot start with that key")?;
+        for (ip, port) in plan.statics {
+            node.swarm().add_static_peer(None, ip, port);
+        }
         let any = [0; 4];
         let mut wires = Wires::new(node, (any, plan.port), Some((any, plan.port))).map_err(|error| format!("beacon port {}: {:?}", plan.port, error))?;
         wires.set_waker(*bell.0);
-        Ok(Net { wires, network: plan.network, range: None, peers: Vec::new(), words, events, errands, open: HashMap::default(), next_id: 1, ranges: 0, head: Some(*head), told: Instant::now(), again: VecDeque::new(), rotated: 0, unjudged: (0, 0), judging: HashMap::default(), stuck: false, hub: plan.hub, shown: Instant::now() })
+        Ok(Net { wires, network: plan.network, range: None, moved: (Instant::now(), 0), peers: Vec::new(), words, events, errands, open: HashMap::default(), next_id: 1, ranges: 0, head: Some(*head), told: Instant::now(), again: VecDeque::new(), rotated: 0, unjudged: (0, 0), judging: HashMap::default(), stuck: false, hub: plan.hub, shown: Instant::now() })
     }
 
     pub fn sampled(&self) -> Vec<u64> {
@@ -261,6 +283,7 @@ impl Net {
                 self.ask(open);
             }
         }
+        self.ask_a_second();
         if self.told.elapsed() >= REPORT_EVERY {
             self.report();
         }
@@ -331,17 +354,37 @@ impl Net {
             holders.rotate_left(self.rotated % count);
         }
         for (peer, columns) in shared_out(columns, &holders) {
-            self.ask_one(Open { root: open.root, want: Want::Columns(columns), avoid: open.avoid.clone(), tried: open.tried }, peer);
+            self.ask_one(Open::new(open.root, Want::Columns(columns), open.avoid.clone(), open.tried), peer);
         }
     }
 
-    fn ask_one(&mut self, open: Open, peer: Option<u64>) {
+    fn ask_one(&mut self, mut open: Open, peer: Option<u64>) {
         let id = self.next_id;
         self.next_id += 1;
         let asked = open.asked();
         let budget = if let Want::Columns(columns) = &open.want { COLUMN_BYTES * columns.len().max(1) } else { BLOCK_BYTES };
-        self.wires.node_mut().ask(id, asked, peer.as_slice(), &open.avoid, budget, clock());
+        open.conn = self.wires.node_mut().ask(id, asked, peer.as_slice(), &open.avoid, budget, clock());
         self.open.insert(id, open);
+    }
+
+    fn ask_a_second(&mut self) {
+        let mut more = Vec::new();
+        for open in self.open.values_mut().filter(|open| open.conn.is_some() && !open.doubled && open.tried + 1 < MOST_TRIES && open.since.elapsed() >= SLOW_ANSWER) {
+            open.doubled = true;
+            more.push(open.elsewhere());
+        }
+        for open in more {
+            self.ask(open);
+        }
+    }
+
+    fn is_answered(&mut self, root: &Root, want: &Want) {
+        let late: Vec<u64> = self.open.iter().filter(|(_, open)| open.root == *root && open.want == *want).map(|(id, _)| *id).collect();
+        for id in late {
+            self.open.remove(&id);
+            self.wires.node_mut().cancel(id, clock());
+        }
+        self.again.retain(|(_, open)| open.root != *root || open.want != *want);
     }
 
     fn orders(&mut self) {
@@ -420,6 +463,7 @@ impl Net {
                 range.set_columns(*conn, *columns);
             }
             self.range = Some(range);
+            self.moved = (Instant::now(), 0);
             self.ranges += 1;
             let _ = self.events.send(Event::SegmentsFrom(self.ranges << SERIAL_BITS));
         }
@@ -427,7 +471,9 @@ impl Net {
         for command in range.step(now) {
             let node = self.wires.node_mut();
             match command {
-                Command::Ask { id, asked, peer, budget } => node.ask(id, asked, &[peer], &[], budget, now),
+                Command::Ask { id, asked, peer, budget } => {
+                    let _ = node.ask(id, asked, &[peer], &[], budget, now);
+                }
                 Command::Cancel { id } => node.cancel(id, now),
                 Command::Blame { conn, what } => node.blame(conn, what, now),
             }
@@ -437,10 +483,18 @@ impl Net {
             let _ = self.events.send(Event::Segment(Box::new(segment)));
         }
         let progress = range.progress();
-        if progress.stuck || (progress.done && head.slot + SLOTS_BEHIND >= slot) {
-            say!("I\trange\t{}\tslot={}", if progress.stuck { "stuck" } else { "done" }, progress.confirmed_slot);
+        if progress.open_asks != 0 || progress.waiting_bytes != 0 || progress.confirmed_slot != self.moved.1 {
+            self.moved = (Instant::now(), progress.confirmed_slot);
+        }
+        let behind = head.slot + SLOTS_BEHIND < slot;
+        let idle = self.moved.0.elapsed() >= IDLE_RANGE;
+        if progress.stuck || idle || (progress.done && !behind) {
+            say!("I\trange\t{}\tslot={}", if progress.stuck { "stuck" } else if progress.done { "done" } else { "nobody" }, progress.confirmed_slot);
             self.stuck = progress.stuck;
             self.range = None;
+        }
+        if behind && (progress.done || idle) {
+            self.wires.node_mut().ask_status(OLD_STATUS_MS, now);
         }
     }
 
@@ -466,14 +520,14 @@ impl Net {
             Out::More { ticket } => return self.errands.send(Errand::More(ticket)).map_err(|_| ()),
             Out::Dropped { ticket } => Event::Dropped(ticket),
             Out::Status { conn, status } => {
-                self.peer(conn).1 = Some(status);
+                self.learn(conn, Some(status), None);
                 if let Some(range) = &mut self.range {
                     range.set_peer(conn, status, now.mono_ms);
                 }
                 return Ok(());
             }
             Out::Custody { conn, groups: _, columns } => {
-                self.peer(conn).2 = columns;
+                self.learn(conn, None, Some(columns));
                 if let Some(range) = &mut self.range {
                     range.set_columns(conn, columns);
                 }
@@ -499,12 +553,11 @@ impl Net {
         self.unjudged.0 >= MOST_UNJUDGED * share || self.unjudged.1 + bytes > MOST_UNJUDGED_BYTES * share
     }
 
-    fn peer(&mut self, conn: u64) -> &mut (u64, Option<beaconwire::wire::Status>, u128) {
-        let at = self.peers.iter().position(|peer| peer.0 == conn).unwrap_or_else(|| {
-            self.peers.push((conn, None, 0));
-            self.peers.len() - 1
-        });
-        &mut self.peers[at]
+    fn learn(&mut self, conn: u64, status: Option<beaconwire::wire::Status>, columns: Option<u128>) {
+        match self.peers.iter_mut().find(|peer| peer.0 == conn) {
+            Some(peer) => *peer = (conn, status.or(peer.1), columns.unwrap_or(peer.2)),
+            None => self.peers.push((conn, status, columns.unwrap_or(0))),
+        }
     }
 
     fn answered(&mut self, id: u64, conn: u64, chunks: Vec<Chunk>, outcome: Outcome) -> Result<(), ()> {
@@ -527,7 +580,9 @@ impl Net {
         if let Want::Columns(columns) = &open.want {
             missing = !columns.is_empty();
         }
-        if missing {
+        if !missing {
+            self.is_answered(&root, &open.want);
+        } else if !open.doubled {
             open.tried += 1;
             open.avoid.push(conn);
             if open.tried < MOST_TRIES {

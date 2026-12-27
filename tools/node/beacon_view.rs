@@ -24,11 +24,7 @@ const WORK_EVERY: Duration = Duration::from_secs(60);
 const MOST_HELD: usize = 48;
 const MOST_HELD_BYTES: usize = 64 << 20;
 
-pub enum Step {
-    Done,
-    More,
-    Blocked,
-}
+pub use crate::beacon_run::Step;
 
 pub trait Job: Send {
     fn step(&mut self, chain: &mut Chain<Disk>, until: Instant) -> Step;
@@ -72,7 +68,7 @@ impl Picture {
             return Slot::Unknown;
         }
         match self.links.binary_search_by(|link| slot.cmp(&link.slot)) {
-            Ok(at) => Slot::Block(self.links[at].root),
+            Ok(at) => self.links.get(at).map_or(Slot::Unknown, |link| Slot::Block(link.root)),
             Err(_) => Slot::Empty,
         }
     }

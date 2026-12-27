@@ -93,11 +93,13 @@ pub fn parse_body<'a>(forms: &Forms, bytes: &'a [u8]) -> Result<Body<'a>, Refusa
         Some(parts) => parts,
         None => return refuse("the block body is not well formed"),
     };
-    let mut roots: Vec<[u8; 32]> = Vec::with_capacity(kinds.len() + 1);
+    if parts.len() != kinds.len() {
+        return refuse("the block body is not well formed");
+    }
+    let mut roots: Vec<[u8; 32]> = Vec::with_capacity(kinds.len().saturating_add(1));
     let mut payload_roots: Vec<[u8; 32]> = Vec::new();
-    let mut at: usize = 0;
-    while at < kinds.len() {
-        let part = parts[at].of(bytes);
+    for (at, (kind, span)) in kinds.iter().zip(parts.iter()).enumerate() {
+        let part = span.of(bytes);
         let root = if !forms.fork.is_gloas() && at == FULU_BODY_PAYLOAD {
             payload_roots = match schema.field_roots(forms.payload, part) {
                 Some(found) => found,
@@ -105,13 +107,12 @@ pub fn parse_body<'a>(forms: &Forms, bytes: &'a [u8]) -> Result<Body<'a>, Refusa
             };
             schema.joined(forms.payload, payload_roots.clone())
         } else {
-            schema.root(kinds[at], part)
+            schema.root(*kind, part)
         };
         match root {
             Some(root) => roots.push(root),
             None => return refuse("the block body is not well formed"),
         }
-        at += 1;
     }
     match schema.joined(forms.body, roots.clone()) {
         Some(root) => Ok(Body { bytes: bytes, parts: parts, root: root, roots: roots, payload_roots: payload_roots }),
@@ -125,7 +126,10 @@ pub fn parse_block<'a>(forms: &Forms, bytes: &'a [u8]) -> Result<Block<'a>, Refu
         Some(parts) => parts,
         None => return refuse("the block is not well formed"),
     };
-    let body = parse_body(forms, parts[4].of(bytes))?;
+    let body = match parts.get(4) {
+        Some(span) => parse_body(forms, span.of(bytes))?,
+        None => return refuse("the block is not well formed"),
+    };
     let slot = u64_at(bytes, 0);
     let proposer_index = u64_at(bytes, 8);
     let parent_root = root_at(bytes, 16);
@@ -142,8 +146,10 @@ pub fn parse_signed<'a>(forms: &Forms, bytes: &'a [u8]) -> Result<(Block<'a>, [u
         Some(parts) => parts,
         None => return refuse("the signed block is not well formed"),
     };
-    let block = parse_block(forms, parts[0].of(bytes))?;
-    Ok((block, signature_at(parts[1].of(bytes), 0)))
+    match (parts.first(), parts.get(1)) {
+        (Some(message), Some(signature)) => Ok((parse_block(forms, message.of(bytes))?, signature_at(signature.of(bytes), 0))),
+        _ => refuse("the signed block is not well formed"),
+    }
 }
 
 pub struct Envelope<'a> {
@@ -168,7 +174,7 @@ pub fn parse_envelope<'a>(forms: &Forms, signed: &'a [u8]) -> Result<Envelope<'a
         _ => return refuse("no envelopes in this fork"),
     };
     let outer = parts(schema, signed_form, signed)?;
-    let message = outer[0];
+    let message = field(outer.as_slice(), 0)?;
     let fields = parts(schema, form, message)?;
     let roots = match schema.field_roots(form, message) {
         Some(roots) => roots,
@@ -177,31 +183,35 @@ pub fn parse_envelope<'a>(forms: &Forms, signed: &'a [u8]) -> Result<Envelope<'a
     if fields.len() < 5 || roots.len() < 5 {
         return refuse("the envelope is not well formed");
     }
-    let requests_root = roots[1];
+    let requests_root = match roots.get(1) {
+        Some(root) => *root,
+        None => return refuse("the envelope is not well formed"),
+    };
     let root = match schema.joined(form, roots) {
         Some(root) => root,
         None => return refuse("the envelope is not well formed"),
     };
-    let payload = fields[0];
+    let payload = field(fields.as_slice(), 0)?;
     let payload_parts = match schema.fields(forms.payload, payload) {
         Some(found) => found,
         None => return refuse("the execution payload is not well formed"),
     };
-    if payload_parts.len() <= PAYLOAD_SLOT_NUMBER {
-        return refuse("the execution payload is not of Gloas");
-    }
+    let (slot, block_hash, parent_hash) = match (payload_parts.get(PAYLOAD_SLOT_NUMBER), payload_parts.get(PAYLOAD_BLOCK_HASH), payload_parts.get(PAYLOAD_PARENT_HASH)) {
+        (Some(slot), Some(block_hash), Some(parent_hash)) => (u64_at(slot.of(payload), 0), root_at(block_hash.of(payload), 0), root_at(parent_hash.of(payload), 0)),
+        _ => return refuse("the execution payload is not of Gloas"),
+    };
     Ok(Envelope {
         payload: payload,
-        requests: fields[1],
+        requests: field(fields.as_slice(), 1)?,
         requests_root: requests_root,
-        builder_index: u64_at(fields[2], 0),
-        beacon_block_root: root_at(fields[3], 0),
-        parent_beacon_block_root: root_at(fields[4], 0),
-        slot: u64_at(payload_parts[PAYLOAD_SLOT_NUMBER].of(payload), 0),
-        block_hash: root_at(payload_parts[PAYLOAD_BLOCK_HASH].of(payload), 0),
-        parent_hash: root_at(payload_parts[PAYLOAD_PARENT_HASH].of(payload), 0),
+        builder_index: u64_at(field(fields.as_slice(), 2)?, 0),
+        beacon_block_root: root_at(field(fields.as_slice(), 3)?, 0),
+        parent_beacon_block_root: root_at(field(fields.as_slice(), 4)?, 0),
+        slot: slot,
+        block_hash: block_hash,
+        parent_hash: parent_hash,
         root: root,
-        signature: signature_at(outer[1], 0),
+        signature: signature_at(field(outer.as_slice(), 1)?, 0),
         payload_parts: payload_parts,
     })
 }
@@ -210,10 +220,8 @@ pub fn items<'a>(schema: &Schema, list: TypeId, bytes: &'a [u8]) -> Result<Vec<&
     match schema.items(list, bytes) {
         Some(spans) => {
             let mut out: Vec<&'a [u8]> = Vec::with_capacity(spans.len());
-            let mut at: usize = 0;
-            while at < spans.len() {
-                out.push(spans[at].of(bytes));
-                at += 1;
+            for span in spans.iter() {
+                out.push(span.of(bytes));
             }
             Ok(out)
         }
@@ -225,14 +233,26 @@ pub fn parts<'a>(schema: &Schema, id: TypeId, bytes: &'a [u8]) -> Result<Vec<&'a
     match schema.fields(id, bytes) {
         Some(spans) => {
             let mut out: Vec<&'a [u8]> = Vec::with_capacity(spans.len());
-            let mut at: usize = 0;
-            while at < spans.len() {
-                out.push(spans[at].of(bytes));
-                at += 1;
+            for span in spans.iter() {
+                out.push(span.of(bytes));
             }
             Ok(out)
         }
         None => refuse("an object is not well formed"),
+    }
+}
+
+pub fn field<'a>(parts: &[&'a [u8]], at: usize) -> Result<&'a [u8], Refusal> {
+    match parts.get(at) {
+        Some(part) => Ok(*part),
+        None => refuse("an object lacks a field"),
+    }
+}
+
+pub fn body_part<'a>(body: &Body<'a>, at: usize) -> Result<&'a [u8], Refusal> {
+    match body.parts.get(at) {
+        Some(span) => Ok(span.of(body.bytes)),
+        None => refuse("the block body lacks a field"),
     }
 }
 
@@ -256,7 +276,7 @@ pub fn bitlist_len(bytes: &[u8]) -> usize {
             if *last == 0 {
                 return 0;
             }
-            (bytes.len() - 1) * 8 + (7 - last.leading_zeros() as usize)
+            bytes.len().saturating_sub(1).saturating_mul(8).saturating_add(7usize.saturating_sub(last.leading_zeros() as usize))
         }
         None => 0,
     }

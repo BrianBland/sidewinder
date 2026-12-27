@@ -49,7 +49,11 @@ fn asked(digest: &mut Digest, data: &[u8], request: &http::Request) {
         None => (target, &[][..]),
     };
     digest.bytes(path);
+    let ask = beaconapi::Ask::of(data, request);
+    assert!(ask.path == path && ask.query == text && ask.body.len() <= data.len());
+    digest.bytes(format!("{:?}", beaconapi::route::route(path)).as_bytes());
     for segment in path.split(|byte| *byte == b'/') {
+        digest.bytes(format!("{:?} {:?} {:?}", beaconapi::ids::place(segment), beaconapi::ids::validator_id(segment), beaconapi::ids::status_mask(segment)).as_bytes());
         if let Some(root) = query::root_of(segment) {
             let mut shown = Vec::new();
             beaconjson::text::put_hex(&mut shown, &root);

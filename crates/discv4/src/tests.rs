@@ -507,6 +507,38 @@ fn a_ping_exchange_bonds_both_sides_and_fills_both_tables() {
 }
 
 #[test]
+fn bonded_peers_beyond_the_limit_are_forgotten_unless_the_table_holds_them() {
+    let mut network = Network::new(80);
+    let mut limited = Config::standard();
+    limited.max_peers = 4;
+    network.engines[0] = Engine::new(secret_of(0), network.endpoints[0], limited).unwrap();
+    let mut index = 1;
+    while index < 80 {
+        network.ping(index, 0);
+        index += 1;
+    }
+    network.settle();
+    let now = network.now;
+    assert!(network.count_bonded_events(0) == 79);
+    let seated = network.engines[0].table().len();
+    assert!(seated > 4 && seated < 79);
+    assert!(network.engines[0].peer_count() == seated);
+    let mut held = 0;
+    let mut index = 1;
+    while index < 80 {
+        let id = network.engines[index].local_id();
+        if network.engines[0].table().get(&id).is_some() {
+            assert!(network.engines[0].is_bonded(&id, now));
+            held += 1;
+        } else {
+            assert!(!network.engines[0].is_bonded(&id, now));
+        }
+        index += 1;
+    }
+    assert!(held == seated);
+}
+
+#[test]
 fn forged_expired_and_late_pongs_do_not_bond() {
     let mut network = Network::new(2);
     let victim = network.node(1);

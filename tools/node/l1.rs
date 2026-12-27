@@ -43,12 +43,10 @@ impl Endpoint {
             if got == 0 {
                 return Err(fail("read", &"the connection closed early"));
             }
-            data.extend_from_slice(&chunk[..got]);
+            data.extend_from_slice(chunk.get(..got).unwrap_or_default());
             match http::parse_response(&data, &http::DEFAULT_LIMITS) {
                 Ok(Some(response)) => {
-                    data.truncate(response.body.end);
-                    data.drain(..response.body.start);
-                    return Ok((response.status, data));
+                    return Ok((response.status, response.body.of(&data).to_vec()));
                 }
                 Ok(None) => {}
                 Err(error) => return Err(format!("{} sent a reply we cannot read: {:?}", self.address, error)),

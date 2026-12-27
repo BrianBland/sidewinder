@@ -162,7 +162,7 @@ mod kernels {
 mod kernels {
     use crate::U256;
 
-    pub use crate::cell::{get_be, is_zero, put, put_be, put_be_prefix, put_low, sar, shl, shr};
+    pub use crate::chosen::cell::{get_be, is_zero, put, put_be, put_be_prefix, put_low, sar, shl, shr};
 
     #[inline]
     pub fn put_address(address: &mut [u8; 20], value: &U256) {
@@ -178,7 +178,7 @@ mod kernels {
 pub use kernels::{get_be, is_zero, put, put_address, put_be, put_be_prefix, put_low, sar, shl, shr};
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")))]
-pub use crate::whole::whole;
+pub use crate::chosen::whole::whole;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2"))]
 #[inline(always)]

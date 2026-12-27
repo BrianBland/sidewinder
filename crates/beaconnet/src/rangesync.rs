@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use beacon::blocks;
+use beacon::columns;
 use beacon::config::Fork;
 use beacon::config::Network;
 use beacon::hash::array32;
@@ -804,6 +805,33 @@ impl RangeSync {
         Some(Got { slot: beacon.slot, root: beacon.root, parent: beacon.parent_root, digest: chunk.digest, bytes: core::mem::take(&mut chunk.plain) })
     }
 
+    fn carries(&self, got: &Got) -> bool {
+        let fork = match self.network.fork_of_digest(got.digest) {
+            Some(fork) => fork,
+            None => return true,
+        };
+        let types = self.form(fork);
+        let whole = match types.signed_block {
+            Some(whole) => whole,
+            None => return true,
+        };
+        let spans = match types.schema.fields(whole, got.bytes.as_slice()) {
+            Some(spans) => spans,
+            None => return true,
+        };
+        let body = match spans.first() {
+            Some(span) => blocks::body_of(types, span.of(got.bytes.as_slice())),
+            None => return true,
+        };
+        match body {
+            Some(body) => match columns::commitments_of(types, body) {
+                Some(held) => !held.is_empty(),
+                None => true,
+            },
+            None => true,
+        }
+    }
+
     fn sidecar_of(&self, chunk: &Chunk) -> Option<(u64, u64, [u8; 32])> {
         let fork = self.network.fork_of_digest(chunk.digest)?;
         let types = self.form(fork);
@@ -1114,10 +1142,23 @@ impl RangeSync {
     }
 
     fn plan(&mut self, at: usize) {
-        let batch = &mut self.batches[at];
+        let batch = &self.batches[at];
         if batch.planned || batch.jobs[0].fetch != Fetch::Done {
             return;
         }
+        let mut carrying: Option<(u64, u64)> = None;
+        let mut index: usize = 0;
+        while index < batch.blocks.len() {
+            if self.carries(&batch.blocks[index]) {
+                let slot = batch.blocks[index].slot;
+                carrying = match carrying {
+                    Some((from, _)) => Some((from, slot)),
+                    None => Some((slot, slot)),
+                };
+            }
+            index += 1;
+        }
+        let batch = &mut self.batches[at];
         batch.planned = true;
         if batch.blocks.is_empty() {
             return;
@@ -1128,7 +1169,11 @@ impl RangeSync {
         let recent = self.network.epoch_of(self.clock_slot).saturating_sub(self.network.epoch_of(last)) < DATA_WINDOW_EPOCHS;
         if !self.columns.is_empty() && recent && self.network.fork_of_slot(last).at_least(Fork::Fulu) {
             let fulu = self.network.fork_epoch(Fork::Fulu).saturating_mul(per_epoch);
-            batch.jobs.push(job(COLUMNS, self.columns.clone(), if first < fulu { fulu } else { first }, last + 1, Vec::new()));
+            if let Some((from, to)) = carrying {
+                if to >= fulu {
+                    batch.jobs.push(job(COLUMNS, self.columns.clone(), if from < fulu { fulu } else { from }, to + 1, Vec::new()));
+                }
+            }
         }
         if self.network.fork_of_slot(last).at_least(Fork::Gloas) {
             let gloas = self.network.fork_epoch(Fork::Gloas).saturating_mul(per_epoch);

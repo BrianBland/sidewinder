@@ -205,7 +205,7 @@ impl Part {
     }
 
     pub fn root<L: Leaves>(&mut self, leaves: L, from: usize, threads: usize) -> Node
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         if self.chunks == 0 {
             return zero_root(self.depth);
@@ -230,7 +230,7 @@ impl Part {
     }
 
     fn climb_all<L: Leaves>(&mut self, leaves: L, from: usize, threads: usize)
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         let pairs = self.chunks.div_ceil(2);
         let each = match pairs.div_ceil(threads.max(1)).checked_next_power_of_two() {
@@ -259,7 +259,7 @@ impl Part {
             }
             wide /= 2;
         }
-        let changed = crate::spread::each(lanes, &climb_if_marked::<L>);
+        let changed = spread::each(lanes, &climb_if_marked::<L>);
         let mut marks = vec![0u64; count.div_ceil(128)];
         for (at, busy) in changed.iter().enumerate() {
             if let Some(word) = marks.get_mut(at / 128) {

@@ -147,8 +147,7 @@ impl Gossip {
         let Ok(mut heard) = decoded else { return self.liar(node, ask.peer) };
         let (mut items, mut hashes): (Vec<Told>, Vec<B256>) = (Vec::new(), Vec::new());
         let mut at = 0;
-        while let (Some(Ok(hash)), Some(Ok(size))) = (heard.hashes.next(), heard.sizes.next()) {
-            let kind = heard.types[at];
+        while let (Some(Ok(hash)), Some(Ok(size)), Some(kind)) = (heard.hashes.next(), heard.sizes.next(), heard.types.get(at).copied()) {
             at += 1;
             if at > MOST_ANNOUNCED {
                 break;
@@ -208,8 +207,8 @@ impl Gossip {
         let mut fresh = Vec::new();
         let blame = self.fetcher.delivered(peer, id, &got, &mut fresh);
         let mut arrivals = Vec::new();
-        for (at, raw) in raws.iter().enumerate() {
-            if fresh[at] {
+        for (raw, fresh) in raws.iter().zip(fresh) {
+            if fresh {
                 arrivals.push(Arrival { peer, raw: raw.to_vec(), cells: None });
             }
         }
@@ -260,7 +259,7 @@ impl Gossip {
                 }
                 raw.clear();
                 if self.pool.write(&hash, ask.version >= message::ETH72, &mut raw) && !raw.is_empty() {
-                    blobs |= raw[0] == BLOB_KIND;
+                    blobs |= raw.first() == Some(&BLOB_KIND);
                     let mut item = Vec::with_capacity(raw.len() + 5);
                     message::put_transaction(&mut item, &raw);
                     bytes += item.len();
@@ -276,11 +275,10 @@ impl Gossip {
 
     fn announce(&mut self, node: &mut Node, peer: u64, version: u64, notes: &[Note]) {
         let mut from = 0;
-        while from < notes.len() {
-            let columns = if version >= message::ETH72 && notes[from].kind == BLOB_KIND { notes[from].columns } else { 0 };
+        while let Some(first) = notes.get(from) {
+            let columns = if version >= message::ETH72 && first.kind == BLOB_KIND { first.columns } else { 0 };
             let (mut kinds, mut sizes, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
-            while from < notes.len() && hashes.len() < MOST_ANNOUNCED {
-                let note = &notes[from];
+            while let Some(note) = notes.get(from).filter(|_| hashes.len() < MOST_ANNOUNCED) {
                 let blob = version >= message::ETH72 && note.kind == BLOB_KIND;
                 if (if blob { note.columns } else { 0 }) != columns {
                     break;
@@ -318,11 +316,11 @@ impl Gossip {
         for (place, (peer, version)) in order.iter().enumerate() {
             let Some(mate) = self.mates.get_mut(peer) else { continue };
             let (mut said, mut whole, mut bytes): (Vec<Note>, Vec<&[u8]>, usize) = (Vec::new(), Vec::new(), 0);
-            for (at, note) in notes.iter().enumerate() {
+            for (note, raw) in notes.iter().zip(raws.iter()) {
                 if note.origin == *peer || !mate.known.add(&note.hash) {
                     continue;
                 }
-                match &raws[at] {
+                match raw {
                     Some(raw) if goes_whole(&note.hash, note.kind, note.size, place, order.len()) && bytes + raw.len() <= MOST_WHOLE_BYTES => {
                         bytes += raw.len();
                         whole.push(raw.as_slice());

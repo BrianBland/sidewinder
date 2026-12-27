@@ -375,6 +375,10 @@ impl<S: Shelf> Chain<S> {
         &self.store
     }
 
+    pub fn faults(&self) -> u64 {
+        self.store.faults()
+    }
+
     pub fn shelf(&self) -> &S {
         &self.shelf
     }
@@ -712,12 +716,13 @@ impl<S: Shelf> Chain<S> {
                 }
                 Err(refusal) => {
                     let parent = applied.block.parent;
-                    if refusal.may_come_later() {
+                    if refusal.may_come_later() || refusal == forkchoice::Refusal::Broken {
                         self.facts.forget(root);
                     } else {
                         self.facts.fail(root);
                     }
                     return match refusal {
+                        forkchoice::Refusal::Broken => Fate::Stuck(*root, Trouble::Choice(refusal)),
                         forkchoice::Refusal::FutureSlot => Fate::Early(*root, applied.block.slot),
                         forkchoice::Refusal::UnknownParent => Fate::NoParent(*root, parent),
                         forkchoice::Refusal::UnknownPayload => Fate::NoPayload(*root, parent),

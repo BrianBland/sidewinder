@@ -5,9 +5,14 @@ use beacon::config::Fork;
 use beacon::config::Network;
 use beacon::config::Scheduled;
 use beacon::config::MINIMAL_PRESET;
+use beacon::schema::Kind;
+use beacon::schema::Schema;
 use beacon::schema::TypeId;
 use beacon::synthetic;
 use beacon::types::Types;
+use beacon::types::BID_COMMITMENTS;
+use beacon::types::BODY_BID;
+use beacon::types::BODY_COMMITMENTS;
 use beaconwire::wire::Asked;
 use beaconwire::wire::Chunk;
 use beaconwire::wire::Status;
@@ -43,6 +48,25 @@ fn put(types: &Types, bytes: &mut [u8], path: &[(TypeId, usize)], value: &[u8]) 
     bytes[start..end].copy_from_slice(value);
 }
 
+fn replaced(schema: &Schema, id: TypeId, bytes: &[u8], path: &[usize], value: &[u8]) -> Vec<u8> {
+    let Some((field, rest)) = path.split_first() else { return value.to_vec() };
+    let (Kind::Container(kinds) | Kind::ProgressiveContainer(kinds)) = schema.kind(id) else { panic!("a path through no container") };
+    let spans = schema.fields(id, bytes).unwrap();
+    let start: usize = kinds.iter().map(|kind| schema.fixed_size(*kind).unwrap_or(4)).sum();
+    let (mut fixed, mut variable) = (Vec::new(), Vec::new());
+    for (at, kind) in kinds.iter().enumerate() {
+        let part = if at == *field { replaced(schema, *kind, spans[at].of(bytes), rest, value) } else { spans[at].of(bytes).to_vec() };
+        if schema.fixed_size(*kind).is_some() {
+            fixed.extend_from_slice(&part);
+        } else {
+            fixed.extend_from_slice(&((start + variable.len()) as u32).to_le_bytes());
+            variable.extend_from_slice(&part);
+        }
+    }
+    fixed.extend_from_slice(&variable);
+    fixed
+}
+
 #[derive(Clone)]
 struct Made {
     slot: u64,
@@ -68,6 +92,10 @@ fn sidecar(network: &Network, slot: u64, root: [u8; 32], parent: [u8; 32], colum
 }
 
 fn chain(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32]) -> Vec<Made> {
+    chain_of(network, slots, tag, onto, &|_| true)
+}
+
+fn chain_of(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32], blobs: &dyn Fn(u64) -> bool) -> Vec<Made> {
     let mut parent = onto;
     let mut made = Vec::new();
     for slot in slots {
@@ -75,6 +103,10 @@ fn chain(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32]) -> Vec<Made
         let types = Types::new(MINIMAL_PRESET, fork);
         let (whole, inner) = (types.signed_block.unwrap(), types.block.unwrap());
         let mut block = synthetic::blank(&types.schema, whole);
+        if blobs(*slot) {
+            let place: &[usize] = if fork.at_least(Fork::Gloas) { &[0, 4, BODY_BID, 0, BID_COMMITMENTS] } else { &[0, 4, BODY_COMMITMENTS] };
+            block = replaced(&types.schema, whole, &block, place, &[0xc0; 48]);
+        }
         put(&types, &mut block, &[(whole, 0), (inner, 0)], &slot.to_le_bytes());
         put(&types, &mut block, &[(whole, 0), (inner, 1)], &tag.to_le_bytes());
         put(&types, &mut block, &[(whole, 0), (inner, 2)], &parent);
@@ -139,6 +171,7 @@ struct Sim {
     most_seen: usize,
     most: usize,
     asks: usize,
+    column_asks: Vec<(u64, u64)>,
     delay_ms: u64,
     again: Option<u64>,
 }
@@ -188,6 +221,7 @@ impl Sim {
             most_seen: 0,
             most,
             asks: 0,
+            column_asks: Vec::new(),
             delay_ms: 100,
             again: None,
         }
@@ -216,6 +250,9 @@ impl Sim {
         let manner = self.peers[peer].manner;
         if let Asked::BlocksByRange { count, .. } = asked {
             self.peers[peer].asked_blocks += count;
+        }
+        if let Asked::ColumnsByRange { start, count, .. } = asked {
+            self.column_asks.push((*start, *count));
         }
         let chain = &self.peers[peer].chain;
         let chunk = |digest: [u8; 4], plain: &Vec<u8>| Chunk { code: 0, digest, plain: plain.clone() };
@@ -537,6 +574,33 @@ fn columns_come_from_whoever_holds_them_and_wait_until_someone_does() {
         assert!(segment.columns.len() == 4 * segment.blocks.len() && segment.columns_from.contains(&first) && segment.columns_from.contains(&second) && segment.columns_from.contains(&third));
         assert!(segment.columns_from.iter().all(|conn| [first, second, third].contains(conn)));
     }
+}
+
+#[test]
+fn blocks_without_blobs_wait_for_no_holder_of_columns_and_the_others_ask_for_their_slots_only() {
+    let network = network(0);
+    let bare = chain_of(&network, &slots(100), 0, ANCHOR, &|_| false);
+    let mut sim = Sim::new(network.clone(), 100, 1 << 20, &SAMPLED);
+    sim.trust(&bare);
+    sim.peer(&bare, Manner::Honest, 10, None, 0);
+    sim.run(200);
+    assert!(sim.sync.progress().done && sim.same_as(&bare) && sim.blames.is_empty(), "{:?}", sim.sync.progress());
+    assert!(sim.column_asks.is_empty(), "{:?}", sim.column_asks);
+    let some = chain_of(&network, &slots(100), 0, ANCHOR, &|slot| (40..=44).contains(&slot));
+    let mut sim = Sim::new(network, 100, 1 << 20, &SAMPLED);
+    sim.trust(&some);
+    sim.peer(&some, Manner::Honest, 10, None, 0);
+    for _ in 0..400 {
+        sim.turn();
+    }
+    assert!(!sim.sync.progress().done && sim.got.last().is_some_and(|last| last.slot == 32), "{:?}", sim.sync.progress());
+    let holder = sim.peer(&some, Manner::Honest, 10, None, ALL);
+    sim.run(200);
+    assert!(sim.sync.progress().done && sim.same_as(&some) && sim.blames.is_empty(), "{:?}", sim.sync.progress());
+    assert!(!sim.column_asks.is_empty() && sim.column_asks.iter().all(|(start, count)| *start >= 40 && start + count <= 45), "{:?}", sim.column_asks);
+    let sidecars: usize = sim.segments.iter().map(|segment| segment.columns.len()).sum();
+    assert_eq!(sidecars, SAMPLED.len() * 5);
+    assert!(sim.segments.iter().all(|segment| segment.columns.is_empty() || segment.columns_from == [holder]));
 }
 
 #[test]

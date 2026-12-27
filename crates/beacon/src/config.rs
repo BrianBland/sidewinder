@@ -129,6 +129,10 @@ impl ForkId {
     }
 }
 
+pub fn over(value: u64, by: u64) -> u64 {
+    if by == 0 { 0 } else { value / by }
+}
+
 fn schedule(epochs: [u64; 8], versions: [[u8; 4]; 8]) -> Vec<Scheduled> {
     let order = [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas];
     let mut out: Vec<Scheduled> = Vec::with_capacity(8);
@@ -142,10 +146,16 @@ fn schedule(epochs: [u64; 8], versions: [[u8; 4]; 8]) -> Vec<Scheduled> {
 
 fn counted_versions(first: [u8; 4], position: usize, step: u8) -> [[u8; 4]; 8] {
     let mut out = [first; 8];
+    let start = match first.get(position) {
+        Some(byte) => *byte,
+        None => 0,
+    };
     let mut index: usize = 0;
     let mut added: u8 = 0;
     while index < 8 {
-        out[index][position] = first[position].wrapping_add(added);
+        if let Some(byte) = out[index].get_mut(position) {
+            *byte = start.wrapping_add(added);
+        }
         added = added.wrapping_add(step);
         index += 1;
     }
@@ -213,19 +223,19 @@ impl Network {
     }
 
     pub fn epoch_of(&self, slot: u64) -> u64 {
-        slot / self.preset.slots_per_epoch
+        over(slot, self.preset.slots_per_epoch)
     }
 
     pub fn period_of(&self, slot: u64) -> u64 {
-        self.epoch_of(slot) / self.preset.epochs_per_period
+        over(self.epoch_of(slot), self.preset.epochs_per_period)
     }
 
     pub fn slots_per_period(&self) -> u64 {
-        self.preset.slots_per_epoch * self.preset.epochs_per_period
+        self.preset.slots_per_epoch.saturating_mul(self.preset.epochs_per_period)
     }
 
     pub fn slot_at(&self, wall_ms: u64) -> u64 {
-        wall_ms.saturating_sub(self.genesis_time.saturating_mul(1000)) / self.slot_ms
+        over(wall_ms.saturating_sub(self.genesis_time.saturating_mul(1000)), self.slot_ms)
     }
 
     pub fn slot_start_ms(&self, slot: u64) -> u64 {
@@ -309,8 +319,9 @@ impl Network {
             out[index] = kind[index];
             index += 1;
         }
-        while index < 32 {
-            out[index] = root[index - 4];
+        index = 0;
+        while index < 28 {
+            out[4 + index] = root[index];
             index += 1;
         }
         out

@@ -13,6 +13,57 @@ from RattleGenerated.Prelude use
 from native.List use take_of_length-le
 from std.Path use sym, ◌∙◌
 
+
+
+
+
+
+
+from Rattle.beacon.crate.needs use
+    columns-impl-Assembler-assemble-commit-own-allowed-goal,
+    columns-impl-Assembler-assemble-recovery-recovery-allowed-goal,
+    columns-impl-Assembler-new-new-2-allowed-goal,
+    columns-impl-Assembler-new-new-allowed-goal,
+    columns-impl-Assembler-whole-blob-allowed-goal,
+    columns-impl-Column-proofs_hold-column_holds-allowed-goal,
+    columns-versioned_hashes-kzg_to_versioned_hash-allowed-goal,
+    roll-impl-Roll-name-fp12_eq-allowed-goal,
+    roll-impl-Roll-name-g2_affine_in_subgroup-allowed-goal,
+    roll-impl-Singles-put-g2_add_affine-sum-allowed-goal,
+    roll-impl-Singles-update-g2_to_affine-allowed-goal,
+    roll-impl-Singles-weed-g2_to_affine-allowed-goal,
+    roll-point_of-g2_affine_from_compressed-point-allowed-goal,
+    roll-same_key-fp_eq-allowed-goal,
+    roll-same_key-fp_eq-then-fp_eq-allowed-goal,
+    signature-aggregate_holds-g2_affine_from_compressed-allowed-goal,
+    signature-compressed-fp_is_lexicographically_largest-allowed-goal,
+    signature-compressed-fp_is_zero-allowed-goal,
+    signature-compressed-fp_to_be_bytes-2-allowed-goal,
+    signature-compressed-fp_to_be_bytes-allowed-goal,
+    signature-half-fp_from_be_bytes-allowed-goal,
+    signature-hash_to_curve-g2_add_affine-allowed-goal,
+    signature-hash_to_curve-g2_from_affine-allowed-goal,
+    signature-hash_to_curve-g2_to_affine-allowed-goal,
+    signature-hash_to_curve-map_fp2_to_g2-2-allowed-goal,
+    signature-hash_to_curve-map_fp2_to_g2-allowed-goal,
+    signature-holds-g1_add_affine-total-allowed-goal,
+    signature-holds-g1_affine_neg-allowed-goal,
+    signature-holds-g1_is_infinity-allowed-goal,
+    signature-holds-g1_to_affine-allowed-goal,
+    signature-holds-g2_affine_in_subgroup-allowed-goal,
+    signature-holds-pairing_product_is_one-allowed-goal,
+    signature-joined-g2_add_affine-total-allowed-goal,
+    signature-joined-g2_affine_from_compressed-allowed-goal,
+    signature-joined-g2_to_affine-sum-allowed-goal,
+    signature-paired-final_exponentiation-allowed-goal,
+    signature-paired-miller_loop-allowed-goal,
+    signature-public_key-g1_affine_from_compressed-point-allowed-goal,
+    signature-public_key-g1_affine_in_subgroup-allowed-goal,
+    signature-reduced-fp_add-allowed-goal,
+    signature-reduced-fp_from_be_bytes-allowed-goal,
+    signature-reduced-fp_mul-allowed-goal
+from Rattle.beacon.specs use unmarked
+
 pub ruleset default_tactic = (auto, with_elements, with_lists)
 
 one-more : (list : List ℕ) (byte : ℕ) → signers_in (list ++ [ byte ]) ≡ signers_in list + count_ones 8 byte
@@ -75,3 +126,131 @@ store-impl-Store-process-returns-clause-settled known = λ step is ends.
         }
       | inr way ↦ absurd (grind only (applied, way.if-apply.is))
     ]
+
+-- Calls into crates that carry no mark yet. Each one is let through by name, so every other goal of these functions stays a goal.
+
+pub columns-impl-Assembler-assemble-commit-own-allowed {𝓁} : columns-impl-Assembler-assemble-commit-own-allowed-goal {𝓁}
+columns-impl-Assembler-assemble-commit-own-allowed known = λ _. unmarked
+
+pub columns-impl-Assembler-assemble-recovery-recovery-allowed {𝓁} : columns-impl-Assembler-assemble-recovery-recovery-allowed-goal {𝓁}
+columns-impl-Assembler-assemble-recovery-recovery-allowed known = λ _. unmarked
+
+pub columns-impl-Assembler-new-new-2-allowed {𝓁} : columns-impl-Assembler-new-new-2-allowed-goal {𝓁}
+columns-impl-Assembler-new-new-2-allowed known = λ _. unmarked
+
+pub columns-impl-Assembler-new-new-allowed {𝓁} : columns-impl-Assembler-new-new-allowed-goal {𝓁}
+columns-impl-Assembler-new-new-allowed known = λ _. unmarked
+
+pub columns-impl-Assembler-whole-blob-allowed {𝓁} : columns-impl-Assembler-whole-blob-allowed-goal {𝓁}
+columns-impl-Assembler-whole-blob-allowed known = λ _. unmarked
+
+pub columns-impl-Column-proofs_hold-column_holds-allowed {𝓁} : columns-impl-Column-proofs_hold-column_holds-allowed-goal {𝓁}
+columns-impl-Column-proofs_hold-column_holds-allowed known = λ _. unmarked
+
+pub columns-versioned_hashes-kzg_to_versioned_hash-allowed {𝓁} : columns-versioned_hashes-kzg_to_versioned_hash-allowed-goal {𝓁}
+columns-versioned_hashes-kzg_to_versioned_hash-allowed known = λ _. unmarked
+
+pub roll-impl-Roll-name-fp12_eq-allowed {𝓁} : roll-impl-Roll-name-fp12_eq-allowed-goal {𝓁}
+roll-impl-Roll-name-fp12_eq-allowed known = λ _. unmarked
+
+pub roll-impl-Roll-name-g2_affine_in_subgroup-allowed {𝓁} : roll-impl-Roll-name-g2_affine_in_subgroup-allowed-goal {𝓁}
+roll-impl-Roll-name-g2_affine_in_subgroup-allowed known = λ _. unmarked
+
+pub roll-impl-Singles-put-g2_add_affine-sum-allowed {𝓁} : roll-impl-Singles-put-g2_add_affine-sum-allowed-goal {𝓁}
+roll-impl-Singles-put-g2_add_affine-sum-allowed known = λ _. unmarked
+
+pub roll-impl-Singles-update-g2_to_affine-allowed {𝓁} : roll-impl-Singles-update-g2_to_affine-allowed-goal {𝓁}
+roll-impl-Singles-update-g2_to_affine-allowed known = λ _. unmarked
+
+pub roll-impl-Singles-weed-g2_to_affine-allowed {𝓁} : roll-impl-Singles-weed-g2_to_affine-allowed-goal {𝓁}
+roll-impl-Singles-weed-g2_to_affine-allowed known = λ _. unmarked
+
+pub roll-point_of-g2_affine_from_compressed-point-allowed {𝓁} : roll-point_of-g2_affine_from_compressed-point-allowed-goal {𝓁}
+roll-point_of-g2_affine_from_compressed-point-allowed known = λ _. unmarked
+
+pub roll-same_key-fp_eq-allowed {𝓁} : roll-same_key-fp_eq-allowed-goal {𝓁}
+roll-same_key-fp_eq-allowed known = λ _. unmarked
+
+pub roll-same_key-fp_eq-then-fp_eq-allowed {𝓁} : roll-same_key-fp_eq-then-fp_eq-allowed-goal {𝓁}
+roll-same_key-fp_eq-then-fp_eq-allowed known = λ _. unmarked
+
+pub signature-aggregate_holds-g2_affine_from_compressed-allowed {𝓁} : signature-aggregate_holds-g2_affine_from_compressed-allowed-goal {𝓁}
+signature-aggregate_holds-g2_affine_from_compressed-allowed known = λ _. unmarked
+
+pub signature-compressed-fp_is_lexicographically_largest-allowed {𝓁} : signature-compressed-fp_is_lexicographically_largest-allowed-goal {𝓁}
+signature-compressed-fp_is_lexicographically_largest-allowed known = λ _. unmarked
+
+pub signature-compressed-fp_is_zero-allowed {𝓁} : signature-compressed-fp_is_zero-allowed-goal {𝓁}
+signature-compressed-fp_is_zero-allowed known = λ _. unmarked
+
+pub signature-compressed-fp_to_be_bytes-2-allowed {𝓁} : signature-compressed-fp_to_be_bytes-2-allowed-goal {𝓁}
+signature-compressed-fp_to_be_bytes-2-allowed known = λ _. unmarked
+
+pub signature-compressed-fp_to_be_bytes-allowed {𝓁} : signature-compressed-fp_to_be_bytes-allowed-goal {𝓁}
+signature-compressed-fp_to_be_bytes-allowed known = λ _. unmarked
+
+pub signature-half-fp_from_be_bytes-allowed {𝓁} : signature-half-fp_from_be_bytes-allowed-goal {𝓁}
+signature-half-fp_from_be_bytes-allowed known = λ _. unmarked
+
+pub signature-hash_to_curve-g2_add_affine-allowed {𝓁} : signature-hash_to_curve-g2_add_affine-allowed-goal {𝓁}
+signature-hash_to_curve-g2_add_affine-allowed known = λ _. unmarked
+
+pub signature-hash_to_curve-g2_from_affine-allowed {𝓁} : signature-hash_to_curve-g2_from_affine-allowed-goal {𝓁}
+signature-hash_to_curve-g2_from_affine-allowed known = λ _. unmarked
+
+pub signature-hash_to_curve-g2_to_affine-allowed {𝓁} : signature-hash_to_curve-g2_to_affine-allowed-goal {𝓁}
+signature-hash_to_curve-g2_to_affine-allowed known = λ _. unmarked
+
+pub signature-hash_to_curve-map_fp2_to_g2-2-allowed {𝓁} : signature-hash_to_curve-map_fp2_to_g2-2-allowed-goal {𝓁}
+signature-hash_to_curve-map_fp2_to_g2-2-allowed known = λ _. unmarked
+
+pub signature-hash_to_curve-map_fp2_to_g2-allowed {𝓁} : signature-hash_to_curve-map_fp2_to_g2-allowed-goal {𝓁}
+signature-hash_to_curve-map_fp2_to_g2-allowed known = λ _. unmarked
+
+pub signature-holds-g1_add_affine-total-allowed {𝓁} : signature-holds-g1_add_affine-total-allowed-goal {𝓁}
+signature-holds-g1_add_affine-total-allowed known = λ _. unmarked
+
+pub signature-holds-g1_affine_neg-allowed {𝓁} : signature-holds-g1_affine_neg-allowed-goal {𝓁}
+signature-holds-g1_affine_neg-allowed known = λ _. unmarked
+
+pub signature-holds-g1_is_infinity-allowed {𝓁} : signature-holds-g1_is_infinity-allowed-goal {𝓁}
+signature-holds-g1_is_infinity-allowed known = λ _. unmarked
+
+pub signature-holds-g1_to_affine-allowed {𝓁} : signature-holds-g1_to_affine-allowed-goal {𝓁}
+signature-holds-g1_to_affine-allowed known = λ _. unmarked
+
+pub signature-holds-g2_affine_in_subgroup-allowed {𝓁} : signature-holds-g2_affine_in_subgroup-allowed-goal {𝓁}
+signature-holds-g2_affine_in_subgroup-allowed known = λ _. unmarked
+
+pub signature-holds-pairing_product_is_one-allowed {𝓁} : signature-holds-pairing_product_is_one-allowed-goal {𝓁}
+signature-holds-pairing_product_is_one-allowed known = λ _. unmarked
+
+pub signature-joined-g2_add_affine-total-allowed {𝓁} : signature-joined-g2_add_affine-total-allowed-goal {𝓁}
+signature-joined-g2_add_affine-total-allowed known = λ _. unmarked
+
+pub signature-joined-g2_affine_from_compressed-allowed {𝓁} : signature-joined-g2_affine_from_compressed-allowed-goal {𝓁}
+signature-joined-g2_affine_from_compressed-allowed known = λ _. unmarked
+
+pub signature-joined-g2_to_affine-sum-allowed {𝓁} : signature-joined-g2_to_affine-sum-allowed-goal {𝓁}
+signature-joined-g2_to_affine-sum-allowed known = λ _. unmarked
+
+pub signature-paired-final_exponentiation-allowed {𝓁} : signature-paired-final_exponentiation-allowed-goal {𝓁}
+signature-paired-final_exponentiation-allowed known = λ _. unmarked
+
+pub signature-paired-miller_loop-allowed {𝓁} : signature-paired-miller_loop-allowed-goal {𝓁}
+signature-paired-miller_loop-allowed known = λ _. unmarked
+
+pub signature-public_key-g1_affine_from_compressed-point-allowed {𝓁} : signature-public_key-g1_affine_from_compressed-point-allowed-goal {𝓁}
+signature-public_key-g1_affine_from_compressed-point-allowed known = λ _. unmarked
+
+pub signature-public_key-g1_affine_in_subgroup-allowed {𝓁} : signature-public_key-g1_affine_in_subgroup-allowed-goal {𝓁}
+signature-public_key-g1_affine_in_subgroup-allowed known = λ _. unmarked
+
+pub signature-reduced-fp_add-allowed {𝓁} : signature-reduced-fp_add-allowed-goal {𝓁}
+signature-reduced-fp_add-allowed known = λ _. unmarked
+
+pub signature-reduced-fp_from_be_bytes-allowed {𝓁} : signature-reduced-fp_from_be_bytes-allowed-goal {𝓁}
+signature-reduced-fp_from_be_bytes-allowed known = λ _. unmarked
+
+pub signature-reduced-fp_mul-allowed {𝓁} : signature-reduced-fp_mul-allowed-goal {𝓁}
+signature-reduced-fp_mul-allowed known = λ _. unmarked

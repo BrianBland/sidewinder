@@ -561,6 +561,32 @@ fn two_nodes_meet_and_learn_what_the_other_holds() {
     assert!(latest.unwrap().head_slot == 77 && latest.unwrap().earliest_slot == 5 && latest.unwrap().finalized_epoch == 6);
 }
 
+#[test]
+fn a_newer_status_is_asked_for_before_its_time() {
+    let mut world = World::new(&[4, 4], &[(0, 1)], 0, quick());
+    world.run(40);
+    world.nets[1].set_status(Standing { head_root: [9; 32], head_slot: 77, finalized_root: [8; 32], finalized_epoch: 6, earliest_slot: 5 });
+    let latest = |world: &World| world.outs[0].iter().rev().find_map(|out| if let Out::Status { status, .. } = out { Some(status.head_slot) } else { None });
+    let age = 40 * world.step_ms;
+    world.nets[0].ask_status(age, world.now);
+    world.run(20);
+    assert!(latest(&world) == Some(41));
+    world.nets[0].ask_status(age, world.now);
+    world.run(20);
+    assert!(latest(&world) == Some(77));
+}
+
+#[test]
+fn a_question_names_the_peer_it_went_to() {
+    let mut world = World::new(&[4, 4], &[(0, 1)], 0, quick());
+    let asked = || Asked::BlocksByRoot { roots: vec![[1; 32]] };
+    assert!(world.nets[0].ask(1, asked(), &[], &[], 1 << 20, world.now).is_none());
+    world.run(40);
+    let conn = world.conn(0, 1);
+    assert!(world.nets[0].ask(2, asked(), &[], &[], 1 << 20, world.now) == Some(conn));
+    assert!(world.nets[0].ask(3, asked(), &[], &[conn], 1 << 20, world.now).is_none());
+}
+
 fn every_question() -> Vec<Asked> {
     vec![
         Asked::BlocksByRange { start: 10, count: 20 },

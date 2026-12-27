@@ -212,7 +212,9 @@ impl Session {
         Ok(id)
     }
 
-    pub fn send(&mut self, stream: u32, data: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
+    pub fn send(&mut self, stream: u32, data: &[u8], out: &mut Vec<u8>) -> Result<usize, Error>
+    ensures { (count : _) → result ≡ Ok count → count ≤ length data.now }
+    {
         self.check_usable()?;
         let index = match self.find(stream) {
             Some(index) => index,

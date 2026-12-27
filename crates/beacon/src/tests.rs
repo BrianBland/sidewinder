@@ -322,6 +322,55 @@ fn a_roll_learns_from_the_votes_whose_key_is_whose() {
 }
 
 #[test]
+fn what_is_out_of_range_is_refused_and_stops_nothing() {
+    let (mut network, types) = forms();
+    let schema = &types.schema;
+    assert!(crate::schema::Span { start: 2, end: 9 }.of(&[1, 2, 3]).is_empty() && crate::schema::Span { start: 9, end: 2 }.len() == 0);
+    assert!(schema.root(usize::MAX, &[]).is_none() && schema.fields(usize::MAX, &[]).is_none() && schema.fixed_size(usize::MAX).is_none());
+    assert!(schema.proof_index(types.header, &[9]).is_none() && schema.merkleize(Vec::new(), 66) == schema.merkleize(vec![[0; 32]], 66));
+    let root = [8; 32];
+    let mut vote = vote_of(&network, &synthetic::vote(&network, 41, &root, 3, 8)).unwrap();
+    vote.part = 9;
+    let mut votes = Votes::new();
+    votes.take(vote.clone());
+    vote.slot = 0;
+    assert!(!votes.improves(&vote) && votes.signers() == 0);
+    network.preset.slots_per_epoch = 0;
+    network.slot_ms = 0;
+    assert!(network.epoch_of(77) == 0 && network.slot_at(u64::MAX) == 0 && network.period_of(77) == 0);
+}
+
+#[test]
+fn votes_held_under_one_committee_are_dropped_when_another_one_comes() {
+    let network = synthetic::network();
+    let seated_of = |bytes: Vec<u8>, root: u8| {
+        let committee = light::Committee { bytes, root: [root; 32] };
+        Seated { keys: committee.keys().unwrap(), committee }
+    };
+    let many = seated_of(synthetic::committee(1), 3);
+    let mut same = synthetic::committee(1);
+    for seat in 1..32 {
+        same.copy_within(0..48, 48 * seat);
+    }
+    let one = seated_of(same, 4);
+    let root = [8; 32];
+    let mut roll = Roll::new(&many);
+    let mut singles = Singles::new(&network, 41, &root);
+    for seat in 8..32 {
+        assert!(vote_for(&mut roll, &mut singles, &synthetic::single(&network, 41, &root, seat, seat as u64), 7) == Some(true));
+    }
+    assert!(singles.signers() == 24);
+    let mut other = Roll::new(&one);
+    let (_, types) = forms();
+    let header = light::header_of(&network, &types, &synthetic::header(&types, 41, 1, None).header).unwrap();
+    assert!(singles.update(&other, &header).bits == [0; 4]);
+    assert!(singles.weed(&other).is_empty() && singles.signers() == 0);
+    assert!(vote_for(&mut other, &mut singles, &synthetic::single(&network, 41, &root, 0, 0), 7) == Some(true));
+    assert!(singles.signers() == 32 && singles.update(&other, &header).bits == [255; 4] && singles.weed(&other).is_empty());
+    assert!(vote_for(&mut roll, &mut singles, &synthetic::single(&network, 41, &root, 9, 9), 7) == Some(true) && singles.signers() == 1);
+}
+
+#[test]
 fn single_votes_confirm_a_block_whatever_a_few_of_them_say() {
     let (network, types, mut follower) = follower(&[(16, 1)]);
     give(&mut follower, &types, &plan(40, 24), 41).unwrap();

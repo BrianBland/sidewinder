@@ -1,11 +1,13 @@
 use std::sync::{Arc, Mutex};
 
+use beaconapi::{BlockPart, Place, Route};
 use beaconchain::Root;
 use beaconjson::text::{decimal, put_quoted_decimal, put_quoted_hex};
 use beaconstore::Kind;
 
 use crate::beacon_chain::unix_ms;
-use crate::beacon_door::{wants_bytes, Ask, Body, Desk, Reply, BYTES, JSON};
+use crate::beacon_door::{wants_bytes, Ask, Body, Client, Desk, Reply, BYTES, JSON};
+use crate::beacon_replay::Replays;
 use crate::beacon_spec;
 use crate::beacon_view::{Guest, Held, Hub, NetFacts, Picture, Readers, Slot};
 
@@ -15,6 +17,7 @@ pub const VERSION: &str = "0.0.0";
 
 pub struct Api {
     pub hub: Arc<Hub>,
+    pub replays: Replays,
     readers: Mutex<Vec<Readers>>,
 }
 
@@ -151,7 +154,7 @@ pub fn only_get(ask: &Ask) -> Result<(), Reply> {
 
 impl Api {
     pub fn new(hub: Arc<Hub>) -> Api {
-        Api { hub, readers: Mutex::new(Vec::new()) }
+        Api { hub, replays: Replays::default(), readers: Mutex::new(Vec::new()) }
     }
 
     pub fn reading<T>(&self, work: impl FnOnce(&mut Readers) -> T) -> T {
@@ -184,7 +187,7 @@ impl Api {
         let found = self.at_root(picture, *root)?;
         let held = self.held(&found).ok()?;
         let message = held.message(self.hub.shapes_at(held.slot)).filter(|message| message.len() >= 80)?;
-        message[48..80].try_into().ok()
+        message.get(48..80)?.try_into().ok()
     }
 
     pub fn picture(&self) -> Result<Arc<Picture>, Reply> {
@@ -226,20 +229,15 @@ impl Api {
 
     pub fn block_id(&self, picture: &Picture, id: &[u8]) -> Result<Found, Reply> {
         let missing = |what: String| refusal(404, &format!("beacon block {what}"));
-        match id {
-            b"head" => self.at_root(picture, picture.head.node.root).ok_or_else(|| missing(String::from("at the head"))),
-            b"finalized" => self.at_root(picture, picture.head.finalized.root).ok_or_else(|| missing(format!("with root {}", shown(&picture.head.finalized.root)))),
-            b"justified" => self.at_root(picture, picture.head.justified.root).ok_or_else(|| missing(format!("with root {}", shown(&picture.head.justified.root)))),
-            b"genesis" => self.at_slot(picture, 0).ok_or_else(|| missing(String::from("at slot 0"))),
-            _ if id.starts_with(b"0x") => {
-                let root = root_of(id).ok_or_else(|| refusal(400, "invalid block ID: a root is 32 bytes in hex"))?;
-                self.at_root(picture, root).ok_or_else(|| missing(format!("with root {}", shown(&root))))
-            }
-            _ => {
-                let slot = if id.first().is_some_and(|byte| byte.is_ascii_digit()) { decimal(id) } else { None };
-                let slot = slot.ok_or_else(|| refusal(400, "invalid block ID: head, genesis, finalized, justified, a slot or a root"))?;
-                self.at_slot(picture, slot).ok_or_else(|| missing(format!("at slot {slot}{}", self.kept_from(slot))))
-            }
+        match beaconapi::ids::place(id) {
+            Place::Head => self.at_root(picture, picture.head.node.root).ok_or_else(|| missing(String::from("at the head"))),
+            Place::Finalized => self.at_root(picture, picture.head.finalized.root).ok_or_else(|| missing(format!("with root {}", shown(&picture.head.finalized.root)))),
+            Place::Justified => self.at_root(picture, picture.head.justified.root).ok_or_else(|| missing(format!("with root {}", shown(&picture.head.justified.root)))),
+            Place::Genesis => self.at_slot(picture, 0).ok_or_else(|| missing(String::from("at slot 0"))),
+            Place::Root(root) => self.at_root(picture, root).ok_or_else(|| missing(format!("with root {}", shown(&root)))),
+            Place::BadRoot => Err(refusal(400, "invalid block ID: a root is 32 bytes in hex")),
+            Place::Slot(slot) => self.at_slot(picture, slot).ok_or_else(|| missing(format!("at slot {slot}{}", self.kept_from(slot)))),
+            Place::Bad => Err(refusal(400, "invalid block ID: head, genesis, finalized, justified, a slot or a root")),
         }
     }
 
@@ -253,13 +251,14 @@ impl Api {
         hex(out, "root", &held.root);
         flag(out, "canonical", canonical);
         out.extend_from_slice(b",\"header\":{\"message\":{");
-        number(out, "slot", u64::from_le_bytes(message[..8].try_into().unwrap_or_default()));
-        number(out, "proposer_index", u64::from_le_bytes(message[8..16].try_into().unwrap_or_default()));
-        hex(out, "parent_root", &message[16..48]);
-        hex(out, "state_root", &message[48..80]);
+        let part = |from: usize, to: usize| message.get(from..to).unwrap_or_default();
+        number(out, "slot", u64::from_le_bytes(part(0, 8).try_into().unwrap_or_default()));
+        number(out, "proposer_index", u64::from_le_bytes(part(8, 16).try_into().unwrap_or_default()));
+        hex(out, "parent_root", part(16, 48));
+        hex(out, "state_root", part(48, 80));
         hex(out, "body_root", &body_root);
         out.push(b'}');
-        hex(out, "signature", &held.ssz[4..100]);
+        hex(out, "signature", held.ssz.get(4..100).unwrap_or_default());
         out.extend_from_slice(b"}}");
         true
     }
@@ -300,7 +299,7 @@ impl Api {
         let held = self.held(&found)?;
         if let (Some(slot), Some(parent)) = (slot, parent) {
             let shapes = self.hub.shapes_at(held.slot);
-            if held.message(shapes).is_none_or(|message| message.len() < 48 || message[16..48] != parent) {
+            if held.message(shapes).is_none_or(|message| message.get(16..48) != Some(&parent[..])) {
                 return Err(refusal(404, &format!("no canonical block at slot {slot} with parent root {}", shown(&parent))));
             }
         }
@@ -591,43 +590,42 @@ impl Api {
         }))
     }
 
-    fn route(&self, ask: &Ask) -> Result<Reply, Reply> {
-        let parts: Vec<&[u8]> = ask.path.split(|byte| *byte == b'/').collect();
-        if parts.len() < 4 || !parts[0].is_empty() || parts[1] != b"eth" {
-            return Err(refusal(404, "no such route"));
-        }
-        let version = parts[2];
-        match (version, parts[3], &parts[4..]) {
-            (_, b"node", [what]) => self.node(ask, version, what),
-            (b"v1", b"node", [b"peers", id]) => self.peer(ask, id),
-            (b"v1", b"events", []) => self.events(ask),
-            (b"v1" | b"v2", b"beacon", [b"pool", what]) => self.pool(ask, version, what),
-            (b"v1", b"config", [what]) => self.config(ask, what),
-            (b"v1", b"beacon", [b"genesis"]) => self.genesis(ask),
-            (b"v1", b"beacon", [b"headers"]) => self.headers(ask),
-            (b"v1", b"beacon", [b"headers", id]) => self.block(ask, id, b"header"),
-            (b"v1", b"beacon", [b"blocks", id, b"root"]) => self.block(ask, id, b"root"),
-            (b"v2", b"beacon", [b"blocks", id, b"attestations"]) => self.block(ask, id, b"attestations"),
-            (b"v2", b"beacon", [b"blocks", id]) => self.block(ask, id, b"block"),
-            (b"v1" | b"v2", b"beacon", [b"blocks" | b"blinded_blocks"]) if ask.post => Err(refusal(501, "this node does not take blocks to publish")),
-            (b"v1", b"beacon", [b"states", id, rest @ ..]) => self.states(ask, id, rest),
-            (b"v1", b"beacon", [b"blobs", id]) => self.blobs(ask, id, false),
-            (b"v1", b"beacon", [b"blob_sidecars", id]) => self.blobs(ask, id, true),
-            (b"v1", b"beacon", [b"execution_payload_envelopes", id]) => self.envelope(ask, id),
-            (b"v1", b"beacon", [b"execution_payload_envelopes" | b"execution_payload_bids"]) if ask.post => Err(refusal(501, "this node does not take payloads or bids to publish")),
-            (b"v1", b"debug", [b"beacon", b"data_column_sidecars", id]) => self.column_sidecars(ask, id),
-            (b"v2", b"debug", [b"beacon", b"heads"]) => self.heads(ask),
-            (b"v2", b"debug", [b"beacon", b"states", id]) => self.debug_state(ask, id),
-            (b"v1" | b"v2", b"debug", [b"fork_choice"]) => Err(refusal(501, "the fork choice of this node cannot be listed yet")),
-            (_, b"validator", _) => Err(refusal(501, "validator duties are not served by this node")),
-            _ => Err(refusal(404, "no such route")),
+    fn route(&self, ask: &Ask, client: &Client) -> Result<Reply, Reply> {
+        match beaconapi::route::route(ask.path) {
+            Route::Node { version, what } => self.node(ask, version, what),
+            Route::Peer(id) => self.peer(ask, id),
+            Route::Events => self.events(ask),
+            Route::Pool { version, what } => self.pool(ask, version, what),
+            Route::Config(what) => self.config(ask, what),
+            Route::Genesis => self.genesis(ask),
+            Route::Headers => self.headers(ask),
+            Route::Block(id, BlockPart::Header) => self.block(ask, id, b"header"),
+            Route::Block(id, BlockPart::Root) => self.block(ask, id, b"root"),
+            Route::Block(id, BlockPart::Attestations) => self.block(ask, id, b"attestations"),
+            Route::Block(id, BlockPart::Whole) => self.block(ask, id, b"block"),
+            Route::Blocks if ask.post => Err(refusal(501, "this node does not take blocks to publish")),
+            Route::State(id, part) => self.states(ask, id, part, client),
+            Route::Blobs(id) => self.blobs(ask, id, false),
+            Route::BlobSidecars(id) => self.blobs(ask, id, true),
+            Route::Envelope(id) => self.envelope(ask, id),
+            Route::Payloads if ask.post => Err(refusal(501, "this node does not take payloads or bids to publish")),
+            Route::ColumnSidecars(id) => self.column_sidecars(ask, id),
+            Route::Heads => self.heads(ask),
+            Route::DebugState(id) => self.debug_state(ask, id, client),
+            Route::ForkChoice => Err(refusal(501, "the fork choice of this node cannot be listed yet")),
+            Route::Validator => Err(refusal(501, "validator duties are not served by this node")),
+            Route::Blocks | Route::Payloads | Route::Unknown => Err(refusal(404, "no such route")),
         }
     }
 }
 
 impl Desk for Api {
     fn answer(&self, ask: &Ask) -> Reply {
-        match self.route(ask) {
+        self.answer_to(ask, &Client::none())
+    }
+
+    fn answer_to(&self, ask: &Ask, client: &Client) -> Reply {
+        match self.route(ask, client) {
             Ok(reply) => reply,
             Err(reply) => reply,
         }

@@ -1,7 +1,4 @@
-#[cfg(not(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f")))]
-use crate::narrow::{fill, mix_whole, PAD_BYTES};
-#[cfg(all(not(feature = "rattle"), target_arch = "x86_64", target_feature = "avx512f"))]
-use crate::wide::{fill, mix_whole, PAD_BYTES};
+use crate::chosen::stream::{fill, mix_whole, PAD_BYTES};
 
 pub(crate) const BLOCK_BYTES: usize = 64;
 
@@ -163,7 +160,7 @@ impl Pad {
         let length = data.len();
         let mut at = 0;
         while at < length {
-            if self.used == PAD_BYTES {
+            if self.used >= PAD_BYTES {
                 at += mix_whole(&mut self.state, &mut data[at..]);
                 if at == length {
                     return;

@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+#![never_panics]
+
+mod machine;
+mod many;
+mod message;
+#[allow(dead_code)]
+mod narrow;
+#[allow(dead_code)]
+mod permutation;
+#[allow(dead_code)]
+mod plain;
+mod stream;
+
+use crate::machine::group;
+use crate::machine::single;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+
+pub use crate::machine::keccak_f1600;
+pub use crate::many::{keccak256_batch, keccak256_many, keccak256_many_padded, pad};
+pub use crate::message::{keccak256, keccak256_20, keccak256_32, keccak256_64};
+pub use crate::plain::RATE;
+pub use crate::stream::Keccak256;

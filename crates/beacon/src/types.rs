@@ -200,7 +200,7 @@ impl Types {
             let deposits_data = s.container(&[hash, number, hash]);
             let checkpoint = s.container(&[number, hash]);
             let vote = s.container(&[number, number, hash, checkpoint, checkpoint]);
-            let voters = MAX_VALIDATORS_PER_COMMITTEE * preset.committees_per_slot as u64;
+            let voters = MAX_VALIDATORS_PER_COMMITTEE.saturating_mul(preset.committees_per_slot as u64);
             let voter_bits = lists.bits(s, voters);
             let committees = s.add(Kind::BitVector(preset.committees_per_slot));
             let attestation = lists.container(s, &[voter_bits, vote, signature, committees]);

@@ -11,6 +11,7 @@ rattle_library(
         "//crates/discv5",
         "//crates/gossipsub",
         "//crates/keyed",
+        "//crates/keyops",
         "//crates/multiaddr",
         "//crates/snappy",
         "//crates/sys",

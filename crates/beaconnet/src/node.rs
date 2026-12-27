@@ -1278,7 +1278,7 @@ impl BeaconNet {
         None
     }
 
-    pub fn ask(&mut self, id: u64, asked: Asked, preferred: &[u64], avoid: &[u64], budget: usize, now: Now) {
+    pub fn ask(&mut self, id: u64, asked: Asked, preferred: &[u64], avoid: &[u64], budget: usize, now: Now) -> Option<u64> {
         let kind = asked.kind();
         let mut conn: u64 = 0;
         let mut opened = false;
@@ -1295,12 +1295,26 @@ impl BeaconNet {
         }
         if !opened {
             self.outs.push(Out::Answered { id: id, conn: conn, chunks: Vec::new(), outcome: Outcome::NoPeer });
-            return;
+            return None;
         }
         if let Some(at) = self.friends.index(conn) {
             self.friends.list[at].more.asking[kind_index(kind)] += 1;
         }
         self.wanted.push(Wanted { serial: serial, id: id, conn: conn, kind: kind, most_chunks: asked.most_chunks(), chunks: Vec::new() });
+        Some(conn)
+    }
+
+    pub fn ask_status(&mut self, older_than_ms: u64, now: Now) {
+        let mut index: usize = 0;
+        while index < self.friends.list.len() {
+            let friend = &mut self.friends.list[index];
+            if friend.status.is_some() && now.mono_ms.saturating_sub(friend.status_ms) > older_than_ms {
+                friend.status_ms = now.mono_ms;
+                let conn = friend.conn;
+                self.send_status(conn, now);
+            }
+            index += 1;
+        }
     }
 
     pub fn cancel(&mut self, id: u64, now: Now) {
@@ -1583,6 +1597,8 @@ impl BeaconNet {
 }
 
 impl Machine for BeaconNet {
+    type Keys = keyops::Native;
+
     fn swarm(&mut self) -> &mut Swarm {
         &mut self.swarm
     }

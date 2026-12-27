@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ripemd160.crate.given use hash_into-given
+from RattleGenerated.Prelude use length, ⊤, ◌≤◌
+
+abbrev pub hash_into {𝓁} : hash_into-given {𝓁, _}
+hash_into = record {
+  loop-total = λ now. now.consumed ≤ length now.data.now;
+  loop-index = λ now. ⊤;
+  loop-byte = λ now. ⊤;
+  loop-word_index = λ now. ⊤;
+}

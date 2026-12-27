@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.noise.crate.given use impl-Transport-seal-given, der-put_integer-given, der-read_integer-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub impl-Transport-seal {𝓁} : impl-Transport-seal-given {𝓁, _}
+impl-Transport-seal = record {
+  loop-self = λ now. now.at ≤ length now.plaintext.now;
+}
+
+abbrev pub der-put_integer {𝓁} : der-put_integer-given {𝓁, _}
+der-put_integer = record {
+  loop-start = λ now. now.start < length now.value.now;
+}
+
+abbrev pub der-read_integer {𝓁} : der-read_integer-given {𝓁, _}
+der-read_integer = record {
+  loop-index = λ now. (now.index-end ≡ now.digits) × (length now.target.old ≡ 32);
+}

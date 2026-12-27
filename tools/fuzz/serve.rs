@@ -250,9 +250,9 @@ pub fn http_connection(input: &[u8]) -> u64 {
     let mut parts = Answers { digest: Digest::new() };
     let mut once = rpc::Connection::new();
     let mut piecewise = rpc::Connection::new();
-    once.receive(&mut whole, &policy, 1_700_000_000, data);
+    once.receive_for(&mut rpc::Direct { handler: &mut whole }, &policy, 1_700_000_000, data);
     for part in data.chunks(1 + (*kind as usize >> 1)) {
-        piecewise.receive(&mut parts, &policy, 1_700_000_000, part);
+        piecewise.receive_for(&mut rpc::Direct { handler: &mut parts }, &policy, 1_700_000_000, part);
     }
     assert_eq!(once.pending(), piecewise.pending());
     let mut digest = whole.digest;
@@ -400,11 +400,11 @@ pub fn ws_frames(input: &[u8]) -> u64 {
     let mut parts = Answers { digest: Digest::new() };
     let mut once = rpc::Connection::new();
     let mut piecewise = rpc::Connection::new();
-    once.receive(&mut whole, &policy, 1_700_000_000, upgrade);
-    once.receive(&mut whole, &policy, 1_700_000_000, data);
-    piecewise.receive(&mut parts, &policy, 1_700_000_000, upgrade);
+    once.receive_for(&mut rpc::Direct { handler: &mut whole }, &policy, 1_700_000_000, upgrade);
+    once.receive_for(&mut rpc::Direct { handler: &mut whole }, &policy, 1_700_000_000, data);
+    piecewise.receive_for(&mut rpc::Direct { handler: &mut parts }, &policy, 1_700_000_000, upgrade);
     for chunk in data.chunks(1 + ((*kind as usize) >> 3)) {
-        piecewise.receive(&mut parts, &policy, 1_700_000_000, chunk);
+        piecewise.receive_for(&mut rpc::Direct { handler: &mut parts }, &policy, 1_700_000_000, chunk);
     }
     assert_eq!(once.pending(), piecewise.pending());
     assert_eq!(once.finished(), piecewise.finished());

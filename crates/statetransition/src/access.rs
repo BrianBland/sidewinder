@@ -14,7 +14,11 @@ use beaconstate::validators::EXIT;
 use crate::refusal::Refusal;
 use crate::refusal::add;
 use crate::refusal::ensure;
+use crate::refusal::item;
 use crate::refusal::mul;
+use crate::refusal::refuse;
+use crate::refusal::rem;
+use crate::refusal::sub;
 
 pub const DOMAIN_BEACON_PROPOSER: [u8; 4] = [0, 0, 0, 0];
 pub const DOMAIN_BEACON_ATTESTER: [u8; 4] = [1, 0, 0, 0];
@@ -50,11 +54,11 @@ pub fn slot(state: &BeaconState) -> u64 {
 }
 
 pub fn epoch_at(preset: &Preset, slot: u64) -> u64 {
-    slot / preset.slots_per_epoch
+    slot.checked_div(preset.slots_per_epoch).unwrap_or(0)
 }
 
 pub fn current_epoch(preset: &Preset, state: &BeaconState) -> u64 {
-    slot(state) / preset.slots_per_epoch
+    slot(state).checked_div(preset.slots_per_epoch).unwrap_or(0)
 }
 
 pub fn previous_epoch(preset: &Preset, state: &BeaconState) -> u64 {
@@ -85,7 +89,7 @@ pub fn finalized_epoch(state: &BeaconState) -> u64 {
 pub fn block_root_at_slot(preset: &Preset, state: &BeaconState, wanted: u64) -> Result<[u8; 32], Refusal> {
     let now = slot(state);
     ensure(wanted < now && now <= add(wanted, preset.slots_per_historical_root)?, "no block root for that slot")?;
-    Ok(state.roots(roots::BLOCK_ROOTS)[(wanted % preset.slots_per_historical_root) as usize])
+    item(state.roots(roots::BLOCK_ROOTS), rem(wanted, preset.slots_per_historical_root)? as usize)
 }
 
 pub fn block_root(preset: &Preset, state: &BeaconState, epoch: u64) -> Result<[u8; 32], Refusal> {
@@ -93,11 +97,14 @@ pub fn block_root(preset: &Preset, state: &BeaconState, epoch: u64) -> Result<[u
 }
 
 pub fn randao_mix(preset: &Preset, state: &BeaconState, epoch: u64) -> [u8; 32] {
-    state.roots(roots::RANDAO_MIXES)[(epoch % preset.epochs_per_historical_vector) as usize]
+    match epoch.checked_rem(preset.epochs_per_historical_vector) {
+        Some(at) => state.roots(roots::RANDAO_MIXES).get(at as usize).copied().unwrap_or([0u8; 32]),
+        None => [0u8; 32],
+    }
 }
 
 pub fn seed(preset: &Preset, state: &BeaconState, epoch: u64, kind: &[u8; 4]) -> Result<[u8; 32], Refusal> {
-    let back = add(epoch, preset.epochs_per_historical_vector - preset.min_seed_lookahead - 1)?;
+    let back = add(epoch, sub(sub(preset.epochs_per_historical_vector, preset.min_seed_lookahead)?, 1)?)?;
     let mix = randao_mix(preset, state, back);
     let mut input = [0u8; 44];
     input[..4].copy_from_slice(kind);
@@ -135,7 +142,7 @@ pub fn signing_root(object_root: &[u8; 32], domain: &[u8; 32]) -> [u8; 32] {
 }
 
 pub fn has_flag(flags: u8, flag: u8) -> bool {
-    (flags >> flag) & 1 == 1
+    flag < 8 && (flags >> flag) & 1 == 1
 }
 
 pub fn has_eth1_credential(credentials: &[u8; 32]) -> bool {
@@ -156,16 +163,20 @@ pub fn max_effective_balance(preset: &Preset, credentials: &[u8; 32]) -> u64 {
 
 pub fn increase_balance(state: &mut BeaconState, index: usize, delta: u64) -> Result<(), Refusal> {
     use beaconstate::place::numbers::BALANCES;
-    ensure(index < state.numbers(BALANCES).len(), "no such balance")?;
-    let next = add(state.numbers(BALANCES)[index], delta)?;
-    state.set_number(BALANCES, index, next);
+    let held = match state.numbers(BALANCES).get(index) {
+        Some(held) => *held,
+        None => return refuse("no such balance"),
+    };
+    state.set_number(BALANCES, index, add(held, delta)?);
     Ok(())
 }
 
 pub fn decrease_balance(state: &mut BeaconState, index: usize, delta: u64) -> Result<(), Refusal> {
     use beaconstate::place::numbers::BALANCES;
-    ensure(index < state.numbers(BALANCES).len(), "no such balance")?;
-    let held = state.numbers(BALANCES)[index];
+    let held = match state.numbers(BALANCES).get(index) {
+        Some(held) => *held,
+        None => return refuse("no such balance"),
+    };
     state.set_number(BALANCES, index, if held > delta { held - delta } else { 0 });
     Ok(())
 }

@@ -1,0 +1,1018 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use beacon::schema::Kind;
+use beacon::schema::Schema;
+use beacon::schema::TypeId;
+use bls12_381::g1::G1Affine;
+use hashtree::ByteColumn;
+use hashtree::RootColumn;
+use hashtree::Shape;
+use hashtree::U64Column;
+
+use crate::bytes::depth_for;
+use crate::bytes::number_chunk;
+use crate::bytes::root_at;
+use crate::bytes::u64_at;
+use crate::config::Fork;
+use crate::forms::Forms;
+use crate::forms::VALIDATOR_BYTES;
+use crate::journal::Journal;
+use crate::place;
+use crate::place::Place;
+use crate::records::Records;
+use crate::validators::Validator;
+use crate::validators::Validators;
+
+const OFFSET_BYTES: usize = 4;
+const INDEX_LIMIT: usize = (u32::MAX - 2) as usize;
+
+struct Blob {
+    form: TypeId,
+    bytes: Vec<u8>,
+    root: Option<[u8; 32]>,
+}
+
+struct Numbers {
+    column: U64Column,
+    listed: bool,
+}
+
+struct Flags {
+    column: ByteColumn,
+    listed: bool,
+}
+
+struct Roots {
+    column: RootColumn,
+    listed: bool,
+}
+
+struct FlagsBefore {
+    indices: Vec<u32>,
+    values: Vec<u8>,
+}
+
+enum Entry {
+    Scalar(u8, u64),
+    Side(u8, u64),
+    Blob(u8, Box<[u8]>),
+    Number(u8, u32, u64),
+    NumberPush(u8),
+    NumberSwap(u8, Box<Vec<u64>>),
+    Flag(u8, u32, u8),
+    Flags(u8, Box<FlagsBefore>),
+    FlagPush(u8),
+    Turnover(Box<ByteColumn>),
+    Root(u8, u32, Box<[u8; 32]>),
+    RootPush(u8),
+    Record(u8, u32, Box<[u8]>),
+    RecordPush(u8),
+    RecordAll(u8, Box<[u8]>),
+    ValidatorPush,
+    ValidatorEpoch(u8, u32, u64),
+    ValidatorEffective(u32, u64),
+    ValidatorSlashed(u32, bool),
+    ValidatorCredentials(u32, Box<[u8; 32]>),
+    EffectiveSwap(Box<Vec<u64>>),
+    Upgrade(Box<BeaconState>),
+}
+
+pub struct BeaconState {
+    forms: Arc<Forms>,
+    layout: Vec<Place>,
+    scalars: [u64; place::scalar::COUNT],
+    sides: [u64; place::side::COUNT],
+    blobs: Vec<Blob>,
+    numbers: Vec<Numbers>,
+    flags: Vec<Flags>,
+    roots: Vec<Roots>,
+    records: Vec<Records>,
+    validators: Validators,
+    journal: Journal<Entry>,
+    generation: u64,
+    threads: usize,
+}
+
+struct Frame {
+    shape: Shape,
+    listed: bool,
+    limit: u64,
+    element: TypeId,
+}
+
+fn chunks_for(count: u64, each: u64) -> u64 {
+    match count.checked_div(each) {
+        Some(whole) => whole.saturating_add(if count.checked_rem(each) == Some(0) { 0 } else { 1 }),
+        None => count,
+    }
+}
+
+fn frame(schema: &Schema, form: TypeId, each: u64) -> Option<Frame> {
+    match schema.kind(form) {
+        Kind::List(element, limit) => {
+            Some(Frame { shape: Shape::Fixed { depth: depth_for(chunks_for(*limit, each)) }, listed: true, limit: *limit, element: *element })
+        }
+        Kind::ProgressiveList(element, limit) => Some(Frame { shape: Shape::Progressive, listed: true, limit: *limit, element: *element }),
+        Kind::Vector(element, length) => Some(Frame {
+            shape: Shape::Fixed { depth: depth_for(chunks_for(*length as u64, each)) },
+            listed: false,
+            limit: *length as u64,
+            element: *element,
+        }),
+        Kind::BitVector(bits) => Some(Frame {
+            shape: Shape::Fixed { depth: depth_for(chunks_for((*bits as u64).div_ceil(8), each)) },
+            listed: false,
+            limit: (*bits as u64).div_ceil(8),
+            element: form,
+        }),
+        _ => None,
+    }
+}
+
+fn fits(frame: &Frame, count: usize) -> bool {
+    if frame.listed { count as u64 <= frame.limit && count < INDEX_LIMIT } else { count as u64 == frame.limit }
+}
+
+fn state_fields(forms: &Forms) -> Vec<TypeId> {
+    match forms.schema.kind(forms.state) {
+        Kind::Container(fields) => fields.clone(),
+        Kind::ProgressiveContainer(fields) => fields.clone(),
+        _ => Vec::new(),
+    }
+}
+
+impl BeaconState {
+    pub fn decode(forms: &Arc<Forms>, bytes: &[u8], threads: usize) -> Option<BeaconState> {
+        let schema = &forms.schema;
+        let layout = place::layout(forms.fork);
+        let fields = state_fields(forms);
+        if fields.len() != layout.len() {
+            return None;
+        }
+        let spans = schema.fields(forms.state, bytes)?;
+        let mut scalars = [0u64; place::scalar::COUNT];
+        let mut blobs: Vec<Blob> = Vec::with_capacity(place::blob::COUNT);
+        let mut numbers: Vec<Numbers> = Vec::with_capacity(place::numbers::COUNT);
+        let mut flags: Vec<Flags> = Vec::with_capacity(place::flags::COUNT);
+        let mut roots: Vec<Roots> = Vec::with_capacity(place::roots::COUNT);
+        let mut records: Vec<Records> = Vec::with_capacity(place::records::COUNT);
+        let plain = Shape::Fixed { depth: 0 };
+        let mut index: usize = 0;
+        while index < place::blob::COUNT {
+            blobs.push(Blob { form: forms.root, bytes: Vec::new(), root: None });
+            index += 1;
+        }
+        index = 0;
+        while index < place::numbers::COUNT {
+            numbers.push(Numbers { column: U64Column::new(plain, Vec::new()), listed: false });
+            index += 1;
+        }
+        index = 0;
+        while index < place::flags::COUNT {
+            flags.push(Flags { column: ByteColumn::new(plain, Vec::new()), listed: false });
+            index += 1;
+        }
+        index = 0;
+        while index < place::roots::COUNT {
+            roots.push(Roots { column: RootColumn::new(plain, Vec::new()), listed: false });
+            index += 1;
+        }
+        index = 0;
+        while index < place::records::COUNT {
+            records.push(Records::new(1, forms.root, plain, false));
+            index += 1;
+        }
+        let mut validators = Validators::new(plain);
+        index = 0;
+        while index < layout.len() {
+            let (form, span, place) = match (fields.get(index), spans.get(index), layout.get(index)) {
+                (Some(form), Some(span), Some(place)) => (*form, span, *place),
+                _ => return None,
+            };
+            let part = span.of(bytes);
+            match place {
+                Place::Scalar(id) => {
+                    if part.len() != 8 {
+                        return None;
+                    }
+                    *scalars.get_mut(id)? = u64_at(part, 0);
+                }
+                Place::Blob(id) => {
+                    let root = schema.root(form, part)?;
+                    *blobs.get_mut(id)? = Blob { form: form, bytes: part.to_vec(), root: Some(root) };
+                }
+                Place::Numbers(id) => {
+                    let frame = frame(schema, form, 4)?;
+                    if part.len() % 8 != 0 || !fits(&frame, part.len() / 8) {
+                        return None;
+                    }
+                    let mut values: Vec<u64> = Vec::with_capacity(part.len() / 8);
+                    for chunk in part.chunks_exact(8) {
+                        values.push(u64_at(chunk, 0));
+                    }
+                    *numbers.get_mut(id)? = Numbers { column: U64Column::new(frame.shape, values), listed: frame.listed };
+                }
+                Place::Flags(id) => {
+                    let frame = frame(schema, form, 32)?;
+                    if !fits(&frame, part.len()) {
+                        return None;
+                    }
+                    if let Kind::BitVector(bits) = schema.kind(form) {
+                        if let Some(last) = part.last() {
+                            if *bits % 8 != 0 && *last >> (*bits % 8) != 0 {
+                                return None;
+                            }
+                        }
+                    }
+                    *flags.get_mut(id)? = Flags { column: ByteColumn::new(frame.shape, part.to_vec()), listed: frame.listed };
+                }
+                Place::Roots(id) => {
+                    let frame = frame(schema, form, 1)?;
+                    if part.len() % 32 != 0 || !fits(&frame, part.len() / 32) {
+                        return None;
+                    }
+                    let mut values: Vec<[u8; 32]> = Vec::with_capacity(part.len() / 32);
+                    for chunk in part.chunks_exact(32) {
+                        values.push(root_at(chunk, 0));
+                    }
+                    *roots.get_mut(id)? = Roots { column: RootColumn::new(frame.shape, values), listed: frame.listed };
+                }
+                Place::Records(id) => {
+                    let frame = frame(schema, form, 1)?;
+                    let width = schema.fixed_size(frame.element)?;
+                    let count = part.len().checked_div(width)?;
+                    if part.len().checked_rem(width) != Some(0) || !fits(&frame, count) {
+                        return None;
+                    }
+                    let mut held = Records::new(width, frame.element, frame.shape, frame.listed);
+                    held.replace(part.to_vec());
+                    if !held.settle(schema) {
+                        return None;
+                    }
+                    *records.get_mut(id)? = held;
+                }
+                Place::Validators => {
+                    let frame = frame(schema, form, 1)?;
+                    validators = Validators::decode(frame.shape, part, frame.limit, threads)?;
+                }
+            }
+            index += 1;
+        }
+        Some(BeaconState {
+            forms: forms.clone(),
+            layout: layout,
+            scalars: scalars,
+            sides: [0u64; place::side::COUNT],
+            blobs: blobs,
+            numbers: numbers,
+            flags: flags,
+            roots: roots,
+            records: records,
+            validators: validators,
+            journal: Journal::new(),
+            generation: 0,
+            threads: if threads == 0 { 1 } else { threads },
+        })
+    }
+
+    fn field_len(&self, at: usize) -> usize {
+        match self.layout.get(at) {
+            Some(Place::Scalar(_)) => 8,
+            Some(Place::Blob(id)) => self.blob(*id).len(),
+            Some(Place::Numbers(id)) => self.numbers(*id).len().saturating_mul(8),
+            Some(Place::Flags(id)) => self.flags(*id).len(),
+            Some(Place::Roots(id)) => self.roots(*id).len().saturating_mul(32),
+            Some(Place::Records(id)) => self.record_bytes(*id).len(),
+            Some(Place::Validators) => self.validators.len().saturating_mul(VALIDATOR_BYTES),
+            None => 0,
+        }
+    }
+
+    fn write_field(&self, at: usize, out: &mut Vec<u8>) {
+        match self.layout.get(at) {
+            Some(Place::Scalar(id)) => out.extend_from_slice(&self.scalar(*id).to_le_bytes()),
+            Some(Place::Blob(id)) => out.extend_from_slice(self.blob(*id)),
+            Some(Place::Numbers(id)) => {
+                if let Some(held) = self.numbers.get(*id) {
+                    held.column.write_ssz(out);
+                }
+            }
+            Some(Place::Flags(id)) => {
+                if let Some(held) = self.flags.get(*id) {
+                    held.column.write_ssz(out);
+                }
+            }
+            Some(Place::Roots(id)) => {
+                if let Some(held) = self.roots.get(*id) {
+                    held.column.write_ssz(out);
+                }
+            }
+            Some(Place::Records(id)) => out.extend_from_slice(self.record_bytes(*id)),
+            Some(Place::Validators) => self.validators.write_ssz(out),
+            None => {}
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let fields = state_fields(self.forms.as_ref());
+        let schema = &self.forms.schema;
+        let mut head: usize = 0;
+        let mut total: usize = 0;
+        let mut at: usize = 0;
+        while at < fields.len() {
+            match schema.fixed_size(fields[at]) {
+                Some(size) => {
+                    head = head.saturating_add(size);
+                    total = total.saturating_add(size);
+                }
+                None => {
+                    head = head.saturating_add(OFFSET_BYTES);
+                    total = total.saturating_add(OFFSET_BYTES).saturating_add(self.field_len(at));
+                }
+            }
+            at += 1;
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        let mut next = head;
+        at = 0;
+        while at < fields.len() {
+            match schema.fixed_size(fields[at]) {
+                Some(_) => self.write_field(at, &mut out),
+                None => {
+                    out.extend_from_slice(&(next as u32).to_le_bytes());
+                    next = next.saturating_add(self.field_len(at));
+                }
+            }
+            at += 1;
+        }
+        at = 0;
+        while at < fields.len() {
+            if schema.fixed_size(fields[at]).is_none() {
+                self.write_field(at, &mut out);
+            }
+            at += 1;
+        }
+        out
+    }
+
+    pub fn place_root(&mut self, place: Place) -> [u8; 32] {
+        let threads = self.threads;
+        match place {
+            Place::Scalar(id) => number_chunk(self.scalar(id)),
+            Place::Blob(id) => self.blob_root(id),
+            Place::Numbers(id) => match self.numbers.get_mut(id) {
+                Some(held) => {
+                    if held.listed { held.column.list_root(threads) } else { held.column.root(threads) }
+                }
+                None => [0u8; 32],
+            },
+            Place::Flags(id) => match self.flags.get_mut(id) {
+                Some(held) => {
+                    if held.listed { held.column.list_root(threads) } else { held.column.root(threads) }
+                }
+                None => [0u8; 32],
+            },
+            Place::Roots(id) => match self.roots.get_mut(id) {
+                Some(held) => {
+                    if held.listed { held.column.list_root(threads) } else { held.column.root(threads) }
+                }
+                None => [0u8; 32],
+            },
+            Place::Records(id) => match self.records.get_mut(id) {
+                Some(held) => held.root(&self.forms.schema, threads),
+                None => [0u8; 32],
+            },
+            Place::Validators => self.validators.root(threads),
+        }
+    }
+
+    fn field_root(&mut self, at: usize) -> [u8; 32] {
+        match self.layout.get(at) {
+            Some(place) => {
+                let place = *place;
+                self.place_root(place)
+            }
+            None => [0u8; 32],
+        }
+    }
+
+    fn field_roots(&mut self) -> Vec<[u8; 32]> {
+        let mut out: Vec<[u8; 32]> = Vec::with_capacity(self.layout.len().saturating_add(1));
+        let mut at: usize = 0;
+        while at < self.layout.len() {
+            let root = self.field_root(at);
+            out.push(root);
+            at += 1;
+        }
+        out
+    }
+
+    pub fn root(&mut self) -> [u8; 32] {
+        let roots = self.field_roots();
+        match self.forms.schema.joined(self.forms.state, roots) {
+            Some(root) => root,
+            None => [0u8; 32],
+        }
+    }
+
+    pub fn prove(&mut self, path: &[usize]) -> Option<([u8; 32], Vec<[u8; 32]>)> {
+        let field = *path.first()?;
+        if field >= self.layout.len() {
+            return None;
+        }
+        let roots = self.field_roots();
+        let mut branch: Vec<[u8; 32]> = Vec::new();
+        let leaf = if path.len() == 1 {
+            *roots.get(field)?
+        } else {
+            match self.layout.get(field) {
+                Some(Place::Blob(id)) => {
+                    let blob = self.blobs.get(*id)?;
+                    self.forms.schema.prove(blob.form, blob.bytes.as_slice(), path.get(1..)?, &mut branch)?
+                }
+                _ => return None,
+            }
+        };
+        if !self.forms.schema.push_field_siblings(self.forms.state, roots.as_slice(), field, &mut branch) {
+            return None;
+        }
+        Some((leaf, branch))
+    }
+
+    pub fn proof_index(&self, path: &[usize]) -> Option<u64> {
+        self.forms.schema.proof_index(self.forms.state, path)
+    }
+
+    pub fn forms(&self) -> &Arc<Forms> {
+        &self.forms
+    }
+
+    pub fn fork(&self) -> Fork {
+        self.forms.fork
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn consistent(&self) -> bool {
+        let count = self.validators.len();
+        self.numbers(place::numbers::BALANCES).len() == count
+            && self.numbers(place::numbers::INACTIVITY_SCORES).len() == count
+            && self.flags(place::flags::PREVIOUS_PARTICIPATION).len() == count
+            && self.flags(place::flags::CURRENT_PARTICIPATION).len() == count
+    }
+
+    pub fn scalar(&self, id: usize) -> u64 {
+        match self.scalars.get(id) {
+            Some(held) => *held,
+            None => 0,
+        }
+    }
+
+    pub fn set_scalar(&mut self, id: usize, value: u64) {
+        if let Some(held) = self.scalars.get_mut(id) {
+            let old = std::mem::replace(held, value);
+            if old != value {
+                self.journal.push(Entry::Scalar(id as u8, old));
+            }
+        }
+    }
+
+    pub fn blob(&self, id: usize) -> &[u8] {
+        match self.blobs.get(id) {
+            Some(blob) => blob.bytes.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn side(&self, id: usize) -> u64 {
+        match self.sides.get(id) {
+            Some(held) => *held,
+            None => 0,
+        }
+    }
+
+    pub fn set_side(&mut self, id: usize, value: u64) {
+        if let Some(held) = self.sides.get_mut(id) {
+            let old = std::mem::replace(held, value);
+            if old != value {
+                self.journal.push(Entry::Side(id as u8, old));
+            }
+        }
+    }
+
+    pub fn set_blob(&mut self, id: usize, bytes: &[u8]) {
+        let blob = match self.blobs.get_mut(id) {
+            Some(blob) => blob,
+            None => return,
+        };
+        if blob.bytes.as_slice() == bytes {
+            return;
+        }
+        let old = std::mem::replace(&mut blob.bytes, bytes.to_vec());
+        blob.root = None;
+        self.journal.push(Entry::Blob(id as u8, old.into_boxed_slice()));
+    }
+
+    pub fn blob_root(&mut self, id: usize) -> [u8; 32] {
+        let blob = match self.blobs.get_mut(id) {
+            Some(blob) => blob,
+            None => return [0u8; 32],
+        };
+        match blob.root {
+            Some(root) => root,
+            None => {
+                let root = match self.forms.schema.root(blob.form, blob.bytes.as_slice()) {
+                    Some(root) => root,
+                    None => [0u8; 32],
+                };
+                blob.root = Some(root);
+                root
+            }
+        }
+    }
+
+    pub fn numbers(&self, id: usize) -> &[u64] {
+        match self.numbers.get(id) {
+            Some(held) => held.column.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn set_number(&mut self, id: usize, index: usize, value: u64) {
+        if let Some(held) = self.numbers.get_mut(id) {
+            let old = held.column.set(index, value);
+            if old != value {
+                self.journal.push(Entry::Number(id as u8, index as u32, old));
+            }
+        }
+    }
+
+    pub fn push_number(&mut self, id: usize, value: u64) -> bool {
+        match self.numbers.get_mut(id) {
+            Some(held) if held.column.len() < INDEX_LIMIT => held.column.push(value),
+            _ => return false,
+        }
+        self.journal.push(Entry::NumberPush(id as u8));
+        true
+    }
+
+    pub fn swap_numbers(&mut self, id: usize, values: Vec<u64>) {
+        let threads = self.threads;
+        if let Some(held) = self.numbers.get_mut(id) {
+            let old = held.column.swap_all_on(values, threads);
+            self.journal.push(Entry::NumberSwap(id as u8, Box::new(old)));
+        }
+    }
+
+    pub fn flags(&self, id: usize) -> &[u8] {
+        match self.flags.get(id) {
+            Some(held) => held.column.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn set_flag(&mut self, id: usize, index: usize, value: u8) {
+        if let Some(held) = self.flags.get_mut(id) {
+            let old = held.column.set(index, value);
+            if old != value {
+                self.journal.push(Entry::Flag(id as u8, index as u32, old));
+            }
+        }
+    }
+
+    pub fn set_flags(&mut self, id: usize, indices: &[u32], values: &[u8]) -> bool {
+        let column = match self.flags.get_mut(id) {
+            Some(held) => &mut held.column,
+            None => return false,
+        };
+        if indices.len() != values.len() {
+            return false;
+        }
+        let len = column.len();
+        for index in indices.iter() {
+            if *index as usize >= len {
+                return false;
+            }
+        }
+        let mut before = FlagsBefore { indices: Vec::with_capacity(indices.len()), values: Vec::with_capacity(indices.len()) };
+        for (index, value) in indices.iter().zip(values.iter()) {
+            let old = column.set(*index as usize, *value);
+            if old != *value {
+                before.indices.push(*index);
+                before.values.push(old);
+            }
+        }
+        if !before.indices.is_empty() {
+            self.journal.push(Entry::Flags(id as u8, Box::new(before)));
+        }
+        true
+    }
+
+    pub fn push_flag(&mut self, id: usize, value: u8) -> bool {
+        match self.flags.get_mut(id) {
+            Some(held) if held.column.len() < INDEX_LIMIT => held.column.push(value),
+            _ => return false,
+        }
+        self.journal.push(Entry::FlagPush(id as u8));
+        true
+    }
+
+    fn shape_of(&self, wanted: Place, each: u64) -> Shape {
+        let fields = state_fields(self.forms.as_ref());
+        let mut at: usize = 0;
+        while at < self.layout.len() {
+            if let (Some(place), Some(field)) = (self.layout.get(at), fields.get(at)) {
+                if *place == wanted {
+                    if let Some(frame) = frame(&self.forms.schema, *field, each) {
+                        return frame.shape;
+                    }
+                }
+            }
+            at += 1;
+        }
+        Shape::Fixed { depth: 0 }
+    }
+
+    pub fn turn_participation_over(&mut self) {
+        let shape = self.shape_of(Place::Flags(place::flags::CURRENT_PARTICIPATION), 32);
+        let len = self.flags(place::flags::CURRENT_PARTICIPATION).len();
+        let current = match self.flags.get_mut(place::flags::CURRENT_PARTICIPATION) {
+            Some(held) => std::mem::replace(&mut held.column, ByteColumn::zeroed(shape, len)),
+            None => return,
+        };
+        let previous = match self.flags.get_mut(place::flags::PREVIOUS_PARTICIPATION) {
+            Some(held) => std::mem::replace(&mut held.column, current),
+            None => return,
+        };
+        self.journal.push(Entry::Turnover(Box::new(previous)));
+    }
+
+    pub fn roots(&self, id: usize) -> &[[u8; 32]] {
+        match self.roots.get(id) {
+            Some(held) => held.column.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub fn set_root(&mut self, id: usize, index: usize, value: [u8; 32]) {
+        if let Some(held) = self.roots.get_mut(id) {
+            let old = held.column.set(index, value);
+            if old != value {
+                self.journal.push(Entry::Root(id as u8, index as u32, Box::new(old)));
+            }
+        }
+    }
+
+    pub fn push_root(&mut self, id: usize, value: [u8; 32]) -> bool {
+        match self.roots.get_mut(id) {
+            Some(held) if held.column.len() < INDEX_LIMIT => held.column.push(value),
+            _ => return false,
+        }
+        self.journal.push(Entry::RootPush(id as u8));
+        true
+    }
+
+    pub fn record_count(&self, id: usize) -> usize {
+        match self.records.get(id) {
+            Some(held) => held.len(),
+            None => 0,
+        }
+    }
+
+    pub fn record(&self, id: usize, index: usize) -> &[u8] {
+        match self.records.get(id) {
+            Some(held) => held.get(index),
+            None => &[],
+        }
+    }
+
+    pub fn record_bytes(&self, id: usize) -> &[u8] {
+        match self.records.get(id) {
+            Some(held) => held.as_bytes(),
+            None => &[],
+        }
+    }
+
+    pub fn record_width(&self, id: usize) -> usize {
+        match self.records.get(id) {
+            Some(held) => held.width(),
+            None => 0,
+        }
+    }
+
+    pub fn set_record(&mut self, id: usize, index: usize, record: &[u8]) {
+        let held = match self.records.get_mut(id) {
+            Some(held) => held,
+            None => return,
+        };
+        if held.get(index) == record {
+            return;
+        }
+        if let Some(old) = held.set(index, record) {
+            self.journal.push(Entry::Record(id as u8, index as u32, old.into_boxed_slice()));
+        }
+    }
+
+    pub fn push_record(&mut self, id: usize, record: &[u8]) -> bool {
+        match self.records.get_mut(id) {
+            Some(held) if held.len() < INDEX_LIMIT && record.len() == held.width() => held.push(record),
+            _ => return false,
+        }
+        self.journal.push(Entry::RecordPush(id as u8));
+        true
+    }
+
+    pub fn replace_records(&mut self, id: usize, bytes: Vec<u8>) -> bool {
+        let held = match self.records.get_mut(id) {
+            Some(held) => held,
+            None => return false,
+        };
+        let count = match bytes.len().checked_div(held.width()) {
+            Some(count) => count,
+            None => return false,
+        };
+        if bytes.len().checked_rem(held.width()) != Some(0) || count >= INDEX_LIMIT {
+            return false;
+        }
+        let old = held.replace(bytes);
+        self.journal.push(Entry::RecordAll(id as u8, old.into_boxed_slice()));
+        true
+    }
+
+    pub fn drop_front_records(&mut self, id: usize, count: usize, added: &[u8]) -> bool {
+        let held = match self.records.get_mut(id) {
+            Some(held) => held,
+            None => return false,
+        };
+        if added.len().checked_rem(held.width()) != Some(0) {
+            return false;
+        }
+        if count == 0 && added.is_empty() {
+            return true;
+        }
+        let old = held.drop_front(&self.forms.schema, count, added);
+        self.journal.push(Entry::RecordAll(id as u8, old.into_boxed_slice()));
+        true
+    }
+
+    pub fn validator_count(&self) -> usize {
+        self.validators.len()
+    }
+
+    pub fn validator(&self, index: usize) -> Validator {
+        self.validators.get(index)
+    }
+
+    pub fn pubkeys(&self) -> &[[u8; 48]] {
+        self.validators.pubkeys()
+    }
+
+    pub fn credentials(&self) -> &[[u8; 32]] {
+        self.validators.credentials()
+    }
+
+    pub fn effective_balances(&self) -> &[u64] {
+        self.validators.effective_balances()
+    }
+
+    pub fn slashed(&self) -> &[u8] {
+        self.validators.slashed()
+    }
+
+    pub fn epoch_of(&self, column: usize, index: usize) -> u64 {
+        self.validators.epoch(column, index)
+    }
+
+    pub fn find_validator(&mut self, key: &[u8; 48]) -> Option<usize> {
+        self.validators.find(key)
+    }
+
+    pub fn point(&mut self, index: usize) -> Option<G1Affine>
+        panics_only_if { specs.Unmarked }
+    {
+        self.validators.point(index)
+    }
+
+    pub fn held_point(&self, index: usize) -> Option<G1Affine> {
+        self.validators.held_point(index)
+    }
+
+    pub fn warm_points(&mut self, wanted: &[u32])
+        panics_only_if { specs.Unmarked }
+    {
+        self.validators.warm_points(wanted, self.threads);
+    }
+
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = if threads == 0 { 1 } else { threads };
+    }
+
+    pub fn journal_len(&self) -> usize {
+        self.journal.len()
+    }
+
+    pub fn set_epoch(&mut self, column: usize, index: usize, epoch: u64) {
+        let old = self.validators.set_epoch(column, index, epoch);
+        if old != epoch {
+            self.journal.push(Entry::ValidatorEpoch(column as u8, index as u32, old));
+        }
+    }
+
+    pub fn set_effective_balance(&mut self, index: usize, value: u64) {
+        let old = self.validators.set_effective_balance(index, value);
+        if old != value {
+            self.journal.push(Entry::ValidatorEffective(index as u32, old));
+        }
+    }
+
+    pub fn set_slashed(&mut self, index: usize, value: bool) {
+        let old = self.validators.set_slashed(index, value);
+        if old != value {
+            self.journal.push(Entry::ValidatorSlashed(index as u32, old));
+        }
+    }
+
+    pub fn set_credentials(&mut self, index: usize, value: [u8; 32]) {
+        let old = self.validators.set_credentials(index, value);
+        if old != value {
+            self.journal.push(Entry::ValidatorCredentials(index as u32, Box::new(old)));
+        }
+    }
+
+    pub fn swap_effective_balances(&mut self, values: Vec<u64>) -> bool {
+        if values.len() != self.validators.len() {
+            return false;
+        }
+        let old = self.validators.swap_effective_balances(values);
+        self.journal.push(Entry::EffectiveSwap(Box::new(old)));
+        true
+    }
+
+    pub fn push_validator(&mut self, validator: &Validator) -> bool {
+        if !self.validators.push(validator) {
+            return false;
+        }
+        self.journal.push(Entry::ValidatorPush);
+        true
+    }
+
+    pub fn mark(&self) -> usize {
+        self.journal.mark()
+    }
+
+    pub fn oldest_mark(&self) -> usize {
+        self.journal.floor()
+    }
+
+    pub fn forget(&mut self) {
+        let mark = self.journal.mark();
+        self.journal.forget_before(mark);
+    }
+
+    pub fn forget_before(&mut self, mark: usize) {
+        self.journal.forget_before(mark);
+    }
+
+    pub fn undo_to(&mut self, mark: usize) -> bool {
+        if mark < self.journal.floor() {
+            return false;
+        }
+        if self.journal.mark() <= mark {
+            return true;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let threads = self.threads;
+        while self.journal.mark() > mark {
+            let entry = match self.journal.pop() {
+                Some(entry) => entry,
+                None => return false,
+            };
+            match entry {
+                Entry::Scalar(id, old) => {
+                    if let Some(held) = self.scalars.get_mut(id as usize) {
+                        *held = old;
+                    }
+                }
+                Entry::Side(id, old) => {
+                    if let Some(held) = self.sides.get_mut(id as usize) {
+                        *held = old;
+                    }
+                }
+                Entry::Blob(id, old) => {
+                    if let Some(blob) = self.blobs.get_mut(id as usize) {
+                        blob.bytes = old.into_vec();
+                        blob.root = None;
+                    }
+                }
+                Entry::Number(id, index, old) => {
+                    if let Some(held) = self.numbers.get_mut(id as usize) {
+                        held.column.set(index as usize, old);
+                    }
+                }
+                Entry::NumberPush(id) => {
+                    if let Some(held) = self.numbers.get_mut(id as usize) {
+                        let len = held.column.len();
+                        held.column.truncate(len.saturating_sub(1));
+                    }
+                }
+                Entry::NumberSwap(id, old) => {
+                    if let Some(held) = self.numbers.get_mut(id as usize) {
+                        held.column.swap_all_on(*old, threads);
+                    }
+                }
+                Entry::Flag(id, index, old) => {
+                    if let Some(held) = self.flags.get_mut(id as usize) {
+                        held.column.set(index as usize, old);
+                    }
+                }
+                Entry::Flags(id, before) => {
+                    if let Some(held) = self.flags.get_mut(id as usize) {
+                        for (index, value) in before.indices.iter().zip(before.values.iter()).rev() {
+                            held.column.set(*index as usize, *value);
+                        }
+                    }
+                }
+                Entry::FlagPush(id) => {
+                    if let Some(held) = self.flags.get_mut(id as usize) {
+                        let len = held.column.len();
+                        held.column.truncate(len.saturating_sub(1));
+                    }
+                }
+                Entry::Turnover(old) => {
+                    let current = match self.flags.get_mut(place::flags::PREVIOUS_PARTICIPATION) {
+                        Some(held) => std::mem::replace(&mut held.column, *old),
+                        None => return false,
+                    };
+                    if let Some(held) = self.flags.get_mut(place::flags::CURRENT_PARTICIPATION) {
+                        held.column = current;
+                    }
+                }
+                Entry::Root(id, index, old) => {
+                    if let Some(held) = self.roots.get_mut(id as usize) {
+                        held.column.set(index as usize, *old);
+                    }
+                }
+                Entry::RootPush(id) => {
+                    if let Some(held) = self.roots.get_mut(id as usize) {
+                        let len = held.column.len();
+                        held.column.truncate(len.saturating_sub(1));
+                    }
+                }
+                Entry::Record(id, index, old) => {
+                    if let Some(held) = self.records.get_mut(id as usize) {
+                        held.set(index as usize, &old);
+                    }
+                }
+                Entry::RecordPush(id) => {
+                    if let Some(held) = self.records.get_mut(id as usize) {
+                        let len = held.len();
+                        held.truncate(len.saturating_sub(1));
+                    }
+                }
+                Entry::RecordAll(id, old) => {
+                    if let Some(held) = self.records.get_mut(id as usize) {
+                        held.replace(old.into_vec());
+                    }
+                }
+                Entry::ValidatorPush => self.validators.pop(),
+                Entry::ValidatorEpoch(column, index, old) => {
+                    self.validators.set_epoch(column as usize, index as usize, old);
+                }
+                Entry::ValidatorEffective(index, old) => {
+                    self.validators.set_effective_balance(index as usize, old);
+                }
+                Entry::ValidatorSlashed(index, old) => {
+                    self.validators.set_slashed(index as usize, old);
+                }
+                Entry::ValidatorCredentials(index, old) => {
+                    self.validators.set_credentials(index as usize, *old);
+                }
+                Entry::EffectiveSwap(old) => {
+                    self.validators.swap_effective_balances(*old);
+                }
+                Entry::Upgrade(old) => {
+                    let mut earlier = *old;
+                    std::mem::swap(self, &mut earlier);
+                    self.journal = std::mem::replace(&mut earlier.journal, Journal::new());
+                    self.generation = earlier.generation;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn upgraded(&mut self, mut next: BeaconState) {
+        next.journal = std::mem::replace(&mut self.journal, Journal::new());
+        next.generation = self.generation.wrapping_add(1);
+        std::mem::swap(self, &mut next);
+        self.journal.push(Entry::Upgrade(Box::new(next)));
+    }
+}

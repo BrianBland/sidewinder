@@ -7,6 +7,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "//crates/sha256",
+        "//crates/spread",
     ],
 )
 

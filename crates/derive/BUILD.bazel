@@ -2,16 +2,18 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "derive",
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/brotli",
         "//crates/chainspec",
         "//crates/inflate",
         "//crates/keccak",
-        "//crates/kzg",
+        "//crates/keyops",
         "//crates/l1fee",
         "//crates/rlp",
         "//crates/secp256k1",
+        "//crates/sha256",
         "//crates/types",
     ],
 )
@@ -20,4 +22,5 @@ rattle_test(
     name = "derive_test",
     size = "medium",
     crate = ":derive",
+    proved = False,
 )

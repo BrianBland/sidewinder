@@ -7,6 +7,24 @@ from Rattle.statetransition.specs use backward, flip, forward, round
 from RattleGenerated.Prelude use Bool, cond, false, inl, inr, max, min, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.Nat use max_comm, add-mod_right, div-add-mod', le-div_iff_mul-le, mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-le-mul_right, mul_comm
 from std.Path use ap, refl, subst, sym, ◌∙◌
+from Rattle.statetransition.crate.needs use
+    keys-g1_is_infinity-g1_is_infinity-allowed-goal,
+    keys-g1_from_affine-g1_from_affine-allowed-goal,
+    keys-g1_to_affine-g1_to_affine-allowed-goal,
+    keys-g1_affine_neg-g1_affine_neg-allowed-goal,
+    keys-g1_add-g1_add-allowed-goal,
+    keys-g1_add_affine-g1_add_affine-allowed-goal,
+    keys-g1_mul_u64-g1_mul_u64-allowed-goal,
+    keys-g1_affine_to_compressed-g1_affine_to_compressed-allowed-goal,
+    keys-g2_is_infinity-g2_is_infinity-allowed-goal,
+    keys-g2_from_affine-g2_from_affine-allowed-goal,
+    keys-g2_to_affine-g2_to_affine-allowed-goal,
+    keys-g2_add-g2_add-allowed-goal,
+    keys-g2_mul_u64-g2_mul_u64-allowed-goal,
+    keys-g2_affine_in_subgroup-g2_affine_in_subgroup-allowed-goal,
+    keys-g2_affine_from_compressed-g2_affine_from_compressed-allowed-goal,
+    keys-pairing_product_is_one-pairing_product_is_one-allowed-goal
+from Rattle.statetransition.specs use unmarked
 
 pub mean-low : (a d b : ℕ) → b ≤ a + d + d → a * b ≤ (a + d) * (a + d)
 mean-low a d b le =
@@ -121,3 +139,53 @@ shuffle-back bit pivot count (suc rounds) at below lt =
     ap (λ k. backward bit pivot count rounds k) inner ∙ shuffle-back bit pivot count rounds at below lt
 
 pub ruleset default_tactic = (auto, newton-upper, newton-exit, newton-some, sum-fits, flip-low, flip-high)
+
+-- The places that call the public-key code, one function each. Nothing else may use `unmarked`: every other
+-- function that carries the condition gets it from the function it calls.
+pub keys-g1_is_infinity-g1_is_infinity-allowed {𝓁} : keys-g1_is_infinity-g1_is_infinity-allowed-goal {𝓁}
+keys-g1_is_infinity-g1_is_infinity-allowed known = λ _. unmarked
+
+pub keys-g1_from_affine-g1_from_affine-allowed {𝓁} : keys-g1_from_affine-g1_from_affine-allowed-goal {𝓁}
+keys-g1_from_affine-g1_from_affine-allowed known = λ _. unmarked
+
+pub keys-g1_to_affine-g1_to_affine-allowed {𝓁} : keys-g1_to_affine-g1_to_affine-allowed-goal {𝓁}
+keys-g1_to_affine-g1_to_affine-allowed known = λ _. unmarked
+
+pub keys-g1_affine_neg-g1_affine_neg-allowed {𝓁} : keys-g1_affine_neg-g1_affine_neg-allowed-goal {𝓁}
+keys-g1_affine_neg-g1_affine_neg-allowed known = λ _. unmarked
+
+pub keys-g1_add-g1_add-allowed {𝓁} : keys-g1_add-g1_add-allowed-goal {𝓁}
+keys-g1_add-g1_add-allowed known = λ _. unmarked
+
+pub keys-g1_add_affine-g1_add_affine-allowed {𝓁} : keys-g1_add_affine-g1_add_affine-allowed-goal {𝓁}
+keys-g1_add_affine-g1_add_affine-allowed known = λ _. unmarked
+
+pub keys-g1_mul_u64-g1_mul_u64-allowed {𝓁} : keys-g1_mul_u64-g1_mul_u64-allowed-goal {𝓁}
+keys-g1_mul_u64-g1_mul_u64-allowed known = λ _. unmarked
+
+pub keys-g1_affine_to_compressed-g1_affine_to_compressed-allowed {𝓁} : keys-g1_affine_to_compressed-g1_affine_to_compressed-allowed-goal {𝓁}
+keys-g1_affine_to_compressed-g1_affine_to_compressed-allowed known = λ _. unmarked
+
+pub keys-g2_is_infinity-g2_is_infinity-allowed {𝓁} : keys-g2_is_infinity-g2_is_infinity-allowed-goal {𝓁}
+keys-g2_is_infinity-g2_is_infinity-allowed known = λ _. unmarked
+
+pub keys-g2_from_affine-g2_from_affine-allowed {𝓁} : keys-g2_from_affine-g2_from_affine-allowed-goal {𝓁}
+keys-g2_from_affine-g2_from_affine-allowed known = λ _. unmarked
+
+pub keys-g2_to_affine-g2_to_affine-allowed {𝓁} : keys-g2_to_affine-g2_to_affine-allowed-goal {𝓁}
+keys-g2_to_affine-g2_to_affine-allowed known = λ _. unmarked
+
+pub keys-g2_add-g2_add-allowed {𝓁} : keys-g2_add-g2_add-allowed-goal {𝓁}
+keys-g2_add-g2_add-allowed known = λ _. unmarked
+
+pub keys-g2_mul_u64-g2_mul_u64-allowed {𝓁} : keys-g2_mul_u64-g2_mul_u64-allowed-goal {𝓁}
+keys-g2_mul_u64-g2_mul_u64-allowed known = λ _. unmarked
+
+pub keys-g2_affine_in_subgroup-g2_affine_in_subgroup-allowed {𝓁} : keys-g2_affine_in_subgroup-g2_affine_in_subgroup-allowed-goal {𝓁}
+keys-g2_affine_in_subgroup-g2_affine_in_subgroup-allowed known = λ _. unmarked
+
+pub keys-g2_affine_from_compressed-g2_affine_from_compressed-allowed {𝓁} : keys-g2_affine_from_compressed-g2_affine_from_compressed-allowed-goal {𝓁}
+keys-g2_affine_from_compressed-g2_affine_from_compressed-allowed known = λ _. unmarked
+
+pub keys-pairing_product_is_one-pairing_product_is_one-allowed {𝓁} : keys-pairing_product_is_one-pairing_product_is_one-allowed-goal {𝓁}
+keys-pairing_product_is_one-pairing_product_is_one-allowed known = λ _. unmarked

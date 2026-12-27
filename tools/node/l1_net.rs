@@ -162,7 +162,7 @@ impl Board {
         let floor = self.waiters.iter().fold(floor, |floor, number| floor.min(*number));
         let excess = floor.min(self.line.tip().unwrap_or(0).saturating_sub(KEPT_BELOW_TIP)).saturating_sub(self.line.base);
         if excess > 0 {
-            self.line.links.drain(..excess as usize);
+            self.line.links.drain(..self.line.links.len().min(excess as usize));
             self.line.base += excess;
             self.lowest = Some(self.line.base);
         }
@@ -419,7 +419,8 @@ impl Courier {
         let (Some((start, limit)), None, false) = (next, &self.asked, ready.is_empty() || now < self.again_at) else { return };
         self.turn = self.turn.wrapping_add(1);
         self.next_id += 1;
-        let (peer, id) = (ready[self.turn % ready.len()].0, self.next_id);
+        let Some(peer) = ready.get(self.turn % ready.len()).map(|ready| ready.0) else { return };
+        let id = self.next_id;
         let mut payload = Vec::new();
         wire::encode_get_block_headers(&wire::GetBlockHeaders { request_id: id, start: wire::BlockId::Hash(start), limit, skip: 0, reverse: true }, &mut payload);
         if self.node.request(peer, false, wire::GET_BLOCK_HEADERS, &payload) {

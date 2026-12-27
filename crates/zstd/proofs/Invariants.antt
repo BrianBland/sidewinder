@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.zstd.crate.given use huffman-decode_four_streams-given, huffman-decode_stream-given, xxhash-xxh64-given
+from RattleGenerated.Prelude use length, ◌*◌, ◌+◌, ◌≡◌, ◌≤◌
+
+abbrev pub huffman-decode_stream {𝓁} : huffman-decode_stream-given {𝓁, _}
+huffman-decode_stream = record {
+  loop-decoded = λ now. length now.out.old ≡ now.base + now.count
+}
+
+abbrev pub huffman-decode_four_streams {𝓁} : huffman-decode_four_streams-given {𝓁, _}
+huffman-decode_four_streams = record {
+  loop-decoded = λ now. length now.out.old ≡ now.base + now.quarter * 3 + now.last;
+  loop-decoded-2 = λ now. length now.out.old ≡ now.base + now.quarter * 3 + now.last
+}
+
+abbrev pub xxhash-xxh64 {𝓁} : xxhash-xxh64-given {𝓁, _}
+xxhash-xxh64 = record {
+  loop-at = λ now. now.at ≤ length now.data.now;
+  loop-at-2 = λ now. now.at ≤ length now.data.now;
+  loop-at-3 = λ now. now.at ≤ length now.data.now
+}

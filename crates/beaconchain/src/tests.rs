@@ -8,7 +8,9 @@ use crate::anchor;
 use crate::anchor::Fault;
 use crate::facts::Facts;
 use crate::facts::Record;
-use crate::waiting::Until;
+use crate::gather::Gathering;
+use crate::gather::MOST_GATHERED;
+use crate::until::Until;
 use crate::waiting::Waiting;
 
 #[test]
@@ -82,4 +84,54 @@ fn a_valid_payload_vouches_for_its_ancestors_and_a_refused_block_is_remembered()
     assert!(facts.has_failed(&[5; 32]) && gossiprules::Chain::status(&facts, &[5; 32]) == Status::Failed);
     assert_eq!(gossiprules::Chain::status(&facts, &[6; 32]), Status::Unknown);
     assert_eq!((facts.slashed_before(&[4; 32], 0), facts.slashed_before(&[4; 32], 1)), (vec![4], vec![]));
+}
+
+fn held(facts: &Facts, roots: std::ops::RangeInclusive<u8>) -> Vec<u8> {
+    roots.filter(|root| facts.find(&[*root; 32]).is_some()).collect()
+}
+
+#[test]
+fn a_full_house_of_records_loses_what_lies_beside_the_justified_block_and_then_the_oldest_side_blocks() {
+    let mut facts = Facts::new(8, Checkpoint { epoch: 0, root: [1; 32] }).limited_to(12);
+    facts.put([1; 32], record(0, 0, [[1; 32]; 3]));
+    for own in 2..=7u8 {
+        facts.put([own; 32], record(own as u64 - 1, own - 1, [[1; 32]; 3]));
+    }
+    for (own, parent, slot) in [(20u8, 2u8, 2u64), (21, 20, 3), (30, 5, 5), (31, 30, 6), (32, 31, 7)] {
+        facts.put([own; 32], record(slot, parent, [[1; 32]; 3]));
+    }
+    assert_eq!(facts.len(), 12);
+    facts.pinned[0] = Checkpoint { epoch: 0, root: [4; 32] };
+    facts.head = [7; 32];
+    facts.put([8; 32], record(7, 7, [[1; 32]; 3]));
+    assert_eq!(held(&facts, 1..=40), vec![1, 2, 3, 4, 5, 6, 7, 8, 30, 31, 32]);
+    facts.head = [8; 32];
+    facts.put([9; 32], record(8, 8, [[1; 32]; 3]));
+    facts.put([10; 32], record(9, 9, [[1; 32]; 3]));
+    assert_eq!(held(&facts, 1..=40), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 32]);
+    facts.put([11; 32], record(10, 10, [[1; 32]; 3]));
+    facts.put([12; 32], record(11, 11, [[1; 32]; 3]));
+    assert_eq!(held(&facts, 1..=40), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    for own in 13..=16u8 {
+        facts.put([own; 32], record(own as u64 - 1, own - 1, [[1; 32]; 3]));
+    }
+    assert_eq!(held(&facts, 1..=40), (1..=16).collect::<Vec<u8>>());
+}
+
+#[test]
+fn the_blocks_whose_columns_are_gathered_have_a_limit_and_the_oldest_slot_leaves() {
+    let root = |slot: u64| {
+        let mut root = [0u8; 32];
+        root[..8].copy_from_slice(&slot.to_le_bytes());
+        root
+    };
+    let mut gathering = Gathering::new(&[0, 1]);
+    for slot in (1..=MOST_GATHERED as u64).rev() {
+        assert!(!gathering.note(&root(slot), slot, 0));
+    }
+    assert_eq!((gathering.len(), gathering.missing(&root(1)), gathering.missing(&root(2))), (MOST_GATHERED, vec![1], vec![1]));
+    assert!(!gathering.note(&root(9_000), 9_000, 1));
+    assert_eq!((gathering.len(), gathering.missing(&root(1)), gathering.missing(&root(2))), (MOST_GATHERED, vec![0, 1], vec![1]));
+    assert!(gathering.note(&root(2), 2, 1));
+    assert_eq!(gathering.missing(&root(9_000)), vec![0]);
 }

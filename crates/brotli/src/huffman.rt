@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+use crate::bits::BitReader;
+use crate::Error;
+
+pub const MAX_CODE_LENGTH: usize = 15;
+pub const MAX_SYMBOLS: usize = 704;
+pub const ROOT_BITS: u32 = 8;
+pub const ROOT_SIZE: usize = 256;
+const SUBTABLE_FLAG: u32 = 0x80000000;
+
+fn reverse(code: u32, length: u32) -> u32 {
+    let mut remaining = length;
+    let mut source = code;
+    let mut reversed = 0u32;
+    while remaining > 0 {
+        reversed = (reversed << 1) | (source & 1);
+        source >>= 1;
+        remaining -= 1;
+    }
+    reversed
+}
+
+pub fn build_single(pool: &mut Vec<u32>, symbol: u32) -> usize {
+    let base = pool.len();
+    pool.resize(base + ROOT_SIZE, symbol << 8);
+    base
+}
+
+pub fn build_complete(pool: &mut Vec<u32>, lengths: &[u8]) -> Result<usize, Error> {
+    let symbol_count = lengths.len();
+    if symbol_count > MAX_SYMBOLS {
+        return Err(Error::InvalidPrefixCode);
+    }
+    let mut counts = [0u32; MAX_CODE_LENGTH + 1];
+    let mut symbol = 0;
+    while symbol < symbol_count {
+        let length = lengths[symbol] as usize;
+        if length > MAX_CODE_LENGTH {
+            return Err(Error::InvalidPrefixCode);
+        }
+        counts[length] = counts[length].wrapping_add(1);
+        symbol += 1;
+    }
+    let used = (symbol_count as u32).saturating_sub(counts[0]);
+    counts[0] = 0;
+    let mut space = 1u32;
+    let mut length = 1;
+    while length <= MAX_CODE_LENGTH {
+        space <<= 1;
+        if counts[length] > space {
+            return Err(Error::InvalidPrefixCode);
+        }
+        space -= counts[length];
+        length += 1;
+    }
+    if space != 0 {
+        return Err(Error::InvalidPrefixCode);
+    }
+    let mut offsets = [0u32; MAX_CODE_LENGTH + 2];
+    length = 1;
+    while length <= MAX_CODE_LENGTH {
+        offsets[length + 1] = offsets[length].wrapping_add(counts[length]);
+        length += 1;
+    }
+    let mut sorted = [0u16; MAX_SYMBOLS];
+    symbol = 0;
+    while symbol < symbol_count {
+        let length = lengths[symbol] as usize;
+        if length != 0 {
+            let offset = match offsets.get_mut(length) {
+                Some(offset) => offset,
+                None => return Err(Error::InvalidPrefixCode),
+            };
+            match sorted.get_mut(*offset as usize) {
+                Some(slot) => *slot = symbol as u16,
+                None => return Err(Error::InvalidPrefixCode),
+            }
+            *offset = offset.wrapping_add(1);
+        }
+        symbol += 1;
+    }
+    let base = pool.len();
+    pool.resize(base + ROOT_SIZE, 0);
+    let root_mask = (ROOT_SIZE as u32) - 1;
+    let mut current_prefix = u32::MAX;
+    let mut current_offset = 0usize;
+    let mut current_size = 0usize;
+    let mut code = 0u32;
+    let mut code_length = 1u32;
+    let mut placed = 0usize;
+    while placed < (used as usize) {
+        let symbol = match sorted.get(placed) {
+            Some(symbol) => *symbol as usize,
+            None => return Err(Error::InvalidPrefixCode),
+        };
+        let length = match lengths.get(symbol) {
+            Some(length) => *length as u32,
+            None => return Err(Error::InvalidPrefixCode),
+        };
+        code = code.wrapping_shl(length.wrapping_sub(code_length));
+        code_length = length;
+        let reversed = reverse(code, length);
+        if length <= ROOT_BITS {
+            let step = 1usize << length;
+            let mut at = reversed as usize;
+            while at < ROOT_SIZE {
+                match pool.get_mut(base.saturating_add(at)) {
+                    Some(slot) => *slot = ((symbol as u32) << 8) | length,
+                    None => return Err(Error::InvalidPrefixCode),
+                }
+                at = at.saturating_add(step);
+            }
+        } else {
+            let prefix = reversed & root_mask;
+            if prefix != current_prefix {
+                let mut width = length - ROOT_BITS;
+                let mut room = 1u32.wrapping_shl(width);
+                let mut scan = length as usize;
+                loop {
+                    let available = match counts.get(scan) {
+                        Some(available) => *available,
+                        None => return Err(Error::InvalidPrefixCode),
+                    };
+                    if available >= room || scan == MAX_CODE_LENGTH {
+                        break;
+                    }
+                    room -= available;
+                    room <<= 1;
+                    width = width.wrapping_add(1);
+                    scan += 1;
+                }
+                let size = 1usize.wrapping_shl(width);
+                let offset = pool.len();
+                let end = offset.saturating_add(size);
+                if end > 0x7FFFFF {
+                    return Err(Error::InvalidPrefixCode);
+                }
+                pool.resize(end, 0);
+                match pool.get_mut(base.saturating_add(prefix as usize)) {
+                    Some(slot) => *slot = SUBTABLE_FLAG | ((offset as u32) << 8) | width,
+                    None => return Err(Error::InvalidPrefixCode),
+                }
+                current_prefix = prefix;
+                current_offset = offset;
+                current_size = size;
+            }
+            let step = 1usize.wrapping_shl(length - ROOT_BITS);
+            let mut at = (reversed >> ROOT_BITS) as usize;
+            let part = match pool.get_mut(current_offset..current_offset.saturating_add(current_size)) {
+                Some(part) => part,
+                None => return Err(Error::InvalidPrefixCode),
+            };
+            while at < part.len() {
+                part[at] = ((symbol as u32) << 8) | (length - ROOT_BITS);
+                at = at.saturating_add(step);
+            }
+        }
+        match counts.get_mut(length as usize) {
+            Some(count) => *count = count.wrapping_sub(1),
+            None => return Err(Error::InvalidPrefixCode),
+        }
+        code = code.wrapping_add(1);
+        placed += 1;
+    }
+    Ok(base)
+}
+
+#[inline(always)]
+pub fn decode(pool: &[u32], base: usize, reader: &mut BitReader<'_>) -> Result<u32, Error> {
+    if reader.count < 15 {
+        reader.refill();
+    }
+    let mut entry = match pool.get(base.wrapping_add((reader.buffer & 0xFF) as usize)) {
+        Some(entry) => *entry,
+        None => return Err(Error::InvalidPrefixCode),
+    };
+    let mut width = entry & 0xFF;
+    if entry & SUBTABLE_FLAG != 0 {
+        let offset = ((entry >> 8) & 0x7FFFFF) as usize;
+        let within = ((reader.buffer >> ROOT_BITS) & 1u64.wrapping_shl(width).wrapping_sub(1)) as usize;
+        entry = match pool.get(offset.wrapping_add(within)) {
+            Some(entry) => *entry,
+            None => return Err(Error::InvalidPrefixCode),
+        };
+        width = (entry & 0xFF).wrapping_add(ROOT_BITS);
+    }
+    if width > reader.count {
+        return Err(Error::Truncated);
+    }
+    reader.consume(width);
+    Ok((entry >> 8) & 0xFFFF)
+}

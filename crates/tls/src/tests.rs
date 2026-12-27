@@ -123,7 +123,7 @@ impl Server {
     fn say(&mut self, messages: &[Vec<u8>], piece: usize) {
         let joined = messages.concat();
         for part in joined.chunks(piece) {
-            self.writing.seal(HANDSHAKE, part, &mut self.out);
+            self.writing.seal(HANDSHAKE, part, &mut self.out).unwrap();
         }
         self.transcript.extend_from_slice(joined.as_slice());
     }
@@ -200,11 +200,11 @@ fn both_ciphers_carry_data_through_split_messages_and_new_keys() {
             for round in 0..4u8 {
                 for length in [0usize, 1, 5000, MAX_PLAIN_BYTES] {
                     let data: Vec<u8> = (0..length).map(|at| (at / 3) as u8 ^ round).collect();
-                    server.writing.seal(APPLICATION_DATA, data.as_slice(), &mut server.out);
+                    server.writing.seal(APPLICATION_DATA, data.as_slice(), &mut server.out).unwrap();
                     expected.extend_from_slice(data.as_slice());
                 }
-                server.writing.seal(HANDSHAKE, &message(4, &[9; 40]), &mut server.out);
-                server.writing.seal(HANDSHAKE, &message(24, &[round % 2]), &mut server.out);
+                server.writing.seal(HANDSHAKE, &message(4, &[9; 40]), &mut server.out).unwrap();
+                server.writing.seal(HANDSHAKE, &message(24, &[round % 2]), &mut server.out).unwrap();
                 server.writing = server.writing.next();
             }
             assert_eq!(feed(&mut client, std::mem::take(&mut server.out).as_slice(), 4001), Ok(expected));
@@ -241,13 +241,13 @@ fn a_server_that_breaks_the_order_is_refused() {
         (|server| { server.say(&[message(8, &[0, 0]), message(13, &[0; 3]), message(13, &[0; 3])], ALL) }, Error::Unexpected),
         (|server| { server.certificate(false, ALL); server.say(&[message(20, &[5; 32])], ALL) }, Error::AuthenticationFailed),
         (|server| { server.certificate(false, ALL); server.say(&[message(20, &[5; 31])], ALL) }, Error::AuthenticationFailed),
-        (|server| server.writing.seal(APPLICATION_DATA, b"early", &mut server.out), Error::Unexpected),
-        (|server| { server.certificate(false, ALL); server.finish(ALL); server.writing.seal(HANDSHAKE, &message(8, &[0, 0]), &mut server.out) }, Error::Unexpected),
-        (|server| { server.certificate(false, ALL); server.finish(ALL); server.writing.seal(HANDSHAKE, &message(24, &[2]), &mut server.out) }, Error::Malformed),
-        (|server| { server.certificate(false, ALL); server.finish(ALL); server.writing.seal(HANDSHAKE, &[message(24, &[0]), message(4, &[])].concat(), &mut server.out) }, Error::Unexpected),
+        (|server| server.writing.seal(APPLICATION_DATA, b"early", &mut server.out).unwrap(), Error::Unexpected),
+        (|server| { server.certificate(false, ALL); server.finish(ALL); server.writing.seal(HANDSHAKE, &message(8, &[0, 0]), &mut server.out).unwrap() }, Error::Unexpected),
+        (|server| { server.certificate(false, ALL); server.finish(ALL); server.writing.seal(HANDSHAKE, &message(24, &[2]), &mut server.out).unwrap() }, Error::Malformed),
+        (|server| { server.certificate(false, ALL); server.finish(ALL); server.writing.seal(HANDSHAKE, &[message(24, &[0]), message(4, &[])].concat(), &mut server.out).unwrap() }, Error::Unexpected),
         (|server| { server.certificate(false, ALL); server.finish(ALL); put_record(CHANGE_CIPHER_SPEC, &[1], &mut server.out) }, Error::Unexpected),
-        (|server| { server.writing.seal(HANDSHAKE, &[8, 0], &mut server.out); server.writing.seal(ALERT, &[2, 40], &mut server.out) }, Error::Unexpected),
-        (|server| server.writing.seal(ALERT, &[2, 40], &mut server.out), Error::Alert(40)),
+        (|server| { server.writing.seal(HANDSHAKE, &[8, 0], &mut server.out).unwrap(); server.writing.seal(ALERT, &[2, 40], &mut server.out).unwrap() }, Error::Unexpected),
+        (|server| server.writing.seal(ALERT, &[2, 40], &mut server.out).unwrap(), Error::Alert(40)),
         (|server| server.say(&[vec![8, 3, 0, 0]], ALL), Error::TooLong),
     ];
     for (at, (script, fault)) in scripts.into_iter().enumerate() {
@@ -355,7 +355,7 @@ fn whatever_a_server_says_behind_the_cipher_is_refused_or_understood() {
             if next(8) == 0 {
                 content.truncate(next(content.len() + 1));
             }
-            server.writing.seal([HANDSHAKE, HANDSHAKE, HANDSHAKE, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, 0][next(7)], content.as_slice(), &mut server.out);
+            server.writing.seal([HANDSHAKE, HANDSHAKE, HANDSHAKE, ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, 0][next(7)], content.as_slice(), &mut server.out).unwrap();
         }
         let whole = feed(&mut client, server.out.as_slice(), ALL);
         seen[if whole.is_err() { 0 } else if client.is_open() { 1 } else { 2 }] += 1;

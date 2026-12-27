@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use crate::book::{close_page, ident, index_size, pages, seed_of, write_key, write_tables, Book, Seal, KEY, KEYS, PAGE, ROW, ROWS};
 use crate::bytes::{sum, tag_of};
@@ -7,6 +6,7 @@ use crate::error::{Error, Flaw};
 use crate::file::{remove, sync_directory, File};
 use crate::filter::Filter;
 use crate::ledger::{Active, Ledger, Shelf, State};
+use crate::lock::Lock;
 use crate::record::{append_block, append_cut, bloom_of, Draft};
 use crate::scan::{inspect, Found};
 
@@ -83,8 +83,8 @@ fn write_chunks<G: Gate>(file: &File, bytes: &[u8], offset: u64, gate: &G) -> Re
     while at < bytes.len() {
         let end = (at + CHUNK).min(bytes.len());
         gate.wait();
-        file.write_all(&bytes[at..end], offset + at as u64)?;
-        gate.written(file.fd(), offset + at as u64, (end - at) as u64);
+        file.write_all(&bytes[at..end], offset.saturating_add(at as u64))?;
+        gate.written(file.fd(), offset.saturating_add(at as u64), (end - at) as u64);
         at = end;
     }
     Ok(())
@@ -104,7 +104,7 @@ fn start_segment(prefix: &[u8], chain: u64, seq: u64) -> Result<File, Error> {
 
 fn write_rows<G: Gate>(ledger: &Ledger, file: &File, seed: u64, mut at: u64, gate: &G) -> Result<u64, Error> {
     let mut row = 0;
-    let mut number = 0;
+    let mut number: u64 = 0;
     loop {
         let mut out: Vec<u8> = Vec::new();
         {
@@ -121,14 +121,14 @@ fn write_rows<G: Gate>(ledger: &Ledger, file: &File, seed: u64, mut at: u64, gat
                     row += 1;
                 }
                 close_page(page, seed, number);
-                number += 1;
+                number = number.saturating_add(1);
             }
         }
         if out.is_empty() {
             return Ok(number);
         }
         write_chunks(file, out.as_slice(), at, gate)?;
-        at += out.len() as u64;
+        at = at.saturating_add(out.len() as u64);
     }
 }
 
@@ -141,18 +141,18 @@ fn seal<G: Gate>(ledger: &Ledger, file: &File, gate: &G) -> Result<Book, Error> 
     let seed = seed_of(ledger.chain, seq);
     gate.wait();
     file.sync()?;
-    let index_at = tail.div_ceil(PAGE as u64) * PAGE as u64;
+    let index_at = tail.div_ceil(PAGE as u64).saturating_mul(PAGE as u64);
     let row_pages = write_rows(ledger, file, seed, index_at, gate)?;
     let mut fences = Vec::with_capacity(pages(keys.len() as u64, KEYS) as usize);
     let mut filter = Filter::sized(keys.len() as u64);
-    let mut at = index_at + row_pages * PAGE as u64;
+    let mut at = index_at.saturating_add(row_pages.saturating_mul(PAGE as u64));
     let mut out: Vec<u8> = Vec::new();
     let mut next = 0;
     while next < keys.len() {
         let start = out.len();
         out.resize(start + PAGE, 0);
         let page = &mut out[start..start + PAGE];
-        let number = row_pages + fences.len() as u64;
+        let number = row_pages.saturating_add(fences.len() as u64);
         fences.push(keys[next].tag);
         let mut slot = 0;
         while slot < KEYS as usize {
@@ -168,13 +168,13 @@ fn seal<G: Gate>(ledger: &Ledger, file: &File, gate: &G) -> Result<Book, Error> 
         close_page(page, seed, number);
         if out.len() >= CHUNK || next == keys.len() {
             write_chunks(file, out.as_slice(), at, gate)?;
-            at += out.len() as u64;
+            at = at.saturating_add(out.len() as u64);
             out.clear();
         }
     }
     let tables = write_tables(fences.as_slice(), &filter);
     write_chunks(file, tables.as_slice(), at, gate)?;
-    let size = at + tables.len() as u64;
+    let size = at.saturating_add(tables.len() as u64);
     file.truncate(size)?;
     gate.wait();
     file.sync()?;
@@ -188,7 +188,7 @@ pub fn open<G: Gate>(settings: Settings, present: &[u64], gate: &G) -> Result<Op
     let Settings { prefix, chain, limits } = settings;
     let mut order = present.to_vec();
     order.sort_unstable();
-    let ledger = Arc::new(Ledger { prefix: prefix.clone(), chain, state: Mutex::new(State { shelves: Vec::new(), active: Active::new(0) }) });
+    let ledger = Arc::new(Ledger { prefix: prefix.clone(), chain, state: Lock::new(State { shelves: Vec::new(), active: Active::new(0) }) });
     let mut refused = Vec::new();
     let mut torn_ones = Vec::new();
     let mut scanned = Vec::new();
@@ -214,7 +214,7 @@ pub fn open<G: Gate>(settings: Settings, present: &[u64], gate: &G) -> Result<Op
             Found::Sealed(book) => {
                 let mut state = ledger.hold();
                 state.cut_shelves(book.lowest);
-                let end = book.first + book.rows;
+                let end = book.first.saturating_add(book.rows);
                 state.shelves.push(Shelf { book: Arc::new(book), end });
             }
             Found::Open { active, torn } => {
@@ -287,13 +287,13 @@ impl Writer {
     }
 
     fn is_full(&self, number: u64, size: usize, keys: u64) -> bool {
-        let at = self.tail + self.staged.len() as u64;
+        let at = self.tail.saturating_add(self.staged.len() as u64);
         if at <= PAGE as u64 {
             return false;
         }
-        let rows = if number < self.first { 1 } else { number - self.first + 1 };
+        let rows = if number < self.first { 1 } else { (number - self.first).saturating_add(1) };
         let skips = self.end > self.first && number > self.end.saturating_add(self.limits.gap);
-        at + size as u64 > self.limits.segment || self.keys + keys > self.limits.keys || (self.end > self.first && rows > self.limits.rows) || skips
+        at.saturating_add(size as u64) > self.limits.segment || self.keys.saturating_add(keys) > self.limits.keys || (self.end > self.first && rows > self.limits.rows) || skips
     }
 
     pub fn put<G: Gate>(&mut self, draft: &Draft, gate: &G) -> Result<bool, Error> {
@@ -304,7 +304,7 @@ impl Writer {
         }
         self.pay();
         let size = draft.span();
-        let keys = draft.tx_hashes.len() as u64 + 1;
+        let keys = (draft.tx_hashes.len() as u64).saturating_add(1);
         if self.is_full(number, size, keys) {
             let mut turned = self.flush(gate);
             if turned.is_ok() {
@@ -316,7 +316,7 @@ impl Writer {
                 return turned.map(|_| false);
             }
         }
-        let offset = self.tail + self.staged.len() as u64;
+        let offset = self.tail.saturating_add(self.staged.len() as u64);
         let extent = append_block(&mut self.staged, self.seed, draft);
         let mut tags = Vec::with_capacity(draft.tx_hashes.len());
         for hash in draft.tx_hashes {
@@ -328,7 +328,7 @@ impl Writer {
             self.first = number;
         }
         self.end = number + 1;
-        self.keys += keys;
+        self.keys = self.keys.saturating_add(keys);
         self.reach = number + 1;
         Ok(true)
     }
@@ -354,8 +354,9 @@ impl Writer {
     fn make_room(&mut self, extra: u64) {
         let mut gone = Vec::new();
         {
-            let mut state = self.ledger.hold();
-            while !state.shelves.is_empty() && state.size() + extra > self.limits.budget {
+            let mut held = self.ledger.hold();
+            let state: &mut State = &mut held;
+            while !state.shelves.is_empty() && state.size().saturating_add(extra) > self.limits.budget {
                 gone.push(state.shelves.remove(0).book.seq);
             }
         }
@@ -385,7 +386,7 @@ impl Writer {
                 }
             }
             if whole {
-                state.active.tail += self.staged.len() as u64;
+                state.active.tail = state.active.tail.saturating_add(self.staged.len() as u64);
             }
             state.take_dead()
         };
@@ -408,7 +409,7 @@ impl Writer {
         if self.steps.is_empty() {
             return Ok(());
         }
-        let mut keys = 0;
+        let mut keys: u64 = 0;
         let mut span: Option<(u64, u64)> = None;
         let mut lowest = u64::MAX;
         for step in self.steps.iter() {
@@ -416,13 +417,13 @@ impl Writer {
                 Step::Cut(from) => lowest = lowest.min(*from),
                 Step::Add(added) => {
                     lowest = lowest.min(added.number);
-                    keys += added.tags.len() as u64 + 1;
+                    keys = keys.saturating_add(added.tags.len() as u64).saturating_add(1);
                     let (first, last) = span.unwrap_or((added.number, added.number));
                     span = Some((first.min(added.number), last.max(added.number)));
                 }
             }
         }
-        self.make_room(self.staged.len() as u64 + index_size(self.steps.len() as u64, keys));
+        self.make_room((self.staged.len() as u64).saturating_add(index_size(self.steps.len() as u64, keys)));
         let stored = self.store(gate);
         if stored.is_err() {
             self.spoiled = true;
@@ -445,7 +446,7 @@ impl Writer {
                 return Err(error);
             }
         };
-        let next = self.seq + 1;
+        let next = self.seq.saturating_add(1);
         let file = match start_segment(self.ledger.prefix.as_slice(), self.ledger.chain, next) {
             Ok(file) => file,
             Err(error) => {

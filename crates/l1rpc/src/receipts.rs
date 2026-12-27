@@ -92,11 +92,15 @@ pub fn decode_epoch(reply: &[u8], block: &Block, config: &ChainConfig) -> Result
     let mut index: usize = 0;
     while index < log_spans.len() {
         let span = &log_spans[index];
-        logs.push(types::Log {
-            address: span.address,
-            topics: &topics[span.topics..span.topics_end],
-            data: &data[span.data..span.data_end],
-        });
+        let log_topics = match topics.get(span.topics..span.topics_end) {
+            Some(log_topics) => log_topics,
+            None => return Err(Fault::Invalid("topics")),
+        };
+        let log_data = match data.get(span.data..span.data_end) {
+            Some(log_data) => log_data,
+            None => return Err(Fault::Invalid("data")),
+        };
+        logs.push(types::Log { address: span.address, topics: log_topics, data: log_data });
         index += 1;
     }
     let mut receipts: Vec<types::Receipt> = Vec::with_capacity(receipt_spans.len());
@@ -105,11 +109,15 @@ pub fn decode_epoch(reply: &[u8], block: &Block, config: &ChainConfig) -> Result
     index = 0;
     while index < receipt_spans.len() {
         let span = &receipt_spans[index];
+        let receipt_logs = match logs.get(span.logs..span.logs_end) {
+            Some(receipt_logs) => receipt_logs,
+            None => return Err(Fault::Invalid("logs")),
+        };
         let receipt = types::Receipt {
             type_byte: span.type_byte,
             success: span.success,
             cumulative_gas_used: span.cumulative_gas_used,
-            logs: &logs[span.logs..span.logs_end],
+            logs: receipt_logs,
             deposit_nonce: None,
             deposit_receipt_version: None,
         };
@@ -122,12 +130,19 @@ pub fn decode_epoch(reply: &[u8], block: &Block, config: &ChainConfig) -> Result
     let mut start: usize = 0;
     index = 0;
     while index < ends.len() {
-        leaves.push(&encoded[start..ends[index]]);
+        let leaf = match encoded.get(start..ends[index]) {
+            Some(leaf) => leaf,
+            None => return Err(Fault::Invalid("receipts")),
+        };
+        leaves.push(leaf);
         start = ends[index];
         index += 1;
     }
     if types::ordered_trie_root(leaves.as_slice()) != block.receipts_root {
         return Err(Fault::ReceiptsRoot);
     }
-    Ok(L1Epoch::from_receipts(config, block.header, receipts.as_slice()))
+    match L1Epoch::try_from_receipts(config, block.header, receipts.as_slice()) {
+        Some(epoch) => Ok(epoch),
+        None => Err(Fault::Invalid("logs")),
+    }
 }

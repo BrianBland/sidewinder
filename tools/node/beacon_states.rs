@@ -5,16 +5,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use beacon::schema::TypeId;
+use beaconapi::ids::{status_mask, validator_id, ValidatorId as Id, STATUSES};
+use beaconapi::{Place as At, StatePart};
 use beaconchain::{Chain, Root};
 use beaconjson::plan::NONE;
-use beaconjson::text::{decimal, hex_into, put_quoted_decimal};
+use beaconjson::text::{decimal, put_quoted_decimal};
 use beaconjson::Shape;
 use beaconstate::place::{self, Place};
 use beaconstate::BeaconState;
 use gossiprules::epochs::NO_VALIDATOR;
 
 use crate::beacon_chain::Disk;
-use crate::beacon_door::{wants_bytes, Ask, Body, Reply, BYTES};
+use crate::beacon_door::{wants_bytes, Ask, Body, Client, Reply, BYTES};
+use crate::beacon_replay::Built;
 use crate::beacon_routes::{begin, flag, hex, key, number, pairs, refusal, root_of, shown, versioned, whole, Api};
 use crate::beacon_view::{Hub, Job, Picture, Shapes, Step};
 
@@ -27,7 +30,6 @@ const FAR: u64 = u64::MAX;
 const MOST_WHOLE: usize = 4_096;
 const PER_PIECE: usize = 2_048;
 const PIECE: usize = 1 << 20;
-const STATUSES: [&str; 9] = ["pending_initialized", "pending_queued", "active_ongoing", "active_exiting", "active_slashed", "exited_unslashed", "exited_slashed", "withdrawal_possible", "withdrawal_done"];
 
 pub enum Want {
     Field(usize),
@@ -73,8 +75,13 @@ struct Fetch {
     got: Got,
 }
 
+enum Stored {
+    File(File),
+    Built(Arc<Built>),
+}
+
 pub struct Kept {
-    file: File,
+    held: Stored,
     pub slot: u64,
     pub root: Root,
     length: u64,
@@ -113,6 +120,10 @@ fn length(state: &BeaconState, place: Place) -> usize {
     }
 }
 
+fn some<T>(held: &[T], from: usize, count: usize) -> &[T] {
+    held.get(from..from.saturating_add(count)).unwrap_or_default()
+}
+
 fn span(state: &BeaconState, place: Option<Place>, from: usize, wanted: usize, at: &mut usize, out: &mut Vec<u8>) -> bool {
     let Some(place) = place else { return true };
     let total = length(state, place);
@@ -121,14 +132,14 @@ fn span(state: &BeaconState, place: Option<Place>, from: usize, wanted: usize, a
     let here = start + *at;
     let mut take = end.saturating_sub(here).min(SLICE);
     match place {
-        Place::Scalar(id) => out.extend_from_slice(&state.scalar(id).to_le_bytes()[here..here + take]),
-        Place::Blob(id) => out.extend_from_slice(&state.blob(id)[here..here + take]),
-        Place::Flags(id) => out.extend_from_slice(&state.flags(id)[here..here + take]),
-        Place::Roots(id) => out.extend_from_slice(&state.roots(id).as_flattened()[here..here + take]),
-        Place::Records(id) => out.extend_from_slice(&state.record_bytes(id)[here..here + take]),
+        Place::Scalar(id) => out.extend_from_slice(some(&state.scalar(id).to_le_bytes(), here, take)),
+        Place::Blob(id) => out.extend_from_slice(some(state.blob(id), here, take)),
+        Place::Flags(id) => out.extend_from_slice(some(state.flags(id), here, take)),
+        Place::Roots(id) => out.extend_from_slice(some(state.roots(id).as_flattened(), here, take)),
+        Place::Records(id) => out.extend_from_slice(some(state.record_bytes(id), here, take)),
         Place::Numbers(id) => {
             take -= take % 8;
-            for value in &state.numbers(id)[here / 8..(here + take) / 8] {
+            for value in some(state.numbers(id), here / 8, take / 8) {
                 out.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -159,7 +170,7 @@ fn copy(state: &BeaconState, layout: &[Place], want: &Want, rows: &[u32], at: &m
         Want::Rows(field) => {
             let Some(place) = layout.get(field).copied() else { return true };
             let end = rows.len().min(*at + SLICE / 128);
-            for index in &rows[*at..end] {
+            for index in rows.get(*at..end).unwrap_or_default() {
                 row(state, place, *index as usize, out);
             }
             *at = end;
@@ -202,8 +213,8 @@ impl Job for Fetch {
             (self.keyed, self.sorted, self.part, self.at) = (0, false, 0, 0);
             self.stamp = Some((root, slot, generation));
         }
-        while self.keyed < self.keys.len() {
-            if let Some(index) = chain.find_validator(&self.keys[self.keyed]) {
+        while let Some(key) = self.keys.get(self.keyed) {
+            if let Some(index) = chain.find_validator(key) {
                 self.got.rows.push(index as u32);
             }
             self.keyed += 1;
@@ -218,9 +229,9 @@ impl Job for Fetch {
             self.got.rows.retain(|index| (*index as usize) < count);
             self.sorted = true;
         }
-        while self.part < self.wants.len() {
+        while let (Some(want), Some(part)) = (self.wants.get(self.part), self.got.parts.get_mut(self.part)) {
             let state = chain.walker().state();
-            if copy(state, &self.layout, &self.wants[self.part], &self.got.rows, &mut self.at, &mut self.got.parts[self.part]) {
+            if copy(state, &self.layout, want, &self.got.rows, &mut self.at, part) {
                 self.part += 1;
                 self.at = 0;
             }
@@ -241,33 +252,49 @@ fn fields(shapes: &Shapes) -> &[beaconjson::plan::Field] {
 }
 
 fn field(shapes: &Shapes, name: &str) -> Result<(usize, TypeId), Reply> {
-    let found = fields(shapes).iter().position(|field| field.name == name);
-    found.map(|at| (at, fields(shapes)[at].form)).ok_or_else(|| refusal(400, &format!("the state of {} has no {name}", shapes.name)))
+    let found = fields(shapes).iter().enumerate().find(|(_, field)| field.name == name);
+    found.map(|(at, field)| (at, field.form)).ok_or_else(|| refusal(400, &format!("the state of {} has no {name}", shapes.name)))
 }
 
 impl Kept {
-    fn open(folder: &str, slot: u64) -> Option<Kept> {
+    pub fn open(folder: &str, slot: u64) -> Option<Kept> {
         let file = File::open(format!("{folder}/state-{slot:010}.state")).ok()?;
         let mut head = [0u8; FILE_HEAD as usize];
         file.read_exact_at(&mut head, 0).ok()?;
-        let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap_or_default());
+        let word = |at: usize| word(&head, at);
         if word(0) != FILE_MARK || word(8) != slot || word(48) + FILE_HEAD > file.metadata().ok()?.len() {
             return None;
         }
-        Some(Kept { file, slot, root: head[16..48].try_into().ok()?, length: word(48) })
+        Some(Kept { slot, root: head[16..48].try_into().ok()?, length: word(48), held: Stored::File(file) })
+    }
+
+    pub fn built(built: Arc<Built>) -> Kept {
+        Kept { slot: built.slot, root: built.root, length: built.bytes.len() as u64, held: Stored::Built(built) }
     }
 
     pub fn whole(self) -> Body {
-        Body::File(self.file, FILE_HEAD, self.length)
+        match self.held {
+            Stored::File(file) => Body::File(file, FILE_HEAD, self.length),
+            Stored::Built(built) => Body::Shared(Arc::clone(&built.bytes)),
+        }
+    }
+
+    pub fn all(&self) -> Option<Vec<u8>> {
+        self.bytes(0, self.length)
     }
 
     fn bytes(&self, at: u64, wanted: u64) -> Option<Vec<u8>> {
         if at.checked_add(wanted)? > self.length || wanted > (1 << 32) {
             return None;
         }
-        let mut out = vec![0u8; wanted as usize];
-        self.file.read_exact_at(&mut out, FILE_HEAD + at).ok()?;
-        Some(out)
+        match &self.held {
+            Stored::File(file) => {
+                let mut out = vec![0u8; wanted as usize];
+                file.read_exact_at(&mut out, FILE_HEAD + at).ok()?;
+                Some(out)
+            }
+            Stored::Built(built) => Some(built.bytes.get(at as usize..(at + wanted) as usize)?.to_vec()),
+        }
     }
 
     fn offset(&self, at: usize) -> Option<u64> {
@@ -299,7 +326,7 @@ impl Kept {
         if !keys.is_empty() {
             let all = self.bytes(start, end - start)?;
             for (index, held) in all.chunks_exact(RECORD).enumerate() {
-                if keys.iter().any(|key| key[..] == held[..48]) {
+                if keys.iter().any(|key| held.starts_with(key)) {
                     rows.push(index as u32);
                 }
             }
@@ -376,18 +403,17 @@ impl Dump {
             return true;
         }
         let held = fields(shapes);
-        while self.field < held.len() && (held[self.field].size != 0 || self.at >= self.got.parts[self.field].len()) {
+        loop {
+            let (Some(field), Some(part)) = (held.get(self.field), self.got.parts.get(self.field)) else { return false };
+            if field.size == 0 && self.at < part.len() {
+                let end = part.len().min(self.at + PIECE);
+                out.extend_from_slice(part.get(self.at..end).unwrap_or_default());
+                self.at = end;
+                return true;
+            }
             self.field += 1;
             self.at = 0;
         }
-        if self.field >= held.len() {
-            return false;
-        }
-        let part = &self.got.parts[self.field];
-        let end = part.len().min(self.at + PIECE);
-        out.extend_from_slice(&part[self.at..end]);
-        self.at = end;
-        true
     }
 
     fn text(&mut self, out: &mut Vec<u8>) -> bool {
@@ -397,11 +423,10 @@ impl Dump {
             out.push(b'{');
         }
         let held = fields(shapes);
-        if self.field >= held.len() || self.failed {
+        let (Some(field), Some(part), false) = (held.get(self.field), self.got.parts.get(self.field), self.failed) else {
             out.extend_from_slice(b"}}");
             return false;
-        }
-        let (field, part) = (&held[self.field], &self.got.parts[self.field]);
+        };
         let each = match shapes.plan.shape(field.form) {
             Shape::Sequence { element, size, .. } if *size != 0 && part.len() > PIECE => Some((*element, *size)),
             _ => None,
@@ -420,7 +445,7 @@ impl Dump {
             Some((element, size)) => {
                 let end = part.len().min(self.at + (PIECE / 4).next_multiple_of(size));
                 let mut good = true;
-                for (index, one) in part[self.at..end].chunks(size).enumerate() {
+                for (index, one) in part.get(self.at..end).unwrap_or_default().chunks(size).enumerate() {
                     out.push(if self.at == 0 && index == 0 { b'[' } else { b',' });
                     good = good && beaconjson::write(&shapes.plan, element, one, out);
                 }
@@ -440,41 +465,12 @@ impl Dump {
     }
 }
 
-enum Id {
-    Index(u64),
-    Key([u8; 48]),
-}
-
-fn validator_id(text: &[u8]) -> Option<Id> {
-    if text.starts_with(b"0x") {
-        let mut out = Vec::with_capacity(48);
-        if text.len() != 98 || !hex_into(text, &mut out) {
-            return None;
-        }
-        return Some(Id::Key(out.try_into().ok()?));
-    }
-    if text.is_empty() || !text.iter().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    decimal(text).map(Id::Index)
-}
-
-fn status_mask(text: &[u8]) -> Option<u16> {
-    match text {
-        b"active" => Some(0b0_0001_1100),
-        b"pending" => Some(0b0_0000_0011),
-        b"exited" => Some(0b0_0110_0000),
-        b"withdrawal" => Some(0b1_1000_0000),
-        _ => STATUSES.iter().position(|name| name.as_bytes() == text).map(|at| 1 << at),
-    }
-}
-
 fn word(bytes: &[u8], at: usize) -> u64 {
     bytes.get(at..at + 8).and_then(|held| held.try_into().ok()).map_or(0, u64::from_le_bytes)
 }
 
 fn status_of(held: &[u8], epoch: u64) -> usize {
-    let (effective, slashed) = (word(held, 80), held[88] != 0);
+    let (effective, slashed) = (word(held, 80), held.get(88).is_some_and(|flag| *flag != 0));
     let (eligibility, activation, exit, withdrawable) = (word(held, 89), word(held, 97), word(held, 105), word(held, 113));
     if withdrawable <= epoch {
         if effective == 0 { 8 } else { 7 }
@@ -519,7 +515,7 @@ impl Listing {
     }
 
     fn one(&mut self, at: usize, out: &mut Vec<u8>) -> bool {
-        let index = if self.listed { self.got.rows[at] as u64 } else { at as u64 };
+        let index = if self.listed { self.got.rows.get(at).copied().unwrap_or(0) as u64 } else { at as u64 };
         let shapes = self.hub.shapes_at(self.got.slot);
         let start = out.len();
         if self.wrote {
@@ -527,24 +523,25 @@ impl Listing {
         }
         out.push(b'{');
         number(out, "index", index);
+        let part = |at: usize| self.got.parts.get(at).map_or(&[][..], |part| part.as_slice());
         match self.table {
-            Table::Balances => number(out, "balance", word(&self.got.parts[0], at * 8)),
+            Table::Balances => number(out, "balance", word(part(0), at * 8)),
             Table::Identities => {
-                let Some(held) = self.got.parts[0].get(at * RECORD..(at + 1) * RECORD) else { return false };
-                hex(out, "pubkey", &held[..48]);
+                let Some(held) = part(0).get(at * RECORD..(at + 1) * RECORD) else { return false };
+                hex(out, "pubkey", held.get(..48).unwrap_or_default());
                 number(out, "activation_epoch", word(held, 97));
             }
             Table::Validators => {
-                let Some(held) = self.got.parts[0].get(at * RECORD..(at + 1) * RECORD) else { return false };
+                let Some(held) = part(0).get(at * RECORD..(at + 1) * RECORD) else { return false };
                 let status = status_of(held, self.epoch);
                 if self.mask & (1 << status) == 0 {
                     out.truncate(start);
                     return true;
                 }
-                number(out, "balance", word(&self.got.parts[1], at * 8));
+                number(out, "balance", word(part(1), at * 8));
                 key(out, "status");
                 out.push(b'"');
-                out.extend_from_slice(STATUSES[status].as_bytes());
+                out.extend_from_slice(STATUSES.get(status).map_or(&[][..], |name| name.as_bytes()));
                 out.push(b'"');
                 key(out, "validator");
                 if !beaconjson::write(&shapes.plan, shapes.forms.validator, held, out) {
@@ -645,10 +642,10 @@ impl Api {
         let found = self.block_id(picture, b"head")?;
         let held = self.held(&found)?;
         let message = held.message(self.hub.shapes_at(held.slot)).filter(|message| message.len() >= 80);
-        message.and_then(|message| message[48..80].try_into().ok()).ok_or_else(|| refusal(500, "a stored block could not be read"))
+        message.and_then(|message| message.get(48..80)?.try_into().ok()).ok_or_else(|| refusal(500, "a stored block could not be read"))
     }
 
-    fn state_at(&self, picture: &Picture, slot: u64) -> Result<StateAt, Reply> {
+    fn state_at(&self, picture: &Picture, slot: u64, client: &Client) -> Result<StateAt, Reply> {
         if slot > picture.head.slot {
             return Err(refusal(404, &format!("beacon state at slot {slot}")));
         }
@@ -661,7 +658,7 @@ impl Api {
                 return Ok(StateAt { source: Source::Kept(kept), slot });
             }
         }
-        Err(refusal(404, &format!("beacon state at slot {slot}: this node keeps the state of the head and a finalized one now and then, and builds no other")))
+        Ok(StateAt { source: Source::Kept(Kept::built(self.built(picture, slot, client)?)), slot })
     }
 
     fn slot_of_root(&self, picture: &Picture, root: &Root) -> Result<u64, Reply> {
@@ -680,26 +677,22 @@ impl Api {
     }
 
     fn state_slot(&self, picture: &Picture, id: &[u8]) -> Result<Option<u64>, Reply> {
-        Ok(Some(match id {
-            b"head" => return Ok(None),
-            b"genesis" => 0,
-            b"finalized" => self.first_slot(picture.head.finalized.epoch),
-            b"justified" => self.first_slot(picture.head.justified.epoch),
-            _ if id.starts_with(b"0x") => {
-                let root = root_of(id).ok_or_else(|| refusal(400, "invalid state ID: a root is 32 bytes in hex"))?;
-                self.slot_of_root(picture, &root)?
-            }
-            _ => {
-                let slot = if id.first().is_some_and(|byte| byte.is_ascii_digit()) { decimal(id) } else { None };
-                slot.ok_or_else(|| refusal(400, "invalid state ID: head, genesis, finalized, justified, a slot or a root"))?
-            }
-        }))
+        match beaconapi::ids::place(id) {
+            At::Head => Ok(None),
+            At::Genesis => Ok(Some(0)),
+            At::Finalized => Ok(Some(self.first_slot(picture.head.finalized.epoch))),
+            At::Justified => Ok(Some(self.first_slot(picture.head.justified.epoch))),
+            At::Root(root) => Ok(Some(self.slot_of_root(picture, &root)?)),
+            At::BadRoot => Err(refusal(400, "invalid state ID: a root is 32 bytes in hex")),
+            At::Slot(slot) => Ok(Some(slot)),
+            At::Bad => Err(refusal(400, "invalid state ID: head, genesis, finalized, justified, a slot or a root")),
+        }
     }
 
-    fn state_id(&self, picture: &Picture, id: &[u8]) -> Result<StateAt, Reply> {
+    fn state_id(&self, picture: &Picture, id: &[u8], client: &Client) -> Result<StateAt, Reply> {
         match self.state_slot(picture, id)? {
             None => Ok(StateAt { source: Source::Live(None), slot: picture.head.slot }),
-            Some(slot) => self.state_at(picture, slot),
+            Some(slot) => self.state_at(picture, slot, client),
         }
     }
 
@@ -714,7 +707,7 @@ impl Api {
             self.head_state_root(picture)?
         } else if let Some(held) = self.at_slot(picture, slot).and_then(|found| self.held(&found).ok()) {
             let message = held.message(self.hub.shapes_at(held.slot)).filter(|message| message.len() >= 80);
-            message.and_then(|message| message[48..80].try_into().ok()).ok_or_else(|| refusal(500, "a stored block could not be read"))?
+            message.and_then(|message| message.get(48..80)?.try_into().ok()).ok_or_else(|| refusal(500, "a stored block could not be read"))?
         } else {
             let shapes = self.hub.shapes_at(picture.head.slot);
             let span = self.hub.config.preset.slots_per_historical_root;
@@ -742,7 +735,7 @@ impl Api {
         let network = &self.hub.network;
         let epoch = slot / network.preset.slots_per_epoch;
         let at = network.forks.iter().rposition(|scheduled| scheduled.epoch <= epoch).unwrap_or(0);
-        let (now, before) = (network.forks[at], network.forks[at.saturating_sub(1)]);
+        let (Some(now), Some(before)) = (network.forks.get(at).copied(), network.forks.get(at.saturating_sub(1)).copied()) else { return Err(refusal(500, "this network has no forks")) };
         let (optimistic, finalized) = self.standing(slot, None);
         let mut out = Vec::new();
         begin(&mut out, None, optimistic, finalized);
@@ -1057,12 +1050,12 @@ impl Api {
         slots.iter().rev().find_map(|slot| Kept::open(&self.hub.folder, *slot))
     }
 
-    pub fn debug_state(&self, ask: &Ask, id: &[u8]) -> Result<Reply, Reply> {
+    pub fn debug_state(&self, ask: &Ask, id: &[u8], client: &Client) -> Result<Reply, Reply> {
         if ask.post {
             return Err(refusal(405, "this route takes GET"));
         }
         let picture = self.picture()?;
-        let at = match self.state_id(&picture, id) {
+        let at = match self.state_id(&picture, id, client) {
             Ok(at) => at,
             Err(reply) if id == b"finalized" => match self.newest_kept(&picture) {
                 Some(kept) => StateAt { slot: kept.slot, source: Source::Kept(kept) },
@@ -1089,37 +1082,34 @@ impl Api {
         Ok(versioned(Reply { status: 200, kind: if json { crate::beacon_door::JSON } else { BYTES }, headers: Vec::new(), body: Body::Pieces(Box::new(pieces)) }, name))
     }
 
-    pub fn states(&self, ask: &Ask, id: &[u8], rest: &[&[u8]]) -> Result<Reply, Reply> {
+    pub fn states(&self, ask: &Ask, id: &[u8], part: StatePart, client: &Client) -> Result<Reply, Reply> {
         let picture = self.picture()?;
-        let post = match rest {
-            [b"validators" | b"validator_balances" | b"validator_identities"] => true,
-            _ => false,
-        };
+        let post = matches!(part, StatePart::Validators | StatePart::ValidatorBalances | StatePart::ValidatorIdentities);
         if ask.post && !post {
             return Err(refusal(405, "this route takes GET"));
         }
-        match rest {
-            [b"root"] => return self.root_at(&picture, id),
-            [b"fork"] => return self.fork_at(&picture, id),
+        match part {
+            StatePart::Root => return self.root_at(&picture, id),
+            StatePart::Fork => return self.fork_at(&picture, id),
             _ => {}
         }
-        let at = self.state_id(&picture, id)?;
-        match rest {
-            [b"finality_checkpoints"] => self.checkpoints(&at),
-            [b"validators"] => self.table(ask, &at, Table::Validators, None),
-            [b"validators", one] => self.table(ask, &at, Table::Validators, Some(one)),
-            [b"validator_balances"] => self.table(ask, &at, Table::Balances, None),
-            [b"validator_identities"] if ask.post => self.table(ask, &at, Table::Identities, None),
-            [b"committees"] => self.committees(ask, &picture, &at),
-            [b"sync_committees"] => self.sync_committees(ask, &picture, &at),
-            [b"randao"] => self.randao(ask, &at),
-            [b"pending_deposits"] => self.listed_field(ask, &at, "pending_deposits"),
-            [b"pending_partial_withdrawals"] => self.listed_field(ask, &at, "pending_partial_withdrawals"),
-            [b"pending_consolidations"] => self.listed_field(ask, &at, "pending_consolidations"),
-            [b"proposer_lookahead"] => self.listed_field(ask, &at, "proposer_lookahead"),
-            [b"builder_pending_payments"] => self.gloas_field(ask, &at, "builder_pending_payments", "Builder pending payments"),
-            [b"builder_pending_withdrawals"] => self.gloas_field(ask, &at, "builder_pending_withdrawals", "Builder pending withdrawals"),
-            [b"ptc"] => self.ptc(ask, &at),
+        let at = self.state_id(&picture, id, client)?;
+        match part {
+            StatePart::FinalityCheckpoints => self.checkpoints(&at),
+            StatePart::Validators => self.table(ask, &at, Table::Validators, None),
+            StatePart::Validator(one) => self.table(ask, &at, Table::Validators, Some(one)),
+            StatePart::ValidatorBalances => self.table(ask, &at, Table::Balances, None),
+            StatePart::ValidatorIdentities if ask.post => self.table(ask, &at, Table::Identities, None),
+            StatePart::Committees => self.committees(ask, &picture, &at),
+            StatePart::SyncCommittees => self.sync_committees(ask, &picture, &at),
+            StatePart::Randao => self.randao(ask, &at),
+            StatePart::PendingDeposits => self.listed_field(ask, &at, "pending_deposits"),
+            StatePart::PendingPartialWithdrawals => self.listed_field(ask, &at, "pending_partial_withdrawals"),
+            StatePart::PendingConsolidations => self.listed_field(ask, &at, "pending_consolidations"),
+            StatePart::ProposerLookahead => self.listed_field(ask, &at, "proposer_lookahead"),
+            StatePart::BuilderPendingPayments => self.gloas_field(ask, &at, "builder_pending_payments", "Builder pending payments"),
+            StatePart::BuilderPendingWithdrawals => self.gloas_field(ask, &at, "builder_pending_withdrawals", "Builder pending withdrawals"),
+            StatePart::Ptc => self.ptc(ask, &at),
             _ => Err(refusal(404, "no such route")),
         }
     }

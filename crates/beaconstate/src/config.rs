@@ -88,7 +88,7 @@ fn version(text: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut index: usize = 0;
     while index < 4 {
-        out[index] = hex_digit(bytes[2 + 2 * index])? * 16 + hex_digit(bytes[3 + 2 * index])?;
+        out[index] = hex_digit(bytes[2 + 2 * index])?.checked_mul(16)?.checked_add(hex_digit(bytes[3 + 2 * index])?)?;
         index += 1;
     }
     Some(out)

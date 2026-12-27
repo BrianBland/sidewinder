@@ -61,9 +61,9 @@ flowchart TD
 ## Crates by layer
 | layer | crates |
 |---|---|
-| system | `sys` (proved wrappers over the kernel), `sysraw`, `uring` (raw memory and io_uring; not proved) |
+| system | `sys` (proved wrappers over the kernel), `sysraw`, `uring` (raw memory and io_uring; not proved), `spread` (work on several threads that ends well even if a thread cannot be started) |
 | numbers, hashing | `u256`, `keyed` (hash for in-memory maps), `granary` (the heap), `keccak`, `sha256`, `ripemd160`, `blake2f`, `hmac` |
-| curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `aes`, `aesgcm`, `chacha20poly1305` |
+| curves, ciphers | `secp256k1`, `p256`, `bn254`, `bls12_381`, `kzg`, `modexp`, `x25519`, `keyops` (the secp256k1 and x25519 calls of the network code behind one trait, so that the code above is proved under the single assumption that they do not panic), `aes`, `aesgcm`, `chacha20poly1305` |
 | codecs | `rlp`, `hex`, `json`, `ssz`, `protobuf`, `snappy`, `brotli`, `inflate`, `zstd`, `fastlz` |
 | chain rules | `types`, `chainspec`, `l1fee`, `payload`, `genesis`, `l1rpc` (reads and checks L1 blocks, receipts and blobs), `derive` (L1 data to L2 blocks), `safehead` (safe and finalized heads from derived blocks) |
 | execution | `evm`, `step` (the instructions that touch only stack, memory and code), `gas` (prices), `jit` (writes machine code for hot contracts), `forge` (runs it; not proved), `precompiles`, `native` (Base's built-in contracts), `executor`, `sched`, `bal` (block access lists), `ethereum` (blocks of Ethereum itself), `tracer` (what RPC's `debug_trace*` and `trace_*` tell of a run), `builder`, `poolsim`, `txpool` (Ethereum transactions and blobs that wait), `ethbuilder` (blocks of Ethereum out of that pool) |
@@ -71,8 +71,8 @@ flowchart TD
 | importing | `import`, `mdbx`, `staticfile` (read another node's files) |
 | execution-layer network | `enr`, `discv4`, `rlpx`, `ethwire`, `elnet` |
 | consensus-layer network | `discv5`, `multiaddr`, `multistream`, `noise`, `yamux`, `identify`, `gossipsub`, `clnet`, `tls` (a TLS 1.3 client that does not check who answers, for data that is checked against a hash anyway); `beacon` (light client rules, blobs from columns) and `lightclient` (its service) |
-| consensus client of Ethereum | `beaconstate` (the state, with undo), `statetransition`, `hashtree` (its roots), `forkchoice`, `gossiprules` (what may be passed on), `beaconwire` and `beaconnet` (its network), `beaconstore` (blocks, columns and states on disk), `beaconchain` (puts them together), `beaconjson` (the Beacon API's JSON), `beaconmaker` (invents chains for tests) |
-| RPC | `http` (servers, clients, streaming downloads), `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `annals` (old state values on disk), `meter` (metrics) |
+| consensus client of Ethereum | `beaconstate` (the state, with undo), `statetransition`, `hashtree` (its roots), `forkchoice`, `gossiprules` (what may be passed on), `beaconwire` and `beaconnet` (its network), `beaconstore` (blocks, columns and states on disk), `beaconchain` (puts them together), `beaconjson` (the Beacon API's JSON), `beaconapi` (reads what a client of the Beacon API asks), `beaconmaker` (invents chains for tests) |
+| RPC | `http` (servers, clients, streaming downloads), `rpcconnection` (a connection of the JSON-RPC port and its WebSocket frames), `jsonrpc`, `jwt`, `engine`, `rpc`, `rpcserver`, `front`, `ledger` (blocks, receipts and logs on disk), `annals` (old state values on disk), `meter` (metrics) |
 | testing | `eest`, `evmbench`, `ethsim` (a small Ethereum chain with hostile users) |
 
 `node` holds the pieces the driver shares: header parsing, sender recovery, code cache, block checks.
@@ -87,7 +87,7 @@ What stands behind the claim that blocks are executed correctly, strongest first
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 101 of the 109 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 105 of the 113 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet

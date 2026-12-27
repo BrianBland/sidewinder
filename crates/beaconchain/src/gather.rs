@@ -18,6 +18,8 @@ struct Gathered {
     columns: u128,
 }
 
+pub const MOST_GATHERED: usize = 8_192;
+
 pub struct Gathering {
     wanted: u128,
     since: u64,
@@ -62,6 +64,13 @@ impl Gathering {
             at += 1;
         }
         if at == self.held.len() {
+            if at >= MOST_GATHERED {
+                let oldest = self.oldest();
+                if oldest < self.held.len() {
+                    self.held.swap_remove(oldest);
+                }
+                at = self.held.len();
+            }
             self.held.push(Gathered { root: *root, slot: slot, columns: 0 });
         }
         let wanted = self.wanted;
@@ -73,6 +82,20 @@ impl Gathering {
             }
             None => false,
         }
+    }
+
+    fn oldest(&self) -> usize {
+        let mut found: usize = 0;
+        let mut lowest = u64::MAX;
+        let mut at: usize = 0;
+        while at < self.held.len() {
+            if self.held[at].slot < lowest {
+                lowest = self.held[at].slot;
+                found = at;
+            }
+            at += 1;
+        }
+        found
     }
 
     pub fn missing(&self, root: &Root) -> Vec<u64> {

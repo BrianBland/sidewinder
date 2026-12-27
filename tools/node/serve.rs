@@ -115,7 +115,7 @@ impl Crew {
     pub fn stop(&mut self) {
         self.queue.stopping.store(true, Ordering::Release);
         self.queue.bell.notify_all();
-        for thread in self.threads.drain(..) {
+        for thread in std::mem::take(&mut self.threads) {
             let _ = thread.join();
         }
     }
@@ -166,11 +166,9 @@ pub struct Worker {
 }
 
 fn ahead(from: &B256, width: u64) -> Option<B256> {
-    let mut top = [0u8; 8];
-    top.copy_from_slice(&from[..8]);
-    let next = u64::from_be_bytes(top).checked_add(width)?;
+    let next = u64::from_be_bytes(*from.first_chunk()?).checked_add(width)?;
     let mut end = [0u8; 32];
-    end[..8].copy_from_slice(&next.to_be_bytes());
+    *end.first_chunk_mut()? = next.to_be_bytes();
     Some(end)
 }
 
@@ -265,11 +263,10 @@ pub fn put_receipts(out: &mut Vec<u8>, entry: &Entry, from: usize, most: usize) 
     let receipts = entry.receipts();
     let list = rlp::begin_list(out);
     let (mut logs, mut at) = (Vec::new(), from);
-    while at < receipts.len() {
-        let receipt = &receipts[at];
+    while let Some(receipt) = receipts.get(at) {
         logs.clear();
         for log in receipt.logs.iter() {
-            message::put_log(&mut logs, &log.address, &log.topics[..log.topic_count], log.data.as_slice());
+            message::put_log(&mut logs, &log.address, log.topics.get(..log.topic_count).unwrap_or_default(), log.data.as_slice());
         }
         message::put_receipt69(
             out,
@@ -560,7 +557,7 @@ impl Worker {
             self.roots.push((sight.number, sight.hash, root));
         }
         let extra = self.roots.len().saturating_sub(ROOTS_KEPT as usize);
-        self.roots.drain(..extra);
+        self.roots.drain(..extra.min(self.roots.len()));
     }
 
     fn moment(&mut self, root: &B256) -> Option<Moment> {
@@ -658,12 +655,18 @@ impl Worker {
         }
     }
 
+    fn note(&mut self, why: usize) {
+        if let Some(count) = self.nothing.get_mut(why) {
+            *count += 1;
+        }
+    }
+
     fn account_range(&mut self, data: &[u8]) -> Option<Vec<u8>> {
         let request = snap::message::decode_get_account_range(data).ok()?;
         let cap = request.bytes.min(self.sizes.soft as u64) as usize;
         for attempt in 0..TRIES {
             let Some(moment) = self.moment(&request.root) else {
-                self.nothing[self.why] += 1;
+                self.note(self.why);
                 return None;
             };
             match self.accounts(&moment, &request.root, &request.origin, &request.limit, cap) {
@@ -712,7 +715,7 @@ impl Worker {
                 let mut route = Route::new();
                 let mut twigs = self.twigs.borrow_mut();
                 proof = reader.slot_edge(view, lookout, then.as_ref(), &mut route, &mut twigs, account, &value.storage_root, origin, &latest, &rest)?;
-                if let Some(last) = lists[index].last() {
+                if let Some(last) = lists.get(index).and_then(|list| list.last()) {
                     join(&mut proof, reader.slot_edge(view, lookout, then.as_ref(), &mut route, &mut twigs, account, &value.storage_root, &last.0, &latest, &rest)?);
                 }
             }
@@ -768,12 +771,13 @@ impl Worker {
             for (index, root) in roots.iter() {
                 let mut plain = snap::range::Leaves::new();
                 let mut encoded = Vec::new();
-                for (key, value) in lists[*index].iter() {
+                let (Some(list), Some((_, origin, _))) = (lists.get(*index), asked.get(*index)) else { continue };
+                for (key, value) in list.iter() {
                     encoded.clear();
                     rootd::subtrie::encode_slot_leaf(&mut encoded, *value);
                     plain.push(key, encoded.as_slice());
                 }
-                self.check(root, &asked[*index].1, &plain, if *index == last { proof.as_slice() } else { &[] })?;
+                self.check(root, origin, &plain, if *index == last { proof.as_slice() } else { &[] })?;
             }
         }
         Ok((lists, proof))
@@ -784,7 +788,7 @@ impl Worker {
         let cap = request.bytes.min(self.sizes.soft as u64) as usize;
         for attempt in 0..TRIES {
             let Some(moment) = self.moment(&request.root) else {
-                self.nothing[self.why] += 1;
+                self.note(self.why);
                 return None;
             };
             match self.storages(&moment, &request, cap) {

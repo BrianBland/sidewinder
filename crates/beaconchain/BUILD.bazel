@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "beaconchain",
+    crate_features = ["rattle"],
     deps = [
         "@rattle//library/std",
         "//crates/beacon",
@@ -17,4 +18,5 @@ rattle_test(
     name = "beaconchain_test",
     size = "small",
     crate = ":beaconchain",
+    crate_features = ["rattle"],
 )

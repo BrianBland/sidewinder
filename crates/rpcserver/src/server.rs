@@ -1,9 +1,7 @@
 use crate::os;
-use rpc::Connection;
-use rpc::Desk;
-use rpc::Direct;
-use rpc::Handler;
-use rpc::Policy;
+use rpcconnection::Connection;
+use rpcconnection::Desk;
+use rpcconnection::Policy;
 use sys::numbers::AF_INET;
 use sys::numbers::EAGAIN;
 use sys::numbers::EINTR;
@@ -169,8 +167,14 @@ impl Server {
         }
     }
 
-    pub fn set_patience(&mut self, endpoint: usize, millis: u64) {
-        self.endpoints[endpoint].patience_nanos = millis.saturating_mul(1_000_000);
+    pub fn set_patience(&mut self, endpoint: usize, millis: u64) -> bool {
+        match self.endpoints.get_mut(endpoint) {
+            Some(endpoint) => {
+                endpoint.patience_nanos = millis.saturating_mul(1_000_000);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn set_memory_limit(&mut self, bytes: usize) {
@@ -204,15 +208,16 @@ impl Server {
             Some(bound_port) => bound_port,
             None => port,
         };
+        let index = self.endpoints.len();
         self.endpoints.push(Endpoint { fd, port: bound_port, policy, patience_nanos: 0 });
-        Ok(self.endpoints.len() - 1)
+        Ok(index)
     }
 
     pub fn port(&self, endpoint: usize) -> Option<u16> {
-        if endpoint >= self.endpoints.len() {
-            return None;
+        match self.endpoints.get(endpoint) {
+            Some(endpoint) => Some(endpoint.port),
+            None => None,
         }
-        Some(self.endpoints[endpoint].port)
     }
 
     pub fn connection_count(&self) -> usize {
@@ -220,8 +225,12 @@ impl Server {
     }
 
     fn share(&self) -> usize {
-        let share = self.max_connections / self.endpoints.len();
-        if share == 0 { 1 } else { share }
+        match self.max_connections.checked_div(self.endpoints.len()) {
+            Some(share) => {
+                if share == 0 { 1 } else { share }
+            }
+            None => 1,
+        }
     }
 
     fn make_room(&mut self, endpoint: usize) -> bool {
@@ -246,7 +255,10 @@ impl Server {
         }
         match found {
             Some(index) => {
-                self.slots[index].failed = true;
+                match self.slots.get_mut(index) {
+                    Some(slot) => slot.failed = true,
+                    None => {}
+                }
                 true
             }
             None => false,
@@ -254,9 +266,13 @@ impl Server {
     }
 
     fn accept_ready(&mut self, endpoint: usize) {
+        let listener = match self.endpoints.get(endpoint) {
+            Some(listener) => listener.fd,
+            None => return,
+        };
         loop {
             let mut peer = [0u8; SOCKADDR_IN_SIZE];
-            let fd = match sys::net::accept4(self.endpoints[endpoint].fd, &mut peer, SOCK_CLOEXEC | SOCK_NONBLOCK) {
+            let fd = match sys::net::accept4(listener, &mut peer, SOCK_CLOEXEC | SOCK_NONBLOCK) {
                 Ok((fd, _)) => fd,
                 Err(errno) => {
                     if errno.0 == EINTR {
@@ -273,7 +289,7 @@ impl Server {
                 continue;
             }
             let _ = sys::net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-            self.admitted += 1;
+            self.admitted = self.admitted.wrapping_add(1);
             self.slots.push(Slot {
                 fd,
                 endpoint,
@@ -292,8 +308,11 @@ impl Server {
     }
 
     fn drop_largest_unfinished(&mut self, endpoint: usize) {
-        let limits = self.endpoints[endpoint].policy.limits;
-        let room = limits.max_head_bytes + limits.max_body_bytes + UNFINISHED_SPARE_BYTES;
+        let limits = match self.endpoints.get(endpoint) {
+            Some(endpoint) => endpoint.policy.limits,
+            None => return,
+        };
+        let room = limits.max_head_bytes.saturating_add(limits.max_body_bytes).saturating_add(UNFINISHED_SPARE_BYTES);
         let mut held: usize = 0;
         let mut largest: usize = 0;
         let mut found: Option<usize> = None;
@@ -302,7 +321,7 @@ impl Server {
             let slot = &self.slots[index];
             if slot.endpoint == endpoint && !slot.failed {
                 let size = slot.connection.buffered();
-                held += size;
+                held = held.wrapping_add(size);
                 if size > largest {
                     largest = size;
                     found = Some(index);
@@ -313,7 +332,10 @@ impl Server {
         match found {
             Some(index) => {
                 if held > room {
-                    self.slots[index].failed = true;
+                    match self.slots.get_mut(index) {
+                        Some(slot) => slot.failed = true,
+                        None => {}
+                    }
                 }
             }
             None => {}
@@ -323,47 +345,63 @@ impl Server {
     fn read_ready<D: Desk>(&mut self, desk: &mut D, index: usize, now: u64) {
         let mut rounds: usize = 0;
         while rounds < READS_PER_WAKE {
-            let count = match sys::file::read(self.slots[index].fd, self.scratch.as_mut_slice()) {
+            let slot = match self.slots.get_mut(index) {
+                Some(slot) => slot,
+                None => return,
+            };
+            let count = match sys::file::read(slot.fd, self.scratch.as_mut_slice()) {
                 Ok(count) => count,
                 Err(errno) => {
                     if !would_block(errno) {
-                        self.slots[index].failed = true;
+                        slot.failed = true;
                     }
                     return;
                 }
             };
             if count == 0 {
-                self.slots[index].peer_closed = true;
+                slot.peer_closed = true;
                 return;
             }
-            self.slots[index].moved += count as u64;
-            let policy = self.endpoints[self.slots[index].endpoint].policy;
-            self.slots[index].connection.receive_for(desk, &policy, now, &self.scratch[0..count]);
-            self.drop_largest_unfinished(self.slots[index].endpoint);
-            if self.slots[index].failed {
+            slot.moved = slot.moved.wrapping_add(count as u64);
+            let endpoint = slot.endpoint;
+            let policy = match self.endpoints.get(endpoint) {
+                Some(endpoint) => &endpoint.policy,
+                None => return,
+            };
+            let data = match self.scratch.get(0..count) {
+                Some(data) => data,
+                None => return,
+            };
+            slot.connection.receive_for(desk, policy, now, data);
+            self.drop_largest_unfinished(endpoint);
+            let slot = match self.slots.get(index) {
+                Some(slot) => slot,
+                None => return,
+            };
+            if slot.failed {
                 return;
             }
-            if count < self.scratch.len() || !self.slots[index].connection.reads() {
+            if count < self.scratch.len() || !slot.connection.reads() {
                 return;
             }
             rounds += 1;
         }
     }
 
-    fn write_ready(&mut self, index: usize) {
+    fn write_ready(slot: &mut Slot) {
         loop {
-            let pending = self.slots[index].connection.pending().len();
+            let pending = slot.connection.pending().len();
             if pending == 0 {
                 return;
             }
-            match os::send(self.slots[index].fd, self.slots[index].connection.pending()) {
+            match os::send(slot.fd, slot.connection.pending()) {
                 Ok(count) => {
-                    self.slots[index].moved += count as u64;
-                    self.slots[index].connection.advance(count);
+                    slot.moved = slot.moved.wrapping_add(count as u64);
+                    slot.connection.advance(count);
                 }
                 Err(errno) => {
                     if !would_block(errno) {
-                        self.slots[index].failed = true;
+                        slot.failed = true;
                     }
                     return;
                 }
@@ -372,13 +410,20 @@ impl Server {
     }
 
     fn flush<D: Desk>(&mut self, desk: &mut D, index: usize, now: u64) {
-        let policy = self.endpoints[self.slots[index].endpoint].policy;
+        let slot = match self.slots.get_mut(index) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let policy = match self.endpoints.get(slot.endpoint) {
+            Some(endpoint) => &endpoint.policy,
+            None => return,
+        };
         loop {
-            if self.slots[index].failed {
+            if slot.failed {
                 return;
             }
-            self.write_ready(index);
-            if !self.slots[index].connection.resume(desk, &policy, now) {
+            Server::write_ready(slot);
+            if !slot.connection.resume(desk, policy, now) {
                 return;
             }
         }
@@ -389,23 +434,30 @@ impl Server {
         let mut held: usize = 0;
         let mut index: usize = 0;
         while index < self.slots.len() {
-            let patience = self.endpoints[self.slots[index].endpoint].patience_nanos;
-            if self.slots[index].overdue(now, patience) {
-                self.slots[index].failed = true;
+            let slot = match self.slots.get_mut(index) {
+                Some(slot) => slot,
+                None => break,
+            };
+            let patience = match self.endpoints.get(slot.endpoint) {
+                Some(endpoint) => endpoint.patience_nanos,
+                None => 0,
+            };
+            if slot.overdue(now, patience) {
+                slot.failed = true;
             } else if patience > 0
-                && !self.slots[index].failed
-                && self.slots[index].connection.is_websocket()
-                && !self.slots[index].ping_sent
-                && self.slots[index].stage == Stage::Idle
-                && self.slots[index].slowness(now) >= patience / 2
-                && desk.has_subscriptions(self.slots[index].connection.client())
+                && !slot.failed
+                && slot.connection.is_websocket()
+                && !slot.ping_sent
+                && slot.stage == Stage::Idle
+                && slot.slowness(now) >= patience / 2
+                && desk.has_subscriptions(slot.connection.client())
             {
-                self.slots[index].connection.ping_ws();
-                self.slots[index].ping_sent = true;
-                self.write_ready(index);
+                slot.connection.ping_ws();
+                slot.ping_sent = true;
+                Server::write_ready(slot);
             }
-            if !self.slots[index].failed {
-                held += self.slots[index].connection.held_bytes();
+            if !slot.failed {
+                held = held.wrapping_add(slot.connection.held_bytes());
             }
             index += 1;
         }
@@ -414,18 +466,22 @@ impl Server {
             let mut found: Option<usize> = None;
             index = 0;
             while index < self.slots.len() {
-                let bytes = self.slots[index].connection.held_bytes();
-                if !self.slots[index].failed && bytes > largest {
+                let slot = &self.slots[index];
+                let bytes = slot.connection.held_bytes();
+                if !slot.failed && bytes > largest {
                     largest = bytes;
                     found = Some(index);
                 }
                 index += 1;
             }
             match found {
-                Some(index) => self.slots[index].failed = true,
+                Some(index) => match self.slots.get_mut(index) {
+                    Some(slot) => slot.failed = true,
+                    None => return,
+                },
                 None => return,
             }
-            held -= largest;
+            held = held.saturating_sub(largest);
         }
     }
 
@@ -454,8 +510,15 @@ impl Server {
         }
     }
 
-    pub fn poll_once<H: Handler>(&mut self, handler: &mut H, timeout_millis: i32) -> Result<usize, Errno> {
-        self.poll_desk(&mut Direct { handler }, timeout_millis)
+    fn find(&self, client: u64) -> Option<usize> {
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            if self.slots[index].connection.client() == client {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
     }
 
     fn settle<D: Desk>(&mut self, desk: &mut D) -> bool {
@@ -465,15 +528,22 @@ impl Server {
                 Some(settled) => settled,
                 None => break,
             };
-            let mut index: usize = 0;
-            while index < self.slots.len() && self.slots[index].connection.client() != client {
-                index += 1;
-            }
-            if index == self.slots.len() || self.slots[index].failed {
+            let index = match self.find(client) {
+                Some(index) => index,
+                None => continue,
+            };
+            let slot = match self.slots.get_mut(index) {
+                Some(slot) => slot,
+                None => continue,
+            };
+            if slot.failed {
                 continue;
             }
-            let policy = self.endpoints[self.slots[index].endpoint].policy;
-            self.slots[index].connection.fulfil(desk, &policy, now, body);
+            let policy = match self.endpoints.get(slot.endpoint) {
+                Some(endpoint) => &endpoint.policy,
+                None => continue,
+            };
+            slot.connection.fulfil(desk, policy, now, body);
             self.flush(desk, index, now);
         }
         loop {
@@ -481,13 +551,18 @@ impl Server {
                 Some(client) => client,
                 None => break,
             };
-            let mut index: usize = 0;
-            while index < self.slots.len() && self.slots[index].connection.client() != client {
-                index += 1;
-            }
-            if index < self.slots.len() && !self.slots[index].failed {
-                self.slots[index].failed = true;
-                desk.slow_reader_dropped(client);
+            let slot = match self.find(client) {
+                Some(index) => self.slots.get_mut(index),
+                None => None,
+            };
+            match slot {
+                Some(slot) => {
+                    if !slot.failed {
+                        slot.failed = true;
+                        desk.slow_reader_dropped(client);
+                    }
+                }
+                None => {}
             }
         }
         let started = now_mono();
@@ -498,25 +573,32 @@ impl Server {
                 None => return false,
             };
             pushed += 1;
-            let mut index: usize = 0;
-            while index < self.slots.len() && self.slots[index].connection.client() != client {
-                index += 1;
-            }
-            if index == self.slots.len() || self.slots[index].failed {
+            let index = match self.find(client) {
+                Some(index) => index,
+                None => continue,
+            };
+            let slot = match self.slots.get_mut(index) {
+                Some(slot) => slot,
+                None => continue,
+            };
+            if slot.failed {
                 continue;
             }
-            if self.slots[index].connection.pending().len() > 0 {
-                self.write_ready(index);
-                if self.slots[index].failed {
+            if slot.connection.pending().len() > 0 {
+                Server::write_ready(slot);
+                if slot.failed {
                     continue;
                 }
             }
-            let policy = self.endpoints[self.slots[index].endpoint].policy;
-            if !self.slots[index].connection.push_ws(&policy, body) {
-                self.slots[index].failed = true;
+            let policy = match self.endpoints.get(slot.endpoint) {
+                Some(endpoint) => &endpoint.policy,
+                None => continue,
+            };
+            if !slot.connection.push_ws(policy, body) {
+                slot.failed = true;
                 desk.slow_reader_dropped(client);
             } else {
-                self.write_ready(index);
+                Server::write_ready(slot);
             }
         }
         true
@@ -526,22 +608,34 @@ impl Server {
         let now = now_seconds();
         let mut index: usize = 0;
         while index < slot_count {
-            let events = os::returned_events(entries[endpoint_count + index]);
+            let events = match entries.get(endpoint_count.wrapping_add(index)) {
+                Some(entry) => os::returned_events(*entry),
+                None => 0,
+            };
             if (events & os::POLLIN) != 0 {
                 self.read_ready(desk, index, now);
             }
-            if (events & (os::POLLERR | os::POLLNVAL)) != 0 {
-                self.slots[index].failed = true;
-            }
-            if (events & os::POLLHUP) != 0 && (events & os::POLLIN) == 0 {
-                self.slots[index].peer_closed = true;
+            match self.slots.get_mut(index) {
+                Some(slot) => {
+                    if (events & (os::POLLERR | os::POLLNVAL)) != 0 {
+                        slot.failed = true;
+                    }
+                    if (events & os::POLLHUP) != 0 && (events & os::POLLIN) == 0 {
+                        slot.peer_closed = true;
+                    }
+                }
+                None => {}
             }
             self.flush(desk, index, now);
             index += 1;
         }
         index = 0;
         while index < endpoint_count {
-            if (os::returned_events(entries[index]) & os::POLLIN) != 0 {
+            let events = match entries.get(index) {
+                Some(entry) => os::returned_events(*entry),
+                None => 0,
+            };
+            if (events & os::POLLIN) != 0 {
                 self.accept_ready(index);
             }
             index += 1;
@@ -554,18 +648,19 @@ impl Server {
         let mut entries: Vec<u64> = Vec::with_capacity(endpoint_count + slot_count + 1);
         let deaf = now_mono() < self.deaf_until;
         let mut index: usize = 0;
-        while index < endpoint_count {
+        while index < self.endpoints.len() {
             entries.push(os::poll_entry(self.endpoints[index].fd, if deaf { 0 } else { os::POLLIN }));
             index += 1;
         }
         index = 0;
-        while index < slot_count {
-            let reads = !self.slots[index].peer_closed && self.slots[index].connection.reads();
+        while index < self.slots.len() {
+            let slot = &self.slots[index];
+            let reads = !slot.peer_closed && slot.connection.reads();
             let mut events = if reads { os::POLLIN } else { 0 };
-            if self.slots[index].connection.pending().len() > 0 {
+            if slot.connection.pending().len() > 0 {
                 events = events | os::POLLOUT;
             }
-            entries.push(os::poll_entry(self.slots[index].fd, events));
+            entries.push(os::poll_entry(slot.fd, events));
             index += 1;
         }
         match desk.bell() {
@@ -599,22 +694,6 @@ impl Server {
             return Ok(0);
         }
         Ok(ready)
-    }
-
-    pub fn serve<H: Handler>(&mut self, handler: &mut H, rounds: Option<usize>) -> Result<(), Errno> {
-        let mut done: usize = 0;
-        loop {
-            match rounds {
-                Some(limit) => {
-                    if done >= limit {
-                        return Ok(());
-                    }
-                }
-                None => {}
-            }
-            self.poll_once(handler, 1000)?;
-            done += 1;
-        }
     }
 
     pub fn shutdown(&mut self) {

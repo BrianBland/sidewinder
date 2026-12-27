@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.aes.crate.given use apply-given, expand-given, increment_big_endian-given
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌≡◌, ◌≤◌
+
+abbrev pub expand {𝓁} : expand-given {𝓁, _}
+expand = record {
+  loop-index = λ now. ⊤;
+  loop-word = λ now. (now.key_words ≤ now.word) × (4 ≤ now.key_words) × (now.key_words ≤ 8) × (now.total_words ≤ 60);
+  loop-index-2 = λ now. ⊤;
+}
+
+abbrev pub increment_big_endian {𝓁} : increment_big_endian-given {𝓁, _}
+increment_big_endian = record {
+  loop-index = λ now. now.index ≤ 16;
+}
+
+abbrev pub apply {𝓁} : apply-given {𝓁, _}
+apply = record {
+  loop-index = λ now. (now.index ≤ now.length) × (now.length ≡ length now.data.old);
+  loop-offset = λ now.
+    (now.offset-end ≡ now.take) × (now.index + now.take ≤ now.length) × (now.length ≡ length now.data.old) × (now.state.old.used + now.take ≤ 64);
+}

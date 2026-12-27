@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+#![never_panics]
+
+mod bounds;
+mod threads;
+
+#[cfg(test)]
+mod tests;
+
+pub fn each<J: Send, R: Send, W: Fn(J) -> R + Sync>(jobs: Vec<J>, work: &W) -> Vec<Option<R>> {
+    threads::each(jobs, work)
+}
+
+pub fn all<J: Send + Clone, R: Send, W: Fn(J) -> R + Sync>(jobs: Vec<J>, work: &W) -> Vec<R> {
+    let done = threads::each(jobs.clone(), work);
+    let mut out: Vec<R> = Vec::with_capacity(done.len());
+    for (job, found) in jobs.into_iter().zip(done.into_iter()) {
+        out.push(match found {
+            Some(found) => found,
+            None => work(job),
+        });
+    }
+    out
+}

@@ -1,0 +1,4 @@
+-- The condition under which code of this crate may panic: only where it reaches the public-key code, which
+-- has no proof of its own yet. It is the one of the beacon crate, shut outside its file, so that no index or
+-- sum can be proved harmless by it: a goal follows from it only if a callee states it.
+pub from Rattle.beacon.specs use Unmarked

@@ -1,5 +1,5 @@
 use crate::errno::{Errno, count, descriptor, refusal, unit};
-use crate::kernel;
+use crate::kernel::calls as kernel;
 use crate::numbers::*;
 use crate::time;
 

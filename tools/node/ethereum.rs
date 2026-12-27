@@ -567,7 +567,7 @@ fn trusted(options: &mut Options) -> Option<Trust> {
 
 fn start_full(options: &Options, config: &EthereumConfig, events: &Sender<Event>) -> Option<Arc<Full>> {
     let (network, name) = consensus::network_of(config.chain_id).filter(|_| options.full_consensus)?;
-    let wish = Wish { network, name, chain_id: config.chain_id, folder: format!("{}/beacon", options.datadir), sources: options.checkpoint_states.clone(), blocks_from: String::new(), port: options.chain_port, peers: options.chain_peers, api: None };
+    let wish = Wish { network, name, chain_id: config.chain_id, folder: format!("{}/beacon", options.datadir), sources: options.checkpoint_states.clone(), blocks_from: String::new(), port: options.chain_port, peers: options.chain_peers, api: None, statics: Vec::new() };
     let events = events.clone();
     Some(Arc::new(Full::start(wish, Some(Box::new(move |sight| drop(events.send(Event::Sight(sight)))))).unwrap_or_else(|reason| halt::stop(&reason))))
 }

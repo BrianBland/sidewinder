@@ -80,9 +80,7 @@ impl PeerId {
         Ok(PeerId { length: input.len() as u8, bytes })
     }
 
-    pub fn from_public_key_protobuf(encoded: &[u8]) -> PeerId
-    panics_only_if { ⊤ }
-    {
+    pub fn from_public_key_protobuf(encoded: &[u8]) -> PeerId {
         let mut bytes = [0u8; MAX_PEER_ID_BYTES];
         if encoded.len() <= MAX_INLINE_KEY_BYTES {
             bytes[0] = MULTIHASH_IDENTITY;
@@ -102,9 +100,7 @@ impl PeerId {
         }
     }
 
-    pub fn from_secp256k1(compressed: &[u8; 33]) -> PeerId
-    panics_only_if { ⊤ }
-    {
+    pub fn from_secp256k1(compressed: &[u8; 33]) -> PeerId {
         let mut encoded = Vec::new();
         encode_public_key(KEY_TYPE_SECP256K1, compressed, &mut encoded);
         PeerId::from_public_key_protobuf(&encoded)

@@ -359,6 +359,25 @@ fn tampered_or_replayed_frames_fail_authentication() {
 }
 
 #[test]
+fn lengths_and_frame_starts_that_no_caller_sends_are_answered_and_never_stop_the_process() {
+    assert!(handshake::eip8_packet_len(&[]) == 2);
+    assert!(handshake::eip8_packet_len(&[1]) == 2);
+    assert!(handshake::eip8_packet_len(&[1, 2, 3]) == 260);
+    assert!(frame::padded_len(usize::MAX) % 16 == 0);
+    assert!(frame::body_wire_len(usize::MAX) == usize::MAX);
+    assert!(frame::frame_wire_len(usize::MAX) == usize::MAX);
+    assert!(frame::frame_wire_len(17) == 32 + 32 + 16);
+    let secrets = Secrets { aes_secret: [1u8; 32], mac_secret: [2u8; 32], egress_mac: KeccakState::new(), ingress_mac: KeccakState::new() };
+    let mut codec = FrameCodec::new(&secrets);
+    let mut out = vec![0u8; 40];
+    assert!(codec.finish_frame(&mut out, 41) == Err(Error::InvalidFrameHeader));
+    assert!(codec.finish_frame(&mut out, 9) == Err(Error::InvalidFrameHeader));
+    assert!(out.len() == 40);
+    let mut body = [0u8; 48];
+    assert!(codec.read_body(&mut body, usize::MAX) == Err(Error::FrameTooLarge));
+}
+
+#[test]
 fn malformed_auth_packets_are_rejected_with_the_expected_reason() {
     let secret = unhex32(AUTH_REJECTED_SECRET);
     let mut index = 0;

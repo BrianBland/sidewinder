@@ -143,7 +143,7 @@ impl Forms {
         named.push(("Validator", validator));
         let attestation_data = s.container(&[number, number, root, checkpoint, checkpoint]);
         named.push(("AttestationData", attestation_data));
-        let voters = preset.max_validators_per_committee * preset.max_committees_per_slot;
+        let voters = preset.max_validators_per_committee.saturating_mul(preset.max_committees_per_slot);
         let attesting_indices = maker.list(s, number, voters);
         let indexed_attestation = maker.container(s, &[attesting_indices, attestation_data, signature]);
         named.push(("IndexedAttestation", indexed_attestation));
@@ -351,7 +351,7 @@ impl Forms {
 
         let block_roots = s.add(Kind::Vector(root, preset.slots_per_historical_root as usize));
         let historical_roots = s.add(Kind::List(root, preset.historical_roots_limit));
-        let votes = s.add(Kind::List(eth1_data, preset.epochs_per_eth1_voting_period * slots));
+        let votes = s.add(Kind::List(eth1_data, preset.epochs_per_eth1_voting_period.saturating_mul(slots)));
         let validators = maker.open_list(s, validator, preset.validator_registry_limit);
         let balances = maker.open_list(s, number, preset.validator_registry_limit);
         let mixes = s.add(Kind::Vector(root, preset.epochs_per_historical_vector as usize));
@@ -362,7 +362,7 @@ impl Forms {
         let pending_deposits = maker.open_list(s, pending_deposit, preset.pending_deposits_limit);
         let pending_partials = maker.open_list(s, pending_partial_withdrawal, preset.pending_partial_withdrawals_limit);
         let pending_consolidations = maker.open_list(s, pending_consolidation, preset.pending_consolidations_limit);
-        let lookahead = s.add(Kind::Vector(number, ((preset.min_seed_lookahead + 1) * slots) as usize));
+        let lookahead = s.add(Kind::Vector(number, preset.min_seed_lookahead.saturating_add(1).saturating_mul(slots) as usize));
         let state = if gloas {
             let builder_form = s.container(&[key, byte, address, number, number, number]);
             named.push(("Builder", builder_form));
@@ -372,10 +372,10 @@ impl Forms {
             named.push(("BuilderPendingWithdrawal", pending_withdrawal));
             let pending_payment = s.container(&[number, pending_withdrawal, number]);
             named.push(("BuilderPendingPayment", pending_payment));
-            let payments = s.add(Kind::Vector(pending_payment, (2 * slots) as usize));
+            let payments = s.add(Kind::Vector(pending_payment, slots.saturating_mul(2) as usize));
             let builder_withdrawals = s.add(Kind::ProgressiveList(pending_withdrawal, UNLIMITED));
             let committee = s.add(Kind::Vector(number, preset.ptc_size as usize));
-            let window = s.add(Kind::Vector(committee, ((preset.min_seed_lookahead + 2) * slots) as usize));
+            let window = s.add(Kind::Vector(committee, preset.min_seed_lookahead.saturating_add(2).saturating_mul(slots) as usize));
             builder = Some(builder_form);
             builder_pending_payment = Some(pending_payment);
             builder_pending_withdrawal = Some(pending_withdrawal);

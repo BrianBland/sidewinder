@@ -23,10 +23,10 @@ pub fn container(schema: &Schema, id: TypeId, parts: &[Vec<u8>]) -> Option<Vec<u
     let mut head: usize = 0;
     let mut at: usize = 0;
     while at < kinds.len() {
-        head += match schema.fixed_size(kinds[at]) {
+        head = head.saturating_add(match schema.fixed_size(kinds[at]) {
             Some(size) => size,
             None => 4,
-        };
+        });
         at += 1;
     }
     let mut out: Vec<u8> = Vec::new();
@@ -37,7 +37,7 @@ pub fn container(schema: &Schema, id: TypeId, parts: &[Vec<u8>]) -> Option<Vec<u
             out.extend_from_slice(parts[at].as_slice());
         } else {
             out.extend_from_slice(&(next as u32).to_le_bytes());
-            next += parts[at].len();
+            next = next.saturating_add(parts[at].len());
         }
         at += 1;
     }

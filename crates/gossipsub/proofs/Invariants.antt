@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.gossipsub.crate.given use
+    op_stack-blocks_topic-given, router-impl-Cached-may_serve-given, router-impl-Router-emit_gossip-given, router-impl-Router-fill_mesh-given,
+    router-impl-Router-forward-given, router-impl-Router-heartbeat-given, router-impl-Router-maintain_mesh-given,
+    router-impl-Router-on_idontwant-given, router-impl-Router-on_iwant-given, router-impl-Router-remove_peer-given,
+    router-impl-Router-subscribe-given, router-impl-Router-topic_peers-given, router-impl-Router-unsubscribe-given, router-shuffle-given,
+    rpc-decode_ihave-given
+from RattleGenerated.Prelude use length, ⊤, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub op_stack-blocks_topic {𝓁} : op_stack-blocks_topic-given {𝓁, _}
+op_stack-blocks_topic = record {
+  loop-count = λ now. now.count ≤ 20;
+  loop-count-2 = λ now. now.count ≤ 20;
+}
+
+abbrev pub rpc-decode_ihave {𝓁} : rpc-decode_ihave-given {𝓁, _}
+rpc-decode_ihave = record {
+  loop-reader = λ now. now.first_id ≤ length now.view.old.ihave_ids;
+}
+
+abbrev pub router-shuffle {𝓁} : router-shuffle-given {𝓁, _}
+router-shuffle = record {
+  loop-remaining = λ now. now.remaining ≤ length now.keys.old;
+}
+
+abbrev pub router-impl-Cached-may_serve {𝓁} : router-impl-Cached-may_serve-given {𝓁, _}
+router-impl-Cached-may_serve = record {
+  loop-slot = λ now. now.slot-end ≡ length now.self.old.served;
+}
+
+abbrev pub router-impl-Router-topic_peers {𝓁} : router-impl-Router-topic_peers-given {𝓁, _}
+router-impl-Router-topic_peers = record {
+  loop-index = λ now. now.count ≤ now.index;
+}
+
+abbrev pub router-impl-Router-on_idontwant {𝓁} : router-impl-Router-on_idontwant-given {𝓁, _}
+router-impl-Router-on_idontwant = record {
+  loop-index = λ now. now.peer < length now.self.old.peers;
+}
+
+abbrev pub router-impl-Router-fill_mesh {𝓁} : router-impl-Router-fill_mesh-given {𝓁, _}
+router-impl-Router-fill_mesh = record {
+  loop-index = λ now. length now.self.old.topics ≡ length now.args.self.old.topics;
+}
+
+abbrev pub router-impl-Router-remove_peer {𝓁} : router-impl-Router-remove_peer-given {𝓁, _}
+router-impl-Router-remove_peer = record {
+  loop-topic = λ now. now.topic-end ≡ length now.self.old.topics;
+  loop-index = λ now. ⊤;
+}
+
+abbrev pub router-impl-Router-subscribe {𝓁} : router-impl-Router-subscribe-given {𝓁, _}
+router-impl-Router-subscribe = record {
+  loop-index = λ now. now.index-end ≡ length now.self.old.peers;
+}
+
+abbrev pub router-impl-Router-unsubscribe {𝓁} : router-impl-Router-unsubscribe-given {𝓁, _}
+router-impl-Router-unsubscribe = record {
+  loop-index = λ now. ⊤;
+  loop-index-2 = λ now. now.index-end ≡ length now.self.old.peers;
+}
+
+abbrev pub router-impl-Router-on_iwant {𝓁} : router-impl-Router-on_iwant-given {𝓁, _}
+router-impl-Router-on_iwant = record {
+  loop-index = λ now. now.peer < length now.self.old.peers;
+  loop-entry = λ now. ⊤;
+}
+
+abbrev pub router-impl-Router-forward {𝓁} : router-impl-Router-forward-given {𝓁, _}
+router-impl-Router-forward = record {
+  loop-index = λ now. ⊤;
+  loop-index-2 = λ now. now.sent ≤ now.index;
+}
+
+abbrev pub router-impl-Router-maintain_mesh {𝓁} : router-impl-Router-maintain_mesh-given {𝓁, _}
+router-impl-Router-maintain_mesh = record {
+  loop-index = λ now. now.topic < length now.self.old.topics;
+  loop-slot = λ now. now.outbound_kept ≤ now.slot;
+  loop-outbound_kept = λ now. now.target ≤ length now.mesh;
+  loop-slot-then-len-mesh_high = λ now. now.topic < length now.self.old.topics;
+  loop-slot-then-len-mesh_low = λ now. now.outbound ≤ now.slot;
+  loop-slot-then-outbound-mesh_outbound_min = λ now. ⊤;
+}
+
+abbrev pub router-impl-Router-emit_gossip {𝓁} : router-impl-Router-emit_gossip-given {𝓁, _}
+router-impl-Router-emit_gossip = record {
+  loop-entry = λ now. now.entry ≤ length now.self.old.cache;
+  loop-index = λ now. ⊤;
+  loop-index-2 = λ now. ⊤;
+}
+
+abbrev pub router-impl-Router-heartbeat {𝓁} : router-impl-Router-heartbeat-given {𝓁, _}
+router-impl-Router-heartbeat = record {
+  loop-index = λ now. now.index-end ≡ length now.self.old.peers;
+  loop-self = λ now. (now.index < length now.self.old.peers) × (now.index-end ≡ length now.self.old.peers);
+  loop-index-2 = λ now. ⊤;
+  loop-topic = λ now. ⊤;
+  loop-slot = λ now. now.topic < length now.self.old.topics;
+  loop-index-3 = λ now. (now.index-end ≡ length now.self.old.cache) × (now.kept ≤ now.index);
+  loop-self-2 = λ now. ⊤;
+}

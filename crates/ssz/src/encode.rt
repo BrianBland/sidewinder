@@ -30,14 +30,22 @@ pub fn put_uint256_be(out: &mut Vec<u8>, big_endian: &[u8; 32]) {
     }
 }
 
+fn put_at(out: &mut [u8], at: usize, value: [u8; OFFSET_BYTES]) {
+    if at <= out.len() && out.len() - at >= OFFSET_BYTES {
+        out[at..at + OFFSET_BYTES].copy_from_slice(&value);
+    }
+}
+
 pub fn put_variable_list<E>(out: &mut Vec<u8>, count: usize, mut write: impl FnMut(usize, &mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
     let table = out.len();
-    out.resize(table + count * OFFSET_BYTES, 0);
+    out.resize(table.saturating_add(count.saturating_mul(OFFSET_BYTES)), 0);
     let mut index: usize = 0;
+    let mut slot = table;
     while index < count {
-        let at = ((out.len() - table) as u32).to_le_bytes();
-        out[table + index * OFFSET_BYTES..table + (index + 1) * OFFSET_BYTES].copy_from_slice(&at);
+        let at = (out.len().saturating_sub(table) as u32).to_le_bytes();
+        put_at(out.as_mut_slice(), slot, at);
         write(index, out)?;
+        slot = slot.saturating_add(OFFSET_BYTES);
         index += 1;
     }
     Ok(())

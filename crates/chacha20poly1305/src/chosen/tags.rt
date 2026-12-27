@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+pub(crate) fn absorb_whole(_r: &[u64; 3], _h: &mut [u64; 3], data: &[u8]) -> usize
+ensures { result ≤ length data.now }
+{
+    let _ = data;
+    0
+}

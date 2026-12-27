@@ -79,7 +79,8 @@ fn parts_cover_every_index_once_and_in_order() {
                     sum += *place;
                 }
                 sum
-            });
+            })
+            .expect("every lane ends");
             let total: u64 = sums.iter().sum();
             assert_eq!(total, (0..count as u64).map(|index| index * 3).sum::<u64>());
             for (index, value) in out.iter().enumerate() {

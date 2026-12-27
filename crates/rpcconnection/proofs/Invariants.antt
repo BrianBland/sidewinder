@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rpcconnection.crate.given use
+    connection-path_of-given, ws-sha1_compress-given, ws-sha1_for_ws_accept_key_not_for_security-given,
+    ws-base64_encode_20-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌*◌, ◌≤◌
+
+abbrev pub connection-path_of {𝓁} : connection-path_of-given {𝓁, _}
+connection-path_of = record {
+  loop-end = λ now. now.end ≤ length now.target.now;
+}
+
+abbrev pub ws-sha1_compress {𝓁} : ws-sha1_compress-given {𝓁, _}
+ws-sha1_compress = record {
+  loop-index = λ now. 0 ≤ now.index;
+  loop-index-2 = λ now. 16 ≤ now.index;
+  loop-round = λ now. 0 ≤ now.round;
+}
+
+abbrev pub ws-sha1_for_ws_accept_key_not_for_security {𝓁} : ws-sha1_for_ws_accept_key_not_for_security-given {𝓁, _}
+ws-sha1_for_ws_accept_key_not_for_security = record {
+  loop-input = λ now. now.offset ≤ length now.input.now;
+  loop-index = λ now. 0 ≤ now.index;
+}
+
+abbrev pub ws-base64_encode_20 {𝓁} : ws-base64_encode_20-given {𝓁, _}
+ws-base64_encode_20 = record {
+  loop-src = λ now. (3 * now.dst) ≤ (4 * now.src);
+}

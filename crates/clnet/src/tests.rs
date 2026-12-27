@@ -292,22 +292,22 @@ fn bootnode_records_are_filtered_by_opstack_chain() {
     assert!(sepolia.len() == bootnodes::BASE_SEPOLIA.len());
     for enr in mainnet.iter() {
         assert!(record::opstack(enr) == Some(record::OpStack { chain_id: 8453, version: 0 }));
-        let found = record::dialable(enr, 8453).unwrap();
+        let found = record::dialable::<keyops::Native>(enr, 8453).unwrap();
         assert!(Some(found.ip) == enr.ip4() && Some(found.port) == enr.tcp4());
         assert!(found.peer.secp256k1_key() == secp256k1::compress_pubkey(enr.public_key()));
-        assert!(record::dialable(enr, 84532).is_none());
-        assert!(record::dialable(enr, 10).is_none());
+        assert!(record::dialable::<keyops::Native>(enr, 84532).is_none());
+        assert!(record::dialable::<keyops::Native>(enr, 10).is_none());
     }
     for enr in sepolia.iter() {
         assert!(record::opstack(enr) == Some(record::OpStack { chain_id: 84532, version: 0 }));
-        assert!(record::dialable(enr, 8453).is_none());
-        assert!(record::dialable(enr, 84532).is_some());
+        assert!(record::dialable::<keyops::Native>(enr, 8453).is_none());
+        assert!(record::dialable::<keyops::Native>(enr, 84532).is_some());
     }
-    let local = record::sign_local(&secret(3), 5, &Chain::OpStack(8453), Some(([10, 1, 2, 3], 9003, 9222))).unwrap();
-    let found = record::dialable(&local, 8453).unwrap();
+    let local = record::sign_local::<keyops::Native>(&secret(3), 5, &Chain::OpStack(8453), Some(([10, 1, 2, 3], 9003, 9222))).unwrap();
+    let found = record::dialable::<keyops::Native>(&local, 8453).unwrap();
     assert!(found.ip == [10, 1, 2, 3] && found.port == 9222 && found.peer == peer_of(&secret(3)));
     assert!(local.udp4() == Some(9003));
-    assert!(record::dialable(&record::sign_local(&secret(3), 5, &Chain::OpStack(8453), None).unwrap(), 8453).is_none());
+    assert!(record::dialable::<keyops::Native>(&record::sign_local::<keyops::Native>(&secret(3), 5, &Chain::OpStack(8453), None).unwrap(), 8453).is_none());
     assert!(record::decode_opstack(&[0x85]).is_none());
     assert!(record::decode_opstack(&[0x85, 0x42]).is_none());
     assert!(record::decode_opstack(&[0x85, 0x42, 0x01]) == Some(record::OpStack { chain_id: 8453, version: 1 }));
@@ -405,7 +405,7 @@ fn relay_verifies_forwards_accepted_blocks_and_withholds_rejected_ones() {
     relay_config.max_dials = 0;
     let relay = reactor(1, relay_config);
     let relay_record = relay.node().local_record().clone();
-    assert!(record::dialable(&relay_record, CHAIN_ID).unwrap().port == relay.tcp_port().unwrap());
+    assert!(record::dialable::<keyops::Native>(&relay_record, CHAIN_ID).unwrap().port == relay.tcp_port().unwrap());
 
     let mut publisher_config = test_config(&sequencer);
     publisher_config.bootnodes.push(relay_record.clone());

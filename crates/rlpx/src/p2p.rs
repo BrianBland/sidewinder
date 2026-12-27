@@ -191,6 +191,13 @@ fn sorts_before(left: &[u8], right: &[u8]) -> bool {
     left.len() < right.len()
 }
 
+fn name_at<'a>(local: &[LocalCapability<'a>], index: usize) -> Option<&'a [u8]> {
+    match local.get(index) {
+        Some(entry) => Some(entry.name),
+        None => None,
+    }
+}
+
 pub fn negotiate<'a, 'b>(local: &[LocalCapability<'a>], remote: CapabilityCursor<'b>, out: &mut Vec<SharedCapability>) {
     out.clear();
     let mut index: usize = 0;
@@ -213,7 +220,11 @@ pub fn negotiate<'a, 'b>(local: &[LocalCapability<'a>], remote: CapabilityCursor
             let mut existing: usize = 0;
             let mut found = false;
             while existing < out.len() {
-                if same(local[out[existing].local_index].name, local[index].name) {
+                let held = match name_at(local, out[existing].local_index) {
+                    Some(name) => same(name, local[index].name),
+                    None => false,
+                };
+                if held {
                     found = true;
                     if local[index].version > out[existing].version {
                         out[existing].local_index = index;
@@ -225,7 +236,14 @@ pub fn negotiate<'a, 'b>(local: &[LocalCapability<'a>], remote: CapabilityCursor
             }
             if !found {
                 let mut slot = out.len();
-                while slot > 0 && sorts_before(local[index].name, local[out[slot - 1].local_index].name) {
+                while slot > 0 {
+                    let earlier = match name_at(local, out[slot - 1].local_index) {
+                        Some(name) => sorts_before(local[index].name, name),
+                        None => false,
+                    };
+                    if !earlier {
+                        break;
+                    }
                     slot -= 1;
                 }
                 out.insert(
@@ -240,7 +258,7 @@ pub fn negotiate<'a, 'b>(local: &[LocalCapability<'a>], remote: CapabilityCursor
     let mut position: usize = 0;
     while position < out.len() {
         out[position].offset = offset;
-        offset += out[position].message_count;
+        offset = offset.saturating_add(out[position].message_count);
         position += 1;
     }
 }
@@ -349,7 +367,11 @@ impl Session {
 
     pub fn read_body(&mut self, body: &mut [u8], payload_len: usize, data: &mut Vec<u8>) -> Result<u64, Error> {
         self.codec.read_body(body, payload_len)?;
-        let (message_id, encoded) = split_message(&body[0..payload_len])?;
+        let payload = match body.get(0..payload_len) {
+            Some(payload) => payload,
+            None => return Err(Error::InvalidFrameHeader),
+        };
+        let (message_id, encoded) = split_message(payload)?;
         if self.compression {
             let most = encoded.len().saturating_mul(MOST_GROWTH);
             match snappy::decompress(encoded, if most < MAX_MESSAGE_BYTES { most } else { MAX_MESSAGE_BYTES }, data) {

@@ -177,8 +177,9 @@ fn dynamic_tables(reader: &mut BitReader<'_>, tables: &mut Tables) -> Result<(),
             Some(place) => *place as usize,
             None => return Err(Error::InvalidCodeLengths),
         };
-        if let Some(slot) = precode_lengths.get_mut(place) {
-            *slot = length;
+        match precode_lengths.get_mut(place) {
+            Some(slot) => *slot = length,
+            None => return Err(Error::InvalidCodeLengths),
         }
         index += 1;
     }

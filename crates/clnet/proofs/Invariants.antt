@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.clnet.crate.given use
+  swarm-impl-SwarmOf-K-established_count-given,
+  swarm-impl-SwarmOf-K-peers_near-given,
+  swarm-impl-SwarmOf-K-inbound_count-given,
+  swarm-impl-SwarmOf-K-carriers-given,
+  swarm-impl-SwarmOf-K-place_for-given,
+  swarm-impl-SwarmOf-K-dial-given,
+  swarm-impl-SwarmOf-K-query_candidates-given
+from Rattle.std.contracts use collections-hash_set-HashSet-read-Hidden as Sets
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden as Deques
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
+from RattleGenerated.Prelude use length, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub swarm-impl-SwarmOf-K-established_count {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-established_count-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-established_count generics = record {
+  loop-index = λ now. now.count ≤ now.index;
+}
+
+abbrev pub swarm-impl-SwarmOf-K-peers_near {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-peers_near-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-peers_near generics = record {
+  loop-index = λ now. now.count ≤ now.index;
+}
+
+abbrev pub swarm-impl-SwarmOf-K-inbound_count {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-inbound_count-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-inbound_count generics = record {
+  loop-index = λ now. (now.count ≤ now.index) × (now.index ≤ length now.self.now.peers);
+}
+
+abbrev pub swarm-impl-SwarmOf-K-carriers {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-carriers-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-carriers generics = record {
+  loop-index = λ now. now.count ≤ now.index;
+}
+
+abbrev pub swarm-impl-SwarmOf-K-place_for {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-place_for-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-place_for generics = record {
+  loop-index = λ now. now.near ≤ now.index;
+}
+
+abbrev pub swarm-impl-SwarmOf-K-dial {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-dial-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-dial generics = record {
+  loop-index = λ now. now.dialing ≤ now.index;
+}
+
+abbrev pub swarm-impl-SwarmOf-K-query_candidates {𝓁} : ⦃sets : Sets {𝓁}⦄ → ⦃deques : Deques {𝓁}⦄ → ⦃maps : Maps {𝓁}⦄ → (generics : _) → swarm-impl-SwarmOf-K-query_candidates-given {𝓁, _} generics
+swarm-impl-SwarmOf-K-query_candidates generics = record {
+  loop-index = λ now. now.keep ≤ now.index;
+}

@@ -6,6 +6,7 @@ use crate::ledger::Active;
 use crate::record::{bloom_of, hash_in, head_holds, list_holds, logs_hold, padded, rest_holds, shape_of, span, Shape, RECORD, SUM};
 
 const STEP: usize = 4_194_304;
+const MOST_ROWS: u64 = 16_777_216;
 
 pub enum Found {
     Stub,
@@ -24,33 +25,36 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     fn holds(&mut self, len: usize) -> Result<bool, Error> {
-        while self.bytes.len() - self.used < len {
+        loop {
+            let whole = self.bytes.len();
+            let Some(ahead) = whole.checked_sub(self.used) else { return Ok(false) };
+            if ahead >= len {
+                return Ok(true);
+            }
             if self.ended {
                 return Ok(false);
             }
             if self.used > 0 {
-                let whole = self.bytes.len();
                 self.bytes.copy_within(self.used..whole, 0);
-                self.bytes.truncate(whole - self.used);
-                self.start += self.used as u64;
+                self.bytes.truncate(ahead);
+                self.start = self.start.saturating_add(self.used as u64);
                 self.used = 0;
             }
             let have = self.bytes.len();
-            self.bytes.resize(have + STEP, 0);
+            self.bytes.resize(have.saturating_add(STEP), 0);
             let end = self.bytes.len();
-            let got = self.file.read_some(&mut self.bytes[have..end], self.start + have as u64)?;
-            self.bytes.truncate(have + got);
+            let got = self.file.read_some(&mut self.bytes[have..end], self.start.saturating_add(have as u64))?;
+            self.bytes.truncate(have.saturating_add(got));
             self.ended = got < STEP;
         }
-        Ok(true)
     }
 
-    fn ahead(&self, len: usize) -> &[u8] {
-        &self.bytes[self.used..self.used + len]
+    fn ahead(&self, len: usize) -> Option<&[u8]> {
+        self.bytes.get(self.used..)?.get(..len)
     }
 
     fn at(&self) -> u64 {
-        self.start + self.used as u64
+        self.start.saturating_add(self.used as u64)
     }
 }
 
@@ -58,20 +62,23 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
     if !window.holds(RECORD)? {
         return Ok(false);
     }
-    let Some(shape) = shape_of(window.ahead(RECORD)) else { return Ok(false) };
+    let Some(shape) = window.ahead(RECORD).and_then(shape_of) else { return Ok(false) };
     let (number, extent, list) = match shape {
         Shape::Cut { from } => {
-            if !head_holds(window.ahead(RECORD), RECORD, seed) {
+            if !window.ahead(RECORD).is_some_and(|record| head_holds(record, RECORD, seed)) {
                 return Ok(false);
             }
             active.cut(from);
-            window.used += RECORD;
+            window.used = window.used.saturating_add(RECORD);
             return Ok(true);
         }
         Shape::Block { number, extent, list } => (number, extent, list),
     };
+    if !active.rows.is_empty() && number >= active.first.saturating_add(MOST_ROWS) {
+        return Ok(false);
+    }
     let header_end = extent.header_end as usize;
-    if !window.holds(header_end)? || !head_holds(window.ahead(header_end), header_end, seed) {
+    if !window.holds(header_end)? || !window.ahead(header_end).is_some_and(|head| head_holds(head, header_end, seed)) {
         return Ok(false);
     }
     let len = extent.len as usize;
@@ -80,9 +87,10 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
         return Ok(false);
     }
     let offset = window.at();
-    let record = window.ahead(whole);
-    let list_end = if list == 0 { padded(len) } else { padded(len) + SUM + list as usize };
-    if record[len..padded(len)].iter().any(|byte| *byte != 0) || record[list_end..].iter().any(|byte| *byte != 0) {
+    let Some(record) = window.ahead(whole) else { return Ok(false) };
+    let list_end = if list == 0 { padded(len) } else { padded(len).saturating_add(SUM).saturating_add(list as usize) };
+    let (Some(gap), Some(tail)) = (record.get(len..padded(len)), record.get(list_end..)) else { return Ok(false) };
+    if gap.iter().any(|byte| *byte != 0) || tail.iter().any(|byte| *byte != 0) {
         return Ok(false);
     }
     if !logs_hold(record, &extent, seed) || !rest_holds(record, &extent, seed) || !list_holds(record, &extent, list, seed) {
@@ -90,15 +98,16 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
     }
     let count = extent.transactions as usize;
     let mut tags = Vec::with_capacity(count);
+    let Some(mut hashes) = record.get(header_end..) else { return Ok(false) };
     while tags.len() < count {
-        let at = header_end + 32 * tags.len();
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&record[at..at + 32]);
-        tags.push(tag_of(&hash));
+        let Some((hash, rest)) = hashes.split_first_chunk::<32>() else { return Ok(false) };
+        tags.push(tag_of(hash));
+        hashes = rest;
     }
-    let row = Row { offset, extent, hash: hash_in(record), bloom: bloom_of(&record[RECORD + 32..header_end]) };
+    let (Some(hash), Some(header)) = (hash_in(record), record.get(RECORD + 32..header_end)) else { return Ok(false) };
+    let row = Row { offset, extent, hash, bloom: bloom_of(header) };
     active.add(number, row, tags.as_slice());
-    window.used += whole;
+    window.used = window.used.saturating_add(whole);
     Ok(true)
 }
 

@@ -92,7 +92,9 @@ fn apply(net: &mut BeaconNet, command: Do) -> bool {
         Do::Verdict { ticket, outcome } => net.verdict(ticket, outcome, now),
         Do::Status(standing) => net.set_status(standing),
         Do::Answer { ticket, reply } => net.answer(ticket, reply, now),
-        Do::Ask { id, asked, preferred, avoid, budget } => net.ask(id, asked, preferred.as_slice(), avoid.as_slice(), budget, now),
+        Do::Ask { id, asked, preferred, avoid, budget } => {
+            net.ask(id, asked, preferred.as_slice(), avoid.as_slice(), budget, now);
+        }
         Do::Cancel { id } => net.cancel(id, now),
         Do::Publish { kind, bytes } => {
             net.publish(kind, bytes.as_slice(), now);

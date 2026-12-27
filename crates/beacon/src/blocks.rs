@@ -14,15 +14,15 @@ use crate::types::PAYLOAD_BLOCK_HASH;
 pub fn beacon_of_block(types: &Types, block: &[u8]) -> Option<Beacon> {
     let id = types.block?;
     let spans = types.schema.fields(id, block)?;
-    let body_root = types.schema.root(types.body?, spans[4].of(block))?;
+    let body_root = types.schema.root(types.body?, spans.get(4)?.of(block))?;
     let mut plain: Vec<u8> = Vec::with_capacity(112);
-    plain.extend_from_slice(&block[0..80]);
+    plain.extend_from_slice(block.get(0..80)?);
     plain.extend_from_slice(body_root.as_slice());
     Some(Beacon {
-        slot: number(spans[0].of(block)),
-        proposer: number(spans[1].of(block)),
-        parent_root: array32(spans[2].of(block)),
-        state_root: array32(spans[3].of(block)),
+        slot: number(spans.get(0)?.of(block)),
+        proposer: number(spans.get(1)?.of(block)),
+        parent_root: array32(spans.get(2)?.of(block)),
+        state_root: array32(spans.get(3)?.of(block)),
         body_root: body_root,
         root: types.schema.root(types.header, plain.as_slice())?,
     })
@@ -30,12 +30,12 @@ pub fn beacon_of_block(types: &Types, block: &[u8]) -> Option<Beacon> {
 
 pub fn body_of<'a>(types: &Types, block: &'a [u8]) -> Option<&'a [u8]> {
     let spans = types.schema.fields(types.block?, block)?;
-    Some(spans[4].of(block))
+    Some(spans.get(4)?.of(block))
 }
 
 pub fn field_of(types: &Types, body: &[u8], field: usize) -> Option<Span> {
     let spans = types.schema.fields(types.body?, body)?;
-    if field < spans.len() { Some(spans[field]) } else { None }
+    spans.get(field).copied()
 }
 
 pub fn light_header(types: &Types, block: &[u8]) -> Option<Header> {

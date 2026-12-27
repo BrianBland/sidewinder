@@ -7,6 +7,7 @@ use ledger::bytes::sum;
 use ledger::bytes::word32;
 
 pub const ENTRY: usize = 72;
+pub const MOST_BYTES: usize = 1 << 28;
 const COLUMNS_FROM: u32 = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -80,11 +81,15 @@ impl Entry {
             return None;
         }
         let mark = mark_of(get_u32(bytes, 52))?;
+        let len = get_u32(bytes, 48);
+        if len as usize > MOST_BYTES {
+            return None;
+        }
         Some(Entry {
             slot: get_u64(bytes, 0),
             root: word32(&bytes[8..40]),
             at: get_u64(bytes, 40),
-            len: get_u32(bytes, 48),
+            len: len,
             mark: mark,
             sum: get_u64(bytes, 56),
         })

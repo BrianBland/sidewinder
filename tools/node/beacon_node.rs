@@ -70,6 +70,7 @@ pub fn main(args: Vec<String>) {
         port: asked.chain_port,
         peers: asked.chain_peers,
         api: asked.api_port.map(|port| ([127, 0, 0, 1], port)),
+        statics: Vec::new(),
     };
     let full = Arc::new(Full::start(wish, None).unwrap_or_else(|reason| halt::stop(&reason)));
     let settings = lightclient::Settings { network: network.clone(), checkpoints: roots, bootnodes: consensus::bootnodes_of(chain_id), target_peers: asked.peers, payloads: false, discovery: true };

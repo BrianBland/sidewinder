@@ -1210,27 +1210,7 @@ impl LightClient {
     fn update_from(&self, fork: Fork, parent: usize, body: &[u8], slot: u64) -> Option<Update> {
         let types = self.form(fork);
         let place = blocks::field_of(types, body, BODY_SYNC_AGGREGATE)?;
-        let aggregate = place.of(body);
-        let split = aggregate.len() - 96;
-        let mut bits: Vec<u8> = Vec::with_capacity(split);
-        bits.extend_from_slice(&aggregate[..split]);
-        let mut signature = [0u8; 96];
-        let mut index: usize = 0;
-        while index < 96 {
-            signature[index] = aggregate[split + index];
-            index += 1;
-        }
-        Some(Update {
-            attested: self.known[parent].header.clone(),
-            committee: None,
-            committee_branch: Vec::new(),
-            finalized: None,
-            finality_branch: Vec::new(),
-            sound: true,
-            bits: bits,
-            signature: signature,
-            signature_slot: slot,
-        })
+        Update::of_aggregate(self.known.get(parent)?.header.clone(), place.of(body), slot)
     }
 
     pub(crate) fn on_execution(&mut self, slot: u64, read: Option<execution::Execution>) {
@@ -1714,6 +1694,8 @@ impl LightClient {
 }
 
 impl Machine for LightClient {
+    type Keys = keyops::Native;
+
     fn swarm(&mut self) -> &mut Swarm {
         &mut self.swarm
     }

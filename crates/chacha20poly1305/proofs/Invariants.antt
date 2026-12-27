@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.chacha20poly1305.crate.given use poly1305-impl-Poly1305-update-given, poly1305-impl-Poly1305-finish-given, seal-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub poly1305-impl-Poly1305-update {𝓁} : poly1305-impl-Poly1305-update-given {𝓁, _}
+poly1305-impl-Poly1305-update = record {
+  loop-self = λ now. now.at ≤ now.length;
+  loop-length = λ now. (now.at ≤ now.length) × (now.self.old.buffered ≡ 0);
+  loop-at = λ now. now.self.old.buffered + now.length < now.at + 16;
+}
+
+abbrev pub poly1305-impl-Poly1305-finish {𝓁} : poly1305-impl-Poly1305-finish-given {𝓁, _}
+poly1305-impl-Poly1305-finish = record {
+  loop-index = λ now. now.index-end ≡ now.held;
+}
+
+abbrev pub seal {𝓁} : seal-given {𝓁, _}
+seal = record {
+  loop-index = λ now. length now.args.out.old ≤ length now.out.old;
+}

@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beaconapi.crate.given use ask-until-given, route-parts-given, reply-frame-given
+from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+
+abbrev pub ask-until {𝓁} : ask-until-given {𝓁, _}
+ask-until = record {
+  loop-to = λ now. (now.from ≤ now.to) × (now.to ≤ length now.text.now);
+}
+
+abbrev pub route-parts {𝓁} : route-parts-given {𝓁, _}
+route-parts = record {
+  loop-from = λ now. (now.count ≤ now.from) × (now.from ≤ length now.path.now + 1);
+}
+
+abbrev pub reply-frame {𝓁} : reply-frame-given {𝓁, _}
+reply-frame = record {
+  loop-digits = λ now. now.count ≤ 16;
+  loop-count = λ now. now.count ≤ 16;
+}

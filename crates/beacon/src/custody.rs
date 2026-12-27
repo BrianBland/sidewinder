@@ -15,20 +15,6 @@ fn contains(groups: &[u64], group: u64) -> bool {
     false
 }
 
-fn sort(groups: &mut Vec<u64>) {
-    let mut index: usize = 1;
-    while index < groups.len() {
-        let value = groups[index];
-        let mut at = index;
-        while at > 0 && groups[at - 1] > value {
-            groups[at] = groups[at - 1];
-            at -= 1;
-        }
-        groups[at] = value;
-        index += 1;
-    }
-}
-
 pub fn groups(node: &[u8; 32], count: u64) -> Vec<u64> {
     let mut found: Vec<u64> = Vec::new();
     let wanted = if count > GROUPS { GROUPS } else { count };
@@ -58,7 +44,7 @@ pub fn groups(node: &[u8; 32], count: u64) -> Vec<u64> {
             index += 1;
         }
     }
-    sort(&mut found);
+    found.sort_unstable();
     found
 }
 

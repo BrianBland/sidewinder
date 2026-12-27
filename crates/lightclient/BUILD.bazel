@@ -9,6 +9,7 @@ rattle_library(
         "//crates/beaconwire",
         "//crates/bls12_381",
         "//crates/clnet",
+        "//crates/keyops",
         "//crates/discv5",
         "//crates/gossipsub",
         "//crates/keccak",

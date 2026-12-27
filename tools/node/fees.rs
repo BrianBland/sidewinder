@@ -49,7 +49,7 @@ pub fn render_fee_history(network: &Network, blocks: &[Held], req: &rpc::FeeHist
                     total_gas.saturating_mul(p_scaled as u128) / (100 * rpc::PERCENTILE_SCALE as u128)
                 };
                 let mut cumulative: u128 = 0;
-                let mut chosen = tips[tips.len() - 1].0;
+                let mut chosen = tips.last().map_or(0, |last| last.0);
                 for &(tip, gas_used) in tips.iter() {
                     cumulative += gas_used as u128;
                     if cumulative >= threshold {
@@ -102,7 +102,9 @@ pub fn render_fee_history(network: &Network, blocks: &[Held], req: &rpc::FeeHist
             out.begin_array();
             for &tip in row.iter() {
                 let mut word = [0u8; 32];
-                word[16..32].copy_from_slice(&tip.to_be_bytes());
+                if let Some(low) = word.last_chunk_mut() {
+            *low = tip.to_be_bytes();
+        }
                 rpc::write_quantity_word(out, &word);
             }
             out.end_array();

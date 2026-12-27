@@ -33,6 +33,7 @@ pub struct Wish {
     pub port: u16,
     pub peers: usize,
     pub api: Option<([u8; 4], u16)>,
+    pub statics: Vec<([u8; 4], u16)>,
 }
 
 pub struct Full {
@@ -153,7 +154,7 @@ impl Start {
             let _ = follower.join();
             return end;
         }
-        let plan = Plan { network: wish.network.clone(), bootnodes: consensus::bootnodes_of(wish.chain_id), port: wish.port, peers: wish.peers, seed: key_in(&wish.folder)?, hub };
+        let plan = Plan { network: wish.network.clone(), bootnodes: consensus::bootnodes_of(wish.chain_id), port: wish.port, peers: wish.peers, seed: key_in(&wish.folder)?, hub, statics: wish.statics };
         let errands = beacon_serve::start(readers, wire, bell.clone())?;
         let mut net = joined(plan, &mut runner, errands, heard, &self.events, bell)?;
         let end = runner.run();

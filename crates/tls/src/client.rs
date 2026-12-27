@@ -108,7 +108,10 @@ impl Client {
         match (&mut self.writing, self.stage) {
             (Some(writing), Stage::Open) => {
                 for part in plain.chunks(MAX_PLAIN_BYTES) {
-                    writing.seal(APPLICATION_DATA, part, &mut self.output);
+                    if writing.seal(APPLICATION_DATA, part, &mut self.output).is_err() {
+                        self.stage = Stage::Closed;
+                        return;
+                    }
                 }
             }
             (_, Stage::Closed) => {}
@@ -118,7 +121,7 @@ impl Client {
 
     pub fn close(&mut self) {
         if let (Some(writing), Stage::Open) = (&mut self.writing, self.stage) {
-            writing.seal(ALERT, &[WARNING, CLOSE_NOTIFY], &mut self.output);
+            let _ = writing.seal(ALERT, &[WARNING, CLOSE_NOTIFY], &mut self.output);
         }
         self.stage = Stage::Closed;
     }
@@ -272,11 +275,11 @@ impl Client {
         if self.asked {
             let none = [CERTIFICATE, 0, 0, 4, 0, 0, 0, 0];
             self.transcript.extend_from_slice(&none);
-            writing.seal(HANDSHAKE, &none, &mut self.output);
+            writing.seal(HANDSHAKE, &none, &mut self.output)?;
         }
         let mut message = vec![FINISHED, 0, 0, 32];
         message.extend_from_slice(&finished(&writing.secret, &sha256(self.transcript.as_slice())));
-        writing.seal(HANDSHAKE, message.as_slice(), &mut self.output);
+        writing.seal(HANDSHAKE, message.as_slice(), &mut self.output)?;
 
         let master = master_secret(&self.handshake);
         self.reading = Some(Traffic::new(self.suite, derived(&master, b"s ap traffic", &served)));
@@ -295,7 +298,7 @@ impl Client {
         }
         *reading = reading.next();
         if *body == [1] {
-            writing.seal(HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 0], &mut self.output);
+            writing.seal(HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 0], &mut self.output)?;
             *writing = writing.next();
         }
         Ok(())

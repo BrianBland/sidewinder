@@ -2,9 +2,11 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "clnet",
+    unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/keyed",
+        "//crates/keyops",
         "//crates/chainspec",
         "//crates/discv5",
         "//crates/gossipsub",
@@ -28,4 +30,5 @@ rattle_test(
     name = "clnet_test",
     size = "medium",
     crate = ":clnet",
+    proved = False,
 )

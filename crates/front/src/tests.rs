@@ -480,7 +480,7 @@ fn deferred_replies_match_the_same_requests_handled_in_line() {
             format!("[{}]", calls.join(","))
         };
         let mut expected = Connection::new();
-        expected.receive(&mut reference, &policy(), 0, request_of(body.as_bytes()).as_slice());
+        expected.receive_for(&mut rpc::Direct { handler: &mut reference }, &policy(), 0, request_of(body.as_bytes()).as_slice());
         let mut wanted: Vec<u8> = Vec::new();
         emptied(&mut expected, &mut wanted);
         assert!(exchange(&mut desk, &mut connection, body.as_bytes()) == wanted);

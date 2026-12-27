@@ -11,7 +11,8 @@ use gossiprules::chain::BuilderFacts;
 use gossiprules::chain::Payload;
 use gossiprules::chain::Status;
 use gossiprules::epochs::Committees;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
+use keyed::lawful::HashSet;
 use statetransition::Refusal;
 use statetransition::access;
 
@@ -21,6 +22,7 @@ use crate::asked::Envelope;
 const MOST_BALANCES: usize = 12;
 const MOST_COMMITTEES: usize = 12;
 const MOST_FAILED: usize = 1_024;
+const MOST_RECORDS: usize = 65_536;
 const PINNED: usize = 2;
 
 pub struct Record {
@@ -57,6 +59,8 @@ pub struct HeadFacts {
 pub struct Facts {
     slots_per_epoch: u64,
     records: HashMap<Root, Record>,
+    most: usize,
+    look_again_at: usize,
     failed: Vec<Root>,
     balances: Vec<(Checkpoint, Balances)>,
     committees: Vec<Arc<Committees>>,
@@ -104,6 +108,8 @@ impl Facts {
         Facts {
             slots_per_epoch: if slots_per_epoch == 0 { 1 } else { slots_per_epoch },
             records: HashMap::default(),
+            most: MOST_RECORDS,
+            look_again_at: 0,
             failed: Vec::new(),
             balances: Vec::new(),
             committees: Vec::new(),
@@ -140,8 +146,76 @@ impl Facts {
         self.records.get(root)
     }
 
+    pub fn limited_to(mut self, most: usize) -> Facts {
+        self.most = most;
+        self
+    }
+
     pub fn put(&mut self, root: Root, record: Record) {
+        let held = self.records.len();
+        if held >= self.most && held >= self.look_again_at && self.records.get(&root).is_none() {
+            if self.crowd_out(&record.parent) == 0 {
+                self.look_again_at = held.saturating_add(self.most / 16).saturating_add(1);
+            }
+        }
         self.records.insert(root, record);
+    }
+
+    fn line_of(&self, tip: &Root, kept: &mut HashSet<Root>) {
+        let mut at = *tip;
+        let mut steps: usize = 0;
+        while steps <= self.records.len() && kept.insert(at) {
+            match self.records.get(&at) {
+                Some(record) => at = record.parent,
+                None => return,
+            }
+            steps = steps.saturating_add(1);
+        }
+    }
+
+    fn crowd_out(&mut self, growing: &Root) -> usize {
+        let mut kept: HashSet<Root> = HashSet::default();
+        self.line_of(&self.head, &mut kept);
+        self.line_of(growing, &mut kept);
+        let justified = self.pinned[0].root;
+        self.line_of(&justified, &mut kept);
+        let mut rows: Vec<(u64, Root, Root, bool)> = Vec::with_capacity(self.records.len());
+        for (root, record) in self.records.iter() {
+            rows.push((record.slot, *root, record.parent, record.status == Status::Imported && !kept.contains(root)));
+        }
+        rows.sort_by_key(|row| row.0);
+        let mut above: HashSet<Root> = HashSet::default();
+        above.insert(self.head);
+        for row in rows.iter_mut() {
+            if above.contains(&row.2) {
+                above.insert(row.1);
+                row.3 = false;
+            }
+        }
+        let mut gone: Vec<Root> = Vec::new();
+        if self.records.get(&justified).is_some() {
+            let mut below: HashSet<Root> = HashSet::default();
+            below.insert(justified);
+            for row in rows.iter() {
+                if below.contains(&row.2) {
+                    below.insert(row.1);
+                } else if row.3 && row.1 != justified {
+                    gone.push(row.1);
+                }
+            }
+        }
+        if gone.is_empty() {
+            let share = (self.most / 8).saturating_add(1);
+            for row in rows.iter() {
+                if row.3 && gone.len() < share {
+                    gone.push(row.1);
+                }
+            }
+        }
+        for root in gone.iter() {
+            self.records.remove(root);
+        }
+        gone.len()
     }
 
     pub fn has_failed(&self, root: &Root) -> bool {
@@ -230,6 +304,7 @@ impl Facts {
         for (_, root) in gone.iter() {
             self.records.remove(root);
         }
+        self.look_again_at = 0;
         gone
     }
 

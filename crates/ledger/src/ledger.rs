@@ -1,6 +1,4 @@
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 
 use evm::B256;
 
@@ -8,7 +6,8 @@ use crate::book::{index_size, seed_of, Book, Row, PAGE};
 use crate::bytes::tag_of;
 use crate::error::Error;
 use crate::file::File;
-use crate::record::{decode, list_in, list_of, Block, Depth, Extent, SUM};
+use crate::lock::{Held, Lock};
+use crate::record::{decode, list_in, list_of, Block, Depth, Extent, MOST_SECTION, SUM};
 use crate::table::{Key, Table, WHOLE_BLOCK};
 
 pub struct Active {
@@ -26,7 +25,7 @@ impl Active {
     }
 
     pub fn end(&self) -> u64 {
-        self.first + self.rows.len() as u64
+        self.first.saturating_add(self.rows.len() as u64)
     }
 
     pub fn cut(&mut self, from: u64) {
@@ -58,7 +57,7 @@ impl Active {
     }
 
     pub fn size(&self) -> u64 {
-        self.tail + index_size(self.rows.len() as u64, self.keys.len() as u64) + PAGE as u64
+        self.tail.saturating_add(index_size(self.rows.len() as u64, self.keys.len() as u64)).saturating_add(PAGE as u64)
     }
 }
 
@@ -103,7 +102,7 @@ impl State {
     pub fn size(&self) -> u64 {
         let mut size = self.active.size();
         for shelf in self.shelves.iter() {
-            size += shelf.book.size;
+            size = size.saturating_add(shelf.book.size);
         }
         size
     }
@@ -135,21 +134,18 @@ impl Place {
 pub struct Ledger {
     pub(crate) prefix: Vec<u8>,
     pub(crate) chain: u64,
-    pub(crate) state: Mutex<State>,
+    pub(crate) state: Lock<State>,
 }
 
 enum Spot {
     Nowhere,
     Here(Place),
-    In(Arc<Book>),
+    In(Arc<Book>, u64),
 }
 
 impl Ledger {
-    pub(crate) fn hold(&self) -> MutexGuard<'_, State> {
-        match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    pub(crate) fn hold(&self) -> Held<'_, State> {
+        self.state.hold()
     }
 
     fn open(&self, seq: u64) -> Result<File, Error> {
@@ -159,13 +155,14 @@ impl Ledger {
     fn spot(&self, number: u64) -> Spot {
         let state = self.hold();
         let active = &state.active;
-        if !active.rows.is_empty() && number >= active.first && number < active.end() {
-            let row = &active.rows[(number - active.first) as usize];
+        if let Some(row) = number.checked_sub(active.first).and_then(|at| active.rows.get(at as usize)) {
             return if row.is_missing() { Spot::Nowhere } else { Spot::Here(Place::of(active.seq, number, row)) };
         }
         for shelf in state.shelves.iter() {
-            if number >= shelf.book.first && number < shelf.end {
-                return Spot::In(Arc::clone(&shelf.book));
+            if number < shelf.end {
+                if let Some(row) = number.checked_sub(shelf.book.first) {
+                    return Spot::In(Arc::clone(&shelf.book), row);
+                }
             }
         }
         Spot::Nowhere
@@ -175,8 +172,8 @@ impl Ledger {
         match self.spot(number) {
             Spot::Nowhere => Ok(None),
             Spot::Here(place) => Ok(Some(place)),
-            Spot::In(book) => {
-                let row = book.row(&self.open(book.seq)?, seed_of(self.chain, book.seq), number - book.first)?;
+            Spot::In(book, at) => {
+                let row = book.row(&self.open(book.seq)?, seed_of(self.chain, book.seq), at)?;
                 Ok(if row.is_missing() { None } else { Some(Place::of(book.seq, number, &row)) })
             }
         }
@@ -190,7 +187,7 @@ impl Ledger {
             return Err(Error::Damaged);
         }
         let mut found = [0u8; 32];
-        file.read_exact(found.as_mut_slice(), place.offset + place.extent.header_end as u64 + 32 * key.place as u64)?;
+        file.read_exact(found.as_mut_slice(), place.offset.saturating_add(place.extent.header_end as u64).saturating_add(32 * key.place as u64))?;
         Ok(found == *hash)
     }
 
@@ -202,7 +199,9 @@ impl Ledger {
             let state = self.hold();
             let active = &state.active;
             for key in active.keys.find(tag) {
-                near.push((Place::of(active.seq, active.first + key.row as u64, &active.rows[key.row as usize]), key));
+                if let Some(row) = active.rows.get(key.row as usize) {
+                    near.push((Place::of(active.seq, active.first.saturating_add(key.row as u64), row), key));
+                }
             }
             for shelf in state.shelves.iter() {
                 if shelf.book.filter.may_hold(tag) {
@@ -242,7 +241,7 @@ impl Ledger {
         let file = self.open(book.seq)?;
         let seed = seed_of(self.chain, book.seq);
         for key in book.find(&file, seed, tag)? {
-            let number = book.first + key.row as u64;
+            let number = book.first.saturating_add(key.row as u64);
             if number >= end || number > ceiling {
                 continue;
             }
@@ -259,7 +258,7 @@ impl Ledger {
     }
 
     pub fn survey<F: FnMut(&[u8; 256]) -> bool>(&self, from: u64, to: u64, mut keep: F) -> Result<(u64, Vec<Place>), Error> {
-        let mut present = 0;
+        let mut present: u64 = 0;
         let mut kept: Vec<Place> = Vec::new();
         let mut books: Vec<(Arc<Book>, u64)> = Vec::new();
         let mut last: Vec<Place> = Vec::new();
@@ -272,25 +271,28 @@ impl Ledger {
             }
             let active = &state.active;
             let mut at = if from > active.first { (from - active.first) as usize } else { 0 };
-            while at < active.rows.len() && active.first + at as u64 <= to {
-                let row = &active.rows[at];
+            while let Some(row) = active.rows.get(at) {
+                let number = active.first.saturating_add(at as u64);
+                if number > to {
+                    break;
+                }
                 if !row.is_missing() {
-                    present += 1;
+                    present = present.saturating_add(1);
                     if keep(&row.bloom) {
-                        last.push(Place::of(active.seq, active.first + at as u64, row));
+                        last.push(Place::of(active.seq, number, row));
                     }
                 }
-                at += 1;
+                at = at.saturating_add(1);
             }
         }
         for (book, end) in books.iter() {
-            let first = from.max(book.first) - book.first;
-            let until = to.saturating_add(1).min(*end) - book.first;
+            let first = from.saturating_sub(book.first);
+            let until = to.saturating_add(1).min(*end).saturating_sub(book.first);
             book.each_row(&self.open(book.seq)?, seed_of(self.chain, book.seq), first, until, |at, row| {
                 if !row.is_missing() {
-                    present += 1;
+                    present = present.saturating_add(1);
                     if keep(&row.bloom) {
-                        kept.push(Place::of(book.seq, book.first + at, row));
+                        kept.push(Place::of(book.seq, book.first.saturating_add(at), row));
                     }
                 }
             })?;
@@ -300,6 +302,9 @@ impl Ledger {
     }
 
     pub fn read(&self, place: &Place, depth: Depth) -> Result<Block, Error> {
+        if place.extent.upto(depth) > MOST_SECTION {
+            return Err(Error::Damaged);
+        }
         let mut bytes = Vec::new();
         bytes.resize(place.extent.upto(depth), 0u8);
         self.open(place.seq)?.read_exact(bytes.as_mut_slice(), place.offset)?;
@@ -312,6 +317,9 @@ impl Ledger {
     pub fn access_list(&self, place: &Place) -> Result<Option<Vec<u8>>, Error> {
         let file = self.open(place.seq)?;
         let seed = seed_of(self.chain, place.seq);
+        if place.extent.upto(Depth::Header) > MOST_SECTION {
+            return Err(Error::Damaged);
+        }
         let mut head = Vec::new();
         head.resize(place.extent.upto(Depth::Header), 0u8);
         file.read_exact(head.as_mut_slice(), place.offset)?;
@@ -320,8 +328,8 @@ impl Ledger {
             return Ok(None);
         }
         let mut section = Vec::new();
-        section.resize(SUM + len, 0u8);
-        file.read_exact(section.as_mut_slice(), place.offset + at as u64)?;
+        section.resize(len.saturating_add(SUM), 0u8);
+        file.read_exact(section.as_mut_slice(), place.offset.saturating_add(at as u64))?;
         match list_in(section.as_slice(), &place.hash, seed) {
             Some(list) => Ok(Some(list)),
             None => Err(Error::Damaged),
@@ -347,9 +355,10 @@ impl Ledger {
 
     pub fn memory(&self) -> usize {
         let state = self.hold();
-        let mut bytes = state.active.rows.len() * std::mem::size_of::<Row>() + state.active.keys.memory();
+        let mut bytes = state.active.rows.len().saturating_mul(std::mem::size_of::<Row>()).saturating_add(state.active.keys.memory());
         for shelf in state.shelves.iter() {
-            bytes += std::mem::size_of::<Book>() + (shelf.book.filter.len() + shelf.book.fences.len()) * 8;
+            let tables = shelf.book.filter.len().saturating_add(shelf.book.fences.len()).saturating_mul(8);
+            bytes = bytes.saturating_add(std::mem::size_of::<Book>()).saturating_add(tables);
         }
         bytes
     }

@@ -1,0 +1,43 @@
+#![dialect(Rattle)]
+
+use crate::bounds::Whole;
+use crate::bounds::Work;
+
+pub(crate) fn started<J: Send + Whole, R: Send + Whole, W: Work<J, R>>(slots: &mut Vec<(Option<J>, Option<R>)>, work: &W)
+    requires { (job : J) → W-Fn.pre work.now job }
+{
+    std::thread::scope(|scope| {
+        for slot in slots.iter_mut() {
+            let started = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if let Some(job) = slot.0.take() {
+                    slot.1 = Some(work(job));
+                }
+            });
+            drop(started);
+        }
+    });
+}
+
+pub(crate) fn finished<J: Whole, R: Whole, W: Work<J, R>>(slots: Vec<(Option<J>, Option<R>)>, work: &W) -> Vec<Option<R>>
+    requires { (job : J) → W-Fn.pre work.now job }
+{
+    let mut done: Vec<Option<R>> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        done.push(match slot {
+            (Some(job), _) => Some(work(job)),
+            (None, result) => result,
+        });
+    }
+    done
+}
+
+pub(crate) fn each<J: Send + Whole, R: Send + Whole, W: Work<J, R>>(jobs: Vec<J>, work: &W) -> Vec<Option<R>>
+    requires { (job : J) → W-Fn.pre work.now job }
+{
+    let mut slots: Vec<(Option<J>, Option<R>)> = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        slots.push((Some(job), None));
+    }
+    started(&mut slots, work);
+    finished(slots, work)
+}

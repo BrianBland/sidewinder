@@ -75,6 +75,23 @@ impl L1Epoch {
         }
     }
 
+    pub fn try_from_receipts<'a>(cfg: &ChainConfig, header: L1Header, receipts: &[types::Receipt<'a>]) -> Option<L1Epoch>
+        panics_only_if { ⊥ }
+    {
+        let mut total: u64 = 0;
+        let mut index: usize = 0;
+        while index < receipts.len() {
+            if receipts[index].success {
+                total = match total.checked_add(receipts[index].logs.len() as u64) {
+                    Some(total) => total,
+                    None => return None,
+                };
+            }
+            index += 1;
+        }
+        Some(L1Epoch::from_receipts(cfg, header, receipts))
+    }
+
     #[total]
     pub fn block_ref(&self) -> L1BlockRef
         ensures { result ≡ specs.l1_epoch_block_ref_spec self.now }

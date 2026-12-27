@@ -1,5 +1,6 @@
 use discv5::Enr;
 use discv5::EnrError;
+use keyops::KeyOps;
 use multiaddr::PeerId;
 
 pub const OPSTACK_KEY: &[u8] = b"opstack";
@@ -55,8 +56,8 @@ pub fn is_chain(record: &Enr, chain_id: u64) -> bool {
     }
 }
 
-pub fn peer_id(record: &Enr) -> Option<PeerId> {
-    match secp256k1::compress_pubkey(record.public_key()) {
+pub fn peer_id<K: KeyOps>(record: &Enr) -> Option<PeerId> {
+    match K::compress(record.public_key()) {
         Some(compressed) => Some(PeerId::from_secp256k1(&compressed)),
         None => None,
     }
@@ -129,11 +130,11 @@ fn is_on(record: &Enr, chain: &Chain) -> bool {
     }
 }
 
-pub fn dialable(record: &Enr, chain_id: u64) -> Option<Dialable> {
-    dialable_on(record, &Chain::OpStack(chain_id))
+pub fn dialable<K: KeyOps>(record: &Enr, chain_id: u64) -> Option<Dialable> {
+    dialable_on::<K>(record, &Chain::OpStack(chain_id))
 }
 
-pub fn dialable_on(record: &Enr, chain: &Chain) -> Option<Dialable> {
+pub fn dialable_on<K: KeyOps>(record: &Enr, chain: &Chain) -> Option<Dialable> {
     if !is_on(record, chain) {
         return None;
     }
@@ -148,7 +149,7 @@ pub fn dialable_on(record: &Enr, chain: &Chain) -> Option<Dialable> {
     if port == 0 {
         return None;
     }
-    let peer = match peer_id(record) {
+    let peer = match peer_id::<K>(record) {
         Some(peer) => peer,
         None => return None,
     };
@@ -167,7 +168,7 @@ fn wrapped_number(value: u64) -> Vec<u8> {
     out
 }
 
-pub fn sign_local(
+pub fn sign_local<K: KeyOps>(
     secret: &[u8; 32],
     seq: u64,
     chain: &Chain,
@@ -213,5 +214,5 @@ pub fn sign_local(
         pairs.push((names[index], values[index].as_slice()));
         index += 1;
     }
-    Enr::sign(secret, seq, pairs.as_slice())
+    Enr::sign_by::<K>(secret, seq, pairs.as_slice())
 }

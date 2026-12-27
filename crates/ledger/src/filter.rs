@@ -1,4 +1,4 @@
-use crate::bytes::{fold, get_u64, push_u64};
+use crate::bytes::{fold, push_u64};
 
 const KEY_BITS: u64 = 12;
 const BLOCK_WORDS: usize = 8;
@@ -20,10 +20,14 @@ fn bits_of(tag: u64) -> u64 {
 }
 
 impl Filter {
+    pub fn words_for(keys: u64) -> usize {
+        let blocks = keys.saturating_mul(KEY_BITS).div_ceil(BLOCK_BITS).max(1) as usize;
+        blocks.saturating_mul(BLOCK_WORDS)
+    }
+
     pub fn sized(keys: u64) -> Filter {
-        let blocks = (keys * KEY_BITS).div_ceil(BLOCK_BITS).max(1) as usize;
         let mut words = Vec::new();
-        words.resize(blocks * BLOCK_WORDS, 0u64);
+        words.resize(Filter::words_for(keys), 0u64);
         Filter { words }
     }
 
@@ -33,7 +37,9 @@ impl Filter {
         let mut probe = 0;
         while probe < PROBES {
             let bit = bits >> (9 * probe) & 511;
-            self.words[block + (bit >> 6) as usize] |= 1u64 << (bit & 63);
+            if let Some(word) = self.words.get_mut(block.saturating_add((bit >> 6) as usize)) {
+                *word |= 1u64 << (bit & 63);
+            }
             probe += 1;
         }
     }
@@ -44,8 +50,9 @@ impl Filter {
         let mut probe = 0;
         while probe < PROBES {
             let bit = bits >> (9 * probe) & 511;
-            if self.words[block + (bit >> 6) as usize] >> (bit & 63) & 1 == 0 {
-                return false;
+            match self.words.get(block.saturating_add((bit >> 6) as usize)) {
+                Some(word) if *word >> (bit & 63) & 1 != 0 => {}
+                _ => return false,
             }
             probe += 1;
         }
@@ -68,8 +75,10 @@ impl Filter {
             return None;
         }
         let mut words = Vec::with_capacity(count);
-        while words.len() < count {
-            words.push(get_u64(bytes, words.len() * 8));
+        let mut rest = bytes;
+        while let Some((word, tail)) = rest.split_first_chunk::<8>() {
+            words.push(u64::from_le_bytes(*word));
+            rest = tail;
         }
         Some(Filter { words })
     }

@@ -1,0 +1,26 @@
+#![dialect(Rust)]
+use keccak::keccak256_64;
+use keyops::KeyOps;
+use keyops::Native;
+
+pub fn node_id(pubkey: &[u8; 64]) -> [u8; 32] {
+    keccak256_64(pubkey)
+}
+
+pub fn compress(pubkey: &[u8; 64]) -> Option<[u8; 33]>
+panics_only_if { ⊤ }
+{
+    Native::compress(pubkey)
+}
+
+pub fn decompress(compressed: &[u8; 33]) -> Option<[u8; 64]>
+panics_only_if { ⊤ }
+{
+    Native::decompress(compressed)
+}
+
+pub fn ecdh_compressed(secret: &[u8; 32], pubkey: &[u8; 64]) -> Option<[u8; 33]>
+panics_only_if { ⊤ }
+{
+    Native::ecdh(secret, pubkey)
+}

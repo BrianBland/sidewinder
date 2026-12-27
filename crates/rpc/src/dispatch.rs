@@ -29,23 +29,7 @@ use crate::trace::TraceRequest;
 pub const MAX_BATCH_CALLS: usize = 1024;
 pub const PUBLIC_MAX_BATCH_CALLS: usize = 100;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Scope {
-    Public,
-    Engine,
-    Ethereum,
-    EthereumEngine,
-}
-
-impl Scope {
-    fn is_engine(self) -> bool {
-        self == Scope::Engine || self == Scope::EthereumEngine
-    }
-
-    fn is_ethereum(self) -> bool {
-        self == Scope::Ethereum || self == Scope::EthereumEngine
-    }
-}
+pub use rpcconnection::Scope;
 
 pub enum Request<'a> {
     ClientVersion,

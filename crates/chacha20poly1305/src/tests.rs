@@ -77,7 +77,7 @@ fn seal_matches_vectors() {
     for case in SEALED {
         let mut sealed = Vec::new();
         sealed.push(0xa5u8);
-        seal(&case.0, &case.1, case.2, case.3, &mut sealed);
+        assert!(seal(&case.0, &case.1, case.2, case.3, &mut sealed));
         assert!(sealed[0] == 0xa5);
         assert!(same(&sealed[1..sealed.len()], case.4));
     }
@@ -99,7 +99,7 @@ fn in_place_forms_match_vectors() {
     for case in SEALED {
         let length = case.3.len();
         let mut data = copy_of(case.3);
-        let tag = seal_in_place(&case.0, &case.1, case.2, &mut data);
+        let tag = seal_in_place(&case.0, &case.1, case.2, &mut data).unwrap();
         assert!(same(&data, &case.4[0..length]));
         assert!(same(&tag, &case.4[length..length + 16]));
         assert!(open_in_place(&case.0, &case.1, case.2, &mut data, &tag).is_ok());

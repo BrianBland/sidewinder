@@ -10,6 +10,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use
     written_next
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.derive.crate.needs use
+    attributes-impl-L1Epoch-try_from_receipts-loop-index-preserved-goal,
     attributes-base_time_holds-returns-then-len-lt2-goal,
     attributes-prepare_payload_attributes-copy_deposits-preserved-goal,
     attributes-prepare_payload_attributes-push_deposits-preserved-goal,
@@ -6244,3 +6245,13 @@ pipeline-impl-Pipeline-a-next_attributes-returns-clause-ok_derived known d hok =
      grind only hok, grind only hok, grind only hok, grind only hok, grind only hok,
      grind only hok),
     grind only (hok, known.len-2.ensures.value)))
+
+pub attributes-impl-L1Epoch-try_from_receipts-loop-index-preserved {𝓁} : attributes-impl-L1Epoch-try_from_receipts-loop-index-preserved-goal {𝓁}
+attributes-impl-L1Epoch-try_from_receipts-loop-index-preserved known =
+  let dn = drop_next known.args.receipts.now known.loop-index.index known.element-receipts.is in
+  (omega (known.index.is, known.loop-index-test.is, known.len.ensures.value),
+   elim known.if-success.branch [
+     inl way ↦ grind only (known.index.is, dn, way.if-success.is, way.len-then-success.ensures.value, way.checked_add.ensures.value,
+                           way.in-Some.is, way.total-is, known.loop-index.invariant.1, known.target-width)
+   | inr way ↦ grind only (known.index.is, dn, way.if-success.is, way.total-is, known.loop-index.invariant.1)
+   ])

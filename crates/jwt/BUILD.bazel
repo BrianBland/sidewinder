@@ -8,10 +8,15 @@ rattle_library(
         "//crates/hmac",
         "//crates/json",
     ],
+    unproved_tests = [
+        "tests",
+        "vectors",
+    ],
 )
 
 rattle_test(
     name = "jwt_test",
     size = "small",
     crate = ":jwt",
+    proved = False,
 )

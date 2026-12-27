@@ -569,7 +569,7 @@ fn session5(node: &mut discv5::Discv5) -> Option<aesgcm::Aes128Gcm> {
     let hello = discv5::Message::Ping { id: discv5::RequestId::from_u64(1), enr_seq: 1 };
     let mut plain = Vec::new();
     hello.encode(&mut plain);
-    let sealed = discv5::packet::encode_handshake(&discv5::DISCV5, ours.node_id(), theirs.node_id(), &iv, &[2; 12], &start.signature, &start.ephemeral_pubkey, ours.raw(), &cipher, &plain);
+    let sealed = discv5::packet::encode_handshake(&discv5::DISCV5, ours.node_id(), theirs.node_id(), &iv, &[2; 12], &start.signature, &start.ephemeral_pubkey, ours.raw(), &cipher, &plain)?;
     node.handle_datagram(endpoint5(5), &sealed, 1001);
     Some(cipher)
 }
@@ -612,7 +612,7 @@ pub fn discv5_messages(input: &[u8]) -> u64 {
         }
     }
     let _ = node.take_datagrams();
-    let sealed = discv5::packet::encode_message(&discv5::DISCV5, record5(5).node_id(), record5(4).node_id(), &[4; 16], &[5; 12], &cipher, &plain);
+    let sealed = discv5::packet::encode_message(&discv5::DISCV5, record5(5).node_id(), record5(4).node_id(), &[4; 16], &[5; 12], &cipher, &plain).unwrap();
     node.handle_datagram(endpoint5(5), &sealed, 1020);
     node.tick(1030);
     absorb5(&mut node, &mut digest);
@@ -656,7 +656,7 @@ pub fn enr_records(input: &[u8]) -> u64 {
         assert_eq!(record.raw(), input);
         digest.text(&(record.ip4(), record.udp4(), record.tcp4()));
         digest.word(clnet::record::is_chain(record, 8453) as u64);
-        digest.text(&clnet::record::dialable(record, 8453));
+        digest.text(&clnet::record::dialable::<keyops::Native>(record, 8453));
         digest.word(elnet::node::enr_fork_id(record).is_some() as u64);
         let mut text = Vec::new();
         record.to_text(&mut text);

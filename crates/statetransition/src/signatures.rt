@@ -1,0 +1,272 @@
+#![dialect(Rust)]
+
+use beaconstate::BeaconState;
+use bls12_381::g1::G1_GENERATOR;
+use bls12_381::g1::G1_INFINITY;
+use bls12_381::g1::G1Affine;
+use bls12_381::g1::G1Projective;
+use bls12_381::g2::G2_INFINITY;
+use bls12_381::g2::G2Affine;
+
+use crate::context::Context;
+use crate::keys;
+use crate::keys::g1_add;
+use crate::keys::g1_add_affine;
+use crate::keys::g1_affine_neg;
+use crate::keys::g1_from_affine;
+use crate::keys::g1_is_infinity;
+use crate::keys::g1_mul_u64;
+use crate::keys::g1_to_affine;
+use crate::keys::g2_add;
+use crate::keys::g2_affine_from_compressed;
+use crate::keys::g2_affine_in_subgroup;
+use crate::keys::g2_from_affine;
+use crate::keys::g2_is_infinity;
+use crate::keys::g2_mul_u64;
+use crate::keys::g2_to_affine;
+use crate::keys::pairing_product_is_one;
+use crate::parts;
+
+pub enum Keys {
+    Validators(Vec<u32>),
+    Raw([u8; 48]),
+    Point(G1Affine),
+}
+
+pub struct Item {
+    pub keys: Keys,
+    pub message: [u8; 32],
+    pub signature: [u8; 96],
+}
+
+pub struct Signatures {
+    pub items: Vec<Item>,
+    pub wanted: bool,
+}
+
+struct Ready {
+    key: G1Affine,
+    message: G2Affine,
+    signed: G2Affine,
+}
+
+impl Signatures {
+    pub fn new(wanted: bool) -> Signatures {
+        Signatures { items: Vec::new(), wanted: wanted }
+    }
+
+    pub fn push(&mut self, keys: Keys, message: [u8; 32], signature: [u8; 96]) {
+        if self.wanted {
+            self.items.push(Item { keys: keys, message: message, signature: signature });
+        }
+    }
+
+    pub fn validator(&mut self, index: usize, message: [u8; 32], signature: [u8; 96]) {
+        if self.wanted {
+            self.items.push(Item { keys: Keys::Validators(vec![index as u32]), message: message, signature: signature });
+        }
+    }
+}
+
+struct Piece {
+    item: usize,
+    start: usize,
+    end: usize,
+}
+
+const LEAST_PIECE: usize = 256;
+
+fn sum_of(state: &BeaconState, indices: &[u32]) -> Option<G1Projective>
+    panics_only_if { specs.Unmarked }
+{
+    let mut total = G1_INFINITY;
+    for index in indices.iter() {
+        total = g1_add_affine(&total, &state.held_point(*index as usize)?);
+    }
+    Some(total)
+}
+
+fn pieces(set: &Signatures, lanes: usize) -> Vec<Piece> {
+    let mut whole: usize = 0;
+    for item in set.items.iter() {
+        if let Keys::Validators(indices) = &item.keys {
+            whole = whole.saturating_add(indices.len());
+        }
+    }
+    let share = parts::share(whole, lanes.saturating_mul(2));
+    let most = if share > LEAST_PIECE { share } else { LEAST_PIECE };
+    let mut out: Vec<Piece> = Vec::new();
+    for (at, item) in set.items.iter().enumerate() {
+        if let Keys::Validators(indices) = &item.keys {
+            let mut start: usize = 0;
+            while start < indices.len() {
+                let end = start.saturating_add(most).min(indices.len());
+                out.push(Piece { item: at, start: start, end: end });
+                start = end;
+            }
+        }
+    }
+    out
+}
+
+fn sums_in(job: ((&BeaconState, &Signatures, &[Piece]), usize, usize)) -> Vec<Option<G1Projective>>
+    panics_only_if { specs.Unmarked }
+{
+    let ((state, set, cut), start, end) = job;
+    let mut out: Vec<Option<G1Projective>> = Vec::with_capacity(end.saturating_sub(start));
+    for piece in cut.get(start..end).unwrap_or(&[]).iter() {
+        out.push(match set.items.get(piece.item) {
+            Some(Item { keys: Keys::Validators(indices), .. }) => match indices.get(piece.start..piece.end) {
+                Some(part) => sum_of(state, part),
+                None => None,
+            },
+            _ => None,
+        });
+    }
+    out
+}
+
+fn summed_keys(state: &mut BeaconState, set: &Signatures, lanes: usize) -> Vec<Option<G1Affine>>
+    panics_only_if { specs.Unmarked }
+{
+    for item in set.items.iter() {
+        if let Keys::Validators(indices) = &item.keys {
+            state.warm_points(indices.as_slice());
+        }
+    }
+    let state: &BeaconState = state;
+    let cut = pieces(set, lanes);
+    let cut = cut.as_slice();
+    let made = parts::joined(parts::with_parts(cut.len(), parts::lanes(lanes, cut.len(), 1), (state, set, cut), &sums_in));
+    let mut sums: Vec<Option<G1Projective>> = Vec::with_capacity(set.items.len());
+    for item in set.items.iter() {
+        sums.push(match &item.keys {
+            Keys::Validators(indices) => if indices.is_empty() { None } else { Some(G1_INFINITY) },
+            _ => None,
+        });
+    }
+    for (piece, part) in cut.iter().zip(made.iter()) {
+        if let Some(sum) = sums.get_mut(piece.item) {
+            *sum = match (*sum, part) {
+                (Some(held), Some(more)) => Some(g1_add(&held, more)),
+                _ => None,
+            };
+        }
+    }
+    let mut keys: Vec<Option<G1Affine>> = Vec::with_capacity(sums.len());
+    for sum in sums.iter() {
+        keys.push(match sum {
+            Some(total) => if g1_is_infinity(total) { None } else { Some(g1_to_affine(total)) },
+            None => None,
+        });
+    }
+    keys
+}
+
+fn ready(item: &Item, summed: &Option<G1Affine>) -> Option<Ready>
+    panics_only_if { specs.Unmarked }
+{
+    let key = match &item.keys {
+        Keys::Validators(_) => (*summed)?,
+        Keys::Raw(bytes) => keys::public_key(bytes.as_slice())?,
+        Keys::Point(point) => if point.infinity { return None } else { *point },
+    };
+    let signed = g2_affine_from_compressed(&item.signature)?;
+    if signed.infinity || !g2_affine_in_subgroup(&signed) {
+        return None;
+    }
+    Some(Ready { key: key, message: keys::hash_to_curve(item.message.as_slice()), signed: signed })
+}
+
+fn one_holds(ready: &Ready) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    let left = [ready.key, g1_affine_neg(&G1_GENERATOR)];
+    let right = [ready.message, ready.signed];
+    pairing_product_is_one(left.as_slice(), right.as_slice())
+}
+
+fn each_holds(prepared: &[Ready]) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    for ready in prepared.iter() {
+        if !one_holds(ready) {
+            return false;
+        }
+    }
+    true
+}
+
+fn batch_holds(items: &[Item], keys: &[Option<G1Affine>], factors: Option<&[u64]>) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    let count = items.len();
+    if keys.len() != count {
+        return false;
+    }
+    let mut prepared: Vec<Ready> = Vec::with_capacity(count);
+    for (item, key) in items.iter().zip(keys.iter()) {
+        match ready(item, key) {
+            Some(item) => prepared.push(item),
+            None => return false,
+        }
+    }
+    let factors = match factors {
+        Some(factors) if factors.len() == count => factors,
+        _ => return each_holds(prepared.as_slice()),
+    };
+    if count < 2 {
+        return each_holds(prepared.as_slice());
+    }
+    let mut left: Vec<G1Affine> = Vec::with_capacity(count.saturating_add(1));
+    let mut right: Vec<G2Affine> = Vec::with_capacity(count.saturating_add(1));
+    let mut total = G2_INFINITY;
+    for (ready, by) in prepared.iter().zip(factors.iter()) {
+        left.push(g1_to_affine(&g1_mul_u64(&g1_from_affine(&ready.key), *by)));
+        right.push(ready.message);
+        total = g2_add(&total, &g2_mul_u64(&g2_from_affine(&ready.signed), *by));
+    }
+    if g2_is_infinity(&total) {
+        return each_holds(prepared.as_slice());
+    }
+    left.push(g1_affine_neg(&G1_GENERATOR));
+    right.push(g2_to_affine(&total));
+    pairing_product_is_one(left.as_slice(), right.as_slice())
+}
+
+fn batch_in(job: ((&[Item], &[Option<G1Affine>], Option<&[u64]>), usize, usize)) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    let ((items, keys, factors), start, end) = job;
+    let factors = match factors {
+        Some(all) => all.get(start..end),
+        None => None,
+    };
+    match (items.get(start..end), keys.get(start..end)) {
+        (Some(items), Some(keys)) => batch_holds(items, keys, factors),
+        _ => false,
+    }
+}
+
+pub fn verify(ctx: &mut Context, state: &mut BeaconState, set: &Signatures) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    let count = set.items.len();
+    if count == 0 {
+        return true;
+    }
+    let threads = if ctx.threads == 0 { state.threads() } else { ctx.threads };
+    let lanes = if threads < 1 { 1 } else { threads };
+    let keys = summed_keys(state, set, lanes);
+    let factors = if count > 1 { ctx.factors(count) } else { None };
+    let items = set.items.as_slice();
+    let keys = keys.as_slice();
+    let factors = factors.as_deref();
+    let verdicts = parts::with_parts(count, parts::lanes(lanes, count, 1), (items, keys, factors), &batch_in);
+    for verdict in verdicts.iter() {
+        if !*verdict {
+            return false;
+        }
+    }
+    true
+}

@@ -197,7 +197,7 @@ impl<T: Cell> Column<T> {
     }
 
     pub fn swap_all_on(&mut self, values: Vec<T>, threads: usize) -> Vec<T>
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         let old = std::mem::replace(&mut self.values, values);
         self.tree.resize(self.values.len().div_ceil(each::<T>()));
@@ -216,7 +216,7 @@ impl<T: Cell> Column<T> {
         for (lane, (left, right)) in old.chunks(size).zip(self.values.chunks(size)).enumerate() {
             asked.push((lane.wrapping_mul(size / each::<T>()), left, right));
         }
-        let changed = crate::spread::each(asked.clone(), &changed_in::<T>);
+        let changed = spread::each(asked.clone(), &changed_in::<T>);
         for (lane, found) in asked.iter().zip(changed.into_iter()) {
             let found = match found {
                 Some(found) => found,
@@ -230,13 +230,13 @@ impl<T: Cell> Column<T> {
     }
 
     pub fn root(&mut self, threads: usize) -> Node
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         self.tree.root(self.values.as_slice(), threads)
     }
 
     pub fn list_root(&mut self, threads: usize) -> Node
-        panics_only_if { (1 < threads) ⊎ bounds-panic }
+        panics_only_if { bounds-panic }
     {
         mix_in_length(&self.root(threads), self.values.len() as u64)
     }

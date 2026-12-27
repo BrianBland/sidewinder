@@ -36,7 +36,9 @@ pub struct Store {
     pub recent_signers: u64,
 }
 
-fn seat(committee: &Committee) -> Option<Seated> {
+fn seat(committee: &Committee) -> Option<Seated>
+    panics_only_if { specs.Unmarked }
+{
     Some(Seated { committee: committee.clone(), keys: committee.keys()? })
 }
 
@@ -46,7 +48,9 @@ pub fn signing_root(network: &Network, update: &Update) -> [u8; 32] {
     hash_pair(&update.attested.beacon.root, &network.domain(DOMAIN_SYNC_COMMITTEE, version))
 }
 
-fn signed_by(network: &Network, update: &Update, seated: &Seated) -> bool {
+fn signed_by(network: &Network, update: &Update, seated: &Seated) -> bool
+    panics_only_if { specs.Unmarked }
+{
     let mut keys: Vec<G1Affine> = Vec::with_capacity(seated.keys.len());
     let mut index: usize = 0;
     while index < seated.keys.len() {
@@ -59,7 +63,9 @@ fn signed_by(network: &Network, update: &Update, seated: &Seated) -> bool {
 }
 
 impl Store {
-    pub fn new(network: &Network, trusted_root: &[u8; 32], bootstrap: &Bootstrap) -> Result<Store, Fault> {
+    pub fn new(network: &Network, trusted_root: &[u8; 32], bootstrap: &Bootstrap) -> Result<Store, Fault>
+        panics_only_if { specs.Unmarked }
+    {
         let header = &bootstrap.header;
         if !header.sound || !same_bytes(header.beacon.root.as_slice(), trusted_root.as_slice()) {
             return Err(Fault::Header);
@@ -142,7 +148,9 @@ impl Store {
         }
     }
 
-    pub fn signature_holds(&self, network: &Network, update: &Update, signer: Signer) -> bool {
+    pub fn signature_holds(&self, network: &Network, update: &Update, signer: Signer) -> bool
+        panics_only_if { specs.Unmarked }
+    {
         match signer {
             Signer::Current => signed_by(network, update, &self.current),
             Signer::Next => match &self.next {
@@ -156,6 +164,8 @@ impl Store {
         ensures refused { (fault : _) → result ≡ Err fault → self.new ≡ self.old }
         ensures kept { (step : _) → result ≡ Ok step → step.finalize ≡ false → self.new.finalized ≡ self.old.finalized }
         ensures settled { (step : _) → result ≡ Ok step → step.finalize ≡ true → specs.Justified self.old update.now present self.new.finalized }
+
+        panics_only_if { specs.Unmarked }
     {
         let mut facts = self.facts(network, update, present);
         let signer = rules::check(&facts)?;
@@ -181,7 +191,9 @@ impl Store {
         Ok(step)
     }
 
-    fn incoming(&self, update: &Update) -> Result<Option<Seated>, Fault> {
+    fn incoming(&self, update: &Update) -> Result<Option<Seated>, Fault>
+        panics_only_if { specs.Unmarked }
+    {
         match &update.committee {
             Some(committee) => match seat(committee) {
                 Some(seated) => Ok(Some(seated)),
@@ -215,7 +227,9 @@ impl Store {
         }
     }
 
-    pub fn force(&mut self, network: &Network, now: u64) -> Result<bool, Fault> {
+    pub fn force(&mut self, network: &Network, now: u64) -> Result<bool, Fault>
+        panics_only_if { specs.Unmarked }
+    {
         if now <= self.finalized.beacon.slot.saturating_add(network.slots_per_period()) {
             return Ok(false);
         }

@@ -16,6 +16,7 @@ rattle_library(
         "//crates/l1fee",
         "//crates/payload",
         "//crates/rlp",
+        "//crates/rpcconnection",
         "//crates/types",
         "//crates/u256",
     ],

@@ -4,7 +4,7 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 pub fn encode(input: &[u8], out: &mut Vec<u8>) {
     let mut at: usize = 0;
-    while at + 3 <= input.len() {
+    while input.len() - at >= 3 {
         let group = ((input[at] as u32) << 16) | ((input[at + 1] as u32) << 8) | (input[at + 2] as u32);
         out.push(ALPHABET[((group >> 18) & 63) as usize]);
         out.push(ALPHABET[((group >> 12) & 63) as usize]);
@@ -48,7 +48,7 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     }
     let whole = input.len() - left;
     let mut at: usize = 0;
-    while at < whole {
+    while whole - at >= 4 {
         let group = (sextet(input[at])? << 18)
             | (sextet(input[at + 1])? << 12)
             | (sextet(input[at + 2])? << 6)
@@ -59,13 +59,13 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         at += 4;
     }
     if left == 2 {
-        let group = (sextet(input[at])? << 18) | (sextet(input[at + 1])? << 12);
+        let group = (sextet(input[whole])? << 18) | (sextet(input[whole + 1])? << 12);
         if (group & 0xffff) != 0 {
             return Err(Error::InvalidBase64);
         }
         out.push((group >> 16) as u8);
     } else if left == 3 {
-        let group = (sextet(input[at])? << 18) | (sextet(input[at + 1])? << 12) | (sextet(input[at + 2])? << 6);
+        let group = (sextet(input[whole])? << 18) | (sextet(input[whole + 1])? << 12) | (sextet(input[whole + 2])? << 6);
         if (group & 0xff) != 0 {
             return Err(Error::InvalidBase64);
         }

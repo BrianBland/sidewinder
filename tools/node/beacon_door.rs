@@ -21,18 +21,11 @@ const MOST_CONNECTIONS: usize = 512;
 const STACK: usize = 1 << 20;
 const PIECE: usize = 1 << 20;
 
-pub struct Ask<'a> {
-    pub post: bool,
-    pub path: &'a [u8],
-    pub query: &'a [u8],
-    pub accept: Option<&'a [u8]>,
-    pub kind: Option<&'a [u8]>,
-    pub version: Option<&'a [u8]>,
-    pub body: &'a [u8],
-}
+pub use beaconapi::Ask;
 
 pub enum Body {
     Whole(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
     File(File, u64, u64),
     Pieces(Box<dyn FnMut(&mut Vec<u8>) -> bool + Send>),
     Events(Receiver<Arc<Vec<u8>>>),
@@ -45,8 +38,38 @@ pub struct Reply {
     pub body: Body,
 }
 
+pub struct Client<'a> {
+    stream: Option<&'a TcpStream>,
+}
+
+impl Client<'_> {
+    pub fn none() -> Client<'static> {
+        Client { stream: None }
+    }
+
+    pub fn of(stream: &TcpStream) -> Client<'_> {
+        Client { stream: Some(stream) }
+    }
+
+    pub fn gone(&self) -> bool {
+        let Some(stream) = self.stream else { return false };
+        if stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let gone = match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+        };
+        stream.set_nonblocking(false).is_err() || gone
+    }
+}
+
 pub trait Desk: Send + Sync + 'static {
     fn answer(&self, ask: &Ask) -> Reply;
+    fn answer_to(&self, ask: &Ask, _client: &Client) -> Reply {
+        self.answer(ask)
+    }
     fn refusal(&self, status: u16, message: &str) -> Reply;
 }
 
@@ -67,41 +90,16 @@ pub fn wants_bytes(accept: Option<&[u8]>) -> bool {
 }
 
 fn head(out: &mut Vec<u8>, reply: &Reply, length: Option<u64>, keep: bool) {
-    out.extend_from_slice(b"HTTP/1.1 ");
-    out.extend_from_slice(reply.status.to_string().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(http::reason_phrase(reply.status));
-    out.extend_from_slice(b"\r\n");
-    if !reply.kind.is_empty() {
-        out.extend_from_slice(b"Content-Type: ");
-        out.extend_from_slice(reply.kind);
-        out.extend_from_slice(b"\r\n");
-    }
+    beaconapi::reply::begin(out, reply.status, reply.kind);
     for (name, value) in &reply.headers {
-        out.extend_from_slice(name);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
+        beaconapi::reply::header(out, name, value);
     }
-    match length {
-        Some(length) => {
-            out.extend_from_slice(b"Content-Length: ");
-            out.extend_from_slice(length.to_string().as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-        None => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
-    }
-    if !keep {
-        out.extend_from_slice(b"Connection: close\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
+    beaconapi::reply::finish(out, length, keep);
 }
 
 fn piece(stream: &mut TcpStream, frame: &mut Vec<u8>, bytes: &[u8]) -> bool {
     frame.clear();
-    frame.extend_from_slice(format!("{:x}\r\n", bytes.len()).as_bytes());
-    frame.extend_from_slice(bytes);
-    frame.extend_from_slice(b"\r\n");
+    beaconapi::reply::frame(frame, bytes);
     stream.write_all(frame).is_ok()
 }
 
@@ -118,6 +116,10 @@ impl Shared {
                 }
                 stream.write_all(&out).is_ok() && stream.write_all(&bytes).is_ok()
             }
+            Body::Shared(bytes) => {
+                head(&mut out, &reply, Some(bytes.len() as u64), keep);
+                stream.write_all(&out).is_ok() && stream.write_all(&bytes).is_ok()
+            }
             Body::File(file, mut at, length) => {
                 head(&mut out, &reply, Some(length), keep);
                 if stream.write_all(&out).is_err() {
@@ -127,7 +129,8 @@ impl Shared {
                 let mut held = vec![0u8; PIECE];
                 while at < end {
                     let take = ((end - at) as usize).min(PIECE);
-                    if file.read_exact_at(&mut held[..take], at).is_err() || stream.write_all(&held[..take]).is_err() {
+                    let Some(piece) = held.get_mut(..take) else { return false };
+                    if file.read_exact_at(piece, at).is_err() || stream.write_all(piece).is_err() {
                         return false;
                     }
                     at += take as u64;
@@ -197,7 +200,7 @@ impl Shared {
                         Ok(0) => return,
                         Ok(got) => {
                             began.get_or_insert_with(Instant::now);
-                            input.extend_from_slice(&chunk[..got]);
+                            input.extend_from_slice(chunk.get(..got).unwrap_or_default());
                         }
                         Err(_) if began.is_some() => {
                             self.send(&mut stream, self.desk.refusal(408, "the request took too long to arrive"), false);
@@ -207,22 +210,19 @@ impl Shared {
                     }
                 }
                 Ok(Some(request)) => {
-                    let target = request.target.of(&input);
-                    let (path, query) = match target.iter().position(|byte| *byte == b'?') {
-                        Some(at) => (&target[..at], &target[at + 1..]),
-                        None => (target, &[][..]),
-                    };
-                    let header = |name: &[u8]| request.headers.value(&input, name);
-                    let ask = Ask { post: request.method == http::Method::Post, path, query, accept: header(b"accept"), kind: header(b"content-type"), version: header(b"eth-consensus-version"), body: request.body.of(&input) };
+                    let ask = Ask::of(&input, &request);
                     let reply = match request.method {
-                        http::Method::Get | http::Method::Post => self.desk.answer(&ask),
+                        http::Method::Get | http::Method::Post => self.desk.answer_to(&ask, &Client::of(&stream)),
                         _ => self.desk.refusal(405, "only GET and POST"),
                     };
                     let keep = request.keep_alive;
                     if !self.send(&mut stream, reply, keep) || !keep {
                         return;
                     }
-                    input.drain(..request.total_len);
+                    match input.get(request.total_len..) {
+                        Some(rest) if !rest.is_empty() => input = rest.to_vec(),
+                        _ => input.clear(),
+                    }
                     began = if input.is_empty() { None } else { Some(Instant::now()) };
                 }
                 Err(error) => {

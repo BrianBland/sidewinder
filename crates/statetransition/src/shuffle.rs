@@ -9,7 +9,7 @@ fn pivot_of(seed: &[u8; 32], round: u8, count: u64) -> u64 {
     let digest = hash_bytes(input.as_slice());
     let mut word = [0u8; 8];
     word.copy_from_slice(&digest[..8]);
-    u64::from_le_bytes(word) % count
+    u64::from_le_bytes(word).checked_rem(count).unwrap_or(0)
 }
 
 fn source_of(seed: &[u8; 32], round: u8, bucket: u64) -> [u8; 32] {
@@ -90,59 +90,83 @@ fn source_block(seed: &[u8; 32]) -> [u8; 64] {
 fn fill_table(table: &mut [u8], block: &mut [u8; 64], round: u8) {
     block[32] = round;
     let mut bucket: u32 = 0;
-    for digest in table.chunks_exact_mut(32) {
+    let (digests, _) = table.as_chunks_mut::<32>();
+    for digest in digests.iter_mut() {
         block[33..37].copy_from_slice(&bucket.to_le_bytes());
         let mut state = sha256::INITIAL_STATE;
         sha256::compress(&mut state, block);
-        digest.copy_from_slice(&sha256::state_to_bytes(&state));
+        *digest = sha256::state_to_bytes(&state);
         bucket = bucket.wrapping_add(1);
     }
 }
 
-fn bit_tables(count: usize, seed: &[u8; 32], rounds: usize, threads: usize) -> Vec<u8> {
-    let each = count.div_ceil(256) * 32;
-    let mut tables = vec![0u8; each * rounds + 4];
-    let lanes = if threads < 1 { 1 } else if threads > rounds { rounds } else { threads };
-    let per_lane = rounds.div_ceil(lanes);
-    let filled = each * rounds;
-    if lanes < 2 || count < 4096 {
-        let mut block = source_block(seed);
-        for (round, table) in tables[..filled].chunks_exact_mut(each).enumerate() {
-            fill_table(table, &mut block, round as u8);
-        }
-        return tables;
+fn table_bytes(count: usize) -> usize {
+    count.div_ceil(256).saturating_mul(32).max(32)
+}
+
+struct Lane<'a> {
+    seed: &'a [u8; 32],
+    each: usize,
+    first: usize,
+    part: &'a mut [u8],
+}
+
+fn fill_lane(lane: Lane) {
+    if lane.each == 0 {
+        return;
     }
-    std::thread::scope(|scope| {
-        let mut running = Vec::with_capacity(lanes);
-        for (lane, part) in tables[..filled].chunks_mut(each * per_lane).enumerate() {
-            running.push(scope.spawn(move || {
-                let mut block = source_block(seed);
-                for (at, table) in part.chunks_exact_mut(each).enumerate() {
-                    fill_table(table, &mut block, (lane * per_lane + at) as u8);
-                }
-            }));
+    let mut block = source_block(lane.seed);
+    for (at, table) in lane.part.chunks_exact_mut(lane.each).enumerate() {
+        fill_table(table, &mut block, lane.first.wrapping_add(at) as u8);
+    }
+}
+
+fn bit_tables(count: usize, seed: &[u8; 32], rounds: usize, threads: usize) -> Option<Vec<u8>> {
+    let each = table_bytes(count);
+    let filled = each.checked_mul(rounds)?;
+    let mut tables = vec![0u8; filled.checked_add(4)?];
+    let lanes = if threads < 1 { 1 } else if threads > rounds { rounds } else { threads };
+    let per_lane = match rounds.checked_div(lanes) {
+        Some(whole) => whole.saturating_add(if rounds.checked_rem(lanes) == Some(0) { 0 } else { 1 }).max(1),
+        None => 1,
+    };
+    let whole = tables.get_mut(..filled)?;
+    if lanes < 2 || count < 4096 {
+        fill_lane(Lane { seed: seed, each: each, first: 0, part: whole });
+        return Some(tables);
+    }
+    let stride = each.saturating_mul(per_lane);
+    if stride == 0 {
+        return None;
+    }
+    let mut asked: Vec<Lane> = Vec::with_capacity(lanes);
+    for (lane, part) in whole.chunks_mut(stride).enumerate() {
+        asked.push(Lane { seed: seed, each: each, first: lane.wrapping_mul(per_lane), part: part });
+    }
+    for done in spread::each(asked, &fill_lane).iter() {
+        if done.is_none() {
+            return None;
         }
-        for lane in running {
-            lane.join().expect("a thread that hashes for the shuffle has stopped");
-        }
-    });
-    tables
+    }
+    Some(tables)
 }
 
 fn window(table: &[u8], position: usize) -> u32 {
     let at = position >> 3;
-    let word = (table[at] as u32) | ((table[at + 1] as u32) << 8) | ((table[at + 2] as u32) << 16);
-    word >> (position & 7)
+    match table.get(at..at.wrapping_add(3)) {
+        Some([low, middle, high]) => ((*low as u32) | ((*middle as u32) << 8) | ((*high as u32) << 16)) >> (position & 7),
+        _ => 0,
+    }
 }
 
 fn swap_run(low: &mut [u32], high: &mut [u32], table: &[u8], first: usize) {
     let (low_whole, low_rest) = low.as_chunks_mut::<16>();
     let (high_rest, high_whole) = high.as_rchunks_mut::<16>();
     let rest = high_rest.len();
-    let mut start = rest + high_whole.len() * 16;
+    let mut start = rest.wrapping_add(high_whole.len().wrapping_mul(16));
     for (a, b) in low_whole.iter_mut().zip(high_whole.iter_mut().rev()) {
-        start -= 16;
-        let bits = window(table, first + start);
+        start = start.wrapping_sub(16);
+        let bits = window(table, first.wrapping_add(start));
         let mut lane: usize = 0;
         while lane < 16 {
             let mask = 0u32.wrapping_sub((bits >> lane) & 1);
@@ -154,42 +178,68 @@ fn swap_run(low: &mut [u32], high: &mut [u32], table: &[u8], first: usize) {
             lane += 1;
         }
     }
-    let mut at: usize = 0;
-    while at < rest {
-        let position = first + at;
-        if (table[position >> 3] >> (position & 7)) & 1 == 1 {
-            std::mem::swap(&mut low_rest[rest - 1 - at], &mut high_rest[at]);
+    for (at, (x, y)) in low_rest.iter_mut().rev().zip(high_rest.iter_mut()).enumerate() {
+        let position = first.wrapping_add(at);
+        if let Some(byte) = table.get(position >> 3) {
+            if (*byte >> (position & 7)) & 1 == 1 {
+                std::mem::swap(x, y);
+            }
         }
-        at += 1;
     }
 }
 
-pub fn shuffle_list(list: &mut [u32], seed: &[u8; 32], rounds: u8, threads: usize) {
+pub fn shuffle_list(list: &mut [u32], seed: &[u8; 32], rounds: u8, threads: usize) -> bool {
     let count = list.len();
     if count < 2 {
-        return;
+        return true;
     }
-    let each = count.div_ceil(256) * 32;
-    let tables = bit_tables(count, seed, rounds as usize, threads);
+    let each = table_bytes(count);
+    let tables = match bit_tables(count, seed, rounds as usize, threads) {
+        Some(tables) => tables,
+        None => return false,
+    };
     let mut round = rounds as usize;
     while round > 0 {
         round -= 1;
-        let table = &tables[round * each..(round + 1) * each + 4];
+        let from = round.saturating_mul(each);
+        let table = match tables.get(from..from.saturating_add(each).saturating_add(4)) {
+            Some(table) => table,
+            None => return false,
+        };
         let pivot = pivot_of(seed, round as u8, count as u64) as usize;
-        let pairs = (pivot + 1) / 2;
-        {
-            let (low, rest) = list.split_at_mut(pairs);
-            let first = pivot + 1 - pairs;
-            let high = &mut rest[first - pairs..first];
-            swap_run(low, high, table, first);
-        }
-        let pairs = (count - pivot - 1) / 2;
-        {
-            let (_, upper) = list.split_at_mut(pivot + 1);
-            let (low, rest) = upper.split_at_mut(pairs);
-            let first = count - pairs;
-            let skipped = rest.len() - pairs;
-            swap_run(low, &mut rest[skipped..], table, first);
+        if !swap_around(list, table, pivot) {
+            return false;
         }
     }
+    true
+}
+
+fn swap_around(list: &mut [u32], table: &[u8], pivot: usize) -> bool {
+    let count = list.len();
+    let next = pivot.saturating_add(1);
+    let pairs = next / 2;
+    let first = next.saturating_sub(pairs);
+    match list.split_at_mut_checked(pairs) {
+        Some((low, rest)) => match rest.get_mut(first.saturating_sub(pairs)..first) {
+            Some(high) => swap_run(low, high, table, first),
+            None => return false,
+        },
+        None => return false,
+    }
+    let pairs = count.saturating_sub(next) / 2;
+    let first = count.saturating_sub(pairs);
+    match list.split_at_mut_checked(next) {
+        Some((_, upper)) => match upper.split_at_mut_checked(pairs) {
+            Some((low, rest)) => {
+                let skipped = rest.len().saturating_sub(pairs);
+                match rest.get_mut(skipped..) {
+                    Some(high) => swap_run(low, high, table, first),
+                    None => return false,
+                }
+            }
+            None => return false,
+        },
+        None => return false,
+    }
+    true
 }

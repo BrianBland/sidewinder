@@ -157,7 +157,7 @@ fn exchanges_match_python_built_expectations() {
     while index < EXCHANGES.len() {
         let (scope, wire, status, body, closes) = EXCHANGES[index];
         let mut connection = Connection::new();
-        connection.receive(&mut node, &policy(scope), NOW, wire);
+        connection.receive_for(&mut crate::Direct { handler: &mut node }, &policy(scope), NOW, wire);
         let mut out: Vec<u8> = Vec::new();
         drain(&mut connection, &mut out);
         let response = http::parse_response(out.as_slice(), &http::DEFAULT_LIMITS).unwrap().unwrap();
@@ -184,7 +184,7 @@ fn replay(scope: u8, chunk: usize) -> (Vec<u8>, Vec<u8>) {
         let (row_scope, wire, _, _, closes) = EXCHANGES[index];
         if row_scope == scope && !closes {
             let mut connection = Connection::new();
-            connection.receive(&mut separate_node, &policy(scope), NOW, wire);
+            connection.receive_for(&mut crate::Direct { handler: &mut separate_node }, &policy(scope), NOW, wire);
             drain(&mut connection, &mut expected);
             stream.extend_from_slice(wire);
         }
@@ -199,7 +199,7 @@ fn replay(scope: u8, chunk: usize) -> (Vec<u8>, Vec<u8>) {
         if end > stream.len() {
             end = stream.len();
         }
-        connection.receive(&mut pipelined_node, &policy(scope), NOW, &stream[position..end]);
+        connection.receive_for(&mut crate::Direct { handler: &mut pipelined_node }, &policy(scope), NOW, &stream[position..end]);
         let pending = connection.pending().len();
         if pending > 0 {
             let part = if pending > 3 { pending / 3 } else { pending };
@@ -248,9 +248,9 @@ fn nothing_is_processed_after_a_close() {
     let mut stream: Vec<u8> = Vec::new();
     stream.extend_from_slice(closing.as_slice());
     stream.extend_from_slice(following.as_slice());
-    connection.receive(&mut node, &policy(1), NOW, stream.as_slice());
+    connection.receive_for(&mut crate::Direct { handler: &mut node }, &policy(1), NOW, stream.as_slice());
     assert!(node.calls == 1);
-    connection.receive(&mut node, &policy(1), NOW, following.as_slice());
+    connection.receive_for(&mut crate::Direct { handler: &mut node }, &policy(1), NOW, following.as_slice());
     assert!(node.calls == 1);
     let mut out: Vec<u8> = Vec::new();
     drain(&mut connection, &mut out);
@@ -265,11 +265,11 @@ fn engine_scope_without_secret_needs_no_token_and_time_gates_tokens() {
     let (_, wire, _, body, _) = EXCHANGES[0];
     let open = Policy::engine(None, http::DEFAULT_LIMITS);
     let mut connection = Connection::new();
-    connection.receive(&mut node, &open, 0, wire);
+    connection.receive_for(&mut crate::Direct { handler: &mut node }, &open, 0, wire);
     let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
     assert!(response.status == 200 && response.body.of(connection.pending()) == body);
     let mut late = Connection::new();
-    late.receive(&mut node, &policy(1), NOW + 3600, wire);
+    late.receive_for(&mut crate::Direct { handler: &mut node }, &policy(1), NOW + 3600, wire);
     let denied = http::parse_response(late.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
     assert!(denied.status == 401);
     assert!(node.calls == 1);
@@ -281,7 +281,7 @@ fn oversized_bodies_are_refused_before_buffering() {
     let limits = http::Limits { max_head_bytes: 1024, max_headers: 16, max_body_bytes: 64 };
     let small = Policy::public(limits);
     let mut connection = Connection::new();
-    connection.receive(&mut node, &small, NOW, b"POST / HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
+    connection.receive_for(&mut crate::Direct { handler: &mut node }, &small, NOW, b"POST / HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
     let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
     assert!(response.status == 413);
     assert!(!response.keep_alive);
@@ -293,7 +293,7 @@ fn public_call(node: &mut Node, body: &[u8]) -> Vec<u8> {
     let headers: [(&[u8], &[u8]); 1] = [(b"Content-Type", b"application/json")];
     http::write_request(&mut wire, b"POST", b"/", b"127.0.0.1", &headers, body);
     let mut connection = Connection::new();
-    connection.receive(node, &policy(0), NOW, wire.as_slice());
+    connection.receive_for(&mut crate::Direct { handler: node }, &policy(0), NOW, wire.as_slice());
     let response = http::parse_response(connection.pending(), &http::DEFAULT_LIMITS).unwrap().unwrap();
     assert!(response.status == 200);
     let mut out: Vec<u8> = Vec::new();

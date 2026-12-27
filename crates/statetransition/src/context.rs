@@ -13,9 +13,12 @@ use crate::math;
 use crate::parts;
 use crate::refusal::Refusal;
 use crate::refusal::add;
+use crate::refusal::div;
 use crate::refusal::ensure;
+use crate::refusal::item;
 use crate::refusal::mul;
 use crate::refusal::refuse;
+use crate::refusal::rem;
 use crate::shuffle;
 
 pub struct Shuffling {
@@ -28,23 +31,33 @@ pub struct Shuffling {
 impl Shuffling {
     pub fn committee(&self, preset: &Preset, slot: u64, index: u64) -> Result<&[u32], Refusal> {
         ensure(index < self.committees_per_slot, "no such committee")?;
-        let count = self.committees_per_slot * preset.slots_per_epoch;
-        let at = (slot % preset.slots_per_epoch) * self.committees_per_slot + index;
+        let count = mul(self.committees_per_slot, preset.slots_per_epoch)?;
+        let at = add(mul(rem(slot, preset.slots_per_epoch)?, self.committees_per_slot)?, index)?;
         let total = self.list.len() as u64;
-        let start = (total * at / count) as usize;
-        let end = (total * (at + 1) / count) as usize;
-        Ok(&self.list[start..end])
+        let start = div(mul(total, at)?, count)? as usize;
+        let end = div(mul(total, add(at, 1)?)?, count)? as usize;
+        match self.list.get(start..end) {
+            Some(members) => Ok(members),
+            None => refuse("no such committee"),
+        }
     }
 }
 
 impl Shuffling {
     pub fn slot_members(&self, preset: &Preset, slot: u64) -> &[u32] {
-        let count = self.committees_per_slot * preset.slots_per_epoch;
-        let first = (slot % preset.slots_per_epoch) * self.committees_per_slot;
+        match self.slot_span(preset, slot) {
+            Ok((start, end)) => self.list.get(start..end).unwrap_or(&[]),
+            Err(_) => &[],
+        }
+    }
+
+    fn slot_span(&self, preset: &Preset, slot: u64) -> Result<(usize, usize), Refusal> {
+        let count = mul(self.committees_per_slot, preset.slots_per_epoch)?;
+        let first = mul(rem(slot, preset.slots_per_epoch)?, self.committees_per_slot)?;
         let total = self.list.len() as u64;
-        let start = (total * first / count) as usize;
-        let end = (total * (first + self.committees_per_slot) / count) as usize;
-        &self.list[start..end]
+        let start = div(mul(total, first)?, count)? as usize;
+        let end = div(mul(total, add(first, self.committees_per_slot)?)?, count)? as usize;
+        Ok((start, end))
     }
 }
 
@@ -97,7 +110,7 @@ pub fn active_indices(state: &BeaconState, epoch: u64) -> Vec<u32> {
     let count = state.validator_count();
     let lanes = parts::lanes(state.threads(), count, parts::LEAST_PER_LANE);
     parts::joined(parts::in_parts(count, lanes, |start: usize, end: usize| -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::with_capacity(end - start);
+        let mut out: Vec<u32> = Vec::with_capacity(end.saturating_sub(start));
         let mut index = start;
         while index < end {
             if access::is_active(state, index, epoch) {
@@ -145,8 +158,8 @@ impl Dice {
 }
 
 pub fn compute_proposer_index(preset: &Preset, state: &BeaconState, indices: &[u32], seed: &[u8; 32]) -> Result<u64, Refusal> {
-    ensure(!indices.is_empty(), "no active validators")?;
     let total = indices.len() as u64;
+    ensure(total > 0, "no active validators")?;
     let held = shuffle::pivots(total, seed, preset.shuffle_round_count as u8);
     let effective = state.effective_balances();
     let mut dice = Dice::new(seed);
@@ -156,8 +169,8 @@ pub fn compute_proposer_index(preset: &Preset, state: &BeaconState, indices: &[u
             Some(place) => place,
             None => return refuse("no shuffled index"),
         };
-        let candidate = indices[place as usize];
-        if dice.accepts(preset, effective[candidate as usize], at) {
+        let candidate = item(indices, place as usize)?;
+        if dice.accepts(preset, item(effective, candidate as usize)?, at) {
             return Ok(candidate as u64);
         }
         at = add(at, 1)?;
@@ -249,7 +262,7 @@ impl Context {
                 out.push(if value == 0 { 1 } else { value });
                 at += 8;
             }
-            block += 1;
+            block = block.wrapping_add(1);
         }
         Some(out)
     }
@@ -304,18 +317,16 @@ impl Context {
         self.refresh(state);
         let preset = self.config.preset;
         let seed = access::seed(&preset, state, epoch, &access::DOMAIN_BEACON_ATTESTER)?;
-        let mut at: usize = 0;
-        while at < self.shufflings.len() {
-            if self.shufflings[at].epoch == epoch && self.shufflings[at].seed == seed {
-                return Ok(self.shufflings[at].clone());
+        for held in self.shufflings.iter() {
+            if held.epoch == epoch && held.seed == seed {
+                return Ok(held.clone());
             }
-            at += 1;
         }
         let mut list = self.active(state, epoch).as_ref().clone();
-        let per_slot = (list.len() as u64) / preset.slots_per_epoch / preset.target_committee_size;
+        let per_slot = div(div(list.len() as u64, preset.slots_per_epoch)?, preset.target_committee_size)?;
         let capped = if per_slot > preset.max_committees_per_slot { preset.max_committees_per_slot } else { per_slot };
         let committees_per_slot = if capped < 1 { 1 } else { capped };
-        shuffle::shuffle_list(list.as_mut_slice(), &seed, preset.shuffle_round_count as u8, state.threads());
+        ensure(shuffle::shuffle_list(list.as_mut_slice(), &seed, preset.shuffle_round_count as u8, state.threads()), "the shuffle did not end")?;
         let made = Arc::new(Shuffling { epoch: epoch, seed: seed, list: list, committees_per_slot: committees_per_slot });
         if self.shufflings.len() >= 4 {
             self.shufflings.remove(0);
@@ -359,9 +370,11 @@ impl Context {
     pub fn proposer_index(&self, state: &BeaconState) -> Result<usize, Refusal> {
         let preset = self.config.preset;
         let lookahead = state.numbers(numbers::PROPOSER_LOOKAHEAD);
-        let at = (access::slot(state) % preset.slots_per_epoch) as usize;
-        ensure(at < lookahead.len(), "no proposer lookahead")?;
-        let index = lookahead[at];
+        let at = rem(access::slot(state), preset.slots_per_epoch)? as usize;
+        let index = match lookahead.get(at) {
+            Some(index) => *index,
+            None => return refuse("no proposer lookahead"),
+        };
         ensure(index < state.validator_count() as u64, "the proposer is not a validator")?;
         Ok(index as usize)
     }
@@ -374,18 +387,16 @@ impl Context {
             let all = indices.as_slice();
             let lanes = parts::lanes(state.threads(), all.len(), parts::LEAST_PER_LANE);
             let any = parts::in_parts(all.len(), lanes, |start: usize, end: usize| -> bool {
-                let mut at = start;
-                while at < end {
-                    if slashed[all[at] as usize] != 0 {
+                for index in all.get(start..end).unwrap_or(&[]).iter() {
+                    if slashed.get(*index as usize) != Some(&0) {
                         return true;
                     }
-                    at += 1;
                 }
                 false
             });
             if any.iter().any(|found| *found) {
                 let mut left = all.to_vec();
-                left.retain(|index| slashed[*index as usize] == 0);
+                left.retain(|index| slashed.get(*index as usize) == Some(&0));
                 indices = Arc::new(left);
             }
         }
@@ -398,10 +409,10 @@ impl Context {
         let preset = &preset;
         let seed = &seed;
         let made = parts::in_parts(per_epoch, lanes, |start: usize, end: usize| -> Result<Vec<u64>, Refusal> {
-            let mut out: Vec<u64> = Vec::with_capacity(end - start);
+            let mut out: Vec<u64> = Vec::with_capacity(end.saturating_sub(start));
             let mut at = start;
             while at < end {
-                let own = proposer_seed(seed, first + at as u64);
+                let own = proposer_seed(seed, add(first, at as u64)?);
                 out.push(compute_proposer_index(preset, state, indices, &own)?);
                 at += 1;
             }

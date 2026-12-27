@@ -2,10 +2,12 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "noise",
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/chacha20poly1305",
         "//crates/hmac",
+        "//crates/keyops",
         "//crates/multiaddr",
         "//crates/protobuf",
         "//crates/secp256k1",
@@ -18,4 +20,5 @@ rattle_test(
     name = "noise_test",
     size = "small",
     crate = ":noise",
+    proved = False,
 )

@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: &'static str,
+}
+
+pub fn refuse<T>(reason: &'static str) -> Result<T, Refusal> {
+    Err(Refusal { reason: reason })
+}
+
+pub fn ensure(holds: bool, reason: &'static str) -> Result<(), Refusal>
+    ensures { (it : _) → result ≡ Ok it → holds ≡ true }
+{
+    if holds { Ok(()) } else { Err(Refusal { reason: reason }) }
+}
+
+pub fn item<T: Copy>(list: &[T], index: usize) -> Result<T, Refusal>
+    ensures { (it : _) → result ≡ Ok it → index < length list.now }
+{
+    match list.get(index) {
+        Some(held) => Ok(*held),
+        None => Err(Refusal { reason: "an index outside its list" }),
+    }
+}
+
+pub fn span<T>(list: &[T], start: usize, end: usize) -> Result<&[T], Refusal> {
+    match list.get(start..end) {
+        Some(part) => Ok(part),
+        None => Err(Refusal { reason: "a part outside its list" }),
+    }
+}
+
+pub fn within(end: usize, len: usize) -> Result<(), Refusal>
+    ensures { (it : _) → result ≡ Ok it → end ≤ len }
+{
+    if end <= len { Ok(()) } else { Err(Refusal { reason: "a part outside its list" }) }
+}
+
+pub fn sum(left: usize, right: usize) -> Result<usize, Refusal>
+    ensures { (sum : _) → result ≡ Ok sum → sum ≡ left + right }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(Refusal { reason: "a part outside its list" }),
+    }
+}
+
+pub fn add(left: u64, right: u64) -> Result<u64, Refusal>
+    ensures { (sum : _) → result ≡ Ok sum → sum ≡ left + right }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(Refusal { reason: "a sum overflows" }),
+    }
+}
+
+pub fn sub(left: u64, right: u64) -> Result<u64, Refusal>
+    ensures { (rest : _) → result ≡ Ok rest → (right ≤ left) × (rest ≡ left - right) }
+{
+    match left.checked_sub(right) {
+        Some(rest) => Ok(rest),
+        None => Err(Refusal { reason: "a difference underflows" }),
+    }
+}
+
+pub fn mul(left: u64, right: u64) -> Result<u64, Refusal>
+    ensures { (product : _) → result ≡ Ok product → product ≡ left * right }
+{
+    match left.checked_mul(right) {
+        Some(product) => Ok(product),
+        None => Err(Refusal { reason: "a product overflows" }),
+    }
+}
+
+pub fn div(left: u64, right: u64) -> Result<u64, Refusal>
+    ensures { (it : _) → result ≡ Ok it → (0 < right) × (it ≡ left / right) }
+{
+    if right == 0 { Err(Refusal { reason: "a division by zero" }) } else { Ok(left / right) }
+}
+
+pub fn rem(left: u64, right: u64) -> Result<u64, Refusal>
+    ensures { (it : _) → result ≡ Ok it → (0 < right) × (it < right) }
+{
+    if right == 0 { Err(Refusal { reason: "a division by zero" }) } else { Ok(left % right) }
+}

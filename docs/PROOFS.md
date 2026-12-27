@@ -9,13 +9,26 @@ Two different claims, with two different toolchains. Do not merge them when quot
 - `sys` proves its wrappers over `std::os::linux` with two `.antt` files (`crates/sys/proofs`).
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
-## No panic: begun, for 18 crates
-A crate whose root says `#![never_panics]` has a proof that no input makes it panic: no index out of bounds, no sum that overflows, no `unwrap` that fails, whatever bytes, numbers or sequences of calls it is given. `tools/never_panics.txt` lists them, and the gate fails if a crate loses the mark or its proof: `beaconjson`, `forkchoice`, `hashtree`, `hex`, `http`, `identify`, `inflate`, `json`, `jsonrpc`, `keyed`, `multiaddr`, `multistream`, `protobuf`, `rlp`, `sha256`, `snappy`, `types`, `yamux`. The crates that read bytes from strangers come first; the rest of them follow.
+## No panic: 55 of 113 crates
+A crate whose root says `#![never_panics]` has a proof that no input makes it panic: no index out of bounds, no sum that overflows, no `unwrap` that fails, whatever bytes, numbers or sequences of calls it is given. `tools/never_panics.txt` lists them, and the gate fails if a crate loses the mark or its proof. The crates that read bytes from strangers come first, then those that run their contracts. So far:
+
+| | crates |
+|---|---|
+| formats | `rlp` `ssz` `types` `payload` `l1rpc` `chainspec` `hex` `json` `jsonrpc` `protobuf` `snappy` `inflate` `brotli` `zstd` `keyed` |
+| servers and connections | `http` `rpcconnection` `rpcserver` `jwt` `sys` |
+| hashes and ciphers | `keccak` `sha256` `ripemd160` `blake2f` `hmac` `aes` `aesgcm` `chacha20poly1305` `hashtree` `spread` |
+| peers of the execution layer | `ethwire` `rlpx` `discv4` `discv5` `enr` `keyops` |
+| peers of the consensus layer | `multiaddr` `multistream` `identify` `noise` `yamux` `gossipsub` `clnet` |
+| consensus client | `beacon` `beaconapi` `beaconjson` `beaconstate` `beaconstore` `statetransition` `forkchoice` |
+| contracts and their fees | `u256` `gas` `step` `l1fee` |
+| history on disk | `ledger` |
 
 What the mark does not say:
 - Memory. A process that runs out of it ends, so every length that comes from outside is limited in the code, and the fuzz targets have a limit of memory each.
 - That it ends. A few functions are `#[total]`, which includes it; the mark alone does not.
-- Functions that say themselves when they may panic. In these crates they are: `hashtree` with more than one thread, because the library's threads may refuse to start; `multiaddr`'s two ways to a peer id and `beaconjson`'s plan of the types at the start, which call crates without the mark; `keyed`'s adapter for the library's own map; and in `types`, what reads a field of a transaction through a span that does not lie in its bytes, which decoding never gives.
+- Calls into the curves (secp256k1, x25519, BLS12-381, KZG). Those crates have no such proof yet. The code around the calls has: every index and sum in it is proved under the one assumption that the calls themselves do not panic. In the network crates the assumption is a trait (`keyops::KeyOps`), and the few functions that call the real curves without it are one line long; in `beacon`, `beaconstate` and `statetransition` it is a condition that the functions on the way carry and that proves nothing else.
+- Functions that state exactly when they panic, such as "the slice is shorter than eight bytes" (`ledger::bytes`, some of `step`, `keccak`, `types`, `rlp`, `hashtree`). A caller with the mark has to prove that this is not so; a caller without it could still get it wrong.
+- What nothing from outside reaches: `beacon`'s maker of test data, `beaconjson`'s plan of the types at the start, `keyed`'s adapter for the library's own map.
 - The processor-specific versions, and code outside the crates (`tools/node`).
 
 A crate that never panics may still give up. The consensus client meets a state that should not exist by starting its chain again from its own folder, not by ending the process ([CONSENSUS_CLIENT.md](CONSENSUS_CLIENT.md)).

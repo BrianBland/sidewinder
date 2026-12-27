@@ -1,4 +1,4 @@
-use crate::kernel;
+use crate::kernel::calls as kernel;
 
 pub fn gettid() -> i32 {
     kernel::gettid() as i32

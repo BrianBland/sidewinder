@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "discv5",
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/aes",
@@ -9,6 +10,7 @@ rattle_library(
         "//crates/hex",
         "//crates/hmac",
         "//crates/keccak",
+        "//crates/keyops",
         "//crates/rlp",
         "//crates/secp256k1",
         "//crates/sha256",
@@ -19,4 +21,5 @@ rattle_test(
     name = "discv5_test",
     size = "medium",
     crate = ":discv5",
+    proved = False,
 )

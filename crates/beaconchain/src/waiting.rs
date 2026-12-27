@@ -1,16 +1,8 @@
 use std::collections::VecDeque;
 
-use keyed::HashSet;
+use keyed::lawful::HashSet;
 
-use crate::Root;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Until {
-    Block(Root),
-    Payload(Root),
-    Data(Root),
-    Slot(u64),
-}
+use crate::until::Until;
 
 struct Item<T> {
     until: Until,

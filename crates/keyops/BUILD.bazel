@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "keyops",
+    unproved_tests = ["tests"],
+    deps = ["@rattle//library/std", "//crates/secp256k1", "//crates/x25519"],
+)
+
+rattle_test(
+    name = "keyops_test",
+    size = "small",
+    crate = ":keyops",
+    proved = False,
+)

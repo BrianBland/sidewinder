@@ -24,7 +24,7 @@ impl<T> Journal<T> {
     }
 
     pub fn mark(&self) -> usize {
-        self.floor + self.held
+        self.floor.saturating_add(self.held)
     }
 
     pub fn push(&mut self, entry: T) {
@@ -37,7 +37,7 @@ impl<T> Journal<T> {
         }
         if let Some(last) = self.chunks.last_mut() {
             last.push(entry);
-            self.held += 1;
+            self.held = self.held.saturating_add(1);
         }
     }
 
@@ -46,7 +46,7 @@ impl<T> Journal<T> {
             let last = self.chunks.last_mut()?;
             match last.pop() {
                 Some(entry) => {
-                    self.held -= 1;
+                    self.held = self.held.saturating_sub(1);
                     if last.is_empty() {
                         self.chunks.pop();
                     }
@@ -65,19 +65,27 @@ impl<T> Journal<T> {
         if mark <= self.floor {
             return;
         }
-        let mut left = mark - self.floor;
-        let mut whole: usize = 0;
-        while whole < self.chunks.len() && self.chunks[whole].len() <= left {
-            left -= self.chunks[whole].len();
-            whole += 1;
-        }
-        self.chunks.drain(..whole);
-        if left > 0 {
-            if let Some(first) = self.chunks.first_mut() {
-                first.drain(..left);
+        let gone = mark.saturating_sub(self.floor);
+        let mut left = gone;
+        let mut kept: Vec<Vec<T>> = Vec::new();
+        for chunk in std::mem::take(&mut self.chunks) {
+            if !kept.is_empty() || left == 0 {
+                kept.push(chunk);
+            } else if chunk.len() <= left {
+                left = left.saturating_sub(chunk.len());
+            } else {
+                let mut rest: Vec<T> = Vec::with_capacity(CHUNK);
+                for (at, entry) in chunk.into_iter().enumerate() {
+                    if at >= left {
+                        rest.push(entry);
+                    }
+                }
+                left = 0;
+                kept.push(rest);
             }
         }
-        self.held -= mark - self.floor;
+        self.chunks = kept;
+        self.held = self.held.saturating_sub(gone);
         self.floor = mark;
         if self.chunks.is_empty() {
             self.chunks = Vec::new();

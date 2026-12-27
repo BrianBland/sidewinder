@@ -4,7 +4,6 @@ mod eth;
 mod ethereum;
 mod render;
 mod trace;
-pub mod ws;
 
 #[cfg(test)]
 mod tests;
@@ -26,22 +25,21 @@ mod trace_tests;
 mod vectors;
 #[cfg(test)]
 mod ws_tests;
-#[cfg(test)]
-mod ws_vectors;
 
 pub use connection::handle_http;
-pub use connection::Chunk;
-pub use connection::Connection;
-pub use connection::Cors;
-pub use connection::Desk;
+pub use rpcconnection::ws;
+pub use rpcconnection::Chunk;
+pub use rpcconnection::Connection;
+pub use rpcconnection::Cors;
+pub use rpcconnection::Desk;
 pub use connection::Direct;
-pub use connection::Policy;
-pub use connection::Step;
-pub use connection::Submitted;
-pub use connection::DEFAULT_MAX_RESPONSE_BYTES;
-pub use connection::DEFAULT_WS_OUTBOUND_BYTES;
-pub use connection::PUBLIC_LIMITS;
-pub use connection::UNSENT_LIMIT;
+pub use rpcconnection::Policy;
+pub use rpcconnection::Step;
+pub use rpcconnection::Submitted;
+pub use rpcconnection::DEFAULT_MAX_RESPONSE_BYTES;
+pub use rpcconnection::DEFAULT_WS_OUTBOUND_BYTES;
+pub use rpcconnection::PUBLIC_LIMITS;
+pub use rpcconnection::UNSENT_LIMIT;
 pub use dispatch::decode_body;
 pub use dispatch::decode_body_with_limit;
 pub use dispatch::decode_request;

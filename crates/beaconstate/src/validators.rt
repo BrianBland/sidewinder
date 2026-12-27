@@ -1,0 +1,584 @@
+#![dialect(Rust)]
+
+use bls12_381::g1::G1Affine;
+use hashtree::RootColumn;
+use hashtree::Shape;
+use keyed::lawful::HashMap;
+use sha256::PAIR_LANES;
+use sha256::sha256_64_many;
+
+use crate::bytes::key_at;
+use crate::bytes::root_at;
+use crate::bytes::u64_at;
+use crate::forms::VALIDATOR_BYTES;
+use crate::keys::KeyIndex;
+
+pub const FAR: u64 = u64::MAX;
+const FAR_MARK: u32 = u32::MAX;
+const WIDE_MARK: u32 = u32::MAX - 1;
+
+pub const ELIGIBILITY: usize = 0;
+pub const ACTIVATION: usize = 1;
+pub const EXIT: usize = 2;
+pub const WITHDRAWABLE: usize = 3;
+
+pub struct Validator {
+    pub pubkey: [u8; 48],
+    pub credentials: [u8; 32],
+    pub effective_balance: u64,
+    pub slashed: bool,
+    pub epochs: [u64; 4],
+}
+
+pub struct Validators {
+    pubkeys: Vec<[u8; 48]>,
+    credentials: Vec<[u8; 32]>,
+    effective: Vec<u64>,
+    slashed: Vec<u8>,
+    epochs: [Vec<u32>; 4],
+    wide: HashMap<u64, u64>,
+    roots: RootColumn,
+    stale: Vec<u32>,
+    marked: Vec<u8>,
+    index: Option<KeyIndex>,
+    points: Vec<G1Affine>,
+    point_of: Vec<u32>,
+}
+
+fn narrow(epoch: u64) -> u32 {
+    if epoch == FAR {
+        FAR_MARK
+    } else if epoch >= WIDE_MARK as u64 {
+        WIDE_MARK
+    } else {
+        epoch as u32
+    }
+}
+
+fn pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 64] {
+    let mut both = [0u8; 64];
+    both[..32].copy_from_slice(left);
+    both[32..].copy_from_slice(right);
+    both
+}
+
+fn number(value: u64) -> [u8; 32] {
+    let mut chunk = [0u8; 32];
+    chunk[..8].copy_from_slice(&value.to_le_bytes());
+    chunk
+}
+
+fn hashed(blocks: &[[u8; 64]], out: &mut Vec<[u8; 32]>) {
+    let empty = [0u8; 64];
+    for group in blocks.chunks(PAIR_LANES) {
+        let mut lanes: [&[u8; 64]; PAIR_LANES] = [&empty; PAIR_LANES];
+        for (lane, block) in lanes.iter_mut().zip(group.iter()) {
+            *lane = block;
+        }
+        let digests = sha256_64_many(lanes);
+        if let Some(found) = digests.get(..group.len()) {
+            out.extend_from_slice(found);
+        }
+    }
+}
+
+fn paired(level: &[[u8; 32]], blocks: &mut Vec<[u8; 64]>) {
+    for both in level.chunks_exact(2) {
+        if let (Some(left), Some(right)) = (both.first(), both.get(1)) {
+            blocks.push(pair(left, right));
+        }
+    }
+}
+
+fn roots_in(job: (&Validators, usize, usize)) -> Vec<[u8; 32]> {
+    let mut part: Vec<[u8; 32]> = Vec::with_capacity(job.2.saturating_sub(job.1));
+    job.0.range_roots(job.1, job.2, &mut part);
+    part
+}
+
+fn key_point(key: &[u8; 48]) -> Option<G1Affine>
+    panics_only_if { specs.Unmarked }
+{
+    beacon::signature::public_key(key)
+}
+
+fn points_in(job: (&[[u8; 48]], &[u32])) -> Vec<Option<G1Affine>>
+    panics_only_if { specs.Unmarked }
+{
+    let mut out: Vec<Option<G1Affine>> = Vec::with_capacity(job.1.len());
+    for index in job.1.iter() {
+        out.push(match job.0.get(*index as usize) {
+            Some(key) => key_point(key),
+            None => None,
+        });
+    }
+    out
+}
+
+fn wide_key(index: usize, column: usize) -> u64 {
+    (index as u64).wrapping_mul(4).wrapping_add(column as u64)
+}
+
+impl Validators {
+    pub fn new(shape: Shape) -> Validators {
+        Validators {
+            pubkeys: Vec::new(),
+            credentials: Vec::new(),
+            effective: Vec::new(),
+            slashed: Vec::new(),
+            epochs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            wide: HashMap::default(),
+            roots: RootColumn::new(shape, Vec::new()),
+            stale: Vec::new(),
+            marked: Vec::new(),
+            index: None,
+            points: Vec::new(),
+            point_of: Vec::new(),
+        }
+    }
+
+    pub fn decode(shape: Shape, bytes: &[u8], limit: u64, threads: usize) -> Option<Validators> {
+        let records = bytes.chunks_exact(VALIDATOR_BYTES);
+        if !records.remainder().is_empty() {
+            return None;
+        }
+        let count = records.len();
+        if count as u64 > limit || count >= WIDE_MARK as usize {
+            return None;
+        }
+        let mut held = Validators::new(shape);
+        held.pubkeys.reserve(count);
+        held.credentials.reserve(count);
+        held.effective.reserve(count);
+        held.slashed.reserve(count);
+        for (index, record) in records.enumerate() {
+            let slashed = *record.get(88)?;
+            if slashed > 1 {
+                return None;
+            }
+            held.pubkeys.push(key_at(record, 0));
+            held.credentials.push(root_at(record, 48));
+            held.effective.push(u64_at(record, 80));
+            held.slashed.push(slashed);
+            for (column, marks) in held.epochs.iter_mut().enumerate() {
+                let epoch = u64_at(record, column.wrapping_mul(8).wrapping_add(89));
+                let mark = narrow(epoch);
+                if mark == WIDE_MARK {
+                    held.wide.insert(wide_key(index, column), epoch);
+                }
+                marks.push(mark);
+            }
+        }
+        held.marked = vec![0u8; count];
+        let roots = held.all_roots(threads);
+        held.roots = RootColumn::new(shape, roots);
+        Some(held)
+    }
+
+    pub fn write_ssz(&self, out: &mut Vec<u8>) {
+        out.reserve(self.len().saturating_mul(VALIDATOR_BYTES));
+        let mut index: usize = 0;
+        while index < self.len() {
+            let held = self.get(index);
+            out.extend_from_slice(&held.pubkey);
+            out.extend_from_slice(&held.credentials);
+            out.extend_from_slice(&held.effective_balance.to_le_bytes());
+            out.push(held.slashed as u8);
+            for epoch in held.epochs.iter() {
+                out.extend_from_slice(&epoch.to_le_bytes());
+            }
+            index += 1;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.pubkeys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pubkeys.is_empty()
+    }
+
+    pub fn pubkeys(&self) -> &[[u8; 48]] {
+        self.pubkeys.as_slice()
+    }
+
+    pub fn credentials(&self) -> &[[u8; 32]] {
+        self.credentials.as_slice()
+    }
+
+    pub fn effective_balances(&self) -> &[u64] {
+        self.effective.as_slice()
+    }
+
+    pub fn slashed(&self) -> &[u8] {
+        self.slashed.as_slice()
+    }
+
+    pub fn epoch(&self, column: usize, index: usize) -> u64 {
+        let mark = match self.epochs.get(column).and_then(|marks| marks.get(index)) {
+            Some(mark) => *mark,
+            None => return FAR,
+        };
+        if mark < WIDE_MARK {
+            mark as u64
+        } else if mark == FAR_MARK {
+            FAR
+        } else {
+            match self.wide.get(&wide_key(index, column)) {
+                Some(epoch) => *epoch,
+                None => FAR,
+            }
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Validator {
+        match (self.pubkeys.get(index), self.credentials.get(index), self.effective.get(index), self.slashed.get(index)) {
+            (Some(pubkey), Some(credentials), Some(effective), Some(slashed)) => Validator {
+                pubkey: *pubkey,
+                credentials: *credentials,
+                effective_balance: *effective,
+                slashed: *slashed != 0,
+                epochs: [self.epoch(0, index), self.epoch(1, index), self.epoch(2, index), self.epoch(3, index)],
+            },
+            _ => Validator { pubkey: [0u8; 48], credentials: [0u8; 32], effective_balance: 0, slashed: false, epochs: [FAR; 4] },
+        }
+    }
+
+    fn touch(&mut self, index: usize) {
+        if let Some(mark) = self.marked.get_mut(index) {
+            if *mark == 0 {
+                *mark = 1;
+                self.stale.push(index as u32);
+            }
+        }
+    }
+
+    pub fn set_epoch(&mut self, column: usize, index: usize, epoch: u64) -> u64 {
+        let old = self.epoch(column, index);
+        let key = wide_key(index, column);
+        let held = match self.epochs.get_mut(column).and_then(|marks| marks.get_mut(index)) {
+            Some(held) => held,
+            None => return epoch,
+        };
+        if *held == WIDE_MARK {
+            self.wide.remove(&key);
+        }
+        let mark = narrow(epoch);
+        if mark == WIDE_MARK {
+            self.wide.insert(key, epoch);
+        }
+        *held = mark;
+        self.touch(index);
+        old
+    }
+
+    pub fn set_effective_balance(&mut self, index: usize, value: u64) -> u64 {
+        let old = match self.effective.get_mut(index) {
+            Some(held) => std::mem::replace(held, value),
+            None => return value,
+        };
+        self.touch(index);
+        old
+    }
+
+    pub fn set_slashed(&mut self, index: usize, value: bool) -> bool {
+        let old = match self.slashed.get_mut(index) {
+            Some(held) => std::mem::replace(held, value as u8),
+            None => return value,
+        };
+        self.touch(index);
+        old != 0
+    }
+
+    pub fn set_credentials(&mut self, index: usize, value: [u8; 32]) -> [u8; 32] {
+        let old = match self.credentials.get_mut(index) {
+            Some(held) => std::mem::replace(held, value),
+            None => return value,
+        };
+        self.touch(index);
+        old
+    }
+
+    pub fn swap_effective_balances(&mut self, values: Vec<u64>) -> Vec<u64> {
+        if values.len() != self.effective.len() {
+            return values;
+        }
+        let mut index: usize = 0;
+        while index < values.len() {
+            if values.get(index) != self.effective.get(index) {
+                self.touch(index);
+            }
+            index += 1;
+        }
+        std::mem::replace(&mut self.effective, values)
+    }
+
+    pub fn push(&mut self, validator: &Validator) -> bool {
+        let index = self.len();
+        if index.saturating_add(1) >= WIDE_MARK as usize {
+            return false;
+        }
+        self.pubkeys.push(validator.pubkey);
+        self.credentials.push(validator.credentials);
+        self.effective.push(validator.effective_balance);
+        self.slashed.push(validator.slashed as u8);
+        let mut column: usize = 0;
+        while column < 4 {
+            let mark = narrow(validator.epochs[column]);
+            if mark == WIDE_MARK {
+                self.wide.insert(wide_key(index, column), validator.epochs[column]);
+            }
+            self.epochs[column].push(mark);
+            column += 1;
+        }
+        self.marked.push(0);
+        self.roots.push([0u8; 32]);
+        self.touch(index);
+        if !self.point_of.is_empty() {
+            self.point_of.push(0);
+        }
+        if let Some(found) = self.index.as_mut() {
+            found.added(self.pubkeys.as_slice());
+        }
+        true
+    }
+
+    pub fn pop(&mut self) {
+        let len = self.len();
+        if len == 0 {
+            return;
+        }
+        let index = len - 1;
+        let mut column: usize = 0;
+        while column < 4 {
+            if let Some(marks) = self.epochs.get_mut(column) {
+                if marks.get(index) == Some(&WIDE_MARK) {
+                    self.wide.remove(&wide_key(index, column));
+                }
+                marks.truncate(index);
+            }
+            column += 1;
+        }
+        self.pubkeys.truncate(index);
+        self.credentials.truncate(index);
+        self.effective.truncate(index);
+        self.slashed.truncate(index);
+        self.marked.truncate(index);
+        self.roots.truncate(index);
+        if self.point_of.len() > index {
+            self.point_of.truncate(index);
+        }
+    }
+
+    pub fn find(&mut self, key: &[u8; 48]) -> Option<usize> {
+        if self.index.is_none() {
+            self.index = Some(KeyIndex::new(self.pubkeys.as_slice()));
+        }
+        match self.index.as_ref() {
+            Some(found) => found.find(self.pubkeys.as_slice(), key),
+            None => None,
+        }
+    }
+
+    fn ready_points(&mut self) {
+        if self.point_of.len() != self.len() {
+            self.point_of = vec![0u32; self.len()];
+            self.points.clear();
+        }
+    }
+
+    pub fn point(&mut self, index: usize) -> Option<G1Affine>
+        panics_only_if { specs.Unmarked }
+    {
+        if index >= self.len() {
+            return None;
+        }
+        self.ready_points();
+        let held = *self.point_of.get(index)?;
+        if held == u32::MAX {
+            return None;
+        }
+        if held != 0 {
+            return self.points.get(held.wrapping_sub(1) as usize).copied();
+        }
+        let found = key_point(self.pubkeys.get(index)?);
+        self.keep_point(index, found);
+        found
+    }
+
+    fn keep_point(&mut self, index: usize, found: Option<G1Affine>) {
+        let name = match found {
+            Some(point) => {
+                self.points.push(point);
+                self.points.len() as u32
+            }
+            None => u32::MAX,
+        };
+        if let Some(held) = self.point_of.get_mut(index) {
+            *held = name;
+        }
+    }
+
+    pub fn held_point(&self, index: usize) -> Option<G1Affine> {
+        let held = *self.point_of.get(index)?;
+        if held == 0 || held == u32::MAX { None } else { self.points.get(held.wrapping_sub(1) as usize).copied() }
+    }
+
+    pub fn warm_points(&mut self, wanted: &[u32], threads: usize)
+        panics_only_if { specs.Unmarked }
+    {
+        self.ready_points();
+        let mut missing: Vec<u32> = Vec::with_capacity(wanted.len());
+        for index in wanted.iter() {
+            if self.point_of.get(*index as usize) == Some(&0) {
+                missing.push(*index);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let share = match missing.len().checked_div(threads) {
+            Some(share) => share.saturating_add(1),
+            None => missing.len(),
+        };
+        let pubkeys = self.pubkeys.as_slice();
+        let mut found: Vec<Option<G1Affine>> = Vec::with_capacity(missing.len());
+        if threads <= 1 || missing.len() < 2 {
+            found = points_in((pubkeys, missing.as_slice()));
+        } else {
+            let mut asked: Vec<(&[[u8; 48]], &[u32])> = Vec::new();
+            for part in missing.chunks(share) {
+                asked.push((pubkeys, part));
+            }
+            for part in spread::all(asked, &points_in).iter() {
+                found.extend_from_slice(part.as_slice());
+            }
+        }
+        for (index, point) in missing.iter().zip(found.iter()) {
+            if self.point_of.get(*index as usize) == Some(&0) {
+                self.keep_point(*index as usize, *point);
+            }
+        }
+    }
+
+    fn roots_of(&self, picks: &[u32], out: &mut Vec<[u8; 32]>) {
+        let count = picks.len();
+        let mut blocks: Vec<[u8; 64]> = Vec::with_capacity(count.saturating_mul(4));
+        for pick in picks.iter() {
+            let mut block = [0u8; 64];
+            if let Some(key) = self.pubkeys.get(*pick as usize) {
+                block[..48].copy_from_slice(key);
+            }
+            blocks.push(block);
+        }
+        let mut keys: Vec<[u8; 32]> = Vec::with_capacity(count);
+        hashed(blocks.as_slice(), &mut keys);
+        blocks.clear();
+        let nothing = [0u8; 32];
+        for (key, pick) in keys.iter().zip(picks.iter()) {
+            let index = *pick as usize;
+            let credentials = match self.credentials.get(index) {
+                Some(credentials) => credentials,
+                None => &nothing,
+            };
+            let effective = match self.effective.get(index) {
+                Some(effective) => *effective,
+                None => 0,
+            };
+            let slashed = match self.slashed.get(index) {
+                Some(slashed) => *slashed,
+                None => 0,
+            };
+            blocks.push(pair(key, credentials));
+            blocks.push(pair(&number(effective), &number(slashed as u64)));
+            blocks.push(pair(&number(self.epoch(0, index)), &number(self.epoch(1, index))));
+            blocks.push(pair(&number(self.epoch(2, index)), &number(self.epoch(3, index))));
+        }
+        let mut level: Vec<[u8; 32]> = Vec::with_capacity(count.saturating_mul(4));
+        hashed(blocks.as_slice(), &mut level);
+        blocks.clear();
+        paired(level.as_slice(), &mut blocks);
+        level.clear();
+        hashed(blocks.as_slice(), &mut level);
+        blocks.clear();
+        paired(level.as_slice(), &mut blocks);
+        hashed(blocks.as_slice(), out);
+    }
+
+    fn range_roots(&self, start: usize, end: usize, out: &mut Vec<[u8; 32]>) {
+        let step: usize = 1024;
+        let mut picks: Vec<u32> = Vec::with_capacity(step);
+        let mut from = start;
+        while from < end {
+            let to = from.saturating_add(step).min(end);
+            picks.clear();
+            let mut index = from;
+            while index < to {
+                picks.push(index as u32);
+                index += 1;
+            }
+            self.roots_of(picks.as_slice(), out);
+            from = to;
+        }
+    }
+
+    fn all_roots(&self, threads: usize) -> Vec<[u8; 32]> {
+        let count = self.len();
+        let mut roots: Vec<[u8; 32]> = Vec::with_capacity(count);
+        if threads <= 1 || count < 16384 {
+            self.range_roots(0, count, &mut roots);
+            return roots;
+        }
+        let share = match count.checked_div(threads) {
+            Some(share) => share.saturating_add(1),
+            None => count,
+        };
+        let mut asked: Vec<(&Validators, usize, usize)> = Vec::new();
+        let mut start: usize = 0;
+        while start < count {
+            let end = start.saturating_add(share).min(count);
+            asked.push((self, start, end));
+            start = end;
+        }
+        for part in spread::all(asked, &roots_in).iter() {
+            roots.extend_from_slice(part.as_slice());
+        }
+        roots
+    }
+
+    pub fn settle(&mut self) {
+        if self.stale.is_empty() {
+            return;
+        }
+        let len = self.len();
+        let mut picks: Vec<u32> = Vec::with_capacity(self.stale.len());
+        for stale in self.stale.iter() {
+            let index = *stale as usize;
+            if index < len {
+                if let Some(mark) = self.marked.get_mut(index) {
+                    if *mark != 0 {
+                        *mark = 0;
+                        picks.push(*stale);
+                    }
+                }
+            }
+        }
+        self.stale.clear();
+        let mut fresh: Vec<[u8; 32]> = Vec::with_capacity(picks.len());
+        self.roots_of(picks.as_slice(), &mut fresh);
+        for (pick, root) in picks.iter().zip(fresh.iter()) {
+            self.roots.set(*pick as usize, *root);
+        }
+    }
+
+    pub fn root(&mut self, threads: usize) -> [u8; 32] {
+        self.settle();
+        self.roots.list_root(threads)
+    }
+
+    pub fn record_root(&mut self, index: usize) -> Option<[u8; 32]> {
+        self.settle();
+        self.roots.get(index)
+    }
+}

@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.aesgcm.crate.given use ghash-impl-Ghash-update_padded-given, impl-Aes128Gcm-apply_keystream-given
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌≡◌, ◌≤◌
+
+abbrev pub ghash-impl-Ghash-update_padded {𝓁} : ghash-impl-Ghash-update_padded-given {𝓁, _}
+ghash-impl-Ghash-update_padded = record {
+  loop-total = λ now. now.at ≤ now.total;
+  loop-index = λ now. ⊤;
+}
+
+abbrev pub impl-Aes128Gcm-apply_keystream {𝓁} : impl-Aes128Gcm-apply_keystream-given {𝓁, _}
+impl-Aes128Gcm-apply_keystream = record {
+  loop-total = λ now. (now.at ≤ now.total) × (now.total ≡ length now.data.old);
+  loop-lane = λ now. ⊤;
+  loop-index = λ now. ⊤;
+  loop-index-2 = λ now. (now.at + 64 ≤ now.total) × (now.total ≡ length now.data.old);
+  loop-at = λ now. (now.at ≤ now.total) × (now.total ≡ length now.data.old);
+  loop-index-3 = λ now. (now.at + now.take ≤ now.total) × (now.total ≡ length now.data.old) × (now.take ≤ 16);
+}

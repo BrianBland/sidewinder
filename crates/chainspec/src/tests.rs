@@ -732,6 +732,11 @@ fn milestones_start_at_the_genesis_block_and_belong_to_their_chain() {
 }
 
 #[test]
+fn every_milestone_hash_is_written_as_64_hex_digits() {
+    assert!(crate::milestones::faults() == 0);
+}
+
+#[test]
 fn ethereum_networks_change_forks_and_blobs_at_their_times() {
     use crate::EthereumConfig;
     use crate::EthereumFork;

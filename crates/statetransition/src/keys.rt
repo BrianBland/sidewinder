@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+use beacon::signature;
+use bls12_381::g1;
+use bls12_381::g1::G1Affine;
+use bls12_381::g1::G1Projective;
+use bls12_381::g2;
+use bls12_381::g2::G2Affine;
+use bls12_381::g2::G2Projective;
+use bls12_381::pairing;
+
+pub fn g1_is_infinity(point: &G1Projective) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_is_infinity(point)
+}
+
+pub fn g1_from_affine(point: &G1Affine) -> G1Projective
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_from_affine(point)
+}
+
+pub fn g1_to_affine(point: &G1Projective) -> G1Affine
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_to_affine(point)
+}
+
+pub fn g1_affine_neg(point: &G1Affine) -> G1Affine
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_affine_neg(point)
+}
+
+pub fn g1_add(left: &G1Projective, right: &G1Projective) -> G1Projective
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_add(left, right)
+}
+
+pub fn g1_add_affine(left: &G1Projective, right: &G1Affine) -> G1Projective
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_add_affine(left, right)
+}
+
+pub fn g1_mul_u64(point: &G1Projective, scalar: u64) -> G1Projective
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_mul_u64(point, scalar)
+}
+
+pub fn g1_affine_to_compressed(point: &G1Affine) -> [u8; 48]
+    panics_only_if { specs.Unmarked }
+{
+    g1::g1_affine_to_compressed(point)
+}
+
+pub fn g2_is_infinity(point: &G2Projective) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_is_infinity(point)
+}
+
+pub fn g2_from_affine(point: &G2Affine) -> G2Projective
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_from_affine(point)
+}
+
+pub fn g2_to_affine(point: &G2Projective) -> G2Affine
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_to_affine(point)
+}
+
+pub fn g2_add(left: &G2Projective, right: &G2Projective) -> G2Projective
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_add(left, right)
+}
+
+pub fn g2_mul_u64(point: &G2Projective, scalar: u64) -> G2Projective
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_mul_u64(point, scalar)
+}
+
+pub fn g2_affine_in_subgroup(point: &G2Affine) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_affine_in_subgroup(point)
+}
+
+pub fn g2_affine_from_compressed(bytes: &[u8; 96]) -> Option<G2Affine>
+    panics_only_if { specs.Unmarked }
+{
+    g2::g2_affine_from_compressed(bytes)
+}
+
+pub fn pairing_product_is_one(g1_points: &[G1Affine], g2_points: &[G2Affine]) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    pairing::pairing_product_is_one(g1_points, g2_points)
+}
+
+pub fn hash_to_curve(message: &[u8]) -> G2Affine
+    panics_only_if { specs.Unmarked }
+{
+    signature::hash_to_curve(message)
+}
+
+pub fn public_key(bytes: &[u8]) -> Option<G1Affine>
+    panics_only_if { specs.Unmarked }
+{
+    signature::public_key(bytes)
+}
+
+pub fn aggregate_holds(keys: &[G1Affine], message: &[u8], signed: &[u8; 96]) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    signature::aggregate_holds(keys, message, signed)
+}

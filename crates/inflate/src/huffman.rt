@@ -70,12 +70,15 @@ pub fn build(lengths: &[u8], root: u32, table: &mut [u32]) -> Result<(), Error>
     while symbol < symbol_count {
         let length = lengths[symbol] as usize;
         if length != 0 {
-            if let Some(offset) = offsets.get_mut(length) {
-                if let Some(slot) = sorted.get_mut(*offset as usize) {
-                    *slot = symbol as u16;
-                }
-                *offset = offset.wrapping_add(1);
+            let offset = match offsets.get_mut(length) {
+                Some(offset) => offset,
+                None => return Err(Error::InvalidCodeLengths),
+            };
+            match sorted.get_mut(*offset as usize) {
+                Some(slot) => *slot = symbol as u16,
+                None => return Err(Error::InvalidCodeLengths),
             }
+            *offset = offset.wrapping_add(1);
         }
         symbol += 1;
     }
@@ -134,8 +137,9 @@ pub fn build(lengths: &[u8], root: u32, table: &mut [u32]) -> Result<(), Error>
                     Some(fresh) => fresh.fill(0),
                     None => return Err(Error::InvalidCodeLengths),
                 }
-                if let Some(slot) = table.get_mut(prefix as usize) {
-                    *slot = SUBTABLE_FLAG | ((next_free as u32) << 8) | width;
+                match table.get_mut(prefix as usize) {
+                    Some(slot) => *slot = SUBTABLE_FLAG | ((next_free as u32) << 8) | width,
+                    None => return Err(Error::InvalidCodeLengths),
                 }
                 current_prefix = prefix;
                 current_offset = next_free;
@@ -144,15 +148,18 @@ pub fn build(lengths: &[u8], root: u32, table: &mut [u32]) -> Result<(), Error>
             }
             let step = 1usize.wrapping_shl(length - root);
             let mut at = (reversed >> root) as usize;
-            if let Some(part) = table.get_mut(current_offset..current_offset.saturating_add(current_size)) {
-                while at < part.len() {
-                    part[at] = ((symbol as u32) << 8) | (length - root);
-                    at = at.saturating_add(step);
-                }
+            let part = match table.get_mut(current_offset..current_offset.saturating_add(current_size)) {
+                Some(part) => part,
+                None => return Err(Error::InvalidCodeLengths),
+            };
+            while at < part.len() {
+                part[at] = ((symbol as u32) << 8) | (length - root);
+                at = at.saturating_add(step);
             }
         }
-        if let Some(count) = counts.get_mut(length as usize) {
-            *count = count.wrapping_sub(1);
+        match counts.get_mut(length as usize) {
+            Some(count) => *count = count.wrapping_sub(1),
+            None => return Err(Error::InvalidCodeLengths),
         }
         code = code.wrapping_add(1);
         placed += 1;

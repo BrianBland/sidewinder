@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+use crate::dictionary::DICTIONARY_LONG_WORDS;
+use crate::dictionary::DICTIONARY_SHORT_WORDS;
+use crate::tables::DICTIONARY_LONG_WORDS_START;
+use crate::tables::DICTIONARY_LONG_WORD_LENGTH;
+use crate::tables::DICTIONARY_OFFSETS;
+use crate::tables::PREFIX_SUFFIX;
+use crate::tables::PREFIX_SUFFIX_OFFSETS;
+use crate::tables::TRANSFORMS;
+use crate::tables::TRANSFORM_OMIT_FIRST_1;
+use crate::tables::TRANSFORM_OMIT_FIRST_9;
+use crate::tables::TRANSFORM_OMIT_LAST_9;
+use crate::tables::TRANSFORM_UPPERCASE_ALL;
+use crate::tables::TRANSFORM_UPPERCASE_FIRST;
+
+pub const MAX_TRANSFORMED_LENGTH: usize = 64;
+
+fn append(text: &[u8], out: &mut [u8; MAX_TRANSFORMED_LENGTH], start: usize) -> Option<usize> {
+    let end = start.checked_add(text.len())?;
+    out.get_mut(start..end)?.copy_from_slice(text);
+    Some(end)
+}
+
+fn append_affix(affix: usize, out: &mut [u8; MAX_TRANSFORMED_LENGTH], start: usize) -> Option<usize> {
+    let offset = *PREFIX_SUFFIX_OFFSETS.get(affix)? as usize;
+    let text = PREFIX_SUFFIX.get(offset..)?;
+    let length = *text.first()? as usize;
+    append(text.get(1..)?.get(..length)?, out, start)
+}
+
+fn flip(out: &mut [u8; MAX_TRANSFORMED_LENGTH], at: usize, bits: u8) {
+    if let Some(byte) = out.get_mut(at) {
+        *byte ^= bits;
+    }
+}
+
+fn uppercase(out: &mut [u8; MAX_TRANSFORMED_LENGTH], at: usize, end: usize) -> usize {
+    let first = match out.get(at) {
+        Some(first) => *first,
+        None => return 1,
+    };
+    if first < 0xC0 {
+        if first >= 97 && first <= 122 {
+            flip(out, at, 32);
+        }
+        return 1;
+    }
+    if first < 0xE0 {
+        if at + 1 < end {
+            flip(out, at + 1, 32);
+        }
+        return 2;
+    }
+    if at + 2 < end {
+        flip(out, at + 2, 5);
+    }
+    3
+}
+
+pub fn transformed_word(
+    length: usize,
+    index: usize,
+    transform: usize,
+    out: &mut [u8; MAX_TRANSFORMED_LENGTH],
+) -> Option<&[u8]> {
+    let (prefix, kind, suffix) = match TRANSFORMS.get(transform.checked_mul(3)?..)? {
+        [prefix, kind, suffix, ..] => (*prefix as usize, *kind, *suffix as usize),
+        _ => return None,
+    };
+    let mut source = (*DICTIONARY_OFFSETS.get(length)? as usize).checked_add(index.checked_mul(length)?)?;
+    let mut kept = length;
+    if kind <= TRANSFORM_OMIT_LAST_9 {
+        let omitted = kind as usize;
+        kept = if omitted < kept { kept - omitted } else { 0 };
+    } else if kind >= TRANSFORM_OMIT_FIRST_1 && kind <= TRANSFORM_OMIT_FIRST_9 {
+        let omitted = ((kind - TRANSFORM_OMIT_FIRST_1) as usize) + 1;
+        if omitted < kept {
+            source = source.checked_add(omitted)?;
+            kept -= omitted;
+        } else {
+            kept = 0;
+        }
+    }
+    let word = if length < DICTIONARY_LONG_WORD_LENGTH {
+        DICTIONARY_SHORT_WORDS.get(source..)?.get(..kept)?
+    } else {
+        DICTIONARY_LONG_WORDS.get(source.checked_sub(DICTIONARY_LONG_WORDS_START)?..)?.get(..kept)?
+    };
+    let word_start = append_affix(prefix, out, 0)?;
+    let word_end = append(word, out, word_start)?;
+    if kind == TRANSFORM_UPPERCASE_FIRST {
+        if kept > 0 {
+            uppercase(out, word_start, word_end);
+        }
+    } else if kind == TRANSFORM_UPPERCASE_ALL {
+        let mut at = word_start;
+        while at < word_end {
+            at = at.saturating_add(uppercase(out, at, word_end));
+        }
+    }
+    let end = append_affix(suffix, out, word_end)?;
+    out.get(..end)
+}

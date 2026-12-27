@@ -35,23 +35,26 @@ impl Table {
     }
 
     pub fn memory(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<Key>()
+        self.slots.len().saturating_mul(std::mem::size_of::<Key>())
     }
 
     fn home(&self, tag: u64) -> usize {
         let mut hasher = self.seed.build_hasher();
         hasher.write_u64(tag);
-        hasher.finish() as usize & (self.slots.len() - 1)
+        hasher.finish() as usize & self.slots.len().wrapping_sub(1)
     }
 
     fn place(&mut self, key: Key) {
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.len().wrapping_sub(1);
         let mut at = self.home(key.tag);
-        while self.slots[at].row != FREE {
-            at = (at + 1) & mask;
+        while let Some(slot) = self.slots.get_mut(at) {
+            if slot.row == FREE {
+                *slot = key;
+                self.count = self.count.saturating_add(1);
+                return;
+            }
+            at = at.wrapping_add(1) & mask;
         }
-        self.slots[at] = key;
-        self.count += 1;
     }
 
     fn rebuild(&mut self, len: usize, rows: u32) {
@@ -65,8 +68,8 @@ impl Table {
     }
 
     pub fn insert(&mut self, key: Key) {
-        if (self.count + 1) * 4 > self.slots.len() * 3 {
-            self.rebuild(self.slots.len() * 2, FREE);
+        if self.count.saturating_add(1).saturating_mul(4) > self.slots.len().saturating_mul(3) {
+            self.rebuild(self.slots.len().saturating_mul(2), FREE);
         }
         self.place(key);
     }
@@ -77,13 +80,16 @@ impl Table {
 
     pub fn find(&self, tag: u64) -> Vec<Key> {
         let mut found = Vec::new();
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.len().wrapping_sub(1);
         let mut at = self.home(tag);
-        while self.slots[at].row != FREE {
-            if self.slots[at].tag == tag {
-                found.push(self.slots[at]);
+        while let Some(slot) = self.slots.get(at) {
+            if slot.row == FREE {
+                break;
             }
-            at = (at + 1) & mask;
+            if slot.tag == tag {
+                found.push(*slot);
+            }
+            at = at.wrapping_add(1) & mask;
         }
         found
     }

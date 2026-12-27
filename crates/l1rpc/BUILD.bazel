@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "l1rpc",
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/chainspec",
@@ -18,4 +19,5 @@ rattle_test(
     name = "l1rpc_test",
     size = "small",
     crate = ":l1rpc",
+    proved = False,
 )

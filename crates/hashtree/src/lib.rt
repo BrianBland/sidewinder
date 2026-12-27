@@ -3,7 +3,6 @@
 
 mod column;
 mod part;
-mod spread;
 mod tree;
 
 pub use column::ByteColumn;

@@ -1,14 +1,13 @@
 #![dialect(Rust)]
 
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use ledger::Error;
 
 use crate::entry::Kind;
+use crate::entry::MOST_BYTES;
 use crate::entry::Mark;
 use crate::entry::key_of;
 use crate::segment::Segment;
-
-const MOST_BYTES: usize = 1 << 28;
 
 pub struct Settings<'a> {
     pub prefix: &'a [u8],

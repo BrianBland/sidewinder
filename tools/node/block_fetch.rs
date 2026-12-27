@@ -172,7 +172,7 @@ impl BlockFetch {
     fn put(&mut self, peer: u64, kind: Kind, blocks: Vec<usize>, now: u64) -> Ask {
         let id = self.next_id;
         self.next_id += 1;
-        let hashes: Vec<B256> = blocks.iter().map(|at| self.parts[at - self.given].hash).collect();
+        let hashes: Vec<B256> = blocks.iter().filter_map(|at| self.parts.get(at.checked_sub(self.given)?)).map(|part| part.hash).collect();
         let mut data = Vec::new();
         let code = match kind {
             Kind::Headers => {
@@ -194,8 +194,7 @@ impl BlockFetch {
 
     fn missing(&mut self, peer: u64, kind: Kind, most: usize) -> Vec<usize> {
         let mut out = Vec::new();
-        for at in 0..self.parts.len().min(BLOCKS_AHEAD) {
-            let part = &self.parts[at];
+        for (at, part) in self.parts.iter().enumerate().take(BLOCKS_AHEAD) {
             let wants = match kind {
                 Kind::Bodies => part.body.is_none() && !part.body_asked,
                 _ => part.list_hash.is_some() && part.list.is_none() && !part.list_asked,
@@ -208,7 +207,7 @@ impl BlockFetch {
             }
         }
         for at in out.iter() {
-            let part = &mut self.parts[at - self.given];
+            let Some(part) = at.checked_sub(self.given).and_then(|at| self.parts.get_mut(at)) else { continue };
             match kind {
                 Kind::Bodies => part.body_asked = true,
                 _ => part.list_asked = true,
@@ -225,7 +224,7 @@ impl BlockFetch {
         }
         self.turn = (self.turn + 1) % peers.len();
         for step in 0..peers.len() {
-            let peer = peers[(self.turn + step) % peers.len()];
+            let Some(peer) = peers.get((self.turn + step) % peers.len()).copied() else { continue };
             let mut room = ASKS_EACH.saturating_sub(self.asked.values().filter(|asked| asked.peer == peer.id).count());
             if !self.linked {
                 let target = self.next;

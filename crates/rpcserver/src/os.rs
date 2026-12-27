@@ -25,7 +25,10 @@ pub fn poll(entries: &mut [u64], timeout_millis: i32) -> Result<usize, Errno> {
         Ok(ready) => {
             let mut j = 0;
             while j < entries.len() {
-                entries[j] = u64::from_le_bytes(encoded[j]);
+                match encoded.get(j) {
+                    Some(bytes) => entries[j] = u64::from_le_bytes(*bytes),
+                    None => {}
+                }
                 j += 1;
             }
             Ok(ready)

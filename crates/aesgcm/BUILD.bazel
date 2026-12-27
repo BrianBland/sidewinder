@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "aesgcm",
+    unproved_tests = ["tests", "vectors"],
     deps = ["@rattle//library/std", "//crates/aes"],
 )
 
@@ -9,4 +10,5 @@ rattle_test(
     name = "aesgcm_test",
     size = "small",
     crate = ":aesgcm",
+    proved = False,
 )

@@ -1,6 +1,6 @@
+pub use crate::id::{MessageId, MAX_MESSAGE_ID_BYTES};
 use protobuf::{put_bool_field, put_bytes_field, put_message_header, put_uint_field, put_varint, Reader, Span, WIRE_BYTES, WIRE_VARINT};
 
-pub const MAX_MESSAGE_ID_BYTES: usize = 32;
 pub const MAX_SUBSCRIPTIONS_PER_RPC: usize = 1024;
 pub const MAX_MESSAGES_PER_RPC: usize = 1024;
 pub const MAX_CONTROL_IDS_PER_RPC: usize = 5000;
@@ -9,38 +9,6 @@ pub const MAX_CONTROL_ENTRIES_PER_RPC: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpcError {
     Malformed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MessageId {
-    length: u8,
-    bytes: [u8; MAX_MESSAGE_ID_BYTES],
-}
-
-impl MessageId {
-    pub fn new(bytes: &[u8]) -> Option<MessageId> {
-        if bytes.is_empty() || bytes.len() > MAX_MESSAGE_ID_BYTES {
-            return None;
-        }
-        let mut stored = [0u8; MAX_MESSAGE_ID_BYTES];
-        for index in 0..bytes.len() {
-            stored[index] = bytes[index];
-        }
-        Some(MessageId { length: bytes.len() as u8, bytes: stored })
-    }
-
-    pub fn truncated(bytes: &[u8]) -> MessageId {
-        let length = if bytes.len() < MAX_MESSAGE_ID_BYTES { bytes.len() } else { MAX_MESSAGE_ID_BYTES };
-        let mut stored = [0u8; MAX_MESSAGE_ID_BYTES];
-        for index in 0..length {
-            stored[index] = bytes[index];
-        }
-        MessageId { length: length as u8, bytes: stored }
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[0..self.length as usize]
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,10 +127,10 @@ fn decode_ihave(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcE
 
 fn decode_id_list(input: &[u8], span: Span, ids: &mut Vec<Span>) -> Result<usize, RpcError> {
     let mut reader = Reader::within(input, span);
-    let mut count = 0;
+    let mut count: usize = 0;
     while let Some(field) = next_field(&mut reader)? {
         if field.number == 1 && field.wire_type == WIRE_BYTES {
-            count += 1;
+            count = count.saturating_add(1);
             if ids.len() < MAX_CONTROL_IDS_PER_RPC {
                 ids.push(field.span);
             }
@@ -185,12 +153,12 @@ fn decode_prune(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcE
     let mut reader = Reader::within(input, span);
     let mut topic: Option<Span> = None;
     let mut backoff_seconds: Option<u64> = None;
-    let mut exchanged_peers = 0;
+    let mut exchanged_peers: usize = 0;
     while let Some(field) = next_field(&mut reader)? {
         if field.number == 1 && field.wire_type == WIRE_BYTES {
             topic = Some(field.span);
         } else if field.number == 2 && field.wire_type == WIRE_BYTES {
-            exchanged_peers += 1;
+            exchanged_peers = exchanged_peers.saturating_add(1);
         } else if field.number == 3 && field.wire_type == WIRE_VARINT {
             backoff_seconds = Some(field.value);
         }
@@ -218,7 +186,8 @@ fn decode_control(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), Rp
         } else if field.number == 4 {
             decode_prune(input, field.span, view)?;
         } else if field.number == 5 {
-            view.idontwant_ids += decode_id_list(input, field.span, &mut view.idontwant)?;
+            let listed = decode_id_list(input, field.span, &mut view.idontwant)?;
+            view.idontwant_ids = view.idontwant_ids.saturating_add(listed);
         }
     }
     Ok(())
@@ -270,23 +239,23 @@ impl RpcBuilder {
         if self.control.is_empty() {
             self.head.len()
         } else {
-            self.head.len() + protobuf::bytes_field_len(3, self.control.len())
+            self.head.len().saturating_add(protobuf::bytes_field_len(3, self.control.len()))
         }
     }
 
     pub fn message_len(topic: &[u8], data: &[u8]) -> usize {
-        let inner = protobuf::bytes_field_len(2, data.len()) + protobuf::bytes_field_len(4, topic.len());
+        let inner = protobuf::bytes_field_len(2, data.len()).saturating_add(protobuf::bytes_field_len(4, topic.len()));
         protobuf::bytes_field_len(2, inner)
     }
 
     pub fn add_subscription(&mut self, subscribe: bool, topic: &[u8]) {
-        put_message_header(&mut self.head, 1, 2 + protobuf::bytes_field_len(2, topic.len()));
+        put_message_header(&mut self.head, 1, protobuf::bytes_field_len(2, topic.len()).saturating_add(2));
         put_bool_field(&mut self.head, 1, subscribe);
         put_bytes_field(&mut self.head, 2, topic);
     }
 
     pub fn add_message(&mut self, topic: &[u8], data: &[u8]) {
-        let inner = protobuf::bytes_field_len(2, data.len()) + protobuf::bytes_field_len(4, topic.len());
+        let inner = protobuf::bytes_field_len(2, data.len()).saturating_add(protobuf::bytes_field_len(4, topic.len()));
         put_message_header(&mut self.head, 2, inner);
         put_bytes_field(&mut self.head, 2, data);
         put_bytes_field(&mut self.head, 4, topic);
@@ -295,7 +264,7 @@ impl RpcBuilder {
     pub fn add_ihave(&mut self, topic: &[u8], ids: &[MessageId]) {
         let mut inner = protobuf::bytes_field_len(1, topic.len());
         for index in 0..ids.len() {
-            inner += protobuf::bytes_field_len(2, ids[index].as_bytes().len());
+            inner = inner.saturating_add(protobuf::bytes_field_len(2, ids[index].as_bytes().len()));
         }
         put_message_header(&mut self.control, 1, inner);
         put_bytes_field(&mut self.control, 1, topic);
@@ -305,9 +274,9 @@ impl RpcBuilder {
     }
 
     pub fn add_iwant(&mut self, ids: &[MessageId]) {
-        let mut inner = 0;
+        let mut inner: usize = 0;
         for index in 0..ids.len() {
-            inner += protobuf::bytes_field_len(1, ids[index].as_bytes().len());
+            inner = inner.saturating_add(protobuf::bytes_field_len(1, ids[index].as_bytes().len()));
         }
         put_message_header(&mut self.control, 2, inner);
         for index in 0..ids.len() {
@@ -316,9 +285,9 @@ impl RpcBuilder {
     }
 
     pub fn add_idontwant(&mut self, ids: &[MessageId]) {
-        let mut inner = 0;
+        let mut inner: usize = 0;
         for index in 0..ids.len() {
-            inner += protobuf::bytes_field_len(1, ids[index].as_bytes().len());
+            inner = inner.saturating_add(protobuf::bytes_field_len(1, ids[index].as_bytes().len()));
         }
         put_message_header(&mut self.control, 5, inner);
         for index in 0..ids.len() {
@@ -332,7 +301,7 @@ impl RpcBuilder {
     }
 
     pub fn add_prune(&mut self, topic: &[u8], backoff_seconds: u64) {
-        let inner = protobuf::bytes_field_len(1, topic.len()) + 1 + protobuf::varint_len(backoff_seconds);
+        let inner = protobuf::bytes_field_len(1, topic.len()).saturating_add(1 + protobuf::varint_len(backoff_seconds));
         put_message_header(&mut self.control, 4, inner);
         put_bytes_field(&mut self.control, 1, topic);
         put_uint_field(&mut self.control, 3, backoff_seconds);

@@ -410,7 +410,7 @@ impl<'a> Payload<'a> {
         };
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.transactions.len());
         while let Some(span) = self.transactions.span(ranges.len()) {
-            ranges.push((base + span.offset, base + span.end()));
+            ranges.push((base.saturating_add(span.offset), base.saturating_add(span.offset.saturating_add(span.len))));
         }
         ranges
     }
@@ -657,8 +657,13 @@ pub fn encode_payload(
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     encode_written_payload(version, header, block_hash, transactions.len(), out, |index, out| {
-        out.extend_from_slice(transactions[index]);
-        Ok(())
+        match transactions.get(index) {
+            Some(transaction) => {
+                out.extend_from_slice(transaction);
+                Ok(())
+            }
+            None => Err(Error::Ssz(ssz::Error::Truncated)),
+        }
     })
 }
 
@@ -769,7 +774,7 @@ pub fn encode_written_payload<E: From<Error>>(
     put_fixed_part(version, header, base_fee, block_hash, out)?;
     out.extend_from_slice(header.extra_data);
     ssz::put_variable_list(out, count, write)?;
-    let withdrawals_at = out.len() - start;
+    let withdrawals_at = out.len().saturating_sub(start);
     if withdrawals_at > 0xffff_ffff {
         return Err(Error::Ssz(ssz::Error::TooLong).into());
     }
@@ -777,7 +782,10 @@ pub fn encode_written_payload<E: From<Error>>(
         let encoded = (withdrawals_at as u32).to_le_bytes();
         let mut index: usize = 0;
         while index < 4 {
-            out[withdrawals_offset_at + index] = encoded[index];
+            match out.get_mut(withdrawals_offset_at.saturating_add(index)) {
+                Some(slot) => *slot = encoded[index],
+                None => return Err(Error::Ssz(ssz::Error::Truncated).into()),
+            }
             index += 1;
         }
     }

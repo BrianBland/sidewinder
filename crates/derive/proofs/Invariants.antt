@@ -3,6 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.derive.crate.given use
+    attributes-impl-L1Epoch-try_from_receipts-given,
+    blob-decode_blob-given,
+    blob-decode_field_element-given,
     attributes-prepare_payload_attributes-given,
     attributes-same_bytes-given,
     attributes-same_bytes32-given,
@@ -877,4 +880,33 @@ pipeline-impl-Pipeline-a-next_attributes = record {
   append_txs = λ now.
     (now.index ≤ length now.batch.transactions)
     × (now.attributes.transactions ≡ now.attributes-initial.transactions ++ take now.index now.batch.transactions);
+}
+
+abbrev pub blob-decode_field_element {𝓁} : blob-decode_field_element-given {𝓁, _}
+blob-decode_field_element = record {
+  loop-index = λ now. length now.output.old ≡ length now.args.output.old;
+}
+
+abbrev pub blob-decode_blob {𝓁} : blob-decode_blob-given {𝓁, _}
+blob-decode_blob = record {
+  loop-index = λ now. length now.output ≡ 130044;
+  loop-element = λ now.
+    (now.element ≤ 4) × (now.output_position + 4 ≡ 32 * now.element) × (now.input_position ≡ 32 * now.element)
+    × (length now.output ≡ 130044);
+  loop-round = λ now.
+    (1 ≤ now.round) × (now.round ≤ 1024) × (now.output_position + 4 ≡ 127 * now.round) × (now.input_position ≡ 128 * now.round)
+    × (length now.output ≡ 130044);
+  loop-element-2 = λ now.
+    (now.element ≤ 4) × (1 ≤ now.round) × (now.round < 1024)
+    × (now.output_position + 4 ≡ 127 * now.round + 32 * now.element) × (now.input_position ≡ 128 * now.round + 32 * now.element)
+    × (length now.output ≡ 130044);
+  loop-index-2 = λ now. length now.output ≡ 130044;
+  loop-index-3 = λ now. length now.output ≡ 130044;
+}
+
+abbrev pub attributes-impl-L1Epoch-try_from_receipts {𝓁} : attributes-impl-L1Epoch-try_from_receipts-given {𝓁, _}
+attributes-impl-L1Epoch-try_from_receipts = record {
+  loop-index = λ now.
+    (now.index ≤ length now.receipts.now)
+    × (now.total + count_successful_logs (drop now.index now.receipts.now) ≡ count_successful_logs now.receipts.now);
 }

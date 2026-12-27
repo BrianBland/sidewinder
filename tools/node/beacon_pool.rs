@@ -125,10 +125,10 @@ impl Api {
                 failures.push((index, reason));
             }
         }
-        match (failures.is_empty(), listed) {
-            (true, _) => Ok(Reply { status: 200, kind: b"", headers: Vec::new(), body: Body::Whole(Vec::new()) }),
-            (false, true) => Err(failed(label, &failures)),
-            (false, false) => Err(refusal(400, &format!("{label}: {}", failures[0].1))),
+        match (failures.first(), listed) {
+            (None, _) => Ok(Reply { status: 200, kind: b"", headers: Vec::new(), body: Body::Whole(Vec::new()) }),
+            (Some(_), true) => Err(failed(label, &failures)),
+            (Some((_, reason)), false) => Err(refusal(400, &format!("{label}: {reason}"))),
         }
     }
 

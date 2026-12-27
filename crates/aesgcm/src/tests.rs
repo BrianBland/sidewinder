@@ -23,12 +23,12 @@ fn seal_matches(cases: &[Case]) {
         let (key, nonce, plaintext, aad, ciphertext, tag) = cases[index];
         let mut data: Vec<u8> = Vec::new();
         data.extend_from_slice(plaintext);
-        let produced = seal_in_place(&key, &nonce, aad, data.as_mut_slice());
+        let produced = seal_in_place(&key, &nonce, aad, data.as_mut_slice()).unwrap();
         assert!(same(data.as_slice(), ciphertext));
         assert!(produced == tag);
         let mut appended: Vec<u8> = Vec::new();
         appended.push(0xa5);
-        seal(&key, &nonce, aad, plaintext, &mut appended);
+        assert!(seal(&key, &nonce, aad, plaintext, &mut appended));
         assert!(appended.len() == 1 + ciphertext.len() + 16);
         assert!(appended[0] == 0xa5);
         assert!(same(&appended.as_slice()[1..1 + ciphertext.len()], ciphertext));

@@ -509,6 +509,62 @@ fn a_flipped_bit_in_a_finished_file_is_never_an_answer() {
 }
 
 #[test]
+fn a_row_that_points_past_the_last_byte_there_can_be_is_an_error_and_not_a_crash() {
+    use crate::book::{close_page, seed_of, PAGE, ROW, ROWS};
+    use crate::bytes::{get_u32, get_u64, put_u64};
+    let mut dice = Dice { state: 23 };
+    let prefix = prefix_for("far", 0);
+    clear(prefix.as_slice());
+    let mut opened = start(prefix.as_slice(), small());
+    let mut play = Play::new();
+    for _ in 0..250 {
+        play.step(&mut dice, &mut opened.writer, &Calm);
+        opened.writer.flush(&Calm).unwrap();
+    }
+    let mut image: Image = present(prefix.as_slice()).into_iter().map(|seq| (seq, contents(prefix.as_slice(), seq))).collect();
+    let sealed = image.len() - 1;
+    let mut bent = 0;
+    for (seq, bytes) in image[..sealed].iter_mut() {
+        let (index_at, rows) = (get_u64(bytes, 64) as usize, get_u64(bytes, 80));
+        for number in 0..rows.div_ceil(ROWS) {
+            let page = &mut bytes[index_at + number as usize * PAGE..][..PAGE];
+            for slot in 0..ROWS.min(rows - number * ROWS) as usize {
+                let row = &mut page[slot * ROW..][..ROW];
+                if get_u32(row, 16) != 0 && get_u32(row, 20) != 0 {
+                    put_u64(row, 0, u64::MAX - 40);
+                    bent += 1;
+                }
+            }
+            close_page(page, seed_of(CHAIN, *seq), number);
+        }
+    }
+    assert!(bent > 20, "{bent} rows");
+    let ruin = prefix_for("far", 1);
+    restore(ruin.as_slice(), &image);
+    let again = start(ruin.as_slice(), small());
+    assert!(again.refused.is_empty());
+    let (mut errors, mut found) = (0, 0);
+    for block in play.all.iter() {
+        for hash in block.tx_hashes.iter() {
+            match again.ledger.by_hash(hash, u64::MAX) {
+                Ok(Some((place, _))) => {
+                    found += 1;
+                    assert!(again.ledger.read(&place, Depth::Whole).is_ok());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    assert!(matches!(error, Error::Io(_)), "{error:?}");
+                    errors += 1;
+                }
+            }
+        }
+    }
+    assert!(errors > 20 && found > 0, "{errors} errors, {found} found");
+    clear(prefix.as_slice());
+    clear(ruin.as_slice());
+}
+
+#[test]
 fn blocks_behind_a_damaged_one_do_not_return() {
     let mut dice = Dice { state: 12 };
     let prefix = prefix_for("behind", 0);

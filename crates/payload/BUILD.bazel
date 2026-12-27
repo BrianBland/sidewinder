@@ -2,9 +2,11 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "payload",
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/keccak",
+        "//crates/keyops",
         "//crates/rlp",
         "//crates/secp256k1",
         "//crates/sha256",
@@ -18,4 +20,5 @@ rattle_test(
     name = "payload_test",
     size = "small",
     crate = ":payload",
+    proved = False,
 )

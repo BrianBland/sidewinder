@@ -1,6 +1,9 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, false, ltb, max, min, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+-- The condition under which code of this crate may panic: only where it reaches the public-key code,
+-- which has no proof of its own yet. It is the one of the beacon crate, shut outside its file.
+pub from Rattle.beacon.specs use Unmarked, unmarked
 
 -- consensus-specs, phase0 beacon-chain, integer_squareroot: the largest r whose square is at most n.
 abbrev pub Root : ℕ → ℕ → Type 0

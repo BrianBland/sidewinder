@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/keccak/src/wide_rounds.rs: Keccak-f[1600] on eight states at once, all in the 32 zmm registers.
+"""Generates crates/keccak/src/machine/wide_rounds.rs: Keccak-f[1600] on eight states at once, all in the 32 zmm registers.
 
 Four rounds are one loop body. A row's chi is computed in the row's own registers, in one of two ways that need two
 spare registers; the choice per row and round is searched so that few registers have to move back at the end of the
@@ -10,7 +10,7 @@ body. The emitted instructions are executed here on Python integers and compared
 import os, random, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(ROOT, "crates/keccak/src/wide_rounds.rs")
+OUT = os.path.join(ROOT, "crates/keccak/src/machine/wide_rounds.rs")
 BODY = 4
 MASK = (1 << 64) - 1
 RHO = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
@@ -200,7 +200,7 @@ def main():
     if "--check" in sys.argv:
         with open(OUT) as handle:
             if handle.read() != made:
-                sys.exit("crates/keccak/src/wide_rounds.rs is not what tools/keccak/wide.py writes")
+                sys.exit("crates/keccak/src/machine/wide_rounds.rs is not what tools/keccak/wide.py writes")
         print("keccak: wide_rounds.rs matches its generator")
         return
     with open(OUT, "w") as handle:

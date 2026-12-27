@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.brotli.crate.given use decode-copy_from_output-given, decode-inverse_move_to_front-given
+from RattleGenerated.Prelude use length, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub decode-copy_from_output {𝓁} : decode-copy_from_output-given {𝓁, _}
+decode-copy_from_output = record {
+  loop-source = λ now. now.from ≤ length now.output.old;
+  loop-remaining = λ now. now.from ≤ length now.output.old
+}
+
+abbrev pub decode-inverse_move_to_front {𝓁} : decode-inverse_move_to_front-given {𝓁, _}
+decode-inverse_move_to_front = record {
+  loop-value = λ now. now.value ≤ 256;
+  loop-index = λ now. length now.map.old ≡ now.total;
+  loop-slot = λ now. (now.slot ≤ 255) × (now.index < now.total) × (length now.map.old ≡ now.total)
+}

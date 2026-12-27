@@ -2,11 +2,13 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "blake2f",
+    unproved_tests = ["tests", "vectors"],
     deps = ["@rattle//library/std"],
 )
 
 rattle_test(
     name = "blake2f_test",
+    proved = False,
     size = "small",
     crate = ":blake2f",
 )

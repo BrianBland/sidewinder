@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "spread",
+    unproved_tests = ["tests"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "spread_test",
+    size = "small",
+    crate = ":spread",
+    proved = False,
+)

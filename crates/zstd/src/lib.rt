@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+#![never_panics]
+
+pub mod bits;
+pub mod dictionary;
+pub mod frame;
+pub mod fse;
+pub mod huffman;
+pub mod xxhash;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+
+pub use crate::dictionary::Dictionary;
+pub use crate::frame::Decoder;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    BadMagic,
+    Reserved,
+    Corrupt,
+    WindowTooLarge,
+    DictionaryMismatch,
+    OutputTooLarge,
+    Checksum,
+}
+
+#[inline(always)]
+pub(crate) fn le16(bytes: &[u8], at: usize) -> usize
+    requires { at + 2 ≤ length bytes.now }
+    ensures { result ≤ 65535 }
+{
+    bytes[at] as usize + (bytes[at + 1] as usize) * 256
+}
+
+#[inline(always)]
+pub(crate) fn le32(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+{
+    let chunk = &bytes[at..at + 4];
+    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+}
+
+#[inline(always)]
+pub(crate) fn le64(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+{
+    let chunk = &bytes[at..at + 8];
+    u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]])
+}
+
+pub(crate) fn highest_bit(value: u32) -> u32
+    ensures { result ≤ 31 }
+{
+    31u32.saturating_sub(value.leading_zeros())
+}
+
+pub fn decompress(input: &[u8], dictionary: Option<&Dictionary>, limit: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+    let mut decoder = Decoder::new();
+    decoder.decompress(input, dictionary, limit, out)
+}

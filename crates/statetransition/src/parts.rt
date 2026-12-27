@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+pub const LEAST_PER_LANE: usize = 64;
+
+pub fn lanes(threads: usize, count: usize, least: usize) -> usize {
+    let most = count.checked_div(least).unwrap_or(count);
+    let wanted = if threads < most { threads } else { most };
+    if wanted < 1 { 1 } else { wanted }
+}
+
+pub fn share(count: usize, lanes: usize) -> usize
+    ensures { 0 < result }
+{
+    match count.checked_div(lanes) {
+        Some(whole) => whole.saturating_add(if count.checked_rem(lanes) == Some(0) { 0 } else { 1 }).max(1),
+        None => count.max(1),
+    }
+}
+
+pub fn in_parts<T: Send, F: Fn(usize, usize) -> T + Sync>(count: usize, lanes: usize, work: F) -> Vec<T> {
+    if lanes < 2 || count < 2 {
+        return vec![work(0, count)];
+    }
+    let each = share(count, lanes);
+    let mut asked: Vec<(usize, usize)> = Vec::with_capacity(lanes);
+    let mut start: usize = 0;
+    while start < count {
+        let end = start.saturating_add(each).min(count);
+        asked.push((start, end));
+        start = end;
+    }
+    spread::all(asked, &|part: (usize, usize)| work(part.0, part.1))
+}
+
+pub fn with_parts<C: Clone + Send, T: Send, F: Fn((C, usize, usize)) -> T + Sync>(count: usize, lanes: usize, with: C, work: &F) -> Vec<T> {
+    if lanes < 2 || count < 2 {
+        return vec![work((with, 0, count))];
+    }
+    let each = share(count, lanes);
+    let mut asked: Vec<(C, usize, usize)> = Vec::with_capacity(lanes);
+    let mut start: usize = 0;
+    while start < count {
+        let end = start.saturating_add(each).min(count);
+        asked.push((with.clone(), start, end));
+        start = end;
+    }
+    spread::all(asked, work)
+}
+
+pub fn in_parts_into<O: Send, T: Send, F: Fn(usize, &mut [O]) -> T + Sync>(out: &mut [O], lanes: usize, work: F) -> Option<Vec<T>> {
+    let count = out.len();
+    if lanes < 2 || count < 2 {
+        return Some(vec![work(0, out)]);
+    }
+    let each = share(count, lanes);
+    let mut asked: Vec<(usize, &mut [O])> = Vec::with_capacity(lanes);
+    for (lane, part) in out.chunks_mut(each).enumerate() {
+        asked.push((lane.wrapping_mul(each), part));
+    }
+    let mut made: Vec<T> = Vec::with_capacity(asked.len());
+    for found in spread::each(asked, &|part: (usize, &mut [O])| work(part.0, part.1)) {
+        made.push(found?);
+    }
+    Some(made)
+}
+
+pub fn joined<T: Copy>(mut parts: Vec<Vec<T>>) -> Vec<T> {
+    if parts.len() == 1 {
+        return parts.pop().unwrap_or_default();
+    }
+    let mut total: usize = 0;
+    for part in parts.iter() {
+        total = total.saturating_add(part.len());
+    }
+    let mut out: Vec<T> = Vec::with_capacity(total);
+    for part in parts.iter() {
+        out.extend_from_slice(part.as_slice());
+    }
+    out
+}

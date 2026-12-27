@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+use crate::Error;
+
+pub struct ForwardBits<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> ForwardBits<'a> {
+    pub fn new(bytes: &'a [u8]) -> ForwardBits<'a> {
+        ForwardBits { bytes, position: 0 }
+    }
+
+    pub fn read(&mut self, count: usize) -> u32 {
+        let mut value: u32 = 0;
+        let mut taken = 0;
+        while taken < count {
+            let at = self.position.saturating_add(taken);
+            let index = at / 8;
+            let shift = at % 8;
+            let width = if 8 - shift < count - taken { 8 - shift } else { count - taken };
+            if index < self.bytes.len() {
+                let field = (self.bytes[index] as u32 >> shift) & (1u32 << width).wrapping_sub(1);
+                value |= field.checked_shl(taken as u32).unwrap_or(0);
+            }
+            taken += width;
+        }
+        self.position = self.position.saturating_add(count);
+        value
+    }
+
+    pub fn rewind_one(&mut self) {
+        self.position = self.position.saturating_sub(1);
+    }
+
+    pub fn bytes_consumed(&self) -> Result<usize, Error> {
+        let consumed = self.position.saturating_add(7) / 8;
+        if consumed > self.bytes.len() {
+            return Err(Error::Truncated);
+        }
+        Ok(consumed)
+    }
+}
+
+pub struct ReverseBits<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    window: u64,
+    available: u32,
+    padded: u32,
+}
+
+impl<'a> ReverseBits<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<ReverseBits<'a>, Error> {
+        let last = match bytes.last() {
+            Some(last) => *last,
+            None => return Err(Error::Corrupt),
+        };
+        if last == 0 {
+            return Err(Error::Corrupt);
+        }
+        let mut reader = ReverseBits { bytes, cursor: bytes.len(), window: 0, available: 0, padded: 0 };
+        reader.refill();
+        reader.available = match reader.available.checked_sub(last.leading_zeros().saturating_add(1)) {
+            Some(available) => available,
+            None => return Err(Error::Corrupt),
+        };
+        Ok(reader)
+    }
+
+    fn refill(&mut self) {
+        if self.cursor >= 8 {
+            let take = (64u32.saturating_sub(self.available) / 8) as usize;
+            if take == 0 {
+                return;
+            }
+            let word = match self.bytes.get(self.cursor - 8..self.cursor) {
+                Some(&[b0, b1, b2, b3, b4, b5, b6, b7]) => u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+                _ => return,
+            };
+            if take >= 8 {
+                self.window = word;
+            } else {
+                let width = 8 * take as u32;
+                self.window = (self.window << width) | (word >> (64 - width));
+            }
+            self.cursor -= take;
+            self.available += 8 * take as u32;
+            return;
+        }
+        while self.available <= 56 && self.cursor > 0 {
+            self.cursor -= 1;
+            let byte = match self.bytes.get(self.cursor) {
+                Some(byte) => *byte,
+                None => return,
+            };
+            self.window = (self.window << 8) | byte as u64;
+            self.available += 8;
+        }
+    }
+
+    #[inline(never)]
+    fn fill(&mut self, count: u32)
+        ensures { count ≤ self.new.available }
+    {
+        self.refill();
+        if self.available < count {
+            let pad = count - self.available;
+            self.window = self.window.checked_shl(pad).unwrap_or(0);
+            self.available = count;
+            self.padded = self.padded.saturating_add(pad);
+        }
+    }
+
+    #[inline(always)]
+    pub fn peek(&mut self, count: u32) -> u64
+        ensures { count ≤ self.new.available }
+    {
+        if count == 0 {
+            return 0;
+        }
+        if self.available < count {
+            self.fill(count);
+        }
+        self.window.wrapping_shr(self.available - count) & 1u64.wrapping_shl(count).wrapping_sub(1)
+    }
+
+    #[inline(always)]
+    pub fn consume(&mut self, count: u32) {
+        self.available = self.available.wrapping_sub(count);
+    }
+
+    #[inline(always)]
+    pub fn read(&mut self, count: u32) -> u64 {
+        let value = self.peek(count);
+        self.available -= count;
+        value
+    }
+
+    pub fn overran(&self) -> bool {
+        self.available < self.padded
+    }
+
+    pub fn finished(&self) -> bool {
+        self.cursor == 0 && self.available == self.padded
+    }
+}

@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.ssz.crate.given use decode-fixed-given, decode-variable_parts-given, decode-impl-VariableList-a-decode-given
+from Rattle.ssz.crate.given use merkle-merkleize-given, decode-fixed-given, decode-variable_parts-given, decode-impl-VariableList-a-decode-given
 from Rattle.ssz.specs use edge, offset_at
 from Rattle.ssz.types use decode-Span as Span
 from RattleGenerated.Prelude use Some, drop, length, take, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
@@ -31,4 +31,11 @@ decode-impl-VariableList-a-decode = record {
     × ((i : ℕ) → i < now.index → now.first ≤ offset_at now.input.now (4 * i))
     × ((i : ℕ) → i < now.index → offset_at now.input.now (4 * i) ≤ length now.input.now)
     × ((i : ℕ) → i + 1 < now.index → offset_at now.input.now (4 * i) ≤ offset_at now.input.now (4 * (i + 1)));
+}
+
+abbrev pub merkle-merkleize {𝓁} : merkle-merkleize-given {𝓁, _}
+merkle-merkleize = record {
+  loop-index = λ now. (length now.layer ≡ now.index) × (now.index ≤ length now.chunks.now);
+  loop-level = λ now. (length now.layer ≡ length now.chunks.now) × (now.width ≤ length now.chunks.now);
+  loop-pair = λ now. length now.layer ≡ length now.chunks.now;
 }

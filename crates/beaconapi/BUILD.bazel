@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "beaconapi",
+    deps = [
+        "@rattle//library/std",
+        "//crates/beaconjson",
+        "//crates/http",
+    ],
+    unproved_tests = [
+        "tests",
+    ],
+)
+
+rattle_test(
+    name = "beaconapi_test",
+    size = "small",
+    crate = ":beaconapi",
+    proved = False,
+)

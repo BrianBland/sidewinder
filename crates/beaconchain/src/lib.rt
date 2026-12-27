@@ -6,6 +6,7 @@ pub mod chain;
 pub mod facts;
 pub mod gather;
 pub mod gossip;
+pub mod until;
 pub mod waiting;
 pub mod walker;
 
@@ -21,7 +22,7 @@ pub use crate::gather::Data;
 pub use crate::gather::Everything;
 pub use crate::gather::Gathering;
 pub use crate::gossip::Ears;
-pub use crate::waiting::Until;
+pub use crate::until::Until;
 pub use crate::waiting::Waiting;
 pub use crate::walker::Halt;
 pub use crate::walker::Route;

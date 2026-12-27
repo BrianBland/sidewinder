@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget
+
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rlpx.crate.given use
+  mac-impl-KeccakState-update-given,
+  frame-impl-FrameCodec-finish_frame-given,
+  p2p-encode_hello-given,
+  p2p-negotiate-given
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌≤◌, ◌<◌, ◌≡◌
+
+abbrev pub mac-impl-KeccakState-update {𝓁} : mac-impl-KeccakState-update-given {𝓁, _}
+mac-impl-KeccakState-update = record {
+  loop-at = λ now. now.position < 136;
+}
+
+abbrev pub frame-impl-FrameCodec-finish_frame {𝓁} : frame-impl-FrameCodec-finish_frame-given {𝓁, _}
+frame-impl-FrameCodec-finish_frame = record {
+  loop-fill = λ now. length now.out.old + now.fill ≡ now.args.start + 48 + now.padded;
+}
+
+abbrev pub p2p-encode_hello {𝓁} : p2p-encode_hello-given {𝓁, _}
+p2p-encode_hello = record {
+  loop-index = λ now. (now.marker ≤ now.list) × (now.list ≤ length now.out.old);
+}
+
+abbrev pub p2p-negotiate {𝓁} : p2p-negotiate-given {𝓁, _}
+p2p-negotiate = record {
+  loop-index = λ now. ⊤;
+  loop-cursor = λ now. ⊤;
+  loop-existing = λ now. ⊤;
+  loop-slot = λ now. now.slot ≤ length now.out.old;
+  loop-position = λ now. ⊤;
+}

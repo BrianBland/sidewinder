@@ -1,7 +1,7 @@
 from Rattle.beacon.types use rules-Facts as Facts, rules-Signer as Signer, rules-Step as Step, Current, Next
 from Rattle.beacon.types use light-Header as Header, light-Update as Update, store-Store as Store
 from Rattle.core.specs.Numbers.Bits use count_ones
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ◌∷◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ⊤, ◌∷◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 abbrev pub signers_in : List ℕ → ℕ
 signers_in [] = 0
@@ -104,3 +104,12 @@ pub record Justified (before : Store) (update : Update) (present : ℕ) (header 
   pub reads : Reads before update present facts
   pub final : Final facts
   pub taken : update.finalized ≡ Some header
+
+-- A call into a crate that has no mark yet (bls12_381, kzg) may panic. Shut outside this file, so that no tactic uses it
+-- for a goal of our own code: each such call is answered by name at the end of proofs/Lib.antt.
+pub Unmarked : Type 0
+Unmarked = ⊤
+
+pub unmarked : Unmarked
+unfolding Unmarked
+unmarked = tt
