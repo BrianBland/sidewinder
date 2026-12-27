@@ -4,7 +4,7 @@ use crate::changes::ChangeSet;
 use crate::code::{CodeStore, IndexUpdate};
 use crate::codec::{
     AccountValue, ENTRY_MAX, INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare,
-    decode_account, decode_word, encode_entry, encode_word, get_u64, inline_blob, key32, packed_blob, push_u32, push_u64, put_u32, put_u64,
+    decode_account, decode_word, encode_entry, encode_word, inline_blob, key32, packed_blob, push_u32, put_u32,
 };
 use crate::extents::{Extents, Kernel};
 use crate::hands::{Cut, Editor, Halt, Order, Piece, Progress, Scribe, Section, Tally, cut_at, goes_on, join, share, starts_of};
@@ -37,8 +37,8 @@ pub(crate) use ::record::blob::{SlotIter, blob_entry, merge_blob};
 pub use ::record::coded::{code_key, coded_len, coded_push, key_code};
 pub(crate) use ::record::coded::{coded_entry, coded_search, pack, unpack};
 
-pub const SMALL_MAX_SLOTS: usize = 64;
-pub const SMALL_MAX_BYTES: usize = 1536;
+pub use ::record::manifest::{BlockInfo, MAX_BITS, SMALL_MAX_BYTES, SMALL_MAX_SLOTS, blob_home, put_segment};
+use ::record::manifest;
 pub const DEMOTE_BYTES: u64 = 720;
 pub const FILL_TARGET: u64 = 2949;
 pub const FILL_GROW: u64 = 3072;
@@ -61,18 +61,11 @@ const LEAST_SEEN: usize = 16;
 const PAGES_SAMPLED: u64 = 4096;
 const ORDERS_AHEAD: usize = 64;
 const PAGES_AHEAD: u32 = 384;
-pub const MAX_BITS: u8 = 32;
 pub const SCRATCH_PAGES: usize = 257;
 pub const MAX_STRIDE: u64 = 4096;
 pub use crate::job::{FAULT_COMMITTED, FAULT_FIXES, FAULT_FOLDED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_TABLE, FAULT_UNSYNCED, FAULTS, Pace};
 
 pub const META_MAGIC: u64 = map::MAGIC;
-const META_BEFORE: [u64; 2] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43];
-const META_FIXED: usize = 224;
-const META_ACCOUNTS: usize = 96;
-const META_SMALL: usize = 152;
-const META_CODE: usize = 208;
-const META_WAL: usize = 216;
 pub(crate) const ZERO_KEY: [u8; 32] = [0u8; 32];
 
 const PIECES_EACH: usize = 4;
@@ -150,13 +143,6 @@ impl Config {
             sieve_heat: 32,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BlockInfo {
-    pub number: u64,
-    pub hash: [u8; 32],
-    pub parent_hash: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -403,11 +389,14 @@ fn read_whole(prefix: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         None => return Ok(None),
     };
     let mut out = Vec::new();
-    let mut chunk = [0u8; 65536];
+    let mut chunk = [0u8; 65];
     loop {
         match read_full(fd, chunk.as_mut_slice(), out.len() as u64) {
             Ok(0) => break,
-            Ok(got) => out.extend_from_slice(&chunk[0..got]),
+            Ok(got) => {
+                out.extend_from_slice(&chunk[0..got]);
+                if out.len() > 64 { break; }
+            }
             Err(error) => {
                 let _ = sys::file::close(fd);
                 return Err(error);
@@ -439,43 +428,7 @@ fn has_meta(prefix: &[u8]) -> Result<bool, Error> {
 }
 
 fn current(bytes: &[u8]) -> Result<(), Error> {
-    let old = bytes.len() >= 8 && (META_BEFORE.contains(&get_u64(bytes, 0)) || (get_u64(bytes, 0) == META_MAGIC && bytes.len() != 40));
-    if old { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
-}
-
-pub fn put_segment(out: &mut Vec<u8>, segment: &Segment, bytes: u64) {
-    push_u64(out, segment.base);
-    push_u64(out, segment.size as u64);
-    push_u64(out, bytes);
-    push_u64(out, segment.room as u64);
-    push_u64(out, segment.front);
-    push_u64(out, segment.from_base);
-    push_u64(out, segment.from_size as u64 | (segment.from_room as u64) << 8);
-}
-
-fn get_segment(bytes: &[u8], at: usize, kind: u8) -> Option<(Segment, u64)> {
-    let from = get_u64(bytes, at + 48);
-    let segment = Segment {
-        base: get_u64(bytes, at),
-        front: get_u64(bytes, at + 32),
-        from_base: get_u64(bytes, at + 40),
-        size: get_u64(bytes, at + 8) as u8,
-        kind,
-        room: get_u64(bytes, at + 24) as u8,
-        from_size: from as u8,
-        from_room: (from >> 8) as u8,
-    };
-    let sound = segment.base != 0
-        && get_u64(bytes, at + 8) <= segment::LARGEST as u64
-        && get_u64(bytes, at + 24) <= MAX_BITS as u64
-        && segment.buckets() <= 1u64 << segment.room
-        && segment.front <= segment.buckets()
-        && from >> 16 == 0
-        && (segment.front == 0) == (segment.from_base == 0)
-        && segment.from_size <= segment::LARGEST
-        && segment.from_room <= MAX_BITS
-        && (segment.front == 0 || segment::pages(segment.from_size) <= 1u64 << segment.from_room);
-    if sound { Some((segment, get_u64(bytes, at + 16))) } else { None }
+    if manifest::old_format(bytes) { Err(Error::OldStoreSyncOrImportAgain) } else { Ok(()) }
 }
 
 pub fn grow_bytes(pages: u64) -> u64 {
@@ -551,18 +504,6 @@ fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
     }
 }
 
-pub fn blob_home(count: usize, coded: usize) -> u8 {
-    if count == 0 {
-        LOCATOR_NONE
-    } else if coded <= INLINE_MAX {
-        LOCATOR_INLINE
-    } else if count <= SMALL_MAX_SLOTS && coded <= SMALL_MAX_BYTES {
-        LOCATOR_SMALL
-    } else {
-        LOCATOR_EXTENT
-    }
-}
-
 pub(crate) fn blob_find<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Error> {
     need(coded_search(blob, slot_key), CORRUPT_SEGMENT)
 }
@@ -603,10 +544,7 @@ impl Store {
         current(source.as_slice())?;
         let id = need(map::decode_meta(source.as_slice()), CORRUPT_META)?;
         let newest = need(map::newest(prefix, id)?, CORRUPT_META)?;
-        if newest.meta.len() < META_FIXED {
-            return Err(Error::Corrupt(CORRUPT_META));
-        }
-        let code_len = get_u64(newest.meta.as_slice(), META_CODE);
+        let code_len = need(manifest::code_len(newest.meta.as_slice()), CORRUPT_META)?;
         let fd = need(open_read(prefix, b".code".as_slice(), false)?, CORRUPT_CODE)?;
         let result = crate::code::index_file(fd, code_len, path(prefix, b".cidx".as_slice()).as_slice());
         let _ = sys::file::close(fd);
@@ -618,21 +556,20 @@ impl Store {
         let recovered = map::recover(base, id, pages, -1, true, false);
         let _ = sys::file::close(pages);
         let recovered = recovered?;
-        if recovered.seq != pin.seq || recovered.newest_sum != pin.sum || recovered.meta.len() < META_FIXED {
+        if recovered.seq != pin.seq || recovered.newest_sum != pin.sum || recovered.meta.len() < manifest::META_FIXED {
             return Err(Error::Corrupt(CORRUPT_BASE));
         }
         let own = map::fresh_id();
         map::create(prefix, own, &recovered.shared.live, BASE_BIT)?;
         let mut blob = recovered.meta;
-        put_u64(blob.as_mut_slice(), 8, 1);
+        let mut seq = need(manifest::overlay(blob.as_mut_slice()), CORRUPT_BASE)?;
         map::first_record(prefix, own, recovered.lsn, 1, 0, blob.as_slice())?;
         let top = open_file(prefix, b".pages".as_slice(), false)?;
         let emptied = io(sys::file::ftruncate(top, 0));
         let _ = sys::file::close(top);
         emptied?;
-        let mut seq = get_u64(blob.as_slice(), META_WAL);
         while copy_segment(base, prefix, seq)? {
-            seq += 1;
+            seq = seq.checked_add(1).ok_or(Error::Corrupt(CORRUPT_BASE))?;
         }
         write_whole(prefix, b".base".as_slice(), map::encode_pin(pin).as_slice())?;
         sync_directory(prefix)?;
@@ -651,9 +588,7 @@ impl Store {
             return Err(Error::Corrupt(CORRUPT_BASE));
         }
         let newest = need(map::newest(base, id)?, CORRUPT_BASE)?;
-        if newest.meta.len() < META_FIXED {
-            return Err(Error::Corrupt(CORRUPT_BASE));
-        }
+        let code_len = need(manifest::code_len(newest.meta.as_slice()), CORRUPT_BASE)?;
         let pin = Pin { store: id, epoch: newest.epoch, seq: newest.seq, lsn: newest.lsn, end: newest.end, sum: newest.sum };
         let pinned = read_whole(prefix, b".base".as_slice())?;
         if has_meta(prefix)? {
@@ -679,7 +614,7 @@ impl Store {
                 return Err(error);
             }
         };
-        let layer = Layer { prefix: base.to_vec(), pages, code, code_len: get_u64(newest.meta.as_slice(), META_CODE) };
+        let layer = Layer { prefix: base.to_vec(), pages, code, code_len };
         Store::open_with(prefix, config, Some(layer))
     }
 
@@ -735,22 +670,18 @@ impl Store {
             Some(id) => {
                 let recovered = map::recover(prefix, id, files.pages, files.base_pages, false, config.older_generation)?;
                 let bytes = recovered.meta.as_slice();
-                if bytes.len() < META_FIXED || get_u64(bytes, 0) != META_MAGIC || get_u64(bytes, 8) != recovered.seq || get_u64(bytes, 16) != recovered.lsn {
-                    return Err(Error::Corrupt(CORRUPT_META));
-                }
+                let saved = need(manifest::decode(bytes, recovered.seq, recovered.lsn), CORRUPT_META)?;
                 checkpoint_seq = recovered.seq;
                 lsn = recovered.lsn;
-                head.number = get_u64(bytes, 24);
-                head.hash = key32(&bytes[32..64]);
-                head.parent_hash = key32(&bytes[64..96]);
-                (accounts, account_bytes) = need(get_segment(bytes, META_ACCOUNTS, page::KIND_ACCOUNT), CORRUPT_META)?;
-                (small, small_bytes) = need(get_segment(bytes, META_SMALL, page::KIND_SMALL), CORRUPT_META)?;
-                code_len = get_u64(bytes, META_CODE);
-                wal_first = get_u64(bytes, META_WAL);
-                alloc = need(Allocator::decode(&bytes[META_FIXED..bytes.len()]), CORRUPT_META)?;
+                head = saved.head;
+                (accounts, account_bytes) = saved.accounts;
+                (small, small_bytes) = saved.small;
+                code_len = saved.code_len;
+                wal_first = saved.wal_first;
+                alloc = saved.alloc;
                 if let Some(older) = &recovered.kept_from {
-                    if older.len() >= META_FIXED {
-                        wal_floor = get_u64(older.as_slice(), META_WAL).min(wal_first);
+                    if let Some(first) = manifest::wal_first(older.as_slice()) {
+                        wal_floor = first.min(wal_first);
                     }
                 }
                 wal = need(Wal::open(prefix, wal_first, config.wal_segment_bytes)?, CORRUPT_WAL)?;
@@ -1018,8 +949,8 @@ impl Store {
         self.small.buckets()
     }
 
-    pub fn allocated_pages(&self) -> u64 {
-        self.alloc.next_page - 1 - self.alloc.free_pages() - self.alloc.waiting_pages()
+    pub fn allocated_pages(&self) -> Option<u64> {
+        self.alloc.allocated_pages()
     }
 
     pub fn dirty_pages(&self) -> usize {
@@ -1156,7 +1087,7 @@ impl Store {
             Some(lens) => lens.rules_out(account_key, slot_key, home),
             None => {
                 let pool = &self.pool;
-                self.sieve.absent(account_key, slot_key, || home.is_none_or(|segment| pool.standing(segment.page_of(slot_key)).is_none()))
+                self.sieve.absent(account_key, slot_key, || home.is_none_or(|segment| segment.page_of(slot_key).is_some_and(|id| pool.standing(id).is_none())))
             }
         };
         self.sieve.stats.answered += absent as u64;
@@ -1501,7 +1432,7 @@ impl Store {
     }
 
     pub fn pin_account_page(&mut self, key: &[u8; 32], pinned: bool) -> Result<(), Error> {
-        let id = self.accounts.page_of(key);
+        let id = self.accounts.page_of(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         self.pool.set_sticky(id, pinned)
     }
 
@@ -1725,7 +1656,7 @@ impl Store {
     }
 
     pub fn prefetch_changes(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         self.hot.approach_slots(changes.slots.as_slice());
         let accounts = changes.accounts.as_slice();
         let mut places = [Place::Away; GROUP];
@@ -1979,7 +1910,7 @@ impl Store {
     fn format(&mut self, kind: u8, size: u8) -> Result<Segment, Error> {
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let shared = Arc::clone(self.pool.shared());
-        let mut writer = ExtentWriter::begin(&mut self.alloc, &shared, kind, size, room_for(size, 2), 0, scratch.len());
+        let mut writer = ExtentWriter::begin(&mut self.alloc, &shared, kind, size, room_for(size, 2), 0, scratch.len())?;
         let finished = writer.finish(scratch);
         self.absorb(&writer)?;
         let fresh = finished?;
@@ -2007,17 +1938,17 @@ impl Store {
         while index < self.overflow.len() {
             let id = self.overflow[index];
             self.pool.discard(id)?;
-            self.alloc.free(id, 0);
+            self.alloc.free(id, 0).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
             index += 1;
         }
         self.overflow.clear();
         self.pool.discard_range(old.base, old.buckets())?;
-        self.alloc.free(old.base, old.room);
+        self.alloc.free(old.base, old.room).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         if !old.settled() {
             let before = old.older();
             self.pool.discard_range(before.base, before.buckets())?;
             if before.base != old.base {
-                self.alloc.free(before.base, old.from_room);
+                self.alloc.free(before.base, old.from_room).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
             }
         }
         Ok(())
@@ -2041,7 +1972,7 @@ impl Store {
         let room = room_for(size, 1);
         let mut at = 0usize;
         if self.pooled(size) {
-            let mut builder = ExtentBuilder::begin(&mut self.alloc, page::KIND_SLOT, size, room, lsn);
+            let mut builder = ExtentBuilder::begin(&mut self.alloc, page::KIND_SLOT, size, room, lsn)?;
             while at < self.merged.len() {
                 let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
                 builder.push(&mut self.pool, &mut self.alloc, &key32(key), value)?;
@@ -2052,7 +1983,7 @@ impl Store {
         }
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let shared = Arc::clone(self.pool.shared());
-        let mut writer = ExtentWriter::begin(&mut self.alloc, &shared, page::KIND_SLOT, size, room, lsn, scratch.len());
+        let mut writer = ExtentWriter::begin(&mut self.alloc, &shared, page::KIND_SLOT, size, room, lsn, scratch.len())?;
         while at < self.merged.len() {
             let (key, value, next) = need(blob_entry(self.merged.as_slice(), at), CORRUPT_SEGMENT)?;
             if let Err(error) = writer.push(&mut self.alloc, scratch, &key32(key), value) {
@@ -2080,7 +2011,7 @@ impl Store {
             let count = &mut count;
             segment::scan(&mut self.pool, &old, &ZERO_KEY, None, &mut self.overflow, |key, value| {
                 if let Some(sower) = sower.as_mut() {
-                    sower.sow(Ticket::of(key.as_slice()));
+                    sower.sow(Ticket::of(key));
                 }
                 blob_push(merged, key.as_slice(), value);
                 *count += 1;
@@ -2195,7 +2126,7 @@ impl Store {
             done += 1;
             let Some(owner) = owner else { continue };
             let sweep = &self.sweep;
-            self.sieve.moved(owner, |take| sweep.each(segment, take));
+            self.sieve.moved(owner, |take| sweep.each(segment, take))?;
             if step.done {
                 self.sieve.arrive(owner);
             }
@@ -2205,7 +2136,7 @@ impl Store {
     }
 
     fn whole_chains(&mut self, segment: &Segment, steps: u64) -> Result<(), Error> {
-        let (first, count) = segment.coming(steps);
+        let (first, count) = segment.coming(steps).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let mut wanted: Vec<u64> = (first..first + count).collect();
         while !wanted.is_empty() {
             let mut behind = Vec::new();
@@ -2225,8 +2156,9 @@ impl Store {
     }
 
     fn summon(&mut self, segment: &Segment, steps: u64) {
-        let (first, count) = segment.coming(steps);
-        self.ask_with_chains(first, count);
+        if let Some((first, count)) = segment.coming(steps) {
+            self.ask_with_chains(first, count);
+        }
     }
 
     fn ask_with_chains(&mut self, first: u64, count: u64) {
@@ -2243,7 +2175,7 @@ impl Store {
 
     fn widen(&mut self, owner: &[u8; 32], segment: &mut Segment, size: u8, spare: u8, most: u64) -> Result<(), Error> {
         let keys = if self.sieve.wants(owner) && !self.sieve.scanning(owner) { Some(self.keys_about(segment, most)?) } else { None };
-        segment.grow(&mut self.alloc, size, room_for(size, spare));
+        segment::grow(segment, &mut self.alloc, size, room_for(size, spare)).ok_or(Error::Full)?;
         let filter = keys.and_then(|keys| self.filter_for(owner, keys));
         self.sieve.ride(owner, filter);
         Ok(())
@@ -2401,7 +2333,7 @@ impl Store {
             self.keep_blob(&key)?;
         }
         let mut encoded = [0u8; ENTRY_MAX];
-        let len = encode_entry(&value, &locator, self.coded.as_slice(), &mut encoded);
+        let len = encode_entry(&value, &locator, self.coded.as_slice(), &mut encoded).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let result =
             segment::put(&mut self.pool, &mut self.alloc, &mut self.spill, &accounts, &key, &encoded[0..len], lsn)?;
         self.account_bytes = self.account_bytes + result.added as u64 - result.removed as u64;
@@ -2422,7 +2354,7 @@ impl Store {
             let size = global_size(bytes, target, segment.size + 1);
             match owner {
                 Some(owner) => self.widen(owner, &mut segment, size, 2, bytes / ACCOUNT_LEAST_BYTES)?,
-                None => segment.grow(&mut self.alloc, size, room_for(size, 2)),
+                None => segment::grow(&mut segment, &mut self.alloc, size, room_for(size, 2)).ok_or(Error::Full)?,
             }
         }
         if !segment.settled() {
@@ -2444,11 +2376,9 @@ impl Store {
     }
 
     fn apply_codes(&mut self, bytes: &[u8]) -> Result<usize, Error> {
-        let mut reader = record::body(bytes);
-        for _ in 0..record::code_count(bytes) {
-            let hash = key32(need(reader.take(32), CORRUPT_RECORD)?);
-            let len = need(reader.u32(), CORRUPT_RECORD)? as usize;
-            let body = need(reader.take(len), CORRUPT_RECORD)?;
+        let (mut reader, codes, _) = need(record::sections(bytes), CORRUPT_RECORD)?;
+        for _ in 0..codes {
+            let (hash, body) = need(record::read_code(&mut reader), CORRUPT_RECORD)?;
             if self.code.put(&hash, body)? {
                 self.pool.stats.code_writes += 1;
             }
@@ -2486,7 +2416,7 @@ impl Store {
         loop {
             let reader = iter.reader;
             let bucket = match iter.next() {
-                Some((key, _)) => extent.page_of(&key32(key)),
+                Some((key, _)) => extent.page_of(&key32(key)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?,
                 None => break,
             };
             match runs.last_mut() {
@@ -2521,7 +2451,7 @@ impl Store {
 
     fn runs_of(&self, record: &[u8], orders: Vec<Order>, least: usize) -> Vec<Vec<Order>> {
         let mut runs: Vec<Vec<Order>> = Vec::new();
-        let (mut last, mut began) = ((u64::MAX, u64::MAX), 0usize);
+        let (mut last, mut began) = ((None, None), 0usize);
         for order in orders {
             let key = key32(&record[order.start..order.start + 32]);
             let bucket = (self.accounts.page_of(&key), self.small.page_of(&key));
@@ -2618,7 +2548,8 @@ impl Store {
     }
 
     fn apply_record(&mut self, bytes: &[u8], lsn: u64) -> Result<(), Error> {
-        let mut reader = Reader::new(record::whole(bytes), self.apply_codes(bytes)?);
+        let start = self.apply_codes(bytes)?;
+        let mut reader = Reader::new(record::whole(bytes), start);
         let mut section = 0u32;
         while section < record::section_count(bytes) {
             self.apply_section(bytes, &mut reader, Progress::Whole, lsn)?;
@@ -2726,7 +2657,7 @@ impl Store {
         if out.len() > record::RECORD_HEADER + record::MAX_BODY {
             return Err(Error::TooLarge);
         }
-        let lsn = self.lsn + 1;
+        let lsn = self.lsn.checked_add(1).ok_or(Error::Full)?;
         record::set_skipped(out.as_mut_slice(), skipped);
         record::finish(out, KIND_APPLY, lsn);
         self.poisoned = true;
@@ -2774,7 +2705,7 @@ impl Store {
 
     fn commit_span(&mut self, skipped: u16, block: &BlockInfo, changes: &mut ChangeSet) -> Result<u64, Error> {
         self.live()?;
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         let mut out = std::mem::take(&mut self.record);
         let result = self.commit_inner(skipped, block, changes, &mut out);
         self.record = out;
@@ -2790,7 +2721,7 @@ impl Store {
             return Err(Error::Corrupt(CORRUPT_WAL));
         }
         need(record::invert(original.as_slice(), out), CORRUPT_WAL)?;
-        let lsn = self.lsn + 1;
+        let lsn = self.lsn.checked_add(1).ok_or(Error::Full)?;
         record::finish(out, KIND_UNWIND, lsn);
         self.poisoned = true;
         self.append(out.as_slice())?;
@@ -2878,14 +2809,14 @@ impl Store {
             }
             let lsn = record::lsn(bytes.as_slice());
             if state.2 == 0 {
-                if lsn > self.checkpoint_lsn + 1 {
+                if lsn > self.checkpoint_lsn.saturating_add(1) {
                     return Err(Error::Corrupt(CORRUPT_WAL));
                 }
             } else if lsn != state.2 {
                 state.3 = true;
                 return Ok(());
             }
-            state.2 = lsn + 1;
+            state.2 = lsn.checked_add(1).ok_or(Error::Corrupt(CORRUPT_WAL))?;
             if record::kind(bytes.as_slice()) == KIND_APPLY {
                 self.undo_push(UndoEntry { stride: record::skipped(bytes.as_slice()) != 0, seq, offset });
             } else {
@@ -2919,15 +2850,15 @@ impl Store {
             if state.3 {
                 break;
             }
-            seq += 1;
+            seq = seq.checked_add(1).ok_or(Error::Corrupt(CORRUPT_WAL))?;
         }
         self.other = bytes;
         if state.2 != 0 && state.2 - 1 < self.checkpoint_lsn {
             return Err(Error::Corrupt(CORRUPT_WAL));
         }
-        let mut stale = state.0 + 1;
+        let mut stale = state.0.checked_add(1).ok_or(Error::Corrupt(CORRUPT_WAL))?;
         while wal::remove_segment(self.prefix.as_slice(), stale) {
-            stale += 1;
+            stale = stale.checked_add(1).ok_or(Error::Corrupt(CORRUPT_WAL))?;
         }
         stale = self.wal_floor;
         while stale > 1 && wal::remove_segment(self.prefix.as_slice(), stale - 1) {
@@ -2938,18 +2869,9 @@ impl Store {
         Ok(())
     }
 
-    fn encode_meta(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64) {
-        push_u64(out, META_MAGIC);
-        push_u64(out, seq);
-        push_u64(out, self.lsn);
-        push_u64(out, self.head.number);
-        out.extend_from_slice(self.head.hash.as_slice());
-        out.extend_from_slice(self.head.parent_hash.as_slice());
-        put_segment(out, &self.accounts, self.account_bytes);
-        put_segment(out, &self.small, self.small_bytes);
-        push_u64(out, self.code.len());
-        push_u64(out, wal_first);
-        self.alloc.encode(out);
+    fn encode_meta(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64) -> Result<(), Error> {
+        manifest::encode(out, seq, self.lsn, &self.head, (&self.accounts, self.account_bytes), (&self.small, self.small_bytes), self.code.len(), wal_first, &self.alloc)
+            .ok_or(Error::TooLarge)
     }
 
     fn background_step(&mut self) -> Result<(), Error> {
@@ -2978,7 +2900,7 @@ impl Store {
     fn background_start(&mut self, fault: u8, inline: bool) -> Result<(), Error> {
         let began = sys::time::monotonic_nanos();
         let durable = (self.wal.seq(), self.wal.offset());
-        let seq = self.checkpoint_seq + 1;
+        let seq = self.checkpoint_seq.checked_add(1).ok_or(Error::Full)?;
         let mut keep = self.wal.seq();
         if self.undo_len > 0 && self.undo[self.undo_head].seq < keep {
             keep = self.undo[self.undo_head].seq;
@@ -2986,13 +2908,16 @@ impl Store {
         if !self.alloc.freeze() {
             return Err(Error::Corrupt(CORRUPT_META));
         }
+        let mut meta = Vec::new();
+        if let Err(error) = self.encode_meta(&mut meta, seq, keep) {
+            self.alloc.unfreeze();
+            return Err(error);
+        }
         let drops = self.alloc.leaving().to_vec();
         let (epoch, frozen) = self.pool.freeze_dirty();
         let count = frozen.len();
         let shared = Arc::clone(self.pool.shared());
         let runs = std::mem::take(&mut lock(&shared.space).runs);
-        let mut meta = Vec::new();
-        self.encode_meta(&mut meta, seq, keep);
         let hook = self.checkpoint_hook.clone();
         let state = if hook.is_some() { Some(self.checkpoint_state(seq, self.lsn)) } else { None };
         let spread = if inline || self.last_freeze == 0 { 0 } else { (began - self.last_freeze) / 100 * self.config.checkpoint_spread as u64 };
@@ -3093,7 +3018,10 @@ impl Store {
         self.generation_records = written.records;
         self.table_bytes = written.table_bytes;
         self.pool.clean_before(background.epoch);
-        self.alloc.settle();
+        if self.alloc.settle().is_none() {
+            self.poisoned = true;
+            return Err(Error::Corrupt(CORRUPT_META));
+        }
         self.pool.stats.checkpoint_pages += background.count as u64;
         self.pool.stats.page_writes += background.count as u64;
         self.checkpoint_seq = background.seq;
@@ -3246,7 +3174,7 @@ impl Store {
                     if !belongs(bytes, segment.kind, segment::skip(*size)) {
                         return Ok(None);
                     }
-                    scan.sower.page(bytes);
+                    scan.sower.page(bytes)?;
                     if page::next(bytes) != 0 {
                         behind.push((page::next(bytes), *size));
                     }
@@ -3303,7 +3231,7 @@ impl Store {
         scans.retain(|scan| self.sieve.scanning(&scan.account));
         let (mut pages, mut promised) = (0u64, 0usize);
         for scan in scans.iter_mut() {
-            pages += scan.cover(&self.pool, most - pages);
+            pages += scan.cover(&self.pool, most - pages)?;
             promised += scan.sower.bytes();
         }
         for account in self.sieve.queue().into_iter().take(tries_for(most)) {
@@ -3323,7 +3251,7 @@ impl Store {
             promised += bytes;
             let mut scan = Scan::new(&segment, &account, Filter::of_bytes(bytes));
             self.sieve.scan(&account);
-            pages += scan.cover(&self.pool, most - pages);
+            pages += scan.cover(&self.pool, most - pages)?;
             scans.push(scan);
         }
         Ok(scans)

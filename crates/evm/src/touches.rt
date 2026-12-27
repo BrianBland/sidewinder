@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use u256::{slot::whole, U256};
+
+use crate::journal::Journal;
+use crate::types::{Address, Database};
+
+ghost { from native.List use get_elem? };
+
+pub struct Touches {
+    pub(crate) on: bool,
+    listed: bool,
+    seen: Vec<bool>,
+    pub(crate) accounts: Vec<u32>,
+    pub(crate) slots: Vec<(u32, U256)>,
+    pub(crate) doomed: Vec<usize>,
+}
+
+impl Touches {
+    #[never_panics]
+    pub(crate) fn new(on: bool) -> Touches
+        ensures { (result.accounts ≡ []) × (result.slots ≡ []) × (result.doomed ≡ []) }
+    {
+        Touches {
+            on,
+            listed: false,
+            seen: Vec::new(),
+            accounts: Vec::new(),
+            slots: Vec::new(),
+            doomed: Vec::new(),
+        }
+    }
+}
+
+impl Default for Touches {
+    #[never_panics]
+    fn default() -> Touches {
+        Touches::new(false)
+    }
+}
+
+impl<D: Database> Journal<D> {
+    pub fn record_touches(&mut self, on: bool)
+        panics_only_if { ⊥ }
+    {
+        self.touches = Touches::new(on);
+    }
+
+    pub fn bequeath(&mut self, account: usize, heir: usize)
+        panics_only_if { length self.old.world.accounts ≤ account ⊎ length self.old.world.accounts ≤ heir }
+    {
+        let balance = self.balance(account);
+        let _ = self.transfer(account, heir, balance);
+        if self.is_created_in_tx(account) {
+            self.doom(account);
+            self.touches.doomed.push(account);
+        }
+    }
+
+    pub fn bury(&mut self)
+        panics_only_if { ⊥ }
+    {
+        let doomed = std::mem::take(&mut self.touches.doomed);
+        let mut index: usize = 0;
+        while index < doomed.len() {
+            let account = doomed[index];
+            index += 1;
+            if !self.account(account).destroyed || self.balance(account).is_zero() {
+                continue;
+            }
+            self.set_nonce(account, 0);
+            self.clear_code(account);
+            let mut slot: usize = 0;
+            while slot < self.account(account).slots.len() {
+                if !self.account(account).slots[slot].present.is_zero() {
+                    let _ = self.sstore_at(account, slot, U256::ZERO);
+                }
+                slot += 1;
+            }
+            self.spare(account);
+        }
+    }
+
+    pub fn list_slot(&mut self, address: &Address, key: U256)
+        spec {
+            λ run. partial (λ call self address _. panics_only_if (bounds-panic call ⊎ (
+                (2 ^ 32 ≤ length self.old.world.accounts + 1)
+                  ⊎ ((i : _) × (a : _) × (specs.account_place address.now self.old.world ≡ Some i) × (get_elem? self.old.world.accounts i ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))
+            ))) requires run ensures
+        }
+    {
+        self.touches.listed = true;
+        self.warm_slot(address, key);
+    }
+
+    #[inline]
+    pub fn note_account(&mut self, account: usize)
+        panics_only_if { length self.old.world.accounts ≤ account }
+    {
+        if !self.touches.on {
+            return;
+        }
+        let accounts = self.account_count();
+        assert!(account < accounts);
+        if self.touches.seen.len() <= account {
+            self.touches.seen.resize(accounts, false);
+        }
+        if !self.touches.seen[account] {
+            self.touches.seen[account] = true;
+            self.touches.accounts.push(account as u32);
+        }
+    }
+
+    pub fn note_address(&mut self, address: &Address)
+        spec {
+            λ run. partial (λ call self _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length self.old.world.accounts + 1))) requires run ensures
+        }
+    {
+        let account = self.load_account(address);
+        self.note_account(account);
+    }
+
+    #[inline]
+    pub fn note_slot(&mut self, account: usize, key: U256, cold: bool)
+        panics_only_if { length self.old.world.accounts ≤ account }
+    {
+        if self.touches.on && (cold || self.touches.listed) {
+            assert!(account < self.account_count());
+            self.touches.slots.push((account as u32, whole(key)));
+        }
+    }
+
+    pub fn take_touches(&mut self) -> (Vec<Address>, Vec<(Address, U256)>)
+        panics_only_if { ⊥ }
+    {
+        let on = self.touches.on;
+        let touches = std::mem::replace(&mut self.touches, Touches::new(on));
+        let mut accounts: Vec<Address> = Vec::with_capacity(touches.accounts.len());
+        let mut index: usize = 0;
+        while index < touches.accounts.len() {
+            accounts.push(self.address_of(touches.accounts[index] as usize));
+            index += 1;
+        }
+        accounts.sort_unstable();
+        let mut sorted: Vec<(Address, [u64; 4])> = Vec::with_capacity(touches.slots.len());
+        let mut index: usize = 0;
+        while index < touches.slots.len() {
+            let (account, key) = touches.slots[index];
+            let [lowest, low, high, highest] = key.0;
+            sorted.push((self.address_of(account as usize), [highest, high, low, lowest]));
+            index += 1;
+        }
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut slots: Vec<(Address, U256)> = Vec::with_capacity(sorted.len());
+        let mut index: usize = 0;
+        while index < sorted.len() {
+            let (address, [highest, high, low, lowest]) = sorted[index];
+            slots.push((address, U256([lowest, low, high, highest])));
+            index += 1;
+        }
+        (accounts, slots)
+    }
+}

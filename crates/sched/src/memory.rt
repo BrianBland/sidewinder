@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+use keyed::lawful::HashMap;
+
+use evm::Address;
+use evm::B256;
+use evm::FIELD_BALANCE;
+use evm::FIELD_CODE;
+use evm::FIELD_LIVE;
+use evm::FIELD_NONCE;
+use executor::AccountWrite;
+use executor::SlotDelta;
+use executor::SlotWrite;
+use u256::U256;
+
+use crate::cast::Cast;
+use crate::climbers::Climb;
+use crate::climbers::Climber;
+use crate::cell::Cell;
+use crate::timeline::Resolved;
+use crate::timeline::Timeline;
+use crate::versions::Entry;
+use crate::versions::Landed;
+use crate::versions::Versions;
+use crate::view::AccountView;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Location {
+    Balance(Address),
+    Credit(Address),
+    Nonce(Address),
+    Code(Address),
+    Cleared(Address),
+    Slot(Address, U256),
+}
+
+#[never_panics]
+pub fn location_address(location: &Location) -> Address {
+    match location {
+        Location::Balance(address) => *address,
+        Location::Credit(address) => *address,
+        Location::Nonce(address) => *address,
+        Location::Code(address) => *address,
+        Location::Cleared(address) => *address,
+        Location::Slot(address, _) => *address,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotView {
+    pub value: Option<U256>,
+    pub delta: U256,
+    pub blocker: Option<u32>,
+    pub absolute_blocker: Option<u32>,
+}
+
+pub struct AccountShard {
+    accounts: HashMap<Address, Cell>,
+}
+
+pub struct SlotShard {
+    slots: HashMap<(Address, [u64; 4]), Versions>,
+}
+
+impl AccountShard {
+    #[never_panics]
+    pub fn new() -> AccountShard {
+        AccountShard { accounts: HashMap::default() }
+    }
+
+    #[never_panics]
+    pub fn cleared(&self, address: &Address, tx: u32) -> Option<Entry> {
+        self.accounts.get(address)?.cleared.below(tx)
+    }
+
+    #[never_panics]
+    pub fn account(&self, address: &Address, tx: u32) -> Option<AccountView> {
+        let cell = match self.accounts.get(address) {
+            Some(cell) => cell,
+            None => return None,
+        };
+        Some(cell.view(tx))
+    }
+
+    #[never_panics]
+    pub fn record(&mut self, tx: u32, round: u32, write: &AccountWrite, locations: &mut Vec<Location>) -> u8 {
+        let address = write.address;
+        let cell = self.accounts.entry(address).or_insert_with(Cell::new);
+        let entry = |value: U256| Entry { tx, round, estimate: false, delta: false, value, start: None };
+        let mut changed: u8 = 0;
+        if let Some(balance) = write.balance {
+            locations.push(Location::Balance(address));
+            if cell.balance.insert(entry(balance)) {
+                changed |= FIELD_BALANCE;
+            }
+        }
+        if let Some(nonce) = write.nonce {
+            locations.push(Location::Nonce(address));
+            if cell.nonce.insert(entry(U256::from_u64(nonce))) {
+                changed |= FIELD_NONCE;
+            }
+        }
+        if let Some(code) = &write.code {
+            locations.push(Location::Code(address));
+            if cell.code.insert(entry(U256::from_be_bytes(code))) {
+                changed |= FIELD_CODE;
+            }
+        }
+        if write.cleared {
+            locations.push(Location::Cleared(address));
+            if cell.cleared.insert(entry(U256::ZERO)) {
+                changed |= FIELD_LIVE;
+            }
+        }
+        changed
+    }
+
+    #[never_panics]
+    pub fn credit(&mut self, tx: u32, round: u32, address: &Address, amount: U256, locations: &mut Vec<Location>) -> bool {
+        locations.push(Location::Credit(*address));
+        self.accounts.entry(*address).or_insert_with(Cell::new).credit.put(tx, round, amount)
+    }
+
+    #[never_panics]
+    fn timeline(&mut self, location: &Location) -> Option<&mut Timeline> {
+        let cell = self.accounts.get_mut(&location_address(location))?;
+        match location {
+            Location::Balance(_) => Some(&mut cell.balance),
+            Location::Nonce(_) => Some(&mut cell.nonce),
+            Location::Code(_) => Some(&mut cell.code),
+            Location::Cleared(_) => Some(&mut cell.cleared),
+            Location::Credit(_) | Location::Slot(..) => None,
+        }
+    }
+
+    #[never_panics]
+    pub fn mark(&mut self, tx: u32, location: &Location) -> bool {
+        if let Location::Credit(address) = location {
+            return self.accounts.get_mut(address).is_some_and(|cell| cell.credit.mark(tx));
+        }
+        self.timeline(location).is_some_and(|timeline| timeline.mark(tx))
+    }
+
+    #[never_panics]
+    pub fn sweep(&mut self, tx: u32, round: u32, location: &Location) -> bool {
+        if let Location::Credit(address) = location {
+            return self.accounts.get_mut(address).is_some_and(|cell| cell.credit.sweep(tx, round));
+        }
+        self.timeline(location).is_some_and(|timeline| timeline.sweep(tx, round))
+    }
+}
+
+impl SlotShard {
+    #[never_panics]
+    pub fn new() -> SlotShard {
+        SlotShard { slots: HashMap::default() }
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn slot(&self, address: &Address, key: &U256, tx: u32, settled: u32, cast: &Cast, cleared: Option<Entry>) -> SlotView {
+        let floor = match cleared {
+            Some(clear) => clear.tx,
+            None => 0,
+        };
+        let mut seen = Resolved { value: None, sum: U256::ZERO, blocker: None, absolute_blocker: None };
+        match self.slots.get(&(*address, key.0)) {
+            Some(versions) => {
+                if versions.climbs() {
+                    let (value, delta) = versions.foretell(tx, floor, settled, cast);
+                    if value.is_some() || cleared.is_none() {
+                        return SlotView { value, delta, blocker: None, absolute_blocker: None };
+                    }
+                    return SlotView { value: Some(delta), delta: U256::ZERO, blocker: None, absolute_blocker: None };
+                }
+                seen = versions.resolve(tx, floor);
+                if seen.value.is_some() {
+                    return SlotView { value: seen.value, delta: U256::ZERO, blocker: seen.blocker, absolute_blocker: seen.absolute_blocker };
+                }
+            }
+            None => {}
+        }
+        let Resolved { sum, mut blocker, mut absolute_blocker, .. } = seen;
+        match cleared {
+            Some(clear) => {
+                if clear.estimate {
+                    absolute_blocker = Some(clear.tx);
+                    if blocker.is_none() {
+                        blocker = Some(clear.tx);
+                    }
+                }
+                SlotView { value: Some(sum), delta: U256::ZERO, blocker, absolute_blocker }
+            }
+            None => SlotView { value: None, delta: sum, blocker, absolute_blocker },
+        }
+    }
+
+    #[never_panics]
+    pub fn put(&mut self, tx: u32, round: u32, address: &Address, slot: &SlotWrite, cast: &Cast) -> Landed {
+        self.slots.entry((*address, slot.key.0)).or_insert_with(Versions::new).put_from(tx, round, slot.start, slot.value, cast)
+    }
+
+    #[never_panics]
+    pub fn expect(&mut self, climber: &Climber) {
+        let _ = self.slots.entry((climber.address, climber.key.0)).or_insert_with(|| Versions::climbing(climber.steps.clone()));
+    }
+
+    #[never_panics]
+    pub fn climb(&self, address: &Address, key: &U256, cast: &Cast) -> Climb {
+        match self.slots.get(&(*address, key.0)) {
+            Some(versions) if !versions.climbs() => Climb::Over,
+            Some(versions) if versions.len() > 0 => Climb::Seen(versions.steps(cast)),
+            _ => Climb::Idle,
+        }
+    }
+
+    #[never_panics]
+    pub fn put_delta(&mut self, tx: u32, round: u32, delta: &SlotDelta) -> bool {
+        self.slots.entry((delta.address, delta.key.0)).or_insert_with(Versions::new).put_delta(tx, round, delta.delta)
+    }
+
+    #[never_panics]
+    pub fn mark(&mut self, tx: u32, address: &Address, key: &U256) -> bool {
+        self.slots.get_mut(&(*address, key.0)).is_some_and(|versions| versions.mark(tx))
+    }
+
+    #[never_panics]
+    pub fn sweep(&mut self, tx: u32, round: u32, address: &Address, key: &U256) -> bool {
+        self.slots.get_mut(&(*address, key.0)).is_some_and(|versions| versions.sweep(tx, round))
+    }
+}
+
+#[never_panics]
+pub fn empty_slot(cleared: Option<Entry>) -> SlotView {
+    match cleared {
+        Some(clear) => {
+            let blocker = clear.estimate.then_some(clear.tx);
+            SlotView { value: Some(U256::ZERO), delta: U256::ZERO, blocker, absolute_blocker: blocker }
+        }
+        None => SlotView { value: None, delta: U256::ZERO, blocker: None, absolute_blocker: None },
+    }
+}

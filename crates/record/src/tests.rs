@@ -662,3 +662,173 @@ fn a_broken_coded_blob_is_refused() {
     long.extend_from_slice(&[1u8, 5]);
     assert!(coded_entry(&long, 0).is_some() && unpack(&long, &mut Vec::new()).is_none());
 }
+
+#[test]
+fn oversized_inline_and_wrapping_page_are_refused() {
+    use crate::codec::{AccountValue, ENTRY_MAX, Locator, encode_entry};
+    use crate::segment::Segment;
+
+    let mut bytes = [0u8; ENTRY_MAX];
+    assert!(encode_entry(&AccountValue::empty(), &Locator::inline(), &[1u8; ENTRY_MAX], &mut bytes).is_none());
+    let segment = Segment::new(u64::MAX, 1, page::leaf::KIND_SLOT);
+    assert!(segment.home(&[255u8; 32]).is_none());
+}
+
+#[test]
+fn inconsistent_change_indices_are_rejected() {
+    let mut changes = crate::changes::ChangeSet::new();
+    changes.delete_account(&[0; 20]);
+    changes.accounts.clear();
+    assert!(changes.seal().is_none());
+    changes.clear();
+    changes.add_code(&[3; 32], &[1, 2]);
+    changes.codes[0].len = usize::MAX;
+    assert!(changes.encode(&mut Vec::new()).is_none());
+}
+
+#[test]
+fn short_journals_do_not_reach_the_section_reader() {
+    let mut changes = crate::changes::ChangeSet::new();
+    let mut bytes = Vec::new();
+    crate::frame::begin(&mut bytes, 1, &[1; 32], &[2; 32]);
+    crate::frame::finish(&mut bytes, crate::frame::KIND_UNWIND, 1);
+    for end in 0..bytes.len() {
+        assert!(crate::journal::collect(&bytes[..end], &mut changes).is_none());
+        assert!(crate::journal::olds(&bytes[..end], |_, _, _| {}).is_none());
+    }
+    assert!(crate::journal::collect(&bytes, &mut changes).is_some());
+}
+
+#[test]
+fn allocator_rejects_bad_orders_overflow_and_truncated_extents() {
+    use crate::alloc::Allocator;
+    let mut alloc = Allocator::new();
+    assert!(alloc.alloc(41).is_none());
+    alloc.next_page = u64::MAX;
+    assert!(alloc.alloc(0).is_none());
+    alloc.next_page = 9;
+    assert!(alloc.free(2, 3).is_none());
+    alloc.free(1, 3).unwrap();
+    assert!(alloc.freeze());
+    let mut bytes = Vec::new();
+    alloc.encode(&mut bytes).unwrap();
+    let mut restored = Allocator::decode(&bytes).unwrap();
+    restored.release_all().unwrap();
+    assert_eq!(restored.alloc(3), Some(1));
+    bytes[0] = 8;
+    assert!(Allocator::decode(&bytes).is_none());
+    bytes[0] = 9;
+    bytes.pop();
+    assert!(Allocator::decode(&bytes).is_none());
+}
+
+#[test]
+fn checksummed_index_cannot_wrap_its_file_size() {
+    use crate::cidx::{HEADER, decode_header, encode_header};
+    let head = encode_header(0, 0, 1u64 << 60, 0);
+    assert!(decode_header(&head, HEADER as u64).is_none());
+    let head = encode_header(0, 0, 1024, u64::MAX);
+    assert!(decode_header(&head, HEADER as u64 + 16384).is_none());
+}
+
+#[test]
+fn code_entry_refuses_wrapping_and_truncated_payloads() {
+    let hash = [7; 32];
+    let mut bytes = Vec::new();
+    crate::code::encode(&hash, &[1, 2, 3], &mut bytes).unwrap();
+    let end = bytes.len() as u64;
+    assert_eq!(crate::code::accept(&hash, 0, end, &bytes), Some([1, 2, 3].as_slice()));
+    assert!(crate::code::accept(&hash, 0, end, &bytes[..50]).is_none());
+    assert!(crate::code::entry(&bytes, u64::MAX - 7, u64::MAX).is_none());
+}
+
+#[test]
+fn a_short_key_or_missing_filter_data_cannot_rule_out_a_slot() {
+    use crate::sieve::{Ticket, contains, decode, image_entry, image_header};
+    assert!(Ticket::suffix(&[0; 23]).is_none());
+    assert!(contains(&[], Ticket::of(&[0; 32])));
+    let index = image_entry(&[1; 32], 1 << 40, 0, 0);
+    let header = image_header(1, &[2; 32], &index);
+    assert!(decode(&header, &index, 120).is_none());
+}
+
+#[test]
+fn checkpoint_does_not_accept_an_extent_that_wraps() {
+    use crate::alloc::Allocator;
+    use crate::manifest::{BlockInfo, decode, encode};
+    use crate::segment::Segment;
+    let head = BlockInfo { number: 7, hash: [1; 32], parent_hash: [2; 32] };
+    let accounts = Segment::new(1, 1, page::leaf::KIND_ACCOUNT);
+    let small = Segment::new(3, 0, page::leaf::KIND_SMALL);
+    let mut alloc = Allocator::new();
+    alloc.next_page = 4;
+    let mut bytes = Vec::new();
+    encode(&mut bytes, 1, 2, &head, (&accounts, 0), (&small, 0), 0, 1, &alloc).unwrap();
+    assert_eq!(decode(&bytes, 1, 2).unwrap().head, head);
+    bytes[96..104].fill(255);
+    assert!(decode(&bytes, 1, 2).is_none());
+}
+
+#[test]
+fn frontier_shape_count_cannot_wrap_around_the_header() {
+    let mut meta = [0u8; 16];
+    meta[8..].copy_from_slice(&(1u64 << 60).to_le_bytes());
+    assert!(crate::snapshot::metadata(&meta, 4096).is_none());
+}
+
+#[test]
+fn short_pages_cannot_supply_a_key_or_word() {
+    let mut page = [0u8; 42];
+    page[2] = 1;
+    page[40] = 40;
+    assert!(crate::entries::whole_key(&page, 0, 0).is_none());
+    assert!(crate::entries::word_at(&page, 0).is_none());
+}
+
+#[test]
+fn failed_grow_and_change_codecs_do_not_leave_partial_state() {
+    use crate::alloc::Allocator;
+    use crate::changes::ChangeSet;
+    use crate::cidx::table_bytes;
+    use crate::codec::AccountValue;
+    use crate::segment::{LARGEST, Segment, grow};
+
+    let mut alloc = Allocator::new();
+    alloc.next_page = u64::MAX;
+    let mut segment = Segment::new(1, 0, page::leaf::KIND_SLOT);
+    let before = segment;
+    assert!(grow(&mut segment, &mut alloc, 4, 3).is_none());
+    assert_eq!(segment, before);
+    assert!(grow(&mut segment, &mut alloc, LARGEST + 1, 3).is_none());
+    assert_eq!(segment, before);
+
+    let mut alloc = Allocator::new();
+    let a = alloc.alloc(0).unwrap();
+    let b = alloc.alloc(0).unwrap();
+    alloc.free(a, 0).unwrap();
+    assert!(alloc.freeze());
+    alloc.free(b, 0).unwrap();
+    assert!(alloc.freeze());
+    assert!(!alloc.freeze());
+    assert!(alloc.unfreeze());
+    assert!(alloc.leaving().is_empty());
+    assert!(alloc.freeze());
+    assert_eq!(alloc.leaving(), &[(a, 0)]);
+
+    let mut changes = ChangeSet::new();
+    changes.set_account(&[1u8; 20], &AccountValue::empty());
+    changes.set_slot(&[1u8; 20], &[2u8; 32], U256::from_u64(9));
+    let mut encoded = Vec::new();
+    changes.encode(&mut encoded).unwrap();
+    let mut decoded = ChangeSet::new();
+    assert!(decoded.decode(&encoded[..encoded.len() - 5]).is_none());
+    assert!(decoded.is_empty());
+
+    changes.add_code(&[3u8; 32], &[1, 2]);
+    changes.codes[0].len = usize::MAX;
+    let mut out = vec![0xaa, 0xbb];
+    assert!(changes.encode(&mut out).is_none());
+    assert_eq!(out, vec![0xaa, 0xbb]);
+
+    assert!(table_bytes(&[(0, 48)]).is_none());
+}

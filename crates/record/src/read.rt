@@ -32,6 +32,7 @@ impl<'a> Reader<'a> {
                 × (piece.now ≡ specs.span self.old.bytes self.old.at len) × (self.new.at ≡ self.old.at + len)
         }
         ensures none { result ≡ None → (length self.old.bytes < self.old.at + len) × (self.new.at ≡ self.old.at) }
+        ensures size { (piece : _) → result ≡ Some piece → length piece.now ≡ len }
         ensures fits { 2 * length self.old.bytes < 2 ^ usize_bits }
     {
         if self.at > self.bytes.len() || self.bytes.len() - self.at < len {

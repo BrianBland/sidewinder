@@ -1,4 +1,4 @@
-use crate::contest::{run_watched, Case, Obs};
+use crate::chosen::contest::{run_watched, Case, Obs};
 use crate::interpreter::Choice;
 use crate::types::{Address, Database, ExitStatus};
 use crate::{Entered, Fault, FrameKind, Journal, Left, Sight, Stepped, Watch};
@@ -115,7 +115,7 @@ pub fn traced_apart(case: &Case, reference: &Obs) -> Option<String> {
     }
     let mut told = String::new();
     if got != *reference {
-        told.push_str(&crate::contest::first_diff(reference, &got));
+        told.push_str(&crate::chosen::contest::first_diff(reference, &got));
     }
     for wrong in &steps.wrong {
         told.push_str(wrong);
@@ -124,7 +124,7 @@ pub fn traced_apart(case: &Case, reference: &Obs) -> Option<String> {
     let whole = run_watched(case, Choice::Engine, 0, &mut frames);
     if whole != *reference {
         told.push_str("frames alone: ");
-        told.push_str(&crate::contest::first_diff(reference, &whole));
+        told.push_str(&crate::chosen::contest::first_diff(reference, &whole));
     }
     for wrong in &frames.wrong {
         told.push_str(wrong);

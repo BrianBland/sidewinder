@@ -32,6 +32,7 @@ pub(crate) fn field_key(hash: u64, field: u8) -> u64
 }
 
 #[inline(always)]
+#[never_panics]
 pub(crate) fn watched(read: &AccountRead) -> u8
     ensures { result ≡ specs.watched read.now }
 {
@@ -39,6 +40,7 @@ pub(crate) fn watched(read: &AccountRead) -> u8
 }
 
 #[inline]
+#[never_panics]
 pub(crate) fn key_of<H: Hashes>(hashes: &H, location: &Location) -> u64
     ensures { (it : specs.Named) → H-Hashes.named hashes.now ≡ Some it → result ≡ specs.key_of it location.now }
 {
@@ -53,6 +55,7 @@ pub(crate) fn key_of<H: Hashes>(hashes: &H, location: &Location) -> u64
 }
 
 #[inline(always)]
+#[never_panics]
 fn name_field(keys: &mut Vec<u64>, hash: u64, fields: u8, field: u8)
     ensures kept { (k : ℕ) → specs.has k keys.old ≡ true → specs.has k keys.new ≡ true }
     ensures named { bit_and fields field ≢ 0 → specs.has (specs.field_key hash field) keys.new ≡ true }
@@ -63,6 +66,7 @@ fn name_field(keys: &mut Vec<u64>, hash: u64, fields: u8, field: u8)
 }
 
 #[inline(always)]
+#[never_panics]
 fn name_slot<H: Hashes>(hashes: &H, keys: &mut Vec<u64>, last: Option<Address>, address: &Address, key: &U256) -> Option<Address>
     ensures last { result ≡ Some address.now }
     ensures kept { (k : ℕ) → specs.has k keys.old ≡ true → specs.has k keys.new ≡ true }
@@ -86,13 +90,14 @@ fn name_slot<H: Hashes>(hashes: &H, keys: &mut Vec<u64>, last: Option<Address>, 
     Some(*address)
 }
 
+#[never_panics]
 pub(crate) fn keys_read<H: Hashes>(hashes: &H, reads: &ReadSet, guards: &[SlotGuard]) -> Vec<u64>
     ensures {
         (it : specs.Named) → H-Hashes.named hashes.now ≡ Some it
           → (place : types.memory-Location) → specs.Read_at reads.now guards.now place → specs.has (specs.key_of it place) result ≡ true
     }
 {
-    let mut keys: Vec<u64> = Vec::with_capacity(reads.storage.len() + guards.len() + 3 * reads.accounts.len());
+    let mut keys: Vec<u64> = Vec::with_capacity(reads.storage.len().saturating_add(guards.len()).saturating_add(reads.accounts.len().saturating_mul(3)));
     let mut index = 0usize;
     while index < reads.accounts.len() {
         let read = &reads.accounts[index];

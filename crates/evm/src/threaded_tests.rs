@@ -1,7 +1,7 @@
 use super::{handler_for, op_invalid};
 use crate::opcode::build_table;
 use crate::program::{RawInst, OP_HALT_INVALID_JUMP};
-use crate::contest::{run_case, single};
+use crate::chosen::contest::{run_case, single};
 use crate::interpreter::Choice;
 use crate::types::{Bytecode, HaltReason, Spec};
 use crate::ExitStatus;

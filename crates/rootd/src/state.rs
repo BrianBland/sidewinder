@@ -2227,14 +2227,14 @@ impl RootState {
         self.turn_version();
         self.poisoned = true;
         if self.stream.is_open() {
-            changes.seal();
+            changes.seal().ok_or(Error::InvalidChange)?;
             let root = self.finish_stream(store, changes)?;
             self.arrive(root, block);
             return Ok(root);
         }
         self.forget_hints();
         store.spell_out_renewed(changes).map_err(Error::Store)?;
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         let mut overlay = std::mem::take(&mut self.overlay);
         let result = self.apply_inner(store, changes, &mut overlay);
         self.overlay = overlay;

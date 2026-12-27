@@ -251,12 +251,12 @@ pub fn assemble(insts: Vec<RawInst>) -> Vec<Entry> {
     insts
 }
 
-#[cfg(not(test))]
+#[cfg(any(not(test), feature = "rattle"))]
 fn steps(program: &Program) -> &[RawInst] {
     program.steps.as_slice()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "rattle")))]
 fn steps(program: &Program) -> &[RawInst] {
     program.plain.as_slice()
 }
@@ -617,6 +617,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 if stalled {
                     leave!(frame, inst.pc_after as usize, sp, gas, Step::Resume);
                 }
+                continue;
             }
             0x32 => push!(stack, sp, address_to_word(&env.tx.origin)),
             0x33 => push!(stack, sp, address_to_word(&frame.caller)),
@@ -650,6 +651,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 if stalled {
                     leave!(frame, inst.pc_after as usize, sp, gas, Step::Resume);
                 }
+                continue;
             }
             0x3c => {
                 let address = word_to_address(peek(stack, sp, 1));
@@ -664,6 +666,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 if stalled {
                     leave!(frame, inst.pc_after as usize, sp, gas, Step::Resume);
                 }
+                continue;
             }
             0x3d => push_low!(stack, sp, return_data.len() as u64),
             0x3e => {
@@ -694,6 +697,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 if stalled {
                     leave!(frame, inst.pc_after as usize, sp, gas, Step::Resume);
                 }
+                continue;
             }
             0x40 => {
                 journal.note_env(ENV_NUMBER);
@@ -708,29 +712,38 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                     }
                 }
                 poke(stack, sp, 1, result);
+                continue;
             }
             0x41 => {
                 journal.note_env(ENV_COINBASE);
                 push!(stack, sp, address_to_word(&env.block.coinbase));
+                continue;
             }
             0x42 => {
                 journal.note_env(ENV_TIMESTAMP);
                 push_low!(stack, sp, env.block.timestamp);
+                continue;
             }
             0x43 => {
                 journal.note_env(ENV_NUMBER);
                 push_low!(stack, sp, env.block.number);
+                continue;
             }
             0x44 => {
                 journal.note_env(ENV_PREVRANDAO);
                 push!(stack, sp, U256::from_be_bytes(&env.block.prevrandao));
+                continue;
             }
             0x45 => {
                 journal.note_env(ENV_GAS_LIMIT);
                 push_low!(stack, sp, env.block.gas_limit);
+                continue;
             }
             0x46 => push_low!(stack, sp, env.chain_id),
-            0x47 => push!(stack, sp, journal.balance(frame.account)),
+            0x47 => {
+                push!(stack, sp, journal.balance(frame.account));
+                continue;
+            }
             0x48 => push!(stack, sp, env.block.basefee),
             0x49 => {
                 let index = peek(stack, sp, 1);
@@ -743,11 +756,13 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
             0x4a => {
                 journal.note_env(ENV_BLOB_BASEFEE);
                 push!(stack, sp, env.block.blob_basefee);
+                continue;
             }
             0x4b => {
                 journal.note_env(ENV_TIMESTAMP);
                 poke_low(stack, sp, 0, env.block.slot_number);
                 sp = sp.wrapping_add(1);
+                continue;
             }
             0xe6..=0xe8 => match shuffle(inst.op, inst.aux, stack, sp) {
                 Ok(height) => sp = height,
@@ -760,6 +775,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                     return step;
                 }
                 (sp, gas) = (frame.sp, frame.gas);
+                continue;
             }
             0x50 => {
                 sp = sp.wrapping_sub(1);
@@ -801,6 +817,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 if stalled {
                     leave!(frame, inst.pc_after as usize, sp, gas, Step::Resume);
                 }
+                continue;
             }
             0x55 => {
                 if frame.is_static {
@@ -829,6 +846,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 if stalled {
                     leave!(frame, inst.pc_after as usize, sp, gas, Step::Resume);
                 }
+                continue;
             }
             0x56 => {
                 let target = peek(stack, sp, 1);
@@ -879,6 +897,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
             0x5c => {
                 let key = peek(stack, sp, 1);
                 poke(stack, sp, 1, journal.tload(&frame.address, key));
+                continue;
             }
             0x5d => {
                 if frame.is_static {
@@ -888,6 +907,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 let value = peek(stack, sp, 2);
                 journal.tstore(&frame.address, key, value);
                 sp = sp.wrapping_sub(2);
+                continue;
             }
             0x5e => {
                 let dest = peek(stack, sp, 1);
@@ -933,6 +953,7 @@ pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(
                 data.extend_from_slice(&memory[start..start + len]);
                 journal.log(Log { address: frame.address, topics, topic_count, data });
                 sp = sp.wrapping_sub(2 + topic_count);
+                continue;
             }
             0xf0 | 0xf5 => {
                 if frame.is_static {

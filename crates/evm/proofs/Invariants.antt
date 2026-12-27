@@ -5,11 +5,14 @@ from Rattle.evm.crate.given use
     analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given, analysis-without_unknown-given,
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
     journal-diff-diff_of-given, journal-diff-written-given, journal-world-cool-given,
-    journal-impl-Journal-D-has_collision-given, journal-merge-dry-given, journal-merge-merge-given, journal-merge-place_of-given, journal-merge-rewrite-given,
+    journal-impl-Journal-D-has_collision-given, journal-impl-Past-a-undone-given, journal-merge-dry-given, journal-merge-merge-given, journal-merge-place_of-given, journal-merge-rewrite-given,
     journal-merge-rewrite_all-given, journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
-from Rattle.evm.crate.given use walk-walk-given
+from Rattle.evm.crate.given use
+    chosen-exec-run_program-given, machine-impl-Machine-drive-given, runahead-run_ahead-given, touches-impl-Journal-D-bury-given,
+    walk-walk-given
+from Rattle.evm.contracts use journal-Journal-invariant-as-written
 from Rattle.evm.types use journal-Slot as Slot, walk-Ended as Ended
 from Rattle.evm.specs use address_tag, value, changed_names, is_dry, merged_all, places_of, rewritten, rewritten_all
 from Rattle.evm.specs use
@@ -27,7 +30,7 @@ from Rattle.evm.specs.Lemmas.Weeding use Weeding
 from Rattle.keyed.specs use left, tags
 from native.List use get_elem?
 from std.List use map
-from RattleGenerated.Prelude use List, Some, ℕ, false, true, usize_bits, drop, length, take, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, ℕ, false, true, usize_bits, drop, length, take, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
@@ -106,7 +109,8 @@ journal-diff-diff_of = record {
 abbrev pub journal-world-impl-World-close {𝓁} : journal-world-impl-World-close-given {𝓁, _}
 journal-world-impl-World-close = record {
     loop-index = λ now.
-      still_marked (marks (drop now.index now.self.old.undo)) now.self.old ≡ still_marked (marks now.args.self.old.undo) now.args.self.old;
+      (still_marked (marks (drop now.index now.self.old.undo)) now.self.old ≡ still_marked (marks now.args.self.old.undo) now.args.self.old)
+      × (length now.self.old.accounts ≡ length now.args.self.old.accounts);
     loop-index-measure = λ now. length now.self.undo - now.index
 }
 
@@ -181,6 +185,12 @@ journal-merge-merge = record {
       × (Apart (changed_names now.args.accounts.old)
           → (Apart (changed_names now.accounts.old))
             × (merged_all now.change-iterator now.accounts.old ≡ merged_all now.args.changes now.args.accounts.old))
+      × (length now.accounts.old + length now.change-iterator ≤ length now.args.accounts.old + length now.args.changes)
+}
+
+abbrev pub journal-impl-Past-a-undone {𝓁} : journal-impl-Past-a-undone-given {𝓁, _}
+journal-impl-Past-a-undone = record {
+    loop-index = λ now. now.index ≤ length now.undo.now
 }
 
 abbrev pub journal-impl-Journal-D-has_collision {𝓁} : (generics : _) → journal-impl-Journal-D-has_collision-given {𝓁, _} generics
@@ -208,4 +218,32 @@ walk-walk generics = record {
             generics.O-Outside.obeys generics.O-Outside.floor generics.O-Outside.led
             (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) now.args.outside.old now.args.memory.old
             now.memory.old now.stack.old now.outside.old now.sp now.pc now.gas now.end
+}
+
+-- The interpreters hand the journal on from one step to the next as they got it.
+abbrev pub chosen-exec-run_program {𝓁} : (generics : _) → chosen-exec-run_program-given {𝓁, _} generics
+chosen-exec-run_program generics = record {
+    loop-at = λ _. ⊤;
+    loop-inst = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+}
+
+abbrev pub machine-impl-Machine-drive {𝓁} : (generics : _) → machine-impl-Machine-drive-given {𝓁, _} generics
+machine-impl-Machine-drive generics = record {
+    loop-journal = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+}
+
+abbrev pub runahead-run_ahead {𝓁} : (generics : _) → runahead-run_ahead-given {𝓁, _} generics
+runahead-run_ahead generics = record {
+    loop-regretted = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+}
+
+abbrev pub touches-impl-Journal-D-bury {𝓁} : (generics : _) → touches-impl-Journal-D-bury-given {𝓁, _} generics
+touches-impl-Journal-D-bury generics = record {
+    loop-index = λ now.
+      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.self.old
+        × ((k i : ℕ) → get_elem? now.doomed k ≡ Some i → i < length now.self.old.world.accounts);
+    loop-slot = λ now.
+      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.self.old
+        × (now.account < length now.self.old.world.accounts)
+        × ((k i : ℕ) → get_elem? now.doomed k ≡ Some i → i < length now.self.old.world.accounts)
 }

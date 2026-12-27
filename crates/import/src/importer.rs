@@ -291,7 +291,7 @@ impl<'a> Importer<'a> {
             return Err(Error::State);
         }
         let mut encoded = [0u8; ENTRY_MAX];
-        let len = encode_entry(value, locator, self.coded.as_slice(), &mut encoded);
+        let len = encode_entry(value, locator, self.coded.as_slice(), &mut encoded).ok_or(Error::State)?;
         self.coded.clear();
         let scratch = unsafe { self.account_scratch.as_mut_slice() };
         self.accounts.push(self.pages, scratch, &mut self.chunk, self.arena, key, &encoded[0..len])?;

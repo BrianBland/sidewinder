@@ -329,7 +329,7 @@ fn large_size(start: &LargeStart) -> u8 {
 }
 
 fn find_account(pages: &Pages, accounts: &Segment, key: &[u8; 32], buffer: &mut [u8]) -> Result<Option<(u64, usize)>, Error> {
-    let (mut id, size) = accounts.home(key);
+    let (mut id, size) = accounts.home(key).ok_or(Error::State)?;
     let suffix = &key[segment::skip(size)..32];
     loop {
         if !pages.read(id, buffer)? {

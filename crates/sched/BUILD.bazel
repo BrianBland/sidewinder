@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "sched",
+    unproved_tests = ["refusal_tests", "tests", "vectors", "climbers-tests", "ledger-tests", "solo-tests"],
     crate_features = ["rattle"],
     deps = [
         "@rattle//library/std",
@@ -22,5 +23,6 @@ rattle_test(
     size = "medium",
     args = ["300"],
     crate = ":sched",
+    proved = False,
     crate_features = ["rattle"],
 )

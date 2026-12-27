@@ -6,20 +6,16 @@ use u256::U256;
 
 use crate::approach::{GROUP, touch};
 use crate::changes::SlotChange;
-use crate::codec::{AccountValue, Locator, get_u64, key32, put_u64, wide_sum};
+use crate::codec::wide_sum;
+pub use ::record::hot::HotAccount;
+use ::record::hot::{self, ACCOUNT_RECORD, IMAGE_FIXED, SLOT_RECORD};
 use crate::hands::share;
 use crate::lens::Find;
 use crate::io::{Error, io, path, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR};
 
 pub const WAYS: usize = 8;
-const IMAGE_MAGIC: u64 = 0x3245_554c_4156_4c43;
-const IMAGE_FIXED: usize = 80;
-const ACCOUNT_RECORD: usize = 192;
-const SLOT_RECORD: usize = 84;
 const CHUNK_RECORDS: usize = 1 << 15;
-const HAS_VALUE: u8 = 1;
-const HAS_LOCATOR: u8 = 2;
 const LOW: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
@@ -34,13 +30,6 @@ struct Table<K: Copy + Eq, V: Copy> {
     heads: Vec<Head>,
     entries: Vec<(K, V)>,
     generation: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct HotAccount {
-    pub key: [u8; 32],
-    pub value: Option<AccountValue>,
-    pub locator: Option<Locator>,
 }
 
 pub type SlotKey = ([u8; 20], [u8; 32]);
@@ -138,7 +127,7 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
         None
     }
 
-    fn save(&self, file: &mut ImageFile, record: usize, encode: impl Fn(&K, &V, &mut [u8])) -> Result<u64, Error> {
+    fn save(&self, file: &mut ImageFile, record: usize, encode: impl Fn(&K, &V, &mut [u8]) -> Option<()>) -> Result<u64, Error> {
         let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_RECORDS * record + 8);
         let mut count = 0u64;
         for (set, head) in self.heads.iter().enumerate() {
@@ -152,7 +141,7 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
                 let (key, value) = &self.entries[set * WAYS + way];
                 let at = chunk.len();
                 chunk.resize(at + record, 0);
-                encode(key, value, &mut chunk[at..at + record]);
+                encode(key, value, &mut chunk[at..at + record]).ok_or(Error::Corrupt(crate::io::CORRUPT_RECORD))?;
                 count += 1;
                 if chunk.len() == CHUNK_RECORDS * record {
                     file.write_chunk(&mut chunk)?;
@@ -268,17 +257,17 @@ impl ImageFile {
         Ok(())
     }
 
-    fn read_records(&mut self, count: u64, record: usize, mut each: impl FnMut(&[u8])) -> Result<u64, Error> {
+    fn read_records(&mut self, count: u64, record: usize, mut each: impl FnMut(&[u8]) -> Option<()>) -> Result<u64, Error> {
         let mut chunk = vec![0u8; CHUNK_RECORDS * record + 8];
         let mut done = 0u64;
         while done < count {
             let records = if count - done < CHUNK_RECORDS as u64 { (count - done) as usize } else { CHUNK_RECORDS };
             let bytes = records * record;
-            if read_full(self.fd, &mut chunk[0..bytes + 8], self.offset)? != bytes + 8 || wide_sum(&chunk[0..bytes]) ^ self.offset != get_u64(&chunk, bytes) {
+            if read_full(self.fd, &mut chunk[0..bytes + 8], self.offset)? != bytes + 8 || !hot::intact(&chunk[..bytes + 8], self.offset) {
                 return Ok(done);
             }
-            for index in 0..records {
-                each(&chunk[index * record..(index + 1) * record]);
+            for item in chunk[..bytes].chunks_exact(record) {
+                each(item).ok_or(Error::Corrupt(crate::io::CORRUPT_RECORD))?;
             }
             self.offset += bytes as u64 + 8;
             done += records as u64;
@@ -287,82 +276,16 @@ impl ImageFile {
     }
 }
 
-fn address20(bytes: &[u8]) -> [u8; 20] {
-    let mut address = [0u8; 20];
-    address.copy_from_slice(&bytes[0..20]);
-    address
-}
-
-fn encode_account_record(address: &[u8; 20], account: &HotAccount, out: &mut [u8]) {
-    out[0..20].copy_from_slice(address.as_slice());
-    out[20..52].copy_from_slice(account.key.as_slice());
-    if let Some(value) = &account.value {
-        out[52] |= HAS_VALUE;
-        put_u64(out, 56, value.nonce);
-        out[64..96].copy_from_slice(value.balance.to_be_bytes().as_slice());
-        out[96..128].copy_from_slice(value.code_hash.as_slice());
-        out[128..160].copy_from_slice(value.storage_root.as_slice());
-    }
-    if let Some(locator) = &account.locator {
-        out[52] |= HAS_LOCATOR;
-        out[53] = locator.kind;
-        out[54] = locator.size;
-        out[55] = locator.room;
-        put_u64(out, 160, locator.base);
-        put_u64(out, 168, locator.bytes);
-        put_u64(out, 176, locator.front);
-        put_u64(out, 184, locator.from_base | (locator.from_size as u64) << 48 | (locator.from_room as u64) << 56);
-    }
-}
-
-fn decode_account_record(bytes: &[u8]) -> ([u8; 20], HotAccount) {
-    let value = AccountValue {
-        nonce: get_u64(bytes, 56),
-        balance: U256::from_be_bytes(&key32(&bytes[64..96])),
-        code_hash: key32(&bytes[96..128]),
-        storage_root: key32(&bytes[128..160]),
-    };
-    let from = get_u64(bytes, 184);
-    let locator = Locator {
-        kind: bytes[53],
-        size: bytes[54],
-        room: bytes[55],
-        from_size: (from >> 48) as u8,
-        from_room: (from >> 56) as u8,
-        base: get_u64(bytes, 160),
-        bytes: get_u64(bytes, 168),
-        front: get_u64(bytes, 176),
-        from_base: from & 0xffff_ffff_ffff,
-    };
-    let account = HotAccount {
-        key: key32(&bytes[20..52]),
-        value: if bytes[52] & HAS_VALUE != 0 { Some(value) } else { None },
-        locator: if bytes[52] & HAS_LOCATOR != 0 { Some(locator) } else { None },
-    };
-    (address20(bytes), account)
-}
-
 impl HotCache {
     pub fn save(&self, prefix: &[u8], lsn: u64, head: &[u8; 32]) -> Result<(u64, u64), Error> {
         let name = path(prefix, b".values".as_slice());
         let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
         let mut file = ImageFile { fd, offset: IMAGE_FIXED as u64 };
         io(sys::file::ftruncate(fd, 0))?;
-        let accounts = self.accounts.save(&mut file, ACCOUNT_RECORD, encode_account_record)?;
-        let slots = self.slots.save(&mut file, SLOT_RECORD, |(address, slot), value, out| {
-            out[0..20].copy_from_slice(address.as_slice());
-            out[20..52].copy_from_slice(slot.as_slice());
-            out[52..84].copy_from_slice(value.to_be_bytes().as_slice());
-        })?;
+        let accounts = self.accounts.save(&mut file, ACCOUNT_RECORD, hot::encode_account_record)?;
+        let slots = self.slots.save(&mut file, SLOT_RECORD, hot::encode_slot_record)?;
         io(sys::file::fsync(fd))?;
-        let mut fixed = [0u8; IMAGE_FIXED];
-        put_u64(&mut fixed, 0, IMAGE_MAGIC);
-        put_u64(&mut fixed, 8, lsn);
-        fixed[16..48].copy_from_slice(head.as_slice());
-        put_u64(&mut fixed, 48, accounts);
-        put_u64(&mut fixed, 56, slots);
-        let sum = wide_sum(&fixed[0..64]);
-        put_u64(&mut fixed, 64, sum);
+        let fixed = hot::header(lsn, head, accounts, slots);
         write_all(fd, fixed.as_slice(), 0)?;
         io(sys::file::fsync(fd))?;
         Ok((accounts, slots))
@@ -377,17 +300,19 @@ impl HotCache {
         };
         let mut file = ImageFile { fd, offset: IMAGE_FIXED as u64 };
         let mut fixed = [0u8; IMAGE_FIXED];
-        let whole = read_full(fd, fixed.as_mut_slice(), 0)? == IMAGE_FIXED && get_u64(&fixed, 0) == IMAGE_MAGIC && wide_sum(&fixed[0..64]) == get_u64(&fixed, 64);
+        let whole = read_full(fd, fixed.as_mut_slice(), 0)? == IMAGE_FIXED;
         let mut restored = (0u64, 0u64);
-        if whole && get_u64(&fixed, 8) == lsn && fixed[16..48] == head[0..32] {
-            let (accounts, slots) = (get_u64(&fixed, 48), get_u64(&fixed, 56));
+        if let Some((accounts, slots)) = hot::counts(&fixed, lsn, head).filter(|_| whole) {
             restored.0 = file.read_records(accounts, ACCOUNT_RECORD, |record| {
-                let (address, account) = decode_account_record(record);
+                let (address, account) = hot::decode_account_record(record)?;
                 self.put_account(&address, account);
+                Some(())
             })?;
             if restored.0 == accounts {
                 restored.1 = file.read_records(slots, SLOT_RECORD, |record| {
-                    self.put_slot(&address20(record), &key32(&record[20..52]), U256::from_be_bytes(&key32(&record[52..84])));
+                    let (address, slot, value) = hot::decode_slot_record(record)?;
+                    self.put_slot(&address, &slot, value);
+                    Some(())
                 })?;
             }
         }

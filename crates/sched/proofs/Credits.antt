@@ -21,8 +21,6 @@ from Rattle.sched.crate.needs use
     credits-impl-Credits-put-returns-clause-paid-goal, credits-impl-Credits-put-returns-clause-silent-goal,
     credits-span_mask-sub-high-allowed-goal,
     credits-span_mask-sub-low-allowed-goal,
-    credits-impl-Credits-range-check_bound-else-present-present-allowed-goal,
-    credits-impl-Credits-range-add-allowed-goal,
     credits-impl-Credits-mark-returns-clause-same-goal,
     credits-impl-Credits-sweep-returns-clause-packed-goal,
     credits-impl-Credits-sweep-returns-clause-paid-goal,
@@ -641,23 +639,4 @@ credits-span_mask-sub-high-allowed known small = absurd (omega (small, one_bit k
 
 pub credits-span_mask-sub-low-allowed {𝓁} : credits-span_mask-sub-low-allowed-goal {𝓁}
 credits-span_mask-sub-low-allowed known small = absurd (omega (small, one_bit known.args.from known.if-from-ge64.is, two-pow-pos known.args.from))
-
-pub credits-impl-Credits-range-check_bound-else-present-present-allowed {𝓁} : credits-impl-Credits-range-check_bound-else-present-present-allowed-goal {𝓁}
-credits-impl-Credits-range-check_bound-else-present-present-allowed known out packed =
-    let one = known.trailing_zeros.ensures.value.below_one (omega (known.loop-bits-test.is)) in
-    omega (out, one.0, known.index.is, ap length known.deref-else-present-present.ensures.value, (sound (packed.1 known.if-not-promoted.is)).values)
-  where
-    sound : Rising 0 known.args.self.now.chunks → Sound_chunk known.element-value-2.value
-    sound up = (rising_at 0 known.args.self.now.chunks known.loop-position.position known.element-value-2.value up
-      (ap (λ l. get_elem? l known.loop-position.position) (sym known.deref-then-base-to.ensures.value) ∙ known.element-value-2.is)).1
-
-
-pub credits-impl-Credits-range-add-allowed {𝓁} : credits-impl-Credits-range-add-allowed-goal {𝓁}
-credits-impl-Credits-range-add-allowed known over packed =
-    omega (over, (sound (packed.1 known.if-not-promoted.is)).start,
-      known.deref-then-base-to.range-items-base known.loop-position.position known.element-value-2.value known.element-value-2.is)
-  where
-    sound : Rising 0 known.args.self.now.chunks → Sound_chunk known.element-value-2.value
-    sound up = (rising_at 0 known.args.self.now.chunks known.loop-position.position known.element-value-2.value up
-      (ap (λ l. get_elem? l known.loop-position.position) (sym known.deref-then-base-to.ensures.value) ∙ known.element-value-2.is)).1
 

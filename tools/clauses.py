@@ -63,6 +63,12 @@ def clause_end(source, at):
     raise Refused(f"line {source.count(chr(10), 0, at) + 1}: braces that never close")
 
 
+def is_spec(source, found, index):
+    if found[index][1] != "spec" or index + 1 >= len(found) or found[index + 1][1] != "{":
+        return False
+    return source[found[index + 1][3]:].lstrip().startswith("λ")
+
+
 def strip(source):
     found = tokens(source)
     keep = list(source)
@@ -114,7 +120,7 @@ def strip(source):
             name = index + (3 if is_at(index + 1, "!") else 2)
             if is_at(name - 1, "[") and name < len(found) and found[name][1] in MARKS:
                 end = found[bracketed(name - 1, "[", "]") - 1][3]
-        elif text in CLAUSES:
+        elif text in CLAUSES or is_spec(source, found, index):
             named = index + 1 < len(found) and found[index + 1][0] == "word"
             end = braces(index + 1 + named, f"a `{text}`")
         elif text == "ghost":
@@ -213,7 +219,7 @@ def functions(source):
             name, depth, at, ensures = found[index + 1][1], 0, index + 2, False
             while at < len(found):
                 word = found[at][1]
-                if depth == 0 and word in CLAUSES:
+                if depth == 0 and (word in CLAUSES or is_spec(source, found, at)):
                     ensures |= word == "ensures"
                     while found[at][1] != "{":
                         at += 1

@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sched.crate.given use
-    naming-keys_read-given, pages-holds_any-given, pages-impl-Pages-overtaken-given, pages-impl-Pages-readers-given, pages-impl-Reads-of-given, checking-check_reads-given, credits-impl-Credits-find-given, credits-impl-Credits-promote-given, credits-impl-Credits-range-given, credits-new_chunk-given,
+    naming-keys_read-given, outrider-impl-Habits-new-given, pages-holds_any-given, pages-impl-Pages-overtaken-given, pages-impl-Pages-readers-given, pages-impl-Reads-of-given, park-impl-Parked-new-given, shared-impl-Memory-with-given, checking-check_reads-given, credits-impl-Credits-find-given, credits-impl-Credits-promote-given, credits-impl-Credits-range-given, credits-new_chunk-given,
     scheduler-impl-Scheduler-new-given, scheduler-impl-Scheduler-resume_after-given,
     scheduler-impl-Scheduler-settle_kept-given, scheduler-impl-Scheduler-next_task-given,
     scheduler-impl-Scheduler-doubt_all-given, scheduler-impl-Scheduler-resume-given,
@@ -186,6 +186,24 @@ pages-impl-Pages-readers = record {
     (now.tx < now.reader)
     × (now.self.now.top ≤ 2 ^ 32 → (r : ℕ) → now.tx < r → r < now.reader → hits (filed_in now.self.now r) now.touched.now ≡ true → r < now.self.now.top → among r now.doubtful.old)
     × (now.self.now.top ≤ 2 ^ 32 → (r : ℕ) → among r now.doubtful.old → among r now.args.doubtful.old ⊎ ((now.tx < r) × (r < now.self.now.top)));
+}
+
+abbrev pub outrider-impl-Habits-new {𝓁} : outrider-impl-Habits-new-given {𝓁, _}
+outrider-impl-Habits-new = record {
+  loop-index = λ now. (now.index ≤ 16384) × (length now.sites ≡ now.index);
+}
+
+abbrev pub park-impl-Parked-new {𝓁} : park-impl-Parked-new-given {𝓁, _}
+park-impl-Parked-new = record {
+  loop-index = λ now. (now.index ≤ 64) × (length now.shards ≡ now.index) × (length now.filled ≡ now.index) × (length now.fills ≡ now.index);
+  loop-at = λ now. (now.at ≤ 16) × (length now.images ≡ now.at);
+}
+
+abbrev pub shared-impl-Memory-with {𝓁} : shared-impl-Memory-with-given {𝓁, _}
+shared-impl-Memory-with = record {
+  loop-i = λ now. (now.i ≤ 64) × (length now.accounts ≡ now.i);
+  loop-j = λ now. (now.j ≤ 256) × (length now.slots ≡ now.j);
+  loop-k = λ now. (now.k ≤ 1024) × (length now.words ≡ now.k);
 }
 
 abbrev pub naming-keys_read {𝓁} : (g : _) → naming-keys_read-given {𝓁, _} g

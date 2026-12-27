@@ -28,7 +28,15 @@ pub fn small<'a>(items: &'a [u8], limit: u8) -> Vec<u8>
     requires few { length items.now < 2 ^ 8 }
     ensures { result ≡ (λ x. { x }) (specs.below limit items.now) -- a brace } in a comment
     }
+    spec {
+        λ run. partial (λ call items limit. panics_only_if (bounds-panic call ⊎ (limit ≡ 0))) requires run ensures
+    }
 {
+    struct Seen { spec: u8 }
+    let spec = Seen { spec: limit };
+    if limit != spec.spec {
+        return Vec::new();
+    }
     let mut kept = Vec::new();
     let (left, quote) = ('{', "ensures { \" }");
     prove! { true ≡ true };

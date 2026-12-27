@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+const LEG: u32 = 4;
+const FIRST_SPAN: u32 = 8;
+const LONGEST_SPAN: u32 = 1024;
+const LONGEST_WAIT: u32 = 64;
+const ONE: u32 = 16;
+const MOST: u32 = 4 * ONE;
+const WORTH_SHARING: u32 = ONE + ONE / 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Habit {
+    pub span: u32,
+    pub wait: u32,
+    pub gain: u32,
+}
+
+impl Habit {
+    #[never_panics]
+    pub fn new() -> Habit {
+        Habit { span: FIRST_SPAN, wait: 1, gain: 2 * ONE }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Turn {
+    Stay,
+    Rest,
+    Wake,
+}
+
+#[derive(Clone, Copy)]
+struct Leg {
+    calls: u32,
+    nanos: u64,
+    gas: u64,
+    work: u64,
+}
+
+impl Leg {
+    const EMPTY: Leg = Leg { calls: 0, nanos: 0, gas: 0, work: 0 };
+
+    #[never_panics]
+    fn gain(&self) -> u32 {
+        (self.work.saturating_mul(ONE as u64) / self.nanos.max(1)).min(MOST as u64) as u32
+    }
+
+    #[never_panics]
+    fn quicker_than(&self, other: &Leg) -> bool {
+        self.nanos as u128 * (other.gas as u128) < other.nanos as u128 * self.gas as u128
+    }
+}
+
+pub(crate) struct Solo {
+    habit: Habit,
+    poor: u32,
+    until: Option<u32>,
+    leg: Leg,
+    shared: Leg,
+    clock: u64,
+    gas: u64,
+    runs: u32,
+    warm: Option<u32>,
+}
+
+impl Solo {
+    #[never_panics]
+    pub(crate) fn new(habit: Habit) -> Solo {
+        Solo { habit, poor: 0, until: None, leg: Leg::EMPTY, shared: Leg::EMPTY, clock: 0, gas: 0, runs: 0, warm: Some(LEG) }
+    }
+
+    #[never_panics]
+    pub(crate) fn habit(&self) -> Habit {
+        self.habit
+    }
+
+    #[never_panics]
+    pub(crate) fn on(&self) -> bool {
+        self.until.is_some()
+    }
+
+    #[never_panics]
+    pub(crate) fn pass(&mut self, now: u64, gas: u64) {
+        self.clock = now;
+        self.gas = gas;
+    }
+
+    #[never_panics]
+    pub(crate) fn settled(&mut self, now: u64, gas: u64, work: u64, runs: u32, next: u32, count: u32) -> Turn {
+        self.leg.calls = self.leg.calls.saturating_add(1);
+        self.leg.nanos = self.leg.nanos.saturating_add(now.saturating_sub(self.clock));
+        self.leg.gas = self.leg.gas.saturating_add(gas.saturating_sub(self.gas));
+        self.leg.work = self.leg.work.saturating_add(work);
+        self.pass(now, gas);
+        self.runs = runs;
+        match (self.until, self.warm) {
+            (Some(until), _) if next >= until => self.wake(),
+            (None, Some(warm)) if runs >= warm => {
+                self.warm = None;
+                self.leg = Leg::EMPTY;
+                Turn::Stay
+            }
+            (None, None) if self.leg.calls >= LEG => self.weigh(next, count),
+            _ => Turn::Stay,
+        }
+    }
+
+    #[never_panics]
+    fn weigh(&mut self, next: u32, count: u32) -> Turn {
+        self.shared = std::mem::replace(&mut self.leg, Leg::EMPTY);
+        self.habit.gain = self.habit.gain.saturating_add(self.shared.gain()) / 2;
+        if self.habit.gain >= WORTH_SHARING {
+            self.poor = 0;
+            return Turn::Stay;
+        }
+        self.poor = self.poor.saturating_add(1);
+        if self.poor < self.habit.wait || next >= count {
+            return Turn::Stay;
+        }
+        self.poor = 0;
+        self.until = Some(next.saturating_add(self.habit.span).min(count));
+        Turn::Rest
+    }
+
+    #[never_panics]
+    fn wake(&mut self) -> Turn {
+        self.until = None;
+        self.warm = Some(self.runs.saturating_add(LEG));
+        let alone = std::mem::replace(&mut self.leg, Leg::EMPTY);
+        self.habit = if alone.quicker_than(&self.shared) {
+            Habit { span: self.habit.span.saturating_mul(4).min(LONGEST_SPAN), wait: 1, ..self.habit }
+        } else {
+            Habit { span: FIRST_SPAN, wait: self.habit.wait.saturating_mul(2).min(LONGEST_WAIT), ..self.habit }
+        };
+        Turn::Wake
+    }
+
+    #[never_panics]
+    pub(crate) fn learned(&mut self, runs: u32) -> Turn {
+        self.habit = Habit::new();
+        self.poor = 0;
+        self.leg = Leg::EMPTY;
+        self.warm = Some(runs.saturating_add(LEG));
+        if self.until.take().is_some() { Turn::Wake } else { Turn::Stay }
+    }
+
+    #[never_panics]
+    pub(crate) fn blocked(&mut self) -> Turn {
+        if self.until.take().is_none() {
+            return Turn::Stay;
+        }
+        self.leg = Leg::EMPTY;
+        self.warm = Some(self.runs.saturating_add(LEG));
+        Turn::Wake
+    }
+}
+
+#[cfg(test)]
+mod tests;

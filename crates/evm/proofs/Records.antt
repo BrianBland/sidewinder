@@ -23,6 +23,7 @@ from Rattle.evm.crate.needs use
     journal-impl-Journal-D-sload_traced-returns-clause-kept-goal,
     journal-impl-Journal-D-sstore_at-returns-clause-kept-goal,
     journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept-goal,
+    journal-impl-Journal-D-symbol_at-returns-then-len-truncating_cast-clause-kept-goal,
     journal-impl-Journal-D-symbol_at-returns-clause-kept-goal,
     journal-impl-Journal-D-selfdestruct-returns-clause-kept-goal,
     journal-impl-Journal-D-fetch_slot-returns-clause-kept-goal,
@@ -192,8 +193,8 @@ journal-impl-Journal-D-code-returns-clause-told generics known =
 
 pub journal-impl-Journal-D-mark_created-returns-clause-kept {𝓁} : journal-impl-Journal-D-mark_created-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-mark_created-returns-clause-kept generics known =
-    chain (kept_run (open_contract known.args.account) _ _ _ known.open_contract.ensures.value (tt, (tt, (tt, tt)))
-      (tt, (contract_there known.args.account known.args.self.old.world (subst (HasAccount known.args.account) known.open_contract.ensures.value known.observe.ensures.there), (tt, tt)))) known.observe.ensures.kept
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (chain (kept_run (open_contract known.args.account) _ _ _ known.open_contract.ensures.value (tt, (tt, (tt, tt)))
+      (tt, (contract_there known.args.account known.args.self.old.world (subst (HasAccount known.args.account) known.open_contract.ensures.value known.observe.ensures.there), (tt, tt)))) known.observe.ensures.kept)
 
 pub journal-impl-Journal-D-transfer-returns-clause-kept {𝓁} : journal-impl-Journal-D-transfer-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-transfer-returns-clause-kept generics known =
@@ -239,8 +240,8 @@ journal-impl-Journal-D-has_collision-returns-then-not-is_zero-clause-told generi
 pub journal-impl-Journal-D-sload_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-sload_at-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-sload_at-returns-clause-kept generics known =
     elim known.if-tracing.branch [
-        inl way ↦ chain (one_op (warm_slot known.args.account known.args.slot) known.sload-loaded.ensures.step tt tt) way.observe_slot.ensures.kept
-      | inr way ↦ ends (ap (λ j. j.reads) way.end-self) (ap (λ j. j.world) way.end-self) (one_op (warm_slot known.args.account known.args.slot) known.sload-loaded.ensures.step tt tt)
+        inl way ↦ ends (ap (λ j. j.reads) (known.end-self ∙ way.self-is)) (ap (λ j. j.world) (known.end-self ∙ way.self-is)) (chain (one_op (warm_slot known.args.account known.args.slot) known.sload-loaded.ensures.step tt tt) way.observe_slot.ensures.kept)
+      | inr way ↦ ends (ap (λ j. j.reads) (known.end-self ∙ way.self-is)) (ap (λ j. j.world) (known.end-self ∙ way.self-is)) (one_op (warm_slot known.args.account known.args.slot) known.sload-loaded.ensures.step tt tt)
     ]
 
 pub journal-impl-Journal-D-observe_slot-returns-clause-kept {𝓁} : journal-impl-Journal-D-observe_slot-returns-clause-kept-goal {𝓁}
@@ -281,6 +282,10 @@ journal-impl-Journal-D-sstore_at-returns-clause-kept generics known =
 pub journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept {𝓁} : journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept-goal {𝓁}
 journal-impl-Journal-D-symbol_at-returns-then-storage_cleared-clause-kept generics known =
     ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (set_tag known.args.account known.args.slot 4294967295) known.set_tag.ensures.step tt tt)
+
+pub journal-impl-Journal-D-symbol_at-returns-then-len-truncating_cast-clause-kept {𝓁} : journal-impl-Journal-D-symbol_at-returns-then-len-truncating_cast-clause-kept-goal {𝓁}
+journal-impl-Journal-D-symbol_at-returns-then-len-truncating_cast-clause-kept generics known =
+    ends (ap (λ j. j.reads) known.end-self) (ap (λ j. j.world) known.end-self) (one_op (set_tag known.args.account known.args.slot 4294967295) known.set_tag-then-len-truncating_cast.ensures.step tt tt)
 
 pub journal-impl-Journal-D-symbol_at-returns-clause-kept {𝓁} : journal-impl-Journal-D-symbol_at-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-symbol_at-returns-clause-kept generics known =

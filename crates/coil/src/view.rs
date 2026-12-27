@@ -59,7 +59,7 @@ impl<'a> StoreRead<'a> {
     }
 
     fn find(&self, segment: &Segment, key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
-        let (mut id, size) = segment.home(key);
+        let (mut id, size) = segment.home(key).ok_or(Miss::Corrupt)?;
         let skipped = skip(size);
         let suffix = &key[skipped..32];
         loop {
@@ -240,7 +240,7 @@ impl<'a> StoreRead<'a> {
         let skipped = layout.skip();
         let mut bucket = first;
         while bucket <= last {
-            let head = if skipped > 0 { first_head(layout.size, bucket) } else { 0 };
+            let head = if skipped > 0 { first_head(layout.size, bucket).ok_or(Miss::Corrupt)? } else { 0 };
             let bound = end.filter(|end| layout.bucket(end) == bucket);
             let mut id = layout.base + bucket;
             loop {
@@ -249,7 +249,7 @@ impl<'a> StoreRead<'a> {
                 let from = if bucket == first { page::search(bytes, &start[skipped..32]).1 } else { 0 };
                 let to = bound.map_or(count, |end| page::search(bytes, &end[skipped..32]).1);
                 for index in from..to {
-                    if !visit(&page::whole_key(bytes, index, head), bytes, index)? {
+                    if !visit(&page::whole_key(bytes, index, head).ok_or(Miss::Corrupt)?, bytes, index)? {
                         return Ok(false);
                     }
                 }

@@ -110,6 +110,7 @@ fn append_extent(out: &mut [u8], at: usize, locator: &Locator) -> usize
 }
 
 pub fn encode_account(value: &AccountValue, locator: &Locator, out: &mut [u8; ACCOUNT_MAX]) -> usize
+    ensures bound { result ≤ 117 }
     ensures value {
         locator.now.kind < 4 → (code : _) × (root : _)
             × (specs.IsWritten code value.now.code_hash specs.empty_code) × (specs.IsWritten root value.now.storage_root specs.empty_root)
@@ -152,7 +153,8 @@ fn read_extent(bytes: &[u8], at: usize) -> Locator
 
 #[total]
 pub fn account_end(bytes: &[u8]) -> Option<usize>
-    ensures {
+    ensures bounds { (n : _) → result ≡ Some n → (2 ≤ length bytes.now) × (n ≤ 347) }
+    ensures form {
         (it : specs.Account) (at : _) (code : _) (root : _) (rest : List ℕ) → specs.IsAccount it → specs.IsLocator at
             → bytes.now ≡ specs.account_form code root it at ++ rest → result ≡ Some (length (specs.account_form code root it at))
     }

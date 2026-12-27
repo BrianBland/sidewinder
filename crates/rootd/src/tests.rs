@@ -2439,7 +2439,7 @@ fn split_feeds(store: &mut Store, changes: &ChangeSet, rng: &mut Rng, split: &Sp
 }
 
 fn stream_commit(harness: &mut Harness, changes: &mut ChangeSet, rng: &mut Rng, split: &Split) {
-    changes.seal();
+    changes.seal().unwrap();
     let parts = split_feeds(&mut harness.store, changes, rng, split);
     for mut part in parts.into_iter() {
         harness.state.feed(&mut harness.store, &mut part).unwrap();
@@ -2542,7 +2542,7 @@ fn streamed_blocks_revert_and_abandon_to_the_prior_root_exactly() {
         let slots = harness.model.slots.clone();
         let prior = harness.state.root();
         let mut changes = harness.changes(6, 12, 4, 40, 60, 30);
-        changes.seal();
+        changes.seal().unwrap();
         let mut revert = ChangeSet::new();
         for change in changes.accounts.iter() {
             match accounts.get(&change.key) {
@@ -2576,7 +2576,7 @@ fn streamed_blocks_revert_and_abandon_to_the_prior_root_exactly() {
         }
         assert!(harness.state.root() == prior);
         let mut junk = harness.changes(5, 10, 3, 30, 40, 20);
-        junk.seal();
+        junk.seal().unwrap();
         let parts = split_feeds(&mut harness.store, &junk, &mut rng, &split);
         for mut part in parts.into_iter() {
             harness.state.feed(&mut harness.store, &mut part).unwrap();

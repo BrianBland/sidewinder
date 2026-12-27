@@ -357,7 +357,7 @@ impl RootState {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         if !self.stream.open {
             self.stream.begin();
             self.forget_hints();
@@ -708,7 +708,7 @@ impl RootState {
                 at += 1;
             }
         }
-        fix.seal();
+        fix.seal().ok_or(Error::InvalidChange)?;
         self.stream.take(store, &fix)?;
         self.stream.touches.clear();
         Ok(())

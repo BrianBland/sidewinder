@@ -77,7 +77,7 @@ pub struct RawInst {
 
 pub struct Program {
     pub steps: Vec<Entry>,
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "rattle")))]
     pub plain: Vec<RawInst>,
     pub pool: Vec<U256>,
     pub divisors: Vec<Divisor>,
@@ -542,7 +542,7 @@ pub fn compile(padded: &[u8], source: &[u8], len: usize, table: &[OpInfo; 256], 
     }
 
     Program {
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "rattle")))]
         plain: insts.clone(),
         steps: assemble(insts),
         pool,

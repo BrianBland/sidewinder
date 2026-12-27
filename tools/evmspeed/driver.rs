@@ -112,7 +112,7 @@ impl<'a> Case<'a> {
             samples.push(started.elapsed().as_nanos() as f64 / batch as f64);
         }
         samples.sort_by(f64::total_cmp);
-        (used, status, samples[samples.len() / 2], samples[0], samples.len())
+        (used, status, samples[samples.len() / 2], samples[0], samples.len() * batch)
     }
 }
 

@@ -67,7 +67,7 @@ impl Lens {
     }
 
     pub(crate) fn rules_out(&self, account_key: &[u8; 32], slot_key: &[u8; 32], home: Option<Segment>) -> bool {
-        self.answering && rules_out(&self.filters, account_key, slot_key, || home.is_none_or(|segment| !self.reader().holds(segment.page_of(slot_key))))
+        self.answering && rules_out(&self.filters, account_key, slot_key, || home.is_none_or(|segment| segment.page_of(slot_key).is_some_and(|id| !self.reader().holds(id))))
     }
 
     fn note(&self, stripe: usize, find: Find) {

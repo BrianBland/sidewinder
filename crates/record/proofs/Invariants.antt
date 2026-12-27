@@ -1,12 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.record.crate.given use coded-coded_search-given, coded-pack-given, coded-unpack-given, blob-blob_search-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
+from Rattle.record.crate.given use segment-starts-given, coded-coded_search-given, coded-pack-given, coded-unpack-given, blob-blob_search-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
 from Rattle.record.crate.proofs.Loops use Merging, Searching, Seeking, coming, reach, waiting
 from Rattle.record.crate.proofs.Walks use Walked
 from Rattle.record.specs use Change, Code, IsBlob, IsCodedBlob, IsChange, IsCode, IsRun, IsSection, Section, change_bytes, code_bytes, frame_sum, header_start, joined, map, mapped, sealed, section_bytes, span, swap, swapped, trimmed
 from native.List use replicate
-from RattleGenerated.Prelude use List, [], drop, length, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, [], drop, length, ⊤, ◌%◌, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub word-trimmed_start {𝓁} : word-trimmed_start-given {𝓁, _}
 word-trimmed_start = record {
@@ -78,4 +78,10 @@ abbrev pub coded-unpack {𝓁} : coded-unpack-given {𝓁, _}
 coded-unpack = record {
   loop-at = λ now. now.count ≤ now.at;
   loop-at-measure = λ now. length now.coded - now.at;
+}
+
+abbrev pub segment-starts {𝓁} : segment-starts-given {𝓁, _}
+segment-starts = record {
+  loop-many = λ now. 1 ≤ now.many;
+  loop-slot = λ _. ⊤;
 }

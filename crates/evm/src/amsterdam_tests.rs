@@ -2,7 +2,7 @@ use u256::U256;
 
 use crate::amsterdam_vectors::MOVES;
 #[cfg(not(feature = "rattle"))]
-use crate::contest::{check_case, single};
+use crate::chosen::contest::{check_case, single};
 use crate::{
     create_address, Address, Authorization, BlockEnv, Env, ExitStatus, FrameResult, IdentityOnly, InMemoryDb, Journal, Log, Machine, Message, NoNatives, Opening, Spec,
     RecoverAuthority, StateDiff, TxEnv, B256,

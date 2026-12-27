@@ -1,7 +1,9 @@
 use crate::page;
 use crate::pool::Pool;
 use crate::segment::{self, Layout, Segment};
-use crate::codec::{PAGE_SIZE, get_u64, put_u64, wide_sum};
+use crate::codec::{PAGE_SIZE, wide_sum};
+pub use ::record::sieve::Ticket;
+use ::record::sieve::{self, IMAGE_ENTRY, IMAGE_FIXED, Image};
 use crate::io::{Error, io, path, read_full, write_all};
 use keyed::{HashMap, HashSet};
 use std::sync::Arc;
@@ -11,7 +13,6 @@ use std::thread::JoinHandle;
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
 pub const ACCOUNTS: [u8; 32] = [0xff; 32];
-const SALTS: [u32; 8] = [0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d, 0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31];
 const LEAST_BITS: u64 = 8;
 const MOST_BITS: u64 = 12;
 const SMALL_SHARE: usize = 64;
@@ -19,9 +20,6 @@ const WINDOW: u32 = 1 << 16;
 const SAMPLED: u32 = 16;
 const FRESH_WINDOW: u32 = 4096;
 const STRAYS_ALLOWED: u32 = 256;
-const IMAGE_MAGIC: u64 = 0x3347_414d_4945_5653;
-const IMAGE_FIXED: usize = 64;
-const IMAGE_ENTRY: usize = 56;
 const IMAGE_LANES: usize = 8;
 
 pub struct Filter {
@@ -30,25 +28,6 @@ pub struct Filter {
     fresh: u32,
     strays: u32,
     spared: AtomicU32,
-}
-
-#[derive(Clone, Copy)]
-pub struct Ticket {
-    place: u64,
-    mix: u32,
-}
-
-impl Ticket {
-    #[inline(always)]
-    pub fn of(key: &[u8]) -> Ticket {
-        let from = key.len() - 24;
-        Ticket { place: get_u64(key, from), mix: crate::codec::get_u32(key, from + 20) }
-    }
-
-    #[inline(always)]
-    fn block(&self, blocks: u64) -> usize {
-        ((self.place as u128 * blocks as u128) >> 64) as usize
-    }
 }
 
 impl Filter {
@@ -81,7 +60,7 @@ impl Filter {
     }
 
     pub fn insert(&mut self, key: &[u8; 32]) {
-        self.admit(Ticket::of(key.as_slice()));
+        self.admit(Ticket::of(key));
     }
 
     pub fn admit(&mut self, ticket: Ticket) {
@@ -90,24 +69,14 @@ impl Filter {
 
     #[inline]
     fn mark(&mut self, at: usize, mix: u32) {
-        let mut lane = 0usize;
-        while lane < 8 {
-            self.words[at + lane] |= 1u32 << (mix.wrapping_mul(SALTS[lane]) >> 27);
-            lane += 1;
+        if sieve::mark(self.words.as_mut_slice(), at, mix).is_none() {
+            self.words.fill(u32::MAX);
         }
     }
 
+    #[inline]
     pub fn contains(&self, key: &[u8; 32]) -> bool {
-        let Ticket { mix, .. } = Ticket::of(key.as_slice());
-        let at = Ticket::of(key.as_slice()).block(self.blocks) * 8;
-        let mut lane = 0usize;
-        while lane < 8 {
-            if self.words[at + lane] & (1u32 << (mix.wrapping_mul(SALTS[lane]) >> 27)) == 0 {
-                return false;
-            }
-            lane += 1;
-        }
-        true
+        sieve::contains(self.words.as_slice(), Ticket::of(key))
     }
 
     fn crowded_by(&mut self, key: &[u8; 32]) -> bool {
@@ -155,10 +124,11 @@ impl Sower {
         self.count += 1;
     }
 
-    pub(crate) fn page(&mut self, bytes: &[u8]) {
+    pub(crate) fn page(&mut self, bytes: &[u8]) -> Result<(), Error> {
         for entry in 0..page::count(bytes) {
-            self.sow(Ticket::of(page::key_at(bytes, entry)));
+            self.sow(Ticket::suffix(page::key_at(bytes, entry)).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?);
         }
+        Ok(())
     }
 
     pub fn bytes(&self) -> usize {
@@ -216,29 +186,29 @@ impl Scan {
         self.left.is_empty()
     }
 
-    pub fn cover(&mut self, pool: &Pool, most: u64) -> u64 {
+    pub fn cover(&mut self, pool: &Pool, most: u64) -> Result<u64, Error> {
         let mut pages = 0u64;
         while pages < most {
             let Some((layout, first, end)) = self.left.pop() else { break };
-            let until = end.min(first + most - pages);
+            let until = end.min(first.saturating_add(most - pages));
             if until < end {
                 self.left.push((layout, until, end));
             }
-            self.cover_run(pool, layout, first, until);
+            self.cover_run(pool, layout, first, until)?;
             pages += until - first;
         }
         self.pages += pages as usize;
-        pages
+        Ok(pages)
     }
 
-    fn cover_run(&mut self, pool: &Pool, layout: Layout, first: u64, end: u64) {
+    fn cover_run(&mut self, pool: &Pool, layout: Layout, first: u64, end: u64) -> Result<(), Error> {
         for bucket in first..end {
             let id = layout.base + bucket;
             pool.call(id + SOWING as u64);
             if let Some(frame) = pool.unsaved(id) {
                 let bytes = pool.page(frame);
                 if belongs(bytes, layout.kind, layout.skip()) {
-                    self.sower.page(bytes);
+                    self.sower.page(bytes)?;
                 }
                 if !belongs(bytes, layout.kind, layout.skip()) || page::next(bytes) != 0 {
                     self.again.push((layout.size, bucket));
@@ -254,6 +224,7 @@ impl Scan {
                 _ => self.pieces.push(Piece { fd, place, id, bucket, count: 1, scan: 0, size: layout.size, kind: layout.kind }),
             }
         }
+        Ok(())
     }
 }
 
@@ -290,7 +261,7 @@ fn glean(pieces: &[Piece], span: &Span, room: &mut [u8]) -> Result<Yield, Error>
             let sound = page::verify(page, piece.id + index as u64) && belongs(page, piece.kind, segment::skip(piece.size));
             if sound {
                 for entry in 0..page::count(page) {
-                    found.tickets.push(Ticket::of(page::key_at(page, entry)));
+                    found.tickets.push(Ticket::suffix(page::key_at(page, entry)).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?);
                 }
             }
             if !sound || page::next(page) != 0 {
@@ -479,7 +450,7 @@ impl Sieve {
             filter.insert(slot);
         }
         if let Some(notes) = self.scanning.get_mut(account) {
-            notes.push(Ticket::of(slot.as_slice()));
+            notes.push(Ticket::of(slot));
         }
     }
 
@@ -531,13 +502,14 @@ impl Sieve {
         }
     }
 
-    pub fn moved<F: FnMut(&mut dyn FnMut(&[u8; 32]))>(&mut self, account: &[u8; 32], mut each: F) {
+    pub fn moved<F: FnMut(&mut dyn FnMut(&[u8; 32])) -> Result<(), Error>>(&mut self, account: &[u8; 32], mut each: F) -> Result<(), Error> {
         if let Some(filter) = self.riding.get_mut(account) {
-            each(&mut |key| filter.insert(key));
+            each(&mut |key| filter.insert(key))?;
         }
         if let Some(notes) = self.scanning.get_mut(account) {
-            each(&mut |key| notes.push(Ticket::of(key.as_slice())));
+            each(&mut |key| notes.push(Ticket::of(key)))?;
         }
+        Ok(())
     }
 
     pub fn scanning(&self, account: &[u8; 32]) -> bool {
@@ -791,23 +763,13 @@ fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[
             sums[*index] = *sum;
         }
     }
-    let mut index_bytes = vec![0u8; order.len() * IMAGE_ENTRY];
-    for (index, (account, filter)) in order.iter().enumerate() {
-        let entry = &mut index_bytes[index * IMAGE_ENTRY..(index + 1) * IMAGE_ENTRY];
-        entry[0..32].copy_from_slice(account.as_slice());
-        put_u64(entry, 32, filter.blocks);
-        put_u64(entry, 40, sums[index]);
-        put_u64(entry, 48, filter.spared() as u64);
+    let mut index_bytes = Vec::with_capacity(order.len() * IMAGE_ENTRY);
+    for ((account, filter), sum) in order.iter().zip(sums.iter()) {
+        index_bytes.extend_from_slice(&sieve::image_entry(account, filter.blocks, *sum, filter.spared()));
     }
     write_all(fd, index_bytes.as_slice(), IMAGE_FIXED as u64)?;
     io(sys::file::fsync(fd))?;
-    let mut fixed = [0u8; IMAGE_FIXED];
-    put_u64(&mut fixed, 0, IMAGE_MAGIC);
-    put_u64(&mut fixed, 8, lsn);
-    fixed[16..48].copy_from_slice(head.as_slice());
-    put_u64(&mut fixed, 48, order.len() as u64);
-    let seal = wide_sum(index_bytes.as_slice()) ^ wide_sum(&fixed[0..56]);
-    put_u64(&mut fixed, 56, seal);
+    let fixed = sieve::image_header(lsn, head, index_bytes.as_slice());
     write_all(fd, fixed.as_slice(), 0)?;
     io(sys::file::fsync(fd))
 }
@@ -837,40 +799,18 @@ pub fn read_image(prefix: &[u8]) -> Result<Option<SieveImage>, Error> {
 
 fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
     let mut fixed = [0u8; IMAGE_FIXED];
-    if read_full(fd, fixed.as_mut_slice(), 0)? != IMAGE_FIXED || get_u64(&fixed, 0) != IMAGE_MAGIC {
+    if read_full(fd, fixed.as_mut_slice(), 0)? != IMAGE_FIXED {
         return Ok(None);
     }
-    let count = get_u64(&fixed, 48);
-    if count > (1 << 24) {
-        return Ok(None);
-    }
-    let mut index_bytes = vec![0u8; count as usize * IMAGE_ENTRY];
+    let size = io(sysraw::file::size(fd))?;
+    let Some(len) = sieve::index_len(&fixed, size) else { return Ok(None) };
+    let mut index_bytes = vec![0u8; len];
     if read_full(fd, index_bytes.as_mut_slice(), IMAGE_FIXED as u64)? != index_bytes.len() {
         return Ok(None);
     }
-    if wide_sum(index_bytes.as_slice()) ^ wide_sum(&fixed[0..56]) != get_u64(&fixed, 56) {
+    let Some(Image { lsn, head, accounts, sizes, sums, offsets, spared }) = sieve::decode(&fixed, index_bytes.as_slice(), size) else {
         return Ok(None);
-    }
-    let mut accounts = Vec::with_capacity(count as usize);
-    let mut sizes = Vec::with_capacity(count as usize);
-    let mut sums = Vec::with_capacity(count as usize);
-    let mut offsets = Vec::with_capacity(count as usize);
-    let mut spared = Vec::with_capacity(count as usize);
-    let mut at = (IMAGE_FIXED + index_bytes.len()) as u64;
-    for entry in index_bytes.chunks_exact(IMAGE_ENTRY) {
-        let mut account = [0u8; 32];
-        account.copy_from_slice(&entry[0..32]);
-        let blocks = get_u64(entry, 32);
-        if blocks == 0 || blocks > (1 << 40) {
-            return Ok(None);
-        }
-        accounts.push(account);
-        sizes.push(blocks as usize * 32);
-        sums.push(get_u64(entry, 40));
-        spared.push(get_u64(entry, 48).min(u32::MAX as u64) as u32);
-        offsets.push(at);
-        at += blocks * 32;
-    }
+    };
     let lanes = lane_split(sizes.as_slice());
     let outcome: Result<Vec<Vec<(usize, Filter)>>, Error> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -911,8 +851,6 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
             slots[index] = Some(filter);
         }
     }
-    let mut head = [0u8; 32];
-    head.copy_from_slice(&fixed[16..48]);
     let mut filters = Vec::with_capacity(accounts.len());
     for (index, slot) in slots.into_iter().enumerate() {
         match slot {
@@ -923,5 +861,5 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
             None => return Ok(None),
         }
     }
-    Ok(Some(SieveImage { lsn: get_u64(&fixed, 8), head, filters }))
+    Ok(Some(SieveImage { lsn, head, filters }))
 }

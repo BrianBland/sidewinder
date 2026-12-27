@@ -47,16 +47,16 @@ fn touch_entry(bytes: &[u8], index: usize) {
 pub fn approach(pool: &Pool, wants: &[(Segment, [u8; 32])], places: &mut [Place; GROUP]) {
     let count = wants.len().min(GROUP);
     for (segment, key) in wants[..count].iter() {
-        pool.call(segment.page_of(key));
+        if let Some(id) = segment.page_of(key) { pool.call(id); }
     }
     for (segment, key) in wants[..count].iter() {
-        pool.usher(segment.page_of(key));
+        if let Some(id) = segment.page_of(key) { pool.usher(id); }
     }
     let mut walks = [Walk { frame: 0, low: 0, high: 0 }; GROUP];
     let mut open = 0u32;
     for (index, (segment, key)) in wants[..count].iter().enumerate() {
         places[index] = Place::Away;
-        let (id, size) = segment.home(key);
+        let Some((id, size)) = segment.home(key) else { continue };
         let frame = match pool.standing(id) {
             Some(frame) => frame,
             None => continue,

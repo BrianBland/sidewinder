@@ -20,6 +20,7 @@ pub fn delegation_of(code: &[u8]) -> Option<Address>
     Some(target)
 }
 
+#[never_panics]
 pub fn address_to_word(address: &Address) -> U256
     ensures { specs.value result ≡ specs.of_big_endian address.now }
 {
@@ -32,12 +33,14 @@ impl Model for Bytecode {
 }
 
 impl Bytecode {
+    #[never_panics]
     pub fn empty() -> Bytecode
         ensures { result ≡ specs.coded [] }
     {
         Bytecode::new(&[])
     }
 
+    #[never_panics]
     pub fn new(code: &[u8]) -> Bytecode
         ensures { result ≡ specs.coded code.now }
     {
@@ -64,6 +67,7 @@ impl Bytecode {
         }
     }
 
+    #[never_panics]
     pub fn bytes(&self) -> &[u8]
         ensures { result.now ≡ specs.text self.now }
     {
@@ -84,6 +88,7 @@ impl Bytecode {
         self.image.len == 0
     }
 
+    #[never_panics]
     pub fn delegation_target(&self) -> Option<Address>
         ensures { result ≡ specs.delegated (specs.text self.now) }
     {

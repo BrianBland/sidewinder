@@ -6,7 +6,7 @@ use crate::interpreter::{Choice, CHOICE};
 use crate::precompile::{IdentityOnly, NoNatives};
 use crate::types::{AccountInfo, Address, BlockEnv, Bytecode, Database, Env, Glimpse, Spec, TxEnv, Vision, B256};
 use crate::amsterdam_tests::Nobody;
-use crate::watch_tests::traced_apart;
+use crate::chosen::watch_tests::traced_apart;
 use crate::{InMemoryDb, Journal, Machine, Message, Opening, Unwatched, Watch};
 
 const WORLDS: usize = if cfg!(debug_assertions) { 1000 } else { 4000 };

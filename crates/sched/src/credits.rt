@@ -18,6 +18,7 @@ struct Chunk {
     rounds: Vec<u32>,
     values: Vec<U256>,
     sum: U256,
+    ghost sized: { (length rounds ≡ 64) × (length values ≡ 64) × (base % 64 ≡ 0) },
 }
 
 pub struct Credits {
@@ -28,6 +29,7 @@ pub struct Credits {
 
 #[total]
 fn new_chunk(base: u32) -> Chunk
+    requires { base % 64 ≡ 0 }
     ensures base { result.base ≡ base }
     ensures sound { base % 64 ≡ 0 → specs.Sound_chunk result }
     ensures empty { result.present ≡ 0 }
@@ -53,6 +55,7 @@ fn span_mask(from: u32, to: u32) -> u64
 }
 
 impl Credits {
+    #[never_panics]
     pub fn new() -> Credits
         ensures packed { specs.Packed result }
         ensures none { (t : ℕ) → specs.paid_by result t ≡ 0 }
@@ -62,6 +65,8 @@ impl Credits {
 
     #[total]
     fn find(&self, base: u32) -> Result<usize, usize>
+        ensures ok_within { (p : ℕ) → result ≡ Ok p → p < length self.now.chunks }
+        ensures err_within { (p : ℕ) → result ≡ Err p → p ≤ length self.now.chunks }
         ensures found { specs.Rising 0 self.now.chunks → (p : ℕ) → result ≡ Ok p → specs.Found_chunk self.now.chunks base p }
         ensures between { specs.Rising 0 self.now.chunks → (p : ℕ) → result ≡ Err p → specs.Between_chunks self.now.chunks base p }
     {
@@ -82,7 +87,9 @@ impl Credits {
         }
     }
 
+    #[never_panics]
     fn chunk_for(&mut self, tx: u32) -> usize
+        ensures within { result < length self.new.chunks }
         ensures small { self.new.small ≡ self.old.small }
         ensures promoted { self.new.promoted ≡ self.old.promoted }
         ensures rising { specs.Rising 0 self.old.chunks → specs.Rising 0 self.new.chunks }
@@ -99,6 +106,7 @@ impl Credits {
         }
     }
 
+    #[never_panics]
     fn place(&mut self, tx: u32, round: u32, value: U256, estimate: bool) -> bool
         ensures small { self.new.small ≡ self.old.small }
         ensures promoted { self.new.promoted ≡ self.old.promoted }
@@ -127,6 +135,7 @@ impl Credits {
         changed
     }
 
+    #[never_panics]
     fn promote(&mut self)
         ensures packed { specs.Packed self.old → self.old.promoted ≡ false → specs.Packed self.new }
         ensures same { specs.Packed self.old → self.old.promoted ≡ false → (t : ℕ) → specs.paid_by self.new t ≡ specs.paid_by self.old t }
@@ -141,6 +150,7 @@ impl Credits {
         self.promoted = true;
     }
 
+    #[never_panics]
     pub fn put(&mut self, tx: u32, round: u32, value: U256) -> bool
         ensures packed { specs.Packed self.old → specs.Packed self.new }
         ensures paid { specs.Packed self.old → specs.Repaid tx (specs.value value) (specs.paid_by self.old) (specs.paid_by self.new) }
@@ -156,6 +166,7 @@ impl Credits {
         changed
     }
 
+    #[never_panics]
     pub fn mark(&mut self, tx: u32) -> bool
         ensures packed { specs.Packed self.old → specs.Packed self.new }
         ensures same { specs.Packed self.old → (t : ℕ) → specs.paid_by self.new t ≡ specs.paid_by self.old t }
@@ -174,6 +185,7 @@ impl Credits {
         false
     }
 
+    #[never_panics]
     pub fn sweep(&mut self, tx: u32, round: u32) -> bool
         ensures packed { specs.Packed self.old → specs.Packed self.new }
         ensures paid { specs.Packed self.old → (t : ℕ) → specs.paid_by self.new t ≡ cond (result && eqb t tx) 0 (specs.paid_by self.old t) }
@@ -197,11 +209,11 @@ impl Credits {
         false
     }
 
+    #[never_panics]
     pub fn range(&self, from: u32, to: u32) -> Credited
         ensures sum { specs.Packed self.now → specs.value result.sum ≡ specs.sum_from (specs.paid_by self.now) from (to - from) }
         ensures none { specs.Packed self.now → result.any ≡ false → specs.value result.sum ≡ 0 }
         total_if { ⊤ }
-        panics_only_if { ¬ (specs.Packed self.now) }
     {
         let mut credited = Credited { sum: U256::ZERO, any: false, estimate: None };
         if from >= to {

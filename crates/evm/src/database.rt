@@ -32,6 +32,7 @@ pub trait Database {
               → (result ≡ true → specs.Stores it.now address.now)
                 × (it.surveys ≡ true → specs.Stores it.now address.now → result ≡ true) × (state self.new ≡ Some it)
         };
+    #[never_panics]
     fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool)
         ensures {
             (it : specs.Behind) → state self.old ≡ Some it
@@ -41,6 +42,7 @@ pub trait Database {
     {
         (self.basic(address), false)
     }
+    #[never_panics]
     fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool)
         ensures {
             (it : specs.Behind) → state self.old ≡ Some it
@@ -50,6 +52,7 @@ pub trait Database {
     {
         (self.storage(address, slot), false)
     }
+    #[never_panics]
     fn basic_since(&mut self, address: &Address, _base: Option<AccountInfo>) -> Option<AccountInfo>
         ensures {
             (it : specs.Behind) → state self.old ≡ Some it → _base ≡ it.beneath.info address.now
@@ -58,6 +61,7 @@ pub trait Database {
     {
         self.basic(address)
     }
+    #[never_panics]
     fn storage_since(&mut self, address: &Address, slot: &U256, _base: U256) -> U256
         ensures {
             (it : specs.Behind) → state self.old ≡ Some it → _base ≡ it.beneath.word address.now slot.now.field-0
@@ -66,44 +70,53 @@ pub trait Database {
     {
         self.storage(address, slot)
     }
+    #[never_panics]
     fn stalls(&mut self, _address: &Address, _slot: Option<&U256>) -> bool
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
         false
     }
+    #[never_panics]
     fn landed(&mut self) -> bool
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
         true
     }
+    #[never_panics]
     fn glimpse_account(&mut self, _address: &Address) -> Glimpse
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
         Glimpse::Pending
     }
+    #[never_panics]
     fn glimpse_slot(&mut self, _address: &Address, _slot: &U256) -> Option<U256>
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
         None
     }
+    #[never_panics]
     fn glimpse_code(&mut self, _code_hash: &B256) -> Option<Rc<Bytecode>>
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
         None
     }
+    #[never_panics]
     fn foreseen(&mut self, _vision: &Vision)
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
     }
+    #[never_panics]
     fn scouts(&mut self) -> bool
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
         false
     }
+    #[never_panics]
     fn dispatch(&mut self, _errands: Vec<Errand>, _aside: Aside)
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {
     }
+    #[never_panics]
     fn quits(&mut self) -> bool
         ensures { (it : specs.Behind) → state self.old ≡ Some it → (state self.new ≡ Some it) }
     {

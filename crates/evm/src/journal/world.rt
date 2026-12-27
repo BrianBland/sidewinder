@@ -65,6 +65,7 @@ fn seek_fleeting(places: &Places, fleeting: &[Fleeting], tag: u32, address: &Add
 }
 
 impl World {
+    #[never_panics]
     pub(super) fn new() -> World
         ensures { result ≡ specs.new_world }
     {
@@ -124,7 +125,8 @@ impl World {
     #[inline(always)]
     #[total]
     pub(super) fn undo(&self) -> &[Undo]
-        ensures { result.now ≡ self.now.undo }
+        ensures value { result.now ≡ self.now.undo }
+        ensures undoable { specs.Undoable result.now (specs.counts self.now.accounts) (length self.now.fleeting) }
     {
         self.undo.as_slice()
     }
@@ -166,6 +168,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.touch account) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -180,6 +183,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.set_balance account balance) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -195,6 +199,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.set_nonce account nonce) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -210,6 +215,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.set_code account code_hash code) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -225,6 +231,7 @@ impl World {
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.warm_account account) self.old }
         ensures cold { (a : _) → get_elem? self.old.accounts account ≡ Some a → result ≡ not (eqb a.warm_tx self.old.tx) }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -244,6 +251,8 @@ impl World {
         ensures cold {
             (s : _) → specs.slot_at_place account slot self.old ≡ Some s → result ≡ not (eqb s.accessed_tx (specs.u32 self.old.tx))
         }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
+        ensures has_slot { specs.HasSlot account slot self.new }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let now = self.tx as u32;
@@ -263,6 +272,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.step (specs.store account slot value tag) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let holder = &mut self.accounts[account];
@@ -281,6 +291,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.fleeting ≤ position }
         ensures step { self.new ≡ specs.step (specs.store_transient position value) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { position < length self.old.fleeting }
     {
         let item = &mut self.fleeting[position];
@@ -296,6 +307,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.create account) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -314,6 +326,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.destroy account) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -327,6 +340,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account specs.spared self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         self.accounts[account].destroyed = false;
@@ -336,6 +350,7 @@ impl World {
     #[total]
     pub(super) fn emit(&mut self, log: Log)
         ensures step { self.new ≡ specs.step (specs.emit log) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         self.logs.push(log);
     }
@@ -351,6 +366,13 @@ impl World {
         }
         ensures place { result ≡ specs.or_else (length self.old.accounts) (specs.account_place address.now self.old) }
         ensures held { specs.Names (λ a. a.address) address.now self.new.accounts result }
+        ensures there { specs.HasAccount result self.new }
+        ensures grew { length self.old.accounts ≤ length self.new.accounts }
+        ensures fresh_or_kept {
+            (a : _) → get_elem? self.new.accounts result ≡ Some a
+              → ((specs.account_place address.now self.old ≡ Some result) × (get_elem? self.old.accounts result ≡ Some a))
+                ⊎ (length a.slots ≡ 0)
+        }
         ensures room { length self.new.accounts < 2 ^ 32 }
     {
         let tag = self.places.keys().tag_of_address(address);
@@ -368,12 +390,17 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.step (specs.load_code account code) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         self.accounts[account].code = Some(code);
     }
 
     #[inline(always)]
     pub(super) fn load_slot(&mut self, account: usize, key: U256, value: U256, from_base: bool) -> usize
+        panics_only_if {
+            (length self.old.accounts ≤ account)
+              ⊎ ((a : _) × (get_elem? self.old.accounts account ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))
+        }
         ensures step {
             self.new
               ≡ specs.unless_held (specs.slot_place account key.field-0 self.old) (specs.load_slot account key value from_base)
@@ -386,6 +413,8 @@ impl World {
         ensures held {
             (a : _) → get_elem? self.new.accounts account ≡ Some a → specs.Names specs.slot_name key.field-0 a.slots result
         }
+        ensures has_slot { specs.HasSlot account result self.new }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures room { (a : _) → get_elem? self.new.accounts account ≡ Some a → length a.slots < 2 ^ 32 }
         ensures allowed { specs.HasAccount account self.old }
     {
@@ -413,6 +442,7 @@ impl World {
             result ≡ specs.or_else (length self.old.fleeting) (specs.fleeting_place address.now key.field-0 self.old)
         }
         ensures held { specs.Names specs.fleeting_name (address.now, key.field-0) self.new.fleeting result }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures room { length self.new.fleeting < 2 ^ 32 }
     {
         let tag = self.passing.keys().tag_of_both(address, &key.0);
@@ -430,6 +460,8 @@ impl World {
         total_if { ⊤ }
         panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.step (specs.set_tag account slot tag) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
+        ensures has_slot { specs.HasSlot account slot self.new }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let holder = &mut self.accounts[account];
@@ -445,6 +477,8 @@ impl World {
             (s : _) → specs.slot_at_place account slot self.old ≡ Some s
               → result ≡ (s.present, not (eqb s.accessed_tx (specs.u32 self.old.tx)))
         }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
+        ensures has_slot { specs.HasSlot account slot self.new }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let cold = self.warm_slot(account, slot);
@@ -463,6 +497,7 @@ impl World {
               → (result.present ≡ s.present) × (result.cold ≡ not (eqb s.accessed_tx (specs.u32 self.old.tx)))
                 × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.tx)) s.original s.present)
         }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let cold = self.warm_slot(account, slot);
@@ -479,7 +514,8 @@ impl World {
     pub(super) fn open_contract(&mut self, account: usize)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
-        ensures { self.new ≡ specs.run (specs.open_contract account) self.old }
+        ensures value { self.new ≡ specs.run (specs.open_contract account) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         self.touch(account);
         self.create(account);
@@ -490,7 +526,8 @@ impl World {
     pub(super) fn transfer(&mut self, from: usize, to: usize, left: U256, gained: U256)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ from ⊎ length self.old.accounts ≤ to }
-        ensures { self.new ≡ specs.run (specs.transfer from to left gained) self.old }
+        ensures value { self.new ≡ specs.run (specs.transfer from to left gained) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         self.touch(from);
         self.set_balance(from, left);
@@ -501,10 +538,11 @@ impl World {
     pub(super) fn selfdestruct(&mut self, account: usize, heir: usize, gained: U256, always: bool)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account ⊎ length self.old.accounts ≤ heir }
-        ensures {
+        ensures value {
             self.new
               ≡ specs.run (specs.selfdestruct account heir gained (always || specs.created_now account self.old)) self.old
         }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         let gone = always || self.accounts[account].created_tx == self.tx;
         self.touch(heir);
@@ -529,7 +567,8 @@ impl World {
 
     #[total]
     pub(super) fn revert(&mut self, checkpoint: Checkpoint)
-        ensures { self.new ≡ specs.revert checkpoint.undo_len checkpoint.logs_len self.old }
+        ensures value { self.new ≡ specs.revert checkpoint.undo_len checkpoint.logs_len self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         while self.undo.len() > checkpoint.undo_len {
             match self.undo.pop() {
@@ -545,6 +584,7 @@ impl World {
     pub(super) fn take_logs(&mut self) -> Vec<Log>
         ensures taken { result ≡ self.old.logs }
         ensures left { self.new ≡ record self.old { logs = [] } }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         std::mem::replace(&mut self.logs, Vec::new())
     }
@@ -565,6 +605,7 @@ impl World {
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (λ a. record a { touched = true }) self.old }
         ensures fresh { (a : _) → get_elem? self.old.accounts account ≡ Some a → result ≡ not a.touched }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -577,6 +618,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.renewed self.old.tx) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -590,6 +632,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.with_balance balance) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         self.accounts[account].info.balance = balance;
@@ -600,6 +643,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.with_nonce nonce) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         self.accounts[account].info.nonce = nonce;
@@ -609,6 +653,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account (specs.with_code code_hash (Some code)) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         let item = &mut self.accounts[account];
@@ -621,6 +666,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step { self.new ≡ specs.written account slot present self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let holder = &mut self.accounts[account];
@@ -633,6 +679,7 @@ impl World {
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.marking account self.old }
         ensures listed { marked.new ≡ marked.old ++ specs.newly_marked account self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         if self.mark(account) {
@@ -652,6 +699,7 @@ impl World {
         ensures listed {
             marked.new ≡ marked.old ++ cond (specs.unchanged account slot value self.old) [] (specs.newly_marked account self.old)
         }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         if gas::same_word(self.accounts[account].slots[slot].present, value) {
             return;
@@ -662,6 +710,10 @@ impl World {
 
     #[inline(always)]
     pub(super) fn bring(&mut self, account: usize, key: U256, read: U256, value: U256, marked: &mut Vec<u32>)
+        panics_only_if {
+            (length self.old.accounts ≤ account)
+              ⊎ ((a : _) × (get_elem? self.old.accounts account ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))
+        }
         ensures step {
             self.new
               ≡ specs.brought account key read value
@@ -670,6 +722,7 @@ impl World {
         ensures listed {
             marked.new ≡ marked.old ++ cond (specs.same read.field-0 value.field-0) [] (specs.newly_marked account self.old)
         }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures room { (a : _) → get_elem? self.new.accounts account ≡ Some a → length a.slots < 2 ^ 32 }
     {
         if !gas::same_word(read, value) {
@@ -685,7 +738,8 @@ impl World {
         panics_only_if {
             length self.old.accounts ≤ from ⊎ length self.old.accounts ≤ to ⊎ specs.nonce_at from self.old + 1 ≥ 2 ^ 64
         }
-        ensures { specs.Ferried (specs.value spent) (specs.value value) from to self.old self.new }
+        ensures value { specs.Ferried (specs.value spent) (specs.value value) from to self.old self.new }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         let sender = &mut self.accounts[from];
         sender.info.balance = whole(sender.info.balance.sub(spent));
@@ -701,6 +755,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures moved { specs.Rebalanced (λ before. specs.minus before (specs.value amount)) account self.old self.new }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         self.touch(account);
@@ -713,6 +768,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures moved { specs.Rebalanced (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         self.touch(account);
@@ -724,7 +780,8 @@ impl World {
     pub(super) fn put_credit(&mut self, account: usize, amount: U256)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
-        ensures { specs.Placed (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+        ensures value { specs.Placed (λ before. specs.plus before (specs.value amount)) account self.old self.new }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         let gained = whole(self.accounts[account].info.balance.add(amount));
         self.put_balance(account, gained);
@@ -734,7 +791,8 @@ impl World {
     pub(super) fn carry(&mut self, from: usize, to: usize, amount: U256)
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ from ⊎ length self.old.accounts ≤ to }
-        ensures { specs.Moved (specs.value amount) from to self.old self.new }
+        ensures value { specs.Moved (specs.value amount) from to self.old self.new }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         let left = self.accounts[from].info.balance.sub(amount);
         let gained = whole(self.accounts[to].info.balance.add(amount));
@@ -776,6 +834,7 @@ impl World {
         total_if { ⊤ }
         panics_only_if { length self.old.accounts ≤ account }
         ensures step { self.new ≡ specs.account_at account specs.settled self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasAccount account self.old }
     {
         self.accounts[account].settle();
@@ -783,7 +842,8 @@ impl World {
 
     #[total]
     pub(super) fn close(&mut self)
-        ensures { self.new ≡ specs.closed (specs.marks self.old.undo) self.old }
+        ensures value { self.new ≡ specs.closed (specs.marks self.old.undo) self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         let mut index = 0usize;
         while index < self.undo.len() {
@@ -800,7 +860,8 @@ impl World {
         panics_only_if {
             ((k i : _) → get_elem? marked.now k ≡ Some i → i < length self.old.accounts) → ⊥
         }
-        ensures { self.new ≡ specs.closed marked.now self.old }
+        ensures value { self.new ≡ specs.closed marked.now self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         let mut index = 0usize;
         while index < marked.len() {
@@ -828,7 +889,8 @@ impl World {
     #[inline]
     #[total]
     pub(super) fn next_tx(&mut self)
-        ensures { self.new ≡ specs.next_tx self.old }
+        ensures value { self.new ≡ specs.next_tx self.old }
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
         self.undo.clear();
         self.fleeting.clear();
@@ -842,7 +904,9 @@ impl World {
     }
 
     #[cfg(test)]
-    pub(super) fn renumber(&mut self, tx: u64) {
+    pub(super) fn renumber(&mut self, tx: u64)
+        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
+    {
         self.tx = tx;
     }
 }

@@ -77,7 +77,9 @@ pub fn changes_from_list<F: FnMut(&[u8; 20]) -> Option<AccountValue>>(list: &bal
 }
 
 pub fn adopt_storage_roots(changes: &mut ChangeSet, places: &keyed::HashMap<[u8; 32], [u8; 32]>) -> bool {
-    changes.seal();
+    if changes.seal().is_none() {
+        return false;
+    }
     changes.accounts.iter_mut().all(|change| match (&mut change.value, places.get(&change.key)) {
         (Some(value), Some(root)) => {
             value.storage_root = *root;

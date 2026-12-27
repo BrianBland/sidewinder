@@ -476,7 +476,7 @@ fn run(options: &Options) -> u64 {
             failures += 1;
         }
         let mut encoded = Vec::new();
-        changes.encode(&mut encoded);
+        changes.encode(&mut encoded).unwrap();
         let parent = number - 1;
         if options.hands > 0 && rng.below(3) > 0 {
             number += 1 + rng.below(40);

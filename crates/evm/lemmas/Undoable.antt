@@ -351,3 +351,55 @@ marked_inside undo n entry i accounts fleeting all found is =
     let there = in_reverse undo [] n entry found in
     subst (λ size. i < size) (size_kept accounts)
       (each_within (reverse undo) there.0 entry i (counts accounts) fleeting all there.1 is)
+
+adjust_under : (f : ℕ → ℕ) → ((n : ℕ) → f n ≤ n) → (i : ℕ) (sizes : List ℕ) → Below (adjust i f sizes) sizes
+adjust_under _ _ _ [] = tt
+adjust_under f under zero (n ∷ rest) = (under n, below_self rest)
+adjust_under f under (suc i) (n ∷ rest) = (omega, adjust_under f under i rest)
+
+shrunk_under : (entry : Undo) (sizes : List ℕ) → Below (shrunk entry sizes) sizes
+shrunk_under (AccountWarmed _) sizes = below_self sizes
+shrunk_under (SlotWarmed _ _) sizes = below_self sizes
+shrunk_under (Balance _ _) sizes = below_self sizes
+shrunk_under (Nonce _ _) sizes = below_self sizes
+shrunk_under (Code _ _) sizes = below_self sizes
+shrunk_under (Storage _ _ _ _) sizes = below_self sizes
+shrunk_under (Transient _ _) sizes = below_self sizes
+shrunk_under (Touched _) sizes = below_self sizes
+shrunk_under (Created _ _ true _) sizes = below_self sizes
+shrunk_under (Created i _ false count) sizes = adjust_under (λ n. min count n) (λ _. grind) i sizes
+shrunk_under (Destroyed _) sizes = below_self sizes
+
+each_entry : (entries : List Undo) (n : ℕ) (entry : Undo) (sizes : List ℕ) (fleeting : ℕ)
+    → AllWithin entries sizes fleeting
+    → get_elem? entries n ≡ Some entry
+    → Within entry sizes fleeting
+each_entry [] _ _ _ _ _ found = absurd (grind only found)
+each_entry (x ∷ _) zero entry sizes fleeting all found =
+    subst (λ e. Within e sizes fleeting) (some-injective _ _ found) all.0
+each_entry (x ∷ rest) (suc n) entry sizes fleeting all found =
+    within_below entry (shrunk x sizes) sizes fleeting fleeting (shrunk_under x sizes) omega
+      (each_entry rest n entry (shrunk x sizes) fleeting all.1 found)
+
+pub undo_inside : (undo : List Undo) (n : ℕ) (entry : Undo) (accounts : List Account) (fleeting : ℕ)
+    → Undoable undo (counts accounts) fleeting
+    → get_elem? undo n ≡ Some entry
+    → Within entry (counts accounts) fleeting
+unfolding Undoable
+undo_inside undo n entry accounts fleeting all found =
+    let there = in_reverse undo [] n entry found in
+    each_entry (reverse undo) there.0 entry (counts accounts) fleeting all there.1
+
+pub counted_account : (i : ℕ) (accounts : List Account) → Counted i (counts accounts) → i < length accounts
+counted_account i accounts held =
+    subst (λ size. i < size) (size_kept accounts) (at_bound (counts accounts) i held.1)
+
+get_count : (i : ℕ) (accounts : List Account) (n : ℕ) → get_elem? (counts accounts) i ≡ Some n → (a : Account) × (get_elem? accounts i ≡ Some a) × (length a.slots ≡ n)
+get_count _ [] _ found = absurd (grind only found)
+get_count zero (a ∷ _) n found = (a, refl, some-injective _ _ found)
+get_count (suc i) (_ ∷ rest) n found = get_count i rest n found
+
+pub counted_slot : (i j : ℕ) (accounts : List Account) → CountedSlot i j (counts accounts) → (a : Account) × (get_elem? accounts i ≡ Some a) × (j < length a.slots)
+counted_slot i j accounts held =
+    let got = get_count i accounts held.0 held.1 in
+    (got.0, got.1, omega only (held.2, got.2))

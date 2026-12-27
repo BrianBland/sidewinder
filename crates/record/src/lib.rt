@@ -2,13 +2,26 @@
 #![never_panics]
 
 pub mod account;
+pub mod alloc;
 pub mod blob;
+pub mod changes;
+pub mod cidx;
+pub mod code;
+pub mod codec;
 pub mod coded;
+pub mod directory;
+pub mod entries;
 pub mod frame;
+pub mod hot;
 pub mod invert;
+pub mod journal;
 pub mod keytable;
+pub mod manifest;
 pub mod number;
 pub mod read;
+pub mod segment;
+pub mod sieve;
+pub mod snapshot;
 pub mod word;
 #[cfg(test)]
 mod tests;

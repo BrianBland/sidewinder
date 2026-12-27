@@ -5,7 +5,7 @@ from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian, of_little_endian
 from Rattle.page.specs use digits, number, span
 from Rattle.record.crate.needs use
-    account-account_end-returns-goal,
+    account-account_end-returns-clause-form-goal,
     account-append_given-returns-goal, account-decode_account-returns-clause-complete-goal,
     account-decode_account-returns-clause-sound-goal,
     account-decode_account-returns-then-bits-gt40-clause-complete-goal,
@@ -423,8 +423,8 @@ account-decode_account-returns-clause-sound known value at got =
        subst (λ x. Stands c x empty_code) (sym code_is) (stands-chosen c _ _),
        subst (λ x. Stands r x empty_root) (sym hash_is) (stands-chosen r _ _), form)
 
-pub account-account_end-returns {𝓁} : account-account_end-returns-goal {𝓁}
-account-account_end-returns known account at code root rest fine placed is =
+pub account-account_end-returns-clause-form {𝓁} : account-account_end-returns-clause-form-goal {𝓁}
+account-account_end-returns-clause-form known account at code root rest fine placed is =
     let b = known.args.bytes.now in let h = known.element-bytes.value in let m = known.element-bytes-2.value in
     let n = known.nonce_len.result in let l = known.balance_len.result in let k = known.kind.result in
     let c = known.has_code.result in let r = known.has_root.result in

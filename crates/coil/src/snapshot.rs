@@ -148,7 +148,7 @@ impl Snapshot {
     }
 
     fn find(&self, state: &CheckpointState, segment: &Segment, key: &[u8; 32], out: &mut Vec<u8>) -> Result<Glance<bool>, Error> {
-        let (mut id, size) = segment.home(key);
+        let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let skipped = skip(size);
         let suffix = &key[skipped..32];
         let mut buf = [0u8; PAGE_SIZE];
@@ -207,7 +207,7 @@ impl Snapshot {
                 let bytes = buf.as_slice();
                 let mut index = if bucket == first { page::search(bytes, &start[skipped..32]).1 } else { 0 };
                 while index < page::count(bytes) {
-                    let key = full_key(layout.size, bucket, page::key_at(bytes, index));
+                    let key = full_key(layout.size, bucket, page::key_at(bytes, index)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
                     if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) {
                         break 'chain;
                     }

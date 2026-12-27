@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-const BITS_PER_READ: usize = 32;
+ghost { from native.List use get_elem? };
 
 pub struct Reads {
     pub(crate) words: Vec<u64>,
@@ -15,10 +15,11 @@ fn place(key: u64) -> (usize, u64)
 }
 
 impl Reads {
+    #[never_panics]
     pub fn of(keys: &[u64]) -> Reads
         ensures { (touched : List ℕ) → specs.meets keys.now touched ≡ true → specs.hits result.words touched ≡ true }
     {
-        let count = (keys.len() * BITS_PER_READ).div_ceil(64).next_power_of_two();
+        let count = keys.len().div_ceil(2).next_power_of_two();
         let mut words = vec![0u64; count];
         let mut index = 0usize;
         while index < keys.len() {
@@ -31,13 +32,16 @@ impl Reads {
 }
 
 #[inline(always)]
+#[never_panics]
 pub(crate) fn holds(words: &[u64], key: u64) -> bool
+    requires { 0 < length words.now }
     ensures { result ≡ specs.spots words.now key }
 {
     let (word, bits) = place(key);
     words[word & (words.len() - 1)] & bits == bits
 }
 
+#[never_panics]
 fn holds_any(words: &[u64], keys: &[u64]) -> bool
     ensures { result ≡ specs.hits words.now keys.now }
 {
@@ -66,9 +70,15 @@ pub struct Pages {
     words: Vec<u64>,
     notes: Vec<(u32, Span)>,
     keys: Vec<u64>,
+    ghost sound: {
+        (top ≤ length reads)
+          × ((r : ℕ) (s : types.pages-Span) → get_elem? reads r ≡ Some s → (s.from ≤ s.to) × (s.to ≤ length words))
+          × ((i : ℕ) (n : ℕ × types.pages-Span) → get_elem? notes i ≡ Some n → (n.1.from ≤ n.1.to) × (n.1.to ≤ length keys))
+    },
 }
 
 impl Pages {
+    #[never_panics]
     pub fn new(count: usize) -> Pages
         ensures sound { count ≤ 2 ^ 32 → specs.Sound_pages result count }
         ensures none { ((r : ℕ) → specs.filed_in result r ≡ []) × result.notes ≡ [] }
@@ -77,12 +87,22 @@ impl Pages {
     }
 
     #[inline(always)]
+    #[never_panics]
+    pub fn reads_len(&self) -> usize
+        ensures { result ≡ length self.now.reads }
+    {
+        self.reads.len()
+    }
+
+    #[inline(always)]
+    #[never_panics]
     pub fn noted(&self) -> usize
         ensures { result ≡ length self.now.notes }
     {
         self.notes.len()
     }
 
+    #[never_panics]
     pub fn note(&mut self, tx: u32, touched: &[u64])
         ensures sound { (count : ℕ) → specs.Sound_pages self.old count → specs.Sound_pages self.new count }
         ensures reads { (r : ℕ) → specs.filed_in self.new r ≡ specs.filed_in self.old r }
@@ -95,6 +115,7 @@ impl Pages {
         }
     }
 
+    #[never_panics]
     fn overtaken(&self, tx: u32, since: u32, reads: &Reads) -> bool
         ensures { specs.Overtakes self.now tx since reads.now.words → result ≡ true }
     {
@@ -109,7 +130,9 @@ impl Pages {
         false
     }
 
+    #[never_panics]
     pub fn file(&mut self, tx: u32, since: u32, reads: &Reads, touched: &[u64]) -> bool
+        requires { tx < length self.old.reads }
         ensures overtaken { specs.Overtakes self.old tx since reads.now.words → result ≡ true }
         ensures sound { (count : ℕ) → specs.Sound_pages self.old count → tx < count → specs.Sound_pages self.new count }
         ensures reads {
@@ -133,6 +156,7 @@ impl Pages {
         overtaken
     }
 
+    #[never_panics]
     pub fn readers(&self, tx: u32, touched: &[u64], doubtful: &mut Vec<u32>)
         ensures named {
             (count : ℕ) → specs.Sound_pages self.now count → (r : ℕ) → tx < r → r < count
@@ -145,7 +169,9 @@ impl Pages {
         if touched.len() == 0 {
             return;
         }
-        let mut reader = tx as usize + 1;
+        let Some(mut reader) = (tx as usize).checked_add(1) else {
+            return;
+        };
         while reader < self.top {
             let span = self.reads[reader];
             if holds_any(&self.words[span.from..span.to], touched) {

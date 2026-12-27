@@ -5,8 +5,10 @@ from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from Rattle.core.specs.Traits.Clone use Appends, Equal
 from Rattle.sched.crate.needs use
-    pages-holds_any-returns-goal, pages-holds_any-returns-then-holds-goal, pages-impl-Pages-file-returns-clause-noted-goal,
-    pages-impl-Pages-file-returns-clause-reads-goal, pages-impl-Pages-file-returns-clause-sound-goal, pages-impl-Pages-note-returns-clause-noted-goal,
+    pages-holds_any-returns-goal, pages-holds_any-returns-then-holds-goal, pages-impl-Pages-file-invariant_of-self-goal,
+    pages-impl-Pages-file-returns-clause-noted-goal,
+    pages-impl-Pages-file-returns-clause-reads-goal, pages-impl-Pages-file-returns-clause-sound-goal,
+    pages-impl-Pages-note-invariant_of-self-goal, pages-impl-Pages-note-returns-clause-noted-goal,
     pages-impl-Pages-note-returns-clause-sound-goal, pages-impl-Pages-overtaken-returns-goal, pages-impl-Pages-overtaken-loop-index-preserved-goal, pages-impl-Pages-readers-loop-reader-init-goal,
     pages-impl-Pages-readers-loop-reader-preserved-goal, pages-impl-Pages-readers-returns-clause-named-goal, pages-impl-Pages-readers-returns-clause-later-goal,
     pages-impl-Reads-of-loop-index-preserved-goal, pages-impl-Reads-of-returns-goal, pages-place-returns-goal
@@ -217,11 +219,11 @@ pages-impl-Pages-overtaken-returns known (i, n, since, there, early, hit) =
 
 pub pages-impl-Pages-readers-loop-reader-init {𝓁} : pages-impl-Pages-readers-loop-reader-init-goal {𝓁}
 pages-impl-Pages-readers-loop-reader-init known =
-    (omega (known.reader.is), λ _ r after less _ _. absurd (omega (after, less, known.reader.is)), λ _ r at. inl at)
+    (grind, λ _ r after less _ _. absurd (grind), λ _ r at. inl at)
 
 pub pages-impl-Pages-readers-loop-reader-preserved {𝓁} : pages-impl-Pages-readers-loop-reader-preserved-goal {𝓁}
 pages-impl-Pages-readers-loop-reader-preserved known =
-    (omega (known.reader-2.is, known.loop-reader.invariant.0),
+    (omega (known.reader.is, known.loop-reader.invariant.0),
       λ small r after less hit under. elim known.if-holds_any.branch [
           inl way ↦ subst (among r) (sym (way.doubtful-is ∙ way.push.ensures.value)) (elim (split r less) [
               inl it ↦ among_kept r (reader % 2 ^ 32) known.loop-reader.doubtful (known.loop-reader.invariant.1 small r after it hit under)
@@ -250,12 +252,12 @@ pages-impl-Pages-readers-loop-reader-preserved known =
     filter_is =
       ap (λ s. hits (filter_at p.words s) known.args.touched.now) (ap (λ l. get_elem? l reader) (sym known.deref.ensures.value) ∙ known.element-value.is)
         ∙ ap (λ w. hits w known.args.touched.now) (ap (λ l. cut l known.element-value.value) (sym known.deref-2.ensures.value) ∙ sym known.checked_subslice.ensures.picks)
-    split : (r : ℕ) → r < known.reader-2.result → (r < reader) ⊎ (r ≡ reader)
+    split : (r : ℕ) → r < known.reader.result → (r < reader) ⊎ (r ≡ reader)
     split r less = go (eqb r reader) refl
       where
         go : (b : Bool) → eqb r reader ≡ b → (r < reader) ⊎ (r ≡ reader)
         go true e = inr (grind only e)
-        go false e = inl (grind only (e, less, known.reader-2.is))
+        go false e = inl (grind only (e, less, known.reader.is))
 
 pub pages-impl-Pages-readers-returns-clause-named {𝓁} : pages-impl-Pages-readers-returns-clause-named-goal {𝓁}
 pages-impl-Pages-readers-returns-clause-named known count sound r after _ hit =
@@ -318,8 +320,71 @@ filed p tx from to top filter words spans count words_is from_is to_is spans_is 
     go r s there false e =
         omega (sound.reads r s (sym (at r ∙ ap (λ b. cond b (Some new) (get_elem? p.reads r)) e) ∙ there), grown)
 
+pub pages-impl-Pages-note-invariant_of-self {𝓁} : pages-impl-Pages-note-invariant_of-self-goal {𝓁}
+pages-impl-Pages-note-invariant_of-self known =
+    let inv = known.ranges.self-invariant.sound in
+    elim known.if-len-ne0.branch [
+        inl way ↦
+          let keys_is : known.if-len-ne0.self-keys ≡ known.args.self.old.keys ++ known.args.touched.now =
+              way.self-keys-is ∙ wrote way.extend_from_slice.ensures.value in
+          let grown : length known.if-len-ne0.self-keys ≡ length known.args.self.old.keys + length known.args.touched.now =
+              ap length keys_is ∙ length-append known.args.self.old.keys known.args.touched.now in
+          let new_note : ℕ × Span = (known.args.tx, record { from = way.len-from.result; to = way.len-then-len-ne0.result }) in
+          let notes_is : known.if-len-ne0.self-notes ≡ known.args.self.old.notes ++ [ new_note ] =
+              way.self-notes-is ∙ way.push.ensures.value in
+          record {
+            sound = (inv.0, inv.1, λ i n at.
+              elim (end_get known.args.self.old.notes new_note i n (sym (ap (λ l. get_elem? l i) notes_is) ∙ at)) [
+                  inl old_at ↦ ((inv.2 i n old_at).0, omega ((inv.2 i n old_at).1, grown))
+                | inr is_new ↦
+                    subst (λ x. (x.1.from ≤ x.1.to) × (x.1.to ≤ length known.if-len-ne0.self-keys)) (sym is_new)
+                      (omega (way.len-from.ensures.value, way.len-then-len-ne0.ensures.value, grown, ap length way.self-keys-is),
+                       omega (way.len-then-len-ne0.ensures.value, ap length way.self-keys-is))
+              ])
+          }
+      | inr way ↦
+          record {
+            sound = (inv.0, inv.1, λ i n at.
+              let old_at : get_elem? known.args.self.old.notes i ≡ Some n = sym (ap (λ l. get_elem? l i) way.self-notes-is) ∙ at in
+              ((inv.2 i n old_at).0, omega ((inv.2 i n old_at).1, ap length way.self-keys-is)))
+          }
+      ]
+
+pub pages-impl-Pages-file-invariant_of-self {𝓁} : pages-impl-Pages-file-invariant_of-self-goal {𝓁}
+pages-impl-Pages-file-invariant_of-self known =
+    record {
+      sound = (elim known.if-top-add.branch [
+          inl way ↦ omega (way.self-top-is, known.requires, reads_len)
+        | inr way ↦ omega (way.self-top-is, known.ranges.self-invariant.sound.0, reads_len)
+        ], λ r s there. go r s there (eqb r known.args.tx) refl, known.ranges.self-invariant.sound.2)
+    }
+  where
+    new : Span
+    new = record { from = known.len-from.result; to = known.len-to.result }
+    words_is : known.borrow-extend_from_slice.new ≡ known.args.self.old.words ++ known.args.reads.now.words
+    words_is = wrote known.extend_from_slice.ensures.value ∙ ap (λ l. known.args.self.old.words ++ l) known.deref.ensures.value
+    grown : length known.borrow-extend_from_slice.new ≡ length known.args.self.old.words + length known.args.reads.now.words
+    grown = ap length words_is ∙ length-append known.args.self.old.words known.args.reads.now.words
+    spans_is : known.borrow-deref_mut.new ≡ set known.args.self.old.reads known.args.tx new
+    spans_is = sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l known.args.tx new) known.deref_mut.ensures.before
+    reads_len : length known.borrow-deref_mut.new ≡ length known.args.self.old.reads
+    reads_len = ap length spans_is ∙ length-set known.args.self.old.reads known.args.tx new
+    at : (r : ℕ) → get_elem? known.borrow-deref_mut.new r ≡ cond (eqb r known.args.tx) (Some new) (get_elem? known.args.self.old.reads r)
+    at r = ap (λ l. get_elem? l r) spans_is ∙ set_get known.args.self.old.reads known.args.tx new r known.requires
+    go : (r : ℕ) (s : Span) → get_elem? known.borrow-deref_mut.new r ≡ Some s → (b : Bool) → eqb r known.args.tx ≡ b
+        → (s.from ≤ s.to) × (s.to ≤ length known.borrow-extend_from_slice.new)
+    go r s there true e =
+        subst (λ x. (x.from ≤ x.to) × (x.to ≤ length known.borrow-extend_from_slice.new))
+          (some-injective _ _ (sym (at r ∙ ap (λ c. cond c (Some new) (get_elem? known.args.self.old.reads r)) e) ∙ there))
+          (omega (known.len-from.ensures.value, known.len-to.ensures.value, grown), omega (known.len-to.ensures.value))
+    go r s there false e =
+        let old_s = known.ranges.self-invariant.sound.1 r s (sym (at r ∙ ap (λ c. cond c (Some new) (get_elem? known.args.self.old.reads r)) e) ∙ there) in
+        (old_s.0, omega (old_s.1, grown))
+
 pub pages-impl-Pages-file-returns-clause-sound {𝓁} : pages-impl-Pages-file-returns-clause-sound-goal {𝓁}
-pages-impl-Pages-file-returns-clause-sound known count sound less = known.note.ensures.sound count step.0
+pages-impl-Pages-file-returns-clause-sound known count sound less =
+    let same : known.borrow-note.new ≡ known.args.self.new = grind in
+    subst (λ p. Sound_pages p count) same (known.note.ensures.sound count step.0)
   where
     step : Sound_pages (record known.args.self.old { reads = known.borrow-deref_mut.new; top = known.if-top-add.self-top; words = known.borrow-extend_from_slice.new }) count
       × ((r : ℕ) → filter_at known.borrow-extend_from_slice.new (get_elem? known.borrow-deref_mut.new r) ≡ cond (eqb r known.args.tx) known.args.reads.now.words (filed_in known.args.self.old r))
@@ -329,7 +394,9 @@ pages-impl-Pages-file-returns-clause-sound known count sound less = known.note.e
       (elim known.if-top-add.branch [ inl way ↦ inl (way.self-top-is, way.if-top-add.is) | inr way ↦ inr (way.self-top-is, way.if-top-add.is) ]) sound less
 
 pub pages-impl-Pages-file-returns-clause-reads {𝓁} : pages-impl-Pages-file-returns-clause-reads-goal {𝓁}
-pages-impl-Pages-file-returns-clause-reads known count sound less r = known.note.ensures.reads r ∙ step.1 r
+pages-impl-Pages-file-returns-clause-reads known count sound less r =
+    let same : known.args.self.new ≡ known.borrow-note.new = grind in
+    ap (λ p. filed_in p r) same ∙ known.note.ensures.reads r ∙ step.1 r
   where
     step : Sound_pages (record known.args.self.old { reads = known.borrow-deref_mut.new; top = known.if-top-add.self-top; words = known.borrow-extend_from_slice.new }) count
       × ((r : ℕ) → filter_at known.borrow-extend_from_slice.new (get_elem? known.borrow-deref_mut.new r) ≡ cond (eqb r known.args.tx) known.args.reads.now.words (filed_in known.args.self.old r))
@@ -339,7 +406,9 @@ pages-impl-Pages-file-returns-clause-reads known count sound less r = known.note
       (elim known.if-top-add.branch [ inl way ↦ inl (way.self-top-is, way.if-top-add.is) | inr way ↦ inr (way.self-top-is, way.if-top-add.is) ]) sound less
 
 pub pages-impl-Pages-file-returns-clause-noted {𝓁} : pages-impl-Pages-file-returns-clause-noted-goal {𝓁}
-pages-impl-Pages-file-returns-clause-noted known count sound less = known.note.ensures.noted count step.0
+pages-impl-Pages-file-returns-clause-noted known count sound less =
+    let same : known.args.self.new ≡ known.borrow-note.new = grind in
+    ap notes_in same ∙ known.note.ensures.noted count step.0
   where
     step : Sound_pages (record known.args.self.old { reads = known.borrow-deref_mut.new; top = known.if-top-add.self-top; words = known.borrow-extend_from_slice.new }) count
       × ((r : ℕ) → filter_at known.borrow-extend_from_slice.new (get_elem? known.borrow-deref_mut.new r) ≡ cond (eqb r known.args.tx) known.args.reads.now.words (filed_in known.args.self.old r))

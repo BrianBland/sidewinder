@@ -8,7 +8,7 @@ from Prim.Native.Nat use bit_and, bit_or, max, min, suc, zero
 from Rattle.core.specs.Numbers.Bits use count_ones
 from Rattle.evm.crate.needs use
     analysis-analyze-invariant_of-result-goal, analysis-analyze-loop-pc-init-goal, analysis-analyze-loop-pc-preserved-goal,
-    analysis-analyze-returns-goal, analysis-impl-Analysis-block_at-returns-goal, analysis-impl-Analysis-is_jump_target-returns-goal,
+    analysis-analyze-returns-goal, analysis-impl-Analysis-block_at-returns-goal, analysis-impl-Analysis-block_at-returns-then-truncating_cast-len-goal, analysis-impl-Analysis-is_jump_target-returns-goal,
     analysis-impl-Analysis-rank_and_block-add-rank-allowed-goal, analysis-impl-Analysis-rank_and_block-check_bound-3-allowed-goal,
     analysis-impl-Analysis-rank_and_block-returns-goal, analysis-impl-Analysis-rank_and_block-returns-then-word-eq0-goal,
     analysis-impl-Analysis-rank_and_block-returns-then-word_index-len-goal, analysis-impl-Analysis-starts-returns-goal,
@@ -20,7 +20,7 @@ from Rattle.evm.specs.Lemmas.Places use
 from Rattle.evm.specs.Lemmas.Runs use Covered, Ended, analysed, block-of, covered-more, covered-none, ended, in-list, row-is, same-some
 from RattleGenerated.Prelude use
     List, None, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌∷◌, ◌⊎◌, ◌≢◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
-from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-take, length-append, length-take, set
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-take, length-append, length-take, set
 from std.Path use ap, subst, sym, ◌∙◌
 
 held-at : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → get_or list i 0 ≡ x
@@ -50,6 +50,10 @@ analysis-impl-Analysis-starts-returns known =
           grind only (way.value-is, one w, near.if-shr-ne0.is, word)
       ]
     ]
+
+pub analysis-impl-Analysis-block_at-returns-then-truncating_cast-len {𝓁} : analysis-impl-Analysis-block_at-returns-then-truncating_cast-len-goal {𝓁}
+analysis-impl-Analysis-block_at-returns-then-truncating_cast-len known =
+    sym (get_or-eq_default known.args.self.now.blocks 0 (omega (known.if-truncating_cast-len.is, known.len.ensures.value)))
 
 pub analysis-impl-Analysis-block_at-returns {𝓁} : analysis-impl-Analysis-block_at-returns-goal {𝓁}
 analysis-impl-Analysis-block_at-returns known =

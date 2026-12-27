@@ -765,3 +765,25 @@ fn selfdestruct_removes_an_old_contract_before_cancun() {
         assert!(heir.is_some_and(|account| account.info.balance == U256::from_u64(9)));
     }
 }
+
+#[test]
+fn short_branch_input() {
+    assert_eq!(crate::dead_end_reach(&[0x60], usize::MAX, 0), None);
+    assert_eq!(crate::dead_end_reach(&[0xfd], usize::MAX, 0), Some(2));
+}
+
+#[test]
+fn oversized_topic_count() {
+    let log = crate::Log { address: [0; 20], topics: [[1; 32]; 4], topic_count: usize::MAX, data: Vec::new() };
+    assert_eq!(log.topics(), &log.topics[..]);
+}
+
+#[test]
+fn missing_block_rank() {
+    let code = crate::Bytecode::new(&[0x00]);
+    let table = crate::opcode::build_table(&Spec::cancun());
+    let (_, analysis) = code.script(&table, Fork::Cancun);
+    assert_eq!(analysis.block_at(u32::MAX), 0);
+    assert_eq!(analysis.holding(usize::MAX), 0);
+    assert_eq!(analysis.start_of(u32::MAX), None);
+}

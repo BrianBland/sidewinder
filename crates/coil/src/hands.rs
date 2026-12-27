@@ -333,49 +333,7 @@ impl<'a> Scribe<'a> {
     }
 }
 
-pub(crate) struct Section<'a> {
-    pub key: [u8; 32],
-    pub flags: u8,
-    pub new: Option<&'a [u8]>,
-    pub slots: SlotIter<'a>,
-}
-
-impl<'a> Section<'a> {
-    pub fn read(reader: &mut Reader<'a>) -> Option<Section<'a>> {
-        let key = key32(reader.take(32)?);
-        let flags = reader.u8()?;
-        if flags & FLAG_OLD != 0 {
-            reader.short()?;
-        }
-        let new = if flags & FLAG_NEW != 0 { Some(reader.short()?) } else { None };
-        let left = reader.u32()?;
-        Some(Section { key, flags, new, slots: SlotIter { reader: *reader, left, failed: false } })
-    }
-
-    pub fn deletes(&self) -> bool {
-        self.flags & FLAG_ACCOUNT != 0 && self.new.is_none()
-    }
-}
-
-pub(crate) fn starts_of(bytes: &[u8]) -> Option<Vec<usize>> {
-    let mut reader = record::body(bytes);
-    for _ in 0..record::code_count(bytes) {
-        reader.take(32)?;
-        let len = reader.u32()? as usize;
-        reader.take(len)?;
-    }
-    let mut starts = Vec::new();
-    for _ in 0..record::section_count(bytes) {
-        starts.push(reader.at());
-        let mut slots = Section::read(&mut reader)?.slots;
-        while slots.next().is_some() {}
-        if slots.failed {
-            return None;
-        }
-        reader = slots.reader;
-    }
-    if reader.done() { Some(starts) } else { None }
-}
+pub(crate) use ::record::journal::{Section, starts_of};
 
 pub(crate) enum Progress {
     Whole,
@@ -435,7 +393,7 @@ pub(crate) struct Editor<'a> {
 
 impl<'a> Editor<'a> {
     fn edit(&self, tally: &mut Tally, segment: &Segment, key: &[u8; 32], value: Option<&[u8]>) -> Result<Edited, Error> {
-        let (mut id, size) = segment.home(key);
+        let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let skipped = crate::segment::skip(size);
         let suffix = &key[skipped..32];
         let mut first = true;
@@ -611,7 +569,7 @@ impl<'a> Editor<'a> {
                 }
             };
             let mut encoded = [0u8; ENTRY_MAX];
-            let len = encode_entry(&value, &locator, blob, &mut encoded);
+            let len = encode_entry(&value, &locator, blob, &mut encoded).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
             let edited = self.edit(tally, &self.accounts, &section.key, Some(&encoded[0..len]));
             tally.coded = coded;
             match edited? {

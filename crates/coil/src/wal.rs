@@ -1,4 +1,3 @@
-use crate::codec::{get_u64, put_u64};
 use crate::io::{Error, io, read_full, sync_directory, write_all};
 use crate::record;
 use std::collections::VecDeque;
@@ -6,8 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC};
 
-pub const SEGMENT_MAGIC: u64 = 0x314c_4157_4c49_4f43;
-pub const SEGMENT_HEADER: u64 = 16;
+pub use ::record::journal::{SEGMENT_HEADER, SEGMENT_MAGIC};
 
 const QUEUE_LIMIT: usize = 64 << 20;
 const SPARE_BUFFERS: usize = 4;
@@ -166,7 +164,7 @@ pub fn open_segment_with(prefix: &[u8], seq: u64, access: i64) -> Result<Option<
         Ok(fd) => {
             let mut header = [0u8; 16];
             let got = read_full(fd, header.as_mut_slice(), 0)?;
-            if got == 16 && get_u64(header.as_slice(), 0) == SEGMENT_MAGIC && get_u64(header.as_slice(), 8) == seq {
+            if got == 16 && record::matches_segment(&header, seq) {
                 Ok(Some(fd))
             } else {
                 let _ = sys::file::close(fd);
@@ -194,14 +192,14 @@ pub fn read_record(fd: i32, offset: u64, out: &mut Vec<u8>) -> Result<bool, Erro
     if read_full(fd, out.as_mut_slice(), offset)? != record::RECORD_HEADER {
         return Ok(false);
     }
-    let body_len = match record::header_body_len(out.as_slice()) {
-        Some(body_len) => body_len,
+    let total = match record::frame_size(out.as_slice()) {
+        Some(total) => total,
         None => return Ok(false),
     };
-    let total = record::padded_len(body_len);
     out.resize(total, 0);
-    let rest = read_full(fd, &mut out[record::RECORD_HEADER..total], offset + record::RECORD_HEADER as u64)?;
-    if rest != total - record::RECORD_HEADER {
+    let body = out.get_mut(record::RECORD_HEADER..).ok_or(Error::Corrupt(crate::io::CORRUPT_WAL))?;
+    let at = offset.checked_add(record::RECORD_HEADER as u64).ok_or(Error::Corrupt(crate::io::CORRUPT_WAL))?;
+    if read_full(fd, body, at)? != body.len() {
         return Ok(false);
     }
     Ok(record::valid(out.as_slice()))
@@ -210,9 +208,7 @@ pub fn read_record(fd: i32, offset: u64, out: &mut Vec<u8>) -> Result<bool, Erro
 fn create_segment(prefix: &[u8], seq: u64) -> Result<i32, Error> {
     let path = segment_path(prefix, seq);
     let fd = io(sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644))?;
-    let mut header = [0u8; 16];
-    put_u64(header.as_mut_slice(), 0, SEGMENT_MAGIC);
-    put_u64(header.as_mut_slice(), 8, seq);
+    let header = record::segment_header(seq);
     write_all(fd, header.as_slice(), 0)?;
     io(sys::file::fsync(fd))?;
     sync_directory(prefix)?;
@@ -301,8 +297,8 @@ impl Wal {
         }
         status(&desk)?;
         if self.offset >= self.limit {
+            self.seq = self.seq.checked_add(1).ok_or(Error::Full)?;
             desk.jobs.push_back(Job::Rotate);
-            self.seq += 1;
             self.offset = SEGMENT_HEADER;
         }
         let mut copy = match desk.spare.pop() {

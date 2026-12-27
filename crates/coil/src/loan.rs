@@ -30,7 +30,7 @@ pub trait Leaves {
         if changes.renewed.is_empty() {
             return Ok(());
         }
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         let mut gone: Vec<([u8; 32], [u8; 32])> = Vec::new();
         for address in changes.renewed.iter() {
             let key = keccak::keccak256_20(address);
@@ -49,7 +49,7 @@ pub trait Leaves {
             changes.set_slot_hashed(account_key, slot_key, U256::ZERO);
         }
         changes.renewed.clear();
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         Ok(())
     }
 }
@@ -193,7 +193,7 @@ impl<'a> LentLeaves<'a> {
     }
 
     pub fn summon(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
-        changes.seal();
+        changes.seal().ok_or(Error::InvalidChange)?;
         let accounts = changes.accounts.len();
         let mut left: Vec<usize> = (0..accounts + changes.slots.len()).collect();
         while !left.is_empty() {

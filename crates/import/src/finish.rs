@@ -143,7 +143,7 @@ impl CodeLog {
     }
 }
 
-pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Allocator {
+pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Option<Allocator> {
     let mut allocator = Allocator::new();
     allocator.next_page = next_page;
     let mut index = 0usize;
@@ -154,14 +154,14 @@ pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Allocator {
             while order < 40 && (2u64 << order) <= pages {
                 order += 1;
             }
-            allocator.free(base, order);
+            allocator.free(base, order)?;
             base += 1u64 << order;
             pages -= 1u64 << order;
         }
         index += 1;
     }
-    allocator.release_all();
-    allocator
+    allocator.release_all()?;
+    Some(allocator)
 }
 
 pub fn finalize(
@@ -199,7 +199,7 @@ pub fn finalize(
     put_segment(&mut blob, &small, small_bytes);
     push_u64(&mut blob, code_len);
     push_u64(&mut blob, WAL_FIRST);
-    allocator_for(next_page, spare).encode(&mut blob);
+    allocator_for(next_page, spare).ok_or(Error::Plan)?.encode(&mut blob).ok_or(Error::Plan)?;
     let id = map::fresh_id();
     from_coil(map::create(prefix, id, pages.live(), 0))?;
     from_coil(map::first_record(prefix, id, lsn, pages.slots(), pagemap::record::WHOLE, blob.as_slice()))?;

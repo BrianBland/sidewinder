@@ -415,7 +415,7 @@ fn bulk_import_equals_changeset_path() {
     assert_eq!(imported.head(), normal.head());
     assert_eq!(imported.account_buckets(), 44);
     assert_eq!(imported.small_buckets(), 36);
-    assert_eq!(imported.allocated_pages(), 128 + totals.reserved_pages + totals.overflow_pages);
+    assert_eq!(imported.allocated_pages().unwrap(), 128 + totals.reserved_pages + totals.overflow_pages);
     assert_eq!(totals.written_pages, 80 + totals.extent_pages + totals.overflow_pages);
     assert!(totals.extent_bytes * 100 > totals.extent_pages * 4096 * 45 && totals.extent_bytes * 100 < totals.extent_pages * 4096 * 80);
     let wanted = expect(&model);

@@ -171,7 +171,7 @@ fn visit_page<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(segment: &Layout,
     let count = page::count(bytes);
     let mut entry = 0usize;
     while entry < count {
-        let key = segment::full_key(segment.size, bucket, page::key_at(bytes, entry));
+        let key = segment::full_key(segment.size, bucket, page::key_at(bytes, entry)).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
         take(&key, page::value_at(bytes, entry))?;
         entry += 1;
     }
@@ -180,8 +180,8 @@ fn visit_page<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(segment: &Layout,
 
 fn extent_slots(reader: &mut Reader, extent: &Segment, first: u64, stop: u64, out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
     out.clear();
-    let start = if first == 0 { ZERO_KEY } else { segment::head_key(segment::first_head(extent.size, first)) };
-    let end = if stop >= extent.buckets() { None } else { Some(segment::head_key(segment::first_head(extent.size, stop))) };
+    let start = if first == 0 { ZERO_KEY } else { segment::head_key(segment::first_head(extent.size, first).ok_or(Error::Corrupt(CORRUPT_SCRUB))?) };
+    let end = if stop >= extent.buckets() { None } else { Some(segment::head_key(segment::first_head(extent.size, stop).ok_or(Error::Corrupt(CORRUPT_SCRUB))?)) };
     reader.gather(extent, &start, end.as_ref(), |key, bytes| match decode_word(bytes) {
         Some(value) => {
             out.push((*key, value));

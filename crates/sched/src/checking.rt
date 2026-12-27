@@ -59,6 +59,7 @@ pub(crate) trait Standing {
         };
 }
 
+#[never_panics]
 fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields: u8) -> u8 {
     let (before, after) = match (seen, now) {
         (Some(before), Some(after)) => (before, after),
@@ -81,6 +82,7 @@ fn changed_fields(seen: &Option<AccountInfo>, now: &Option<AccountInfo>, fields:
     }
 }
 
+#[never_panics]
 pub(crate) fn witness(read: &AccountRead, info: &Option<AccountInfo>) -> u8
     ensures exact { result ≡ specs.witness_of read.now info.now }
     ensures one { result ≡ 7 ⊎ result ≡ 4 ⊎ result ≡ 2 }
@@ -92,6 +94,7 @@ pub(crate) fn witness(read: &AccountRead, info: &Option<AccountInfo>) -> u8
     }
 }
 
+#[never_panics]
 pub(crate) fn blocking(read: &AccountRead, info: &Option<AccountInfo>) -> u8
     ensures { bit_and result (bit_and read.now.fields 7) ≡ bit_and read.now.fields 7 }
 {
@@ -99,6 +102,7 @@ pub(crate) fn blocking(read: &AccountRead, info: &Option<AccountInfo>) -> u8
 }
 
 #[inline(always)]
+#[never_panics]
 pub(crate) fn check_reads<S: Standing>(standing: &mut S, reads: &ReadSet, guards: &[SlotGuard], only_blockers: bool) -> Check
     ensures holds {
         (it : specs.Answers) → S-Standing.state standing.old ≡ Some it → result ≡ types.checking-Check.Holds

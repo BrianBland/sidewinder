@@ -1,4 +1,4 @@
-use crate::codec::{checksum, get_u64, put_u64, wide_sum};
+use crate::codec::{ get_u64, put_u64, wide_sum};
 use crate::io::{CORRUPT_FRONTIER, Error, io, read_full, write_all};
 use crate::merger::Merger;
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
@@ -9,15 +9,14 @@ use std::time::Duration;
 use sysraw::memory::PAGE_2M;
 use sysraw::{HugeArena, PageBacking};
 
-pub const MAX_DEPTH: usize = 8;
+pub use ::record::snapshot::{MAX_DEPTH, META_ENTRY};
+use ::record::snapshot::{self, SNAPSHOT_HEADER};
 pub const REF_SIZE: usize = 32;
 pub const TAG_EMPTY: u8 = 0;
 pub const TAG_HASH: u8 = 32;
 pub const FANOUT: usize = 16;
 pub const FANOUT_BYTES: usize = FANOUT * REF_SIZE;
 const PLACE_ALIGN: usize = 64;
-const SNAPSHOT_MAGIC: u64 = 0x3154_4e4f_5246_4f43;
-const SNAPSHOT_HEADER: usize = 48;
 const CHUNK: usize = 1 << 20;
 const LANES: usize = 8;
 
@@ -37,7 +36,6 @@ fn fold_sums(lanes: Vec<Result<Vec<u64>, Error>>) -> Result<u64, Error> {
     Ok(sum)
 }
 pub const PAGE: usize = 4096;
-pub const META_ENTRY: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Layout {
@@ -825,10 +823,7 @@ impl Frontier {
     }
 
     pub fn shape_line(&self, trie: usize) -> [u8; META_ENTRY] {
-        let mut line = [0u8; META_ENTRY];
-        put_u64(line.as_mut_slice(), 0, self.tries[trie].depth as u64);
-        put_u64(line.as_mut_slice(), 8, self.tries[trie].base as u64);
-        line
+        snapshot::shape_line(self.tries[trie].depth, self.tries[trie].base)
     }
 
     pub fn write_pages(&self, fd: i32, pages: &[u32]) -> Result<(), Error> {
@@ -863,23 +858,12 @@ impl Frontier {
 
     pub fn from_slots(meta: &[u8], fds: [i32; 2], slots: &[u8], capacity: usize, backing: PageBacking, expected: u64) -> Result<Frontier, Error> {
         let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
-        if meta.len() < 16 {
-            return Err(corrupt);
-        }
-        let used = get_u64(meta, 0) as usize;
-        let count = get_u64(meta, 8) as usize;
-        if meta.len() != 16 + count * META_ENTRY || used > capacity {
-            return Err(corrupt);
-        }
+        let (used, count) = snapshot::metadata(meta, capacity).ok_or(corrupt)?;
         let mut frontier = Frontier::new(if capacity == 0 { 64 } else { capacity }, backing)?;
         let mut index = 0usize;
         while index < count {
-            let depth = get_u64(meta, 16 + index * META_ENTRY) as usize;
-            let base = get_u64(meta, 24 + index * META_ENTRY) as usize;
-            if depth > MAX_DEPTH || base != frontier.used {
-                return Err(corrupt);
-            }
-            let shape = layout(depth, base);
+            let depth = snapshot::depth_at(meta, 16, index, frontier.used).ok_or(corrupt)?;
+            let shape = layout(depth, frontier.used);
             if shape.end > used {
                 return Err(corrupt);
             }
@@ -970,13 +954,9 @@ impl Frontier {
     }
 
     fn save_to(&self, fd: i32, stamp: u64) -> Result<(), Error> {
-        let mut head = Vec::new();
-        head.resize(SNAPSHOT_HEADER + self.tries.len() * 16, 0u8);
-        let mut index = 0usize;
-        while index < self.tries.len() {
-            put_u64(head.as_mut_slice(), SNAPSHOT_HEADER + index * 16, self.tries[index].depth as u64);
-            put_u64(head.as_mut_slice(), SNAPSHOT_HEADER + index * 16 + 8, self.tries[index].base as u64);
-            index += 1;
+        let mut head = vec![0u8; SNAPSHOT_HEADER];
+        for shape in self.tries.iter() {
+            head.extend_from_slice(&snapshot::shape_line(shape.depth, shape.base));
         }
         io(sys::file::ftruncate(fd, 0))?;
         let payload_at = head.len() as u64;
@@ -1006,13 +986,7 @@ impl Frontier {
         });
         let sum = fold_sums(lanes)?;
         io(sys::file::fsync(fd))?;
-        put_u64(head.as_mut_slice(), 0, SNAPSHOT_MAGIC);
-        put_u64(head.as_mut_slice(), 8, stamp);
-        put_u64(head.as_mut_slice(), 16, self.used as u64);
-        put_u64(head.as_mut_slice(), 24, self.tries.len() as u64);
-        put_u64(head.as_mut_slice(), 32, sum);
-        let head_sum = checksum(&head[0..40]) ^ checksum(&head[SNAPSHOT_HEADER..head.len()]).rotate_left(1);
-        put_u64(head.as_mut_slice(), 40, head_sum);
+        snapshot::seal(head.as_mut_slice(), stamp, self.used, self.tries.len(), sum).ok_or(Error::Corrupt(CORRUPT_FRONTIER))?;
         write_all(fd, head.as_slice(), 0)?;
         io(sys::file::fsync(fd))
     }
@@ -1027,33 +1001,23 @@ impl Frontier {
     fn load_from(fd: i32, capacity: usize, backing: PageBacking) -> Result<(Frontier, u64), Error> {
         let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
         let mut fixed = [0u8; SNAPSHOT_HEADER];
-        if read_full(fd, fixed.as_mut_slice(), 0)? != SNAPSHOT_HEADER || get_u64(fixed.as_slice(), 0) != SNAPSHOT_MAGIC {
+        if read_full(fd, fixed.as_mut_slice(), 0)? != SNAPSHOT_HEADER {
             return Err(corrupt);
         }
-        let stamp = get_u64(fixed.as_slice(), 8);
-        let used = get_u64(fixed.as_slice(), 16) as usize;
-        let count = get_u64(fixed.as_slice(), 24) as usize;
-        if used > capacity || count > used / 64 + 1 {
+        let len = snapshot::header_len(&fixed, capacity).ok_or(corrupt)?;
+        if len as u64 > io(sysraw::file::size(fd))? {
             return Err(corrupt);
         }
-        let mut head = Vec::new();
-        head.resize(SNAPSHOT_HEADER + count * 16, 0u8);
+        let mut head = vec![0u8; len];
         if read_full(fd, head.as_mut_slice(), 0)? != head.len() {
             return Err(corrupt);
         }
-        let head_sum = checksum(&head[0..40]) ^ checksum(&head[SNAPSHOT_HEADER..head.len()]).rotate_left(1);
-        if head_sum != get_u64(head.as_slice(), 40) {
-            return Err(corrupt);
-        }
+        let (stamp, used, count, expected) = snapshot::decode(head.as_slice(), capacity).ok_or(corrupt)?;
         let mut frontier = Frontier::new(if capacity == 0 { 64 } else { capacity }, backing)?;
         let mut index = 0usize;
         while index < count {
-            let depth = get_u64(head.as_slice(), SNAPSHOT_HEADER + index * 16) as usize;
-            let base = get_u64(head.as_slice(), SNAPSHOT_HEADER + index * 16 + 8) as usize;
-            if depth > MAX_DEPTH || base != frontier.used {
-                return Err(corrupt);
-            }
-            let shape = layout(depth, base);
+            let depth = snapshot::depth_at(head.as_slice(), SNAPSHOT_HEADER, index, frontier.used).ok_or(corrupt)?;
+            let shape = layout(depth, frontier.used);
             if shape.end > used {
                 return Err(corrupt);
             }
@@ -1091,7 +1055,7 @@ impl Frontier {
             handles.into_iter().map(|handle| handle.join().unwrap_or(Err(Error::Poisoned))).collect()
         });
         let sum = fold_sums(lanes)?;
-        if sum != get_u64(head.as_slice(), 32) {
+        if sum != expected {
             return Err(corrupt);
         }
         Ok((frontier, stamp))

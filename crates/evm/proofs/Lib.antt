@@ -8,8 +8,9 @@ pub mod Looking
 pub mod Storing
 pub mod Answering
 pub mod Records
+pub mod Journal
 
-from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
 from Rattle.evm.specs.Lemmas.Effects use
     face_at, held_there, loaded_place, loaded_same, same_stays, same_trans, turned_after, turned_both, turned_warm
 from Rattle.evm.specs.Lemmas.Warming use fetched_place, fetched_same, warmed_both, warmed_none, warmed_slot
@@ -159,7 +160,7 @@ from native.List use get_elem?, length-append, length-map, length-set, set, take
 from std.List use append-nil, map
 from std.Path use ap, subst, sym, ◌∙◌
 
-pub ruleset default_tactic = (with_lists, same_words, adjust_at, append-nil, changed_none, same_accounts, same_slots, same_fleeting, length-set,
+pub ruleset default_tactic = (auto, with_lists, same_words, adjust_at, append-nil, changed_none, same_accounts, same_slots, same_fleeting, length-set,
     length-append, at_bound, length-map, adjust_length, same_counts, undoable_account_warmed, undoable_balance, undoable_code, undoable_created, undoable_destroyed, undoable_load, undoable_more, undoable_none, undoable_nonce, undoable_slot_warmed, undoable_storage, undoable_touched, undoable_transient)
 
 pub journal-world-impl-World-open_contract-create-allowed {𝓁} : journal-world-impl-World-open_contract-create-allowed-goal {𝓁}
@@ -826,12 +827,16 @@ journal-world-impl-World-close-settle-allowed known =
 
 pub journal-world-impl-World-close-loop-index-preserved {𝓁} : journal-world-impl-World-close-loop-index-preserved-goal {𝓁}
 journal-world-impl-World-close-loop-index-preserved known =
-    close_next known.loop-index.index known.index.result known.loop-index.self known.after-match-mark_of.self known.element-value.value
+    (close_next known.loop-index.index known.index.result known.loop-index.self known.after-match-mark_of.self known.element-value.value
       (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-self.is))
       (elim known.after-match-mark_of.branch [
         inl way ↦ way.self-is ∙ way.settle.ensures.step ∙ ap (λ o. settle_one o known.loop-index.self) (sym way.in-Some.is ∙ known.mark_of.ensures.value)
         | inr way ↦ way.self-is ∙ ap (λ o. settle_one o known.loop-index.self) (sym way.in-None.is ∙ known.mark_of.ensures.value)
-      ]) known.index.is ∙ known.loop-index.invariant
+      ]) known.index.is ∙ known.loop-index.invariant.0,
+      elim known.after-match-mark_of.branch [
+        inl way ↦ ap (λ w. length w.accounts) way.self-is ∙ way.settle.ensures.accounts_len ∙ known.loop-index.invariant.1
+        | inr way ↦ ap (λ w. length w.accounts) way.self-is ∙ known.loop-index.invariant.1
+      ])
 
 pub journal-world-impl-World-close_marked-settle-allowed {𝓁} : journal-world-impl-World-close_marked-settle-allowed-goal {𝓁}
 journal-world-impl-World-close_marked-settle-allowed known =
@@ -1093,13 +1098,13 @@ journal-merge-merge-loop-index-preserved known =
 
 pub journal-merge-merge-loop-change-init {𝓁} : journal-merge-merge-loop-change-init-goal {𝓁}
 journal-merge-merge-loop-change-init known =
+    let same_items : known.into_iter.result ≡ known.args.changes = grind only known.into_iter.ensures.value in
     (known.loop-index.invariant.2
         ∙ ap (map (address_tag known.loop-index.places.keys))
             (took_all known.loop-index.index (changed_names known.args.accounts.old)
               (grind only (known.loop-index-test.is, known.len.ensures.value, length-map))),
-      λ apart. (apart, 
-        (let same_items : known.into_iter.result ≡ known.args.changes = grind only known.into_iter.ensures.value in
-          ap (λ ds. merged_all ds known.args.accounts.old) same_items)))
+      λ apart. (apart, ap (λ ds. merged_all ds known.args.accounts.old) same_items),
+      omega only (ap length known.loop-index.invariant.0, ap length same_items))
 
 pub journal-merge-merge-loop-change-preserved {𝓁} : journal-merge-merge-loop-change-preserved-goal {𝓁}
 journal-merge-merge-loop-change-preserved known =
@@ -1122,7 +1127,8 @@ journal-merge-merge-loop-change-preserved known =
             let before = known.loop-change.invariant.1 apart0 in
             let step : known.match-place_of.accounts ≡ merged d old = now ∙ merged_here d p old x before.0 there named in
             (subst (λ all. Apart (changed_names all)) (sym step) (apart_merged d old before.0),
-              ap (merged_all known.borrow-next.new) step ∙ ap (λ ds. merged_all ds old) (sym gives) ∙ before.1))
+              ap (merged_all known.borrow-next.new) step ∙ ap (λ ds. merged_all ds old) (sym gives) ∙ before.1),
+          omega only (ap length now, length-set, known.loop-change.invariant.2, ap length gives))
       | inr way ↦
         let none : (i : ℕ) → get_elem? (changed_names old) i ≢ Some d.address =
           subst (λ all. (i : ℕ) → get_elem? (changed_names all) i ≢ Some d.address) seen (known.place_of.ensures.missing way.in-None.is) in
@@ -1138,7 +1144,8 @@ journal-merge-merge-loop-change-preserved known =
           λ apart0.
             let before = known.loop-change.invariant.1 apart0 in
             (subst (λ all. Apart (changed_names all)) (sym step) (apart_merged d old before.0),
-              ap (merged_all known.borrow-next.new) step ∙ ap (λ ds. merged_all ds old) (sym gives) ∙ before.1))
+              ap (merged_all known.borrow-next.new) step ∙ ap (λ ds. merged_all ds old) (sym gives) ∙ before.1),
+          omega only (ap length (way.accounts-is ∙ way.push-in-None-2.ensures.value), known.loop-change.invariant.2, ap length gives, length-append))
     ]
 
 pub journal-merge-impl-StateDiff-absorb-returns-clause-both {𝓁} : journal-merge-impl-StateDiff-absorb-returns-clause-both-goal {𝓁}

@@ -1325,7 +1325,7 @@ fn main() {
             store.lsn(),
             store.account_buckets(),
             store.small_buckets(),
-            store.allocated_pages()
+            store.allocated_pages().expect("invalid page accounting")
         ));
         if found != head {
             board.say("RESULT verify FAILED: head mismatch");

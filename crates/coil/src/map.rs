@@ -19,9 +19,7 @@ const VIEWS_KEPT: usize = 3;
 const CHECK_DEPTH: usize = 64;
 const GROUP_BYTES: usize = GROUP as usize * GRANULE_BYTES;
 const FOLD_LEAST: u64 = 64 << 20;
-pub const MAGIC: u64 = 0x3341_5445_4d4c_4f43;
-pub const FORMAT: u64 = 1;
-const PIN_MAGIC: u64 = 0x0031_4e49_504c_4f43;
+pub use ::record::manifest::{FORMAT, MAGIC, Pin, decode_meta, decode_pin, encode_meta, encode_pin};
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -408,54 +406,6 @@ impl Drop for Closing {
             let _ = sys::file::close(self.0);
         }
     }
-}
-
-pub fn encode_meta(store: u64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    push_u64(&mut bytes, MAGIC);
-    push_u64(&mut bytes, FORMAT);
-    push_u64(&mut bytes, store);
-    push_u64(&mut bytes, PAGE_SIZE as u64);
-    let sum = crate::codec::checksum(bytes.as_slice());
-    push_u64(&mut bytes, sum);
-    bytes
-}
-
-pub fn decode_meta(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() != 40 || get_u64(bytes, 0) != MAGIC || get_u64(bytes, 8) != FORMAT || get_u64(bytes, 24) != PAGE_SIZE as u64 {
-        return None;
-    }
-    if get_u64(bytes, 32) != crate::codec::checksum(&bytes[0..32]) {
-        return None;
-    }
-    Some(get_u64(bytes, 16))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Pin {
-    pub store: u64,
-    pub epoch: u64,
-    pub seq: u64,
-    pub lsn: u64,
-    pub end: u64,
-    pub sum: u64,
-}
-
-pub fn encode_pin(pin: &Pin) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for value in [PIN_MAGIC, pin.store, pin.epoch, pin.seq, pin.lsn, pin.end, pin.sum] {
-        push_u64(&mut bytes, value);
-    }
-    let sum = crate::codec::checksum(bytes.as_slice());
-    push_u64(&mut bytes, sum);
-    bytes
-}
-
-pub fn decode_pin(bytes: &[u8]) -> Option<Pin> {
-    if bytes.len() != 64 || get_u64(bytes, 0) != PIN_MAGIC || get_u64(bytes, 56) != crate::codec::checksum(&bytes[0..56]) {
-        return None;
-    }
-    Some(Pin { store: get_u64(bytes, 8), epoch: get_u64(bytes, 16), seq: get_u64(bytes, 24), lsn: get_u64(bytes, 32), end: get_u64(bytes, 40), sum: get_u64(bytes, 48) })
 }
 
 pub const FOLD_WHOLE: u8 = 0;

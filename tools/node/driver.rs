@@ -1236,7 +1236,7 @@ fn coil_match(run: &mut CoilRun, chain: &chainspec::ChainConfig, natives: &Nativ
         out.extend_from_slice(hash.as_slice());
         out.extend_from_slice(header.parent_hash.as_slice());
         out.extend_from_slice(header.state_root.as_slice());
-        run.changes.encode(&mut out);
+        run.changes.encode(&mut out).ok_or_else(|| Stop::Node("invalid capture changes".to_string()))?;
         let framed = (out.len() as u64).to_le_bytes();
         if file.write_all(&framed).and_then(|_| file.write_all(&out)).is_err() {
             return Err(Stop::Node("capture write".to_string()));

@@ -66,6 +66,7 @@ fn place_of(places: &Places, accounts: &[AccountDiff], tag: u32, address: &Addre
 }
 
 fn merge(accounts: &mut Vec<AccountDiff>, changes: Vec<AccountDiff>)
+    panics_only_if { 2 ^ 32 ≤ length accounts.old + length changes }
     ensures merged {
         specs.Apart (specs.changed_names accounts.old) → accounts.new ≡ specs.merged_all changes accounts.old
     }
@@ -101,6 +102,7 @@ impl StateDiff {
     }
 
     pub fn absorb(&mut self, delta: StateDiff) -> bool
+        panics_only_if { 2 ^ 32 ≤ length self.old.accounts + length delta.accounts }
         ensures taken { result ≡ (specs.is_simple self.old && specs.is_simple delta) }
         ensures refused { result ≡ false → self.new ≡ self.old }
         ensures both { result ≡ true → specs.Tidy self.old → specs.Tidy delta → specs.Both self.old delta self.new }

@@ -125,7 +125,7 @@ fn open_store(prefix: &str, overlay: &str, pool_pages: usize) -> Store {
     } else {
         Store::open_overlay(prefix.as_bytes(), overlay.as_bytes(), store_config(pool_pages)).expect("open overlay")
     };
-    println!("store open {:.2}s pages {}", started.elapsed().as_secs_f64(), store.allocated_pages());
+    println!("store open {:.2}s pages {}", started.elapsed().as_secs_f64(), store.allocated_pages().expect("invalid page accounting"));
     store
 }
 
@@ -213,7 +213,7 @@ fn replay(args: &Args) {
         }
         let mut tail: Option<ChangeSet> = None;
         if feeds >= 2 {
-            changes.seal();
+            changes.seal().unwrap();
             let mut parts = split_feeds(&changes, feeds, last);
             let began = Instant::now();
             let count = parts.len();
@@ -694,7 +694,7 @@ fn timed_root(state: &mut RootState, store: &mut Store, changes: &mut ChangeSet,
     if feeds < 2 {
         return timed_apply(state, store, changes, block, timings);
     }
-    changes.seal();
+    changes.seal().unwrap();
     let accounts = changes.accounts.len();
     let slots = changes.slots.len();
     let mut parts = split_feeds(changes, feeds, last);
@@ -728,7 +728,7 @@ fn timed_root(state: &mut RootState, store: &mut Store, changes: &mut ChangeSet,
 }
 
 fn timed_apply(state: &mut RootState, store: &mut Store, changes: &mut ChangeSet, block: u64, timings: &mut Timings) -> [u8; 32] {
-    changes.seal();
+    changes.seal().unwrap();
     let accounts = changes.accounts.len();
     let slots = changes.slots.len();
     state.reset_stats();
@@ -897,7 +897,7 @@ fn synth(args: &Args) {
             index += 1;
         }
         block += 1;
-        changes.seal();
+        changes.seal().unwrap();
         let read_started = Instant::now();
         for change in changes.accounts.iter() {
             store.account_hashed(&change.key).expect("pre-read");
@@ -1262,7 +1262,7 @@ fn open_probe(args: &Args) {
     let elapsed = started.elapsed().as_secs_f64();
     println!("probes {} found {} code_bytes {} {:.1} us per probe", probes, found, code_bytes, elapsed * 1e6 / probes as f64);
     let stats = store.stats();
-    println!("page_reads {} code_reads {} pages {}", stats.page_reads, stats.code_reads, store.allocated_pages());
+    println!("page_reads {} code_reads {} pages {}", stats.page_reads, stats.code_reads, store.allocated_pages().expect("invalid page accounting"));
 }
 
 fn main() {

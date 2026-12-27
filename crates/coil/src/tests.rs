@@ -587,8 +587,8 @@ fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
         if store.account_buckets() > most_buckets {
             most_buckets = store.account_buckets();
         }
-        if store.allocated_pages() > most_pages {
-            most_pages = store.allocated_pages();
+        if store.allocated_pages().unwrap() > most_pages {
+            most_pages = store.allocated_pages().unwrap();
         }
         number += 1;
     }
@@ -601,7 +601,7 @@ fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
         assert!(most_buckets >= 16);
         assert!(store.small_buckets() >= 2);
         assert!(most_pages > config.pool_pages as u64 * 5 / 4);
-        assert!(store.allocated_pages() * 4 < most_pages * 3);
+        assert!(store.allocated_pages().unwrap() * 4 < most_pages * 3);
         assert!(totals[0] > 0 && totals[1] > 0 && totals[2] > 10 && totals[3] > 0 && totals[4] > 0);
         let (last_segment, _) = store.wal_position();
         assert!(last_segment > 2);
@@ -2830,7 +2830,7 @@ fn storage_that_outgrows_its_place_moves_without_waiting_for_the_disk() {
     config.pool_pages = 2048;
     let mut store = Store::create(path.as_slice(), config).unwrap();
     store.checkpoint().unwrap();
-    let empty = store.allocated_pages();
+    let empty = store.allocated_pages().unwrap();
     let address = rng.bytes32();
     let value = random_account(&mut rng, true);
     let mut model: BTreeMap<[u8; 32], U256> = BTreeMap::new();
@@ -2896,7 +2896,7 @@ fn storage_that_outgrows_its_place_moves_without_waiting_for_the_disk() {
     }
     store.commit(&block_info(91), &mut changes).unwrap();
     store.checkpoint().unwrap();
-    assert_eq!(store.allocated_pages(), empty);
+    assert_eq!(store.allocated_pages().unwrap(), empty);
     drop(store);
     remove_files(path.as_slice());
 }
@@ -2990,7 +2990,7 @@ fn overlapped_searches_find_what_a_single_search_finds() {
     let mut alloc = crate::alloc::Allocator::new();
     let _ = alloc.alloc(0);
     let mut rng = Rng(1012);
-    let segment = Segment::new(alloc.alloc(3), 7, crate::page::KIND_SLOT);
+    let segment = Segment::new(alloc.alloc(3).unwrap(), 7, crate::page::KIND_SLOT);
     for bucket in 0..6u64 {
         let frame = pool.create(segment.base + bucket).unwrap();
         crate::page::init(pool.raw_mut(frame), segment.kind, segment.skip(), segment.base + bucket);
@@ -3021,7 +3021,7 @@ fn overlapped_searches_find_what_a_single_search_finds() {
         let mut places = [Place::Found(usize::MAX, round as usize); GROUP];
         approach(&pool, wants.as_slice(), &mut places);
         for ((_, key), place) in wants.iter().zip(places.iter()) {
-            let first = pool.standing(segment.page_of(key));
+            let first = pool.standing(segment.page_of(key).unwrap());
             match (*place, probe(&mut pool, &segment, key).unwrap()) {
                 (Place::Found(frame, index), Probe::Found(there, at)) => {
                     assert_eq!((frame, index), (there, at));
@@ -3067,7 +3067,7 @@ fn sealing_sorts_by_whole_keys_and_keeps_the_last_of_equal_ones() {
             changes.set_slot_hashed(&owner, &slot, U256([nonce, 0, 0, 0]));
             slots.insert((owner, slot), U256([nonce, 0, 0, 0]));
         }
-        changes.seal();
+        changes.seal().unwrap();
         assert!(changes.accounts.iter().map(|change| (change.key, change.value.unwrap().nonce)).eq(accounts.into_iter()));
         assert!(changes.slots.iter().map(|change| ((change.account_key, change.slot_key), change.value)).eq(slots.into_iter()));
     }
@@ -3841,7 +3841,7 @@ fn changes_that_undo_several_blocks_can_be_read_without_unwinding() {
     }
     for blocks in 0..9usize {
         store.undo_changes(blocks, &mut changes).unwrap();
-        changes.seal();
+        changes.seal().unwrap();
         let mut undone = snapshots[12].clone();
         for change in changes.accounts.iter() {
             match change.value {
@@ -5722,7 +5722,7 @@ fn whole_keys_and_words_read_like_their_bytes() {
         let size = if skip == 0 { rng.below(15) as u8 } else { (15 + 8 * (8 * skip - 1) + rng.below(8) as usize) as u8 };
         assert_eq!(crate::segment::skip(size), skip);
         let bucket = rng.below(crate::segment::pages(size));
-        let head = if skip == 0 { 0 } else { crate::segment::first_head(size, bucket) };
+        let head = if skip == 0 { 0 } else { crate::segment::first_head(size, bucket).unwrap() };
         let mut bytes = vec![0u8; PAGE_SIZE];
         page::init(&mut bytes, page::KIND_SLOT, skip, 9);
         for length in 0..33usize {
@@ -5732,7 +5732,7 @@ fn whole_keys_and_words_read_like_their_bytes() {
             assert!(page::insert(&mut bytes, length, &suffix[skip..], &value[..length]));
         }
         for index in 0..page::count(&bytes) {
-            assert_eq!(page::whole_key(&bytes, index, head), crate::segment::full_key(size, bucket, page::key_at(&bytes, index)));
+            assert_eq!(page::whole_key(&bytes, index, head).unwrap(), crate::segment::full_key(size, bucket, page::key_at(&bytes, index)).unwrap());
             let value = page::value_at(&bytes, index);
             assert_eq!(page::word_at(&bytes, index), crate::codec::decode_word(value));
             assert_eq!(page::word_at(&bytes, index).is_none(), value.first() == Some(&0));
@@ -6139,7 +6139,7 @@ fn weighed(store: &mut Store, wide: &Wide) -> (u64, bool) {
     let (extent, bytes) = store.extent_hashed(&wide.holder).unwrap().unwrap();
     let mut weight = 0u64;
     for slot in wide.slots.keys() {
-        weight += 68 - crate::segment::skip(extent.home(slot).1) as u64;
+        weight += 68 - crate::segment::skip(extent.home(slot).unwrap().1) as u64;
     }
     assert_eq!(bytes, weight);
     (extent.buckets(), !extent.settled() && extent.skip() != extent.older().skip())
@@ -6222,7 +6222,7 @@ fn an_extent_given_up_while_its_front_moves_returns_every_page() {
     changes.set_account_hashed(&wide.holder, &wide.value);
     store.commit(&block_info(1), &mut changes).unwrap();
     store.checkpoint().unwrap();
-    let empty = store.allocated_pages();
+    let empty = store.allocated_pages().unwrap();
     let (mut beside, mut apart, mut chained) = (0u32, 0u32, 0u32);
     for round in 0..12u64 {
         changes.clear();
@@ -6296,7 +6296,7 @@ fn an_extent_given_up_while_its_front_moves_returns_every_page() {
             store.commit(&block_info(store.head().number + 1), &mut changes).unwrap();
         }
         store.checkpoint().unwrap();
-        assert_eq!(store.allocated_pages(), empty, "round {}", round);
+        assert_eq!(store.allocated_pages().unwrap(), empty, "round {}", round);
     }
     assert!(beside >= 4 && apart >= 2 && chained >= 8, "{} {} {}", beside, apart, chained);
     drop(store);
@@ -6387,7 +6387,7 @@ fn an_account_carries_a_small_storage_behind_its_record() {
         let value = random_account(&mut rng, round % 5 == 0);
         let blob: Vec<u8> = (0..1 + rng.below(INLINE_MAX as u64)).map(|_| rng.next() as u8).collect();
         let mut bytes = [0x5au8; ENTRY_MAX];
-        let len = encode_entry(&value, &Locator::inline(), blob.as_slice(), &mut bytes);
+        let len = encode_entry(&value, &Locator::inline(), blob.as_slice(), &mut bytes).unwrap();
         let mut alone = [0u8; ACCOUNT_MAX];
         let own = encode_account(&value, &Locator::none(), &mut alone);
         assert!(len == own + blob.len() && bytes[1..own] == alone[1..own] && bytes[0] == alone[0] | LOCATOR_INLINE << 2);
@@ -6399,7 +6399,7 @@ fn an_account_carries_a_small_storage_behind_its_record() {
         let mut long = bytes[0..own].to_vec();
         long.resize(own + INLINE_MAX + 1, 7);
         assert!(decode_account(long.as_slice()).is_none() && inline_blob(long.as_slice()).is_none());
-        assert_eq!(encode_entry(&value, &Locator::small(), blob.as_slice(), &mut bytes), own);
+        assert_eq!(encode_entry(&value, &Locator::small(), blob.as_slice(), &mut bytes), Some(own));
     }
 }
 
@@ -6838,9 +6838,9 @@ fn a_storage_that_outgrows_its_account_has_the_page_of_its_next_home_asked_for()
         drop(store);
         let mut store = Store::open(path.as_slice(), config).unwrap();
         let (account_pages, small_pages) = store.global_segments();
-        let mut wanted: BTreeSet<u64> = accounts.iter().map(|account| account_pages.page_of(account)).collect();
+        let mut wanted: BTreeSet<u64> = accounts.iter().map(|account| account_pages.page_of(account).unwrap()).collect();
         if home == LOCATOR_SMALL {
-            wanted.extend(accounts.iter().map(|account| small_pages.page_of(account)));
+            wanted.extend(accounts.iter().map(|account| small_pages.page_of(account).unwrap()));
         }
         changes.clear();
         for account in accounts.iter() {
