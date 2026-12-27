@@ -116,9 +116,10 @@ from Rattle.types.crate.needs use
     transaction-unpack_hash-loop-i-preserved-goal,
     transaction-unpack_hash-returns-goal,
     transaction-impl-AccessListEntry-a-storage_key_count-returns-goal,
-    transaction-impl-AccessListEntry-a-storage_key-returns-goal,
+    transaction-impl-AccessListEntry-a-key_at-returns-goal,
     transaction-impl-Transaction-a-blob_versioned_hash-unpack_hash-allowed-goal,
     transaction-impl-Transaction-a-blob_versioned_hash-returns-goal,
+    transaction-impl-Transaction-a-blob_versioned_hash-returns-then-div-index-goal,
     transaction-impl-Transaction-a-message-returns-in-Some-clause-signs-goal,
     header-decode_header-returns-in_err-ommers_hash-clause-complete-goal,
     header-decode_header-returns-in_err-beneficiary-clause-complete-goal,
@@ -2181,8 +2182,8 @@ pub transaction-impl-AccessListEntry-a-storage_key_count-returns {𝓁} : transa
 transaction-impl-AccessListEntry-a-storage_key_count-returns known =
     λ keys good is. omega (known.len.ensures.value, ap length is, hashes-size keys good)
 
-pub transaction-impl-AccessListEntry-a-storage_key-returns {𝓁} : transaction-impl-AccessListEntry-a-storage_key-returns-goal {𝓁}
-transaction-impl-AccessListEntry-a-storage_key-returns known =
+pub transaction-impl-AccessListEntry-a-key_at-returns {𝓁} : transaction-impl-AccessListEntry-a-key_at-returns-goal {𝓁}
+transaction-impl-AccessListEntry-a-key_at-returns known =
     λ keys good is.
         let there : known.args.index < length keys = omega (known.unpack_hash.ensures.value.1, ap length is, hashes-size keys good) in
         hashes-at keys known.args.index good there
@@ -2190,14 +2191,18 @@ transaction-impl-AccessListEntry-a-storage_key-returns known =
 
 pub transaction-impl-Transaction-a-blob_versioned_hash-unpack_hash-allowed {𝓁} : transaction-impl-Transaction-a-blob_versioned_hash-unpack_hash-allowed-goal {𝓁}
 transaction-impl-Transaction-a-blob_versioned_hash-unpack_hash-allowed known =
-    λ short t good shows.
-        let packed : known.of.result.now ≡ joined (strings t.hashes) = known.of.ensures.value ∙ shows.hashes.same in
-        absurd (omega (short, ap length packed, hashes-size t.hashes good.hashes, shows.hash_count, known.if-index-blob_versioned_hash_count.is))
+    λ short. absurd (omega (short, known.len.ensures.value, known.if-div-index.is))
+
+pub transaction-impl-Transaction-a-blob_versioned_hash-returns-then-div-index {𝓁} : transaction-impl-Transaction-a-blob_versioned_hash-returns-then-div-index-goal {𝓁}
+transaction-impl-Transaction-a-blob_versioned_hash-returns-then-div-index known =
+    λ t good shows.
+        let packed : known.checked-packed.result.now ≡ joined (strings t.hashes) = known.checked-packed.ensures.value shows.hashes.inside ∙ shows.hashes.same in
+        absurd (omega (known.if-div-index.is, known.len.ensures.value, ap length packed, hashes-size t.hashes good.hashes, shows.hash_count, known.if-index-blob_versioned_hash_count.is))
 
 pub transaction-impl-Transaction-a-blob_versioned_hash-returns {𝓁} : transaction-impl-Transaction-a-blob_versioned_hash-returns-goal {𝓁}
 transaction-impl-Transaction-a-blob_versioned_hash-returns known =
     λ t good shows.
-        let packed : known.of.result.now ≡ joined (strings t.hashes) = known.of.ensures.value ∙ shows.hashes.same in
+        let packed : known.checked-packed.result.now ≡ joined (strings t.hashes) = known.checked-packed.ensures.value shows.hashes.inside ∙ shows.hashes.same in
         let there : known.args.index < length t.hashes = omega (shows.hash_count, known.if-index-blob_versioned_hash_count.is) in
         sym (hashes-at t.hashes known.args.index good.hashes there
         ∙ ap Some (ap (λ x. take 32 (drop (33 * known.args.index + 1) x)) (sym packed) ∙ sym known.unpack_hash.ensures.value.0))
@@ -2212,12 +2217,12 @@ transaction-impl-Transaction-a-message-returns-in-Some-clause-signs known =
         let kind : t.kind ≡ legacy = sym shows.kind ∙ ap kind_of ty in
         let chain : t.chain ≡ Some known.in-Some.field-0 = sym shows.chain ∙ known.in-Some.is in
         let covered : Covers known.args.self.now.raw.now known.args.self.now.signed_fields (joined (all (body t.kind t))) = shows.signed_part (λ is. absurd (grind only (kind, is))) in
-        let fields : known.of-fields.result.now ≡ joined (all (body legacy t))
-              = known.of-fields.ensures.value ∙ (covered.same ∙ ap (λ k. joined (all (body k t))) kind) in
-        let whole : transaction-Message = record { prefix = None; header = known.fixed_list_header-header.result; fields = known.of-fields.result; chain = Some known.fixed_u64-chain.result } in
+        let fields : known.checked-fields.result.now ≡ joined (all (body legacy t))
+              = known.checked-fields.ensures.value covered.inside ∙ (covered.same ∙ ap (λ k. joined (all (body k t))) kind) in
+        let whole : transaction-Message = record { prefix = None; header = known.fixed_list_header-header.result; fields = known.checked-fields.result; chain = Some known.fixed_u64-chain.result } in
         let is : whole ≡ it = grind only same in
         let built : message whole ≡ signed t
-              = message-replay (shown known.fixed_list_header-header.result) known.of-fields.result.now (shown known.fixed_u64-chain.result)
+              = message-replay (shown known.fixed_list_header-header.result) known.checked-fields.result.now (shown known.fixed_u64-chain.result)
                     (joined (all (body legacy t))) (number known.in-Some.field-0) (known.len.result + known.fixed_u64-chain.result.len + 2)
                     known.fixed_list_header-header.ensures.value fields known.fixed_u64-chain.ensures.value
                     (omega (known.len.ensures.value, known.fixed_u64-chain.ensures.size))

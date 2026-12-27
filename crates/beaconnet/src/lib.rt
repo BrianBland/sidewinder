@@ -12,6 +12,8 @@ mod vectors;
 mod sync_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod walk;
 
 pub use kinds::Kind;
 pub use node::BeaconNet;

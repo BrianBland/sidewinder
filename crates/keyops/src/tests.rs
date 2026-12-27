@@ -64,6 +64,8 @@ fn a_recoverable_signature_gives_back_its_key_and_address() {
     assert!(Native::recover_public_key(&digest, &r, &s, recovery_id) == Some(generator));
     let address = bytes::<20>("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
     assert!(Native::recover_address(&digest, &r, &s, recovery_id) == Some(address));
+    let item = crate::RecoverInput { msg_hash: digest, r, s, recid: recovery_id };
+    assert_eq!(Native::recover_many(&[item]), vec![Some(address)]);
     assert!(Native::recover_address(&digest, &r, &s, recovery_id ^ 1) != Some(address));
     assert!(Native::recover_address(&[8u8; 32], &r, &s, recovery_id) != Some(address));
     assert!(Native::verify(&digest, &signature, &generator));

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use beacon::Network;
 use beaconchain::gossip::Kind as Topic;
@@ -12,9 +12,13 @@ use forkchoice::{Checkpoint, Verdict};
 use gossiprules::verdict::Kind as Ruling;
 use keyed::HashMap;
 
+use crate::beacon_api::{Answer, Shelf};
 use crate::beacon_chain::{Clock, Disk, Event, Pass, Runner, Shut, Word};
 use crate::beacon_checks::Heard;
+use crate::beacon_door::{Ask, Body, Desk};
+use crate::beacon_routes::Api;
 use crate::beacon_serve::Errand;
+use crate::beacon_view::Hub;
 
 const CHAIN: u64 = 77;
 
@@ -29,6 +33,7 @@ struct Node {
     words: Arc<Mutex<Vec<Word>>>,
     events: Sender<Event>,
     runner: Option<Runner>,
+    hub: Option<Arc<Hub>>,
     ticket: u64,
     serial: u64,
     sampled: Vec<u64>,
@@ -76,6 +81,7 @@ impl Node {
             words: Arc::new(Mutex::new(Vec::new())),
             events,
             runner: None,
+            hub: None,
             ticket: 0,
             serial: 0,
             sampled: sampled.to_vec(),
@@ -90,6 +96,9 @@ impl Node {
     fn start(&mut self, first: bool) -> Result<(), String> {
         let mut disk = Disk::open(&self.folder, &self.network, CHAIN)?;
         disk.clock = Clock::held(&self.clock);
+        if let Some(hub) = &self.hub {
+            disk.show_to(Arc::clone(hub));
+        }
         let anchor = match disk.newest_state(1) {
             Some(anchor) => anchor,
             None => anchor::read(&self.network, &self.genesis, 1).map_err(|fault| format!("the first state: {fault:?}"))?,
@@ -539,6 +548,61 @@ fn a_block_waits_for_the_columns_it_samples_and_asks_for_them_when_they_are_late
     assert_eq!(bench.head().node.root, made[0]);
     bench.at(2, 9_000);
     assert!(asked_columns(&bench.said()).is_empty());
+}
+
+struct Kept(Vec<(Root, Vec<u8>)>);
+
+impl crate::beacon_api::Library for Kept {
+    fn fetch(&self, _slot: u64, wanted: &[Root]) -> Answer {
+        let found: Vec<Vec<u8>> = wanted.iter().filter_map(|hash| self.0.iter().find(|(name, _)| name == hash)).map(|(_, blob)| blob.clone()).collect();
+        if found.len() == wanted.len() { Answer::Blobs(found) } else { Answer::Failed(String::from("no peer has them")) }
+    }
+
+    fn is_final(&self, _slot: u64) -> bool {
+        false
+    }
+}
+
+#[test]
+fn the_blobs_of_a_block_are_asked_for_by_the_commitments_in_it() {
+    let mut bench = Bench::sampling("api-blobs", &Setup::minimal(64), &SAMPLED);
+    let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=3, &[0, 1]);
+    bench.stop();
+    let hub = Arc::new(Hub::new(&bench.maker.network, "minimal", CHAIN, &bench.node.folder, false).expect("a hub"));
+    bench.node.hub = Some(Arc::clone(&hub));
+    bench.start(false);
+    let shelf = Arc::new(OnceLock::new());
+    let api = Api::new(hub, Arc::clone(&shelf));
+    let ask = |path: String, query: &str, accept: &str| {
+        let reply = api.answer(&Ask { post: false, path: path.as_bytes(), query: query.as_bytes(), accept: Some(accept.as_bytes()), kind: None, version: None, body: &[] });
+        let Body::Whole(body) = reply.body else { panic!("a whole body") };
+        (reply.status, body)
+    };
+    let (json, bytes) = ("application/json", "application/octet-stream");
+    for (slot, root) in [(1, &made[0]), (2, &made[1])] {
+        bench.at(slot, 500);
+        bench.gossip(root);
+        for index in SAMPLED {
+            bench.column(root, index);
+        }
+        assert_eq!(bench.head().node.root, *root);
+    }
+    let blobs: Vec<(Root, Vec<u8>)> = [0, 1].iter().map(|number| beaconmaker::blobs::blob(*number).expect("a blob")).map(|blob| (beacon::columns::versioned_hashes(&blob.commitment)[0], blob.cells[..131_072].to_vec())).collect();
+    let name = |hash: &Root| hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let _ = shelf.set(Shelf { store: None, library: Box::new(Kept(blobs.clone())) });
+    assert!(ask(String::from("/eth/v1/beacon/blobs/head"), "", bytes) == (200, [blobs[0].1.clone(), blobs[1].1.clone()].concat()));
+    assert!(ask(String::from("/eth/v1/beacon/blobs/1"), "", bytes) == (200, blobs[0].1.clone()));
+    let both = format!("versioned_hashes=0x{}&versioned_hashes=0x{}", name(&blobs[1].0), name(&blobs[0].0));
+    let (status, reply) = ask(String::from("/eth/v1/beacon/blobs/2"), &both, json);
+    assert_eq!(status, 200);
+    assert!(l1rpc::decode_blobs(&reply).ok() == Some(vec![blobs[0].1.clone(), blobs[1].1.clone()]));
+    let one = format!("versioned_hashes=0x{}", name(&blobs[1].0));
+    assert!(ask(format!("/eth/v1/beacon/blobs/0x{}", name(&made[1])), &one, bytes) == (200, blobs[1].1.clone()));
+    assert_eq!(ask(String::from("/eth/v1/beacon/blobs/1"), &format!("versioned_hashes=0x{}", "11".repeat(32)), bytes), (200, Vec::new()));
+    assert_eq!(ask(String::from("/eth/v1/beacon/blobs/1"), "versioned_hashes=0x12", json).0, 400);
+    assert_eq!(ask(String::from("/eth/v1/beacon/blobs/3"), "", json).0, 404);
+    let bare = Api::new(Arc::clone(&api.hub), Arc::new(OnceLock::from(Shelf { store: None, library: Box::new(Kept(Vec::new())) })));
+    assert_eq!(bare.answer(&Ask { post: false, path: b"/eth/v1/beacon/blobs/1", query: b"", accept: None, kind: None, version: None, body: &[] }).status, 503);
 }
 
 #[test]

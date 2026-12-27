@@ -82,7 +82,7 @@ fn last_of(range: &Range) -> B256 {
 impl Then<'_> {
     pub(crate) fn olds(&self, trie: &B256, range: &Range) -> Result<BTreeMap<B256, Vec<u8>>, Fault> {
         let found = self.state.range(trie, &range.0, &last_of(range), self.number, MOST_UNTRACKED + 1).map_err(|_| Fault::Damaged)?;
-        if found.len() > MOST_UNTRACKED { Err(Fault::TooMany) } else { Ok(found) }
+        if found.len() > MOST_UNTRACKED { Err(Fault::TooMany) } else { Ok(found.into_iter().collect()) }
     }
 
     pub(crate) fn references_of(&self, trie: &B256, level: usize, first: usize, count: usize) -> Result<Vec<(usize, u8, [u8; 32])>, Fault> {

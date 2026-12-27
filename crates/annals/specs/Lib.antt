@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ⊤
+
+-- The standard library lets `Mutex::lock` panic when the thread that calls it holds the lock already. Every function here
+-- that takes the lock carries this condition. It is shut, so that no tactic uses it for a goal of our own code: the calls
+-- to `lock` and to these functions are answered by name at the end of proofs/Lib.antt.
+pub Relocked : Type 0
+Relocked = ⊤
+
+pub relocked : Relocked
+unfolding Relocked
+relocked = tt

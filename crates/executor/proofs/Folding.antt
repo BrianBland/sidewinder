@@ -158,11 +158,11 @@ folding-fold_symbols-loop-index-preserved generics known =
           let open_ : is_open accounts s ≡ true =
             ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) way.if-not-pinned.is ∙ ap (λ o. not (cleared_in o)) a_there
               ∙ ap (λ a. not a.storage_cleared) known.fields_of-account.is ∙ ap not way.if-not-storage_cleared.is in
-          let x = way.element-value.value in
-          let slot_is : slot_there accounts s ≡ Some x =
-            ap (slot_in s.slot) (a_there ∙ ap Some known.fields_of-account.is) ∙ ap (λ l. get_elem? l s.slot) (sym way.deref.ensures.value) ∙ way.element-value.is in
-          let tagged : (b : Bool) → eqb x.tag known.id.result ≡ b → is_summed accounts n s ≡ b =
-            λ b is. ap (λ o. eqb (tag_in o) (u32 (suc n))) slot_is ∙ ap (eqb x.tag) (sym id_is) ∙ is in
+          let x = way.slot_value-tag.result in
+          let slot_is : slot_there accounts s ≡ get_elem? way.as_slice.result.now s.slot =
+            ap (slot_in s.slot) (a_there ∙ ap Some known.fields_of-account.is) ∙ ap (λ l. get_elem? l s.slot) (sym way.as_slice.ensures.value) in
+          let tagged : (b : Bool) → eqb x.0 known.id.result ≡ b → is_summed accounts n s ≡ b =
+            λ b is. ap (λ o. eqb (tag_in o) (u32 (suc n))) slot_is ∙ ap (λ tag. eqb tag (u32 (suc n))) (sym way.slot_value-tag.ensures.tag) ∙ ap (eqb x.0) (sym id_is) ∙ is in
           subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym open_)
             (record {
               reads = way.reads-storage-is ∙ way.forget.ensures.value;
@@ -170,7 +170,7 @@ folding-fold_symbols-loop-index-preserved generics known =
                 ∙ ap (λ l. before.guards ++ guards_of l known.id.result s.address s.key) way.predicates.ensures.value
                 ∙ ap (λ i. before.guards ++ guards_of predicates i s.address s.key) id_is;
               apart = λ no. elim way.if-tag-id.branch [
-                  inl deep ↦ absurd (grind only (sym (tagged true (yes_eqb x.tag known.id.result deep.if-tag-id.is)) ∙ no))
+                  inl deep ↦ absurd (grind only (sym (tagged true (yes_eqb x.0 known.id.result deep.if-tag-id.is)) ∙ no))
                   | inr deep ↦ (way.writes-is ∙ deep.writes-is, way.deltas-is ∙ deep.deltas-is)
                 ];
               summed = λ yes. elim way.if-tag-id.branch [
@@ -178,7 +178,7 @@ folding-fold_symbols-loop-index-preserved generics known =
                     let d = deep.sub-delta.result in
                     (way.writes-is ∙ deep.writes-is ∙ deep.unwrite.ensures.value,
                       (d,
-                      deep.sub-delta.ensures.value ∙ ap (λ o. minus (value (present_in o)) (value s.value)) (sym slot_is),
+                      deep.sub-delta.ensures.value ∙ ap (λ t. minus (value t) (value s.value)) (way.slot_value-tag.ensures.present ∙ ap present_in (sym slot_is)),
                       way.deltas-is ∙ deep.deltas-is ∙ elim deep.if-not-is_zero.branch [
                         inl more ↦
                           more.deltas-is ∙ more.push.ensures.value
@@ -189,7 +189,7 @@ folding-fold_symbols-loop-index-preserved generics known =
                             ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
                                 (sym (sym deep.is_zero.ensures.value ∙ none.if-not-is_zero.is))
                       ]))
-                  | inr deep ↦ absurd (grind only (sym (tagged false (no_eqb x.tag known.id.result deep.if-tag-id.is)) ∙ yes))
+                  | inr deep ↦ absurd (grind only (sym (tagged false (no_eqb x.0 known.id.result deep.if-tag-id.is)) ∙ yes))
                 ]
             })
         | inr way ↦

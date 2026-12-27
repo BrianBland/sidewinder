@@ -9,7 +9,7 @@ from Rattle.types.specs use
     Delegation, Formed, Kind, Transaction, access_list, blob, deposit, fee_market, key_count, legacy, paid, set_code
 from Rattle.u256.specs use value
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Option, Some, ℕ, [], cond, false, inl, inr, length, ltb, refl, true, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, Err, List, None, Option, Some, ℕ, [], cond, min, false, inl, inr, length, ltb, refl, true, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.evm.types use types-ExitStatus as ExitStatus, types-HaltReason as HaltReason
 from Rattle.evm.types.types-ExitStatus use Halt, Revert, Success
 from Rattle.executor.specs use Executed, Failed, Run, Worked, above_zero, data_floor, halted, settle_gas_spec, succeeded
@@ -92,15 +92,14 @@ only_after base sender mint nonce u v w still p = record {
     ended = p.ended
   }
 
--- For a deposit the new nonce is one more than the old one, unless the creation counts it.
 pub next_of : (to : Option (List ℕ)) (t : Transaction) (nonce : ℕ) (n : Option ℕ)
     → to ≡ t.to
-    → ((to ≡ None) × (n ≡ None)) ⊎ ((to ≢ None) × (n ≡ Some (nonce + 1)))
-    → n ≡ cond (creates t.to) None (Some (nonce + 1))
-next_of None _ nonce _ is (inl way) = way.1 ∙ ap (λ to. cond (creates to) None (Some (nonce + 1))) is
+    → ((to ≡ None) × (n ≡ None)) ⊎ ((to ≢ None) × (n ≡ Some (min (nonce + 1) (2 ^ 64 - 1))))
+    → n ≡ cond (creates t.to) None (Some (min (nonce + 1) (2 ^ 64 - 1)))
+next_of None _ nonce _ is (inl way) = way.1 ∙ ap (λ to. cond (creates to) None (Some (min (nonce + 1) (2 ^ 64 - 1)))) is
 next_of (Some _) _ _ _ _ (inl way) = absurd (grind only way.0)
 next_of None _ _ _ _ (inr way) = absurd (way.0 refl)
-next_of (Some _) _ nonce _ is (inr way) = way.1 ∙ ap (λ to. cond (creates to) None (Some (nonce + 1))) is
+next_of (Some _) _ nonce _ is (inr way) = way.1 ∙ ap (λ to. cond (creates to) None (Some (min (nonce + 1) (2 ^ 64 - 1)))) is
 
 -- The nonce that is read from the account just loaded.
 pub nonce_read : (base : Base) (from : List ℕ) (u h : World) (place nonce : ℕ)
@@ -119,14 +118,14 @@ pub opened : (base : Base) (t : Transaction) (from : List ℕ) (to : Option (Lis
     → from ≡ t.from_address
     → mint ≡ t.mint
     → to ≡ t.to
-    → ((to ≡ None) × (next ≡ None)) ⊎ ((to ≢ None) × (next ≡ Some (nonce + 1)))
+    → ((to ≡ None) × (next ≡ None)) ⊎ ((to ≢ None) × (next ≡ Some (min (nonce + 1) (2 ^ 64 - 1))))
     → Minted base from mint next h m
-    → Minted base t.from_address t.mint (cond (creates t.to) None (Some ((face base u t.from_address).nonce + 1))) u m
+    → Minted base t.from_address t.mint (cond (creates t.to) None (Some (min ((face base u t.from_address).nonce + 1) (2 ^ 64 - 1)))) u m
 opened base t from to next mint nonce place u h m loaded seen who much where_to numbered p =
     let read : nonce ≡ (face base u t.from_address).nonce =
       nonce_read base from u h place nonce loaded seen ∙ ap (λ a. (face base u a).nonce) who in
-    let next_is : next ≡ cond (creates t.to) None (Some ((face base u t.from_address).nonce + 1)) =
-      next_of to t nonce next where_to numbered ∙ ap (λ n. cond (creates t.to) None (Some (n + 1))) read in
+    let next_is : next ≡ cond (creates t.to) None (Some (min ((face base u t.from_address).nonce + 1) (2 ^ 64 - 1))) =
+      next_of to t nonce next where_to numbered ∙ ap (λ n. cond (creates t.to) None (Some (min (n + 1) (2 ^ 64 - 1)))) read in
     subst (λ next. Minted base t.from_address t.mint next u m) next_is
       (subst (λ mint. Minted base t.from_address mint next u m) much
         (subst (λ from. Minted base from mint next u m) who
@@ -137,15 +136,15 @@ pub only_left : (base : Base) (t : Transaction) (from : List ℕ) (mint nonce pl
     → ((a : Account) → get_elem? h.accounts place ≡ Some a → nonce ≡ a.info.nonce)
     → from ≡ t.from_address
     → mint ≡ t.mint
-    → OnlyMinted base from mint (nonce + 1) h v
-    → OnlyMinted base t.from_address t.mint ((face base u t.from_address).nonce + 1) u v
+    → OnlyMinted base from mint (min (nonce + 1) (2 ^ 64 - 1)) h v
+    → OnlyMinted base t.from_address t.mint (min ((face base u t.from_address).nonce + 1) (2 ^ 64 - 1)) u v
 only_left base t from mint nonce place u h v loaded seen who much p =
     let read : nonce ≡ (face base u t.from_address).nonce =
       nonce_read base from u h place nonce loaded seen ∙ ap (λ a. (face base u a).nonce) who in
-    subst (λ n. OnlyMinted base t.from_address t.mint (n + 1) u v) read
-      (subst (λ mint. OnlyMinted base t.from_address mint (nonce + 1) u v) much
-        (subst (λ from. OnlyMinted base from mint (nonce + 1) u v) who
-          (only_after base from mint (nonce + 1) u h v (loaded_same base from u h place loaded) p)))
+    subst (λ n. OnlyMinted base t.from_address t.mint (min (n + 1) (2 ^ 64 - 1)) u v) read
+      (subst (λ mint. OnlyMinted base t.from_address mint (min (nonce + 1) (2 ^ 64 - 1)) u v) much
+        (subst (λ from. OnlyMinted base from mint (min (nonce + 1) (2 ^ 64 - 1)) u v) who
+          (only_after base from mint (min (nonce + 1) (2 ^ 64 - 1)) u h v (loaded_same base from u h place loaded) p)))
 
 pub signed_small {𝓁} : (n : ℕ) → n < 2 ^ 63 → (converted {𝓁} truncating (int_sort u64) (int_sort i64) n).result ≡ pos n
 signed_small n small = grind only small

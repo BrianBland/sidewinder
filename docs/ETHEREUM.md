@@ -70,7 +70,7 @@ The least memory is computed from the sizes of all parts. Tried so far: Sepolia 
 
 **A consensus client instead of the light client:** pass `--engine-listen 8551`, and after the first sync, which needs it, leave `--checkpoint` out. The secret is written to `D/jwt.hex`, or name one with `--engine-jwt`. `engine_newPayloadV4/V5`, `forkchoiceUpdatedV3/V4`, `getPayloadBodiesByHash/Range`, `exchangeCapabilities` and `getClientVersionV1` are answered. Attributes start a build, `engine_getPayloadV4/V5/V6` hands the block out, and `engine_getBlobsV1` to `V4` finds the blobs of the pool: see [Validating](#validating).
 
-**Blobs** (`tools/node/beacon_api.rs`, `blobs.rs`, `blob_fetch.rs`). `--beacon-listen` opens the three routes that a Base node asks: `/eth/v1/beacon/genesis`, `/eth/v1/config/spec` and `/eth/v1/beacon/blobs/{slot}` with `versioned_hashes`. Blobs sent to the inboxes of Base and Base Sepolia are fetched when their block is confirmed and kept for 18 days in `D/blobs`, at most `--blob-gb` (256). Others are fetched when somebody asks. `--all-blobs` keeps every one. 404 means that the slot has none of them, 503 that they could not be found in time.
+**Blobs** (`tools/node/beacon_api.rs`, `blobs.rs`, `blob_fetch.rs`). `--beacon-listen` opens the three routes that a Base node asks: `/eth/v1/beacon/genesis`, `/eth/v1/config/spec` and `/eth/v1/beacon/blobs/{slot}` with `versioned_hashes`; with `--consensus full` it is the whole Beacon API ([CONSENSUS.md](CONSENSUS.md)), and blobs can be asked for by block root, `head` or `finalized` too. Blobs sent to the inboxes of Base and Base Sepolia are fetched when their block is confirmed and kept for 18 days in `D/blobs`, at most `--blob-gb` (256). Others are fetched when somebody asks. `--all-blobs` keeps every one. 404 means that the slot has none of them, 503 that they could not be found in time.
 
 **Base without an Ethereum node.** A Base node needs of L1 only its heads, blocks, receipts and the blobs of its inbox. `./sidewinder run --checkpoint ROOT` on a Base network takes those straight from Ethereum's peers, with the same light client ([NODE.md](NODE.md)). Run both nodes when you want Ethereum itself: its state, its RPC, its blocks.
 
@@ -112,7 +112,7 @@ How a block is built and in which order is in [BUILDER.md](BUILDER.md#ethereum).
 | `--consensus light\|full` | `light` | `full`: the node checks the whole beacon chain and chooses the head itself ([CONSENSUS_CLIENT.md](CONSENSUS_CLIENT.md)); `light`: it follows the sync committee |
 | `--checkpoint-state URL` | public checkpoint servers | where `--consensus full` takes its first beacon state from, any number of times; what comes must hash to the state root of a block that the checkpoint vouches for |
 | `--chain-port`, `--chain-peers` | 9010, 60 | port and peers of the full consensus client |
-| `--beacon-listen [ADDR:]PORT` | off, on with `--with-l1` | the beacon routes above |
+| `--beacon-listen [ADDR:]PORT` | off, on with `--with-l1` | the beacon routes above, the whole Beacon API with `--consensus full` |
 | `--blob-gb N`, `--all-blobs` | 256, off | what is kept of blobs |
 | `--p2p-port N`, `--beacon-port N` | 30303, 9000 | TCP and UDP of the execution and the consensus network |
 | `--peers N` | 50 | execution peers wanted |

@@ -34,9 +34,7 @@ pub fn recover_sender<'a>(tx: &types::Transaction<'a>) -> Option<[u8; 20]>
     }
 }
 
-fn signed<'a>(tx: &types::Transaction<'a>) -> Option<([u8; 32], types::Signature)>
-    panics_only_if { length tx.now.raw.now < tx.now.signed_fields.offset + tx.now.signed_fields.len }
-{
+fn signed<'a>(tx: &types::Transaction<'a>) -> Option<([u8; 32], types::Signature)> {
     let signature = match tx.signature() {
         Some(signature) => signature,
         None => return None,

@@ -9,7 +9,7 @@ Two different claims, with two different toolchains. Do not merge them when quot
 - `sys` proves its wrappers over `std::os::linux` with two `.antt` files (`crates/sys/proofs`).
 - The driver (`tools/node/driver.rs`) is not a crate and is not proved.
 
-## No panic: 77 of 115 crates
+## No panic: 81 of 118 crates
 A crate whose root says `#![never_panics]` has a proof that no input makes it panic: no index out of bounds, no sum that overflows, no `unwrap` that fails, whatever bytes, numbers or sequences of calls it is given. `tools/never_panics.txt` lists them, and the gate fails if a crate loses the mark or its proof. The crates that read bytes from strangers come first, then those that run their contracts. So far:
 
 | | crates |
@@ -20,15 +20,17 @@ A crate whose root says `#![never_panics]` has a proof that no input makes it pa
 | peers of the execution layer | `ethwire` `rlpx` `discv4` `discv5` `enr` `keyops` `elnet` `snap` |
 | peers of the consensus layer | `multiaddr` `multistream` `identify` `noise` `yamux` `gossipsub` `clnet` `beaconwire` `beaconnet` `gossiprules` `lightclient` |
 | L1 for Base, and proofs from peers | `derive` `safehead` `trie` |
-| consensus client | `beacon` `beaconapi` `beaconjson` `beaconstate` `beaconstore` `statetransition` `forkchoice` |
+| consensus client | `beacon` `beaconapi` `beaconjson` `beaconstate` `beaconstore` `beaconchain` `beaconrun` `statetransition` `forkchoice` |
 | contracts and their fees | `u256` `gas` `step` `precompiles` `bal` `modexp` `l1fee` `fastlz` `genesis` |
-| what is on disk | `ledger` `page` `pagemap` `record` `bucket` |
+| what is on disk | `ledger` `page` `pagemap` `record` `bucket` `annals` |
+| block building | `ethbuilder` (which transactions, in which order; `ethmaker` holds the threads and has no such proof) |
 
 What the mark does not say:
 - Memory. A process that runs out of it ends, so every length that comes from outside is limited in the code, and the fuzz targets have a limit of memory each.
 - That it ends. A few functions are `#[total]`, which includes it; the mark alone does not.
-- Calls into the curves (secp256k1, x25519, BLS12-381, KZG). Those crates have no such proof yet. The code around the calls has: every index and sum in it is proved under the one assumption that the calls themselves do not panic. In the network crates the assumption is a trait (`keyops::KeyOps`), and so it is for the precompiled contracts (`precompiles::Foreign`); the few functions that call the real curves without it are one line long. In `beacon`, `beaconstate`, `statetransition`, `gossiprules` and `lightclient` it is a condition that the functions on the way carry and that proves nothing else.
+- Calls into the curves (secp256k1, x25519, BLS12-381, KZG). Those crates have no such proof yet. The code around the calls has: every index and sum in it is proved under the one assumption that the calls themselves do not panic. In the network crates the assumption is a trait (`keyops::KeyOps`), and so it is for the precompiled contracts (`precompiles::Foreign`); the few functions that call the real curves without it are one line long. In `beacon`, `beaconstate`, `statetransition`, `beaconchain`, `beaconrun`, `gossiprules` and `lightclient` it is a condition that the functions on the way carry and that proves nothing else.
 - Functions that state exactly when they panic, such as "the slice is shorter than eight bytes" (`ledger::bytes`, some of `step`, `keccak`, `types`, `rlp`, `hashtree`). A caller with the mark has to prove that this is not so; a caller without it could still get it wrong.
+- Locks. The library's `Mutex::lock` may panic when a thread takes a lock it already holds. `annals` names that as its one assumption (`specs.Relocked`); no function in it calls another while it holds a lock.
 - What nothing from outside reaches: `beacon`'s maker of test data, `beaconjson`'s plan of the types at the start, `keyed`'s adapter for the library's own map.
 - The processor-specific versions, and code outside the crates (`tools/node`).
 

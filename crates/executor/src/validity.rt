@@ -88,6 +88,7 @@ pub(crate) fn signature_in_range(r: &[u8; 32], s: &[u8; 32]) -> bool
 #[total]
 #[inline]
 pub(crate) fn intrinsic_of(spec: &Spec, tx: &Transaction, input: &[u8]) -> Option<IntrinsicGas>
+    ensures fits { (it : _) → result ≡ Some it → (it.standard ≤ tx.now.gas_limit) × (it.floor ≤ tx.now.gas_limit) }
     ensures sound {
         (fork : _) (t : specs.Transaction) (it : _) → specs.Follows fork spec.now → specs.Shows tx.now t → input.now ≡ t.input → t.gas < 2 ^ 63
             → result ≡ Some it → specs.Paid fork t × (it.standard ≡ specs.intrinsic fork t) × (it.floor ≡ specs.data_floor fork t)
@@ -114,6 +115,7 @@ pub(crate) fn intrinsic_of(spec: &Spec, tx: &Transaction, input: &[u8]) -> Optio
 #[total]
 #[inline]
 pub(crate) fn terms_of(spec: &Spec, chain_id: u64, base_fee: U256, gas_left: u64, tx: &Transaction, input: &[u8]) -> Result<Terms, TxError>
+    ensures fits { (it : _) → result ≡ Ok it → (tx.now.gas_limit ≤ gas_left) × (it.intrinsic.standard ≤ tx.now.gas_limit) × (it.intrinsic.floor ≤ tx.now.gas_limit) }
     ensures sound {
         (fork : _) (t : specs.Transaction) (it : _) → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input
             → gas_left < 2 ^ 63 → result ≡ Ok it
@@ -174,6 +176,7 @@ pub(crate) fn terms_of(spec: &Spec, chain_id: u64, base_fee: U256, gas_left: u64
 #[total]
 #[inline]
 pub(crate) fn deposit_terms(spec: &Spec, tx: &Transaction, input: &[u8]) -> Option<IntrinsicGas>
+    ensures fits { (it : _) → result ≡ Some it → (it.standard ≤ tx.now.gas_limit) × (it.floor ≤ tx.now.gas_limit) }
     ensures sound {
         (fork : _) (t : specs.Transaction) (it : _) → specs.Follows fork spec.now → specs.Formed t → specs.Shows tx.now t → input.now ≡ t.input
             → t.kind ≡ specs.deposit → t.gas < 2 ^ 63 → result ≡ Some it
@@ -201,6 +204,7 @@ pub(crate) fn may_send(code: &[u8]) -> bool
 #[total]
 #[inline]
 pub(crate) fn sender_fault(tx_nonce: u64, nonce: u64, code: &[u8]) -> Option<TxError>
+    ensures room { result ≡ None → tx_nonce + 1 < 2 ^ 64 }
     ensures sound { result ≡ None → specs.Sends tx_nonce nonce code.now }
     ensures complete { specs.Sends tx_nonce nonce code.now → result ≡ None }
 {
@@ -219,6 +223,7 @@ pub(crate) fn sender_fault(tx_nonce: u64, nonce: u64, code: &[u8]) -> Option<TxE
 #[total]
 #[inline]
 pub(crate) fn footprint_of(fork: Fork, scalar: u16, size: Option<u32>, da_left: u64) -> Option<u64>
+    ensures within { (it : _) → result ≡ Some it → it ≤ da_left }
     ensures sound {
         (raw : List ℕ) (it : ℕ) → (specs.fork_has fork specs.DaFootprint ≡ true → size ≡ Some (specs.flz_u32_spec raw)) → result ≡ Some it
             → (it ≡ specs.footprint fork scalar raw) × (it ≤ da_left)
@@ -242,6 +247,7 @@ pub(crate) fn footprint_of(fork: Fork, scalar: u16, size: Option<u32>, da_left: 
 #[total]
 #[inline(always)]
 pub(crate) fn lane_takes(chain_id: u64, base_fee: u128, gas_left: u64, tx: &Transfer) -> bool
+    ensures fits { result ≡ true → 21000 ≤ gas_left }
     ensures {
         (fork : _) (t : specs.Transaction) → specs.Plain tx.now t → result ≡ true
             → specs.Fair fork chain_id base_fee gas_left t × (specs.intrinsic fork t ≡ t.gas) × (specs.data_floor fork t ≤ t.gas)

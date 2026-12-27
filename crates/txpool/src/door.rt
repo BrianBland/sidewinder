@@ -1,0 +1,584 @@
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use evm::Address;
+use evm::B256;
+use keyed::lawful::HashMap;
+use keyed::lawful::HashSet;
+
+use crate::law::Law;
+use crate::packed::Packed;
+use crate::pool::Account;
+use crate::pool::Cause;
+use crate::pool::Pool;
+use crate::refusal::Fault;
+use crate::refusal::Refusal;
+use crate::shelf::Shelf;
+use crate::sidecar::verify;
+use crate::sidecar::Cells;
+use crate::sidecar::Sidecar;
+use crate::vetted::unpack;
+use crate::vetted::vet;
+use crate::vetted::Draft;
+use crate::vetted::Vetted;
+
+const MOST_WAITING: usize = 8_192;
+const MOST_WAITING_BYTES: usize = 268_435_456;
+pub const PLAIN_TURN: usize = 256;
+pub const BLOB_TURN: usize = 8;
+const MOST_REFUSED: usize = 32_768;
+const MOST_MINED: usize = 32_768;
+pub const BLOB: u8 = 3;
+
+pub type Origin = (u64, Option<B256>);
+pub type Checked = Result<Arc<Vetted>, Refusal>;
+pub type Answer = Result<B256, Refusal>;
+
+pub struct Arrival {
+    pub peer: u64,
+    pub raw: Vec<u8>,
+    pub cells: Option<Cells>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Note {
+    pub hash: B256,
+    pub kind: u8,
+    pub size: u32,
+    pub columns: u128,
+    pub origin: u64,
+    pub local: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Status {
+    pub pending: u64,
+    pub queued: u64,
+    pub blob_txs: u64,
+    pub bytes: u64,
+    pub blob_bytes: u64,
+    pub blobs: u64,
+    pub resting: u64,
+    pub waiting: u64,
+    pub accepted: u64,
+    pub refused: u64,
+    pub replaced: u64,
+    pub evicted: u64,
+    pub included: u64,
+    pub dropped: u64,
+    pub changes: u64,
+}
+
+pub struct Step {
+    pub law: Law,
+    pub height: u64,
+    pub head: B256,
+    pub finalized: u64,
+    pub included: Vec<B256>,
+    pub touched: Vec<Address>,
+    pub returned: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Left {
+    pub included: u64,
+    pub replaced: u64,
+    pub evicted: u64,
+    pub dropped: u64,
+}
+
+pub struct Returned {
+    plain: Vec<Result<Draft, Refusal>>,
+    order: Vec<Option<Arc<Vetted>>>,
+}
+
+pub struct Inbox {
+    waiting: VecDeque<(Arrival, Option<B256>)>,
+    bytes: usize,
+}
+
+#[never_panics]
+fn weight(arrival: &Arrival) -> usize {
+    let cells = match arrival.cells.as_ref() {
+        Some(cells) => cells.cells.len(),
+        None => 0,
+    };
+    arrival.raw.len().saturating_add(cells)
+}
+
+impl Inbox {
+    #[never_panics]
+    pub fn new() -> Inbox {
+        Inbox { waiting: VecDeque::new(), bytes: 0 }
+    }
+
+    #[never_panics]
+    pub fn push(&mut self, arrival: Arrival, hash: Option<B256>) -> bool {
+        let size = weight(&arrival);
+        if self.waiting.len() >= MOST_WAITING || self.bytes.saturating_add(size) > MOST_WAITING_BYTES {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.waiting.push_back((arrival, hash));
+        true
+    }
+
+    #[never_panics]
+    pub fn take(&mut self, most: usize) -> Vec<(Arrival, Option<B256>)> {
+        let mut taken: Vec<(Arrival, Option<B256>)> = Vec::with_capacity(self.waiting.len().min(most));
+        while taken.len() < most {
+            let Some(next) = self.waiting.pop_front() else { break };
+            self.bytes = self.bytes.saturating_sub(weight(&next.0));
+            taken.push(next);
+        }
+        taken
+    }
+
+    #[never_panics]
+    pub fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    #[never_panics]
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+}
+
+struct Ring {
+    order: VecDeque<B256>,
+    set: HashSet<B256>,
+}
+
+impl Ring {
+    #[never_panics]
+    fn bare() -> Ring {
+        Ring { order: VecDeque::new(), set: HashSet::default() }
+    }
+
+    #[never_panics]
+    fn put(&mut self, hash: B256, most: usize) {
+        if self.set.insert(hash) {
+            self.order.push_back(hash);
+        }
+        while self.order.len() > most {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    let _ = self.set.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+
+    #[never_panics]
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+}
+
+pub struct Memory {
+    coming: HashSet<B256>,
+    refused: Ring,
+    passing: Ring,
+    mined: Ring,
+}
+
+impl Memory {
+    #[never_panics]
+    pub fn new() -> Memory {
+        Memory { coming: HashSet::default(), refused: Ring::bare(), passing: Ring::bare(), mined: Ring::bare() }
+    }
+
+    #[never_panics]
+    pub fn knows(&self, hash: &B256) -> bool {
+        self.coming.contains(hash) || self.refused.set.contains(hash) || self.passing.set.contains(hash) || self.mined.set.contains(hash)
+    }
+
+    #[never_panics]
+    pub fn expect(&mut self, hash: B256) -> bool {
+        self.coming.insert(hash)
+    }
+
+    #[never_panics]
+    pub fn give_up(&mut self, hash: &B256) {
+        let _ = self.coming.remove(hash);
+    }
+
+    #[never_panics]
+    pub fn remember(&mut self, origins: &[Origin], vetted: &[Checked], results: &[Answer]) -> (u64, u64) {
+        let (mut accepted, mut refused) = (0u64, 0u64);
+        for (((_, coming), tx), result) in origins.iter().zip(vetted.iter()).zip(results.iter()) {
+            if let Some(hash) = coming {
+                let _ = self.coming.remove(hash);
+            }
+            let refusal = match result {
+                Ok(_) => {
+                    accepted = accepted.wrapping_add(1);
+                    continue;
+                }
+                Err(refusal) => refusal,
+            };
+            refused = refused.wrapping_add(1);
+            let hash = match (coming, tx) {
+                (Some(hash), _) => Some(*hash),
+                (None, Ok(tx)) => Some(tx.hash),
+                (None, Err(_)) => None,
+            };
+            let bodily = matches!(refusal, Refusal::NoSidecar | Refusal::SidecarShape | Refusal::SidecarProof | Refusal::SidecarVersion | Refusal::Known);
+            if let (Some(hash), false) = (hash, bodily) {
+                if refusal.lasting() {
+                    self.refused.put(hash, MOST_REFUSED);
+                } else {
+                    self.passing.put(hash, MOST_REFUSED);
+                }
+            }
+        }
+        (accepted, refused)
+    }
+
+    #[never_panics]
+    pub fn turn(&mut self, has_other_rules: bool, back: &[Arc<Vetted>], included: Vec<B256>) {
+        self.passing.clear();
+        if has_other_rules {
+            self.refused.clear();
+        }
+        for tx in back.iter() {
+            let _ = self.mined.set.remove(&tx.hash);
+        }
+        for hash in included {
+            self.mined.put(hash, MOST_MINED);
+        }
+    }
+}
+
+#[never_panics]
+fn note(tx: &Arc<Vetted>, origin: u64, local: bool) -> Note {
+    let columns = match tx.sidecar.as_ref() {
+        Some(sidecar) => sidecar.columns,
+        None => u128::MAX,
+    };
+    let packed = Packed::new(tx.clone());
+    Note { hash: tx.hash, kind: packed.kind(), size: packed.whole_len() as u32, columns, origin, local }
+}
+
+#[never_panics]
+pub fn hash_of(raw: &[u8]) -> Option<B256> {
+    if raw.first() != Some(&BLOB) {
+        return if raw.is_empty() { None } else { Some(types::tx_hash(raw)) };
+    }
+    let list = rlp::decode_header(raw, 1).ok()?;
+    let inner = rlp::decode_header(raw, list.payload_offset).ok()?;
+    if raw.get(list.payload_offset).is_none_or(|byte| *byte < 0xc0) || inner.end() > raw.len() {
+        return None;
+    }
+    let body = raw.get(list.payload_offset..inner.end())?;
+    let mut plain: Vec<u8> = Vec::with_capacity(body.len().saturating_add(1));
+    plain.push(BLOB);
+    plain.extend_from_slice(body);
+    Some(types::tx_hash(plain.as_slice()))
+}
+
+fn unpack_all(arrivals: Vec<Arrival>, law: &Law, kzg: &kzg::Cells) -> Vec<Result<Draft, Refusal>> {
+    let mut drafts: Vec<Result<Draft, Refusal>> = Vec::with_capacity(arrivals.len());
+    for arrival in arrivals {
+        drafts.push(unpack(arrival.raw, arrival.cells.as_ref(), law, kzg));
+    }
+    let mut carrying: Vec<&mut Sidecar> = Vec::new();
+    for draft in drafts.iter_mut() {
+        if let Ok(draft) = draft {
+            if let Some(sidecar) = draft.sidecar.as_mut() {
+                carrying.push(sidecar);
+            }
+        }
+    }
+    if carrying.is_empty() {
+        return drafts;
+    }
+    let mut judged = verify(carrying.as_mut_slice(), kzg).into_iter();
+    for draft in drafts.iter_mut() {
+        if draft.as_ref().is_ok_and(|draft| draft.sidecar.is_some()) && judged.next() != Some(true) {
+            *draft = Err(Refusal::SidecarProof);
+        }
+    }
+    drafts
+}
+
+pub fn vet_all(arrivals: Vec<Arrival>, law: &Law, kzg: &kzg::Cells) -> Vec<Checked> {
+    let vetted = vet(unpack_all(arrivals, law, kzg), law);
+    let mut out: Vec<Checked> = Vec::with_capacity(vetted.len());
+    for tx in vetted {
+        out.push(match tx {
+            Ok(tx) => Ok(Arc::new(tx)),
+            Err(refusal) => Err(refusal),
+        });
+    }
+    out
+}
+
+#[never_panics]
+pub fn missing(pool: &Pool, vetted: &[Checked]) -> Vec<Address> {
+    let mut out: Vec<Address> = Vec::new();
+    for tx in vetted.iter().flatten() {
+        if pool.account(&tx.sender).is_none() {
+            out.push(tx.sender);
+        }
+    }
+    out
+}
+
+#[never_panics]
+pub fn look_up(mut account: impl FnMut(&Address) -> Option<Account>, missing: Vec<Address>, found: &mut HashMap<Address, Option<Account>>) {
+    found.clear();
+    for sender in missing {
+        if !found.contains_key(&sender) {
+            let account = account(&sender);
+            let _ = found.insert(sender, account);
+        }
+    }
+}
+
+#[never_panics]
+pub fn enter(pool: &mut Pool, vetted: &[Checked], found: &HashMap<Address, Option<Account>>, local: bool) -> Vec<Answer> {
+    let mut results: Vec<Answer> = Vec::with_capacity(vetted.len());
+    for tx in vetted.iter() {
+        results.push(match tx {
+            Ok(tx) => {
+                let account = match found.get(&tx.sender) {
+                    Some(account) => *account,
+                    None => None,
+                };
+                match pool.insert(tx.clone(), account, local) {
+                    Ok(_) => Ok(tx.hash),
+                    Err(refusal) => Err(refusal),
+                }
+            }
+            Err(refusal) => Err(*refusal),
+        });
+    }
+    for (result, tx) in results.iter_mut().zip(vetted.iter()) {
+        if let (Ok(hash), Ok(_)) = (result.as_ref(), tx) {
+            if !pool.holds(hash) {
+                *result = Err(Refusal::PoolFull);
+            }
+        }
+    }
+    results
+}
+
+#[never_panics]
+pub fn turned_away(vetted: &[Checked]) -> Vec<Answer> {
+    let mut results: Vec<Answer> = Vec::with_capacity(vetted.len());
+    for tx in vetted.iter() {
+        results.push(Err(match tx {
+            Ok(_) => Refusal::StateMissing,
+            Err(refusal) => *refusal,
+        }));
+    }
+    results
+}
+
+#[never_panics]
+pub fn settle<'a>(pool: &mut Pool, shelf: &mut Shelf, added: impl Iterator<Item = &'a Arc<Vetted>>) -> Left {
+    let height = pool.height();
+    let departed = pool.take_departed();
+    let mut left = Left { included: 0, replaced: 0, evicted: 0, dropped: 0 };
+    for gone in departed {
+        match gone.cause {
+            Cause::Included => left.included = left.included.wrapping_add(1),
+            Cause::Replaced => left.replaced = left.replaced.wrapping_add(1),
+            Cause::Evicted => left.evicted = left.evicted.wrapping_add(1),
+            _ => left.dropped = left.dropped.wrapping_add(1),
+        }
+        if matches!(gone.cause, Cause::Included | Cause::Stale) {
+            shelf.rest(gone.tx, height);
+        } else {
+            shelf.remove(&gone.tx);
+        }
+    }
+    for tx in added {
+        if tx.sidecar.is_some() && pool.holds(&tx.hash) {
+            shelf.add(tx);
+            let _ = shelf.wake(&tx.hash);
+        }
+    }
+    left
+}
+
+#[never_panics]
+pub fn tell(origins: &[Origin], vetted: &[Checked], results: &[Answer], local: bool, listening: bool, mut complain: impl FnMut(u64, Fault)) -> Vec<Note> {
+    let mut notes: Vec<Note> = Vec::new();
+    for (((peer, _), tx), result) in origins.iter().zip(vetted.iter()).zip(results.iter()) {
+        match (result, tx) {
+            (Ok(_), Ok(tx)) if listening => notes.push(note(tx, *peer, local)),
+            (Err(refusal), _) if *peer != 0 => {
+                if let Some(fault) = refusal.fault() {
+                    complain(*peer, fault);
+                }
+            }
+            _ => {}
+        }
+    }
+    notes
+}
+
+#[never_panics]
+pub fn included(step: &Step) -> HashSet<B256> {
+    let mut again: HashSet<B256> = HashSet::default();
+    for hash in step.included.iter() {
+        let _ = again.insert(*hash);
+    }
+    again
+}
+
+#[never_panics]
+pub fn sort_returned(shelf: &Shelf, step: &Step, again: &HashSet<B256>) -> Returned {
+    let mut plain: Vec<Result<Draft, Refusal>> = Vec::new();
+    let mut order: Vec<Option<Arc<Vetted>>> = Vec::new();
+    for raw in step.returned.iter() {
+        let hash = types::tx_hash(raw.as_slice());
+        if again.contains(&hash) {
+            continue;
+        }
+        if raw.first() == Some(&BLOB) {
+            if let Some(tx) = shelf.resting(&hash) {
+                order.push(Some(tx.clone()));
+            }
+        } else {
+            plain.push(Ok(Draft { raw: raw.clone(), sidecar: None }));
+            order.push(None);
+        }
+    }
+    Returned { plain, order }
+}
+
+pub fn join_returned(returned: Returned, law: &Law) -> Vec<Arc<Vetted>> {
+    let mut back: Vec<Arc<Vetted>> = Vec::new();
+    let mut vetted = vet(returned.plain, law).into_iter();
+    for tx in returned.order {
+        match tx {
+            Some(tx) => back.push(tx),
+            None => {
+                if let Some(Ok(tx)) = vetted.next() {
+                    back.push(Arc::new(tx));
+                }
+            }
+        }
+    }
+    back
+}
+
+#[never_panics]
+pub fn watched(pool: &Pool, touched: &[Address], back: &[Arc<Vetted>]) -> Vec<Address> {
+    let mut seen: HashSet<Address> = HashSet::default();
+    let mut out: Vec<Address> = Vec::new();
+    for address in touched.iter() {
+        if pool.account(address).is_some() && seen.insert(*address) {
+            out.push(*address);
+        }
+    }
+    for tx in back.iter() {
+        if seen.insert(tx.sender) {
+            out.push(tx.sender);
+        }
+    }
+    out
+}
+
+#[never_panics]
+pub fn accounts_of(mut account: impl FnMut(&Address) -> Option<Account>, watched: &[Address]) -> Vec<(Address, Account)> {
+    let mut out: Vec<(Address, Account)> = Vec::new();
+    for address in watched.iter() {
+        if let Some(account) = account(address) {
+            out.push((*address, account));
+        }
+    }
+    out
+}
+
+#[never_panics]
+pub fn returning(touched: &[(Address, Account)], back: &[Arc<Vetted>]) -> Vec<(Arc<Vetted>, Option<Account>)> {
+    let mut fresh: HashMap<Address, Account> = HashMap::default();
+    for (address, account) in touched.iter() {
+        let _ = fresh.insert(*address, *account);
+    }
+    let mut returned: Vec<(Arc<Vetted>, Option<Account>)> = Vec::with_capacity(back.len());
+    for tx in back.iter() {
+        returned.push((tx.clone(), fresh.get(&tx.sender).copied()));
+    }
+    returned
+}
+
+pub fn advance(pool: &mut Pool, step: &Step, now: u64, touched: &[(Address, Account)], returned: Vec<(Arc<Vetted>, Option<Account>)>) -> bool {
+    let has_other_rules = !pool.law().same_rules(&step.law);
+    pool.advance(step.law, step.height, now, step.included.as_slice(), touched, returned);
+    has_other_rules
+}
+
+#[never_panics]
+pub fn cells_of(tx: &Vetted, mask: u128) -> Option<(u128, Vec<u8>)> {
+    let sidecar = tx.sidecar.as_ref()?;
+    if sidecar.version == 0 {
+        return None;
+    }
+    let found = sidecar.columns & mask;
+    let mut out: Vec<u8> = Vec::with_capacity(sidecar.count().saturating_mul(found.count_ones() as usize).saturating_mul(kzg::cells::BYTES_PER_CELL));
+    for index in 0..sidecar.count() {
+        for column in 0..kzg::cells::COLUMNS {
+            if found >> column & 1 == 1 {
+                out.extend_from_slice(sidecar.cell(index, column)?);
+            }
+        }
+    }
+    Some((found, out))
+}
+
+#[never_panics]
+pub fn ready(pool: &Pool) -> Vec<(i128, Arc<Vetted>, bool)> {
+    let mut all: Vec<(i128, Arc<Vetted>, bool)> = Vec::new();
+    let law = *pool.law();
+    pool.each(|seen, ready| {
+        if ready {
+            all.push((seen.tx.worth(&law), seen.tx.clone(), seen.local));
+        }
+    });
+    all
+}
+
+#[never_panics]
+pub fn known(mut all: Vec<(i128, Arc<Vetted>, bool)>, most: usize) -> Vec<Note> {
+    all.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.hash.cmp(&right.1.hash)));
+    let mut notes: Vec<Note> = Vec::with_capacity(all.len().min(most));
+    for (_, tx, local) in all.iter().take(most) {
+        notes.push(note(tx, 0, *local));
+    }
+    notes
+}
+
+#[never_panics]
+pub fn status(pool: &Pool, waiting: usize) -> Status {
+    let mut status = Status {
+        pending: 0,
+        queued: 0,
+        blob_txs: 0,
+        bytes: 0,
+        blob_bytes: 0,
+        blobs: 0,
+        resting: 0,
+        waiting: waiting as u64,
+        accepted: 0,
+        refused: 0,
+        replaced: 0,
+        evicted: 0,
+        included: 0,
+        dropped: 0,
+        changes: 0,
+    };
+    let (_, bytes, blob_txs, blob_bytes) = pool.size();
+    pool.each(|_, ready| if ready { status.pending = status.pending.wrapping_add(1) } else { status.queued = status.queued.wrapping_add(1) });
+    (status.bytes, status.blob_txs, status.blob_bytes) = (bytes as u64, blob_txs as u64, blob_bytes as u64);
+    status
+}

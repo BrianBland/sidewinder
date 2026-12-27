@@ -8,8 +8,12 @@ pub mod Reads
 
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
-from Rattle.executor.crate.needs use sealing-seal_all-loop-unsealed-preserved-goal, sealing-seal_all-returns-goal
-from Rattle.executor.specs use InOrder, Sealed, Unsealed, gas_of
+from Rattle.executor.crate.needs use
+    block-impl-BlockExecutor-a-D-N-record-invariant_of-self-goal,
+    roll-receipt_leaves-loop-index-preserved-goal,
+    sealing-seal_all-loop-unsealed-preserved-goal, sealing-seal_all-returns-goal
+from Rattle.core.specs.Numbers.Int use saturated
+from Rattle.executor.specs use OnlyMinted, InOrder, Sealed, Unsealed, gas_of
 from Rattle.executor.specs.Lemmas.Sealing use gas_next, in_order_next
 from Rattle.executor.crate.needs use
     ending-conclude-returns-clause-behind-goal, ending-conclude-returns-clause-fit-goal, ending-fail_deposit-returns-clause-fit-goal, ending-open_deposit-returns-clause-led-goal,
@@ -85,7 +89,7 @@ from RattleIntegers.Integer use pos, ◌+ℤ◌
 from Rattle.evm.specs use Account, Loaded
 from Rattle.executor.specs.Lemmas.Later use level_later, quiet_rests
 from Rattle.evm.specs use Finished, Marked
-from Prim.Native.Nat use suc
+from Prim.Native.Nat use suc, zero
 from Rattle.evm.types use types-AccountInfo as AccountInfo
 from Rattle.evm.specs.Lemmas.Closing use run_marked
 from Rattle.evm.specs.Lemmas.Filing use took_all
@@ -99,7 +103,7 @@ from Rattle.types.specs use Kind, Transaction, paid
 from Rattle.u256.specs use number, value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Err, List, None, Ok, Option, Result, Some, ℕ, [], cond, false, inl, inr, length, refl, take, true, ◌&&◌, ◌++◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    Err, min, List, None, Ok, Option, Result, Some, ⊤, ℕ, [], cond, false, inl, inr, length, refl, take, true, ◌&&◌, ◌++◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
     ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, lengths
 from std.Option use some-injective
@@ -432,7 +436,7 @@ listing-warm_entry-loop-index-preserved generics known =
             (sym known.index.is)
             (entered_next it.now e.address e.keys known.loop-index.index known.storage_key-key.result key
               known.args.journal.old.world known.loop-index.journal.world known.borrow-warm_slot.new.world
-              (known.storage_key-key.ensures.value e.keys good.1 packed) limbs so_far.0
+              (known.storage_key-key.ensures.value (omega (known.storage_key_count-count.ensures.held.0, known.loop-index-test.is)) e.keys good.1 packed) limbs so_far.0
               (subst (λ a. Warmed it.now (λ _. false) (λ other name. same a other && same key.field-0 name)
                   known.loop-index.journal.world known.borrow-warm_slot.new.world) addr next.0)),
           next.1),
@@ -559,7 +563,7 @@ listing-apply_authorizations-loop-cursor-preserved generics known =
             r = back_from d.r _ known.from_be_bytes.result bounds.r item.r known.from_be_bytes.ensures.value;
             s = back_from d.s _ known.from_be_bytes-2.result bounds.s item.s known.from_be_bytes-2.ensures.value
           } in
-        let heard : (one : ℕ) × Heard it.now known.args.chain_id d one v w × (known.match-apply_authorization.refund ≡ known.loop-cursor.refund + one) =
+        let heard : (one : ℕ) × Heard it.now known.args.chain_id d one v w × (known.match-apply_authorization.refund ≡ min (known.loop-cursor.refund + one) (2 ^ 64 - 1)) =
           elim known.match-apply_authorization.branch [
             inl way ↦
               (way.in-Applied.refund,
@@ -567,19 +571,16 @@ listing-apply_authorizations-loop-cursor-preserved generics known =
                   inr (way.in-Applied.authority,
                     (known.apply_authorization.ensures.applied it way.in-Applied.authority way.in-Applied.refund state still
                       way.in-Applied.is).0)),
-                way.refund-is ∙ way.refund.is)
+                way.refund-is ∙ way.saturating_add-refund.ensures.value)
             | inr way ↦
               (0, (_, means, inl (refl, known.apply_authorization.ensures.invalid it state still way.in-Invalid.is)),
-                way.refund-is ∙ add_none known.loop-cursor.refund)
+                omega (way.refund-is))
           ] in
         (before ++ [ d ], more, append_assoc before [ d ] more ∙ parts, got.3,
           subst (λ n. AllHeard it.now known.args.chain_id (before ++ [ d ]) n u w) (sym heard.2)
             (all_heard_next it.now known.args.chain_id before d known.loop-cursor.refund heard.0 u v w done heard.1),
           kept.0,
           kept.1 ∙ empty)
-      where
-        add_none : (n : ℕ) → n ≡ n + 0
-        add_none n = omega
 
 pub listing-apply_authorizations-returns-clause-heard {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-returns-clause-heard-goal {𝓁}
 listing-apply_authorizations-returns-clause-heard generics known it t from plain formed shows =
@@ -696,11 +697,12 @@ pub ending-fail_deposit-returns-clause-minted {𝓁} : ⦃code : Hidden {𝓁}�
 ending-fail_deposit-returns-clause-minted generics known it acts before from fit possible did undo logs =
     let reverted = ap generics.D-Database.state (known.take_logs.ensures.db ∙ known.revert.ensures.db) ∙ from in
     let got = known.load_account-account.ensures.loaded it reverted in
-    (only_minted it.now acts known.args.sender.now known.load_account-account.result (value known.args.mint) (known.args.nonce + 1)
+    (subst (λ n. OnlyMinted it.now known.args.sender.now (value known.args.mint) n before known.args.journal.new.world) known.saturating_add.ensures.value
+      (only_minted it.now acts known.args.sender.now known.load_account-account.result (value known.args.mint) known.saturating_add.result
         known.args.start.undo_len known.args.start.logs_len before known.args.journal.old.world known.borrow-revert.new.world
         known.borrow-take_logs.new.world known.borrow-load_account.new.world known.borrow-add_balance.new.world
         known.borrow-set_nonce.new.world known.args.journal.new.world fit possible did undo logs known.revert.ensures.step
-        known.take_logs.ensures.left got.0 known.add_balance.ensures.moved known.set_nonce.ensures.step known.end_tx.ensures.step,
+        known.take_logs.ensures.left got.0 known.add_balance.ensures.moved known.set_nonce.ensures.step known.end_tx.ensures.step),
       ap generics.D-Database.state (known.end_tx.ensures.db ∙ known.set_nonce.ensures.db ∙ known.add_balance.ensures.db) ∙ got.1)
 
 pub ending-open_deposit-returns-clause-minted {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-open_deposit-returns-clause-minted-goal {𝓁}
@@ -958,7 +960,7 @@ ending-fail_deposit-returns-clause-fit generics known it acts before from fit po
         (led_trans it.now clean held minted (led_loaded it.now known.args.sender.now clean held place got.0)
           (led_rebalanced it.now (λ before. plus before (value known.args.mint)) place held minted known.add_balance.ensures.there
             known.add_balance.ensures.moved))
-        (led_marked it.now place (set_nonce place (known.args.nonce + 1)) minted numbered known.set_nonce.ensures.there
+        (led_marked it.now place (set_nonce place known.saturating_add.result) minted numbered known.set_nonce.ensures.there
           (still_has place minted known.set_nonce.ensures.there) known.set_nonce.ensures.step) in
     subst Fit (sym known.end_tx.ensures.step) (fit_closed (marks numbered.undo) numbered (fit_led it.now clean numbered quiet more))
 
@@ -1107,10 +1109,10 @@ running-run_deposit-returns-in-Halt-clause-done generics known it t obeys state 
         (fit_led it.now h warm fit_h led_warm) in
     let led_ran : Led it.now h ran = led_trans it.now h warm ran led_warm run.2 in
     let numbered : ((known.args.tx.now.to ≡ None) × (known.if-is_create.value ≡ None))
-          ⊎ ((known.args.tx.now.to ≢ None) × (known.if-is_create.value ≡ Some (known.nonce-nonce.result + 1))) =
+          ⊎ ((known.args.tx.now.to ≢ None) × (known.if-is_create.value ≡ Some (min (known.nonce-nonce.result + 1) (2 ^ 64 - 1)))) =
       elim known.if-is_create.branch [
         inl way ↦ inl (known.is_create.ensures.yes way.if-is_create.is, way.value-is)
-        | inr way ↦ inr (known.is_create.ensures.no way.if-is_create.is, way.value-is)
+        | inr way ↦ inr (known.is_create.ensures.no way.if-is_create.is, way.value-is ∙ ap Some way.saturating_add.ensures.value)
       ] in
     let minting =
       opened it.now t from known.args.tx.now.to known.if-is_create.value (value known.from_u128-mint.result) known.nonce-nonce.result
@@ -1221,10 +1223,10 @@ running-run_deposit-returns-clause-done generics known it t obeys state ready fo
         (fit_led it.now h warm fit_h led_warm) in
     let led_ran : Led it.now h ran = led_trans it.now h warm ran led_warm run.2 in
     let numbered : ((known.args.tx.now.to ≡ None) × (known.if-is_create.value ≡ None))
-          ⊎ ((known.args.tx.now.to ≢ None) × (known.if-is_create.value ≡ Some (known.nonce-nonce.result + 1))) =
+          ⊎ ((known.args.tx.now.to ≢ None) × (known.if-is_create.value ≡ Some (min (known.nonce-nonce.result + 1) (2 ^ 64 - 1)))) =
       elim known.if-is_create.branch [
         inl way ↦ inl (known.is_create.ensures.yes way.if-is_create.is, way.value-is)
-        | inr way ↦ inr (known.is_create.ensures.no way.if-is_create.is, way.value-is)
+        | inr way ↦ inr (known.is_create.ensures.no way.if-is_create.is, way.value-is ∙ ap Some way.saturating_add.ensures.value)
       ] in
     let minting =
       opened it.now t from known.args.tx.now.to known.if-is_create.value (value known.from_u128-mint.result) known.nonce-nonce.result
@@ -1406,18 +1408,18 @@ running-run_signed-returns-clause-done generics known it t out later obeys state
           paid_more fair.gas.intrinsic_gas gas_small) in
     let r = known.run-result.result in
     let refund_is : known.match-status.value-field-1
-          ≡ cond (succeeded r.status) (pos known.match-tx_type.given_back +ℤ r.gas_refund) (pos known.match-tx_type.given_back) =
+          ≡ cond (succeeded r.status) (saturated 64 (pos known.match-tx_type.given_back +ℤ r.gas_refund)) (pos known.match-tx_type.given_back) =
       elim known.match-status.branch [
         inl way ↦
-          way.value-field-1-is ∙ ap (λ z. z +ℤ r.gas_refund) cast
-            ∙ ap (λ s. cond (succeeded s) (pos known.match-tx_type.given_back +ℤ r.gas_refund) (pos known.match-tx_type.given_back)) (sym way.in-Success.is)
+          way.value-field-1-is ∙ way.saturating_add.ensures.value ∙ ap (λ z. saturated 64 (z +ℤ r.gas_refund)) cast
+            ∙ ap (λ s. cond (succeeded s) (saturated 64 (pos known.match-tx_type.given_back +ℤ r.gas_refund)) (pos known.match-tx_type.given_back)) (sym way.in-Success.is)
         | inr way ↦
           let failed : succeeded r.status ≡ false = elim way.in_default-status.is [
               inl one ↦ no_success r.status (inl one.is)
               | inr one ↦ no_success r.status (inr (one.field-0, one.is))
             ] in
           way.value-field-1-is ∙ cast
-            ∙ ap (λ b. cond b (pos known.match-tx_type.given_back +ℤ r.gas_refund) (pos known.match-tx_type.given_back)) (sym failed)
+            ∙ ap (λ b. cond b (saturated 64 (pos known.match-tx_type.given_back +ℤ r.gas_refund)) (pos known.match-tx_type.given_back)) (sym failed)
       ] in
     let success_is : known.match-status.value-field-0 ≡ succeeded r.status =
       elim known.match-status.branch [
@@ -1595,7 +1597,7 @@ running-run_raw-returns-clause-done generics known it byte out later obeys state
               subst (SentBy answers t) (way.in-Some-sender_of.is ∙ ap Some (sym way.sender-is)) (way.sender_of.ensures.value t d.1 shows)
           ];
         executed = ran;
-        gas_fits = omega only (bounds.0, left.gas);
+        gas_fits = omega only (bounds.0, left.gas, known.if-gas-gas_limit.is);
         footprint_fits = bounds.1
       })
 
@@ -1701,3 +1703,47 @@ posting-apply_credits_commit-returns-clause-shared generics known it from right 
         (subst (λ j. Shared it.now (named_in (take known.loop-index.index known.args.credits.now)) (credited (take known.loop-index.index known.args.credits.now)) known.args.journal.old.world j.world)
           (sym known.end-journal) past.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
+
+pub block-impl-BlockExecutor-a-D-N-record-invariant_of-self {𝓁} : ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-record-invariant_of-self-goal {𝓁}
+block-impl-BlockExecutor-a-D-N-record-invariant_of-self generics known =
+    record {
+      deferred_gas = elim known.match-as_mut.branch [
+        inl way ↦
+          let before : known.args.self.old.deferred ≡ Some way.in-Some.field-0.old =
+            known.as_mut.ensures.found ∙ ap (λ o. elim o [ Some v ↦ Some v.old | None ↦ None ]) way.in-Some.is in
+          let after : known.borrow-as_mut.new ≡ Some way.in-Some.field-0.new =
+            known.as_mut.ensures.updates ∙ ap (λ o. elim o [ Some v ↦ Some v.new | None ↦ None ]) way.in-Some.is in
+          let was : gas_of way.in-Some.field-0.old ≡ known.args.self.old.used.gas =
+            subst (λ o. elim o [ Some items ↦ gas_of items ≡ known.args.self.old.used.gas | None ↦ ⊤ ]) before known.ranges.self-invariant.deferred_gas in
+          subst (λ o. elim o [ Some items ↦ gas_of items ≡ known.with-used.result.gas | None ↦ ⊤ ]) (sym after)
+            (ap gas_of way.push.ensures.value ∙ gas_next way.in-Some.field-0.old _ ∙ ap (λ n. n + known.args.unsealed.outcome.gas_used) was ∙ sym known.with-used.ensures.gas)
+        | inr way ↦
+          let after : known.borrow-as_mut.new ≡ None =
+            known.as_mut.ensures.updates ∙ ap (λ o. elim o [ Some v ↦ Some v.new | None ↦ None ]) way.in-None.is in
+          subst (λ o. elim o [ Some items ↦ gas_of items ≡ known.with-used.result.gas | None ↦ ⊤ ]) (sym after) tt
+      ]
+    }
+
+in_push : {A : Type 0} (xs : List A) (y : A) (i : ℕ) (p : A)
+    → get_elem? (xs ++ [ y ]) i ≡ Some p → (get_elem? xs i ≡ Some p) ⊎ (p ≡ y)
+in_push [] y zero p is = inr (sym (some-injective _ _ is))
+in_push [] y (suc _) p is = absurd (grind only is)
+in_push (_ ∷ _) _ zero _ is = inl is
+in_push (_ ∷ xs) y (suc i) p is = in_push xs y i p is
+
+len_append : {A : Type 0} (a b : List A) → length (a ++ b) ≡ length a + length b
+len_append [] _ = omega
+len_append (_ ∷ a) b = omega only (len_append a b)
+
+pub roll-receipt_leaves-loop-index-preserved {𝓁} : roll-receipt_leaves-loop-index-preserved-goal {𝓁}
+roll-receipt_leaves-loop-index-preserved known i p at =
+    let grew : length known.borrow-encode_transfer_receipt.new ≡ length known.loop-index.bytes + length _ =
+      ap length known.encode_transfer_receipt.ensures.value ∙ len_append known.loop-index.bytes _ in
+    elim (in_push known.loop-index.spans (known.len-start.result, known.len-4.result) i p (ap (λ l. get_elem? l i) (sym known.push.ensures.value) ∙ at)) [
+      inl old ↦
+        let had = known.loop-index.invariant i p old in
+        (had.0, omega only (had.1, grew))
+      | inr last ↦
+        (omega only (ap (λ x. x.0) last, ap (λ x. x.1) last, known.len-start.ensures.value, known.len-4.ensures.value, grew),
+          omega only (ap (λ x. x.1) last, known.len-4.ensures.value))
+    ]

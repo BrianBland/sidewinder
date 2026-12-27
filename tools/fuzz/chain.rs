@@ -193,8 +193,8 @@ pub fn state_files(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let Some((kind, bytes)) = input.split_first() else { return digest.finish() };
     match kind & 1 {
-        0 => digest.word(annals::check_chunk(bytes).map_or(0, |entries| entries + 1)),
-        _ => digest.word(annals::check_index(bytes) as u64),
+        0 => digest.word(annals::check_chunk(bytes).unwrap().map_or(0, |entries| entries + 1)),
+        _ => digest.word(annals::check_index(bytes).unwrap() as u64),
     }
     digest.finish()
 }

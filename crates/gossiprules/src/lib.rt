@@ -18,6 +18,7 @@ pub mod operations;
 pub mod partial;
 pub mod preferences;
 pub mod ptc;
+pub mod rooted;
 pub mod roots;
 pub mod rules;
 pub mod seen;

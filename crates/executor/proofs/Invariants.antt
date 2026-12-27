@@ -4,7 +4,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
     capturing-capture-given, capturing-changed_slots-given, applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
-    folding-fold_symbols-given, folding-guard_all-given, folding-unwrite-given, posting-apply_credits_commit-given, posting-apply_deltas_commit-given, posting-apply_writes_commit-given, posting-slots_commit-given, listing-warm_access_list-given, listing-warm_entry-given, sealing-seal_all-given
+    folding-fold_symbols-given, folding-guard_all-given, folding-unwrite-given, posting-apply_credits_commit-given, posting-apply_deltas_commit-given, posting-apply_writes_commit-given, posting-slots_commit-given, listing-warm_access_list-given, listing-warm_entry-given, roll-receipt_leaves-given, sealing-seal_all-given
 from Rattle.evm.specs.Lemmas.Finishing use Underway
 from Rattle.executor.specs use
     BaseTrue, Fold_all, guards_of, unwritten, Once, Opens, Posted, Right, account_place, Shared, SlotsTrue, StartsTrue, Supplied, add_deltas, books, credited, named_in, one_slots, write_sheets, write_words
@@ -16,7 +16,7 @@ from Rattle.executor.specs use
 from Rattle.executor.specs.Lemmas.Listing use Entered, Listed
 from Rattle.executor.specs use Captured, word_out
 from Rattle.evm.specs use gather
-from RattleGenerated.Prelude use List, Some, [], cond, drop, false, length, take, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, [], min, ◌^◌, cond, drop, false, length, take, true, ⊤, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?
 from std.List use map
 
@@ -130,6 +130,12 @@ sealing-seal_all = record {
   loop-unsealed = λ now.
     (past : List Unsealed) × (sealed : Receipts) × (past ++ now.unsealed-iterator ≡ now.args.outcomes)
       × (now.receipts.old ≡ now.args.receipts.old ++ sealed) × InOrder 0 past sealed × (now.gas ≡ gas_of past);
+}
+
+abbrev pub roll-receipt_leaves {𝓁} : roll-receipt_leaves-given {𝓁, _}
+roll-receipt_leaves = record {
+  loop-index = λ now. (i : ℕ) (p : _) → get_elem? now.spans i ≡ Some p → (p.0 ≤ p.1) × (p.1 ≤ length now.bytes);
+  loop-at = λ _. ⊤;
 }
 
 abbrev pub posting-apply_credits_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_credits_commit-given {𝓁, _} generics

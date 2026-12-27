@@ -27,8 +27,8 @@ use model::Model;
 use world::{Person, Rng, World};
 
 const VALIDATORS: usize = 64;
-const ASKED_WAITS_MS: (u64, u64) = (400_000, 700_000);
-const HEARD_WAITS_MS: (u64, u64) = (20_000, 28_000);
+const WAITS_MS: (u64, u64) = (400_000, 700_000);
+const HEARD_FOR_MS: u64 = 24_000;
 const VOTED_SLOTS: u64 = 3;
 
 struct Walk {
@@ -43,6 +43,7 @@ struct Walk {
     twins: HashSet<(Root, u64)>,
     inside: HashMap<Root, Vec<Votes>>,
     sent: HashMap<Root, (u64, (u64, u64))>,
+    tickets: HashMap<u64, Root>,
     known: HashSet<Root>,
     order: Vec<Root>,
     refused: HashSet<Root>,
@@ -54,7 +55,8 @@ struct Walk {
     withheld: HashSet<Root>,
     enveloped: HashSet<Root>,
     full: HashSet<Root>,
-    tickets: HashMap<u64, Root>,
+    starved: HashSet<Root>,
+    columns: HashMap<Root, HashSet<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +64,7 @@ struct Mix {
     calm: bool,
     strays: bool,
     gloas: bool,
+    blobs: bool,
 }
 
 fn short(root: &Root) -> String {
@@ -77,7 +80,8 @@ fn vote_of(votes: &Votes) -> Vote {
 impl Walk {
     fn new(seed: u64, mix: Mix) -> Walk {
         let setup = if mix.gloas { Setup::minimal(VALIDATORS).gloas_at(0) } else { Setup::minimal(VALIDATORS) };
-        let bench = Bench::new(&format!("walk-{}{}{}-{seed}", mix.calm as u8, mix.strays as u8, mix.gloas as u8), &setup);
+        let name = format!("walk-{}{}{}{}-{seed}", mix.calm as u8, mix.strays as u8, mix.gloas as u8, mix.blobs as u8);
+        let bench = if mix.blobs { Bench::sampling(&name, &setup, &super::SAMPLED) } else { Bench::new(&name, &setup) };
         let now = bench.maker.slot_ms(0);
         let (model, world) = Walk::anchored(&bench, bench.maker.genesis_root(), 0, None);
         let mut walk = Walk {
@@ -92,6 +96,7 @@ impl Walk {
             twins: HashSet::default(),
             inside: HashMap::default(),
             sent: HashMap::default(),
+            tickets: HashMap::default(),
             known: HashSet::default(),
             order: Vec::new(),
             refused: HashSet::default(),
@@ -103,7 +108,8 @@ impl Walk {
             withheld: HashSet::default(),
             enveloped: HashSet::default(),
             full: HashSet::default(),
-            tickets: HashMap::default(),
+            starved: HashSet::default(),
+            columns: HashMap::default(),
         };
         walk.known.insert(walk.bench.maker.genesis_root());
         walk.fill();
@@ -213,7 +219,7 @@ impl Walk {
                     continue;
                 }
                 let made = self.bench.maker.get(root).expect("a made block");
-                if made.slot <= now && self.known.contains(&made.parent) && (!self.mix.gloas || !made.on_payload || self.full.contains(&made.parent)) {
+                if made.slot <= now && self.known.contains(&made.parent) && (!self.mix.gloas || !made.on_payload || self.full.contains(&made.parent)) && (made.blobs.is_empty() || self.has(root)) {
                     ready.push((made.slot, *root));
                 }
             }
@@ -272,6 +278,52 @@ impl Walk {
         self.counts[7] += 1;
     }
 
+    fn pending(&self, root: &Root) -> bool {
+        self.bench.node.runner.as_ref().expect("a runner").pending(root)
+    }
+
+    fn column(&mut self, root: &Root, index: u64) {
+        let waited = self.pending(root);
+        let ticket = self.bench.column(root, index);
+        let words = self.answer();
+        let ruling = super::verdict_of(&words, ticket);
+        self.note(format!("column {index} of {} {:?}", short(root), ruling));
+        if ruling == Some(Ruling::Accept) {
+            self.columns.entry(*root).or_default().insert(index);
+        }
+        let all = super::SAMPLED.iter().all(|sampled| self.columns.get(root).is_some_and(|held| held.contains(sampled)));
+        if waited && all && ruling == Some(Ruling::Accept) && !self.has(root) {
+            self.fail(format!("{} waited for its columns, all of them are here, and it is not taken", short(root)));
+        }
+        self.counts[7] += 1;
+    }
+
+    fn give_columns(&mut self) {
+        let slot = self.slot();
+        let lacking: Vec<Root> = self
+            .made
+            .iter()
+            .filter(|root| {
+                let made = self.bench.maker.get(*root).expect("a made block");
+                !made.blobs.is_empty() && made.slot <= slot && !self.known.contains(*root) && !self.starved.contains(*root) && !super::SAMPLED.iter().all(|sampled| self.columns.get(*root).is_some_and(|held| held.contains(sampled)))
+            })
+            .copied()
+            .collect();
+        if lacking.is_empty() {
+            return;
+        }
+        let root = self.rng.pick(&lacking);
+        let whole = self.rng.chance(60);
+        for index in super::SAMPLED {
+            if !self.columns.get(&root).is_some_and(|held| held.contains(&index)) {
+                self.column(&root, index);
+                if !whole {
+                    return;
+                }
+            }
+        }
+    }
+
     fn payload(&mut self) {
         let slot = self.slot();
         let held: Vec<Root> = self.made.iter().filter(|root| !self.full.contains(*root) && !self.withheld.contains(*root) && self.slot_of(root) <= slot).copied().collect();
@@ -288,13 +340,17 @@ impl Walk {
         loop {
             let mut asked = Vec::new();
             let mut payloads = Vec::new();
+            let mut columns: Vec<(Root, Vec<u64>)> = Vec::new();
             for word in self.bench.said() {
                 match word {
                     Word::Ask(root) => asked.push(root),
                     Word::AskPayload(root) => payloads.push(root),
+                    Word::AskColumns(root, indices) if self.mix.blobs => columns.push((root, indices)),
                     Word::Verdict(ticket, ruling) => {
                         if let Some(root) = self.tickets.remove(&ticket) {
-                            if self.mix.gloas && matches!(ruling, Ruling::Ignore | Ruling::Reject) && !self.known.contains(&root) && !self.has(&root) && self.sent.remove(&root).is_some() {
+                            let is_early = self.sent.get(&root).is_some_and(|(since, _)| self.now.saturating_sub(*since) < HEARD_FOR_MS);
+                            if is_early && matches!(ruling, Ruling::Ignore | Ruling::Reject) && !self.known.contains(&root) && !self.has(&root) {
+                                self.sent.remove(&root);
                                 self.note(format!("the node lets go of {} ({ruling:?})", short(&root)));
                             }
                         }
@@ -304,6 +360,18 @@ impl Walk {
                 }
             }
             let mut helped = false;
+            for (root, indices) in columns {
+                if self.bench.maker.get(&root).is_some_and(|made| !made.blobs.is_empty()) && !self.starved.contains(&root) {
+                    self.note(format!("asked for columns {indices:?} of {}", short(&root)));
+                    for index in indices {
+                        if self.columns.entry(root).or_default().insert(index) {
+                            let bytes = self.bench.maker.sidecar(&root, index as usize).expect("a sidecar");
+                            self.bench.node.act(&Deed::Heard(Topic::Column(index), bytes));
+                            helped = true;
+                        }
+                    }
+                }
+            }
             for root in payloads {
                 if self.bench.maker.get(&root).is_some() && !self.withheld.contains(&root) {
                     self.note(format!("asked for the payload of {}", short(&root)));
@@ -424,7 +492,7 @@ impl Walk {
             let bytes = self.bench.maker.signed(&root).to_vec();
             self.bench.node.act(&Deed::Block(bytes));
             self.answer();
-            self.sent.insert(root, (self.now, ASKED_WAITS_MS));
+            self.sent.insert(root, (self.now, WAITS_MS));
         }
         self.counts[6] += 1;
     }
@@ -464,15 +532,21 @@ impl Walk {
         }
         let who = self.who();
         let on_payload = !self.mix.gloas || self.rng.chance(70);
-        self.build(parent, who, on_payload)
+        let blobs = if self.mix.blobs && self.rng.chance(35) { 1 + self.rng.below(2) as usize } else { 0 };
+        let root = self.build(parent, who, on_payload, blobs)?;
+        if blobs > 0 && self.rng.chance(20) {
+            self.starved.insert(root);
+        }
+        Some(root)
     }
 
-    fn build(&mut self, parent: Root, who: Who, on_payload: bool) -> Option<Root> {
+    fn build(&mut self, parent: Root, who: Who, on_payload: bool, blobs: usize) -> Option<Root> {
         let slot = self.slot();
         let parent_slot = self.slot_of(&parent);
         let mut with = With::tagged(self.rng.below(250) as u8);
         with.sync = who.clone();
         with.on_payload = on_payload;
+        with.blobs = (0..blobs).collect();
         let mut inside = Vec::new();
         for voted in slot.saturating_sub(VOTED_SLOTS).max(parent_slot)..slot {
             let mut votes = self.bench.maker.votes(&parent, voted, &who).expect("votes");
@@ -530,7 +604,7 @@ impl Walk {
 
     fn deliver_by(&mut self, root: &Root, way: u64) {
         let bytes = self.bench.maker.signed(root).to_vec();
-        let mut waits = ASKED_WAITS_MS;
+        let waits = WAITS_MS;
         if way == 0 {
             self.bench.node.act(&Deed::Heard(Topic::Block, bytes));
             let ticket = self.bench.node.ticket;
@@ -538,17 +612,22 @@ impl Walk {
             let words = self.answer();
             let ruling = super::verdict_of(&words, ticket);
             self.note(format!("gossip {} {:?}", short(root), ruling));
-            if matches!(ruling, Some(Ruling::Ignore | Ruling::Reject)) && !self.has(root) {
+            if matches!(ruling, Some(Ruling::Ignore | Ruling::Reject)) && !self.has(root) && !self.pending(root) {
                 return;
             }
-            waits = HEARD_WAITS_MS;
         } else if way == 1 {
             self.note(format!("given {}", short(root)));
             self.bench.node.act(&Deed::Block(bytes));
             self.answer();
         } else {
             let mut chain = vec![*root];
+            if self.starved.contains(root) {
+                return self.deliver_by(root, 1);
+            }
             while let Some(parent) = self.bench.maker.parent_of(&chain[chain.len() - 1]) {
+                if self.starved.contains(&parent) {
+                    break;
+                }
                 if self.sent.contains_key(&parent) || self.known.contains(&parent) || self.waits_below(&parent) || self.slot_of(&parent) <= self.bench.node.anchor.0 {
                     break;
                 }
@@ -560,6 +639,13 @@ impl Walk {
                 let payloads: Vec<Root> = chain.iter().filter(|other| !self.withheld.contains(*other)).copied().collect();
                 self.enveloped.extend(payloads.iter().copied());
                 self.bench.range_with_payloads(&chain, &payloads)
+            } else if self.mix.blobs {
+                for other in &chain {
+                    if self.bench.maker.get(other).is_some_and(|made| !made.blobs.is_empty()) {
+                        self.columns.entry(*other).or_default().extend(super::SAMPLED);
+                    }
+                }
+                self.bench.range_with(&chain, &super::SAMPLED)
             } else {
                 self.bench.range(&chain)
             };
@@ -573,12 +659,12 @@ impl Walk {
                 }
             }
             for other in &chain {
-                if judged == Some(super::Judgement::Good) || self.has(other) || !self.mix.gloas {
+                if judged == Some(super::Judgement::Good) || self.has(other) || self.pending(other) {
                     self.sent.entry(*other).or_insert((self.now, waits));
                     self.fresh.push(*other);
                 }
             }
-            if judged != Some(super::Judgement::Good) && self.mix.gloas && !self.has(root) {
+            if judged != Some(super::Judgement::Good) && !self.has(root) && !self.pending(root) {
                 return;
             }
         }
@@ -651,7 +737,8 @@ impl Walk {
         let block = if root == self.bench.maker.genesis_root() { None } else { Some(self.block_of(&root)) };
         (self.model, self.world) = Walk::anchored(&self.bench, root, slot, block);
         self.see(self.now);
-        let order = std::mem::take(&mut self.order);
+        let mut order = std::mem::take(&mut self.order);
+        order.sort_by_key(|root| self.slot_of(root));
         self.known.clear();
         self.refused.clear();
         self.known.insert(root);
@@ -665,6 +752,7 @@ impl Walk {
                 self.fill_from(&was, &root);
             }
         }
+        self.columns.retain(|root, _| self.known.contains(root));
         if self.mix.gloas {
             let mut held: Vec<Root> = self.known.iter().filter(|root| self.has(root)).copied().collect();
             held.sort();
@@ -691,9 +779,15 @@ impl Walk {
             self.tick(next + 300);
             let head = self.bench.node.sight().0;
             let on_payload = !self.mix.gloas || self.payload_known(&head);
-            if let Some(root) = self.build(head, Who::All, on_payload) {
+            let blobs = (self.mix.blobs && self.slot() % 3 == 0) as usize;
+            if let Some(root) = self.build(head, Who::All, on_payload, blobs) {
                 self.withheld.remove(&root);
                 self.deliver_by(&root, 1);
+                for index in super::SAMPLED.into_iter().filter(|_| blobs > 0) {
+                    if !self.columns.get(&root).is_some_and(|held| held.contains(&index)) {
+                        self.column(&root, index);
+                    }
+                }
                 if self.mix.gloas {
                     self.envelope(&root);
                 }
@@ -718,6 +812,7 @@ impl Walk {
                 55..=66 => self.release(),
                 93..=95 if self.mix.strays => self.stray(),
                 80..=92 if self.mix.gloas => self.payload(),
+                80..=92 if self.mix.blobs => self.give_columns(),
                 67..=95 => self.vote(),
                 96..=97 if self.mix.calm => self.calm(),
                 96..=97 => self.vote(),
@@ -755,11 +850,14 @@ fn walked(seed: u64, steps: usize, mix: Mix) -> Walk {
 fn walks(mix: Mix, seeds: std::ops::RangeInclusive<u64>, steps: usize) {
     let seeds: Vec<u64> = match std::env::var("SW_WALK_SEED") {
         Ok(seed) => vec![seed.parse().expect("SW_WALK_SEED is a number")],
-        Err(_) => seeds.collect(),
+        Err(_) => {
+            let more: u64 = std::env::var("SW_WALKS").ok().and_then(|count| count.parse().ok()).unwrap_or(0);
+            seeds.chain(1_000..1_000 + more).collect()
+        }
     };
     let steps = std::env::var("SW_WALK_STEPS").ok().and_then(|steps| steps.parse().ok()).unwrap_or(steps);
     let mix = match std::env::var("SW_WALK_KIND") {
-        Ok(kind) => Mix { calm: kind.contains("calm"), strays: kind.contains("clock"), gloas: kind.contains("gloas") },
+        Ok(kind) => Mix { calm: kind.contains("calm"), strays: kind.contains("clock"), gloas: kind.contains("gloas"), blobs: kind.contains("blobs") },
         Err(_) => mix,
     };
     for seed in seeds {
@@ -770,20 +868,25 @@ fn walks(mix: Mix, seeds: std::ops::RangeInclusive<u64>, steps: usize) {
 
 #[test]
 fn a_random_walk_of_blocks_votes_time_and_restarts_ends_where_the_slow_fork_choice_does() {
-    walks(Mix { calm: true, strays: false, gloas: false }, 1..=4, 600);
+    walks(Mix { calm: true, strays: false, gloas: false, blobs: false }, 1..=4, 600);
 }
 
 #[test]
 fn a_random_walk_that_never_calms_down_ends_where_the_slow_fork_choice_does() {
-    walks(Mix { calm: false, strays: false, gloas: false }, 4..=5, 520);
+    walks(Mix { calm: false, strays: false, gloas: false, blobs: false }, 4..=5, 520);
 }
 
 #[test]
 fn a_random_walk_with_a_clock_that_goes_wrong_ends_where_the_slow_fork_choice_does() {
-    walks(Mix { calm: true, strays: true, gloas: false }, 1..=2, 600);
+    walks(Mix { calm: true, strays: true, gloas: false, blobs: false }, 1..=2, 600);
+}
+
+#[test]
+fn a_random_walk_of_blocks_with_blobs_and_their_columns_ends_where_the_slow_fork_choice_does() {
+    walks(Mix { calm: true, strays: false, gloas: false, blobs: true }, 1..=2, 400);
 }
 
 #[test]
 fn a_random_walk_of_gloas_blocks_and_their_payloads_ends_where_the_slow_fork_choice_does() {
-    walks(Mix { calm: true, strays: false, gloas: true }, 1..=2, 500);
+    walks(Mix { calm: true, strays: false, gloas: true, blobs: false }, 1..=2, 500);
 }

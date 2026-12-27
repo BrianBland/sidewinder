@@ -1,1 +1,194 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.beaconchain.crate.needs use
+    chain-impl-Chain-S-admitted-count-allowed-goal,
+    chain-impl-Chain-S-admitted-keep-allowed-goal,
+    chain-impl-Chain-S-admitted-keep-in-None-allowed-goal,
+    chain-impl-Chain-S-admitted-own_checkpoint-allowed-goal,
+    chain-impl-Chain-S-admitted-place_applied-allowed-goal,
+    chain-impl-Chain-S-head-choose_known-allowed-goal,
+    chain-impl-Chain-S-head-is_gloas-2-allowed-goal,
+    chain-impl-Chain-S-head-is_gloas-allowed-goal,
+    chain-impl-Chain-S-import_as-below_the_journal-allowed-goal,
+    chain-impl-Chain-S-import_as-forms_at-allowed-goal,
+    chain-impl-Chain-S-import_as-held_back-allowed-goal,
+    chain-impl-Chain-S-import_as-here-allowed-goal,
+    chain-impl-Chain-S-import_as-note-allowed-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-2-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-3-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-4-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-5-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-6-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-7-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-8-goal,
+    chain-impl-Chain-S-new-drop-shelf-allowed-9-goal,
+    chain-impl-Chain-S-settle-dropped-allowed-goal,
+    chain-impl-Chain-S-state_root_after-state_root-allowed-goal,
+    gossip-impl-Ears-count-equivocated-allowed-goal,
+    gossip-impl-Ears-count-known-allowed-goal,
+    gossip-impl-Ears-count-payload_vote-allowed-goal,
+    gossip-impl-Ears-count-vote-allowed-goal,
+    gossip-impl-Ears-count-vote-in-Some-allowed-goal,
+    gossip-impl-Ears-look-facts-allowed-goal,
+    gossip-impl-Ears-look-facts-in-Some-allowed-goal,
+    gossip-impl-Ears-look-finalized-allowed-goal,
+    gossip-impl-Ears-look-known-allowed-goal,
+    gossip-impl-Ears-look-stands_at-allowed-goal,
+    gossip-impl-Ears-look-walker-allowed-goal,
+    gossip-impl-Ears-look_asked-facts-2-allowed-goal,
+    gossip-impl-Ears-look_asked-facts-allowed-goal,
+    gossip-impl-Ears-look_asked-finalized-allowed-goal,
+    gossip-impl-Ears-look_asked-known-allowed-goal,
+    gossip-impl-Ears-look_asked-walker-allowed-goal,
+    gossip-impl-Ears-look_asked_block-facts-allowed-goal,
+    gossip-impl-Ears-look_asked_block-forms-allowed-goal,
+    gossip-impl-Ears-look_asked_block-is_gloas-gloas-allowed-goal,
+    gossip-impl-Ears-look_asked_block-known-allowed-goal,
+    walker-impl-Walker-go_to-body-allowed-goal,
+    walker-impl-Walker-go_to-parent-allowed-goal
+from Rattle.beaconchain.specs use unmarked
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
+from Rattle.std.contracts use collections-hash_set-HashSet-read-Hidden
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- Calls inside a function that may panic only where it reaches code without a mark. Each one is let through by name, so every other goal of these functions stays a goal.
+
+pub chain-impl-Chain-S-admitted-count-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-admitted-count-allowed-goal {𝓁}
+chain-impl-Chain-S-admitted-count-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-admitted-keep-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-admitted-keep-allowed-goal {𝓁}
+chain-impl-Chain-S-admitted-keep-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-admitted-keep-in-None-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-admitted-keep-in-None-allowed-goal {𝓁}
+chain-impl-Chain-S-admitted-keep-in-None-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-admitted-own_checkpoint-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-admitted-own_checkpoint-allowed-goal {𝓁}
+chain-impl-Chain-S-admitted-own_checkpoint-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-admitted-place_applied-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-admitted-place_applied-allowed-goal {𝓁}
+chain-impl-Chain-S-admitted-place_applied-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-head-choose_known-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-head-choose_known-allowed-goal {𝓁}
+chain-impl-Chain-S-head-choose_known-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-head-is_gloas-2-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-head-is_gloas-2-allowed-goal {𝓁}
+chain-impl-Chain-S-head-is_gloas-2-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-head-is_gloas-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-head-is_gloas-allowed-goal {𝓁}
+chain-impl-Chain-S-head-is_gloas-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-import_as-below_the_journal-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-import_as-below_the_journal-allowed-goal {𝓁}
+chain-impl-Chain-S-import_as-below_the_journal-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-import_as-forms_at-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-import_as-forms_at-allowed-goal {𝓁}
+chain-impl-Chain-S-import_as-forms_at-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-import_as-held_back-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-import_as-held_back-allowed-goal {𝓁}
+chain-impl-Chain-S-import_as-held_back-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-import_as-here-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-import_as-here-allowed-goal {𝓁}
+chain-impl-Chain-S-import_as-here-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-import_as-note-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-import_as-note-allowed-goal {𝓁}
+chain-impl-Chain-S-import_as-note-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-2 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-2-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-2 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-3 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-3-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-3 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-4 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-4-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-4 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-5 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-5-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-5 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-6 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-6-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-6 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-7 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-7-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-7 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-8 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-8-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-8 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-new-drop-shelf-allowed-9 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-new-drop-shelf-allowed-9-goal {𝓁}
+chain-impl-Chain-S-new-drop-shelf-allowed-9 known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-settle-dropped-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-settle-dropped-allowed-goal {𝓁}
+chain-impl-Chain-S-settle-dropped-allowed known = λ _ _. unmarked
+
+pub chain-impl-Chain-S-state_root_after-state_root-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → chain-impl-Chain-S-state_root_after-state_root-allowed-goal {𝓁}
+chain-impl-Chain-S-state_root_after-state_root-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-count-equivocated-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-count-equivocated-allowed-goal {𝓁}
+gossip-impl-Ears-count-equivocated-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-count-known-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-count-known-allowed-goal {𝓁}
+gossip-impl-Ears-count-known-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-count-payload_vote-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-count-payload_vote-allowed-goal {𝓁}
+gossip-impl-Ears-count-payload_vote-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-count-vote-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-count-vote-allowed-goal {𝓁}
+gossip-impl-Ears-count-vote-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-count-vote-in-Some-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-count-vote-in-Some-allowed-goal {𝓁}
+gossip-impl-Ears-count-vote-in-Some-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look-facts-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look-facts-allowed-goal {𝓁}
+gossip-impl-Ears-look-facts-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look-facts-in-Some-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look-facts-in-Some-allowed-goal {𝓁}
+gossip-impl-Ears-look-facts-in-Some-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look-finalized-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look-finalized-allowed-goal {𝓁}
+gossip-impl-Ears-look-finalized-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look-known-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look-known-allowed-goal {𝓁}
+gossip-impl-Ears-look-known-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look-stands_at-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look-stands_at-allowed-goal {𝓁}
+gossip-impl-Ears-look-stands_at-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look-walker-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look-walker-allowed-goal {𝓁}
+gossip-impl-Ears-look-walker-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked-facts-2-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked-facts-2-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked-facts-2-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked-facts-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked-facts-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked-facts-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked-finalized-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked-finalized-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked-finalized-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked-known-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked-known-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked-known-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked-walker-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked-walker-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked-walker-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked_block-facts-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked_block-facts-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked_block-facts-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked_block-forms-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked_block-forms-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked_block-forms-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked_block-is_gloas-gloas-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked_block-is_gloas-gloas-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked_block-is_gloas-gloas-allowed known = λ _ _. unmarked
+
+pub gossip-impl-Ears-look_asked_block-known-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → gossip-impl-Ears-look_asked_block-known-allowed-goal {𝓁}
+gossip-impl-Ears-look_asked_block-known-allowed known = λ _ _. unmarked
+
+pub walker-impl-Walker-go_to-body-allowed {𝓁} : walker-impl-Walker-go_to-body-allowed-goal {𝓁}
+walker-impl-Walker-go_to-body-allowed known = λ _ _. unmarked
+
+pub walker-impl-Walker-go_to-parent-allowed {𝓁} : walker-impl-Walker-go_to-parent-allowed-goal {𝓁}
+walker-impl-Walker-go_to-parent-allowed known = λ _ _. unmarked

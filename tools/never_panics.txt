@@ -1,10 +1,13 @@
 aes
 aesgcm
+annals
 bal
 beacon
 beaconapi
+beaconchain
 beaconjson
 beaconnet
+beaconrun
 beaconstate
 beaconstore
 beaconwire
@@ -20,6 +23,7 @@ discv5
 elnet
 engine
 enr
+ethbuilder
 ethwire
 fastlz
 forkchoice

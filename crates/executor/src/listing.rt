@@ -87,7 +87,7 @@ pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_
         };
         match apply_authorization(journal, chain_id, &authorization, &recoverer) {
             AuthOutcome::Applied { authority: _, refund: amount } => {
-                refund += amount;
+                refund = refund.saturating_add(amount);
             }
             AuthOutcome::Invalid => {}
         }

@@ -969,3 +969,41 @@ fn keys_out_of_order_give_some_root_and_never_stop_the_process() {
     let one_value: [&[u8]; 1] = [&long];
     assert!(crate::sorted_trie_root(&twice, &one_value) == crate::ordered_trie_root(&[]));
 }
+
+#[test]
+fn transaction_spans_must_fit_the_raw_bytes() {
+    let raw = unhex(SYNTHETIC[0].raw);
+    let mut tx = crate::decode(&raw).unwrap();
+    tx.tx_type = TxType::Eip1559;
+    tx.signed_fields = crate::Span::empty();
+    let empty = tx.signing_hash();
+    assert!(empty.is_some());
+    for span in [
+        crate::Span { offset: 1, len: raw.len() },
+        crate::Span { offset: usize::MAX, len: 2 },
+        crate::Span { offset: 1, len: usize::MAX },
+    ] {
+        tx.input = span;
+        tx.signed_fields = span;
+        tx.access_list = span;
+        tx.authorization_list = span;
+        tx.blob_versioned_hashes = span;
+        tx.blob_versioned_hash_count = usize::MAX;
+        assert!(tx.input().is_empty());
+        assert_eq!(tx.signing_hash(), empty);
+        assert!(tx.access_list().next().is_none());
+        assert!(tx.authorizations().next().is_none());
+        assert!(tx.blob_versioned_hash(0).is_none());
+        assert!(tx.blob_versioned_hash(usize::MAX - 1).is_none());
+    }
+}
+
+#[test]
+fn incomplete_storage_keys_are_not_read() {
+    let packed = [7u8; 65];
+    let entry = crate::AccessListEntry { address: [0; 20], packed_storage_keys: &packed };
+    assert_eq!(entry.storage_key_count(), 1);
+    assert_eq!(entry.storage_key(0), [7; 32]);
+    assert_eq!(entry.storage_key(1), [0; 32]);
+    assert_eq!(entry.storage_key(usize::MAX), [0; 32]);
+}

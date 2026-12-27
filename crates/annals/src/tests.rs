@@ -243,6 +243,8 @@ impl World {
         let (from, to) = (name(draw[1]).min(name(draw[2])), name(draw[1]).max(name(draw[2])));
         let enough = if draw[3] < 200 { 100 } else { 1 + draw[3] as usize % 4 };
         let found = chart.range(&trie, &from, &to, number, enough).unwrap();
+        assert!(found.is_sorted_by(|left, right| left.0 < right.0));
+        let found: BTreeMap<Word, Vec<u8>> = found.into_iter().collect();
         assert!(found.len() <= enough && found.keys().all(|path| *path >= from && *path <= to));
         let mut scratch = Vec::new();
         for path in (0..10).map(name) {
@@ -643,11 +645,11 @@ fn decoders_take_only_what_the_writer_makes() {
                     block += 1 + dice.below(300);
                     let len = dice.below(20);
                     let value = dice.bytes(len);
-                    pen.put(&Key { trie: worded(account, 1), path: slot_key(slot) }, block, value.as_slice());
+                    pen.put(&Key { trie: worded(account, 1), path: slot_key(slot) }, block, value.as_slice()).unwrap();
                 }
             }
         }
-        assert!(check_chunk(pen.body.as_slice()).unwrap() > 0);
+        assert!(check_chunk(pen.body.as_slice()).unwrap().unwrap() > 0);
         let mut bad = pen.body.clone();
         for _ in 0..1 + dice.below(3) {
             let at = dice.below(bad.len() as u64) as usize;
@@ -656,7 +658,7 @@ fn decoders_take_only_what_the_writer_makes() {
         if dice.below(4) == 0 {
             bad.truncate(dice.below(pen.body.len() as u64) as usize);
         }
-        taken += check_chunk(bad.as_slice()).is_some() as u64;
+        taken += check_chunk(bad.as_slice()).unwrap().is_some() as u64;
         assert!(round < 10 || taken > 0);
     }
     assert!(taken < 3000);
@@ -670,15 +672,15 @@ fn indexes_are_checked() {
     for held in annals.chart().held.iter() {
         let mut bytes = Vec::new();
         held.run.index.write(&mut bytes);
-        assert!(check_index(bytes.as_slice()));
+        assert!(check_index(bytes.as_slice()).unwrap());
         for _ in 0..2000 {
             let mut bad = bytes.clone();
             let at = dice.below(bad.len().min(400) as u64 / 8) as usize * 8;
             let old = get_u64(bad.as_slice(), at);
             put_u64(bad.as_mut_slice(), at, [old ^ 1 << dice.below(64), old.wrapping_add(1), old.wrapping_sub(1), u64::MAX, dice.next()][dice.below(5) as usize]);
-            taken += check_index(bad.as_slice()) as u64;
+            taken += check_index(bad.as_slice()).unwrap() as u64;
         }
-        assert!(!check_index(&bytes[..bytes.len() - 8]));
+        assert!(!check_index(&bytes[..bytes.len() - 8]).unwrap());
         assert!(Index::read(&bytes[8..]).is_none());
     }
     assert!(taken > 0);
@@ -720,7 +722,7 @@ fn a_range_reads_little_of_a_key_that_changes_in_every_block() {
         for enough in [3, 5, 9] {
             overwrite(&prefix, 1, torn.as_slice());
             let found = chart.range(&ACCOUNTS, &worded(0, 0), &worded(2, 0), number, enough).unwrap();
-            assert_eq!(found, wanted.iter().take(enough).map(|(path, value)| (*path, value.clone())).collect::<BTreeMap<Word, Vec<u8>>>(), "at {}", number);
+            assert_eq!(found, wanted.iter().take(enough).map(|(path, value)| (*path, value.clone())).collect::<Vec<(Word, Vec<u8>)>>(), "at {}", number);
         }
         overwrite(&prefix, 1, whole.as_slice());
     }

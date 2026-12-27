@@ -27,3 +27,7 @@ gas_next (x ∷ past) it = ap (λ n. x.outcome.gas_used + n) (gas_next past it) 
   where
     across : (a b c : ℕ) → a + (b + c) ≡ a + b + c
     across a b c = omega
+
+pub gas_append : (a b : List Unsealed) → gas_of (a ++ b) ≡ gas_of a + gas_of b
+gas_append [] _ = omega
+gas_append (x ∷ a) b = ap (λ n. x.outcome.gas_used + n) (gas_append a b) ∙ omega

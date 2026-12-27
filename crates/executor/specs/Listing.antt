@@ -7,7 +7,7 @@ pub from Rattle.types.specs use Ahead, IsDelegation, IsEntry, delegation_item, e
 pub from Rattle.u256.specs use big_endian
 from Rattle.u256.specs use value, of_big_endian
 from RattleGenerated.Prelude use
-    Bool, List, ℕ, [], false, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+    Bool, List, ℕ, [], min, ◌-◌, false, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
 
 -- EIP-2930: the addresses and the slots that an access list names.
 abbrev pub listed : List Entry → List ℕ → Bool
@@ -49,4 +49,4 @@ abbrev pub AllHeard : Base → (chain : ℕ) → List Delegation → (back : ℕ
 AllHeard base _ [] back w v = (back ≡ 0) × Same base w v
 AllHeard base chain (d ∷ rest) back w v =
     (m : World) × (one : ℕ) × (more : ℕ) × Heard base chain d one w m × AllHeard base chain rest more m v
-      × (back ≡ one + more)
+      × (back ≡ min (one + more) (2 ^ 64 - 1))

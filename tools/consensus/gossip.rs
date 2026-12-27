@@ -10,7 +10,7 @@ use gossiprules::chain::{BuilderFacts, Payload, PlainBlock, PlainChain, Status, 
 use gossiprules::claim::{settle, Look};
 use gossiprules::epochs::{self, Epochs, Known, Wanted};
 use gossiprules::verdict::{Awaited, Verdict};
-use gossiprules::{attestation, bid, block, column, envelope, gloas, operations, partial, preferences, ptc, sync, wire};
+use gossiprules::{attestation, bid, block, column, envelope, gloas, operations, partial, preferences, ptc, rooted, sync, wire};
 use gossiprules::{Chain, Live, Rules, Seen, View};
 use kzg::Cells;
 use statetransition::{access, registry, views, Checks, Context};
@@ -458,7 +458,24 @@ fn asked_column(world: &World, bytes: &[u8], verdict: &Verdict) -> Result<(), St
 }
 
 fn asked_block(world: &World, bytes: &[u8], verdict: &Verdict) -> Result<(), String> {
-    let Ok((block, _)) = views::parse_signed(&world.rules.forms, bytes) else { return Ok(()) };
+    let Ok((block, signature)) = views::parse_signed(&world.rules.forms, bytes) else { return Ok(()) };
+    let held = rooted::rooted(&block, bytes.len());
+    match rooted::reparse(&world.rules.forms, bytes, &held) {
+        Some((again, signed)) => {
+            let same = again.root == block.root && again.slot == block.slot && again.proposer_index == block.proposer_index && again.parent_root == block.parent_root;
+            let body = again.state_root == block.state_root && again.body.root == block.body.root && again.body.roots == block.body.roots && again.body.payload_roots == block.body.payload_roots;
+            if !same || !body || again.body.parts != block.body.parts || again.body.bytes != block.body.bytes || signed != signature {
+                return Err("a block read with its roots at hand differs from the block read anew".into());
+            }
+        }
+        None => return Err("a block is not read with its own roots".into()),
+    }
+    let mut bent = bytes.to_vec();
+    bent[108] ^= 1;
+    let other = rooted::Rooted { root: [7; 32], ..held.clone() };
+    if rooted::reparse(&world.rules.forms, &bent, &held).is_some() || rooted::reparse(&world.rules.forms, &bytes[..bytes.len() - 1], &held).is_some() || rooted::reparse(&world.rules.forms, bytes, &other).is_some() {
+        return Err("a block is read with roots that are not its own".into());
+    }
     let view = View { rules: &world.rules, seen: &world.seen, chain: &world.chain, known: &world.known, now_ms: 0 };
     if !matches!(asked::judged_block(&view, bytes, &[0x5a; 32]), asked::Asked::Wrong) {
         return Err("asked block under another root is not called wrong".into());

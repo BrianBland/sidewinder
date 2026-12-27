@@ -39,10 +39,23 @@ pub trait Library: Send + Sync {
     fn is_final(&self, slot: u64) -> bool;
 }
 
+pub struct Shelf {
+    pub store: Option<Arc<BlobStore>>,
+    pub library: Box<dyn Library>,
+}
+
+impl Shelf {
+    pub fn blobs(&self, slot: u64, wanted: &[Hash]) -> Answer {
+        match self.store.as_ref().map_or(Kept::Nothing, |store| store.find(slot, wanted)) {
+            Kept::Whole(blobs) => Answer::Blobs(blobs),
+            _ => self.library.fetch(slot, wanted),
+        }
+    }
+}
+
 struct Shared {
     constants: Constants,
-    store: Option<Arc<BlobStore>>,
-    library: Box<dyn Library>,
+    shelf: Shelf,
     stopping: AtomicBool,
     open: AtomicUsize,
 }
@@ -111,12 +124,7 @@ impl Shared {
     fn blobs(&self, slot: &[u8], query: &[u8], raw: bool) -> Reply {
         let Some(slot) = number(slot) else { return refusal(400, "Invalid block ID: only slots are known here") };
         let Some(wanted) = wanted_in(query) else { return refusal(400, "Invalid versioned_hashes") };
-        let stored = self.store.as_ref().map_or(Kept::Nothing, |store| store.find(slot, &wanted));
-        let answer = match stored {
-            Kept::Whole(blobs) => Answer::Blobs(blobs),
-            _ => self.library.fetch(slot, &wanted),
-        };
-        match answer {
+        match self.shelf.blobs(slot, &wanted) {
             Answer::Blobs(blobs) if raw => Reply { status: 200, kind: BYTES, body: blobs.concat() },
             Answer::Blobs(blobs) => {
                 let mut out = Writer::with_capacity(blobs.iter().map(|blob| blob.len() * 2 + 8).sum::<usize>() + 128);
@@ -124,7 +132,7 @@ impl Shared {
                 out.key(b"execution_optimistic");
                 out.boolean(false);
                 out.key(b"finalized");
-                out.boolean(self.library.is_final(slot));
+                out.boolean(self.shelf.library.is_final(slot));
                 out.key(b"data");
                 out.begin_array();
                 for blob in blobs.iter() {
@@ -218,10 +226,10 @@ impl Shared {
 }
 
 impl Beacon {
-    pub fn start(ip: [u8; 4], port: u16, constants: Constants, store: Option<Arc<BlobStore>>, library: Box<dyn Library>) -> Result<Beacon, String> {
+    pub fn start(ip: [u8; 4], port: u16, constants: Constants, shelf: Shelf) -> Result<Beacon, String> {
         let listener = TcpListener::bind(SocketAddr::from((ip, port))).map_err(|error| format!("--beacon-listen {}: {}", port, error))?;
         let address = listener.local_addr().map_err(|error| format!("--beacon-listen {}", error))?;
-        let shared = Arc::new(Shared { constants, store, library, stopping: AtomicBool::new(false), open: AtomicUsize::new(0) });
+        let shared = Arc::new(Shared { constants, shelf, stopping: AtomicBool::new(false), open: AtomicUsize::new(0) });
         let inside = Arc::clone(&shared);
         let door = std::thread::Builder::new()
             .name(String::from("beacon-door"))
@@ -317,7 +325,7 @@ mod tests {
         let (a, b, c) = (blob(1), blob(2), blob(3));
         store.keep(200, &[1; 32], &[a.0, b.0], &[a.clone(), b.clone()]).unwrap();
         store.keep(260, &[2; 32], &[a.0, b.0], &[a.clone()]).unwrap();
-        let mut beacon = Beacon::start([127, 0, 0, 1], 0, constants(), Some(store), Box::new(BlobFetch { there: c.clone() })).unwrap();
+        let mut beacon = Beacon::start([127, 0, 0, 1], 0, constants(), Shelf { store: Some(store), library: Box::new(BlobFetch { there: c.clone() }) }).unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", beacon.port())).unwrap();
         let json = "application/json";
         let genesis = ask(&mut stream, "/eth/v1/beacon/genesis", json).1;

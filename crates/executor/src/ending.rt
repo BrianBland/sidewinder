@@ -69,6 +69,7 @@ pub(crate) fn conclude<D: Database>(
         ran.gas_left ≤ tx.now.gas_limit
           → result.0 ≡ specs.settle_gas_spec tx.now.gas_limit ran.gas_left (specs.above_zero ran.refund) paid.intrinsic.floor
     }
+    ensures capped { paid.intrinsic.floor ≤ tx.now.gas_limit → result.0 ≤ tx.now.gas_limit }
     ensures logs { (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → result.1 ≡ cond ran.success journal.old.world.logs [] }
     ensures settled {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → ran.gas_left ≤ tx.now.gas_limit → paid.intrinsic.floor ≤ tx.now.gas_limit
@@ -166,7 +167,7 @@ pub(crate) fn fail_deposit<D: Database>(journal: &mut Journal<D>, start: Checkpo
         (it : specs.Behind) (acts : specs.Acts) (before : specs.World) → D-Database.state journal.old.db ≡ Some it → specs.Fit before
           → specs.Possible it.now acts before → journal.old.world ≡ specs.run acts before
           → start.undo_len ≡ length before.undo → start.logs_len ≡ length before.logs
-          → specs.OnlyMinted it.now sender.now (specs.value mint) (nonce + 1) before journal.new.world
+          → specs.OnlyMinted it.now sender.now (specs.value mint) (min (nonce + 1) (2 ^ 64 - 1)) before journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
     ensures fit {
@@ -179,7 +180,7 @@ pub(crate) fn fail_deposit<D: Database>(journal: &mut Journal<D>, start: Checkpo
     let _ = journal.take_logs();
     let account = journal.load_account(sender);
     journal.add_balance(account, mint);
-    journal.set_nonce(account, nonce + 1);
+    journal.set_nonce(account, nonce.saturating_add(1));
     journal.end_tx();
 }
 

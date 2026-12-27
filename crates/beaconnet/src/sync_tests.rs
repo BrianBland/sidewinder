@@ -27,7 +27,7 @@ use crate::rangesync::RangeSync;
 use crate::rangesync::Segment;
 use crate::rangesync::Settings;
 
-const ANCHOR: [u8; 32] = [0xaa; 32];
+pub(crate) const ANCHOR: [u8; 32] = [0xaa; 32];
 const SAMPLED: [u64; 4] = [3, 40, 77, 120];
 
 fn network(gloas: u64) -> Network {
@@ -68,11 +68,11 @@ fn replaced(schema: &Schema, id: TypeId, bytes: &[u8], path: &[usize], value: &[
 }
 
 #[derive(Clone)]
-struct Made {
-    slot: u64,
-    root: [u8; 32],
+pub(crate) struct Made {
+    pub(crate) slot: u64,
+    pub(crate) root: [u8; 32],
     digest: [u8; 4],
-    block: Vec<u8>,
+    pub(crate) block: Vec<u8>,
     envelope: Option<Vec<u8>>,
     sidecars: Vec<(u64, Vec<u8>)>,
 }
@@ -95,7 +95,7 @@ fn chain(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32]) -> Vec<Made
     chain_of(network, slots, tag, onto, &|_| true)
 }
 
-fn chain_of(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32], blobs: &dyn Fn(u64) -> bool) -> Vec<Made> {
+pub(crate) fn chain_of(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32], blobs: &dyn Fn(u64) -> bool) -> Vec<Made> {
     let mut parent = onto;
     let mut made = Vec::new();
     for slot in slots {

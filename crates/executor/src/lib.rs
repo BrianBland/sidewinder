@@ -39,7 +39,7 @@ pub use ethereum::{blob_gas_of, execute_ethereum, most_cost, standing, take_touc
 pub use gas::GasUse;
 pub use deployer::{CREATE2_DEPLOYER_ADDRESS, CREATE2_DEPLOYER_CODE, CREATE2_DEPLOYER_CODE_HASH};
 pub use receipt::{bloom_of, receipts_root, ExecutedReceipt};
-pub use roll::{Prepared, Roll, Senders};
+pub use roll::{Prepared, Roll, RollOf, Senders};
 pub use simulate::{most_call_gas, Estimate, Kept, Simulated, Simulation, Simulator, TRANSFER_GAS};
 pub use folding::{fold_symbols, same_address};
 pub use holding::{account_read_holds, blank, guard_holds, guards_hold, has_code, reads_hold};

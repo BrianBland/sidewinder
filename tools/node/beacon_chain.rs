@@ -730,6 +730,10 @@ impl Runner {
         self.inner.weight_of(node)
     }
 
+    pub fn pending(&self, root: &Root) -> bool {
+        self.inner.chain().is_pending(root)
+    }
+
     pub fn payload_known(&self, root: &Root) -> bool {
         self.inner.chain().store().payload_known(root)
     }

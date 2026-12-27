@@ -1,0 +1,627 @@
+#![dialect(Rust)]
+
+pub const RAX: u8 = 0;
+pub const RCX: u8 = 1;
+pub const RDX: u8 = 2;
+pub const RBX: u8 = 3;
+pub const RSP: u8 = 4;
+pub const RBP: u8 = 5;
+pub const RSI: u8 = 6;
+pub const RDI: u8 = 7;
+pub const R8: u8 = 8;
+pub const R9: u8 = 9;
+pub const R10: u8 = 10;
+pub const R11: u8 = 11;
+pub const R12: u8 = 12;
+pub const R13: u8 = 13;
+pub const R14: u8 = 14;
+pub const R15: u8 = 15;
+
+pub const BELOW: u8 = 0x2;
+pub const ABOVE_EQUAL: u8 = 0x3;
+pub const EQUAL: u8 = 0x4;
+pub const NOT_EQUAL: u8 = 0x5;
+pub const BELOW_EQUAL: u8 = 0x6;
+pub const ABOVE: u8 = 0x7;
+pub const LESS: u8 = 0xc;
+
+pub const ADD: u8 = 0;
+pub const OR: u8 = 1;
+pub const ADC: u8 = 2;
+pub const SBB: u8 = 3;
+pub const AND: u8 = 4;
+pub const SUB: u8 = 5;
+pub const XOR: u8 = 6;
+pub const CMP: u8 = 7;
+
+pub const SHL: u8 = 4;
+pub const SHR: u8 = 5;
+pub const SAR: u8 = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum At {
+    Base { base: u8, disp: i32 },
+    Index { base: u8, index: u8, scale: u8, disp: i32 },
+    Fixed(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Goal {
+    Hot(usize),
+    Cold(usize),
+    Fixed(u64),
+}
+
+pub struct Fixup {
+    pub at: usize,
+    pub goal: Goal,
+}
+
+pub struct Code {
+    buffer: Box<[u8; ROOM + 16]>,
+    end: usize,
+    pub fixups: Vec<Fixup>,
+}
+
+const ROOM: usize = 1 << 18;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spot {
+    pub base: u8,
+    pub disp: i32,
+}
+
+impl At {
+    #[never_panics]
+    fn extra(self) -> u8 {
+        match self {
+            At::Base { base, .. } => base >> 3,
+            At::Index { base, index, .. } => (base >> 3) | ((index >> 3) << 1),
+            At::Fixed(_) => 0,
+        }
+    }
+
+    #[never_panics]
+    pub fn same(self, other: At) -> bool {
+        match (self, other) {
+            (At::Base { base: a, disp: b }, At::Base { base: c, disp: d }) => a == c && b == d,
+            (
+                At::Index { base: a, index: b, scale: c, disp: d },
+                At::Index { base: e, index: f, scale: g, disp: h },
+            ) => a == e && b == f && c == g && d == h,
+            (At::Fixed(a), At::Fixed(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    #[never_panics]
+    pub fn plus(self, bytes: i32) -> At {
+        match self {
+            At::Base { base, disp } => At::Base { base, disp: disp.wrapping_add(bytes) },
+            At::Index { base, index, scale, disp } => At::Index { base, index, scale, disp: disp.wrapping_add(bytes) },
+            At::Fixed(target) => At::Fixed(target.wrapping_add(bytes as i64 as u64)),
+        }
+    }
+}
+
+#[never_panics]
+pub fn small(value: u64) -> bool {
+    (value as i64) >= -0x8000_0000 && (value as i64) <= 0x7fff_ffff
+}
+
+impl Code {
+    pub fn new() -> Code {
+        Code { buffer: crate::boxed::boxed(0), end: 0, fixups: Vec::new() }
+    }
+
+    #[never_panics]
+    pub fn clear(&mut self) {
+        self.end = 0;
+        self.fixups.clear();
+    }
+
+    #[never_panics]
+    pub fn burst(&self) -> bool {
+        self.end > ROOM
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn len(&self) -> usize {
+        self.end
+    }
+
+    #[never_panics]
+    pub fn bytes(&self) -> &[u8] {
+        &self.buffer[..self.end.min(ROOM)]
+    }
+
+    #[never_panics]
+    fn byte(&mut self, value: u8) {
+        self.put(value as u64, 1);
+    }
+
+    #[never_panics]
+    fn word(&mut self, value: u32) {
+        self.put(value as u64, 4);
+    }
+
+    #[never_panics]
+    fn goal(&mut self, goal: Goal) {
+        self.fixups.push(Fixup { at: self.end, goal });
+        self.word(0);
+    }
+
+    #[never_panics]
+    pub fn patch(&mut self, at: usize, value: u32) {
+        if let Some(slot) = at.checked_add(4).and_then(|end| self.buffer.get_mut(at..end)) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn put(&mut self, bits: u64, len: usize) {
+        if let Some(room) = self.buffer[self.end & (ROOM - 1)..].first_chunk_mut::<8>() {
+            *room = bits.to_le_bytes();
+        }
+        self.end = self.end.wrapping_add(len);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn with_spot(&mut self, op: u64, reg: u8, spot: Spot) {
+        let near = (spot.disp as i8 as i32 == spot.disp) as usize;
+        let rex = 0x48 | (reg >> 3) << 2 | spot.base >> 3;
+        let field = (0x80 >> near) | (reg & 7) << 3 | (spot.base & 7);
+        self.put(rex as u64 | op << 8 | (field as u64) << 16 | (spot.disp as u32 as u64) << 24, 7 - 3 * near);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn load_spot(&mut self, to: u8, spot: Spot) {
+        self.with_spot(0x8b, to, spot);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn store_spot(&mut self, spot: Spot, from: u8) {
+        self.with_spot(0x89, from, spot);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn alu_spot(&mut self, op: u8, to: u8, spot: Spot) {
+        self.with_spot(op as u64 * 8 + 3, to, spot);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn set_spot(&mut self, spot: Spot, value: i32) {
+        self.with_spot(0xc7, 0, spot);
+        self.put(value as u32 as u64, 4);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn with_reg(&mut self, wide: u8, op: u64, size: usize, reg: u8, rm: u8)
+        requires { size ≤ 2 }
+    {
+        let rex = 0x40 | wide | ((reg >> 3) << 2) | (rm >> 3);
+        let field = 0xc0 | ((reg & 7) << 3) | (rm & 7);
+        self.put(rex as u64 | op << 8 | (field as u64) << (8 + 8 * size), size + 2);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn with_at(&mut self, wide: u8, op: u64, size: usize, reg: u8, at: At)
+        requires { size ≤ 3 }
+    {
+        let rex = 0x40 | wide | ((reg >> 3) << 2) | at.extra();
+        self.at(rex as u64 | op << 8, size + 1, reg, at);
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn at(&mut self, front: u64, size: usize, reg: u8, at: At)
+        requires { size ≤ 4 }
+    {
+        let field = (reg & 7) << 3;
+        let (base, sib, sib_size, disp) = match at {
+            At::Base { base, disp } => (base, 0x24, ((base & 7) == RSP) as usize, disp),
+            At::Index { base, index, scale, disp } => (base, (scale << 6) | ((index & 7) << 3) | (base & 7), 1, disp),
+            At::Fixed(target) => {
+                self.put(front | (field as u64 | 5) << (8 * size), size + 1);
+                self.goal(Goal::Fixed(target));
+                return;
+            }
+        };
+        let (mode, disp_size) = if disp == 0 && (base & 7) != RBP {
+            (0u8, 0)
+        } else if disp >= -128 && disp <= 127 {
+            (1, 1)
+        } else {
+            (2, 4)
+        };
+        let low = if sib_size == 0 { base & 7 } else { 4 };
+        let head = ((mode << 6) | field | low) as u64 | (sib as u64) << 8;
+        let rest = (head & (0xffff >> (8 - 8 * sib_size))) | (disp as u32 as u64) << (8 + 8 * sib_size);
+        let rest_size = 1 + sib_size + disp_size;
+        if size <= 2 {
+            self.put(front | rest << (8 * size), size + rest_size);
+        } else {
+            self.put(front, size);
+            self.put(rest, rest_size);
+        }
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub fn mov(&mut self, to: u8, from: u8) {
+        if to != from {
+            self.with_reg(8, 0x8b, 1, to, from);
+        }
+    }
+
+    #[never_panics]
+    pub fn mov32(&mut self, to: u8, from: u8) {
+        self.with_reg(0, 0x8b, 1, to, from);
+    }
+
+    #[never_panics]
+    pub fn set(&mut self, to: u8, value: u64) {
+        let low = (to & 7) as u64;
+        if value <= 0xffff_ffff {
+            if to >= 8 {
+                self.put(0x41 | (0xb8 | low) << 8 | value << 16, 6);
+            } else {
+                self.put(0xb8 | low | value << 8, 5);
+            }
+        } else if small(value) {
+            self.put(0x48 | (to >> 3) as u64 | 0xc7 << 8 | (0xc0 | low) << 16 | (value & 0xffff_ffff) << 24, 7);
+        } else {
+            self.put(0x48 | (to >> 3) as u64 | (0xb8 | low) << 8, 2);
+            self.put(value, 8);
+        }
+    }
+
+    #[never_panics]
+    pub fn load(&mut self, to: u8, at: At) {
+        self.with_at(8, 0x8b, 1, to, at);
+    }
+
+    #[never_panics]
+    pub fn load32(&mut self, to: u8, at: At) {
+        self.with_at(0, 0x8b, 1, to, at);
+    }
+
+    #[never_panics]
+    pub fn load8(&mut self, to: u8, at: At) {
+        self.with_at(0, 0xb60f, 2, to, at);
+    }
+
+    #[never_panics]
+    pub fn store(&mut self, at: At, from: u8) {
+        self.with_at(8, 0x89, 1, from, at);
+    }
+
+    #[never_panics]
+    pub fn store32(&mut self, at: At, from: u8) {
+        self.with_at(0, 0x89, 1, from, at);
+    }
+
+    #[never_panics]
+    pub fn store8(&mut self, at: At, from: u8) {
+        self.with_at(0, 0x88, 1, from, at);
+    }
+
+    #[never_panics]
+    pub fn store_set(&mut self, at: At, value: i32) {
+        self.with_at(8, 0xc7, 1, 0, at);
+        self.word(value as u32);
+    }
+
+    #[never_panics]
+    pub fn load_swapped(&mut self, to: u8, at: At) {
+        self.with_at(8, 0xf0380f, 3, to, at);
+    }
+
+    #[never_panics]
+    pub fn load32_swapped(&mut self, to: u8, at: At) {
+        self.with_at(0, 0xf0380f, 3, to, at);
+    }
+
+    #[never_panics]
+    pub fn store_swapped(&mut self, at: At, from: u8) {
+        self.with_at(8, 0xf1380f, 3, from, at);
+    }
+
+    #[never_panics]
+    pub fn lea_to(&mut self, to: u8, goal: Goal) {
+        self.put((0x48 | ((to >> 3) << 2)) as u64 | 0x8d << 8 | ((((to & 7) << 3) | 5) as u64) << 16, 3);
+        self.goal(goal);
+    }
+
+    #[never_panics]
+    pub fn call(&mut self, goal: Goal) {
+        self.fixups.push(Fixup { at: self.end.wrapping_add(1), goal });
+        self.put(0xe8, 5);
+    }
+
+    #[never_panics]
+    pub fn raw(&mut self, value: u64) {
+        self.put(value, 8);
+    }
+
+    #[never_panics]
+    pub fn lea(&mut self, to: u8, at: At) {
+        self.with_at(8, 0x8d, 1, to, at);
+    }
+
+    #[never_panics]
+    pub fn alu(&mut self, op: u8, to: u8, from: u8) {
+        self.with_reg(8, op as u64 * 8 + 3, 1, to, from);
+    }
+
+    #[never_panics]
+    pub fn alu_at(&mut self, op: u8, to: u8, at: At) {
+        self.with_at(8, op as u64 * 8 + 3, 1, to, at);
+    }
+
+    #[never_panics]
+    pub fn alu_set(&mut self, op: u8, to: u8, value: i32) {
+        let front = 0x48 | (to >> 3) as u64 | ((0xc0 | (op << 3) | (to & 7)) as u64) << 16 | (value as u32 as u64) << 24;
+        if value >= -128 && value <= 127 {
+            self.put(front | 0x83 << 8, 4);
+        } else {
+            self.put(front | 0x81 << 8, 7);
+        }
+    }
+
+    #[never_panics]
+    pub fn alu_set_wide(&mut self, op: u8, to: u8, value: u32) -> usize {
+        self.with_reg(8, 0x81, 1, op, to);
+        let at = self.end;
+        self.word(value);
+        at
+    }
+
+    #[never_panics]
+    pub fn alu_at_set(&mut self, op: u8, at: At, value: i32) {
+        if value >= -128 && value <= 127 {
+            self.with_at(8, 0x83, 1, op, at);
+            self.byte(value as u8);
+        } else {
+            self.with_at(8, 0x81, 1, op, at);
+            self.word(value as u32);
+        }
+    }
+
+    #[never_panics]
+    pub fn test(&mut self, left: u8, right: u8) {
+        self.with_reg(8, 0x85, 1, right, left);
+    }
+
+    #[never_panics]
+    pub fn not(&mut self, to: u8) {
+        self.with_reg(8, 0xf7, 1, 2, to);
+    }
+
+    #[never_panics]
+    pub fn div(&mut self, by: u8) {
+        self.with_reg(8, 0xf7, 1, 6, by);
+    }
+
+    #[never_panics]
+    pub fn shift(&mut self, op: u8, to: u8, count: u8) {
+        self.with_reg(8, 0xc1, 1, op, to);
+        self.byte(count);
+    }
+
+    #[never_panics]
+    pub fn swap(&mut self, to: u8) {
+        self.put(0x48 | (to >> 3) as u64 | 0x0f << 8 | ((0xc8 | (to & 7)) as u64) << 16, 3);
+    }
+
+    #[never_panics]
+    pub fn imul(&mut self, to: u8, from: u8) {
+        self.with_reg(8, 0xaf0f, 2, to, from);
+    }
+
+    #[never_panics]
+    pub fn imul_at(&mut self, to: u8, at: At) {
+        self.with_at(8, 0xaf0f, 2, to, at);
+    }
+
+    #[never_panics]
+    fn vex(&mut self, reg: u8, extra: u8, map: u8, wide: bool, second: u8, prefix: u8) {
+        let first = (((reg >> 3) ^ 1) << 7) | ((extra ^ 3) << 5) | map;
+        let last = ((wide as u8) << 7) | (((second ^ 15) & 15) << 3) | prefix;
+        self.put(0xc4 | (first as u64) << 8 | (last as u64) << 16, 3);
+    }
+
+    #[never_panics]
+    fn vex_short(&mut self, reg: u8, extra: u8, second: u8, prefix: u8) {
+        if extra == 0 {
+            let only = (((reg >> 3) ^ 1) << 7) | (((second ^ 15) & 15) << 3) | prefix;
+            self.put(0xc5 | (only as u64) << 8, 2);
+        } else {
+            self.vex(reg, extra, 1, false, second, prefix);
+        }
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    fn pair(&mut self, op: u64, reg: u8, rm: u8) {
+        self.put(op | ((0xc0 | ((reg & 7) << 3) | (rm & 7)) as u64) << 8, 2);
+    }
+
+    #[never_panics]
+    pub fn wide_zero(&mut self, to: u8) {
+        self.vex_short(to, to >> 3, to, 1);
+        self.pair(0xef, to, to);
+    }
+
+    #[never_panics]
+    pub fn wide_from(&mut self, to: u8, from: u8) {
+        self.vex(to, from >> 3, 1, true, 0, 1);
+        self.pair(0x6e, to, from);
+    }
+
+    #[never_panics]
+    pub fn wide_from_at(&mut self, to: u8, at: At) {
+        self.vex_short(to, at.extra(), 0, 2);
+        self.at(0x7e, 1, to, at);
+    }
+
+    #[never_panics]
+    pub fn store_half(&mut self, at: At, from: u8) {
+        self.vex_short(from, at.extra(), 0, 2);
+        self.at(0x7f, 1, from, at);
+    }
+
+    #[never_panics]
+    pub fn store_wide(&mut self, at: At, from: u8) {
+        self.vex_short(from, at.extra(), 0, 6);
+        self.at(0x7f, 1, from, at);
+    }
+
+    #[never_panics]
+    pub fn mulx(&mut self, high: u8, low: u8, by: u8) {
+        self.vex(high, by >> 3, 2, true, low, 3);
+        self.pair(0xf6, high, by);
+    }
+
+    #[never_panics]
+    pub fn shift_left_by(&mut self, to: u8, from: u8, count: u8) {
+        self.vex(to, from >> 3, 2, true, count, 1);
+        self.pair(0xf7, to, from);
+    }
+
+    #[never_panics]
+    pub fn count_ones(&mut self, to: u8, from: u8) {
+        self.byte(0xf3);
+        self.with_reg(8, 0xb80f, 2, to, from);
+    }
+
+    #[never_panics]
+    pub fn test_bit(&mut self, word: u8, index: u8) {
+        self.with_reg(8, 0xa30f, 2, index, word);
+    }
+
+    #[never_panics]
+    pub fn mulx_at(&mut self, high: u8, low: u8, at: At) {
+        self.vex(high, at.extra(), 2, true, low, 3);
+        self.at(0xf6, 1, high, at);
+    }
+
+    #[never_panics]
+    pub fn flag(&mut self, condition: u8, to: u8) {
+        self.with_reg(0, 0x900f | (condition as u64) << 8, 2, 0, to);
+        self.with_reg(0, 0xb60f, 2, to, to);
+    }
+
+    #[never_panics]
+    pub fn low_byte(&mut self, to: u8, from: u8) {
+        self.with_reg(0, 0xb60f, 2, to, from);
+    }
+
+    #[never_panics]
+    pub fn branch(&mut self, condition: u8, goal: Goal) {
+        self.fixups.push(Fixup { at: self.end.wrapping_add(2), goal });
+        self.put(0x800f | (condition as u64) << 8, 6);
+    }
+
+    #[never_panics]
+    pub fn jump(&mut self, goal: Goal) {
+        self.fixups.push(Fixup { at: self.end.wrapping_add(1), goal });
+        self.put(0xe9, 5);
+    }
+
+    #[never_panics]
+    pub fn jump_at(&mut self, at: At) {
+        self.with_at(0, 0xff, 1, 4, at);
+    }
+
+    #[never_panics]
+    pub fn call_at(&mut self, at: At) {
+        self.with_at(0, 0xff, 1, 2, at);
+    }
+
+    #[never_panics]
+    pub fn jump_reg(&mut self, to: u8) {
+        self.with_reg(0, 0xff, 1, 4, to);
+    }
+
+    #[never_panics]
+    pub fn push(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.byte(0x41);
+        }
+        self.byte(0x50 | (reg & 7));
+    }
+
+    #[never_panics]
+    pub fn pop(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.byte(0x41);
+        }
+        self.byte(0x58 | (reg & 7));
+    }
+
+    #[never_panics]
+    pub fn back(&mut self) {
+        self.byte(0xc3);
+    }
+
+    #[never_panics]
+    pub fn aim(&mut self, jump: usize, goal: Goal) {
+        let Some(target) = jump.checked_add(1) else {
+            return;
+        };
+        for fixup in self.fixups.iter_mut() {
+            if fixup.at == target {
+                fixup.goal = goal;
+            }
+        }
+    }
+
+    #[never_panics]
+    pub fn align(&mut self, to: usize) {
+        if to == 0 {
+            return;
+        }
+        while self.end % to != 0 {
+            self.byte(0xcc);
+        }
+    }
+}
+
+#[never_panics]
+pub fn link(hot: &Code, cold: &Code, origin: u64, bytes: &mut Vec<u8>) {
+    let start = bytes.len();
+    let hot_len = hot.end.min(ROOM);
+    let cold_len = cold.end.min(ROOM);
+    let split = hot_len.next_multiple_of(16);
+    bytes.reserve(split + cold_len);
+    bytes.extend_from_slice(hot.bytes());
+    bytes.resize(start.saturating_add(split), 0xcc);
+    bytes.extend_from_slice(cold.bytes());
+    for (fixups, base) in [(&hot.fixups, 0usize), (&cold.fixups, split)] {
+        for fixup in fixups.iter() {
+            let at = base.wrapping_add(fixup.at);
+            let next = origin.wrapping_add(at as u64).wrapping_add(4);
+            let target = match fixup.goal {
+                Goal::Hot(offset) => origin.wrapping_add(offset as u64),
+                Goal::Cold(offset) => origin.wrapping_add(split.wrapping_add(offset) as u64),
+                Goal::Fixed(offset) => offset,
+            };
+            let distance = (target.wrapping_sub(next) as u32).to_le_bytes();
+            if let Some(pos) = start.checked_add(at) {
+                if let Some(slot) = pos.checked_add(4).and_then(|end| bytes.get_mut(pos..end)) {
+                    slot.copy_from_slice(distance.as_slice());
+                }
+            }
+        }
+    }
+}

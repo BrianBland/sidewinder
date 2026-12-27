@@ -540,7 +540,6 @@ impl RangeSync {
             index += 1;
         }
         let mut fresh = batch(old.start, old.count, old.gap, avoid);
-        fresh.gap_checked = old.gap_checked;
         fresh.attempts = old.attempts.saturating_add(1);
         if fresh.attempts > MOST_ATTEMPTS {
             self.stuck = true;
@@ -708,7 +707,7 @@ impl RangeSync {
                 if let Some(front) = self.batches.front_mut() {
                     front.gap_checked = true;
                 }
-                let mut avoid: Vec<u64> = self.first_from(0);
+                let mut avoid: Vec<u64> = Vec::new();
                 let mut index: usize = 0;
                 while index < self.served.len() {
                     let (start, end, conn) = self.served[index];
@@ -1130,6 +1129,9 @@ impl RangeSync {
         if !holds {
             if let Some(peer) = self.peer_index(conn) {
                 self.peers[peer].doubted = true;
+                if self.usable() > 0 {
+                    self.restart(at, &[conn]);
+                }
             }
         }
     }

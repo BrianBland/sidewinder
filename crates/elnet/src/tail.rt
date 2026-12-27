@@ -6,6 +6,7 @@ pub const BODIES_PER_REQUEST: usize = 128;
 pub const RECEIPTS_PER_REQUEST: usize = 128;
 pub const HELD_BYTES: usize = 67_108_864;
 pub const PIECE_BYTES: usize = 67_108_864;
+pub const PIECES_PER_BLOCK: u32 = 128;
 
 const OMMERS: usize = 1;
 const TRANSACTIONS: usize = 4;
@@ -64,6 +65,7 @@ pub struct Stats {
     pub lies: u64,
     pub short: u64,
     pub pieces: u64,
+    pub mixed: u64,
 }
 
 struct Slot {
@@ -76,7 +78,22 @@ struct Slot {
     receipts_asked: bool,
     partial: Vec<u8>,
     partial_count: u64,
+    partial_from: Vec<u64>,
+    partial_pieces: u32,
+    pinned: bool,
+    slow: Vec<u64>,
     given: bool,
+}
+
+impl Slot {
+    fn drop_pieces(&mut self) -> usize {
+        let freed = self.partial.len();
+        self.partial = Vec::new();
+        self.partial_count = 0;
+        self.partial_from = Vec::new();
+        self.partial_pieces = 0;
+        freed
+    }
 }
 
 struct Span {
@@ -105,6 +122,7 @@ struct Peer {
     eth: u64,
     flight: Option<Flight>,
     strikes: u32,
+    apart: bool,
 }
 
 pub struct Tail {
@@ -130,6 +148,35 @@ pub struct Tail {
     drops: Vec<Dropped>,
     fault: Option<Fault>,
     stats: Stats,
+}
+
+fn holds(ids: &[u64], id: u64) -> bool {
+    let mut index: usize = 0;
+    while index < ids.len() {
+        if ids[index] == id {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn shares(left: &[u64], right: &[u64]) -> bool {
+    let mut index: usize = 0;
+    while index < left.len() {
+        if holds(right, left[index]) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn owns_all(from: &[u64], id: u64) -> bool {
+    match from.first() {
+        Some(first) => from.len() == 1 && *first == id,
+        None => false,
+    }
 }
 
 fn field_hash<'a>(item: &Rlp<'a>) -> Result<[u8; 32], Fault> {
@@ -258,7 +305,7 @@ impl Tail {
             asks: Vec::new(),
             drops: Vec::new(),
             fault: None,
-            stats: Stats { headers: 0, bodies: 0, receipts: 0, bytes: 0, requests: 0, timeouts: 0, lies: 0, short: 0, pieces: 0 },
+            stats: Stats { headers: 0, bodies: 0, receipts: 0, bytes: 0, requests: 0, timeouts: 0, lies: 0, short: 0, pieces: 0, mixed: 0 },
         }
     }
 
@@ -402,7 +449,7 @@ impl Tail {
 
     pub fn peer_ready(&mut self, id: u64, eth: u64) {
         if self.peer_index(id).is_none() {
-            self.peers.push(Peer { id: id, eth: eth, flight: None, strikes: 0 });
+            self.peers.push(Peer { id: id, eth: eth, flight: None, strikes: 0, apart: false });
         }
     }
 
@@ -411,6 +458,7 @@ impl Tail {
             Some(index) => {
                 let gone = self.peers.swap_remove(index);
                 self.give_back(gone.flight);
+                self.forget(gone.id);
             }
             None => {}
         }
@@ -525,10 +573,86 @@ impl Tail {
         }
         let gone = self.peers.swap_remove(peer);
         self.give_back(gone.flight);
+        self.forget(gone.id);
         if fault.is_some() {
             self.stats.lies = self.stats.lies.saturating_add(1);
         }
         self.drops.push(Dropped { peer: gone.id, lied: fault.is_some(), fault: fault });
+    }
+
+    fn forget(&mut self, id: u64) {
+        if self.pieces_held == 0 {
+            return;
+        }
+        let mut freed: usize = 0;
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            match self.slots[index].as_mut() {
+                Some(slot) => {
+                    if slot.pinned && owns_all(slot.partial_from.as_slice(), id) {
+                        freed = freed.saturating_add(slot.drop_pieces());
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        self.pieces_held = self.pieces_held.saturating_sub(freed);
+    }
+
+    fn give_way(&mut self, number: u64) {
+        let mut kept: usize = 0;
+        let mut index: usize = 0;
+        while index < self.slots.len() {
+            let here = self.base.saturating_add(index as u64) == number;
+            match self.slots[index].as_mut() {
+                Some(slot) => {
+                    if here {
+                        kept = slot.partial.len();
+                    } else if slot.partial_count > 0 {
+                        let _ = slot.drop_pieces();
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        self.pieces_held = kept;
+    }
+
+    fn set_apart(&mut self, from: &[u64]) {
+        self.stats.mixed = self.stats.mixed.saturating_add(1);
+        let mut here: Vec<u64> = Vec::new();
+        let mut index: usize = 0;
+        while index < self.peers.len() {
+            match self.peers.get_mut(index) {
+                Some(state) => {
+                    if holds(from, state.id) {
+                        state.apart = true;
+                        here.push(state.id);
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        let mut freed: usize = 0;
+        index = 0;
+        while index < self.slots.len() {
+            match self.slots[index].as_mut() {
+                Some(slot) => {
+                    if shares(slot.partial_from.as_slice(), from) {
+                        if slot.partial_from.len() != 1 || !shares(slot.partial_from.as_slice(), here.as_slice()) {
+                            freed = freed.saturating_add(slot.drop_pieces());
+                        }
+                        slot.pinned = true;
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        self.pieces_held = self.pieces_held.saturating_sub(freed);
     }
 
     fn strike(&mut self, peer: usize) {
@@ -589,8 +713,8 @@ impl Tail {
     }
 
     fn ask(&mut self, peer: usize, now: u64) {
-        let eth = match self.peers.get(peer) {
-            Some(state) => state.eth,
+        let (eth, id, apart) = match self.peers.get(peer) {
+            Some(state) => (state.eth, state.id, state.apart),
             None => return,
         };
         let pending = match self.span.as_ref() {
@@ -642,12 +766,13 @@ impl Tail {
             self.launch(peer, now, wire::GET_BLOCK_BODIES, payload, id, Kind::Bodies(numbers));
             return;
         }
+        let several = self.peers.len();
         let mut first: u64 = 0;
         index = 0;
         while eth >= wire::ETH70 && index < self.slots.len() && numbers.len() == 0 {
             match self.slots[index].as_mut() {
                 Some(slot) => {
-                    if !slot.given && slot.receipts.is_none() && !slot.receipts_asked && slot.partial_count > 0 {
+                    if !slot.given && slot.receipts.is_none() && !slot.receipts_asked && slot.partial_count > 0 && (owns_all(slot.partial_from.as_slice(), id) || (!slot.pinned && !apart)) {
                         slot.receipts_asked = true;
                         numbers.push(self.base.saturating_add(index as u64));
                         hashes.push(slot.hash);
@@ -662,10 +787,10 @@ impl Tail {
         while index < self.slots.len() && numbers.len() < self.receipts_at_once {
             match self.slots[index].as_mut() {
                 Some(slot) => {
-                    if !slot.given && slot.receipts.is_none() && !slot.receipts_asked && (slot.partial_count == 0 || eth < wire::ETH70) {
-                        self.pieces_held = self.pieces_held.saturating_sub(slot.partial.len());
-                        slot.partial = Vec::new();
-                        slot.partial_count = 0;
+                    let shunned = slot.slow.len() < several && holds(slot.slow.as_slice(), id);
+                    if !slot.given && slot.receipts.is_none() && !slot.receipts_asked && !shunned && (slot.partial_count == 0 || (!slot.pinned && (eth < wire::ETH70 || apart))) {
+                        let freed = slot.drop_pieces();
+                        self.pieces_held = self.pieces_held.saturating_sub(freed);
                         slot.receipts_asked = true;
                         numbers.push(self.base.saturating_add(index as u64));
                         hashes.push(slot.hash);
@@ -749,6 +874,7 @@ impl Tail {
         }
         self.stats.bytes = self.stats.bytes.saturating_add(data.len() as u64);
         let version = self.peers[index].eth;
+        let apart = self.peers[index].apart;
         let flight = match self.flight_of(index) {
             Some(flight) => flight,
             None => return,
@@ -756,7 +882,7 @@ impl Tail {
         let outcome = match &flight.kind {
             Kind::Headers(cursor) => self.headers(cursor, response.blocks),
             Kind::Bodies(numbers) => self.bodies(numbers.as_slice(), response.blocks),
-            Kind::Receipts(numbers, first) => self.receipts(numbers.as_slice(), *first, response.blocks, response.last_incomplete, version),
+            Kind::Receipts(numbers, first) => self.receipts(numbers.as_slice(), *first, response.blocks, response.last_incomplete, version, peer, apart),
         };
         match self.peers.get_mut(index) {
             Some(state) => state.flight = Some(flight),
@@ -816,7 +942,7 @@ impl Tail {
                 None => None,
             };
             match place {
-                Some(place) => *place = Some(Slot { hash: header.hash, roots: roots, header: raw.to_vec(), body: None, receipts: None, body_asked: false, receipts_asked: false, partial: Vec::new(), partial_count: 0, given: false }),
+                Some(place) => *place = Some(Slot { hash: header.hash, roots: roots, header: raw.to_vec(), body: None, receipts: None, body_asked: false, receipts_asked: false, partial: Vec::new(), partial_count: 0, partial_from: Vec::new(), partial_pieces: 0, pinned: false, slow: Vec::new(), given: false }),
                 None => {
                     self.span = None;
                     self.fault = Some(Fault::Lost);
@@ -913,7 +1039,7 @@ impl Tail {
         Ok(taken)
     }
 
-    fn receipts<'a>(&mut self, numbers: &[u64], first: u64, mut items: wire::ItemCursor<'a>, last_incomplete: bool, version: u64) -> Result<usize, Fault> {
+    fn receipts<'a>(&mut self, numbers: &[u64], first: u64, mut items: wire::ItemCursor<'a>, last_incomplete: bool, version: u64, sender: u64, apart: bool) -> Result<usize, Fault> {
         let total = match items.count() {
             Ok(total) => total,
             Err(_) => return Err(Fault::Malformed),
@@ -951,24 +1077,63 @@ impl Tail {
                 };
                 let piece = item.payload();
                 let most = self.most_pieces;
-                let others = self.pieces_held;
+                let held = self.pieces_held;
+                let (own, alone) = match self.slot_mut(number) {
+                    Some(slot) => {
+                        if slot.partial_count != first || slot.receipts.is_some() || slot.given {
+                            return Ok(taken.saturating_add(1));
+                        }
+                        let alone = slot.partial_from.len() == 0 || owns_all(slot.partial_from.as_slice(), sender);
+                        if !alone && (slot.pinned || apart) {
+                            return Ok(taken.saturating_add(1));
+                        }
+                        (slot.partial.len(), alone)
+                    }
+                    None => return Ok(taken.saturating_add(1)),
+                };
+                let mut others = held.saturating_sub(own);
+                let size = own.saturating_add(piece.len());
+                if size <= most && others.saturating_add(size) > most {
+                    self.give_way(number);
+                    others = 0;
+                }
                 let slot = match self.slot_mut(number) {
                     Some(slot) => slot,
                     None => return Ok(taken.saturating_add(1)),
                 };
-                if slot.partial_count != first || slot.receipts.is_some() || slot.given {
+                if !holds(slot.partial_from.as_slice(), sender) {
+                    slot.partial_from.push(sender);
+                }
+                if size > most {
+                    let from = core::mem::replace(&mut slot.partial_from, Vec::new());
+                    let _ = slot.drop_pieces();
+                    slot.pinned = slot.pinned || !alone;
+                    self.pieces_held = others;
+                    if alone {
+                        return Err(Fault::Receipts);
+                    }
+                    self.set_apart(from.as_slice());
                     return Ok(taken.saturating_add(1));
                 }
-                let others = others.saturating_sub(slot.partial.len());
-                if others.saturating_add(slot.partial.len()).saturating_add(piece.len()) > most {
-                    slot.partial = Vec::new();
-                    slot.partial_count = 0;
+                if open && slot.partial_pieces >= PIECES_PER_BLOCK {
+                    let _ = slot.drop_pieces();
+                    if !alone {
+                        slot.pinned = true;
+                        self.pieces_held = others;
+                        return Ok(taken.saturating_add(1));
+                    }
+                    if !holds(slot.slow.as_slice(), sender) {
+                        slot.slow.push(sender);
+                    }
                     self.pieces_held = others;
-                    return Err(Fault::Receipts);
+                    self.stats.timeouts = self.stats.timeouts.saturating_add(1);
+                    return Ok(0);
                 }
+                slot.pinned = slot.pinned || apart;
                 slot.partial.extend_from_slice(piece);
                 slot.partial_count = slot.partial_count.saturating_add(added);
                 if open {
+                    slot.partial_pieces = slot.partial_pieces.saturating_add(1);
                     let kept = others.saturating_add(slot.partial.len());
                     self.pieces_held = kept;
                     if added == 0 {
@@ -980,8 +1145,8 @@ impl Tail {
                 let mut whole: Vec<u8> = Vec::with_capacity(slot.partial.len().saturating_add(9));
                 rlp::encode_list_header(&mut whole, slot.partial.len());
                 whole.extend_from_slice(slot.partial.as_slice());
-                slot.partial = Vec::new();
-                slot.partial_count = 0;
+                let from = core::mem::replace(&mut slot.partial_from, Vec::new());
+                let _ = slot.drop_pieces();
                 let checked = match rlp::decode_exact(whole.as_slice()) {
                     Ok(block) => check_receipts(&slot.roots, &block, version),
                     Err(_) => Err(Fault::Malformed),
@@ -995,11 +1160,20 @@ impl Tail {
                         }
                         None
                     }
-                    Err(fault) => Some(fault),
+                    Err(fault) => {
+                        slot.pinned = slot.pinned || !alone;
+                        Some(fault)
+                    }
                 };
                 self.pieces_held = others;
                 match fault {
-                    Some(fault) => return Err(fault),
+                    Some(fault) => {
+                        if alone {
+                            return Err(fault);
+                        }
+                        self.set_apart(from.as_slice());
+                        return Ok(taken.saturating_add(1));
+                    }
                     None => {}
                 }
                 self.held = self.held.saturating_add(more);
@@ -1016,6 +1190,7 @@ impl Tail {
                 let number = numbers[at];
                 at += 1;
                 let mut more: usize = 0;
+                let mut freed: usize = 0;
                 let slot = match self.slot_mut(number) {
                     Some(slot) => slot,
                     None => continue,
@@ -1025,12 +1200,14 @@ impl Tail {
                         if slot.receipts.is_none() && !slot.given {
                             more = compact.len();
                             slot.receipts = Some(compact);
+                            freed = slot.drop_pieces();
                         }
                         matched = true;
                     }
                     Err(Fault::Malformed) => return Err(Fault::Malformed),
                     Err(_) => {}
                 }
+                self.pieces_held = self.pieces_held.saturating_sub(freed);
                 self.held = self.held.saturating_add(more);
                 if more > 0 {
                     self.stats.receipts = self.stats.receipts.saturating_add(1);

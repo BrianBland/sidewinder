@@ -1,5 +1,6 @@
 mod arith;
 mod asm;
+mod boxed;
 pub mod frame;
 mod loops;
 mod pool;

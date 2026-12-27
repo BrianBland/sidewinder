@@ -110,7 +110,7 @@ enum Manner {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Serve {
+pub(crate) enum Serve {
     Whole,
     Parts(usize),
     Unavailable,
@@ -150,22 +150,22 @@ impl Fake {
     }
 }
 
-struct World {
-    network: Network,
-    nets: Vec<BeaconNet>,
+pub(crate) struct World {
+    pub(crate) network: Network,
+    pub(crate) nets: Vec<BeaconNet>,
     links: Vec<Link>,
     fakes: Vec<Fake>,
     manners: Vec<Manner>,
-    now: Now,
-    step_ms: u64,
-    outs: Vec<Vec<Out>>,
-    notes: Vec<Vec<Note>>,
-    verdicts: Vec<Option<Validation>>,
-    serve: Vec<Serve>,
+    pub(crate) now: Now,
+    pub(crate) step_ms: u64,
+    pub(crate) outs: Vec<Vec<Out>>,
+    pub(crate) notes: Vec<Vec<Note>>,
+    pub(crate) verdicts: Vec<Option<Validation>>,
+    pub(crate) serve: Vec<Serve>,
     parts: Vec<Vec<(u64, Vec<Vec<u8>>)>>,
     given: usize,
     asked: u64,
-    stores: Vec<Vec<(u64, Vec<u8>)>>,
+    pub(crate) stores: Vec<Vec<(u64, Vec<u8>)>>,
     deaf: Vec<bool>,
 }
 
@@ -201,7 +201,7 @@ fn plains(asked: &Asked, store: &[(u64, Vec<u8>)]) -> Vec<Vec<u8>> {
 const SLOT: u64 = 6;
 
 impl World {
-    fn new(custody: &[u64], edges: &[(usize, usize)], gloas: u64, bounds: Bounds) -> World {
+    pub(crate) fn new(custody: &[u64], edges: &[(usize, usize)], gloas: u64, bounds: Bounds) -> World {
         World::with_targets(custody, &vec![8; custody.len()], edges, gloas, bounds)
     }
 
@@ -266,7 +266,7 @@ impl World {
         self.network.digest_at(self.network.epoch_of(self.network.slot_at(self.now.wall_ms)))
     }
 
-    fn conn(&self, from: usize, to: usize) -> u64 {
+    pub(crate) fn conn(&self, from: usize, to: usize) -> u64 {
         for link in self.links.iter() {
             if link.a == from && link.b == to {
                 return link.conn_a;
@@ -456,7 +456,7 @@ impl World {
         self.asked
     }
 
-    fn turn(&mut self) {
+    pub(crate) fn turn(&mut self) {
         self.now.mono_ms += self.step_ms;
         self.now.wall_ms += self.step_ms;
         for net in self.nets.iter_mut() {

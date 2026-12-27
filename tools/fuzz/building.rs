@@ -186,13 +186,13 @@ pub fn block_building(input: &[u8]) -> u64 {
 }
 
 pub fn pool_model(input: &[u8]) -> u64 {
-    match txpool::model::replay(input) {
+    match poolmodel::replay(input) {
         Ok(steps) => steps,
         Err(error) => panic!("{error}"),
     }
 }
 
 pub fn pool_model_seeds() -> Vec<Vec<u8>> {
-    let mut dice = txpool::model::Dice::seeded(7);
+    let mut dice = poolmodel::Dice::seeded(7);
     [64usize, 512, 2048, 4096].into_iter().map(|length| (0..length).map(|_| dice.below(256) as u8).collect()).collect()
 }

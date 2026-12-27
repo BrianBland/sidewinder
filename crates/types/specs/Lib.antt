@@ -33,7 +33,7 @@ pub record View : Type 0 where
 abbrev pub rest : View → List ℕ
 rest view = drop view.at (take view.end view.input)
 
--- The bytes that a span names, and that it lies inside them.
+-- In an unformed transaction a span outside raw reads as empty, its cursor yields nothing and a missing storage key reads as zero.
 abbrev pub part : List ℕ → reader-Span → List ℕ
 part input span = drop span.offset (take (span.offset + span.len) input)
 

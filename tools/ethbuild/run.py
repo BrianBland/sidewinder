@@ -20,7 +20,7 @@ spec = importlib.util.spec_from_file_location("eest_run", os.path.join(os.path.d
 eest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(eest)
 
-USES = ("chainspec", "ethbuilder", "ethereum", "ethsim", "evm", "json", "keyed", "payload", "sched", "txpool", "types", "u256")
+USES = ("chainspec", "ethbuilder", "ethmaker", "ethereum", "ethsim", "evm", "json", "keyed", "payload", "poolservice", "sched", "txpool", "types", "u256")
 
 
 def main():

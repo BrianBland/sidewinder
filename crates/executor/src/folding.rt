@@ -16,6 +16,19 @@ use crate::speculative::SlotGuard;
 use crate::speculative::SlotWrite;
 
 ghost { from std.List use map };
+ghost { from native.List use get_elem? };
+
+#[total]
+fn slot_value(slots: &[evm::Slot], index: usize) -> (u32, U256)
+    ensures tag { result.0 ≡ specs.tag_in (get_elem? slots.now index) }
+    ensures present { result.1 ≡ specs.present_in (get_elem? slots.now index) }
+{
+    if index < slots.len() {
+        let slot = &slots[index];
+        return (slot.tag, slot.present);
+    }
+    (0, U256([0, 0, 0, 0]))
+}
 
 #[total]
 #[inline(always)]
@@ -34,6 +47,7 @@ fn same_word(left: &U256, right: &U256) -> bool
 }
 
 #[inline]
+#[never_panics]
 fn forget(reads: &mut Vec<StorageRead>, address: &Address, key: &U256)
     ensures { reads.new ≡ specs.but (specs.reads_it address.now key.now.field-0) reads.old }
 {
@@ -45,6 +59,7 @@ fn forget(reads: &mut Vec<StorageRead>, address: &Address, key: &U256)
 }
 
 #[inline]
+#[never_panics]
 fn guard_all(guards: &mut Vec<SlotGuard>, predicates: &[Predicate], symbol: &Symbol, id: u32)
     ensures { guards.new ≡ guards.old ++ specs.guards_of predicates.now id symbol.now.address symbol.now.key }
 {
@@ -59,6 +74,7 @@ fn guard_all(guards: &mut Vec<SlotGuard>, predicates: &[Predicate], symbol: &Sym
 }
 
 #[inline]
+#[never_panics]
 fn unwrite(writes: &mut Vec<AccountWrite>, address: &Address, key: &U256)
     ensures { writes.new ≡ map (specs.unwritten address.now key.now.field-0) writes.old }
 {
@@ -77,6 +93,7 @@ fn unwrite(writes: &mut Vec<AccountWrite>, address: &Address, key: &U256)
 }
 
 #[inline]
+#[never_panics]
 fn drop_idle(writes: &mut Vec<AccountWrite>)
     ensures { writes.new ≡ specs.but specs.is_idle writes.old }
 {
@@ -110,10 +127,10 @@ pub fn fold_symbols<D: Database>(
         if !symbol.pinned && !account.storage_cleared {
             forget(&mut reads.storage, &symbol.address, &symbol.key);
             guard_all(&mut guards, journal.predicates(), symbol, id);
-            let slot = &account.slots[symbol.slot];
-            if slot.tag == id {
+            let (tag, present) = slot_value(account.slots.as_slice(), symbol.slot);
+            if tag == id {
                 unwrite(writes, &symbol.address, &symbol.key);
-                let delta = slot.present.sub(symbol.value);
+                let delta = present.sub(symbol.value);
                 if !delta.is_zero() {
                     deltas.push(SlotDelta { address: symbol.address, key: symbol.key, delta });
                 }

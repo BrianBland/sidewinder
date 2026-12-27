@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.jit.crate.given use arith-impl-Pool-equal-given, arith-impl-Pool-less-given, arith-impl-Pool-shift_left-given
+from RattleGenerated.Prelude use ⊤, ◌<◌, ◌≤◌
+
+abbrev pub arith-impl-Pool-less {𝓁} : arith-impl-Pool-less-given {𝓁, _}
+arith-impl-Pool-less = record {
+  loop-index = λ now. now.index < now.top;
+  loop-top = λ now. (now.index < now.top) × (now.top ≤ 4);
+  loop-index-else-add-top = λ now. ⊤;
+}
+
+abbrev pub arith-impl-Pool-equal {𝓁} : arith-impl-Pool-equal-given {𝓁, _}
+arith-impl-Pool-equal = record {
+  loop-index = λ now. (now.index ≤ 4) × (now.count ≤ now.index);
+  loop-index-2 = λ now. ⊤;
+}
+
+abbrev pub arith-impl-Pool-shift_left {𝓁} : arith-impl-Pool-shift_left-given {𝓁, _}
+arith-impl-Pool-shift_left = record {
+  loop-index = λ now. now.index ≤ 4;
+}

@@ -42,6 +42,7 @@ pub(crate) fn settle_gas(gas_limit: u64, gas_left: u64, refund_counter: i64, flo
         gas_left ≤ gas_limit → result ≡ specs.settle_gas_spec gas_limit gas_left (specs.above_zero refund_counter) floor
     }
     ensures bounds { gas_left ≤ gas_limit → floor ≤ gas_limit → (floor ≤ result) × (result ≤ gas_limit) }
+    ensures capped { floor ≤ gas_limit → result ≤ gas_limit }
 {
     let positive_refund = if refund_counter > 0 { refund_counter as u64 } else { 0 };
     crate::fees::settle_gas_nat(gas_limit, gas_left, positive_refund, floor)
@@ -103,6 +104,7 @@ fn operator_cost(info: &L1BlockInfo, raw: &[u8], fork: Fork, gas_limit: u64) -> 
 
 #[inline]
 fn find_sender<D: Database>(journal: &mut Journal<D>, sender: &Address, tx_nonce: u64) -> Result<usize, TxError>
+    ensures room { (account : _) → result ≡ Ok account → tx_nonce + 1 < 2 ^ 64 }
     ensures same {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
           → specs.Same it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
@@ -169,6 +171,7 @@ pub(crate) fn admit<D: Database>(
     input: &[u8],
     sender: &Address,
 ) -> Result<Admitted, TxError>
+    ensures fits { (a : _) → result ≡ Ok a → (tx.now.gas_limit ≤ limits.gas) × (a.intrinsic.standard ≤ tx.now.gas_limit) × (a.intrinsic.floor ≤ tx.now.gas_limit) × (a.da_footprint ≤ limits.footprint) }
     ensures refused {
         (it : specs.Behind) (e : _) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
           → result ≡ Err e → specs.Same it.now journal.old.world journal.new.world

@@ -453,6 +453,13 @@ fn block_speed(path: Option<&str>) -> Result<(), String> {
         }
     }) / 200.0;
     println!("  of which reading the block and its hash tree root: {:.1} us", read * 1e6);
+    let held = gossiprules::rooted::rooted(&parsed, bytes.len());
+    let again = fastest(7, || {
+        for _ in 0..200 {
+            std::hint::black_box(gossiprules::rooted::reparse(&forms, std::hint::black_box(&bytes), &held).is_some());
+        }
+    }) / 200.0;
+    println!("  the same block read for import with the roots gossip made: {:.2} us", again * 1e6);
     let blocks: Vec<[u8; 64]> = (0..4096u32).map(|at| [at as u8; 64]).collect();
     let one = fastest(7, || {
         for block in &blocks {

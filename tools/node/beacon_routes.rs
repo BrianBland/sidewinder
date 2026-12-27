@@ -1,10 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use beaconapi::{BlockPart, Place, Route};
 use beaconchain::Root;
 use beaconjson::text::{decimal, put_quoted_decimal, put_quoted_hex};
 use beaconstore::Kind;
 
+use crate::beacon_api::Shelf;
 use crate::beacon_chain::unix_ms;
 use crate::beacon_door::{wants_bytes, Ask, Body, Client, Desk, Reply, BYTES, JSON};
 use crate::beacon_replay::Replays;
@@ -18,6 +19,7 @@ pub const VERSION: &str = "0.0.0";
 pub struct Api {
     pub hub: Arc<Hub>,
     pub replays: Replays,
+    pub shelf: Arc<OnceLock<Shelf>>,
     readers: Mutex<Vec<Readers>>,
 }
 
@@ -153,8 +155,8 @@ pub fn only_get(ask: &Ask) -> Result<(), Reply> {
 }
 
 impl Api {
-    pub fn new(hub: Arc<Hub>) -> Api {
-        Api { hub, replays: Replays::default(), readers: Mutex::new(Vec::new()) }
+    pub fn new(hub: Arc<Hub>, shelf: Arc<OnceLock<Shelf>>) -> Api {
+        Api { hub, replays: Replays::default(), shelf, readers: Mutex::new(Vec::new()) }
     }
 
     pub fn reading<T>(&self, work: impl FnOnce(&mut Readers) -> T) -> T {

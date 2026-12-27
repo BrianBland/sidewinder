@@ -425,7 +425,8 @@ fn run_block(block: &mut BlockCase, codes: &Rc<HashMap<B256, Rc<Bytecode>>>, emp
             None => return verdict,
         };
         let inner = native::BaseNatives::for_chain(config, block.timestamp);
-        let natives = BenchNatives { inner, warm: native::NativeHost::warm_addresses(&inner) };
+        let warm = native::NativeHost::warm_addresses(&inner);
+        let natives = BenchNatives { inner, warm };
         let l1_info = if raws.len() == 0 {
             None
         } else {

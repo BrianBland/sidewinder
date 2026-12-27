@@ -10,6 +10,8 @@ use crate::claim::Look;
 use crate::claim::claimed;
 use crate::claim::Mark;
 use crate::claim::SignatureSet;
+use crate::rooted::Rooted;
+use crate::rooted::rooted;
 use crate::roots;
 use crate::rules::DOMAIN_BEACON_PROPOSER;
 use crate::verdict::Awaited;
@@ -26,10 +28,11 @@ const PROPOSER: &str = "block proposer_index does not match expected proposer";
 pub struct Looked {
     pub look: Look,
     pub root: Option<[u8; 32]>,
+    pub rooted: Option<Rooted>,
 }
 
 fn done(verdict: Verdict) -> Looked {
-    Looked { look: Look::Done(verdict), root: None }
+    Looked { look: Look::Done(verdict), root: None, rooted: None }
 }
 
 pub fn look_block<C: Chain>(view: &View<C>, bytes: &[u8]) -> Looked
@@ -94,6 +97,7 @@ pub fn look_block<C: Chain>(view: &View<C>, bytes: &[u8]) -> Looked
     Looked {
         look: claimed(Claim { sets: sets, cells: None, after_signatures: after, after_cells: Verdict::Accept, mark: Mark::Block { slot: slot, proposer: block.proposer_index } }),
         root: Some(block.root),
+        rooted: Some(rooted(&block, bytes.len())),
     }
 }
 

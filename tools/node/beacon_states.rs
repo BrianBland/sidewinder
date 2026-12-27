@@ -17,7 +17,7 @@ use gossiprules::epochs::NO_VALIDATOR;
 
 use crate::beacon_chain::Disk;
 use crate::beacon_door::{wants_bytes, Ask, Body, Client, Reply, BYTES};
-use crate::beacon_replay::Built;
+use crate::beacon_replay::{Built, Seats};
 use crate::beacon_routes::{begin, flag, hex, key, number, pairs, refusal, root_of, shown, versioned, whole, Api};
 use crate::beacon_view::{Hub, Job, Picture, Shapes, Step};
 
@@ -279,8 +279,11 @@ impl Kept {
         }
     }
 
-    pub fn all(&self) -> Option<Vec<u8>> {
-        self.bytes(0, self.length)
+    pub fn with<T>(&self, work: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        match &self.held {
+            Stored::File(_) => Some(work(&self.bytes(0, self.length)?)),
+            Stored::Built(built) => Some(work(&built.bytes)),
+        }
     }
 
     fn bytes(&self, at: u64, wanted: u64) -> Option<Vec<u8>> {
@@ -859,24 +862,27 @@ impl Api {
         Ok(found)
     }
 
-    fn head_only(&self, picture: &Picture, at: &StateAt) -> Result<(), Reply> {
+    fn seats(&self, picture: &Picture, at: &StateAt, client: &Client) -> Result<Arc<Seats>, Reply> {
         let per_epoch = self.hub.network.preset.slots_per_epoch;
-        match at.source {
-            Source::Live(_) if picture.epochs.epoch == picture.head.slot / per_epoch => Ok(()),
+        match &at.source {
+            Source::Live(_) if picture.epochs.epoch == picture.head.slot / per_epoch => {
+                let epochs = &picture.epochs;
+                Ok(Arc::new(Seats { slot: at.slot, root: picture.head.node.root, committees: epochs.committees.clone(), sync_current: Arc::clone(&epochs.sync_current), sync_next: Arc::clone(&epochs.sync_next) }))
+            }
             Source::Live(_) => Err(refusal(503, "the committees of the head's epoch are not ready")),
-            Source::Kept(_) => Err(refusal(404, &format!("beacon state at slot {}: committees are kept for the state of the head only", at.slot))),
+            Source::Kept(kept) => self.seated(kept, client),
         }
     }
 
-    fn committees(&self, ask: &Ask, picture: &Picture, at: &StateAt) -> Result<Reply, Reply> {
-        self.head_only(picture, at)?;
+    fn committees(&self, ask: &Ask, picture: &Picture, at: &StateAt, client: &Client) -> Result<Reply, Reply> {
+        let seats = self.seats(picture, at, client)?;
         let per_epoch = self.hub.network.preset.slots_per_epoch;
         let (epoch, index, slot) = (Api::wanted_number(ask, b"epoch")?, Api::wanted_number(ask, b"index")?, Api::wanted_number(ask, b"slot")?);
         let now = at.slot / per_epoch;
         let epoch = epoch.unwrap_or(now);
-        let Some(held) = picture.epochs.committees.iter().find(|held| held.epoch == epoch) else {
+        let Some(held) = seats.committees.iter().find(|held| held.epoch == epoch) else {
             if epoch < now {
-                return Err(refusal(404, &format!("committees of epoch {epoch}: this node keeps those of the previous, the current and the next epoch of the head")));
+                return Err(refusal(404, &format!("committees of epoch {epoch}: this node keeps those of the previous, the current and the next epoch of a state")));
             }
             return Err(refusal(400, &format!("epoch {epoch} out of bounds for state at {now}")));
         };
@@ -886,7 +892,7 @@ impl Api {
         if index.is_some_and(|index| index >= held.per_slot()) {
             return Err(refusal(400, &format!("committee index {} does not exist in epoch {epoch}", index.unwrap_or(0))));
         }
-        let (optimistic, finalized) = self.standing(at.slot, Some(&picture.head.node.root));
+        let (optimistic, finalized) = self.standing(at.slot, Some(&seats.root));
         let mut out = Vec::with_capacity(held.shuffling.list.len() * 10 + 4096);
         begin(&mut out, None, optimistic, finalized);
         out.push(b'[');
@@ -914,21 +920,21 @@ impl Api {
         Ok(whole(out))
     }
 
-    fn sync_committees(&self, ask: &Ask, picture: &Picture, at: &StateAt) -> Result<Reply, Reply> {
-        self.head_only(picture, at)?;
+    fn sync_committees(&self, ask: &Ask, picture: &Picture, at: &StateAt, client: &Client) -> Result<Reply, Reply> {
+        let seats = self.seats(picture, at, client)?;
         let network = &self.hub.network;
         let period = network.preset.epochs_per_period;
         let now = at.slot / network.preset.slots_per_epoch;
         let epoch = Api::wanted_number(ask, b"epoch")?.unwrap_or(now);
         let members = match (epoch / period).checked_sub(now / period) {
-            Some(0) => &picture.epochs.sync_current.members,
-            Some(1) => &picture.epochs.sync_next.members,
+            Some(0) => &seats.sync_current.members,
+            Some(1) => &seats.sync_next.members,
             _ => return Err(refusal(400, &format!("state at epoch {now} has no sync committee for epoch {epoch}"))),
         };
         if members.is_empty() || members.contains(&NO_VALIDATOR) {
             return Err(refusal(500, "a member of the sync committee is not in the state"));
         }
-        let (optimistic, finalized) = self.standing(at.slot, Some(&picture.head.node.root));
+        let (optimistic, finalized) = self.standing(at.slot, Some(&seats.root));
         let mut out = Vec::with_capacity(members.len() * 20 + 256);
         begin(&mut out, None, optimistic, finalized);
         let list = |out: &mut Vec<u8>, members: &[u32]| {
@@ -1100,8 +1106,8 @@ impl Api {
             StatePart::Validator(one) => self.table(ask, &at, Table::Validators, Some(one)),
             StatePart::ValidatorBalances => self.table(ask, &at, Table::Balances, None),
             StatePart::ValidatorIdentities if ask.post => self.table(ask, &at, Table::Identities, None),
-            StatePart::Committees => self.committees(ask, &picture, &at),
-            StatePart::SyncCommittees => self.sync_committees(ask, &picture, &at),
+            StatePart::Committees => self.committees(ask, &picture, &at, client),
+            StatePart::SyncCommittees => self.sync_committees(ask, &picture, &at, client),
             StatePart::Randao => self.randao(ask, &at),
             StatePart::PendingDeposits => self.listed_field(ask, &at, "pending_deposits"),
             StatePart::PendingPartialWithdrawals => self.listed_field(ask, &at, "pending_partial_withdrawals"),

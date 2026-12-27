@@ -195,6 +195,9 @@ pub(crate) fn settle_gas_nat(gas_limit: u64, gas_left: u64, positive_refund: u64
     ensures bounds {
         gas_left ≤ gas_limit → floor ≤ gas_limit → (floor ≤ result) × (result ≤ gas_limit)
     }
+    ensures capped {
+        floor ≤ gas_limit → result ≤ gas_limit
+    }
 {
     let mut used = gas_limit.saturating_sub(gas_left);
     let mut refund = positive_refund;

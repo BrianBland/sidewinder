@@ -39,9 +39,9 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 61 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Ethereum: what the node answers to peers, every state answer proved by the node's verifier and a sample of them again by one in Python that shares no code; transactions between four nodes; a second node that snap syncs from the first while it is killed and started again | 11,022 state answers, 10,304 of blocks | `python3 -I tools/node/peers_test.py` |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
-| Unit tests: official vectors and vectors made by generators kept beside each crate | 114 crates | `python3 -I tools/rustc_check.py` |
-| Memory-safety proofs | 107 of 115 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
-| Proofs that nothing makes the code panic | 77 of 115 crates, those that read bytes from strangers first ([docs/PROOFS.md](docs/PROOFS.md)) | the same gate |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 117 crates | `python3 -I tools/rustc_check.py` |
+| Memory-safety proofs | 110 of 118 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
+| Proofs that nothing makes the code panic | 81 of 118 crates, those that read bytes from strangers first ([docs/PROOFS.md](docs/PROOFS.md)) | the same gate |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0), or `state_tests/for_amsterdam` of the test release v21.0.3.
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
@@ -66,7 +66,7 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 
 ## What "proved" means
 
-- Rattle's verifier proves memory safety for the portable build of 107 of the 115 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
+- Rattle's verifier proves memory safety for the portable build of 110 of the 118 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
 - Proofs about results have begun: Keccak-256, 256-bit arithmetic with its divisions, RLP, the root of a Merkle Patricia trie, the encodings of transactions, headers and receipts, which headers and which transactions are valid, which batches from L1 count, the pages of the state store, gas prices, base fee, L1 fee, what a transaction is charged and who gets it, where a jump may lead, the undoing of a reverted call, the change of state that a transaction leaves, the fork schedule, the header and the access list of an Ethereum block, the messages of snap sync and the check of the state they bring do what their specifications say. [docs/PROOFS.md](docs/PROOFS.md) lists exactly what. No theorem says yet that the EVM here is the EVM; that rests on the checks above.
 - The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 

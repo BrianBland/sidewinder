@@ -1,0 +1,297 @@
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+
+use crate::error::Error;
+use crate::key::{Key, Word, ACCOUNTS};
+
+const SAME_TRIE: u8 = 0;
+const NEXT_TRIE: u8 = 1;
+
+pub const MOST_CHUNK: usize = 32_768;
+
+pub struct Pen {
+    pub body: Vec<u8>,
+    key: Option<Key>,
+    sized_at: usize,
+    block: u64,
+}
+
+fn push_number(out: &mut Vec<u8>, value: u64) {
+    let mut left = value;
+    while left >= 128 {
+        out.push((left % 128) as u8 | 128);
+        left /= 128;
+    }
+    out.push(left as u8);
+}
+
+impl Pen {
+    pub fn new() -> Pen {
+        Pen { body: Vec::new(), key: None, sized_at: 0, block: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.body.clear();
+        self.key = None;
+    }
+
+    pub fn put(&mut self, key: &Key, block: u64, value: &[u8]) -> Result<(), Error> {
+        let (same_key, same_trie) = match &self.key {
+            Some(open) => (*open == *key, open.trie == key.trie),
+            None => (false, false),
+        };
+        if !same_key {
+            if same_trie {
+                self.body.push(SAME_TRIE);
+            } else {
+                self.body.push(NEXT_TRIE);
+                self.body.extend_from_slice(key.trie.as_slice());
+            }
+            self.body.extend_from_slice(key.path.as_slice());
+            self.sized_at = self.body.len();
+            self.body.extend_from_slice([0u8; 2].as_slice());
+            self.block = 0;
+            self.key = Some(*key);
+        }
+        let Some(gap) = block.checked_sub(self.block) else { return Err(Error::Damaged) };
+        push_number(&mut self.body, gap);
+        self.block = block;
+        self.body.push(value.len() as u8);
+        self.body.extend_from_slice(value);
+        let high_at = self.sized_at.saturating_add(1);
+        let size = self.body.len().saturating_sub(high_at).saturating_sub(1);
+        if let Some(low) = self.body.get_mut(self.sized_at) {
+            *low = size as u8;
+        }
+        if let Some(high) = self.body.get_mut(high_at) {
+            *high = (size >> 8) as u8;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub key: Key,
+    pub block: u64,
+    pub from: usize,
+    pub to: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Walk {
+    at: usize,
+    end: usize,
+    key: Option<Key>,
+    block: u64,
+}
+
+fn word_at(bytes: &[u8], at: usize) -> Option<Word> {
+    match bytes.get(at..)?.first_chunk::<32>() {
+        Some(word) => Some(*word),
+        None => None,
+    }
+}
+
+impl Walk {
+    pub fn new() -> Walk {
+        Walk { at: 0, end: 0, key: None, block: 0 }
+    }
+
+    fn group(&mut self, bytes: &[u8]) -> Result<Option<Key>, Error> {
+        let mut at = self.end;
+        if at == bytes.len() {
+            return Ok(None);
+        }
+        let Some(mark) = bytes.get(at).copied() else { return Err(Error::Damaged) };
+        at = at.saturating_add(1);
+        let trie: Word = if mark == NEXT_TRIE {
+            let Some(trie) = word_at(bytes, at) else { return Err(Error::Damaged) };
+            at = at.saturating_add(32);
+            trie
+        } else {
+            match &self.key {
+                Some(key) if mark == SAME_TRIE => key.trie,
+                _ => return Err(Error::Damaged),
+            }
+        };
+        let Some(path) = word_at(bytes, at) else { return Err(Error::Damaged) };
+        let key = Key { trie, path };
+        let (Some(low), Some(high)) = (bytes.get(at.saturating_add(32)), bytes.get(at.saturating_add(33))) else { return Err(Error::Damaged) };
+        let size = *low as usize | (*high as usize) << 8;
+        at = at.saturating_add(34);
+        if size == 0 || at.saturating_add(size) > bytes.len() {
+            return Err(Error::Damaged);
+        }
+        if let Some(earlier) = &self.key {
+            if earlier.order(&key) != Ordering::Less || (mark == NEXT_TRIE && earlier.trie == key.trie) {
+                return Err(Error::Damaged);
+            }
+        }
+        self.at = at;
+        self.end = at.saturating_add(size);
+        self.block = 0;
+        self.key = Some(key);
+        Ok(Some(key))
+    }
+
+    fn item(&mut self, bytes: &[u8]) -> Result<Option<(u64, usize, usize)>, Error> {
+        if self.at == self.end {
+            return Ok(None);
+        }
+        let mut gap = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if self.at == self.end || shift > 56 {
+                return Err(Error::Damaged);
+            }
+            let Some(byte) = bytes.get(self.at).copied() else { return Err(Error::Damaged) };
+            self.at = self.at.saturating_add(1);
+            gap |= ((byte & 127) as u64) << shift;
+            if byte < 128 {
+                if byte == 0 {
+                    return Err(Error::Damaged);
+                }
+                break;
+            }
+            shift += 7;
+        }
+        if self.at == self.end {
+            return Err(Error::Damaged);
+        }
+        let Some(len) = bytes.get(self.at).copied() else { return Err(Error::Damaged) };
+        let from = self.at.saturating_add(1);
+        let to = from.saturating_add(len as usize);
+        if to > self.end {
+            return Err(Error::Damaged);
+        }
+        self.at = to;
+        self.block = match self.block.checked_add(gap) {
+            Some(block) => block,
+            None => return Err(Error::Damaged),
+        };
+        Ok(Some((self.block, from, to)))
+    }
+
+    pub fn next(&mut self, bytes: &[u8]) -> Result<Option<Spot>, Error> {
+        if self.at == self.end && self.group(bytes)?.is_none() {
+            return Ok(None);
+        }
+        match (self.item(bytes)?, &self.key) {
+            (Some((block, from, to)), Some(key)) => Ok(Some(Spot { key: *key, block, from, to })),
+            _ => Err(Error::Damaged),
+        }
+    }
+}
+
+pub fn starts_with(bytes: &[u8], key: &Key) -> bool {
+    let mut walk = Walk::new();
+    match walk.group(bytes) {
+        Ok(Some(first)) => first == *key,
+        _ => false,
+    }
+}
+
+pub enum Look {
+    Found(usize, usize),
+    Nothing,
+    MayGoOn,
+}
+
+pub fn search(bytes: &[u8], key: &Key, after: u64, upto: u64) -> Result<Look, Error> {
+    let mut walk = Walk::new();
+    while let Some(here) = walk.group(bytes)? {
+        match here.order(key) {
+            Ordering::Less => {}
+            Ordering::Greater => return Ok(Look::Nothing),
+            Ordering::Equal => {
+                while let Some((block, from, to)) = walk.item(bytes)? {
+                    if block > after {
+                        return Ok(if block <= upto { Look::Found(from, to) } else { Look::Nothing });
+                    }
+                }
+                if walk.end < bytes.len() {
+                    return Ok(Look::Nothing);
+                }
+            }
+        }
+    }
+    Ok(Look::MayGoOn)
+}
+
+pub struct Swept {
+    pub last: Option<Key>,
+    pub settled: bool,
+    pub over: bool,
+}
+
+pub fn sweep<F: FnMut(&Word, &[u8]) -> bool>(bytes: &[u8], low: &Key, high: &Key, done: Option<&Key>, after: u64, upto: u64, mut found: F) -> Result<Swept, Error> {
+    let mut walk = Walk::new();
+    let mut swept = Swept { last: None, settled: false, over: false };
+    while let Some(here) = walk.group(bytes)? {
+        if here.order(high) == Ordering::Greater {
+            swept.over = true;
+            return Ok(swept);
+        }
+        swept.last = Some(here);
+        swept.settled = here.order(low) == Ordering::Less || done.is_some_and(|done| *done == here);
+        while !swept.settled {
+            let Some((block, from, to)) = walk.item(bytes)? else { break };
+            if block > after {
+                swept.settled = true;
+                if block <= upto {
+                    let Some(value) = bytes.get(from..to) else { return Err(Error::Damaged) };
+                    if !found(&here.path, value) {
+                        swept.over = true;
+                        return Ok(swept);
+                    }
+                }
+            }
+        }
+    }
+    Ok(swept)
+}
+
+pub fn check_chunk(bytes: &[u8]) -> Result<Option<u64>, &'static str> {
+    let mut walk = Walk::new();
+    let mut pen = Pen::new();
+    let mut count = 0u64;
+    let mut last = Key { trie: ACCOUNTS, path: ACCOUNTS };
+    while let Ok(Some(spot)) = walk.next(bytes) {
+        let Some(value) = bytes.get(spot.from..spot.to) else { return Err("an entry outside the chunk") };
+        let Some(before) = spot.block.checked_sub(1) else { return Err("an entry of no block") };
+        match search(bytes, &spot.key, before, spot.block) {
+            Ok(Look::Found(from, to)) if from == spot.from && to == spot.to => {}
+            Ok(_) => return Err("an entry the search does not find"),
+            Err(_) => return Ok(None),
+        }
+        let (mut seen, mut same) = (0u64, true);
+        let swept = sweep(bytes, &spot.key, &spot.key, None, before, spot.block, |path, found| {
+            same = same && *path == spot.key.path && found == value;
+            seen = seen.saturating_add(1);
+            true
+        });
+        if swept.is_err() {
+            return Ok(None);
+        }
+        if seen != 1 || !same {
+            return Err("an entry the sweep does not find once");
+        }
+        if pen.put(&spot.key, spot.block, value).is_err() {
+            return Err("blocks out of order");
+        }
+        last = spot.key;
+        count = count.saturating_add(1);
+    }
+    if pen.body.len() != bytes.len() {
+        return Ok(None);
+    }
+    if pen.body.as_slice() != bytes {
+        return Err("a chunk that is not written back as it was read");
+    }
+    if count != 0 && !matches!(search(bytes, &last, u64::MAX, u64::MAX), Ok(Look::MayGoOn)) {
+        return Err("a search behind the last entry that ends early");
+    }
+    Ok(Some(count))
+}

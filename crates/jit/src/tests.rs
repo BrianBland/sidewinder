@@ -190,3 +190,121 @@ fn encodings_match_gnu_as() {
         assert!(found == expected, "{} differs at byte {}", name, same / 2);
     }
 }
+
+#[test]
+fn boundary_inputs_do_not_panic() {
+    let (bytes, stub_table) = crate::stubs(u64::MAX);
+    assert!(!bytes.is_empty());
+
+    let mut code = Code::new();
+    code.align(0);
+    code.patch(usize::MAX, 0);
+    let mut linked = Vec::new();
+    crate::asm::link(&code, &code, u64::MAX, &mut linked);
+
+    let mut joints = crate::Joints { first: u32::MAX, room: 4, made: Vec::new() };
+    let first = joints.cell(10);
+    let second = joints.cell(20);
+    assert_eq!(first, u32::MAX);
+    assert_eq!(second, 0);
+    assert_eq!(joints.cell(10), u32::MAX);
+
+    let mut pool = crate::pool::Pool::new();
+    pool.drop_limb(crate::pool::ZERO);
+
+    struct Probe {
+        stubs: crate::Stubs,
+        ran: core::sync::atomic::AtomicBool,
+    }
+    impl evm::NativeSet for Probe {
+        const COMPILES: bool = true;
+        fn ready(&self, script: &evm::Script, _cell: u32) -> u32 {
+            let facts = crate::frame::Facts {
+                address: 0,
+                caller: 0,
+                value: 0,
+                origin: 0,
+                gas_price: 0,
+                chain: 0,
+                number: 0,
+                coinbase: 0,
+                timestamp: 0,
+                gas_limit: 0,
+                base_fee: 0,
+                randomness: 0,
+                blob_base_fee: 0,
+                slot_number: 0,
+            };
+            let made = |_: u32| false;
+            let unpadded = [0x7f, 0xaa];
+            let plan = crate::Plan {
+                code: &unpadded,
+                source: &unpadded,
+                len: unpadded.len(),
+                blocks: script.blocks,
+                clz: false,
+                amsterdam: false,
+                heat: &[],
+                counted: 0,
+                fates: &[],
+                stubs: self.stubs,
+                cells: u64::MAX,
+                doors: u64::MAX,
+                origin: u64::MAX,
+                facts,
+                made: &made,
+            };
+            let mut joints = crate::Joints { first: u32::MAX, room: 4, made: Vec::new() };
+            let mut scratch = crate::Scratch::default();
+            let _ = crate::compile(&plan, &mut joints, 0, &mut scratch);
+            assert!(crate::compile(&plan, &mut joints, 99, &mut scratch).is_none());
+            self.ran.store(true, core::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        fn contains(&self, _address: &evm::Address) -> bool {
+            false
+        }
+        fn run<D: evm::Database>(
+            &self,
+            _journal: &mut evm::Journal<D>,
+            _env: &evm::Env,
+            _spec: &evm::Spec,
+            _call: &evm::NativeCall,
+            _input: &[u8],
+        ) -> evm::PrecompileResult {
+            evm::PrecompileResult { status: evm::PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
+        }
+    }
+
+    let mut db = evm::InMemoryDb::new();
+    let target = [0x22u8; 20];
+    let caller = [0x11u8; 20];
+    db.set_account(&target, u256::U256::ZERO, 1);
+    db.set_code(&target, &[0x7f, 0xaa]);
+    let mut journal = evm::Journal::new(db);
+    let env = evm::Env {
+        chain_id: 1,
+        block: evm::BlockEnv {
+            number: 1,
+            coinbase: [0u8; 20],
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            basefee: u256::U256::ZERO,
+            prevrandao: [0u8; 32],
+            blob_basefee: u256::U256::ZERO,
+            slot_number: 0,
+        },
+        tx: evm::TxEnv { origin: caller, gas_price: u256::U256::ZERO, blob_hashes: Vec::new() },
+    };
+    let spec = evm::Spec::osaka();
+    let probe = Probe { stubs: stub_table, ran: core::sync::atomic::AtomicBool::new(false) };
+    let msg = evm::Message {
+        caller,
+        to: Some(target),
+        value: u256::U256::ZERO,
+        input: &[],
+        gas_limit: 100_000,
+    };
+    let _ = evm::transact_call(&mut journal, &env, &spec, &evm::NoPrecompiles, &probe, &msg);
+    assert!(probe.ran.load(core::sync::atomic::Ordering::Relaxed));
+}

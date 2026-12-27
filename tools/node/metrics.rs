@@ -214,7 +214,7 @@ pub fn rollup_pool(pool: &crate::base_pool::Rollup) {
     POOL_UNREAD_REFUSED.set_total(pool.timed_out);
 }
 
-pub fn pool(status: &txpool::Status, counts: &ethbuilder::Counts) {
+pub fn pool(status: &txpool::Status, counts: &ethmaker::Counts) {
     let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
     let nanos = |counter: &std::sync::atomic::AtomicU64| Some(load(counter)).filter(|nanos| *nanos > 0);
     pooled((status.pending + status.queued) as usize);

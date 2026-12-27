@@ -8,7 +8,7 @@ use evm::B256;
 use rpc::Request;
 
 use crate::block_fetch::Fate;
-use crate::beacon_api::{Beacon, Constants};
+use crate::beacon_api::{Beacon, Constants, Shelf};
 use crate::beacon_full::{Full, Wish};
 use crate::blobs::BlobStore;
 use crate::chain::{Blame, Chain, Choice, Payload, Verdict};
@@ -571,7 +571,8 @@ fn trusted(options: &mut Options) -> Option<Trust> {
 
 fn start_full(options: &Options, config: &EthereumConfig, events: &Sender<Event>) -> Option<Arc<Full>> {
     let (network, name) = consensus::network_of(config.chain_id).filter(|_| options.full_consensus)?;
-    let wish = Wish { network, name, chain_id: config.chain_id, folder: format!("{}/beacon", options.datadir), sources: options.checkpoint_states.clone(), blocks_from: String::new(), port: options.chain_port, peers: options.chain_peers, api: None, statics: Vec::new() };
+    let api = if options.beacon_listen.is_empty() { None } else { Some(rpc_service::parse_listen(&options.beacon_listen)) };
+    let wish = Wish { network, name, chain_id: config.chain_id, folder: format!("{}/beacon", options.datadir), sources: options.checkpoint_states.clone(), blocks_from: String::new(), port: options.chain_port, peers: options.chain_peers, api, statics: Vec::new() };
     let events = events.clone();
     Some(Arc::new(Full::start(wish, Some(Box::new(move |sight| drop(events.send(Event::Sight(sight)))))).unwrap_or_else(|reason| halt::stop(&reason))))
 }
@@ -903,7 +904,7 @@ impl Runner {
             number(safe),
             number(finalized),
             self.counts.0,
-            self.counts.1,
+            if self.full.is_some() { crate::beacon_metrics::peers() } else { self.counts.1 as u64 },
             self.chain.waits(),
             u8::from(self.aim.quest.is_some())
         );
@@ -990,6 +991,7 @@ pub fn main(args: Vec<String>) {
     }
     let mut beacon = None;
     let mut filled = None;
+    let mut shelf = None;
     if let (false, Some(rpc)) = (options.beacon_listen.is_empty(), &rpc) {
         let (ip, port) = rpc_service::parse_listen(&options.beacon_listen);
         let constants = constants_of(start.config);
@@ -1002,13 +1004,21 @@ pub fn main(args: Vec<String>) {
             inboxes: if options.all_blobs || consensus::network_of(start.config.chain_id).is_none() { None } else { Some(blob_fetch::inboxes_on(start.config.chain_id)) },
         });
         filled = Some(start_filling(Arc::clone(&fetch)));
-        let door = Beacon::start(ip, port, constants, Some(store), Box::new(fetch)).unwrap_or_else(|reason| halt::stop(&reason));
-        println!("I\tbeacon\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], door.port());
-        beacon = Some(door);
+        let blobs = Shelf { store: Some(store), library: Box::new(fetch) };
+        if options.full_consensus && (full.is_some() || asked.is_some()) && consensus::network_of(start.config.chain_id).is_some() {
+            shelf = Some(blobs);
+        } else {
+            let door = Beacon::start(ip, port, constants, blobs).unwrap_or_else(|reason| halt::stop(&reason));
+            println!("I\tbeacon\tlistening\t{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], door.port());
+            beacon = Some(door);
+        }
     }
     if let Some((trust, asked)) = asked {
         full = start_full(&options, start.config, &events);
         consensus = Some(start_consensus(&options, start.config, trust, asked, events.clone(), full.clone()));
+    }
+    if let (Some(full), Some(shelf)) = (&full, shelf) {
+        let _ = full.shelf.set(shelf);
     }
     let peers = if options.peers == 0 { None } else { Some(start_peers(&options, start.config, events.clone(), rpc.as_ref().map(|rpc| rpc.serving()), pool.as_deref())) };
     let mut chain = Chain::new(run, start.config, start.header.clone(), options.workers);

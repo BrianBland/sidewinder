@@ -2,7 +2,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use beacon::Network;
 use beaconchain::{Anchor, Root};
 use lightclient::HeadEvent;
 
+use crate::beacon_api::Shelf;
 use crate::beacon_chain::{unix_ms, Disk, Event, Runner, Word};
 use crate::beacon_door::Door;
 use crate::beacon_routes::Api;
@@ -38,6 +39,7 @@ pub struct Wish {
 
 pub struct Full {
     pub events: Sender<Event>,
+    pub shelf: Arc<OnceLock<Shelf>>,
     finals: Arc<Finals>,
     head: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
@@ -47,6 +49,7 @@ pub struct Full {
 
 struct Start {
     wish: Wish,
+    shelf: Arc<OnceLock<Shelf>>,
     feeder: Option<Feeder>,
     events: Sender<Event>,
     arrivals: Receiver<Event>,
@@ -62,14 +65,15 @@ impl Full {
         let (events, arrivals) = channel();
         let (finals, head, stopping, started) = (Arc::new(Finals::default()), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Instant::now());
         let feeder = tell.map(|tell| Feeder::new(&wish.network, tell));
-        let start = Start { wish, feeder, events: events.clone(), arrivals, finals: Arc::clone(&finals), head: Arc::clone(&head), stopping: Arc::clone(&stopping), started };
+        let shelf = Arc::new(OnceLock::new());
+        let start = Start { wish, shelf: Arc::clone(&shelf), feeder, events: events.clone(), arrivals, finals: Arc::clone(&finals), head: Arc::clone(&head), stopping: Arc::clone(&stopping), started };
         let work = move || {
             if let Err(reason) = start.run() {
                 halt::stop(&reason);
             }
         };
         let thread = std::thread::Builder::new().name(String::from("beacon-chain")).spawn(work).map_err(|error| error.to_string())?;
-        Ok(Full { events, finals, head, stopping, thread: Mutex::new(Some(thread)), started })
+        Ok(Full { events, shelf, finals, head, stopping, thread: Mutex::new(Some(thread)), started })
     }
 
     pub fn hear(&self, sight: &Sight) {
@@ -97,6 +101,17 @@ impl Start {
     fn run(self) -> Result<(), String> {
         let wish = self.wish;
         let mut disk = Disk::open(&wish.folder, &wish.network, wish.chain_id)?;
+        let mut doors = None;
+        if let Some((ip, port)) = wish.api {
+            let hub = Arc::new(Hub::new(&wish.network, wish.name, wish.chain_id, &wish.folder, self.feeder.is_some())?);
+            disk.show_to(Arc::clone(&hub));
+            let api = Arc::new(Api::new(Arc::clone(&hub), self.shelf));
+            crate::beacon_events::start(Arc::clone(&api))?;
+            let door = Door::start(ip, port, api)?;
+            say!("I\tbeacon_api\tport={}", door.port());
+            doors = Some((hub, door));
+        }
+        let hub = doors.as_ref().map(|(hub, _)| Arc::clone(hub));
         let threads = std::thread::available_parallelism().map_or(4, |count| count.get().min(16));
         let mut fresh = false;
         let anchor = match disk.newest_state(threads) {
@@ -121,14 +136,6 @@ impl Start {
         });
         let began = Instant::now();
         let readers = disk.readers();
-        let hub = match wish.api {
-            Some(_) => {
-                let hub = Arc::new(Hub::new(&wish.network, wish.name, wish.chain_id, &wish.folder, self.feeder.is_some())?);
-                disk.show_to(Arc::clone(&hub));
-                Some(hub)
-            }
-            None => None,
-        };
         let mut runner = Runner::new(anchor, &wish.network, disk, &crate::run::random(), (self.events.clone(), self.arrivals), told, self.feeder)?;
         if let Some(hub) = &hub {
             hub.join(runner.gate());
@@ -138,16 +145,6 @@ impl Start {
         }
         let last = runner.replay()?;
         say!("I\tready\tms={}", began.elapsed().as_millis());
-        let _door = match (hub.clone(), wish.api) {
-            (Some(hub), Some((ip, port))) => {
-                let api = Arc::new(Api::new(hub));
-                crate::beacon_events::start(Arc::clone(&api))?;
-                let door = Door::start(ip, port, api)?;
-                say!("I\tbeacon_api\tport={}", door.port());
-                Some(door)
-            }
-            _ => None,
-        };
         if !wish.blocks_from.is_empty() {
             let (events, stopping) = (runner.gate(), Arc::clone(&self.stopping));
             let work = move || beacon_http::follow(&wish.blocks_from, &wish.network, last, &events, &heard, &stopping);

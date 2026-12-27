@@ -1,4 +1,4 @@
-use crate::tail::{check_body, check_receipts, roots_of, Block, Dropped, Fault, Tail};
+use crate::tail::{check_body, check_receipts, roots_of, Block, Dropped, Fault, Stats, Tail};
 use ethwire::message as wire;
 
 const FAIR: u8 = 0;
@@ -786,4 +786,221 @@ fn receipt_pieces_without_an_end_are_refused_at_a_limit_and_their_sender_is_drop
     assert!(most > limit / 2 && most <= limit, "{} {}", most, limit);
     assert_eq!(tail.pieces_held(), 0);
     assert!(tail.fault().is_none());
+}
+
+fn false_start(world: &[Made], payload: &[u8]) -> Option<Vec<u8>> {
+    let request = wire::decode_get_receipts70(payload).expect("receipt request");
+    if request.first_receipt != 0 {
+        return None;
+    }
+    let hashes = hashes_of(request.hashes);
+    let made = find(world, &hashes[0]).expect("asked for receipts nobody has");
+    if made.model.receipts.len() < 2 {
+        return None;
+    }
+    let mut first = made.model.receipts[0].clone();
+    first.gas += 1;
+    let piece = wire_receipts(&[first]);
+    let mut out: Vec<u8> = Vec::new();
+    wire::encode_receipts70(request.request_id, true, &[piece.as_slice()], &mut out);
+    Some(out)
+}
+
+fn against_false_starts(owns_up: bool) -> (Vec<Dropped>, Stats) {
+    let mut dice = Dice(0x5eed_0088);
+    let mut world: Vec<Made> = Vec::new();
+    let top = chain(&mut dice, &mut world, [9u8; 32], 1000, 60);
+    let mut tail = Tail::new(50, 1 << 40, 1000);
+    tail.set_batches(4, 2);
+    tail.anchor(1059, top);
+    tail.peer_ready(2, 70);
+    tail.peer_ready(3, 70);
+    tail.peer_ready(4, 70);
+    tail.peer_ready(1, 70);
+    let mut now: u64 = 1;
+    let mut drops: Vec<Dropped> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut rounds: usize = 0;
+    while rounds < 20000 && !tail.done() {
+        rounds += 1;
+        tail.poll(now);
+        now += 10;
+        for ask in tail.take_asks().into_iter() {
+            let payload = ask.payload.as_slice();
+            let answer = if ask.peer == 1 && ask.code == wire::GET_RECEIPTS {
+                let request = wire::decode_get_receipts70(payload).expect("receipt request");
+                if request.first_receipt == 0 {
+                    match false_start(world.as_slice(), payload) {
+                        Some(out) => Some((wire::RECEIPTS, out)),
+                        None => serve(world.as_slice(), PIECES, 70, ask.code, payload),
+                    }
+                } else if owns_up && tail.stats().mixed > 0 {
+                    serve(world.as_slice(), PIECES, 70, ask.code, payload)
+                } else {
+                    None
+                }
+            } else {
+                serve(world.as_slice(), PIECES, 70, ask.code, payload)
+            };
+            match answer {
+                Some((code, data)) => tail.reply(ask.peer, code, data.as_slice()),
+                None => {}
+            }
+        }
+        blocks.extend(tail.take_blocks());
+        drops.extend(tail.take_drops());
+    }
+    assert!(tail.done() && tail.fault().is_none(), "{} rounds", rounds);
+    assert_eq!(tail.pieces_held(), 0);
+    assert_blocks(world.as_slice(), blocks.as_slice(), 1010, 1059);
+    (drops, tail.stats())
+}
+
+#[test]
+fn a_false_piece_that_another_peer_finished_is_blamed_on_nobody_and_the_block_still_arrives() {
+    let (drops, stats) = against_false_starts(false);
+    assert_eq!(drops, vec![Dropped { peer: 1, lied: false, fault: None }]);
+    assert_eq!(stats.mixed, 1);
+    assert_eq!(stats.lies, 0);
+}
+
+#[test]
+fn after_one_mixed_block_the_next_false_piece_is_its_senders_alone() {
+    let (drops, stats) = against_false_starts(true);
+    assert_eq!(drops, vec![Dropped { peer: 1, lied: true, fault: Some(Fault::Receipts) }]);
+    assert_eq!(stats.mixed, 1);
+    assert_eq!(stats.lies, 1);
+}
+
+#[test]
+fn pieces_of_other_blocks_give_way_to_a_piece_that_fits_and_its_sender_stays() {
+    let mut dice = Dice(0x5eed_0099);
+    let mut world: Vec<Made> = Vec::new();
+    let top = chain(&mut dice, &mut world, [9u8; 32], 1000, 40);
+    let base: u64 = 1001;
+    let filler = Receipt { kind: 0, status: 1, gas: 21000, logs: vec![Log { address: vec![7u8; 20], topics: Vec::new(), data: vec![0u8; 60_000] }] };
+    let hoard = wire_receipts(&[filler]);
+    let mut tail = Tail::new(1039 - base + 1, 1 << 40, 1000);
+    tail.set_batches(1024, 1);
+    tail.set_pieces_held(hoard.len() + 10);
+    tail.anchor(1039, top);
+    tail.peer_ready(1, 70);
+    tail.peer_ready(2, 70);
+    let mut now: u64 = 1;
+    let mut drops: Vec<Dropped> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut gave_way = false;
+    let mut hoarded = false;
+    let mut rounds: usize = 0;
+    while rounds < 20000 && !tail.done() {
+        rounds += 1;
+        tail.poll(now);
+        now += 10;
+        for ask in tail.take_asks().into_iter() {
+            let payload = ask.payload.as_slice();
+            if ask.code != wire::GET_RECEIPTS {
+                match serve(world.as_slice(), FAIR, 70, ask.code, payload) {
+                    Some((code, data)) => tail.reply(ask.peer, code, data.as_slice()),
+                    None => {}
+                }
+                continue;
+            }
+            let request = wire::decode_get_receipts70(payload).expect("receipt request");
+            if ask.peer == 1 {
+                if !hoarded {
+                    assert_eq!(request.first_receipt, 0);
+                    let mut out: Vec<u8> = Vec::new();
+                    wire::encode_receipts70(request.request_id, true, &[hoard.as_slice()], &mut out);
+                    tail.reply(1, wire::RECEIPTS, out.as_slice());
+                    assert!(tail.pieces_held() <= hoard.len() && tail.pieces_held() + 4 > hoard.len());
+                    hoarded = true;
+                }
+                continue;
+            }
+            let hashes = hashes_of(request.hashes);
+            let made = find(world.as_slice(), &hashes[0]).expect("asked for receipts nobody has");
+            if hoarded && !gave_way && request.first_receipt == 0 && made.model.receipts.len() > 1 {
+                let piece = wire_receipts(&made.model.receipts[..1]);
+                let mut out: Vec<u8> = Vec::new();
+                wire::encode_receipts70(request.request_id, true, &[piece.as_slice()], &mut out);
+                tail.reply(2, wire::RECEIPTS, out.as_slice());
+                assert!(tail.pieces_held() <= piece.len() && tail.pieces_held() + 4 > piece.len() && piece.len() < 30_000);
+                assert!(tail.take_drops().is_empty());
+                gave_way = true;
+                continue;
+            }
+            match serve(world.as_slice(), PIECES, 70, ask.code, payload) {
+                Some((code, data)) => tail.reply(ask.peer, code, data.as_slice()),
+                None => {}
+            }
+        }
+        blocks.extend(tail.take_blocks());
+        drops.extend(tail.take_drops());
+    }
+    assert!(hoarded && gave_way);
+    assert!(tail.done() && tail.fault().is_none(), "{} rounds", rounds);
+    assert_eq!(drops, vec![Dropped { peer: 1, lied: false, fault: None }]);
+    assert_eq!(tail.pieces_held(), 0);
+    assert_blocks(world.as_slice(), blocks.as_slice(), base, 1039);
+}
+
+#[test]
+fn a_block_that_comes_in_too_many_pieces_goes_to_another_peer_and_its_sender_is_slow_not_a_liar() {
+    let mut dice = Dice(0x5eed_00aa);
+    let mut world: Vec<Made> = Vec::new();
+    let top = chain(&mut dice, &mut world, [9u8; 32], 1000, 20);
+    let mut tail = Tail::new(10, 1 << 40, 1000);
+    tail.set_batches(1024, 1);
+    tail.anchor(1019, top);
+    tail.peer_ready(1, 70);
+    tail.peer_ready(2, 70);
+    let drop = Receipt { kind: 0, status: 1, gas: 21000, logs: vec![Log { address: vec![7u8; 20], topics: Vec::new(), data: vec![0u8; 8] }] };
+    let piece = wire_receipts(&[drop]);
+    let mut now: u64 = 1;
+    let mut drops: Vec<Dropped> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut dripped: u32 = 0;
+    let mut block: Option<[u8; 32]> = None;
+    let mut most: usize = 0;
+    let mut rounds: usize = 0;
+    while rounds < 20000 && !tail.done() {
+        rounds += 1;
+        tail.poll(now);
+        now += 10;
+        for ask in tail.take_asks().into_iter() {
+            let payload = ask.payload.as_slice();
+            if ask.peer == 1 && ask.code == wire::GET_RECEIPTS && dripped <= crate::tail::PIECES_PER_BLOCK {
+                let request = wire::decode_get_receipts70(payload).expect("receipt request");
+                let first = hashes_of(request.hashes)[0];
+                assert!(block.is_none() || block == Some(first));
+                block = Some(first);
+                let mut out: Vec<u8> = Vec::new();
+                wire::encode_receipts70(request.request_id, true, &[piece.as_slice()], &mut out);
+                dripped += 1;
+                tail.reply(1, wire::RECEIPTS, out.as_slice());
+            } else if ask.peer == 1 || dripped > crate::tail::PIECES_PER_BLOCK {
+                if ask.peer == 1 && ask.code == wire::GET_RECEIPTS {
+                    let request = wire::decode_get_receipts70(payload).expect("receipt request");
+                    assert!(hashes_of(request.hashes).iter().all(|hash| Some(*hash) != block));
+                }
+                match serve(world.as_slice(), PIECES, 70, ask.code, payload) {
+                    Some((code, data)) => tail.reply(ask.peer, code, data.as_slice()),
+                    None => {}
+                }
+            }
+        }
+        if tail.pieces_held() > most {
+            most = tail.pieces_held();
+        }
+        blocks.extend(tail.take_blocks());
+        drops.extend(tail.take_drops());
+    }
+    assert!(tail.done() && tail.fault().is_none(), "{} rounds, {} pieces", rounds, dripped);
+    assert_eq!(dripped, crate::tail::PIECES_PER_BLOCK + 1);
+    assert!(tail.stats().timeouts > 0);
+    assert!(most <= crate::tail::PIECES_PER_BLOCK as usize * piece.len());
+    assert!(drops.iter().all(|dropped| dropped.peer == 1 && !dropped.lied), "{:?}", drops);
+    assert_eq!(tail.stats().lies, 0);
+    assert_eq!(tail.pieces_held(), 0);
+    assert_blocks(world.as_slice(), blocks.as_slice(), 1010, 1019);
 }

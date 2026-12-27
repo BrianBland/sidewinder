@@ -1,0 +1,236 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use chainspec::EthereumConfig;
+use chainspec::EthereumFork;
+use ethereum::Intent;
+use evm::Address;
+use evm::B256;
+use executor::Speculation;
+use gas::TX_MAX_GAS;
+use keyed::lawful::HashSet;
+use txpool::Line;
+use types::Header;
+use u256::U256;
+
+use crate::plan::plan;
+use crate::plan::Item;
+use crate::plan::Pick;
+use crate::plan::Plan;
+use crate::plan::Space;
+
+const SKETCH_LEAST: usize = 16;
+const SLACK_MOST: u128 = 3_000;
+const GAS_AHEAD: u64 = 3;
+const GAS_AT_ONCE: u64 = 2;
+const EFFORT: usize = 400;
+
+pub struct Sketch {
+    pub lines: Arc<Vec<Line>>,
+    pub picks: Vec<Pick>,
+    pub planned: u128,
+    fee_recipient: Address,
+    gas_limit: u64,
+    slot_number: Option<u64>,
+}
+
+pub struct Planner {
+    sketch: Option<Sketch>,
+    kept: Vec<(Address, usize)>,
+    tried: HashSet<B256>,
+    changes: Option<u64>,
+    effort: usize,
+    misses: u32,
+    slack: u64,
+}
+
+pub struct Candidates {
+    chains: Vec<Vec<Item>>,
+    space: Space,
+    effort: usize,
+    attempts: usize,
+}
+
+pub struct Candidate {
+    pub picks: Vec<Pick>,
+    pub value: u128,
+    kept: Vec<(Address, usize)>,
+}
+
+pub fn expected(parent: &Header, config: &EthereumConfig, slot_seconds: u64, gas_target: Option<u64>, extra_data: &[u8], habit: Option<Intent>) -> Intent {
+    let mut intent = habit.unwrap_or(Intent {
+        timestamp: 0,
+        prev_randao: [0; 32],
+        fee_recipient: [0; 20],
+        withdrawals: Vec::new(),
+        parent_beacon_block_root: [0; 32],
+        slot_number: None,
+        gas_target: gas_target.unwrap_or(parent.gas_limit),
+        extra_data: extra_data.to_vec(),
+    });
+    intent.timestamp = parent.timestamp.saturating_add(slot_seconds);
+    intent.withdrawals.clear();
+    intent.slot_number = match config.fork_at(intent.timestamp) {
+        EthereumFork::Amsterdam => Some(parent.slot_number.map_or(0, |slot| slot.saturating_add(1))),
+        _ => None,
+    };
+    intent
+}
+
+pub fn tip_of(speculation: &Speculation) -> U256 {
+    speculation.credits.last().map_or(U256::ZERO, |(_, tip)| *tip)
+}
+
+fn slack_of(chains: &[Vec<Item>]) -> u64 {
+    let (mut limits, mut used) = (0u128, 0u128);
+    for item in chains.iter().flatten() {
+        limits = limits.saturating_add(item.execution_limit.max(item.state_limit) as u128);
+        used = used.saturating_add(item.execution.max(item.state) as u128);
+    }
+    if used == 0 { 100 } else { (limits.saturating_mul(100) / used).clamp(100, SLACK_MOST) as u64 }
+}
+
+fn kept_of(lines: &[Line], picks: &[Pick]) -> Vec<(Address, usize)> {
+    let mut counts = vec![0usize; lines.len()];
+    for pick in picks {
+        if let Some(count) = counts.get_mut(pick.chain as usize) {
+            *count = (*count).max((pick.at as usize).saturating_add(1));
+        }
+    }
+    lines.iter().zip(counts).filter(|(_, count)| *count > 0).map(|(line, count)| (line.sender, count)).collect()
+}
+
+impl Planner {
+    pub fn new() -> Planner {
+        Planner { sketch: None, kept: Vec::new(), tried: HashSet::default(), changes: None, effort: 0, misses: 0, slack: 100 }
+    }
+
+    pub fn new_parent(&mut self) {
+        self.sketch = None;
+        self.kept.clear();
+    }
+
+    pub fn restart(&mut self) {
+        self.tried.clear();
+        (self.changes, self.effort, self.misses) = (None, 0, 0);
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.misses > 8
+    }
+
+    pub fn begin(&mut self, changes: u64, ordered: bool, too_soon: bool) -> bool {
+        let is_same = self.changes == Some(changes);
+        if self.changes.is_some() && ((is_same && (!ordered || self.effort > 0)) || too_soon) {
+            return false;
+        }
+        self.effort = if is_same { EFFORT } else { 0 };
+        true
+    }
+
+    pub fn missed(&mut self, lost: bool) {
+        self.misses = self.misses.wrapping_add(1);
+        if lost {
+            self.changes = None;
+        }
+    }
+
+    pub fn succeeded(&mut self) {
+        self.misses = 0;
+    }
+
+    pub fn sketch(&mut self, header: &Header) -> Option<Sketch> {
+        let sketch = self.sketch.take()?;
+        if sketch.picks.len() < SKETCH_LEAST || sketch.fee_recipient != header.beneficiary || sketch.gas_limit != header.gas_limit || sketch.slot_number != header.slot_number {
+            return None;
+        }
+        self.changes = None;
+        Some(sketch)
+    }
+
+    pub fn most_gas(&self, gas_limit: u64, first: bool) -> u64 {
+        let blocks = if first { GAS_AT_ONCE } else { GAS_AHEAD };
+        (gas_limit.saturating_mul(blocks) / 100).saturating_mul(self.slack)
+    }
+
+    pub fn kept(&self) -> &[(Address, usize)] {
+        self.kept.as_slice()
+    }
+
+    pub fn read(&mut self, changes: u64) {
+        self.changes = Some(changes);
+    }
+
+    pub fn wanted(&mut self, lines: &[Line], known: Vec<Vec<Arc<Speculation>>>, admits: impl Fn(&Speculation) -> bool) -> Vec<usize> {
+        let mut wanted: Vec<usize> = Vec::new();
+        for (at, (line, known)) in lines.iter().zip(known).enumerate() {
+            let last = line.txs.last().map_or([0; 32], |tx| tx.hash);
+            let is_ready = known.len() == line.txs.len() && known.iter().all(|known| admits(known));
+            if !is_ready && self.tried.insert(last) {
+                wanted.push(at);
+            }
+        }
+        wanted
+    }
+
+    pub fn candidates(&mut self, lines: &[Line], known: Vec<Vec<Arc<Speculation>>>, header: &Header, is_amsterdam: bool, most_blobs: u64, least_tip: u128) -> Candidates {
+        let base_fee = header.base_fee.unwrap_or(U256::ZERO).low_u128();
+        let mut chains: Vec<Vec<Item>> = Vec::with_capacity(lines.len());
+        for (line, known) in lines.iter().zip(known) {
+            let mut items: Vec<Item> = Vec::with_capacity(line.txs.len());
+            for (tx, known) in line.txs.iter().zip(known.iter()) {
+                let tip = txpool::earns(tx.fee, tx.tip, base_fee).max(0) as u128;
+                let sendable = tx.sidecar.as_ref().is_none_or(|sidecar| sidecar.whole());
+                if !sendable || tip < least_tip {
+                    break;
+                }
+                let value = tip_of(known);
+                items.push(Item {
+                    value: if value.bit_len() > 120 { u128::MAX >> 8 } else { value.low_u128() },
+                    tip,
+                    execution: known.gas.execution,
+                    state: known.gas.state,
+                    blobs: tx.blobs as u64,
+                    execution_limit: if is_amsterdam { tx.gas_limit.min(TX_MAX_GAS) } else { tx.gas_limit },
+                    state_limit: if is_amsterdam { tx.gas_limit } else { 0 },
+                });
+            }
+            chains.push(items);
+        }
+        self.slack = slack_of(chains.as_slice());
+        let space = Space { execution: header.gas_limit, state: header.gas_limit, blobs: most_blobs };
+        Candidates { chains, space, effort: self.effort, attempts: 12 }
+    }
+
+    pub fn built(&mut self, candidate: Candidate, lines: Arc<Vec<Line>>, header: &Header, ordered: bool) {
+        self.kept = candidate.kept;
+        if !ordered {
+            self.sketch = Some(Sketch {
+                lines,
+                picks: candidate.picks,
+                planned: candidate.value,
+                fee_recipient: header.beneficiary,
+                gas_limit: header.gas_limit,
+                slot_number: header.slot_number,
+            });
+        }
+    }
+}
+
+impl Candidates {
+    pub fn next(&mut self, lines: &[Line], known: impl FnOnce(u128) -> bool) -> Option<Candidate> {
+        self.attempts = self.attempts.checked_sub(1)?;
+        let Plan { mut picks, spare, value, .. } = plan(self.chains.as_slice(), &self.space, self.effort);
+        if known(value) {
+            return None;
+        }
+        let kept = kept_of(lines, picks.as_slice());
+        picks.extend(spare);
+        Some(Candidate { picks, kept, value })
+    }
+
+    pub fn large_list(&mut self) {
+        self.space.execution = self.space.execution / 8 * 7;
+    }
+}

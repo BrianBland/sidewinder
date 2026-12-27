@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use beaconchain::{Chain, Root};
 use beaconstore::{Kind, Place};
 
+use crate::beacon_api::Answer;
 use crate::beacon_chain::Disk;
 use crate::beacon_door::{wants_bytes, Ask, Body, Reply, BYTES};
 use crate::beacon_pool::form;
@@ -15,7 +16,6 @@ use crate::beacon_view::{Held, Job, Step};
 const PATIENCE: Duration = Duration::from_secs(5);
 const COLUMNS: u64 = 128;
 const ENOUGH: usize = 64;
-const COMMITMENT: usize = 48;
 
 struct Lookup {
     root: Root,
@@ -51,7 +51,7 @@ impl Api {
         hear.recv_timeout(PATIENCE).map_err(|_| refusal(503, "the chain had no time to look in its store"))
     }
 
-    fn commitments(&self, held: &Held) -> Option<usize> {
+    fn blob_hashes(&self, held: &Held) -> Option<Vec<Root>> {
         let shapes = self.hub.shapes_at(held.slot);
         let message = held.message(shapes)?;
         let (body, inside) = shapes.plan.part(shapes.forms.block, message, "body")?;
@@ -62,7 +62,7 @@ impl Api {
         } else {
             shapes.plan.part(body, inside, "blob_kzg_commitments")?
         };
-        Some(list.len() / COMMITMENT)
+        Some(beacon::columns::versioned_hashes(list))
     }
 
     pub fn column_sidecars(&self, ask: &Ask, id: &[u8]) -> Result<Reply, Reply> {
@@ -103,10 +103,11 @@ impl Api {
         let picture = self.picture()?;
         let found = self.block_id(&picture, id)?;
         let unreadable = || refusal(400, "unable to parse query");
+        let mut asked: Vec<Root> = Vec::new();
         for (name, value) in pairs(ask.query).ok_or_else(unreadable)? {
             let fine = match name.as_slice() {
                 b"indices" if sidecars => numbers(ask.query, b"indices", u64::MAX).is_some(),
-                b"versioned_hashes" if !sidecars => value.split(|byte| *byte == b',').all(|one| crate::beacon_routes::root_of(one).is_some()),
+                b"versioned_hashes" if !sidecars => value.split(|byte| *byte == b',').all(|one| crate::beacon_routes::root_of(one).map(|hash| asked.push(hash)).is_some()),
                 _ => true,
             };
             if !fine {
@@ -118,18 +119,32 @@ impl Api {
         if sidecars && held.gloas {
             return Err(refusal(400, "a block of gloas has no blob sidecars: its blobs are under /eth/v1/beacon/blobs"));
         }
-        let count = self.commitments(&held).ok_or_else(|| refusal(500, "a stored block could not be read"))?;
-        if count > 0 {
+        let hashes = self.blob_hashes(&held).ok_or_else(|| refusal(500, "a stored block could not be read"))?;
+        let wanted: Vec<Root> = hashes.into_iter().filter(|hash| asked.is_empty() || asked.contains(hash)).collect();
+        let mut blobs = Vec::new();
+        if let (false, false, Some(shelf)) = (wanted.is_empty(), sidecars, self.shelf.get()) {
+            blobs = match shelf.blobs(held.slot, &wanted) {
+                Answer::Blobs(blobs) => blobs,
+                Answer::Missing(reason) => return Err(refusal(404, reason)),
+                Answer::Failed(reason) => return Err(refusal(503, &reason)),
+            };
+        } else if !wanted.is_empty() {
             let kept = self.columns_held(&found.root)?.len();
             return Err(refusal(500, &format!("blobs are put together from {ENOUGH} of the {COLUMNS} columns of a block, and this node keeps {kept} of this one")));
         }
         let version = if sidecars { Some(shapes.name) } else { None };
         let reply = if wants_bytes(ask.accept) {
-            Reply { status: 200, kind: BYTES, headers: Vec::new(), body: Body::Whole(Vec::new()) }
+            Reply { status: 200, kind: BYTES, headers: Vec::new(), body: Body::Whole(blobs.concat()) }
         } else {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(blobs.iter().map(|blob| blob.len() * 2 + 8).sum::<usize>() + 256);
             begin(&mut out, version, found.optimistic, found.finalized);
-            out.extend_from_slice(b"[]}");
+            out.push(b'[');
+            for (at, blob) in blobs.iter().enumerate() {
+                out.extend_from_slice(if at > 0 { b",\"" } else { b"\"" });
+                beaconjson::text::put_hex(&mut out, blob);
+                out.push(b'"');
+            }
+            out.extend_from_slice(b"]}");
             whole(out)
         };
         Ok(if sidecars { versioned(reply, shapes.name) } else { reply })

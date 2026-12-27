@@ -86,14 +86,26 @@ impl<'a> AccessListEntry<'a> {
     #[total]
     pub fn storage_key_count(&self) -> usize
         ensures { (keys : List (List ℕ)) → specs.All specs.IsHash keys → self.now.packed_storage_keys.now ≡ specs.joined (specs.strings keys) → result ≡ length keys }
+        ensures held { (33 * result ≤ length self.now.packed_storage_keys.now) × (length self.now.packed_storage_keys.now < 33 * (result + 1)) }
     {
         self.packed_storage_keys.len() / PACKED_HASH_LEN
     }
 
+    #[total]
     pub fn storage_key(&self, index: usize) -> [u8; 32]
+        ensures { 33 * (index + 1) ≤ length self.now.packed_storage_keys.now → (keys : List (List ℕ)) → specs.All specs.IsHash keys → self.now.packed_storage_keys.now ≡ specs.joined (specs.strings keys) → specs.get_elem? keys index ≡ Some result }
+    {
+        if index < self.storage_key_count() {
+            self.key_at(index)
+        } else {
+            [0; 32]
+        }
+    }
+
+    #[total]
+    fn key_at(&self, index: usize) -> [u8; 32]
+        requires { 33 * (index + 1) ≤ length self.now.packed_storage_keys.now }
         ensures { (keys : List (List ℕ)) → specs.All specs.IsHash keys → self.now.packed_storage_keys.now ≡ specs.joined (specs.strings keys) → specs.get_elem? keys index ≡ Some result }
-        total_if { ⊤ }
-        panics_only_if { length self.now.packed_storage_keys.now < 33 * (index + 1) }
     {
         unpack_hash(self.packed_storage_keys, index)
     }
@@ -105,12 +117,11 @@ pub struct AccessListCursor<'a> {
 }
 
 impl<'a> AccessListCursor<'a> {
+    #[total]
     pub fn next(&mut self) -> Option<AccessListEntry<'a>>
         ensures yields { (raw : List ℕ) (entry : specs.Entry) (more : List specs.Entry) → self.old.raw.now ≡ raw → specs.Ahead specs.entry_item specs.IsEntry raw self.old.entries (entry ∷ more) → (it : _) × (result ≡ Some it) × (it.address ≡ entry.address) × (it.packed_storage_keys.now ≡ specs.joined (specs.strings entry.keys)) × specs.Ahead specs.entry_item specs.IsEntry raw self.new.entries more }
         ensures ends { (raw : List ℕ) → specs.Ahead specs.entry_item specs.IsEntry raw self.old.entries [] → result ≡ None }
         ensures keeps { self.new.raw.now ≡ self.old.raw.now }
-        total_if { ⊤ }
-        panics_only_if { self.old.raw.now ≢ self.old.entries.input }
     {
         if self.entries.is_done() {
             return None;
@@ -134,7 +145,7 @@ impl<'a> AccessListCursor<'a> {
             }
         };
         let span = keys.remaining();
-        Some(AccessListEntry { address: address, packed_storage_keys: span.of(self.raw) })
+        Some(AccessListEntry { address: address, packed_storage_keys: span.checked(self.raw) })
     }
 }
 
@@ -674,12 +685,11 @@ impl<'a> Transaction<'a> {
         deps::keccak256(self.raw)
     }
 
+    #[total]
     pub fn input(&self) -> &'a [u8]
         ensures { (t : specs.Transaction) → specs.Shows self.now t → result.now ≡ t.input }
-        total_if { ⊤ }
-        panics_only_if { length self.now.raw.now < self.now.input.offset + self.now.input.len }
     {
-        self.input.of(self.raw)
+        self.input.checked(self.raw)
     }
 
     #[total]
@@ -723,13 +733,12 @@ impl<'a> Transaction<'a> {
         Some(self.signature)
     }
 
+    #[total]
     fn message(&self) -> Option<Message<'a>>
         ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → specs.message it ≡ specs.signed t }
         ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
         ensures some { result ≢ None → specs.kind_of self.now.tx_type ≢ specs.deposit }
         ensures short { (it : _) → result ≡ Some it → (it.header.len ≤ 9) × ((chain : _) → it.chain ≡ Some chain → chain.len ≤ 9) }
-        total_if { ⊤ }
-        panics_only_if { length self.now.raw.now < self.now.signed_fields.offset + self.now.signed_fields.len }
     {
         let prefix = match self.tx_type {
             TxType::Deposit => {
@@ -738,7 +747,7 @@ impl<'a> Transaction<'a> {
             TxType::Legacy => None,
             _ => Some(self.tx_type.type_byte()),
         };
-        let fields = self.signed_fields.of(self.raw);
+        let fields = self.signed_fields.checked(self.raw);
         if prefix.is_none() {
             if let Some(chain_id) = self.chain_id {
                 let chain = fixed_u64(chain_id);
@@ -753,7 +762,6 @@ impl<'a> Transaction<'a> {
         ensures signs { (t : specs.Transaction) (it : _) → specs.Shows self.now t → result ≡ Some it → it ≡ specs.keccak (specs.signed t) }
         ensures none { result ≡ None → specs.kind_of self.now.tx_type ≡ specs.deposit }
         ensures some { result ≢ None → specs.kind_of self.now.tx_type ≢ specs.deposit }
-        panics_only_if { length self.now.raw.now < self.now.signed_fields.offset + self.now.signed_fields.len }
     {
         match self.message() {
             None => None,
@@ -761,56 +769,54 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    #[total]
     pub fn access_list(&self) -> AccessListCursor<'a>
         ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → specs.Ahead specs.entry_item specs.IsEntry self.now.raw.now result.entries t.entries }
         ensures keeps { (result.raw.now ≡ self.now.raw.now) × (result.entries.input ≡ self.now.raw.now) }
-        total_if { ⊤ }
-        panics_only_if { 2 ^ usize_bits ≤ self.now.access_list.offset + self.now.access_list.len }
     {
         AccessListCursor {
-            entries: Reader::new(self.raw, self.access_list.offset, self.access_list.end()),
+            entries: Reader::new(self.raw, self.access_list.offset, self.access_list.end_in(self.raw.len())),
             raw: self.raw,
         }
     }
 
+    #[total]
     pub fn blob_versioned_hash(&self, index: usize) -> Option<[u8; 32]>
         ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → result ≡ specs.get_elem? t.hashes index }
-        total_if { ⊤ }
-        panics_only_if { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → ⊥ }
     {
         if index >= self.blob_versioned_hash_count {
             return None;
         }
-        Some(unpack_hash(self.blob_versioned_hashes.of(self.raw), index))
+        let packed = self.blob_versioned_hashes.checked(self.raw);
+        if packed.len() / PACKED_HASH_LEN <= index {
+            return None;
+        }
+        Some(unpack_hash(packed, index))
     }
 
+    #[total]
     pub fn authorizations(&self) -> AuthorizationCursor<'a>
         ensures { (t : specs.Transaction) → specs.Formed t → specs.Shows self.now t → specs.Ahead specs.delegation_item specs.IsDelegation self.now.raw.now result.entries t.delegations }
-        total_if { ⊤ }
-        panics_only_if { 2 ^ usize_bits ≤ self.now.authorization_list.offset + self.now.authorization_list.len }
     {
         AuthorizationCursor {
             entries: Reader::new(
                 self.raw,
                 self.authorization_list.offset,
-                self.authorization_list.end(),
+                self.authorization_list.end_in(self.raw.len()),
             ),
         }
     }
 
+    #[total]
     fn authorization_message(&self, authorization: &Authorization) -> Message<'a>
         ensures { (delegation : specs.Delegation) → specs.ShowsDelegation self.now.raw.now authorization.now delegation → specs.message result ≡ specs.delegation_signed delegation }
         ensures short { (result.header.len ≤ 9) × ((chain : _) → result.chain ≡ Some chain → chain.len ≤ 9) }
-        total_if { ⊤ }
-        panics_only_if { length self.now.raw.now < authorization.now.signed_fields.offset + authorization.now.signed_fields.len }
     {
-        let fields = authorization.signed_fields.of(self.raw);
+        let fields = authorization.signed_fields.checked(self.raw);
         Message { prefix: Some(AUTHORIZATION_MAGIC), header: fixed_list_header(fields.len()), fields: fields, chain: None }
     }
 
-    pub fn authorization_signing_hash(&self, authorization: &Authorization) -> [u8; 32]
-        panics_only_if { length self.now.raw.now < authorization.now.signed_fields.offset + authorization.now.signed_fields.len }
-    {
+    pub fn authorization_signing_hash(&self, authorization: &Authorization) -> [u8; 32] {
         self.authorization_message(authorization).hash()
     }
 

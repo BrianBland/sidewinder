@@ -2,7 +2,7 @@ mod stage;
 
 use std::time::{Duration, Instant};
 
-use ethbuilder::Built;
+use ethmaker::Built;
 use ethsim::{Chain, Era, Mood, World};
 use json::Writer;
 use stage::{until, within, Stage, RECIPIENT};

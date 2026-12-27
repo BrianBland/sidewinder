@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod tests;
 
+pub use secp256k1::RecoverInput;
+
 pub trait KeyOps {
     fn public_key(secret: &[u8; 32]) -> Option<[u8; 64]>;
     fn compress(public_key: &[u8; 64]) -> Option<[u8; 33]>;
@@ -15,6 +17,7 @@ pub trait KeyOps {
     fn verify(digest: &[u8; 32], signature: &[u8; 64], public_key: &[u8; 64]) -> bool;
     fn recover_public_key(digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recovery_id: u8) -> Option<[u8; 64]>;
     fn recover_address(digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recovery_id: u8) -> Option<[u8; 20]>;
+    fn recover_many(items: &[RecoverInput]) -> Vec<Option<[u8; 20]>>;
     fn x25519_public(secret: &[u8; 32]) -> [u8; 32];
     fn x25519_shared(secret: &[u8; 32], public_key: &[u8; 32]) -> Option<[u8; 32]>;
 }
@@ -89,6 +92,12 @@ impl KeyOps for Native {
     panics_only_if { ⊤ }
     {
         secp256k1::recover_address(digest, r, s, recovery_id)
+    }
+
+    fn recover_many(items: &[RecoverInput]) -> Vec<Option<[u8; 20]>>
+    panics_only_if { ⊤ }
+    {
+        secp256k1::recover_many(items)
     }
 
     fn x25519_public(secret: &[u8; 32]) -> [u8; 32]

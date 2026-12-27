@@ -45,6 +45,10 @@ pub fn refused() {
     REFUSED.add(1);
 }
 
+pub fn peers() -> u64 {
+    PEERS.value().unwrap_or(0)
+}
+
 pub fn network(peers: usize, tally: &Tally) {
     PEERS.set(Some(peers as u64));
     for (counter, count) in MESSAGES.iter().zip(tally.arrivals) {

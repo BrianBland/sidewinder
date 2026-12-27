@@ -14,23 +14,26 @@ pub(crate) struct Used {
 
 impl Used {
     #[inline(always)]
+    #[never_panics]
     pub(crate) fn left(self, limit: u64) -> (u64, u64)
-        ensures gas { result.0 + self.gas ≡ limit }
+        ensures gas { result.0 ≡ limit - self.gas }
         ensures footprint { result.1 ≡ limit - self.footprint }
     {
-        (limit - self.gas, limit.saturating_sub(self.footprint))
+        (limit.saturating_sub(self.gas), limit.saturating_sub(self.footprint))
     }
 
     #[inline(always)]
+    #[never_panics]
     pub(crate) fn with(self, gas: u64, footprint: u64) -> Used
+        requires { (self.gas + gas < 2 ^ 64) × (self.footprint + footprint < 2 ^ 64) }
         ensures gas { result.gas ≡ self.gas + gas }
-        ensures footprint { self.footprint + footprint < 2 ^ 64 → result.footprint ≡ self.footprint + footprint }
+        ensures footprint { result.footprint ≡ self.footprint + footprint }
         ensures room {
             (limit : ℕ) → limit < 2 ^ 64 → self.gas ≤ limit → self.footprint ≤ limit → gas + self.gas ≤ limit → footprint ≤ limit - self.footprint
               → (result.gas ≤ limit) × (result.footprint ≤ limit)
         }
     {
-        Used { gas: self.gas + gas, footprint: self.footprint.saturating_add(footprint) }
+        Used { gas: self.gas + gas, footprint: self.footprint + footprint }
     }
 }
 
@@ -91,6 +94,7 @@ pub(crate) fn seal(
 }
 
 pub(crate) fn seal_all(outcomes: Vec<Unsealed>, logs_bloom: &mut [u8; 256], trie: &mut OrderedRoot, receipts: &mut Vec<ExecutedReceipt>)
+    requires { specs.gas_of outcomes < 2 ^ 64 }
     ensures { (sealed : specs.Receipts) × (receipts.new ≡ receipts.old ++ sealed) × specs.InOrder 0 outcomes sealed }
 {
     let mut encoded: Vec<u8> = Vec::new();

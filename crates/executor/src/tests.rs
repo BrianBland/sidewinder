@@ -678,7 +678,7 @@ fn transfers_in_the_short_lane_end_as_in_the_general_path() {
             } else {
                 let foreseen = quick.gas_used() + if dice.below(5) == 0 { 20_000 } else { 21_000 };
                 let roll = crate::Roll::new(types::Bundle::gather([raw.as_slice()]), foreseen);
-                let prepared = if dice.below(4) == 0 { None } else { Some(roll.prepared(0)) };
+                let prepared = if dice.below(4) == 0 { None } else { roll.prepared(0) };
                 let ours = quick.execute_prepared(&raw, Some(&sender), prepared);
                 assert_eq!(ours, plain.perform(&raw, Some(&sender), None, None));
                 *nonces.get_mut(&sender).unwrap() += ours.is_ok() as u64;
@@ -725,7 +725,7 @@ fn a_roll_foresees_the_receipts_of_the_transfers_that_end_a_block() {
                 let mut receipt: Vec<u8> = Vec::new();
                 types::encode_transfer_receipt(kinds[index], cumulative, &mut receipt);
                 let foreseen = (index >= busy).then(|| (cumulative, types::ordered_leaves(&[receipt.as_slice()])[0]));
-                assert_eq!(roll.prepared(index).leaf, foreseen, "{} of {}", index, count);
+                assert_eq!(roll.prepared(index).unwrap().leaf, foreseen, "{} of {}", index, count);
             }
         }
     }
@@ -1082,4 +1082,67 @@ fn a_settled_transaction_leaves_what_its_writes_say_in_a_plain_ledger() {
         }
     }
     assert!(births > 100 && ends > 100);
+}
+
+#[test]
+fn absent_sender_data_falls_back_to_recovery() {
+    let senders = Senders::Known(&[]);
+    assert!(senders.get(0).is_none());
+    let roll = crate::Roll::new(types::Bundle::default(), 0);
+    let arriving = Senders::Arriving(&roll);
+    assert!(arriving.get(usize::MAX).is_none());
+    assert!(arriving.prepared(0).is_none());
+
+    let vector = &BLOCKS[0];
+    let raws = raw_transactions(vector);
+    let views: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let too_short: Vec<Address> = vec![[0xaa; 20]; 1];
+    let too_long: Vec<Address> = vec![[0xbb; 20]; views.len() + 2];
+    for wrong in [Senders::Known(&[]), Senders::Known(too_short.as_slice()), Senders::Known(too_long.as_slice()), Senders::Arriving(&roll)] {
+        let block = BlockInput {
+            number: vector.number,
+            timestamp: vector.timestamp,
+            gas_limit: vector.gas_limit,
+            base_fee: word(vector.base_fee),
+            coinbase: address(vector.coinbase),
+            prevrandao: hash(vector.prevrandao),
+            parent_hash: hash(vector.parent_hash),
+            parent_beacon_block_root: Some(hash(vector.parent_beacon_block_root)),
+            transactions: views.as_slice(),
+            senders: wrong,
+        };
+        let (output, mut db) = execute_block(&chainspec::BASE_MAINNET, prestate(vector), &NoNatives, &block).unwrap();
+        assert!(header_matches(vector, &output));
+        assert!(receipts_match(vector, &output));
+        db.apply(&output.state);
+        assert_eq!(post_state_mismatches(vector, &db), 0);
+    }
+}
+
+#[test]
+fn a_deposit_at_the_nonce_limit_keeps_the_last_nonce() {
+    let sender = [0x55; 20];
+    let callee = [0x66; 20];
+    let halter = [0x77; 20];
+    for (target, gas, expected_success) in [
+        (callee, &[0x01u8, 0x86, 0xa0][..], true),
+        (callee, &[1u8][..], false),
+        (halter, &[0x01u8, 0x86, 0xa0][..], false),
+    ] {
+        let mut body = vec![0x7e];
+        body.extend_from_slice(&rlp_list(&[&[3u8; 32], &sender, &target, &[1], &[], gas, &[], &[]]));
+        let transactions = [body.as_slice()];
+        let mut block = bare_block_at(chainspec::BASE_MAINNET.canyon_timestamp + 2, 9_101_520);
+        block.transactions = &transactions;
+        let mut db = InMemoryDb::new();
+        db.set_account(&sender, U256::ONE, u64::MAX);
+        let _ = db.set_code(&halter, &[0xfe]);
+        let (output, _) = match execute_block(&chainspec::BASE_MAINNET, db, &NoNatives, &block) {
+            Ok(done) => done,
+            Err(error) => panic!("deposit refused {:?}", error),
+        };
+        assert_eq!(output.receipts[0].deposit_nonce, Some(u64::MAX));
+        assert_eq!(output.receipts[0].success, expected_success);
+        assert!(output.state.accounts.iter().any(|a| a.address == sender && a.info.nonce == u64::MAX && a.info.balance == U256::from_u64(2)));
+    }
 }

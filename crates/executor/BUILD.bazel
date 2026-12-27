@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "executor",
+    unproved_tests = ["amsterdam_tests", "simulate_tests", "tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/evm",
@@ -11,7 +12,7 @@ rattle_library(
         "//crates/l1fee",
         "//crates/precompiles",
         "//crates/rlp",
-        "//crates/secp256k1",
+        "//crates/keyops",
         "//crates/sys",
         "//crates/u256",
         "//crates/keccak",
@@ -22,4 +23,5 @@ rattle_test(
     name = "executor_test",
     size = "medium",
     crate = ":executor",
+    proved = False,
 )

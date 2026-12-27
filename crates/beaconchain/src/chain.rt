@@ -20,6 +20,8 @@ use gossiprules::chain::Payload;
 use gossiprules::chain::Status;
 use gossiprules::epochs::Committees;
 use gossiprules::epochs::KeyTable;
+use gossiprules::rooted::Rooted;
+use gossiprules::rooted::reparse;
 use gossiprules::epochs::Wanted;
 use gossiprules::epochs::of_state;
 use gossiprules::gloas::after_of;
@@ -155,7 +157,9 @@ pub struct Unsummed {
 }
 
 impl Unsummed {
-    pub fn summed(&self) -> Committees {
+    pub fn summed(&self) -> Committees
+        panics_only_if { specs.Unmarked }
+    {
         let mut made = Committees { epoch: self.committees.epoch, decision: self.committees.decision, shuffling: self.committees.shuffling.clone(), sums: Vec::new() };
         made.add_sums(&self.keys, self.slots_per_epoch);
         made
@@ -267,7 +271,9 @@ fn standing_of(verdict: Verdict) -> Payload {
 }
 
 impl<S: Shelf> Chain<S> {
-    pub fn new(anchor: Anchor, config: &Config, genesis_ms: u64, slashings_until: u64, seed: &[u8; 32], shelf: S) -> Result<Chain<S>, Trouble> {
+    pub fn new(anchor: Anchor, config: &Config, genesis_ms: u64, slashings_until: u64, seed: &[u8; 32], shelf: S) -> Result<Chain<S>, Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let preset = config.preset;
         let root = anchor.root;
         let slot = anchor.slot;
@@ -419,7 +425,9 @@ impl<S: Shelf> Chain<S> {
         if self.is_gloas(slot) { &self.forms[1] } else { &self.forms[0] }
     }
 
-    fn go_to(&mut self, root: &Root) -> Result<(), Trouble> {
+    fn go_to(&mut self, root: &Root) -> Result<(), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let way = Way { facts: &self.facts, shelf: &self.shelf };
         match self.walker.go_to(root, &way) {
             Ok(_) => Ok(()),
@@ -427,7 +435,9 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
-    fn boundary(&mut self, epoch: u64, root: &Root) -> Result<(), Refusal> {
+    fn boundary(&mut self, epoch: u64, root: &Root) -> Result<(), Refusal>
+        panics_only_if { specs.Unmarked }
+    {
         let preset = self.config.preset;
         let checkpoint = Checkpoint { epoch: epoch, root: *root };
         let (state, context) = self.walker.parts();
@@ -465,7 +475,9 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
-    fn cross(&mut self, root: &Root, slot: u64) -> Result<(), Refusal> {
+    fn cross(&mut self, root: &Root, slot: u64) -> Result<(), Refusal>
+        panics_only_if { specs.Unmarked }
+    {
         let last = self.facts.epoch_of(slot);
         let mut epoch = self.facts.epoch_of(self.walker.slot());
         while epoch < last {
@@ -476,7 +488,9 @@ impl<S: Shelf> Chain<S> {
         Ok(())
     }
 
-    fn supply(&mut self, refusal: forkchoice::Refusal) -> Result<(), Trouble> {
+    fn supply(&mut self, refusal: forkchoice::Refusal) -> Result<(), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         if refusal == forkchoice::Refusal::NoCommittee {
             return self.supply_committees();
         }
@@ -499,7 +513,9 @@ impl<S: Shelf> Chain<S> {
         Ok(())
     }
 
-    fn supply_committees(&mut self) -> Result<(), Trouble> {
+    fn supply_committees(&mut self) -> Result<(), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let (root, slot) = match self.facts.wanted_committees.take() {
             Some(wanted) => wanted,
             None => return Err(Trouble::Choice(forkchoice::Refusal::NoCommittee)),
@@ -522,7 +538,9 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
-    pub fn committee_at(&mut self, root: &Root, slot: u64, index: u64) -> Option<Vec<u32>> {
+    pub fn committee_at(&mut self, root: &Root, slot: u64, index: u64) -> Option<Vec<u32>>
+        panics_only_if { specs.Unmarked }
+    {
         let epoch = self.facts.epoch_of(slot);
         let per_epoch = self.config.preset.slots_per_epoch;
         let decision = gossiprules::Chain::decision(&self.facts, root, self.facts.decision_slot(epoch));
@@ -541,7 +559,9 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
-    pub fn stand_at_head(&mut self) -> Result<(), Trouble> {
+    pub fn stand_at_head(&mut self) -> Result<(), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let head = self.facts.head;
         if self.walker.root() == head { Ok(()) } else { self.go_to(&head) }
     }
@@ -550,15 +570,36 @@ impl<S: Shelf> Chain<S> {
         self.place_applied(root).is_some()
     }
 
-    pub fn import<D: Data>(&mut self, signed: &[u8], data: &D, vouched: bool) -> Fate {
+    pub fn import<D: Data>(&mut self, signed: &[u8], data: &D, vouched: bool) -> Fate
+        panics_only_if { specs.Unmarked }
+    {
+        self.import_as(signed, None, data, vouched)
+    }
+
+    pub fn import_rooted<D: Data>(&mut self, signed: &[u8], rooted: &Rooted, data: &D, vouched: bool) -> Fate
+        panics_only_if { specs.Unmarked }
+    {
+        self.import_as(signed, Some(rooted), data, vouched)
+    }
+
+    fn import_as<D: Data>(&mut self, signed: &[u8], rooted: Option<&Rooted>, data: &D, vouched: bool) -> Fate
+        panics_only_if { specs.Unmarked }
+    {
         let slot = match block_slot(&self.forms[0], signed) {
             Some(slot) => slot,
             None => return Fate::Refused(None, Reason::Rules(Refusal { reason: "the signed block is not well formed" })),
         };
         let forms = self.forms_at(slot).clone();
-        let (block, signature) = match views::parse_signed(&forms, signed) {
-            Ok(found) => found,
-            Err(refusal) => return Fate::Refused(None, Reason::Rules(refusal)),
+        let held = match rooted {
+            Some(rooted) => reparse(&forms, signed, rooted),
+            None => None,
+        };
+        let (block, signature) = match held {
+            Some(found) => found,
+            None => match views::parse_signed(&forms, signed) {
+                Ok(found) => found,
+                Err(refusal) => return Fate::Refused(None, Reason::Rules(refusal)),
+            },
         };
         let root = block.root;
         let parent = block.parent_root;
@@ -726,11 +767,15 @@ impl<S: Shelf> Chain<S> {
         None
     }
 
-    pub fn admit(&mut self, root: &Root) -> Fate {
+    pub fn admit(&mut self, root: &Root) -> Fate
+        panics_only_if { specs.Unmarked }
+    {
         self.admitted(root, None)
     }
 
-    fn admitted(&mut self, root: &Root, signed: Option<&[u8]>) -> Fate {
+    fn admitted(&mut self, root: &Root, signed: Option<&[u8]>) -> Fate
+        panics_only_if { specs.Unmarked }
+    {
         let place = match self.place_applied(root) {
             Some(place) => place,
             None => return Fate::Known(*root),
@@ -809,7 +854,9 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
-    fn settle(&mut self) -> Result<(), Trouble> {
+    fn settle(&mut self) -> Result<(), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         self.facts.finalized = self.store.finalized();
         self.facts.pinned = [self.store.justified(), self.store.unrealized_justified()];
         let (oldest, slot) = self.store.oldest();
@@ -839,7 +886,9 @@ impl<S: Shelf> Chain<S> {
         Ok(())
     }
 
-    pub fn tick(&mut self, now_ms: u64) -> Result<bool, Trouble> {
+    pub fn tick(&mut self, now_ms: u64) -> Result<bool, Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let before = self.store.now();
         if self.store.on_tick(now_ms).is_err() || self.store.now() == before {
             return Ok(false);
@@ -852,7 +901,9 @@ impl<S: Shelf> Chain<S> {
         Ok(true)
     }
 
-    pub fn confirm(&mut self) -> Result<(), Trouble> {
+    pub fn confirm(&mut self) -> Result<(), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let mut tries: usize = 0;
         loop {
             match self.store.on_fast_confirmation(&mut self.facts) {
@@ -926,7 +977,9 @@ impl<S: Shelf> Chain<S> {
         Ok(dropped)
     }
 
-    pub fn head(&mut self) -> Result<Head, Trouble> {
+    pub fn head(&mut self) -> Result<Head, Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let mut tries: usize = 0;
         let node = loop {
             match self.store.head(&mut self.facts) {
@@ -1007,7 +1060,9 @@ impl<S: Shelf> Chain<S> {
         self.walker.root() == *root && self.walker.slot() <= slot && epoch == self.facts.epoch_of(slot)
     }
 
-    pub fn state_bytes(&mut self) -> Result<(u64, Root, Vec<u8>), Trouble> {
+    pub fn state_bytes(&mut self) -> Result<(u64, Root, Vec<u8>), Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let head = self.facts.head;
         self.go_to(&head)?;
         self.walker.come_back();
@@ -1027,7 +1082,9 @@ impl<S: Shelf> Chain<S> {
         self.store.weight(node, &mut self.facts).ok()
     }
 
-    pub fn state_root_after(&mut self, root: &Root) -> Result<Root, Trouble> {
+    pub fn state_root_after(&mut self, root: &Root) -> Result<Root, Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         self.go_to(root)?;
         Ok(self.state_root())
     }
@@ -1053,7 +1110,9 @@ impl<S: Shelf> Chain<S> {
         }
     }
 
-    pub fn prepare(&mut self) -> Result<bool, Trouble> {
+    pub fn prepare(&mut self) -> Result<bool, Trouble>
+        panics_only_if { specs.Unmarked }
+    {
         let head = self.facts.head;
         let next = self.store.now().saturating_add(1);
         self.go_to(&head)?;

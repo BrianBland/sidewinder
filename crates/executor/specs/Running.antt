@@ -20,9 +20,10 @@ from Rattle.executor.types use sealing-Used as Used
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleOwnership.References use RefValue
+from Rattle.core.specs.Numbers.Int use saturated
 from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, false, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, min, false, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 -- What running a message in an environment does to the world, as a relation. The interpreter has no contract yet: what is
 -- said here about a whole transaction holds for every machine that keeps to such a relation by the block's rules, see
@@ -93,7 +94,7 @@ pub record Carried (how : Run) (base : Base) (context : BlockContext) (l1 : L1Bl
   pub ran : World
   pub running : Performed how base context t sender (value paid.gas_price) (t.gas - intrinsic context.fork t) heard result ran
   pub refund : ℤ
-  pub refund_is : refund ≡ cond (succeeded result.status) (pos back +ℤ result.gas_refund) (pos back)
+  pub refund_is : refund ≡ cond (succeeded result.status) (saturated 64 (pos back +ℤ result.gas_refund)) (pos back)
   pub gas_used : out.gas_used ≡ settle_gas_spec t.gas result.gas_left (above_zero refund) (data_floor context.fork t)
   pub concluded :
       Concluded base context.fork l1 raw sender context.block.coinbase (value context.block.basefee) paid t.gas out.gas_used later defer ran v
@@ -108,7 +109,7 @@ pub record Carried (how : Run) (base : Base) (context : BlockContext) (l1 : L1Bl
 pub record Began (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (w : World) (r : FrameResult) (v : World)
     : Type 0 where
   pub minted : World
-  pub minting : Minted base t.from_address t.mint (cond (creates t.to) None (Some ((face base w t.from_address).nonce + 1))) w minted
+  pub minting : Minted base t.from_address t.mint (cond (creates t.to) None (Some (min ((face base w t.from_address).nonce + 1) (2 ^ 64 - 1)))) w minted
   pub warmed : World
   pub warming : Warmed base (listed t.entries) (listed_slot t.entries) minted warmed
   pub running : Performed how base context t t.from_address 0 (t.gas - intrinsic context.fork t) warmed r v
@@ -122,7 +123,7 @@ pub record Failed (how : Run) (base : Base) (context : BlockContext) (t : Transa
   pub logs : out.logs ≡ []
   pub created : out.created_address ≡ None
   pub output : out.output ≡ []
-  pub only : OnlyMinted base t.from_address t.mint ((face base w t.from_address).nonce + 1) w v
+  pub only : OnlyMinted base t.from_address t.mint (min ((face base w t.from_address).nonce + 1) (2 ^ 64 - 1)) w v
 
 pub record Worked (how : Run) (base : Base) (context : BlockContext) (t : Transaction) (w v : World) (out : TxOutcome) : Type 0 where
   pub may_run : Runs context.fork t

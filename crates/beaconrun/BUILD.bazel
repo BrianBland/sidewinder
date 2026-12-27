@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "beaconrun",
+    unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/beacon",
@@ -20,4 +21,5 @@ rattle_test(
     name = "beaconrun_test",
     size = "small",
     crate = ":beaconrun",
+    proved = False,
 )

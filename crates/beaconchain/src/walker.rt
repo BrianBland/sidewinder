@@ -139,7 +139,9 @@ impl Walker {
         }
     }
 
-    pub fn go_ahead(&mut self, slot: u64) -> Result<bool, Refusal> {
+    pub fn go_ahead(&mut self, slot: u64) -> Result<bool, Refusal>
+        panics_only_if { specs.Unmarked }
+    {
         if slot <= self.slot() {
             return Ok(false);
         }
@@ -160,7 +162,9 @@ impl Walker {
         }
     }
 
-    pub fn apply(&mut self, root: &Root, signed: &[u8], checks: &Checks) -> Result<(), Refusal> {
+    pub fn apply(&mut self, root: &Root, signed: &[u8], checks: &Checks) -> Result<(), Refusal>
+        panics_only_if { specs.Unmarked }
+    {
         let slot = slot_of(&self.state, signed);
         if self.ahead.is_some() && slot < Some(self.slot()) {
             self.come_back();
@@ -183,7 +187,9 @@ impl Walker {
         self.context.collect_votes(true);
     }
 
-    pub fn apply_parsed(&mut self, root: &Root, block: &Block, signature: &[u8; 96], checks: &Checks) -> Result<(), Refusal> {
+    pub fn apply_parsed(&mut self, root: &Root, block: &Block, signature: &[u8; 96], checks: &Checks) -> Result<(), Refusal>
+        panics_only_if { specs.Unmarked }
+    {
         if self.ahead.is_some() && block.slot < self.slot() {
             self.come_back();
         }
@@ -197,7 +203,9 @@ impl Walker {
         Ok(())
     }
 
-    pub fn go_to<R: Route>(&mut self, target: &Root, route: &R) -> Result<usize, Halt> {
+    pub fn go_to<R: Route>(&mut self, target: &Root, route: &R) -> Result<usize, Halt>
+        panics_only_if { specs.Unmarked }
+    {
         let mut missing: Vec<Root> = Vec::new();
         let mut root = *target;
         let height = loop {

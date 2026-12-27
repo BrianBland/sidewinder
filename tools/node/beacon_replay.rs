@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 use beaconchain::walker::Walker;
 use beaconchain::Root;
+use beaconstate::place::blob;
+use gossiprules::epochs::{committees_of_state, sync_members, Committees, SyncMembers};
 use statetransition::Checks;
 
 use crate::beacon_door::{Client, Reply};
@@ -24,10 +26,19 @@ pub struct Built {
     pub bytes: Arc<Vec<u8>>,
 }
 
+pub struct Seats {
+    pub slot: u64,
+    pub root: Root,
+    pub committees: Vec<Arc<Committees>>,
+    pub sync_current: Arc<SyncMembers>,
+    pub sync_next: Arc<SyncMembers>,
+}
+
 #[derive(Default)]
 struct Bench {
     busy: bool,
     last: Option<(Arc<Built>, Instant)>,
+    seats: Option<(Arc<Seats>, Instant)>,
     watched: bool,
 }
 
@@ -47,10 +58,18 @@ fn let_go(bench: &Mutex<Bench>) {
     loop {
         let left = {
             let Ok(mut bench) = bench.lock() else { return };
-            match bench.last.as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now())) {
-                Some(left) if !left.is_zero() => left,
-                _ => {
-                    (bench.last, bench.watched) = (None, false);
+            let now = Instant::now();
+            if bench.last.as_ref().is_some_and(|(_, until)| *until <= now) {
+                bench.last = None;
+            }
+            if bench.seats.as_ref().is_some_and(|(_, until)| *until <= now) {
+                bench.seats = None;
+            }
+            let ends = [bench.last.as_ref().map(|(_, until)| *until), bench.seats.as_ref().map(|(_, until)| *until)];
+            match ends.into_iter().flatten().min() {
+                Some(first) => first.saturating_duration_since(now).max(Duration::from_millis(1)),
+                None => {
+                    bench.watched = false;
                     return;
                 }
             }
@@ -93,13 +112,28 @@ impl Replays {
         Some(Turn(self))
     }
 
-    fn keep(&self, built: Option<&Arc<Built>>) {
-        let Ok(mut bench) = self.bench.lock() else { return };
-        bench.last = built.map(|built| (Arc::clone(built), Instant::now() + self.hold));
-        if bench.last.is_some() && !bench.watched {
+    fn watch(&self, bench: &mut Bench) {
+        if (bench.last.is_some() || bench.seats.is_some()) && !bench.watched {
             let watched = Arc::clone(&self.bench);
             bench.watched = std::thread::Builder::new().name(String::from("beacon-replay-hold")).spawn(move || let_go(&watched)).is_ok();
         }
+    }
+
+    fn keep(&self, built: Option<&Arc<Built>>) {
+        let Ok(mut bench) = self.bench.lock() else { return };
+        bench.last = built.map(|built| (Arc::clone(built), Instant::now() + self.hold));
+        self.watch(&mut bench);
+    }
+
+    fn seats(&self, slot: u64, root: &Root) -> Option<Arc<Seats>> {
+        let bench = self.bench.lock().ok()?;
+        bench.seats.as_ref().map(|(seats, _)| seats).filter(|seats| seats.slot == slot && seats.root == *root).cloned()
+    }
+
+    fn keep_seats(&self, seats: &Arc<Seats>) {
+        let Ok(mut bench) = self.bench.lock() else { return };
+        bench.seats = Some((Arc::clone(seats), Instant::now() + self.hold));
+        self.watch(&mut bench);
     }
 }
 
@@ -130,10 +164,8 @@ impl Api {
 
     fn replay(&self, base: &Kept, blocks: &[Found], slot: u64, until: Instant, client: &Client) -> Result<Vec<u8>, Reply> {
         let broken = |what: &str| refusal(500, &format!("beacon state at slot {slot}: {what}"));
-        let anchor = {
-            let bytes = base.all().ok_or_else(|| broken("a kept state could not be read"))?;
-            beaconchain::anchor::read(&self.hub.network, &bytes, THREADS).map_err(|_| broken("a kept state could not be read"))?
-        };
+        let read = base.with(|bytes| beaconchain::anchor::read(&self.hub.network, bytes, THREADS));
+        let anchor = read.and_then(|read| read.ok()).ok_or_else(|| broken("a kept state could not be read"))?;
         let mut seed = [0u8; 32];
         let _ = sys::file::fill_random(&mut seed);
         let mut walker = Walker::new(anchor, &self.hub.config, &seed);
@@ -154,6 +186,47 @@ impl Api {
             return Err(broken(&format!("the slots after the last block: {}", why.reason)));
         }
         Ok(walker.state().encode())
+    }
+
+    fn seats_of(&self, kept: &Kept) -> Result<Seats, Reply> {
+        let broken = || refusal(500, &format!("beacon state at slot {}: the state could not be read", kept.slot));
+        let read = kept.with(|bytes| beaconchain::anchor::read(&self.hub.network, bytes, THREADS));
+        let anchor = read.and_then(|read| read.ok()).ok_or_else(broken)?;
+        let mut seed = [0u8; 32];
+        let _ = sys::file::fill_random(&mut seed);
+        let mut walker = Walker::new(anchor, &self.hub.config, &seed);
+        let (state, context) = walker.parts();
+        let now = kept.slot / self.hub.network.preset.slots_per_epoch;
+        let epochs = [now.checked_sub(1), Some(now), now.checked_add(1)];
+        let committees = epochs.into_iter().flatten().filter_map(|epoch| committees_of_state(context, state, epoch, &[0; 32], None).ok()).collect();
+        let sync_current = Arc::new(sync_members(state, blob::CURRENT_SYNC_COMMITTEE));
+        let sync_next = Arc::new(sync_members(state, blob::NEXT_SYNC_COMMITTEE));
+        Ok(Seats { slot: kept.slot, root: kept.root, committees, sync_current, sync_next })
+    }
+
+    pub fn seated(&self, kept: &Kept, client: &Client) -> Result<Arc<Seats>, Reply> {
+        if let Some(seats) = self.replays.seats(kept.slot, &kept.root) {
+            return Ok(seats);
+        }
+        let busy = || refusal(503, &format!("beacon state at slot {}: another state is being built from stored blocks", kept.slot));
+        let _turn = self.replays.turn(Instant::now() + MOST_TIME, client).ok_or_else(busy)?;
+        if let Some(seats) = self.replays.seats(kept.slot, &kept.root) {
+            return Ok(seats);
+        }
+        let started = Instant::now();
+        let work = || {
+            sys::thread::lowest_priority();
+            self.seats_of(kept)
+        };
+        let lost = || refusal(500, &format!("beacon state at slot {}: the thread that reads it could not run", kept.slot));
+        let seats = std::thread::scope(|scope| match std::thread::Builder::new().name(String::from("beacon-replay")).spawn_scoped(scope, work) {
+            Ok(thread) => thread.join().unwrap_or_else(|_| Err(lost())),
+            Err(_) => Err(lost()),
+        })?;
+        say!("I\tapi-committees\tslot={}\tepochs={}\tms={}", kept.slot, seats.committees.len(), started.elapsed().as_millis());
+        let seats = Arc::new(seats);
+        self.replays.keep_seats(&seats);
+        Ok(seats)
     }
 
     pub fn built(&self, picture: &Picture, slot: u64, client: &Client) -> Result<Arc<Built>, Reply> {
@@ -270,6 +343,24 @@ mod tests {
         assert!(status == 200 && String::from_utf8_lossy(&told).contains(&claimed), "{}", String::from_utf8_lossy(&told));
         let (status, told) = ask(port, &format!("/eth/v1/beacon/states/{}/finality_checkpoints", claimed.trim_matches('"')), JSON).expect("an answer");
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&told));
+        let data_of = |path: &str| {
+            let (status, told) = ask(port, path, JSON).expect("an answer");
+            let text = String::from_utf8_lossy(&told).into_owned();
+            assert_eq!(status, 200, "{path}: {text}");
+            text.split_once("\"data\":").map(|(_, data)| data.to_string()).expect("data")
+        };
+        for epoch in [2, 3] {
+            let built = data_of(&format!("/eth/v1/beacon/states/17/committees?epoch={epoch}"));
+            assert!(built.len() > 200 && built == data_of(&format!("/eth/v1/beacon/states/head/committees?epoch={epoch}")), "epoch {epoch}: {built}");
+        }
+        assert!(data_of("/eth/v1/beacon/states/17/committees?slot=17") == data_of("/eth/v1/beacon/states/head/committees?epoch=2&slot=17"));
+        assert!(data_of("/eth/v1/beacon/states/17/committees?epoch=1") != data_of("/eth/v1/beacon/states/17/committees?epoch=2"));
+        assert!(data_of("/eth/v1/beacon/states/0/committees").len() > 200, "the kept state has committees as well");
+        let members = data_of("/eth/v1/beacon/states/17/sync_committees");
+        assert!(members.len() > 200 && members == data_of("/eth/v1/beacon/states/head/sync_committees"), "{members}");
+        for (path, wanted) in [("17/committees?epoch=4", 400), ("17/committees?epoch=0", 404), ("17/sync_committees?epoch=4000", 400)] {
+            assert_eq!(ask(port, &format!("/eth/v1/beacon/states/{path}"), JSON).expect("an answer").0, wanted, "{path}");
+        }
         let (status, told) = state_of(18);
         assert!(status == 404 && String::from_utf8_lossy(&told).contains("at most 16 stored blocks"), "{status} {}", String::from_utf8_lossy(&told));
         assert_eq!(state_of(LAST).0, 200);
@@ -326,6 +417,16 @@ mod tests {
         let began = Instant::now();
         replays.keep(Some(&first));
         assert!(gone(&first, began) >= hold, "the one built after the first was let go is held for its time as well");
+        let seats = Arc::new(Seats { slot: 7, root: [1; 32], committees: Vec::new(), sync_current: Arc::new(SyncMembers { members: Vec::new() }), sync_next: Arc::new(SyncMembers { members: Vec::new() }) });
+        let began = Instant::now();
+        replays.keep_seats(&seats);
+        replays.keep(Some(&second));
+        assert!(replays.seats(7, &[1; 32]).is_some() && replays.seats(7, &[2; 32]).is_none() && replays.seats(8, &[1; 32]).is_none());
+        while Arc::strong_count(&seats) > 1 || Arc::strong_count(&second) > 1 {
+            assert!(began.elapsed() < Duration::from_secs(30), "committees or a state are never let go");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(began.elapsed() >= hold);
     }
 
     #[test]

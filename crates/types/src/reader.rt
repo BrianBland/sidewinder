@@ -25,6 +25,30 @@ impl Span {
         self.offset + self.len
     }
 
+    #[total]
+    pub fn end_in(&self, size: usize) -> usize
+        ensures { self.now.offset + self.now.len ≤ size → result ≡ self.now.offset + self.now.len }
+        ensures empty { size < self.now.offset + self.now.len → result ≡ self.now.offset }
+    {
+        if self.offset <= size && self.len <= size - self.offset {
+            self.offset + self.len
+        } else {
+            self.offset
+        }
+    }
+
+    #[total]
+    pub fn checked<'a>(&self, raw: &'a [u8]) -> &'a [u8]
+        ensures { self.now.offset + self.now.len ≤ length raw.now → result.now ≡ specs.part raw.now self.now }
+        ensures empty { length raw.now < self.now.offset + self.now.len → result.now ≡ [] }
+    {
+        if self.offset <= raw.len() && self.len <= raw.len() - self.offset {
+            self.of(raw)
+        } else {
+            &[]
+        }
+    }
+
     pub fn of<'a>(&self, raw: &'a [u8]) -> &'a [u8]
         ensures { result.now ≡ specs.part raw.now self.now }
         total_if { ⊤ }

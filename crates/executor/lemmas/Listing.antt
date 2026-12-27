@@ -11,7 +11,7 @@ from Rattle.types.specs use Delegation, Entry
 from Rattle.u256.specs use number, value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use
-    Bool, List, Option, Some, ℕ, [], cond, false, inl, inr, length, refl, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+    Bool, List, Option, Some, ℕ, [], min, ◌-◌, cond, false, inl, inr, length, refl, take, true, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -155,12 +155,12 @@ heard_after base chain d one u v w p (it, means, inr done) =
 pub all_heard_next : (base : Base) (chain : ℕ) (before : List Delegation) (d : Delegation) (back one : ℕ) (u v w : World)
     → AllHeard base chain before back u v
     → Heard base chain d one v w
-    → AllHeard base chain (before ++ [ d ]) (back + one) u w
+    → AllHeard base chain (before ++ [ d ]) (min (back + one) (2 ^ 64 - 1)) u w
 all_heard_next base chain [] d back one u v w p q =
     (w, one, 0, heard_after base chain d one u v w p.1 q, (refl, same_of_alike base w w refl refl (alike_refl base w)),
       omega only p.0)
 all_heard_next base chain (first ∷ before) d back one u v w p q =
-    (p.0, p.1, p.2 + one, p.3, all_heard_next base chain before d p.2 one p.0 v w p.4 q, omega only p.5)
+    (p.0, p.1, min (p.2 + one) (2 ^ 64 - 1), p.3, all_heard_next base chain before d p.2 one p.0 v w p.4 q, omega only p.5)
 
 pub none_heard : (base : Base) (chain : ℕ) (all : List Delegation) (w : World) → all ≡ [] → AllHeard base chain all 0 w w
 none_heard base chain [] w _ = (refl, same_of_alike base w w refl refl (alike_refl base w))

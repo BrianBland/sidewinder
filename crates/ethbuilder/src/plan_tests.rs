@@ -143,3 +143,33 @@ fn a_large_limit_goes_first() {
     let made = plan(chains.as_slice(), &Space { execution: 100, state: 100, blobs: 0 }, 0);
     assert!(made.picks.len() == 3 && made.picks[0].chain == 2 && made.picks[1].chain == 0);
 }
+
+#[test]
+fn an_order_can_try_the_same_pool_once_more() {
+    let mut planner = crate::Planner::new();
+    assert!(planner.begin(7, false, true));
+    planner.read(7);
+    assert!(!planner.begin(7, false, false));
+    assert!(!planner.begin(7, true, true));
+    assert!(planner.begin(7, true, false));
+    assert!(!planner.begin(7, true, false));
+    assert!(planner.begin(8, true, false));
+    planner.read(8);
+    assert!(planner.begin(8, true, false));
+    planner.missed(true);
+    assert!(planner.begin(8, true, true));
+}
+
+#[test]
+fn a_new_scene_can_work_after_repeated_failures() {
+    let mut planner = crate::Planner::new();
+    for _ in 0..8 {
+        planner.missed(false);
+    }
+    assert!(!planner.stalled());
+    planner.missed(true);
+    assert!(planner.stalled());
+    planner.restart();
+    assert!(!planner.stalled());
+    assert!(planner.begin(0, false, true));
+}
