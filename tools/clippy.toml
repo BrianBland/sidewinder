@@ -1,0 +1,7 @@
+disallowed-methods = [
+  "slice::copy_from_slice", "slice::clone_from_slice", "slice::split_at", "slice::split_at_mut", "slice::copy_within", "slice::rotate_left", "slice::rotate_right", "slice::swap", "str::split_at",
+  "std::vec::Vec::remove", "std::vec::Vec::insert", "std::vec::Vec::swap_remove", "std::vec::Vec::drain", "std::vec::Vec::split_off",
+  "std::collections::VecDeque::drain", "std::collections::VecDeque::insert", "std::collections::VecDeque::swap",
+  "std::string::String::remove", "std::string::String::insert", "std::string::String::drain",
+  "std::cell::RefCell::borrow", "std::cell::RefCell::borrow_mut", "std::thread::spawn", "std::thread::Scope::spawn",
+]

@@ -25,6 +25,7 @@ for t in tools/clauses_test.py tools/node/launch_test.py tools/node/preflight_te
   python3 -I "$t"
 done
 python3 -I tools/rustc_check.py "${crates[@]}"
+if [ ${#crates[@]} -eq 0 ]; then python3 -I tools/panic_sites.py; fi
 for t in tools/fixtures/*.sh; do
   [ -e "$t" ] && "$t"
 done
