@@ -8,10 +8,14 @@ pub mod file;
 pub mod filter;
 mod ledger;
 mod lock;
+mod pack;
+mod posting;
 mod record;
 mod scan;
+mod storage;
 mod table;
 mod writer;
+mod words;
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +24,7 @@ pub use crate::error::Error;
 pub use crate::error::Flaw;
 pub use crate::ledger::Ledger;
 pub use crate::ledger::Place;
+pub use crate::posting::{address_tag, topic_tag, SearchError, Work};
 pub use crate::record::append_block;
 pub use crate::record::decode;
 pub use crate::record::list_of;

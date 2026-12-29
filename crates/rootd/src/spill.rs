@@ -76,6 +76,11 @@ impl<'a> Spill<'a> {
         sys::file::fsync(fd).map_err(failed)
     }
 
+    pub fn block(&mut self, fd: i32, data: &[u8], at: u64) -> Result<usize, Error> {
+        self.put(fd, data, at)?;
+        Ok(data.len().div_ceil(PAGE) * PAGE)
+    }
+
     pub fn stream(&mut self, fd: i32, data: &[u8], from: usize) -> Result<(), Error> {
         let mut at = from;
         while at < data.len() {

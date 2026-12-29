@@ -103,6 +103,8 @@ pub struct Config {
     pub older_generation: bool,
     pub sieve_bytes: usize,
     pub sieve_heat: u32,
+    pub sieve_economy: bool,
+    pub sieve_stream: bool,
 }
 
 fn most_dirty(frames: usize, threshold: usize) -> usize {
@@ -141,6 +143,8 @@ impl Config {
             older_generation: false,
             sieve_bytes: 0,
             sieve_heat: 32,
+            sieve_economy: false,
+            sieve_stream: false,
         }
     }
 }
@@ -252,6 +256,9 @@ pub struct Store {
     pub(crate) sieve: Sieve,
     sieve_job: Option<Sift>,
     pub(crate) sieve_open: Vec<Scan>,
+    sieve_scrub: bool,
+    sieve_scrub_accounts: Option<([u8; 32], u64, Sower)>,
+    sieve_scrub_extent: Option<([u8; 32], Sower)>,
     lent: Option<std::sync::Arc<Lens>>,
     spares_kept: usize,
     stocked: usize,
@@ -772,6 +779,9 @@ impl Store {
             lull: Lull::new(),
             sieve_job: None,
             sieve_open: Vec::new(),
+            sieve_scrub: false,
+            sieve_scrub_accounts: None,
+            sieve_scrub_extent: None,
             sieve: Sieve::new(config.sieve_bytes, config.sieve_heat),
             lent: None,
             spares_kept: SPARE_FRAMES,
@@ -858,10 +868,79 @@ impl Store {
         &mut self,
         max_pages: u64,
         extent_cap: u64,
-        visit: V,
+        mut visit: V,
     ) -> Result<crate::scrub::ScrubStep, Error> {
+        use crate::scrub::{PART_ABORT, PART_MORE};
+        if self.sieve_scrub && self.sieve_scrub_accounts.is_none() && self.sieve.needs(&ACCOUNTS) {
+            let bytes = self.sieve.bytes_for(roomy(self.account_bytes / ACCOUNT_LEAST_BYTES));
+            if self.sieve.admits(&ACCOUNTS, bytes) {
+                self.sieve.scan(&ACCOUNTS);
+                self.sieve_scrub_accounts = Some((self.scrub.next, self.scrub.passes, Sower::new(Filter::of_bytes(bytes))));
+            } else {
+                self.sieve.refuse(&ACCOUNTS);
+            }
+        }
+        let mut feed = self.sieve_scrub_accounts.take();
+        let sieve = &mut self.sieve;
+        let pending = &mut self.sieve_scrub_extent;
+        let enabled = self.sieve_scrub;
         let scratch = unsafe { self.scratch.as_mut_slice() };
-        crate::scrub::step(&mut self.pool, &mut scratch[0..SCRATCH_PAGES * PAGE_SIZE], self.accounts, self.small, &mut self.scrub, max_pages, extent_cap, visit)
+        let step = crate::scrub::step(&mut self.pool, &mut scratch[0..SCRATCH_PAGES * PAGE_SIZE], self.accounts, self.small, &mut self.scrub, max_pages, extent_cap,
+            |key| {
+                if let Some((_, _, sower)) = feed.as_mut() {
+                    sower.sow(Ticket::of(key));
+                }
+            },
+            |key, root, slots, part, bytes, first| {
+                if enabled {
+                    if first {
+                        *pending = None;
+                        if sieve.needs(key) && bytes > 0 {
+                            let bytes = sieve.bytes_for(roomy(bytes / SLOT_LEAST_BYTES));
+                            if sieve.admits(key, bytes) {
+                                *pending = Some((*key, Sower::new(Filter::of_bytes(bytes))));
+                            } else {
+                                sieve.refuse(key);
+                            }
+                        }
+                    }
+                    if let Some((owner, mut sower)) = pending.take() {
+                        if owner == *key && part != PART_ABORT {
+                            for (slot, _) in slots.iter() {
+                                sower.sow(Ticket::of(slot));
+                            }
+                            if part == PART_MORE {
+                                *pending = Some((owner, sower));
+                            } else {
+                                let filter = sower.finish();
+                                if sieve.admits(key, filter.bytes()) {
+                                    sieve.replace(key, filter);
+                                    sieve.stats.scan_scrubbed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                visit(key, root, slots, part);
+            })?;
+        if let Some((start, pass, mut sower)) = feed {
+            if self.sieve.scanning(&ACCOUNTS) {
+                for ticket in self.sieve.noted(&ACCOUNTS) {
+                    sower.sow(ticket);
+                }
+                if self.scrub.passes > pass && (self.scrub.next >= start || self.scrub.passes > pass + 1) {
+                    self.sieve.scanned(&ACCOUNTS);
+                    let filter = sower.finish();
+                    if self.sieve.admits(&ACCOUNTS, filter.bytes()) {
+                        self.sieve.replace(&ACCOUNTS, filter);
+                        self.sieve.stats.scan_scrubbed += 1;
+                    }
+                } else {
+                    self.sieve_scrub_accounts = Some((start, pass, sower));
+                }
+            }
+        }
+        Ok(step)
     }
 
     pub fn global_segments(&self) -> (Segment, Segment) {
@@ -885,6 +964,10 @@ impl Store {
         self.scrub.next = next;
         self.scrub.passes = passes;
         self.scrub.big = None;
+        self.sieve_scrub_extent = None;
+        if self.sieve_scrub_accounts.take().is_some() {
+            self.sieve.scanned(&ACCOUNTS);
+        }
     }
 
     pub fn record_relaid(&mut self, on: bool) {
@@ -3043,6 +3126,29 @@ impl Store {
         WalHandle { prefix: self.prefix.clone(), seq: self.wal.seq(), tail: self.wal.tail() }
     }
 
+    pub fn sieve_use_scrub(&mut self, on: bool) {
+        let on = on && self.sieve.budget > 0;
+        if on == self.sieve_scrub {
+            return;
+        }
+        self.sieve_scrub = on;
+        if on {
+            if let Some(job) = &self.sieve_job {
+                job.stop();
+            }
+            for scan in self.sieve_open.drain(..) {
+                self.sieve.scanned(&scan.account);
+                self.sieve.stats.scan_interrupted += 1;
+                self.sieve.scan_discarded(&scan.account);
+            }
+        } else {
+            self.sieve_scrub_extent = None;
+            if self.sieve_scrub_accounts.take().is_some() {
+                self.sieve.scanned(&ACCOUNTS);
+            }
+        }
+    }
+
     pub fn sieve_answering(&mut self, on: bool) {
         self.sieve.answering = on;
     }
@@ -3057,9 +3163,17 @@ impl Store {
             job.stop();
         }
         let _ = self.sieve_reap();
-        self.sieve_open.clear();
+        for scan in self.sieve_open.drain(..) {
+            self.sieve.stats.scan_interrupted += 1;
+            self.sieve.scan_discarded(&scan.account);
+        }
         self.sieve.abandon();
-        self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
+        self.sieve.stop_copy();
+        if self.config.sieve_stream {
+            self.sieve.save_index(self.prefix.as_slice(), self.lsn, &self.head.hash)
+        } else {
+            self.sieve.save(self.prefix.as_slice(), self.lsn, &self.head.hash)
+        }
     }
 
     pub fn save_values(&mut self) -> Result<(u64, u64), Error> {
@@ -3095,11 +3209,24 @@ impl Store {
         self.sieve.largest(count)
     }
 
+    pub fn biggest_sieve_scans(&self, count: usize) -> Vec<([u8; 32], crate::sieve::ScanStats)> {
+        self.sieve.biggest_scans(count)
+    }
+
     pub fn sieve_step(&mut self, pages: u64) -> Result<usize, Error> {
-        if self.sieve.budget == 0 || pages == 0 || self.lent.is_some() || self.sieve_job.as_ref().is_some_and(|job| !job.finished()) {
+        if self.sieve.budget == 0 || self.lent.is_some() {
+            return Ok(0);
+        }
+        if self.config.sieve_stream {
+            self.sieve.poll_copies(self.prefix.as_slice());
+        }
+        if pages == 0 || self.sieve_job.as_ref().is_some_and(|job| !job.finished()) {
             return Ok(0);
         }
         let settled = self.sieve_reap()?;
+        if self.sieve_scrub {
+            return Ok(settled);
+        }
         let scans = self.sieve_plan(pages)?;
         if !scans.is_empty() {
             self.sieve_job = Some(Sift::start(scans));
@@ -3118,17 +3245,28 @@ impl Store {
         let mut pages = 0usize;
         for mut scan in scans {
             pages += std::mem::take(&mut scan.pages);
+            self.sieve.scan_read(&scan.account, std::mem::take(&mut scan.disk));
             if !self.sieve.scanning(&scan.account) {
+                self.sieve.stats.scan_cancelled += 1;
+                self.sieve.scan_discarded(&scan.account);
                 continue;
             }
-            if !scan.whole {
+            if !scan.whole || self.sieve_scrub {
+                self.sieve.stats.scan_interrupted += 1;
+                self.sieve.scan_discarded(&scan.account);
                 self.sieve.scanned(&scan.account);
                 continue;
             }
             for ticket in self.sieve.noted(&scan.account) {
                 scan.sower.sow(ticket);
             }
-            let Some((segment, most)) = self.sieve_mend(&mut scan)? else {
+            let before = self.pool.stats.page_reads;
+            let mended = self.sieve_mend(&mut scan)?;
+            let disk = self.pool.stats.page_reads - before;
+            self.sieve.scan_read(&scan.account, disk);
+            let Some((segment, most)) = mended else {
+                self.sieve.stats.scan_cancelled += 1;
+                self.sieve.scan_discarded(&scan.account);
                 self.sieve.scanned(&scan.account);
                 self.sieve.forget(&scan.account);
                 continue;
@@ -3143,10 +3281,14 @@ impl Store {
             let bytes = filter.bytes();
             if self.sieve.admits(&scan.account, bytes) {
                 self.sieve.install(scan.account, filter);
+                self.sieve.scan_used(&scan.account);
                 if self.sieve.bytes_for(keys) > bytes {
+                    self.sieve.stats.scan_outgrown += 1;
                     self.sieve.outgrow(&scan.account);
                 }
             } else {
+                self.sieve.stats.scan_rejected += 1;
+                self.sieve.scan_discarded(&scan.account);
                 self.sieve.refuse(&scan.account);
             }
         }
@@ -3228,7 +3370,15 @@ impl Store {
 
     pub(crate) fn sieve_plan(&mut self, most: u64) -> Result<Vec<Scan>, Error> {
         let mut scans = std::mem::take(&mut self.sieve_open);
-        scans.retain(|scan| self.sieve.scanning(&scan.account));
+        scans.retain(|scan| {
+            if self.sieve.scanning(&scan.account) {
+                true
+            } else {
+                self.sieve.stats.scan_cancelled += 1;
+                self.sieve.scan_discarded(&scan.account);
+                false
+            }
+        });
         let (mut pages, mut promised) = (0u64, 0usize);
         for scan in scans.iter_mut() {
             pages += scan.cover(&self.pool, most - pages)?;
@@ -3242,6 +3392,15 @@ impl Store {
                 self.sieve.forget(&account);
                 continue;
             };
+            if self.config.sieve_economy {
+                let cost: u64 = segment.spans().iter().map(|(_, first, end)| end - first).sum();
+                let recent = self.sieve.worth(&account) as u64;
+                if recent < cost.div_ceil(16) {
+                    self.sieve.stats.scan_cost += 1;
+                    self.sieve.refuse(&account);
+                    continue;
+                }
+            }
             let keys = self.keys_about(&segment, count)?;
             let bytes = self.sieve.bytes_for(roomy(keys));
             if !self.sieve.admits(&account, promised + bytes) {

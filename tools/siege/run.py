@@ -783,6 +783,7 @@ def two_on_one_directory(siege):
     enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, KILLED, KILLED)])
     first, log = siege.node(enodes)
     expect(siege.wait_for(log, block_line(50), 40), "the first node did not start")
+    first.send_signal(signal.SIGSTOP)
     apart = ["--genesis", "", "--coil", siege.path("data/base"), "--overlay", siege.path("data/live"), "--roots", siege.path("data/roots")]
     for extra in ([], ["--datadir", siege.path("data/../data/")], apart, apart + ["--overlay", siege.path("other"), "--persist", siege.path("data/head")]):
         second, words = siege.node(enodes, extra=extra)

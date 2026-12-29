@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 use crate::book::{close_page, ident, index_size, pages, seed_of, write_key, write_tables, Book, Seal, KEY, KEYS, PAGE, ROW, ROWS};
 use crate::bytes::{sum, tag_of};
+use crate::posting::{self, post, tags_of, GROUP, PER_PAGE};
 use crate::error::{Error, Flaw};
 use crate::file::{remove, sync_directory, File};
 use crate::filter::Filter;
 use crate::ledger::{Active, Ledger, Shelf, State};
 use crate::lock::Lock;
+use crate::pack::Packer;
+use crate::storage::{self, META};
 use crate::record::{append_block, append_cut, bloom_of, Draft};
 use crate::scan::{inspect, Found};
 
@@ -53,6 +56,7 @@ struct Added {
     number: u64,
     row: crate::book::Row,
     tags: Vec<u64>,
+    posts: Vec<u64>,
 }
 
 enum Step {
@@ -68,6 +72,8 @@ pub struct Writer {
     seed: u64,
     tail: u64,
     staged: Vec<u8>,
+    raw: Vec<u8>,
+    packer: Packer,
     steps: Vec<Step>,
     first: u64,
     end: u64,
@@ -133,10 +139,18 @@ fn write_rows<G: Gate>(ledger: &Ledger, file: &File, seed: u64, mut at: u64, gat
 }
 
 fn seal<G: Gate>(ledger: &Ledger, file: &File, gate: &G) -> Result<Book, Error> {
-    let (seq, first, lowest, tail, rows, keys) = {
+    let (seq, first, lowest, tail, rows, keys, mut posts, present) = {
         let state = ledger.hold();
         let active = &state.active;
-        (active.seq, active.first, active.lowest, active.tail, active.rows.len() as u64, active.keys.sorted())
+        let mut posts = Vec::with_capacity(active.posting_count as usize);
+        let mut row: u64 = 0;
+        for tags in active.posts.iter() {
+            for tag in tags.iter() {
+                posts.push(post(*tag, row / GROUP));
+            }
+            row = row.saturating_add(1);
+        }
+        (active.seq, active.first, active.lowest, active.tail, active.rows.len() as u64, active.keys.sorted(), posts, active.rows.last().map_or(0, |row| row.rank as u64))
     };
     let seed = seed_of(ledger.chain, seq);
     gate.wait();
@@ -174,14 +188,55 @@ fn seal<G: Gate>(ledger: &Ledger, file: &File, gate: &G) -> Result<Book, Error> 
     }
     let tables = write_tables(fences.as_slice(), &filter);
     write_chunks(file, tables.as_slice(), at, gate)?;
-    let size = at.saturating_add(tables.len() as u64);
+    at = at.saturating_add(tables.len() as u64);
+    posts.sort_unstable();
+    posts.dedup();
+    let post_at = at.div_ceil(PAGE as u64).saturating_mul(PAGE as u64);
+    let posts_count = posts.len() as u64;
+    let size = if posts.is_empty() { at } else { write_posts(file, seed, post_at, posts, gate)? };
     file.truncate(size)?;
     gate.wait();
     file.sync()?;
-    let mark = Seal { index_at, first, rows, keys: keys.len() as u64, lowest, filter: filter.len() as u64, tables: sum(seed, tables.as_slice()) };
+    let mark = Seal { index_at, first, rows, keys: keys.len() as u64, lowest, filter: filter.len() as u64, tables: sum(seed, tables.as_slice()), posts: posts_count, present };
     file.write_all(mark.write(seed).as_slice(), 64)?;
     file.sync()?;
-    Ok(Book { seq, first, rows, lowest, size, index_at, fences, filter })
+    Ok(Book { seq, first, rows, lowest, size, index_at, fences, filter, post_at, posts: posts_count, present })
+}
+
+fn write_posts<G: Gate>(file: &File, seed: u64, mut offset: u64, mut level: Vec<u64>, gate: &G) -> Result<u64, Error> {
+    let mut out = Vec::new();
+    while !level.is_empty() {
+        let mut upper = Vec::with_capacity(level.len().div_ceil(PER_PAGE as usize));
+        let mut rest = level.as_slice();
+        while !rest.is_empty() {
+            let count = rest.len().min(PER_PAGE as usize);
+            let Some((items, tail)) = rest.split_at_checked(count) else { return Err(Error::Damaged) };
+            let Some(last) = items.last() else { return Err(Error::Damaged) };
+            upper.push(*last);
+            let start = out.len();
+            out.resize(start.saturating_add(PAGE), 0xff);
+            let Some(page) = out.get_mut(start..) else { return Err(Error::Damaged) };
+            let mut slots = &mut *page;
+            for item in items {
+                let Some((slot, tail)) = slots.split_first_chunk_mut::<8>() else { return Err(Error::Damaged) };
+                *slot = item.to_le_bytes();
+                slots = tail;
+            }
+            let page_offset = offset.saturating_add(start as u64);
+            close_page(page, seed, page_offset / PAGE as u64);
+            rest = tail;
+            if out.len() >= CHUNK || rest.is_empty() {
+                write_chunks(file, out.as_slice(), offset, gate)?;
+                offset = offset.saturating_add(out.len() as u64);
+                out.clear();
+            }
+        }
+        if upper.len() <= 1 {
+            break;
+        }
+        level = upper;
+    }
+    Ok(offset)
 }
 
 pub fn open<G: Gate>(settings: Settings, present: &[u64], gate: &G) -> Result<Opened, Error> {
@@ -252,7 +307,7 @@ pub fn open<G: Gate>(settings: Settings, present: &[u64], gate: &G) -> Result<Op
     for seq in dead {
         remove(prefix.as_slice(), seq);
     }
-    let mut writer = Writer { ledger: Arc::clone(&ledger), limits, file, seq: 0, seed: 0, tail: 0, staged: Vec::new(), steps: Vec::new(), first: 0, end: 0, keys: 0, reach: 0, spoiled: false, owed: None, lost: None };
+    let mut writer = Writer { ledger: Arc::clone(&ledger), limits, file, seq: 0, seed: 0, tail: 0, staged: Vec::new(), raw: Vec::new(), packer: Packer::new(), steps: Vec::new(), first: 0, end: 0, keys: 0, reach: 0, spoiled: false, owed: None, lost: None };
     writer.mirror();
     writer.make_room(0);
     Ok(Opened { ledger, writer, refused, torn: torn_ones, scanned })
@@ -303,7 +358,7 @@ impl Writer {
             return Ok(false);
         }
         self.pay();
-        let size = draft.span();
+        let size = draft.span().saturating_add(META + 8);
         let keys = (draft.tx_hashes.len() as u64).saturating_add(1);
         if self.is_full(number, size, keys) {
             let mut turned = self.flush(gate);
@@ -317,13 +372,16 @@ impl Writer {
             }
         }
         let offset = self.tail.saturating_add(self.staged.len() as u64);
-        let extent = append_block(&mut self.staged, self.seed, draft);
+        self.raw.clear();
+        let extent = append_block(&mut self.raw, self.seed, draft);
+        let stored = storage::write(&mut self.packer, &mut self.staged, self.raw.as_slice(), &extent, draft.receipts, self.seed);
         let mut tags = Vec::with_capacity(draft.tx_hashes.len());
         for hash in draft.tx_hashes {
             tags.push(tag_of(hash));
         }
-        let row = crate::book::Row { offset, extent, hash: *draft.hash, bloom: bloom_of(draft.header) };
-        self.steps.push(Step::Add(Added { number, row, tags }));
+        let row = crate::book::Row { offset, extent, stored, rank: 0, hash: *draft.hash, bloom: bloom_of(draft.header) };
+        let posts = tags_of(draft.receipts);
+        self.steps.push(Step::Add(Added { number, row, tags, posts }));
         if self.end <= self.first || number <= self.first {
             self.first = number;
         }
@@ -335,6 +393,7 @@ impl Writer {
 
     fn pay(&mut self) {
         if let Some(from) = self.owed.take() {
+            self.packer.reset();
             append_cut(&mut self.staged, self.seed, from);
             self.steps.push(Step::Cut(from));
         }
@@ -345,6 +404,7 @@ impl Writer {
         if from >= self.reach {
             return;
         }
+        self.packer.reset();
         append_cut(&mut self.staged, self.seed, from);
         self.steps.push(Step::Cut(from));
         self.end = self.end.min(from).max(self.first);
@@ -378,7 +438,7 @@ impl Writer {
                     Step::Add(added) => {
                         state.cut_shelves(added.number);
                         if whole {
-                            state.active.add(added.number, added.row, added.tags.as_slice());
+                            state.active.add(added.number, added.row, added.tags.as_slice(), added.posts);
                         } else {
                             state.active.cut(added.number);
                         }
@@ -410,6 +470,7 @@ impl Writer {
             return Ok(());
         }
         let mut keys: u64 = 0;
+        let mut posts: u64 = 0;
         let mut span: Option<(u64, u64)> = None;
         let mut lowest = u64::MAX;
         for step in self.steps.iter() {
@@ -418,15 +479,17 @@ impl Writer {
                 Step::Add(added) => {
                     lowest = lowest.min(added.number);
                     keys = keys.saturating_add(added.tags.len() as u64).saturating_add(1);
+                    posts = posts.saturating_add(added.posts.len() as u64);
                     let (first, last) = span.unwrap_or((added.number, added.number));
                     span = Some((first.min(added.number), last.max(added.number)));
                 }
             }
         }
-        self.make_room((self.staged.len() as u64).saturating_add(index_size(self.steps.len() as u64, keys)));
+        self.make_room((self.staged.len() as u64).saturating_add(index_size(self.steps.len() as u64, keys)).saturating_add(posting::pages(posts).saturating_mul(PAGE as u64)));
         let stored = self.store(gate);
         if stored.is_err() {
             self.spoiled = true;
+            self.packer.reset();
             self.owed = Some(lowest);
             self.lost = span;
         }
@@ -461,6 +524,7 @@ impl Writer {
             state.active = Active::new(next);
         }
         self.file = file;
+        self.packer.reset();
         self.mirror();
         Ok(())
     }

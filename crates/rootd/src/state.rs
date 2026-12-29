@@ -9,7 +9,7 @@ use crate::pool::Pool;
 use crate::sheets::Sheets;
 use crate::spill::{open_direct, Spill};
 use crate::stream::Stream;
-use coil::frontier::{Basket, Place};
+use coil::frontier::{Basket, Place, PAGE, patch};
 use coil::view::Miss;
 use crate::table::{Table, TrieState, LINE};
 use coil::changes::{AccountChange, SlotChange};
@@ -29,10 +29,16 @@ const SIDECAR_MAGIC: u64 = 0x3144_544f_4f52_5753;
 const SIDECAR_FIXED: usize = 120;
 const SIDECAR2_MAGIC: u64 = 0x3244_544f_4f52_5753;
 const SIDECAR3_MAGIC: u64 = 0x3344_544f_4f52_5753;
+const SIDECAR4_MAGIC: u64 = 0x3444_544f_4f52_5753;
+const PATCH_TAIL: usize = 16;
+const PATCH_FILE: &[u8] = b".fpatch";
+const PATCH_FRAME: usize = 1 << 20;
+pub const SAVE_JOURNAL_BYTES: usize = 1 << 30;
 const SIDECAR_TAIL: usize = 32;
 const SIDECAR_PLAIN: u8 = 0;
 const SIDECAR_JOURNALED: u8 = 2;
 const SIDECAR_SLOTTED: u8 = 3;
+const SIDECAR_PATCHED: u8 = 4;
 const STATE_FILES: [&[u8]; 2] = [b".fstate", b".fstate1"];
 const PAGE_FILES: [&[u8]; 2] = [b".fpages", b".fpages1"];
 const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4454_4f52;
@@ -151,6 +157,8 @@ struct Side {
     shapes: Sheets,
     slots: Vec<u64>,
     epoch: u64,
+    patch_end: u64,
+    base_pages: usize,
 }
 
 impl Side {
@@ -163,9 +171,13 @@ impl Side {
             out.extend_from_slice(&self.fixed[104..120]);
             self.shapes.append_to(&mut out);
         }
-        if self.kind == SIDECAR_SLOTTED {
+        if self.kind >= SIDECAR_SLOTTED {
             for word in self.slots.iter() {
                 out.extend_from_slice(&word.to_le_bytes());
+            }
+            if self.kind == SIDECAR_PATCHED {
+                out.extend_from_slice(&self.patch_end.to_le_bytes());
+                out.extend_from_slice(&(self.base_pages as u64).to_le_bytes());
             }
             out.extend_from_slice(&self.epoch.to_le_bytes());
             out.extend_from_slice(&(self.slots.len() as u64).to_le_bytes());
@@ -201,6 +213,7 @@ pub struct Config {
     pub grow_leaves: u64,
     pub save_buffer_pages: usize,
     pub save_chunk_pages: usize,
+    pub save_journal_bytes: usize,
 }
 
 impl Config {
@@ -219,6 +232,7 @@ impl Config {
             grow_leaves: 256,
             save_buffer_pages: 16_384,
             save_chunk_pages: 256,
+            save_journal_bytes: 0,
         }
     }
 }
@@ -1299,6 +1313,8 @@ pub struct PersistJob {
     base: u64,
     file: usize,
     pages: usize,
+    patching: bool,
+    bytes: u64,
     sums: Vec<(u32, u64)>,
     done: Arc<AtomicU8>,
 }
@@ -1320,6 +1336,10 @@ impl Drop for PersistJob {
 impl PersistJob {
     pub fn pages(&self) -> usize {
         self.pages
+    }
+
+    pub fn page_bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub fn most_held(&self) -> usize {
@@ -1360,11 +1380,84 @@ impl PersistJob {
 
     fn write<F: FnOnce()>(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull, before_it_counts: F) -> Result<usize, Error> {
         let page = coil::frontier::PAGE;
-        let prefix = self.prefix.as_slice();
         let basket = Arc::clone(&self.basket);
         let mut spill = Spill::new(bytes_per_second, hurry, lull)?.pressed_by(basket.pressed());
-        let fds = open_slots(prefix)?;
         let limit = if fault == 2 { self.pages / 2 } else { self.pages };
+        let sum = if self.patching {
+            self.write_patches(&mut spill, limit, fault)?
+        } else {
+            self.write_pages(&mut spill, limit)?
+        };
+        if fault == 1 || fault == 2 || fault == 4 {
+            return Ok(self.pages);
+        }
+        before_it_counts();
+        let side = self.side.sealed(sum);
+        let side = side.as_slice();
+        let head = side.len().min(page);
+        spilled(self.prefix.as_slice(), STATE_FILES[self.file], &mut spill, |spill, fd| {
+            os(sys::file::ftruncate(fd, 0))?;
+            spill.stream(fd, side, head)?;
+            os(sys::file::ftruncate(fd, side.len() as u64))?;
+            spill.settle(fd)?;
+            if fault == 3 {
+                return Ok(());
+            }
+            spill.stream(fd, &side[..head], 0)?;
+            os(sys::file::ftruncate(fd, side.len() as u64))
+        })?;
+        if fault == 0 {
+            sync_parent(self.prefix.as_slice())?;
+            self.done.store(1, std::sync::atomic::Ordering::Release);
+        }
+        Ok(self.pages)
+    }
+
+    fn write_patches(&mut self, spill: &mut Spill, limit: usize, fault: u8) -> Result<u64, Error> {
+        let fd = open_direct(path(self.prefix.as_slice(), PATCH_FILE).as_slice())?;
+        let result = self.append_patches(fd, spill, limit, fault);
+        let _ = sys::file::close(fd);
+        result
+    }
+
+    fn append_patches(&mut self, fd: i32, spill: &mut Spill, limit: usize, fault: u8) -> Result<u64, Error> {
+        let mut end = self.side.patch_end;
+        let mut sum = self.base;
+        let mut frame = Vec::with_capacity(PATCH_FRAME);
+        frame.resize(patch::FRAME_HEADER, 0);
+        while self.sums.len() < limit {
+            let kept = self.basket.take().ok_or(Error::Poisoned)?;
+            let take = kept.pages.len().min(limit - self.sums.len());
+            for (index, id) in kept.pages[..take].iter().enumerate() {
+                let page = kept.bytes[index * PAGE..].first_chunk::<PAGE>().ok_or(Error::Corrupt)?;
+                let mask = kept.masks[index];
+                let len = patch::PATCH_HEADER + mask.count_ones() as usize * patch::PATCH_BYTES;
+                if frame.len() + len > PATCH_FRAME {
+                    end += write_patch_frame(spill, fd, frame.as_mut_slice(), end, fault == 4)?;
+                    if fault == 4 {
+                        return Ok(sum);
+                    }
+                    frame.truncate(patch::FRAME_HEADER);
+                }
+                patch::encode(&mut frame, *id, mask, page);
+                let fresh = coil::frontier::page_hash(*id as usize, page);
+                sum ^= fresh;
+                self.sums.push((*id, fresh));
+            }
+            self.basket.give_back(kept);
+        }
+        if frame.len() > patch::FRAME_HEADER {
+            end += write_patch_frame(spill, fd, frame.as_mut_slice(), end, fault == 4)?;
+        }
+        spill.settle(fd)?;
+        self.bytes = end - self.side.patch_end;
+        self.side.patch_end = end;
+        Ok(sum)
+    }
+
+    fn write_pages(&mut self, spill: &mut Spill, limit: usize) -> Result<u64, Error> {
+        let page = PAGE;
+        let fds = open_slots(self.prefix.as_slice())?;
         let mut sum = self.base;
         let mut targets: Vec<u8> = Vec::new();
         let mut result = Ok(());
@@ -1394,30 +1487,52 @@ impl PersistJob {
             let _ = sys::file::close(fd);
         }
         result?;
-        if fault == 1 || fault == 2 {
-            return Ok(self.pages);
-        }
-        before_it_counts();
-        let side = self.side.sealed(sum);
-        let side = side.as_slice();
-        let head = side.len().min(page);
-        spilled(prefix, STATE_FILES[self.file], &mut spill, |spill, fd| {
-            os(sys::file::ftruncate(fd, 0))?;
-            spill.stream(fd, side, head)?;
-            os(sys::file::ftruncate(fd, side.len() as u64))?;
-            spill.settle(fd)?;
-            if fault == 3 {
-                return Ok(());
-            }
-            spill.stream(fd, &side[..head], 0)?;
-            os(sys::file::ftruncate(fd, side.len() as u64))
-        })?;
-        if fault == 0 {
-            sync_parent(prefix)?;
-            self.done.store(1, std::sync::atomic::Ordering::Release);
-        }
-        Ok(self.pages)
+        self.bytes = (limit * page) as u64;
+        Ok(sum)
     }
+}
+
+fn write_patch_frame(spill: &mut Spill, fd: i32, frame: &mut [u8], at: u64, torn: bool) -> Result<u64, Error> {
+    let (head, data) = frame.split_at_mut(patch::FRAME_HEADER);
+    patch::seal(head.first_chunk_mut::<{patch::FRAME_HEADER}>().ok_or(Error::Corrupt)?, data);
+    let data = if torn { &frame[..patch::FRAME_HEADER] } else { frame };
+    Ok(spill.block(fd, data, at)? as u64)
+}
+
+fn replay_patches(prefix: &[u8], frontier: &mut Frontier, end: u64) -> Result<(), Error> {
+    if end == 0 {
+        return Ok(());
+    }
+    let fd = open_file(prefix, PATCH_FILE, O_RDONLY)?;
+    let result = read_patches(fd, frontier, end);
+    let _ = sys::file::close(fd);
+    result
+}
+
+fn read_patches(fd: i32, frontier: &mut Frontier, end: u64) -> Result<(), Error> {
+    let mut at = 0u64;
+    let mut head = [0u8; patch::FRAME_HEADER];
+    let mut data = Vec::new();
+    while at < end {
+        if stored(read_full(fd, &mut head, at))? != head.len() {
+            return Err(Error::Corrupt);
+        }
+        let len = patch::frame_len(&head);
+        if len == 0 || len > (PATCH_FRAME - patch::FRAME_HEADER) as u64 {
+            return Err(Error::Corrupt);
+        }
+        let span = (len + patch::FRAME_HEADER as u64).div_ceil(PAGE as u64) * PAGE as u64;
+        if span > end - at {
+            return Err(Error::Corrupt);
+        }
+        data.resize(len as usize, 0u8);
+        if stored(read_full(fd, data.as_mut_slice(), at + patch::FRAME_HEADER as u64))? != data.len() || !patch::sealed(&head, &data) {
+            return Err(Error::Corrupt);
+        }
+        stored(frontier.patch_pages(&data))?;
+        at += span;
+    }
+    Ok(())
 }
 
 pub(crate) fn open_slots(prefix: &[u8]) -> Result<[i32; 2], Error> {
@@ -1527,10 +1642,18 @@ fn valid_state(bytes: &[u8], file: usize) -> Option<u64> {
     if magic == SIDECAR2_MAGIC && file == 0 {
         return Some(0);
     }
-    if magic == SIDECAR3_MAGIC && bytes.len() >= SIDECAR_FIXED + SIDECAR_TAIL {
+    if (magic == SIDECAR3_MAGIC || magic == SIDECAR4_MAGIC) && bytes.len() >= SIDECAR_FIXED + tail_bytes(bytes) {
         return Some(get_u64(bytes, bytes.len() - SIDECAR_TAIL)).filter(|epoch| *epoch > 0);
     }
     None
+}
+
+fn tail_bytes(bytes: &[u8]) -> usize {
+    match get_u64(bytes, 0) {
+        SIDECAR4_MAGIC => SIDECAR_TAIL + PATCH_TAIL,
+        SIDECAR3_MAGIC => SIDECAR_TAIL,
+        _ => 16,
+    }
 }
 
 fn newest_state(prefix: &[u8]) -> Result<Option<(Vec<u8>, usize, u64)>, Error> {
@@ -1606,6 +1729,8 @@ pub struct RootState {
     home: Vec<u8>,
     epoch: u64,
     state_file: usize,
+    patch_end: u64,
+    base_pages: usize,
     saving: Option<Arc<AtomicU8>>,
 }
 
@@ -1680,6 +1805,8 @@ impl RootState {
             home: Vec::new(),
             epoch: 0,
             state_file: 1,
+            patch_end: 0,
+            base_pages: 0,
             saving: None,
         }
     }
@@ -3063,6 +3190,7 @@ impl RootState {
         put_u64(bytes, 0, match kind {
             SIDECAR_PLAIN => SIDECAR_MAGIC,
             SIDECAR_JOURNALED => SIDECAR2_MAGIC,
+            SIDECAR_PATCHED => SIDECAR4_MAGIC,
             _ => SIDECAR3_MAGIC,
         });
         put_u64(bytes, 8, self.block);
@@ -3076,8 +3204,8 @@ impl RootState {
         put_u64(bytes, 96, (free.len() / FREE_ENTRY) as u64);
         put_u64(bytes, 104, self.core.frontier.used() as u64);
         put_u64(bytes, 112, self.core.frontier.tries() as u64);
-        let slots = if kind == SIDECAR_SLOTTED { self.core.frontier.slots_now() } else { Vec::new() };
-        Side { kind, fixed, table, free, shapes: self.shapes.clone(), slots, epoch: self.epoch }
+        let slots = if kind >= SIDECAR_SLOTTED { self.core.frontier.slots_now() } else { Vec::new() };
+        Side { kind, fixed, table, free, shapes: self.shapes.clone(), slots, epoch: self.epoch, patch_end: self.patch_end, base_pages: self.base_pages }
     }
 
     pub fn persist(&mut self, prefix: &[u8]) -> Result<usize, Error> {
@@ -3146,6 +3274,8 @@ impl RootState {
         let pages: Vec<u32> = job.sums.iter().map(|held| held.0).collect();
         let fresh: Vec<u64> = job.sums.iter().map(|held| held.1).collect();
         self.core.frontier.resealed(pages.as_slice(), fresh.as_slice());
+        self.patch_end = job.side.patch_end;
+        self.base_pages = job.side.base_pages;
         Ok(())
     }
 
@@ -3156,12 +3286,13 @@ impl RootState {
         let page = coil::frontier::PAGE;
         let mut pages: Vec<u32> = self.core.frontier.take_touched();
         let mut moved = true;
-        if self.home.as_slice() != prefix {
+        let new_home = self.epoch == 0 || self.home.as_slice() != prefix;
+        if new_home {
             RootState::redo_journal(prefix)?;
             match newest_state(prefix)? {
                 Some((bytes, file, epoch)) => {
-                    let end = bytes.len() - SIDECAR_TAIL;
-                    let words = if epoch > 0 { get_u64(bytes.as_slice(), end + 8) as usize } else { 0 };
+                    let end = bytes.len() - tail_bytes(&bytes);
+                    let words = if epoch > 0 { get_u64(bytes.as_slice(), bytes.len() - 24) as usize } else { 0 };
                     if words > end / 8 {
                         return Err(Error::Corrupt);
                     }
@@ -3180,19 +3311,35 @@ impl RootState {
             self.home = prefix.to_vec();
             pages = (0..self.core.frontier.pages_in_use() as u32).collect();
         }
-        if moved {
-            self.core.frontier.flip_slots(pages.as_slice());
+        let budget = self.config.save_journal_bytes.min(SAVE_JOURNAL_BYTES);
+        let frontier = &mut self.core.frontier;
+        let estimate = frontier.patch_bytes(pages.as_slice());
+        let frame_overhead = (estimate / (PATCH_FRAME - 2 * PAGE) + 1) * 2 * PAGE;
+        let patching = !new_home && budget > 0 && self.patch_end + (estimate + frame_overhead) as u64 <= budget as u64;
+        let kind = if patching {
+            SIDECAR_PATCHED
+        } else {
+            pages = frontier.compact_patches(pages);
+            if moved {
+                frontier.flip_slots(pages.as_slice());
+            }
+            self.patch_end = 0;
+            self.base_pages = frontier.pages_in_use();
+            SIDECAR_SLOTTED
+        };
+        if budget > 0 {
+            frontier.track_patches();
         }
         self.epoch += 1;
         self.state_file = 1 - self.state_file;
-        let side = self.side(SIDECAR_SLOTTED);
+        let side = self.side(kind);
         let base = self.core.frontier.sum_without(pages.as_slice());
         let chunk = self.config.save_chunk_pages.max(1);
         let basket = Basket::new(self.config.save_buffer_pages / chunk, chunk);
-        self.core.frontier.keep(pages.as_slice(), Arc::clone(&basket));
+        self.core.frontier.keep_image(pages.as_slice(), Arc::clone(&basket), patching);
         let done = Arc::new(AtomicU8::new(0));
         self.saving = Some(Arc::clone(&done));
-        Ok(PersistJob { prefix: prefix.to_vec(), basket, side, base, file: self.state_file, pages: pages.len(), sums: Vec::with_capacity(pages.len()), done })
+        Ok(PersistJob { prefix: prefix.to_vec(), basket, side, base, file: self.state_file, pages: pages.len(), patching, bytes: 0, sums: Vec::with_capacity(pages.len()), done })
     }
 
     #[cfg(test)]
@@ -3284,12 +3431,20 @@ impl RootState {
         }
         let meta_at = SIDECAR_FIXED + table_count * TABLE_ENTRY + free_count * FREE_ENTRY;
         let meta_len = 16 + tries * 16;
-        let slotted = get_u64(bytes.as_slice(), 0) == SIDECAR3_MAGIC;
-        let words = if slotted { get_u64(bytes.as_slice(), bytes.len() - 24) as usize } else { 0 };
-        if words > bytes.len() / 8 || meta_at + meta_len + words * 8 + if slotted { SIDECAR_TAIL } else { 16 } != bytes.len() {
+        let tail = tail_bytes(&bytes);
+        let words = if tail >= SIDECAR_TAIL { get_u64(bytes.as_slice(), bytes.len() - 24) as usize } else { 0 };
+        if words > bytes.len() / 8 || meta_at + meta_len + words * 8 + tail != bytes.len() {
             return Err(Error::Corrupt);
         }
         let frontier_sum = get_u64(bytes.as_slice(), bytes.len() - 16);
+        let (base_pages, patch_end) = if tail > SIDECAR_TAIL {
+            (get_u64(&bytes, bytes.len() - tail + 8) as usize, get_u64(&bytes, bytes.len() - tail))
+        } else {
+            ((get_u64(&bytes, 104) as usize).div_ceil(PAGE), 0)
+        };
+        if patch_end > SAVE_JOURNAL_BYTES as u64 || patch_end % PAGE as u64 != 0 {
+            return Err(Error::Corrupt);
+        }
         let first = open_file(prefix, PAGE_FILES[0], O_RDONLY)?;
         let second = match open_existing(prefix, PAGE_FILES[1]) {
             Ok(Some(fd)) => fd,
@@ -3300,12 +3455,20 @@ impl RootState {
             }
         };
         let slots = &bytes[meta_at + meta_len..meta_at + meta_len + words * 8];
-        let frontier = Frontier::from_slots(&bytes[meta_at..meta_at + meta_len], [first, second], slots, config.arena_bytes, config.backing, frontier_sum);
+        let frontier = Frontier::from_base(&bytes[meta_at..meta_at + meta_len], [first, second], slots, config.arena_bytes, config.backing, Some(base_pages));
         let _ = sys::file::close(first);
         if second != first {
             let _ = sys::file::close(second);
         }
-        let mut state = RootState::from_sidecar(bytes.as_slice(), stored(frontier)?, config)?;
+        let mut frontier = stored(frontier)?;
+        replay_patches(prefix, &mut frontier, patch_end)?;
+        stored(frontier.verify_patches(frontier_sum))?;
+        if config.save_journal_bytes > 0 {
+            frontier.track_patches();
+        }
+        let mut state = RootState::from_sidecar(bytes.as_slice(), frontier, config)?;
+        state.patch_end = patch_end;
+        state.base_pages = base_pages;
         state.home = prefix.to_vec();
         state.epoch = epoch;
         state.state_file = file;

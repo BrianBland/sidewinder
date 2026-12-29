@@ -158,7 +158,8 @@ pub struct CoilRun {
     pub persist_nanos: u64,
     pub persists: u64,
     pub persisted_pages: u64,
-    pub persist_thread: Option<std::thread::JoinHandle<Result<(u64, rootd::PersistJob), String>>>,
+    pub persisted_page_bytes: u64,
+    pub persist_thread: Option<std::thread::JoinHandle<Result<(u64, u64, rootd::PersistJob), String>>>,
     pub persist_background_nanos: u64,
     pub persist_rate: u64,
     pub persist_alternate: bool,
@@ -452,6 +453,8 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
     config.pool_pages = pool_mb << 8;
     config.checkpoint_background = background;
     config.sieve_bytes = sieve_mb << 20;
+    config.sieve_economy = true;
+    config.sieve_stream = true;
     (config.hot_account_sets, config.hot_slot_sets) = coil::hot::HotCache::sets_within(value_mb << 20);
     if checkpoint_pages > 0 {
         config.checkpoint_dirty_pages = checkpoint_pages;
@@ -472,6 +475,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
     root_config.grow_beside = true;
     root_config.backing = sysraw::PageBacking::Transparent;
     root_config.account_hint = 733_000_000;
+    root_config.save_journal_bytes = rootd::SAVE_JOURNAL_BYTES;
     let resumed = !persist.is_empty() && rootd::RootState::has_persisted(persist.as_bytes()).or_stop("rootd persisted state");
     let manifest: Vec<u64> = if persist.is_empty() {
         Vec::new()
@@ -479,9 +483,11 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         std::fs::read(format!("{}.warm", persist)).unwrap_or_default().chunks_exact(8).filter_map(|word| word.first_chunk()).map(|word| u64::from_le_bytes(*word)).collect()
     };
     let (mut roots, warm_report, sieve_image) = std::thread::scope(|scope| {
+        let sieve_lsn = store.lsn();
+        let sieve_head = store.head().hash;
         let sieve_reader = scope.spawn(move || {
             let began = now_ns();
-            let image = if sieve_mb > 0 { coil::sieve::read_image(overlay.as_bytes()).unwrap_or(None) } else { None };
+            let image = if sieve_mb > 0 { coil::sieve::read_saved_image(overlay.as_bytes(), sieve_lsn, &sieve_head).unwrap_or(None) } else { None };
             (image, (now_ns() - began) / 1_000_000)
         });
         let loader = scope.spawn(move || {
@@ -534,6 +540,12 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
     let persisted_lsn = store.lsn();
     let parked = Arc::new(sched::Parked::new());
     let kept = if persist.is_empty() { None } else { persisted_block(persist, block, &store.head().hash) };
+    if let Some(held) = kept.as_ref() {
+        let header = node::parse_header(&held.header).or_stop("persisted header");
+        if header.state_root != roots.root() {
+            halt::stop(&format!("persisted state root at block {} does not match its header", block));
+        }
+    }
     CoilRun {
         store,
         roots,
@@ -553,6 +565,7 @@ pub fn coil_open(snapshot: &str, overlay: &str, roots: &str, persist: &str, pool
         persist_nanos: 0,
         persists: 0,
         persisted_pages: 0,
+        persisted_page_bytes: 0,
         persist_thread: None,
         persist_rate: 0,
         persist_alternate: false,
@@ -691,13 +704,15 @@ pub fn persist_join(run: &mut CoilRun) {
         let waited = now_ns();
         run.roots.persist_hand_over();
         run.persist_hurry.store(true, std::sync::atomic::Ordering::Release);
-        let (nanos, job) = handle.join().unwrap_or_else(|_| halt::stop("the thread that saves the state root died")).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
+        let (nanos, lsn, job) = handle.join().unwrap_or_else(|_| halt::stop("the thread that saves the state root died")).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
         run.persisted_pages += job.pages() as u64;
+        run.persisted_page_bytes += job.page_bytes();
         run.persist_most_held = run.persist_most_held.max(job.most_held() as u64);
         run.persist_wait_nanos += job.waited_nanos();
         run.persist_early += job.kept_early();
         run.roots.persist_settle(job).unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {:?}", error)));
         run.saved_whole = run.persist_block;
+        run.persisted_lsn = lsn;
         run.persist_background_nanos += nanos;
         run.persist_join_nanos += now_ns() - waited;
     }
@@ -728,7 +743,9 @@ pub const PERSIST_NANOS: u64 = 60_000_000_000;
 
 pub fn persist_due(run: &CoilRun, number: u64, single: bool) -> bool {
     let undone_by = (run.store.lsn() - run.persisted_lsn).saturating_mul(2);
-    number.saturating_sub(run.last_persist) >= run.persist_every && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= run.persist_apart || undone_by >= run.store.undo_ring() as u64)
+    let undo_due = undone_by >= run.store.undo_ring() as u64;
+    let saving = run.persist_thread.as_ref().is_some_and(|job| !job.is_finished());
+    number.saturating_sub(run.last_persist) >= run.persist_every && (undo_due || (!saving && (single || run.last_persist == 0 || now_ns() - run.persisted_at >= run.persist_apart)))
 }
 
 pub fn coil_persist(run: &mut CoilRun, background: bool) {
@@ -776,13 +793,13 @@ pub fn coil_persist(run: &mut CoilRun, background: bool) {
     eprintln!("I\tpersist_begin\tblock={}\tpages={}\tsync_ms={}\tbegin_us={}\trate_mb_s={}", block, job.pages(), (synced - listed) / 1_000_000, (now_ns() - synced) / 1_000, rate >> 20);
     run.last_persist = run.roots.block();
     run.persist_block = block;
-    run.persisted_lsn = run.store.lsn();
+    let lsn = run.store.lsn();
     run.persisted_at = now_ns();
     run.persists += 1;
     let hash = run.hashes.get(&block).copied();
     let (proof_files, block_files) = (run.proof_files.clone().zip(hash), run.block_files.clone().zip(hash));
     let far = run.quarters.as_ref().map(berth::Quarters::far);
-    let work = move || -> Result<(u64, rootd::PersistJob), String> {
+    let work = move || -> Result<(u64, u64, rootd::PersistJob), String> {
         far.iter().for_each(berth::Far::go);
         let started = now_ns();
         safe_on_disk()?;
@@ -797,7 +814,7 @@ pub fn coil_persist(run: &mut CoilRun, background: bool) {
         };
         job.run_then(rate, &hurry, &lull, settle).map_err(|error| format!("{:?}", error))?;
         eprintln!("I\tpersist_done\tblock={}\tblock_kept={}\tproofs_kept={}\tms={}\thurried={}\twait_ms={}\tearly_pages={}", block, block_kept, proofs_kept, (now_ns() - started) / 1_000_000, hurry.load(std::sync::atomic::Ordering::Acquire) as u8, job.waited_nanos() / 1_000_000, job.kept_early());
-        Ok((now_ns() - started, job))
+        Ok((now_ns() - started, lsn, job))
     };
     run.persist_thread = Some(std::thread::Builder::new().spawn(work).or_stop("the thread that saves the state"));
     if !background {
@@ -822,8 +839,12 @@ pub fn persist_step(run: &mut CoilRun) {
     }
 }
 
+pub fn coil_sieve_step(run: &mut CoilRun, pages: u64) -> Result<usize, coil::Error> {
+    run.store.sieve_use_scrub(run.scrubber.is_some() && run.scrub_pages > 0);
+    run.store.sieve_step(pages)
+}
+
 pub fn coil_finish(run: &mut CoilRun) {
-    print_run_stats(run);
     let stats = run.store.stats();
     println!("F\tcoil_pages\treads={} hits={} misses={} writes={} waits={} prefetches={} settle_ms={} checkpoints={} checkpoint_pages={} frozen_copies={} frozen_waits={} frozen_wait_ms={} start_ms={} join_ms={}", stats.page_reads, stats.page_hits, stats.page_misses, stats.page_writes, stats.page_waits, stats.page_prefetches, stats.settle_nanos / 1_000_000, stats.checkpoints, stats.checkpoint_pages, stats.frozen_copies, stats.frozen_waits, stats.frozen_wait_nanos / 1_000_000, stats.start_nanos / 1_000_000, stats.checkpoint_join_nanos / 1_000_000);
     run.store.checkpoint_settle().or_stop("coil checkpoint settle");
@@ -836,6 +857,7 @@ pub fn coil_finish(run: &mut CoilRun) {
     let sieve_began = now_ns();
     let sieve_saved = run.store.save_sieve().or_stop("coil sieve save");
     println!("F\tsieve_saved\tfilters={}\tms={}", sieve_saved, (now_ns() - sieve_began) / 1_000_000);
+    print_run_stats(run);
     let values_began = now_ns();
     let values = run.store.save_values().or_stop("coil values save");
     println!("F\tvalues_saved\taccounts={}\tslots={}\tms={}", values.0, values.1, (now_ns() - values_began) / 1_000_000);
@@ -1069,7 +1091,7 @@ pub fn print_run_stats(run: &CoilRun) {
     println!("F\tprewarm\tworkers={} blocks={} rounds={} runs={} chained={} misses={} fetched={} slots={} codes={} ms={} memo_hits={} memo_stores={} hot_slot_hits={} hot_slot_misses={}", run.prewarm, run.prewarm_stats[0], run.prewarm_stats[7], run.prewarm_stats[1], run.prewarm_stats[6], run.prewarm_stats[2], run.prewarm_stats[8], run.prewarm_stats[3], run.prewarm_stats[4], run.prewarm_stats[5] / 1_000_000, precompiles::memo::hits(), precompiles::memo::stores(), run.store.stats().hot_slot_hits, run.store.stats().hot_slot_misses);
     println!("F\trootd\tapply_ms={} commit_ms={} slots_refreshed={} leaves_scanned={} leaves_hashed={} nodes_hashed={} chain_recomputes={} whole_recomputes={} storage_tries={} memo_hits={} memo_misses={} prefetch_ms={} storage_ms={} account_ms={} hinted={} hint_ms={} lane_settle_ms={} account_lanes={} storage_lanes={} fills={} collapses={} refused={} grow_ms={} grow_longest_ms={} grows={} growing={} tops_mb={} arena_mb={} merged_mb={} small_mb={}", run.root_nanos / 1_000_000, (run.commit_nanos - run.root_nanos) / 1_000_000, rs.slots_refreshed, rs.leaves_scanned, rs.leaves_hashed, rs.nodes_hashed, rs.chain_recomputes, rs.whole_recomputes, rs.storage_tries, rs.memo_hits, rs.memo_misses, rs.prefetch_nanos / 1_000_000, rs.storage_nanos / 1_000_000, rs.account_nanos / 1_000_000, rs.hinted_ranges, rs.hint_nanos / 1_000_000, rs.settle_nanos / 1_000_000, rs.account_lanes, rs.storage_lanes, rs.fills, rs.collapses, rs.refused, rs.grow_nanos / 1_000_000, rs.grow_longest_nanos / 1_000_000, rs.grows, rs.growing, run.roots.arena_used() >> 20, run.roots.arena_limit() >> 20, run.roots.merged_pages().0 * 2, run.roots.merged_pages().1 * 2);
     println!("F\tpersist_split\ttext_ms={} sync_ms={} begin_ms={}", run.persist_split[0] / 1_000_000, run.persist_split[1] / 1_000_000, run.persist_split[2] / 1_000_000);
-    println!("F\tcoil_persist\tcount={} pages={} ms={} background_ms={} join_ms={} roots_block={} step_ms={} step_longest_us={} begin_longest_us={} most_held_mb={} wait_ms={} early_pages={}", run.persists, run.persisted_pages, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block(), run.persist_step_nanos / 1_000_000, run.persist_step_longest / 1_000, run.persist_begin_longest / 1_000, run.persist_most_held, run.persist_wait_nanos / 1_000_000, run.persist_early);
+    println!("F\tcoil_persist\tcount={} pages={} page_bytes={} ms={} background_ms={} join_ms={} roots_block={} step_ms={} step_longest_us={} begin_longest_us={} most_held_mb={} wait_ms={} early_pages={}", run.persists, run.persisted_pages, run.persisted_page_bytes, run.persist_nanos / 1_000_000, run.persist_background_nanos / 1_000_000, run.persist_join_nanos / 1_000_000, run.roots.block(), run.persist_step_nanos / 1_000_000, run.persist_step_longest / 1_000, run.persist_begin_longest / 1_000, run.persist_most_held, run.persist_wait_nanos / 1_000_000, run.persist_early);
     println!("F\tcoil_head\t{}\tlsn\t{}\textents\t{}", run.store.head().number, run.store.lsn(), run.store.extents_held());
     let mut mix = [0u64; 4];
     let mut ranked: Vec<(Address, [u64; 4])> = run.miss_mix.iter().map(|(address, counts)| (*address, *counts)).collect();
@@ -1077,7 +1099,9 @@ pub fn print_run_stats(run: &CoilRun) {
         mix.iter_mut().zip(counts).for_each(|(sum, count)| *sum += *count);
     }
     let sieve = run.store.sieve_stats();
-    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} refused={} evicted={} pages={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.refused, sieve.evicted, sieve.pages, run.sieve_nanos / 1_000_000);
+    println!("F\tsieve\tfilters={} bytes={} answered={} built={} dropped={} refused={} evicted={} pages={} read_pages={} used={} cancelled={} interrupted={} outgrown={} rejected={} scan_cost={} scrubbed={} avoided={} main_ms={}", sieve.filters, sieve.bytes, sieve.answered, sieve.built, sieve.dropped, sieve.refused, sieve.evicted, sieve.pages, sieve.read_pages, sieve.scan_used, sieve.scan_cancelled, sieve.scan_interrupted, sieve.scan_outgrown, sieve.scan_rejected, sieve.scan_cost, sieve.scan_scrubbed, sieve.avoided, run.sieve_nanos / 1_000_000);
+    let scans = run.store.biggest_sieve_scans(usize::MAX);
+    println!("F\tsieve_scans\t{}", scans.iter().map(|(account, stats)| format!("{}:{}:{}:{}:{}", hex(account), stats.pages, stats.used, stats.discarded, stats.spared)).collect::<Vec<String>>().join(" "));
     let largest = run.store.largest_filters(12);
     println!("F\tsieve_largest\t{}", largest.iter().map(|(account, bytes, spared)| format!("{}:{}:{}", hex(&account[..8]), bytes, spared)).collect::<Vec<String>>().join(" "));
     println!("F\tmiss_mix\taccounts={} absent_accounts={} slots={} zero_slots={} addresses={}", mix[0], mix[1], mix[2], mix[3], ranked.len());
@@ -1384,7 +1408,7 @@ pub fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: 
     remember(run, header, *hash);
     let sieve_began = now_ns();
     let pages = if !earlier.is_empty() && run.sieve_step > 0 { coil::sieve::SCAN_PAGES } else { run.sieve_step };
-    if let Err(error) = run.store.sieve_step(pages) {
+    if let Err(error) = coil_sieve_step(run, pages) {
         return Err(Stop::Node(format!("sieve {:?}", error)));
     }
     run.sieve_nanos += now_ns() - sieve_began;

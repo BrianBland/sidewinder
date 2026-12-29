@@ -3,7 +3,11 @@ use crate::bytes::tag_of;
 use crate::error::{Error, Flaw};
 use crate::file::File;
 use crate::ledger::Active;
-use crate::record::{bloom_of, hash_in, head_holds, list_holds, logs_hold, padded, rest_holds, shape_of, span, Shape, RECORD, SUM};
+use crate::record::{bloom_of, decode, hash_in, head_holds, list_holds, logs_hold, padded, rest_holds, shape_of, Depth, Shape, RECORD, SUM};
+
+use crate::pack::PIECE;
+use crate::posting::tags_of;
+use crate::storage::{Stored, META};
 
 const STEP: usize = 4_194_304;
 const MOST_ROWS: u64 = 16_777_216;
@@ -58,7 +62,7 @@ impl<'a> Window<'a> {
     }
 }
 
-fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bool, Error> {
+fn next_record(window: &mut Window, seed: u64, active: &mut Active, piece: &mut Vec<u8>, raw: &mut Vec<u8>) -> Result<bool, Error> {
     if !window.holds(RECORD)? {
         return Ok(false);
     }
@@ -69,6 +73,7 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
                 return Ok(false);
             }
             active.cut(from);
+            piece.clear();
             window.used = window.used.saturating_add(RECORD);
             return Ok(true);
         }
@@ -81,20 +86,46 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
     if !window.holds(header_end)? || !window.ahead(header_end).is_some_and(|head| head_holds(head, header_end, seed)) {
         return Ok(false);
     }
-    let len = extent.len as usize;
-    let whole = span(&extent, list);
+    let hashes = Stored::hash_end(&extent);
+    let prefix = hashes.saturating_add(META);
+    if !window.holds(prefix)? {
+        return Ok(false);
+    }
+    let Some(meta) = window.ahead(prefix).and_then(|head| head.get(hashes..)).and_then(|tail| tail.first_chunk::<META>()) else { return Ok(false) };
+    let stored = Stored::read(meta);
+    if !stored.fits(&extent) {
+        return Ok(false);
+    }
+    if stored.back == 0 {
+        piece.clear();
+    }
+    let whole = stored.span(&extent, list);
     if !window.holds(whole)? {
         return Ok(false);
     }
     let offset = window.at();
     let Some(record) = window.ahead(whole) else { return Ok(false) };
+    let len = stored.end(&extent);
     let list_end = if list == 0 { padded(len) } else { padded(len).saturating_add(SUM).saturating_add(list as usize) };
     let (Some(gap), Some(tail)) = (record.get(len..padded(len)), record.get(list_end..)) else { return Ok(false) };
     if gap.iter().any(|byte| *byte != 0) || tail.iter().any(|byte| *byte != 0) {
         return Ok(false);
     }
-    if !logs_hold(record, &extent, seed) || !rest_holds(record, &extent, seed) || !list_holds(record, &extent, list, seed) {
+    if stored.unpack(record, piece.as_slice(), &extent, Depth::Whole, seed, raw).is_none() {
         return Ok(false);
+    }
+    if list != 0 {
+        let Some(section) = record.get(padded(len)..) else { return Ok(false) };
+        raw.resize(padded(extent.len as usize), 0);
+        raw.extend_from_slice(section);
+    }
+    if !logs_hold(raw.as_slice(), &extent, seed) || !rest_holds(raw.as_slice(), &extent, seed) || !list_holds(raw.as_slice(), &extent, list, seed) {
+        return Ok(false);
+    }
+    if piece.len().saturating_add(whole) <= PIECE {
+        piece.extend_from_slice(record);
+    } else {
+        piece.clear();
     }
     let count = extent.transactions as usize;
     let mut tags = Vec::with_capacity(count);
@@ -105,8 +136,9 @@ fn next_record(window: &mut Window, seed: u64, active: &mut Active) -> Result<bo
         hashes = rest;
     }
     let (Some(hash), Some(header)) = (hash_in(record), record.get(RECORD + 32..header_end)) else { return Ok(false) };
-    let row = Row { offset, extent, hash, bloom: bloom_of(header) };
-    active.add(number, row, tags.as_slice());
+    let row = Row { offset, extent, stored, rank: 0, hash, bloom: bloom_of(header) };
+    let Some(block) = decode(raw.as_slice(), seed, Depth::Logs) else { return Ok(false) };
+    active.add(number, row, tags.as_slice(), tags_of(block.receipts.as_slice()));
     window.used = window.used.saturating_add(whole);
     Ok(true)
 }
@@ -130,7 +162,9 @@ fn look(file: &File, chain: u64, seq: u64) -> Result<Found, Error> {
     }
     let mut active = Active::new(seq);
     let mut window = Window { file, bytes: Vec::new(), start: PAGE as u64, used: 0, ended: false };
-    while next_record(&mut window, seed, &mut active)? {}
+    let mut piece = Vec::new();
+    let mut raw = Vec::new();
+    while next_record(&mut window, seed, &mut active, &mut piece, &mut raw)? {}
     active.tail = window.at();
     let torn = window.holds(1)?;
     Ok(Found::Open { active, torn })

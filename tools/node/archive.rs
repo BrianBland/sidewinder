@@ -295,6 +295,9 @@ impl Archive {
         let ends = patience.map(|patience| Instant::now() + patience);
         let mut desk = self.hold();
         loop {
+            if !desk.closed && ends.is_some_and(|end| Instant::now() >= end || self.urgent.load(Ordering::Acquire)) {
+                return Next::Late;
+            }
             if let Some(task) = desk.tasks.pop_front() {
                 return Next::Task(task);
             }
@@ -305,9 +308,6 @@ impl Archive {
                 None => self.bell.wait(desk).unwrap_or_else(|poisoned| poisoned.into_inner()),
                 Some(ends) => {
                     let left = ends.saturating_duration_since(Instant::now());
-                    if left.is_zero() || self.urgent.load(Ordering::Acquire) {
-                        return Next::Late;
-                    }
                     self.bell.wait_timeout(desk, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0
                 }
             };
@@ -555,4 +555,38 @@ mod tests {
         assert_eq!(served(), 4);
         std::fs::remove_dir_all(&directory).unwrap();
     }
+    #[test]
+    fn an_indexed_range_can_extend_from_disk_into_memory() {
+        let directory = format!("{}/sw-archive-range-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        let (archive, shelves) = Archive::open(&directory, 8453, 1 << 30, coil::Lull::new(), 0, &HashMap::default()).unwrap();
+        for number in 1..=5 {
+            archive.keep(number, test_entry(number, 2, 10));
+        }
+        archive.close();
+        archive.run(shelves);
+        let mut history = History::new(4, 1 << 20);
+        history.above_disk(Arc::clone(&archive.settled), 5);
+        let entry = test_entry(6, 2, 10);
+        let draft = entry.draft();
+        let txs = types::Bundle::gather(draft.transactions.iter().copied());
+        history.insert(6, *draft.hash, draft.header.to_vec(), txs, draft.tx_hashes.to_vec(), draft.receipts.to_vec(), Some(draft.senders.to_vec()), crate::history::Beyond::default());
+        let history = std::sync::RwLock::new(history);
+        let chronicle = Chronicle { history: &history, disk: archive.disk(), marks: Marks { head: 6, safe: None, finalized: None } };
+        let mut filter = rpc::LogFilter {
+            block_hash: None,
+            from_block: Some(rpc::BlockTag::Number(1)),
+            to_block: Some(rpc::BlockTag::Number(6)),
+            addresses: vec![[0xaa; 20]],
+            topics: Vec::new(),
+        };
+        let Some(Ok(Gathered::Range(places))) = chronicle.gather(&rpc::Request::GetLogs(filter.clone()), 2) else { panic!("indexed range") };
+        assert_eq!(places.iter().map(crate::history::Held::number).collect::<Vec<_>>(), (1..=6).collect::<Vec<_>>());
+        assert!(matches!(places.last(), Some(crate::history::Held::Memory(_))));
+        filter.addresses.clear();
+        let refusal = chronicle.gather(&rpc::Request::GetLogs(filter), 2);
+        assert!(matches!(refusal, Some(Err(error)) if error.code == crate::history::LIMIT_EXCEEDED));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
 }

@@ -10,6 +10,7 @@ use sysraw::memory::PAGE_2M;
 use sysraw::{HugeArena, PageBacking};
 
 pub use ::record::snapshot::{MAX_DEPTH, META_ENTRY};
+pub use ::record::frontier as patch;
 use ::record::snapshot::{self, SNAPSHOT_HEADER};
 pub const REF_SIZE: usize = 32;
 pub const TAG_EMPTY: u8 = 0;
@@ -126,6 +127,7 @@ impl Window {
 pub struct Kept {
     pub pages: Vec<u32>,
     pub bytes: Vec<u8>,
+    pub masks: Vec<u128>,
 }
 
 struct Shelf {
@@ -211,6 +213,7 @@ impl Basket {
         self.bell.notify_all();
         spare.pages.clear();
         spare.bytes.clear();
+        spare.masks.clear();
         spare
     }
 
@@ -260,6 +263,7 @@ impl Basket {
 
 struct Keeper {
     pending: Vec<u64>,
+    journal: bool,
     left: usize,
     cursor: usize,
     chunk: Kept,
@@ -280,6 +284,8 @@ pub struct Frontier {
     used: usize,
     tries: Vec<Layout>,
     touched: Vec<u64>,
+    masks: Option<Vec<u128>>,
+    journaled: Vec<u64>,
     sums: Vec<u64>,
     sum: u64,
     sealed: bool,
@@ -288,6 +294,14 @@ pub struct Frontier {
     floor: usize,
     keeper: Option<Keeper>,
     merger: Option<Merger>,
+}
+
+fn mark(words: &mut Vec<u64>, page: usize) {
+    let word = page / 64;
+    if words.len() <= word {
+        words.resize(word + 1, 0);
+    }
+    words[word] |= 1u64 << (page % 64);
 }
 
 fn page_mix(index: usize) -> u64 {
@@ -333,7 +347,7 @@ impl Frontier {
         let mut touched = Vec::new();
         touched.resize(arena.len() / PAGE / 64 + 1, 0u64);
         let limit = capacity.min(arena.len());
-        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new(), slots: Vec::new(), floor: 0, keeper: None, merger: None })
+        Ok(Frontier { arena, limit, used: 0, tries: Vec::new(), touched, masks: None, journaled: Vec::new(), sums: Vec::new(), sum: 0, sealed: false, notes: Vec::new(), slots: Vec::new(), floor: 0, keeper: None, merger: None })
     }
 
     pub fn merge_pages(&mut self, breath: Duration) {
@@ -382,6 +396,10 @@ impl Frontier {
         let sealed = self.pages_in_use();
         self.used = shape.end;
         self.tries.push(shape);
+        let pages = self.pages_in_use();
+        if let Some(masks) = self.masks.as_mut() {
+            masks.resize(pages, 0);
+        }
         if self.sealed && self.sums.len() == sealed && sealed >= self.floor {
             let blank = page_hash(0, [0u8; PAGE].as_slice());
             let pages = self.pages_in_use();
@@ -470,13 +488,44 @@ impl Frontier {
         Place { depth: shape.depth, base: shape.base }
     }
 
+    pub fn track_patches(&mut self) {
+        let pages = self.pages_in_use();
+        if self.masks.is_none() {
+            let mut masks = Vec::with_capacity(self.arena.len() / PAGE);
+            masks.resize(pages, 0);
+            self.masks = Some(masks);
+        }
+    }
+
+    pub fn patch_bytes(&self, pages: &[u32]) -> usize {
+        self.masks.as_ref().map_or(0, |masks| pages.iter().map(|id| patch::PATCH_HEADER + masks[*id as usize].count_ones() as usize * patch::PATCH_BYTES).sum())
+    }
+
+    pub fn compact_patches(&mut self, mut pages: Vec<u32>) -> Vec<u32> {
+        for page in pages.iter() {
+            mark(&mut self.journaled, *page as usize);
+        }
+        pages.clear();
+        for (word, mut bits) in std::mem::take(&mut self.journaled).into_iter().enumerate() {
+            while bits != 0 {
+                pages.push((word * 64 + bits.trailing_zeros() as usize) as u32);
+                bits &= bits - 1;
+            }
+        }
+        pages
+    }
+
     pub fn keep(&mut self, pages: &[u32], basket: Arc<Basket>) {
+        self.keep_image(pages, basket, false);
+    }
+
+    pub fn keep_image(&mut self, pages: &[u32], basket: Arc<Basket>, journal: bool) {
         let mut pending: Vec<u64> = Vec::new();
         pending.resize((self.pages_in_use() + 63) / 64, 0u64);
         for page in pages.iter() {
             pending[*page as usize / 64] |= 1u64 << (*page % 64);
         }
-        self.keeper = Some(Keeper { pending, left: pages.len(), cursor: 0, chunk: Kept::default(), basket });
+        self.keeper = Some(Keeper { pending, journal, left: pages.len(), cursor: 0, chunk: Kept::default(), basket });
         self.keep_some(0, 0, false);
     }
 
@@ -484,10 +533,17 @@ impl Frontier {
         self.keeper.is_some()
     }
 
-    fn keep_page(&self, keeper: &mut Keeper, page: usize) {
+    fn keep_page(&mut self, keeper: &mut Keeper, page: usize) {
         keeper.pending[page / 64] &= !(1u64 << (page % 64) as u32);
         keeper.left -= 1;
         keeper.chunk.pages.push(page as u32);
+        if let Some(masks) = self.masks.as_mut() {
+            let mask = std::mem::take(&mut masks[page]);
+            if keeper.journal {
+                keeper.chunk.masks.push(mask);
+                mark(&mut self.journaled, page);
+            }
+        }
         keeper.chunk.bytes.extend_from_slice(&self.bytes()[page * PAGE..page * PAGE + PAGE]);
     }
 
@@ -551,6 +607,12 @@ impl Frontier {
         words[at / 8].store(value, Ordering::Relaxed);
     }
 
+    fn note_patch(&mut self, at: usize) {
+        if let Some(masks) = self.masks.as_mut() {
+            masks[at / PAGE] |= 1u128 << (at % PAGE / patch::PATCH_BYTES);
+        }
+    }
+
     pub fn tag(&self, trie: u32, depth: usize, index: usize) -> u8 {
         let shape = &self.tries[trie as usize];
         self.bytes()[shape.tags[depth] + index]
@@ -595,8 +657,13 @@ impl Frontier {
         }
         let tag_at = shape.tags[depth] + index;
         let shift = (tag_at % 8 * 8) as u32;
-        let others = get_u64(self.bytes(), tag_at / 8 * 8) & !(0xffu64 << shift);
-        self.write_word(tag_at, others | (tag as u64) << shift);
+        let old = get_u64(self.bytes(), tag_at / 8 * 8);
+        let fresh = (old & !(0xffu64 << shift)) | (tag as u64) << shift;
+        if fresh != old {
+            self.write_word(tag_at, fresh);
+            self.note_patch(tag_at);
+        }
+        self.note_patch(at);
         self.touch(at, REF_SIZE);
         self.touch(shape.tags[depth] + index, 1);
         if shape.noted {
@@ -616,6 +683,7 @@ impl Frontier {
                 return;
             }
             self.write_word(at, word | bit);
+            self.note_patch(at);
             self.touched[at / PAGE / 64] |= 1u64 << ((at / PAGE) % 64) as u32;
             if level == 0 {
                 return;
@@ -688,6 +756,7 @@ impl Frontier {
             let at = base + (nodes[index] / 64) * 8;
             let word = get_u64(self.bytes(), at) & !(1u64 << (nodes[index] % 64) as u32);
             self.write_word(at, word);
+            self.note_patch(at);
             self.touched[at / PAGE / 64] |= 1u64 << ((at / PAGE) % 64) as u32;
             index += 1;
         }
@@ -699,7 +768,11 @@ impl Frontier {
         let at = shape.dirty[depth];
         let mut word = 0usize;
         while word < words {
-            self.write_word(at + word * 8, 0);
+            let place = at + word * 8;
+            if get_u64(self.bytes(), place) != 0 {
+                self.write_word(place, 0);
+                self.note_patch(place);
+            }
             word += 1;
         }
         self.touch(at, words * 8);
@@ -857,6 +930,12 @@ impl Frontier {
     }
 
     pub fn from_slots(meta: &[u8], fds: [i32; 2], slots: &[u8], capacity: usize, backing: PageBacking, expected: u64) -> Result<Frontier, Error> {
+        let mut frontier = Frontier::from_base(meta, fds, slots, capacity, backing, None)?;
+        frontier.verify_patches(expected)?;
+        Ok(frontier)
+    }
+
+    pub fn from_base(meta: &[u8], fds: [i32; 2], slots: &[u8], capacity: usize, backing: PageBacking, base_pages: Option<usize>) -> Result<Frontier, Error> {
         let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
         let (used, count) = snapshot::metadata(meta, capacity).ok_or(corrupt)?;
         let mut frontier = Frontier::new(if capacity == 0 { 64 } else { capacity }, backing)?;
@@ -875,6 +954,10 @@ impl Frontier {
             return Err(corrupt);
         }
         let end = frontier.pages_in_use() * PAGE;
+        let base_pages = base_pages.unwrap_or(end / PAGE);
+        if base_pages > end / PAGE {
+            return Err(corrupt);
+        }
         let per = lane_span(end);
         let mut sums: Vec<u64> = Vec::new();
         sums.resize(end / PAGE, 0u64);
@@ -890,8 +973,9 @@ impl Frontier {
                         let second = |page: usize| page / 8 < slots.len() && slots[page / 8] >> (page % 8) as u32 & 1 == 1;
                         let mut spare: Vec<u8> = Vec::new();
                         let mut at = 0usize;
-                        while at < part.len() {
-                            let len = if part.len() - at < CHUNK { part.len() - at } else { CHUNK };
+                        let read = part.len().min((base_pages * PAGE).saturating_sub(start));
+                        while at < read {
+                            let len = (read - at).min(CHUNK);
                             let first = (start + at) / PAGE;
                             let pages = len / PAGE;
                             let moved = (first..first + pages).filter(|page| second(*page)).count();
@@ -928,9 +1012,6 @@ impl Frontier {
         for lane in lanes {
             sum ^= lane?;
         }
-        if sum != expected {
-            return Err(corrupt);
-        }
         frontier.sums = sums;
         frontier.sum = sum;
         frontier.adopt_slots(slots);
@@ -944,6 +1025,58 @@ impl Frontier {
             word += 1;
         }
         Ok(frontier)
+    }
+
+    pub fn patch_pages(&mut self, mut data: &[u8]) -> Result<(), Error> {
+        let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
+        let end = self.pages_in_use() * PAGE;
+        let bytes = Arc::get_mut(&mut self.arena).ok_or(Error::Lent)?;
+        let bytes = &mut unsafe { bytes.as_mut_slice() }[..end];
+        while !data.is_empty() {
+            let (id, mask, payload, rest) = patch::patch(data).ok_or(corrupt)?;
+            let at = id as usize * PAGE;
+            let page = bytes.get_mut(at..).and_then(|part| part.first_chunk_mut::<PAGE>()).ok_or(corrupt)?;
+            patch::apply(page, mask, payload).ok_or(corrupt)?;
+            mark(&mut self.journaled, id as usize);
+            data = rest;
+        }
+        Ok(())
+    }
+
+    pub fn verify_patches(&mut self, expected: u64) -> Result<(), Error> {
+        if !self.journaled.is_empty() {
+            let per = lane_span(self.pages_in_use() * PAGE) / PAGE;
+            let bytes = unsafe { self.arena.as_slice() };
+            let journaled = self.journaled.as_slice();
+            let lanes = std::thread::scope(|scope| {
+                let handles: Vec<_> = self.sums.chunks_mut(per).enumerate().map(|(lane, sums)| {
+                    scope.spawn(move || {
+                        let first = lane * per / 64;
+                        let words = (sums.len() + 63) / 64;
+                        let mut delta = 0;
+                        for (word, mut bits) in journaled.get(first..).unwrap_or(&[]).iter().copied().take(words).enumerate() {
+                            while bits != 0 {
+                                let index = word * 64 + bits.trailing_zeros() as usize;
+                                let page = lane * per + index;
+                                let fresh = page_hash(page, &bytes[page * PAGE..page * PAGE + PAGE]);
+                                delta ^= sums[index] ^ fresh;
+                                sums[index] = fresh;
+                                bits &= bits - 1;
+                            }
+                        }
+                        delta
+                    })
+                }).collect();
+                handles.into_iter().map(|handle| handle.join().map_err(|_| Error::Poisoned)).collect::<Vec<_>>()
+            });
+            for delta in lanes {
+                self.sum ^= delta?;
+            }
+        }
+        if self.sum != expected {
+            return Err(Error::Corrupt(CORRUPT_FRONTIER));
+        }
+        Ok(())
     }
 
     pub fn save(&self, path_with_nul: &[u8], stamp: u64) -> Result<(), Error> {

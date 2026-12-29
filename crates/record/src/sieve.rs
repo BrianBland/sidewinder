@@ -126,3 +126,67 @@ pub fn decode(fixed: &[u8; IMAGE_FIXED], index: &[u8], size: u64) -> Option<Imag
     }
     Some(Image { lsn: get_u64(fixed, 8), head: key32(&fixed[16..48]), accounts, sizes, sums, offsets, spared })
 }
+
+const SAVED_MAGIC: u64 = 0x3144_4556_4549_5653;
+pub const SAVED_HEADER: usize = 64;
+pub const SAVED_ENTRY: usize = 64;
+pub const SAVED_BIT: usize = 12;
+
+pub fn lane_mask(lane: usize, mix: u32) -> u32 {
+    match SALTS.get(lane) {
+        Some(salt) => 1u32 << (mix.wrapping_mul(*salt) >> 27),
+        None => 0,
+    }
+}
+
+pub fn saved_header(lsn: u64, head: &[u8; 32], body: &[u8]) -> [u8; SAVED_HEADER] {
+    let mut fixed = [0u8; SAVED_HEADER];
+    put_u64(&mut fixed, 0, SAVED_MAGIC);
+    put_u64(&mut fixed, 8, lsn);
+    fixed[16..48].copy_from_slice(head);
+    put_u64(&mut fixed, 48, body.len() as u64);
+    let sum = wide_sum(&fixed[..56]) ^ wide_sum(body);
+    put_u64(&mut fixed, 56, sum);
+    fixed
+}
+
+pub fn saved_image(fixed: &[u8; SAVED_HEADER], body: &[u8]) -> Option<(u64, [u8; 32])> {
+    if get_u64(fixed, 0) != SAVED_MAGIC || get_u64(fixed, 48) != body.len() as u64 ||
+        get_u64(fixed, 56) != wide_sum(&fixed[..56]) ^ wide_sum(body) {
+        return None;
+    }
+    Some((get_u64(fixed, 8), key32(fixed.get(16..)?)))
+}
+
+pub fn saved_entry(account: &[u8; 32], blocks: u64, sum: u64, spared: u32, notes: u64) -> [u8; SAVED_ENTRY] {
+    let mut entry = [0u8; SAVED_ENTRY];
+    entry[..IMAGE_ENTRY].copy_from_slice(&image_entry(account, blocks, sum, spared));
+    put_u64(&mut entry, 56, notes);
+    entry
+}
+
+pub struct SavedEntry<'a> {
+    pub account: [u8; 32],
+    pub blocks: u64,
+    pub sum: u64,
+    pub spared: u32,
+    pub notes: &'a [u8],
+    pub rest: &'a [u8],
+}
+
+pub fn read_saved(bytes: &[u8]) -> Option<SavedEntry<'_>> {
+    let line = bytes.first_chunk::<SAVED_ENTRY>()?;
+    let blocks = get_u64(line, 32);
+    if blocks == 0 || blocks > isize::MAX as u64 / 32 {
+        return None;
+    }
+    let count = (get_u64(line, 56) as usize).checked_mul(SAVED_BIT)?;
+    let end = SAVED_ENTRY.checked_add(count)?;
+    let notes = bytes.get(SAVED_ENTRY..end)?;
+    let rest = bytes.get(end..)?;
+    Some(SavedEntry { account: key32(line), blocks, sum: get_u64(line, 40), spared: get_u64(line, 48).min(u32::MAX as u64) as u32, notes, rest })
+}
+
+pub fn saved_bit(bytes: &[u8; SAVED_BIT]) -> (u64, u32) {
+    (get_u64(bytes, 0), get_u32(bytes, 8))
+}

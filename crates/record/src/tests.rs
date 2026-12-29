@@ -832,3 +832,47 @@ fn failed_grow_and_change_codecs_do_not_leave_partial_state() {
 
     assert!(table_bytes(&[(0, 48)]).is_none());
 }
+
+#[test]
+fn frontier_frame_rejects_a_tear_and_patches_only_the_named_words() {
+    let mut baseline = [0x5a; 4096];
+    let mut fresh = baseline;
+    fresh[..32].fill(1);
+    fresh[2016..2080].fill(2);
+    fresh[4064..].fill(3);
+    let mask = (1u128 << 127) | (1u128 << 64) | (1u128 << 63) | 1;
+    let mut data = Vec::new();
+    crate::frontier::encode(&mut data, 42, mask, &fresh);
+    let mut head = [0u8; crate::frontier::FRAME_HEADER];
+    crate::frontier::seal(&mut head, &data);
+    for len in 0..data.len() {
+        assert!(crate::frontier::patch(&data[..len]).is_none());
+        assert!(!crate::frontier::sealed(&head, &data[..len]));
+    }
+    let (id, places, patch, rest) = crate::frontier::patch(&data).unwrap();
+    assert_eq!(id, 42);
+    assert!(rest.is_empty());
+    crate::frontier::apply(&mut baseline, places, patch).unwrap();
+    assert_eq!(baseline, fresh);
+    data[33] ^= 0x80;
+    assert!(!crate::frontier::sealed(&head, &data));
+}
+
+#[test]
+fn sieve_saved_index_binds_the_head_and_every_note() {
+    let mut body = crate::sieve::saved_entry(&[4; 32], 37, 91, 16, 1).to_vec();
+    crate::number::push_u64(&mut body, 32);
+    crate::number::push_u32(&mut body, 53);
+    let head = crate::sieve::saved_header(46, &[5; 32], &body);
+    assert_eq!(crate::sieve::saved_image(&head, &body), Some((46, [5; 32])));
+    for at in 0..body.len() {
+        body[at] ^= 1;
+        assert!(crate::sieve::saved_image(&head, &body).is_none());
+        body[at] ^= 1;
+        assert!(crate::sieve::read_saved(&body[..at]).is_none());
+    }
+    let entry = crate::sieve::read_saved(&body).unwrap();
+    assert_eq!(entry.account, [4; 32]);
+    assert!(entry.rest.is_empty());
+    assert_eq!(crate::sieve::saved_bit(entry.notes.first_chunk::<{crate::sieve::SAVED_BIT}>().unwrap()), (32, 53));
+}

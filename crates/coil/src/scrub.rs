@@ -32,6 +32,7 @@ pub struct BigScan {
     pub dirty: bool,
     extent: Segment,
     next_bucket: u64,
+    bytes: u64,
 }
 
 pub struct ScrubCursor {
@@ -191,7 +192,7 @@ fn extent_slots(reader: &mut Reader, extent: &Segment, first: u64, stop: u64, ou
     })
 }
 
-fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
+fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8, u64, bool)>(
     reader: &mut Reader,
     cursor: &mut ScrubCursor,
     max_pages: u64,
@@ -203,11 +204,12 @@ fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
         None => return Ok(()),
     };
     if big.dirty {
-        visit(&big.key, &big.root, &[], PART_ABORT);
+        visit(&big.key, &big.root, &[], PART_ABORT, big.bytes, false);
         result.unstable += 1;
         result.wrapped = cursor.past(&big.key);
         return Ok(());
     }
+    let first = big.next_bucket == 0;
     let buckets = big.extent.buckets();
     let room = if max_pages == 0 { 1 } else { max_pages };
     let stop = if buckets - big.next_bucket < room { buckets } else { big.next_bucket + room };
@@ -216,11 +218,11 @@ fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
     big.next_bucket = stop;
     result.slots += slots.len() as u64;
     if stop == buckets {
-        visit(&big.key, &big.root, slots.as_slice(), PART_LAST);
+        visit(&big.key, &big.root, slots.as_slice(), PART_LAST, big.bytes, first);
         result.big_done += 1;
         result.wrapped = cursor.past(&big.key);
     } else {
-        visit(&big.key, &big.root, slots.as_slice(), PART_MORE);
+        visit(&big.key, &big.root, slots.as_slice(), PART_MORE, big.bytes, first);
         cursor.big = Some(big);
     }
     Ok(())
@@ -254,7 +256,7 @@ fn blob_slots(coded: &[u8], out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error
     Ok(())
 }
 
-pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
+pub(crate) fn step<A: FnMut(&[u8; 32]), V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8, u64, bool)>(
     pool: &mut Pool,
     scratch: &mut [u8],
     accounts: Segment,
@@ -262,6 +264,7 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
     cursor: &mut ScrubCursor,
     max_pages: u64,
     extent_cap: u64,
+    mut account: A,
     mut visit: V,
 ) -> Result<ScrubStep, Error> {
     let mut result = ScrubStep::default();
@@ -282,6 +285,7 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
     let mut blobs: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     let mut reader = Reader { pool, scratch, pages: 0 };
     reader.gather(&accounts, &low, end.as_ref(), |key, bytes| {
+        account(key);
         found.push((*key, bytes.to_vec()));
         Ok(())
     })?;
@@ -331,7 +335,7 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
         } else if locator.kind == LOCATOR_EXTENT {
             let extent = locator.segment();
             if extent.buckets() > extent_cap {
-                cursor.big = Some(BigScan { key: *key, root: value.storage_root, dirty: false, extent, next_bucket: 0 });
+                cursor.big = Some(BigScan { key: *key, root: value.storage_root, dirty: false, extent, next_bucket: 0, bytes: locator.bytes });
                 result.big_started += 1;
                 resume = Some(*key);
                 break;
@@ -341,7 +345,7 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8)>(
             slots.clear();
         }
         result.slots += slots.len() as u64;
-        visit(key, &value.storage_root, slots.as_slice(), PART_WHOLE);
+        visit(key, &value.storage_root, slots.as_slice(), PART_WHOLE, locator.bytes, true);
         if reader.pages >= max_pages && index < found.len() {
             resume = successor(key);
             break;

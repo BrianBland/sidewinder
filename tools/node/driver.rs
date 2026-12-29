@@ -2781,7 +2781,7 @@ fn main() {
         if pending.is_empty() {
             if let Some(run) = coil_run.as_mut() {
                 let sieve_began = now_ns();
-                sieved = run.store.sieve_step(run.sieve_step).or_stop("sieve step");
+                sieved = coil_sieve_step(run, run.sieve_step).or_stop("sieve step");
                 run.sieve_nanos += now_ns() - sieve_began;
                 if run.relaid.waiting() > 0 {
                     if let Err(reason) = relaid_step(run, RELAID_IDLE_SLOTS) {

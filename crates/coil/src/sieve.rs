@@ -2,6 +2,7 @@ use crate::page;
 use crate::pool::Pool;
 use crate::segment::{self, Layout, Segment};
 use crate::codec::{PAGE_SIZE, wide_sum};
+use ::record::codec::{push_u32, push_u64};
 pub use ::record::sieve::Ticket;
 use ::record::sieve::{self, IMAGE_ENTRY, IMAGE_FIXED, Image};
 use crate::io::{Error, io, path, read_full, write_all};
@@ -22,12 +23,21 @@ const FRESH_WINDOW: u32 = 4096;
 const STRAYS_ALLOWED: u32 = 256;
 const IMAGE_LANES: usize = 8;
 
+fn zeroed_words(count: usize) -> Vec<AtomicU32> {
+    let mut plain = std::mem::ManuallyDrop::new(vec![0u32; count]);
+    unsafe { Vec::from_raw_parts(plain.as_mut_ptr() as *mut AtomicU32, plain.len(), plain.capacity()) }
+}
+
 pub struct Filter {
-    words: Vec<u32>,
+    words: Arc<Vec<AtomicU32>>,
     blocks: u64,
     fresh: u32,
     strays: u32,
     spared: AtomicU32,
+    avoided: AtomicU32,
+    saved: Option<u64>,
+    copying: bool,
+    notes: Vec<(u64, u32)>,
 }
 
 impl Filter {
@@ -48,15 +58,16 @@ impl Filter {
     }
 
     fn zeroed(blocks: u64) -> Filter {
-        Filter { words: vec![0u32; blocks as usize * 8], blocks, fresh: 0, strays: 0, spared: AtomicU32::new(0) }
+        Filter { words: Arc::new(zeroed_words(blocks as usize * 8)), blocks, fresh: 0, strays: 0, spared: AtomicU32::new(0), avoided: AtomicU32::new(0), saved: None, copying: false, notes: Vec::new() }
     }
 
     fn raw(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.words.len() * 4) }
     }
 
-    fn raw_mut(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u8, self.words.len() * 4) }
+    fn raw_mut(&mut self) -> Result<&mut [u8], Error> {
+        let words = Arc::get_mut(&mut self.words).ok_or(Error::Lent)?;
+        Ok(unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, words.len() * 4) })
     }
 
     pub fn insert(&mut self, key: &[u8; 32]) {
@@ -69,14 +80,34 @@ impl Filter {
 
     #[inline]
     fn mark(&mut self, at: usize, mix: u32) {
-        if sieve::mark(self.words.as_mut_slice(), at, mix).is_none() {
-            self.words.fill(u32::MAX);
+        if self.mark_bits(at, mix) && (self.saved.is_some() || self.copying) {
+            self.notes.push((at as u64, mix));
         }
     }
 
     #[inline]
+    fn mark_bits(&self, at: usize, mix: u32) -> bool {
+        let Some(block) = self.words.get(at..).and_then(|tail| tail.first_chunk::<8>()) else { return false };
+        let mut changed = false;
+        for (lane, word) in block.iter().enumerate() {
+            let old = word.load(Ordering::Relaxed);
+            let bits = old | sieve::lane_mask(lane, mix);
+            changed |= bits != old;
+            word.store(bits, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    #[inline]
     pub fn contains(&self, key: &[u8; 32]) -> bool {
-        sieve::contains(self.words.as_slice(), Ticket::of(key))
+        let ticket = Ticket::of(key);
+        let at = ticket.block(self.blocks) * 8;
+        let Some(block) = self.words.get(at..).and_then(|tail| tail.first_chunk::<8>()) else { return true };
+        block.iter().enumerate().all(|(lane, word)| word.load(Ordering::Relaxed) & sieve::lane_mask(lane, ticket.mix) != 0)
+    }
+
+    fn needs_copy(&self) -> bool {
+        self.saved.is_none() || self.notes.len() > (self.bytes() / 96).max(1024)
     }
 
     fn crowded_by(&mut self, key: &[u8; 32]) -> bool {
@@ -164,6 +195,7 @@ struct Yield {
     tickets: Vec<Ticket>,
     shares: Vec<(usize, usize)>,
     again: Vec<(usize, u8, u64)>,
+    disk: Vec<(usize, u64)>,
 }
 
 pub(crate) struct Scan {
@@ -171,6 +203,7 @@ pub(crate) struct Scan {
     pub sower: Sower,
     pub again: Vec<(u8, u64)>,
     pub pages: usize,
+    pub disk: u64,
     pub whole: bool,
     kind: u8,
     left: Vec<(Layout, u64, u64)>,
@@ -179,7 +212,7 @@ pub(crate) struct Scan {
 
 impl Scan {
     pub fn new(segment: &Segment, account: &[u8; 32], filter: Filter) -> Scan {
-        Scan { account: *account, sower: Sower::new(filter), again: Vec::new(), pages: 0, whole: false, kind: segment.kind, left: segment.spans(), pieces: Vec::new() }
+        Scan { account: *account, sower: Sower::new(filter), again: Vec::new(), pages: 0, disk: 0, whole: false, kind: segment.kind, left: segment.spans(), pieces: Vec::new() }
     }
 
     pub fn covered(&self) -> bool {
@@ -254,9 +287,14 @@ fn glean(pieces: &[Piece], span: &Span, room: &mut [u8]) -> Result<Yield, Error>
     let bytes = &mut room[..span.pages * PAGE_SIZE];
     let got = read_full(from.fd, bytes, from.place)?;
     bytes[got..].fill(0);
-    let mut found = Yield { tickets: Vec::with_capacity(span.pages * 80), shares: Vec::new(), again: Vec::new() };
+    let mut found = Yield { tickets: Vec::with_capacity(span.pages * 80), shares: Vec::new(), again: Vec::new(), disk: Vec::new() };
+    let mut charged = 0usize;
+    let read = got.div_ceil(PAGE_SIZE);
     for piece in pieces[span.first..span.end].iter() {
         let at = (piece.place - from.place) as usize;
+        let end = (at / PAGE_SIZE + piece.count).min(read);
+        found.disk.push((piece.scan, end.saturating_sub(charged) as u64));
+        charged = charged.max(end);
         for (index, page) in bytes[at..at + piece.count * PAGE_SIZE].chunks_exact(PAGE_SIZE).enumerate() {
             let sound = page::verify(page, piece.id + index as u64) && belongs(page, piece.kind, segment::skip(piece.size));
             if sound {
@@ -314,6 +352,9 @@ pub(crate) fn scan_all(mut scans: Vec<Scan>, stop: &AtomicBool) -> Result<Vec<Sc
                 }
                 from = *end;
             }
+            for (scan, pages) in found.disk {
+                scans[scan].disk += pages;
+            }
             for (scan, size, bucket) in found.again {
                 scans[scan].again.push((size, bucket));
             }
@@ -366,6 +407,23 @@ pub struct SieveStats {
     pub refused: u64,
     pub evicted: u64,
     pub pages: u64,
+    pub read_pages: u64,
+    pub scan_used: u64,
+    pub scan_cancelled: u64,
+    pub scan_interrupted: u64,
+    pub scan_outgrown: u64,
+    pub scan_rejected: u64,
+    pub scan_cost: u64,
+    pub scan_scrubbed: u64,
+    pub avoided: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ScanStats {
+    pub pages: u64,
+    pub used: u64,
+    pub discarded: u64,
+    pub spared: u64,
 }
 
 pub type Filters = HashMap<[u8; 32], Filter>;
@@ -375,6 +433,7 @@ pub fn rules_out<F: FnOnce() -> bool>(filters: &Filters, account: &[u8; 32], slo
         Some(filter) if !filter.contains(slot) => {
             if slot[31] as u32 % SAMPLED == 0 && away() {
                 filter.spared.fetch_add(1, Ordering::Relaxed);
+                filter.avoided.fetch_add(1, Ordering::Relaxed);
             }
             true
         }
@@ -396,6 +455,10 @@ pub struct Sieve {
     refused: HashSet<[u8; 32]>,
     warmed: u32,
     pub stats: SieveStats,
+    scan_stats: HashMap<[u8; 32], ScanStats>,
+    copier: Option<FilterCopy>,
+    prefix: Vec<u8>,
+    copyable: bool,
 }
 
 impl Sieve {
@@ -413,7 +476,11 @@ impl Sieve {
             outgrown: Vec::new(),
             refused: HashSet::default(),
             warmed: 0,
-            stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, refused: 0, evicted: 0, pages: 0 },
+            stats: SieveStats { filters: 0, bytes: 0, answered: 0, built: 0, dropped: 0, refused: 0, evicted: 0, pages: 0, read_pages: 0, scan_used: 0, scan_cancelled: 0, scan_interrupted: 0, scan_outgrown: 0, scan_rejected: 0, scan_cost: 0, scan_scrubbed: 0, avoided: 0 },
+            scan_stats: HashMap::default(),
+            copier: None,
+            prefix: Vec::new(),
+            copyable: false,
         }
     }
 
@@ -442,6 +509,7 @@ impl Sieve {
         if let Some(filter) = self.filters.get_mut(account) {
             let crowded = fresh && filter.crowded_by(slot);
             filter.insert(slot);
+            self.copyable |= filter.saved.is_some() && filter.needs_copy();
             if crowded {
                 self.outgrow(account);
             }
@@ -469,6 +537,8 @@ impl Sieve {
 
     fn take(&mut self, account: &[u8; 32]) -> Option<Filter> {
         let filter = self.filters.remove(account)?;
+        self.remove_copy(account, &filter);
+        self.credit_retired(account, &filter);
         self.used -= filter.bytes();
         self.reconsider();
         Some(filter)
@@ -604,7 +674,7 @@ impl Sieve {
         self.used - freed + bytes <= self.budget
     }
 
-    fn worth(&self, account: &[u8; 32]) -> u32 {
+    pub(crate) fn worth(&self, account: &[u8; 32]) -> u32 {
         let heat = self.heat.get(account).copied().unwrap_or(0);
         heat.max(self.filters.get(account).map_or(0, Filter::spared))
     }
@@ -640,7 +710,11 @@ impl Sieve {
                 room -= held;
                 continue;
             }
-            self.filters.remove(&other).inspect(|filter| self.used -= filter.bytes());
+            if let Some(filter) = self.filters.remove(&other) {
+                self.remove_copy(&other, &filter);
+                self.used -= filter.bytes();
+                self.credit_retired(&other, &filter);
+            }
             self.outgrown.retain(|account| *account != other);
             self.heat.insert(other, spared);
             self.refused.insert(other);
@@ -654,8 +728,11 @@ impl Sieve {
         self.forget(&account);
         self.used += filter.bytes();
         self.stats.built += 1;
+        self.copyable = true;
         if let Some(old) = self.filters.insert(account, filter) {
+            self.remove_copy(&account, &old);
             self.used -= old.bytes();
+            self.credit_retired(&account, &old);
             self.reconsider();
         }
     }
@@ -666,6 +743,7 @@ impl Sieve {
         }
         self.heat.remove(&account);
         self.used += filter.bytes();
+        self.copyable |= filter.needs_copy();
         self.filters.insert(account, filter);
         true
     }
@@ -687,6 +765,84 @@ impl Sieve {
         result.map(|()| self.filters.len())
     }
 
+    pub fn poll_copies(&mut self, prefix: &[u8]) {
+        if self.prefix.is_empty() {
+            self.prefix = prefix.to_vec();
+        }
+        if self.copier.as_ref().is_some_and(|job| !job.handle.is_finished()) {
+            return;
+        }
+        self.reap_copy();
+        if !self.copyable {
+            return;
+        }
+        let next = self.filters.iter_mut()
+            .filter(|(_, filter)| filter.needs_copy())
+            .max_by_key(|(account, filter)| (filter.spared(), std::cmp::Reverse(**account)));
+        if let Some((account, filter)) = next {
+            filter.saved = None;
+            filter.notes.clear();
+            filter.copying = true;
+            self.copier = Some(FilterCopy::start(prefix, *account, Arc::clone(&filter.words)));
+        } else {
+            self.copyable = false;
+        }
+    }
+
+    fn remove_copy(&self, key: &[u8; 32], filter: &Filter) {
+        if !self.prefix.is_empty() && (filter.saved.is_some() || filter.copying) {
+            let _ = sys::file::unlinkat(AT_FDCWD, filter_path(&self.prefix, key).as_slice(), 0);
+        }
+    }
+
+    pub fn stop_copy(&mut self) {
+        if let Some(job) = self.copier.as_ref() {
+            if !job.handle.is_finished() {
+                job.stop.store(true, Ordering::Release);
+            }
+        }
+        self.reap_copy();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_copy(&mut self) {
+        self.reap_copy();
+    }
+
+    fn reap_copy(&mut self) {
+        let Some(job) = self.copier.take() else { return };
+        let result = job.handle.join().unwrap_or(Err(Error::Io(EIO)));
+        if let Some(filter) = self.filters.get_mut(&job.key) {
+            if Arc::ptr_eq(&filter.words, &job.words) {
+                filter.copying = false;
+                filter.saved = result.unwrap_or(None);
+                if filter.saved.is_none() {
+                    filter.notes.clear();
+                }
+            }
+        }
+    }
+
+    pub fn save_index(&self, prefix: &[u8], lsn: u64, head: &[u8; 32]) -> Result<usize, Error> {
+        let mut body = Vec::new();
+        let mut count = 0;
+        for (account, filter) in self.filters.iter() {
+            let Some(sum) = filter.saved else { continue };
+            let entry = sieve::saved_entry(account, filter.blocks, sum, filter.spared(), filter.notes.len() as u64);
+            body.extend_from_slice(&entry);
+            for (at, mix) in filter.notes.iter() {
+                push_u64(&mut body, *at);
+                push_u32(&mut body, *mix);
+            }
+            count += 1;
+        }
+        let name = path(prefix, SAVED_INDEX);
+        let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
+        let result = write_index(fd, lsn, head, &body);
+        let _ = sys::file::close(fd);
+        result.map(|()| count)
+    }
+
     pub fn largest(&self, count: usize) -> Vec<([u8; 32], usize, u32)> {
         let mut filters: Vec<([u8; 32], usize, u32)> = self.filters.iter().map(|(account, filter)| (*account, filter.bytes(), filter.spared())).collect();
         filters.sort_unstable_by_key(|(account, bytes, _)| (std::cmp::Reverse(*bytes), *account));
@@ -698,8 +854,60 @@ impl Sieve {
         let mut stats = self.stats;
         stats.filters = self.filters.len() as u64;
         stats.bytes = self.used as u64;
+        stats.avoided += self.filters.values().map(avoided).sum::<u64>();
         stats
     }
+
+    pub fn needs(&self, account: &[u8; 32]) -> bool {
+        !self.scanning(account) && !self.riding.contains_key(account) && !self.refused.contains(account) && if self.filters.contains_key(account) {
+            self.outgrown.contains(account)
+        } else {
+            self.worth(account) >= self.floor
+        }
+    }
+
+    fn credit_retired(&mut self, account: &[u8; 32], filter: &Filter) {
+        let spared = avoided(filter);
+        self.stats.avoided += spared;
+        if let Some(scan) = self.scan_stats.get_mut(account) {
+            scan.spared += spared;
+        }
+    }
+
+    pub fn scan_read(&mut self, account: &[u8; 32], pages: u64) {
+        self.stats.read_pages += pages;
+        self.scan_stats.entry(*account).or_default().pages += pages;
+    }
+
+    pub fn scan_used(&mut self, account: &[u8; 32]) {
+        self.stats.scan_used += 1;
+        self.scan_stats.entry(*account).or_default().used += 1;
+    }
+
+    pub fn scan_discarded(&mut self, account: &[u8; 32]) {
+        self.scan_stats.entry(*account).or_default().discarded += 1;
+    }
+
+    pub fn biggest_scans(&self, count: usize) -> Vec<([u8; 32], ScanStats)> {
+        let mut scans: Vec<_> = self.scan_stats.iter().map(|(key, stats)| {
+            let mut stats = *stats;
+            stats.spared += self.filters.get(key).map_or(0, avoided);
+            (*key, stats)
+        }).collect();
+        scans.sort_unstable_by_key(|(key, stats)| (std::cmp::Reverse(stats.pages), *key));
+        scans.truncate(count);
+        scans
+    }
+}
+
+impl Drop for Sieve {
+    fn drop(&mut self) {
+        self.stop_copy();
+    }
+}
+
+fn avoided(filter: &Filter) -> u64 {
+    filter.avoided.load(Ordering::Relaxed) as u64 * SAMPLED as u64
 }
 
 pub struct SieveImage {
@@ -822,7 +1030,7 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
                 let mut done = Vec::with_capacity(lane.len());
                 for index in lane.iter() {
                     let mut filter = Filter::zeroed((sizes[*index] / 32) as u64);
-                    let raw = filter.raw_mut();
+                    let raw = filter.raw_mut()?;
                     if read_full(fd, raw, offsets[*index])? != raw.len() || wide_sum(raw) != sums[*index] {
                         return Err(Error::Corrupt(0));
                     }
@@ -862,4 +1070,170 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
         }
     }
     Ok(Some(SieveImage { lsn, head, filters }))
+}
+
+const SAVED_INDEX: &[u8] = b".sieve-index";
+const FILTER_CHUNK: usize = 1 << 20;
+const MAX_INDEX: u64 = 1 << 30;
+
+struct FilterCopy {
+    key: [u8; 32],
+    words: Arc<Vec<AtomicU32>>,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<Result<Option<u64>, Error>>,
+}
+
+impl FilterCopy {
+    fn start(prefix: &[u8], key: [u8; 32], words: Arc<Vec<AtomicU32>>) -> FilterCopy {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stop);
+        let name = filter_path(prefix, &key);
+        let bits = Arc::clone(&words);
+        let handle = std::thread::spawn(move || {
+            let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
+            let result = copy_bits(fd, bits.as_slice(), &seen);
+            let _ = sys::file::close(fd);
+            result
+        });
+        FilterCopy { key, words, stop, handle }
+    }
+}
+
+pub(crate) fn filter_path(prefix: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    let hex = b"0123456789abcdef";
+    let mut suffix = b".sieve-".to_vec();
+    for byte in key {
+        suffix.push(hex[(byte >> 4) as usize]);
+        suffix.push(hex[(byte & 15) as usize]);
+    }
+    path(prefix, suffix.as_slice())
+}
+
+fn copy_bits(fd: i32, bits: &[AtomicU32], stop: &AtomicBool) -> Result<Option<u64>, Error> {
+    io(sys::file::ftruncate(fd, 0))?;
+    let mut buffer = Vec::with_capacity(FILTER_CHUNK.min(bits.len() * 4));
+    let mut sum = 0u64;
+    let mut offset = 0u64;
+    for words in bits.chunks(FILTER_CHUNK / 4) {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        buffer.clear();
+        for word in words {
+            buffer.extend_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+        }
+        write_all(fd, &buffer, offset)?;
+        sum = sum.rotate_left(1) ^ wide_sum(&buffer);
+        offset += buffer.len() as u64;
+    }
+    io(sys::file::fsync(fd))?;
+    Ok(Some(sum))
+}
+
+fn write_index(fd: i32, lsn: u64, head: &[u8; 32], body: &[u8]) -> Result<(), Error> {
+    io(sys::file::ftruncate(fd, 0))?;
+    write_all(fd, body, sieve::SAVED_HEADER as u64)?;
+    let fixed = sieve::saved_header(lsn, head, body);
+    write_all(fd, &fixed, 0)?;
+    io(sys::file::fsync(fd))
+}
+
+fn load_bits(prefix: &[u8], entry: &sieve::SavedEntry<'_>) -> Result<Option<Filter>, Error> {
+    let name = filter_path(prefix, &entry.account);
+    let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(errno) if errno.0 == ENOENT => return Ok(None),
+        Err(errno) => return Err(Error::Io(errno.0)),
+    };
+    let result = read_bits(fd, entry);
+    let _ = sys::file::close(fd);
+    result
+}
+
+fn read_bits(fd: i32, entry: &sieve::SavedEntry<'_>) -> Result<Option<Filter>, Error> {
+    if io(sysraw::file::size(fd))? != entry.blocks * 32 {
+        return Ok(None);
+    }
+    let mut filter = Filter::zeroed(entry.blocks);
+    let raw = filter.raw_mut()?;
+    if read_full(fd, raw, 0)? != raw.len() {
+        return Ok(None);
+    }
+    let sum = raw.chunks(FILTER_CHUNK).fold(0u64, |sum, chunk| sum.rotate_left(1) ^ wide_sum(chunk));
+    if sum != entry.sum {
+        return Ok(None);
+    }
+    for note in entry.notes.chunks_exact(sieve::SAVED_BIT) {
+        let Some(note) = note.first_chunk::<{sieve::SAVED_BIT}>() else { return Ok(None) };
+        let (at, mix) = sieve::saved_bit(note);
+        if at % 8 != 0 || at / 8 >= entry.blocks {
+            return Ok(None);
+        }
+        filter.mark_bits(at as usize, mix);
+        filter.notes.push((at, mix));
+    }
+    filter.credit(entry.spared);
+    filter.saved = Some(sum);
+    Ok(Some(filter))
+}
+
+fn read_saved_at(prefix: &[u8], fd: i32, expected_lsn: u64, expected_head: &[u8; 32]) -> Result<Option<SieveImage>, Error> {
+    let size = io(sysraw::file::size(fd))?;
+    if size < sieve::SAVED_HEADER as u64 || size > MAX_INDEX {
+        return Ok(None);
+    }
+    let mut fixed = [0u8; sieve::SAVED_HEADER];
+    if read_full(fd, &mut fixed, 0)? != fixed.len() {
+        return Ok(None);
+    }
+    let mut body = vec![0u8; size as usize - sieve::SAVED_HEADER];
+    if read_full(fd, body.as_mut_slice(), sieve::SAVED_HEADER as u64)? != body.len() {
+        return Ok(None);
+    }
+    let Some((lsn, head)) = sieve::saved_image(&fixed, &body) else { return Ok(None) };
+    if lsn != expected_lsn || head != *expected_head {
+        return Ok(None);
+    }
+    let mut entries = Vec::new();
+    let mut left = body.as_slice();
+    while !left.is_empty() {
+        let Some(entry) = sieve::read_saved(left) else { return Ok(None) };
+        left = entry.rest;
+        entries.push(entry);
+    }
+    let lanes = lane_split(entries.iter().map(|entry| entry.blocks as usize * 32).collect::<Vec<_>>().as_slice());
+    let filters = std::thread::scope(|scope| -> Result<Vec<([u8; 32], Filter)>, Error> {
+        let mut handles = Vec::new();
+        for lane in lanes {
+            let entries = entries.as_slice();
+            handles.push(scope.spawn(move || -> Result<Vec<([u8; 32], Filter)>, Error> {
+                let mut found = Vec::new();
+                for at in lane {
+                    let entry = &entries[at];
+                    if let Some(filter) = load_bits(prefix, entry)? {
+                        found.push((entry.account, filter));
+                    }
+                }
+                Ok(found)
+            }));
+        }
+        let mut filters = Vec::new();
+        for handle in handles {
+            filters.extend(handle.join().map_err(|_| Error::Io(EIO))??);
+        }
+        Ok(filters)
+    })?;
+    Ok(Some(SieveImage { lsn, head, filters }))
+}
+
+pub fn read_saved_image(prefix: &[u8], lsn: u64, head: &[u8; 32]) -> Result<Option<SieveImage>, Error> {
+    let name = path(prefix, SAVED_INDEX);
+    let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(errno) if errno.0 == ENOENT => return read_image(prefix),
+        Err(errno) => return Err(Error::Io(errno.0)),
+    };
+    let image = read_saved_at(prefix, fd, lsn, head);
+    let _ = sys::file::close(fd);
+    image
 }

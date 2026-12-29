@@ -81,9 +81,64 @@ pub fn sum(seed: u64, bytes: &[u8]) -> u64 {
         last[..bytes.len() - at].copy_from_slice(&bytes[at..bytes.len()]);
         stir(&mut lanes, last.as_slice());
     }
+    finish(lanes, bytes.len() as u64)
+}
+
+fn finish(lanes: [u64; 4], length: u64) -> u64 {
     let left = fold(lanes[0] ^ KEYS[2], lanes[1] ^ KEYS[3]);
     let right = fold(lanes[2] ^ KEYS[0], lanes[3] ^ KEYS[1]);
-    fold(left ^ bytes.len() as u64 ^ KEYS[0], right ^ KEYS[2])
+    fold(left ^ length ^ KEYS[0], right ^ KEYS[2])
+}
+
+pub(crate) struct Prefix {
+    lanes: [u64; 4],
+    tail: [u8; 32],
+    used: usize,
+    length: u64,
+}
+
+impl Prefix {
+    pub fn new(seed: u64) -> Prefix {
+        Prefix { lanes: [seed ^ KEYS[1], seed ^ KEYS[2], seed ^ KEYS[3], seed ^ KEYS[0]], tail: [0; 32], used: 0, length: 0 }
+    }
+
+    pub fn append(&mut self, mut bytes: &[u8]) {
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        if self.used > 0 {
+            let count = 32usize.saturating_sub(self.used).min(bytes.len());
+            let end = self.used.saturating_add(count);
+            let Some((more, rest)) = bytes.split_at_checked(count) else { return };
+            if let Some(to) = self.tail.get_mut(self.used..end) {
+                if to.len() == more.len() {
+                    to.copy_from_slice(more);
+                }
+            }
+            self.used = end;
+            if self.used < 32 {
+                return;
+            }
+            stir(&mut self.lanes, self.tail.as_slice());
+            self.tail = [0; 32];
+            self.used = 0;
+            bytes = rest;
+        }
+        while let Some((block, rest)) = bytes.split_first_chunk::<32>() {
+            stir(&mut self.lanes, block.as_slice());
+            bytes = rest;
+        }
+        if let Some(to) = self.tail.get_mut(..bytes.len()) {
+            to.copy_from_slice(bytes);
+            self.used = bytes.len();
+        }
+    }
+
+    pub fn sum(&self) -> u64 {
+        let mut lanes = self.lanes;
+        if self.used != 0 {
+            stir(&mut lanes, self.tail.as_slice());
+        }
+        finish(lanes, self.length)
+    }
 }
 
 pub fn tag_of(hash: &[u8; 32]) -> u64 {

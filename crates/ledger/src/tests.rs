@@ -676,3 +676,149 @@ fn what_decodes_encodes_back_to_the_same_bytes() {
     }
     assert!(survivors > 500 && survivors < 3000);
 }
+
+#[test]
+fn positional_postings_agree_with_a_full_scan_through_rewrites() {
+    use crate::{address_tag, topic_tag, SearchError, Work};
+    let mut dice = Dice { state: 12_956 };
+    let prefix = prefix_for("postings", 0);
+    clear(prefix.as_slice());
+    let limits = Limits { budget: 1_100_000, segment: 340_000, rows: 53, keys: 900, gap: 32 };
+    let mut opened = start(prefix.as_slice(), limits);
+    let mut chain = Chain::new();
+    for turn in 0..660 {
+        let next = chain.keys().next_back().map_or(1000, |&last| last + 1);
+        let number = match turn % 89 {
+            88 => next - 11,
+            26 => next + 2,
+            _ => next,
+        };
+        cut_chain(&mut chain, number);
+        let mut block = invented(&mut dice, number);
+        for receipt in &mut block.receipts {
+            for log in &mut receipt.logs {
+                if dice.below(4) != 0 {
+                    log.address = [dice.below(9) as u8; 20];
+                }
+                for topic in &mut log.topics[..log.topic_count] {
+                    if dice.below(3) == 0 {
+                        *topic = [dice.below(16) as u8; 32];
+                    }
+                }
+            }
+        }
+        opened.writer.put(&draft_of(&block), &Calm).unwrap();
+        chain.insert(number, Rc::new(block));
+        if turn % 44 != 43 {
+            continue;
+        }
+        opened.writer.flush(&Calm).unwrap();
+        let oldest = opened.ledger.oldest().unwrap();
+        let last = *chain.keys().next_back().unwrap();
+        for query in 0..66 {
+            let mut from = oldest.saturating_sub(6) + dice.below(last - oldest + 7);
+            let mut to = from + dice.below(last - from + 1);
+            if query % 5 == 0 {
+                from = oldest - 1;
+                to = last;
+            }
+            let a = [dice.below(12) as u8; 20];
+            let b = [dice.below(12) as u8; 20];
+            let topic = [dice.below(20) as u8; 32];
+            let position = dice.below(4) as usize;
+            let by_address = query % 3 != 0;
+            let by_topic = query % 3 != 1;
+            let mut groups = Vec::new();
+            if by_address {
+                groups.push(vec![address_tag(&a), address_tag(&b)]);
+            }
+            if by_topic {
+                groups.push(vec![topic_tag(position, &topic)]);
+            }
+            let matching = |log: &Log| {
+                (!by_address || log.address == a || log.address == b)
+                    && (!by_topic || (position < log.topic_count && log.topics[position] == topic))
+            };
+            let mut expected = Vec::new();
+            let mut total = 0;
+            for (&number, block) in chain.range(from..=to) {
+                if number >= oldest {
+                    total += 1;
+                    for (index, log) in block.receipts.iter().flat_map(|receipt| &receipt.logs).enumerate() {
+                        if matching(log) {
+                            expected.push((number, block.hash, index));
+                        }
+                    }
+                }
+            }
+            let (count, places) = opened.ledger.survey_logs(from, to, &groups, &mut Work::new(1 << 30), |_| true).unwrap();
+            assert_eq!(count, total);
+            let mut actual = Vec::new();
+            for place in places {
+                let block = opened.ledger.read(&place, Depth::Logs).unwrap();
+                for (index, log) in block.receipts.iter().flat_map(|receipt| &receipt.logs).enumerate() {
+                    if matching(log) {
+                        actual.push((block.number, block.hash, index));
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "turn={turn} query={query}");
+        }
+        let groups = vec![vec![address_tag(&[3; 20])]];
+        assert!(matches!(opened.ledger.survey_logs(oldest, last, &groups, &mut Work::new(0), |_| true), Err(SearchError::Limit)));
+        if turn % 88 == 87 {
+            drop(opened);
+            opened = start(prefix.as_slice(), limits);
+            assert!(opened.refused.is_empty() && opened.torn.is_empty());
+        }
+    }
+    assert!(opened.ledger.oldest().unwrap() > 1000);
+    clear(prefix.as_slice());
+}
+
+#[test]
+fn a_broken_piece_prefix_refuses_dependent_blocks() {
+    let mut dice = Dice { state: 70 };
+    let prefix = prefix_for("piece", 0);
+    clear(prefix.as_slice());
+    let mut opened = start(prefix.as_slice(), Limits { rows: 20, keys: 1000, ..small() });
+    let first = invented(&mut dice, 1);
+    for number in 1..=21 {
+        let mut block = invented(&mut dice, number);
+        block.transactions = first.transactions.clone();
+        block.tx_hashes = first.tx_hashes.clone();
+        block.senders = first.senders.clone();
+        block.receipts = first.receipts.clone();
+        opened.writer.put(&draft_of(&block), &Calm).unwrap();
+    }
+    opened.writer.flush(&Calm).unwrap();
+    let file = File::to_write(prefix.as_slice(), 1).unwrap();
+    let mut byte = [0u8; 1];
+    let corrupt = 4096 + 96;
+    file.read_exact(&mut byte, corrupt).unwrap();
+    byte[0] ^= 2;
+    file.write_all(&byte, corrupt).unwrap();
+    let next = opened.ledger.by_number(2).unwrap().unwrap();
+    assert!(opened.ledger.read(&next, Depth::Header).is_ok());
+    assert_eq!(opened.ledger.read(&next, Depth::Logs).err(), Some(Error::Damaged));
+    assert_eq!(opened.ledger.read(&next, Depth::Whole).err(), Some(Error::Damaged));
+    clear(prefix.as_slice());
+}
+
+#[test]
+fn the_piece_checksum_agrees_with_the_checksum_of_its_bytes() {
+    let mut dice = Dice { state: 314 };
+    for size in 0..257 {
+        let input = dice.bytes(size);
+        let seed = dice.next();
+        let mut check = crate::bytes::Prefix::new(seed);
+        let mut at = 0;
+        while at < size {
+            let end = (at + 1 + dice.below(70) as usize).min(size);
+            check.append(&input[at..end]);
+            assert_eq!(check.sum(), crate::bytes::sum(seed, &input[..end]));
+            at = end;
+        }
+        assert_eq!(check.sum(), crate::bytes::sum(seed, &input));
+    }
+}

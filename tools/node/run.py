@@ -156,7 +156,7 @@ def build(work, extra=()):
 
 
 JOURNAL_MAGIC = 0x4c4e524a44544f52
-STATE_MAGICS = (0x3244544f4f525753, 0x3344544f4f525753)
+STATE_MAGICS = (0x3244544f4f525753, 0x3344544f4f525753, 0x3444544f4f525753)
 WORD = (1 << 64) - 1
 
 
@@ -204,7 +204,7 @@ def persisted_block(prefix):
         data = held(suffix)
         if len(data) < 136 or checksum(data[:-8]) != word(data, len(data) - 8):
             continue
-        if word(data, 0) == STATE_MAGICS[1]:
+        if word(data, 0) in STATE_MAGICS[1:]:
             epoch = word(data, len(data) - 32)
         elif word(data, 0) == STATE_MAGICS[0] and file == 0:
             epoch = 0

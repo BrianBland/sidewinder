@@ -503,6 +503,12 @@ class EngineEndToEnd(unittest.TestCase):
         self.assertEqual(validator.slot(0x80), 12)
         self.assertEqual(validator.slot(12 % 4, LOGGER), 12 * 17 + 1)
 
+    def save_all(self, node, blocks, every):
+        for number, envelope in enumerate(blocks, 1):
+            self.assertEqual(node.new_payload(envelope), "VALID")
+            if number % every == 0:
+                node.wait_log(r"I\tpersist_done\tblock=%d\b" % number)
+
     def test_goes_back_to_the_last_block_the_history_has(self):
         blocks = self.chain(16, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
@@ -544,7 +550,7 @@ class EngineEndToEnd(unittest.TestCase):
                 if dice.random() < 0.35:
                     time.sleep(0.03)
             if target == 13:
-                validator.wait_log(r"I\tpersist_done\tblock=(?:8|12)\b")
+                validator.wait_log(r"I\tpersist_done\tblock=(?:[89]|1\d)\b")
             done = [int(block) for block in re.findall(r"I\tpersist_done\tblock=(\d+)", validator.since_start())]
             if done:
                 persisted = max(persisted, max(done))
@@ -572,9 +578,7 @@ class EngineEndToEnd(unittest.TestCase):
         blocks = self.chain(16, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
         validator = self.node("validator", "--persist-every", "4")
-        for envelope in blocks[:8]:
-            self.assertEqual(validator.new_payload(envelope), "VALID")
-        validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        self.save_all(validator, blocks[:8], 4)
         timestamp = int(self.genesis["timestamp"], 16)
         for wait_for_seal in (False, True):
             current = int(validator.head()["number"], 16)
@@ -599,9 +603,7 @@ class EngineEndToEnd(unittest.TestCase):
         blocks = self.chain(16, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
         validator = self.node("validator", "--persist-every", "4")
-        for envelope in blocks[:8]:
-            self.assertEqual(validator.new_payload(envelope), "VALID")
-        validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        self.save_all(validator, blocks[:8], 4)
         kept = 0
         for upto in (9, 10, 11, 12):
             for envelope in blocks[int(validator.head()["number"], 16):upto]:
@@ -631,7 +633,7 @@ class EngineEndToEnd(unittest.TestCase):
             for envelope in blocks[current:target]:
                 self.assertEqual(validator.new_payload(envelope), "VALID")
             if target == 12:
-                validator.wait_log(r"I\tpersist_done\tblock=(?:8|12)\b")
+                validator.wait_log(r"I\tpersist_done\tblock=(?:[89]|1\d)\b")
             done = [int(block) for block in re.findall(r"I\tpersist_done\tblock=(\d+)", validator.since_start())]
             if done:
                 persisted = max(persisted, max(done))
@@ -651,9 +653,7 @@ class EngineEndToEnd(unittest.TestCase):
         blocks = self.chain(8, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
         validator = self.node("validator", "--persist-every", "2")
-        for envelope in blocks:
-            self.assertEqual(validator.new_payload(envelope), "VALID")
-        validator.wait_log(r"I\tpersist_done\tblock=8\b")
+        self.save_all(validator, blocks, 2)
         parent = blocks[5]["executionPayload"]
         self.assertEqual(self.builder.forkchoice(parent["blockHash"])["payloadStatus"]["status"], "VALID")
         sibling7 = self.build(parent["blockHash"], int(parent["timestamp"], 16) + 4, 77, [(3, 999)], [(1, 888)])

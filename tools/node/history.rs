@@ -17,6 +17,7 @@ pub const LIMIT_EXCEEDED: i32 = -32005;
 pub const NOT_FOUND: i32 = -32001;
 pub const PRUNED: i32 = 4444;
 const MAX_FEE_BLOCKS: u64 = 1024;
+const LOG_WORK: u64 = 256 << 20;
 const MOST_LOOKS: usize = 4;
 const MOST_COMPLAINTS: u64 = 20;
 
@@ -793,16 +794,17 @@ impl<'a> Chronicle<'a> {
         }
     }
 
-    fn range(&self, from: u64, to: u64, most: u64, keep: impl Fn(&[u8; 256]) -> bool) -> Result<Vec<Held>, Refusal> {
+    fn range(&self, from: u64, to: u64, most: u64, groups: &[Vec<u64>], keep: impl Fn(&[u8; 256]) -> bool) -> Result<Vec<Held>, Refusal> {
         if from > to {
             return refuse(jsonrpc::INVALID_PARAMS, String::from("fromBlock is greater than toBlock"));
         }
         if to > self.latest().unwrap_or(0).max(self.marks.head) {
             return refuse(jsonrpc::INVALID_PARAMS, String::from("block range extends beyond current head block"));
         }
-        if to - from >= most {
+        if groups.is_empty() && to - from >= most {
             return refuse(LIMIT_EXCEEDED, format!("block range exceeds limit of {} blocks", most));
         }
+        let mut work = ledger::Work::new(LOG_WORK);
         for _ in 0..MOST_LOOKS {
             let (near, ceiling, cuts) = {
                 let history = self.memory();
@@ -815,20 +817,35 @@ impl<'a> Chronicle<'a> {
             let mut present = near.len() as u64;
             let mut found: Vec<Held> = Vec::new();
             if let Some(disk) = self.disk.filter(|_| present <= to - from && from <= ceiling) {
-                match disk.survey(from, to.min(ceiling), &keep) {
+                let last = to.min(ceiling);
+                let surveyed = if groups.is_empty() {
+                    disk.survey(from, last, &keep).map_err(ledger::SearchError::Storage)
+                } else {
+                    disk.survey_logs(from, last, groups, &mut work, &keep)
+                };
+                match surveyed {
                     Ok((count, places)) => {
                         present += count;
                         found.extend(places.into_iter().map(Held::Disk));
                     }
-                    Err(ledger::Error::Gone) => {}
-                    Err(error) => return Err(unreadable(None, error)),
+                    Err(ledger::SearchError::Storage(ledger::Error::Gone)) => {}
+                    Err(ledger::SearchError::Storage(error)) => return Err(unreadable(None, error)),
+                    Err(ledger::SearchError::Limit) => return refuse(LIMIT_EXCEEDED, String::from("log search exceeds work limit")),
                 }
             }
-            if present == to - from + 1 {
+            let unchanged = self.memory().cuts == cuts;
+            if unchanged && present == (to - from).saturating_add(1) {
+                if !groups.is_empty() {
+                    for entry in &near {
+                        if work.spend(entry.bytes_weight() as u64).is_err() {
+                            return refuse(LIMIT_EXCEEDED, String::from("log search exceeds work limit"));
+                        }
+                    }
+                }
                 found.extend(near.into_iter().map(Held::Memory));
                 return Ok(found);
             }
-            if self.memory().cuts == cuts {
+            if unchanged {
                 break;
             }
         }
@@ -919,8 +936,22 @@ impl<'a> Chronicle<'a> {
         }
         let from = self.number(filter.from_block.unwrap_or(rpc::BlockTag::Latest))?;
         let to = self.number(filter.to_block.unwrap_or(rpc::BlockTag::Latest))?;
+        let mut groups: Vec<Vec<u64>> = Vec::new();
+        if !filter.addresses.is_empty() {
+            groups.push(filter.addresses.iter().map(ledger::address_tag).collect());
+        }
+        for (position, topics) in filter.topics.iter().enumerate() {
+            if !topics.is_empty() {
+                groups.push(topics.iter().map(|topic| ledger::topic_tag(position, topic)).collect());
+            }
+        }
+        groups.reverse();
+        for group in &mut groups {
+            group.sort_unstable();
+            group.dedup();
+        }
         match (from, to) {
-            (Some(from), Some(to)) => self.range(from, to, most_blocks, |bloom| probe.may_match(bloom)).map(Gathered::Range),
+            (Some(from), Some(to)) => self.range(from, to, most_blocks, groups.as_slice(), |bloom| probe.may_match(bloom)).map(Gathered::Range),
             _ => refuse(NOT_FOUND, String::from("block not found")),
         }
     }
@@ -930,7 +961,7 @@ impl<'a> Chronicle<'a> {
             Some(_) if asked.block_count == 0 => Ok(Gathered::Range(Vec::new())),
             Some(newest) => {
                 let count = asked.block_count.min(MAX_FEE_BLOCKS);
-                self.range(newest.saturating_sub(count - 1), newest, MAX_FEE_BLOCKS, |_| true).map(Gathered::Range)
+                self.range(newest.saturating_sub(count - 1), newest, MAX_FEE_BLOCKS, &[], |_| true).map(Gathered::Range)
             }
             None => refuse(NOT_FOUND, String::from("block not found")),
         }

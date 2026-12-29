@@ -89,7 +89,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".frontier", ".rootd", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fjournal"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".frontier", ".rootd", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fjournal", ".fpatch"] {
         let name = path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -2927,5 +2927,69 @@ fn cells_planted_from_proved_ranges_stand_in_for_a_scan_of_the_store() {
     harness.rebuild_matches();
     harness.reload();
     harness.block(5, 5, 5, 20, 10, 10);
+    harness.finish();
+}
+
+#[test]
+fn sparse_saves_resume_across_torn_frames_and_compaction() {
+    let mut config = root_config(1, 1);
+    let saved = prefix(195);
+    remove_files(&saved);
+    let mut harness = Harness::with_config(194, 0x5a9e_0700, config);
+    harness.block(6000, 0, 0, 0, 80, 0);
+    harness.state.persist(&saved).unwrap();
+    let pages = [file_bytes(&saved, b".fpages"), file_bytes(&saved, b".fpages1")];
+    let mut held = (harness.block, harness.state.root());
+    config.save_journal_bytes = 1 << 20;
+    harness.adopt(RootState::resume(&saved, config).unwrap());
+
+    harness.block(6, 3, 2, 10, 2, 1);
+    let block = harness.block;
+    let root = harness.state.root();
+    let mut job = harness.state.persist_begin(&saved).unwrap();
+    let mut seen = None;
+    harness.block(12, 10, 3, 40, 4, 1);
+    harness.state.persist_hand_over();
+    job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {
+        let old = RootState::resume(&saved, config).unwrap();
+        seen = Some((old.block(), old.root()));
+    }).unwrap();
+    assert!(seen == Some(held));
+    assert!(job.page_bytes() < (job.pages() * coil::frontier::PAGE / 2) as u64);
+    harness.state.persist_settle(job).unwrap();
+    held = (block, root);
+    assert!(pages == [file_bytes(&saved, b".fpages"), file_bytes(&saved, b".fpages1")]);
+
+    let current = harness.state.root();
+    let tip = harness.store.head();
+    let mut record = Vec::new();
+    assert!(harness.store.record_back(0, &mut record).unwrap());
+    for fault in [1, 2, 3, 4] {
+        harness.state.persist_interrupted(&saved, fault).unwrap();
+        let prior = RootState::resume(&saved, config).unwrap();
+        assert!((prior.block(), prior.root()) == held);
+        harness.adopt(prior);
+        harness.store.unwind().unwrap();
+        let mut changes = ChangeSet::new();
+        assert!(coil::record::collect(&record, &mut changes).is_some());
+        assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block).unwrap(), current);
+        harness.store.commit(&tip, &mut changes).unwrap();
+    }
+    harness.state.persist(&saved).unwrap();
+    let patched = (harness.state.block(), harness.state.root());
+    config.save_journal_bytes = 0;
+    harness.adopt(RootState::resume(&saved, config).unwrap());
+    assert!(harness.state.persist_interrupted(&saved, 3).unwrap() > 0);
+    let prior = RootState::resume(&saved, config).unwrap();
+    assert!((prior.block(), prior.root()) == patched);
+    harness.adopt(prior);
+    assert!(harness.state.persist(&saved).unwrap() > 0);
+    let bytes = file_bytes(&saved, b".fpatch");
+    assert!(!bytes.is_empty());
+    let old_patch = path(&saved, b".fpatch");
+    sys::file::unlinkat(sys::numbers::AT_FDCWD, &old_patch, 0).unwrap();
+    harness.adopt(RootState::resume(&saved, config).unwrap());
+    harness.rebuild_matches();
+    remove_files(&saved);
     harness.finish();
 }

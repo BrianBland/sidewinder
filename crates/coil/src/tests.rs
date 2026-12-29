@@ -75,7 +75,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".frontier", ".base", ".cidx", ".sieve", ".values"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".frontier", ".base", ".cidx", ".sieve", ".sieve-index", ".values"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -7546,4 +7546,98 @@ fn a_checkpoint_spreads_its_writes_over_a_share_of_the_interval_until_someone_wa
     check(&mut store, &model, &universe, &mut rng);
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+#[test]
+fn scrub_builds_filters_without_a_second_read_and_streamed_filters_survive_reopen() {
+    let prefix = fresh_prefix();
+    let mut rng = Rng(0x5ee7);
+    let mut config = small_config();
+    config.pool_pages = 1024;
+    config.hot_slot_sets = 1;
+    config.sieve_bytes = 1 << 20;
+    config.sieve_heat = 1;
+    config.sieve_stream = true;
+    let mut store = Store::create(&prefix, config).unwrap();
+    let address = [0x51; 20];
+    let mut model = BTreeMap::new();
+    let first: Vec<(u64, u64)> = (0..1800u64).map(|id| (id * 4, id + 1)).collect();
+    sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
+    store.missed_slot(&address);
+    assert_eq!(sift(&mut store, 1), 1);
+    assert_eq!(store.save_sieve().unwrap(), 0);
+    assert_eq!(store.sieve_stats().scan_interrupted, 1);
+    drop(store);
+
+    let mut store = Store::open(&prefix, config).unwrap();
+    let image = crate::sieve::read_saved_image(&prefix, store.lsn(), &store.head().hash).unwrap().unwrap();
+    assert_eq!(store.restore_sieve(image), 0);
+    store.missed_slot(&address);
+    assert!(sift(&mut store, 1 << 20) > 0);
+    let dedicated = store.sieve_stats();
+    assert_eq!(dedicated.scan_used, 1);
+    assert!(dedicated.read_pages > 0);
+    drop(store);
+    let mut store = Store::open(&prefix, config).unwrap();
+    store.sieve_use_scrub(true);
+    store.missed_slot(&address);
+    let mut found = 0u64;
+    for _ in 0..500 {
+        assert_eq!(store.sieve_step(1024).unwrap(), 0);
+        let step = store.scrub_step(8, 4, |_, _, _, _| {}).unwrap();
+        found += step.slots;
+        if store.sieve_stats().scan_scrubbed == 1 {
+            break;
+        }
+    }
+    assert!(found >= first.len() as u64);
+    assert_eq!(store.sieve_stats().scan_scrubbed, 1);
+    assert_eq!(store.sieve_stats().read_pages, 0);
+
+    store.sieve_step(0).unwrap();
+    store.sieve.finish_copy();
+    let late: Vec<(u64, u64)> = (0..100u64).map(|id| (id * 4 + 1, id + 5000)).collect();
+    sieve_commit(&mut store, 2, &address, &mut rng, &late, &mut model);
+    let dropped = model.clone();
+    let deletes: Vec<(u64, u64)> = late.iter().map(|(key, _)| (*key, 0)).collect();
+    sieve_commit(&mut store, 3, &address, &mut rng, &deletes, &mut model);
+    let lsn = store.lsn();
+    let head = store.head().hash;
+    let began = sys::time::monotonic_nanos();
+    assert_eq!(store.sieve.save(&prefix, lsn, &head).unwrap(), 1);
+    let legacy_close = sys::time::monotonic_nanos() - began;
+    let began = sys::time::monotonic_nanos();
+    assert_eq!(store.save_sieve().unwrap(), 1);
+    let close = sys::time::monotonic_nanos() - began;
+    assert!(crate::sieve::read_saved_image(&prefix, lsn - 1, &head).unwrap().is_none());
+    drop(store);
+
+    let mut store = Store::open(&prefix, config).unwrap();
+    let began = sys::time::monotonic_nanos();
+    let image = crate::sieve::read_image(&prefix).unwrap().unwrap();
+    let legacy_open = sys::time::monotonic_nanos() - began;
+    assert_eq!(image.filters.len(), 1);
+    let began = sys::time::monotonic_nanos();
+    let image = crate::sieve::read_saved_image(&prefix, lsn, &head).unwrap().unwrap();
+    let open = sys::time::monotonic_nanos() - began;
+    assert_eq!(store.restore_sieve(image), 1);
+    println!("sieve dedicated_pages={} scrub_filter_pages={} scrub_slots={} old_read_us={} read_us={} old_save_us={} save_us={}",
+        dedicated.read_pages, store.sieve_stats().read_pages, found, legacy_open / 1000, open / 1000, legacy_close / 1000, close / 1000);
+    sieve_check(&mut store, &address, &model, 7200);
+    assert!(store.sieve_stats().answered > 3000);
+    store.unwind().unwrap();
+    sieve_check(&mut store, &address, &dropped, 7200);
+    assert_eq!(store.save_sieve().unwrap(), 1);
+    drop(store);
+    let key = keccak::keccak256(&address);
+    let file = crate::sieve::filter_path(&prefix, &key);
+    let fd = sys::file::openat(AT_FDCWD, &file, O_RDWR | O_CLOEXEC, 0).unwrap();
+    sys::file::ftruncate(fd, 1).unwrap();
+    sys::file::close(fd).unwrap();
+    let store = Store::open(&prefix, config).unwrap();
+    let damaged = crate::sieve::read_saved_image(&prefix, store.lsn(), &store.head().hash).unwrap().unwrap();
+    assert!(damaged.filters.is_empty());
+    drop(store);
+    sys::file::unlinkat(AT_FDCWD, &file, 0).unwrap();
+    remove_files(&prefix);
 }

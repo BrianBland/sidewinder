@@ -130,6 +130,21 @@ class HistoryOnDisk(unittest.TestCase):
                     asked += [("eth_getTransactionByHash", tx), ("eth_getTransactionReceipt", tx)]
                 cls.questions[number] = asked
             cls.wide = [("eth_getLogs", {"fromBlock": hex(at), "toBlock": hex(at + 19), "topics": [topic]}) for at in range(cls.first, cls.last - 20, 20)]
+            seen = [log for block in cls.blocks[::17] for receipt in result(node.answers([("eth_getBlockReceipts", block["number"])])[0])
+                    for log in receipt["logs"]]
+            for _ in range(60):
+                start, end = sorted(dice.choices(list(cls.numbers()), k=2))
+                options = {"fromBlock": hex(start), "toBlock": hex(end)}
+                log = dice.choice(seen)
+                if dice.randrange(3):
+                    options["address"] = [log["address"], "0x" + dice.randbytes(20).hex()]
+                if "address" not in options or dice.randrange(3):
+                    topics = list(log["topics"])
+                    if not topics:
+                        topics = ["0x" + dice.randbytes(32).hex()]
+                    at = dice.randrange(len(topics))
+                    options["topics"] = [None] * at + [[topics[at], "0x" + dice.randbytes(32).hex()]]
+                cls.wide.append(("eth_getLogs", options))
             cls.wide += [("eth_feeHistory", hex(17), hex(at), [10, 50, 90]) for at in range(cls.first + 17, cls.last, 17)]
             cls.known = {number: node.answers(asked) for number, asked in cls.questions.items()}
             cls.known_wide = node.answers(cls.wide)
