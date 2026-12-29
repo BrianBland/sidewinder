@@ -12,7 +12,7 @@ use beaconjson::Plan;
 use beaconstate::place::blob;
 use beaconstate::{Config, Fork, Forms};
 use beaconstore::{Kind, Place, Reader};
-use gossiprules::chain::Payload;
+use forkchoice::{Node, Status};
 use gossiprules::epochs::Epochs;
 use keyed::HashMap;
 
@@ -486,11 +486,14 @@ impl Hub {
 
     pub fn show(&self, chain: &Chain<Disk>, head: &Head, since: u64) {
         let facts = chain.facts();
+        let store = chain.store();
         let before = self.picture();
         let mut links = Vec::new();
         let mut root = head.node.root;
         while let Some(record) = facts.find(&root) {
-            links.push(Link { root, slot: record.slot, parent: record.parent, optimistic: record.payload != Payload::Valid });
+            let status = if store.payload_known(&root) { Status::Full } else { Status::Pending };
+            let optimistic = store.is_optimistic(&Node { root, status }).unwrap_or(true);
+            links.push(Link { root, slot: record.slot, parent: record.parent, optimistic });
             if root == head.finalized.root || links.len() >= MOST_LINKS {
                 break;
             }

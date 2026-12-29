@@ -1237,6 +1237,57 @@ fn gloas() -> Setup {
     Setup::minimal(64).gloas_at(0)
 }
 
+fn optimistic_api(bench: &mut Bench) -> Api {
+    bench.stop();
+    let hub = Arc::new(Hub::new(&bench.maker.network, "minimal", CHAIN, &bench.node.folder, true).expect("a hub"));
+    bench.node.hub = Some(Arc::clone(&hub));
+    bench.start(false);
+    Api::new(hub, Arc::new(OnceLock::new()))
+}
+
+fn check_optimistic(api: &Api, slot: u64, expected: bool) {
+    let path = format!("/eth/v1/beacon/blocks/{slot}/root");
+    let reply = api.answer(&Ask { post: false, path: path.as_bytes(), query: b"", accept: None, kind: None, version: None, body: &[] });
+    let Body::Whole(body) = reply.body else { panic!("a whole body") };
+    let body = std::str::from_utf8(&body).expect("JSON");
+    assert_eq!(reply.status, 200, "{body}");
+    assert!(body.contains(&format!("\"execution_optimistic\":{expected}")), "{body}");
+}
+
+#[test]
+fn gloas_beacon_api_uses_the_parent_hash_until_the_envelope_arrives() {
+    let mut bench = Bench::new("api-gloas-optimistic", &gloas());
+    let api = optimistic_api(&mut bench);
+    let made = bench.chain(&bench.maker.genesis_root(), 1..=2, &Who::All);
+    bench.at(1, 500);
+    bench.gossip(&made[0]);
+    check_optimistic(&api, 1, false);
+    bench.payload(&made[0]);
+    assert_eq!(bench.head().node.status, forkchoice::Status::Full);
+    check_optimistic(&api, 1, true);
+    bench.at(2, 500);
+    bench.gossip(&made[1]);
+    check_optimistic(&api, 1, true);
+    check_optimistic(&api, 2, true);
+    let hash = bench.maker.get(&made[0]).expect("the parent").hash;
+    bench.send(Event::Judged(hash, Verdict::Valid));
+    check_optimistic(&api, 1, false);
+    check_optimistic(&api, 2, false);
+}
+
+#[test]
+fn the_beacon_api_uses_a_pre_gloas_blocks_own_payload_verdict() {
+    let mut bench = Bench::new("api-payload-optimistic", &Setup::minimal(64));
+    let api = optimistic_api(&mut bench);
+    let made = bench.chain(&bench.maker.genesis_root(), 1..=1, &Who::All);
+    bench.at(1, 500);
+    bench.gossip(&made[0]);
+    check_optimistic(&api, 1, true);
+    let hash = bench.maker.get(&made[0]).expect("the block").hash;
+    bench.send(Event::Judged(hash, Verdict::Valid));
+    check_optimistic(&api, 1, false);
+}
+
 #[test]
 fn gloas_blocks_and_their_payloads_heard_in_order_become_a_full_head_and_finalize() {
     let mut bench = Bench::new("gloas-in-order", &gloas());

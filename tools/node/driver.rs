@@ -1,16 +1,19 @@
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("sidewinder runs on x86-64 Linux only: its store uses io_uring and its JIT emits x86-64 code");
 
-macro_rules! println {
-    ($($part:tt)*) => {{
-        let _ = std::io::Write::write_fmt(&mut $crate::halt::Console.lock(), format_args!("{}\n", format_args!($($part)*)));
+macro_rules! write_line {
+    ($out:expr, $($part:tt)*) => {{
+        let line = format!("{}\n", format_args!($($part)*));
+        $crate::halt::write_line(&mut $out, &line);
     }};
 }
 
+macro_rules! println {
+    ($($part:tt)*) => { write_line!(std::io::stdout(), $($part)*) };
+}
+
 macro_rules! eprintln {
-    ($($part:tt)*) => {{
-        let _ = std::io::Write::write_fmt(&mut std::io::stderr().lock(), format_args!("{}\n", format_args!($($part)*)));
-    }};
+    ($($part:tt)*) => { write_line!(std::io::stderr(), $($part)*) };
 }
 
 mod aides;
@@ -2682,7 +2685,6 @@ fn main() {
             net.add_peer(&key, address, port);
         }
     }
-    let out = halt::Console;
     let started = now_ns();
     let mut tip: u64 = 0;
     let mut statuses = 0u64;
@@ -2827,7 +2829,7 @@ fn main() {
             for event in reactor.take_events() {
                 if let clnet::Event::PeerClosed { conn, reason, established: true, received_bytes } = &event {
                     let agent = cl_agents.remove(conn).unwrap_or_default();
-                    let _ = writeln!(out.lock(), "I\tcl_closed\t{}\t{:?}\treceived={}\tagent={}", conn, reason, received_bytes, agent);
+                    println!("I\tcl_closed\t{}\t{:?}\treceived={}\tagent={}", conn, reason, received_bytes, agent);
                 }
                 if let clnet::Event::PeerConnected { conn, peer, ip, port, outbound: true } = &event {
                     cl_conn_peer.insert(*conn, ((*ip, *port), *peer));
@@ -2843,7 +2845,7 @@ fn main() {
                     if !gossip.timely && clock_doubted_at.is_none_or(|at| now_ns() - at > 60_000_000_000) {
                         clock_doubted_at = Some(now_ns());
                         let apart = gossip.timestamp as i128 - gossip.received_wall_ms as i128 / 1000;
-                        let _ = writeln!(out.lock(), "E\tclock\tsigned block {} is {} s {} this machine's clock: the clock is wrong, or a peer replays old blocks", gossip.number, apart.unsigned_abs(), if apart < 0 { "behind" } else { "ahead of" });
+                        println!("E\tclock\tsigned block {} is {} s {} this machine's clock: the clock is wrong, or a peer replays old blocks", gossip.number, apart.unsigned_abs(), if apart < 0 { "behind" } else { "ahead of" });
                     }
                     if let Some((key, peer)) = cl_conn_peer.get(&gossip.conn) {
                         let entry = cl_book.entry(*key).or_insert((*peer, 0));
@@ -2881,13 +2883,12 @@ fn main() {
                         pending.put(item, &mut recovery);
                     } else {
                         gossip_unusable += 1;
-                        let _ = writeln!(out.lock(), "I\tgossip_unusable\t{}", gossip.number);
+                        println!("I\tgossip_unusable\t{}", gossip.number);
                     }
                 }
             }
         }
         let now = now_ns();
-        let mut lock = out.lock();
         for event in net.take_events() {
             match event {
                 Event::Status { status, verdict, .. } => {
@@ -2974,7 +2975,7 @@ fn main() {
                 if guide.last() != 0 && reach != last {
                     if last == 0 {
                         backfill_started_at = now;
-                        let _ = writeln!(lock, "I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, reach, tip, ready, (now - started) / 1_000_000);
+                        println!("I\tbackfill\t{}..{}\tpeer_tip\t{}\tready_peers\t{}\tt_ms\t{}", next_number, reach, tip, ready, (now - started) / 1_000_000);
                     }
                     last = reach;
                 }
@@ -2993,7 +2994,7 @@ fn main() {
         }
         if last != 0 && fetch_done_at.is_none() && fetched >= last - anchor_number {
             fetch_done_at = Some(now);
-            let _ = writeln!(lock, "I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000);
+            println!("I\tfetched\t{}\tms\t{}", fetched, (now - backfill_started_at) / 1_000_000);
         }
         let slice_started = now_ns();
         while halted.is_none() && next_number <= end && !keeper.weighing() && now_ns() - slice_started < 30_000_000 {
@@ -3075,7 +3076,7 @@ fn main() {
                             let header = result.header;
                             let number = header.number;
                             if !quiet {
-                                let _ = writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\tok", number, result.transactions, header.gas_used, result.elapsed as f64 / 1e6);
+                                println!("E\t{}\t{}\t{}\t{:.3}\tok", number, result.transactions, header.gas_used, result.elapsed as f64 / 1e6);
                             }
                             executed += 1;
                             verified += 1;
@@ -3095,7 +3096,7 @@ fn main() {
                         match stop {
                             None => continue,
                             Some(Stop::Block(reason)) => {
-                                let _ = writeln!(lock, "I\tstride_retry\t{}..{}\t{}", next_number, last, reason);
+                                println!("I\tstride_retry\t{}..{}\t{}", next_number, last, reason);
                                 retry_through = last;
                             }
                             Some(Stop::Node(reason)) => halt::stop(&format!("stride {}..{} {}", next_number, last, reason)),
@@ -3109,7 +3110,7 @@ fn main() {
                 Err(candidates) => {
                     let trusted = guide.agreed() || stray_every != 0;
                     let rival = candidates.iter().find(|item| item.vouched || trusted).map(|item| (item.parent_hash, item.vouched));
-                    let _ = writeln!(lock, "I\tapart\t{}\tcandidates\t{}", next_number, candidates.len());
+                    println!("I\tapart\t{}\tcandidates\t{}", next_number, candidates.len());
                     match (rival, coil_run.as_ref()) {
                         (Some((rival, signed)), Some(run)) if keeper.weigh(&mut net, run, next_number - 1, rival, signed) => {
                             guide.reset();
@@ -3173,7 +3174,7 @@ fn main() {
                     }
                     if bodies.len() as i64 == shadow_pool + 1 {
                         match shadow_build(run, chain, &natives, prior, &header, &block.hash, bodies.as_slice(), shadow_order, shadow_warm, shadow_parallel, shadow_budget, shadow_warm && shadow_prespeculate && shadow_parallel > 0, shadow_warm_root, shadow_gas_limit, shadow_late) {
-                            Ok(line) => writeln!(lock, "{}", line).unwrap(),
+                            Ok(line) => println!("{}", line),
                             Err(reason) => {
                                 halted = Some(format!("{} {}", block.number, reason));
                                 break;
@@ -3234,13 +3235,13 @@ fn main() {
                         )
                     };
                     if !quiet || !report.verified() {
-                        let _ = writeln!(lock, "E\t{}\t{}\t{}\t{:.3}\t{}", report.number, report.transactions, report.gas_used, spent as f64 / 1e6, status);
+                        println!("E\t{}\t{}\t{}\t{:.3}\t{}", report.number, report.transactions, report.gas_used, spent as f64 / 1e6, status);
                     }
                     if !report.verified() && block.vouched {
                         for (index, receipt) in report.receipts.iter().enumerate() {
-                            let _ = writeln!(lock, "T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count);
+                            println!("T\t{}\t{}\t{}\t{}\t{}", index, receipt.type_byte, receipt.success, receipt.cumulative_gas_used, receipt.log_count);
                         }
-                        let _ = writeln!(lock, "W\tbody\t{}", hex(block.body.as_slice()));
+                        println!("W\tbody\t{}", hex(block.body.as_slice()));
                     }
                     if report.verified() {
                         verified += 1;
@@ -3278,7 +3279,7 @@ fn main() {
                         }
                         if block.received_ms == 0 {
                             if let Some(run) = coil_run.as_mut().filter(|run| run.block_lines) {
-                                let _ = writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64));
+                                println!("{}", block_line(run, block.number, block.transaction_count as u64));
                             }
                         }
                         if block.received_ms != 0 {
@@ -3291,9 +3292,9 @@ fn main() {
                                 Some(run) => (run.sieve_on as u8, run.parallel, if run.patience_on { run.patience } else { 0 }),
                                 None => (0, 0, 0),
                             };
-                            let _ = writeln!(lock, "G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag);
+                            println!("G	{}	{}	{:.3}	receive_to_commit_ms	{}	slot_to_commit_ms	{}	ka	{}	sv	{}	pw	{}	pt	{}", block.number, block.transaction_count, spent as f64 / 1e6, wall.saturating_sub(block.received_ms), wall.saturating_sub(block.slot_ms), KEEPALIVE_ON.load(std::sync::atomic::Ordering::Relaxed) as u8, sieve_tag, workers_tag, patience_tag);
                             if let Some(run) = coil_run.as_mut() {
-                                let _ = writeln!(lock, "{}", block_line(run, block.number, block.transaction_count as u64));
+                                println!("{}", block_line(run, block.number, block.transaction_count as u64));
                             }
                         }
                     } else {
@@ -3306,7 +3307,7 @@ fn main() {
                         Failure::Body => "body undecodable".to_string(),
                         Failure::Execution(error) => format!("execution error tx {} {:?}", error.transaction_index, error.error),
                     };
-                    let _ = writeln!(lock, "E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, label);
+                    println!("E\t{}\t{}\t0\t{:.3}\tERROR {}", block.number, block.transaction_count, spent as f64 / 1e6, label);
                     halted = Some(format!("{} {}", block.number, label));
                 }
             }
@@ -3316,8 +3317,7 @@ fn main() {
             last_report = now;
             let stats = net.stats();
             metrics::downloads(&stats, fetched, net.peer_latest());
-            writeln!(
-                lock,
+            println!(
                 "P\tt_ms={}\tpeers={}\tpeer_latest={}\tfetched={}\tqueued={}\tverified={}\thead={}\thash=0x{}\texec_s={:.1}\tmgas={:.1}\tresident_mb={}",
                 (now - started) / 1_000_000,
                 stats.ready,
@@ -3330,15 +3330,14 @@ fn main() {
                 exec_nanos as f64 / 1e9,
                 gas as f64 / 1e6,
                 metrics::resident_bytes().unwrap_or(0) >> 20
-            )
-            .unwrap();
+            );
             if let Some(run) = coil_run.as_ref() {
                 let (scrub_steps, scrub) = match run.scrubber.as_ref() {
                     Some(scrubber) => (scrubber.steps, scrubber.totals),
                     None => (0, coil::scrub::ScrubStep::default()),
                 };
                 report_engine();
-                let _ = writeln!(lock, "V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}\trelaid_passed={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads, run.relaid.passed);
+                println!("V\trelaid={}\tslots={}\tverify_ms={:.1}\tsegments={}\tscrub_steps={}\tscrub_pages={}\tscrub_accounts={}\tscrub_slots={}\tscrub_big={}\tscrub_unstable={}\tscrub_orphans={}\tscrub_next=0x{}\tscrub_passes={}\tpage_reads={}\tpage_rereads={}\trelaid_passed={}", run.relaid.accounts, run.relaid.slots, run.relaid_nanos as f64 / 1e6, run.relaid_segments, scrub_steps, scrub.pages, scrub.storage_accounts, scrub.slots, scrub.big_done, scrub.unstable, scrub.orphans, hex(&run.store.scrub_cursor().0[0..4]), run.store.scrub_passes(), run.store.stats().page_reads, run.store.stats().page_rereads, run.relaid.passed);
             }
             if let Some(reactor) = reactor.as_ref() {
                 let node = reactor.node();
@@ -3349,10 +3348,9 @@ fn main() {
                     cl_book_saved_at = now;
                     book_save(&cl_book_path, &cl_book);
                 }
-                let _ = writeln!(lock, "C	gossip={}	cl_established={}	cl_conns={}	mesh={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", gossip_received, node.established_count(), node.connection_count(), mesh.join("/"), cl.messages, cl.fresh_messages, cl.accepted, cl.closed_established, cl.dials, cl.dial_failures);
+                println!("C	gossip={}	cl_established={}	cl_conns={}	mesh={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", gossip_received, node.established_count(), node.connection_count(), mesh.join("/"), cl.messages, cl.fresh_messages, cl.accepted, cl.closed_established, cl.dials, cl.dial_failures);
             }
         }
-        drop(lock);
         if halted.is_some() {
             break;
         }

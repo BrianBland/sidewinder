@@ -48,35 +48,16 @@ pub fn explain(reason: &str) -> String {
     }
 }
 
-pub struct Console;
-
-pub struct Line(std::io::StdoutLock<'static>);
-
-impl Console {
-    pub fn lock(&self) -> Line {
-        Line(std::io::stdout().lock())
-    }
-}
-
-impl std::io::Write for Line {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let _ = self.0.write_all(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let _ = self.0.flush();
-        Ok(())
-    }
+pub fn write_line(out: &mut impl std::io::Write, line: &str) {
+    let _ = out.write_all(line.as_bytes());
 }
 
 pub fn say(line: &str) {
-    use std::io::Write;
     use std::os::fd::FromRawFd;
     let text = format!("{}\n", line);
     for descriptor in [2, 1] {
         let mut console = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(descriptor) });
-        let _ = console.write_all(text.as_bytes());
+        write_line(&mut *console, &text);
     }
 }
 
@@ -133,5 +114,50 @@ pub fn install() {
         on_signal(SIGINT, ask);
         on_signal(SIGTERM, ask);
         signal(SIGXFSZ, IGNORE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::{Barrier, Mutex};
+
+    struct Writes<'a>(&'a Mutex<Vec<Vec<u8>>>);
+
+    impl Write for Writes<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("the writes").push(bytes.to_vec());
+            std::thread::yield_now();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn two_threads_write_one_complete_record_at_a_time() {
+        let writes = Mutex::new(Vec::new());
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for worker in [1, 2] {
+                let writes = &writes;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for at in 0..128 {
+                        write_line!(Writes(writes), "I\tworker={}\trecord={}", worker, at);
+                    }
+                });
+            }
+        });
+        let mut actual = writes.into_inner().expect("the writes");
+        let mut expected: Vec<Vec<u8>> = (1..=2).flat_map(|worker| {
+            (0..128).map(move |at| format!("I\tworker={worker}\trecord={at}\n").into_bytes())
+        }).collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
     }
 }
